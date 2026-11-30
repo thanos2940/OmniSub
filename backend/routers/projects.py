@@ -844,8 +844,9 @@ async def rename_project_subtitles_endpoint(project_name: str, apply: bool = Tru
 
 
 @router.get("/projects/{project_name}/check-missing")
-async def check_missing_translations(project_name: str):
-    """Scan all episodes in a project for missing translations of non-empty source lines."""
+async def check_missing_translations(project_name: str, episode: Optional[str] = None):
+    """Scan all episodes in a project for missing translations of non-empty source lines. With ``episode``, only that
+    one, and it is reported even when nothing is missing, with ``total_lines`` (its non-empty source lines)."""
     proj_meta = storage.load_project_metadata(project_name)
     if not proj_meta:
         raise HTTPException(status_code=404, detail="Project not found")
@@ -861,7 +862,7 @@ async def check_missing_translations(project_name: str):
         lang_codes = [primary_code]
 
     results = []
-    episodes = storage.list_episodes(project_name)
+    episodes = [episode] if episode else storage.list_episodes(project_name)
 
     for ep_name in episodes:
         ep_data = storage.load_episode(project_name, ep_name)
@@ -869,10 +870,12 @@ async def check_missing_translations(project_name: str):
             continue
 
         missing_lines = []
+        total_lines = 0
         for i, line in enumerate(ep_data["data"]):
             original = line.get("original", "").strip()
             if not original:
                 continue
+            total_lines += 1
 
             for code in lang_codes:
                 translated = (line.get("translations", {}).get(code)
@@ -886,10 +889,11 @@ async def check_missing_translations(project_name: str):
                         "lang_code": code,
                     })
 
-        if missing_lines:
+        if missing_lines or episode:
             results.append({
                 "episode_name": ep_name,
                 "missing_count": len(missing_lines),
+                "total_lines": total_lines,
                 "lines": missing_lines,
             })
 

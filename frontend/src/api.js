@@ -107,20 +107,18 @@ export const api = {
     harvestProjectTerms: (projectName, episodeNames = null, model = null) => axios.post(`${API_URL}/projects/${encodeURIComponent(projectName)}/harvest-terms`, { episode_names: episodeNames, model }, LONG_CALL),
     checkProjectMissing: (name) => axios.get(`${API_URL}/projects/${encodeURIComponent(name)}/check-missing`),
     translateProjectMissing: (name) => axios.post(`${API_URL}/projects/${encodeURIComponent(name)}/translate-missing`, JOB_START),
+    // One episode: its untranslated lines and how many lines it has (`total_lines`).
     checkMissingLines: async (projectName, episodeName = null) => {
-        const res = await axios.get(`${API_URL}/projects/${encodeURIComponent(projectName)}/check-missing`);
+        const res = await axios.get(`${API_URL}/projects/${encodeURIComponent(projectName)}/check-missing`,
+            episodeName ? { params: { episode: episodeName } } : undefined);
         if (episodeName && res.data?.results) {
             const epMatch = res.data.results.find(r => r.episode_name === episodeName);
-            if (epMatch) {
-                return {
-                    data: {
-                        ...epMatch,
-                        missing_indices: (epMatch.lines || []).map(l => l.line_index),
-                        total_lines: epMatch.lines ? epMatch.lines.length : 0,
-                    }
-                };
-            }
-            return { data: { missing_count: 0, missing_indices: [], total_lines: 0 } };
+            return {
+                data: {
+                    missing_count: 0, total_lines: 0, ...(epMatch || {}),
+                    missing_indices: [...new Set((epMatch?.lines || []).map(l => l.line_index))],
+                },
+            };
         }
         return res;
     },
