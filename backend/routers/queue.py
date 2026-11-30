@@ -62,6 +62,18 @@ def _queue_status(project: Optional[str]):
         active_agent = {t["queue_id"]: t for t in agent_task_service.list_active_tasks()}
     except Exception:
         active_agent = {}
+    # A runner lane counts an episode's lines as its parts come back (and says what it does: translating, fixing,
+    # reviewing); the work file it measures above changes only between parts, so a one-part episode read 0% until
+    # it was submitted while the runner panel showed it done and under review.
+    lanes = {}
+    try:
+        from services import agent_runner
+        runner = agent_runner.current_runner()
+        if runner is not None:
+            with runner.lock:
+                lanes = {v["task"]: dict(v) for v in runner.lanes.values() if v.get("task")}
+    except Exception:
+        lanes = {}
     import json as _json
     for it in items:
         opts = it.get("options")
@@ -74,8 +86,13 @@ def _queue_status(project: Optional[str]):
         agent = active_agent.get(it.get("id"))
         if agent:
             it["agent"] = {k: agent.get(k) for k in ("task_id", "units", "units_done", "last_activity", "workspace_dir")}
-            if agent.get("units"):
-                it["progress"] = round(100.0 * (agent.get("units_done") or 0) / agent["units"], 1)
+            lane = lanes.get(agent.get("task_id"))
+            if lane and lane.get("units_total"):
+                it["agent"].update(units=lane["units_total"], units_done=lane.get("units_done") or 0,
+                                   state=lane.get("state"))
+            units = it["agent"].get("units")
+            if units:
+                it["progress"] = round(100.0 * (it["agent"].get("units_done") or 0) / units, 1)
     # Enrich running items with live progress from the in-memory job registry
     # (the worker tracks per-scene status under the "bg_<id>" job), so the queue UI
     # can show a real progress bar instead of just "running".

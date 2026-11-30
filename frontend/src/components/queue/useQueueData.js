@@ -2,7 +2,8 @@ import { useState, useEffect, useCallback, useRef } from 'react';
 import { api } from '../../api';
 import { usePoll } from '../../hooks/usePoll';
 
-const QUEUE_EVENTS = ['queue_updated', 'agent_submission', 'sync_completed', 'agent_runner_submitted'];
+// A runner claiming an episode (agent_task_claimed) turns its row from Waiting to Translating: show that at once.
+const QUEUE_EVENTS = ['queue_updated', 'agent_submission', 'sync_completed', 'agent_runner_submitted', 'agent_task_claimed'];
 
 export const useQueueData = ({ toast, activeJobs }) => {
     const [queueData, setQueueData] = useState({ items: [], summary: {}, rate_limits: {}, paused: false });

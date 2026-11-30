@@ -190,10 +190,13 @@ export function useEpisodeQueue(projectName, onSettled) {
         return JSON.stringify([...next.entries()]);
     }, [projectName]);
 
-    // A page about one show: its queue rows change on events, so a slow timer is enough.
+    // A page about one show: its queue rows change on events, so a slow timer is enough while nothing runs. While
+    // something of this show is queued or running, every few seconds, so the row follows the runner's progress; a
+    // runner claiming an episode (agent_task_claimed) or changing state shows at once.
     const { refresh } = usePoll(poll, {
-        intervalMs: 15000, hiddenIntervalMs: 60000, enabled: !!projectName,
-        refreshOn: ['queue_updated', 'job_updated', 'agent_submission', 'agent_runner_submitted', 'sync_completed'],
+        intervalMs: active.size ? 4000 : 15000, hiddenIntervalMs: 60000, enabled: !!projectName,
+        refreshOn: ['queue_updated', 'job_updated', 'agent_submission', 'agent_runner_submitted', 'agent_task_claimed',
+            'agent_runner', 'sync_completed'],
     });
     return { active, refresh };
 }

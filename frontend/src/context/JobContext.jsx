@@ -32,7 +32,7 @@ const HOUSEKEEPING_MS = 30 * 1000;
 const FINAL_FETCH_ATTEMPTS = 3;          // a non-terminal answer is re-checked this many times
 const TERMINAL_STATUSES = ['completed', 'failed', 'cancelled'];
 const REFRESH_EVENTS = [
-    'job_updated', 'queue_updated', 'agent_runner', 'agent_runner_submitted',
+    'job_updated', 'queue_updated', 'agent_runner', 'agent_runner_submitted', 'agent_task_claimed',
     'agent_submission', 'task_completed', 'sync_completed',
 ];
 

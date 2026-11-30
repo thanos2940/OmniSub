@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useParams, useSearchParams } from 'react-router-dom';
 import { AlertCircle, EyeOff, Languages, Loader2, PauseCircle, RefreshCw, Settings as SettingsIcon } from 'lucide-react';
 import { useToast } from '../context/ToastContext';
@@ -84,8 +84,19 @@ const ProjectDetail = () => {
         };
     }, [effectiveProjectName, loadData]);
 
-    // A paused runner leaves queued episodes waiting; say so next to the queue.
+    // The "Queued …" strip describes work in the queue: once the last of this show's episodes has left it (translated,
+    // cancelled, failed), it no longer says anything true, so it goes.
     const queuedCount = queue.size;
+    const hadQueue = useRef(false);
+    useEffect(() => {
+        if (queuedCount > 0) hadQueue.current = true;
+        else if (hadQueue.current) {
+            hadQueue.current = false;
+            clearNotice();
+        }
+    }, [queuedCount, clearNotice]);
+
+    // A paused runner leaves queued episodes waiting; say so next to the queue.
     useEffect(() => {
         if (engine !== 'agent' || queuedCount === 0) { setRunner(null); return; }
         api.getAgentRunner().then(res => setRunner(res.data)).catch(() => setRunner(null));
@@ -211,7 +222,7 @@ const ProjectDetail = () => {
         { id: 'episodes', label: isParent ? 'Shows' : 'Episodes', count: isParent ? subprojects.length : stats.total },
         { id: 'glossary', label: 'Glossary', count: project.glossary?.terms?.length || undefined },
         { id: 'context', label: 'Context' },
-        { id: 'history', label: 'History' },
+        { id: 'history', label: 'Quality' },
     ];
 
     return (

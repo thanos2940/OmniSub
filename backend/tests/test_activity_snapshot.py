@@ -179,3 +179,33 @@ class TestEvents:
         update_job(jid, status="completed")           # a status change always goes out
         kinds = [(k, d["status"], d["progress"]) for k, d in events if k == "job_updated"]
         assert kinds == [("job_updated", "pending", 10.0), ("job_updated", "completed", 20.0)]
+
+
+def test_a_runner_lane_says_which_step_it_is_on():
+    from routers.activity import _lane_message
+    from services.agent_runner import BOOTSTRAP_STATE, PREPARING_STATE
+    assert _lane_message({"state": "translating 14 line(s)", "model": "m1"}) == "Translating with m1"
+    assert _lane_message({"state": "fixing 2 line(s) (1/2)", "model": "m1"}).startswith("Fixing")
+    assert _lane_message({"state": "reviewing 14 line(s)", "model": "m1"}).startswith("Second pass")
+    assert "context guide" in _lane_message({"state": BOOTSTRAP_STATE})
+    assert _lane_message({"state": PREPARING_STATE}).startswith("Preparing")
+
+
+def test_the_queue_reads_an_episodes_progress_from_the_runner_lane(monkeypatch):
+    """The work file changes only between parts; the lane counts lines as they come back (a one-part episode read
+    0% until it was submitted while the runner panel showed it done and under review)."""
+    import threading
+    from routers import queue as queue_router
+    from services import agent_runner
+    from services.agent_task_service import agent_task_service
+    from utils.translation_queue import TranslationQueue
+    q = TranslationQueue()
+    item_id = q.enqueue("Lane Show", "S01E01", 1, {"engine": "agent"})
+    q.update_status(item_id, status="running")
+    monkeypatch.setattr(agent_task_service, "list_active_tasks", lambda: [
+        {"queue_id": item_id, "task_id": "task_1", "units": 15, "units_done": 0}])
+    runner = type("R", (), {"lock": threading.Lock(), "lanes": {0: {
+        "task": "task_1", "state": "reviewing 15 line(s)", "units_done": 15, "units_total": 15}}})()
+    monkeypatch.setattr(agent_runner, "current_runner", lambda: runner)
+    row = next(i for i in queue_router._queue_status("Lane Show")["items"] if i["id"] == item_id)
+    assert row["progress"] == 100.0 and row["agent"]["units_done"] == 15 and row["agent"]["state"].startswith("reviewing")

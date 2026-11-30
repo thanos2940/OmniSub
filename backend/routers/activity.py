@@ -69,11 +69,20 @@ def _jobs_part(now: float) -> List[Dict[str, Any]]:
 
 
 def _lane_message(lane: Dict[str, Any]) -> str:
-    """What a runner lane is doing with its episode, in the words the Activity panel shows."""
-    from services.agent_runner import BOOTSTRAP_STATE
-    if lane.get("state") == BOOTSTRAP_STATE:
+    """What a runner lane is doing with its episode, in the words the Activity panel shows: the same step the
+    runner panel shows for the lane (translating, fixing, the second pass), not "translating" throughout."""
+    from services.agent_runner import BOOTSTRAP_STATE, PREPARING_STATE
+    state = str(lane.get("state") or "")
+    model = lane.get("model") or "the agent"
+    if state == BOOTSTRAP_STATE:
         return "Building the show's context guide and glossary first"
-    return f"Translating with {lane.get('model') or 'the agent'}"
+    if state == PREPARING_STATE:
+        return "Preparing the episode (the subtitle may be extracted from the video first)"
+    if state.startswith("reviewing"):
+        return f"Second pass: checking the translation with {model}"
+    if state.startswith("fixing"):
+        return f"Fixing missing or misplaced lines with {model}"
+    return f"Translating with {model}"
 
 
 def _queue_part(runner_info: Dict[str, Any], worker_alive: bool) -> List[Dict[str, Any]]:
@@ -114,6 +123,8 @@ def _queue_part(runner_info: Dict[str, Any], worker_alive: bool) -> List[Dict[st
         if agent:
             lane = lanes.get(agent.get("task_id"))
             units, done = agent.get("units"), agent.get("units_done")
+            if lane and lane.get("units_total"):   # the lane counts lines as parts come back; the work file lags
+                units, done = lane["units_total"], lane.get("units_done") or 0
             entry.update(units_done=done, units_total=units,
                          progress=round(100.0 * (done or 0) / units, 1) if units else 0.0)
             if lane:
