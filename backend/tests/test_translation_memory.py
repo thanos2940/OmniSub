@@ -50,6 +50,7 @@ class _Embedder:
 def tm(tmp_path, monkeypatch):
     import utils.translation_memory as tmod
     monkeypatch.setattr(tmod, "TM_DIR", tmp_path)
+    monkeypatch.setattr(tmod, "_EMBEDDING_VECTOR_CACHE", {})   # its 4-dim vectors must not reach other tests
     obj = TranslationMemory("race_proj", lang_code="el")
     monkeypatch.setattr(obj, "_get_embedder", lambda: _Embedder())
     yield obj

@@ -28,6 +28,33 @@ logger = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 
 _EMBEDDER_CACHE: Dict[str, object] = {}
+
+
+def _similarity(hit: Dict) -> float:
+    """Cosine similarity of a search hit. The embeddings are normalized and LanceDB's ``_distance`` is the
+    squared L2 distance, so cos = 1 - d / 2. (Squaring it again, as before, rated a line with cosine 0.85 at
+    0.955, enough for exact reuse.)"""
+    d = hit.get("_distance", 4.0)
+    return max(0.0, min(1.0, 1.0 - float(d) / 2.0))
+
+
+def _same_line(a: str, b: str) -> bool:
+    """The same subtitle line, give or take case, spacing and punctuation: what exact reuse may copy."""
+    def norm(text: str) -> str:
+        return " ".join("".join(ch if ch.isalnum() else " " for ch in (text or "").casefold()).split())
+    return bool(norm(a)) and norm(a) == norm(b)
+
+
+def _table_names(db) -> List[str]:
+    """The table names of a LanceDB connection. ``list_tables()`` gives a plain list in older LanceDB and a
+    paged response (``.tables``) in newer ones, where ``name in db.list_tables()`` is always False: every
+    fresh connection then missed the table, so reuse, examples, stats and clearing found nothing."""
+    try:
+        listing = db.list_tables()
+    except AttributeError:
+        return list(db.table_names())
+    tables = getattr(listing, "tables", listing)
+    return list(tables or [])
 _EMBEDDING_VECTOR_CACHE: Dict[str, np.ndarray] = {}
 
 
@@ -160,7 +187,7 @@ class TranslationMemory:
         """Return the translations table, or None if it doesn't exist yet."""
         if self._table is None:
             db = self._get_db()
-            if self.TABLE_NAME in db.list_tables():
+            if self.TABLE_NAME in _table_names(db):
                 self._table = db.open_table(self.TABLE_NAME)
         return self._table
 
@@ -245,7 +272,7 @@ class TranslationMemory:
         created = False
         table = None
 
-        if self.TABLE_NAME not in db.list_tables():
+        if self.TABLE_NAME not in _table_names(db):
             try:
                 # create_table writes `records` as the initial data.
                 table = db.create_table(self.TABLE_NAME, data=records)
@@ -357,9 +384,7 @@ class TranslationMemory:
                     )
                     matches = []
                     for hit in hits:
-                        l2_dist = hit.get("_distance", 2.0)
-                        score = 1.0 - (l2_dist ** 2 / 2.0)
-                        score = max(0.0, min(1.0, score))  # clamp to [0, 1]
+                        score = _similarity(hit)
 
                         if score >= similarity_threshold:
                             matches.append({
@@ -391,9 +416,7 @@ class TranslationMemory:
                             )
                             global_matches = []
                             for hit in hits:
-                                l2_dist = hit.get("_distance", 2.0)
-                                score = 1.0 - (l2_dist ** 2 / 2.0)
-                                score = max(0.0, min(1.0, score))
+                                score = _similarity(hit)
 
                                 if score >= similarity_threshold:
                                     global_matches.append({
@@ -458,6 +481,10 @@ class TranslationMemory:
             if matches:
                 best = matches[0]
                 src_line = source_lines[idx]
+                # A similar line is not the same line ("I'm going home" / "I'm not going home"): only copy
+                # the translation of this very line; similar ones serve as examples (build_few_shot_block).
+                if not _same_line(src_line, best.get("source", "")):
+                    continue
                 
                 # Check word count gate
                 if max_words is not None:
@@ -560,7 +587,7 @@ class TranslationMemory:
     def clear(self):
         """Delete all records (useful for testing or reset)."""
         db = self._get_db()
-        if self.TABLE_NAME in db.list_tables():
+        if self.TABLE_NAME in _table_names(db):
             db.drop_table(self.TABLE_NAME)
             self._table = None
             logger.info(f"TM [{self._project}]: cleared all records")

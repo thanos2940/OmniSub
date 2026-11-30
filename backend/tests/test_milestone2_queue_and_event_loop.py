@@ -434,6 +434,7 @@ class TestEventLoopHygieneMilestone2:
             for i, line in enumerate(source_lines):
                 if line == "Hello world":
                     results[i] = [{
+                        "source": "Hello world",
                         "target": "Γεια σου κόσμε",
                         "is_user_edited": True,
                         "episode": "S01E01",
