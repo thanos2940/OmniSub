@@ -4,7 +4,7 @@
 #>
 param(
     [string]$TaskName = 'Omnisub',
-    [int]$Port = 8000,
+    [int]$Port = 2945,
     [string]$DataDir = ''
 )
 

@@ -61,7 +61,7 @@ from services import agent_cli, work_hold
 
 logger = logging.getLogger("omnisub.agent_runner")
 
-DEFAULT_API_URL = "http://127.0.0.1:8000"
+DEFAULT_API_URL = "http://127.0.0.1:2945"
 
 
 def normalize_api_url(url: Optional[str]) -> str:

@@ -5,7 +5,7 @@ Runs Omnisub windowlessly with tray notifications, status polling, and automatic
 restart on updates (exit code 42, at once) or crashes (back-off 5 s, 15 s, 60 s).
 
 Can be run via:
-    pythonw.exe backend/tray_app.py [--port 8000] [--data-dir <path>]
+    pythonw.exe backend/tray_app.py [--port 2945] [--data-dir <path>]
     python.exe backend/tray_app.py --headless      (what install.ps1 -Mode Service runs at boot)
 """
 
@@ -39,7 +39,7 @@ except ImportError:
 
 BACKEND_DIR = Path(__file__).resolve().parent
 ROOT_DIR = BACKEND_DIR.parent
-DEFAULT_PORT = 8000
+DEFAULT_PORT = 2945
 LOCK_NAME = "omnisub_tray.lock"
 LEGACY_LOCK_NAME = "ombisub_tray.lock"     # a supervisor from before the rename
 _SUBPROCESS_FLAGS = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0

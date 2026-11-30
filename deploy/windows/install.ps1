@@ -28,7 +28,7 @@ param(
     [ValidateSet('Service', 'Tray', 'Headless')][string]$Mode = 'Tray',
     [System.Management.Automation.PSCredential]$Credential,
     [string]$DataDir = '',
-    [int]$Port = 8000,
+    [int]$Port = 2945,
     [string]$TaskName = 'Omnisub',
     [string]$User = "$env:USERDOMAIN\$env:USERNAME",
     [switch]$SkipBuild,

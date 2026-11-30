@@ -494,7 +494,7 @@ export const JobProvider = ({ children }) => {
         const connectWs = () => {
             if (isUnmounted) return;
             try {
-                const apiBase = import.meta.env.VITE_API_URL ?? (import.meta.env.DEV ? 'http://localhost:8000' : '');
+                const apiBase = import.meta.env.VITE_API_URL ?? (import.meta.env.DEV ? 'http://localhost:2945' : '');
                 const base = apiBase || window.location.origin;
                 const proto = base.startsWith('https') ? 'wss:' : 'ws:';
                 const host = base.replace(/^https?:\/\//, '');

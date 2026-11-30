@@ -133,7 +133,7 @@ def restart_standalone(python_exe: str, backend_dir: str, port: int, host: str =
 def main():
     parser = argparse.ArgumentParser(description="Omnisub Detached Restarter")
     parser.add_argument("--pid", type=int, default=0, help="Parent PID to wait for exit")
-    parser.add_argument("--port", type=int, default=8000, help="Server port to wait for release")
+    parser.add_argument("--port", type=int, default=2945, help="Server port to wait for release")
     parser.add_argument("--backend-dir", type=str, default="", help="Backend working directory")
     parser.add_argument("--python-exe", type=str, default="", help="Python interpreter executable")
     parser.add_argument("--service-name", type=str, default="Omnisub", help="Windows service name")

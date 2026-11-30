@@ -66,7 +66,7 @@ def test_agent_task_networking_and_ipv6_normalization():
     """Verify scripts/agent_task.py default URL and IPv6 localhost normalization."""
     agent_task = _load_agent_task_module()
 
-    assert agent_task.DEFAULT_URL == "http://127.0.0.1:8000"
+    assert agent_task.DEFAULT_URL == "http://127.0.0.1:2945"
 
     # localhost -> 127.0.0.1 mapping prevents 2-second Windows ::1 SYN timeout
     assert agent_task.normalize_url("http://localhost:8000") == "http://127.0.0.1:8000"
@@ -74,14 +74,14 @@ def test_agent_task_networking_and_ipv6_normalization():
     assert agent_task.normalize_url("http://localhost") == "http://127.0.0.1"
     assert agent_task.normalize_url("http://[::1]:8000") == "http://127.0.0.1:8000"
     assert agent_task.normalize_url("http://192.168.1.50:8000") == "http://192.168.1.50:8000"
-    assert agent_task.normalize_url("") == "http://127.0.0.1:8000"
-    assert agent_task.normalize_url(None) == "http://127.0.0.1:8000"
+    assert agent_task.normalize_url("") == "http://127.0.0.1:2945"
+    assert agent_task.normalize_url(None) == "http://127.0.0.1:2945"
 
 
 def test_agent_runner_networking_and_config():
     """Verify backend agent_runner.py default URL, live keys, and config normalization."""
-    assert DEFAULT_API_URL == "http://127.0.0.1:8000"
-    assert DEFAULT_CONFIG["api_url"] == "http://127.0.0.1:8000"
+    assert DEFAULT_API_URL == "http://127.0.0.1:2945"
+    assert DEFAULT_CONFIG["api_url"] == "http://127.0.0.1:2945"
     assert "api_url" in LIVE_KEYS
 
     assert normalize_api_url("http://localhost:8000") == "http://127.0.0.1:8000"
@@ -94,7 +94,7 @@ def test_agent_runner_networking_and_config():
     assert cleaned1["api_url"] == "http://127.0.0.1:8000"
 
     cleaned2 = clean_config({"api_url": "   "})
-    assert cleaned2["api_url"] == "http://127.0.0.1:8000"
+    assert cleaned2["api_url"] == "http://127.0.0.1:2945"
 
     cleaned3 = clean_config({"api_url": "http://192.168.1.200:8000"})
     assert cleaned3["api_url"] == "http://192.168.1.200:8000"
