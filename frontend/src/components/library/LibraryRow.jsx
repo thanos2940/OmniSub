@@ -55,7 +55,8 @@ function LibraryRow({
             <Icon size={20} className="shrink-0 text-gray-400" aria-hidden="true" />
 
             <div className="min-w-0 flex-1 basis-48">
-                <Link to={`/project/${encodeURIComponent(item.name)}`} className="block truncate text-sm font-semibold text-gray-900 hover:text-indigo-600 dark:text-white dark:hover:text-indigo-400">
+                <Link to={`/project/${encodeURIComponent(item.name)}`} title={item.arr_last_sync ? `Last synced ${new Date(item.arr_last_sync).toLocaleString()}` : undefined}
+                    className="block truncate text-sm font-semibold text-gray-900 hover:text-indigo-600 dark:text-white dark:hover:text-indigo-400">
                     {title}
                 </Link>
                 <div className="mt-0.5 flex flex-wrap items-center gap-x-3 text-xs text-gray-500 dark:text-gray-400">
@@ -63,7 +64,6 @@ function LibraryRow({
                     {!movie && total != null && !parent && <span>{total} episode{total === 1 ? '' : 's'}</span>}
                     {parent && <span>Groups other projects</span>}
                     {item.parent_project && <span>in {item.parent_project}</span>}
-                    {item.arr_last_sync && <span>synced {new Date(item.arr_last_sync).toLocaleDateString()}</span>}
                 </div>
             </div>
 

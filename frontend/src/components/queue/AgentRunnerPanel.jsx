@@ -198,8 +198,8 @@ export default function AgentRunnerPanel({ runner, queuePaused, onTogglePause, t
                         })}
                     </ul>
                 )}
-                {lanes.length === 0 && running && !paused && pauses.length === 0 && (
-                    <p className="flex items-center gap-2 text-sm text-gray-500 dark:text-gray-400"><Activity size={15} /> {status === 'idle' ? 'Nothing to translate; watching the queue.' : 'No episode in progress right now.'}</p>
+                {lanes.length === 0 && running && !paused && pauses.length === 0 && status !== 'idle' && (
+                    <p className="flex items-center gap-2 text-sm text-gray-500 dark:text-gray-400"><Activity size={15} aria-hidden="true" /> No episode in progress right now.</p>
                 )}
 
                 {info.quota && info.quota.length > 0 && (

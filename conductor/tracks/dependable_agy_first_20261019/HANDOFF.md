@@ -337,3 +337,34 @@ agy. Found and fixed, each with tests:
 Still open:
 - Two languages requested for one episode while its extraction runs: the extraction chains only the first.
 - `tray_app` imports pystray at module level, so its supervisor logic is untested on Linux.
+
+## UI/UX refinement 2026-11-30 (main)
+Every dialog, question and notification now goes through the kit (`frontend/src/components/ui/index.jsx`):
+- `Modal` is a native `<dialog>` opened with `showModal()`: the page behind is inert, focus stays inside, Escape
+  closes it and focus returns to the control that opened it (the browser does this; no focus trap code). Header
+  (icon, title as h1, subtitle, `headerActions`, close button), scrolling body, footer (`footerStart` on the left),
+  widths sm…full, `dismissible={false}` while work runs, `data-autofocus` on the element that gets the focus
+  (the first field, or Cancel in a destructive question). Unmounted while open, it closes first so focus returns.
+  `index.css` contains the scroll containment for `dialog:modal` and its backdrop. jsdom has no `showModal`: the
+  test setup adds one.
+- `useDialogs()` (`context/DialogContext.jsx`): `await confirm({title, message, confirmLabel, danger, checkbox})` and
+  `await prompt({...})` replace every `window.confirm/prompt` (~20 places). Deleting translations asks once, with
+  "Also delete the subtitle file next to the video" as a checkbox (was two browser prompts naming `.el` files).
+- Toasts: one "Notifications" region (a manual popover, so it shows above an open dialog), read out by screen
+  readers (`ariaNotify` or a live region), timers pause while hovered or focused, a labelled close button, light
+  and dark colours of the kit.
+- `Tabs`: one Tab stop, arrow keys/Home/End move, Enter or Space opens (selection waits: it changes the URL).
+  `OverflowMenu`: keyboard open lands on the first item, arrows/Home/End, Escape returns to the button, Tab leaves.
+- New pieces: `ChoiceGroup` (segmented radio), `Checkbox` (with a description), `dangerSolid` button.
+- The hand-made dialogs moved onto it with plainer words: show settings (sections instead of a token table; the
+  token count is under "Prompt size"), sync this show, subtitles inside the video (a track picker, no stat tiles or
+  log), check for missing lines, letters of the wrong alphabet (was "ScriptGuard Homoglyph Inspector"), SubtitleEdit
+  fixes, find glossary terms, review suggested terms, character profile, library sync options (Quick / Standard /
+  Thorough instead of "Initiate Media Scan"), the external-agent dialog (now light and dark), the editor's glossary.
+  Left as they are: the command palette, the full-screen setup wizard, the Autopilot item drawer (already kit).
+- "Check missing lines" said "0 source lines" for every complete episode (the client counted missing lines as the
+  total); `GET /projects/{p}/check-missing?episode=` reports one episode with `total_lines`.
+- The UI font is bundled (`@fontsource-variable/quicksand`): no request to Google Fonts, so it also works on a
+  LAN-only or offline install. `color-scheme` follows the theme class, so native controls are dark in dark mode.
+- Small: SubtitleEdit items are hidden (not disabled) for ASS episodes, no second "watching the queue" line on
+  Activity, row sync dates moved to a tooltip, the gear button is "Show settings" like its dialog.

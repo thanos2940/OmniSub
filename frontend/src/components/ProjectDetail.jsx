@@ -238,7 +238,7 @@ const ProjectDetail = () => {
                             Translate missing
                         </Button>
                         <Button icon={RefreshCw} onClick={() => setSyncOpen(true)} title="Check the disk and the media server for changes">Sync</Button>
-                        <IconButton icon={SettingsIcon} label="Project settings" onClick={() => setSettingsOpen(true)} />
+                        <IconButton icon={SettingsIcon} label="Show settings" onClick={() => setSettingsOpen(true)} />
                     </>
                 )}
             >
