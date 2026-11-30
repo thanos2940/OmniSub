@@ -61,7 +61,8 @@ export const formatDate = (d) => (d ? d.toLocaleDateString(undefined, { day: 'nu
 export function matchesFilter(ep, filter, queueEntry) {
     switch (filter) {
         case 'translated': return !!ep.translated;
-        case 'missing': return !ep.translated && hasSourceSubtitle(ep);
+        // Not (fully) translated yet, wherever its subtitle is: what "Translate missing" queues.
+        case 'missing': return !ep.translated || gapInfo(ep).missing > 0;
         case 'progress': return !!queueEntry;
         case 'nosub': return !hasSourceSubtitle(ep);
         default: return true;

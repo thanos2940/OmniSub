@@ -2,6 +2,8 @@
 // on, the background jobs (library sync, context and glossary builds, summaries, library-wide searches) and
 // what finished a moment ago. The top-bar indicator and the Activity page read the same lists.
 
+import { workLabel } from '../../utils/formatters';
+
 const LIVE = ['running', 'pending', 'paused', 'awaiting_review'];
 const FINISHED = ['completed', 'failed', 'cancelled'];
 
@@ -33,7 +35,7 @@ const JOB_LABEL = {
 // "Building the glossary · Show" for a background job card (JobContext's activeJobs entry).
 export function jobTitle(card) {
     const label = JOB_LABEL[card.type] || String(card.type || 'Job').replace(/_/g, ' ');
-    const where = [card.project_name, card.episode_name].filter(Boolean).join(' · ');
+    const where = workLabel(card.project_name, card.episode_name);
     return where ? `${label} · ${where}` : label;
 }
 

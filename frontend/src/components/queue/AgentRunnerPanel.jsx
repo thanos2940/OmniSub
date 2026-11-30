@@ -5,6 +5,7 @@ import { api } from '../../api';
 import { Button, Card, OverflowMenu, ProgressBar, Stat, StatusChip } from '../ui';
 import { describeRunner, ENGINE_LABEL } from '../activity/useRunnerStatus';
 import { fmtMinutes, fmtRate, fmtTime } from '../activity/runnerFormat';
+import { workLabel } from '../../utils/formatters';
 
 const LOG_STYLE = {
     ok: 'text-emerald-400',
@@ -92,7 +93,8 @@ export default function AgentRunnerPanel({ runner, queuePaused, onTogglePause, t
     const pending = Number.isFinite(Number(info.pending)) ? Number(info.pending) : null;
     const throughput = info.throughput || null;
     const rate = fmtRate(throughput?.lines_per_min);
-    const eta = fmtMinutes(info.eta_minutes);
+    // Nothing waiting and nothing in hand: there is no time left to tell ("< 1 min" read as work about to finish).
+    const eta = (info.pending || 0) > 0 || (info.lanes || []).some(l => l.task) ? fmtMinutes(info.eta_minutes) : null;
     const engineMissing = info.engines && !info.engines[config.engine];
     // The last error, until something went right after it (a submit, a start): a runner that recovered
     // does not keep a red banner from hours ago.
@@ -182,7 +184,7 @@ export default function AgentRunnerPanel({ runner, queuePaused, onTogglePause, t
                                 <li key={l.lane}>
                                     <div className="flex items-center gap-2 text-sm text-gray-800 dark:text-gray-100">
                                         <Loader2 size={14} className="shrink-0 animate-spin text-indigo-500" />
-                                        <span className="truncate font-medium">{l.project} · {l.episode}</span>
+                                        <span className="truncate font-medium">{workLabel(l.project, l.episode)}</span>
                                         <span className="ml-auto shrink-0 text-xs text-gray-500 dark:text-gray-400">{l.state}{l.progress ? ` (${l.progress})` : ''}</span>
                                     </div>
                                     {total > 0 && (

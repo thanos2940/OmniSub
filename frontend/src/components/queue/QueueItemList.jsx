@@ -5,7 +5,7 @@ import {
     Play, RotateCcw, Terminal, Trash2, X, XCircle,
 } from 'lucide-react';
 import { api } from '../../api';
-import { formatEta } from '../../utils/formatters';
+import { episodePart, formatEta, workLabel } from '../../utils/formatters';
 import { useToast } from '../../context/ToastContext';
 import { Button, Card, ConfirmDialog, EmptyState, IconButton, OverflowMenu, ProgressBar, StatusChip } from '../ui';
 import AgentTaskModal from '../modals/AgentTaskModal';
@@ -209,7 +209,7 @@ export default function QueueItemList({ items = [], view = 'queue', live = {}, o
                 {view === 'history' && ['failed', 'cancelled'].includes(item.status) && (
                     <IconButton icon={RotateCcw} label="Retry" onClick={() => onAction(api.retryQueueItem, item.id, 'Queued again.')} />
                 )}
-                <IconButton icon={Terminal} label="Logs" onClick={() => onViewLogs(item.id, `${item.project_name} · ${item.episode_name}`)} />
+                <IconButton icon={Terminal} label="Logs" onClick={() => onViewLogs(item.id, workLabel(item.project_name, item.episode_name))} />
                 <OverflowMenu
                     items={[
                         { label: 'Move to the top', icon: ArrowUp, hidden: view !== 'queue' || !waiting || !(item.priority > 0), onClick: () => onAction(api.prioritizeQueueItem, item.id, 'Moved up.') },
@@ -286,7 +286,9 @@ export default function QueueItemList({ items = [], view = 'queue', live = {}, o
                                             <StatusChip tone="neutral" icon={TypeIcon}>{type.label}</StatusChip>
                                         )}
                                     </div>
-                                    <div className="mt-0.5 truncate text-xs text-gray-500 dark:text-gray-400">{item.episode_name}</div>
+                                    {episodePart(item.project_name, item.episode_name) && (
+                                        <div className="mt-0.5 truncate text-xs text-gray-500 dark:text-gray-400">{item.episode_name}</div>
+                                    )}
                                     <div className="mt-1 flex flex-wrap gap-x-3 text-xs text-gray-500 dark:text-gray-400">
                                         <span>{PRIORITY_LABEL(item.priority)}</span>
                                         {item.attempts > 0 && <span>attempt {item.attempts}/5</span>}

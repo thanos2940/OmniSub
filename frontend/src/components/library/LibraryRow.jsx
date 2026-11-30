@@ -93,11 +93,11 @@ function LibraryRow({
             <div className="ml-auto flex shrink-0 items-center gap-1.5">
                 {!manual && !ignored && (
                     <Button size="sm" variant="secondary" icon={Languages} loading={translating} onClick={() => onTranslateMissing(item)}
-                        title="Queue everything this title still lacks">
+                        title="Queue everything this title still lacks" aria-label={`Translate what is missing in ${title}`}>
                         Translate missing
                     </Button>
                 )}
-                <Button size="sm" variant="ghost" onClick={open}>Open</Button>
+                <Button size="sm" variant="ghost" onClick={open} aria-label={`Open ${title}`}>Open</Button>
                 <OverflowMenu items={menuItems} label={`More actions for ${title}`} />
             </div>
         </li>

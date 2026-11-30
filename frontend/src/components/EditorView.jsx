@@ -5,6 +5,7 @@ import GlossaryEditor from './GlossaryEditor';
 import ReviewLineResolver from './ReviewLineResolver';
 import { api } from '../api';
 import { useToast } from '../context/ToastContext';
+import { Button } from './ui';
 
 function getDurationSeconds(timecode) {
     if (!timecode || !timecode.includes('-->')) return 0;
@@ -346,13 +347,13 @@ const EditorView = ({ data, glossary, onRetranslateLine, onUpdateGlossary, onDat
               + `(cue ${cueNo} ← cue ${cueNo + 1}, and so on). Cue ${cueNo}'s current text is `
               + `discarded and the last cue (${n}) is left blank to re-translate.\n\n`
               + `Use this when a translation was duplicated/inserted above and everything below sits one cue too low.\n\n`
-              + `Timecodes and original text never move. Nothing is saved until you click "Save Changes".`
+              + `Timecodes and original text never move. Nothing is saved until you click "Save changes".`
             : `Shift translations DOWN from cue ${cueNo}?\n\n`
               + `Each cue from ${cueNo} onward takes the previous cue's translation `
               + `(cue ${cueNo + 1} ← cue ${cueNo}, and so on). Cue ${cueNo} is left blank to re-translate `
               + `and the last cue's translation is pushed off the end and discarded.\n\n`
               + `Use this when a translation is missing above and everything below sits one cue too high.\n\n`
-              + `Timecodes and original text never move. Nothing is saved until you click "Save Changes".`;
+              + `Timecodes and original text never move. Nothing is saved until you click "Save changes".`;
         if (!window.confirm(msg)) return;
 
         const next = cur.map(it => ({ ...it }));
@@ -495,14 +496,8 @@ const EditorView = ({ data, glossary, onRetranslateLine, onUpdateGlossary, onDat
             {/* Header */}
             <header className="bg-white dark:bg-gray-800 border-b border-gray-200 dark:border-gray-700 px-4 py-3 sm:px-6 sm:py-4 flex flex-wrap justify-between items-center gap-2 shadow-sm z-10">
                 <div className="flex items-center gap-4">
-                    <h1 className="hidden text-xl font-bold text-gray-800 dark:text-white sm:block">Translation Editor</h1>
-                    <button
-                        onClick={() => setShowGlossary(true)}
-                        className="flex items-center gap-2 px-3 py-1.5 bg-indigo-50 dark:bg-indigo-900/30 text-indigo-700 dark:text-indigo-300 rounded-lg hover:bg-indigo-100 dark:hover:bg-indigo-900/50 transition-colors text-sm font-medium"
-                    >
-                        <Book className="w-4 h-4" />
-                        Glossary
-                    </button>
+                    <h1 className="hidden text-base font-semibold text-gray-900 dark:text-white sm:block">Translation editor</h1>
+                    <Button size="sm" icon={Book} onClick={() => setShowGlossary(true)}>Glossary</Button>
                 </div>
                 <div className="flex flex-wrap items-center gap-2 sm:gap-3">
                     {dirty && (
@@ -511,35 +506,20 @@ const EditorView = ({ data, glossary, onRetranslateLine, onUpdateGlossary, onDat
                             Unsaved changes
                         </span>
                     )}
-                    <button
-                        onClick={() => onSave()}
-                        disabled={isLoading}
-                        className="flex items-center gap-2 px-4 py-2 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white rounded-lg text-sm font-medium transition-all shadow-md shadow-emerald-500/20 hover:shadow-emerald-500/40 hover:-translate-y-0.5 active:translate-y-0"
-                        title={hasMediaPath ? "Save changes (also re-exports the subtitle next to the media file)" : "Save changes"}
-                    >
-                        <Save className="w-4 h-4" />
-                        Save Changes
-                    </button>
                     {hasMediaPath && onExportToPath && (
-                        <button
-                            onClick={onExportToPath}
-                            disabled={isLoading}
-                            className="flex items-center gap-2 px-4 py-2 bg-white dark:bg-gray-700 border border-gray-200 dark:border-gray-600 text-gray-700 dark:text-gray-200 rounded-lg hover:bg-emerald-50 dark:hover:bg-emerald-900/20 hover:text-emerald-700 dark:hover:text-emerald-400 hover:border-emerald-200 dark:hover:border-emerald-800 transition-colors text-sm font-medium disabled:opacity-50"
-                            title="Write the translated subtitle next to the original media file"
-                        >
-                            <FolderOutput className="w-4 h-4" />
-                            Export to Media
-                        </button>
+                        <Button icon={FolderOutput} onClick={onExportToPath} disabled={isLoading}
+                            title="Write the translated subtitle next to the video">
+                            Write next to the video
+                        </Button>
                     )}
-                    <button
-                        onClick={handleDownload}
-                        disabled={downloading}
-                        className="flex items-center gap-2 px-4 py-2 bg-gray-900 dark:bg-gray-700 text-white rounded-lg hover:bg-gray-800 dark:hover:bg-gray-600 transition-colors text-sm font-medium shadow-lg shadow-gray-900/20 disabled:opacity-60"
-                        title={dirty ? 'Save the changes and download the subtitle file' : 'Download the subtitle file'}
-                    >
-                        {downloading ? <Loader2 className="w-4 h-4 animate-spin" /> : <Download className="w-4 h-4" />}
+                    <Button icon={Download} loading={downloading} onClick={handleDownload}
+                        title={dirty ? 'Save the changes and download the subtitle file' : 'Download the subtitle file'}>
                         Download
-                    </button>
+                    </Button>
+                    <Button variant="primary" icon={Save} onClick={() => onSave()} disabled={isLoading}
+                        title={hasMediaPath ? 'Save the changes (the subtitle next to the video is written again)' : 'Save the changes'}>
+                        Save changes
+                    </Button>
                 </div>
             </header>
 

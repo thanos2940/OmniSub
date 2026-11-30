@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { Film, Plus, Tv, Trash2, Play, RefreshCw, Webhook as WebhookIcon, PlayCircle } from 'lucide-react';
 import { api } from '../../api';
 import { useToast } from '../../context/ToastContext';
+import { webhookOrigin } from '../../utils/webhooks';
 import { Button, Card, Field, IconButton, INPUT, StatusChip, Toggle } from '../ui';
 import {
     CopyButton, Disclosure, Divider, errorText, FieldGrid, Notice, NumberInput, SECRET_SENTINEL, SecretInput, TestResult, cx,
@@ -254,12 +255,6 @@ const randomToken = () => {
     return Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('');
 };
 
-// Where Sonarr and Radarr can reach this server: this page's own origin plus the URL base, as the
-// browser sees it (in `npm run dev` the API is on :8000, not the dev server).
-const webhookOrigin = () => {
-    const origin = import.meta.env.DEV ? window.location.origin.replace(/:\d+$/, ':8000') : window.location.origin;
-    return origin + (window.__OMNISUB_BASE__ || '');
-};
 
 function WebhooksCard({ settings, onChange }) {
     const toast = useToast();

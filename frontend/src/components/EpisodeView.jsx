@@ -411,9 +411,10 @@ const EpisodeView = () => {
     const complete = hasTranslation && missingLines === 0;
     const busy = processing || running || queueing;
     const subtitle = [
+        episodeMetadata?.episode_title,
         `${data.length} lines`,
         hasTranslation ? (missingLines === 0 ? 'fully translated' : `${missingLines} not translated yet`) : 'not translated',
-    ].join(' · ');
+    ].filter(Boolean).join(' · ');
     const fixesTitle = isAssFormat ? "SubtitleEdit fixes aren't available for ASS/SSA subtitles (they would corrupt styling and karaoke)." : undefined;
 
     // Fills the viewport under the TopBar (h-14 plus its 1px border); dvh keeps mobile browser bars out.

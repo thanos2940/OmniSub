@@ -105,6 +105,9 @@ export default function LibraryPage() {
         if (!syncJobId) return;
         const job = activeJobs[syncJobId];
         if (job?.status === 'completed') {
+            // Forget the job at once: the effect runs again on every activeJobs update, and a finished job stays
+            // in that list for a while (it toasted "Sync complete" on each one).
+            setSyncJobId(null);
             setSyncing(false);
             loadLibrary();
             toast.success(job.message || 'Library sync finished.');

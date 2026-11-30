@@ -9,7 +9,7 @@ const FILTERS = [
     { id: 'translated', label: 'Translated' },
     { id: 'missing', label: 'Missing' },
     { id: 'progress', label: 'In progress' },
-    { id: 'nosub', label: 'No subtitle' },
+    { id: 'nosub', label: 'No subtitle file' },
 ];
 
 const GRID = 'grid items-center gap-x-3 gap-y-1.5 grid-cols-[auto_minmax(0,1fr)_auto] md:grid-cols-[1rem_minmax(0,1fr)_10rem_9rem_8rem_13rem]';
@@ -110,11 +110,13 @@ function Row({ ep, projectName, selected, entry, busy, onToggle, onTranslate, on
             </div>
             <div className="col-start-3 row-start-1 flex items-center justify-end gap-1 md:col-start-auto md:row-start-auto">
                 <ActionCell ep={ep} entry={entry} busy={busy} onTranslate={onTranslate} onRetranslate={onRetranslate} />
-                {hasSource && (
+                {hasSource ? (
                     <Link to={`/project/${encodeURIComponent(projectName)}/episode/${encodeURIComponent(ep.name)}`} aria-label={`Open ${ep.name} in the editor`} title="Open in editor"
                         className="inline-flex h-8 w-8 items-center justify-center rounded-lg text-gray-500 hover:bg-gray-100 hover:text-gray-900 dark:text-gray-400 dark:hover:bg-gray-800 dark:hover:text-white">
                         <FileText size={16} />
                     </Link>
+                ) : (
+                    <span className="hidden h-8 w-8 md:inline-block" aria-hidden="true" />   /* keeps the buttons of every row in one column */
                 )}
                 <OverflowMenu label={`More actions for ${ep.name}`} items={[
                     { label: 'Extract subtitle from video…', icon: Layers, hidden: !hasMedia, onClick: () => onAction('tracks', ep) },

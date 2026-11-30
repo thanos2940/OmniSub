@@ -4,6 +4,7 @@ import { ShieldAlert, Check, CheckCircle, RefreshCw, BookOpen, Plus, Filter, X }
 import { api } from '../api';
 import { useToast } from '../context/ToastContext';
 import ReviewLineResolver from './ReviewLineResolver';
+import { Spinner } from './ui';
 
 const ReviewQueuePanel = ({ projectName }) => {
     const [searchParams, setSearchParams] = useSearchParams();
@@ -211,9 +212,8 @@ const ReviewQueuePanel = ({ projectName }) => {
 
     if (loading) {
         return (
-            <div className="bg-white dark:bg-gray-800 rounded-xl border border-gray-200 dark:border-gray-700 p-8 text-center">
-                <RefreshCw className="w-8 h-8 mx-auto text-rose-400 animate-spin mb-4" />
-                <p className="text-gray-500">Loading Review Queue...</p>
+            <div className="rounded-xl border border-gray-200 bg-white dark:border-gray-750 dark:bg-gray-850">
+                <Spinner label="Loading the lines to review…" />
             </div>
         );
     }
@@ -221,14 +221,14 @@ const ReviewQueuePanel = ({ projectName }) => {
     return (
         <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
             {/* Main Review Queue */}
-            <div className={`bg-white dark:bg-gray-800 rounded-xl border border-gray-200 dark:border-gray-700 overflow-hidden shadow-sm ${effectiveProject ? 'lg:col-span-2' : 'lg:col-span-3'}`}>
-                <div className="p-6 border-b border-gray-200 dark:border-gray-700 bg-gray-50/50 dark:bg-gray-800/50 flex justify-between items-center">
-                    <div className="flex flex-col">
-                        <h3 className="text-lg font-bold text-gray-900 dark:text-white flex items-center gap-2">
-                            <ShieldAlert size={20} className="text-rose-500" /> Review Queue
-                            <span className="text-sm font-normal text-gray-500 ml-2">({displayedQueue.length} pending)</span>
-                        </h3>
-                        <p className="text-[10px] text-gray-400 mt-1 hidden sm:block">
+            <div className={`overflow-hidden rounded-xl border border-gray-200 bg-white dark:border-gray-750 dark:bg-gray-850 ${effectiveProject ? 'lg:col-span-2' : 'lg:col-span-3'}`}>
+                <div className="flex items-start justify-between gap-3 border-b border-gray-100 px-4 py-3 dark:border-gray-750 sm:px-5">
+                    <div className="flex min-w-0 flex-col">
+                        <h2 className="flex items-center gap-2 text-sm font-semibold text-gray-900 dark:text-white">
+                            <ShieldAlert size={16} className="text-rose-500" /> Lines to review
+                            <span className="rounded-full bg-gray-100 px-2 py-0.5 text-xs font-medium tabular-nums text-gray-600 dark:bg-gray-800 dark:text-gray-300">{displayedQueue.length}</span>
+                        </h2>
+                        <p className="mt-0.5 hidden text-xs text-gray-500 dark:text-gray-400 sm:block">
                             Keyboard shortcuts: <kbd className="px-1.5 py-0.5 rounded bg-gray-100 border text-gray-600 font-mono text-[9px]">j</kbd> next, <kbd className="px-1.5 py-0.5 rounded bg-gray-100 border text-gray-600 font-mono text-[9px]">k</kbd> prev, <kbd className="px-1.5 py-0.5 rounded bg-gray-100 border text-gray-600 font-mono text-[9px]">ctrl+enter</kbd> resolve, <kbd className="px-1.5 py-0.5 rounded bg-gray-100 border text-gray-600 font-mono text-[9px]">b</kbd> blacklist
                         </p>
                     </div>
@@ -371,18 +371,20 @@ const ReviewQueuePanel = ({ projectName }) => {
 
             {/* Glossary Suggestions sidebar */}
             {effectiveProject && (
-                <div className="bg-white dark:bg-gray-800 rounded-xl border border-gray-200 dark:border-gray-700 p-6 shadow-sm flex flex-col gap-4">
-                    <h3 className="text-md font-bold text-gray-900 dark:text-white flex items-center gap-2 border-b pb-3 border-gray-100 dark:border-gray-700">
-                        <BookOpen size={18} className="text-indigo-500" />
-                        Emergent Suggestions
-                    </h3>
-                    <p className="text-xs text-gray-500 dark:text-gray-400 leading-relaxed">
-                        Emergent recurring terms identified across translated files. Add them to the glossary to ensure consistency.
-                    </p>
+                <div className="flex flex-col gap-3 rounded-xl border border-gray-200 bg-white p-4 dark:border-gray-750 dark:bg-gray-850 sm:p-5">
+                    <div>
+                        <h2 className="flex items-center gap-2 text-sm font-semibold text-gray-900 dark:text-white">
+                            <BookOpen size={16} className="text-indigo-500" />
+                            Suggested glossary terms
+                        </h2>
+                        <p className="mt-0.5 text-xs text-gray-500 dark:text-gray-400">
+                            Names and terms that keep coming back in the translated episodes. Adding them keeps them the same everywhere.
+                        </p>
+                    </div>
 
                     {suggestions.length === 0 ? (
-                        <div className="text-center py-6 text-xs text-gray-400">
-                            No suggestions yet. Suggestions populate as reconciliation operates on files.
+                        <div className="py-6 text-center text-xs text-gray-400">
+                            Nothing yet. Terms show up here as more episodes are translated.
                         </div>
                     ) : (
                         <div className="divide-y divide-gray-100 dark:divide-gray-700 overflow-y-auto max-h-[400px] flex-1">

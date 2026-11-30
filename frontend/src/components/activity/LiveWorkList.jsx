@@ -2,6 +2,7 @@ import { Link } from 'react-router-dom';
 import { AlertTriangle, CheckCircle2, CornerUpLeft, Loader2, Terminal, X, XCircle } from 'lucide-react';
 import { IconButton, ProgressBar } from '../ui';
 import { jobTitle } from './liveWork';
+import { episodePart } from '../../utils/formatters';
 
 const muted = 'text-xs text-gray-500 dark:text-gray-400';
 
@@ -43,8 +44,9 @@ export default function LiveWorkList({
                     {compact && <h3 className={heading}>Episodes</h3>}
                     <ul className="divide-y divide-gray-100 dark:divide-gray-800">
                         {rows.map(r => {
-                            const title = r.episode || r.project || 'Queue item';
-                            const where = r.episode && r.project ? r.project : '';
+                            const episode = episodePart(r.project, r.episode);
+                            const title = episode || r.project || 'Queue item';
+                            const where = episode && r.project ? r.project : '';
                             const units = r.unitsTotal ? `${r.unitsDone ?? 0}/${r.unitsTotal} lines` : '';
                             const subtitle = [where, r.orphaned ? 'Nothing is working on it' : r.message, r.orphaned ? '' : units]
                                 .filter(Boolean).join(' · ');

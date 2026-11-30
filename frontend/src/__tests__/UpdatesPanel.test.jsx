@@ -42,14 +42,18 @@ beforeEach(() => {
 
 describe('UpdatesPanel and a waiting update', () => {
     it('shows what the update waits for, and Cancel lifts it', async () => {
-        api.getUpdateStatus.mockResolvedValueOnce({ data: status({ pending_update: pendingUpdate() }) })
-            .mockResolvedValue({ data: status() });
-        api.cancelPendingUpdate.mockResolvedValue({ data: { cancelled: true, message: 'The waiting update was cancelled; new work goes on as usual.' } });
+        // The update waits until Cancel is pressed, however often the panel reads the status meanwhile.
+        let pending = pendingUpdate();
+        api.getUpdateStatus.mockImplementation(() => Promise.resolve({ data: status({ pending_update: pending }) }));
+        api.cancelPendingUpdate.mockImplementation(() => {
+            pending = null;
+            return Promise.resolve({ data: { cancelled: true, message: 'The waiting update was cancelled; new work goes on as usual.' } });
+        });
         render(<UpdatesPanel />);
 
         expect(await screen.findByText(/Update waiting: no new work starts/)).toBeInTheDocument();
-        expect(screen.getByText(/Harbour Lights S01E02 \(agy runner\)/)).toBeInTheDocument();
-        fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+        expect(await screen.findByText(/Harbour Lights S01E02 \(agy runner\)/)).toBeInTheDocument();
+        fireEvent.click(await screen.findByRole('button', { name: 'Cancel' }));
         await waitFor(() => expect(api.cancelPendingUpdate).toHaveBeenCalledTimes(1));
         await waitFor(() => expect(screen.queryByText(/Update waiting/)).not.toBeInTheDocument());
         expect(toast.info).toHaveBeenCalledWith('The waiting update was cancelled; new work goes on as usual.');

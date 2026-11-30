@@ -156,10 +156,10 @@ const GlossaryTable = ({
                                                 onChange={(e) => handleTermChange(index, 'gender', e.target.value)}
                                                 className="w-full text-xs rounded-lg border-gray-200 dark:border-gray-700 bg-gray-50 dark:bg-gray-750 text-gray-800 dark:text-gray-200 py-1 px-2 focus:ring-1 focus:ring-indigo-500"
                                             >
-                                                <option value="masculine">Masc (αρσ)</option>
-                                                <option value="feminine">Fem (θηλ)</option>
-                                                <option value="neuter">Neut (ουδ)</option>
-                                                <option value="n/a">N/A</option>
+                                                <option value="masculine">Masculine</option>
+                                                <option value="feminine">Feminine</option>
+                                                <option value="neuter">Neuter</option>
+                                                <option value="n/a">None</option>
                                             </select>
                                         </td>
 

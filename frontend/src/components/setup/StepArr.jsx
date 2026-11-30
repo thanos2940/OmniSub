@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { Tv, Film, CheckCircle2, XCircle, Loader2, Copy } from 'lucide-react';
 import { api } from '../../api';
+import { webhookUrl as fullWebhookUrl } from '../../utils/webhooks';
 
 const ServiceBlock = ({ label, Icon, url, setUrl, apiKey, setApiKey, status, onTest, webhookUrl }) => (
     <div className="border border-gray-200 dark:border-gray-600 rounded-xl p-3 space-y-2">
@@ -18,7 +19,7 @@ const ServiceBlock = ({ label, Icon, url, setUrl, apiKey, setApiKey, status, onT
         {status === 'error' && <p className="text-[11px] text-red-500">Couldn’t connect — check the URL and key.</p>}
         {status === 'ok' && webhookUrl && (
             <div className="pt-1">
-                <p className="text-[11px] text-gray-500 mb-1">Webhook URL — add this in {label} → Settings → Connect:</p>
+                <p className="text-[11px] text-gray-500 mb-1">Optional: for instant imports, add a Webhook in {label} → Settings → Connect with this URL:</p>
                 <div className="flex items-center gap-1.5 bg-gray-50 dark:bg-gray-900/40 rounded px-2 py-1">
                     <code className="flex-1 text-[10px] font-mono truncate">{webhookUrl}</code>
                     <button onClick={() => navigator.clipboard.writeText(webhookUrl)} className="text-gray-400 hover:text-gray-600 flex-shrink-0"><Copy size={12} /></button>
@@ -40,12 +41,13 @@ const StepArr = ({ onNext, onBack, onSkip, setArrConfiguredThisRun }) => {
     const [webhooks, setWebhooks] = useState(null);
     const [saving, setSaving] = useState(false);
 
+    // The full URLs, token included: the bare path would be refused by the server.
     const loadWebhookUrls = async () => {
         try {
-            const res = await api.getFullHealth();
-            setWebhooks(res.data?.webhooks || null);
+            const res = await api.getWebhookUrls();
+            if (res.data?.configured) setWebhooks({ sonarr_url: fullWebhookUrl(res.data.sonarr), radarr_url: fullWebhookUrl(res.data.radarr) });
         } catch {
-            // non-critical
+            // non-critical: Settings › Connections shows them too
         }
     };
 

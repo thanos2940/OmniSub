@@ -110,3 +110,17 @@ export function formatTimestamp(isoString) {
         return '—';
     }
 }
+
+/** "Show · S01E02"; a movie's episode carries the movie's own name, so it is said once. */
+export function workLabel(project, episode) {
+    const p = String(project || '').trim();
+    const e = String(episode || '').trim();
+    if (!e || e.toLowerCase() === p.toLowerCase()) return p || e;
+    return p ? `${p} · ${e}` : e;
+}
+
+/** The episode part of a queue row, or '' for a movie (whose episode is the movie itself). */
+export function episodePart(project, episode) {
+    const e = String(episode || '').trim();
+    return e && e.toLowerCase() !== String(project || '').trim().toLowerCase() ? e : '';
+}
