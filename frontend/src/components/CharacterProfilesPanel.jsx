@@ -1,9 +1,10 @@
 import { useState, useEffect, useRef, useCallback } from 'react';
-import { FileText, Sparkles, Plus, Edit2, Trash2, X, Check, RefreshCw } from 'lucide-react';
-import { Button, Card } from './ui';
+import { FileText, Sparkles, Plus, Edit2, Trash2, Check, RefreshCw } from 'lucide-react';
+import { Button, Card, Field, INPUT, Modal } from './ui';
 import { errorText } from '../hooks/useTranslate';
 import { api } from '../api';
 import { useToast } from '../context/ToastContext';
+import { useDialogs } from '../context/DialogContext';
 import { useJobs } from '../context/JobContext';
 
 const CharacterProfilesPanel = ({ projectName, projectSettings }) => {
@@ -15,6 +16,7 @@ const CharacterProfilesPanel = ({ projectName, projectSettings }) => {
     const [saveChoiceDialog, setSaveChoiceDialog] = useState(null);
     
     const toast = useToast();
+    const { confirm } = useDialogs();
     const { activeJobs, addJob } = useJobs();
     const isMounted = useRef(true);
 
@@ -106,7 +108,7 @@ const CharacterProfilesPanel = ({ projectName, projectSettings }) => {
     const doSave = async (globalSave) => {
         try {
             await api.updateCharacter(projectName, formData.name, formData, globalSave);
-            toast.success(`Character ${formData.name} saved ${globalSave ? 'globally to universe' : 'locally'}.`);
+            toast.success(`Saved ${formData.name}${globalSave ? ' for the whole group of shows' : ''}.`);
             setEditingChar(null);
             setSaveChoiceDialog(null);
             loadCharacters();
@@ -117,7 +119,11 @@ const CharacterProfilesPanel = ({ projectName, projectSettings }) => {
     };
 
     const handleDelete = async (name) => {
-        if (!window.confirm(`Delete profile for ${name}?`)) return;
+        if (!(await confirm({
+            title: `Delete the profile of ${name}?`,
+            message: 'Translations no longer get their gender and way of speaking from it.',
+            confirmLabel: 'Delete profile', danger: true,
+        }))) return;
         try {
             await api.deleteCharacter(projectName, name);
             toast.success("Character deleted.");
@@ -214,119 +220,69 @@ const CharacterProfilesPanel = ({ projectName, projectSettings }) => {
                 )}
             </div>
 
-            {editingChar && (
-                <div className="fixed inset-0 bg-black/50 backdrop-blur-sm z-50 flex items-center justify-center p-4">
-                    <div className="bg-white dark:bg-gray-800 rounded-2xl shadow-xl w-full max-w-lg overflow-hidden">
-                        <div className="p-4 border-b border-gray-100 dark:border-gray-700 flex justify-between items-center bg-gray-50 dark:bg-gray-800/50">
-                            <h3 className="text-lg font-bold text-gray-900 dark:text-white">
-                                {editingChar === '__new__' ? 'New Character Profile' : 'Edit Character Profile'}
-                            </h3>
-                            <button onClick={() => setEditingChar(null)} className="p-1.5 hover:bg-gray-200 dark:hover:bg-gray-700 rounded-full transition-colors">
-                                <X size={18} className="text-gray-500" />
-                            </button>
-                        </div>
-                        <div className="p-6 space-y-4">
-                            <div>
-                                <label className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1">Character Name</label>
-                                <input
-                                    type="text"
-                                    value={formData.name}
-                                    onChange={(e) => setFormData({ ...formData, name: e.target.value })}
-                                    disabled={editingChar !== '__new__'}
-                                    className="w-full px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-700 focus:ring-2 focus:ring-emerald-500 outline-none disabled:opacity-50"
-                                />
-                            </div>
-                            <div className="grid grid-cols-2 gap-4">
-                                <div>
-                                    <label className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1">Gender</label>
-                                    <select
-                                        value={formData.gender}
-                                        onChange={(e) => setFormData({ ...formData, gender: e.target.value })}
-                                        className="w-full px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-700 focus:ring-2 focus:ring-emerald-500 outline-none"
-                                    >
-                                        <option value="unknown">Unknown</option>
-                                        <option value="masculine">Masculine</option>
-                                        <option value="feminine">Feminine</option>
-                                        <option value="neuter">Neuter</option>
-                                    </select>
-                                </div>
-                                <div>
-                                    <label className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1">Formality</label>
-                                    <select
-                                        value={formData.formality}
-                                        onChange={(e) => setFormData({ ...formData, formality: e.target.value })}
-                                        className="w-full px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-700 focus:ring-2 focus:ring-emerald-500 outline-none"
-                                    >
-                                        <option value="informal">Informal</option>
-                                        <option value="formal">Formal</option>
-                                        <option value="mixed">Mixed</option>
-                                    </select>
-                                </div>
-                            </div>
-                            <div>
-                                <label className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1">Speech Patterns</label>
-                                <textarea
-                                    value={formData.speech_patterns}
-                                    onChange={(e) => setFormData({ ...formData, speech_patterns: e.target.value })}
-                                    className="w-full px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-700 focus:ring-2 focus:ring-emerald-500 outline-none resize-y min-h-[80px]"
-                                    placeholder="Describe their tone, humor, verbal tics..."
-                                />
-                            </div>
-                            <div>
-                                <label className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1">Notes</label>
-                                <input
-                                    type="text"
-                                    value={formData.notes}
-                                    onChange={(e) => setFormData({ ...formData, notes: e.target.value })}
-                                    className="w-full px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-700 focus:ring-2 focus:ring-emerald-500 outline-none"
-                                    placeholder="Any additional info..."
-                                />
-                            </div>
-                        </div>
-                        <div className="p-4 border-t border-gray-100 dark:border-gray-700 bg-gray-50 dark:bg-gray-800/50 flex justify-end gap-2">
-                            <button onClick={() => setEditingChar(null)} className="px-4 py-2 text-sm text-gray-600 hover:bg-gray-200 dark:text-gray-300 dark:hover:bg-gray-700 rounded-lg transition-colors">
-                                Cancel
-                            </button>
-                            <button onClick={() => handleSave()} className="px-4 py-2 text-sm bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg flex items-center gap-2 transition-colors">
-                                <Check size={16} /> Save Profile
-                            </button>
-                        </div>
+            <Modal
+                open={!!editingChar}
+                onClose={() => setEditingChar(null)}
+                title={editingChar === '__new__' ? 'New character' : `Edit ${formData.name || 'character'}`}
+                subtitle="Gender and way of speaking keep their lines consistent from episode to episode."
+                width="lg"
+                footer={(
+                    <>
+                        <Button variant="ghost" onClick={() => setEditingChar(null)}>Cancel</Button>
+                        <Button variant="primary" icon={Check} onClick={() => handleSave()}>Save</Button>
+                    </>
+                )}
+            >
+                <form className="space-y-4" onSubmit={(e) => { e.preventDefault(); handleSave(); }}>
+                    <Field label="Name" htmlFor="char-name">
+                        <input id="char-name" type="text" className={INPUT} value={formData.name} data-autofocus={editingChar === '__new__' ? '' : undefined}
+                            onChange={(e) => setFormData({ ...formData, name: e.target.value })} disabled={editingChar !== '__new__'} />
+                    </Field>
+                    <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+                        <Field label="Gender" htmlFor="char-gender">
+                            <select id="char-gender" className={INPUT} value={formData.gender} onChange={(e) => setFormData({ ...formData, gender: e.target.value })}>
+                                <option value="unknown">Unknown</option>
+                                <option value="masculine">Masculine</option>
+                                <option value="feminine">Feminine</option>
+                                <option value="neuter">Neuter</option>
+                            </select>
+                        </Field>
+                        <Field label="How they speak to others" htmlFor="char-formality">
+                            <select id="char-formality" className={INPUT} value={formData.formality} onChange={(e) => setFormData({ ...formData, formality: e.target.value })}>
+                                <option value="informal">Informally</option>
+                                <option value="formal">Formally</option>
+                                <option value="mixed">Depends on whom</option>
+                            </select>
+                        </Field>
                     </div>
-                </div>
-            )}
+                    <Field label="Way of speaking" htmlFor="char-speech" hint="Tone, humour, favourite words or phrases.">
+                        <textarea id="char-speech" className={`${INPUT} min-h-[80px] resize-y`} value={formData.speech_patterns}
+                            onChange={(e) => setFormData({ ...formData, speech_patterns: e.target.value })} placeholder="Dry, short sentences; calls everyone by their surname" />
+                    </Field>
+                    <Field label="Notes" htmlFor="char-notes">
+                        <input id="char-notes" type="text" className={INPUT} value={formData.notes}
+                            onChange={(e) => setFormData({ ...formData, notes: e.target.value })} placeholder="Mira's older brother" />
+                    </Field>
+                </form>
+            </Modal>
 
-            {saveChoiceDialog && (
-                <div className="fixed inset-0 bg-black/60 backdrop-blur-sm z-[60] flex items-center justify-center p-4">
-                    <div className="bg-white dark:bg-gray-800 rounded-2xl shadow-xl border border-gray-150 dark:border-gray-700 p-6 w-full max-w-sm">
-                        <h4 className="text-md font-bold text-gray-900 dark:text-white mb-2 flex items-center gap-2">
-                            Save Inherited Profile
-                        </h4>
-                        <p className="text-xs text-gray-500 dark:text-gray-400 mb-4">
-                            How would you like to save changes to the inherited profile for <strong>{formData.name}</strong>?
-                        </p>
-                        <div className="flex flex-col gap-2">
-                            <button
-                                onClick={saveChoiceDialog.onConfirmGlobal}
-                                className="w-full py-2.5 px-4 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-semibold text-xs transition-colors"
-                            >
-                                Save Globally (Updates Parent Universe)
-                            </button>
-                            <button
-                                onClick={saveChoiceDialog.onConfirmLocal}
-                                className="w-full py-2.5 px-4 rounded-xl bg-white dark:bg-gray-705 hover:bg-gray-50 dark:hover:bg-gray-650 text-gray-700 dark:text-white border border-gray-200 dark:border-gray-600 font-semibold text-xs transition-colors"
-                            >
-                                Save Locally (Create Local Override)
-                            </button>
-                            <button
-                                onClick={() => setSaveChoiceDialog(null)}
-                                className="w-full py-2 text-gray-500 font-semibold text-xs hover:bg-gray-100 dark:hover:bg-gray-750 transition-colors"
-                            >
-                                Cancel
-                            </button>
-                        </div>
-                    </div>
+            <Modal
+                open={!!saveChoiceDialog}
+                onClose={() => setSaveChoiceDialog(null)}
+                title={`Save ${formData.name || 'the profile'} where?`}
+                width="sm"
+                footer={<Button variant="ghost" onClick={() => setSaveChoiceDialog(null)}>Cancel</Button>}
+            >
+                <p className="text-sm text-gray-600 dark:text-gray-300">
+                    This profile comes from the group of shows this one belongs to.
+                </p>
+                <div className="mt-4 flex flex-col gap-2">
+                    <Button variant="primary" onClick={() => saveChoiceDialog?.onConfirmGlobal()} data-autofocus="">
+                        For the whole group
+                    </Button>
+                    <Button onClick={() => saveChoiceDialog?.onConfirmLocal()}>Only for this show</Button>
                 </div>
-            )}
+            </Modal>
         </Card>
     );
 };

@@ -1,9 +1,8 @@
 import { useState, useEffect } from 'react';
-import { createPortal } from 'react-dom';
-import { motion, AnimatePresence } from 'framer-motion';
 import { Sparkles, X, Globe, Plus, Search, RefreshCw, BookOpen } from 'lucide-react';
 import { api } from '../api';
 import { useToast } from '../context/ToastContext';
+import { Button, IconButton, Modal } from './ui';
 
 const TYPE_COLORS = {
     character: 'bg-amber-100 dark:bg-amber-950/50 text-amber-800 dark:text-amber-300 border-amber-200 dark:border-amber-900',
@@ -118,7 +117,7 @@ const TermHarvestModal = ({
 
         try {
             await api.promoteTermsBatch(projectName, selected);
-            toast.success(`Elevated ${selected.length} term(s) directly to ${parentProjectName} Universe!`);
+            toast.success(`Added ${selected.length} term(s) to the glossary of ${parentProjectName}, shared by its shows.`);
             onTermsAdded?.(selected, true);
             onSaved?.();
             onClose();
@@ -154,52 +153,23 @@ const TermHarvestModal = ({
         );
     });
 
-    return createPortal(
-        <AnimatePresence>
-            <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-sm">
-                <motion.div
-                    initial={{ opacity: 0, scale: 0.96, y: 10 }}
-                    animate={{ opacity: 1, scale: 1, y: 0 }}
-                    exit={{ opacity: 0, scale: 0.96, y: 10 }}
-                    className="bg-white dark:bg-gray-850 rounded-2xl shadow-2xl border border-gray-200 dark:border-gray-700 w-full max-w-3xl overflow-hidden flex flex-col max-h-[85vh]"
-                >
-                    {/* Header */}
-                    <div className="p-5 border-b border-gray-100 dark:border-gray-750 flex items-center justify-between bg-gradient-to-r from-indigo-50/50 via-purple-50/30 to-transparent dark:from-indigo-950/20 dark:via-purple-950/10">
-                        <div className="flex items-center gap-3">
-                            <div className="p-2.5 rounded-xl bg-gradient-to-br from-indigo-500 to-purple-600 text-white shadow-md shadow-indigo-500/20">
-                                <Sparkles className="w-5 h-5" />
-                            </div>
-                            <div>
-                                <h3 className="text-base font-bold text-gray-900 dark:text-white flex items-center gap-2">
-                                    Find glossary terms
-                                </h3>
-                                <p className="text-xs text-gray-500 dark:text-gray-400 mt-0.5">
-                                    {episodeName
-                                        ? `Names and terms in the translation of ${episodeName}`
-                                        : episodeNames?.length
-                                            ? `Names and terms in the translation of ${episodeNames.length === 1 ? episodeNames[0] : `${episodeNames.length} episodes`}`
-                                            : `Names and terms in the first translated episodes of ${projectName}`}
-                                </p>
-                            </div>
-                        </div>
-                        <div className="flex items-center gap-2">
-                            <button
-                                onClick={handleScan}
-                                disabled={loading}
-                                className="p-2 text-gray-500 hover:text-indigo-600 dark:text-gray-400 dark:hover:text-indigo-400 hover:bg-gray-100 dark:hover:bg-gray-750 rounded-xl transition-colors"
-                                title="Rescan Dialogue"
-                            >
-                                <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} />
-                            </button>
-                            <button
-                                onClick={onClose}
-                                className="p-2 text-gray-400 hover:text-gray-600 dark:hover:text-gray-200 hover:bg-gray-100 dark:hover:bg-gray-750 rounded-xl transition-colors"
-                            >
-                                <X className="w-5 h-5" />
-                            </button>
-                        </div>
-                    </div>
-
+    return (
+        <Modal
+            open={isOpen}
+            onClose={onClose}
+            icon={Sparkles}
+            title="Find glossary terms"
+            subtitle={episodeName
+                ? `Names and terms in the translation of ${episodeName}`
+                : episodeNames?.length
+                    ? `Names and terms in the translation of ${episodeNames.length === 1 ? episodeNames[0] : `${episodeNames.length} episodes`}`
+                    : `Names and terms in the first translated episodes of ${projectName}`}
+            width="3xl"
+            bodyClassName="p-0"
+            headerActions={<IconButton icon={RefreshCw} label="Look again" onClick={handleScan} disabled={loading} />}
+            footerStart={terms.length ? `${terms.length} term${terms.length === 1 ? '' : 's'} found` : null}
+            footer={<Button onClick={onClose}>Done</Button>}
+        >
                     {/* Toolbar */}
                     {terms.length > 0 && !loading && (
                         <div className="px-5 py-3 border-b border-gray-100 dark:border-gray-750 bg-gray-50/50 dark:bg-gray-800/40 flex items-center justify-between gap-4">
@@ -211,13 +181,13 @@ const TermHarvestModal = ({
                                         onChange={toggleSelectAll}
                                         className="rounded text-indigo-600 focus:ring-indigo-500 w-3.5 h-3.5 border-gray-300"
                                     />
-                                    <span>Select All ({filteredTerms.length})</span>
+                                    <span>Select all ({filteredTerms.length})</span>
                                 </label>
                                 <div className="relative flex-1 max-w-xs">
                                     <Search className="w-3.5 h-3.5 text-gray-400 absolute left-2.5 top-2.5" />
                                     <input
                                         type="text"
-                                        placeholder="Filter terms..."
+                                        placeholder="Filter terms…" aria-label="Filter terms"
                                         value={filterQuery}
                                         onChange={(e) => setFilterQuery(e.target.value)}
                                         className="w-full pl-8 pr-3 py-1.5 text-xs rounded-lg border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-800 focus:ring-1 focus:ring-indigo-500 text-gray-800 dark:text-gray-200"
@@ -231,7 +201,7 @@ const TermHarvestModal = ({
                                     disabled={selectedIndices.size === 0}
                                     className="px-3 py-1.5 text-xs font-bold text-indigo-700 dark:text-indigo-300 bg-indigo-50 dark:bg-indigo-950/60 hover:bg-indigo-100 rounded-lg border border-indigo-200 dark:border-indigo-800 transition-colors disabled:opacity-50 flex items-center gap-1.5 shadow-sm"
                                 >
-                                    <Plus className="w-3.5 h-3.5" /> Add Selected ({selectedIndices.size})
+                                    <Plus className="w-3.5 h-3.5" aria-hidden="true" /> Add {selectedIndices.size} to the glossary
                                 </button>
                                 {parentProjectName && (
                                     <button
@@ -239,7 +209,7 @@ const TermHarvestModal = ({
                                         disabled={selectedIndices.size === 0}
                                         className="px-3 py-1.5 text-xs font-bold text-purple-700 dark:text-purple-300 bg-purple-50 dark:bg-purple-950/60 hover:bg-purple-100 rounded-lg border border-purple-200 dark:border-purple-800 transition-colors disabled:opacity-50 flex items-center gap-1.5 shadow-sm"
                                     >
-                                        <Globe className="w-3.5 h-3.5" /> Elevate to Universe ({selectedIndices.size})
+                                        <Globe className="w-3.5 h-3.5" aria-hidden="true" /> Add {selectedIndices.size} to the group
                                     </button>
                                 )}
                             </div>
@@ -253,9 +223,9 @@ const TermHarvestModal = ({
                                 <div className="p-4 rounded-2xl bg-indigo-50 dark:bg-indigo-950/50 text-indigo-600 dark:text-indigo-400 mb-4 animate-pulse">
                                     <Sparkles className="w-8 h-8 animate-spin" />
                                 </div>
-                                <h4 className="font-bold text-gray-800 dark:text-gray-200 text-sm">Extracting New Terminology...</h4>
+                                <h4 className="font-bold text-gray-800 dark:text-gray-200 text-sm">Looking for names and terms…</h4>
                                 <p className="text-xs text-gray-400 max-w-sm mt-1">
-                                    Scanning dialogue for recurring names, locations, organizations, and specialized lore terms.
+                                    Reading the dialogue for recurring names of people, places and groups, and the show's own terms.
                                 </p>
                             </div>
                         ) : filteredTerms.length === 0 ? (
@@ -327,7 +297,7 @@ const TermHarvestModal = ({
                                                 <button
                                                     onClick={() => handleAddSingle(item, false)}
                                                     className="p-1.5 text-xs font-semibold text-indigo-600 dark:text-indigo-400 hover:bg-indigo-50 dark:hover:bg-indigo-950/50 rounded-lg transition-colors border border-transparent hover:border-indigo-200"
-                                                    title="Add to Project"
+                                                    title="Add to the glossary" aria-label={`Add ${item.term} to the glossary`}
                                                 >
                                                     <Plus className="w-4 h-4" />
                                                 </button>
@@ -335,7 +305,7 @@ const TermHarvestModal = ({
                                                     <button
                                                         onClick={() => handleAddSingle(item, true)}
                                                         className="p-1.5 text-xs font-semibold text-purple-600 dark:text-purple-400 hover:bg-purple-50 dark:hover:bg-purple-950/50 rounded-lg transition-colors border border-transparent hover:border-purple-200"
-                                                        title={`Elevate to ${parentProjectName} Universe`}
+                                                        title={`Add to the glossary of ${parentProjectName}, shared by its shows`} aria-label={`Add ${item.term} to the group's glossary`}
                                                     >
                                                         <Globe className="w-4 h-4" />
                                                     </button>
@@ -343,7 +313,7 @@ const TermHarvestModal = ({
                                                 <button
                                                     onClick={() => handleDismissSingle(item.term)}
                                                     className="p-1.5 text-xs font-semibold text-gray-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/40 rounded-lg transition-colors"
-                                                    title="Dismiss"
+                                                    title="Leave it out" aria-label={`Leave ${item.term} out`}
                                                 >
                                                     <X className="w-4 h-4" />
                                                 </button>
@@ -355,22 +325,7 @@ const TermHarvestModal = ({
                         )}
                     </div>
 
-                    {/* Footer */}
-                    <div className="p-4 border-t border-gray-100 dark:border-gray-750 bg-gray-50/80 dark:bg-gray-800/80 flex items-center justify-between">
-                        <div className="text-xs text-gray-500 dark:text-gray-400">
-                            Found <strong>{terms.length}</strong> candidate terms
-                        </div>
-                        <button
-                            onClick={onClose}
-                            className="px-5 py-2 text-xs font-bold text-gray-700 dark:text-gray-300 hover:bg-gray-200 dark:hover:bg-gray-700 rounded-xl transition-colors"
-                        >
-                            Done
-                        </button>
-                    </div>
-                </motion.div>
-            </div>
-        </AnimatePresence>,
-        document.body
+        </Modal>
     );
 };
 

@@ -5,6 +5,7 @@ import EditorView from './EditorView';
 import { Languages, Loader2, RotateCcw, Sparkles, Trash2, Wand2, Clock } from 'lucide-react';
 import { useJobs } from '../context/JobContext';
 import { useToast } from '../context/ToastContext';
+import { useDialogs } from '../context/DialogContext';
 import TermHarvestModal from './TermHarvestModal';
 import { Button, ConfirmDialog, Notice, OverflowMenu, PageHeader, ProgressBar, StatusChip } from './ui';
 import { errorText, useEpisodeQueue, useTranslate, useTranslationEngine } from '../hooks/useTranslate';
@@ -23,6 +24,7 @@ const EpisodeView = () => {
     const navigate = useNavigate();
     const { addJob, activeJobs, isLive } = useJobs();
     const toast = useToast();
+    const { confirm: ask } = useDialogs();   // `confirm` is this page's own dialog state
     const [data, setData] = useState([]);
     const [project, setProject] = useState(null);
     const [glossary, setGlossary] = useState({ terms: [] });
@@ -107,9 +109,12 @@ const EpisodeView = () => {
         return () => window.removeEventListener('beforeunload', handleBeforeUnload);
     }, [dirty]);
 
-    const handleSwitchEpisode = (targetEp) => {
+    const handleSwitchEpisode = async (targetEp) => {
         if (!targetEp || targetEp === episodeName) return;
-        if (dirty && !window.confirm("You have unsaved changes in this episode. Discard changes and switch episodes?")) {
+        if (dirty && !(await ask({
+            title: 'Discard your changes?', message: `The edits in ${episodeName} are not saved yet.`,
+            confirmLabel: 'Discard and switch', cancelLabel: 'Keep editing', danger: true,
+        }))) {
             return;
         }
         navigate(`/project/${encodeURIComponent(projectName)}/episode/${encodeURIComponent(targetEp)}`);
@@ -253,15 +258,18 @@ const EpisodeView = () => {
         const isSource = track === 'source';
         const label = isSource ? 'source' : `${selectedLang} translation`;
         const msg = isSource
-            ? `Apply SubtitleEdit "Fix common errors" + "Split long lines" to the SOURCE subtitles?\n\n`
-            + `This may change the number of lines (long lines get split into new cues) and the app re-reads `
-            + `the result. Translations of unchanged lines are kept; lines created by a split are flagged for review.\n\n`
-            + `Best run BEFORE translating. SubtitleEdit must be configured in Settings.`
-            : `Apply SubtitleEdit "Fix common errors" + "Split long lines" to the ${selectedLang} TRANSLATION?\n\n`
-            + `This may change the number of lines and the app re-reads the result, then re-exports the subtitle file.\n\n`
-            + `Best run AFTER translation as a final polish. SubtitleEdit must be configured in Settings.`;
-        if (!window.confirm(msg)) return;
-        if (dirty && !window.confirm('You have unsaved edits that will be discarded by re-reading the fixed file. Continue?')) return;
+            ? 'SubtitleEdit fixes common errors and splits long lines in the English source, then Omnisub reads it back. '
+            + 'Long lines may become two; translations of unchanged lines are kept and split lines are flagged for review. '
+            + 'Best done before translating.'
+            : `SubtitleEdit fixes common errors and splits long lines in the ${selectedLang} translation, then Omnisub reads it `
+            + 'back and writes the subtitle file again. Best done as a last polish after translating.';
+        const ok = await ask({
+            title: `Apply SubtitleEdit fixes to the ${isSource ? 'source' : 'translation'}?`,
+            message: msg,
+            detail: dirty ? <p className="font-medium text-amber-700 dark:text-amber-400">Your unsaved edits are discarded when the fixed file is read back.</p> : null,
+            confirmLabel: 'Apply fixes',
+        });
+        if (!ok) return;
 
         setProcessing(true);
         try {
@@ -403,7 +411,7 @@ const EpisodeView = () => {
 
     if (loading) return <div className="flex h-[60vh] items-center justify-center gap-2 text-sm text-gray-500"><Loader2 size={18} className="animate-spin text-indigo-600" /> Loading {episodeName}…</div>;
 
-    // SubtitleEdit fixes are SRT-only; disable them for ASS/SSA episodes (the backend
+    // SubtitleEdit fixes are SRT-only: not offered for ASS/SSA episodes (the backend
     // also refuses them, but hide the affordance so the intent is clear).
     const isAssFormat = ['ass', 'ssa'].includes((episodeMetadata?.original_format || episodeMetadata?.original_extension || '').toLowerCase());
     const hasTranslation = editorData.some(d => d.translated);
@@ -415,7 +423,6 @@ const EpisodeView = () => {
         `${data.length} lines`,
         hasTranslation ? (missingLines === 0 ? 'fully translated' : `${missingLines} not translated yet`) : 'not translated',
     ].filter(Boolean).join(' · ');
-    const fixesTitle = isAssFormat ? "SubtitleEdit fixes aren't available for ASS/SSA subtitles (they would corrupt styling and karaoke)." : undefined;
 
     // Fills the viewport under the TopBar (h-14 plus its 1px border); dvh keeps mobile browser bars out.
     return (
@@ -445,15 +452,15 @@ const EpisodeView = () => {
                                 </Button>
                             )}
                             <OverflowMenu items={[
-                                { label: 'Fix source with SubtitleEdit', icon: Wand2, disabled: busy || isAssFormat, onClick: () => handleApplyFixes('source') },
-                                { label: 'Fix translation with SubtitleEdit', icon: Wand2, hidden: !hasTranslation, disabled: busy || isAssFormat, onClick: () => handleApplyFixes('target') },
+                                { label: 'Fix source with SubtitleEdit', icon: Wand2, disabled: busy, hidden: isAssFormat, onClick: () => handleApplyFixes('source') },
+                                { label: 'Fix translation with SubtitleEdit', icon: Wand2, hidden: !hasTranslation || isAssFormat, disabled: busy, onClick: () => handleApplyFixes('target') },
                                 { label: 'Find terms in this episode', icon: Sparkles, disabled: busy, onClick: () => setHarvestModalOpen(true) },
                                 { label: 'Delete translation', icon: Trash2, danger: true, hidden: !hasTranslation, disabled: busy, onClick: () => setConfirm('clear') },
                             ]} />
                         </>
                     )}
                 >
-                    {(project?.episodes?.length > 1 || targetLanguages.length > 1 || fixesTitle) && (
+                    {(project?.episodes?.length > 1 || targetLanguages.length > 1) && (
                         <div className="flex flex-wrap items-center gap-3 text-sm text-gray-600 dark:text-gray-300">
                             {project?.episodes?.length > 1 && (
                                 <label className="flex items-center gap-2">
@@ -476,7 +483,6 @@ const EpisodeView = () => {
                                     </select>
                                 </label>
                             )}
-                            {fixesTitle && <span className="text-xs text-gray-500">ASS/SSA subtitle: SubtitleEdit fixes are off.</span>}
                         </div>
                     )}
                 </PageHeader>

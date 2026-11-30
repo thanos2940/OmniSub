@@ -2,6 +2,7 @@ import { useState, useEffect } from 'react';
 import { Check, Save, Sparkles, AlertTriangle, Ban } from 'lucide-react';
 import { api } from '../api';
 import { useToast } from '../context/ToastContext';
+import { useDialogs } from '../context/DialogContext';
 
 const ReviewLineResolver = ({
     projectName,
@@ -17,6 +18,7 @@ const ReviewLineResolver = ({
     const [promoting, setPromoting] = useState(false);
     const [blacklisting, setBlacklisting] = useState(false);
     const toast = useToast();
+    const { confirm, prompt } = useDialogs();
 
     useEffect(() => {
         // Reset when switching lines OR when an external update changes the incoming
@@ -88,7 +90,11 @@ const ReviewLineResolver = ({
     };
 
     const handlePromote = async () => {
-        const term = window.prompt("Enter English term/phrase to add to glossary:", line.original);
+        const term = await prompt({
+            title: 'Add to the glossary', label: 'English term or phrase', defaultValue: line.original,
+            message: `It is added with the translation "${text.trim()}". Shorten it to the name or term itself.`,
+            confirmLabel: 'Add term',
+        });
         if (!term) return;
         setPromoting(true);
         try {
@@ -108,7 +114,11 @@ const ReviewLineResolver = ({
     };
 
     const handleBlacklist = async () => {
-        if (!window.confirm("Blacklist current translation and trigger a re-translation retry for this line?")) return;
+        if (!(await confirm({
+            title: 'Reject this translation?',
+            message: 'It is never offered again for this line, and the line is translated once more.',
+            confirmLabel: 'Reject and retranslate',
+        }))) return;
         setBlacklisting(true);
         try {
             const activeEp = episodeName || line.episode;

@@ -2,6 +2,7 @@ import { useState, useEffect, useCallback } from 'react';
 import { ExternalLink, KeyRound } from 'lucide-react';
 import { api } from '../../api';
 import { useToast } from '../../context/ToastContext';
+import { useDialogs } from '../../context/DialogContext';
 import { Button, INPUT, StatusChip } from '../ui';
 import { TestResult, errorText } from './parts';
 
@@ -9,6 +10,7 @@ import { TestResult, errorText } from './parts';
 // directly rather than with the rest of the settings. `compact` is for the setup wizard.
 export default function GeminiKeyField({ onStatus, compact = false }) {
     const toast = useToast();
+    const { confirm } = useDialogs();
     const [hasKey, setHasKey] = useState(null);
     const [input, setInput] = useState('');
     const [busy, setBusy] = useState(null); // 'test' | 'save' | 'remove'
@@ -60,7 +62,11 @@ export default function GeminiKeyField({ onStatus, compact = false }) {
     };
 
     const remove = async () => {
-        if (!window.confirm('Remove the stored Gemini API key? Lines the agent CLI refuses will no longer be retried through the API.')) return;
+        if (!(await confirm({
+            title: 'Remove the Gemini API key?',
+            message: 'Lines the agent CLI refuses are then no longer sent to the Gemini API; they stay untranslated and are reported.',
+            confirmLabel: 'Remove key', danger: true,
+        }))) return;
         setBusy('remove');
         try {
             await api.deleteApiKey();

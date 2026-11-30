@@ -3,6 +3,7 @@ import { useSearchParams } from 'react-router-dom';
 import { ShieldAlert, Check, CheckCircle, RefreshCw, BookOpen, Plus, Filter, X } from 'lucide-react';
 import { api } from '../api';
 import { useToast } from '../context/ToastContext';
+import { useDialogs } from '../context/DialogContext';
 import ReviewLineResolver from './ReviewLineResolver';
 import { Spinner } from './ui';
 
@@ -20,6 +21,7 @@ const ReviewQueuePanel = ({ projectName }) => {
     const [activeIndex, setActiveIndex] = useState(0);
     const [suggestions, setSuggestions] = useState([]);
     const toast = useToast();
+    const { confirm } = useDialogs();
 
     useEffect(() => {
         setActiveEpisodeFilter(queryEpisode || null);
@@ -73,6 +75,7 @@ const ReviewQueuePanel = ({ projectName }) => {
 
         const handleKeyDown = (e) => {
             if (displayedQueue.length === 0) return;
+            if (document.querySelector('dialog[open]')) return;   // a question is open: the keys belong to it
 
             const isTypingField = document.activeElement.tagName === 'INPUT' || document.activeElement.tagName === 'TEXTAREA';
             if (isTypingField && (e.key === 'j' || e.key === 'k' || e.key === 'b')) {
@@ -95,7 +98,12 @@ const ReviewQueuePanel = ({ projectName }) => {
                 e.preventDefault();
                 const activeItem = displayedQueue[activeIndex];
                 if (activeItem) {
-                    if (window.confirm(`Blacklist current translation for line ${activeItem.index + 1} and retry?`)) {
+                    confirm({
+                        title: `Reject the translation of line ${activeItem.index + 1}?`,
+                        message: 'It is never offered again for this line, and the line is translated once more.',
+                        confirmLabel: 'Reject and retranslate',
+                    }).then((ok) => {
+                    if (ok) {
                         const targetProj = activeItem.project_name || effectiveProject;
                         api.blacklistAndRetry(targetProj, activeItem.episode, {
                             line_index: activeItem.index,
@@ -103,7 +111,7 @@ const ReviewQueuePanel = ({ projectName }) => {
                             source_text: activeItem.original,
                             reason: "Keyboard shortcut blacklist"
                         }).then(() => {
-                            toast.success("Blacklisted and retrying...");
+                            toast.success("Rejected: the line is translated again.");
                             setQueue(prev => prev.filter(it => !(
                                 (it.project_name || effectiveProject) === targetProj && 
                                 it.episode === activeItem.episode && 
@@ -112,16 +120,17 @@ const ReviewQueuePanel = ({ projectName }) => {
                             setActiveIndex(prev => Math.max(0, Math.min(displayedQueue.length - 2, prev)));
                         }).catch(err => {
                             console.error("Failed to blacklist and retry", err);
-                            toast.error("Failed to blacklist and retry.");
+                            toast.error("Could not reject the translation.");
                         });
                     }
+                    });
                 }
             }
         };
 
         window.addEventListener('keydown', handleKeyDown);
         return () => window.removeEventListener('keydown', handleKeyDown);
-    }, [displayedQueue, activeIndex, effectiveProject, toast]);
+    }, [displayedQueue, activeIndex, effectiveProject, toast, confirm]);
 
     useEffect(() => {
         const activeElement = document.getElementById(`queue-item-${activeIndex}`);
@@ -160,7 +169,10 @@ const ReviewQueuePanel = ({ projectName }) => {
 
     const handleResolveAll = async () => {
         if (!effectiveProject) return;
-        if (!window.confirm("Are you sure you want to dismiss all pending review items?")) return;
+        if (!(await confirm({
+            title: 'Accept every line to review?', message: `The ${displayedQueue.length} lines waiting here are marked as reviewed and leave the list.`,
+            confirmLabel: 'Accept all',
+        }))) return;
         setResolvingAll(true);
         try {
             await api.resolveAllReviewItems(effectiveProject);

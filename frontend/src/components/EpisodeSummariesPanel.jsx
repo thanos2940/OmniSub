@@ -2,6 +2,7 @@ import { useState, useEffect, useRef, useCallback } from 'react';
 import { Film, Sparkles, Edit2, Trash2, Check, RefreshCw, Loader2 } from 'lucide-react';
 import { api } from '../api';
 import { useToast } from '../context/ToastContext';
+import { useDialogs } from '../context/DialogContext';
 import { useJobs } from '../context/JobContext';
 import { Button, Card, EmptyState, INPUT } from './ui';
 import { errorText } from '../hooks/useTranslate';
@@ -19,6 +20,7 @@ const EpisodeSummariesPanel = ({ projectName, projectSettings, embedded = false 
     const [episodeNames, setEpisodeNames] = useState([]);
 
     const toast = useToast();
+    const { confirm } = useDialogs();
     const { activeJobs, addJob } = useJobs();
     const isMounted = useRef(true);
 
@@ -133,7 +135,11 @@ const EpisodeSummariesPanel = ({ projectName, projectSettings, embedded = false 
     };
 
     const handleDelete = async (episodeName) => {
-        if (!window.confirm(`Delete summary for ${episodeName}?`)) return;
+        if (!(await confirm({
+            title: `Delete the summary of ${episodeName}?`,
+            message: 'Later episodes no longer get it as context. It can be written again from the episode.',
+            confirmLabel: 'Delete summary', danger: true,
+        }))) return;
         try {
             await api.deleteSummary(projectName, episodeName);
             toast.success("Summary deleted.");

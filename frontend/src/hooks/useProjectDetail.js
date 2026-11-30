@@ -1,8 +1,10 @@
 import { useState, useEffect, useCallback, useRef } from 'react';
 import { api } from '../api';
 import { errorText } from './useTranslate';
+import { useDialogs } from '../context/DialogContext';
 
 export const useProjectDetail = ({ projectName, addJob, activeJobs, toast }) => {
+    const { confirm } = useDialogs();
     const [project, setProject] = useState(null);
     const [episodes, setEpisodes] = useState([]);
     const [subprojects, setSubprojects] = useState([]);
@@ -139,8 +141,14 @@ export const useProjectDetail = ({ projectName, addJob, activeJobs, toast }) => 
         if (typeof deleteDiskFile === 'boolean') {
             shouldDeleteDisk = deleteDiskFile;
         } else {
-            if (!window.confirm(`Delete the translation of "${epName}"?`)) return;
-            shouldDeleteDisk = window.confirm("Also delete the detected .el.srt / .el.ass file from disk?");
+            const answer = await confirm({
+                title: `Delete the translation of ${epName}?`,
+                message: 'The translated lines are removed from Omnisub. The English source stays.',
+                confirmLabel: 'Delete translation', danger: true,
+                checkbox: { label: 'Also delete the subtitle file Omnisub wrote next to the video', defaultChecked: false },
+            });
+            if (!answer.confirmed) return;
+            shouldDeleteDisk = answer.checked;
         }
         try {
             await api.deleteEpisode(projectName, epName, shouldDeleteDisk);
@@ -150,7 +158,7 @@ export const useProjectDetail = ({ projectName, addJob, activeJobs, toast }) => 
             console.error("Failed to delete episode", err);
             if (toast?.error) toast.error(errorText(err, "Could not delete the translation."));
         }
-    }, [projectName, loadData, toast]);
+    }, [projectName, loadData, toast, confirm]);
 
     const handleBatchDownload = useCallback(async (selectedList = null) => {
         if (isBatchDownloadingRef.current) {
@@ -239,14 +247,17 @@ export const useProjectDetail = ({ projectName, addJob, activeJobs, toast }) => 
 
         const epList = Array.isArray(selectedList) ? selectedList : Array.from(selectedList);
 
+        let shouldDeleteDisk = deleteDiskFile;
         if (typeof deleteDiskFile !== 'boolean') {
-            if (!window.confirm(`Delete subtitles for ${epList.length} selected episode(s)? This will remove translated subtitles and cannot be undone.`)) {
-                return false;
-            }
+            const answer = await confirm({
+                title: `Delete the translations of ${epList.length} episode${epList.length === 1 ? '' : 's'}?`,
+                message: 'The translated lines are removed from Omnisub. The English sources stay. This cannot be undone.',
+                confirmLabel: 'Delete translations', danger: true,
+                checkbox: { label: 'Also delete the subtitle files Omnisub wrote next to the videos', defaultChecked: false },
+            });
+            if (!answer.confirmed) return false;
+            shouldDeleteDisk = answer.checked;
         }
-        const shouldDeleteDisk = typeof deleteDiskFile === 'boolean'
-            ? deleteDiskFile
-            : window.confirm("Also delete detected .el.srt / .el.ass files from disk for selected episodes?");
 
         isBatchDeletingRef.current = true;
 
@@ -282,7 +293,7 @@ export const useProjectDetail = ({ projectName, addJob, activeJobs, toast }) => 
         } finally {
             isBatchDeletingRef.current = false;
         }
-    }, [projectName, loadData, toast]);
+    }, [projectName, loadData, toast, confirm]);
 
     const handleAiAction = useCallback(async (actionType, model = null, extraParams = {}) => {
         if (aiActionInFlightRef.current[actionType]) {

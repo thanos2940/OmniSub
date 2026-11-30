@@ -1,8 +1,18 @@
 import { useState, useEffect, useCallback } from 'react';
-import { motion, AnimatePresence } from 'framer-motion';
-import { X, RefreshCw, CheckCircle2, Loader2, FileWarning, Languages, Bot, Wrench } from 'lucide-react';
+import { CheckCircle2, FileWarning, Languages, RefreshCw, RotateCcw, Wrench } from 'lucide-react';
 import { api } from '../../../api';
 import { brokenGroups, repairSummary } from '../../../utils/translationAudit';
+import { Button, Checkbox, Modal, Notice } from '../../ui';
+
+// "3 translations found, 1 deleted, 1 queued again, 2 renamed": what a read of the files changed.
+const fileSummary = (d) => {
+    const parts = [`${d.translations_found || 0} translation(s) found`];
+    if (d.translations_removed) parts.push(`${d.translations_removed} deleted outside Omnisub`);
+    if (d.queue_requeued) parts.push(`${d.queue_requeued} queued again`);
+    if (d.subtitles_renamed) parts.push(`${d.subtitles_renamed} renamed after their video`);
+    if (d.new_episodes_added) parts.push(`${d.new_episodes_added} new episode(s)`);
+    return parts.join(', ') + '.';
+};
 
 const SyncOptionsModal = ({
     isOpen,
@@ -46,8 +56,6 @@ const SyncOptionsModal = ({
         }
     }, [isOpen, checkNames]);
 
-    if (!isOpen) return null;
-
     const handleClose = () => {
         if (repaired && onSuccess) onSuccess();
         onClose();
@@ -61,11 +69,11 @@ const SyncOptionsModal = ({
             if (requeue && toast?.success) {
                 // Queuing repairs first, so say what it changed along with what it queued.
                 const changes = repairSummary(res.data);
-                toast.success((res.data?.enqueue?.message || 'Queued incomplete episodes for agent translation.') + (changes ? ` ${changes}.` : ''));
+                toast.success((res.data?.enqueue?.message || 'Queued the episodes: only their problem lines are translated again.') + (changes ? ` ${changes}.` : ''));
                 if (onSuccess) onSuccess();
             }
         } catch (err) {
-            if (toast?.error) toast.error(err.response?.data?.message || 'Translation check failed.');
+            if (toast?.error) toast.error(err.response?.data?.message || 'Could not check the translations.');
         } finally {
             setAuditing(false);
         }
@@ -78,7 +86,7 @@ const SyncOptionsModal = ({
         try {
             const res = await api.auditProjectTranslations(projectName, false, { repair: true });
             const summary = repairSummary(res.data);
-            if (toast?.success) toast.success(summary ? `Repair done. ${summary}.` : 'Nothing needed repairing.');
+            if (toast?.success) toast.success(summary ? `Repaired. ${summary}.` : 'Nothing needed repairing.');
             let next = res.data;
             try {
                 next = (await api.auditProjectTranslations(projectName, false)).data;
@@ -88,7 +96,7 @@ const SyncOptionsModal = ({
             setAudit(next);
             setRepaired(true);
         } catch (err) {
-            if (toast?.error) toast.error(err.response?.data?.message || err.response?.data?.detail || 'Repair failed.');
+            if (toast?.error) toast.error(err.response?.data?.message || err.response?.data?.detail || 'Could not repair the episodes.');
         } finally {
             setRepairing(false);
         }
@@ -130,14 +138,10 @@ const SyncOptionsModal = ({
                 });
                 const d = diskRes.data || {};
                 if (toast?.success) {
-                    toast.success(
-                        `Project synced! Disk scan: ${d.translations_found || 0} translations found, ` +
-                        `${d.translations_removed || 0} removed, ${d.queue_requeued || 0} re-queued.` +
-                        (d.subtitles_renamed ? ` Renamed ${d.subtitles_renamed} subtitle(s) to match video.` : '')
-                    );
+                    toast.success(`Synced. ${fileSummary(d)}`);
                 }
             } else {
-                if (toast?.success) toast.success(`Project synchronized with media server!`);
+                if (toast?.success) toast.success('Synced with Sonarr / Radarr.');
             }
             if (onSuccess) onSuccess();
             onClose();
@@ -154,11 +158,7 @@ const SyncOptionsModal = ({
                     });
                     const d = diskRes.data || {};
                     if (toast?.success) {
-                        toast.success(
-                            `Direct disk sync complete: ${d.translations_found || 0} found, ` +
-                            `${d.translations_removed || 0} removed, ${d.queue_requeued || 0} re-queued.` +
-                            (d.subtitles_renamed ? ` Renamed ${d.subtitles_renamed} subtitle(s).` : '')
-                        );
+                        toast.success(`Sonarr / Radarr did not answer, so only the files were read. ${fileSummary(d)}`);
                     }
                     if (onSuccess) onSuccess();
                     onClose();
@@ -167,7 +167,7 @@ const SyncOptionsModal = ({
                     // fall through to error
                 }
             }
-            if (toast?.error) toast.error("Failed to sync project.");
+            if (toast?.error) toast.error('Could not sync the show.');
         } finally {
             setSyncing(false);
         }
@@ -184,17 +184,13 @@ const SyncOptionsModal = ({
             });
             const d = diskRes.data || {};
             if (toast?.success) {
-                toast.success(
-                    `Disk sync complete: ${d.translations_found || 0} translations found, ` +
-                    `${d.translations_removed || 0} removed, ${d.queue_requeued || 0} re-queued.` +
-                    (d.subtitles_renamed ? ` Renamed ${d.subtitles_renamed} subtitle(s) to match video.` : '')
-                );
+                toast.success(`Read the files. ${fileSummary(d)}`);
             }
             if (onSuccess) onSuccess();
             onClose();
         } catch (err) {
             console.error("Disk sync failed", err);
-            if (toast?.error) toast.error("Failed to sync disk subtitles.");
+            if (toast?.error) toast.error('Could not read the subtitle files.');
         } finally {
             setSyncing(false);
         }
@@ -206,279 +202,145 @@ const SyncOptionsModal = ({
             const res = await api.renameProjectSubtitles(projectName, true);
             const data = res.data || {};
             if (toast?.success) {
-                toast.success(`Renamed ${data.renamed_count || 0} subtitle(s) to match their video file.` +
-                    (data.conflicts?.length ? ` ${data.conflicts.length} left alone (a file with the new name already exists).` : ''));
+                toast.success(`Renamed ${data.renamed_count || 0} subtitle file(s) after their video.` +
+                    (data.conflicts?.length ? ` ${data.conflicts.length} left as they are: a file with the new name exists.` : ''));
             }
             await checkNames();
             if (onSuccess) onSuccess();
         } catch (err) {
             console.error("Rename subtitles failed", err);
-            if (toast?.error) toast.error(err.response?.data?.detail || "Failed to rename subtitles.");
+            if (toast?.error) toast.error(err.response?.data?.detail || 'Could not rename the subtitles.');
         } finally {
             setRenaming(false);
         }
     };
 
+    const busy = syncing || renaming;
+    const mismatched = nameCheck?.mismatched_count || 0;
+    const line = (label, value, tip) => (
+        <li title={tip}><span className="font-medium">{label}</span> <span className="font-mono text-xs text-gray-500 dark:text-gray-400">{value}</span></li>
+    );
     return (
-        <AnimatePresence>
-            <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-sm">
-                <motion.div
-                    initial={{ opacity: 0, scale: 0.95 }}
-                    animate={{ opacity: 1, scale: 1 }}
-                    exit={{ opacity: 0, scale: 0.95 }}
-                    className="bg-white dark:bg-gray-800 rounded-2xl shadow-2xl w-full max-w-lg max-h-[90vh] flex flex-col overflow-hidden border border-gray-200 dark:border-gray-700"
-                >
-                    <div className="shrink-0 p-6 border-b border-gray-100 dark:border-gray-700 flex justify-between items-center bg-gray-50/50 dark:bg-gray-800/50">
-                        <div className="flex items-center gap-2">
-                            <RefreshCw className="text-indigo-600 dark:text-indigo-400" size={20} />
-                            <h3 className="text-lg font-bold text-gray-900 dark:text-white">
-                                Sync Project & Disk Subtitles
-                            </h3>
-                        </div>
-                        <button onClick={handleClose} className="p-1 text-gray-400 hover:text-gray-600 rounded-lg">
-                            <X size={20} />
-                        </button>
-                    </div>
+        <Modal
+            open={isOpen}
+            onClose={handleClose}
+            dismissible={!busy}
+            icon={RefreshCw}
+            title="Sync this show"
+            subtitle={projectName}
+            width="xl"
+            footerStart={(
+                <Button variant="ghost" size="sm" onClick={handleDiskSyncOnly} disabled={busy}
+                    title="Read the subtitle files next to the videos without asking Sonarr or Radarr">
+                    Only read the files
+                </Button>
+            )}
+            footer={(
+                <>
+                    <Button variant="ghost" onClick={handleClose} disabled={busy}>Cancel</Button>
+                    <Button variant="primary" icon={RefreshCw} loading={syncing} disabled={busy} onClick={handleSync} data-autofocus="">
+                        {syncing ? 'Syncing…' : 'Sync'}
+                    </Button>
+                </>
+            )}
+        >
+            <div className="space-y-5">
+                <p className="text-sm text-gray-600 dark:text-gray-300">
+                    Asks Sonarr or Radarr for the show&rsquo;s episodes and reads the subtitle files next to the videos: new episodes,
+                    translations added or deleted outside Omnisub, and subtitles still named after an older video file.
+                </p>
 
-                    <div className="p-6 space-y-4 overflow-y-auto min-h-0">
-                        <p className="text-xs text-gray-500 dark:text-gray-400">
-                            Scan the filesystem and media server for subtitle files (.el.ass, .el.srt, .en.ass), detect new translations or deletions, rename subtitles to match Plex video stems, and synchronize the queue.
-                        </p>
+                {mismatched > 0 || nameCheck?.conflicts?.length > 0 ? (
+                    <Notice tone="warning" icon={FileWarning}
+                        title={`${mismatched} subtitle file${mismatched === 1 ? ' is' : 's are'} named after an older video`}
+                        actions={mismatched > 0 && <Button size="sm" loading={renaming} disabled={busy} onClick={handleRenameSubtitlesOnly}>Rename to match</Button>}
+                    >
+                        <p>Plex only shows a subtitle named like its video (after an upgrade the video name changes).</p>
+                        <ul className="mt-1.5 max-h-24 space-y-0.5 overflow-y-auto font-mono text-[11px] opacity-90">
+                            {(nameCheck.mismatched || []).slice(0, 20).map((m) => (
+                                <li key={m.old_name} className="truncate" title={`${m.old_name} → ${m.new_name}`}>{m.old_name} → {m.new_name}</li>
+                            ))}
+                            {(nameCheck.conflicts || []).map((c) => (
+                                <li key={c} className="truncate text-rose-700 dark:text-rose-300" title={c}>{c}: a file with the new name already exists</li>
+                            ))}
+                        </ul>
+                    </Notice>
+                ) : null}
 
-                        {nameCheck && (nameCheck.mismatched_count > 0 || nameCheck.conflicts?.length > 0) && (
-                            <div className="p-3 rounded-xl border border-amber-200 dark:border-amber-900/50 bg-amber-50/60 dark:bg-amber-950/20 text-xs">
-                                <div className="flex items-center justify-between gap-2">
-                                    <span className="font-bold text-amber-800 dark:text-amber-300 flex items-center gap-1.5">
-                                        <FileWarning size={14} />
-                                        {nameCheck.mismatched_count} subtitle(s) don&rsquo;t match their video file
-                                    </span>
-                                    {nameCheck.mismatched_count > 0 && (
-                                        <button
-                                            type="button"
-                                            onClick={handleRenameSubtitlesOnly}
-                                            disabled={syncing || renaming}
-                                            className="px-2.5 py-1 font-bold text-white bg-amber-600 hover:bg-amber-700 rounded-lg disabled:opacity-50"
-                                        >
-                                            {renaming ? 'Renaming…' : 'Rename to match'}
-                                        </button>
-                                    )}
-                                </div>
-                                <p className="text-[11px] text-amber-700/80 dark:text-amber-400/80 mt-1">
-                                    Plex only shows subtitles named after the current video (e.g. after an upgrade from AAC to Opus).
-                                </p>
-                                <ul className="mt-1.5 max-h-24 overflow-y-auto space-y-0.5 font-mono text-[10px] text-amber-900/80 dark:text-amber-200/70">
-                                    {(nameCheck.mismatched || []).slice(0, 20).map((m) => (
-                                        <li key={m.old_name} className="truncate" title={`${m.old_name} → ${m.new_name}`}>{m.old_name} → {m.new_name}</li>
-                                    ))}
-                                    {(nameCheck.conflicts || []).map((c) => (
-                                        <li key={c} className="truncate text-red-600 dark:text-red-400" title={c}>{c} (a file with the new name already exists)</li>
-                                    ))}
-                                </ul>
-                            </div>
-                        )}
-
-                        <div className="p-3 rounded-xl border border-purple-100 dark:border-purple-900/40 bg-purple-50/30 dark:bg-purple-950/10 text-xs">
-                            <div className="flex items-center justify-between gap-2">
-                                <span className="font-bold text-gray-900 dark:text-white flex items-center gap-1.5">
-                                    <Languages size={14} className="text-purple-500" /> Untranslated lines
-                                </span>
-                                <button
-                                    type="button"
-                                    onClick={() => handleAudit(false)}
-                                    disabled={auditing || repairing}
-                                    className="px-2.5 py-1 font-bold text-purple-700 dark:text-purple-300 border border-purple-200 dark:border-purple-800 rounded-lg hover:bg-purple-50 dark:hover:bg-purple-900/30 disabled:opacity-50 flex items-center gap-1"
-                                >
-                                    {auditing && <Loader2 size={12} className="animate-spin" />}
-                                    {audit ? 'Check again' : 'Check episodes'}
-                                </button>
-                            </div>
-                            <p className="text-[11px] text-gray-400 mt-0.5">
-                                Finds translated episodes that still contain English dialogue or untranslated signs and info cards,
-                                lines that carry the translation of another line, and garbled or leftover prompt text.
+                <section className="space-y-3 rounded-lg border border-gray-200 p-3 dark:border-gray-700">
+                    <div className="flex flex-wrap items-start justify-between gap-2">
+                        <div className="min-w-0">
+                            <h2 className="flex items-center gap-1.5 text-sm font-semibold text-gray-900 dark:text-white">
+                                <Languages size={15} className="text-indigo-500" aria-hidden="true" /> Check the translations
+                            </h2>
+                            <p className="mt-0.5 text-xs text-gray-500 dark:text-gray-400">
+                                English lines or signs left in translated episodes, lines that carry another line&rsquo;s translation,
+                                and garbled or leftover prompt text.
                             </p>
-                            {audit && (
-                                <div className="mt-2">
-                                    {!auditActionable && importedEps.length === 0 ? (
-                                        <span className="text-emerald-600 dark:text-emerald-400 font-semibold">Every translated episode is complete.</span>
-                                    ) : (
-                                        <div className="flex items-start justify-between gap-2">
-                                            <div className="space-y-1 text-gray-700 dark:text-gray-300">
-                                                {audit.incomplete_count > 0 && (
-                                                    <div>
-                                                        <strong>{audit.incomplete_count}</strong> episode(s) incomplete:{' '}
-                                                        <span className="font-mono text-[10px]">{audit.incomplete.slice(0, 8).join(', ')}{audit.incomplete.length > 8 ? '…' : ''}</span>
-                                                    </div>
-                                                )}
-                                                {wrongEps.length > 0 && (
-                                                    <div title="Queuing clears these lines so they are translated again (the old text is kept in misplaced_backup.json next to the episode)">
-                                                        <strong>{wrongEps.length}</strong> episode(s) with lines on the wrong line:{' '}
-                                                        <span className="font-mono text-[10px]">{misplacedList(wrongEps)}</span>
-                                                    </div>
-                                                )}
-                                                {fixableEps.length > 0 && (
-                                                    <div title="Garbled encoding is repaired without losing anything. Leftover prompt text (numbered lines, echoed context, review notes or summaries) is cleaned up or cleared so it can be translated again.">
-                                                        <strong>{fixableEps.length}</strong> episode(s) with garbled or leftover prompt text:{' '}
-                                                        <span className="font-mono text-[10px]">{brokenList(fixableEps, (r) => r.fixable)}</span>
-                                                    </div>
-                                                )}
-                                                {mixedEps.length > 0 && (
-                                                    <div title="Foreign letters inside Greek words. Repair leaves these lines in place; queuing for the agent clears them so they are translated again.">
-                                                        <strong>{mixedEps.length}</strong> episode(s) with mixed alphabets (need retranslation):{' '}
-                                                        <span className="font-mono text-[10px]">{brokenList(mixedEps, (r) => r.mixed)}</span>
-                                                    </div>
-                                                )}
-                                                {importedEps.length > 0 && (
-                                                    <div className="text-gray-500 dark:text-gray-400" title="Imported subtitle files that do not line up with this source (another cut or timing). They are left as they are; retranslate them in full if needed.">
-                                                        <strong>{importedEps.length}</strong> imported subtitle(s) do not match the source:{' '}
-                                                        <span className="font-mono text-[10px]">{misplacedList(importedEps)}</span>
-                                                    </div>
-                                                )}
-                                            </div>
-                                            {auditActionable && (
-                                                <div className="shrink-0 flex flex-col items-stretch gap-1.5">
-                                                    {fixableEps.length > 0 && (
-                                                        <button
-                                                            type="button"
-                                                            onClick={handleRepair}
-                                                            disabled={auditing || repairing}
-                                                            className="px-2.5 py-1 font-bold text-amber-700 dark:text-amber-300 border border-amber-300 dark:border-amber-800 rounded-lg hover:bg-amber-50 dark:hover:bg-amber-900/30 disabled:opacity-50 flex items-center justify-center gap-1"
-                                                            title="Fix garbled encoding and clear leftover prompt text in place. Nothing is queued; lines with mixed alphabets are left as they are."
-                                                        >
-                                                            {repairing ? <Loader2 size={12} className="animate-spin" /> : <Wrench size={12} />} Repair
-                                                        </button>
-                                                    )}
-                                                    <button
-                                                        type="button"
-                                                        onClick={() => handleAudit(true)}
-                                                        disabled={auditing || repairing}
-                                                        className="px-2.5 py-1 font-bold text-white bg-purple-600 hover:bg-purple-700 rounded-lg disabled:opacity-50 flex items-center justify-center gap-1"
-                                                        title="Repair garbled text first, then queue these episodes so an AI agent translates only their missing, misplaced and broken lines (including mixed alphabets)"
-                                                    >
-                                                        <Bot size={12} /> Queue for agent
-                                                    </button>
-                                                </div>
-                                            )}
-                                        </div>
+                        </div>
+                        <Button size="sm" loading={auditing} disabled={repairing} onClick={() => handleAudit(false)}>
+                            {audit ? 'Check again' : 'Check'}
+                        </Button>
+                    </div>
+                    {audit && (!auditActionable && importedEps.length === 0 ? (
+                        <p className="flex items-center gap-1.5 text-sm font-medium text-emerald-700 dark:text-emerald-400">
+                            <CheckCircle2 size={15} aria-hidden="true" /> Every translated episode is complete.
+                        </p>
+                    ) : (
+                        <div className="space-y-3">
+                            <ul className="space-y-1 text-sm text-gray-700 dark:text-gray-300">
+                                {audit.incomplete_count > 0 && line(`${audit.incomplete_count} incomplete:`, audit.incomplete.slice(0, 8).join(', ') + (audit.incomplete.length > 8 ? '…' : ''))}
+                                {wrongEps.length > 0 && line(`${wrongEps.length} with lines on the wrong line:`, misplacedList(wrongEps),
+                                    'Translating again clears these lines (the old text is kept in misplaced_backup.json next to the episode)')}
+                                {fixableEps.length > 0 && line(`${fixableEps.length} with garbled or leftover prompt text:`, brokenList(fixableEps, (r) => r.fixable),
+                                    'Repair fixes garbled encoding without losing anything and clears leftover prompt text so it is translated again')}
+                                {mixedEps.length > 0 && line(`${mixedEps.length} with mixed alphabets:`, brokenList(mixedEps, (r) => r.mixed),
+                                    'Letters of another alphabet inside words: only translating again fixes these lines')}
+                                {importedEps.length > 0 && line(`${importedEps.length} imported subtitle(s) that do not match the source:`, misplacedList(importedEps),
+                                    'Files from elsewhere for another cut or timing: left as they are; retranslate them in full if needed')}
+                            </ul>
+                            {auditActionable && (
+                                <div className="flex flex-wrap gap-2">
+                                    {fixableEps.length > 0 && (
+                                        <Button size="sm" icon={Wrench} loading={repairing} disabled={auditing} onClick={handleRepair}
+                                            title="Fix garbled encoding and clear leftover prompt text in place; nothing is queued">
+                                            Repair in place
+                                        </Button>
                                     )}
+                                    <Button size="sm" variant="primary" icon={RotateCcw} disabled={auditing || repairing} onClick={() => handleAudit(true)}
+                                        title="Repair first, then queue these episodes so only their missing, misplaced and broken lines are translated again">
+                                        Translate the problem lines again
+                                    </Button>
                                 </div>
                             )}
                         </div>
+                    ))}
+                </section>
 
-                        <div className="space-y-3 pt-2">
-                            <label className="flex items-start gap-3 p-3 rounded-xl border border-indigo-100 dark:border-indigo-900/40 bg-indigo-50/30 dark:bg-indigo-950/10 hover:bg-indigo-50/60 cursor-pointer transition-colors">
-                                <input
-                                    type="checkbox"
-                                    checked={scanDiskSubs}
-                                    onChange={(e) => setScanDiskSubs(e.target.checked)}
-                                    className="mt-0.5 w-4 h-4 text-indigo-600 rounded focus:ring-indigo-500 border-gray-300"
-                                />
-                                <div>
-                                    <span className="text-xs font-bold text-gray-900 dark:text-white">Scan Actual Files on Disk (.el.ass, .el.srt, .en.ass)</span>
-                                    <p className="text-[11px] text-gray-400 mt-0.5">Detects existing target translations on disk, imports cues, and marks completed.</p>
-                                </div>
-                            </label>
-
-                            {scanDiskSubs && (
-                                <div className="space-y-2 ml-4">
-                                    <label className="flex items-start gap-3 p-3 rounded-xl border border-gray-100 dark:border-gray-700 hover:bg-gray-50 dark:hover:bg-gray-750/50 cursor-pointer transition-colors">
-                                        <input
-                                            type="checkbox"
-                                            checked={autoRenameMatchingMedia}
-                                            onChange={(e) => setAutoRenameMatchingMedia(e.target.checked)}
-                                            className="mt-0.5 w-4 h-4 text-indigo-600 rounded focus:ring-indigo-500 border-gray-300"
-                                        />
-                                        <div>
-                                            <span className="text-xs font-bold text-gray-900 dark:text-white">Rename Subtitles to Match Video (Plex/Jellyfin)</span>
-                                            <p className="text-[11px] text-gray-400 mt-0.5">Renames subtitles still named after an older release of the video. Never overwrites an existing file.</p>
-                                        </div>
-                                    </label>
-
-                                    <label className="flex items-start gap-3 p-3 rounded-xl border border-gray-100 dark:border-gray-700 hover:bg-gray-50 dark:hover:bg-gray-750/50 cursor-pointer transition-colors">
-                                        <input
-                                            type="checkbox"
-                                            checked={reQueueRemoved}
-                                            onChange={(e) => setReQueueRemoved(e.target.checked)}
-                                            className="mt-0.5 w-4 h-4 text-indigo-600 rounded focus:ring-indigo-500 border-gray-300"
-                                        />
-                                        <div>
-                                            <span className="text-xs font-bold text-gray-900 dark:text-white">Re-queue Deleted Translations</span>
-                                            <p className="text-[11px] text-gray-400 mt-0.5">If a subtitle was deleted from a reachable media folder, mark it untranslated and re-queue it.</p>
-                                        </div>
-                                    </label>
-                                </div>
-                            )}
-
-                            <label className="flex items-start gap-3 p-3 rounded-xl border border-gray-100 dark:border-gray-700 hover:bg-gray-50 dark:hover:bg-gray-750/50 cursor-pointer transition-colors">
-                                <input
-                                    type="checkbox"
-                                    checked={extractAss}
-                                    onChange={(e) => setExtractAss(e.target.checked)}
-                                    className="mt-0.5 w-4 h-4 text-indigo-600 rounded focus:ring-indigo-500 border-gray-300"
-                                />
-                                <div>
-                                    <span className="text-xs font-bold text-gray-900 dark:text-white">Auto-Probe Embedded ASS Subtitles</span>
-                                    <p className="text-[11px] text-gray-400 mt-0.5">Extracts styled ASS tracks if video contains embedded subtitles.</p>
-                                </div>
-                            </label>
-
-                            <label className="flex items-start gap-3 p-3 rounded-xl border border-gray-100 dark:border-gray-700 hover:bg-gray-50 dark:hover:bg-gray-750/50 cursor-pointer transition-colors">
-                                <input
-                                    type="checkbox"
-                                    checked={scanMissing}
-                                    onChange={(e) => setScanMissing(e.target.checked)}
-                                    className="mt-0.5 w-4 h-4 text-indigo-600 rounded focus:ring-indigo-500 border-gray-300"
-                                />
-                                <div>
-                                    <span className="text-xs font-bold text-gray-900 dark:text-white">Scan for New Episodes on Disk</span>
-                                    <p className="text-[11px] text-gray-400 mt-0.5">Imports any new season episodes added since last synchronization.</p>
-                                </div>
-                            </label>
+                <section className="space-y-3">
+                    <h2 className="text-sm font-semibold text-gray-900 dark:text-white">What a sync does</h2>
+                    <Checkbox checked={scanDiskSubs} onChange={setScanDiskSubs}
+                        label="Read the subtitle files next to the videos"
+                        description="Translations found there are imported and their episodes marked done." />
+                    {scanDiskSubs && (
+                        <div className="space-y-3 border-l-2 border-gray-200 pl-4 dark:border-gray-700">
+                            <Checkbox checked={autoRenameMatchingMedia} onChange={setAutoRenameMatchingMedia}
+                                label="Rename subtitles after their video"
+                                description="For subtitles still named after an older release. An existing file is never overwritten." />
+                            <Checkbox checked={reQueueRemoved} onChange={setReQueueRemoved}
+                                label="Translate again what was deleted"
+                                description="A translation deleted from a reachable folder is marked untranslated and queued." />
                         </div>
-                    </div>
-
-                    <div className="shrink-0 p-6 border-t border-gray-100 dark:border-gray-700 bg-gray-50/50 dark:bg-gray-800/50 flex items-center justify-between gap-2">
-                        <div className="flex items-center gap-2">
-                            <button
-                                type="button"
-                                onClick={handleRenameSubtitlesOnly}
-                                disabled={syncing || renaming}
-                                className="px-3.5 py-2 text-xs font-bold text-amber-600 dark:text-amber-400 hover:bg-amber-50 dark:hover:bg-amber-950/20 border border-amber-200 dark:border-amber-900/40 rounded-xl transition-all disabled:opacity-50"
-                                title="Rename subtitle files to match the exact filename stem of their video files (Plex match)"
-                            >
-                                {renaming ? 'Renaming...' : 'Rename Subs to Video'}
-                            </button>
-                            <button
-                                type="button"
-                                onClick={handleDiskSyncOnly}
-                                disabled={syncing || renaming}
-                                className="px-3.5 py-2 text-xs font-bold text-emerald-600 dark:text-emerald-400 hover:bg-emerald-50 dark:hover:bg-emerald-950/20 border border-emerald-200 dark:border-emerald-900/40 rounded-xl transition-all disabled:opacity-50"
-                                title="Only scan physical disk files without contacting Sonarr/Radarr"
-                            >
-                                Sync Disk Only
-                            </button>
-                        </div>
-                        <div className="flex items-center gap-2">
-                            <button
-                                type="button"
-                                onClick={handleClose}
-                                className="px-4 py-2 text-sm text-gray-600 dark:text-gray-400 hover:text-gray-900 rounded-xl"
-                            >
-                                Cancel
-                            </button>
-                            <button
-                                type="button"
-                                onClick={handleSync}
-                                disabled={syncing || renaming}
-                                className="px-6 py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-sm font-bold flex items-center gap-2 shadow-md transition-all disabled:opacity-50"
-                            >
-                                {syncing ? <Loader2 size={16} className="animate-spin" /> : <CheckCircle2 size={16} />}
-                                <span>{syncing ? 'Syncing...' : 'Start Full Sync'}</span>
-                            </button>
-                        </div>
-                    </div>
-                </motion.div>
+                    )}
+                    <Checkbox checked={extractAss} onChange={setExtractAss}
+                        label="Take subtitles from inside the videos"
+                        description="Episodes without a subtitle file get their English ASS track extracted." />
+                    <Checkbox checked={scanMissing} onChange={setScanMissing}
+                        label="Add new episodes"
+                        description="Episodes downloaded since the last sync." />
+                </section>
             </div>
-        </AnimatePresence>
+        </Modal>
     );
 };
 

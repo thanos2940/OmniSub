@@ -1,5 +1,6 @@
 import { useState, useRef, useEffect, useCallback, useMemo } from 'react';
 import { api } from '../../api';
+import { useDialogs } from '../../context/DialogContext';
 
 let _uidCounter = 0;
 export const ensureUids = (arr) => (arr || []).map(t => (t && t._uid != null) ? t : { ...t, _uid: `t${Date.now()}_${_uidCounter++}` });
@@ -29,6 +30,9 @@ export const useGlossaryState = ({
     toast = null,
 }) => {
     const [terms, setTerms] = useState(() => ensureUids(glossary?.terms || []));
+    const termsRef = useRef(terms);
+    termsRef.current = terms;
+    const { confirm } = useDialogs();
     const [suppressedTerms, setSuppressedTerms] = useState(() => initialSuppressed || []);
     const [selectedTerms, setSelectedTerms] = useState(new Set());
     const [promotingTerm, setPromotingTerm] = useState(null);
@@ -100,34 +104,34 @@ export const useGlossaryState = ({
         });
     }, [readOnly]);
 
-    const handleRemoveTerm = useCallback((index) => {
+    // Asked first, then removed by identity (the index may have moved while the question was open).
+    const handleRemoveTerm = useCallback(async (index) => {
         if (readOnly) return;
-        setTerms(prev => {
-            const targetTerm = prev[index];
-            if (!targetTerm) return prev;
-
-            if (targetTerm.inherited) {
-                if (window.confirm(`"${targetTerm.term}" is inherited from parent universe (${targetTerm.inherited_from || 'Universe'}).\n\nSuppress this term for this project? (It won't affect the universe or sibling shows).`)) {
-                    isInternalUpdateRef.current = true;
-                    dirtyRef.current = true;
-                    const normName = (targetTerm.term || '').trim();
-                    if (normName) {
-                        setSuppressedTerms(sup => sup.includes(normName) ? sup : [...sup, normName]);
-                    }
-                    if (toast?.info) toast.info(`"${targetTerm.term}" suppressed for this project.`);
-                    return prev.filter((_, i) => i !== index);
-                }
-                return prev;
-            } else {
-                if (window.confirm(`Are you sure you want to remove "${targetTerm.term || 'this term'}"?`)) {
-                    isInternalUpdateRef.current = true;
-                    dirtyRef.current = true;
-                    return prev.filter((_, i) => i !== index);
-                }
-                return prev;
-            }
-        });
-    }, [readOnly, toast]);
+        const targetTerm = termsRef.current[index];
+        if (!targetTerm) return;
+        const name = targetTerm.term || 'this term';
+        if (targetTerm.inherited) {
+            const ok = await confirm({
+                title: `Hide "${name}" in this show?`,
+                message: `It comes from ${targetTerm.inherited_from || 'the shared universe'}, where it stays, along with the other shows that share it.`,
+                confirmLabel: 'Hide in this show',
+            });
+            if (!ok) return;
+            const normName = (targetTerm.term || '').trim();
+            if (normName) setSuppressedTerms(sup => sup.includes(normName) ? sup : [...sup, normName]);
+            if (toast?.info) toast.info(`"${name}" is hidden in this show. Save the glossary to keep it so.`);
+        } else {
+            const ok = await confirm({
+                title: `Remove "${name}"?`,
+                message: 'It leaves the glossary when you save it.',
+                confirmLabel: 'Remove', danger: true,
+            });
+            if (!ok) return;
+        }
+        isInternalUpdateRef.current = true;
+        dirtyRef.current = true;
+        setTerms(prev => prev.filter(t => t !== targetTerm));
+    }, [readOnly, toast, confirm]);
 
     const handleUnsuppressTerm = useCallback((termName) => {
         isInternalUpdateRef.current = true;
@@ -355,17 +359,21 @@ export const useGlossaryState = ({
         }
     }, [projectName, terms, selectedTerms, toast]);
 
-    const handleBulkDelete = useCallback(() => {
+    const handleBulkDelete = useCallback(async () => {
         const count = selectedTerms.size;
         if (!count) return;
-        if (window.confirm(`Delete / remove ${count} selected term(s)?`)) {
-            isInternalUpdateRef.current = true;
-            dirtyRef.current = true;
-            setTerms(prev => prev.filter(t => !selectedTerms.has(t._uid)));
-            setSelectedTerms(new Set());
-            if (toast?.info) toast.info(`Removed ${count} terms.`);
-        }
-    }, [selectedTerms, toast]);
+        const ok = await confirm({
+            title: `Remove ${count} term${count === 1 ? '' : 's'}?`,
+            message: 'They leave the glossary when you save it.',
+            confirmLabel: 'Remove', danger: true,
+        });
+        if (!ok) return;
+        isInternalUpdateRef.current = true;
+        dirtyRef.current = true;
+        setTerms(prev => prev.filter(t => !selectedTerms.has(t._uid)));
+        setSelectedTerms(new Set());
+        if (toast?.info) toast.info(`Removed ${count} term${count === 1 ? '' : 's'}. Save the glossary to keep the change.`);
+    }, [selectedTerms, toast, confirm]);
 
     const handleHarvestedTermsAdded = useCallback((newHarvestedTerms, directToUniverse = false) => {
         if (!newHarvestedTerms || newHarvestedTerms.length === 0) return;

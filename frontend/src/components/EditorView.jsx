@@ -1,11 +1,12 @@
 import React, { useState, useRef, useEffect, useCallback, useMemo } from 'react';
-import { motion, AnimatePresence } from 'framer-motion';
+import { motion } from 'framer-motion';
 import { Download, Book, X, Save, Trash2, Search, FolderOutput, ArrowUp, ArrowDown, RotateCcw, Loader2, RefreshCw, Check } from 'lucide-react';
 import GlossaryEditor from './GlossaryEditor';
 import ReviewLineResolver from './ReviewLineResolver';
 import { api } from '../api';
 import { useToast } from '../context/ToastContext';
-import { Button } from './ui';
+import { Button, Modal } from './ui';
+import { useDialogs } from '../context/DialogContext';
 
 function getDurationSeconds(timecode) {
     if (!timecode || !timecode.includes('-->')) return 0;
@@ -260,6 +261,7 @@ const SubtitleRow = React.memo(function SubtitleRow({
 });
 
 const EditorView = ({ data, glossary, onRetranslateLine, onUpdateGlossary, onDataUpdate, onSave, isLoading, project, projectName, episodeName, activeLanguage, onDeleteLines, onExportToPath, hasMediaPath, dirty, onUpdateTermsInScenes }) => {
+    const { confirm } = useDialogs();
     const [showGlossary, setShowGlossary] = useState(false);
     const [selected, setSelected] = useState(new Set());
     const [filterStatus, setFilterStatus] = useState('all'); // all, untranslated, review, edited
@@ -317,12 +319,16 @@ const EditorView = ({ data, glossary, onRetranslateLine, onUpdateGlossary, onDat
     const handleDeleteLine = useCallback(async (idx) => {
         const item = dataRef.current[idx];
         if (!item) return;
-        if (!window.confirm(`Delete cue ${idx + 1} permanently?\n\n"${(item.original || '').slice(0, 120)}"\n\nIt will also be removed from the exported subtitle file.`)) return;
+        if (!(await confirm({
+            title: `Delete line ${idx + 1}?`,
+            message: `"${(item.original || '').slice(0, 120)}"\n\nIt is removed from the episode and from the subtitle file it writes. This cannot be undone.`,
+            confirmLabel: 'Delete line', danger: true,
+        }))) return;
         if (onDeleteLines) {
             await onDeleteLines([idx]);
             setSelected(new Set());
         }
-    }, [onDeleteLines]);
+    }, [onDeleteLines, confirm]);
 
     // Manual realignment for the whole-episode "split/shift" bug: when the model
     // splits a long cue and renumbers the tail, every following cue inherits its
@@ -330,7 +336,7 @@ const EditorView = ({ data, glossary, onRetranslateLine, onUpdateGlossary, onDat
     // translated text (only) — timecodes/original stay put. Shifting is per active
     // language and is undoable by not saving (or reloading). Inclusive of the
     // selected cue so pointing at the first wrong line fixes it too.
-    const handleShiftTranslations = useCallback((direction) => {
+    const handleShiftTranslations = useCallback(async (direction) => {
         if (selected.size !== 1 || !onDataUpdate) return;
         const anchorId = [...selected][0];
         const cur = dataRef.current;
@@ -342,19 +348,18 @@ const EditorView = ({ data, glossary, onRetranslateLine, onUpdateGlossary, onDat
         const up = direction === 'up';
         const cueNo = anchor + 1;
         const msg = up
-            ? `Shift translations UP from cue ${cueNo}?\n\n`
-              + `Each cue from ${cueNo} onward takes the next cue's translation `
-              + `(cue ${cueNo} ← cue ${cueNo + 1}, and so on). Cue ${cueNo}'s current text is `
-              + `discarded and the last cue (${n}) is left blank to re-translate.\n\n`
-              + `Use this when a translation was duplicated/inserted above and everything below sits one cue too low.\n\n`
-              + `Timecodes and original text never move. Nothing is saved until you click "Save changes".`
-            : `Shift translations DOWN from cue ${cueNo}?\n\n`
-              + `Each cue from ${cueNo} onward takes the previous cue's translation `
-              + `(cue ${cueNo + 1} ← cue ${cueNo}, and so on). Cue ${cueNo} is left blank to re-translate `
-              + `and the last cue's translation is pushed off the end and discarded.\n\n`
-              + `Use this when a translation is missing above and everything below sits one cue too high.\n\n`
-              + `Timecodes and original text never move. Nothing is saved until you click "Save changes".`;
-        if (!window.confirm(msg)) return;
+            ? `Each line from ${cueNo} on takes the translation of the line after it (${cueNo} ← ${cueNo + 1}, and so on). `
+              + `The text of line ${cueNo} is dropped and the last line (${n}) is left empty, to translate again.\n\n`
+              + 'Use it when a translation was put in twice and everything below sits one line too low.'
+            : `Each line from ${cueNo} on takes the translation of the line before it (${cueNo + 1} ← ${cueNo}, and so on). `
+              + `Line ${cueNo} is left empty, to translate again, and the last line's translation drops off the end.\n\n`
+              + 'Use it when a translation is missing above and everything below sits one line too high.';
+        if (!(await confirm({
+            title: `Shift the translations ${up ? 'up' : 'down'} from line ${cueNo}?`,
+            message: msg,
+            detail: <p className="text-xs text-gray-500 dark:text-gray-400">Timecodes and the English never move. Nothing is saved until you press Save changes.</p>,
+            confirmLabel: `Shift ${up ? 'up' : 'down'}`,
+        }))) return;
 
         const next = cur.map(it => ({ ...it }));
         const set = (i, text) => {
@@ -375,14 +380,18 @@ const EditorView = ({ data, glossary, onRetranslateLine, onUpdateGlossary, onDat
 
         onDataUpdate(next);
         setSelected(new Set());
-    }, [selected, onDataUpdate]);
+    }, [selected, onDataUpdate, confirm]);
 
     const handleDeleteSelected = async () => {
         const indexes = data
             .map((item, idx) => (selected.has(item.id) ? idx : -1))
             .filter(idx => idx !== -1);
         if (indexes.length === 0) return;
-        if (!window.confirm(`Delete ${indexes.length} subtitle line${indexes.length !== 1 ? 's' : ''} permanently?\n\nThey will also be removed from the exported subtitle file.`)) return;
+        if (!(await confirm({
+            title: `Delete ${indexes.length} line${indexes.length !== 1 ? 's' : ''}?`,
+            message: 'They are removed from the episode and from the subtitle file it writes. This cannot be undone.',
+            confirmLabel: 'Delete', danger: true,
+        }))) return;
         if (onDeleteLines) {
             await onDeleteLines(indexes);
             setSelected(new Set());
@@ -681,52 +690,28 @@ const EditorView = ({ data, glossary, onRetranslateLine, onUpdateGlossary, onDat
                 </div>
             </div>
 
-            {/* Glossary Modal */}
-            <AnimatePresence>
-                {showGlossary && (
-                    <motion.div
-                        initial={{ opacity: 0 }}
-                        animate={{ opacity: 1 }}
-                        exit={{ opacity: 0 }}
-                        className="fixed inset-0 bg-black/50 backdrop-blur-sm z-50 flex items-center justify-center p-4"
-                    >
-                        <motion.div
-                            initial={{ scale: 0.95, opacity: 0 }}
-                            animate={{ scale: 1, opacity: 1 }}
-                            exit={{ scale: 0.95, opacity: 0 }}
-                            className="bg-white dark:bg-gray-800 rounded-2xl shadow-2xl w-full max-w-5xl h-[90vh] overflow-hidden flex flex-col"
-                        >
-                            <div className="p-4 border-b border-gray-100 dark:border-gray-700 flex justify-between items-center bg-gray-50 dark:bg-gray-900/50">
-                                <h2 className="text-lg font-bold text-gray-800 dark:text-white flex items-center gap-2">
-                                    <Book className="w-5 h-5 text-indigo-600 dark:text-indigo-400" />
-                                    Glossary & Context
-                                </h2>
-                                <button
-                                    onClick={() => setShowGlossary(false)}
-                                    className="p-2 hover:bg-gray-200 dark:hover:bg-gray-700 rounded-full transition-colors"
-                                >
-                                    <X className="w-5 h-5 text-gray-500 dark:text-gray-400" />
-                                </button>
-                            </div>
-
-                            <div className="flex-1 overflow-hidden bg-gray-50 dark:bg-gray-900/50">
-                                <GlossaryEditor
-                                    glossary={glossary}
-                                    onSave={(updatedGlossary, globalSave) => {
-                                        if (onUpdateGlossary) {
-                                            onUpdateGlossary(updatedGlossary, globalSave);
-                                        }
-                                        setShowGlossary(false);
-                                    }}
-                                    onCancel={() => setShowGlossary(false)}
-                                    isSaving={isLoading}
-                                    onUpdateTermsInScenes={onUpdateTermsInScenes}
-                                />
-                            </div>
-                        </motion.div>
-                    </motion.div>
-                )}
-            </AnimatePresence>
+            {/* Glossary */}
+            <Modal
+                open={showGlossary}
+                onClose={() => setShowGlossary(false)}
+                icon={Book}
+                title="Glossary"
+                subtitle="Names and terms, and how this show translates them."
+                width="full"
+                className="h-[calc(100dvh-2rem)]"
+                bodyClassName="p-0 bg-gray-50 dark:bg-gray-900/50"
+            >
+                <GlossaryEditor
+                    glossary={glossary}
+                    onSave={(updatedGlossary, globalSave) => {
+                        if (onUpdateGlossary) onUpdateGlossary(updatedGlossary, globalSave);
+                        setShowGlossary(false);
+                    }}
+                    onCancel={() => setShowGlossary(false)}
+                    isSaving={isLoading}
+                    onUpdateTermsInScenes={onUpdateTermsInScenes}
+                />
+            </Modal>
         </motion.div>
     );
 };

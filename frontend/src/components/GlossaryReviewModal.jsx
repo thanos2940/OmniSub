@@ -1,6 +1,7 @@
 import { useState, useEffect } from 'react';
-import { motion, AnimatePresence } from 'framer-motion';
-import { X, Check, Plus, AlertCircle, Trash2, ChevronDown, ChevronUp, Merge } from 'lucide-react';
+import { Check, Plus, AlertCircle, Trash2, ChevronDown, ChevronUp, Merge } from 'lucide-react';
+import { useDialogs } from '../context/DialogContext';
+import { Button, Modal } from './ui';
 
 const TYPE_COLORS = {
     person: "text-blue-700 bg-blue-100 dark:bg-blue-900/30 dark:text-blue-300",
@@ -103,6 +104,7 @@ const findSimilarTerms = (newTermObj, existingTerms) => {
 };
 
 const GlossaryReviewModal = ({ isOpen, onClose, onConfirm, newTerms, existingTerms, onDelete }) => {
+    const { confirm } = useDialogs();
     const [editableTerms, setEditableTerms] = useState([]);
     const [selectedTerms, setSelectedTerms] = useState(new Set());
     const [similarities, setSimilarities] = useState({});
@@ -211,32 +213,38 @@ const GlossaryReviewModal = ({ isOpen, onClose, onConfirm, newTerms, existingTer
     if (!isOpen) return null;
 
     return (
-        <AnimatePresence>
-            <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/50 backdrop-blur-sm">
-                <motion.div
-                    initial={{ opacity: 0, scale: 0.95 }}
-                    animate={{ opacity: 1, scale: 1 }}
-                    exit={{ opacity: 0, scale: 0.95 }}
-                    className="bg-white dark:bg-gray-800 rounded-xl shadow-2xl max-w-4xl w-full max-h-[80vh] flex flex-col"
-                >
-                    {/* Header */}
-                    <div className="px-6 py-4 border-b border-gray-200 dark:border-gray-700 flex items-center justify-between">
-                        <div>
-                            <h2 className="text-xl font-bold text-gray-900 dark:text-white">
-                                Review New Glossary Terms
-                            </h2>
-                            <p className="text-sm text-gray-500 dark:text-gray-400 mt-1">
-                                {editableTerms.length} new {editableTerms.length === 1 ? 'term' : 'terms'} found • Select which ones to add
-                            </p>
-                        </div>
-                        <button
-                            onClick={onClose}
-                            className="p-2 text-gray-400 hover:text-gray-600 dark:hover:text-gray-200 rounded-lg hover:bg-gray-100 dark:hover:bg-gray-700 transition-colors"
-                        >
-                            <X size={20} />
-                        </button>
-                    </div>
-
+        <Modal
+            open={isOpen}
+            onClose={onClose}
+            title="Review the suggested terms"
+            subtitle={`${editableTerms.length} new ${editableTerms.length === 1 ? 'term' : 'terms'}. Choose the ones to add to the glossary.`}
+            width="3xl"
+            bodyClassName="p-0"
+            footerStart={onDelete && (
+                <Button variant="ghost" size="sm" icon={Trash2} className="text-rose-600 dark:text-rose-400"
+                    title="Discard these suggestions and ask for new ones"
+                    onClick={async () => {
+                        if (await confirm({
+                            title: 'Discard these suggestions?',
+                            message: 'Nothing is added to the glossary. You can ask for new suggestions afterwards.',
+                            confirmLabel: 'Discard', danger: true,
+                        })) {
+                            onDelete();
+                            onClose();
+                        }
+                    }}>
+                    Discard suggestions
+                </Button>
+            )}
+            footer={(
+                <>
+                    <Button variant="ghost" onClick={onClose}>Cancel</Button>
+                    <Button variant="primary" icon={Plus} disabled={selectedTerms.size === 0} onClick={handleConfirm}>
+                        Add {selectedTerms.size} {selectedTerms.size === 1 ? 'term' : 'terms'}
+                    </Button>
+                </>
+            )}
+        >
                     {/* Actions & Bulk */}
                     <div className="px-6 py-3 border-b border-gray-200 dark:border-gray-700 flex flex-wrap items-center justify-between gap-4">
                         <div className="flex items-center gap-4">
@@ -244,14 +252,14 @@ const GlossaryReviewModal = ({ isOpen, onClose, onConfirm, newTerms, existingTer
                                 onClick={() => setSelectedTerms(new Set(editableTerms.map((_, idx) => idx)))}
                                 className="text-sm font-medium text-blue-600 hover:text-blue-700 dark:text-blue-400"
                             >
-                                Select All
+                                Select all
                             </button>
                             <span className="text-gray-300">|</span>
                             <button
                                 onClick={() => setSelectedTerms(new Set())}
                                 className="text-sm font-medium text-gray-500 hover:text-gray-700 dark:text-gray-400"
                             >
-                                Select None
+                                Select none
                             </button>
                             <span className="text-xs text-gray-400 ml-2">
                                 {selectedTerms.size} selected
@@ -445,45 +453,7 @@ const GlossaryReviewModal = ({ isOpen, onClose, onConfirm, newTerms, existingTer
                         )}
                     </div>
 
-                    {/* Footer */}
-                    <div className="px-6 py-4 border-t border-gray-200 dark:border-gray-700 flex justify-between items-center">
-                        <div>
-                            {onDelete && (
-                                <button
-                                    onClick={() => {
-                                        if (window.confirm("Delete this AI response? You'll be able to request a new one.")) {
-                                            onDelete();
-                                            onClose();
-                                        }
-                                    }}
-                                    className="px-4 py-2 text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-900/20 rounded-lg transition-colors font-medium flex items-center gap-2"
-                                    title="Delete this response and request a new one"
-                                >
-                                    <Trash2 size={16} />
-                                    Delete Response
-                                </button>
-                            )}
-                        </div>
-                        <div className="flex gap-3">
-                            <button
-                                onClick={onClose}
-                                className="px-4 py-2 text-gray-700 dark:text-gray-300 hover:bg-gray-100 dark:hover:bg-gray-700 rounded-lg transition-colors font-medium"
-                            >
-                                Cancel
-                            </button>
-                            <button
-                                onClick={handleConfirm}
-                                disabled={selectedTerms.size === 0}
-                                className="px-6 py-2 bg-blue-600 hover:bg-blue-700 text-white rounded-lg transition-colors font-medium flex items-center gap-2 disabled:opacity-50 disabled:cursor-not-allowed"
-                            >
-                                <Plus size={18} />
-                                Add {selectedTerms.size} {selectedTerms.size === 1 ? 'Term' : 'Terms'}
-                            </button>
-                        </div>
-                    </div>
-                </motion.div >
-            </div >
-        </AnimatePresence >
+        </Modal>
     );
 };
 

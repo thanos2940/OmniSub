@@ -1,89 +1,89 @@
-import { useState, useEffect } from 'react';
-import { X, Save, Settings, Check, Film } from 'lucide-react';
-import { motion, AnimatePresence } from 'framer-motion';
+import { useEffect, useState } from 'react';
+import { Save, Settings } from 'lucide-react';
 import ModelCombobox from './ModelCombobox';
 import QualityTools from './project/QualityTools';
-import { Button } from './ui';
+import { Button, Checkbox, Field, INPUT, Modal } from './ui';
 import { Slider } from './settings/parts';
 
+const DEFAULTS = {
+    translation_model: '',
+    context_model: '',
+    glossary_model: '',
+    fallback_translation_model: '',
+    auto_export_enabled: false,
+    auto_export_dir: '',
+    apply_subtitle_edit_fixes: true,
+    translate_all_source_formats: false,
+    translate_lyrics: true,
+    prefer_ass_format: 'auto',
+    embedded_deprioritize_keywords: '',
+    // Sampling left empty inherits Settings (and, empty there too, Google's defaults).
+    temperature: null,
+    top_k: null,
+    top_p: null,
+};
+
+function Section({ title, description, children }) {
+    return (
+        <section className="space-y-3 border-t border-gray-100 pt-5 first:border-0 first:pt-0 dark:border-gray-750">
+            <div>
+                <h2 className="text-sm font-semibold text-gray-900 dark:text-white">{title}</h2>
+                {description && <p className="mt-0.5 text-xs text-gray-500 dark:text-gray-400">{description}</p>}
+            </div>
+            {children}
+        </section>
+    );
+}
+
+// One show's own settings: its languages, how its subtitles are handled, what happens after a translation, what it
+// shares with a group of shows, and (Gemini API engine only) its models. Everything else follows Settings.
 const ProjectSettingsModal = ({ isOpen, onClose, project, settings: initialSettings, onSave, tokenSummary, episodes = [], onReload, toast }) => {
-    const [settings, setSettings] = useState({
-        translation_model: '',
-        context_model: '',
-        glossary_model: '',
-        fallback_translation_model: '',
-        auto_export_enabled: false,
-        auto_export_dir: '',
-        apply_subtitle_edit_fixes: true,
-        translate_all_source_formats: false,
-        translate_lyrics: true,
-        prefer_ass_format: 'auto',
-        embedded_deprioritize_keywords: '',
-        // Sampling left empty inherits Settings (and, empty there too, Google's defaults).
-        temperature: null,
-        top_k: null,
-        top_p: null
-    });
+    const [settings, setSettings] = useState(DEFAULTS);
     const [parentProject, setParentProject] = useState('');
     const [allProjects, setAllProjects] = useState([]);
     const [globalSettings, setGlobalSettings] = useState(null);
-    const [extraLangs, setExtraLangs] = useState('');  // Plan 15: additional target languages
+    const [extraLangs, setExtraLangs] = useState('');
     // Model pickers and sampling only matter when the Gemini engine translates (the agent runner ignores them).
     const modelEngine = globalSettings?.translation_engine === 'model';
 
     useEffect(() => {
-        if (isOpen) {
-            import('../api').then(({ api }) => {
-                api.getProjects().then(res => setAllProjects(res.data.filter(p => p.name !== project?.name && p.type !== 'episode')));
-                api.getSettings().then(res => {
-                    const g = res.data;
-                    setGlobalSettings(g);
-                    // If project settings didn't specify values, use global settings
-                    const src = initialSettings || (project && project.settings) || {};
-                    setSettings(prev => ({
-                        ...prev,
-                        temperature: src.temperature ?? null,
-                        top_k: src.top_k ?? null,
-                        top_p: src.top_p ?? null,
-                        translation_model: src.translation_model ?? g.default_translation_model ?? '',
-                        context_model: src.context_model ?? g.default_context_model ?? '',
-                        glossary_model: src.glossary_model ?? g.default_glossary_model ?? '',
-                        fallback_translation_model: src.fallback_translation_model ?? g.fallback_translation_model ?? '',
-                        translate_lyrics: src.translate_lyrics ?? true,
-                        ...src
-                    }));
+        if (!isOpen) return;
+        import('../api').then(({ api }) => {
+            api.getProjects().then(res => setAllProjects(res.data.filter(p => p.name !== project?.name && p.type !== 'episode')));
+            api.getSettings().then(res => {
+                const g = res.data;
+                setGlobalSettings(g);
+                const src = initialSettings || (project && project.settings) || {};
+                setSettings({
+                    ...DEFAULTS,
+                    temperature: src.temperature ?? null,
+                    top_k: src.top_k ?? null,
+                    top_p: src.top_p ?? null,
+                    translation_model: src.translation_model ?? g.default_translation_model ?? '',
+                    context_model: src.context_model ?? g.default_context_model ?? '',
+                    glossary_model: src.glossary_model ?? g.default_glossary_model ?? '',
+                    fallback_translation_model: src.fallback_translation_model ?? g.fallback_translation_model ?? '',
+                    translate_lyrics: src.translate_lyrics ?? true,
+                    ...src,
                 });
             });
-        }
+        });
     }, [isOpen, project, initialSettings]);
 
     useEffect(() => {
         const src = initialSettings || (project && project.settings);
-        if (src) {
-            setSettings(prev => ({ ...prev, ...src }));
-        }
-        if (project && project.parent_project) {
-            setParentProject(project.parent_project);
-        } else {
-            setParentProject('');
-        }
-        // Additional target languages beyond the primary (Plan 15).
+        if (src) setSettings(prev => ({ ...prev, ...src }));
+        setParentProject(project?.parent_project || '');
         const primary = project?.target_language;
-        const extras = (project?.target_languages || []).filter(l => l && l !== primary);
-        setExtraLangs(extras.join(', '));
+        setExtraLangs((project?.target_languages || []).filter(l => l && l !== primary).join(', '));
     }, [project, initialSettings, isOpen]);
 
-    const handleChange = (key, value) => {
-        setSettings(prev => ({ ...prev, [key]: value }));
-    };
+    const set = (key, value) => setSettings(prev => ({ ...prev, [key]: value }));
 
     const handleSave = () => {
-        // Persist additional target languages (Plan 15) directly to project metadata.
         if (project?.name) {
-            const primary = project?.target_language;
             const extras = extraLangs.split(',').map(s => s.trim()).filter(Boolean);
-            const target_languages = [primary, ...extras].filter(Boolean);
-            const uniqueLangs = [...new Set(target_languages)];
+            const uniqueLangs = [...new Set([project?.target_language, ...extras].filter(Boolean))];
             import('../api').then(({ api }) => {
                 api.updateProject(project.name, { target_languages: uniqueLangs }).catch(() => {});
             });
@@ -92,338 +92,130 @@ const ProjectSettingsModal = ({ isOpen, onClose, project, settings: initialSetti
         onClose();
     };
 
-    if (!isOpen) return null;
+    const global = (key, fallback = 'none') => (globalSettings ? `From Settings: ${globalSettings[key] || fallback}` : 'Choose a model…');
 
     return (
-        <AnimatePresence>
-            <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/50 backdrop-blur-sm">
-                <motion.div
-                    initial={{ opacity: 0, scale: 0.95 }}
-                    animate={{ opacity: 1, scale: 1 }}
-                    exit={{ opacity: 0, scale: 0.95 }}
-                    className="bg-white dark:bg-gray-800 rounded-xl shadow-xl w-full max-w-lg max-h-[90vh] flex flex-col overflow-hidden"
-                >
-                    <div className="flex justify-between items-center p-6 border-b border-gray-200 dark:border-gray-700">
-                        <div className="flex items-center gap-2">
-                            <Settings className="text-gray-500" size={20} />
-                            <h2 className="text-xl font-bold text-gray-900 dark:text-white">Project Settings</h2>
+        <Modal
+            open={isOpen}
+            onClose={onClose}
+            icon={Settings}
+            title="Show settings"
+            subtitle={project?.show_name || project?.name}
+            width="xl"
+            footer={(
+                <>
+                    <Button variant="ghost" onClick={onClose}>Cancel</Button>
+                    <Button variant="primary" icon={Save} onClick={handleSave}>Save</Button>
+                </>
+            )}
+        >
+            <div className="space-y-5">
+                <Section title="Languages" description={`Translated into ${project?.target_language || 'the default language'}.`}>
+                    <Field label="Also translate into" htmlFor="ps-extra-langs"
+                        hint="Comma separated, e.g. Spanish, French. Each language gets its own subtitle file next to the video (.es.srt, .fr.srt).">
+                        <input id="ps-extra-langs" className={INPUT} value={extraLangs} onChange={(e) => setExtraLangs(e.target.value)} placeholder="None" />
+                    </Field>
+                </Section>
+
+                <Section title="Subtitles">
+                    <Field label="Prefer ASS subtitles" htmlFor="ps-prefer-ass" hint="ASS keeps the styling, positions and signs of the original. Auto means for anime.">
+                        <select
+                            id="ps-prefer-ass"
+                            className={INPUT}
+                            value={settings.prefer_ass_format ?? 'auto'}
+                            onChange={(e) => {
+                                set('prefer_ass_format', e.target.value);
+                                if (e.target.value === 'always') set('translate_all_source_formats', true);
+                            }}
+                        >
+                            <option value="auto">Auto: for anime</option>
+                            <option value="always">Always</option>
+                            <option value="never">Never: SRT files only</option>
+                        </select>
+                    </Field>
+                    <Checkbox checked={settings.translate_all_source_formats} onChange={(v) => set('translate_all_source_formats', v)}
+                        label="Translate both SRT and ASS" description="When a video has both, players can use either." />
+                    <Checkbox checked={settings.translate_lyrics ?? true} onChange={(v) => set('translate_lyrics', v)}
+                        label="Translate song lyrics" description="Openings, endings and inserted songs, kept the same from episode to episode. Karaoke effects stay untouched." />
+                    <Field label="Track names to rank last" htmlFor="ps-keywords" hint="Comma separated words in a track's title (signs, songs). Empty follows Settings.">
+                        <input id="ps-keywords" className={`${INPUT} font-mono`} value={settings.embedded_deprioritize_keywords || ''}
+                            onChange={(e) => set('embedded_deprioritize_keywords', e.target.value)} placeholder="signs, songs, op, ed" />
+                    </Field>
+                </Section>
+
+                <Section title="After a translation">
+                    <Checkbox checked={settings.apply_subtitle_edit_fixes} onChange={(v) => set('apply_subtitle_edit_fixes', v)}
+                        label="Apply SubtitleEdit fixes" description="Fix common errors and split long lines (SubtitleEdit must be set up in Settings › Subtitles)." />
+                    <Checkbox checked={settings.auto_export_enabled} onChange={(v) => set('auto_export_enabled', v)}
+                        label="Also save a copy in another folder" description="Besides the subtitle next to the video." />
+                    {settings.auto_export_enabled && (
+                        <Field label="Folder" htmlFor="ps-export-dir" hint="Files are named like the video: Name.el.srt.">
+                            <input id="ps-export-dir" className={INPUT} value={settings.auto_export_dir || ''}
+                                onChange={(e) => set('auto_export_dir', e.target.value)} placeholder="D:\Subtitles" />
+                        </Field>
+                    )}
+                </Section>
+
+                <Section title="Shared with a group of shows" description="Shows of one franchise can share one glossary, context guide and characters.">
+                    <Field label="Group" htmlFor="ps-parent">
+                        <select id="ps-parent" className={INPUT} value={parentProject} onChange={(e) => setParentProject(e.target.value)}>
+                            <option value="">None: this show stands alone</option>
+                            {allProjects.map(p => <option key={p.name} value={p.name}>{p.name}</option>)}
+                        </select>
+                    </Field>
+                    {parentProject && (
+                        <div className="space-y-2 border-l-2 border-indigo-200 pl-3 dark:border-indigo-900">
+                            <Checkbox checked={settings.inherit_glossary !== false} onChange={(v) => set('inherit_glossary', v)} label="Use its glossary" />
+                            <Checkbox checked={settings.inherit_context !== false} onChange={(v) => set('inherit_context', v)} label="Use its context guide" />
+                            <Checkbox checked={settings.inherit_characters !== false} onChange={(v) => set('inherit_characters', v)} label="Use its characters" />
                         </div>
-                        <button onClick={onClose} className="text-gray-500 hover:text-gray-700 dark:text-gray-400 dark:hover:text-gray-200">
-                            <X size={24} />
-                        </button>
-                    </div>
+                    )}
+                </Section>
 
-                    <div className="p-6 space-y-5 flex-1 overflow-y-auto custom-scrollbar">
-                        {modelEngine && (
-                            <div className="space-y-5">
-                        <ModelCombobox
-                            label="Translation Model"
-                            value={settings.translation_model}
-                            onChange={(v) => handleChange('translation_model', v)}
-                            placeholder={globalSettings ? `Global: ${globalSettings.default_translation_model}` : "Select model..."}
-                        />
-                        <ModelCombobox
-                            label="Fallback Translation Model"
-                            value={settings.fallback_translation_model}
-                            onChange={(v) => handleChange('fallback_translation_model', v)}
-                            placeholder={globalSettings ? `Global: ${globalSettings.fallback_translation_model || 'None'}` : "Select fallback model..."}
-                        />
-                        <ModelCombobox
-                            label="Context Analysis Model"
-                            value={settings.context_model}
-                            onChange={(v) => handleChange('context_model', v)}
-                            placeholder={globalSettings ? `Global: ${globalSettings.default_context_model}` : "Select model..."}
-                        />
-                        <ModelCombobox
-                            label="Glossary Generation Model"
-                            value={settings.glossary_model}
-                            onChange={(v) => handleChange('glossary_model', v)}
-                            placeholder={globalSettings ? `Global: ${globalSettings.default_glossary_model}` : "Select model..."}
-                        />
-                            </div>
-                        )}
+                {modelEngine && (
+                    <Section title="Gemini API models" description="Only for this show. Empty fields follow Settings › Translation.">
+                        <ModelCombobox label="Translation" value={settings.translation_model} onChange={(v) => set('translation_model', v)} placeholder={global('default_translation_model')} />
+                        <ModelCombobox label="When that one is out of quota" value={settings.fallback_translation_model} onChange={(v) => set('fallback_translation_model', v)} placeholder={global('fallback_translation_model')} />
+                        <ModelCombobox label="Context guide" value={settings.context_model} onChange={(v) => set('context_model', v)} placeholder={global('default_context_model')} />
+                        <ModelCombobox label="Glossary" value={settings.glossary_model} onChange={(v) => set('glossary_model', v)} placeholder={global('default_glossary_model')} />
+                        {[
+                            { key: 'temperature', label: 'Temperature', min: 0, max: 2, step: 0.05, google: 1, format: v => Number(v).toFixed(2) },
+                            { key: 'top_k', label: 'Top-K', min: 1, max: 100, step: 1, google: 64, format: v => v },
+                            { key: 'top_p', label: 'Top-P', min: 0.1, max: 1, step: 0.01, google: 0.95, format: v => Number(v).toFixed(2) },
+                        ].map(({ key, label, min, max, step, google, format }) => {
+                            const inherited = globalSettings?.[key];
+                            const has = inherited !== null && inherited !== undefined;
+                            return (
+                                <Slider key={key} label={label} min={min} max={max} step={step} format={format}
+                                    value={settings[key]} onChange={(v) => set(key, v)}
+                                    unsetLabel={has ? `Settings: ${format(inherited)}` : 'Google default'} unsetAt={has ? inherited : google} />
+                            );
+                        })}
+                    </Section>
+                )}
 
-                        <div className="pt-4 border-t border-gray-100 dark:border-gray-700">
-                            <h3 className="text-sm font-semibold text-gray-500 uppercase tracking-wider mb-3">Project Organization</h3>
-                            <div className="space-y-1.5">
-                                <label className="text-sm text-gray-600 dark:text-gray-400">Parent Universe</label>
-                                <select
-                                    value={parentProject}
-                                    onChange={(e) => setParentProject(e.target.value)}
-                                    className="w-full px-4 py-2 rounded-xl border border-gray-300 dark:border-gray-600 dark:bg-gray-700 dark:text-white text-sm outline-none focus:ring-2 focus:ring-indigo-500"
-                                >
-                                    <option value="">None (Standalone)</option>
-                                    {allProjects.map(p => (
-                                        <option key={p.name} value={p.name}>{p.name}</option>
-                                    ))}
-                                </select>
-                                <p className="text-[10px] text-gray-400 italic mb-2">
-                                    Link this project to a parent universe to share its glossary and context guide.
-                                </p>
-                                {parentProject && (
-                                    <div className="mt-3 space-y-2 pl-3 border-l-2 border-indigo-500/35">
-                                        <label className="flex items-center gap-2 cursor-pointer select-none">
-                                            <input
-                                                type="checkbox"
-                                                checked={settings.inherit_glossary !== false}
-                                                onChange={(e) => handleChange('inherit_glossary', e.target.checked)}
-                                                className="w-4 h-4 text-indigo-600 rounded focus:ring-indigo-500 border-gray-300 dark:border-gray-600 dark:bg-gray-700"
-                                            />
-                                            <span className="text-xs text-gray-750 dark:text-gray-250 font-medium">Inherit Parent Glossary</span>
-                                        </label>
-                                        <label className="flex items-center gap-2 cursor-pointer select-none">
-                                            <input
-                                                type="checkbox"
-                                                checked={settings.inherit_context !== false}
-                                                onChange={(e) => handleChange('inherit_context', e.target.checked)}
-                                                className="w-4 h-4 text-indigo-600 rounded focus:ring-indigo-500 border-gray-300 dark:border-gray-600 dark:bg-gray-700"
-                                            />
-                                            <span className="text-xs text-gray-750 dark:text-gray-250 font-medium">Inherit Parent Context Guide</span>
-                                        </label>
-                                        <label className="flex items-center gap-2 cursor-pointer select-none">
-                                            <input
-                                                type="checkbox"
-                                                checked={settings.inherit_characters !== false}
-                                                onChange={(e) => handleChange('inherit_characters', e.target.checked)}
-                                                className="w-4 h-4 text-indigo-600 rounded focus:ring-indigo-500 border-gray-300 dark:border-gray-600 dark:bg-gray-700"
-                                            />
-                                            <span className="text-xs text-gray-750 dark:text-gray-250 font-medium">Inherit Parent Character Profiles</span>
-                                        </label>
-                                    </div>
-                                )}
-                            </div>
-                        </div>
+                <Section title="Clean-up for every episode" description="Runs now, on every translated episode of this show.">
+                    <QualityTools projectName={project?.name} episodes={episodes} onReload={onReload} toast={toast} />
+                </Section>
 
-                        {modelEngine && (
-                        <div className="pt-4 border-t border-gray-100 dark:border-gray-700">
-                            <h3 className="text-sm font-semibold text-gray-500 uppercase tracking-wider mb-3">Sampling Parameters</h3>
-                            <div className="space-y-4">
-                                {[
-                                    { key: 'temperature', label: 'Temperature', min: 0, max: 2, step: 0.05, google: 1, format: v => Number(v).toFixed(2) },
-                                    { key: 'top_k', label: 'Top-K', min: 1, max: 100, step: 1, google: 64, format: v => v },
-                                    { key: 'top_p', label: 'Top-P', min: 0.1, max: 1, step: 0.01, google: 0.95, format: v => Number(v).toFixed(2) },
-                                ].map(({ key, label, min, max, step, google, format }) => {
-                                    const inherited = globalSettings?.[key];
-                                    const has = inherited !== null && inherited !== undefined;
-                                    return (
-                                        <Slider
-                                            key={key} label={label} min={min} max={max} step={step} format={format}
-                                            value={settings[key]}
-                                            onChange={(v) => handleChange(key, v)}
-                                            unsetLabel={has ? `Settings: ${format(inherited)}` : 'Google default'}
-                                            unsetAt={has ? inherited : google}
-                                        />
-                                    );
-                                })}
-                                
-                            </div>
-                        </div>
-                        )}
-
-                        <div className="pt-4 border-t border-gray-100 dark:border-gray-700">
-                            <h3 className="text-sm font-semibold text-gray-500 uppercase tracking-wider mb-3">Context Budget Analysis</h3>
-                            {tokenSummary ? (
-                                <div className="p-4 rounded-2xl bg-indigo-50/50 dark:bg-indigo-900/10 border border-indigo-100/50 dark:border-indigo-900/20 space-y-2">
-                                    <div className="flex justify-between text-xs">
-                                        <span className="text-gray-500">Glossary Cost:</span>
-                                        <span className="font-mono font-bold text-indigo-600">{tokenSummary.glossary_tokens} tokens</span>
-                                    </div>
-                                    <div className="flex justify-between text-xs">
-                                        <span className="text-gray-500">Context Guide:</span>
-                                        <span className="font-mono font-bold text-indigo-600">{tokenSummary.context_tokens} tokens</span>
-                                    </div>
-                                    <div className="flex justify-between text-xs">
-                                        <span className="text-gray-500">Base Instructions:</span>
-                                        <span className="font-mono font-bold text-indigo-600">{tokenSummary.base_instruction_tokens} tokens</span>
-                                    </div>
-                                    <div className="pt-2 border-t border-indigo-100/30 flex justify-between text-xs font-bold">
-                                        <span className="text-gray-700 dark:text-gray-300">Total Base Load:</span>
-                                        <span className="text-indigo-700 dark:text-indigo-400">{tokenSummary.total_static_tokens} tokens</span>
-                                    </div>
-                                    <div className="pt-1 flex justify-between text-[10px] text-gray-400 italic">
-                                        <span>+ Avg. Chunk (Ref: 200 lines):</span>
-                                        <span>~6,500 tokens</span>
-                                    </div>
-                                    <div className="pt-2 border-t border-indigo-200/30 flex justify-between text-sm font-black">
-                                        <span className="text-gray-900 dark:text-white uppercase tracking-tighter">Est. Total Chunk:</span>
-                                        <span className="text-indigo-600 dark:text-indigo-400">{tokenSummary.total_static_tokens + 6500} tokens</span>
-                                    </div>
-                                </div>
-                            ) : (
-                                <p className="text-xs text-center text-gray-400 italic">Waiting for token summary...</p>
-                            )}
-                            <p className="text-[10px] text-gray-400 mt-2 italic px-1">
-                                Base Load is sent with every scene. Reducing glossary entries or context length saves context window space.
-                            </p>
-                        </div>
-
-                        <div className="pt-4 border-t border-gray-100 dark:border-gray-700">
-                            <h3 className="text-sm font-semibold text-gray-500 uppercase tracking-wider mb-3">Auto Export</h3>
-                            <div className="space-y-4">
-                                <label className="flex items-center gap-3 cursor-pointer group">
-                                    <div className="relative flex items-center justify-center">
-                                        <input
-                                            type="checkbox"
-                                            checked={settings.auto_export_enabled || false}
-                                            onChange={(e) => handleChange('auto_export_enabled', e.target.checked)}
-                                            className="sr-only"
-                                        />
-                                        <div className={`w-5 h-5 rounded border transition-all flex items-center justify-center ${settings.auto_export_enabled ? 'bg-indigo-600 border-indigo-600' : 'border-gray-300 dark:border-gray-600 group-hover:border-indigo-400'}`}>
-                                            {settings.auto_export_enabled && <Check size={14} className="text-white" />}
-                                        </div>
-                                    </div>
-                                    <span className="text-sm text-gray-700 dark:text-gray-300 font-medium">Enable automatic export on translation completion</span>
-                                </label>
-
-                                {settings.auto_export_enabled && (
-                                    <div className="space-y-1.5 pl-8 animate-in fade-in slide-in-from-top-2">
-                                        <label className="text-sm text-gray-600 dark:text-gray-400">Export Directory</label>
-                                        <input
-                                            type="text"
-                                            value={settings.auto_export_dir || ''}
-                                            onChange={(e) => handleChange('auto_export_dir', e.target.value)}
-                                            placeholder="e.g. C:\Downloads\Subtitles"
-                                            className="w-full px-3 py-2 rounded-lg border border-gray-300 dark:border-gray-600 dark:bg-gray-700 dark:text-white text-sm outline-none focus:ring-2 focus:ring-indigo-500"
-                                        />
-                                        <p className="text-xs text-gray-500 dark:text-gray-400">
-                                            Files will be saved as <code>OriginalName.langCode.srt/ass/ssa</code>
-                                        </p>
-                                    </div>
-                                )}
-                            </div>
-                        </div>
-
-                        <div className="pt-4 border-t border-gray-100 dark:border-gray-700">
-                            <h3 className="text-sm font-semibold text-gray-500 uppercase tracking-wider mb-3">Post-Processing</h3>
-                            <label className="flex items-center gap-3 cursor-pointer group">
-                                <div className="relative flex items-center justify-center">
-                                    <input
-                                        type="checkbox"
-                                        checked={settings.apply_subtitle_edit_fixes || false}
-                                        onChange={(e) => handleChange('apply_subtitle_edit_fixes', e.target.checked)}
-                                        className="sr-only"
-                                    />
-                                    <div className={`w-5 h-5 rounded border transition-all flex items-center justify-center ${settings.apply_subtitle_edit_fixes ? 'bg-indigo-600 border-indigo-600' : 'border-gray-300 dark:border-gray-600 group-hover:border-indigo-400'}`}>
-                                        {settings.apply_subtitle_edit_fixes && <Check size={14} className="text-white" />}
-                                    </div>
-                                </div>
-                                <span className="text-sm text-gray-700 dark:text-gray-300 font-medium">Auto-Apply SubtitleEdit Fixes & Splits</span>
-                            </label>
-                            <p className="text-[10px] text-gray-400 mt-1 pl-8 italic">
-                                Runs “Fix Common Errors” and “Split Long Lines” via SubtitleEdit CLI after translation.
-                            </p>
-                        </div>
-
-                        <div className="pt-4 border-t border-gray-100 dark:border-gray-700 space-y-4">
-                            <div className="flex items-center justify-between">
-                                <h3 className="text-sm font-semibold text-gray-500 uppercase tracking-wider flex items-center gap-2">
-                                    <Film size={16} className="text-purple-500" />
-                                    Subtitle Formats & Embedded ASS
-                                </h3>
-                            </div>
-
-                            <div>
-                                <label className="block text-xs font-medium text-gray-600 dark:text-gray-400 mb-1">Require .ass Subtitles Preference</label>
-                                <select
-                                    value={settings.prefer_ass_format ?? 'auto'}
-                                    onChange={(e) => {
-                                        const v = e.target.value;
-                                        handleChange('prefer_ass_format', v);
-                                        if (v === 'always') handleChange('translate_all_source_formats', true);
-                                    }}
-                                    className="w-full px-3 py-2 text-sm rounded-lg border border-gray-200 dark:border-gray-600 bg-white dark:bg-gray-700 focus:ring-2 focus:ring-indigo-500 outline-none transition-all"
-                                >
-                                    <option value="auto">Auto — enabled for anime series</option>
-                                    <option value="always">Always — prioritize embedded .ass on all media</option>
-                                    <option value="never">Never — stick with standalone subtitle files</option>
-                                </select>
-                                <p className="text-[10px] text-gray-400 mt-1 italic">
-                                    When active, episodes without <span className="font-mono">.ass</span> will probe linked video files to extract high-fidelity ASS subtitle streams, preserving original fonts and styling.
-                                </p>
-                            </div>
-
-                            <div>
-                                <label className="block text-xs font-medium text-gray-600 dark:text-gray-400 mb-1">
-                                    Track Deprioritization Keywords (Optional Project Override)
-                                </label>
-                                <input
-                                    type="text"
-                                    value={settings.embedded_deprioritize_keywords || ''}
-                                    onChange={(e) => handleChange('embedded_deprioritize_keywords', e.target.value)}
-                                    placeholder="signs, songs, op, ed, kara, title, insert"
-                                    className="w-full px-3 py-2 text-sm rounded-lg border border-gray-200 dark:border-gray-600 bg-white dark:bg-gray-700 focus:ring-2 focus:ring-indigo-500 outline-none font-mono text-xs transition-all"
-                                />
-                                <p className="text-[10px] text-gray-400 mt-1 italic">
-                                    Comma-separated stream title words that rank a track below main dialogue. Leave empty to use global setting.
-                                </p>
-                            </div>
-
-                            <label className="flex items-center gap-3 cursor-pointer group pt-1">
-                                <div className="relative flex items-center justify-center">
-                                    <input
-                                        type="checkbox"
-                                        checked={settings.translate_all_source_formats || false}
-                                        onChange={(e) => handleChange('translate_all_source_formats', e.target.checked)}
-                                        className="sr-only"
-                                    />
-                                    <div className={`w-5 h-5 rounded border transition-all flex items-center justify-center ${settings.translate_all_source_formats ? 'bg-indigo-600 border-indigo-600' : 'border-gray-300 dark:border-gray-600 group-hover:border-indigo-400'}`}>
-                                        {settings.translate_all_source_formats && <Check size={14} className="text-white" />}
-                                    </div>
-                                </div>
-                                <span className="text-sm text-gray-700 dark:text-gray-300 font-medium">Translate all source subtitle formats (Dual-format SRT & ASS)</span>
-                            </label>
-                            <p className="text-[10px] text-gray-400 -mt-2 pl-8 italic">
-                                Translates sibling formats (e.g. SRT alongside extracted ASS), preserving both for media players.
-                            </p>
-
-                            <label className="flex items-center gap-3 cursor-pointer group pt-1">
-                                <div className="relative flex items-center justify-center">
-                                    <input
-                                        type="checkbox"
-                                        checked={settings.translate_lyrics ?? true}
-                                        onChange={(e) => handleChange('translate_lyrics', e.target.checked)}
-                                        className="sr-only"
-                                    />
-                                    <div className={`w-5 h-5 rounded border transition-all flex items-center justify-center ${(settings.translate_lyrics ?? true) ? 'bg-indigo-600 border-indigo-600' : 'border-gray-300 dark:border-gray-600 group-hover:border-indigo-400'}`}>
-                                        {(settings.translate_lyrics ?? true) && <Check size={14} className="text-white" />}
-                                    </div>
-                                </div>
-                                <span className="text-sm text-gray-700 dark:text-gray-300 font-medium">Translate Song Lyrics (OP/ED &amp; Insert Songs)</span>
-                            </label>
-                            <p className="text-[10px] text-gray-400 -mt-2 pl-8 italic">
-                                Translates readable song lyrics into target language and caches recurring OP/ED lyrics across episodes (syllable-timed karaoke FX remain untouched).
-                            </p>
-                        </div>
-
-                        <div className="pt-4 border-t border-gray-100 dark:border-gray-700 space-y-3">
-                            <h3 className="text-sm font-semibold text-gray-500 uppercase tracking-wider">VisualGuard &amp; formatting</h3>
-                            <QualityTools projectName={project?.name} episodes={episodes} onReload={onReload} toast={toast} />
-                        </div>
-                    </div>
-
-                    <div className="px-6 pb-4">
-                        <label className="block text-sm font-semibold text-gray-700 dark:text-gray-300 mb-1">
-                            Additional target languages
-                        </label>
-                        <input
-                            type="text"
-                            value={extraLangs}
-                            onChange={(e) => setExtraLangs(e.target.value)}
-                            placeholder="e.g. Spanish, French — translated in addition to the primary"
-                            className="w-full px-3 py-2 text-sm rounded-lg border border-gray-200 dark:border-gray-600 bg-white dark:bg-gray-700 focus:ring-2 focus:ring-indigo-500 outline-none"
-                        />
-                        <p className="text-xs text-gray-400 mt-1">
-                            Comma-separated. Each produces its own <span className="font-mono">.&lt;code&gt;.srt/ass/ssa</span> next to the media.
+                {tokenSummary && (
+                    <details className="group rounded-lg border border-gray-200 px-3 py-2 text-sm dark:border-gray-700">
+                        <summary className="cursor-pointer select-none font-medium text-gray-700 marker:text-gray-400 dark:text-gray-300">
+                            Prompt size: {tokenSummary.total_static_tokens.toLocaleString()} tokens with every request
+                        </summary>
+                        <dl className="mt-2 grid grid-cols-[1fr_auto] gap-x-4 gap-y-1 text-xs text-gray-600 dark:text-gray-400">
+                            <dt>Glossary</dt><dd className="text-right tabular-nums">{tokenSummary.glossary_tokens.toLocaleString()}</dd>
+                            <dt>Context guide</dt><dd className="text-right tabular-nums">{tokenSummary.context_tokens.toLocaleString()}</dd>
+                            <dt>Instructions</dt><dd className="text-right tabular-nums">{tokenSummary.base_instruction_tokens.toLocaleString()}</dd>
+                        </dl>
+                        <p className="mt-2 text-xs text-gray-500 dark:text-gray-400">
+                            Sent along with every part of every episode, plus about 6,500 tokens for 200 lines of dialogue. A shorter
+                            glossary or guide leaves the model more room.
                         </p>
-                    </div>
-
-                    <div className="p-6 border-t border-gray-200 dark:border-gray-700 flex justify-end gap-3">
-                        <Button onClick={onClose}>Cancel</Button>
-                        <Button variant="primary" icon={Save} onClick={handleSave}>Save settings</Button>
-                    </div>
-                </motion.div>
+                    </details>
+                )}
             </div>
-        </AnimatePresence>
+        </Modal>
     );
 };
 

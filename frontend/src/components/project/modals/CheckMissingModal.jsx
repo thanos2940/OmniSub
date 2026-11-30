@@ -1,141 +1,96 @@
-import { useState, useEffect } from 'react';
-import { motion, AnimatePresence } from 'framer-motion';
-import { X, Search, CheckCircle2, AlertTriangle, Loader2, Play } from 'lucide-react';
+import { useEffect, useState } from 'react';
+import { AlertTriangle, CheckCircle2, Languages, Search } from 'lucide-react';
 import { api } from '../../../api';
+import { Button, Modal, Notice, Spinner } from '../../ui';
 
-const CheckMissingModal = ({
-    isOpen,
-    onClose,
-    projectName,
-    episodeName,
-    onSuccess,
-    toast,
-}) => {
+// Which lines of one translated episode are still untranslated, and a way to translate just those.
+const CheckMissingModal = ({ isOpen, onClose, projectName, episodeName, onSuccess, toast }) => {
     const [scanning, setScanning] = useState(true);
-    const [missingReport, setMissingReport] = useState(null);
+    const [report, setReport] = useState(null);
     const [translating, setTranslating] = useState(false);
 
     useEffect(() => {
-        if (isOpen && projectName && episodeName) {
-            setScanning(true);
-            setMissingReport(null);
-            api.checkMissingLines(projectName, episodeName)
-                .then(res => setMissingReport(res.data))
-                .catch(err => {
-                    console.error("Check missing failed", err);
-                    if (toast?.error) toast.error("Failed to scan for missing lines.");
-                })
-                .finally(() => setScanning(false));
-        }
+        if (!isOpen || !projectName || !episodeName) return;
+        setScanning(true);
+        setReport(null);
+        api.checkMissingLines(projectName, episodeName)
+            .then(res => setReport(res.data))
+            .catch(err => {
+                console.error('Check missing failed', err);
+                toast?.error?.('Could not check the episode for missing lines.');
+            })
+            .finally(() => setScanning(false));
     }, [isOpen, projectName, episodeName, toast]);
-
-    if (!isOpen) return null;
 
     const handleTranslateMissing = async () => {
         setTranslating(true);
         try {
             await api.translateMissingLines(projectName, episodeName);
-            if (toast?.success) toast.success(`Missing lines queued for translation!`);
-            if (onSuccess) onSuccess();
+            toast?.success?.('The missing lines are queued for translation.');
+            onSuccess?.();
             onClose();
         } catch (err) {
-            console.error("Failed to translate missing lines", err);
-            if (toast?.error) toast.error("Failed to start gap translation.");
+            console.error('Failed to translate missing lines', err);
+            toast?.error?.('Could not queue the missing lines.');
         } finally {
             setTranslating(false);
         }
     };
 
-    const missingCount = missingReport?.missing_count || 0;
-    const totalLines = missingReport?.total_lines || 0;
+    const missing = report?.missing_count || 0;
+    const total = report?.total_lines || 0;
+    const indices = report?.missing_indices || [];
 
     return (
-        <AnimatePresence>
-            <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-sm">
-                <motion.div
-                    initial={{ opacity: 0, scale: 0.95 }}
-                    animate={{ opacity: 1, scale: 1 }}
-                    exit={{ opacity: 0, scale: 0.95 }}
-                    className="bg-white dark:bg-gray-800 rounded-2xl shadow-2xl w-full max-w-lg overflow-hidden border border-gray-200 dark:border-gray-700"
-                >
-                    <div className="p-6 border-b border-gray-100 dark:border-gray-700 flex justify-between items-center bg-gray-50/50 dark:bg-gray-800/50">
-                        <div className="flex items-center gap-2">
-                            <Search className="text-indigo-600 dark:text-indigo-400" size={20} />
-                            <h3 className="text-lg font-bold text-gray-900 dark:text-white">
-                                Missing Lines Check: {episodeName}
-                            </h3>
+        <Modal
+            open={isOpen}
+            onClose={onClose}
+            icon={Search}
+            title="Check for missing lines"
+            subtitle={episodeName}
+            width="lg"
+            footer={(
+                <>
+                    <Button variant="ghost" onClick={onClose}>Close</Button>
+                    {missing > 0 && (
+                        <Button variant="primary" icon={Languages} loading={translating} onClick={handleTranslateMissing} data-autofocus="">
+                            Translate the missing lines
+                        </Button>
+                    )}
+                </>
+            )}
+        >
+            {scanning ? (
+                <Spinner label="Comparing the translation with the English lines…" />
+            ) : report ? (
+                <div className="space-y-4">
+                    {missing === 0 ? (
+                        <Notice tone="success" icon={CheckCircle2} title="Every line is translated">
+                            {total ? `All ${total} lines of the English source have a translation.` : 'The English source has no lines to translate.'}
+                        </Notice>
+                    ) : (
+                        <Notice tone="warning" icon={AlertTriangle} title={`${missing} line${missing === 1 ? '' : 's'} not translated yet`}>
+                            {total ? `${total - indices.length} of ${total} lines are translated.` : null}
+                        </Notice>
+                    )}
+                    {indices.length > 0 && (
+                        <div>
+                            <div className="mb-1.5 text-xs font-medium text-gray-500 dark:text-gray-400">Lines without a translation</div>
+                            <div className="flex max-h-48 flex-wrap gap-1 overflow-y-auto rounded-lg border border-gray-200 bg-gray-50 p-2 dark:border-gray-700 dark:bg-gray-900">
+                                {indices.slice(0, 80).map(idx => (
+                                    <span key={idx} className="rounded bg-white px-1.5 py-0.5 font-mono text-xs tabular-nums text-gray-700 shadow-sm dark:bg-gray-800 dark:text-gray-300">
+                                        {idx + 1}
+                                    </span>
+                                ))}
+                                {indices.length > 80 && <span className="px-1 text-xs text-gray-500">and {indices.length - 80} more</span>}
+                            </div>
                         </div>
-                        <button onClick={onClose} className="p-1 text-gray-400 hover:text-gray-600 rounded-lg">
-                            <X size={20} />
-                        </button>
-                    </div>
-
-                    <div className="p-6 space-y-4">
-                        {scanning ? (
-                            <div className="py-8 text-center text-gray-500 space-y-2">
-                                <Loader2 className="w-8 h-8 mx-auto animate-spin text-indigo-600" />
-                                <p className="text-sm">Scanning translated cues vs source cues...</p>
-                            </div>
-                        ) : missingReport ? (
-                            <div className="space-y-4">
-                                <div className={`p-4 rounded-xl flex items-center gap-3 ${
-                                    missingCount === 0
-                                        ? 'bg-emerald-50 dark:bg-emerald-950/30 text-emerald-800 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-900'
-                                        : 'bg-amber-50 dark:bg-amber-950/30 text-amber-800 dark:text-amber-300 border border-amber-200 dark:border-amber-900'
-                                }`}>
-                                    {missingCount === 0 ? <CheckCircle2 size={24} className="shrink-0" /> : <AlertTriangle size={24} className="shrink-0" />}
-                                    <div>
-                                        <div className="font-bold text-sm">
-                                            {missingCount === 0 ? "All lines translated!" : `Found ${missingCount} missing line(s)`}
-                                        </div>
-                                        <div className="text-xs mt-0.5 opacity-90">
-                                            Total source cues: {totalLines} | Completed: {totalLines - missingCount}
-                                        </div>
-                                    </div>
-                                </div>
-
-                                {missingCount > 0 && missingReport.missing_indices && (
-                                    <div className="max-h-48 overflow-y-auto p-3 bg-gray-50 dark:bg-gray-900 rounded-xl border border-gray-200 dark:border-gray-700 text-xs font-mono">
-                                        <div className="font-semibold text-gray-500 uppercase tracking-wider mb-1">Missing Indices:</div>
-                                        <div className="flex flex-wrap gap-1">
-                                            {missingReport.missing_indices.slice(0, 50).map(idx => (
-                                                <span key={idx} className="px-1.5 py-0.5 rounded bg-gray-200 dark:bg-gray-800 text-gray-700 dark:text-gray-300">
-                                                    #{idx + 1}
-                                                </span>
-                                            ))}
-                                            {missingReport.missing_indices.length > 50 && (
-                                                <span className="text-gray-400">...+{missingReport.missing_indices.length - 50} more</span>
-                                            )}
-                                        </div>
-                                    </div>
-                                )}
-                            </div>
-                        ) : null}
-                    </div>
-
-                    <div className="p-6 border-t border-gray-100 dark:border-gray-700 bg-gray-50/50 dark:bg-gray-800/50 flex justify-end gap-2">
-                        <button
-                            type="button"
-                            onClick={onClose}
-                            className="px-4 py-2 text-sm text-gray-600 dark:text-gray-400 hover:text-gray-900 rounded-xl"
-                        >
-                            Close
-                        </button>
-                        {missingCount > 0 && (
-                            <button
-                                type="button"
-                                onClick={handleTranslateMissing}
-                                disabled={translating}
-                                className="px-6 py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-sm font-bold flex items-center gap-2 shadow-md transition-all disabled:opacity-50"
-                            >
-                                {translating ? <Loader2 size={16} className="animate-spin" /> : <Play size={16} />}
-                                <span>Translate Missing Gaps</span>
-                            </button>
-                        )}
-                    </div>
-                </motion.div>
-            </div>
-        </AnimatePresence>
+                    )}
+                </div>
+            ) : (
+                <p className="text-sm text-gray-500 dark:text-gray-400">The check did not complete.</p>
+            )}
+        </Modal>
     );
 };
 
