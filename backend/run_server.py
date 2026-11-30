@@ -1,6 +1,6 @@
 """Production entry point for Omnisub (24/7 server use).
 
-    python backend/run_server.py [--host 0.0.0.0] [--port 8000] [--data-dir D:/Omnisub/data] [--check]
+    python backend/run_server.py [--host 0.0.0.0] [--port 2945] [--data-dir D:/Omnisub/data] [--check]
 
 * one uvicorn worker, no reload, graceful shutdown;
 * console + rotating file log (<data dir>/logs/omnisub.log, 10 MB x 5);
@@ -22,7 +22,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 BACKEND_DIR = Path(__file__).resolve().parent
-DEFAULT_PORT = 8000
+DEFAULT_PORT = 2945
 LOCK_NAME = "omnisub_server.lock"
 LEGACY_LOCK_NAME = "ombisub_server.lock"   # before the rename; still honoured
 LOG_FORMAT = "%(asctime)s - %(name)s - %(levelname)s - %(message)s"
@@ -87,7 +87,9 @@ def acquire_lock(data_dir: Path, port: int):
                 pid = int(info.get("pid") or 0)
             except (TypeError, ValueError):
                 pid = 0
-            if pid and _pid_alive(pid):
+            # A lock naming this very process is left from an earlier run that was killed: in a container the
+            # next start often gets the same PID back, and it must not take itself for a second server.
+            if pid and pid != os.getpid() and _pid_alive(pid):
                 return None, (f"Another Omnisub server (PID {pid}, port {info.get('port', '?')}, started "
                               f"{info.get('started', '?')}) is already running for the data folder {data_dir}. "
                               f"Stop it first (or use a different --data-dir).")

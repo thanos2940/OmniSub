@@ -91,3 +91,31 @@ describe('UpdatesPanel and a waiting update', () => {
         expect(screen.getByText(/uncommitted changes/)).toBeInTheDocument();
     });
 });
+
+describe('UpdatesPanel in Docker', () => {
+    const docker = (over = {}) => status({
+        install_kind: 'docker', channel: 'releases', version: '1.0.0', image: 'ghcr.io/thanos2940/omnisub', image_tag: 'latest',
+        update_commands: ['docker compose pull', 'docker compose up -d'], behind: 1, commits: [],
+        latest_release: { tag_name: 'v1.1.0', name: 'Omnisub 1.1.0', published_at: '2026-12-01T10:00:00Z' },
+        release_status: 'new_release_available', ...over,
+    });
+
+    it('says to pull the new image and offers no in-place install', async () => {
+        api.getUpdateStatus.mockResolvedValue({ data: docker() });
+        render(<UpdatesPanel />);
+        expect(await screen.findByText('Omnisub v1.1.0 is out')).toBeInTheDocument();
+        expect(screen.getByText('docker compose pull')).toBeInTheDocument();
+        expect(screen.getByText('docker compose up -d')).toBeInTheDocument();
+        expect(screen.getByText('ghcr.io/thanos2940/omnisub:latest')).toBeInTheDocument();
+        expect(screen.getByText('v1.0.0')).toBeInTheDocument();
+        expect(screen.queryByRole('button', { name: /Install and restart/ })).not.toBeInTheDocument();
+        expect(screen.queryByLabelText('Update channel')).not.toBeInTheDocument();
+    });
+
+    it('is quiet when the image is the newest', async () => {
+        api.getUpdateStatus.mockResolvedValue({ data: docker({ update_available: false, release_status: 'up_to_date', latest_release: { tag_name: 'v1.0.0' } }) });
+        render(<UpdatesPanel />);
+        expect(await screen.findByText('Up to date')).toBeInTheDocument();
+        expect(screen.queryByText('docker compose pull')).not.toBeInTheDocument();
+    });
+});

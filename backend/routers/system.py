@@ -15,8 +15,10 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
 from services import system_info
-from services.update_service import UPDATE_CHANNELS, update_service
+from services.update_service import (DOCKER_UPDATE_COMMANDS, UPDATE_CHANNELS, docker_image, install_kind,
+                                     update_service)
 from utils import storage
+from version import __version__
 
 logger = logging.getLogger("omnisub.routers.system")
 
@@ -38,6 +40,7 @@ def _update_payload(status: dict) -> dict:
     """The update status the UI renders: the check result plus the installed version, release notes
     (the commit subjects on the main channel) and the update settings."""
     config = storage.load_global_config()
+    kind = install_kind()
     installed = update_service.get_installed_release()
     latest_rel = status.get("latest_release") or {}
     commits = status.get("commits") or []
@@ -59,6 +62,13 @@ def _update_payload(status: dict) -> dict:
         # the last one ended when it did not restart the server.
         "pending_update": update_service.pending_update_info(),
         "last_deferred_update": update_service.last_deferred_update(),
+        # How this copy is updated: "docker" (pull the new image), "git" (installed in place) or "folder".
+        "install_kind": kind,
+        "version": __version__,
+        "repo": update_service.github_repo,
+        "image": f"ghcr.io/{update_service.github_repo.split('/')[0].lower()}/omnisub",
+        "image_tag": docker_image()["tag"] if kind == "docker" else None,
+        "update_commands": DOCKER_UPDATE_COMMANDS if kind == "docker" else [],
     }
 
 
@@ -104,7 +114,7 @@ async def apply_update_now(payload: Optional[ApplyUpdateRequest] = None):
             "pending_update": answer["pending_update"],
         })
     if not result.get("success") and result.get("status") in ("local_changes", "local_commits", "wrong_branch",
-                                                               "already_updating"):
+                                                               "already_updating", "docker", "not_git"):
         raise HTTPException(status_code=409, detail=result.get("message"))
     if not result.get("success"):
         raise HTTPException(

@@ -1,9 +1,9 @@
 import { useState, useEffect, useCallback, useRef } from 'react';
-import { AlertTriangle, ArrowDownCircle, CheckCircle2, Clock, ExternalLink, GitCommit, Info, RefreshCw } from 'lucide-react';
+import { AlertTriangle, ArrowDownCircle, CheckCircle2, Clock, Container, ExternalLink, GitCommit, Info, RefreshCw } from 'lucide-react';
 import { api } from '../../api';
 import { useToast } from '../../context/ToastContext';
 import { usePoll } from '../../hooks/usePoll';
-import { Button, Card, ConfirmDialog, Field, INPUT, Notice, Spinner, StatusChip, Toggle } from '../ui';
+import { Button, Card, ConfirmDialog, CopyText, Field, INPUT, Notice, Spinner, StatusChip, Toggle } from '../ui';
 import { waitForServer } from './waitForServer';
 
 const CHANNELS = [
@@ -171,9 +171,16 @@ export default function UpdatesPanel() {
     if (!update) return <Card><p className="text-sm text-gray-600 dark:text-gray-300">Could not read the update status. Try again in a moment.</p></Card>;
 
     const isMain = update.channel === 'main';
+    // Docker: the image is replaced (docker compose pull), nothing is installed in place. A copy without git
+    // history can only be told that a new release is out.
+    const isDocker = update.install_kind === 'docker';
+    const canInstall = !isDocker && update.install_kind !== 'folder';
+    const repo = update.repo || 'thanos2940/OmniSub';
     const latestRelease = update.latest_release;
     const commits = update.commits || [];
-    const installed = update.installed_release?.tag_name || update.tag_name || update.current_commit;
+    const installed = isDocker
+        ? `v${update.version}`
+        : (update.installed_release?.tag_name || update.tag_name || update.current_commit);
     const notChecked = update.checked === false;
     const noReleases = update.release_status === 'no_releases_published' && !isMain;
     const lastDeferred = !pending && update.last_deferred_update && !QUIET_ENDINGS.includes(update.last_deferred_update.status)
@@ -193,13 +200,15 @@ export default function UpdatesPanel() {
     return (
         <div className="space-y-5">
             <Card
-                title={isMain ? 'Following the main branch' : 'Following GitHub releases'}
-                subtitle="thanos2940/Omnisub---Google-Seminar-Capstone-Project"
+                title={isDocker
+                    ? (isMain ? 'Docker image: every change on main' : 'Docker image: releases')
+                    : (isMain ? 'Following the main branch' : 'Following GitHub releases')}
+                subtitle={isDocker ? `${update.image}:${update.image_tag}` : repo}
                 actions={(
                     <>
                         {chip}
                         <Button size="sm" icon={RefreshCw} loading={checking} disabled={applying} onClick={() => load(true)}>Check now</Button>
-                        {update.update_available && (
+                        {canInstall && update.update_available && (
                             <Button size="sm" variant="primary" icon={ArrowDownCircle} loading={applying} onClick={() => setConfirmApply(true)}>Install and restart</Button>
                         )}
                     </>
@@ -212,6 +221,22 @@ export default function UpdatesPanel() {
                     </Fact>
                     <Fact label="Last checked">{update.last_checked || (notChecked ? 'never' : 'just now')}</Fact>
                 </dl>
+                {isDocker && update.update_available && (
+                    <Notice className="mt-4" tone="warning" icon={Container}
+                        title={isMain ? 'A newer image is on main' : `Omnisub ${latestRelease?.tag_name || ''} is out`}>
+                        <p>Update the container from the folder of your docker-compose.yml. Settings, projects and translations in /config are kept.</p>
+                        <div className="mt-2 space-y-1.5">
+                            {(update.update_commands || []).map(cmd => <CopyText key={cmd} text={cmd} label="the command" />)}
+                        </div>
+                    </Notice>
+                )}
+                {update.install_kind === 'folder' && update.update_available && (
+                    <Notice className="mt-4" tone="warning" icon={ArrowDownCircle} title="This copy cannot update itself">
+                        It was not installed from git. Download the new release from{' '}
+                        <a href={`https://github.com/${repo}/releases`} target="_blank" rel="noreferrer" className="font-medium underline">GitHub</a>,
+                        or reinstall with the Windows installer or Docker.
+                    </Notice>
+                )}
                 {pending && (
                     <Notice
                         className="mt-4"
@@ -267,6 +292,15 @@ export default function UpdatesPanel() {
                 </Card>
             )}
 
+            {isDocker ? (
+                <Card title="Automatic updates">
+                    <p className="text-sm text-gray-600 dark:text-gray-300">
+                        In Docker the container is replaced, not updated in place: Omnisub checks GitHub and tells you here when
+                        a newer image is out. To follow every change instead of releases, use the image tag <code className="font-mono text-xs">main</code> in
+                        your docker-compose.yml. A tool such as Watchtower can pull new images for you.
+                    </p>
+                </Card>
+            ) : (
             <Card title="Automatic updates" subtitle="Omnisub checks GitHub in the background. With this on, an update it finds (or a GitHub push announces) is installed at the first moment nothing is in progress; if work keeps it busy for 10 minutes, no new work starts until the work in hand is finished and the update is in.">
                 <div className="space-y-4">
                     <Toggle
@@ -289,6 +323,7 @@ export default function UpdatesPanel() {
                     </div>
                 </div>
             </Card>
+            )}
 
             <ConfirmDialog
                 open={confirmApply}

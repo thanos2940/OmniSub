@@ -24,6 +24,7 @@ from utils.rate_limiter import per_model_rate_limiter
 from utils.auth import generate_api_key, generate_webhook_secret
 from utils.spa import install_spa
 from utils.url_base import UrlBaseMiddleware, safe_url_base
+from version import __version__
 from routers.settings import has_api_key, validate_api_key
 
 from routers import (
@@ -461,7 +462,7 @@ async def lifespan(app: FastAPI):
         pass
 
 
-app = FastAPI(title="Omnisub API", version="5.0", lifespan=lifespan)
+app = FastAPI(title="Omnisub API", version=__version__, lifespan=lifespan)
 
 # CORS: the built web app is served by this process (same origin), so it needs no CORS at all. Other
 # origins get in only when listed in ``cors_allow_origins``; without that setting only the Vite dev server
@@ -585,7 +586,7 @@ async def health_check():
     return {
         "status": "healthy",
         "service": "Omnisub API",
-        "version": "5.0",
+        "version": __version__,
         "adk_enabled": True,
         "api_key_configured": has_api_key()
     }
@@ -658,4 +659,4 @@ if __name__ == "__main__":
     conf = storage.load_global_config()
     per_model_rate_limiter.load_config_and_state()
     
-    uvicorn.run(app, host="0.0.0.0", port=8000)
+    uvicorn.run(app, host="0.0.0.0", port=int(os.environ.get("PORT") or 2945))

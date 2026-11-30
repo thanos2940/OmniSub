@@ -97,7 +97,7 @@ def test_fetch_latest_github_release_success(monkeypatch):
         "name": "Release v3.0.0 - Major Overhaul",
         "body": "### Changes\n- Add Bazarr priority support\n- Tray helper",
         "published_at": "2026-10-18T12:00:00Z",
-        "html_url": "https://github.com/thanos2940/Omnisub---Google-Seminar-Capstone-Project/releases/tag/v3.0.0",
+        "html_url": "https://github.com/thanos2940/OmniSub/releases/tag/v3.0.0",
         "prerelease": False,
         "draft": False,
         "assets": [{"name": "static.zip", "browser_download_url": "https://example.com/static.zip"}],

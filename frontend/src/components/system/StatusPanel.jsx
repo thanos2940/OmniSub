@@ -164,7 +164,7 @@ export default function StatusPanel() {
             >
                 <dl className="divide-y divide-gray-100 dark:divide-gray-750">
                     <Row label="Version" hint={status.commit_message}>
-                        {status.app_version ? `${status.app_version} · ` : ''}
+                        {status.app_version ? `v${status.app_version} · ` : ''}
                         <span className="font-mono">{status.commit_short || 'unknown commit'}</span>
                         {status.branch && <span className="text-gray-500 dark:text-gray-400"> on {status.branch}</span>}
                     </Row>

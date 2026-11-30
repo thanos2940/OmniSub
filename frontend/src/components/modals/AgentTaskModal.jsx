@@ -1,26 +1,6 @@
 import { useEffect, useState } from 'react';
-import { Bot, Check, CheckCircle2, Copy, FileText, Folder, Sparkles, Terminal } from 'lucide-react';
-import { Button, Modal, Notice, StatusChip } from '../ui';
-
-// A line to copy: a path or a command, with its own copy button.
-function CopyLine({ text, label }) {
-    const [copied, setCopied] = useState(false);
-    const copy = () => {
-        if (!text) return;
-        navigator.clipboard?.writeText(text);
-        setCopied(true);
-        setTimeout(() => setCopied(false), 2000);
-    };
-    return (
-        <div className="flex items-center gap-2 rounded-lg border border-gray-200 bg-gray-50 px-3 py-2 dark:border-gray-700 dark:bg-gray-900">
-            <code className="min-w-0 flex-1 truncate font-mono text-xs text-gray-800 dark:text-gray-200" title={text}>{text}</code>
-            <button type="button" onClick={copy} aria-label={copied ? 'Copied' : `Copy ${label}`} title={copied ? 'Copied' : `Copy ${label}`}
-                className="shrink-0 rounded p-1 text-gray-400 hover:bg-gray-200 hover:text-gray-700 focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 dark:hover:bg-gray-800 dark:hover:text-gray-200">
-                {copied ? <Check size={14} aria-hidden="true" /> : <Copy size={14} aria-hidden="true" />}
-            </button>
-        </div>
-    );
-}
+import { Bot, CheckCircle2, FileText, Folder, Sparkles, Terminal } from 'lucide-react';
+import { Button, CopyText, Modal, Notice, StatusChip } from '../ui';
 
 // An episode (or a batch) claimed for an AI agent working in its own chat (Claude Code, Antigravity): where its
 // workspace is, and how the agent takes it from there. Shows when the agent has submitted the translation.
@@ -81,7 +61,7 @@ export default function AgentTaskModal({ agentModalData, onClose }) {
                 {data.workspace_dir && (
                     <div className="space-y-2">
                         <div className="flex items-center gap-1.5 text-xs font-medium text-gray-500 dark:text-gray-400"><Folder size={14} aria-hidden="true" /> Workspace</div>
-                        <CopyLine text={data.workspace_dir} label="the workspace path" />
+                        <CopyText text={data.workspace_dir} label="the workspace path" />
                         <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
                             {[
                                 ['BRIEF.md', 'Context, glossary and style rules'],
@@ -113,14 +93,14 @@ export default function AgentTaskModal({ agentModalData, onClose }) {
                         <div className="space-y-1.5">
                             <div className="flex items-center gap-1.5 font-medium text-gray-900 dark:text-white"><Sparkles size={15} className="text-indigo-500" aria-hidden="true" /> In the agent&rsquo;s chat</div>
                             <p className="text-xs text-gray-500 dark:text-gray-400">Open the Omnisub folder in Claude Code or Antigravity and send:</p>
-                            <CopyLine text={chatPrompt} label="the chat command" />
+                            <CopyText text={chatPrompt} label="the chat command" />
                         </div>
                         <div className="space-y-1.5">
                             <div className="flex items-center gap-1.5 font-medium text-gray-900 dark:text-white"><Terminal size={15} className="text-indigo-500" aria-hidden="true" /> In a terminal</div>
                             <p className="text-xs text-gray-500 dark:text-gray-400">
                                 {isBatch ? 'Or claim the next episode yourself, from the Omnisub folder:' : 'When translation.txt is done, submit it from the Omnisub folder:'}
                             </p>
-                            <CopyLine text={cliCommand} label="the command" />
+                            <CopyText text={cliCommand} label="the command" />
                         </div>
                     </div>
                 )}

@@ -18,6 +18,8 @@ Features:
 - Automatically updates Python dependencies (pip install) and frontend static
   assets (static.zip or npm build) on release diffs.
 - Supports detached restart helper and tray supervisor code 42 exit.
+- In Docker (the image sets ``OMNISUB_DOCKER=1``) nothing is installed in place: the check compares the image's
+  version (or, for the ``main`` image, its commit) with GitHub and says to pull the new image.
 """
 
 import os
@@ -40,6 +42,7 @@ from urllib.error import URLError, HTTPError
 from utils import storage
 from utils.paths import DATA_DIR
 from services import work_hold
+from version import __version__, is_newer
 
 logger = logging.getLogger("omnisub.update_service")
 
@@ -52,7 +55,7 @@ PYTHON_EXE = ROOT_DIR / ".venv" / "Scripts" / "python.exe"
 if not PYTHON_EXE.is_file():
     PYTHON_EXE = Path(sys.executable)
 
-GITHUB_REPO = "thanos2940/Omnisub---Google-Seminar-Capstone-Project"
+GITHUB_REPO = "thanos2940/OmniSub"
 DEFAULT_BRANCH = "main"
 CHANNEL_MAIN = "main"
 CHANNEL_RELEASES = "releases"
@@ -79,6 +82,30 @@ HOLD_MESSAGE = ("An update is waiting to be installed: the work in hand is finis
                 "after Omnisub restarts on the new version.")
 INSTALL_MESSAGE = "Installing an update: new work starts after Omnisub restarts on the new version."
 BUSY_SHOWN = 3                   # in-progress items named in a message; the rest are counted
+
+
+DOCKER_UPDATE_COMMANDS = ["docker compose pull", "docker compose up -d"]
+DOCKER_UPDATE_MESSAGE = ("Omnisub runs in Docker, so it is updated by pulling the new image: run "
+                         "`docker compose pull`, then `docker compose up -d`, in the folder of your docker-compose.yml. "
+                         "Settings, projects and translations in /config are kept.")
+
+
+def install_kind() -> str:
+    """How this copy runs: ``docker`` (the image sets OMNISUB_DOCKER=1; updated by pulling a new image), ``git``
+    (a clone: the updater installs updates itself) or ``folder`` (files without git history: updates are
+    only reported)."""
+    if (env("DOCKER") or "").strip().lower() in ("1", "true", "yes"):
+        return "docker"
+    return "git" if (ROOT_DIR / ".git").exists() else "folder"
+
+
+def docker_image() -> Dict[str, str]:
+    """What the running image was built from (build arguments the Dockerfile bakes in): its tag (``latest``
+    follows releases, ``main`` every change, ``local`` a build of your own) and the commit."""
+    return {
+        "tag": (env("IMAGE_TAG") or "").strip() or "local",
+        "commit": (env("COMMIT") or "").strip(),
+    }
 
 
 def _iso(ts: Optional[float]) -> Optional[str]:
@@ -141,6 +168,11 @@ class UpdateService:
         ``update_channel`` setting; ``auto`` means releases once the repository has release tags."""
         if release_only is not None:
             return CHANNEL_RELEASES if release_only else CHANNEL_MAIN
+        kind = install_kind()
+        if kind == "docker":   # the image tag decides: `main` follows every change, the rest releases
+            return CHANNEL_MAIN if docker_image()["tag"] == "main" else CHANNEL_RELEASES
+        if kind == "folder":   # without git history only releases can be compared
+            return CHANNEL_RELEASES
         configured = str(storage.load_global_config().get("update_channel") or "auto").strip().lower()
         if configured in (CHANNEL_MAIN, CHANNEL_RELEASES):
             return configured
@@ -151,7 +183,18 @@ class UpdateService:
         return CHANNEL_MAIN
 
     def get_current_version_info(self) -> Dict[str, Any]:
-        """Get current local Git commit information."""
+        """Get current local Git commit information (in Docker: the commit the image was built from)."""
+        if install_kind() == "docker":
+            commit = docker_image()["commit"]
+            return {
+                "is_git": False,
+                "commit_hash": commit or "unknown",
+                "commit_short": commit[:7] if commit else "unknown",
+                "branch": DEFAULT_BRANCH,
+                "message": "",
+                "author": "",
+                "date": "",
+            }
         if not self.is_git_repo():
             return {
                 "is_git": False,
@@ -208,6 +251,8 @@ class UpdateService:
 
     def get_installed_release(self) -> Dict[str, Any]:
         """Get installed release metadata from release_version.json or git tags fallback."""
+        if install_kind() in ("docker", "folder"):   # no git history: the code says which release it is
+            return {"tag_name": f"v{__version__}", "commit_sha": docker_image()["commit"], "installed_at": ""}
         if self.RELEASE_VERSION_FILE.is_file():
             try:
                 data = json.loads(self.RELEASE_VERSION_FILE.read_text(encoding="utf-8"))
@@ -309,6 +354,8 @@ class UpdateService:
             if cached.get("checked") and now - cached.get("checked_at", 0) < CHECK_MAX_AGE_SECONDS:
                 return cached
 
+        if install_kind() in ("docker", "folder"):
+            return await self._check_docker(now)
         local_info = self.get_current_version_info()
         branch = local_info.get("branch") or DEFAULT_BRANCH
         installed_release = self.get_installed_release()
@@ -500,6 +547,89 @@ class UpdateService:
             return status
         return self._remember(status, now)
 
+    def _github_json(self, path: str) -> Any:
+        """GET https://api.github.com/repos/<repo>/<path> (raises on any failure, HTTPError included)."""
+        req = Request(f"https://api.github.com/repos/{self.github_repo}/{path}",
+                      headers={"Accept": "application/vnd.github+json", "User-Agent": "Omnisub-Updater"})
+        with urlopen(req, timeout=10.0) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+
+    async def _check_docker(self, now: float) -> Dict[str, Any]:
+        """The update check of a copy without git history. In Docker, the ``main`` image compares its commit with
+        the newest one on main and every other image its version with the newest GitHub release; a plain folder
+        compares its version with the newest release. Nothing is installed in place."""
+        image = docker_image()
+        local = self.get_current_version_info()
+        channel = self.resolve_channel()
+        status: Dict[str, Any] = {
+            "channel": channel,
+            "behind": 0, "ahead": 0, "commits": [], "changelog": [], "commits_behind": 0,
+            "update_available": False,
+            "release_mode": "commits" if channel == CHANNEL_MAIN else "github_release",
+            "release_status": "up_to_date",
+            "latest_release": None,
+            "installed_release": self.get_installed_release(),
+            "current_commit": local.get("commit_short", ""),
+            "current_commit_full": local.get("commit_hash", ""),
+            "current_message": "", "current_date": "",
+            "latest_commit": local.get("commit_short", ""),
+            "latest_commit_full": local.get("commit_hash", ""),
+            "latest_message": "", "latest_author": "", "latest_date": "",
+            "branch": DEFAULT_BRANCH,
+            "last_checked": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(now)),
+        }
+        try:
+            if channel == CHANNEL_MAIN:
+                data = await asyncio.to_thread(self._github_json, f"commits/{DEFAULT_BRANCH}")
+                sha = str(data.get("sha") or "")
+                commit = data.get("commit") or {}
+                author = commit.get("author") or {}
+                status.update({
+                    "latest_commit": sha[:7], "latest_commit_full": sha,
+                    "latest_message": str(commit.get("message") or "").split("\n")[0],
+                    "latest_author": author.get("name", ""),
+                    "latest_date": str(author.get("date") or "")[:10],
+                })
+                if image["commit"] and sha and sha != image["commit"]:
+                    newest = [{"hash": sha[:7], "message": status["latest_message"],
+                               "author": status["latest_author"], "date": status["latest_date"]}]
+                    status.update({"update_available": True, "behind": 1, "commits_behind": 1,
+                                   "commits": newest, "changelog": newest})
+            else:
+                try:
+                    data = await asyncio.to_thread(self._github_json, "releases/latest")
+                except HTTPError as e:
+                    if e.code != 404:
+                        raise
+                    data = None
+                if not data:
+                    status["release_status"] = "no_releases_published"
+                    status["latest_message"] = "No releases published yet"
+                else:
+                    release = {
+                        "tag_name": data.get("tag_name"),
+                        "name": data.get("name") or data.get("tag_name"),
+                        "body": data.get("body") or "",
+                        "published_at": data.get("published_at"),
+                        "html_url": data.get("html_url"),
+                        "prerelease": bool(data.get("prerelease")),
+                        "draft": bool(data.get("draft")),
+                        "assets": [],
+                        "target_commitish": data.get("target_commitish") or "",
+                    }
+                    status["latest_release"] = release
+                    status["latest_message"] = release["name"] or ""
+                    status["latest_date"] = str(release["published_at"] or "")[:10]
+                    if is_newer(release["tag_name"] or "", __version__):
+                        status.update({"update_available": True, "behind": 1, "commits_behind": 1,
+                                       "release_status": "new_release_available"})
+        except Exception as e:
+            logger.warning(f"Docker update check failed: {e}")
+            status["checked"] = False
+            status["error"] = "Could not reach GitHub to check for updates."
+            return status
+        return self._remember(status, now)
+
     # ------------------------------------------------------------------ cached check result
 
     def _remember(self, status: Dict[str, Any], now: float) -> Dict[str, Any]:
@@ -644,6 +774,8 @@ class UpdateService:
         HOLD_MAX_SECONDS without the work in hand ending is lifted, and the update then waits for a natural gap.
         Nothing in progress is cut off. ``automatic`` requests (a push, a scheduled check) are dropped when
         automatic updates are switched off while they wait. Call on the event loop."""
+        if install_kind() == "docker":   # nothing to install in place: say how the container is updated
+            return {"status": "docker", "busy": [], "message": DOCKER_UPDATE_MESSAGE, "pending_update": None}
         now = time.time()
         p = self._pending
         if p is None:
@@ -880,6 +1012,8 @@ class UpdateService:
                 work_hold.release(token)
 
     async def _install(self, force: bool, target_tag: Optional[str]) -> Dict[str, Any]:
+        if install_kind() == "docker":   # the image is replaced, not the files in it
+            return {"success": False, "status": "docker", "message": DOCKER_UPDATE_MESSAGE}
         # Guard: In-flight job check
         if not force and self.has_active_jobs():
             busy = self.busy_reasons()
@@ -1173,8 +1307,9 @@ class UpdateService:
     def trigger_restart(self, delay_seconds: float = 1.0) -> bool:
         """Spawn detached restart helper script or exit with code 42 under tray supervisor. True when the exit
         is scheduled, False when nothing will restart the server."""
-        if env("SUPERVISOR") == "tray":
-            logger.info("Running under the tray supervisor; exiting with code 42 for automatic respawn.")
+        if env("SUPERVISOR") in ("tray", "docker"):
+            logger.info("Running under a supervisor (tray or the Docker entrypoint); exiting with code 42 for "
+                        "automatic respawn.")
             threading.Timer(0.5, lambda: os._exit(42)).start()
             return True
 
@@ -1190,7 +1325,7 @@ class UpdateService:
             "--pid", str(parent_pid),
             "--backend-dir", str(BACKEND_DIR),
             "--python-exe", str(PYTHON_EXE),
-            "--port", env("PORT") or "8000",
+            "--port", env("PORT") or "2945",
             "--service-name", "Omnisub",
         ]
 

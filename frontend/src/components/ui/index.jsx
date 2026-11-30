@@ -3,7 +3,7 @@
 import { forwardRef, useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { Link } from 'react-router-dom';
-import { ChevronRight, Loader2, MoreHorizontal, X } from 'lucide-react';
+import { Check, ChevronRight, Copy, Loader2, MoreHorizontal, X } from 'lucide-react';
 
 const cx = (...parts) => parts.filter(Boolean).join(' ');
 
@@ -485,6 +485,26 @@ export function Notice({ tone = 'info', icon: Icon, title, children, actions, cl
 }
 
 // ------------------------------------------------------------------ feedback
+
+// A line to copy (a path or a command) with its own copy button.
+export function CopyText({ text, label = 'this', className }) {
+    const [copied, setCopied] = useState(false);
+    const copy = () => {
+        if (!text) return;
+        navigator.clipboard?.writeText(text);
+        setCopied(true);
+        setTimeout(() => setCopied(false), 2000);
+    };
+    return (
+        <div className={cx('flex items-center gap-2 rounded-lg border border-gray-200 bg-gray-50 px-3 py-2 dark:border-gray-700 dark:bg-gray-900', className)}>
+            <code className="min-w-0 flex-1 truncate font-mono text-xs text-gray-800 dark:text-gray-200" title={text}>{text}</code>
+            <button type="button" onClick={copy} aria-label={copied ? 'Copied' : `Copy ${label}`} title={copied ? 'Copied' : `Copy ${label}`}
+                className="shrink-0 rounded p-1 text-gray-400 hover:bg-gray-200 hover:text-gray-700 focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 dark:hover:bg-gray-800 dark:hover:text-gray-200">
+                {copied ? <Check size={14} aria-hidden="true" /> : <Copy size={14} aria-hidden="true" />}
+            </button>
+        </div>
+    );
+}
 
 export function Spinner({ label, className }) {
     return (
