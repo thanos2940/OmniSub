@@ -1,8 +1,0 @@
-{
-    "min_instances": 0,
-    "max_instances": 3,
-    "resource_limits": {
-        "cpu": "2",
-        "memory": "4Gi"
-    }
-}

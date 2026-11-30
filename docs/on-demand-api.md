@@ -1,8 +1,9 @@
-# MorpiceHub × Omnisub: requesting subtitles
+# Requesting subtitles over the API
 
-This is the integration contract between **MorpiceHub** (the Plex front-end) and **Omnisub** (the subtitle
-translator). It is written for whoever adds the feature to MorpiceHub: everything needed is here, and every
-response shape below was produced by Omnisub's own code.
+This is the contract for a front-end that asks Omnisub for subtitles of specific titles. It was written for
+**MorpiceHub**, a Plex front-end, and every example below uses it, but any tool that speaks HTTP can do the same:
+everything needed is here, and every response shape below was produced by Omnisub's own code. Requests carry the
+API key from Settings › Security in the `X-Api-Key` header.
 
 **What the feature does.** A MorpiceHub user looks at a movie or an episode in Plex and sees whether Greek
 subtitles exist. If they don't, the user asks for them, MorpiceHub passes the request to Omnisub, and shows

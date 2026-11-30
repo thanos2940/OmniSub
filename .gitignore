@@ -4,28 +4,25 @@ Thumbs.db
 desktop.ini
 ehthumbs.db
 
-# Environment Variables
+# Environment variables (secrets)
 .env
 .env.*
 !.env.example
 
 # Python
 __pycache__/
-*.pyc
-*.pyo
-*.pyd
+*.py[cod]
 .Python
 env/
 venv/
 .venv/
 pip-log.txt
-pip-delete-this-directory.txt
 .pytest_cache/
 .coverage
 htmlcov/
 *.egg-info/
 
-# Node.js / Frontend
+# Node.js / the web interface
 node_modules/
 npm-debug.log*
 yarn-error.log
@@ -33,80 +30,65 @@ yarn-debug.log*
 .pnpm-debug.log*
 frontend/dist/
 frontend/build/
-frontend/.env
-frontend/.env.local
-frontend/.env.development.local
-frontend/.env.test.local
-frontend/.env.production.local
 
-# Backend Specific
-backend/omnisub_sessions.db
+# Data folders. A run from source keeps its data in backend/ unless OMNISUB_DATA_DIR says otherwise;
+# docker-compose keeps it in ./config.
+/config/
+/data/
+config.json
+!backend/config.example.json
 backend/projects/
 backend/translation_memory/
-backend/test.srt
-backend/test_greek_save.py
+backend/translation_memory.pre_import.bak/
+backend/cache/
+backend/agent_tasks/
+backend/test_output/
+backend/test_data/
 *.db
 *.db-shm
 *.db-wal
 *.sqlite3
-# Runtime state (regenerated at startup; never tracked)
+# Runtime state written next to the data (regenerated at startup; never tracked)
 backend/rate_limiter_state.json
 backend/agent_runner.json
 backend/agent_runner.pid
 backend/agent_runner.tmp
 backend/library_audit.json
-backend/cache/
-backend/agent_tasks/
 backend/release_version.json
+backend/update_check.json
 # Single-instance locks of the server and the tray supervisor (a stale one must not dirty the tree:
 # the in-app updater refuses to update a dirty checkout).
 backend/*.lock
+backend/*.lock.json
 # Migration import staging and the snapshots it takes of what it replaces.
 backend/.migration_import_*/
 backend/*.pre_import.bak
-backend/translation_memory.pre_import.bak/
-# The UI build is swapped in next to backend/static by install.ps1 and the updater.
+# The web interface build that install.ps1, the updater and the Docker image put next to the server.
+backend/static/
 backend/static.new/
 backend/static.old/
-test_greek.json
-config.json
-!backend/config.example.json
-
-# Scratch/manual-test output (not part of the test suite — see backend/pytest.ini)
-backend/test_output/
-
-# Built frontend copied in by the Docker frontend-builder stage — never tracked.
-backend/static/
-backend/test_data/
-
-# Electron App
-electron-app/node_modules/
-electron-app/dist/
-*.exe
-*.dmg
-*.AppImage
 
 # Docker
-*.tar.gz
 docker-compose.override.yml
+
+# Tools and archives dropped into the folder (ffmpeg.exe, SubtitleEdit, downloads)
+*.exe
+*.zip
+*.tar.gz
 
 # Logs
 *.log
 logs/
 
-# IDEs & editors
+# Editors
 .vscode/
 .idea/
 *.swp
 *.swo
-
-# Local workspace / editor project files
 *.code-workspace
 *.code-workspace.bak
 
-# ─────────────────────────────────────────────
-# AI / Agent tooling & Conductor (local only — never commit)
-# ─────────────────────────────────────────────
+# AI assistants and agent tooling: local only
 .claude/
 .agent/
 .agents/
@@ -116,35 +98,19 @@ logs/
 .cursor/
 .cursorrules
 .aider*
-.aider.tags.cache.v3/
 .copilot/
+CLAUDE.md
+AGENTS.md
+GEMINI.md
 skills/
 *.skill
 graphify-out/
 agents/
 conductor/
 
-# Markdown files (ignore all except READMEs)
-*.md
-!README.md
-**/*.md
-!**/README.md
-
-# Generated / draft docs (not ready for public)
-docs/
-
-# Secrets & certificates
+# Secrets and certificates
 *.pem
 *.key
 *.p12
 *.pfx
 secrets/
-# Runtime lock files
-backend/*.lock
-
-# updater check cache (DATA_DIR)
-backend/update_check.json
-backend/omnisub_instance.lock
-backend/omnisub_instance.lock.json
-backend/ombisub_instance.lock
-backend/ombisub_instance.lock.json
