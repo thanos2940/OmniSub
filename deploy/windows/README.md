@@ -42,13 +42,13 @@ stayed up for a minute. Each respawn, with the exit code, is in `logs\tray_app.l
 
 ## Update
 
-* **In the app:** Settings > Updates & System > *Check for updates* > *Install & Restart*. The default
-  channel follows `origin/main` (every pushed commit is an update, the commit subjects are the release notes);
-  set the channel to *GitHub Releases* once you publish releases. *Automatically install updates when idle*
-  does the same on a timer. The updater refuses when translations are running, the checkout has uncommitted
-  changes, or it has commits that are not on `origin/main`. It reinstalls the locked Python packages when
-  `backend\requirements*` changed, rebuilds the UI when `frontend\` changed (needs `npm`; the old UI stays until
-  the new one is ready) and restarts the server.
+* **In the app:** System › Updates › *Check now* › *Install and restart*. The channel *Automatic* follows GitHub
+  releases (and `origin/main` before the first release); *main branch* follows every pushed commit, with the
+  commit subjects as the release notes. *Install updates when idle* does the same on a timer. An update never
+  cuts off a translation: while one runs, no new work starts and the update goes in once it is finished. The
+  updater refuses when the checkout has uncommitted changes or commits that are not on GitHub. It reinstalls the
+  locked Python packages when `backend\requirements*` changed, puts in the new web interface (the release's
+  `static.zip`, or a build with `npm`; the old one stays until the new one is ready) and restarts the server.
 * **From the server:** double-click **`deploy\windows\update.cmd`**: stops the task, `git pull --ff-only`,
   `pip install -r backend\requirements.lock.txt`, rebuilds the UI if needed, starts the task. Your data is not
   touched.
@@ -80,8 +80,8 @@ Log files live in `<data folder>\logs` (`backend\logs` unless you used `-DataDir
 
 ## Behind Caddy (reverse proxy)
 
-Omnisub speaks plain HTTP on its port; let Caddy add HTTPS. **Turn on Omnisub's own login (Settings >
-Security) before you expose it to the internet.**
+Omnisub speaks plain HTTP on its port; let Caddy add HTTPS. Omnisub always asks for its own login; use a strong
+password (Settings › Security) before you expose it to the internet.
 
 **Own (sub)domain** - nothing to configure in Omnisub:
 
@@ -91,8 +91,8 @@ omnisub.example.com {
 }
 ```
 
-**Under a path** - set *Settings > Updates & System > Reverse proxy > URL base* to `/omnisub` (setting
-`url_base`) and restart Omnisub. Both forms work, with the prefix stripped or kept:
+**Under a path** - set *Settings › General › Network › URL base* to `/omnisub` (setting `url_base`) and
+restart Omnisub. Both forms work, with the prefix stripped or kept:
 
 ```caddyfile
 example.com {

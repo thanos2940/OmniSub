@@ -1,0 +1,51 @@
+name: Bug report
+description: Something does not work as it should.
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you did, what you expected, and what happened instead.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: How to make it happen again
+      placeholder: |
+        1. Open a show
+        2. Press Translate on an episode
+        3. ...
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: System › Updates shows it.
+      placeholder: v1.0.0
+    validations:
+      required: true
+  - type: dropdown
+    id: install
+    attributes:
+      label: How Omnisub runs
+      options:
+        - Docker
+        - Windows service (deploy/windows)
+        - From source
+    validations:
+      required: true
+  - type: dropdown
+    id: engine
+    attributes:
+      label: Who translates
+      options:
+        - Gemini API
+        - Agent CLI (agy, Claude Code, Gemini CLI)
+        - Not about translation
+  - type: textarea
+    id: logs
+    attributes:
+      label: Log
+      description: System › Logs › Download, or the lines around the error. Remove anything private first.
+      render: text
