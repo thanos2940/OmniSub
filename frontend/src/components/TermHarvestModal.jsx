@@ -225,14 +225,14 @@ const TermHarvestModal = ({
                                 </div>
                                 <h4 className="font-bold text-gray-800 dark:text-gray-200 text-sm">Looking for names and terms…</h4>
                                 <p className="text-xs text-gray-400 max-w-sm mt-1">
-                                    Reading the dialogue for recurring names of people, places and groups, and the show's own terms.
+                                    Reading the dialogue for recurring names of people, places and groups, and the show&apos;s own terms.
                                 </p>
                             </div>
                         ) : filteredTerms.length === 0 ? (
                             <div className="py-16 text-center text-gray-400">
                                 <BookOpen className="w-10 h-10 mx-auto mb-2 opacity-40" />
-                                <p className="text-sm font-semibold text-gray-500 dark:text-gray-400">No new candidate terms found</p>
-                                <p className="text-xs mt-1">All detected entities are already registered in your glossaries or no unique terminology was found.</p>
+                                <p className="text-sm font-semibold text-gray-500 dark:text-gray-400">No new names or terms</p>
+                                <p className="text-xs mt-1">Everything found is already in the glossary.</p>
                             </div>
                         ) : (
                             filteredTerms.map((item, idx) => {
