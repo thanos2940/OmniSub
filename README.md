@@ -78,7 +78,7 @@ Python 3.11+ and Node.js 18+.
 ```bash
 python -m venv .venv
 source .venv/bin/activate          # Windows: .venv\Scripts\activate
-pip install -r backend/requirements.txt
+pip install -r backend/requirements.lock.txt   # the tested versions (requirements.txt: the newest of each)
 cd backend && python -m uvicorn main:app --host 0.0.0.0 --port 8000
 ```
 
@@ -115,6 +115,7 @@ English source.
 
 ```bash
 cd backend && python -m pytest -q        # ~2000 offline tests: the model and the CLIs are faked
+                                         # (Windows-path tests run on Windows only)
 cd frontend && npm run lint && npm run build && npm test
 ```
 

@@ -22,17 +22,15 @@ RUN apt-get update && \
     apt-get install -y --no-install-recommends ffmpeg && \
     rm -rf /var/lib/apt/lists/*
 
-# Install a CPU-only torch build before requirements.txt pulls in
-# sentence-transformers (which otherwise drags in the full CUDA build —
-# several GB unused in a container with no GPU). pip sees this requirement
-# already satisfied and won't replace it when requirements.txt is installed
-# next, as long as the pinned version here satisfies sentence-transformers'
-# constraint.
+# The exact versions the app is tested with (requirements.lock.txt, as the Windows installer and CI use):
+# the newest of everything (requirements.txt) has broken imports before. torch and torchvision come first,
+# in the same versions, from the CPU-only index: the default one drags in the CUDA build, several GB unused
+# in a container with no GPU. pip then sees them satisfied and leaves them.
 RUN pip install --no-cache-dir --upgrade pip && \
-    pip install --no-cache-dir torch --index-url https://download.pytorch.org/whl/cpu
+    pip install --no-cache-dir torch==2.13.0 torchvision==0.28.0 --index-url https://download.pytorch.org/whl/cpu
 
-COPY backend/requirements.txt ./
-RUN pip install --no-cache-dir -r requirements.txt
+COPY backend/requirements.lock.txt ./
+RUN pip install --no-cache-dir -r requirements.lock.txt
 
 # Copy backend code
 COPY backend/ ./
