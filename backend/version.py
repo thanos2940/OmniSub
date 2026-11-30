@@ -1,7 +1,7 @@
 """Omnisub's version: the release this code belongs to.
 
-Raise it in the commit a release is tagged from: the release workflow refuses a tag ``vX.Y.Z`` that does not
-match ``__version__``, so a release, its Docker image and what the app says about itself always agree.
+A new version pushed to main is released by .github/workflows/release.yml: it tags the commit ``vX.Y.Z`` and
+publishes the release and its Docker images, so a release, its image and what the app says about itself agree.
 """
 import re
 from typing import Tuple

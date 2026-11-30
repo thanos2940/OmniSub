@@ -63,9 +63,11 @@ Routes of the web app: `/` Library · `/activity` · `/review` · `/settings?sec
 
 ## Releases
 
-1. Raise `__version__` in `backend/version.py` and add the release to `CHANGELOG.md`.
-2. Commit, then tag the commit `vX.Y.Z` (the same version) and push the tag.
-3. The workflows publish the GitHub release (with the built web interface) and the Docker images
-   `ghcr.io/thanos2940/omnisub:X.Y.Z` and `:latest`. A tag that does not match `version.py` is refused.
+1. Raise `__version__` in `backend/version.py` and add the release to `CHANGELOG.md` (a `## X.Y.Z` section:
+   it becomes the release notes).
+2. Push to `main`. The Release workflow sees a version that has no tag yet, tags the commit `vX.Y.Z`, publishes
+   the GitHub release with the built web interface, and the Docker images `ghcr.io/thanos2940/omnisub:X.Y.Z`
+   and `:latest` (amd64 and arm64). Pushing a tag `vX.Y.Z` by hand does the same; a tag that does not match
+   `version.py` is refused.
 
 Every push to `main` also publishes `ghcr.io/thanos2940/omnisub:main`.

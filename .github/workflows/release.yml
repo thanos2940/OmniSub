@@ -1,31 +1,60 @@
 name: Release
 
-# A tag vX.Y.Z (matching backend/version.py) publishes a GitHub release with the built web interface
-# (static.zip, which the in-app updater of a Windows or source install downloads instead of building it).
-# The Docker image of the same tag is published by docker.yml.
+# A release happens when backend/version.py gets a new version on main (or when a tag vX.Y.Z is pushed by hand):
+# it tags the commit, publishes the GitHub release with the built web interface (static.zip, which the in-app
+# updater of a Windows or source install downloads instead of building it) and the Docker images
+# ghcr.io/<owner>/omnisub:X.Y.Z, :X.Y, :X and :latest for amd64 and arm64.
 on:
   push:
-    tags:
-      - 'v*'
+    branches: [main]
+    paths:
+      - backend/version.py
+      - .github/workflows/release.yml
+    tags: ['v*']
+  workflow_dispatch:
 
 permissions:
   contents: write
+  packages: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
 
 jobs:
-  release:
+  check:
     runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+      release: ${{ steps.v.outputs.release }}
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-
-      - name: The tag matches backend/version.py
+      - id: v
+        name: Is this a new release?
         run: |
           version=$(python3 -c "import re; print(re.search(r'__version__ = \"([^\"]+)\"', open('backend/version.py').read()).group(1))")
-          if [[ "v$version" != "$GITHUB_REF_NAME" ]]; then
-            echo "::error::The tag $GITHUB_REF_NAME does not match backend/version.py ($version)."
-            exit 1
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            if [[ "$GITHUB_REF_NAME" != "v$version" ]]; then
+              echo "::error::The tag $GITHUB_REF_NAME does not match backend/version.py ($version)."
+              exit 1
+            fi
+            echo "release=true" >> "$GITHUB_OUTPUT"
+          elif git rev-parse -q --verify "refs/tags/v$version" >/dev/null; then
+            echo "v$version is already released."
+            echo "release=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "release=true" >> "$GITHUB_OUTPUT"
           fi
+
+  release:
+    needs: check
+    if: needs.check.outputs.release == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
 
       - uses: actions/setup-node@v4
         with:
@@ -43,19 +72,73 @@ jobs:
         run: cd frontend/dist && zip -qr ../../static.zip .
 
       - name: Release notes
+        env:
+          VERSION: ${{ needs.check.outputs.version }}
         run: |
           image="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/omnisub"
+          python3 - <<'EOF' > release_notes.md
+          import os, re
+          version = os.environ["VERSION"]
+          text = open("CHANGELOG.md", encoding="utf-8").read()
+          m = re.search(rf"^## {re.escape(version)}\b.*?$(.*?)(?=^## |\Z)", text, re.S | re.M)
+          print(m.group(1).strip() if m else "")
+          EOF
           {
+            echo
             echo "## Install or update"
             echo
-            echo "**Docker:** \`docker compose pull && docker compose up -d\` (image \`$image:${GITHUB_REF_NAME#v}\`, also \`:latest\`)."
+            echo "**Docker:** \`docker compose pull && docker compose up -d\` (image \`$image:${VERSION}\`, also \`:latest\`)."
             echo
             echo "**Windows service or source install:** System › Updates › Install and restart, or \`deploy\\windows\\update.cmd\`."
-            echo
-          } > release_notes.md
+          } >> release_notes.md
 
       - uses: softprops/action-gh-release@v2
         with:
-          files: static.zip
+          tag_name: v${{ needs.check.outputs.version }}
+          target_commitish: ${{ github.sha }}
+          name: Omnisub ${{ needs.check.outputs.version }}
           body_path: release_notes.md
-          generate_release_notes: true
+          files: static.zip
+
+  image:
+    needs: check
+    if: needs.check.outputs.release == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - id: cfg
+        run: echo "image=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/omnisub" >> "$GITHUB_OUTPUT"
+
+      - uses: docker/setup-qemu-action@v3
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ steps.cfg.outputs.image }}
+          tags: |
+            type=semver,pattern={{version}},value=v${{ needs.check.outputs.version }}
+            type=semver,pattern={{major}}.{{minor}},value=v${{ needs.check.outputs.version }}
+            type=semver,pattern={{major}},value=v${{ needs.check.outputs.version }}
+            type=raw,value=latest
+
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          build-args: |
+            OMNISUB_COMMIT=${{ github.sha }}
+            OMNISUB_IMAGE_TAG=latest
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
