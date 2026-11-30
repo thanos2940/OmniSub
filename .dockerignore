@@ -1,38 +1,52 @@
-# Python
-__pycache__/
-*.py[cod]
-*$py.class
-*.so
-.Python
+# Only what the image needs goes into the build: the Dockerfile copies frontend/, backend/, scripts/ and
+# docker/entrypoint.sh. Everything below is local state, build output or tooling.
+.git/
+.github/
 .venv/
 venv/
-ENV/
-
-# Node
-node_modules/
-npm-debug.log*
-
-# IDE
+**/node_modules/
+**/__pycache__/
+**/*.py[cod]
+.pytest_cache/
 .vscode/
 .idea/
-*.swp
-*.swo
-
-# OS
-.DS_Store
-Thumbs.db
-
-# Project specific
-backend/projects/
-backend/*.db
-backend/*.db-journal
-.env
 *.log
+logs/
+.env
+.env.*
+!frontend/.env.example
 
-# Git
-.git/
-.gitignore
+# A docker-compose data folder next to this file, and local data of a run from source (backend/ is the
+# default data folder there). None of it may end up in an image.
+config/
+data/
+backend/static/
+backend/static.new/
+backend/static.old/
+backend/projects/
+backend/translation_memory/
+backend/cache/
+backend/logs/
+backend/agent_tasks/
+backend/test_output/
+backend/test_data/
+backend/config.json
+backend/*.db
+backend/*.db-*
+backend/*.lock
+backend/*.lock.json
+backend/*.pre_import.bak
+backend/.migration_import_*/
+backend/release_version.json
+backend/update_check.json
+backend/rate_limiter_state.json
+backend/agent_runner.*
+backend/library_audit.json
+frontend/dist/
 
-# Docs
+# Not needed at run time
+backend/tests/
+backend/eval/
+deploy/
+conductor/
 *.md
-*.pdf

@@ -1,5 +1,8 @@
 name: Release
 
+# A tag vX.Y.Z (matching backend/version.py) publishes a GitHub release with the built web interface
+# (static.zip, which the in-app updater of a Windows or source install downloads instead of building it).
+# The Docker image of the same tag is published by docker.yml.
 on:
   push:
     tags:
@@ -9,42 +12,50 @@ permissions:
   contents: write
 
 jobs:
-  build-and-release:
+  release:
     runs-on: ubuntu-latest
-
     steps:
-      - name: Checkout Code
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
         with:
           fetch-depth: 0
 
-      - name: Set up Node.js
-        uses: actions/setup-node@v4
+      - name: The tag matches backend/version.py
+        run: |
+          version=$(python3 -c "import re; print(re.search(r'__version__ = \"([^\"]+)\"', open('backend/version.py').read()).group(1))")
+          if [[ "v$version" != "$GITHUB_REF_NAME" ]]; then
+            echo "::error::The tag $GITHUB_REF_NAME does not match backend/version.py ($version)."
+            exit 1
+          fi
+
+      - uses: actions/setup-node@v4
         with:
           node-version: 20
-          cache: 'npm'
+          cache: npm
           cache-dependency-path: frontend/package-lock.json
 
-      - name: Install Frontend Dependencies
+      - name: Build the web interface
         working-directory: frontend
-        run: npm ci
-
-      - name: Build Frontend
-        working-directory: frontend
-        run: npm run build
+        run: |
+          npm ci
+          npm run build
 
       - name: Package static.zip
-        run: |
-          cd frontend/dist
-          zip -r ../../static.zip .
-          cd ../..
+        run: cd frontend/dist && zip -qr ../../static.zip .
 
-      - name: Create or Update GitHub Release
-        uses: softprops/action-gh-release@v2
+      - name: Release notes
+        run: |
+          image="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/omnisub"
+          {
+            echo "## Install or update"
+            echo
+            echo "**Docker:** \`docker compose pull && docker compose up -d\` (image \`$image:${GITHUB_REF_NAME#v}\`, also \`:latest\`)."
+            echo
+            echo "**Windows service or source install:** System › Updates › Install and restart, or \`deploy\\windows\\update.cmd\`."
+            echo
+          } > release_notes.md
+
+      - uses: softprops/action-gh-release@v2
         with:
           files: static.zip
+          body_path: release_notes.md
           generate_release_notes: true
-          draft: false
-          prerelease: false
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

@@ -1,27 +1,26 @@
-version: '3.8'
-
+# Omnisub with Docker Compose — https://github.com/thanos2940/OmniSub
+#
+#  1. Change the two media lines below to the folders Sonarr and Radarr use (on Windows, see the README).
+#  2. Set PUID/PGID to the user that owns those folders (`id -u` and `id -g` on Linux) and TZ to your time zone.
+#  3. docker compose up -d   then open http://localhost:2945
+#
+# Update later with: docker compose pull && docker compose up -d   (settings and translations in ./config stay)
 services:
   omnisub:
-    build: .
+    image: ghcr.io/thanos2940/omnisub:latest   # :latest follows releases, :main every change
     container_name: omnisub
-    ports:
-      - "8000:8000"
-    environment:
-      - OMNISUB_DATA_DIR=/config
-      # Optional — the Gemini key can also be set later from the UI/setup wizard.
-      - GOOGLE_API_KEY=${GOOGLE_API_KEY:-}
-    volumes:
-      # All mutable state (config.json, omnisub*.db, projects/, translation_memory/)
-      # lives under one directory so it survives image rebuilds.
-      - ./config:/config
-      # Media library — must match the paths Sonarr/Radarr report in their API/
-      # webhooks (or be remapped via Settings -> Sonarr/Radarr -> path mappings).
-      # Uncomment and point at your actual media root:
-      # - /path/to/your/media:/media
     restart: unless-stopped
-    networks:
-      - omnisub-network
-
-networks:
-  omnisub-network:
-    driver: bridge
+    ports:
+      - "2945:2945"
+    environment:
+      - PUID=1000
+      - PGID=1000
+      - UMASK=002
+      - TZ=Etc/UTC
+    volumes:
+      - ./config:/config
+      - /path/to/tv:/media/tv
+      - /path/to/movies:/media/movies
+    extra_hosts:
+      # Sonarr, Radarr and Plex on this same machine are http://host.docker.internal:<port> from inside Omnisub.
+      - "host.docker.internal:host-gateway"

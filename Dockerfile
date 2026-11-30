@@ -1,61 +1,67 @@
-# Omnisub - Multi-stage Docker Build
-# Stage 1: Build Frontend
-FROM node:20-alpine AS frontend-builder
+# Omnisub — https://github.com/thanos2940/OmniSub
+# docker compose up -d with the docker-compose.yml next to this file, or: docker build -t omnisub .
 
-WORKDIR /app/frontend
-COPY frontend/package*.json ./
-RUN npm ci
-
+# The web interface: built once, on the build machine's own architecture (it is plain HTML/JS).
+FROM --platform=$BUILDPLATFORM node:20-alpine AS web
+WORKDIR /src/frontend
+COPY frontend/package.json frontend/package-lock.json ./
+RUN npm ci --no-audit --no-fund
 COPY frontend/ ./
 RUN npm run build
 
-# Stage 2: Backend Runtime
+# The server.
 FROM python:3.11-slim
+
+# ffmpeg reads and extracts the subtitle tracks inside videos; gosu drops root to PUID:PGID; tini is PID 1.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ffmpeg gosu tini \
+    && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
 
-# ffmpeg/ffprobe: used to probe media containers for muxed .ass subtitle tracks and
-# extract them to sidecars (docs/PLAN_embedded_ass_extraction.md). Optional at runtime
-# — the feature reports itself unavailable without it — but shipping it here means the
-# container works out of the box. --no-install-recommends keeps this to the codecs.
-RUN apt-get update && \
-    apt-get install -y --no-install-recommends ffmpeg && \
-    rm -rf /var/lib/apt/lists/*
+# The versions the app is tested with (requirements.lock.txt, as CI and the Windows installer use). torch and
+# torchvision come first, from the CPU-only index: the default one brings the CUDA build, gigabytes that a
+# container without a GPU never uses. pip then finds them installed and leaves them.
+RUN pip install --no-cache-dir --upgrade pip \
+    && pip install --no-cache-dir torch==2.13.0 torchvision==0.28.0 --index-url https://download.pytorch.org/whl/cpu
+COPY backend/requirements.lock.txt backend/requirements.lock.txt
+RUN pip install --no-cache-dir -r backend/requirements.lock.txt
 
-# The exact versions the app is tested with (requirements.lock.txt, as the Windows installer and CI use):
-# the newest of everything (requirements.txt) has broken imports before. torch and torchvision come first,
-# in the same versions, from the CPU-only index: the default one drags in the CUDA build, several GB unused
-# in a container with no GPU. pip then sees them satisfied and leaves them.
-RUN pip install --no-cache-dir --upgrade pip && \
-    pip install --no-cache-dir torch==2.13.0 torchvision==0.28.0 --index-url https://download.pytorch.org/whl/cpu
+COPY backend/ backend/
+COPY scripts/ scripts/
+COPY --from=web /src/frontend/dist backend/static
+COPY docker/entrypoint.sh /usr/local/bin/omnisub-entrypoint
 
-COPY backend/requirements.lock.txt ./
-RUN pip install --no-cache-dir -r requirements.lock.txt
+# Set by the image workflow: the commit, and the tag that follows this build's channel (latest = releases,
+# main = every change). The updater compares them with GitHub and says when a newer image is out.
+ARG OMNISUB_COMMIT=""
+ARG OMNISUB_IMAGE_TAG="local"
 
-# Copy backend code
-COPY backend/ ./
+ENV OMNISUB_DATA_DIR=/config \
+    OMNISUB_DOCKER=1 \
+    OMNISUB_SUPERVISOR=docker \
+    OMNISUB_COMMIT=${OMNISUB_COMMIT} \
+    OMNISUB_IMAGE_TAG=${OMNISUB_IMAGE_TAG} \
+    PORT=2945 \
+    PUID=1000 \
+    PGID=1000 \
+    UMASK=002 \
+    HOME=/config/home \
+    XDG_CACHE_HOME=/config/cache \
+    HF_HOME=/config/cache/huggingface \
+    PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1
 
-# Copy built frontend — served by main.py's StaticFiles mount + SPA fallback.
-COPY --from=frontend-builder /app/frontend/dist ./static
+LABEL org.opencontainers.image.title="Omnisub" \
+      org.opencontainers.image.description="Context-aware AI translation of English subtitles for Sonarr, Radarr and Plex libraries" \
+      org.opencontainers.image.source="https://github.com/thanos2940/OmniSub" \
+      org.opencontainers.image.licenses="MIT"
 
-# Expose port
-EXPOSE 8000
-
-# Persistent state (config.json, omnisub*.db, projects/, translation_memory/)
-# lives here so it survives image rebuilds — mount a volume at /config.
-# See docs/PLAN_docker_deployment.md.
-ENV OMNISUB_DATA_DIR=/config
+# Settings, databases, projects, translation memory and logs: mount a volume here so they outlive the container.
 VOLUME /config
+EXPOSE 2945
 
-# Set environment variables
-ENV PYTHONUNBUFFERED=1
-ENV PORT=8000
+HEALTHCHECK --interval=30s --timeout=5s --start-period=90s --retries=3 \
+    CMD python -c "import os, urllib.request; urllib.request.urlopen('http://127.0.0.1:%s/api/health' % os.environ.get('PORT', '2945'), timeout=4)" || exit 1
 
-# Health check — urllib instead of `requests` (not a declared dependency);
-# /api/health is intentionally distinct from bare /health, which the SPA
-# fallback owns for the frontend's own Health page.
-HEALTHCHECK --interval=30s --timeout=3s --start-period=15s \
-  CMD python -c "import urllib.request; urllib.request.urlopen('http://localhost:8000/api/health')" || exit 1
-
-# Run server
-CMD ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8000"]
+ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/omnisub-entrypoint"]

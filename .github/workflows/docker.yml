@@ -1,0 +1,91 @@
+name: Docker image
+
+# Publishes ghcr.io/<owner>/omnisub:
+#   a push to main  -> :main and :sha-<commit>   (amd64)
+#   a tag vX.Y.Z    -> :latest, :X.Y.Z, :X.Y, :X  (amd64 and arm64)
+# Pull requests that touch the image only build it.
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+    paths:
+      - Dockerfile
+      - .dockerignore
+      - docker/**
+      - backend/requirements.lock.txt
+      - frontend/package-lock.json
+      - .github/workflows/docker.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: docker-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  image:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Settings for this build
+        id: cfg
+        run: |
+          echo "image=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/omnisub" >> "$GITHUB_OUTPUT"
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            version=$(python3 -c "import re; print(re.search(r'__version__ = \"([^\"]+)\"', open('backend/version.py').read()).group(1))")
+            if [[ "v$version" != "$GITHUB_REF_NAME" ]]; then
+              echo "::error::The tag $GITHUB_REF_NAME does not match backend/version.py ($version)."
+              exit 1
+            fi
+            echo "channel_tag=latest" >> "$GITHUB_OUTPUT"
+            echo "platforms=linux/amd64,linux/arm64" >> "$GITHUB_OUTPUT"
+          elif [[ "$GITHUB_REF" == refs/heads/main ]]; then
+            echo "channel_tag=main" >> "$GITHUB_OUTPUT"
+            echo "platforms=linux/amd64" >> "$GITHUB_OUTPUT"
+          else
+            echo "channel_tag=local" >> "$GITHUB_OUTPUT"
+            echo "platforms=linux/amd64" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: docker/setup-qemu-action@v3
+        if: contains(steps.cfg.outputs.platforms, 'arm64')
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        if: github.event_name != 'pull_request'
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ steps.cfg.outputs.image }}
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=semver,pattern={{major}}
+            type=raw,value=latest,enable=${{ startsWith(github.ref, 'refs/tags/v') }}
+            type=raw,value=main,enable=${{ github.ref == 'refs/heads/main' }}
+            type=sha,prefix=sha-,format=short,enable=${{ github.ref == 'refs/heads/main' }}
+            type=ref,event=pr
+
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: ${{ steps.cfg.outputs.platforms }}
+          push: ${{ github.event_name != 'pull_request' }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          build-args: |
+            OMNISUB_COMMIT=${{ github.sha }}
+            OMNISUB_IMAGE_TAG=${{ steps.cfg.outputs.channel_tag }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
