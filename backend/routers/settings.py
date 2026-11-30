@@ -310,6 +310,9 @@ async def update_settings(settings: SettingsRequest):
         pm = payload.pop("path_mappings")
         if pm is not None and "arr_path_mappings" not in payload:
             payload["arr_path_mappings"] = pm
+    if "arr_source_language" in payload:
+        # Omnisub translates from English only: its prompts, checks and glossary matching are written for it.
+        payload["arr_source_language"] = "en"
     if "subtitle_edit_path" in payload:
         _validate_subtitle_edit_path(payload["subtitle_edit_path"])
     if "ffmpeg_path" in payload:

@@ -22,18 +22,15 @@ export default function GeneralSection({ settings, onChange, status }) {
     const restartPending = status && status.url_base !== status.url_base_active;
     return (
         <div className="space-y-5">
-            <Card title="Languages" subtitle="Defaults for new projects. Each project can override them.">
+            <Card title="Languages" subtitle="Omnisub translates English subtitles. Each show can also have its own languages.">
                 <FieldGrid>
-                    <Field label="Translate into" htmlFor="target-lang" hint="Used when projects are created from Sonarr and Radarr.">
+                    <Field label="Translate into" htmlFor="target-lang" hint="Used when shows and movies are added from Sonarr and Radarr.">
                         <LanguageSelect id="target-lang" value={settings.default_target_language || ''} onChange={(v) => onChange('default_target_language', v)} />
-                    </Field>
-                    <Field label="Source language code" htmlFor="source-lang" hint="Language of the subtitles to translate from, as a code: en, ja.">
-                        <input id="source-lang" className={cx(INPUT, 'font-mono sm:w-32')} value={settings.arr_source_language || ''} onChange={(e) => onChange('arr_source_language', e.target.value)} placeholder="en" />
                     </Field>
                 </FieldGrid>
             </Card>
 
-            <Card title="Requests from other tools" subtitle="MorpiceHub asks for subtitles of specific titles.">
+            <Card title="Requests from other tools" subtitle="Front-ends such as MorpiceHub ask for subtitles of specific titles over the API.">
                 <Field label="Most episodes in one request" htmlFor="on-demand-max" hint="Each episode is a full translation, so this bounds what one click can queue.">
                     <NumberInput id="on-demand-max" min={1} max={500} value={settings.on_demand_max_episodes ?? 30} onChange={(v) => onChange('on_demand_max_episodes', v)} />
                 </Field>

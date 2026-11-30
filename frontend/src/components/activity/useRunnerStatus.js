@@ -17,11 +17,11 @@ const LOG_EVENTS = ['agent_runner', 'agent_runner_log', 'agent_runner_submitted'
 export function describeRunner(info, engine, queue) {
     if (engine === 'model') {
         const summary = queue?.summary || {};
-        if (queue?.held) return { label: 'worker · update waiting', tone: 'warning' };
-        if (queue?.paused) return { label: 'worker · paused', tone: 'warning' };
-        if ((summary.running || 0) > 0) return { label: `worker · translating ${summary.running}`, tone: 'success' };
-        if ((summary.pending || 0) > 0) return { label: `worker · ${summary.pending} queued`, tone: 'info' };
-        return { label: 'worker · idle', tone: 'neutral' };
+        if (queue?.held) return { label: 'Gemini · update waiting', tone: 'warning' };
+        if (queue?.paused) return { label: 'Gemini · paused', tone: 'warning' };
+        if ((summary.running || 0) > 0) return { label: `Gemini · translating ${summary.running}`, tone: 'success' };
+        if ((summary.pending || 0) > 0) return { label: `Gemini · ${summary.pending} queued`, tone: 'info' };
+        return { label: 'Gemini · idle', tone: 'neutral' };
     }
     if (!info) return { label: 'runner', tone: 'neutral' };
     const name = ENGINE_LABEL[info.config?.engine] || 'agy';

@@ -45,7 +45,7 @@ export default function AgentRunnerPanel({ runner, queuePaused, onTogglePause, t
 
     const settingsLink = (
         <Link to="/settings?section=translation" className="inline-flex items-center gap-1 text-xs font-medium text-indigo-600 hover:underline dark:text-indigo-400">
-            <Settings size={13} /> Runner settings
+            <Settings size={13} /> {engine === 'model' ? 'Translation settings' : 'Runner settings'}
         </Link>
     );
 
@@ -56,8 +56,8 @@ export default function AgentRunnerPanel({ runner, queuePaused, onTogglePause, t
         const state = describeRunner(null, 'model', queue);
         return (
             <Card
-                title="Gemini worker"
-                subtitle="Translating through the Gemini API (model engine)."
+                title="Gemini"
+                subtitle="Translating with your Gemini API key."
                 actions={(
                     <>
                         <StatusChip tone={state.tone}>{state.label}</StatusChip>

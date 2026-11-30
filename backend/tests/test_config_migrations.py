@@ -124,3 +124,37 @@ def test_new_projects_store_no_sampling():
     from utils import storage
     meta = storage.create_project("Fresh", {"show_name": "Fresh"})
     assert not {"temperature", "top_k", "top_p"} & set(meta["settings"])
+
+
+def test_a_source_language_other_than_english_is_set_back(no_agent_cli):
+    """Omnisub translates from English only; the setting that picked another source language is gone."""
+    _write({"arr_source_language": "ja", "sonarr_url": "http://sonarr:8989"})
+    changes = apply_config_migrations()
+    cfg = _read()
+    assert cfg["arr_source_language"] == "en" and cfg["sonarr_url"] == "http://sonarr:8989"
+    assert any("source language set back to English" in c for c in changes)
+
+    _write({"arr_source_language": "eng"})
+    apply_config_migrations()
+    assert _read()["arr_source_language"] == "eng"   # an English code is left as it is
+
+
+def test_an_install_that_never_chose_an_engine_gets_one(no_agent_cli):
+    """In the Docker image there is no agent CLI: the Gemini API is chosen instead of an 'agent' default that
+    could never run."""
+    _write({"sonarr_url": "http://sonarr:8989"})
+    changes = apply_config_migrations()
+    assert _read()["translation_engine"] == "model"
+    assert any("translation engine set to model" in c for c in changes)
+
+
+def test_an_install_with_an_agent_cli_and_no_choice_gets_the_agent(agy_installed):
+    _write({"sonarr_url": "http://sonarr:8989"})
+    apply_config_migrations()
+    assert _read()["translation_engine"] == "agent"
+
+
+def test_a_chosen_engine_is_kept(no_agent_cli):
+    _write({"translation_engine": "agent"})
+    apply_config_migrations()
+    assert _read()["translation_engine"] == "agent"

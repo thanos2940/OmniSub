@@ -85,11 +85,35 @@ def _google_sampling_defaults(cfg: Dict) -> str:
     return f"sampling follows Google's defaults (cleared {', '.join(removed) or 'nothing'} in settings, {projects} project(s))"
 
 
+def _engine_chosen(cfg: Dict) -> str:
+    """An install that never chose who translates gets an explicit choice: an agent CLI when one is installed, the
+    Gemini API otherwise. Without it the missing setting counted as "agent" even where no CLI can exist (the Docker
+    image), and nothing was translated until someone found the setting."""
+    if cfg.get("translation_engine") in ("agent", "model"):
+        return ""
+    from services import agent_cli
+    has_cli = any(agent_cli.engine_command(e) for e in agent_cli.ENGINES)
+    cfg["translation_engine"] = "agent" if has_cli else "model"
+    return f"translation engine set to {cfg['translation_engine']} (" + ("an agent CLI is installed)" if has_cli else "no agent CLI is installed)")
+
+
+def _english_source(cfg: Dict) -> str:
+    """Omnisub translates from English only (its prompts, checks and glossary matching are written for an English
+    source), and the setting that chose another source language is gone. An install that had set one is set back."""
+    code = str(cfg.get("arr_source_language") or "en").strip().lower()
+    if code in ("en", "eng", "english"):
+        return ""
+    cfg["arr_source_language"] = "en"
+    return f"source language set back to English (was {code!r})"
+
+
 MIGRATIONS: List[Tuple[str, Callable[[Dict], Optional[str]]]] = [
     ("2026-10-19-agent-engine", _agent_engine),
     ("2026-10-19-autopilot-only", _autopilot_only),
     ("2026-10-19-update-channel", _update_channel),
     ("2026-10-23-google-sampling-defaults", _google_sampling_defaults),
+    ("2026-11-30-english-source", _english_source),
+    ("2026-11-30-engine-chosen", _engine_chosen),
 ]
 
 
