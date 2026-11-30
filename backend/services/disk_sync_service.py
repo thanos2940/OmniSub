@@ -651,29 +651,39 @@ class DiskSyncService:
                 elif meta_changed:
                     storage.save_episode_metadata(project_name, ep_name, ep_meta, update_stats=False)
 
-        # 3. Discover untracked episodes on disk
+        # 3. Discover untracked episodes on disk. All of an episode's files are looked at together: the video and
+        # its source-language subtitle are both recorded whichever the folder lists first (a Linux listing put the
+        # .mkv first and lost the .en.srt; Windows' put the .srt first and lost the video), and a subtitle already
+        # in the target language is not taken for the source.
         if auto_add_new_episodes:
             existing_ep_set = set(episodes)
-            for f in all_disk_files:
-                is_video = f.suffix.lower() in VIDEO_EXTS
-                is_sub = f.suffix.lower() in SUB_EXTS
-                if is_video or is_sub:
+            untracked: Dict[str, List[Path]] = {}
+            for f in sorted(all_disk_files, key=lambda p: p.name.lower()):
+                if f.suffix.lower() in VIDEO_EXTS or f.suffix.lower() in SUB_EXTS:
                     tag = self._extract_episode_tag(f.name)
                     if tag and tag not in existing_ep_set:
-                        storage.create_project(project_name, {"target_language": target_lang})
-                        new_meta = {
-                            "episode_name": tag,
-                            "original_filename": f.name,
-                            "arr_media_path": str(f) if is_video else None,
-                            "arr_sub_path": str(f) if is_sub else None,
-                            "has_source_sub": is_sub,
-                            "arr_has_target": False,
-                            "translated": False,
-                            "translation_status": "untranslated",
-                        }
-                        storage.save_episode_metadata(project_name, tag, new_meta, update_stats=False)
-                        existing_ep_set.add(tag)
-                        new_episodes_added += 1
+                        untracked.setdefault(tag, []).append(f)
+            for tag, files in untracked.items():
+                video = next((f for f in files if f.suffix.lower() in VIDEO_EXTS), None)
+                source = self._find_matching_source_sub(
+                    tag, {"arr_media_path": str(video) if video else None}, files,
+                    target_code=target_code, source_code=source_code)
+                if video is None and source is None:
+                    continue   # only target-language subtitles: nothing to translate from, nothing to add
+                storage.create_project(project_name, {"target_language": target_lang})
+                new_meta = {
+                    "episode_name": tag,
+                    "original_filename": (source or video).name,
+                    "arr_media_path": str(video) if video else None,
+                    "arr_sub_path": str(source) if source else None,
+                    "has_source_sub": source is not None,
+                    "arr_has_target": False,
+                    "translated": False,
+                    "translation_status": "untranslated",
+                }
+                storage.save_episode_metadata(project_name, tag, new_meta, update_stats=False)
+                existing_ep_set.add(tag)
+                new_episodes_added += 1
 
         # Re-index project and refresh stats
         try:

@@ -275,3 +275,14 @@ def test_the_library_endpoint_returns_the_report(env):
     assert body["status"] == "success" and body["enqueued_count"] == 3
     assert body["queued_for_translation"] == 2 and body["queued_for_extraction"] == 1
     assert client.post("/integrations/arr/library/Nope/enqueue-missing").status_code == 404
+
+
+def test_a_title_asked_for_by_hand_is_queued_at_manual_priority(env):
+    """The Library row's / project page's "Translate missing" is a person asking for this title: it goes ahead of
+    the library-wide backlog ("Translate all missing"), like any Translate button."""
+    from utils.translation_queue import PRIORITY_MANUAL
+    client = TestClient(app)
+    assert client.post("/integrations/arr/library/Severance/enqueue-missing").status_code == 200
+    queue = env["queue"]
+    assert queue.find_item("Severance", "S01E01", "", KIND_TRANSLATION)["priority"] == PRIORITY_MANUAL
+    assert queue.find_item("Severance", "S01E02", "", KIND_EXTRACTION)["priority"] == PRIORITY_MANUAL

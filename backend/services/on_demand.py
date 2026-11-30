@@ -344,6 +344,8 @@ def _live_state(queue: TranslationQueue, project_name: str, entry: Dict, lang_ke
 
     tr = queue.find_item(project_name, ep_name, lang_key, KIND_TRANSLATION)
     ex = queue.find_item(project_name, ep_name, "", KIND_EXTRACTION)
+    if ex and not _chains_to(ex, lang_key):
+        ex = None   # extracted for another language's translation (or none): not this language's progress
 
     if has_target and (tr is None or tr["status"] == "completed"):
         target_path = (
@@ -388,9 +390,21 @@ def _live_state(queue: TranslationQueue, project_name: str, entry: Dict, lang_ke
     if ex and ex["status"] == "cancelled":
         return {"state": "cancelled", "detail": None, "progress": None}
     if ex and ex["status"] == "completed":
-        # Extracted; the chained translation is being enqueued.
+        # Extracted for this language; its chained translation is being enqueued.
         return {"state": "queued", "detail": None, "progress": None}
     return {"state": state, "detail": detail, "progress": progress}
+
+
+def _chains_to(row: Dict, lang_key: str) -> bool:
+    """An extraction that queues a translation into this language when it is done (``translate_after``)."""
+    opts = row.get("options") or {}
+    if isinstance(opts, str):
+        try:
+            opts = json.loads(opts or "{}") or {}
+        except ValueError:
+            return False
+    after = opts.get("translate_after") if isinstance(opts, dict) else None
+    return isinstance(after, dict) and (after.get("lang") or "") == (lang_key or "")
 
 
 def _rollup(states: List[str]) -> str:

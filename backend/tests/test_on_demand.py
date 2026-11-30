@@ -643,3 +643,20 @@ def test_status_says_whether_anything_takes_the_queue(od_env, monkeypatch):
     assert on_demand.capabilities()["paused"] is True
     storage.save_global_config({"translation_engine": "model"})
     assert on_demand.capabilities()["runner"] is None
+
+
+@pytest.mark.asyncio
+async def test_an_old_extraction_for_the_main_language_is_not_another_language_in_progress(od_env):
+    """S01E02's video was extracted for the Greek translation long ago: asking about Spanish must not read that
+    finished extraction as "Spanish on its way" (it said in_progress/queued forever, so it was never requested)."""
+    from services import on_demand
+
+    await on_demand.create_request(on_demand.MediaQuery(media_type="series", tvdb_id=371980, season=1, episodes=[2]))
+    queue = od_env["queue"]
+    extraction = queue.find_item("Severance", "S01E02", "", KIND_EXTRACTION)
+    assert _options(extraction)["translate_after"]["lang"] == ""          # it chains the Greek translation
+    queue.update_status(extraction["id"], status="completed")
+
+    spanish = await on_demand.lookup(on_demand.MediaQuery(media_type="series", tvdb_id=371980, season=1, episodes=[2],
+                                                          language="es"))
+    assert spanish["episodes"][0]["state"] == "requestable"

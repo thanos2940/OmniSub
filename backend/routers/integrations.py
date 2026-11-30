@@ -323,15 +323,17 @@ async def arr_enable_entry(project_name: str):
 
 @router.post("/integrations/arr/library/{project_name}/enqueue-missing")
 async def enqueue_project_missing(project_name: str):
-    """Queue everything a show/movie still lacks, at backlog priority.
+    """Queue everything a show/movie still lacks. A person asked for this title, so it is queued like a
+    Translate button (manual priority), ahead of the library-wide "Translate all missing" backlog.
 
     Episodes Omnisub has never imported are created from their media file and sent to
     extraction and translation (``services.on_demand.translate_missing``); the counts say
     what went where and which episodes have no usable source.
     """
     from services import on_demand
+    from utils.translation_queue import PRIORITY_MANUAL
     try:
-        return await on_demand.translate_missing(project_name)
+        return await on_demand.translate_missing(project_name, priority=PRIORITY_MANUAL)
     except on_demand.OnDemandError as e:
         raise HTTPException(status_code=e.status_code, detail=e.message)
 

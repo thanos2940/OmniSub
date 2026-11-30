@@ -341,6 +341,8 @@ Dialogue: 0,0:00:01.00,0:00:04.00,Default,,0,0,0,,Αυτό είναι καθαρ
         meta = storage.load_episode_metadata(self.project_name, "S01E04")
         assert meta["has_source_sub"] is True
         assert meta["translated"] is False
+        # Both files are recorded, whichever the folder listing gave first.
+        assert meta["arr_media_path"].endswith("S01E04.mkv") and meta["arr_sub_path"].endswith("S01E04.en.srt")
 
 
 class TestWebSocketBroadcasterThreads:
