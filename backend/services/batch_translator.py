@@ -132,7 +132,8 @@ class BatchTranslator:
         cfg_kwargs = {
             "system_instruction": req.system_instruction,
         }
-        settings = safety_settings()
+        from utils.gemini_models import safety_refused
+        settings = None if safety_refused(model) else safety_settings()
         if settings:
             cfg_kwargs["safety_settings"] = settings
         if req.structured and req.response_schema is not None:

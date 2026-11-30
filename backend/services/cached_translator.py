@@ -27,7 +27,7 @@ async def generate_cached(model: str, user_prompt: str, cache_name=None,
     from google import genai
     from google.genai import types
     from utils.gemini_safety import describe_block, safety_settings
-    from utils.gemini_models import drop_rejected_thinking, thinking_config
+    from utils.gemini_models import relax_rejected_config, safety_refused, thinking_config
 
     client = genai.Client(api_key=api_key) if api_key else genai.Client()
 
@@ -49,7 +49,7 @@ async def generate_cached(model: str, user_prompt: str, cache_name=None,
     if thinking is not None:
         kwargs["thinking_config"] = thinking
 
-    settings = safety_settings()
+    settings = None if safety_refused(model) else safety_settings()
     if settings:
         kwargs["safety_settings"] = settings
 
@@ -65,14 +65,16 @@ async def generate_cached(model: str, user_prompt: str, cache_name=None,
             client.models.generate_content, model=model, contents=user_prompt, config=cfg
         )
 
-    try:
-        resp = await rate_limited_call(_do_call, rate_limiter=limiter)
-    except Exception as exc:
-        # A model that refuses the thinking setting (an alias that moved to a newer model, a model that
-        # only works in thinking mode) is asked once more without it.
-        if not drop_rejected_thinking(model, cfg, exc):
-            raise
-        resp = await rate_limited_call(_do_call, rate_limiter=limiter)
+    # A model that refuses a setting Omnisub adds (an alias that moved to a newer model, a model that only works
+    # in thinking mode) is asked again without it: first without the thinking setting, then without the safety
+    # thresholds. Each refusal is remembered for the model.
+    for attempt in range(3):
+        try:
+            resp = await rate_limited_call(_do_call, rate_limiter=limiter)
+            break
+        except Exception as exc:
+            if attempt == 2 or not relax_rejected_config(model, cfg, exc):
+                raise
 
     # Telemetry (D8) — never let it break the call.
     try:

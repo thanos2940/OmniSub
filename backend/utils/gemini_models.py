@@ -11,6 +11,9 @@ to newer models over time, and some models only work in thinking mode. So:
 * ``drop_rejected_thinking(model, config, exc)``: when the API answers 400 about the thinking setting,
   the model is remembered (for this process) and the setting is removed from the request, which the
   caller then sends once more. Anything else is left to the caller.
+* ``relax_rejected_config(model, config, exc)``: the same for a 400 that names no setting at all ("Request
+  contains an invalid argument.", what a ``-latest`` alias answers once it points to a model that takes
+  neither setting): first the thinking setting goes, then the safety thresholds, each remembered per model.
 """
 
 import logging
@@ -24,6 +27,8 @@ _NO_THINKING_GENERATIONS = re.compile(r"^(models/)?(gemini-(1\.|2\.0)|gemma-)")
 
 _lock = threading.Lock()
 _refused: Set[str] = set()  # models whose API refused a thinking setting: send none from now on
+_safety_refused: Set[str] = set()  # models whose API refused the safety thresholds: Google's defaults apply
+_GENERIC_400 = "request contains an invalid argument"
 
 
 def _key(model: Optional[str]) -> str:
@@ -71,10 +76,50 @@ def is_thinking_rejection(exc: BaseException) -> bool:
     return "thinking" in text or "budget" in text
 
 
-def drop_rejected_thinking(model: Optional[str], config: Any, exc: BaseException) -> bool:
-    """If ``exc`` is the API refusing ``config``'s thinking setting: remember the model, clear the setting
-    on ``config`` and return True (send the request again). Otherwise False."""
-    if config is None or getattr(config, "thinking_config", None) is None or not is_thinking_rejection(exc):
+def _is_generic_400(exc: BaseException) -> bool:
+    """A 400 that says only "Request contains an invalid argument." (an invalid API key says so itself)."""
+    return _GENERIC_400 in str(exc).lower()
+
+
+def safety_refused(model: Optional[str]) -> bool:
+    """True once the API has refused the safety thresholds for this model."""
+    with _lock:
+        return _key(model) in _safety_refused
+
+
+def relax_rejected_config(model: Optional[str], config: Any, exc: BaseException) -> Optional[str]:
+    """If ``exc`` is a 400 about a setting Omnisub adds (thinking, or safety thresholds), or a 400 that names
+    no setting while ``config`` carries one: clear one setting on ``config``, remember it for the model, and
+    return what was dropped ("thinking" or "safety"; send the request again). Otherwise None."""
+    if config is None:
+        return None
+    generic = _is_generic_400(exc)
+    if getattr(config, "thinking_config", None) is not None and (generic or is_thinking_rejection(exc)):
+        return "thinking" if drop_rejected_thinking(model, config, exc, generic_ok=True) else None
+    text = str(exc).lower()
+    if getattr(config, "safety_settings", None) and (generic or ("400" in text[:40] and ("safety" in text or "harm" in text))):
+        m = _key(model)
+        with _lock:
+            first = m not in _safety_refused
+            _safety_refused.add(m)
+        if first:
+            logger.warning(f"Gemini model '{model}' refused the safety thresholds ({str(exc)[:160]}); "
+                           f"sending its requests with Google's defaults.")
+        try:
+            config.safety_settings = None
+        except Exception:
+            return None
+        return "safety"
+    return None
+
+
+def drop_rejected_thinking(model: Optional[str], config: Any, exc: BaseException, generic_ok: bool = False) -> bool:
+    """If ``exc`` is the API refusing ``config``'s thinking setting (with ``generic_ok``, also a 400 that names
+    no setting): remember the model, clear the setting on ``config`` and return True (send the request
+    again). Otherwise False."""
+    if config is None or getattr(config, "thinking_config", None) is None:
+        return False
+    if not (is_thinking_rejection(exc) or (generic_ok and _is_generic_400(exc))):
         return False
     m = _key(model)
     with _lock:
@@ -94,3 +139,4 @@ def forget_refusals() -> None:
     """For tests."""
     with _lock:
         _refused.clear()
+        _safety_refused.clear()

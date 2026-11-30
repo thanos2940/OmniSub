@@ -400,3 +400,31 @@ def test_explicit_check_endpoint_runs_the_check(svc, monkeypatch):
     body = TestClient(app).post("/api/system/updates/check").json()
     assert called == [True]
     assert body["release_notes"] == "- Fix" and body["stale"] is False
+
+
+@pytest.mark.asyncio
+async def test_local_changes_are_set_aside_with_git_stash_and_the_update_goes_on(svc, monkeypatch):
+    """A tracked file changed on the server (a script wrote into it) no longer blocks updates: it is stashed."""
+    set_config(monkeypatch, update_channel="main")
+    restarts = []
+    monkeypatch.setattr(svc, "trigger_restart", lambda delay_seconds=1.0: restarts.append(True) or True)
+    git = apply_git()
+    state = {"dirty": " M backend/test_output/project_metadata.json\n"}
+    inner = git
+
+    def run(args, timeout=15.0):
+        cmd = " ".join(args)
+        if cmd.startswith("status --porcelain"):
+            inner.calls.append(cmd)
+            return git_result(state["dirty"])
+        if cmd.startswith("stash push"):
+            state["dirty"] = ""
+        return inner(args, timeout)
+
+    run.calls = inner.calls
+    svc._run_git = run
+    res = await svc.apply_update()
+    assert res["success"] is True
+    assert any(c.startswith("stash push") for c in inner.calls)
+    assert any(c.startswith("reset --hard") for c in inner.calls)
+    assert restarts == [True]

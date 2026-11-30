@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.0.1 — 2026-11-30
+
+- Gemini models that answer "Request contains an invalid argument" (such as `gemini-flash-lite-latest` since the
+  alias moved to a newer model) are asked again without the thinking setting, then without the safety
+  thresholds; what a model refused is remembered, so later requests go through at once.
+- An update no longer stops at "Working tree has uncommitted changes": files changed in the Omnisub folder are set
+  aside with `git stash` (kept, see `git stash list`) and the update goes on.
+
 ## 1.0.0 — 2026-11-30
 
 The first public release.

@@ -161,3 +161,27 @@ def test_agents_get_no_sampling_unless_set():
     from adk_agents.llm_factory import create_model
     cfg = getattr(create_model("gemini-flash-latest", role="review"), "generation_config", None) or {}
     assert not {"temperature", "top_k", "top_p"} & set(cfg)
+
+
+def test_a_400_that_names_no_setting_drops_thinking_then_safety():
+    """gemini-flash-lite-latest answered "Request contains an invalid argument." once the alias moved: the request
+    is retried without the thinking setting, then without the safety thresholds, each remembered for the model."""
+    from utils.gemini_safety import safety_settings
+    generic = _rejection("Request contains an invalid argument.")
+    cfg = types.GenerateContentConfig(thinking_config=types.ThinkingConfig(thinking_budget=0),
+                                      safety_settings=safety_settings("off"))
+    assert gemini_models.relax_rejected_config("gemini-flash-lite-latest", cfg, generic) == "thinking"
+    assert cfg.thinking_config is None and cfg.safety_settings
+    assert gemini_models.relax_rejected_config("gemini-flash-lite-latest", cfg, generic) == "safety"
+    assert cfg.safety_settings is None
+    assert gemini_models.relax_rejected_config("gemini-flash-lite-latest", cfg, generic) is None
+    assert gemini_models.refused("gemini-flash-lite-latest")
+    assert gemini_models.safety_refused("gemini-flash-lite-latest")
+    assert not gemini_models.safety_refused("gemini-flash-latest")
+
+
+def test_other_errors_are_not_retried():
+    cfg = types.GenerateContentConfig(thinking_config=types.ThinkingConfig(thinking_budget=0))
+    assert gemini_models.relax_rejected_config("gemini-flash-latest", cfg, _rejection("API key not valid. Please pass a valid API key.")) is None
+    assert gemini_models.relax_rejected_config("gemini-flash-latest", cfg, RuntimeError("timeout")) is None
+    assert cfg.thinking_config is not None

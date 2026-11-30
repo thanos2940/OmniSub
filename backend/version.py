@@ -6,7 +6,7 @@ publishes the release and its Docker images, so a release, its image and what th
 import re
 from typing import Tuple
 
-__version__ = "1.0.0"
+__version__ = "1.0.1"
 
 
 def parse_version(text: str) -> Tuple[int, ...]:

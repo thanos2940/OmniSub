@@ -106,7 +106,8 @@ class SafetyAwareGemini(Gemini):
     async def generate_content_async(self, llm_request, stream: bool = False):
         try:
             from utils.gemini_safety import safety_settings
-            settings = safety_settings()
+            from utils.gemini_models import safety_refused
+            settings = None if safety_refused(self.model) else safety_settings()
             if settings:
                 if llm_request.config is None:
                     llm_request.config = types.GenerateContentConfig()
@@ -133,18 +134,19 @@ class SafetyAwareGemini(Gemini):
         except Exception as e:
             logger.debug(f"Generation config not applied: {e}")
 
-        from utils.gemini_models import drop_rejected_thinking
-        answered = False
-        try:
-            async for response in super().generate_content_async(llm_request, stream):
-                answered = True
-                yield response
-        except Exception as exc:
-            # The API refused the thinking setting (see utils/gemini_models.py): ask once more without it.
-            if answered or not drop_rejected_thinking(self.model, llm_request.config, exc):
-                raise
-            async for response in super().generate_content_async(llm_request, stream):
-                yield response
+        from utils.gemini_models import relax_rejected_config
+        # The API refused a setting Omnisub adds (see utils/gemini_models.py): ask again without it, first
+        # without the thinking setting, then without the safety thresholds.
+        for attempt in range(3):
+            answered = False
+            try:
+                async for response in super().generate_content_async(llm_request, stream):
+                    answered = True
+                    yield response
+                return
+            except Exception as exc:
+                if answered or attempt == 2 or not relax_rejected_config(self.model, llm_request.config, exc):
+                    raise
 
 
 def create_model(

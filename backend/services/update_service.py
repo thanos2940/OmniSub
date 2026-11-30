@@ -1034,23 +1034,25 @@ class UpdateService:
 
         # Guard: Working tree changes check. Only tracked files count: a reset --hard leaves untracked
         # files alone, and the data folder (update_check.json, logs, databases) lives inside the checkout.
-        status_res = await asyncio.to_thread(self._run_git, ["status", "--porcelain", "--untracked-files=no"], 15.0)
-        if status_res.returncode == 0 and status_res.stdout.strip():
-            changed = len(status_res.stdout.strip().splitlines())
-            logger.warning(f"Update not applied: {changed} file(s) have local changes a reset would erase.")
-            if not force:
+        # A server checkout is not edited by hand, but files in it do get changed (a script writing into a tracked
+        # file, notes edited in place). Those changes are set aside with `git stash` (kept, and listed by
+        # `git stash list`), not erased, and the update goes on.
+        changed_files = await asyncio.to_thread(self._local_changes)
+        if changed_files:
+            stashed = await asyncio.to_thread(self._set_aside_local_changes, changed_files)
+            changed_files = await asyncio.to_thread(self._local_changes)
+            if changed_files:
+                names = ", ".join(changed_files[:5]) + (f" and {len(changed_files) - 5} more" if len(changed_files) > 5 else "")
+                logger.warning(f"Update not applied: local changes in {names} could not be set aside.")
                 return {
                     "success": False,
-                    "status": "skipped",
+                    "status": "skipped" if not force else "local_changes",
                     "reason": "dirty_working_tree",
-                    "message": "Working tree has uncommitted changes; commit or stash before updating.",
+                    "message": (f"Working tree has uncommitted changes that could not be set aside ({names}). "
+                                "Run `git stash` in the Omnisub folder, then update."),
                 }
-            return {
-                "success": False,
-                "status": "local_changes",
-                "reason": "dirty_working_tree",
-                "message": f"{changed} file(s) have uncommitted changes that an update would erase. Commit or stash them, then update.",
-            }
+            if stashed:
+                logger.info(f"Local changes set aside before the update: {stashed}")
 
         self._updating = True
         try:
@@ -1231,6 +1233,22 @@ class UpdateService:
             self._updating = False
             logger.error(f"Failed to apply update: {e}", exc_info=True)
             return {"success": False, "status": "error", "message": str(e)}
+
+    def _local_changes(self) -> List[str]:
+        """Tracked files with local changes (untracked files never block an update: a reset leaves them alone)."""
+        res = self._run_git(["status", "--porcelain", "--untracked-files=no"], 15.0)
+        if res.returncode != 0:
+            return []
+        return [line[3:].strip() for line in str(res.stdout).splitlines() if line.strip()]
+
+    def _set_aside_local_changes(self, files: List[str]) -> str:
+        """`git stash` the local changes so the update can reset the checkout. Returns a short description."""
+        label = f"Omnisub update {datetime.now().strftime('%Y-%m-%d %H:%M')}: local changes set aside"
+        res = self._run_git(["stash", "push", "-m", label], 30.0)
+        if res.returncode != 0:
+            logger.warning(f"git stash failed ({res.returncode}): {str(res.stderr).strip()[:300]}")
+            return ""
+        return f"{len(files)} file(s) ({', '.join(files[:5])}) in `git stash list` as \"{label}\""
 
     def _pip_install(self) -> None:
         """Install the locked requirements (the plain list when there is no lock file) into this Python."""

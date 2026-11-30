@@ -316,8 +316,8 @@ async def test_apply_update_refuses_to_erase_local_changes_even_when_forced(monk
 
     assert res["success"] is False
     assert res["status"] == "local_changes"
-    assert "2 file(s)" in res["message"]
-    assert "fetch" not in calls and "reset" not in calls
+    assert "backend/main.py, README.md" in res["message"]
+    assert "fetch" not in calls and "reset" not in calls  # stashing did not clean it: nothing is reset
 
 
 @pytest.mark.asyncio
