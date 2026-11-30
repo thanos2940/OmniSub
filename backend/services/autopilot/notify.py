@@ -98,16 +98,25 @@ class AutopilotNotifier:
             return False
 
     # -- events ---------------------------------------------------------------
+    def _language(self, item: Optional[Dict] = None) -> str:
+        """The name of the language an item's subtitles are made in (the title's target language)."""
+        try:
+            from services.autopilot import language
+            return language.target((item or {}).get("project_name"), self._config())[1]
+        except Exception:
+            return "Greek"
+
     def item_done(self, item: Dict) -> bool:
         if not self._config().get("autopilot_notify_success", False):
             return False
-        return self._send("item_done", str(item.get("id")), "Greek subtitles ready",
-                          f"{item_label(item)} now has Greek subtitles.", GREEN)
+        lang = self._language(item)
+        return self._send("item_done", str(item.get("id")), f"{lang} subtitles ready",
+                          f"{item_label(item)} now has {lang} subtitles.", GREEN)
 
     def item_failed(self, item: Dict) -> bool:
         why = item.get("detail") or item.get("reason") or "unknown error"
         return self._send("item_failed", str(item.get("id")), "Subtitles failed",
-                          f"Could not make Greek subtitles for {item_label(item)}: {why}. "
+                          f"Could not make {self._language(item)} subtitles for {item_label(item)}: {why}. "
                           f"Open the Autopilot page and press Retry.", RED)
 
     def no_source(self, item: Dict) -> bool:
@@ -119,12 +128,13 @@ class AutopilotNotifier:
         }
         why = reasons.get(item.get("reason") or "", item.get("detail") or "no usable English subtitle was found")
         return self._send("no_source", f"{_series_key(item)}|{day}", "No subtitle source",
-                          f"{item_label(item)} was left without Greek subtitles: {why}. Add an English "
+                          f"{item_label(item)} was left without {self._language(item)} subtitles: {why}. Add an English "
                           f"subtitle (for example through Bazarr) and Omnisub will pick it up.", ORANGE)
 
     def foreign_repaired(self, item: Dict, path) -> bool:
-        return self._send("foreign_repaired", f"{item.get('id')}|{path}", "Greek subtitle repaired",
-                          f"The Greek subtitle of {item_label(item)} had broken characters; Omnisub fixed "
+        lang = self._language(item)
+        return self._send("foreign_repaired", f"{item.get('id')}|{path}", f"{lang} subtitle repaired",
+                          f"The {lang} subtitle of {item_label(item)} had broken characters; Omnisub fixed "
                           f"it in place and kept a backup.", BLUE, {"File": path})
 
     def arr_unreachable(self, source: str, error, since) -> bool:
@@ -165,7 +175,7 @@ class AutopilotNotifier:
 
         done, has_greek, skipped, failed, no_source = (
             num("done"), num("has_greek"), num("skipped"), num("failed"), num("no_source"))
-        summary = (f"Last 24 hours: {done} translated, {has_greek} already had Greek, "
+        summary = (f"Last 24 hours: {done} translated, {has_greek} already had {self._language()}, "
                    f"{skipped} skipped, {failed} failed")
         summary += f", {no_source} without a usable source." if no_source else "."
         lines = [summary]

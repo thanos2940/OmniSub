@@ -891,7 +891,7 @@ async def test_upgrade_removes_our_files_of_the_replaced_video(env):
     assert sorted(env.forgotten) == sorted(outputs)
     old = env.store.get(old["id"])
     assert old["state"] == "superseded" and old["outputs"] == []
-    assert "removed its Greek files" in old["events"][-1]["message"]
+    assert "removed its subtitle files" in old["events"][-1]["message"]
 
 
 @pytest.mark.asyncio
@@ -920,3 +920,44 @@ async def test_same_name_replacement_keeps_the_files(env):
     new = env.make("Show.S01E01.mkv", file_id=999)  # Sonarr replaced the file in place
     await env.run(new)
     assert path.exists() and env.forgotten == []
+
+
+# --- another target language --------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_the_autopilot_follows_the_configured_language(env):
+    """A Spanish library: a Spanish file beside the video stands the Autopilot down, a Greek one does not count,
+    and what it waits for is .es.* (it looked for Greek files whatever the setting said)."""
+    storage.save_global_config({"default_target_language": "Spanish"})
+    done = await env.run(env.make(sidecars=[(".en.srt", SRT), (".es.srt", SRT)]))
+    assert (done["state"], done["reason"]) == ("has_greek", "greek_sidecar")
+    assert "Spanish subtitle present" in done["events"][-1]["message"]
+
+    item = env.make("Show.S01E02.mkv", sidecars=[(".en.srt", SRT), (".el.srt", SRT)], episode=2)
+    assert (await env.run(item))["state"] == "translating"
+    other = {"media_path": str(env.media / "Other.S01E01.mkv"), "project_name": "Other", "source_kind": "external_srt"}
+    assert [p.name for p in AutopilotPipeline._expected_outputs(other, None)] == ["Other.S01E01.es.srt"]
+
+
+@pytest.mark.asyncio
+async def test_a_projects_own_language_wins_over_the_default(env):
+    storage.save_global_config({"default_target_language": "Greek"})
+    storage.create_project("Show", {"show_name": "Show", "target_language": "French"})
+    done = await env.run(env.make(sidecars=[(".en.srt", SRT), (".fr.srt", SRT)]))
+    assert done["state"] == "has_greek" and "French subtitle present" in done["events"][-1]["message"]
+
+
+@pytest.mark.asyncio
+async def test_media_in_the_target_language_is_skipped(env):
+    storage.save_global_config({"default_target_language": "Spanish"})
+    env.facts["original_language"] = "Spanish"
+    assert (await env.run(env.make(sidecars=[(".en.srt", SRT)])))["reason"] == "original_greek"
+    env.facts["original_language"] = "Greek"
+    assert (await env.run(env.make("Show.S01E02.mkv", sidecars=[(".en.srt", SRT)], episode=2)))["state"] != "skipped"
+
+
+def test_language_names_and_matching():
+    from services.autopilot import language
+    assert language.name_of("es") == "Spanish"
+    assert language.is_language("Greek (Modern)", "el") and language.is_language("ell", "el")
+    assert not language.is_language("Elvish", "el") and not language.is_language("", "el")

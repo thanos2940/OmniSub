@@ -15,6 +15,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from integrations import radarr as radarr_api
 from integrations import sonarr as sonarr_api
+from services.autopilot import language
 from services.autopilot.config import AutopilotSettings
 from services.autopilot.store import AutopilotStore, iso_utc, parse_iso
 from utils import storage
@@ -371,7 +372,8 @@ class ArrWatcher:
         if item["media_path"] == new_path:
             return 0
         old_path = item["media_path"]
-        moved = await asyncio.get_running_loop().run_in_executor(None, self.rename_sidecars, old_path, new_path)
+        moved = await asyncio.get_running_loop().run_in_executor(
+            None, self.rename_sidecars, old_path, new_path, item.get("project_name"))
         outputs = list(item.get("outputs") or [])
         mapping = dict(moved)
         outputs = [mapping.get(o, o) for o in outputs]
@@ -380,8 +382,9 @@ class ArrWatcher:
         return 1
 
     @staticmethod
-    def rename_sidecars(old_path: str, new_path: str) -> List[Tuple[str, str]]:
-        """Follow a video rename with its Greek sidecars (``<old stem>.el.srt`` -> ``<new stem>.el.srt``).
+    def rename_sidecars(old_path: str, new_path: str, project_name: Optional[str] = None) -> List[Tuple[str, str]]:
+        """Follow a video rename with its target-language sidecars (``<old stem>.el.srt`` -> ``<new stem>.el.srt``;
+        the title's language, see language.target).
 
         Never overwrites; returns the ``(old, new)`` pairs that moved.
         """
@@ -390,7 +393,7 @@ class ArrWatcher:
         if old.stem == new.stem or not old.parent.exists():
             return []
         moved = []
-        for sidecar in find_language_sidecars(old_path, "el"):
+        for sidecar in find_language_sidecars(old_path, language.target(project_name)[0]):
             src = Path(sidecar)
             target = new.parent / (new.stem + src.name[len(old.stem):])
             if target.exists() or not src.exists():
@@ -499,7 +502,7 @@ class ArrWatcher:
         for item in self.store.find_for_media(source, item_id):
             if item["arr_file_id"] == file.get("id") and item["state"] not in ("superseded", "gone") \
                     and item["media_path"] != new_path:
-                moved = self.rename_sidecars(item["media_path"], new_path)
+                moved = self.rename_sidecars(item["media_path"], new_path, item.get("project_name"))
                 mapping = dict(moved)
                 result = self.store.transition(
                     item["id"], item["state"], message=f"media file renamed to {Path(new_path).name}",
@@ -547,7 +550,8 @@ class ArrWatcher:
         self.store.set_cursor("backlog", {"day": day, "count": count + added})
 
     async def reconcile_once(self) -> Dict:
-        """Walk the libraries: queue files that have no item and no Greek (new ones, plus backlog)."""
+        """Walk the libraries: queue files that have no item and no subtitle in the target language (new ones, plus
+        backlog)."""
         cfg = self._cfg()
         settings = AutopilotSettings.from_config(cfg)
         enabled_at = self._enabled_at(settings)
@@ -572,10 +576,12 @@ class ArrWatcher:
         summary["backlog"] = await self._add_backlog(candidates, settings)
         return summary
 
-    async def _greek_present(self, media_path: str) -> bool:
+    async def _greek_present(self, media_path: str, project_name: Optional[str] = None) -> bool:
+        """A subtitle in the title's target language is already beside the video (the name is historical)."""
         from services.autopilot.media_inspect import find_language_sidecars
         loop = asyncio.get_running_loop()
-        return bool(await loop.run_in_executor(None, find_language_sidecars, media_path, "el"))
+        code = (await loop.run_in_executor(None, language.target, project_name))[0]
+        return bool(await loop.run_in_executor(None, find_language_sidecars, media_path, code))
 
     async def _consider(self, source: str, fields: Dict, added: Optional[datetime], cfg: Dict,
                         settings: AutopilotSettings, enabled_at: datetime, candidates: List[Dict],
@@ -597,7 +603,7 @@ class ArrWatcher:
         if not await loop.run_in_executor(None, os.path.exists, fields["media_path"]):
             return
         if is_new:
-            if await self._greek_present(fields["media_path"]):
+            if await self._greek_present(fields["media_path"], fields.get("project_name")):
                 return
             _, created = self.store.upsert_detection(
                 **fields, detected_at=added, grace_seconds=0)
@@ -607,8 +613,10 @@ class ArrWatcher:
 
     async def _has_external_source(self, media_path: str) -> bool:
         from integrations.subtitle_scanner import SubtitleScannerService
+        cfg = self._cfg()
+        source = cfg.get("arr_source_language") or "en"
         scan = await asyncio.get_running_loop().run_in_executor(
-            None, SubtitleScannerService("en", "el").scan_media_file, media_path)
+            None, SubtitleScannerService(source, language.default_target(cfg)[0]).scan_media_file, media_path)
         return bool(scan.has_source_sub)
 
     async def _walk_sonarr(self, arr, cfg: Dict, settings: AutopilotSettings, enabled_at: datetime,
@@ -664,7 +672,7 @@ class ArrWatcher:
         for cand in candidates:
             if added >= quota:
                 break
-            if await self._greek_present(cand["fields"]["media_path"]):
+            if await self._greek_present(cand["fields"]["media_path"], cand["fields"].get("project_name")):
                 continue
             _, created = self.store.upsert_detection(
                 **cand["fields"], detected_at=self.now(), grace_seconds=0)

@@ -426,7 +426,9 @@ def test_status_shape(env):
         env.item()
     env.item(state="done")
     status = env.svc.status()
-    assert set(status) == {"enabled", "running", "settings", "loops", "arr", "engine", "plex", "counts", "next_due"}
+    assert set(status) == {"enabled", "running", "language", "settings", "loops", "arr", "engine", "plex", "counts",
+                           "next_due"}
+    assert status["language"] == {"code": "el", "name": "Greek"}   # what "already has ..." means here
     assert status["enabled"] is True and status["running"] is False
     assert status["settings"]["plex_token"] == "***" and status["settings"]["grace_minutes"] == 5.0
     assert set(status["loops"]) == {"poll", "pipeline", "reconcile", "health"}

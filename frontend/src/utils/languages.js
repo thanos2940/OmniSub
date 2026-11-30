@@ -49,6 +49,14 @@ export const LANGUAGES = [
 ];
 
 const BY_CODE = Object.fromEntries(LANGUAGES.map(l => [l.code, l]));
+const BY_NAME = Object.fromEntries(LANGUAGES.map(l => [l.name.toLowerCase(), l]));
+
+/** The file code of a target language as the settings store it ("Spanish" -> "es"); a code passes through. */
+export function languageCode(nameOrCode, fallback = 'el') {
+    const key = String(nameOrCode || '').trim().toLowerCase();
+    if (!key) return fallback;
+    return BY_NAME[key]?.code || BY_CODE[key]?.code || fallback;
+}
 
 /** The first language the browser prefers that is not English (the source is English), or null. */
 export function browserTargetLanguage(languages = (typeof navigator !== 'undefined' && (navigator.languages || [navigator.language])) || []) {

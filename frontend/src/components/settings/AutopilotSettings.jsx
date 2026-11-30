@@ -1,6 +1,7 @@
 import { Link } from 'react-router-dom';
 import { Card, Field, INPUT, StatusChip, Toggle } from '../ui';
 import { FieldGrid, Notice, NumberInput, SecretInput } from './parts';
+import { languageCode } from '../../utils/languages';
 
 const fmtEnabledAt = (iso) => {
     if (!iso) return '';
@@ -13,6 +14,9 @@ export default function AutopilotSettings({ settings, onChange }) {
     const get = (key, fallback) => (settings[key] === undefined || settings[key] === null ? fallback : settings[key]);
     const enabled = !!get('autopilot_enabled', false);
     const backlog = get('autopilot_backlog_mode', 'off');
+    // The language new titles are translated into (Settings › General); a title's own setting wins for it.
+    const lang = get('default_target_language', 'Greek') || 'Greek';
+    const code = languageCode(lang);
     return (
         <div className="space-y-5">
             <Card
@@ -36,9 +40,9 @@ export default function AutopilotSettings({ settings, onChange }) {
                         <p className="font-medium">What it does with a new file</p>
                         <ol className="list-decimal space-y-0.5 pl-5">
                             <li>Waits a few minutes, so another tool or a person can add a subtitle first.</li>
-                            <li>Leaves the video alone if it already has Greek, as a file next to it or an embedded track.</li>
+                            <li>Leaves the video alone if it already has {lang}, as a file next to it or an embedded track.</li>
                             <li>Otherwise takes the embedded English subtitle (ASS first, then SRT) or an English file next to the video and queues it for translation.</li>
-                            <li>Writes <code className="font-mono">.el.srt</code> next to the video, and <code className="font-mono">.el.ass</code> for an ASS source.</li>
+                            <li>Writes <code className="font-mono">.{code}.srt</code> next to the video, and <code className="font-mono">.{code}.ass</code> for an ASS source.</li>
                         </ol>
                         <p>Progress is on the <Link to="/activity" className="font-medium underline">Activity</Link> page.</p>
                     </Notice>
@@ -75,11 +79,11 @@ export default function AutopilotSettings({ settings, onChange }) {
 
             <Card title="Rules">
                 <div className="space-y-4">
-                    <Toggle label="An embedded Greek track counts as Greek" description="Text and image tracks inside the video both count." checked={!!get('autopilot_count_embedded_greek', true)} onChange={(v) => onChange('autopilot_count_embedded_greek', v)} />
-                    <Toggle label="Skip media whose original language is Greek" checked={!!get('autopilot_skip_original_greek', true)} onChange={(v) => onChange('autopilot_skip_original_greek', v)} />
+                    <Toggle label={`An embedded ${lang} track counts as ${lang}`} description="Text and image tracks inside the video both count." checked={!!get('autopilot_count_embedded_greek', true)} onChange={(v) => onChange('autopilot_count_embedded_greek', v)} />
+                    <Toggle label={`Skip media whose original language is ${lang}`} checked={!!get('autopilot_skip_original_greek', true)} onChange={(v) => onChange('autopilot_skip_original_greek', v)} />
                     <Toggle label="Only monitored series, episodes and movies" checked={!!get('autopilot_monitored_only', true)} onChange={(v) => onChange('autopilot_monitored_only', v)} />
-                    <Toggle label="Never overwrite a Greek file Omnisub did not write" description="Protects subtitles from other tools or a person. Recommended." checked={!!get('autopilot_protect_foreign_subs', true)} onChange={(v) => onChange('autopilot_protect_foreign_subs', v)} />
-                    <Toggle label="Repair garbled encoding in other tools’ Greek files" description="Fixes the file in place after saving a backup copy." checked={!!get('autopilot_repair_foreign_encoding', true)} onChange={(v) => onChange('autopilot_repair_foreign_encoding', v)} />
+                    <Toggle label={`Never overwrite a ${lang} file Omnisub did not write`} description="Protects subtitles from other tools or a person. Recommended." checked={!!get('autopilot_protect_foreign_subs', true)} onChange={(v) => onChange('autopilot_protect_foreign_subs', v)} />
+                    {code === 'el' && <Toggle label="Repair garbled encoding in other tools’ Greek files" description="Fixes the file in place after saving a backup copy." checked={!!get('autopilot_repair_foreign_encoding', true)} onChange={(v) => onChange('autopilot_repair_foreign_encoding', v)} />}
                     <Field label="Skip tags" htmlFor="ap-tags" hint="Comma separated Sonarr or Radarr tags. A series or movie with one of them is left alone.">
                         <input id="ap-tags" className={INPUT} value={get('autopilot_skip_tags', 'omnisub-skip,no-greek')} onChange={(e) => onChange('autopilot_skip_tags', e.target.value)} placeholder="omnisub-skip,no-greek" />
                     </Field>

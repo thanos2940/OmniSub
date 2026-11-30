@@ -1,8 +1,11 @@
-"""Processes autopilot items: skip rules, Greek check, source choice, routing, tracking (plan 4.5).
+"""Processes autopilot items: skip rules, target-language check, source choice, routing, tracking (plan 4.5).
 
 ``process_due`` takes items whose grace period is over through the checks and routes them to
 the extraction / translation queue; ``track_active`` follows the queue rows of routed items
-until the Greek files exist on disk. Nothing here translates: an engine consumes the queue.
+until the subtitle files exist on disk. Nothing here translates: an engine consumes the queue.
+
+The language is the title's target language (services/autopilot/language.py): Greek unless the settings
+or the project say otherwise. The state names keep their old spelling (``has_greek``).
 """
 
 import asyncio
@@ -16,7 +19,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
-from services.autopilot import media_inspect
+from services.autopilot import language, media_inspect
 from services.autopilot.config import AutopilotSettings
 from services.autopilot.store import AutopilotStore, parse_iso
 from utils import paths, storage
@@ -25,7 +28,7 @@ from utils.translation_queue import KIND_EXTRACTION, KIND_TRANSLATION, PRIORITY_
 
 logger = logging.getLogger(__name__)
 
-TARGET_CODE = "el"
+TARGET_CODE = "el"                     # the default when nothing is configured (see language.target)
 RETRY_DELAYS = (300, 1800, 7200)       # 5 min, 30 min, 2 h
 MAX_ATTEMPTS = len(RETRY_DELAYS) + 1   # the failure after the last delay parks the item
 MEDIA_MISSING_DELAY = 60
@@ -156,7 +159,7 @@ class AutopilotPipeline:
                 await self._emit("failed", updated, error=updated["detail"], reason="media_missing")
             return updated
 
-        # 1b. An upgrade under a new name leaves our Greek files of the replaced video behind.
+        # 1b. An upgrade under a new name leaves our subtitle files of the replaced video behind.
         try:
             await self._blocking(self._clean_replaced, item)
         except Exception as e:  # tidying up must never cost the new file its subtitles
@@ -170,33 +173,34 @@ class AutopilotPipeline:
             return updated
 
         source_code = cfg.get("arr_source_language") or "en"
+        code, lang_name = await self._blocking(language.target, item.get("project_name"), cfg)
 
-        # 3. Greek check: sidecars first (no probe needed), then the container. A Greek file
+        # 3. Target-language check: sidecars first (no probe needed), then the container. A file
         # Omnisub wrote itself (an upgrade that kept the file name, an interrupted earlier
-        # attempt) is not "Greek present": only foreign files stand the autopilot down.
+        # attempt) is not "already has it": only foreign files stand the autopilot down.
         ep_meta = await self._episode_meta(item)
-        info = await self._blocking(media_inspect.inspect, media_path, TARGET_CODE, source_code, False)
+        info = await self._blocking(media_inspect.inspect, media_path, code, source_code, False)
         foreign = await self._blocking(self._foreign_paths, info["target_paths"], ep_meta)
         if foreign:
-            return await self._greek_sidecar(item, foreign, settings)
+            return await self._greek_sidecar(item, foreign, settings, code, lang_name)
 
         engine = self._engine_factory()
-        info = await self._blocking(media_inspect.inspect, media_path, TARGET_CODE, source_code, True, engine,
+        info = await self._blocking(media_inspect.inspect, media_path, code, source_code, True, engine,
                                     None, bool(info["target_paths"]))
         foreign = await self._blocking(self._foreign_paths, info["target_paths"], ep_meta)
         if foreign:
-            return await self._greek_sidecar(item, foreign, settings)
+            return await self._greek_sidecar(item, foreign, settings, code, lang_name)
         if info["embedded_target_kind"] and settings.count_embedded_greek:
             kind = info["embedded_target_kind"]
             updated = self.store.transition(item["id"], "has_greek", reason=f"embedded_greek_{kind}",
-                                            message=f"embedded Greek {kind} track found")
+                                            message=f"embedded {lang_name} {kind} track found")
             await self._emit("has_greek", updated, reason=updated["reason"])
             return updated
 
         choice = info.get("source_choice")
         if choice and await self._blocking(self._reuse_existing, item, engine, info, choice):
             meta = await self._blocking(storage.load_episode_metadata, item["project_name"], item["episode_name"])
-            outputs = [str(p) for p in self._expected_outputs(item, meta, choice["kind"])]
+            outputs = [str(p) for p in self._expected_outputs(item, meta, choice["kind"], code)]
             return await self._finish(item, outputs, "re-exported the existing translation")
 
         # 4. Source choice.
@@ -211,9 +215,9 @@ class AutopilotPipeline:
         return await self._route(item, engine, choice, cfg)
 
     def _clean_replaced(self, item: Dict) -> List[str]:
-        """Delete the Greek files Omnisub wrote for a video this one replaced (blocking).
+        """Delete the subtitle files Omnisub wrote for a video this one replaced (blocking).
 
-        Sonarr/Radarr delete the old video on an upgrade, but our ``.el.ass``/``.el.srt`` under
+        Sonarr/Radarr delete the old video on an upgrade, but our ``.el.ass``/``.el.srt`` (any language) under
         its name would stay behind as orphans. Only superseded items whose video is gone are
         cleaned, and only files the ownership registry says are ours and unchanged.
         """
@@ -244,7 +248,7 @@ class AutopilotPipeline:
             if gone:
                 removed += gone
                 self.store.transition(old["id"], "superseded", outputs=[],
-                                      message=f"removed its Greek files: {', '.join(gone)}")
+                                      message=f"removed its subtitle files: {', '.join(gone)}")
                 logger.info(f"Autopilot: removed {', '.join(gone)} (the video was replaced by {media.name}).")
         return removed
 
@@ -259,7 +263,7 @@ class AutopilotPipeline:
 
     @staticmethod
     def _foreign_paths(found: List[str], meta: Optional[Dict]) -> List[str]:
-        """The Greek sidecars Omnisub did not write."""
+        """The target-language sidecars Omnisub did not write."""
         return [p for p in found if _ownership_check(p, meta) is not True]
 
     async def _skip_reason(self, item: Dict, settings: AutopilotSettings) -> Optional[str]:
@@ -274,8 +278,10 @@ class AutopilotPipeline:
         if _inspect.isawaitable(facts):
             facts = await facts
         facts = facts or {}
-        if settings.skip_original_greek and _is_greek_language(facts.get("original_language")):
-            return "original_greek"
+        if settings.skip_original_greek:
+            code, _ = await self._blocking(language.target, item.get("project_name"))
+            if language.is_language(facts.get("original_language"), code):
+                return "original_greek"   # the media is already in the language we would translate into
         tags = {str(t).strip().lower() for t in facts.get("tags") or []}
         if tags & set(settings.skip_tags):
             return "skip_tag"
@@ -283,9 +289,12 @@ class AutopilotPipeline:
             return "unmonitored"
         return None
 
-    async def _greek_sidecar(self, item: Dict, target_paths: List[str], settings: AutopilotSettings) -> Dict:
+    async def _greek_sidecar(self, item: Dict, target_paths: List[str], settings: AutopilotSettings,
+                             code: str = TARGET_CODE, lang_name: str = "Greek") -> Dict:
+        """A subtitle in the target language that Omnisub did not write is already beside the video: it wins."""
         repaired: List[str] = []
-        if settings.repair_foreign_encoding:
+        # The encoding repair knows Greek code pages only; another language's file is left as it is.
+        if settings.repair_foreign_encoding and code == "el":
             for path in target_paths:
                 if Path(path).suffix.lower() not in _TEXT_SIDECARS:
                     continue
@@ -297,7 +306,7 @@ class AutopilotPipeline:
         names = ", ".join(Path(p).name for p in target_paths)
         detail = names + (f" (repaired: {', '.join(Path(p).name for p in repaired)})" if repaired else "")
         updated = self.store.transition(item["id"], "has_greek", reason="greek_sidecar", detail=detail,
-                                        message=f"Greek subtitle present: {detail}")
+                                        message=f"{lang_name} subtitle present: {detail}")
         if repaired:
             await self._emit("foreign_repaired", updated, paths=repaired)
         await self._emit("has_greek", updated, reason="greek_sidecar", paths=target_paths)
@@ -343,16 +352,19 @@ class AutopilotPipeline:
     # ------------------------------------------------------------------
 
     @staticmethod
-    def _expected_outputs(item: Dict, meta: Optional[Dict], kind: Optional[str] = None) -> List[Path]:
-        """The Greek files that must exist for the item: ``.el.ass`` + ``.el.srt`` for ASS, ``.el.srt`` for SRT."""
+    def _expected_outputs(item: Dict, meta: Optional[Dict], kind: Optional[str] = None,
+                          code: Optional[str] = None) -> List[Path]:
+        """The files that must exist for the item: ``.<code>.ass`` + ``.<code>.srt`` for ASS, ``.<code>.srt`` for
+        SRT (``code``: the title's target language, see language.target)."""
+        code = code or language.target(item.get("project_name"))[0]
         media = Path(item["media_path"])
         kind = kind or item.get("source_kind") or ""
         ext = Path((meta or {}).get("original_filename") or "").suffix.lower()
         if ext not in _TEXT_SIDECARS:
             ext = ".ass" if kind.endswith("_ass") else ".srt"
-        names = [output_filename_from_original(f"{media.stem}{ext}", TARGET_CODE)]
+        names = [output_filename_from_original(f"{media.stem}{ext}", code)]
         if ext in _ASS_EXTS:
-            names.append(output_filename_from_original(f"{media.stem}.srt", TARGET_CODE))
+            names.append(output_filename_from_original(f"{media.stem}.srt", code))
         return [media.parent / n for n in names]
 
     def _reuse_existing(self, item: Dict, engine, info: Dict, choice: Dict) -> bool:
@@ -368,7 +380,7 @@ class AutopilotPipeline:
         if not any(MediaSyncEngine._fingerprint(p) == fingerprint for p in info.get("source_paths") or []):
             return False
         scan = engine.scanner.scan_media_file(item["media_path"])
-        # The Greek files beside the video are Omnisub's own (the check ruled foreign ones out):
+        # The target-language files beside the video are Omnisub's own (the check ruled foreign ones out):
         # re-export over them rather than treating them as someone else's subtitle.
         scan.has_target_sub = False
         if not engine._reuse_and_export_existing_translation(project, episode, item["media_path"], scan, storage, meta):
@@ -594,13 +606,14 @@ class AutopilotPipeline:
 
     async def _verify(self, item: Dict) -> bool:
         meta = await self._blocking(storage.load_episode_metadata, item["project_name"], item["episode_name"])
-        expected = self._expected_outputs(item, meta)
+        code, lang_name = await self._blocking(language.target, item.get("project_name"))
+        expected = self._expected_outputs(item, meta, code=code)
         routed = _ts(parse_iso(item.get("routed_at"))) or 0.0
 
         # An ASS episode whose project holds a translated SRT sibling gets its .el.srt from that
         # sibling's own export: the file must exist and be ours, but need not be rewritten now.
         stale_ok = set()
-        if len(expected) > 1 and await self._blocking(self._srt_sibling_translated, item):
+        if len(expected) > 1 and await self._blocking(self._srt_sibling_translated, item, code):
             stale_ok = {expected[-1]}
 
         def good(path: Path) -> bool:
@@ -616,31 +629,32 @@ class AutopilotPipeline:
 
         missing = [p for p in expected if not await self._blocking(good, p)]
         if not missing:
-            await self._finish(item, [str(p) for p in expected], "Greek subtitles written")
+            await self._finish(item, [str(p) for p in expected], f"{lang_name} subtitles written")
             return True
 
         media_path = item["media_path"]
-        found = await self._blocking(media_inspect.find_language_sidecars, media_path, TARGET_CODE)
+        found = await self._blocking(media_inspect.find_language_sidecars, media_path, code)
         if found and self._has_foreign(found, meta):
             # The exporter refused to overwrite it (translation_warning on the episode): it wins.
             names = ", ".join(Path(p).name for p in found)
             updated = self.store.transition(
                 item["id"], "has_greek", reason="appeared_during_translation", detail=names,
-                message=f"another Greek subtitle appeared while translating: {names}")
+                message=f"another {lang_name} subtitle appeared while translating: {names}")
             await self._emit("has_greek", updated, reason="appeared_during_translation", paths=found)
             return True
-        await self._fail_attempt(item, "translation finished but the Greek files are missing: "
+        await self._fail_attempt(item, f"translation finished but the {lang_name} files are missing: "
                                        + ", ".join(p.name for p in missing))
         return True
 
     @staticmethod
-    def _srt_sibling_translated(item: Dict) -> bool:
+    def _srt_sibling_translated(item: Dict, code: Optional[str] = None) -> bool:
         from services.translation.export_formatter import _has_translated_srt_sibling
-        return _has_translated_srt_sibling(item["project_name"], item["episode_name"], TARGET_CODE)
+        code = code or language.target(item.get("project_name"))[0]
+        return _has_translated_srt_sibling(item["project_name"], item["episode_name"], code)
 
     @staticmethod
     def _has_foreign(found: List[str], meta: Optional[Dict]) -> bool:
-        """True when a Greek file beside the video is not one Omnisub wrote."""
+        """True when a target-language file beside the video is not one Omnisub wrote."""
         return any(_ownership_check(p, meta) is not True for p in found)
 
     async def _fail_attempt(self, item: Dict, error: str, delay: Optional[float] = None) -> Dict:
@@ -670,5 +684,5 @@ def _short(text: Optional[str]) -> str:
 
 
 def _is_greek_language(value: Optional[str]) -> bool:
-    text = (value or "").strip().lower()
-    return bool(text) and (text.startswith("greek") or text in ("el", "ell", "gre", "ελληνικά"))
+    """Kept for callers of the old name: the media's language is Greek."""
+    return language.is_language(value, "el")

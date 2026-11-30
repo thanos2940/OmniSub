@@ -427,9 +427,12 @@ class AutopilotService:
         plex_enabled = bool(settings.plex_refresh_enabled and settings.plex_token)
         from services.plex_refresh import get_refresher
         plex_state = get_refresher().state
+        from services.autopilot import language
+        code, name = language.default_target(cfg)
         return {
             "enabled": settings.enabled,
             "running": self._running,
+            "language": {"code": code, "name": name},   # what "has_greek" etc. mean for this install
             "settings": settings.to_dict(),
             "loops": {name: dict(state) for name, state in self._loops.items()},
             "arr": self.watcher.health(),

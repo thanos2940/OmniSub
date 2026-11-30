@@ -7,13 +7,19 @@ export const STATE_ORDER = [
 
 export const ACTIVE_STATES = ['waiting', 'checking', 'extracting', 'translating'];
 
+// The language the Autopilot makes subtitles in (GET /api/autopilot/status → language.name). The stored state
+// and reason names keep their old spelling (has_greek, original_greek); the labels say the real language.
+let targetName = 'Greek';
+export const setTargetLanguage = (name) => { if (name) targetName = name; };
+export const targetLanguage = () => targetName;
+
 export const STATE_LABEL = {
     waiting: 'Waiting',
     checking: 'Checking',
     extracting: 'Extracting',
     translating: 'Translating',
     done: 'Done',
-    has_greek: 'Already has Greek',
+    get has_greek() { return `Already has ${targetName}`; },
     skipped: 'Skipped',
     no_source: 'No usable source',
     failed: 'Failed',
@@ -45,7 +51,7 @@ export const SOURCE_KIND_LABEL = {
 
 export const REASON_LABEL = {
     arr_disabled: 'project disabled',
-    original_greek: 'original language is Greek',
+    get original_greek() { return `original language is ${targetName}`; },
     skip_tag: 'skip tag',
     unmonitored: 'not monitored',
     manual: 'skipped manually',
@@ -54,7 +60,7 @@ export const REASON_LABEL = {
     image_only: 'only image-based subtitles',
     no_subtitles: 'no subtitles in the file',
     ffmpeg_missing: 'ffmpeg is missing',
-    appeared_during_translation: 'a Greek file appeared meanwhile',
+    get appeared_during_translation() { return `a ${targetName} file appeared meanwhile`; },
 };
 
 export const reasonText = (reason) => (reason ? (REASON_LABEL[reason] || String(reason).replace(/_/g, ' ')) : '');

@@ -85,7 +85,8 @@ def test_status(api):
     assert body["enabled"] is True and body["running"] is False
     assert body["counts"]["waiting"] == 1 and len(body["next_due"]) == 1
     assert body["settings"]["plex_token"] == "***" and "tok-123" not in r.text
-    assert set(body) == {"enabled", "running", "settings", "loops", "arr", "engine", "plex", "counts", "next_due"}
+    assert set(body) == {"enabled", "running", "language", "settings", "loops", "arr", "engine", "plex", "counts",
+                         "next_due"}
 
 
 # --- items -----------------------------------------------------------------------------------

@@ -1,6 +1,6 @@
 import { useState, useEffect, useCallback, useRef } from 'react';
 import { api } from '../../api';
-import { isMissingEndpoint, errorText } from './autopilotMeta';
+import { isMissingEndpoint, errorText, setTargetLanguage } from './autopilotMeta';
 
 // Polls GET /api/autopilot/status while the tab is visible and stops on unmount.
 // `unsupported` = the backend has no autopilot routes (404): older Omnisub.
@@ -15,6 +15,7 @@ export default function useAutopilotStatus(intervalMs = 5000) {
         try {
             const res = await api.getAutopilotStatus();
             if (!alive.current) return;
+            setTargetLanguage(res.data?.language?.name);
             setStatus(res.data || {});
             setUnsupported(false);
             setError('');
