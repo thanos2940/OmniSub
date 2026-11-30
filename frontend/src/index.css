@@ -1,13 +1,38 @@
-@import url('https://fonts.googleapis.com/css2?family=Quicksand:wght@300;400;500;600;700&display=swap');
-
 @tailwind base;
 @tailwind components;
 @tailwind utilities;
 
+/* Native controls, scrollbars and the canvas follow the app's theme (the `dark` class: system setting or the choice
+   made in the command palette), not only the system preference. */
+:root {
+  color-scheme: light;
+}
+:root.dark {
+  color-scheme: dark;
+}
+
 body {
-  @apply font-sans antialiased;
-  background: linear-gradient(135deg, #e0c3fc 0%, #8ec5fc 100%);
+  @apply font-sans antialiased bg-slate-50 text-gray-900 dark:bg-gray-900 dark:text-white;
   min-height: 100vh;
+}
+
+/* Modal dialogs (components/ui Modal): scrolling inside one, or over its backdrop, never scrolls the page behind it. */
+dialog:modal {
+  overscroll-behavior: contain;
+}
+dialog::backdrop {
+  overflow: hidden;
+  overscroll-behavior: contain;
+}
+
+@keyframes dialog-in {
+  from { opacity: 0; transform: translateY(8px) scale(0.98); }
+}
+@keyframes menu-in {
+  from { opacity: 0; transform: scale(0.96); }
+}
+@keyframes toast-in {
+  from { opacity: 0; transform: translateY(8px); }
 }
 
 @layer utilities {

@@ -1,62 +1,66 @@
 // Shared building blocks for every page, so the app reads as one thing: page header, cards, tabs,
 // buttons, status chips, empty states, overflow menus and form fields. Light and dark (system setting).
-import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
+import { forwardRef, useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { Link } from 'react-router-dom';
-import { ChevronRight, Loader2, MoreHorizontal } from 'lucide-react';
+import { ChevronRight, Loader2, MoreHorizontal, X } from 'lucide-react';
 
 const cx = (...parts) => parts.filter(Boolean).join(' ');
 
 // ------------------------------------------------------------------ buttons
 
 const BUTTON_VARIANTS = {
-    primary: 'bg-indigo-600 text-white hover:bg-indigo-500 disabled:bg-indigo-600/50 shadow-sm',
-    secondary: 'bg-white text-gray-800 border border-gray-250 hover:bg-gray-50 dark:bg-gray-800 dark:text-gray-100 dark:border-gray-700 dark:hover:bg-gray-750',
-    ghost: 'text-gray-600 hover:bg-gray-100 hover:text-gray-900 dark:text-gray-300 dark:hover:bg-gray-800 dark:hover:text-white',
-    danger: 'bg-white text-rose-600 border border-rose-200 hover:bg-rose-50 dark:bg-gray-800 dark:text-rose-400 dark:border-rose-900/60 dark:hover:bg-rose-950/40',
+    primary: 'bg-indigo-600 text-white hover:bg-indigo-500 active:bg-indigo-700 disabled:bg-indigo-600/50 shadow-sm',
+    secondary: 'bg-white text-gray-800 border border-gray-250 hover:bg-gray-50 active:bg-gray-100 dark:bg-gray-800 dark:text-gray-100 dark:border-gray-700 dark:hover:bg-gray-750',
+    ghost: 'text-gray-600 hover:bg-gray-100 hover:text-gray-900 active:bg-gray-150 dark:text-gray-300 dark:hover:bg-gray-800 dark:hover:text-white',
+    danger: 'bg-white text-rose-600 border border-rose-200 hover:bg-rose-50 active:bg-rose-100 dark:bg-gray-800 dark:text-rose-400 dark:border-rose-900/60 dark:hover:bg-rose-950/40',
+    dangerSolid: 'bg-rose-600 text-white hover:bg-rose-500 active:bg-rose-700 disabled:bg-rose-600/50 shadow-sm',
 };
 const BUTTON_SIZES = {
     sm: 'h-8 px-2.5 text-xs gap-1.5',
     md: 'h-9 px-3.5 text-sm gap-2',
 };
 
-export function Button({ variant = 'secondary', size = 'md', icon: Icon, loading = false, className, children, type = 'button', ...rest }) {
+export const Button = forwardRef(function Button({ variant = 'secondary', size = 'md', icon: Icon, loading = false, className, children, type = 'button', ...rest }, ref) {
     return (
         <button
+            ref={ref}
             type={type}
             className={cx(
                 'inline-flex items-center justify-center rounded-lg font-medium transition-colors whitespace-nowrap',
                 'focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 focus-visible:ring-offset-1 dark:focus-visible:ring-offset-gray-900',
                 'disabled:cursor-not-allowed disabled:opacity-60',
-                BUTTON_VARIANTS[variant], BUTTON_SIZES[size], className,
+                BUTTON_VARIANTS[variant] || BUTTON_VARIANTS.secondary, BUTTON_SIZES[size], className,
             )}
             disabled={loading || rest.disabled}
+            aria-busy={loading || undefined}
             {...rest}
         >
-            {loading ? <Loader2 className="animate-spin" size={size === 'sm' ? 14 : 16} /> : Icon && <Icon size={size === 'sm' ? 14 : 16} />}
+            {loading ? <Loader2 className="animate-spin" size={size === 'sm' ? 14 : 16} aria-hidden="true" /> : Icon && <Icon size={size === 'sm' ? 14 : 16} aria-hidden="true" />}
             {children}
         </button>
     );
-}
+});
 
-export function IconButton({ icon: Icon, label, className, size = 16, ...rest }) {
+export const IconButton = forwardRef(function IconButton({ icon: Icon, label, className, size = 16, ...rest }, ref) {
     return (
         <button
+            ref={ref}
             type="button"
             aria-label={label}
             title={label}
             className={cx(
                 'inline-flex h-8 w-8 items-center justify-center rounded-lg text-gray-500 transition-colors',
-                'hover:bg-gray-100 hover:text-gray-900 dark:text-gray-400 dark:hover:bg-gray-800 dark:hover:text-white',
+                'hover:bg-gray-100 hover:text-gray-900 active:bg-gray-150 dark:text-gray-400 dark:hover:bg-gray-800 dark:hover:text-white',
                 'focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 disabled:opacity-50',
                 className,
             )}
             {...rest}
         >
-            <Icon size={size} />
+            <Icon size={size} aria-hidden="true" />
         </button>
     );
-}
+});
 
 // ------------------------------------------------------------------ page structure
 
@@ -120,21 +124,37 @@ export function Stat({ label, value, hint, tone = 'neutral' }) {
 
 // ------------------------------------------------------------------ tabs
 
-// Wraps instead of scrolling sideways; below `sm` it becomes a select.
-export function Tabs({ tabs, value, onChange, className }) {
+// Wraps instead of scrolling sideways; below `sm` it becomes a select. One Tab stop: the arrow keys, Home and End
+// move between the tabs and Enter or Space opens one (selection waits for activation, since it changes the URL).
+export function Tabs({ tabs, value, onChange, className, label = 'Sections' }) {
     const visible = tabs.filter(t => !t.hidden);
+    const selectId = useId();
+    const listRef = useRef(null);
+    const onKeyDown = (e) => {
+        const keys = { ArrowRight: 1, ArrowDown: 1, ArrowLeft: -1, ArrowUp: -1 };
+        const buttons = [...(listRef.current?.querySelectorAll('[role="tab"]') || [])];
+        const at = buttons.indexOf(document.activeElement);
+        if (at < 0) return;
+        let next = null;
+        if (e.key in keys) next = (at + keys[e.key] + buttons.length) % buttons.length;
+        else if (e.key === 'Home') next = 0;
+        else if (e.key === 'End') next = buttons.length - 1;
+        if (next == null) return;
+        e.preventDefault();
+        buttons[next].focus();
+    };
     return (
         <div className={cx('mb-5', className)}>
-            <label className="sr-only" htmlFor="tabs-select">Section</label>
+            <label className="sr-only" htmlFor={selectId}>{label}</label>
             <select
-                id="tabs-select"
+                id={selectId}
                 className={cx(INPUT, 'sm:hidden')}
                 value={value}
                 onChange={e => onChange(e.target.value)}
             >
                 {visible.map(t => <option key={t.id} value={t.id}>{t.label}{t.count != null ? ` (${t.count})` : ''}</option>)}
             </select>
-            <div role="tablist" className="hidden flex-wrap gap-1 border-b border-gray-200 dark:border-gray-750 sm:flex">
+            <div ref={listRef} role="tablist" aria-label={label} onKeyDown={onKeyDown} className="hidden flex-wrap gap-1 border-b border-gray-200 dark:border-gray-750 sm:flex">
                 {visible.map(t => {
                     const active = t.id === value;
                     const Icon = t.icon;
@@ -144,15 +164,17 @@ export function Tabs({ tabs, value, onChange, className }) {
                             type="button"
                             role="tab"
                             aria-selected={active}
+                            tabIndex={active ? 0 : -1}
                             onClick={() => onChange(t.id)}
                             className={cx(
-                                '-mb-px inline-flex items-center gap-2 border-b-2 px-3 py-2 text-sm font-medium transition-colors',
+                                '-mb-px inline-flex items-center gap-2 rounded-t-md border-b-2 px-3 py-2 text-sm font-medium transition-colors',
+                                'focus:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-indigo-500',
                                 active
                                     ? 'border-indigo-600 text-indigo-600 dark:border-indigo-400 dark:text-indigo-400'
                                     : 'border-transparent text-gray-500 hover:border-gray-300 hover:text-gray-800 dark:text-gray-400 dark:hover:text-gray-200',
                             )}
                         >
-                            {Icon && <Icon size={16} />}
+                            {Icon && <Icon size={16} aria-hidden="true" />}
                             {t.label}
                             {t.count != null && (
                                 <span className={cx('rounded-full px-1.5 text-xs tabular-nums', active ? 'bg-indigo-100 text-indigo-700 dark:bg-indigo-950 dark:text-indigo-300' : 'bg-gray-100 text-gray-600 dark:bg-gray-800 dark:text-gray-400')}>
@@ -212,48 +234,101 @@ export function EmptyState({ icon: Icon, title, description, action, className }
 
 // A "…" button with a short list of secondary actions. Items: {label, icon, onClick, danger, disabled, hidden}.
 // Opens below its button, or above it when there is no room below (a bar docked at the bottom of the screen,
-// the last rows of a list).
+// the last rows of a list). Keyboard: Enter, Space or ArrowDown on the button opens it on the first item; the arrow
+// keys, Home and End move; Escape closes it and returns to the button; Tab leaves it closed.
 export function OverflowMenu({ items, label = 'More actions', align = 'right', icon = MoreHorizontal }) {
     const [open, setOpen] = useState(false);
     const [up, setUp] = useState(false);
     const ref = useRef(null);
     const menuRef = useRef(null);
+    const triggerRef = useRef(null);
+    const enterOnOpen = useRef(false);   // opened from the keyboard: focus goes into the menu
     const menuId = useId();
     const visible = items.filter(i => i && !i.hidden);
+
+    const menuItems = () => [...(menuRef.current?.querySelectorAll('[role="menuitem"]:not(:disabled)') || [])];
+    const close = (refocus) => {
+        setOpen(false);
+        if (refocus) triggerRef.current?.focus();
+    };
 
     useLayoutEffect(() => {
         if (!open) { setUp(false); return; }
         const menu = menuRef.current?.getBoundingClientRect();
         const button = ref.current?.getBoundingClientRect();
-        if (!menu || !button) return;
-        const roomBelow = window.innerHeight - button.bottom;
-        setUp(menu.height + 8 > roomBelow && button.top > roomBelow);
+        if (menu && button) {
+            const roomBelow = window.innerHeight - button.bottom;
+            setUp(menu.height + 8 > roomBelow && button.top > roomBelow);
+        }
+        if (enterOnOpen.current) {
+            enterOnOpen.current = false;
+            menuItems()[0]?.focus();
+        }
     }, [open]);
 
     useEffect(() => {
         if (!open) return undefined;
         const onDown = e => { if (ref.current && !ref.current.contains(e.target)) setOpen(false); };
-        const onKey = e => { if (e.key === 'Escape') setOpen(false); };
+        const onFocus = e => { if (ref.current && !ref.current.contains(e.target)) setOpen(false); };
         document.addEventListener('mousedown', onDown);
-        document.addEventListener('keydown', onKey);
+        document.addEventListener('focusin', onFocus);
         return () => {
             document.removeEventListener('mousedown', onDown);
-            document.removeEventListener('keydown', onKey);
+            document.removeEventListener('focusin', onFocus);
         };
     }, [open]);
+
+    const onTriggerKey = (e) => {
+        if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+            e.preventDefault();
+            if (open) (e.key === 'ArrowDown' ? menuItems()[0] : menuItems().at(-1))?.focus();
+            else { enterOnOpen.current = true; setOpen(true); }
+        } else if (e.key === 'Escape' && open) {
+            e.preventDefault();
+            close(true);
+        }
+    };
+    const onMenuKey = (e) => {
+        const list = menuItems();
+        const at = list.indexOf(document.activeElement);
+        let next = null;
+        if (e.key === 'ArrowDown') next = (at + 1) % list.length;
+        else if (e.key === 'ArrowUp') next = (at - 1 + list.length) % list.length;
+        else if (e.key === 'Home') next = 0;
+        else if (e.key === 'End') next = list.length - 1;
+        else if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); close(true); return; }
+        else if (e.key === 'Tab') { setOpen(false); return; }
+        if (next == null) return;
+        e.preventDefault();
+        list[next]?.focus();
+    };
 
     if (!visible.length) return null;
     return (
         <div className="relative inline-block" ref={ref}>
-            <IconButton icon={icon} label={label} aria-haspopup="menu" aria-expanded={open} aria-controls={menuId} onClick={() => setOpen(o => !o)} />
+            <IconButton
+                ref={triggerRef}
+                icon={icon}
+                label={label}
+                aria-haspopup="menu"
+                aria-expanded={open}
+                aria-controls={open ? menuId : undefined}
+                onKeyDown={onTriggerKey}
+                // A click from the keyboard (Enter, Space) has no pointer position (detail 0): enter the menu then.
+                onClick={(e) => { if (!open && e.detail === 0) enterOnOpen.current = true; setOpen(o => !o); }}
+                className={open ? 'bg-gray-100 text-gray-900 dark:bg-gray-800 dark:text-white' : undefined}
+            />
             {open && (
                 <div
                     id={menuId}
                     ref={menuRef}
                     role="menu"
+                    aria-label={label}
+                    onKeyDown={onMenuKey}
                     className={cx(
-                        'absolute z-30 max-h-[70vh] min-w-[12rem] overflow-y-auto rounded-lg border border-gray-200 bg-white py-1 shadow-lg dark:border-gray-700 dark:bg-gray-850',
-                        up ? 'bottom-full mb-1' : 'mt-1',
+                        'absolute z-30 max-h-[70vh] min-w-[13rem] overflow-y-auto rounded-xl border border-gray-200 bg-white p-1 shadow-lg dark:border-gray-700 dark:bg-gray-850',
+                        'motion-safe:animate-[menu-in_120ms_ease-out]',
+                        up ? 'bottom-full mb-1 origin-bottom-right' : 'mt-1 origin-top-right',
                         align === 'right' ? 'right-0' : 'left-0',
                     )}
                 >
@@ -264,16 +339,18 @@ export function OverflowMenu({ items, label = 'More actions', align = 'right', i
                                 key={item.label}
                                 type="button"
                                 role="menuitem"
+                                tabIndex={-1}
                                 disabled={item.disabled}
-                                onClick={() => { setOpen(false); item.onClick?.(); }}
+                                onClick={(e) => { close(e.detail === 0); item.onClick?.(); }}
+                                onPointerMove={(e) => { if (document.activeElement !== e.currentTarget) e.currentTarget.focus({ preventScroll: true }); }}
                                 className={cx(
-                                    'flex w-full items-center gap-2 px-3 py-2 text-left text-sm disabled:opacity-50',
+                                    'flex w-full items-center gap-2 rounded-lg px-3 py-2 text-left text-sm outline-none disabled:opacity-50',
                                     item.danger
-                                        ? 'text-rose-600 hover:bg-rose-50 dark:text-rose-400 dark:hover:bg-rose-950/40'
-                                        : 'text-gray-700 hover:bg-gray-50 dark:text-gray-200 dark:hover:bg-gray-800',
+                                        ? 'text-rose-600 hover:bg-rose-50 focus:bg-rose-50 dark:text-rose-400 dark:hover:bg-rose-950/40 dark:focus:bg-rose-950/40'
+                                        : 'text-gray-700 hover:bg-gray-100 focus:bg-gray-100 dark:text-gray-200 dark:hover:bg-gray-800 dark:focus:bg-gray-800',
                                 )}
                             >
-                                {Icon && <Icon size={15} className="shrink-0" />}
+                                {Icon && <Icon size={15} className="shrink-0" aria-hidden="true" />}
                                 {item.label}
                             </button>
                         );
@@ -327,6 +404,60 @@ export function Toggle({ checked, onChange, label, description, disabled }) {
     );
 }
 
+// A few exclusive choices side by side (a radio group that looks like segmented buttons). Options: {id, label, description}.
+export function ChoiceGroup({ label, value, onChange, options, className }) {
+    const name = useId();
+    return (
+        <fieldset className={className}>
+            {label && <legend className="mb-2 text-sm font-medium text-gray-700 dark:text-gray-300">{label}</legend>}
+            <div className="grid gap-2" style={{ gridTemplateColumns: `repeat(${Math.min(options.length, 3)}, minmax(0, 1fr))` }}>
+                {options.map(o => {
+                    const active = o.id === value;
+                    return (
+                        <label
+                            key={o.id}
+                            className={cx(
+                                'flex cursor-pointer flex-col rounded-lg border px-3 py-2 text-sm transition-colors',
+                                'has-[:focus-visible]:ring-2 has-[:focus-visible]:ring-indigo-500 has-[:disabled]:cursor-not-allowed has-[:disabled]:opacity-50',
+                                active
+                                    ? 'border-indigo-500 bg-indigo-50 text-indigo-800 dark:border-indigo-400 dark:bg-indigo-950/50 dark:text-indigo-200'
+                                    : 'border-gray-200 text-gray-700 hover:bg-gray-50 dark:border-gray-700 dark:text-gray-300 dark:hover:bg-gray-800',
+                            )}
+                        >
+                            <input type="radio" className="sr-only" name={name} value={o.id} checked={active} disabled={o.disabled}
+                                onChange={() => onChange(o.id)} />
+                            <span className="font-medium">{o.label}</span>
+                            {o.description && <span className="mt-0.5 text-xs opacity-80">{o.description}</span>}
+                        </label>
+                    );
+                })}
+            </div>
+        </fieldset>
+    );
+}
+
+// A checkbox with its label (and an optional line under it).
+export function Checkbox({ checked, onChange, label, description, disabled, className }) {
+    const id = useId();
+    return (
+        <div className={cx('flex items-start gap-2.5', className)}>
+            <input
+                id={id}
+                type="checkbox"
+                checked={!!checked}
+                disabled={disabled}
+                onChange={(e) => onChange(e.target.checked)}
+                aria-describedby={description ? `${id}-d` : undefined}
+                className="mt-0.5 h-4 w-4 shrink-0 rounded border-gray-300 text-indigo-600 focus:ring-indigo-500 disabled:opacity-50 dark:border-gray-600 dark:bg-gray-900"
+            />
+            <div className="min-w-0">
+                <label htmlFor={id} className="text-sm font-medium text-gray-800 dark:text-gray-200">{label}</label>
+                {description && <p id={`${id}-d`} className="mt-0.5 text-xs text-gray-500 dark:text-gray-400">{description}</p>}
+            </div>
+        </div>
+    );
+}
+
 // ------------------------------------------------------------------ notices
 
 const NOTICE_TONES = {
@@ -364,31 +495,112 @@ export function Spinner({ label, className }) {
     );
 }
 
-// A centred dialog. Closes on Escape and on a click outside it.
-export function Modal({ open, title, onClose, children, footer, width = 'md' }) {
-    useEffect(() => {
-        if (!open) return undefined;
-        const onKey = e => { if (e.key === 'Escape') onClose?.(); };
-        document.addEventListener('keydown', onKey);
-        return () => document.removeEventListener('keydown', onKey);
-    }, [open, onClose]);
+// A modal dialog on the native <dialog> (showModal): the page behind it is inert, focus stays inside, Escape closes
+// it and focus goes back to the control that opened it - the browser does all of that. A click outside closes it
+// too unless `dismissible` is false (work in progress, unsaved edits). The element marked `data-autofocus` gets the
+// focus when it opens (the first field, or the safe button of a destructive question). Widths: sm md lg xl 2xl 3xl full.
+const MODAL_WIDTHS = {
+    sm: 'max-w-sm', md: 'max-w-md', lg: 'max-w-lg', xl: 'max-w-2xl', '2xl': 'max-w-3xl', '3xl': 'max-w-4xl', full: 'max-w-6xl',
+};
 
-    if (!open) return null;
-    const max = { sm: 'max-w-sm', md: 'max-w-md', lg: 'max-w-lg', xl: 'max-w-2xl' }[width] || 'max-w-md';
+export function Modal({
+    open, title, subtitle, icon: Icon, onClose, children, footer, footerStart, headerActions,
+    width = 'md', dismissible = true, bodyClassName, className, label,
+}) {
+    const ref = useRef(null);
+    const titleId = useId();
+    const latest = useRef({});
+    latest.current = { open, onClose, dismissible };
+
+    useLayoutEffect(() => {
+        const dialog = ref.current;
+        if (!dialog) return;
+        if (open && !dialog.open) {
+            if (typeof dialog.showModal === 'function') dialog.showModal();
+            else dialog.setAttribute('open', '');   // no modal dialogs in this browser: at least show it
+            const target = dialog.querySelector('[data-autofocus]');
+            if (target) target.focus();
+        } else if (!open && dialog.open) {
+            if (typeof dialog.close === 'function') dialog.close();
+            else dialog.removeAttribute('open');
+        }
+    }, [open]);
+
+    // Unmounted while open (its parent renders nothing once closed): close it first, so focus returns to the page.
+    useLayoutEffect(() => {
+        const dialog = ref.current;
+        return () => { if (dialog?.open && typeof dialog.close === 'function') dialog.close(); };
+    }, []);
+
+    const requestClose = () => {
+        const { dismissible: canClose, onClose: close } = latest.current;
+        if (canClose && close) close();
+    };
+    const onCancel = (e) => {   // Escape, the back gesture: the open prop decides, not the browser
+        e.preventDefault();
+        requestClose();
+    };
+    const onNativeClose = () => {   // closed by the browser after all (a repeated Escape): keep the prop in step
+        const { open: stillOpen, dismissible: canClose, onClose: close } = latest.current;
+        if (!stillOpen) return;
+        if (canClose && close) close();
+        else ref.current?.showModal();
+    };
+    // Light dismiss: the press and the release both on the backdrop (a text selection that ends there does not close).
+    const pressedOutside = useRef(false);
+    const outside = (e) => {
+        const r = ref.current?.getBoundingClientRect();
+        return !!r && e.target === ref.current && (e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom);
+    };
+
     return createPortal(
-        <div className="fixed inset-0 z-[70] flex items-center justify-center bg-black/50 p-4" onMouseDown={e => { if (e.target === e.currentTarget) onClose?.(); }}>
-            <div role="dialog" aria-modal="true" aria-label={title} className={cx('max-h-[90vh] w-full overflow-y-auto rounded-xl border border-gray-200 bg-white p-5 shadow-xl dark:border-gray-700 dark:bg-gray-850', max)}>
-                <h2 className="text-base font-semibold text-gray-900 dark:text-white">{title}</h2>
-                <div className="mt-3">{children}</div>
-                {footer && <div className="mt-5 flex justify-end gap-2">{footer}</div>}
-            </div>
-        </div>,
+        <dialog
+            ref={ref}
+            aria-labelledby={title ? titleId : undefined}
+            aria-label={title ? undefined : label}
+            onCancel={onCancel}
+            onClose={onNativeClose}
+            onPointerDown={(e) => { pressedOutside.current = outside(e); }}
+            onPointerUp={(e) => { if (pressedOutside.current && outside(e)) requestClose(); pressedOutside.current = false; }}
+            className={cx(
+                'm-auto max-h-[calc(100dvh-2rem)] w-[calc(100%-2rem)] overflow-hidden rounded-xl border border-gray-200 bg-white p-0 text-gray-900 shadow-2xl',
+                'backdrop:bg-gray-950/50 open:flex open:flex-col dark:border-gray-700 dark:bg-gray-850 dark:text-white',
+                'motion-safe:open:animate-[dialog-in_160ms_ease-out]',
+                MODAL_WIDTHS[width] || MODAL_WIDTHS.md, className,
+            )}
+        >
+            {open && (
+                <>
+                    <header className="flex shrink-0 items-start gap-3 border-b border-gray-100 px-5 py-4 dark:border-gray-750">
+                        {Icon && (
+                            <span className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-indigo-50 text-indigo-600 dark:bg-indigo-950/60 dark:text-indigo-300" aria-hidden="true">
+                                <Icon size={18} />
+                            </span>
+                        )}
+                        <div className="min-w-0 flex-1 self-center">
+                            {title && <h1 id={titleId} className="text-base font-semibold leading-6 text-gray-900 dark:text-white">{title}</h1>}
+                            {subtitle && <p className="mt-0.5 text-sm text-gray-500 dark:text-gray-400">{subtitle}</p>}
+                        </div>
+                        {headerActions && <div className="flex shrink-0 items-center gap-1">{headerActions}</div>}
+                        {onClose && dismissible && <IconButton icon={X} label="Close" onClick={onClose} className="-mr-1.5 shrink-0" />}
+                    </header>
+                    <div className={cx('min-h-0 flex-1 overflow-y-auto overscroll-contain px-5 py-4', bodyClassName)}>{children}</div>
+                    {(footer || footerStart) && (
+                        <footer className="flex shrink-0 flex-wrap items-center justify-end gap-2 border-t border-gray-100 bg-gray-50/70 px-5 py-3 dark:border-gray-750 dark:bg-gray-900/40">
+                            {footerStart && <div className="mr-auto min-w-0 text-sm text-gray-500 dark:text-gray-400">{footerStart}</div>}
+                            {footer}
+                        </footer>
+                    )}
+                </>
+            )}
+        </dialog>,
         document.body,
     );
 }
 
 // Confirmation before something that is hard to undo. `children` carries extra detail under the message;
-// `checkbox` ({label, defaultChecked}) adds one option whose value is passed to onConfirm(checked).
+// `checkbox` ({label, defaultChecked}) adds one option whose value is passed to onConfirm(checked). The safe button
+// has the focus in a destructive question, the confirming one otherwise.
 export function ConfirmDialog({ open, title, message, confirmLabel = 'Confirm', cancelLabel = 'Cancel', danger = false, busy = false, checkbox, onConfirm, onCancel, children }) {
     const [checked, setChecked] = useState(false);
     useEffect(() => {
@@ -401,20 +613,21 @@ export function ConfirmDialog({ open, title, message, confirmLabel = 'Confirm', 
             title={title}
             onClose={onCancel}
             width="sm"
+            dismissible={!busy}
             footer={(
                 <>
-                    <Button variant="ghost" onClick={onCancel} disabled={busy}>{cancelLabel}</Button>
-                    <Button variant={danger ? 'danger' : 'primary'} loading={busy} onClick={() => onConfirm?.(checked)}>{confirmLabel}</Button>
+                    <Button variant="ghost" onClick={onCancel} disabled={busy} data-autofocus={danger ? '' : undefined}>{cancelLabel}</Button>
+                    <Button variant={danger ? 'dangerSolid' : 'primary'} loading={busy} onClick={() => onConfirm?.(checked)} data-autofocus={danger ? undefined : ''}>{confirmLabel}</Button>
                 </>
             )}
         >
-            <div className="space-y-3 text-sm text-gray-600 dark:text-gray-300">
-                {message && <p>{message}</p>}
+            <div className="space-y-3 text-sm leading-6 text-gray-600 dark:text-gray-300">
+                {message && <p className="whitespace-pre-line">{message}</p>}
                 {children}
             </div>
             {checkbox && (
                 <label className="mt-4 flex cursor-pointer items-start gap-2 text-sm text-gray-700 dark:text-gray-200">
-                    <input type="checkbox" checked={checked} onChange={(e) => setChecked(e.target.checked)} className="mt-0.5 h-4 w-4 rounded border-gray-300 text-indigo-600" />
+                    <input type="checkbox" checked={checked} onChange={(e) => setChecked(e.target.checked)} className="mt-0.5 h-4 w-4 rounded border-gray-300 text-indigo-600 dark:border-gray-600 dark:bg-gray-900" />
                     <span>{checkbox.label}</span>
                 </label>
             )}

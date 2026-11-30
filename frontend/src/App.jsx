@@ -36,6 +36,7 @@ const ActivityPage = lazyWithRetry(() => import('./components/activity/ActivityP
 const SystemPage = lazyWithRetry(() => import('./components/system/SystemPage'));
 import { JobProvider } from './context/JobContext';
 import { ToastProvider } from './context/ToastContext';
+import { DialogProvider } from './context/DialogContext';
 import { api, AUTH_STORAGE_KEY } from './api';
 
 
@@ -118,6 +119,7 @@ function App() {
             <Router basename={window.__OMNISUB_BASE__ || undefined}>
                 <JobProvider>
                     <ToastProvider>
+                      <DialogProvider>
                         {needsSetup && (
                             <Suspense fallback={<LoadingFallback fullScreen message="Loading setup wizard..." />}>
                                 <SetupWizard onFinished={() => setNeedsSetup(false)} />
@@ -155,6 +157,7 @@ function App() {
                         </div>
 
                         <CommandPalette />
+                      </DialogProvider>
                     </ToastProvider>
                 </JobProvider>
             </Router>
