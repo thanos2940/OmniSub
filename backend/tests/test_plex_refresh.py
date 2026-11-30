@@ -46,6 +46,7 @@ def refreshes(requests):
 
 # --- grouped scans ----------------------------------------------------------------------------
 
+@pytest.mark.windows_only
 class TestRefreshPaths:
     def client(self, requests):
         return PlexClient("http://plex:32400", "T", transport=plex_transport(requests))

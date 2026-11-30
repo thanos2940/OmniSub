@@ -4,8 +4,11 @@ the wait are injected."""
 
 import pytest
 
-import tray_app
-from tray_app import EXIT_RESTART, RestartPolicy, ServerSupervisor
+try:
+    import tray_app
+    from tray_app import EXIT_RESTART, RestartPolicy, ServerSupervisor
+except Exception as exc:   # pystray needs a desktop session (an X display on Linux) even to import
+    pytest.skip(f"the tray app cannot be imported here: {exc}", allow_module_level=True)
 
 
 def test_restart_request_is_answered_at_once_and_clears_the_crash_count():

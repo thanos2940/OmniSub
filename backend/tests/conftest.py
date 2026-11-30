@@ -125,3 +125,15 @@ def no_leftover_update_hold():
     update_service._pending = None
     update_service._last_deferred = None
     update_service._updating = False
+
+
+def pytest_collection_modifyitems(config, items):
+    """Platform-bound tests: Windows path semantics only hold on Windows (the server's usual home), and a read-only
+    file stays writable for root (containers often run the suite as root)."""
+    import sys
+    as_root = hasattr(os, "geteuid") and os.geteuid() == 0
+    for item in items:
+        if sys.platform != "win32" and item.get_closest_marker("windows_only"):
+            item.add_marker(pytest.mark.skip(reason="Windows path semantics"))
+        if as_root and item.get_closest_marker("not_as_root"):
+            item.add_marker(pytest.mark.skip(reason="root ignores file permissions"))

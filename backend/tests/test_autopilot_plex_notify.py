@@ -3,6 +3,7 @@
 from datetime import datetime, timedelta, timezone
 
 import httpx
+import pytest
 
 from services import discord_notifier
 from services.autopilot.notify import AutopilotNotifier
@@ -35,6 +36,7 @@ class TestPlex:
         assert reqs[0].headers["X-Plex-Token"] == "TOKEN"
         assert reqs[0].headers["Accept"] == "application/json"
 
+    @pytest.mark.windows_only
     def test_longest_prefix_and_case_insensitive(self):
         client = _plex([])
         assert client.section_for("d:\\media\\tv\\Anime\\Show\\S01")["key"] == "2"
@@ -43,6 +45,7 @@ class TestPlex:
         assert client.section_for("D:\\Media\\TVX\\Show") is None  # not a path-prefix match
         assert client.section_for("C:\\Other") is None
 
+    @pytest.mark.windows_only
     def test_refresh_path_uses_folder_of_file(self):
         reqs = []
         client = _plex(reqs)

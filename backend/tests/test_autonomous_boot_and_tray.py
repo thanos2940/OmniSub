@@ -16,7 +16,10 @@ import integrations.path_resolver as path_resolver
 import services.agent_cli as agent_cli
 import services.agent_runner as agent_runner
 import utils.subtitle_fixer as subtitle_fixer
-import tray_app
+try:
+    import tray_app
+except Exception as exc:   # pystray needs a desktop session (an X display on Linux) even to import
+    pytest.skip(f"the tray app cannot be imported here: {exc}", allow_module_level=True)
 
 
 # ===========================================================================

@@ -217,6 +217,7 @@ def test_probe_subtitle_tracks_returns_empty_when_tools_missing(monkeypatch):
     assert embedded_subs.probe_subtitle_tracks("X:/nope.mkv") == []
 
 
+@pytest.mark.windows_only
 def test_sidecar_path_sits_next_to_media():
     p = embedded_subs.sidecar_path_for(r"D:\Media\Show\Show.S01E01.mkv", "en")
     assert p.name == "Show.S01E01.en.ass"

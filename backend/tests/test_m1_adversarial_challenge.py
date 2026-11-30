@@ -325,6 +325,7 @@ def test_radarr_webhook_schema_fuzzing(client, case_name, payload):
 # 3. INT-P1-03: Subtitle Atomic Write Sharing Violation & WinError 32 Simulation
 # ==============================================================================
 
+@pytest.mark.windows_only
 def test_write_sidecar_real_windows_lock_transient_recovery(tmp_path):
     """
     Simulate real Windows file locking (WinError 32) using standard file descriptor locking.

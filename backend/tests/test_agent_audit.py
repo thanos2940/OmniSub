@@ -294,6 +294,7 @@ def test_disk_repair_is_retried_when_the_file_was_out_of_reach(service, broken_l
     assert broken_library.read_bytes().decode("utf-8-sig").replace("\r\n", "\n") == _srt(GREEK_TEXT)
 
 
+@pytest.mark.not_as_root
 def test_a_file_that_cannot_be_written_is_reported(service, broken_library, exports):
     import stat
     broken_library.chmod(stat.S_IREAD)

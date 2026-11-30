@@ -49,6 +49,7 @@ def test_is_reachable_empty_path():
     assert resolver.is_reachable(None) is False
 
 
+@pytest.mark.windows_only
 def test_is_reachable_local_existing_and_missing(tmp_path):
     resolver = PathResolver()
     f = tmp_path / "test.mkv"
@@ -60,6 +61,7 @@ def test_is_reachable_local_existing_and_missing(tmp_path):
     assert resolver.is_reachable(str(tmp_path / "missing_dir" / "missing.mkv")) is True
 
 
+@pytest.mark.windows_only
 def test_is_reachable_unc_share_without_series_subfolder(monkeypatch):
     from pathlib import Path
     resolver = PathResolver()
@@ -85,6 +87,7 @@ def test_is_reachable_unc_share_without_series_subfolder(monkeypatch):
     assert resolver.is_reachable(r"\\OfflineServer\share\Show\ep.mkv") is False
 
 
+@pytest.mark.windows_only
 def test_is_reachable_drive_letter(monkeypatch):
     from pathlib import Path
     resolver = PathResolver()

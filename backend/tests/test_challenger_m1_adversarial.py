@@ -254,6 +254,7 @@ def test_adversarial_prune_safety_valve_when_zero_episodes_seen(test_project, tm
 # INT-P0-02: UNC ROOT REACHABILITY UNDER COMPLEX WINDOWS UNC PATHS
 # ===========================================================================
 
+@pytest.mark.windows_only
 class TestUNCPathReachabilityAdversarial:
     """Stress-test PathResolver.is_reachable against diverse Windows UNC paths,
     IP addresses, slashes, and edge cases.

@@ -300,3 +300,40 @@ fake agy). Every change has tests (`tests/test_greek_text_quality.py`, `tests/te
   pass over flagged scenes (gender, consistency, meaning) would catch what format checks cannot.
 - Linux test run: 1981 pass, 19 fail — all environment-only (Windows paths/UNC/drive letters, read-only files
   as root, no sentence-transformers), the same as the base commit minus the term-harvest test fixed here.
+
+## Review 2026-11-30: merge, Translation Memory, other languages, live progress (main)
+`claude/wizardly-lovelace-u9mke9` and `claude/ecstatic-lovelace-efom9o` are merged into `main` (the update-hold
+changes ported into the split runner: `HELD_STATE` in `runner/common.py`, the claim check in `runner/claims.py`).
+The app was then driven end to end in a browser (fresh install → login → wizard → Sonarr/Radarr sync → translate,
+extract, cancel, retranslate, movie, anime) against a fake Sonarr/Radarr, real ffmpeg-muxed test videos and the fake
+agy. Found and fixed, each with tests:
+- **Translation Memory was read-dead.** LanceDB's `list_tables()` now returns a paged object, so
+  `name in db.list_tables()` was always False: no fresh connection found the table (no exact reuse, no examples,
+  stats 0, Clear did nothing). `_table_names()` reads both shapes. Similarity used `_distance` (already squared L2)
+  squared again: cosine 0.85 scored 0.955, enough for "exact" reuse; it is `1 - d/2` now and exact reuse also needs
+  the same line (case/punctuation aside). The project page's stats/Clear used the unsuffixed memory, translation
+  writes `<project>_<code>`; `routers/translation_memory.py` reads every language's memory.
+- **The Autopilot only knew Greek** (`TARGET_CODE = "el"` in the pipeline, watcher, notifications and UI): a
+  Spanish install waited forever for `.el` files. `services/autopilot/language.py`: a title's project language, else
+  the default (Greek when unset). State names stay `has_greek`/`original_greek` (stored identifiers); labels say the
+  real language (`GET /api/autopilot/status` → `language`). The encoding repair of other tools' files is Greek-only
+  and runs only for Greek.
+- **On-demand lookups** read a finished extraction made for the main language as "this other language is queued",
+  forever; an extraction counts only for the language its `translate_after` chains to.
+- **Disk sync** created untracked episodes from whichever file the folder listed first (Linux: the video, the
+  source subtitle was lost; Windows: the subtitle, the video path was lost). Files are grouped per episode.
+- Per-title "Translate missing" queues at manual priority (it was backlog, behind the library-wide one).
+- Live progress: queue rows and the activity snapshot take the runner lane's line counts and step (translating /
+  fixing / second pass); the project page refreshes on `agent_task_claimed` and polls every 4 s while its work runs;
+  the "Queued …" strip goes once the work has left the queue.
+- UI: wizard webhook URLs are complete (origin + token; `utils/webhooks.js`), one "Sync complete" toast, "Missing"
+  = not (fully) translated, aligned row actions, movie names said once (`workLabel`), no "time left" with nothing
+  to do, language-neutral glossary genders, the project's "Quality" tab (was History) and the editor header use the
+  kit, the editor shows the episode title.
+- CI: installs `requirements.lock.txt` (it has pytest; CI failed on "No module named pytest" since October) with
+  CPU-only torch. Windows-path tests carry `windows_only`, permission tests `not_as_root`; the tray tests skip where
+  pystray cannot import. Linux: 2038 pass, 25 skip, 0 fail.
+
+Still open:
+- Two languages requested for one episode while its extraction runs: the extraction chains only the first.
+- `tray_app` imports pystray at module level, so its supervisor logic is untested on Linux.
