@@ -25,8 +25,10 @@ conversation. This runner drives the same workspaces directly:
   dialogue and the model's own knowledge. A failure never holds the translation up. Every few
   translated episodes the last part of an episode may add a few short facts to the guide.
 * "Pause translations" (``queue_worker_paused``) makes the lanes take no new episode; the ones in
-  hand are finished. Requests outside the lanes (retranslate a line, guide and glossary buttons,
-  summaries, term harvest, wrong-alphabet repair) go through services/agy_llm.py.
+  hand are finished. An update that waits for a gap holds new work the same way, in memory only
+  (services/work_hold.py), until the restart that installs it. Requests outside the lanes
+  (retranslate a line, guide and glossary buttons, summaries, term harvest, wrong-alphabet repair)
+  go through services/agy_llm.py.
 * A finished episode is submitted through the normal agent submit — validation, Script Guard,
   glossary merge, Translation Memory, summary, export — exactly as if an agent had typed
   ``agent_task.py submit``.
@@ -55,7 +57,7 @@ _SUBPROCESS_FLAGS = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 
 
 from utils import paths, storage
 from utils.translation_queue import TranslationQueue
-from services import agent_cli
+from services import agent_cli, work_hold
 
 logger = logging.getLogger("omnisub.agent_runner")
 
@@ -104,7 +106,7 @@ from services.runner.common import (  # noqa: F401 — re-exported: agent_runner
     API_PREFIX, QUOTA_MARGIN, QUOTA_CACHE_SECONDS, SMALL_BLOCK, EARLIER_LINES, AROUND_BEFORE,
     AROUND_AFTER, MAX_AROUND, MAX_FAILURES, MAX_CRASHES, KEEPALIVE_SECONDS, ENGINE_CACHE_SECONDS,
     HOUSEKEEPING_SECONDS, PENDING_CACHE_SECONDS, PAUSED_MESSAGE, GUIDE_GROWTH_EVERY, GUIDE_ADDITIONS_FILE, BOOTSTRAP_TIMEOUT,
-    BOOTSTRAP_STATE, PREPARING_STATE, CLAIM_PREFIX, CONTEXT_CACHE_SECONDS, PID_STALE_SECONDS, TERMINAL,
+    BOOTSTRAP_STATE, PREPARING_STATE, HELD_STATE, CLAIM_PREFIX, CONTEXT_CACHE_SECONDS, PID_STALE_SECONDS, TERMINAL,
     NO_WORK, SENSITIVE, _human, _now_iso,
 )
 from services.runner.claims import ClaimsMixin
@@ -567,6 +569,27 @@ class AgentRunner(ModelsMixin, ClaimsMixin, EpisodeMixin, ReviewMixin, RequestsM
         with self.lock:
             return [k[len(CLAIM_PREFIX):] for k in self.held if k.startswith(CLAIM_PREFIX)]
 
+    def work_in_hand(self) -> List[str]:
+        """What the lanes are doing that a restart would cut off: an episode being prepared, translated or
+        submitted ("<show> <episode>"). Lanes that wait for quota, are paused or idle have nothing in hand.
+        A claim being taken at this very moment holds ``claim_lock`` and counts too (never waited for: the
+        caller may be the event loop). Empty when the runner is not working."""
+        claiming = not self.claim_lock.acquire(blocking=False)
+        try:
+            with self.lock:
+                named = [f"{v.get('project') or ''} {v.get('episode') or ''}".strip()
+                         for _, v in sorted(self.lanes.items()) if v.get("task")]
+                count = max(len(self.held), self._busy, len(named))
+        finally:
+            if not claiming:
+                self.claim_lock.release()
+        out = [f"{name or 'an episode'} (agy runner)" for name in named]
+        if count > len(named):
+            out.append(f"{count - len(named)} episode(s) being picked up by the agy runner")
+        if claiming and not out:
+            out.append("the agy runner is taking its next episode")
+        return out
+
     def cancel_task(self, task_id: str) -> bool:
         """An episode a lane holds was taken away from outside (cancelled, or released by hand; its workspace is
         closed): cut off that lane's request in flight, so the lane lets go now rather than when the reply comes.
@@ -656,6 +679,13 @@ class AgentRunner(ModelsMixin, ClaimsMixin, EpisodeMixin, ReviewMixin, RequestsM
                     self._keep_claims()
                     self._idle_sleep(5)
                     continue
+                held = work_hold.reason()
+                if held:   # an update waits for the episodes in hand; this lane starts nothing new
+                    self._set_status("waiting", held)
+                    self._lane_set(lane, state=HELD_STATE, **NO_WORK)
+                    self._keep_claims()
+                    self._idle_sleep(5)
+                    continue
                 model, wait = self._pick()
                 if model is None:
                     resume = datetime.now() + timedelta(seconds=wait)
@@ -681,6 +711,8 @@ class AgentRunner(ModelsMixin, ClaimsMixin, EpisodeMixin, ReviewMixin, RequestsM
                     self._release_probe(model, lane)
                     if self._no_new_work():
                         break
+                    if work_hold.reason():   # held since the top of the loop: say so there, do not finish
+                        continue
                     # Under the claim lock, so no claim can slip in between this check and the stop: another
                     # lane counts as busy from its claim (``held``), not only once it starts translating.
                     with self.claim_lock:

@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Dict, List, Optional
 
 from utils.translation_queue import TranslationQueue, KIND_TRANSLATION
+from services import work_hold
 from services.runner.common import (
     MAX_FAILURES,
     KEEPALIVE_SECONDS,
@@ -92,7 +93,7 @@ class ClaimsMixin:
         per_show = int(self.config["per_show"] or 1)
         for _ in range(50):   # items that turn out to need no work are passed over
             with self.claim_lock:
-                if self.stop_event.is_set() or self._no_new_work():
+                if self.stop_event.is_set() or self._no_new_work() or work_hold.reason():
                     return None
                 with self.lock:
                     busy = dict(self.held)

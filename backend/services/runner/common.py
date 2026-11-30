@@ -32,6 +32,7 @@ GUIDE_ADDITIONS_FILE = "guide_additions.txt"   # in an episode's workspace: the 
 BOOTSTRAP_TIMEOUT = 600          # seconds the bootstrap request may take
 BOOTSTRAP_STATE = "building the show's context"   # a lane's state during the bootstrap
 PREPARING_STATE = "preparing the episode"          # ... while its workspace is built (maybe extracting the subtitle)
+HELD_STATE = "waiting for the update"              # ... while new work is held for an update (services/work_hold.py)
 CLAIM_PREFIX = "claim:"                            # held[] key of a claim whose workspace is being built
 CONTEXT_CACHE_SECONDS = 300      # a show's glossary matcher and prompt prefix are reused this long
 PID_STALE_SECONDS = 45 * 60      # a lock file not touched for this long belongs to a runner that died
