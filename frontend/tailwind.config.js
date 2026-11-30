@@ -9,7 +9,7 @@ export default {
     theme: {
         extend: {
             fontFamily: {
-                sans: ['Quicksand', 'sans-serif'],
+                sans: ['"Quicksand Variable"', 'Quicksand', 'system-ui', 'sans-serif'],
             },
             colors: {
                 gray: {
