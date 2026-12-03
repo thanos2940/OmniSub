@@ -273,6 +273,8 @@ SECRET_KEYS = (
     "api_key",
     "github_webhook_secret",
     "plex_token",
+    "jellyfin_api_key",
+    "emby_api_key",
     "gemini_api_key",
 )
 # Never returned at all, not even masked — there is no legitimate reason for a

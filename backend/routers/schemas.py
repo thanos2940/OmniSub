@@ -273,6 +273,13 @@ class SettingsRequest(BaseModel):
     plex_refresh_enabled: Optional[bool] = False
     plex_url: Optional[str] = "http://localhost:32400"
     plex_token: Optional[str] = ""
+    plex_path_mappings: Optional[List[Dict[str, str]]] = []
+    jellyfin_refresh_enabled: Optional[bool] = False
+    jellyfin_url: Optional[str] = "http://localhost:8096"
+    jellyfin_api_key: Optional[str] = ""
+    emby_refresh_enabled: Optional[bool] = False
+    emby_url: Optional[str] = "http://localhost:8096"
+    emby_api_key: Optional[str] = ""
     translate_lyrics: Optional[bool] = True
     # --- Reverse proxy (Caddy) ---
     # Path Omnisub is served under, e.g. "/omnisub" ("" = the root). Takes effect after a restart.
@@ -369,6 +376,15 @@ class PlexTestRequest(BaseModel):
     token: Optional[str] = None
     plex_url: Optional[str] = None
     plex_token: Optional[str] = None
+
+
+class MediaServerTestRequest(BaseModel):
+    url: Optional[str] = None
+    api_key: Optional[str] = None
+    jellyfin_url: Optional[str] = None
+    jellyfin_api_key: Optional[str] = None
+    emby_url: Optional[str] = None
+    emby_api_key: Optional[str] = None
 
 
 class PathTestRequest(BaseModel):

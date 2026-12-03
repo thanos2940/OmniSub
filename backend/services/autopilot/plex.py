@@ -6,7 +6,7 @@ Nothing here raises to callers; failures are logged and reported as ``False`` / 
 import logging
 import os
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import httpx
 
@@ -21,12 +21,53 @@ def _norm(p: str) -> str:
     return os.path.normcase(os.path.normpath(str(p))).replace("\\", "/").rstrip("/")
 
 
+def apply_local_to_remote(path_str: str, mappings: List[Dict[str, str]]) -> Optional[str]:
+    """Reverse-map a local Omnisub path to a remote/container path using ``{local, remote}`` mappings.
+
+    Picks the longest matching ``local`` prefix. Returns ``None`` when no mapping matches.
+    """
+    if not path_str or not mappings:
+        return None
+    norm_path = _norm(path_str)
+    best_match = None
+    best_len = -1
+    for m in mappings:
+        local_p = (m.get("local") or "").strip()
+        remote_p = (m.get("remote") or "").strip()
+        if not local_p or not remote_p:
+            continue
+        norm_local = _norm(local_p)
+        if not norm_local:
+            continue
+        if norm_path == norm_local or norm_path.startswith(norm_local + "/"):
+            if len(norm_local) > best_len:
+                best_len = len(norm_local)
+                best_match = (local_p, remote_p)
+    if best_match is None:
+        return None
+    local_p, remote_p = best_match
+    local_slashes = os.path.normpath(local_p).replace("\\", "/").rstrip("/")
+    raw_slashes = os.path.normpath(str(path_str)).replace("\\", "/")
+    suffix = raw_slashes[len(local_slashes):].lstrip("/")
+    if not suffix:
+        return remote_p
+    use_backslash = "\\" in remote_p and "/" not in remote_p
+    sep = "\\" if use_backslash else "/"
+    suffix = suffix.replace("/", "\\") if use_backslash else suffix.replace("\\", "/")
+    if remote_p == "/":
+        return "/" + suffix
+    return remote_p.rstrip("/\\") + sep + suffix
+
+
 class PlexClient:
-    def __init__(self, url: str, token: str, timeout: float = 10.0, transport: Optional[httpx.BaseTransport] = None):
+    def __init__(self, url: str, token: str, timeout: float = 10.0,
+                 transport: Optional[httpx.BaseTransport] = None,
+                 path_mappings: Optional[List[Dict[str, str]]] = None):
         self.url = (url or "").rstrip("/")
         self.token = token or ""
         self.timeout = timeout
         self._transport = transport
+        self.path_mappings: List[Dict[str, str]] = list(path_mappings or [])
         self.last_error: Optional[str] = None
 
     def _get(self, path: str, params: Optional[Dict[str, Any]] = None) -> Optional[httpx.Response]:
@@ -75,6 +116,19 @@ class PlexClient:
                         best, best_len = section, len(base)
         return best
 
+    def _resolve_section(self, sections: List[dict], folder: str) -> Tuple[Optional[dict], str]:
+        """Match ``folder`` directly against ``sections``, or via ``path_mappings`` if needed."""
+        section = _section_of(sections, _norm(folder))
+        if section is not None:
+            return section, folder
+        if self.path_mappings:
+            mapped = apply_local_to_remote(folder, self.path_mappings)
+            if mapped:
+                section = _section_of(sections, _norm(mapped))
+                if section is not None:
+                    return section, mapped
+        return None, folder
+
     def refresh_path(self, path) -> bool:
         """Ask Plex to scan the folder of ``path`` (a file path or a folder)."""
         try:
@@ -82,16 +136,19 @@ class PlexClient:
             is_file = p.suffix.lower() in _FILE_SUFFIXES and not p.is_dir()
             folder = str(p.parent if is_file else p)
             self.last_error = None
-            section = self.section_for(folder)
+            sections = self.sections()
+            if not sections and self.last_error:
+                return False
+            section, target_folder = self._resolve_section(sections, folder)
             if not section:
                 if not self.last_error:
                     self.last_error = f"No Plex library contains '{folder}'"
                 logger.info("Plex refresh skipped for '%s': %s", folder, self.last_error)
                 return False
-            resp = self._get(f"/library/sections/{section['key']}/refresh", params={"path": folder})
+            resp = self._get(f"/library/sections/{section['key']}/refresh", params={"path": target_folder})
             if resp is None:
                 return False
-            logger.info("Asked Plex to scan '%s' (library '%s').", folder, section.get("title"))
+            logger.info("Asked Plex to scan '%s' (library '%s').", target_folder, section.get("title"))
             return True
         except Exception as e:
             self.last_error = str(e)
@@ -106,11 +163,11 @@ class PlexClient:
         every library). True when every scan was accepted.
         """
         try:
-            folders: Dict[str, Path] = {}
+            folders: Dict[str, str] = {}
             for path in paths:
                 p = Path(str(path))
                 is_file = p.suffix.lower() in _FILE_SUFFIXES and not p.is_dir()
-                folder = p.parent if is_file else p
+                folder = str(p.parent if is_file else p)
                 folders[_norm(folder)] = folder
             if not folders:
                 return True
@@ -119,21 +176,21 @@ class PlexClient:
             if not sections and self.last_error:
                 return False
             by_section: Dict[str, Dict] = {}
-            for norm, folder in folders.items():
-                section = _section_of(sections, norm)
+            for _norm_key, folder in folders.items():
+                section, target_folder = self._resolve_section(sections, folder)
                 if section is None:
                     self.last_error = f"No Plex library contains '{folder}'"
                     logger.info("Plex refresh skipped for '%s': %s", folder, self.last_error)
                     continue
                 entry = by_section.setdefault(section["key"], {"section": section, "folders": []})
-                entry["folders"].append(folder)
+                entry["folders"].append(target_folder)
             all_ok = bool(by_section)
             for entry in by_section.values():
                 section, group = entry["section"], entry["folders"]
-                target = group[0] if len(group) == 1 else _common_parent(group)
+                target = group[0] if len(group) == 1 else _common_parent_str(group)
                 at_root = target is None or any(_norm(target) == _norm(loc) for loc in section["locations"])
                 resp = self._get(f"/library/sections/{section['key']}/refresh",
-                                 params=None if at_root else {"path": str(target)})
+                                 params=None if at_root else {"path": target})
                 if resp is None:
                     all_ok = False
                     continue
@@ -183,13 +240,39 @@ def _common_parent(folders: List[Path]) -> Optional[Path]:
     return Path(*first[:depth]) if depth else None
 
 
+def _common_parent_str(folders: List[str]) -> Optional[str]:
+    """The deepest folder containing all of ``folders``, preserving POSIX vs Windows style."""
+    if not folders:
+        return None
+    if folders[0].startswith("/") and not folders[0].startswith("//"):
+        split_all = [f.rstrip("/").split("/") for f in folders]
+        first = split_all[0]
+        depth = len(first)
+        for other in split_all[1:]:
+            depth = min(depth, len(other))
+            for i in range(depth):
+                if first[i] != other[i]:
+                    depth = i
+                    break
+        if depth <= 1:
+            return "/" if first and first[0] == "" else None
+        return "/".join(first[:depth])
+    parent = _common_parent([Path(f) for f in folders])
+    return str(parent) if parent is not None else None
+
+
 def plex_from_config(cfg: Optional[Dict]) -> Optional[PlexClient]:
     """A client when ``plex_refresh_enabled`` and a token are set, else None."""
     cfg = cfg or {}
     token = (cfg.get("plex_token") or "").strip()
     if not cfg.get("plex_refresh_enabled", False) or not token:
         return None
-    return PlexClient((cfg.get("plex_url") or "http://localhost:32400").strip(), token)
+    mappings = cfg.get("plex_path_mappings") or cfg.get("arr_path_mappings") or []
+    return PlexClient(
+        (cfg.get("plex_url") or "http://localhost:32400").strip(),
+        token,
+        path_mappings=mappings,
+    )
 
 
 def check_connection(url: str, token: str, transport: Optional[httpx.BaseTransport] = None) -> Dict[str, Any]:
