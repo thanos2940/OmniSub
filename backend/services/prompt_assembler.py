@@ -117,7 +117,13 @@ def compile_bible(
         project_name=project_name,
         target_language=target,
         system_instruction=instruction,
-        fingerprint=compute_fingerprint(glossary, context_guide),
+        fingerprint=compute_fingerprint(
+            glossary,
+            context_guide,
+            model_name=model_name,
+            target_language=target,
+            structured=structured,
+        ),
         glossary=glossary,
         structured=structured,
         model_name=model_name,
@@ -138,6 +144,13 @@ _SOURCE_ECHO_RULE = (
 )
 
 
+def _should_omit_priority_glossary(bible: Bible) -> bool:
+    """True when the full glossary in system_instruction is small enough (<= 80 terms)
+    that repeating a priority_glossary block in the user prompt is pure token bloat."""
+    terms = (bible.glossary or {}).get("terms") or []
+    return 0 < len(terms) <= 80
+
+
 def assemble_episode_request(
     bible: Bible,
     lines: List[Dict],
@@ -152,18 +165,20 @@ def assemble_episode_request(
     context_hint: str = "",
     lookahead_hint: str = "",
     collect_new_terms: bool = False,
+    force_echo: bool = False,
 ) -> TranslationRequest:
     """Whole-episode request (D1): all untranslated lines in one numbered list.
 
     ``lines``/``indices`` are the untranslated subset and their global indices.
     """
     source_texts = [l.get("original", "") for l in lines]
+    effective_priority = "" if _should_omit_priority_glossary(bible) else priority_glossary
     prompt = build_translation_prompt(
         source_texts,
         bible.target_language,
         context_line=context_hint,
         few_shot_context=few_shot_context,
-        priority_glossary=priority_glossary,
+        priority_glossary=effective_priority,
         character_context=character_context,
         episode_context=episode_context,
         conformance_hint=conformance_hint,
@@ -175,7 +190,7 @@ def assemble_episode_request(
     schema = None
     verify_echo = False
     if bible.structured:
-        echo = use_source_echo(bible.model_name)
+        echo = force_echo or use_source_echo(bible.model_name)
         if echo:
             # The verified schema carries the source echo and an optional new_terms
             # array, so it covers both the collect and no-collect cases.
@@ -214,12 +229,13 @@ def assemble_scene_request(
     forced_translations: str = "",
 ) -> TranslationRequest:
     """Scene-chunk request (fallback / local lane) — same context authority."""
+    effective_priority = "" if _should_omit_priority_glossary(bible) else priority_block
     prompt = build_translation_prompt(
         source_texts,
         bible.target_language,
         context_line=context_hint,
         few_shot_context=few_shot_block,
-        priority_glossary=priority_block,
+        priority_glossary=effective_priority,
         character_context=character_block,
         episode_context=episode_context,
         conformance_hint=conformance_hint,

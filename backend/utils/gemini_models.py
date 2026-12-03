@@ -26,7 +26,9 @@ logger = logging.getLogger("omnisub.gemini_models")
 _NO_THINKING_GENERATIONS = re.compile(r"^(models/)?(gemini-(1\.|2\.0)|gemma-)")
 
 _lock = threading.Lock()
-_refused: Set[str] = set()  # models whose API refused a thinking setting: send none from now on
+_refused: Set[str] = set()  # models whose API refused all thinking settings: send none from now on
+_prefer_minimal: Set[str] = set()  # gemini-3* models that prefer thinking_level="minimal" over thinking_budget=0
+_minimal_refused: Set[str] = set()  # models whose API also refused thinking_level="minimal"
 _safety_refused: Set[str] = set()  # models whose API refused the safety thresholds: Google's defaults apply
 _GENERIC_400 = "request contains an invalid argument"
 
@@ -34,6 +36,31 @@ _GENERIC_400 = "request contains an invalid argument"
 def _key(model: Optional[str]) -> str:
     m = (model or "").strip().lower()
     return m[len("models/"):] if m.startswith("models/") else m
+
+
+def _is_gemini_3(m: str) -> bool:
+    return m.startswith("gemini-3")
+
+
+def _supports_thinking_level() -> bool:
+    try:
+        from google.genai import types
+        fields = getattr(types.ThinkingConfig, "model_fields", None)
+        if fields is not None:
+            return "thinking_level" in fields
+        return hasattr(types.ThinkingConfig(), "thinking_level")
+    except Exception:
+        return False
+
+
+def _minimal_thinking_config():
+    if not _supports_thinking_level():
+        return None
+    try:
+        from google.genai import types
+        return types.ThinkingConfig(thinking_level="minimal")
+    except Exception:
+        return None
 
 
 def supports_thinking(model: Optional[str]) -> bool:
@@ -51,8 +78,13 @@ def thinking_config(model: Optional[str], budget: Optional[int]):
     with _lock:
         if m in _refused:
             return None
+        prefer_min = m in _prefer_minimal
     if budget == 0 and "pro" in m:  # Pro models only work in thinking mode
         return None
+    if budget == 0 and prefer_min:
+        cfg = _minimal_thinking_config()
+        if cfg is not None:
+            return cfg
     try:
         from google.genai import types
         return types.ThinkingConfig(thinking_budget=budget)
@@ -115,14 +147,44 @@ def relax_rejected_config(model: Optional[str], config: Any, exc: BaseException)
 
 def drop_rejected_thinking(model: Optional[str], config: Any, exc: BaseException, generic_ok: bool = False) -> bool:
     """If ``exc`` is the API refusing ``config``'s thinking setting (with ``generic_ok``, also a 400 that names
-    no setting): remember the model, clear the setting on ``config`` and return True (send the request
-    again). Otherwise False."""
+    no setting): for gemini-3* models rejecting thinking_budget=0, try thinking_level="minimal" first if
+    supported by the SDK; otherwise remember the model, clear the setting on ``config`` and return True
+    (send the request again). Otherwise False."""
     if config is None or getattr(config, "thinking_config", None) is None:
         return False
     if not (is_thinking_rejection(exc) or (generic_ok and _is_generic_400(exc))):
         return False
     m = _key(model)
+    cur_tc = config.thinking_config
+    was_budget_zero = (
+        getattr(cur_tc, "thinking_budget", None) == 0
+        and getattr(cur_tc, "thinking_level", None) is None
+    )
+
+    if _is_gemini_3(m) and was_budget_zero:
+        with _lock:
+            already_minimal_refused = m in _minimal_refused
+        if not already_minimal_refused:
+            minimal_cfg = _minimal_thinking_config()
+            if minimal_cfg is not None:
+                with _lock:
+                    first = m not in _prefer_minimal
+                    _prefer_minimal.add(m)
+                if first:
+                    logger.warning(
+                        f"Gemini model '{model}' refused thinking_budget=0 ({str(exc)[:160]}); "
+                        f"retrying with thinking_level='minimal'."
+                    )
+                try:
+                    config.thinking_config = minimal_cfg
+                    return True
+                except Exception:
+                    pass
+
     with _lock:
+        if getattr(cur_tc, "thinking_level", None) is not None:
+            _minimal_refused.add(m)
+            _prefer_minimal.discard(m)
         first = m not in _refused
         _refused.add(m)
     if first:
@@ -139,4 +201,6 @@ def forget_refusals() -> None:
     """For tests."""
     with _lock:
         _refused.clear()
+        _prefer_minimal.clear()
+        _minimal_refused.clear()
         _safety_refused.clear()

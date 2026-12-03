@@ -179,16 +179,19 @@ def build_translation_prompt(
     """Build a compact translation prompt for a batch of subtitle lines.
 
     Prompt section ordering (most → least stable) for Gemini cache efficiency:
-        1. episode_context  — same for every scene in the episode (semi-stable)
-        2. priority_glossary — filtered per scene but often similar
-        3. character_context — changes only when different characters appear
-        4. few_shot_context  — varies per scene (TM examples)
-        5. context_line      — changes every scene (previous scene hint)
-        6. lookahead_line    — changes every scene (lookahead hint)
-        7. numbered lines    — always unique
+        1. conformance_hint    — stable episode-level conformance rules
+        2. episode_context     — same for every scene in the episode
+        3. character_context   — episode-level character profiles
+        4. negative_examples   — episode-level blacklist constraints
+        5. forced_translations — episode-level forced translations
+        6. priority_glossary   — per-chunk filtered glossary
+        7. few_shot_context    — per-chunk TM examples
+        8. context_line        — previous scene hint
+        9. lookahead_line      — lookahead hint
+       10. numbered lines      — always unique
 
-    Keeping stable sections at the front maximises Gemini implicit cache hits
-    across scenes within the same episode.
+    Keeping stable episode-level sections at the front maximises Gemini implicit
+    prefix cache hits across scenes within the same episode.
     """
     if context_hint is not None:
         context_line = context_hint
@@ -204,7 +207,7 @@ def build_translation_prompt(
     cf = f"{conformance_hint}\n\n" if conformance_hint else ""
     neg = f"{negative_examples}\n\n" if negative_examples else ""
     forced = f"{forced_translations}\n\n" if forced_translations else ""
-    return f"Translate to {target_language}:\n\n{cf}{ep}{pg}{ch}{fs}{neg}{forced}{ctx}{la}{numbered}"
+    return f"Translate to {target_language}:\n\n{cf}{ep}{ch}{neg}{forced}{pg}{fs}{ctx}{la}{numbered}"
 
 
 def build_translator_instruction(target_language: str = "English", glossary: Dict = None, context_guide: str = "", structured: bool = False) -> str:

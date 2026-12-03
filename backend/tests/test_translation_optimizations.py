@@ -160,3 +160,30 @@ def test_episode_request_uses_plain_schema_when_echo_off():
 def test_use_source_echo_disabled_when_structured_output_off():
     with patch("utils.storage.load_global_config", return_value={"structured_output_enabled": False}):
         assert use_source_echo("gemini-2.5-flash") is False
+
+
+def test_use_source_echo_defaults_to_false():
+    with patch("utils.storage.load_global_config", return_value={"structured_output_enabled": True}):
+        assert use_source_echo("gemini-2.5-flash") is False
+
+
+def test_episode_request_force_echo_overrides_default():
+    with patch("services.prompt_assembler.use_source_echo", return_value=False):
+        req = assemble_episode_request(_bible(), [{"original": "Hello there friend"}], [0], force_echo=True)
+    assert req.verify_echo is True
+    assert req.response_schema is VerifiedEpisodeTranslationResponse
+    assert '"s"' in req.system_instruction
+
+
+def test_cached_translator_singleton_client_per_api_key():
+    from services.cached_translator import _get_client, clear_client_cache
+    clear_client_cache()
+    created = []
+    with patch("google.genai.Client", side_effect=lambda **kw: created.append(kw) or object()):
+        c1 = _get_client("key-alpha")
+        c2 = _get_client("key-alpha")
+        c3 = _get_client("key-beta")
+    assert c1 is c2
+    assert c1 is not c3
+    assert len(created) == 2
+    clear_client_cache()

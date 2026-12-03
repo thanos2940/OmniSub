@@ -56,3 +56,21 @@ def test_prune_removes_nothing_recent():
                      {"prompt_tokens": 10, "output_tokens": 10, "thoughts_tokens": 0, "cached_tokens": 0})
     assert tel.prune(max_age_days=90) == 0
     assert tel.summary(30)["calls"] == 1
+
+
+def test_batch_lane_50_percent_discount():
+    tel.usage_ctx.set({"project": "P", "episode": "E5", "lane": "batch"})
+    tel.record_usage("gemini-2.5-flash", "translation",
+                     {"prompt_tokens": 1_000_000, "output_tokens": 1_000_000, "thoughts_tokens": 0, "cached_tokens": 0})
+    s = tel.summary(30)
+    # Full flash cost = $0.30 + $2.50 = $2.80; batch lane = 50% = $1.40
+    assert s["cost_usd"] == pytest.approx(1.40, rel=0.01)
+
+
+@pytest.mark.parametrize("model", ["local/qwen2.5:14b", "gemma-4-31b-it", "models/gemma-3-27b-it", "agent_runner/claude"])
+def test_free_models_have_zero_cost(model):
+    tel.usage_ctx.set({"project": "P", "episode": "E6", "lane": "live"})
+    tel.record_usage(model, "translation",
+                     {"prompt_tokens": 500_000, "output_tokens": 500_000, "thoughts_tokens": 0, "cached_tokens": 0})
+    s = tel.summary(30)
+    assert s["cost_usd"] == 0.0

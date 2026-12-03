@@ -54,15 +54,17 @@ class VerifiedEpisodeTranslationResponse(BaseModel):
     )
 
 
-def use_source_echo(model_name: str) -> bool:
+def use_source_echo(model_name: str, force_echo: bool = False) -> bool:
     """Whether to request + verify a source echo for this model."""
     if not use_structured_output(model_name):
         return False
+    if force_echo:
+        return True
     try:
         from utils.storage import load_global_config
-        return bool(load_global_config().get("source_echo_enabled", True))
+        return bool(load_global_config().get("source_echo_enabled", False))
     except Exception:
-        return True
+        return False
 
 
 def parse_new_terms(text: str) -> List[Dict[str, str]]:

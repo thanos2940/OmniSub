@@ -239,7 +239,7 @@ class SettingsRequest(BaseModel):
     review_episode_sample_pct: Optional[float] = 1.0  # fraction of episodes the reviewer runs on
     # Source-echo alignment guard: whole-episode requests ask the model to echo the
     # first words of each source line; a mismatch drops the line to a safe gap.
-    source_echo_enabled: Optional[bool] = True
+    source_echo_enabled: Optional[bool] = False
     # Save every whole-episode model response to the episode's debug/ dir (not just
     # anomalous ones, which are always saved) — for diagnosing alignment issues.
     debug_save_llm_responses: Optional[bool] = False

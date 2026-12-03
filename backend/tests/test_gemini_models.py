@@ -14,11 +14,14 @@ from utils import gemini_models
 def fresh(monkeypatch):
     # Limiter state other tests left behind (a model latched as daily-exhausted) must not leak in.
     from utils.rate_limiter import per_model_rate_limiter
+    from services.cached_translator import clear_client_cache
     monkeypatch.setattr(per_model_rate_limiter, "_limiters", {})
     monkeypatch.setattr(per_model_rate_limiter, "save_state", lambda *a, **k: None)
     gemini_models.forget_refusals()
+    clear_client_cache()
     yield
     gemini_models.forget_refusals()
+    clear_client_cache()
 
 
 def _rejection(message="Budget 0 is invalid. This model only works in thinking mode."):
@@ -185,3 +188,23 @@ def test_other_errors_are_not_retried():
     assert gemini_models.relax_rejected_config("gemini-flash-latest", cfg, _rejection("API key not valid. Please pass a valid API key.")) is None
     assert gemini_models.relax_rejected_config("gemini-flash-latest", cfg, RuntimeError("timeout")) is None
     assert cfg.thinking_config is not None
+
+
+def test_gemini3_falls_back_to_thinking_level_minimal_before_none():
+    """Gemini 3 models that reject thinking_budget=0 try thinking_level='minimal' first and remember it."""
+    cfg = types.GenerateContentConfig(thinking_config=types.ThinkingConfig(thinking_budget=0))
+    assert gemini_models.drop_rejected_thinking("gemini-3-flash-preview", cfg, _rejection()) is True
+    assert cfg.thinking_config is not None
+    assert str(getattr(cfg.thinking_config, "thinking_level", "")).lower().endswith("minimal")
+    assert not gemini_models.refused("gemini-3-flash-preview")
+
+    # Subsequent calls go straight to thinking_level="minimal"
+    nxt = gemini_models.thinking_config("gemini-3-flash-preview", 0)
+    assert nxt is not None
+    assert str(getattr(nxt, "thinking_level", "")).lower().endswith("minimal")
+
+    # If thinking_level="minimal" is ALSO rejected, fall back to None and remember refusal
+    assert gemini_models.drop_rejected_thinking("gemini-3-flash-preview", cfg, _rejection()) is True
+    assert cfg.thinking_config is None
+    assert gemini_models.refused("gemini-3-flash-preview")
+    assert gemini_models.thinking_config("gemini-3-flash-preview", 0) is None
