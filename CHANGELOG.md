@@ -1,5 +1,26 @@
 # Changelog
 
+## 1.1.0 — 2026-12-04
+
+**Security & Reliability**
+- Hardened Sonarr-style authentication: unauthenticated `/api/auth/status` no longer discloses the configured username; changing credentials via `POST /api/auth/credentials` now requires verifying the current password; `/docs`, `/openapi.json`, and `/redoc` require authentication unless `OMNISUB_DEBUG=1`.
+- Hardened `browse-executable` against proxy-forwarded requests, validated rate-limit bounds, removed hardcoded local tool paths, and gated GitHub Releases and Docker publishes on passing CI tests.
+
+**Token Efficiency & Cost Control**
+- Added Gemini 3 `thinking_level="minimal"` fallback so newer models stay fast and low-cost without falling back to default thinking.
+- Reduced output token usage by ~40–60% on standard runs by disabling per-line source echoing by default while automatically retrying with source-echo verification whenever alignment drift is detected.
+- Improved Gemini implicit prefix caching (stable context ordering, deduplicated small glossaries, model/language-aware cache fingerprints), reused `genai.Client` connections, and added Batch 50% discount & free-tier telemetry plus pre-run USD estimates and a daily budget cap.
+
+**Multi-Language & Customization**
+- Unified 73 target language profiles (including `Portuguese (Brazil)`, `Spanish (Latin America)`, `Chinese (Simplified)`, and `Chinese (Traditional)`), with complete ISO-639 codes, legacy encodings, and language-aware CPS/CPL defaults.
+- Preserved RTL BiDi marks for Arabic/Hebrew/Persian/Urdu, added character-level wrapping for CJK/non-space-delimited languages, improved Latin-script untranslated/contamination checks, and adapted alignment scoring for caseless scripts.
+- Added global and per-project **Formality preference** (`Auto` / `Informal` / `Formal`) and **Custom translation instructions**.
+
+**Ecosystem, Performance & Launch**
+- Replaced PyTorch/`sentence-transformers` with a lightweight ONNX Runtime embedder (`all-MiniLM-L6-v2`) and a bounded LRU vector cache, cutting Docker image size and runtime memory significantly.
+- Added **Jellyfin** and **Emby** library refresh support alongside **Plex** (including Docker path mapping support) and best-effort `alass-cli` bundling.
+- Added an Unraid Community Applications template (`deploy/unraid/omnisub.xml`), `.github/FUNDING.yml`, a multilingual Before/After comparison in `README.md`, and clean Gemini-first onboarding.
+
 ## 1.0.1 — 2026-11-30
 
 - Gemini models that answer "Request contains an invalid argument" (such as `gemini-flash-lite-latest` since the

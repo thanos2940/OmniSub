@@ -291,7 +291,7 @@ function DailyBudgetField({ settings, onChange }) {
                     value={budget}
                     onChange={(v) => onChange('daily_budget_usd', v)}
                 />
-                <span className="text-xs text-gray-500 dark:text-gray-400">
+                <span className="whitespace-nowrap shrink-0 text-xs text-gray-500 dark:text-gray-400">
                     {budget === 0 ? 'No cap' : 'per day'}
                 </span>
             </div>
