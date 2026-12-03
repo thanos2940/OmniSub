@@ -6,10 +6,12 @@ High-similarity matches bypass the LLM entirely, saving API calls.
 Lower-similarity matches serve as few-shot examples in the prompt.
 
 Uses LanceDB (file-based, no server) for vector storage and
-sentence-transformers for embedding generation.
+ONNX Runtime (``all-MiniLM-L6-v2``) for embedding generation.
 """
 
+from collections import OrderedDict
 import hashlib
+import threading
 import time
 import logging
 import os
@@ -55,54 +57,136 @@ def _table_names(db) -> List[str]:
         return list(db.table_names())
     tables = getattr(listing, "tables", listing)
     return list(tables or [])
-_EMBEDDING_VECTOR_CACHE: Dict[str, np.ndarray] = {}
+_EMBEDDING_CACHE_MAX_ENTRIES = 16_384
+_EMBEDDING_VECTOR_CACHE: "OrderedDict[str, np.ndarray]" = OrderedDict()
+_EMBEDDING_CACHE_LOCK = threading.Lock()
+
+
+def _download_hub_file(repo_id: str, filename: str) -> str:
+    """Fetch a model file from the local HF Hub cache first, falling back to online."""
+    from huggingface_hub import hf_hub_download
+
+    try:
+        return hf_hub_download(repo_id=repo_id, filename=filename, local_files_only=True)
+    except Exception:
+        return hf_hub_download(repo_id=repo_id, filename=filename, local_files_only=False)
+
+
+class OnnxMiniLMEmbedder:
+    """Lightweight ONNX Runtime embedder for ``all-MiniLM-L6-v2`` (384-dim unit vectors)."""
+
+    EMBEDDING_DIM = 384
+    BATCH_SIZE = 64
+
+    def __init__(
+        self,
+        model_name: str = "all-MiniLM-L6-v2",
+        *,
+        session=None,
+        tokenizer=None,
+    ):
+        self.model_name = model_name
+        repo_id = model_name if "/" in model_name else f"sentence-transformers/{model_name}"
+
+        if tokenizer is None:
+            from tokenizers import Tokenizer
+
+        if session is None:
+            import onnxruntime as ort
+
+        if tokenizer is None:
+            tokenizer_path = _download_hub_file(repo_id, "tokenizer.json")
+            tokenizer = Tokenizer.from_file(tokenizer_path)
+            tokenizer.enable_truncation(max_length=256)
+            tokenizer.enable_padding(pad_id=0, pad_token="[PAD]")
+        self._tokenizer = tokenizer
+
+        if session is None:
+            model_path = _download_hub_file(repo_id, "onnx/model.onnx")
+            cpu_threads = max(1, min(2, (os.cpu_count() or 4) // 2))
+            sess_options = ort.SessionOptions()
+            sess_options.intra_op_num_threads = cpu_threads
+            sess_options.inter_op_num_threads = 1
+
+            available = ort.get_available_providers()
+            providers = [
+                p for p in ("DmlExecutionProvider", "CUDAExecutionProvider", "CPUExecutionProvider")
+                if p in available
+            ] or ["CPUExecutionProvider"]
+            session = ort.InferenceSession(model_path, sess_options=sess_options, providers=providers)
+            logger.info(
+                f"Loaded ONNX embedding model '{repo_id}' with providers={providers} (threads={cpu_threads})."
+            )
+        self._session = session
+        self._input_names = {inp.name for inp in self._session.get_inputs()}
+
+    def encode(
+        self,
+        texts: List[str],
+        show_progress_bar: bool = False,
+        normalize_embeddings: bool = True,
+    ) -> np.ndarray:
+        """Encode texts into 384-dim float32 embeddings using mean pooling over attention_mask."""
+        if isinstance(texts, str):
+            texts = [texts]
+        if not texts:
+            return np.empty((0, self.EMBEDDING_DIM), dtype=np.float32)
+
+        batches: List[np.ndarray] = []
+        for start in range(0, len(texts), self.BATCH_SIZE):
+            batch_texts = texts[start : start + self.BATCH_SIZE]
+            encoded = self._tokenizer.encode_batch(batch_texts)
+            input_ids = np.array([enc.ids for enc in encoded], dtype=np.int64)
+            attention_mask = np.array([enc.attention_mask for enc in encoded], dtype=np.int64)
+
+            feed = {}
+            if "input_ids" in self._input_names:
+                feed["input_ids"] = input_ids
+            if "attention_mask" in self._input_names:
+                feed["attention_mask"] = attention_mask
+            if "token_type_ids" in self._input_names:
+                feed["token_type_ids"] = np.array([enc.type_ids for enc in encoded], dtype=np.int64)
+
+            token_embeddings = np.asarray(self._session.run(None, feed)[0], dtype=np.float32)
+            mask = attention_mask.astype(np.float32)[..., None]
+            summed = np.sum(token_embeddings * mask, axis=1)
+            counts = np.clip(np.sum(mask, axis=1), a_min=1e-9, a_max=None)
+            pooled = (summed / counts).astype(np.float32)
+
+            if normalize_embeddings:
+                norms = np.clip(np.linalg.norm(pooled, axis=1, keepdims=True), a_min=1e-12, a_max=None)
+                pooled = (pooled / norms).astype(np.float32)
+
+            batches.append(pooled)
+
+        return np.vstack(batches) if len(batches) > 1 else batches[0]
 
 
 def get_embedder(model_name: str = "all-MiniLM-L6-v2"):
-    """Load or retrieve a cached SentenceTransformer model.
+    """Load or retrieve a cached ONNX MiniLM embedder.
 
-    The model is ~80 MB and loads once per process. All TM instances share it.
+    The ONNX model loads once per process. All TM instances share it.
     """
     if model_name not in _EMBEDDER_CACHE:
         try:
             os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
             os.environ.setdefault("HF_HUB_DISABLE_TELEMETRY", "1")
-            
             warnings.filterwarnings("ignore", message=".*unauthenticated requests to the HF Hub.*")
-            
-            device = "cpu"
-            try:
-                import torch
-                if torch.cuda.is_available():
-                    device = "cuda"
-                    logger.info("Using CUDA GPU acceleration for embeddings.")
-                else:
-                    cpu_threads = max(1, min(2, (os.cpu_count() or 4) // 2))
-                    torch.set_num_threads(cpu_threads)
-            except Exception as e:
-                logger.debug(f"Device detection fallback to CPU: {e}")
 
-            from sentence_transformers import SentenceTransformer
-            try:
-                # Cached copy first: otherwise every load makes dozens of Hub requests
-                # just to confirm the files are current (~4 s, and fails offline).
-                _EMBEDDER_CACHE[model_name] = SentenceTransformer(model_name, device=device, local_files_only=True)
-            except Exception:
-                _EMBEDDER_CACHE[model_name] = SentenceTransformer(model_name, device=device)
-            logger.info(f"Loaded embedding model '{model_name}' on device '{device}' (threads capped at {cpu_threads if device == 'cpu' else 'GPU'}).")
+            _EMBEDDER_CACHE[model_name] = OnnxMiniLMEmbedder(model_name=model_name)
         except ImportError:
             logger.warning(
-                "sentence-transformers not installed. "
+                "onnxruntime/tokenizers/huggingface_hub not installed. "
                 "TM semantic search will be unavailable. "
-                "Install with: pip install sentence-transformers"
+                "Install with: pip install onnxruntime tokenizers huggingface_hub"
             )
             return None
     return _EMBEDDER_CACHE[model_name]
 
 
 def encode_texts_cached(embedder, texts: List[str]) -> np.ndarray:
-    """Encode texts into normalized embedding vectors with RAM caching.
-    
+    """Encode texts into normalized embedding vectors with bounded LRU RAM caching.
+
     Identical subtitle lines across episodes are served from memory instantly
     with zero CPU/GPU encoding overhead. Uncached lines are encoded in a single batch.
     """
@@ -113,24 +197,32 @@ def encode_texts_cached(embedder, texts: List[str]) -> np.ndarray:
     uncached_indices: List[int] = []
     uncached_texts: List[str] = []
 
-    for i, t in enumerate(texts):
-        h = _text_hash(t)
-        if h in _EMBEDDING_VECTOR_CACHE:
-            cached_vectors[i] = _EMBEDDING_VECTOR_CACHE[h]
-        else:
-            uncached_indices.append(i)
-            uncached_texts.append(t)
+    with _EMBEDDING_CACHE_LOCK:
+        for i, t in enumerate(texts):
+            h = _text_hash(t)
+            if h in _EMBEDDING_VECTOR_CACHE:
+                if isinstance(_EMBEDDING_VECTOR_CACHE, OrderedDict):
+                    _EMBEDDING_VECTOR_CACHE.move_to_end(h)
+                cached_vectors[i] = _EMBEDDING_VECTOR_CACHE[h]
+            else:
+                uncached_indices.append(i)
+                uncached_texts.append(t)
 
     if uncached_texts:
         new_embeddings = embedder.encode(
             uncached_texts,
             show_progress_bar=False,
-            normalize_embeddings=True
+            normalize_embeddings=True,
         )
-        for idx, text, vec in zip(uncached_indices, uncached_texts, new_embeddings):
-            h = _text_hash(text)
-            _EMBEDDING_VECTOR_CACHE[h] = vec
-            cached_vectors[idx] = vec
+        with _EMBEDDING_CACHE_LOCK:
+            for idx, text, vec in zip(uncached_indices, uncached_texts, new_embeddings):
+                h = _text_hash(text)
+                _EMBEDDING_VECTOR_CACHE[h] = vec
+                if isinstance(_EMBEDDING_VECTOR_CACHE, OrderedDict):
+                    _EMBEDDING_VECTOR_CACHE.move_to_end(h)
+                    while len(_EMBEDDING_VECTOR_CACHE) > _EMBEDDING_CACHE_MAX_ENTRIES:
+                        _EMBEDDING_VECTOR_CACHE.popitem(last=False)
+                cached_vectors[idx] = vec
 
     result_list = [cached_vectors[i] for i in range(len(texts))]
     return np.array(result_list)

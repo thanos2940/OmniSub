@@ -17,13 +17,17 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends ffmpeg gosu tini \
     && rm -rf /var/lib/apt/lists/*
 
+# Best-effort install of alass-cli on amd64 (no official arm64 binary; skip gracefully on arm64 or network failure).
+RUN if [ "$(uname -m)" = "x86_64" ]; then \
+        python3 -c "import urllib.request; urllib.request.urlretrieve('https://github.com/kaegi/alass/releases/download/v2.0.0/alass-linux64', '/usr/local/bin/alass-cli')" \
+        && chmod +x /usr/local/bin/alass-cli \
+        || rm -f /usr/local/bin/alass-cli; \
+    fi
+
 WORKDIR /app
 
-# The versions the app is tested with (requirements.lock.txt, as CI and the Windows installer use). torch and
-# torchvision come first, from the CPU-only index: the default one brings the CUDA build, gigabytes that a
-# container without a GPU never uses. pip then finds them installed and leaves them.
-RUN pip install --no-cache-dir --upgrade pip \
-    && pip install --no-cache-dir torch==2.13.0 torchvision==0.28.0 --index-url https://download.pytorch.org/whl/cpu
+# The versions the app is tested with (requirements.lock.txt, as CI and the Windows installer use).
+RUN pip install --no-cache-dir --upgrade pip
 COPY backend/requirements.lock.txt backend/requirements.lock.txt
 RUN pip install --no-cache-dir -r backend/requirements.lock.txt
 

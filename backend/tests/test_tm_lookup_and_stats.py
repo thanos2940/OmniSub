@@ -2,6 +2,7 @@
 response object, so ``name in db.list_tables()`` was always False), similarity is the real cosine, exact reuse
 copies only the translation of the same line, and the project page's stats and Clear reach the per-language
 memory translation writes to."""
+from collections import OrderedDict
 import hashlib
 
 import numpy as np
@@ -29,7 +30,7 @@ class _Embedder:
 def tm_dir(tmp_path, monkeypatch):
     monkeypatch.setattr(tm_module, "TM_DIR", tmp_path / "tm")
     monkeypatch.setattr(TranslationMemory, "_get_embedder", lambda self: _Embedder())
-    monkeypatch.setattr(tm_module, "_EMBEDDING_VECTOR_CACHE", {})   # no vectors of the real model from other tests
+    monkeypatch.setattr(tm_module, "_EMBEDDING_VECTOR_CACHE", OrderedDict())   # no vectors of the real model from other tests
     return tmp_path / "tm"
 
 

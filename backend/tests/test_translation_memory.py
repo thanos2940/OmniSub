@@ -6,12 +6,19 @@ must NOT crash with ``'NoneType' object has no attribute 'add'`` — it has to r
 on a fresh connection and append.
 """
 
+from collections import OrderedDict
 import shutil
 
 import numpy as np
 import pytest
 
-from utils.translation_memory import TranslationMemory
+from utils.translation_memory import (
+    OnnxMiniLMEmbedder,
+    TranslationMemory,
+    _text_hash,
+    encode_texts_cached,
+    get_embedder,
+)
 
 
 class _FakeTable:
@@ -50,7 +57,7 @@ class _Embedder:
 def tm(tmp_path, monkeypatch):
     import utils.translation_memory as tmod
     monkeypatch.setattr(tmod, "TM_DIR", tmp_path)
-    monkeypatch.setattr(tmod, "_EMBEDDING_VECTOR_CACHE", {})   # its 4-dim vectors must not reach other tests
+    monkeypatch.setattr(tmod, "_EMBEDDING_VECTOR_CACHE", OrderedDict())   # its 4-dim vectors must not reach other tests
     obj = TranslationMemory("race_proj", lang_code="el")
     monkeypatch.setattr(obj, "_get_embedder", lambda: _Embedder())
     yield obj
@@ -117,3 +124,118 @@ def test_add_deduplicates_batch_and_supports_list_tables_response(tm, monkeypatc
     assert added == 2
     assert len(fake_table.added[0]) == 2
     assert fake_table.optimized == 1
+
+
+def test_embedding_lru_cache_eviction(monkeypatch):
+    import utils.translation_memory as tmod
+
+    monkeypatch.setattr(tmod, "_EMBEDDING_VECTOR_CACHE", OrderedDict())
+    monkeypatch.setattr(tmod, "_EMBEDDING_CACHE_MAX_ENTRIES", 3)
+
+    calls = []
+
+    class _CountingEmbedder:
+        def encode(self, texts, **kwargs):
+            calls.append(list(texts))
+            return np.array(
+                [[float(i + 1), 0.0, 0.0, 0.0] for i, _ in enumerate(texts)],
+                dtype=np.float32,
+            )
+
+    embedder = _CountingEmbedder()
+
+    # Fill cache to capacity (3 entries: a, b, c)
+    encode_texts_cached(embedder, ["a", "b", "c"])
+    assert len(tmod._EMBEDDING_VECTOR_CACHE) == 3
+
+    # Touch "a" so "b" becomes the least recently used entry
+    encode_texts_cached(embedder, ["a"])
+    assert len(calls) == 1  # served from cache
+
+    # Insert "d" -> should evict "b", keeping "c", "a", "d"
+    encode_texts_cached(embedder, ["d"])
+    assert len(tmod._EMBEDDING_VECTOR_CACHE) == 3
+    assert _text_hash("b") not in tmod._EMBEDDING_VECTOR_CACHE
+    assert _text_hash("a") in tmod._EMBEDDING_VECTOR_CACHE
+    assert _text_hash("c") in tmod._EMBEDDING_VECTOR_CACHE
+    assert _text_hash("d") in tmod._EMBEDDING_VECTOR_CACHE
+
+
+def test_onnx_minilm_embedder_mean_pooling_and_l2_norm():
+    class _FakeEncoding:
+        def __init__(self, ids, attention_mask, type_ids):
+            self.ids = ids
+            self.attention_mask = attention_mask
+            self.type_ids = type_ids
+
+    class _FakeTokenizer:
+        def encode_batch(self, texts):
+            # Row 0: 2 real tokens + 1 padded token; Row 1: 3 real tokens
+            return [
+                _FakeEncoding([101, 200, 0], [1, 1, 0], [0, 0, 0]),
+                _FakeEncoding([101, 300, 400], [1, 1, 1], [0, 0, 0]),
+            ][: len(texts)]
+
+    class _InputInfo:
+        def __init__(self, name):
+            self.name = name
+
+    class _FakeSession:
+        def get_inputs(self):
+            return [_InputInfo("input_ids"), _InputInfo("attention_mask"), _InputInfo("token_type_ids")]
+
+        def run(self, output_names, feed):
+            batch = feed["input_ids"].shape[0]
+            seq_len = feed["input_ids"].shape[1]
+            # Construct (batch, seq_len, 384) where padded token has huge value 999.0
+            out = np.zeros((batch, seq_len, 384), dtype=np.float32)
+            # Row 0: token 0 = [3, 0, ...], token 1 = [1, 4, ...], token 2 (padded!) = [999, 999, ...]
+            out[0, 0, 0] = 3.0
+            out[0, 1, 0] = 1.0
+            out[0, 1, 1] = 4.0
+            out[0, 2, :] = 999.0
+            # Row 1: all 3 tokens = [0, 0, 6, 0, ...]
+            if batch > 1:
+                out[1, :, 2] = 6.0
+            return [out]
+
+    embedder = OnnxMiniLMEmbedder(session=_FakeSession(), tokenizer=_FakeTokenizer())
+
+    # Unnormalized mean pooling: Row 0 average of [3, 0] and [1, 4] -> [2.0, 2.0, 0, ...] (pad ignored)
+    raw = embedder.encode(["hello", "world"], normalize_embeddings=False)
+    assert raw.dtype == np.float32
+    assert raw.shape == (2, 384)
+    assert raw[0, 0] == pytest.approx(2.0)
+    assert raw[0, 1] == pytest.approx(2.0)
+    assert raw[0, 2] == pytest.approx(0.0)
+    assert raw[1, 2] == pytest.approx(6.0)
+
+    # Normalized: unit L2 norm
+    normed = embedder.encode(["hello", "world"], normalize_embeddings=True)
+    assert normed.dtype == np.float32
+    assert normed.shape == (2, 384)
+    assert np.linalg.norm(normed[0]) == pytest.approx(1.0, abs=1e-6)
+    assert np.linalg.norm(normed[1]) == pytest.approx(1.0, abs=1e-6)
+    assert normed[0, 0] == pytest.approx(1.0 / np.sqrt(2.0), abs=1e-6)
+    assert normed[1, 2] == pytest.approx(1.0, abs=1e-6)
+
+    # Empty input
+    empty = embedder.encode([])
+    assert empty.shape == (0, 384)
+    assert empty.dtype == np.float32
+
+
+def test_get_embedder_returns_none_when_onnxruntime_missing(monkeypatch):
+    import builtins
+    import utils.translation_memory as tmod
+
+    monkeypatch.setattr(tmod, "_EMBEDDER_CACHE", {})
+    real_import = builtins.__import__
+
+    def _fake_import(name, *args, **kwargs):
+        if name == "onnxruntime":
+            raise ImportError("No module named 'onnxruntime'")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", _fake_import)
+    assert get_embedder("all-MiniLM-L6-v2") is None
