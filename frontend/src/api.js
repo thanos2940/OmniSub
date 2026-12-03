@@ -513,5 +513,7 @@ export const api = {
     // --- F2b: settings ---
     saveAgentRunnerConfig: (config) => axios.put(`${API_URL}/api/agent/runner/config`, config),
     testPlexConnection: (payload = {}) => axios.post(`${API_URL}/integrations/plex/test`, payload),
+    testJellyfinConnection: (payload = {}) => axios.post(`${API_URL}/integrations/jellyfin/test`, payload),
+    testEmbyConnection: (payload = {}) => axios.post(`${API_URL}/integrations/emby/test`, payload),
 };
 

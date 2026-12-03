@@ -18,7 +18,7 @@ from integrations.radarr import RadarrConfig, test_connection as radarr_test_con
 from integrations.media_sync_engine import MediaSyncEngine
 from integrations.path_resolver import PathResolver
 
-from routers.schemas import ArrTestRequest, PathTestRequest, PlexTestRequest, ArrSyncRequest
+from routers.schemas import ArrTestRequest, MediaServerTestRequest, PathTestRequest, PlexTestRequest, ArrSyncRequest
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
@@ -184,6 +184,38 @@ async def plex_test(request: Optional[PlexTestRequest] = None):
         config.get("plex_token") or "",
     )
     res = await asyncio.to_thread(check_connection, url, token)
+    res["success"] = res["connected"]
+    return res
+
+
+@router.post("/integrations/jellyfin/test")
+async def jellyfin_test(request: Optional[MediaServerTestRequest] = None):
+    """Test the Jellyfin connection with saved or provided settings."""
+    from services.autopilot.jellyfin import check_connection
+    config = storage.load_global_config()
+    url, api_key = _resolve_test_target(
+        request and (request.url or request.jellyfin_url),
+        request and (request.api_key or request.jellyfin_api_key),
+        config.get("jellyfin_url") or "http://localhost:8096",
+        config.get("jellyfin_api_key") or "",
+    )
+    res = await asyncio.to_thread(check_connection, url, api_key, "Jellyfin")
+    res["success"] = res["connected"]
+    return res
+
+
+@router.post("/integrations/emby/test")
+async def emby_test(request: Optional[MediaServerTestRequest] = None):
+    """Test the Emby connection with saved or provided settings."""
+    from services.autopilot.jellyfin import check_connection
+    config = storage.load_global_config()
+    url, api_key = _resolve_test_target(
+        request and (request.url or request.emby_url),
+        request and (request.api_key or request.emby_api_key),
+        config.get("emby_url") or "http://localhost:8096",
+        config.get("emby_api_key") or "",
+    )
+    res = await asyncio.to_thread(check_connection, url, api_key, "Emby")
     res["success"] = res["connected"]
     return res
 

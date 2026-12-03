@@ -260,3 +260,65 @@ class TestPlexTestEndpoint:
         plex_http.status = 401
         body = TestClient(app).post("/integrations/plex/test", json={"token": "bad"}).json()
         assert body["success"] is False and body["error"] == "Invalid Plex token"
+
+
+class TestDockerPathMappings:
+    DOCKER_SECTIONS = {"MediaContainer": {"Directory": [
+        {"key": "1", "title": "TV", "type": "show", "Location": [{"path": "/media/tv"}]},
+        {"key": "3", "title": "Movies", "type": "movie", "Location": [{"path": "/media/movies"}]},
+    ]}}
+
+    def _docker_transport(self, requests):
+        def handler(request: httpx.Request):
+            requests.append(request)
+            if request.url.path == "/library/sections":
+                return httpx.Response(200, json=self.DOCKER_SECTIONS)
+            if request.url.path.endswith("/refresh"):
+                return httpx.Response(200)
+            return httpx.Response(404)
+        return httpx.MockTransport(handler)
+
+    def test_reverse_maps_local_to_remote_when_direct_match_fails(self):
+        reqs = []
+        client = PlexClient(
+            "http://plex:32400",
+            "T",
+            transport=self._docker_transport(reqs),
+            path_mappings=[{"remote": "/media/tv", "local": "D:\\Media\\TV"}],
+        )
+        assert client.refresh_paths([
+            "D:\\Media\\TV\\Show\\S01\\a.el.srt",
+            "D:\\Media\\TV\\Show\\S02\\b.el.srt",
+        ]) is True
+        (scan,) = refreshes(reqs)
+        assert scan.url.path == "/library/sections/1/refresh"
+        assert scan.url.params["path"] == "/media/tv/Show"
+
+    def test_refresh_path_reverse_maps_single_file(self):
+        reqs = []
+        client = PlexClient(
+            "http://plex:32400",
+            "T",
+            transport=self._docker_transport(reqs),
+            path_mappings=[{"remote": "/media/movies", "local": "D:\\Media\\Movies"}],
+        )
+        assert client.refresh_path("D:\\Media\\Movies\\Film (2020)\\Film.el.srt") is True
+        (scan,) = refreshes(reqs)
+        assert scan.url.path == "/library/sections/3/refresh"
+        assert scan.url.params["path"] == "/media/movies/Film (2020)"
+
+    def test_plex_from_config_prefers_plex_path_mappings_then_arr(self):
+        c1 = plex_module.plex_from_config({
+            "plex_refresh_enabled": True,
+            "plex_token": "tok",
+            "plex_path_mappings": [{"remote": "/plex/tv", "local": "D:\\TV"}],
+            "arr_path_mappings": [{"remote": "/arr/tv", "local": "D:\\TV"}],
+        })
+        assert c1.path_mappings == [{"remote": "/plex/tv", "local": "D:\\TV"}]
+
+        c2 = plex_module.plex_from_config({
+            "plex_refresh_enabled": True,
+            "plex_token": "tok",
+            "arr_path_mappings": [{"remote": "/arr/tv", "local": "D:\\TV"}],
+        })
+        assert c2.path_mappings == [{"remote": "/arr/tv", "local": "D:\\TV"}]

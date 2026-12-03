@@ -158,6 +158,9 @@ function PlexCard({ settings, onChange }) {
                     </Field>
                 </FieldGrid>
                 <Button icon={PlayCircle} onClick={test} loading={testing}>Test</Button>
+                <p className="text-xs text-gray-500 dark:text-gray-400">
+                    Path mappings below also apply to Docker Plex, Jellyfin, and Emby paths.
+                </p>
                 <TestResult result={result} />
                 {libraries.length > 0 && (
                     <div>
@@ -172,6 +175,82 @@ function PlexCard({ settings, onChange }) {
                         </ul>
                     </div>
                 )}
+            </div>
+        </Card>
+    );
+}
+
+// ---------------------------------------------------------------- Jellyfin / Emby
+
+const MEDIA_SERVERS = {
+    jellyfin: {
+        label: 'Jellyfin',
+        subtitle: 'Notified when a subtitle is written so it appears without a manual library scan.',
+        placeholder: 'http://localhost:8096',
+        hint: 'Found in Jellyfin under Dashboard > API Keys.',
+        test: (s) => api.testJellyfinConnection({ url: s.jellyfin_url, api_key: secretArg(s.jellyfin_api_key) }),
+    },
+    emby: {
+        label: 'Emby',
+        subtitle: 'Notified when a subtitle is written so it appears without a manual library scan.',
+        placeholder: 'http://localhost:8096',
+        hint: 'Found in Emby under Settings > API Keys.',
+        test: (s) => api.testEmbyConnection({ url: s.emby_url, api_key: secretArg(s.emby_api_key) }),
+    },
+};
+
+function MediaServerCard({ kind, settings, onChange }) {
+    const cfg = MEDIA_SERVERS[kind];
+    const [testing, setTesting] = useState(false);
+    const [result, setResult] = useState(null);
+    const set = (suffix, value) => onChange(`${kind}_${suffix}`, value);
+
+    const test = async () => {
+        setTesting(true);
+        setResult(null);
+        try {
+            const res = await cfg.test(settings);
+            const d = res.data || {};
+            setResult(d.connected
+                ? { ok: true, text: `Connected to ${d.name || cfg.label}${d.version ? `, version ${d.version}` : ''}.` }
+                : { ok: false, text: d.error || 'Could not connect.' });
+        } catch (err) {
+            setResult({ ok: false, text: errorText(err, 'The test failed') });
+        } finally {
+            setTesting(false);
+        }
+    };
+
+    return (
+        <Card title={cfg.label} subtitle={cfg.subtitle}>
+            <div className="space-y-4">
+                <Toggle
+                    label={`Refresh ${cfg.label} after a subtitle is written`}
+                    checked={!!settings[`${kind}_refresh_enabled`]}
+                    onChange={(v) => set('refresh_enabled', v)}
+                />
+                <FieldGrid>
+                    <Field label="URL" htmlFor={`${kind}-url`}>
+                        <input
+                            id={`${kind}-url`}
+                            className={INPUT}
+                            value={settings[`${kind}_url`] || ''}
+                            onChange={(e) => set('url', e.target.value)}
+                            placeholder={cfg.placeholder}
+                        />
+                    </Field>
+                    <Field label="API key" htmlFor={`${kind}-key`} hint={cfg.hint}>
+                        <SecretInput
+                            id={`${kind}-key`}
+                            value={settings[`${kind}_api_key`]}
+                            isSet={settings.secrets_set?.[`${kind}_api_key`]}
+                            onChange={(v) => set('api_key', v)}
+                            placeholder="API key"
+                        />
+                    </Field>
+                </FieldGrid>
+                <Button icon={PlayCircle} onClick={test} loading={testing}>Test</Button>
+                <TestResult result={result} />
             </div>
         </Card>
     );
@@ -373,6 +452,8 @@ export default function ConnectionsSection({ settings, onChange }) {
             <ArrCard kind="radarr" settings={settings} onChange={onChange} />
             <LibrarySyncCard settings={settings} onChange={onChange} />
             <PlexCard settings={settings} onChange={onChange} />
+            <MediaServerCard kind="jellyfin" settings={settings} onChange={onChange} />
+            <MediaServerCard kind="emby" settings={settings} onChange={onChange} />
             <PathMappingsCard settings={settings} onChange={onChange} />
             <WebhooksCard settings={settings} onChange={onChange} />
             <MediaProbe />

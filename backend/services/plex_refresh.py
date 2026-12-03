@@ -40,17 +40,20 @@ class PlexRefresher:
         """Outcome of the last refresh: ``{"ok": True|False|None, "error": str|None}``."""
         return dict(self._state)
 
-    def _client(self):
+    def _clients(self) -> List[Any]:
         cfg = self._config_provider() or {}
         if self._client_factory is not None:
-            return self._client_factory(cfg)
+            client = self._client_factory(cfg)
+            return [client] if client is not None else []
         from services.autopilot.plex import plex_from_config
-        return plex_from_config(cfg)
+        from services.autopilot.jellyfin import emby_from_config, jellyfin_from_config
+        clients = [plex_from_config(cfg), jellyfin_from_config(cfg), emby_from_config(cfg)]
+        return [c for c in clients if c is not None]
 
     def request(self, path) -> bool:
         """Queue ``path`` (a subtitle file or its folder) for the next refresh. True when queued."""
         try:
-            if not path or self._client() is None:
+            if not path or not self._clients():
                 return False
             with self._lock:
                 self._pending[str(path)] = None
@@ -67,7 +70,7 @@ class PlexRefresher:
             return False
 
     def flush(self) -> None:
-        """Refresh Plex for everything collected so far (blocking)."""
+        """Refresh enabled media servers for everything collected so far (blocking)."""
         with self._lock:
             paths: List[str] = list(self._pending)
             self._pending.clear()
@@ -77,11 +80,24 @@ class PlexRefresher:
         if not paths:
             return
         try:
-            client = self._client()
-            if client is None:
+            clients = self._clients()
+            if not clients:
                 return
-            ok = bool(client.refresh_paths(paths))
-            self._state = {"ok": ok, "error": None if ok else getattr(client, "last_error", None)}
+            all_ok = True
+            first_error: Optional[str] = None
+            for client in clients:
+                try:
+                    ok = bool(client.refresh_paths(paths))
+                    if not ok:
+                        all_ok = False
+                        if first_error is None:
+                            first_error = getattr(client, "last_error", None)
+                except Exception as e:
+                    all_ok = False
+                    if first_error is None:
+                        first_error = str(e)
+                    logger.warning(f"Plex refresh failed: {e}")
+            self._state = {"ok": all_ok, "error": None if all_ok else first_error}
         except Exception as e:
             self._state = {"ok": False, "error": str(e)}
             logger.warning(f"Plex refresh failed: {e}")
