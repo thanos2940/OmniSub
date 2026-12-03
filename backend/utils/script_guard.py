@@ -293,7 +293,8 @@ def detect_latin_leakage(
     min_words: int = 3,
 ) -> bool:
     """Detect if a translation into a non-Latin target has high Latin leakage (e.g. untranslated text)."""
-    target_scripts = _TARGET_SCRIPTS.get((target_lang_code or "").lower(), set())
+    profile = get_profile(target_lang_code)
+    target_scripts = set(profile.scripts) if profile else set()
     if not target_scripts or "LATIN" in target_scripts:
         return False
     words = _WORD_RE.findall(translated or "")

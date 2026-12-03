@@ -47,6 +47,12 @@ SCENE_GAP_MS = 4000
 
 _LATIN_WORD = re.compile(r"[A-Za-z]{2,}")
 _WORD_CHARS = re.compile(r"[^\W\d_]+", re.UNICODE)
+_ENGLISH_ONLY_SINGLE_WORDS = frozenset({
+    "hello", "goodbye", "bye", "thanks", "please", "sorry", "yes", "yeah",
+    "yep", "nope", "maybe", "really", "actually", "anyway", "whatever",
+    "welcome", "wait", "listen", "look", "come", "here", "there", "what",
+    "why", "how", "who", "when", "where",
+})
 _NUMBERED = re.compile(r"^\s*(\d+)\s*[|｜]\s?(.*)$")
 _FENCE = re.compile(r"^\s*```")
 
@@ -121,8 +127,12 @@ def looks_untranslated(source: str, translation: str, target_code: str) -> bool:
     profile = get_profile(target_code)
     is_latin_target = profile is None or "LATIN" in profile.scripts
     if _norm(t).casefold() == _norm(source).casefold():
-        if is_latin_target and len(_WORD_CHARS.findall(_norm(t))) <= 1:
-            return False
+        if is_latin_target:
+            words = _WORD_CHARS.findall(_norm(t))
+            if len(words) <= 1:
+                if len(words) == 1 and (target_code or "").lower() != "en" and words[0].lower() in _ENGLISH_ONLY_SINGLE_WORDS:
+                    return True
+                return False
         return _has_letters(source)
     if looks_misaligned(source, t):
         return True

@@ -199,7 +199,7 @@ def test_inspect_reports_embedded_greek_and_why_there_is_no_source(env):
 async def test_skip_rules(env):
     cases = [
         ({"original_language": "Greek"}, {}, "original_greek"),
-        ({"tags": ["Other", "No-Greek"]}, {}, "skip_tag"),
+        ({"tags": ["Other", "OmniSub-Skip"]}, {}, "skip_tag"),
         ({"tags": ["ombisub-skip"]}, {}, "skip_tag"),
         ({"monitored": False}, {}, "unmonitored"),
     ]
