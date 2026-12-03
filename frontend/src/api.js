@@ -71,8 +71,13 @@ export const api = {
     // Auth
     getAuthStatus: () => axios.get(`${API_URL}/api/auth/status`),
     login: (username, password) => axios.post(`${API_URL}/api/auth/login`, { username, password }),
-    setCredentials: (username, password, regenerateApiKey = false) =>
-        axios.post(`${API_URL}/api/auth/credentials`, { username, password, regenerate_api_key: regenerateApiKey }),
+    setCredentials: (username, password, regenerateApiKey = false, currentPassword = null) =>
+        axios.post(`${API_URL}/api/auth/credentials`, {
+            username,
+            password,
+            regenerate_api_key: regenerateApiKey,
+            ...(currentPassword ? { current_password: currentPassword } : {}),
+        }),
     setLocalBypass: (enabled) => axios.post(`${API_URL}/api/auth/local-bypass`, { enabled }),
 
     // Setup wizard (docs/PLAN_onboarding_wizard.md)

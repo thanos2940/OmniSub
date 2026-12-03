@@ -10,7 +10,7 @@ Examples:
   python scripts/migrate_server.py export --output backup.zip
   python scripts/migrate_server.py inspect --input backup.zip
   python scripts/migrate_server.py import --input backup.zip --remap-unc-to-local
-  python scripts/migrate_server.py import --input backup.zip --replace "\\\\Morpiceserver\\e=E:\\"
+  python scripts/migrate_server.py import --input backup.zip --replace "\\\\fileserver\\media=E:\\"
 """
 
 import argparse

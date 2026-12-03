@@ -30,7 +30,7 @@ export default function GeneralSection({ settings, onChange, status }) {
                 </FieldGrid>
             </Card>
 
-            <Card title="Requests from other tools" subtitle="Front-ends such as MorpiceHub ask for subtitles of specific titles over the API.">
+            <Card title="Requests from other tools" subtitle="External apps & media portals ask for subtitles of specific titles over the API.">
                 <Field label="Most episodes in one request" htmlFor="on-demand-max" hint="Each episode is a full translation, so this bounds what one click can queue.">
                     <NumberInput id="on-demand-max" min={1} max={500} value={settings.on_demand_max_episodes ?? 30} onChange={(v) => onChange('on_demand_max_episodes', v)} />
                 </Field>

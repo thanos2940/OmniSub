@@ -273,17 +273,46 @@ function ApiRescueCard({ settings, onChange, runner }) {
     );
 }
 
+function DailyBudgetField({ settings, onChange }) {
+    const budget = settings.daily_budget_usd ?? 0;
+    return (
+        <Field
+            label="Daily budget cap (USD)"
+            htmlFor="daily-budget-usd"
+            hint="Stops Gemini API batch translation if daily spend reaches this USD amount. Set 0 for no cap."
+        >
+            <div className="flex items-center gap-2">
+                <span className="text-sm text-gray-500 dark:text-gray-400">$</span>
+                <NumberInput
+                    id="daily-budget-usd"
+                    min={0}
+                    max={1000}
+                    step={0.5}
+                    value={budget}
+                    onChange={(v) => onChange('daily_budget_usd', v)}
+                />
+                <span className="text-xs text-gray-500 dark:text-gray-400">
+                    {budget === 0 ? 'No cap' : 'per day'}
+                </span>
+            </div>
+        </Field>
+    );
+}
+
 // The Gemini API translating everything.
 function GeminiApiCard({ settings, onChange }) {
     const [hasKey, setHasKey] = useState(null);
     return (
-        <Card title="Gemini API" subtitle="Your key, the safety filter, and a quick check that a model answers.">
+        <Card title="Gemini API" subtitle="Your key, the safety filter, daily budget cap, and a quick check that a model answers.">
             <div className="space-y-5">
                 {hasKey === false && (
                     <Notice tone="warning">No Gemini API key is stored, so nothing can be translated. Add one below.</Notice>
                 )}
                 <GeminiKeyField onStatus={setHasKey} />
-                <SafetyFilterField settings={settings} onChange={onChange} />
+                <FieldGrid>
+                    <SafetyFilterField settings={settings} onChange={onChange} />
+                    <DailyBudgetField settings={settings} onChange={onChange} />
+                </FieldGrid>
                 {hasKey && <TestModelLine defaultModel={settings.default_translation_model} />}
             </div>
         </Card>
@@ -292,18 +321,18 @@ function GeminiApiCard({ settings, onChange }) {
 
 const CHOICES = [
     {
-        id: 'agent', icon: Bot, title: 'Antigravity (agy)', badge: 'Recommended',
-        body: 'The runner translates through the agy CLI and your Antigravity plan. The Gemini API only gets the lines agy’s safety filter refuses.',
+        id: 'model', icon: Sparkles, title: 'Gemini API', badge: 'Recommended',
+        body: 'Episodes go straight to the Gemini API with your key and its quota. No agent CLI needed.',
     },
     {
-        id: 'model', icon: Sparkles, title: 'Gemini API',
-        body: 'Episodes go straight to the Gemini API with your key and its quota. agy is not used.',
+        id: 'agent', icon: Bot, title: 'Antigravity (agy)', badge: 'Advanced',
+        body: 'The runner translates through the agy CLI and your Antigravity plan. The Gemini API only gets the lines agy’s safety filter refuses.',
     },
 ];
 
 // Who translates the queue. Everything else on this page follows from it.
 function EngineChoice({ settings, onChange, savedEngine, runner }) {
-    const engine = settings.translation_engine || 'agent';
+    const engine = settings.translation_engine || 'model';
     const agyFound = runner.info?.engines ? !!runner.info.engines.antigravity : undefined;
     return (
         <Card title="Translate with" subtitle="Applies to every Translate button, the Autopilot, and context, glossary and single-line requests.">
@@ -353,10 +382,10 @@ function EngineChoice({ settings, onChange, savedEngine, runner }) {
 }
 
 export default function TranslationSection({ settings, onChange, runner, savedEngine }) {
-    const engine = settings.translation_engine || 'agent';
+    const engine = settings.translation_engine || 'model';
     return (
         <div className="space-y-5">
-            <EngineChoice settings={settings} onChange={onChange} savedEngine={savedEngine || 'agent'} runner={runner} />
+            <EngineChoice settings={settings} onChange={onChange} savedEngine={savedEngine || 'model'} runner={runner} />
             {engine === 'agent' ? (
                 <>
                     <Notice tone="info">

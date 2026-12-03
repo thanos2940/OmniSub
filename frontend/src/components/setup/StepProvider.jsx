@@ -12,10 +12,10 @@ const CLIS = [
 ];
 
 const ENGINES = [
-    { id: 'agent', icon: Bot, name: 'An agent CLI on this machine',
-      note: 'Antigravity, Claude Code or the Gemini CLI translates with your own plan. Needs the CLI installed and signed in on the server.' },
-    { id: 'model', icon: Sparkles, name: 'The Gemini API',
-      note: 'Translates with a Gemini API key from Google AI Studio. Nothing to install: the choice for Docker and servers without a CLI.' },
+    { id: 'model', icon: Sparkles, name: 'The Gemini API', badge: 'Recommended',
+      note: 'Translates with a Gemini API key from Google AI Studio. Nothing to install: the best choice for most setups.' },
+    { id: 'agent', icon: Bot, name: 'An agent CLI on this machine', badge: 'Advanced',
+      note: 'Optional: Antigravity, Claude Code or the Gemini CLI translates with your own plan. Needs the CLI installed and signed in on the server.' },
 ];
 
 const Choice = ({ selected, onClick, children }) => (
@@ -52,8 +52,8 @@ const StepProvider = ({ onNext, onBack, onSkip }) => {
                 const current = res.data?.config?.engine;
                 setEngine(found[current] ? current : (CLIS.find(c => found[c.id])?.id || current || 'antigravity'));
                 const saved = settings?.data?.translation_engine;
-                // Without any agent CLI on this machine the Gemini API is the only way that works out of the box.
-                setMode(saved === 'model' || !CLIS.some(c => found[c.id]) ? 'model' : 'agent');
+                // Gemini API is the primary default unless the user explicitly selected an agent CLI.
+                setMode(saved === 'agent' ? 'agent' : 'model');
             })
             .catch(err => {
                 setLoadError(errorText(err, 'Could not look for the agent CLIs'));
@@ -95,7 +95,10 @@ const StepProvider = ({ onNext, onBack, onSkip }) => {
                         <span className="flex min-w-0 items-start gap-3">
                             <e.icon size={18} className="mt-0.5 shrink-0 text-indigo-600 dark:text-indigo-400" />
                             <span className="min-w-0">
-                                <span className="block text-sm font-semibold text-gray-900 dark:text-white">{e.name}</span>
+                                <span className="flex flex-wrap items-center gap-2 text-sm font-semibold text-gray-900 dark:text-white">
+                                    {e.name}
+                                    {e.badge && <StatusChip tone={e.id === 'model' ? 'info' : 'neutral'}>{e.badge}</StatusChip>}
+                                </span>
                                 <span className="block text-xs text-gray-500 dark:text-gray-400">{e.note}</span>
                             </span>
                         </span>

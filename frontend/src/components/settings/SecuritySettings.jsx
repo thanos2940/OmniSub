@@ -8,12 +8,13 @@ function readStoredKey() {
     try { return localStorage.getItem(AUTH_STORAGE_KEY) || ''; } catch { return ''; }
 }
 
-// Login and the API key other tools (MorpiceHub, scripts) send as X-Api-Key. Credentials are changed
+// Login and the API key external apps and scripts send as X-Api-Key. Credentials are changed
 // with their own button: they are not part of the Save bar.
 export default function SecuritySettings() {
     const toast = useToast();
     const [status, setStatus] = useState(null);
     const [username, setUsername] = useState('');
+    const [currentPassword, setCurrentPassword] = useState('');
     const [password, setPassword] = useState('');
     const [confirm, setConfirm] = useState('');
     const [regenerate, setRegenerate] = useState(false);
@@ -35,19 +36,23 @@ export default function SecuritySettings() {
 
     useEffect(() => { load(); }, [load]);
 
+    const isConfigured = status?.credentials_set !== false;
+
     const submit = async (e) => {
         e.preventDefault();
         setError(null);
         if (!username.trim()) return setError('Enter a username.');
+        if (isConfigured && !currentPassword) return setError('Enter your current password.');
         if (!password) return setError('Enter a password.');
         if (password !== confirm) return setError('The two passwords do not match.');
         setSaving(true);
         try {
-            const res = await api.setCredentials(username.trim(), password, regenerate);
+            const res = await api.setCredentials(username.trim(), password, regenerate, isConfigured ? currentPassword : null);
             if (res.data?.api_key) {
                 try { localStorage.setItem(AUTH_STORAGE_KEY, res.data.api_key); } catch { /* private mode */ }
             }
             toast.success('Login updated');
+            setCurrentPassword('');
             setPassword('');
             setConfirm('');
             setRegenerate(false);
@@ -100,6 +105,11 @@ export default function SecuritySettings() {
                     <Field label="Username" htmlFor="sec-user">
                         <input id="sec-user" className={INPUT} autoComplete="username" value={username} onChange={(e) => setUsername(e.target.value)} placeholder="admin" />
                     </Field>
+                    {isConfigured && (
+                        <Field label="Current password" htmlFor="sec-current-pass">
+                            <input id="sec-current-pass" type="password" className={INPUT} autoComplete="current-password" value={currentPassword} onChange={(e) => setCurrentPassword(e.target.value)} />
+                        </Field>
+                    )}
                     <FieldGrid>
                         <Field label="New password" htmlFor="sec-pass">
                             <input id="sec-pass" type="password" className={INPUT} autoComplete="new-password" value={password} onChange={(e) => setPassword(e.target.value)} />
@@ -108,16 +118,16 @@ export default function SecuritySettings() {
                             <input id="sec-confirm" type="password" className={INPUT} autoComplete="new-password" value={confirm} onChange={(e) => setConfirm(e.target.value)} />
                         </Field>
                     </FieldGrid>
-                    <Toggle label="Generate a new API key" description="Tools using the old key, such as MorpiceHub, stop working until you give them the new one." checked={regenerate} onChange={setRegenerate} />
+                    <Toggle label="Generate a new API key" description="External apps and scripts using the old key stop working until you give them the new one." checked={regenerate} onChange={setRegenerate} />
                     {error && <Notice tone="danger">{error}</Notice>}
                     <div className="flex justify-end">
-                        <Button type="submit" variant="primary" loading={saving} disabled={!username.trim() || !password}>Update login</Button>
+                        <Button type="submit" variant="primary" loading={saving} disabled={!username.trim() || !password || (isConfigured && !currentPassword)}>Update login</Button>
                     </div>
                 </form>
             </Card>
 
             {apiKey && (
-                <Card title="API key" subtitle="Send it as the X-Api-Key header. MorpiceHub and scripts use it to call Omnisub.">
+                <Card title="API key" subtitle="Send it as the X-Api-Key header. External apps and scripts use it to call Omnisub.">
                     <div className="space-y-2">
                         <div className="flex items-center gap-2 rounded-lg border border-gray-200 bg-gray-50 px-3 py-2 dark:border-gray-750 dark:bg-gray-900">
                             <code className="min-w-0 flex-1 truncate font-mono text-xs text-gray-800 dark:text-gray-200">{shown ? apiKey : '•'.repeat(32)}</code>
