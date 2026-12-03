@@ -357,8 +357,10 @@ async def browse_executable(request: Request):
     machine as the server, and it would otherwise be a way to pop a native file
     picker on someone else's screen from across the network.
     """
+    from utils.auth import FORWARDING_HEADERS
+
     client_host = request.client.host if request.client else None
-    if client_host not in _LOOPBACK_HOSTS:
+    if client_host not in _LOOPBACK_HOSTS or any(h in request.headers for h in FORWARDING_HEADERS):
         raise HTTPException(
             status_code=403,
             detail="This dialog only opens for requests from the server's own machine; type the path manually.",
@@ -409,6 +411,8 @@ async def get_rate_limit_stats():
 
 @router.post("/rate-limit/configure")
 async def configure_rate_limit(model: str = "default", rpm: int = 15, rpd: int = 1500):
+    if rpm < 1 or rpd < 1:
+        raise HTTPException(status_code=422, detail="rpm and rpd must be at least 1.")
     limiter = per_model_rate_limiter.get_limiter(model)
     limiter.requests_per_minute = rpm
     limiter.daily_limit = rpd

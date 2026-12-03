@@ -27,8 +27,6 @@ import pysubs2
 logger = logging.getLogger(__name__)
 
 MAX_OFFSET_MS = 60_000
-DEFAULT_ALASS_PATH = Path(r"C:\ServerTools\Tools\alass-cli.exe")
-DEFAULT_FFMPEG_BIN = Path(r"C:\ServerTools\ffmpeg\bin")
 ALASS_SYNC_TIMEOUT_SECONDS = 120
 _SUBPROCESS_FLAGS = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
 
@@ -80,7 +78,7 @@ def apply_export_offset(content: str, ext: str, offset_ms: Optional[int]) -> str
 
 
 def resolve_alass_cli(configured_path: Optional[str] = None) -> Optional[str]:
-    """Locate the static alass-cli executable (config/env -> PATH -> optional Windows fallback)."""
+    """Locate the static alass-cli executable (config/env -> PATH)."""
     for raw in (configured_path, os.environ.get("ALASS_PATH"), os.environ.get("ALASS_CLI")):
         if raw and str(raw).strip():
             cand = Path(str(raw).strip())
@@ -89,8 +87,6 @@ def resolve_alass_cli(configured_path: Optional[str] = None) -> Optional[str]:
     found = shutil.which("alass-cli") or shutil.which("alass")
     if found:
         return found
-    if sys.platform == "win32" and DEFAULT_ALASS_PATH.is_file():
-        return str(DEFAULT_ALASS_PATH)
     return None
 
 
@@ -124,10 +120,6 @@ def sync_srt_to_media_audio(
             bin_dir = str(fp.parent if fp.is_file() else fp)
             if bin_dir not in extra_bins:
                 extra_bins.append(bin_dir)
-    if sys.platform == "win32" and DEFAULT_FFMPEG_BIN.is_dir():
-        win_bin = str(DEFAULT_FFMPEG_BIN)
-        if win_bin not in extra_bins:
-            extra_bins.append(win_bin)
     if extra_bins:
         cur_path = env.get("PATH", "")
         env["PATH"] = os.pathsep.join([*extra_bins, cur_path]) if cur_path else os.pathsep.join(extra_bins)

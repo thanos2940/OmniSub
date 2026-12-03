@@ -14,6 +14,16 @@ SAMPLE_SRT = (
 )
 
 
+def test_no_hardcoded_personal_paths_in_subtitle_timing(tmp_path, monkeypatch):
+    assert not hasattr(subtitle_timing, "DEFAULT_ALASS_PATH")
+    assert not hasattr(subtitle_timing, "DEFAULT_FFMPEG_BIN")
+
+    fake_exe = tmp_path / "alass-cli.exe"
+    fake_exe.write_bytes(b"exe")
+    monkeypatch.setenv("ALASS_PATH", str(fake_exe))
+    assert subtitle_timing.resolve_alass_cli() == str(fake_exe)
+
+
 def test_sync_srt_falls_back_when_media_missing(tmp_path):
     text, ok = subtitle_timing.sync_srt_to_media_audio(str(tmp_path / "missing.mkv"), SAMPLE_SRT)
     assert ok is False

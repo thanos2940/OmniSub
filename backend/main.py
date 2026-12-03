@@ -514,7 +514,8 @@ async def refuse_cross_site_writes(request: Request, call_next):
 # bug, not an RCE — the executable-path/settings/webhook endpoints themselves
 # are still individually hardened regardless of this gate).
 _PROTECTED_PREFIXES = ("/api/", "/projects", "/jobs", "/integrations", "/rate-limit", "/settings", "/queue")
-_AUTH_EXEMPT_PATHS = {"/api/health", "/docs", "/openapi.json", "/redoc"}
+_DOCS_PATHS = {"/docs", "/openapi.json", "/redoc"}
+_AUTH_EXEMPT_PATHS = {"/api/health"} | (_DOCS_PATHS if os.environ.get("OMNISUB_DEBUG") == "1" else set())
 # /api/backup/download/<token>: a one-time link minted by the authenticated /api/backup/export-link.
 # /api/webhook/<arr> carries the webhook token; /api/webhooks/github carries GitHub's HMAC signature.
 _AUTH_EXEMPT_PREFIXES = ("/api/auth/login", "/api/auth/status", "/api/webhook/", "/api/webhooks/github", "/api/backup/download/")
@@ -529,7 +530,9 @@ async def require_api_key(request: Request, call_next):
     if request.method == "OPTIONS":
         return await call_next(request)
     path = request.url.path
-    if path.startswith(_PROTECTED_PREFIXES) and path not in _AUTH_EXEMPT_PATHS \
+    is_protected = path.startswith(_PROTECTED_PREFIXES) or path in _DOCS_PATHS
+    docs_debug_exempt = os.environ.get("OMNISUB_DEBUG") == "1" and path in _DOCS_PATHS
+    if is_protected and path not in _AUTH_EXEMPT_PATHS and not docs_debug_exempt \
             and not path.startswith(_AUTH_EXEMPT_PREFIXES):
         from utils import auth as auth_utils
         config = storage.load_global_config()

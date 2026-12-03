@@ -12,7 +12,7 @@ from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel
 
 from utils import storage
-from utils.auth import hash_password, verify_password, generate_api_key
+from utils.auth import credentials_set, generate_api_key, hash_password, request_authorized, verify_password
 
 router = APIRouter(prefix="/api/auth", tags=["auth"])
 logger = logging.getLogger("omnisub.auth")
@@ -34,6 +34,7 @@ class CredentialsRequest(BaseModel):
     username: str
     password: str
     regenerate_api_key: bool = False
+    current_password: Optional[str] = None
 
 
 def _client_ip(request: Request) -> str:
@@ -83,14 +84,15 @@ def _request_api_key(request: Request) -> Optional[str]:
 async def auth_status(request: Request):
     """Public. What the web app shows first: "create your login" (no credentials yet), the login form, or the
     app. Login is always required; ``local_bypass`` says whether local addresses are let in without it."""
-    from utils.auth import credentials_set, request_authorized
     config = storage.load_global_config()
     client_host = request.client.host if request.client else ""
+    creds_set = credentials_set(config)
+    authenticated = creds_set and request_authorized(config, request.headers, client_host)
     return {
         "auth_enabled": True,
-        "credentials_set": credentials_set(config),
-        "authenticated": credentials_set(config) and request_authorized(config, request.headers, client_host),
-        "username": config.get("auth_username") or "" if credentials_set(config) else "",
+        "credentials_set": creds_set,
+        "authenticated": authenticated,
+        "username": (config.get("auth_username") or "") if authenticated else "",
         "local_bypass": bool(config.get("auth_local_bypass")),
     }
 
@@ -133,6 +135,11 @@ async def set_credentials(body: CredentialsRequest, request: Request):
         raise HTTPException(status_code=422, detail="Username is required.")
 
     config = storage.load_global_config()
+    if credentials_set(config):
+        stored_hash = config.get("auth_password_hash") or ""
+        if not body.current_password or not stored_hash or not verify_password(body.current_password, stored_hash):
+            raise HTTPException(status_code=401, detail="Current password is required and must be correct.")
+
     update = {
         "auth_enabled": True,
         "auth_username": body.username.strip(),

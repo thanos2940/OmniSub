@@ -91,6 +91,12 @@ def test_auth_status_and_login_are_exempt(client, auth_configured):
     assert resp.status_code == 200
     assert resp.json()["auth_enabled"] is True
     assert resp.json()["authenticated"] is False
+    assert resp.json()["username"] == ""
+
+    resp_authed = client.get("/api/auth/status", headers={"X-Api-Key": auth_configured})
+    assert resp_authed.status_code == 200
+    assert resp_authed.json()["authenticated"] is True
+    assert resp_authed.json()["username"] == "admin"
 
     resp = client.post("/api/auth/login", json={"username": "nope", "password": "nope"})
     assert resp.status_code == 401  # exempt from the key gate, but login itself fails
@@ -145,18 +151,40 @@ def test_set_credentials_when_not_yet_enabled(client, mock_config):
     assert config["auth_username"] == "newadmin"
 
 
-def test_set_credentials_requires_key_once_enabled(client, auth_configured):
+def test_set_credentials_requires_key_and_current_password_once_enabled(client, auth_configured):
     resp = client.post("/api/auth/credentials", json={
         "username": "attacker", "password": "hijack-attempt",
     })
     assert resp.status_code == 401
 
+    # Missing current_password even with valid API key -> 401
     resp = client.post(
         "/api/auth/credentials",
         json={"username": "attacker", "password": "hijack-attempt"},
         headers={"X-Api-Key": auth_configured},
     )
+    assert resp.status_code == 401
+
+    # Wrong current_password with valid API key -> 401
+    resp = client.post(
+        "/api/auth/credentials",
+        json={"username": "attacker", "password": "hijack-attempt", "current_password": "wrong-password"},
+        headers={"X-Api-Key": auth_configured},
+    )
+    assert resp.status_code == 401
+
+    # Valid current_password with valid API key -> 200
+    resp = client.post(
+        "/api/auth/credentials",
+        json={
+            "username": "newadmin",
+            "password": "new-valid-password",
+            "current_password": "correct-horse-battery-staple",
+        },
+        headers={"X-Api-Key": auth_configured},
+    )
     assert resp.status_code == 200
+    assert storage.load_global_config()["auth_username"] == "newadmin"
 
 
 def test_set_credentials_rejects_short_password(client, mock_config):
@@ -296,6 +324,30 @@ def test_browse_executable_rejects_non_loopback(client, mock_config, auth_config
     # TestClient's default client host is "testclient", not a loopback address,
     # so this should be rejected regardless of the spoofable X-Forwarded-For header.
     assert resp.status_code == 403
+
+
+@pytest.mark.parametrize("header_name", ["X-Forwarded-For", "Forwarded", "X-Real-IP", "X-Forwarded-Host"])
+def test_browse_executable_rejects_forwarding_headers_even_from_loopback(
+    client, mock_config, auth_configured, monkeypatch, header_name
+):
+    from starlette.requests import Request as StarletteRequest
+
+    monkeypatch.setattr(StarletteRequest, "client", property(lambda self: type("C", (), {"host": "127.0.0.1"})()))
+    resp = client.post(
+        "/settings/browse-executable",
+        headers={"X-Api-Key": auth_configured, header_name: "1.2.3.4"},
+    )
+    assert resp.status_code == 403
+
+
+@pytest.mark.parametrize("params", [{"rpm": 0, "rpd": 1500}, {"rpm": 15, "rpd": 0}, {"rpm": -1, "rpd": -5}])
+def test_configure_rate_limit_rejects_non_positive_values(client, mock_config, auth_configured, params):
+    resp = client.post(
+        "/rate-limit/configure",
+        params=params,
+        headers={"X-Api-Key": auth_configured},
+    )
+    assert resp.status_code == 422
 
 
 def test_settings_cannot_set_auth_fields_directly(client, mock_config, auth_configured):

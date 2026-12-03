@@ -62,7 +62,19 @@ def test_every_route_is_gated_or_explicitly_public():
 
 def test_public_list_has_no_stale_entries():
     registered = {r.path for r in _http_routes()}
-    assert PUBLIC_PATHS - registered == set()
+    expected_public = PUBLIC_PATHS if main._STATIC_DIR.is_dir() else PUBLIC_PATHS - {"/{full_path:path}"}
+    assert expected_public - registered == set()
+
+
+@pytest.mark.parametrize("path", ["/docs", "/openapi.json", "/redoc"])
+def test_openapi_docs_require_api_key_unless_debug(client, api_key, monkeypatch, path):
+    monkeypatch.delenv("OMNISUB_DEBUG", raising=False)
+    assert path not in main._AUTH_EXEMPT_PATHS
+    assert client.get(path).status_code == 401
+    assert client.get(path, headers={"X-Api-Key": api_key}).status_code == 200
+
+    monkeypatch.setenv("OMNISUB_DEBUG", "1")
+    assert client.get(path).status_code == 200
 
 
 @pytest.mark.parametrize("method,path", [
