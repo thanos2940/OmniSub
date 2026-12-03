@@ -23,25 +23,14 @@ import re
 import unicodedata
 from typing import Dict, Iterable, List, Optional, Tuple
 
+from utils.language_profiles import script_regex_for
+
 KINDS = ("mojibake", "numbered", "context_echo", "review_echo", "summary_echo", "mixed_script")
 # Kinds whose text is mostly right: reported always, cleared only when retranslation is requested.
 RETRANSLATE_KINDS = frozenset({"mixed_script"})
 
 _GREEK_CODES = frozenset({"el", "ell", "gre", "grk"})
 _GREEK_RE = re.compile(r"[\u0370-\u03ff\u1f00-\u1fff]")
-# Script of each target language (mirrors services.agent_workspace; this module sits below services).
-_TARGET_SCRIPTS = {
-    "ru": re.compile(r"[\u0400-\u04ff]"),
-    "uk": re.compile(r"[\u0400-\u04ff]"),
-    "bg": re.compile(r"[\u0400-\u04ff]"),
-    "ja": re.compile(r"[\u3040-\u30ff\u4e00-\u9fff]"),
-    "zh": re.compile(r"[\u4e00-\u9fff]"),
-    "ko": re.compile(r"[\uac00-\ud7af\u1100-\u11ff]"),
-    "ar": re.compile(r"[\u0600-\u06ff]"),
-    "he": re.compile(r"[\u0590-\u05ff]"),
-    "th": re.compile(r"[\u0e00-\u0e7f]"),
-    "hi": re.compile(r"[\u0900-\u097f]"),
-}
 _LATIN_WORD = re.compile(r"[A-Za-z]{2,}")
 # Markup that is not text: ASS override blocks and escapes, HTML-style tags.
 _MARKUP = re.compile(r"(\{[^}]*\}|</?[A-Za-z][A-Za-z0-9]*(?:\s[^<>]*)?/?>|\\[Nnh])")
@@ -55,7 +44,9 @@ def is_greek_code(code: Optional[str]) -> bool:
 def _target_script(code: Optional[str]):
     """Regex of the target language's own script (``None``: Latin script or unknown)."""
     c = (code or "").strip().lower()
-    return _GREEK_RE if c in _GREEK_CODES else _TARGET_SCRIPTS.get(c)
+    if c in _GREEK_CODES:
+        return _GREEK_RE
+    return script_regex_for(c)
 
 
 def _norm(text: str) -> str:

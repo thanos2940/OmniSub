@@ -31,6 +31,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 
+from utils.language_profiles import get_profile
+
 DEFAULT_FILE = Path(__file__).with_name("line_alignment_model.json")
 RUN_SCORE = 30.0          # evidence (log-odds) a run of shifted lines must reach
 RUN_LINES = 3             # ... with at least this many lines that clearly fit the other source
@@ -43,14 +45,14 @@ DROP_EVIDENCE = 8.0       # ... and with less (but this much), the lines that se
 # Markup that carries no words: ASS override blocks, HTML-ish tags, ASS line breaks / hard spaces.
 _MARKUP = re.compile(r"\{[^}]*\}|<[^>]+>|\\[Nn]|\\h")
 _OVERRIDE = re.compile(r"\{[^}]*\}")
-_TRAIL = re.compile(r"[\s\"'*)\]»”’>]+$")
+_TRAIL = re.compile(r"[\s\"'*)\]»”’>」』]+$")
 _SPACE = re.compile(r"\s+")
 _NOTES = re.compile(r"\[[^\[\]]*\]|\|")
 _NUM = re.compile(r"\d+(?:[.,]\d+)?")
-_TOKEN = re.compile(r"([^\W\d_]+(?:['’\-][^\W\d_]+)*)|([.!?…:;]+)")
+_TOKEN = re.compile(r"([^\W\d_]+(?:['’\-][^\W\d_]+)*)|([.!?…:;。！？؟]+)")
 _WORD = re.compile(r"[^\W\d_]+(?:['’][^\W\d_]+)?")
 _STOP_CAPS = {"i", "i'm", "i'll", "i've", "i'd", "o", "ok"}
-_COMPLETE = re.compile(r"[.?!♪\"'”»)\]]\s*$")
+_COMPLETE = re.compile(r"[.?!;。！？؟♪\"'”»)\]」』]\s*$")
 _ELLIPSIS_END = re.compile(r"(\.\.\.|…)\s*$")
 
 
@@ -95,16 +97,21 @@ def signature(text: Optional[str], greek_q: bool = False, stems: bool = False) -
     tail = _TRAIL.sub("", flat)
     if tail.endswith(("...", "…")):
         end = "…"
-    elif tail[-1:] == "?" or (greek_q and tail[-1:] == ";"):
+    elif tail[-1:] in ("?", "？", "؟") or (greek_q and tail[-1:] == ";"):
         end = "?"
-    elif tail[-1:] in ("!", ".", ":", ","):
+    elif tail[-1:] in ("!", "！"):
+        end = "!"
+    elif tail[-1:] in (".", "。"):
+        end = "."
+    elif tail[-1:] in (":", ","):
         end = tail[-1]
     elif tail[-1:] in ("-", "—", "–"):
         end = "-"
     else:
         end = "w"
-    q = flat.count("?") + (flat.count(";") if greek_q else 0)
-    stops = ".!?" + (";" if greek_q else "")
+    q = flat.count("?") + flat.count("？") + flat.count("؟") + (flat.count(";") if greek_q else 0)
+    ex = flat.count("!") + flat.count("！")
+    stops = ".!?。！？؟" + (";" if greek_q else "")
     caps = sents = 0
     start, brk, seen = True, False, False
     for word, punct in _TOKEN.findall(flat):
@@ -128,7 +135,7 @@ def signature(text: Optional[str], greek_q: bool = False, stems: bool = False) -
     if stems:
         st = frozenset(w[:max(4, len(w) - 2)] for w in _WORD.findall(_fold(flat)) if len(w) >= 4)
     return Sig(math.log(len(flat) + 8), end, tuple(sorted(_NUM.findall(flat))), min(caps, 3), sents, min(q, 2),
-               min(flat.count("!"), 2), min(dashes, 2), tags, st)
+               min(ex, 2), min(dashes, 2), tags, st)
 
 
 def _len_bin(t: Sig, s: Sig, c: float) -> int:
@@ -169,13 +176,14 @@ class Model:
         except (TypeError, ValueError):
             return k
 
-    def score(self, t: Sig, s: Sig, c: float = 0.0) -> float:
+    def score(self, t: Sig, s: Sig, c: float = 0.0, use_caps: bool = True) -> float:
         """Log-odds that ``t`` is the translation of ``s`` rather than of a neighbouring line."""
         ln, end, dig, caps, sent, q, ex, star, tag = self._t
         v = ln.get(_len_bin(t, s, c), 0.0) + end.get(s.end + t.end, 0.0)
         v += dig.get(("same" if t.digits == s.digits else "diff") if t.digits or s.digits else "none", 0.0)
         v += tag.get(("same" if t.tags == s.tags else "diff") if t.tags or s.tags else "none", 0.0)
-        return v + (caps.get(s.caps * 10 + t.caps, 0.0) + sent.get(max(-2, min(2, t.sents - s.sents)), 0.0)
+        caps_score = caps.get(s.caps * 10 + t.caps, 0.0) if use_caps else 0.0
+        return v + (caps_score + sent.get(max(-2, min(2, t.sents - s.sents)), 0.0)
                     + q.get(s.q * 10 + t.q, 0.0) + ex.get(s.ex * 10 + t.ex, 0.0) + star.get(s.star * 10 + t.star, 0.0))
 
     def to_json(self) -> Dict:
@@ -257,7 +265,8 @@ def _segments(gains: List[Optional[float]], min_score: float) -> List[Tuple[int,
 
 
 def find_shifts(src: List[Sig], tgt: List[Optional[Sig]], model: Model, complete: Optional[List[bool]] = None,
-                max_offset: int = MAX_OFFSET, run_score: float = RUN_SCORE) -> Dict[int, Tuple[int, float]]:
+                max_offset: int = MAX_OFFSET, run_score: float = RUN_SCORE,
+                use_caps: bool = True) -> Dict[int, Tuple[int, float]]:
     """Positions whose translation belongs to another line: {position: (offset, evidence)}.
 
     Lists are in time order; ``tgt[i]`` is None for lines without a translation (they neither
@@ -267,7 +276,7 @@ def find_shifts(src: List[Sig], tgt: List[Optional[Sig]], model: Model, complete
     size = len(src)
     c = center(zip(tgt, src))
     c = model.center if c is None else c
-    own = [model.score(t, src[i], c) if t is not None else None for i, t in enumerate(tgt)]
+    own = [model.score(t, src[i], c, use_caps=use_caps) if t is not None else None for i, t in enumerate(tgt)]
     weak = [i for i, o in enumerate(own) if o is not None and o < WEAK]
     if not weak:
         return {}
@@ -293,7 +302,7 @@ def find_shifts(src: List[Sig], tgt: List[Optional[Sig]], model: Model, complete
                 if abs(d) == 1 and complete is not None and not (complete[i] and complete[j]):
                     gains.append(None)  # words may move between the cues of one sentence
                     continue
-                gains.append(model.score(tgt[i], src[j], c) - own[i])
+                gains.append(model.score(tgt[i], src[j], c, use_caps=use_caps) - own[i])
             capped = [None if g is None else min(g, GAIN_CAP) for g in gains]
             for a, b, total in _segments(capped, run_score):
                 hits = [lo + k for k in range(a, b + 1) if gains[k] is not None and gains[k] > 0]
@@ -311,7 +320,7 @@ def _norm_words(text: str) -> set:
 
 
 def find_duplicates(sources: List[str], src: List[Sig], tgt: List[Optional[Sig]], model: Model,
-                    window: int = 3) -> Dict[int, int]:
+                    window: int = 3, use_caps: bool = True) -> Dict[int, int]:
     """Lines that repeat a nearby line's translation although the originals differ — one line's
     translation was written twice, once on the wrong line: {position: position it belongs to}."""
     c = center(zip(tgt, src))
@@ -329,14 +338,14 @@ def find_duplicates(sources: List[str], src: List[Sig], tgt: List[Optional[Sig]]
             ws, wo = _norm_words(sources[i]), _norm_words(sources[j])
             if ws and wo and len(ws & wo) / len(ws | wo) >= 0.5:
                 continue  # similar originals: similar translations are expected
-            here, there = model.score(t, src[i], c), model.score(t, src[j], c)
+            here, there = model.score(t, src[i], c, use_caps=use_caps), model.score(t, src[j], c, use_caps=use_caps)
             if there - here >= 4 and here < 0:
                 out[i] = j
     return out
 
 
 def realign(order: List[int], answers: Dict[int, Sig], src: Dict[int, Sig], gap: int, model: Model,
-            penalty: float = 6.0) -> Dict:
+            penalty: float = 6.0, use_caps: bool = True) -> Dict:
     """A reply came back with ``gap`` lines missing at the end (gap > 0: the answers ran ahead of
     the numbering) or with ``-gap`` numbers too many (gap < 0: they fell behind). Find where the
     answers slipped: {"slipped": {n: line it belongs to}, "unsure": [n...], "evidence": float}."""
@@ -353,7 +362,7 @@ def realign(order: List[int], answers: Dict[int, Sig], src: Dict[int, Sig], gap:
         q = p + o
         if not 0 <= q < size:
             return neg_inf
-        return model.score(answers[order[p]], src[order[q]], c)
+        return model.score(answers[order[p]], src[order[q]], c, use_caps=use_caps)
 
     # offsets only grow: skipped lines push answers further ahead, split lines further behind
     rank = sorted(offs, key=abs)
@@ -400,15 +409,17 @@ def misplaced(sources: List[str], translations: List[Optional[str]], target_code
     if len(sources) < 4:
         return {}
     model = model or default_model()
+    profile = get_profile(target_code)
+    use_caps = profile.has_case if profile else True
     gq = _greek(target_code)
     src = [signature(s) for s in sources]
     tgt = [signature(t, gq, True) if t and t.strip() and t.strip() != (s or "").strip() else None
            for s, t in zip(sources, translations)]
     complete = [complete_sentence(s) for s in sources]
     out: Dict[int, Dict] = {}
-    for i, (d, ev) in find_shifts(src, tgt, model, complete, run_score=run_score).items():
+    for i, (d, ev) in find_shifts(src, tgt, model, complete, run_score=run_score, use_caps=use_caps).items():
         out[i] = {"belongs_to": i + d, "evidence": round(ev, 1)}
-    for i, j in find_duplicates(sources, src, tgt, model).items():
+    for i, j in find_duplicates(sources, src, tgt, model, use_caps=use_caps).items():
         out.setdefault(i, {"belongs_to": j, "evidence": 0.0, "duplicate": True})
     return out
 
@@ -431,10 +442,12 @@ def repair_reply(order: List[int], updates: Dict[int, str], sources: Dict[int, s
         return updates, None
     gap = max(-MAX_OFFSET, min(MAX_OFFSET, gap))
     model = model or default_model()
+    profile = get_profile(target_code)
+    use_caps = profile.has_case if profile else True
     gq = _greek(target_code)
     src = {n: signature(sources[n]) for n in order}
     answers = {n: signature(updates[n], gq, True) for n in answered}
-    res = realign(order, answers, src, gap, model)
+    res = realign(order, answers, src, gap, model, use_caps=use_caps)
     if not res["slipped"] or res["evidence"] < DROP_EVIDENCE:
         return updates, None
     out = {n: u for n, u in updates.items() if n not in res["slipped"] and n not in res["unsure"]}

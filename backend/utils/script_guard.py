@@ -33,6 +33,8 @@ import unicodedata
 from functools import lru_cache
 from typing import Dict, List, Optional, Set, Tuple
 
+from utils.language_profiles import get_profile
+
 logger = logging.getLogger(__name__)
 
 # Letters only (no digits/underscore), Unicode-aware.
@@ -42,21 +44,6 @@ _WORD_RE = re.compile(r"[^\W\d_]+", re.UNICODE)
 # non-Latin target unless the source has it. Basic Latin + Latin-1 Supplement stay
 # allowed so ordinary proper nouns (Café, Müller, José) never trip the guard.
 _PLAIN_LATIN_MAX = 0x0100
-
-# Which scripts may appear in a given target language, beyond Latin (always allowed
-# for proper nouns) and script-neutral characters. Keyed by ISO-639-1.
-_TARGET_SCRIPTS: Dict[str, Set[str]] = {
-    "el": {"GREEK"},
-    "ru": {"CYRILLIC"}, "uk": {"CYRILLIC"}, "bg": {"CYRILLIC"}, "sr": {"CYRILLIC"},
-    "he": {"HEBREW"},
-    "ar": {"ARABIC"}, "fa": {"ARABIC"},
-    "hi": {"DEVANAGARI"}, "mr": {"DEVANAGARI"},
-    "th": {"THAI"},
-    "ja": {"HIRAGANA", "KATAKANA", "CJK"},
-    "zh": {"CJK", "BOPOMOFO"},
-    "ko": {"HANGUL", "CJK"},
-    "hy": {"ARMENIAN"}, "ka": {"GEORGIAN"}, "am": {"ETHIOPIC"},
-}
 
 # Visually identical Latin & Cyrillic → Greek pairs. Deliberately conservative: only glyphs
 # that are *the same shape*, so the substitution cannot change the reading.
@@ -124,16 +111,20 @@ def script_of(ch: str) -> str:
 
 def allowed_scripts(target_lang_code: str) -> Set[str]:
     """Scripts a translation into ``target_lang_code`` may legitimately contain."""
-    return _TARGET_SCRIPTS.get((target_lang_code or "").lower(), set()) | {"LATIN"}
+    profile = get_profile(target_lang_code)
+    base = set(profile.scripts) if profile else set()
+    return base | {"LATIN"}
 
 
-def _is_foreign(ch: str, allowed: Set[str]) -> bool:
+def _is_foreign(ch: str, allowed: Set[str], allow_extended_latin: bool = False) -> bool:
     """True if ``ch`` belongs to no allowed script, or is exotic Latin."""
     script = script_of(ch)
     if not script:
         return False
     if script not in allowed:
         return True
+    if allow_extended_latin:
+        return False
     return script == "LATIN" and ord(ch) >= _PLAIN_LATIN_MAX
 
 
@@ -147,16 +138,21 @@ def normalize_confusables(text: str, target_lang_code: str) -> Tuple[str, int]:
     if not text:
         return text, 0
 
+    profile = get_profile(target_lang_code)
     # 1. Normalize Unicode to standard precomposed NFC (merges decomposed combining accents)
     clean_text = unicodedata.normalize("NFC", text)
-    # Strip invisible zero-width and directional control characters
-    clean_text = re.sub(r'[\u200B-\u200F\uFEFF\u202A-\u202E]', '', clean_text)
+    # Strip invisible zero-width characters; preserve BiDi marks (\u200E, \u200F, \u202A-\u202E) for RTL targets
+    if profile and profile.rtl:
+        clean_text = re.sub(r'[\u200B-\u200D\uFEFF]', '', clean_text)
+    else:
+        clean_text = re.sub(r'[\u200B-\u200F\uFEFF\u202A-\u202E]', '', clean_text)
 
-    table = _CONFUSABLES.get((target_lang_code or "").lower())
+    code_key = (profile.iso639_1 if profile else (target_lang_code or "").lower())
+    table = _CONFUSABLES.get(code_key)
     if not table:
         return clean_text, 0
 
-    target_scripts = _TARGET_SCRIPTS.get(target_lang_code.lower(), set())
+    target_scripts = set(profile.scripts) if profile else set()
     fixed = 0
 
     def _fix_token(m: re.Match) -> str:
@@ -186,15 +182,21 @@ def foreign_issues(original: str, translated: str, target_lang_code: str) -> Lis
     """
     if not translated:
         return []
+    profile = get_profile(target_lang_code)
+    if not profile:
+        return []          # unknown target: nothing reliable to assert
+
     allowed = allowed_scripts(target_lang_code)
-    target_scripts = _TARGET_SCRIPTS.get((target_lang_code or "").lower(), set())
-    if not target_scripts:
-        return []          # unknown/Latin-script target: nothing reliable to assert
+    target_scripts = set(profile.scripts)
+    is_latin_target = "LATIN" in target_scripts and len(target_scripts) == 1
 
     src = original or ""
     issues: List[str] = []
 
-    stray = {c for c in translated if _is_foreign(c, allowed) and c not in src}
+    stray = {
+        c for c in translated
+        if _is_foreign(c, allowed, allow_extended_latin=is_latin_target) and c not in src
+    }
     if stray:
         scripts = sorted({script_of(c) for c in stray})
         sample = "".join(sorted(stray))[:12]
@@ -204,19 +206,20 @@ def foreign_issues(original: str, translated: str, target_lang_code: str) -> Lis
             f"rewrite the line using only the target language's alphabet"
         )
 
-    # Latin spliced into a target-script word (ακούsheτε) — only where the word is
-    # mostly target-script, so real Latin names and acronyms are not flagged.
-    for token in _WORD_RE.findall(translated):
-        if len(token) < 2 or token in src:
-            continue
-        native = [c for c in token if script_of(c) in target_scripts]
-        latin = [c for c in token if script_of(c) == "LATIN"]
-        if latin and len(native) > len(latin):
-            issues.append(
-                f"the word '{token}' mixes alphabets (Latin letters inside a "
-                f"target-language word); write it entirely in the target alphabet"
-            )
-            break
+    if not is_latin_target:
+        # Latin spliced into a target-script word (ακούsheτε) — only where the word is
+        # mostly target-script, so real Latin names and acronyms are not flagged.
+        for token in _WORD_RE.findall(translated):
+            if len(token) < 2 or token in src:
+                continue
+            native = [c for c in token if script_of(c) in target_scripts]
+            latin = [c for c in token if script_of(c) == "LATIN"]
+            if latin and len(native) > len(latin):
+                issues.append(
+                    f"the word '{token}' mixes alphabets (Latin letters inside a "
+                    f"target-language word); write it entirely in the target alphabet"
+                )
+                break
 
     return issues
 

@@ -32,6 +32,7 @@ from utils.ass_parser import (
     apply_song_lyrics_memory,
     record_song_lyrics_memory,
 )
+from utils.language_profiles import get_profile, is_likely_english, script_regex_for
 
 PLAN_VERSION = 2
 WORK_FILE = "translation.txt"
@@ -44,23 +45,8 @@ GUIDE_FILE = "context_guide.md"
 # Gap (ms) between two dialogue units that starts a new scene paragraph in the work file.
 SCENE_GAP_MS = 4000
 
-# Script of the target language — lets the validator tell "translated" from "left in
-# English". Languages written in Latin script have no entry: only verbatim copies of
-# the source can be caught for them.
-_TARGET_SCRIPTS = {
-    "el": re.compile(r"[Ͱ-Ͽἀ-῿]"),
-    "ru": re.compile(r"[Ѐ-ӿ]"),
-    "uk": re.compile(r"[Ѐ-ӿ]"),
-    "bg": re.compile(r"[Ѐ-ӿ]"),
-    "ja": re.compile(r"[぀-ヿ一-鿿]"),
-    "zh": re.compile(r"[一-鿿]"),
-    "ko": re.compile(r"[가-힯ᄀ-ᇿ]"),
-    "ar": re.compile(r"[؀-ۿ]"),
-    "he": re.compile(r"[֐-׿]"),
-    "th": re.compile(r"[฀-๿]"),
-    "hi": re.compile(r"[ऀ-ॿ]"),
-}
 _LATIN_WORD = re.compile(r"[A-Za-z]{2,}")
+_WORD_CHARS = re.compile(r"[^\W\d_]+", re.UNICODE)
 _NUMBERED = re.compile(r"^\s*(\d+)\s*[|｜]\s?(.*)$")
 _FENCE = re.compile(r"^\s*```")
 
@@ -126,17 +112,24 @@ def looks_untranslated(source: str, translation: str, target_code: str) -> bool:
 
     For a target written in its own script (Greek, Cyrillic, CJK, ...) a line with
     Latin words and not a single target-script character was not translated. For
-    Latin-script targets only a verbatim copy of the source can be detected.
+    Latin-script targets, single-word cognates/proper nouns ("No.", "OK.", "Doctor")
+    are allowed while multi-word copies or English sentences are caught.
     """
     t = (translation or "").strip()
     if not t:
         return True
+    profile = get_profile(target_code)
+    is_latin_target = profile is None or "LATIN" in profile.scripts
     if _norm(t).casefold() == _norm(source).casefold():
+        if is_latin_target and len(_WORD_CHARS.findall(_norm(t))) <= 1:
+            return False
         return _has_letters(source)
     if looks_misaligned(source, t):
         return True
-    script = _TARGET_SCRIPTS.get((target_code or "").lower())
-    if script is None or script.search(t):
+    script = script_regex_for(target_code)
+    if script is None:
+        return (target_code or "").lower() != "en" and is_likely_english(t)
+    if script.search(t):
         return False
     return bool(_LATIN_WORD.search(t))
 

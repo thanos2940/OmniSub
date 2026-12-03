@@ -131,6 +131,14 @@ def _profanity_rule(target_language: str) -> str:
 
 def _subtitle_cadence_rule(target_language: str) -> str:
     """Guidance on subtitle conciseness and reading speed."""
+    from utils.language_profiles import get_profile
+    profile = get_profile(target_language)
+    if profile and profile.compact:
+        return (
+            '- SUBTITLE CADENCE & CONCISENESS: Subtitles must be readable in seconds without cognitive overload. '
+            f'{target_language} is a compact script; keep subtitles concise, natural, and within '
+            'comfortable reading speed without omitting narrative or emotional meaning.'
+        )
     longer = ("Modern Greek text is naturally longer than English" if _is_greek(target_language)
               else f"{target_language} text often runs longer than English")
     return (
@@ -232,7 +240,34 @@ def _japanese_names_greek_rule(target_language: str) -> str:
     return ""
 
 
-def build_style_guide(target_language: str, japanese_work: bool = True) -> str:
+def _formality_rule(target_language: str, formality_preference: str) -> str:
+    pref = (formality_preference or "auto").strip().lower()
+    if pref == "informal":
+        return (
+            f"- FORMALITY PREFERENCE (INFORMAL): Default to familiar/informal pronouns, verb forms, "
+            f"and casual conversational register in {target_language}, unless a scene clearly demands strict deference."
+        )
+    if pref == "formal":
+        return (
+            f"- FORMALITY PREFERENCE (FORMAL): Default to polite/formal pronouns, respectful verb forms, "
+            f"and courteous register in {target_language}, unless characters are unmistakably intimate or casual."
+        )
+    return ""
+
+
+def _custom_instructions_rule(custom_instructions: str) -> str:
+    cleaned = " ".join((custom_instructions or "").split())
+    if not cleaned:
+        return ""
+    return f"- CUSTOM TRANSLATION INSTRUCTIONS: {cleaned}"
+
+
+def build_style_guide(
+    target_language: str,
+    japanese_work: bool = True,
+    formality_preference: str = "auto",
+    custom_instructions: str = "",
+) -> str:
     """All language rules as one bullet list, without any output-format instructions.
 
     This is the rule set of ``_build_instruction`` minus the JSON / numbered-output
@@ -251,10 +286,12 @@ def build_style_guide(target_language: str, japanese_work: bool = True) -> str:
         _profanity_rule(target_language),
         _subtitle_cadence_rule(target_language),
         _second_person_rule(target_language),
+        _formality_rule(target_language, formality_preference),
         _gender_agreement_rule(target_language),
         _greek_punctuation_rule(target_language),
         _script_integrity_rule(target_language),
         _japanese_names_greek_rule(target_language) if japanese_work else "",
+        _custom_instructions_rule(custom_instructions),
         '- Translate only what appears in the source: "Rin" is not "Rin Tohsaka" unless the full name is present.',
         f"- TRANSLATION PURITY: write only the {target_language} text. Never keep the English next to it, "
         f'never write paired text ("English = {target_language}"), never use arrows to separate source and '

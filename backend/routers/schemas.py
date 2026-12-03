@@ -93,6 +93,8 @@ class SettingsRequest(BaseModel):
     daily_limit_policy: Optional[str] = "auto_fallback"
     default_local_model: Optional[str] = "local"
     default_target_language: Optional[str] = "Greek"
+    formality_preference: Optional[str] = "auto"  # "auto" | "informal" | "formal"
+    custom_translation_instructions: Optional[str] = ""
     default_scan_model: Optional[str] = "gemini-flash-lite-latest"
     default_translation_model: Optional[str] = "gemini-flash-lite-latest"
     fallback_translation_model: Optional[str] = "gemini-3.1-flash-lite"
@@ -261,7 +263,7 @@ class SettingsRequest(BaseModel):
     autopilot_backlog_daily_limit: Optional[int] = 20
     autopilot_count_embedded_greek: Optional[bool] = True
     autopilot_skip_original_greek: Optional[bool] = True
-    autopilot_skip_tags: Optional[str] = "omnisub-skip,no-greek"
+    autopilot_skip_tags: Optional[str] = "omnisub-skip"
     autopilot_monitored_only: Optional[bool] = True
     autopilot_protect_foreign_subs: Optional[bool] = True
     autopilot_repair_foreign_encoding: Optional[bool] = True
@@ -295,8 +297,21 @@ class SettingsRequest(BaseModel):
         return channel
 
 
+    @field_validator("formality_preference")
+    @classmethod
+    def _check_formality_preference(cls, value):
+        if value is None:
+            return value
+        pref = value.strip().lower()
+        if pref not in ("auto", "informal", "formal"):
+            raise ValueError("formality_preference must be auto, informal, or formal")
+        return pref
+
+
 class ProjectSettings(BaseModel):
     translate_lyrics: bool = True
+    formality_preference: Optional[str] = "auto"
+    custom_translation_instructions: Optional[str] = ""
     translation_model: Optional[str] = None
     context_model: Optional[str] = None
     glossary_model: Optional[str] = None

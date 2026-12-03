@@ -17,24 +17,16 @@ import logging
 import re
 from typing import Dict, List, Optional
 
+from utils.language_profiles import get_profile, is_likely_english
+
 logger = logging.getLogger(__name__)
 
 # Inline tags worth preserving verbatim: HTML-ish (<i>, <b>, <font …>) and ASS ({\an8…}).
 _TAG_RE = re.compile(r"</?[a-zA-Z][^>]*>|\{\\[^}]*\}")
 
-# Targets written in non-Latin scripts, where a high Latin ratio signals an
-# untranslated line. Keyed by ISO-639-1 code.
-_NON_LATIN_TARGETS = {"el", "ru", "ja", "ko", "zh", "ar", "he", "uk"}
-
-# Targets where a logogram/no-spacing script makes character count a poor length
-# proxy (a complete translation is legitimately far shorter than its source), so the
-# length-ratio truncation check below would false-positive. Skip them for that check.
-_COMPACT_TARGETS = {"ja", "zh", "ko", "th"}
-
 # Sentence-final punctuation across the scripts we target. ';' is the Greek question
-# mark; the CJK marks let a complete CJK line read as "terminated" even though those
-# targets are excluded from the length-ratio half of the check.
-_TERMINAL_CHARS = ".!?…;。！？"
+# mark; the CJK/Arabic marks let a complete line read as "terminated".
+_TERMINAL_CHARS = ".!?…;。！？؟"
 _TRAILING_TRIM = "\"'»”’)]）」』 \t\r\n"
 
 
@@ -77,10 +69,10 @@ def _looks_truncated(original: str, translated: str, target_lang_code: str) -> b
       terminal punctuation), and
     * the target is far shorter than the source warrants.
 
-    Skipped for compact scripts (``_COMPACT_TARGETS``) where char count is not a
-    reliable length proxy.
+    Skipped for compact scripts where char count is not a reliable length proxy.
     """
-    if target_lang_code in _COMPACT_TARGETS:
+    profile = get_profile(target_lang_code)
+    if profile and profile.compact:
         return False
     if len(original) < 60:
         return False
@@ -107,7 +99,9 @@ def validate_lines(
     verbatim proper nouns as extra anchors alongside digits.
     """
     issues_by_index: Dict[int, List[str]] = {}
-    check_latin = target_lang_code in _NON_LATIN_TARGETS
+    profile = get_profile(target_lang_code)
+    check_latin = profile is not None and "LATIN" not in profile.scripts
+    is_latin_target = not check_latin and (target_lang_code or "").lower() != "en"
 
     for i, line in enumerate(parsed_srt):
         original = (line.get("original") or "").strip()
@@ -126,9 +120,11 @@ def validate_lines(
         if src_tags != tgt_tags:
             issues.append("inline formatting tags were changed; copy the source tags verbatim around the translated text")
 
-        # Untranslated detection for non-Latin targets.
+        # Untranslated detection for non-Latin targets, or multi-word English in Latin targets.
         if check_latin and len(original.split()) >= 2 and _latin_ratio(translated) > 0.6:
             issues.append("line appears untranslated (mostly Latin characters)")
+        elif is_latin_target and is_likely_english(translated):
+            issues.append("line appears untranslated (English text in target language)")
 
         # Wrong writing system: a stray Hebrew/Arabic/CJK character or a
         # transliteration fragment spliced into a target-language word. The

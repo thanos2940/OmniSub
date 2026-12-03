@@ -20,72 +20,30 @@ and the episode was re-translated forever.
 import re
 from typing import Dict, Set
 
+from utils.language_profiles import PROFILES, all_base_profiles
+
 # Human-readable name -> ISO-639-1 code. One English name per code: reverse lookups (code -> name) use it,
 # and it is the name the settings store and the prompts say ("translating from English into Greek").
-LANG_CODES: Dict[str, str] = {
-    "Greek": "el", "English": "en", "Spanish": "es", "French": "fr",
-    "German": "de", "Italian": "it", "Portuguese": "pt", "Russian": "ru",
-    "Japanese": "ja", "Korean": "ko", "Chinese": "zh", "Dutch": "nl",
-    "Polish": "pl", "Swedish": "sv", "Danish": "da", "Finnish": "fi",
-    "Norwegian": "no", "Czech": "cs", "Hungarian": "hu", "Romanian": "ro",
-    "Turkish": "tr", "Arabic": "ar", "Hebrew": "he", "Ukrainian": "uk",
-    "Bulgarian": "bg", "Croatian": "hr", "Serbian": "sr", "Slovak": "sk", "Slovenian": "sl",
-    "Lithuanian": "lt", "Latvian": "lv", "Estonian": "et", "Icelandic": "is", "Albanian": "sq",
-    "Macedonian": "mk", "Bosnian": "bs", "Catalan": "ca", "Basque": "eu", "Galician": "gl", "Irish": "ga",
-    "Welsh": "cy", "Maltese": "mt", "Belarusian": "be", "Georgian": "ka", "Armenian": "hy",
-    "Azerbaijani": "az", "Kazakh": "kk", "Mongolian": "mn", "Hindi": "hi", "Bengali": "bn", "Tamil": "ta",
-    "Telugu": "te", "Malayalam": "ml", "Marathi": "mr", "Urdu": "ur", "Persian": "fa", "Thai": "th",
-    "Vietnamese": "vi", "Indonesian": "id", "Malay": "ms", "Filipino": "tl", "Khmer": "km", "Lao": "lo",
-    "Burmese": "my", "Nepali": "ne", "Sinhala": "si", "Swahili": "sw", "Afrikaans": "af", "Amharic": "am",
-}
+LANG_CODES: Dict[str, str] = {p.name: p.iso639_1 for p in all_base_profiles()}
 
 # Other ways people write a language (native names, variants) -> code. Matched case-insensitively.
 _ALIASES: Dict[str, str] = {
-    "ελληνικά": "el", "ελληνικα": "el", "modern greek": "el",
-    "español": "es", "espanol": "es", "castellano": "es", "latin american spanish": "es",
-    "français": "fr", "francais": "fr", "deutsch": "de", "italiano": "it",
-    "português": "pt", "portugues": "pt", "brazilian portuguese": "pt", "português do brasil": "pt",
-    "русский": "ru", "日本語": "ja", "한국어": "ko", "中文": "zh", "简体中文": "zh", "繁體中文": "zh",
-    "simplified chinese": "zh", "traditional chinese": "zh", "mandarin": "zh", "cantonese": "zh",
-    "nederlands": "nl", "flemish": "nl", "polski": "pl", "svenska": "sv", "dansk": "da", "suomi": "fi",
-    "norsk": "no", "bokmål": "no", "bokmal": "no", "norwegian bokmål": "no", "čeština": "cs", "cestina": "cs",
-    "magyar": "hu", "română": "ro", "romana": "ro", "türkçe": "tr", "turkce": "tr", "العربية": "ar",
-    "עברית": "he", "українська": "uk", "български": "bg", "hrvatski": "hr", "српски": "sr", "srpski": "sr",
-    "slovenčina": "sk", "slovenščina": "sl", "slovene": "sl", "lietuvių": "lt", "latviešu": "lv", "eesti": "et",
-    "íslenska": "is", "shqip": "sq", "македонски": "mk", "bosanski": "bs", "català": "ca", "euskara": "eu",
-    "galego": "gl", "gaeilge": "ga", "cymraeg": "cy", "беларуская": "be", "ქართული": "ka", "հայերեն": "hy",
-    "हिन्दी": "hi", "বাংলা": "bn", "தமிழ்": "ta", "اردو": "ur", "فارسی": "fa", "farsi": "fa", "ไทย": "th",
-    "tiếng việt": "vi", "bahasa indonesia": "id", "bahasa melayu": "ms", "tagalog": "tl", "kiswahili": "sw",
+    alias: p.iso639_1
+    for p in PROFILES.values()
+    for alias in p.native_names
 }
+_ALIASES.update({
+    "portuguese (brazil)": "pt",
+    "brazilian portuguese": "pt",
+    "latin american spanish": "es",
+})
 
 # ISO-639-1 code -> set of lowercase filename variants used for on-disk
 # matching. Includes the 639-1 code, common 639-2 (B/T) codes, and the
 # English name, mirroring how *arr names subtitle files.
 LANG_VARIANTS: Dict[str, Set[str]] = {
-    "en": {"en", "eng", "english"},
-    "el": {"el", "ell", "gre", "greek"},
-    "es": {"es", "spa", "spanish"},
-    "fr": {"fr", "fra", "fre", "french"},
-    "de": {"de", "deu", "ger", "german"},
-    "it": {"it", "ita", "italian"},
-    "pt": {"pt", "por", "portuguese"},
-    "ru": {"ru", "rus", "russian"},
-    "ja": {"ja", "jpn", "japanese"},
-    "ko": {"ko", "kor", "korean"},
-    "zh": {"zh", "zho", "chi", "chinese"},
-    "nl": {"nl", "nld", "dut", "dutch"},
-    "pl": {"pl", "pol", "polish"},
-    "sv": {"sv", "swe", "swedish"},
-    "da": {"da", "dan", "danish"},
-    "fi": {"fi", "fin", "finnish"},
-    "no": {"no", "nor", "norwegian"},
-    "cs": {"cs", "ces", "cze", "czech"},
-    "hu": {"hu", "hun", "hungarian"},
-    "ro": {"ro", "ron", "rum", "romanian"},
-    "tr": {"tr", "tur", "turkish"},
-    "ar": {"ar", "ara", "arabic"},
-    "he": {"he", "heb", "hebrew"},
-    "uk": {"uk", "ukr", "ukrainian"},
+    p.iso639_1: {p.iso639_1, *p.iso639_2, p.name.lower()}
+    for p in all_base_profiles()
 }
 
 # All known ISO-639-1 codes, for fast "is this already a code?" checks.

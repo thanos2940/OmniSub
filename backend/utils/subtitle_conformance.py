@@ -8,6 +8,7 @@ Measures translated lines against configurable limits, can re-wrap over-long lin
 import re
 from typing import Dict, List, Optional
 
+from utils.language_profiles import get_profile
 from utils.srt_parser import timecode_to_ms
 
 _TAG_RE = re.compile(r"(<[^>]+>|\{[^}]+\})")
@@ -37,11 +38,17 @@ def measure_line(text: str, timecode: str) -> Dict:
     }
 
 
-def default_limits(config: Dict) -> Dict:
+def default_limits(config: Dict, target_lang_code: Optional[str] = None) -> Dict:
+    profile = get_profile(target_lang_code) if target_lang_code else None
+    base_cps = profile.max_cps if profile else 17.0
+    base_cpl = profile.max_cpl if profile else 42
+    max_cps = config.get("max_cps")
+    max_cpl = config.get("max_chars_per_line")
+    max_lines = config.get("max_lines")
     return {
-        "max_cps": config.get("max_cps", 17.0),
-        "max_chars_per_line": config.get("max_chars_per_line", 42),
-        "max_lines": config.get("max_lines", 2),
+        "max_cps": base_cps if max_cps is None else max_cps,
+        "max_chars_per_line": base_cpl if max_cpl is None else max_cpl,
+        "max_lines": 2 if max_lines is None else max_lines,
     }
 
 
@@ -93,9 +100,10 @@ def measure(
     return {"violations": violations, "count": len(violations)}
 
 
-# Characters that make a good break point when they end the word before the break
+# Characters that make a good break point when they end the word/unit before the break
 # (SubtitleEdit's auto-balance prefers splitting after clause punctuation too).
-_BREAK_PUNCT = ".!?;:,…»\"')"
+_BREAK_PUNCT = ".!?;:,…»\"')。、！？，،؟"
+_NO_LEADING_PUNCT = set(_BREAK_PUNCT) | {"」", "』", "）", "]", "}"}
 
 # A line that opens with a dialogue dash — two-speaker cues keep their breaks.
 _DASH_LINE_RE = re.compile(r"^\s*[-–—]")
@@ -106,17 +114,31 @@ def _visible_len(s: str) -> int:
     return len(_TAG_RE.sub("", s))
 
 
-def _balanced_split(words: List[str], n: int, total: int) -> List[str]:
-    """Split ``words`` into ``n`` lines of roughly equal visible length.
+def _char_units(text: str) -> List[str]:
+    """Split non-space-delimited text into atomic characters while keeping inline tags intact."""
+    units: List[str] = []
+    for part in _TAG_RE.split(text):
+        if not part:
+            continue
+        if _TAG_RE.fullmatch(part):
+            units.append(part)
+        else:
+            units.extend(part)
+    return units
 
-    Greedy: each of the n-1 breaks goes after the word whose cumulative length is
+
+def _balanced_split(units: List[str], n: int, total: int, sep: str = " ") -> List[str]:
+    """Split ``units`` into ``n`` lines of roughly equal visible length.
+
+    Greedy: each of the n-1 breaks goes after the unit whose cumulative length is
     closest to the k/n fraction of the total, with a bonus for breaking after clause
-    punctuation. Every line keeps at least one word.
+    punctuation. Every line keeps at least one unit.
     """
     cum: List[int] = []
     c = 0
-    for i, w in enumerate(words):
-        c += _visible_len(w) + (1 if i else 0)
+    sep_len = len(sep)
+    for i, u in enumerate(units):
+        c += _visible_len(u) + (sep_len if i else 0)
         cum.append(c)
 
     breaks: List[int] = []
@@ -124,28 +146,44 @@ def _balanced_split(words: List[str], n: int, total: int) -> List[str]:
     for k in range(1, n):
         target = total * k / n
         best_i, best_score = None, None
-        # leave at least one word per remaining line
-        for i in range(start, len(words) - (n - k)):
+        # leave at least one unit per remaining line
+        for i in range(start, len(units) - (n - k)):
             score = abs(cum[i] - target)
-            if words[i] and words[i][-1] in _BREAK_PUNCT:
+            if units[i] and units[i][-1] in _BREAK_PUNCT:
                 score -= 3.0
+            if sep == "" and i + 1 < len(units) and units[i + 1] in _NO_LEADING_PUNCT:
+                score += 5.0
             if best_score is None or score < best_score:
                 best_i, best_score = i, score
         if best_i is None:
-            return [" ".join(words)]
+            return [sep.join(units)]
         breaks.append(best_i)
         start = best_i + 1
 
     lines: List[str] = []
     s = 0
     for b in breaks:
-        lines.append(" ".join(words[s:b + 1]))
+        lines.append(sep.join(units[s:b + 1]))
         s = b + 1
-    lines.append(" ".join(words[s:]))
+    lines.append(sep.join(units[s:]))
     return lines
 
 
-def wrap_text(text: str, max_chars: int, max_lines: int = 2) -> str:
+def _prepare_wrap_units(text: str, target_lang_code: Optional[str]) -> tuple:
+    profile = get_profile(target_lang_code) if target_lang_code else None
+    if profile and not profile.space_delimited:
+        flat = "".join(l.strip() for l in (text or "").splitlines())
+        return flat, _char_units(flat), ""
+    flat = " ".join((text or "").split())
+    return flat, flat.split(" "), " "
+
+
+def wrap_text(
+    text: str,
+    max_chars: int,
+    max_lines: int = 2,
+    target_lang_code: Optional[str] = None,
+) -> str:
     """Re-flow a block of text into the minimal number of balanced lines.
 
     SubtitleEdit-style auto-balance: join any existing breaks, then split into the
@@ -154,11 +192,10 @@ def wrap_text(text: str, max_chars: int, max_lines: int = 2) -> str:
     cap — when the text simply cannot fit ``max_lines`` × ``max_chars``, more lines
     are used rather than emitting an over-long line (a 3rd line beats a marquee).
     """
-    flat = " ".join((text or "").split())
+    flat, units, sep = _prepare_wrap_units(text, target_lang_code)
     if _visible_len(flat) <= max_chars:
         return flat
-    words = flat.split(" ")
-    if len(words) < 2:
+    if len(units) < 2:
         return flat
 
     total = _visible_len(flat)
@@ -167,8 +204,8 @@ def wrap_text(text: str, max_chars: int, max_lines: int = 2) -> str:
     best_overflow = None
     # A balanced split can overshoot max_chars when a long word lands on a boundary —
     # try one extra line before settling for the least-overflowing attempt.
-    for n in range(n0, min(n0 + 2, len(words)) + 1):
-        lines = _balanced_split(words, n, total)
+    for n in range(n0, min(n0 + 2, len(units)) + 1):
+        lines = _balanced_split(units, n, total, sep=sep)
         overflow = max(0, max(_visible_len(l) for l in lines) - max_chars)
         if overflow == 0:
             return "\n".join(lines)
@@ -182,7 +219,12 @@ def is_dash_dialogue(text: str) -> bool:
     return sum(1 for l in (text or "").split("\n") if _DASH_LINE_RE.match(l)) >= 2
 
 
-def split_text_parts(text: str, max_chars: int, max_lines: int = 2) -> List[str]:
+def split_text_parts(
+    text: str,
+    max_chars: int,
+    max_lines: int = 2,
+    target_lang_code: Optional[str] = None,
+) -> List[str]:
     """Split a cue's text into parts that each fit ``max_lines`` × ``max_chars``.
 
     SubtitleEdit's SplitLongLines equivalent, text side: when balanced wrapping would
@@ -191,18 +233,17 @@ def split_text_parts(text: str, max_chars: int, max_lines: int = 2) -> List[str]
     with one element when no split is needed — callers turn multi-part results into
     extra cues sharing the original duration.
     """
-    flat = " ".join((text or "").split())
-    wrapped = wrap_text(flat, max_chars, max_lines)
+    flat, units, sep = _prepare_wrap_units(text, target_lang_code)
+    wrapped = wrap_text(flat, max_chars, max_lines, target_lang_code=target_lang_code)
     n_lines = len(wrapped.split("\n"))
     if n_lines <= max_lines:
         return [wrapped]
 
-    words = flat.split(" ")
     parts_n = -(-n_lines // max_lines)  # ceil: 3-4 lines -> 2 parts, 5-6 -> 3, ...
-    if parts_n >= len(words):
+    if parts_n >= len(units):
         return [wrapped]
-    parts = _balanced_split(words, parts_n, _visible_len(flat))
-    return [wrap_text(p, max_chars, max_lines) for p in parts]
+    parts = _balanced_split(units, parts_n, _visible_len(flat), sep=sep)
+    return [wrap_text(p, max_chars, max_lines, target_lang_code=target_lang_code) for p in parts]
 
 
 def autobalance_rows(
@@ -234,7 +275,7 @@ def autobalance_rows(
         too_many = len([l for l in lines if l.strip()]) > max_lines
         if not (too_long or too_many):
             continue
-        new = wrap_text(t, max_chars, max_lines)
+        new = wrap_text(t, max_chars, max_lines, target_lang_code=target_lang_code)
         if new != t:
             _set_row_text(row, new, target_lang_code, primary_code)
             changed += 1
@@ -256,7 +297,7 @@ def apply_wrapping(
         if not t.strip():
             continue
         if any(len(_TAG_RE.sub("", vl)) > max_chars for vl in t.split("\n")):
-            new = wrap_text(t, max_chars, max_lines)
+            new = wrap_text(t, max_chars, max_lines, target_lang_code=target_lang_code)
             if new != t:
                 _set_row_text(line, new, target_lang_code, primary_code)
                 changed += 1
