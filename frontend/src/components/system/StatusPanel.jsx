@@ -167,6 +167,15 @@ export default function StatusPanel() {
                         {status.app_version ? `v${status.app_version} · ` : ''}
                         <span className="font-mono">{status.commit_short || 'unknown commit'}</span>
                         {status.branch && <span className="text-gray-500 dark:text-gray-400"> on {status.branch}</span>}
+                        {' · '}
+                        <a
+                            href="https://github.com/sponsors/thanos2940"
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="text-gray-500 underline-offset-2 hover:text-gray-700 hover:underline dark:text-gray-400 dark:hover:text-gray-200"
+                        >
+                            Support Omnisub
+                        </a>
                     </Row>
                     <Row label="Running for" hint={status.started_at ? `Started ${new Date(status.started_at).toLocaleString()}` : undefined}>{formatUptime(status.uptime_seconds)}</Row>
                     <Row label="Address">

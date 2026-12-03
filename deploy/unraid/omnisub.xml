@@ -1,0 +1,27 @@
+<?xml version="1.0"?>
+<Container version="2">
+  <Name>omnisub</Name>
+  <Repository>ghcr.io/thanos2940/omnisub:latest</Repository>
+  <Registry>https://github.com/thanos2940/OmniSub/pkgs/container/omnisub</Registry>
+  <Network>bridge</Network>
+  <MyIP/>
+  <Shell>bash</Shell>
+  <Privileged>false</Privileged>
+  <Support>https://github.com/thanos2940/OmniSub/issues</Support>
+  <Project>https://github.com/thanos2940/OmniSub</Project>
+  <Overview>Context-aware AI subtitle translator for Sonarr, Radarr, Plex, Jellyfin, Emby, and Bazarr. Translates English SRT and ASS/SSA subtitles into ~70 target languages using Google Gemini with per-show glossaries, character profiles, episode memory, and a side-by-side review editor.</Overview>
+  <Category>MediaApp:Other Tools:</Category>
+  <WebUI>http://[IP]:[PORT:2945]/</WebUI>
+  <TemplateURL>https://raw.githubusercontent.com/thanos2940/OmniSub/main/deploy/unraid/omnisub.xml</TemplateURL>
+  <DonateText>Support Omnisub on GitHub</DonateText>
+  <DonateLink>https://github.com/sponsors/thanos2940</DonateLink>
+  <Requires>A Google Gemini API key (free tier or billed) and English source subtitles (external .srt/.ass or embedded video track).</Requires>
+  <Config Name="Web UI Port" Target="2945" Default="2945" Mode="tcp" Description="Port for the Omnisub web interface and API." Type="Port" Display="always" Required="true" Mask="false">2945</Config>
+  <Config Name="Appdata / Config" Target="/config" Default="/mnt/user/appdata/omnisub" Mode="rw" Description="Stores Omnisub settings, SQLite databases, glossaries, translation memory, and logs." Type="Path" Display="always" Required="true" Mask="false">/mnt/user/appdata/omnisub</Config>
+  <Config Name="TV Shows" Target="/media/tv" Default="/mnt/user/media/tv" Mode="rw" Description="Path to your TV shows library (mount at the same path as Sonarr/Plex/Jellyfin/Emby or add a path mapping in Settings)." Type="Path" Display="always" Required="false" Mask="false">/mnt/user/media/tv</Config>
+  <Config Name="Movies" Target="/media/movies" Default="/mnt/user/media/movies" Mode="rw" Description="Path to your movies library (mount at the same path as Radarr/Plex/Jellyfin/Emby or add a path mapping in Settings)." Type="Path" Display="always" Required="false" Mask="false">/mnt/user/media/movies</Config>
+  <Config Name="PUID" Target="PUID" Default="99" Mode="" Description="User ID for file ownership (Unraid nobody is 99)." Type="Variable" Display="advanced" Required="false" Mask="false">99</Config>
+  <Config Name="PGID" Target="PGID" Default="100" Mode="" Description="Group ID for file ownership (Unraid users is 100)." Type="Variable" Display="advanced" Required="false" Mask="false">100</Config>
+  <Config Name="UMASK" Target="UMASK" Default="002" Mode="" Description="File creation mask for written subtitles." Type="Variable" Display="advanced" Required="false" Mask="false">002</Config>
+  <Config Name="TZ" Target="TZ" Default="UTC" Mode="" Description="Time zone (for example, Europe/Athens or America/New_York)." Type="Variable" Display="always" Required="false" Mask="false">UTC</Config>
+</Container>

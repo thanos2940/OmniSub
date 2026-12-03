@@ -5,28 +5,34 @@
 [![Release](https://img.shields.io/github/v/release/thanos2940/OmniSub)](https://github.com/thanos2940/OmniSub/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-**Subtitles in your language for every show in your Plex library, translated with the care of a human translator.**
+**Subtitles in your language for every show in your Plex, Jellyfin, or Emby library, translated with the care of a human translator.**
 
-Omnisub is a self-hosted companion to Sonarr, Radarr and Plex, in the spirit of Bazarr. When an episode or a movie
+Omnisub is a self-hosted companion to Sonarr, Radarr, Plex, Jellyfin, Emby, and Bazarr. When an episode or a movie
 arrives with English subtitles, it translates them with Google's Gemini models and writes the result next to the
-video, where Plex picks it up. Unlike a line-by-line machine translation, it works the way a translator does: it
-knows the show, keeps a glossary of its names and terms, knows who the characters are (and their gender, which many
-languages must show), remembers what happened in earlier episodes and reads each line with the ones around it.
-Names, terms and forms of address stay the same from the first episode to the last.
+video, where Plex, Jellyfin, and Emby pick it up automatically. Unlike a line-by-line machine translation, it works the
+way a translator does: it knows the show, keeps a glossary of its names and terms, knows who the characters are (and
+their gender, which many languages must show), remembers what happened in earlier episodes and reads each line with
+the ones around it. Names, terms and forms of address stay the same from the first episode to the last.
 
-It is tuned first for **Greek** and works for about 70 target languages.
+It is tuned first for **Greek** and works for about 70 target languages, including regional variants such as
+**Spanish (Latin America)**, **Portuguese (Brazil)**, **Chinese (Simplified)**, and **Chinese (Traditional)**.
 
 ![The library](docs/images/library.png)
 
 ## What it does
 
 - **Follows your library.** Sonarr and Radarr sync and webhooks; an Autopilot translates new imports on its own,
-  with priorities per show and an optional off-peak window. Plex is asked to rescan after every subtitle.
+  with priorities per show and an optional off-peak window. Plex is asked to rescan after every subtitle, and
+  `<video>.<lang>.srt` / `.ass` naming works out of the box with **Jellyfin** and **Emby**.
+- **Works alongside Bazarr.** Give Bazarr a configurable grace period (5 minutes by default) after an import to
+  fetch an existing subtitle; if one lands on disk, Omnisub skips translation and spends zero tokens.
 - **Finds the English source.** A subtitle file next to the video, or the English track inside the video
   (extracted with ffmpeg).
 - **Translates in context.** Before a new show starts it builds a guide to the show and a glossary from what Sonarr
   and Radarr know about it and from its dialogue, and grows both as the show goes on. Each episode goes in
   scene-aware parts; lines that come back missing, still in English or misaligned are fixed in another round.
+- **Respects regional variants & style rules.** Pick regional targets (`es-419`, `pt-BR`, `zh-Hans`, `zh-Hant`),
+  set global or per-show formality (`auto`, `informal`, `formal`), and add custom translation/style instructions.
 - **Keeps the format.** SRT and ASS/SSA end to end: ASS styles, positions, karaoke and signs survive; long lines are
   balanced and checked for reading speed.
 - **Lets you check the work.** A side-by-side editor, a review queue for the lines the checks flagged, and
@@ -34,13 +40,22 @@ It is tuned first for **Greek** and works for about 70 target languages.
 - **Runs unattended.** Live progress and history on the Activity page, backups, update notices, and nothing in
   progress is ever cut off by a cancel or an update.
 
+### Before / After: line-by-line MT vs. Omnisub
+
+| Language | English source (context) | Line-by-line MT | Omnisub (context + glossary + gender) |
+| --- | --- | --- | --- |
+| **Greek** | *"I was ready, Chief."* (female officer, show glossary: *Chief* = *Επικεφαλής*) | `Ήμουν έτοιμος, Αρχηγέ.` *(wrong masculine gender, inconsistent title)* | `Ήμουν έτοιμη, Επικεφαλής.` *(feminine agreement + consistent glossary term)* |
+| **Spanish** | *"I'm exhausted."* (female lead speaking informally to a close friend) | `Estoy agotado.` *(defaults to masculine)* | `Estoy agotada.` *(matches character gender & informal register)* |
+| **Japanese** | *"I'll handle this."* (female detective speaking casually to her partner) | `私がこれを処理します。` *(stiff, overly literal)* | `私に任せて。` *(natural casual feminine register)* |
+
 | | |
 | --- | --- |
 | ![A show](docs/images/show.png) | ![The editor](docs/images/editor.png) |
 
 ## What you need
 
-- Sonarr and/or Radarr, and Plex (Plex is optional: without it, the subtitles still land next to the videos).
+- Sonarr and/or Radarr, and optionally Plex, Jellyfin, or Emby (without a media server connection, subtitles still
+  land next to your videos with standard `<video>.<lang>.ext` naming).
 - A **Gemini API key** from [Google AI Studio](https://aistudio.google.com/apikey). The free tier is enough to try
   Omnisub and for a small library; a billed key has higher limits. Backlogs can go through the Batch API at about
   half the price (Settings › Translation).
@@ -153,12 +168,30 @@ Your settings and translations stay in `/config`.
 
 ## Other ways to run it
 
+- **Unraid** (Community Applications XML template): use [deploy/unraid/omnisub.xml](deploy/unraid/omnisub.xml)
+  (`ghcr.io/thanos2940/omnisub:latest`, port `2945`, `/config`, `/media/tv`, `/media/movies`, `PUID`/`PGID`/`UMASK`/`TZ`).
 - **Windows service** (starts at boot like Sonarr, updates itself, can use agent CLIs): double-click
   `deploy\windows\install.cmd`. See [deploy/windows/README.md](deploy/windows/README.md).
 - **From source** (Python 3.11+, Node.js 20+): see [CONTRIBUTING.md](CONTRIBUTING.md).
 
-Both of these can also translate through an **agent CLI** signed in on the server (Antigravity `agy`, Claude Code
-or the Gemini CLI) instead of the API key, using your own subscription.
+Both the Windows service and source installs can also translate through an **agent CLI** signed in on the server
+(Antigravity `agy`, Claude Code or the Gemini CLI) instead of the API key, using your own subscription.
+
+## Media servers, Bazarr, and style rules
+
+- **Plex, Jellyfin, and Emby.** Omnisub writes sidecar subtitles next to your media using standard
+  `<video>.<lang>[.flags].<ext>` naming, which Plex, Jellyfin, and Emby all discover automatically. Add your Plex
+  address and token in **Settings › Connections** to trigger an immediate library rescan after each subtitle;
+  Jellyfin and Emby pick up new sidecar files on their library scan or real-time folder monitoring.
+- **Bazarr companion workflow.** You can run Omnisub alongside Bazarr so human-made subtitles always take priority.
+  When an episode or movie arrives, Autopilot waits for the configured grace period (5 minutes by default) so Bazarr
+  can download an existing subtitle first. If the target subtitle already exists on disk when Omnisub checks, it
+  skips translation and spends zero tokens; otherwise, it translates the English source automatically.
+- **Regional language variants & custom style rules.** Choose regional variants such as `Spanish (Latin America)`
+  (`es-419`), `Portuguese (Brazil)` (`pt-BR`), `Chinese (Simplified)` (`zh-Hans`), or `Chinese (Traditional)`
+  (`zh-Hant`) in **Settings › Translation**. You can also set a default or per-show formality preference (`auto`,
+  `informal`, or `formal`) and add custom translation or style instructions in **Settings › Translation** and each
+  show's settings modal.
 
 ## Privacy and cost
 
@@ -190,6 +223,12 @@ Report vulnerabilities privately: see [SECURITY.md](SECURITY.md).
 - **Subtitles do not show up in Plex.** Check the Plex address and token in Settings › Connections and that Plex
   sees the same files.
 - **Logs:** System › Logs, or `config/logs/omnisub.log`.
+
+## Support / Sponsor
+
+Omnisub is free, open-source software built in spare time. If it saves you hours of searching for subtitles or
+improves your home media library, you can support ongoing development via
+[GitHub Sponsors](https://github.com/sponsors/thanos2940) or by starring the repository.
 
 ## Contributing
 
