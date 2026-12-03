@@ -86,6 +86,10 @@ function FormattingCard({ settings, onChange }) {
                         <NumberInput id="max-cps" min={8} max={40} step={0.5} disabled={!on} value={settings.max_cps ?? 17} onChange={(v) => onChange('max_cps', v)} />
                     </Field>
                 </div>
+                <p className="text-xs text-gray-500 dark:text-gray-400">
+                    When left at defaults, reading speed (CPS) and line length (CPL) adapt automatically to the target language
+                    (e.g., 17 CPS / 42 chars for European languages, 7 CPS / 16 chars for CJK).
+                </p>
             </div>
         </Card>
     );

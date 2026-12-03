@@ -381,11 +381,53 @@ function EngineChoice({ settings, onChange, savedEngine, runner }) {
     );
 }
 
+function TranslationStyleCard({ settings, onChange }) {
+    return (
+        <Card title="Translation style" subtitle="Default tone and custom instructions applied to all translations unless overridden per show.">
+            <div className="space-y-4">
+                <FieldGrid>
+                    <Field
+                        label="Formality preference"
+                        htmlFor="formality-preference"
+                        hint="Controls how formal or informal dialogue should sound in the target language."
+                    >
+                        <select
+                            id="formality-preference"
+                            className={INPUT}
+                            value={settings.formality_preference || 'auto'}
+                            onChange={(e) => onChange('formality_preference', e.target.value)}
+                        >
+                            <option value="auto">Auto (match dialogue)</option>
+                            <option value="informal">Informal</option>
+                            <option value="formal">Formal</option>
+                        </select>
+                    </Field>
+                </FieldGrid>
+                <Field
+                    label="Custom translation instructions"
+                    htmlFor="custom-translation-instructions"
+                    hint="Optional guidance appended to translation prompts (e.g. dialect choices, honorifics, or tone)."
+                >
+                    <textarea
+                        id="custom-translation-instructions"
+                        rows={3}
+                        className={cx(INPUT, 'min-h-[84px] resize-y')}
+                        value={settings.custom_translation_instructions || ''}
+                        onChange={(e) => onChange('custom_translation_instructions', e.target.value)}
+                        placeholder="e.g. Keep Japanese honorifics (-san, -kun); use natural everyday phrasing."
+                    />
+                </Field>
+            </div>
+        </Card>
+    );
+}
+
 export default function TranslationSection({ settings, onChange, runner, savedEngine }) {
     const engine = settings.translation_engine || 'model';
     return (
         <div className="space-y-5">
             <EngineChoice settings={settings} onChange={onChange} savedEngine={savedEngine || 'model'} runner={runner} />
+            <TranslationStyleCard settings={settings} onChange={onChange} />
             {engine === 'agent' ? (
                 <>
                     <Notice tone="info">

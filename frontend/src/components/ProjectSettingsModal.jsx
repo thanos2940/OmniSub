@@ -17,6 +17,8 @@ const DEFAULTS = {
     translate_lyrics: true,
     prefer_ass_format: 'auto',
     embedded_deprioritize_keywords: '',
+    formality_preference: '',
+    custom_translation_instructions: '',
     // Sampling left empty inherits Settings (and, empty there too, Google's defaults).
     temperature: null,
     top_k: null,
@@ -114,6 +116,36 @@ const ProjectSettingsModal = ({ isOpen, onClose, project, settings: initialSetti
                     <Field label="Also translate into" htmlFor="ps-extra-langs"
                         hint="Comma separated, e.g. Spanish, French. Each language gets its own subtitle file next to the video (.es.srt, .fr.srt).">
                         <input id="ps-extra-langs" className={INPUT} value={extraLangs} onChange={(e) => setExtraLangs(e.target.value)} placeholder="None" />
+                    </Field>
+                </Section>
+
+                <Section title="Translation style" description="Only for this show. Leave empty to follow Settings › Translation.">
+                    <Field label="Formality preference" htmlFor="ps-formality-preference"
+                        hint="Overrides the global formality setting for this show.">
+                        <select
+                            id="ps-formality-preference"
+                            className={INPUT}
+                            value={settings.formality_preference || ''}
+                            onChange={(e) => set('formality_preference', e.target.value)}
+                        >
+                            <option value="">
+                                Follow Settings ({globalSettings?.formality_preference ? globalSettings.formality_preference : 'auto'})
+                            </option>
+                            <option value="auto">Auto</option>
+                            <option value="informal">Informal</option>
+                            <option value="formal">Formal</option>
+                        </select>
+                    </Field>
+                    <Field label="Custom translation instructions" htmlFor="ps-custom-instructions"
+                        hint="Extra prompt instructions for this show. Empty follows Settings.">
+                        <textarea
+                            id="ps-custom-instructions"
+                            rows={3}
+                            className={`${INPUT} min-h-[84px] resize-y`}
+                            value={settings.custom_translation_instructions || ''}
+                            onChange={(e) => set('custom_translation_instructions', e.target.value)}
+                            placeholder={globalSettings?.custom_translation_instructions ? `From Settings: ${globalSettings.custom_translation_instructions}` : 'e.g. Use casual phrasing for teen characters.'}
+                        />
                     </Field>
                 </Section>
 
