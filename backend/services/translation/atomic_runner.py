@@ -539,6 +539,7 @@ async def _translate_episode_atomic(
             except Exception:
                 pass
 
+        _force_echo_retry = False
         for _attempt in range(2):
             if _is_cancelled():
                 return False
@@ -547,14 +548,15 @@ async def _translate_episode_atomic(
                 break
             priority_block = ""
             try:
-                _whole_sources = [parsed_srt[i].get("original", "") for i in remaining]
-                _whole_filtered = filter_glossary_for_chunk(glossary, _whole_sources)
-                if _whole_filtered.get("terms"):
-                    if use_context_cache and context_cache_name:
-                        from utils.translation_memory import build_priority_glossary_reminder_block
-                        priority_block = build_priority_glossary_reminder_block(_whole_filtered)
-                    else:
-                        priority_block = build_priority_glossary_block(_whole_filtered)
+                if len((glossary or {}).get("terms") or []) > 80:
+                    _whole_sources = [parsed_srt[i].get("original", "") for i in remaining]
+                    _whole_filtered = filter_glossary_for_chunk(glossary, _whole_sources)
+                    if _whole_filtered.get("terms"):
+                        if use_context_cache and context_cache_name:
+                            from utils.translation_memory import build_priority_glossary_reminder_block
+                            priority_block = build_priority_glossary_reminder_block(_whole_filtered)
+                        else:
+                            priority_block = build_priority_glossary_block(_whole_filtered)
             except Exception:
                 pass
             whole_local_to_global = {k + 1: g for k, g in enumerate(remaining)}
@@ -577,6 +579,7 @@ async def _translate_episode_atomic(
                 negative_examples=negative_block,
                 priority_glossary=priority_block,
                 collect_new_terms=collect_terms and _attempt == 0,
+                force_echo=(_attempt > 0 and _force_echo_retry),
             )
             try:
                 from adk_agents import llm_factory
@@ -596,6 +599,29 @@ async def _translate_episode_atomic(
                         save_suggestions(project_name, new_terms)
 
                 parsed_whole = parse_structured(clean_resp, expected_count=len(remaining))
+                if _attempt == 0 and not req.verify_echo:
+                    _line_mismatch = len(parsed_whole) != len(remaining)
+                    _drift_findings = []
+                    if not _line_mismatch and parsed_whole:
+                        try:
+                            from utils.alignment_audit import audit_alignment, _verbatim_terms
+                            _cand_by_idx = {item["index"] - 1: item["text"] for item in parsed_whole}
+                            _cand_srt = [
+                                {
+                                    "original": parsed_srt[g].get("original", ""),
+                                    "translations": {target_lang_code: _cand_by_idx.get(k, "")},
+                                }
+                                for k, g in enumerate(remaining)
+                            ]
+                            _drift_findings = audit_alignment(_cand_srt, target_lang_code, _verbatim_terms(glossary))
+                        except Exception:
+                            _drift_findings = []
+                    if _line_mismatch or _drift_findings:
+                        _force_echo_retry = True
+                        _reason = "line-count mismatch" if _line_mismatch else "alignment drift"
+                        update_job(job_id, log=f"{episode_name}: detected {_reason} on lean pass; retrying with source_echo verification.")
+                        continue
+
                 from utils.alignment_audit import filter_by_source_echo
                 parsed_whole, _dropped_echo = filter_by_source_echo(
                     parsed_whole,

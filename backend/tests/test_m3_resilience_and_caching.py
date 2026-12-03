@@ -87,7 +87,7 @@ class TestPromptAssemblerAndPrefixCaching:
 
     def test_strict_byte_order_prefix_hierarchy(self):
         """Prompt sections must strictly follow the stability hierarchy:
-        Conformance/Episode Context -> Priority Glossary -> Character Profiles -> Few-shot TM -> Negative Blacklist -> Forced -> Prev Context -> Lookahead -> Cues.
+        Conformance -> Episode Context -> Character Profiles -> Negative Blacklist -> Forced -> Priority Glossary -> Few-shot TM -> Prev Context -> Lookahead -> Cues.
         """
         bible = Bible(
             project_name="TestProj",
@@ -117,11 +117,11 @@ class TestPromptAssemblerAndPrefixCaching:
         prompt = req.prompt
         pos_cf = prompt.find("CONFORMANCE_HINT_BLOCK")
         pos_ep = prompt.find("EPISODE_CONTEXT_GUIDE_BLOCK")
-        pos_pg = prompt.find("PRIORITY_GLOSSARY_BLOCK")
         pos_ch = prompt.find("CHARACTER_PROFILES_BLOCK")
-        pos_fs = prompt.find("FEW_SHOT_TM_BLOCK")
         pos_neg = prompt.find("NEGATIVE_BLACKLIST_BLOCK")
         pos_forced = prompt.find("FORCED_TRANSLATIONS_BLOCK")
+        pos_pg = prompt.find("PRIORITY_GLOSSARY_BLOCK")
+        pos_fs = prompt.find("FEW_SHOT_TM_BLOCK")
         pos_prev = prompt.find("[prev] Previous scene dialogue")
         pos_la = prompt.find("[lookahead (do NOT translate)] LOOKAHEAD_BLOCK")
         pos_cue1 = prompt.find("1| Hello friend.")
@@ -132,7 +132,37 @@ class TestPromptAssemblerAndPrefixCaching:
         assert pos_fs != -1 and pos_neg != -1 and pos_forced != -1
         assert pos_prev != -1 and pos_la != -1 and pos_cue1 != -1 and pos_cue2 != -1
 
-        assert pos_cf < pos_ep < pos_pg < pos_ch < pos_fs < pos_neg < pos_forced < pos_prev < pos_la < pos_cue1 < pos_cue2
+        assert pos_cf < pos_ep < pos_ch < pos_neg < pos_forced < pos_pg < pos_fs < pos_prev < pos_la < pos_cue1 < pos_cue2
+
+    def test_priority_glossary_omitted_when_full_glossary_small(self):
+        """When system_instruction already has <= 80 terms, priority_glossary is omitted to save tokens."""
+        small_terms = [{"term": f"T{i}", "translation": f"Τ{i}"} for i in range(10)]
+        bible_small = Bible(
+            project_name="TestProj", target_language="Greek", system_instruction="SYS",
+            fingerprint="fp", glossary={"terms": small_terms}, structured=True, model_name="gemini-2.5-flash",
+        )
+        req_small = assemble_episode_request(
+            bible_small, [{"original": "T1"}], [0], priority_glossary="PRIORITY_GLOSSARY_BLOCK"
+        )
+        assert "PRIORITY_GLOSSARY_BLOCK" not in req_small.prompt
+
+        large_terms = [{"term": f"T{i}", "translation": f"Τ{i}"} for i in range(85)]
+        bible_large = Bible(
+            project_name="TestProj", target_language="Greek", system_instruction="SYS",
+            fingerprint="fp", glossary={"terms": large_terms}, structured=True, model_name="gemini-2.5-flash",
+        )
+        req_large = assemble_episode_request(
+            bible_large, [{"original": "T1"}], [0], priority_glossary="PRIORITY_GLOSSARY_BLOCK"
+        )
+        assert "PRIORITY_GLOSSARY_BLOCK" in req_large.prompt
+
+    def test_compute_fingerprint_includes_model_lang_structured(self):
+        g = {"terms": [{"term": "Hero", "translation": "Ήρωας"}]}
+        fp_a = compute_fingerprint(g, "guide", model_name="gemini-2.5-flash", target_language="Greek", structured=True)
+        fp_b = compute_fingerprint(g, "guide", model_name="gemini-2.5-pro", target_language="Greek", structured=True)
+        fp_c = compute_fingerprint(g, "guide", model_name="gemini-2.5-flash", target_language="Spanish", structured=True)
+        fp_d = compute_fingerprint(g, "guide", model_name="gemini-2.5-flash", target_language="Greek", structured=False)
+        assert len({fp_a, fp_b, fp_c, fp_d}) == 4
 
     def test_prefix_stability_verification_across_different_cues(self):
         """Two requests in the same scene with different cues share 100% byte-identical prompt prefix."""

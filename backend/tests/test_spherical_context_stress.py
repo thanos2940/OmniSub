@@ -110,7 +110,13 @@ class TestCompileBibleAndFingerprint:
             assert bible.project_name == "Fate"
             assert bible.target_language == "Greek"
             assert bible.structured is True
-            assert bible.fingerprint == compute_fingerprint(meta["glossary"], meta["context_guide"])
+            assert bible.fingerprint == compute_fingerprint(
+                meta["glossary"],
+                meta["context_guide"],
+                model_name="gemini-2.5-flash",
+                target_language="Greek",
+                structured=True,
+            )
             assert "Σέιμπερ" in bible.system_instruction
             assert "Fate Stay Night universe context" in bible.system_instruction
 
@@ -147,7 +153,11 @@ class TestCompileBibleAndFingerprint:
             # Old cache should have been deleted/invalidated and new cache returned
             assert cache_name == "cachedContents/new_cache_456"
             assert updated_meta["context_cache_name"] == "cachedContents/new_cache_456"
-            assert updated_meta["context_cache_fingerprint"] == compute_fingerprint(metadata["glossary"], metadata["context_guide"])
+            assert updated_meta["context_cache_fingerprint"] == compute_fingerprint(
+                metadata["glossary"],
+                metadata["context_guide"],
+                model_name="gemini-2.5-flash",
+            )
 
     def test_compile_bible_target_language_override(self):
         """compile_bible must respect explicit target_language parameter over metadata."""

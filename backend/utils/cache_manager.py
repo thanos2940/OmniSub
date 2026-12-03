@@ -36,20 +36,33 @@ def _get_client() -> genai.Client:
     return genai.Client(api_key=api_key)
 
 
-def compute_fingerprint(glossary: Dict, context_guide: str) -> str:
+def compute_fingerprint(
+    glossary: Dict,
+    context_guide: str,
+    model_name: str = "",
+    target_language: str = "",
+    structured: Optional[bool] = None,
+) -> str:
     """
-    Compute a deterministic hash of glossary + context guide.
+    Compute a deterministic hash of glossary + context guide (+ optional model/language/structured).
     
     Used to detect when cached content is stale and needs recreation.
-    Changes to glossary terms (add/remove/edit) or context guide text
-    will produce a different fingerprint.
+    Changes to glossary terms, context guide text, model, target language, or
+    structured mode will produce a different fingerprint.
     """
     # Sort terms by 'term' field for deterministic ordering
     terms = sorted(
         glossary.get("terms", []),
         key=lambda t: t.get("term", "")
     )
-    payload = json.dumps({"terms": terms, "context_guide": context_guide}, sort_keys=True)
+    data = {"terms": terms, "context_guide": context_guide}
+    if model_name:
+        data["model_name"] = model_name
+    if target_language:
+        data["target_language"] = target_language
+    if structured is not None:
+        data["structured"] = bool(structured)
+    payload = json.dumps(data, sort_keys=True)
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
 
 
@@ -100,7 +113,12 @@ def get_or_create_cache(
     """
     glossary = metadata.get("glossary", {"terms": []})
     context_guide = metadata.get("context_guide", "")
-    current_fingerprint = compute_fingerprint(glossary, context_guide)
+    current_fingerprint = compute_fingerprint(
+        glossary,
+        context_guide,
+        model_name=model_name,
+        target_language=metadata.get("target_language", ""),
+    )
 
     # Check if existing cache is still valid
     stored_name = metadata.get("context_cache_name")

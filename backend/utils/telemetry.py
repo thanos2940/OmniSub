@@ -34,7 +34,9 @@ _PRICES = [
 
 
 def _price_for(model: str):
-    m = (model or "").lower()
+    m = (model or "").strip().lower()
+    if m.startswith("local/") or "gemma" in m or "agent_runner" in m:
+        return (0.0, 0.0)
     for marker, p in _PRICES:
         if marker in m:
             return p
@@ -98,12 +100,15 @@ def record_usage(model: str, role: str, usage: Dict[str, int], lane: Optional[st
     ``cost_usd`` overrides the estimate (0 for agent CLIs that run on a subscription)."""
     try:
         ctx = usage_ctx.get() or {}
+        effective_lane = lane or ctx.get("lane")
         pin, pout = _price_for(model)
         billable_out = usage.get("output_tokens", 0) + usage.get("thoughts_tokens", 0)
         # Cached input is discounted ~75%; approximate.
         cached = usage.get("cached_tokens", 0)
         uncached_in = max(0, usage.get("prompt_tokens", 0) - cached)
         cost = (uncached_in * pin + cached * pin * 0.25 + billable_out * pout) / 1_000_000.0
+        if effective_lane == "batch":
+            cost *= 0.5
         if cost_usd is not None:
             cost = float(cost_usd)
         conn = _conn()
@@ -116,7 +121,7 @@ def record_usage(model: str, role: str, usage: Dict[str, int], lane: Optional[st
                    VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
                 (datetime.now(timezone.utc).isoformat(),
                  ctx.get("project"), ctx.get("episode"), role, model,
-                 lane or ctx.get("lane"),
+                 effective_lane,
                  usage.get("prompt_tokens", 0), usage.get("output_tokens", 0),
                  usage.get("thoughts_tokens", 0), usage.get("cached_tokens", 0),
                  round(cost, 8)),

@@ -12,9 +12,37 @@ filter stopped is logged with the reason and reported to ``on_blocked``.
 """
 
 import asyncio
+import hashlib
 import logging
+import os
+import threading
+from typing import Any, Dict, Optional, Tuple
 
 logger = logging.getLogger("omnisub.cached_translator")
+
+_client_lock = threading.Lock()
+_client_cache: Dict[Tuple[str, Any], Any] = {}
+
+
+def _get_client(api_key: Optional[str] = None):
+    """Return a cached thread-safe genai.Client keyed by sha256 of api_key."""
+    from google import genai
+    effective_key = api_key or os.environ.get("GOOGLE_API_KEY") or os.environ.get("GEMINI_API_KEY") or ""
+    key_hash = hashlib.sha256(effective_key.encode("utf-8")).hexdigest()
+    # Key by (sha256(api_key), genai.Client) so monkeypatched test clients never collide.
+    cache_key = (key_hash, genai.Client)
+    with _client_lock:
+        client = _client_cache.get(cache_key)
+        if client is None:
+            client = genai.Client(api_key=api_key) if api_key else genai.Client()
+            _client_cache[cache_key] = client
+        return client
+
+
+def clear_client_cache() -> None:
+    """Clear the cached genai.Client instances (for tests)."""
+    with _client_lock:
+        _client_cache.clear()
 
 
 async def generate_cached(model: str, user_prompt: str, cache_name=None,
@@ -24,12 +52,11 @@ async def generate_cached(model: str, user_prompt: str, cache_name=None,
                           api_key: str = None, meta: dict = None) -> str:
     """``api_key``: use this key instead of the configured one. ``meta``: filled with ``model_version`` (the
     model that answered, which tells what an alias points to) and ``thinking`` (the budget sent, or None)."""
-    from google import genai
     from google.genai import types
     from utils.gemini_safety import describe_block, safety_settings
     from utils.gemini_models import relax_rejected_config, safety_refused, thinking_config
 
-    client = genai.Client(api_key=api_key) if api_key else genai.Client()
+    client = _get_client(api_key)
 
     # Merge configs
     # Sampling the caller does not set is left to the model (Google's defaults).
