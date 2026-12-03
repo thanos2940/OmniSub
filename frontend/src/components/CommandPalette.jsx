@@ -14,6 +14,7 @@ export default function CommandPalette() {
     const [query, setQuery] = useState('');
     const [selectedIndex, setSelectedIndex] = useState(0);
     const [projects, setProjects] = useState([]);
+    const [titlesError, setTitlesError] = useState(false);
     const inputRef = useRef(null);
     const navigate = useNavigate();
     const toast = useToast();
@@ -45,14 +46,17 @@ export default function CommandPalette() {
         if (isOpen) {
             setQuery('');
             setSelectedIndex(0);
+            setTitlesError(false);
             setTimeout(() => inputRef.current?.focus(), 50);
 
             api.getProjects()
                 .then((res) => {
                     setProjects(res.data || []);
+                    setTitlesError(false);
                 })
                 .catch((err) => {
                     console.error('Failed to load projects for command palette', err);
+                    setTitlesError(true);
                 });
         }
     }, [isOpen]);
@@ -205,6 +209,11 @@ export default function CommandPalette() {
 
                         {/* Items List */}
                         <div className="max-h-80 overflow-y-auto p-2 space-y-1">
+                            {titlesError && (
+                                <div className="px-3 py-2 text-xs text-amber-700 dark:text-amber-400">
+                                    Could not load your titles. Pages and commands still work.
+                                </div>
+                            )}
                             {filteredItems.length === 0 ? (
                                 <div className="text-center py-8 text-gray-400 text-sm">
                                     No results found for &ldquo;{query}&rdquo;

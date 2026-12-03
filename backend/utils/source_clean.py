@@ -207,7 +207,13 @@ def import_and_clean_srt(
         fingerprint = "clean_" + hashlib.sha1(raw_srt_content.encode("utf-8")).hexdigest()[:16]
     
     ep_meta = storage.load_episode_metadata(project_name, episode_name) or {}
-    ep_meta["original_filename"] = filename or ep_meta.get("original_filename") or f"{episode_name}.{fmt}"
+    # Base name only ("/" and "\" both split): the name comes from an upload and is later joined to
+    # export folders, so "..\..\x.srt" or an absolute name must not survive.
+    from pathlib import PureWindowsPath
+    safe_name = PureWindowsPath(filename).name if filename else ""
+    if safe_name in (".", ".."):
+        safe_name = ""
+    ep_meta["original_filename"] = safe_name or ep_meta.get("original_filename") or f"{episode_name}.{fmt}"
     ep_meta["has_source_sub"] = True
     ep_meta["line_count"] = len(cleaned_data)
     ep_meta["raw_line_count"] = len(parsed_raw)
@@ -219,7 +225,7 @@ def import_and_clean_srt(
 
     
     if target_srt_content:
-        parsed_target = parse_subtitle(target_srt_content, fmt=fmt)
+        parsed_target = parse_subtitle(target_srt_content, fmt=None)
         n_aligned = align_target_subtitles(cleaned_data, parsed_target)
         # Only mark completed if timecode alignment actually placed translations.
         # A shifted/different-framerate target can overlap zero source cues, which
@@ -240,7 +246,7 @@ def import_and_clean_srt(
     if extra_metadata:
         ep_meta.update(extra_metadata)
 
-    if (target_srt_content and n_aligned > 0) or ep_meta.get("arr_has_target"):
+    if (target_srt_content and n_aligned > 0) or (not target_srt_content and ep_meta.get("arr_has_target")):
         ep_meta["translated"] = True
         ep_meta["translation_status"] = "completed"
         try:
@@ -265,13 +271,12 @@ def import_and_clean_srt(
     storage.save_episode(project_name, episode_name, cleaned_data, ep_meta)
 
     
-    cp = storage.episode_dir(project_name, episode_name) / "checkpoint.json"
-    if cp.exists():
+    for cp in storage.episode_dir(project_name, episode_name).glob("checkpoint*.json"):  # every language's resume file
         try:
             cp.unlink()
         except Exception:
             pass
-            
+
     return {"line_count": len(cleaned_data), "raw_line_count": len(parsed_raw), "metadata": ep_meta}
 
 
@@ -446,9 +451,19 @@ def export_ass(
     original_content: Optional[str] = None,
     font_scale: float = 1.0,
     target_lang: Optional[str] = None,
+    deleted_event_indices: Optional[set[int]] = None,
     **kwargs
 ) -> str:
     """Export ASS subtitle entries using reconstruct_subtitle with font remapping and scaling."""
+    if deleted_event_indices is not None:
+        from utils.ass_parser import reconstruct_ass
+        return reconstruct_ass(
+            entries,
+            original_content=original_content,
+            font_scale=font_scale,
+            target_lang_code=target_lang,
+            deleted_event_indices=deleted_event_indices,
+        )
     from utils.subtitle_io import reconstruct_subtitle
     return reconstruct_subtitle(
         entries,
@@ -544,9 +559,18 @@ def reconstruct_cleaned_srt(
         # New rows (cleaned_data is the caller's live row list, often the editor data, and export-only balancing
         # must not leak back into it), with the text of the language asked for (not always the primary one).
         rows = _rows_from_cleaned()
+        if fmt in ("ass", "ssa"):
+            from utils.ass_parser import unify_layer_duplicates
+            unify_layer_duplicates(rows)
         _autobalance_for_export(rows, fmt)
         if fmt in ("ass", "ssa"):
-            return export_ass(rows, font_scale=font_scale, target_lang=target_lang_code)
+            deleted_ass_events = {int(i) for i in (metadata.get("deleted_ass_event_indexes") or [])}
+            return export_ass(
+                rows,
+                font_scale=font_scale,
+                target_lang=target_lang_code,
+                deleted_event_indices=deleted_ass_events or None,
+            )
         return reconstruct_subtitle(rows, fmt=fmt, font_scale=font_scale, target_lang_code=target_lang_code)
 
     parsed_raw = parse_subtitle(raw_content, fmt=fmt)
@@ -557,17 +581,27 @@ def reconstruct_cleaned_srt(
     # row maps back to original.ass via its own _ass["index"].
     if not clean_to_orig_str or (fmt in ("ass", "ssa") and len(clean_to_orig_str) != len(cleaned_data)):
         deleted_orig = {int(i) for i in metadata.get("deleted_orig_indexes") or []}
+        deleted_ass_events = {int(i) for i in (metadata.get("deleted_ass_event_indexes") or [])}
         rows = _rows_from_cleaned()
         if deleted_orig and fmt in ("ass", "ssa"):
             deleted_ass_idx = {
                 (parsed_raw[i].get("_ass") or {}).get("index")
                 for i in deleted_orig
                 if 0 <= i < len(parsed_raw) and isinstance(parsed_raw[i].get("_ass"), dict)
-            } | deleted_orig
+            }
             rows = [r for r in rows if (r.get("_ass") or {}).get("index") not in deleted_ass_idx]
+        if fmt in ("ass", "ssa"):
+            from utils.ass_parser import unify_layer_duplicates
+            unify_layer_duplicates(rows)
         _autobalance_for_export(rows, fmt)
         if fmt in ("ass", "ssa"):
-            return export_ass(rows, original_content=raw_content, font_scale=font_scale, target_lang=target_lang_code)
+            return export_ass(
+                rows,
+                original_content=raw_content,
+                font_scale=font_scale,
+                target_lang=target_lang_code,
+                deleted_event_indices=deleted_ass_events or None,
+            )
         return reconstruct_subtitle(rows, fmt=fmt, original_content=raw_content, font_scale=font_scale, target_lang_code=target_lang_code)
 
     clean_to_orig = {int(k): normalize_orig_indexes(v) for k, v in clean_to_orig_str.items()}
@@ -654,7 +688,14 @@ def reconstruct_cleaned_srt(
     _autobalance_for_export(kept_entries, fmt)
 
     if fmt in ("ass", "ssa"):
-        return export_ass(kept_entries, original_content=raw_content, font_scale=font_scale, target_lang=target_lang_code)
+        deleted_ass_events = {int(i) for i in (metadata.get("deleted_ass_event_indexes") or [])}
+        return export_ass(
+            kept_entries,
+            original_content=raw_content,
+            font_scale=font_scale,
+            target_lang=target_lang_code,
+            deleted_event_indices=deleted_ass_events or None,
+        )
 
     return reconstruct_subtitle(kept_entries, fmt=fmt, original_content=raw_content, font_scale=font_scale, target_lang_code=target_lang_code)
 

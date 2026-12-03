@@ -29,7 +29,7 @@ import os
 import shutil
 import subprocess
 import sys
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
 
@@ -58,6 +58,14 @@ EXTRACT_TIMEOUT_SECONDS = 3600
 
 # Language tag values that mean "nobody said" — extremely common in fansub muxes.
 _UNKNOWN_LANGS = {"", "und", "unknown", "none", "zxx"}
+
+
+class ProbeFailed(Exception):
+    """ffprobe ran but did not answer (timeout, non-zero exit, could not start).
+
+    Raised by ``probe_subtitle_tracks(..., raise_on_failure=True)`` so a caller can tell
+    "the probe failed" (retry later) from "the file has no subtitle tracks".
+    """
 
 
 class FfmpegUnavailable(Exception):
@@ -238,22 +246,30 @@ def parse_probe_output(raw: str) -> List[SubtitleTrack]:
 _PROBE_STAT_CACHE: Dict[str, Tuple[float, int, List[SubtitleTrack]]] = {}
 
 
+def _copy_tracks(tracks: Sequence[SubtitleTrack]) -> List[SubtitleTrack]:
+    """Fresh copies, so a caller (``select_track`` sets ``penalized``) never mutates the cache."""
+    return [replace(t, penalty_reasons=list(t.penalty_reasons)) for t in tracks]
+
+
 def probe_subtitle_tracks(media_path: str, tools: Optional[EmbeddedTools] = None,
                           config: Optional[Dict] = None,
-                          force_refresh: bool = False) -> List[SubtitleTrack]:
+                          force_refresh: bool = False,
+                          raise_on_failure: bool = False) -> List[SubtitleTrack]:
     """List the subtitle streams in ``media_path``.
 
     Reads container headers only, so this is cheap even over a network share.
-    Caches results against file mtime and size for instant repeated lookups.
-    Returns [] (never raises) when ffmpeg is missing, the file is unreadable, or
-    ffprobe fails — an unprobeable file is simply one with no candidates.
+    Caches successful results against file mtime and size for instant repeated
+    lookups (each call gets its own copies). Returns [] when ffmpeg is missing, the
+    file is unreadable, or ffprobe fails — an unprobeable file is simply one with no
+    candidates — unless ``raise_on_failure``, which raises ``ProbeFailed`` for a
+    timeout, a non-zero exit or an ffprobe that could not start. A failure is never cached.
     """
     if not force_refresh:
         try:
             st = os.stat(media_path)
             cached = _PROBE_STAT_CACHE.get(media_path)
             if cached and cached[0] == st.st_mtime and cached[1] == st.st_size:
-                return cached[2]
+                return _copy_tracks(cached[2])
         except Exception:
             pass
 
@@ -280,19 +296,25 @@ def probe_subtitle_tracks(media_path: str, tools: Optional[EmbeddedTools] = None
         )
     except subprocess.TimeoutExpired:
         logger.warning(f"ffprobe timed out for {media_path}")
+        if raise_on_failure:
+            raise ProbeFailed(f"ffprobe timed out after {PROBE_TIMEOUT_SECONDS}s")
         return []
     except OSError as e:
         logger.warning(f"ffprobe could not run for {media_path}: {e}")
+        if raise_on_failure:
+            raise ProbeFailed(f"ffprobe could not run: {e}") from e
         return []
 
     if result.returncode != 0:
         logger.debug(f"ffprobe exited {result.returncode} for {media_path}: {result.stderr!r}")
+        if raise_on_failure:
+            raise ProbeFailed(f"ffprobe exited {result.returncode}: {(result.stderr or '').strip()[:200]}")
         return []
 
     tracks = parse_probe_output(result.stdout)
     try:
         st = os.stat(media_path)
-        _PROBE_STAT_CACHE[media_path] = (st.st_mtime, st.st_size, tracks)
+        _PROBE_STAT_CACHE[media_path] = (st.st_mtime, st.st_size, _copy_tracks(tracks))
     except Exception:
         pass
     return tracks
@@ -602,11 +624,11 @@ def write_sidecar(path: Path, content: str) -> None:
             try:
                 os.replace(tmp, path)
                 return
-            except (PermissionError, OSError) as replace_err:
+            except OSError:
                 if attempt == len(delays) - 1:
-                    # Final fallback: direct write, or re-raise if locked
-                    path.write_text(content, encoding="utf-8-sig")
-                    return
+                    # No direct-write fallback: a half-written target is worse than none.
+                    # The temp file is removed below; the caller retries.
+                    raise
                 time.sleep(delays[attempt])
     finally:
         if tmp.exists():

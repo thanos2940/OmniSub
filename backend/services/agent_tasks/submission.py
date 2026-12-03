@@ -359,7 +359,7 @@ class SubmissionMixin:
         ep_meta = storage.load_episode_metadata(project_name, episode_name) or {}
         ep_meta.update(translated=True, translation_status="completed", last_translated_at=_now(),
                        translation_source="agent", agent_task_id=task_id)
-        remaining = aw.build_units(cues, target_code, is_primary, full=False)[1]
+        remaining = aw.build_units(cues, target_code, is_primary, full=False, project_meta=proj_meta)[1]
         ep_meta["translation_gaps"] = {"dialogue": remaining["dialogue_units"], "signs": remaining["sign_units"],
                                        "total_lines": remaining["distinct_units"], "checked_at": _now()}
         storage.save_episode_metadata(project_name, episode_name, ep_meta)

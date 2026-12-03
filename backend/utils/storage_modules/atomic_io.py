@@ -7,8 +7,9 @@ import logging
 import os
 import tempfile
 import threading
+import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable, Optional
 
 import utils.paths as paths
 
@@ -99,18 +100,28 @@ def get_episode_lock(project_name: str, episode_name: str) -> threading.RLock:
         return _episode_locks[key]
 
 
-def write_json_atomic(path: Path, data: Any) -> None:
-    """Write JSON data atomically to a file using tempfile + os.replace."""
+def _atomic_write_file(
+    path: Path,
+    write_fn: Callable[[Any], None],
+    encoding: str = "utf-8",
+    newline: Optional[str] = None,
+) -> None:
+    """Internal helper to atomically write data to a file using tempfile + os.replace."""
     path = Path(path)
     parent = path.parent
     parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_path_str = tempfile.mkstemp(dir=str(parent), prefix=path.name + ".tmp", text=True)
+    fd, tmp_path_str = tempfile.mkstemp(dir=str(parent), prefix=path.name + ".tmp")
     try:
-        with os.fdopen(fd, 'w', encoding='utf-8') as f:
-            if isinstance(data, dict) and len(data.get("data", [])) > 2000:
-                json.dump(data, f, ensure_ascii=False, separators=(',', ':'))
-            else:
-                json.dump(data, f, indent=2, ensure_ascii=False)
+        open_kwargs = {"encoding": encoding}
+        if newline is not None:
+            open_kwargs["newline"] = newline
+        with os.fdopen(fd, 'w', **open_kwargs) as f:
+            write_fn(f)
+            f.flush()
+            try:
+                os.fsync(f.fileno())
+            except OSError:
+                pass
         for attempt in range(20):
             try:
                 os.replace(tmp_path_str, path)
@@ -118,7 +129,6 @@ def write_json_atomic(path: Path, data: Any) -> None:
             except (PermissionError, OSError) as pe:
                 if attempt == 19:
                     raise pe
-                import time
                 time.sleep(0.005 * (1.3 ** attempt))
     except Exception:
         if os.path.exists(tmp_path_str):
@@ -127,3 +137,21 @@ def write_json_atomic(path: Path, data: Any) -> None:
             except Exception:
                 pass
         raise
+
+
+def write_json_atomic(path: Path, data: Any) -> None:
+    """Write JSON data atomically to a file using tempfile + os.replace."""
+    def _write(f):
+        if (isinstance(data, dict) and len(data.get("data", [])) > 50) or (
+            isinstance(data, list) and len(data) > 50
+        ):
+            json.dump(data, f, ensure_ascii=False, separators=(',', ':'))
+        else:
+            json.dump(data, f, indent=2, ensure_ascii=False)
+
+    _atomic_write_file(path, _write, encoding='utf-8')
+
+
+def write_text_atomic(path: Any, content: str, encoding: str = "utf-8") -> None:
+    """Write text content atomically to a file using tempfile + os.replace."""
+    _atomic_write_file(Path(path), lambda f: f.write(content), encoding=encoding, newline="")

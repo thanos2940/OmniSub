@@ -478,6 +478,7 @@ app.add_middleware(
     allow_credentials=bool(_cors_origins),
     allow_methods=["*"],
     allow_headers=["*"],
+    expose_headers=["ETag"],   # the editor reads it for its save-conflict check
 )
 
 _UNSAFE_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
@@ -512,10 +513,11 @@ async def refuse_cross_site_writes(request: Request, call_next):
 # "reachable", not toward "protected", so a forgotten entry here is a privacy
 # bug, not an RCE — the executable-path/settings/webhook endpoints themselves
 # are still individually hardened regardless of this gate).
-_PROTECTED_PREFIXES = ("/api/", "/projects", "/jobs", "/integrations", "/rate-limit", "/settings")
+_PROTECTED_PREFIXES = ("/api/", "/projects", "/jobs", "/integrations", "/rate-limit", "/settings", "/queue")
 _AUTH_EXEMPT_PATHS = {"/api/health", "/docs", "/openapi.json", "/redoc"}
 # /api/backup/download/<token>: a one-time link minted by the authenticated /api/backup/export-link.
-_AUTH_EXEMPT_PREFIXES = ("/api/auth/login", "/api/auth/status", "/api/webhook/", "/api/backup/download/")
+# /api/webhook/<arr> carries the webhook token; /api/webhooks/github carries GitHub's HMAC signature.
+_AUTH_EXEMPT_PREFIXES = ("/api/auth/login", "/api/auth/status", "/api/webhook/", "/api/webhooks/github", "/api/backup/download/")
 _FIRST_LOGIN_PATH = "/api/auth/credentials"   # open only while no username/password exists yet
 
 

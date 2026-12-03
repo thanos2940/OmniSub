@@ -241,37 +241,23 @@ class BatchTranslator:
 
         media_path = meta.get("arr_media_path")
         if media_path:
-            mf = Path(media_path)
-            # Format-aware delivery: preserve the source subtitle's extension and route
-            # through reconstruct_cleaned_srt so ASS keeps its styles (SRT path unchanged).
-            from utils.source_clean import reconstruct_cleaned_srt
-            from utils.language_codes import output_filename_from_original
-            orig_filename = meta.get("original_filename") or ""
-            ext = Path(orig_filename).suffix
-            if not ext:
-                _, ext_sub = storage.load_original_subtitle(project, episode)
-                ext = f".{ext_sub}" if ext_sub else ".srt"
-            out = mf.parent / output_filename_from_original(f"{mf.stem}{ext}", plan.target_code)
             try:
-                # reconstruct prefers 'translated'; for non-primary langs make sure
-                # 'translated' holds this language's text just for the write.
-                if not plan.is_primary:
-                    for r in plan.rows:
-                        r["translated"] = r.get("translations", {}).get(plan.target_code, "") or r.get("original", "")
-                out.write_text(reconstruct_cleaned_srt(project, episode, plan.rows, plan.target_code), encoding="utf-8-sig")
-                if plan.is_primary:
-                    meta["arr_has_target"] = True
-                    meta["arr_target_path"] = str(out)
-                    meta["arr_translated_from_fingerprint"] = meta.get("arr_sub_fingerprint")
-                else:
-                    targets = meta.setdefault("arr_targets", {})
-                    targets[plan.target_code] = {
-                        "has_target": True, "target_path": str(out),
-                        "translated_from_fingerprint": meta.get("arr_sub_fingerprint"),
-                    }
-                storage.save_episode_metadata(project, episode, meta)
+                from services.translation.export_formatter import auto_export_translated_subtitle
+                exported = auto_export_translated_subtitle(
+                    project, episode, plan.rows, meta, lang_code=plan.target_code
+                )
+                if exported:
+                    if plan.is_primary:
+                        meta["arr_translated_from_fingerprint"] = meta.get("arr_sub_fingerprint")
+                    else:
+                        targets = meta.setdefault("arr_targets", {})
+                        targets[plan.target_code] = {
+                            "has_target": True, "target_path": exported,
+                            "translated_from_fingerprint": meta.get("arr_sub_fingerprint"),
+                        }
+                    storage.save_episode_metadata(project, episode, meta)
             except Exception as e:
-                logger.warning(f"Batch: failed writing {out}: {e}")
+                logger.warning(f"Batch: failed writing target for {project}/{episode}: {e}")
         return stats["review_count"]
 
     # -- budget gate ---------------------------------------------------------

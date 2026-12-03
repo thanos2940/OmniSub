@@ -62,6 +62,7 @@ from services import agent_cli, work_hold
 logger = logging.getLogger("omnisub.agent_runner")
 
 DEFAULT_API_URL = "http://127.0.0.1:2945"
+_SAVE_LOCK = threading.Lock()   # one writer of the runner state file at a time (see AgentRunner._save)
 
 
 def normalize_api_url(url: Optional[str]) -> str:
@@ -204,6 +205,14 @@ class RunnerConfig(dict):
         initial.update(kwargs)
         cleaned = clean_config(initial)
         engine = cleaned.get("engine") or DEFAULT_CONFIG["engine"]
+        if engine != DEFAULT_CONFIG["engine"]:
+            # The default model names are Antigravity's (they carry its effort suffix). Another CLI does
+            # not know them, so a config that merely inherited them uses that CLI's own default model
+            # ("") and no fallback. A name somebody chose is kept.
+            if cleaned.get("model") == DEFAULT_CONFIG["model"]:
+                cleaned["model"] = ""
+            if cleaned.get("fallback_models") == DEFAULT_CONFIG["fallback_models"]:
+                cleaned["fallback_models"] = []
         if cleaned.get("model"):
             cleaned["model"] = current_model_name(cleaned["model"], engine)
         if cleaned.get("fallback_models"):
@@ -336,17 +345,30 @@ class AgentRunner(ModelsMixin, ClaimsMixin, EpisodeMixin, ReviewMixin, RequestsM
             return {}
 
     def _save(self) -> None:
-        with self.lock:
-            state = {"enabled": self.enabled, "config": self.config, "pauses": self.pauses, "status": self.status,
-                     "message": self.message, "updated_at": _now_iso()}
-        try:
-            path = self._state_file()
-            path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = path.with_suffix(".tmp")
-            tmp.write_text(json.dumps(state, indent=1, ensure_ascii=False), encoding="utf-8")
-            tmp.replace(path)
-        except OSError as e:
-            logger.warning(f"Could not save the runner state: {e}")
+        # Lanes save at the same time. One save at a time (_SAVE_LOCK): on Windows two os.replace calls
+        # onto the same file fail with "access denied", and the save that lost could be the newest
+        # state. The snapshot is taken inside that lock, so saves reach the disk in order, and it is
+        # serialised under self.lock (another thread changing config or pauses mid-dump raises). The
+        # disk write itself stays outside self.lock.
+        with _SAVE_LOCK:
+            with self.lock:
+                payload = json.dumps({"enabled": self.enabled, "config": self.config, "pauses": self.pauses,
+                                      "status": self.status, "message": self.message, "updated_at": _now_iso()},
+                                     indent=1, ensure_ascii=False)
+            tmp = None
+            try:
+                path = self._state_file()
+                path.parent.mkdir(parents=True, exist_ok=True)
+                tmp = path.with_suffix(".tmp")
+                tmp.write_text(payload, encoding="utf-8")
+                tmp.replace(path)
+            except OSError as e:
+                logger.warning(f"Could not save the runner state: {e}")
+                if tmp is not None:
+                    try:
+                        tmp.unlink()
+                    except OSError:
+                        pass
 
     def log(self, text: str, level: str = "info") -> None:
         stamp = datetime.now()

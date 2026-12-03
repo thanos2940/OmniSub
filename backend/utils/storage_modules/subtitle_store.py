@@ -41,8 +41,8 @@ def save_original_subtitle(project_name: str, episode_name: str, content: str, f
         from utils.subtitle_io import detect_format
         ext = detect_format(content=content)
 
-    with open(ep_dir / f"original.{ext}", 'w', encoding='utf-8') as f:
-        f.write(content)
+    from utils.storage_modules.atomic_io import write_text_atomic
+    write_text_atomic(ep_dir / f"original.{ext}", content, encoding='utf-8')
 
     # Clean up other extensions
     for possible_ext in ["srt", "ass", "ssa"]:

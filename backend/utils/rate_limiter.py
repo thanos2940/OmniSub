@@ -441,7 +441,8 @@ class PerModelRateLimiter:
 
     def _write_state_to_disk(self, payload: str):
         try:
-            self.STATE_FILE.write_text(payload, encoding='utf-8')
+            from utils.storage_modules.atomic_io import write_text_atomic
+            write_text_atomic(self.STATE_FILE, payload)
         except Exception as e:
             logger.error(f"Failed to save rate limiter state: {e}")
 

@@ -137,9 +137,9 @@ def test_queue_claim_order(temp_queue):
 
     expected_order = [
         ("RunNow_Ep", PRIORITY_RUN_NOW),
+        ("Manual_Ep", PRIORITY_MANUAL),
         ("High_Ep", PRIORITY_HIGH),
         ("Webhook_Ep", PRIORITY_WEBHOOK),
-        ("Manual_Ep", PRIORITY_MANUAL),
         ("Sync_Ep", PRIORITY_SYNC),
         ("Backlog_Ep", PRIORITY_BACKLOG),
         ("Low_Ep", PRIORITY_LOW),
@@ -156,24 +156,24 @@ def test_dynamic_reordering_and_cancellation(temp_queue):
     id_a_run = q.enqueue("ShowA", "Ep_Run", priority=PRIORITY_RUN_NOW)
     id_b = q.enqueue("ShowB", "Ep1", priority=PRIORITY_MANUAL)
 
-    # 1. Update ShowA to high priority -> Ep1 and Ep2 become -1, Ep_Run stays 10
+    # 1. Update ShowA to high priority -> Ep2 becomes -1, Ep1 (manual) and Ep_Run stay explicit
     res_high = q.update_project_priority("ShowA", "high")
-    assert res_high["updated"] == 2
-    assert q.get_item(id_a1)["priority"] == -1
+    assert res_high["updated"] == 1
+    assert q.get_item(id_a1)["priority"] == PRIORITY_MANUAL
     assert q.get_item(id_a2)["priority"] == -1
     assert q.get_item(id_a_run)["priority"] == 10
     assert q.get_item(id_b)["priority"] == PRIORITY_MANUAL
 
-    # 2. Update ShowA to low priority -> Ep1 and Ep2 become 5
+    # 2. Update ShowA to low priority -> Ep2 becomes 5, Ep1 stays explicit
     res_low = q.update_project_priority("ShowA", "low")
-    assert res_low["updated"] == 2
-    assert q.get_item(id_a1)["priority"] == 5
+    assert res_low["updated"] == 1
+    assert q.get_item(id_a1)["priority"] == PRIORITY_MANUAL
     assert q.get_item(id_a2)["priority"] == 5
 
-    # 3. Update ShowA to normal priority -> Ep1 and Ep2 reset to 2 (SYNC)
+    # 3. Update ShowA to normal priority -> Ep2 resets to base_priority (3 BACKLOG), Ep1 stays explicit
     res_normal = q.update_project_priority("ShowA", "normal")
-    assert res_normal["updated"] == 2
-    assert q.get_item(id_a1)["priority"] == 2
+    assert res_normal["updated"] == 1
+    assert q.get_item(id_a1)["priority"] == PRIORITY_MANUAL
     assert q.get_item(id_a2)["priority"] == 2
 
     # 4. Update ShowA to ignored -> all pending items for ShowA cancelled

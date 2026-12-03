@@ -129,6 +129,30 @@ def list_episodes_with_metadata(project_name: str) -> List[Dict]:
 
 
 
+def _compact_ass_cues(data: List[Dict]) -> List[Dict]:
+    """Strip legacy drawing/karaoke bloat from ASS cues and renumber ids."""
+    if not isinstance(data, list):
+        return data
+
+    def _is_bloat(r: Dict) -> bool:
+        ass = r.get("_ass")
+        if not isinstance(ass, dict):
+            return False
+        return not ass.get("translatable", True) and (ass.get("kind") or ass.get("reason")) in ("drawing", "karaoke", "empty")
+
+    bloat_rows = [r for r in data if _is_bloat(r)]
+    has_drawing = any(
+        (r.get("_ass") or {}).get("kind") == "drawing" or (r.get("_ass") or {}).get("reason") == "drawing"
+        for r in bloat_rows
+    )
+    if has_drawing or len(bloat_rows) >= 2:
+        compacted = [r for r in data if not _is_bloat(r)]
+        for i, r in enumerate(compacted, start=1):
+            r["id"] = str(i)
+        return compacted
+    return data
+
+
 def save_episode(
     project_name: str,
     episode_name: str,
@@ -144,12 +168,22 @@ def save_episode(
     )
     invalidate_arr_library_cache()
     _invalidate_episodes_list_cache(project_name)
-    review_count = sum(1 for l in data if l.get("needs_review")) if data else 0
-    auto_repaired_count = sum(1 for l in data if l.get("auto_repaired") or l.get("repaired")) if data else 0
     lock = get_episode_lock(project_name, episode_name)
     with lock:
         ep_dir = _safe_episode_dir(project_name, episode_name)
         ep_dir.mkdir(parents=True, exist_ok=True)
+
+        has_ass_orig = (ep_dir / "original.ass").exists() or (ep_dir / "original.ssa").exists()
+        if has_ass_orig and isinstance(data, list):
+            compacted = _compact_ass_cues(data)
+            if len(compacted) != len(data):
+                data = compacted
+                if metadata is not None:
+                    metadata["line_count"] = len(data)
+                    metadata.pop("clean_to_orig_map", None)
+
+        review_count = sum(1 for l in data if l.get("needs_review")) if data else 0
+        auto_repaired_count = sum(1 for l in data if l.get("auto_repaired") or l.get("repaired")) if data else 0
 
         write_json_atomic(ep_dir / "data.json", {"data": data})
 
@@ -158,6 +192,12 @@ def save_episode(
             if "auto_repaired_count" not in metadata or auto_repaired_count > 0:
                 metadata["auto_repaired_count"] = max(metadata.get("auto_repaired_count", 0), auto_repaired_count)
             write_json_atomic(ep_dir / "metadata.json", metadata)
+    invalidate_arr_library_cache()  # again after the write (see save_episode)
+    _invalidate_episodes_list_cache(project_name)
+    # Again after the write: a reader between the first invalidation and the write
+    # would otherwise have re-cached the old metadata.
+    invalidate_arr_library_cache()
+    _invalidate_episodes_list_cache(project_name)
 
     # Index first, THEN recompute stats — so the indexed COUNT in
     # update_project_stats_on_change reflects this episode's new state.
@@ -193,6 +233,8 @@ def save_episode_metadata(
         ep_dir = _safe_episode_dir(project_name, episode_name)
         ep_dir.mkdir(parents=True, exist_ok=True)
         write_json_atomic(ep_dir / "metadata.json", metadata)
+    invalidate_arr_library_cache()  # again after the write (see save_episode)
+    _invalidate_episodes_list_cache(project_name)
 
     _index_episode(project_name, episode_name, metadata)  # index first, then count
     if update_stats:
@@ -259,35 +301,6 @@ def load_episode(project_name: str, episode_name: str) -> Optional[Dict]:
             result = {"data": result}
             write_json_atomic(data_file, result)
 
-        # Lazy compaction on load (D-02): strip legacy drawing/karaoke bloat if original ASS exists
-        has_ass_orig = (ep_dir / "original.ass").exists() or (ep_dir / "original.ssa").exists()
-        if has_ass_orig and isinstance(result.get("data"), list):
-            def _is_bloat(r: Dict) -> bool:
-                ass = r.get("_ass")
-                if not isinstance(ass, dict):
-                    return False
-                if not ass.get("translatable", True) and (ass.get("kind") or ass.get("reason")) in ("drawing", "karaoke", "empty"):
-                    return True
-                return False
-
-            bloat_rows = [r for r in result["data"] if _is_bloat(r)]
-            has_drawing = any((r.get("_ass") or {}).get("kind") == "drawing" or (r.get("_ass") or {}).get("reason") == "drawing" for r in bloat_rows)
-            if has_drawing or len(bloat_rows) >= 2:
-                result["data"] = [r for r in result["data"] if not _is_bloat(r)]
-                for i, r in enumerate(result["data"], start=1):
-                    r["id"] = str(i)
-                write_json_atomic(data_file, {"data": result["data"]})
-                meta_file = ep_dir / "metadata.json"
-                if meta_file.exists():
-                    try:
-                        with open(meta_file, 'r', encoding='utf-8') as mf:
-                            mdata = json.load(mf)
-                        mdata["line_count"] = len(result["data"])
-                        mdata.pop("clean_to_orig_map", None)
-                        write_json_atomic(meta_file, mdata)
-                    except Exception as e:
-                        logger.warning(f"Failed to update metadata line_count on lazy compaction: {e}")
-
         proj_meta = load_project_metadata(project_name)
         primary_lang = proj_meta.get("target_language", "Greek") if proj_meta else "Greek"
         primary_code = to_code(primary_lang)
@@ -343,11 +356,16 @@ def delete_episode(project_name: str, episode_name: str) -> bool:
         invalidate_arr_library_cache,
         update_project_stats_on_change,
     )
+    ep_dir = _safe_episode_dir(project_name, episode_name)
+    # The episode lock (an RLock, so a caller already holding it does not deadlock) keeps
+    # the removal from interleaving with a save/load of the same episode.
+    with get_episode_lock(project_name, episode_name):
+        existed = ep_dir.exists()
+        if existed:
+            shutil.rmtree(ep_dir)
     invalidate_arr_library_cache()
     _invalidate_episodes_list_cache(project_name)
-    ep_dir = _safe_episode_dir(project_name, episode_name)
-    if ep_dir.exists():
-        shutil.rmtree(ep_dir)
+    if existed:
         update_project_stats_on_change(project_name)
         try:
             from utils import metadata_index

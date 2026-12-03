@@ -19,8 +19,8 @@ from typing import Dict, List, Tuple
 _OBLIQUE_GREEK_MARKERS = {
     # Masculine oblique
     "τον", "του", "στον", "στου", "εναν", "ενος",
-    # Feminine genitive
-    "τησ", "στησ", "μιασ",
+    # Feminine oblique
+    "τη", "την", "τησ", "στη", "στην", "στησ", "μιασ",
     # Plural oblique
     "των", "τουσ", "τισ", "στων", "στουσ", "στισ",
 }
@@ -66,8 +66,7 @@ def _is_destructive_in_greek(trans_line: str, match_start: int, lemma: str) -> b
     if len(words_before) >= 2:
         second_last = words_before[-2]
         if second_last in _GOVERNING_PREPOSITIONS and last_word in ("τον", "του", "τη", "την", "τησ", "το", "τα", "τουσ", "τισ", "των"):
-            if last_word in _OBLIQUE_GREEK_MARKERS:
-                return True
+            return True
 
     return False
 

@@ -186,7 +186,7 @@ def test_compact_vs_full_export(sample_data_dir: Path, tmp_path: Path):
 def test_online_sqlite_backup_consistency_and_sha256(sample_data_dir: Path, tmp_path: Path):
     """Verify SQLite backup is WAL-safe, consistent, and passes inspect checksum verification."""
     bundle_zip = tmp_path / "backup.zip"
-    create_migration_bundle(output_path=bundle_zip, mode="compact", data_dir=sample_data_dir)
+    create_migration_bundle(output_path=bundle_zip, mode="compact", data_dir=sample_data_dir, include_tm=True)
 
     # inspect_migration_bundle must verify all sha256 checksums successfully
     inspection = inspect_migration_bundle(bundle_zip)
@@ -212,7 +212,7 @@ def test_online_sqlite_backup_consistency_and_sha256(sample_data_dir: Path, tmp_
 def test_corrupt_zip_and_bad_checksum_rejection(sample_data_dir: Path, tmp_path: Path):
     """Verify corrupt bundle or bad checksum is rejected without modifying target directory."""
     bundle_zip = tmp_path / "tampered.zip"
-    create_migration_bundle(output_path=bundle_zip, mode="compact", data_dir=sample_data_dir)
+    create_migration_bundle(output_path=bundle_zip, mode="compact", data_dir=sample_data_dir, include_tm=True)
 
     # 1. Tamper with manifest by putting a bogus checksum
     with zipfile.ZipFile(bundle_zip, "r") as zf:
@@ -286,7 +286,7 @@ def test_normalize_path_for_local_server():
 def test_import_remap_unc_to_local_all_locations(sample_data_dir: Path, tmp_path: Path):
     """Verify import restores data, creates pre-import backups, and remaps all paths."""
     bundle_zip = tmp_path / "bundle.zip"
-    create_migration_bundle(output_path=bundle_zip, mode="compact", data_dir=sample_data_dir)
+    create_migration_bundle(output_path=bundle_zip, mode="compact", data_dir=sample_data_dir, include_tm=True)
 
     target_dir = tmp_path / "imported_server_dir"
     target_dir.mkdir()
@@ -409,6 +409,11 @@ def test_router_backup_endpoints(sample_data_dir: Path, monkeypatch):
 
     monkeypatch.setattr(paths, "DATA_DIR", sample_data_dir)
     monkeypatch.setattr(paths, "PROJECTS_DIR", sample_data_dir / "projects")
+    # The import is refused while work is in flight; jobs other tests left in this process do not count here.
+    from services.update_service import update_service
+    monkeypatch.setattr(update_service, "has_active_jobs", lambda: False)
+    restarts = []
+    monkeypatch.setattr(update_service, "trigger_restart", lambda delay_seconds=1.0: restarts.append(delay_seconds))
 
     app = FastAPI()
     app.include_router(backup_router)
@@ -448,6 +453,7 @@ def test_router_backup_endpoints(sample_data_dir: Path, monkeypatch):
     import_data = resp.json()
     assert import_data["status"] == "success"
     assert import_data["projects_restored"] == 1
+    assert restarts == [1.5]
 
 
 def test_import_replaces_a_live_wal_database_consistently(sample_data_dir: Path, tmp_path: Path):
@@ -489,7 +495,7 @@ def test_import_replaces_a_live_wal_database_consistently(sample_data_dir: Path,
 def test_import_swaps_translation_memory_instead_of_merging(sample_data_dir: Path, tmp_path: Path):
     """Two LanceDB datasets must never be mixed: the old one is set aside whole."""
     bundle_zip = tmp_path / "bundle.zip"
-    create_migration_bundle(output_path=bundle_zip, mode="compact", data_dir=sample_data_dir)
+    create_migration_bundle(output_path=bundle_zip, mode="compact", data_dir=sample_data_dir, include_tm=True)
     target_dir = tmp_path / "server_with_tm"
     stale = target_dir / "translation_memory" / "old_show_el.lance" / "data" / "fragment.lance"
     stale.parent.mkdir(parents=True)
@@ -508,6 +514,11 @@ def test_one_time_download_link(sample_data_dir: Path, monkeypatch):
 
     monkeypatch.setattr(paths, "DATA_DIR", sample_data_dir)
     monkeypatch.setattr(paths, "PROJECTS_DIR", sample_data_dir / "projects")
+    # The import is refused while work is in flight; jobs other tests left in this process do not count here.
+    from services.update_service import update_service
+    monkeypatch.setattr(update_service, "has_active_jobs", lambda: False)
+    restarts = []
+    monkeypatch.setattr(update_service, "trigger_restart", lambda delay_seconds=1.0: restarts.append(delay_seconds))
     app = FastAPI()
     app.include_router(backup_router)
     client = TestClient(app)
@@ -563,7 +574,7 @@ def test_remapped_ownership_keys_match_lookups(sample_data_dir: Path, tmp_path: 
     from services.autopilot.ownership import norm_path
 
     bundle_zip = tmp_path / "bundle.zip"
-    create_migration_bundle(output_path=bundle_zip, mode="compact", data_dir=sample_data_dir)
+    create_migration_bundle(output_path=bundle_zip, mode="compact", data_dir=sample_data_dir, include_tm=True)
     target_dir = tmp_path / "server"
     import_migration_bundle(zip_path=bundle_zip, remap_unc_to_local=True, target_data_dir=target_dir)
 

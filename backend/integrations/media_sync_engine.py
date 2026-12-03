@@ -267,6 +267,25 @@ class MediaSyncEngine:
                 errors.append("missing or invalid 'episodeFile.path'")
             if errors:
                 return f"Invalid Sonarr payload for event '{event_type}': {'; '.join(errors)}"
+        if event_type == "Rename":
+            # The real webhook: no 'episodes' / 'episodeFile', one entry per renamed file.
+            return MediaSyncEngine._validate_rename_payload(
+                "Sonarr", payload, "series", "renamedEpisodeFiles")
+        return None
+
+    @staticmethod
+    def _validate_rename_payload(service: str, payload: Dict, parent_key: str, list_key: str) -> Optional[str]:
+        errors = []
+        parent = payload.get(parent_key)
+        if not isinstance(parent, dict) or not parent.get("title"):
+            errors.append(f"missing or invalid '{parent_key}.title'")
+        files = payload.get(list_key)
+        if not isinstance(files, list):
+            errors.append(f"missing or invalid '{list_key}' list")
+        elif any(not isinstance(f, dict) or not f.get("path") for f in files):
+            errors.append(f"every '{list_key}' entry needs a 'path'")
+        if errors:
+            return f"Invalid {service} payload for event 'Rename': {'; '.join(errors)}"
         return None
 
     @staticmethod
@@ -291,6 +310,8 @@ class MediaSyncEngine:
                 errors.append("missing or invalid 'movieFile.path'")
             if errors:
                 return f"Invalid Radarr payload for event '{event_type}': {'; '.join(errors)}"
+        if event_type == "Rename":
+            return MediaSyncEngine._validate_rename_payload("Radarr", payload, "movie", "renamedMovieFiles")
         return None
 
     def _mark_queue_item_completed(self, project_name: str, episode_name: str) -> None:
@@ -353,46 +374,30 @@ class MediaSyncEngine:
             return False
 
         try:
-            from utils.source_clean import reconstruct_cleaned_srt
-            from integrations import embedded_subs
+            from services.translation.export_formatter import auto_export_translated_subtitle
 
-            translated_content = reconstruct_cleaned_srt(
-                project_name, episode_name, ep_data["data"], target_code
+            existing_meta["arr_media_path"] = media_path
+            exported_path = auto_export_translated_subtitle(
+                project_name, episode_name, ep_data["data"], existing_meta, lang_code=target_code
             )
-            if not translated_content or not translated_content.strip():
+            if not exported_path:
                 return False
-
-            media_file = Path(media_path)
-            orig_filename = existing_meta.get("original_filename") or ""
-            ext = Path(orig_filename).suffix if orig_filename else ""
-            if not ext:
-                _, ext_sub = storage.load_original_subtitle(project_name, episode_name)
-                ext = f".{ext_sub}" if ext_sub else ".srt"
-
-            target_filename = output_filename_from_original(f"{media_file.stem}{ext}", target_code)
-            new_target_path = media_file.parent / target_filename
-
-            if not new_target_path.parent.exists():
-                logger.warning(f"Cannot re-export translation: parent dir does not exist {new_target_path.parent}")
-                return False
-
-            embedded_subs.write_sidecar(new_target_path, translated_content)
 
             # Update scan result so downstream callers know target sub is present on disk
             scan.has_target_sub = True
-            scan.target_sub_path = str(new_target_path)
+            scan.target_sub_path = exported_path
 
             # Update metadata
             existing_meta["arr_media_path"] = media_path
             existing_meta["arr_has_target"] = True
-            existing_meta["arr_target_path"] = str(new_target_path)
+            existing_meta["arr_target_path"] = exported_path
             existing_meta["translated"] = True
             existing_meta["translation_status"] = "completed"
             storage.save_episode_metadata(project_name, episode_name, existing_meta, update_stats=False)
 
             logger.info(
                 f"Sync/Webhook: Reused existing translation for {project_name}/{episode_name} upon "
-                f"media release upgrade/rename; re-exported to {new_target_path}"
+                f"media release upgrade/rename; re-exported to {exported_path}"
             )
             return True
         except Exception as e:
@@ -1191,6 +1196,18 @@ class MediaSyncEngine:
                     logger.warning(f"Sync: skipping removal of {project_name}/{ep_name} due to directory access error: {e}")
                     continue
 
+            # Work in flight (a waiting/running queue row or an agent claim) would recreate a
+            # bare folder on its next save; leave the episode for the next sync.
+            try:
+                from utils.translation_queue import TranslationQueue
+                busy = TranslationQueue().has_active_row(project_name, ep_name)
+            except Exception as e:
+                logger.warning(f"Sync: skipping removal of {project_name}/{ep_name}: could not check the queue: {e}")
+                continue
+            if busy:
+                logger.info(f"Sync: not pruning {project_name}/{ep_name} yet — it has queued or running work.")
+                continue
+
             # INT-P0-01: Under NO circumstances delete target subtitles (.el.srt / .el.ass) during sync pruning!
             # Translated subtitles represent expensive LLM work and user edits.
             # Only unregister the missing episode from project storage.
@@ -1642,7 +1659,7 @@ class MediaSyncEngine:
         # Persist stats
         meta = await loop.run_in_executor(None, storage.load_project_metadata, project_name)
         if meta:
-            meta["arr_total_episodes"] = 1 if scan.has_source_sub else 0
+            meta["arr_total_episodes"] = 1 if raw_media_path else 0
             meta["arr_translated_episodes"] = 1 if has_target else 0
             await loop.run_in_executor(None, storage.save_project_metadata, project_name, meta)
 
@@ -1701,8 +1718,13 @@ class MediaSyncEngine:
 
         if self._wants_embedded_probe(scan, prefer_ass):
             from utils.translation_queue import PRIORITY_WEBHOOK
-            new_meta = self._new_project_metadata(series_title, "series")
-            new_meta["series_type"] = proj_meta.get("series_type", "standard")
+            new_meta = {
+                **self._new_project_metadata(series_title, "series"),
+                "arr_sonarr_id": series.get("id"),
+                "arr_path": series.get("path", ""),
+                "series_type": proj_meta.get("series_type", "standard"),
+                **work_facts(series),
+            }
             queued = await self._run_embedded_probes(
                 project_name,
                 [{
@@ -1798,6 +1820,12 @@ class MediaSyncEngine:
 
         if self._wants_embedded_probe(scan, prefer_ass):
             from utils.translation_queue import PRIORITY_WEBHOOK
+            new_movie_meta = {
+                **self._new_project_metadata(movie_title, "movie"),
+                "arr_radarr_id": radarr_id,
+                "arr_path": movie.get("path", ""),
+                **work_facts(movie),
+            }
             queued = await self._run_embedded_probes(
                 project_name,
                 [{
@@ -1807,7 +1835,7 @@ class MediaSyncEngine:
                 }],
                 PRIORITY_WEBHOOK,
                 SyncResult(),
-                project_metadata=self._new_project_metadata(movie_title, "movie"),
+                project_metadata=new_movie_meta,
             )
             if queued and not scan.has_source_sub:
                 logger.info(f"Radarr webhook: queued embedded extraction for {raw_media_path}")
@@ -1861,7 +1889,7 @@ class MediaSyncEngine:
         loop = asyncio.get_running_loop()
         existing_projects = await loop.run_in_executor(None, storage.list_projects)
         if project_name not in existing_projects:
-            await loop.run_in_executor(None, storage.create_project, project_name, {
+            init_meta = {
                 "show_name": series_title,
                 "target_language": self.target_language,
                 "type": media_type,
@@ -1869,7 +1897,14 @@ class MediaSyncEngine:
                 "arr_media_type": media_type,
                 "arr_disabled": False,
                 "arr_last_sync": datetime.now().isoformat(),
-            })
+            }
+            if ep_meta.get("arr_sonarr_series_id") is not None:
+                init_meta["arr_sonarr_id"] = ep_meta["arr_sonarr_series_id"]
+            if ep_meta.get("arr_radarr_id") is not None:
+                init_meta["arr_radarr_id"] = ep_meta["arr_radarr_id"]
+            if media_path:
+                init_meta["arr_path"] = str(Path(media_path).parent)
+            await loop.run_in_executor(None, storage.create_project, project_name, init_meta)
             result.new_projects += 1
 
         fingerprint = await loop.run_in_executor(None, self._fingerprint, scan.source_sub_path)
@@ -1911,7 +1946,26 @@ class MediaSyncEngine:
         if not srt_content:
             result.warnings.append(f"Cannot read: {scan.source_sub_path}")
             return
-            
+
+        alass_synced = False
+        if (
+            not scan.has_target_sub
+            and media_path
+            and Path(scan.source_sub_path).suffix.lower() == ".srt"
+        ):
+            gc = await loop.run_in_executor(None, storage.load_global_config)
+            if isinstance(gc, dict) and gc.get("alass_auto_sync", False):
+                from services.subtitle_timing import sync_srt_to_media_audio
+                srt_content, alass_synced = await loop.run_in_executor(
+                    None,
+                    lambda: sync_srt_to_media_audio(
+                        media_path,
+                        srt_content,
+                        alass_path=gc.get("alass_path"),
+                        ffmpeg_path=gc.get("ffmpeg_path"),
+                    ),
+                )
+
         target_srt_content = None
         if scan.has_target_sub and scan.target_sub_path:
             target_srt_content = await loop.run_in_executor(None, self._read_file, scan.target_sub_path)
@@ -1931,6 +1985,7 @@ class MediaSyncEngine:
                     "arr_media_path": media_path,
                     "arr_has_target": scan.has_target_sub,
                     "arr_translated_from_fingerprint": existing_meta.get("arr_translated_from_fingerprint") if existing_meta else None,
+                    "alass_synced": alass_synced,
                     **ep_meta,
                 },
             )
@@ -2154,7 +2209,14 @@ class MediaSyncEngine:
         Returns True when a job was queued.
         """
         from integrations import embedded_subs
-        from utils import media_probe_cache
+        from utils import media_probe_cache, storage
+
+        existing_proj_meta = storage.load_project_metadata(project_name)
+        if existing_proj_meta and (
+            existing_proj_meta.get("arr_disabled")
+            or storage.resolve_project_priority(existing_proj_meta) == "ignored"
+        ):
+            return False
 
         tools = self._get_embedded_tools()
         if not tools:
@@ -2182,6 +2244,9 @@ class MediaSyncEngine:
                     f"track(s) found in the media file — these need OCR and cannot be extracted."
                 )
             return False
+
+        if not existing_proj_meta and project_metadata:
+            storage.create_project(project_name, project_metadata)
 
         from services.queue_service import enqueue_extraction
         enqueue_extraction(

@@ -3,6 +3,7 @@ import { useLocation, useSearchParams } from 'react-router-dom';
 import { Captions, Languages, Loader2, Lock, Plane, Plug, SlidersHorizontal } from 'lucide-react';
 import { api } from '../api';
 import { useToast } from '../context/ToastContext';
+import { useDialogs } from '../context/DialogContext';
 import { Button, Page, PageHeader } from './ui';
 import { cx, errorText } from './settings/parts';
 import TranslationSection from './settings/TranslationSection';
@@ -68,6 +69,7 @@ const normalizeLoaded = (data) => ({
 
 export default function SettingsPage() {
     const toast = useToast();
+    const { confirm } = useDialogs();
     const toastRef = useRef(toast);
     toastRef.current = toast;
     const location = useLocation();
@@ -138,6 +140,20 @@ export default function SettingsPage() {
     };
 
     const save = async () => {
+        const currentEngine = settings.translation_engine || 'agent';
+        const savedEngine = saved.translation_engine || 'agent';
+        if (currentEngine !== savedEngine) {
+            const message = currentEngine === 'agent'
+                ? 'Translations will be done by the agent runner. The Gemini worker stops taking new episodes, and episodes waiting in the queue are handed to the runner.'
+                : 'Translations will be done through the Gemini API. The agent runner stops after the episode it has in hand, and episodes waiting in the queue are handed to the Gemini worker.';
+            const ok = await confirm({
+                title: 'Switch the translation engine?',
+                message,
+                confirmLabel: 'Switch and save',
+                danger: false,
+            });
+            if (!ok) return;
+        }
         setSaving(true);
         try {
             // Runner first: switching the engine to agy starts the runner with the config saved here.

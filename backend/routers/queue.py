@@ -114,9 +114,27 @@ def _queue_status(project: Optional[str]):
             if not it.get("review_count"):
                 it["review_count"] = ep_meta.get("needs_review_count", 0)
 
+    by_project = {}
+    try:
+        with queue._conn() as conn:
+            rows = conn.execute(
+                "SELECT project_name, status, COUNT(*) as cnt FROM translation_queue "
+                "WHERE kind = 'translation' AND status IN ('pending', 'queued', 'running') "
+                "GROUP BY project_name, status"
+            ).fetchall()
+        for row in rows:
+            pname = row["project_name"]
+            if pname not in by_project:
+                by_project[pname] = {"pending": 0, "running": 0}
+            st = "pending" if row["status"] in ("pending", "queued") else "running"
+            by_project[pname][st] += row["cnt"]
+    except Exception:
+        pass
+
     return {
         "items": items,
         "summary": queue.get_summary(),
+        "by_project": by_project,
         "rate_limits": per_model_rate_limiter.get_all_stats(),
         "paused": global_config.get("queue_worker_paused", False),
         "translation_engine": global_config.get("translation_engine", "agent"),
@@ -330,7 +348,15 @@ async def continue_queue_item(item_id: str, request: Optional[ContinueRequest] =
         boost = boost_priority
     from services.queue_service import continue_item
     success = continue_item(item_id, boost_priority=boost)
-    return {"status": "success" if success else "not_found", "item_id": item_id, "boost_priority": boost}
+    if not success:
+        from fastapi import HTTPException
+        item = TranslationQueue().get_item(item_id)
+        if item is None:
+            raise HTTPException(status_code=404, detail="Queue item not found")
+        if item.get("status") == "running":
+            raise HTTPException(status_code=409, detail="This item is already running")
+        raise HTTPException(status_code=409, detail=f"This item is {item.get('status')} and cannot be run again from the queue")
+    return {"status": "success", "item_id": item_id, "boost_priority": boost}
 
 
 @router.post("/api/queue/{item_id}/stop")

@@ -140,11 +140,17 @@ def test_load_episode_lazy_compaction(tmp_path, monkeypatch):
     monkeypatch.setattr(storage, "_safe_episode_dir", lambda p, e: ep_dir)
     monkeypatch.setattr(storage, "load_project_metadata", lambda p: {"target_language": "Greek"})
 
+    # Read-only load_episode must not mutate data.json on disk; save_episode compacts it.
     loaded = storage.load_episode(proj, ep)
     assert loaded is not None
-    assert len(loaded["data"]) == 2
-    assert loaded["data"][0]["original"] == "Line 1"
-    assert loaded["data"][1]["original"] == "Line 2"
+    assert len(loaded["data"]) == 4
+
+    storage.save_episode(proj, ep, loaded["data"], loaded.get("metadata"))
+    reloaded = storage.load_episode(proj, ep)
+    assert reloaded is not None
+    assert len(reloaded["data"]) == 2
+    assert reloaded["data"][0]["original"] == "Line 1"
+    assert reloaded["data"][1]["original"] == "Line 2"
 
     # Verify on-disk file was compacted
     disk_data = json.loads((ep_dir / "data.json").read_text(encoding="utf-8"))["data"]

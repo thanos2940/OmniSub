@@ -148,41 +148,55 @@ def fit_translated_sign_group(
     all_items: List[_Item],
 ) -> int:
     """Fit a group of frames belonging to the same animated/panning sign consistently.
-    All frames in the group receive the identical line wrap and fscx/fs scaling based on the
-    most constrained frame in the sequence to prevent visual jitter."""
+    All frames in the group receive the identical line wrap or proportional fscx/fs scaling
+    based on the most constrained frame (``min_ratio``) to prevent visual jitter while
+    preserving per-frame zoom/scale animations."""
     if not group:
         return 0
 
     first = group[0]
-    min_room = min(_room(it, frame_w) for it in group)
-    widest = _widest(first)
+    ratios = []
+    for it in group:
+        room = _room(it, frame_w)
+        widest = _widest(it)
+        if room <= 0:
+            return 0
+        if widest > 0:
+            ratios.append(room / widest)
 
-    if min_room <= 0 or widest <= min_room:
+    if not ratios:
+        return 0
+    min_ratio = min(ratios)
+    if min_ratio >= 1.0:
         return 0
 
     from utils.ass_parser import _plain_to_ass_text
 
     # 1. Wrap into extra lines if that stays clear of simultaneous signs.
-    limit = min_room / (first.fscx / 100.0)
+    min_room = min(_room(it, frame_w) for it in group)
+    limit = min_room / (first.fscx / 100.0) if first.fscx > 0 else min_room
     lines = wrap_words(first.text, first.fs, first.bold, limit)
-    new_text, extra = None, None
-
-    # Check collision across all frames in this sign group
     collides = any(_collides(it, all_items, len(lines), lines, frame_w) for it in group) if lines else True
-    if lines and len(lines) <= MAX_LINES and not collides:
-        new_text = "\n".join(lines)
-    else:
-        # 2. Condense horizontally, then shrink the font, on the original line structure.
-        factor = max(MIN_CONDENSE, int(100.0 * min_room / widest * first.fscx / 100.0))
-        extra = f"\\fscx{factor}"
-        still = widest * factor / first.fscx
-        if still > min_room:
-            extra += f"\\fs{max(int(first.fs * MIN_FONT_FRACTION), int(first.fs * min_room / still))}"
-        new_text = first.text
+    if lines and len(lines) <= MAX_LINES and len(lines) > first.lines and not collides:
+        wrapped_text = _plain_to_ass_text("\n".join(lines))
+        changed = 0
+        for it in group:
+            it.ev.text = it.prefix + wrapped_text + it.suffix
+            changed += 1
+        return changed
 
+    # 2. Scale each frame's fscx (and fs if needed) proportionally by min_ratio.
     changed = 0
+    plain_text = _plain_to_ass_text(first.text)
     for it in group:
-        it.ev.text = it.prefix + (("{" + extra + "}") if extra else "") + _plain_to_ass_text(new_text) + it.suffix
+        new_fscx = max(MIN_CONDENSE, int(it.fscx * min_ratio))
+        extra = f"\\fscx{new_fscx}"
+        actual_fscx_ratio = (new_fscx / it.fscx) if it.fscx > 0 else 1.0
+        if actual_fscx_ratio > min_ratio:
+            fs_ratio = min_ratio / actual_fscx_ratio
+            new_fs = max(int(it.fs * MIN_FONT_FRACTION), int(it.fs * fs_ratio))
+            extra += f"\\fs{new_fs}"
+        it.ev.text = it.prefix + "{" + extra + "}" + plain_text + it.suffix
         changed += 1
     return changed
 
@@ -221,7 +235,19 @@ def fit_sign_events(subs, raw_items: List[Tuple]) -> int:
 
     changed = 0
     for group in sign_groups.values():
-        changed += fit_translated_sign_group(group, frame_w, items)
+        group.sort(key=lambda it: (it.start, it.end))
+        run: List[_Item] = []
+        run_end = 0
+        for it in group:
+            if run and it.start - run_end > 150:
+                changed += fit_translated_sign_group(run, frame_w, items)
+                run = [it]
+                run_end = it.end
+            else:
+                run.append(it)
+                run_end = max(run_end, it.end)
+        if run:
+            changed += fit_translated_sign_group(run, frame_w, items)
     return changed
 
 

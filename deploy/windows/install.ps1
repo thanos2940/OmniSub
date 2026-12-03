@@ -169,7 +169,7 @@ if ($Mode -eq 'Tray') {
 } else {
     $pythonw = Join-Path $Venv 'Scripts\pythonw.exe'
     $exec = if (Test-Path $pythonw) { $pythonw } else { $VenvPy }
-    $argList = "backend\run_server.py $serverArgs"
+    $argList = "backend\tray_app.py --headless $serverArgs"
     $action = New-ScheduledTaskAction -Execute $exec -Argument $argList -WorkingDirectory $InstallDir
 }
 
@@ -213,6 +213,7 @@ if ($PSCmdlet.ShouldProcess($TaskName, "Register task as $User (Mode: $Mode, AtL
         Stop-ScheduledTask -TaskName 'OmbiSub' -ErrorAction SilentlyContinue
         Unregister-ScheduledTask -TaskName 'OmbiSub' -Confirm:$false
     }
+    $taskRegistered = $false
     if ($Mode -eq 'Service') {
         $plain = $Credential.GetNetworkCredential().Password
         $desc = "Omnisub 24/7 subtitle translator (starts at boot, like a service)"
@@ -228,31 +229,39 @@ if ($PSCmdlet.ShouldProcess($TaskName, "Register task as $User (Mode: $Mode, AtL
                 -Principal $principal -Description $desc | Out-Null
             Warn 'Account without a password: registered with S4U logon (no network shares from the task).'
         }
+        $taskRegistered = $true
         Ok "Task '$TaskName' registered: starts at boot as $($Credential.UserName), restarts after a crash."
     } else {
-        Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $triggers -Settings $settings `
-            -User $User -RunLevel Limited `
-            -Description "Omnisub 24/7 subtitle translator ($Mode mode)" | Out-Null
-        Ok "Task '$TaskName' registered ($Mode mode, Interactive logon)."
+        try {
+            Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $triggers -Settings $settings `
+                -User $User -RunLevel Limited `
+                -Description "Omnisub 24/7 subtitle translator ($Mode mode)" | Out-Null
+            $taskRegistered = $true
+            Ok "Task '$TaskName' registered ($Mode mode, Interactive logon)."
+        } catch {
+            Warn "Could not register scheduled task '$TaskName': $_ (falling back to Startup folder shortcut)."
+        }
     }
-    try {
-        Start-ScheduledTask -TaskName $TaskName
-        Ok 'Task started.'
-    } catch {
-        Warn "Could not start task immediately: $_"
+    if ($taskRegistered) {
+        try {
+            Start-ScheduledTask -TaskName $TaskName
+            Ok 'Task started.'
+        } catch {
+            Warn "Could not start task immediately: $_"
+        }
     }
 
-    # Secondary fallback: Windows Startup folder shortcut (not for Service: it must not start twice)
+    # Fallback: Windows Startup folder shortcut only when Register-ScheduledTask failed (never for Service)
     try {
         $startupFolder = [Environment]::GetFolderPath('Startup')
         $oldLnk = Join-Path $startupFolder "$TaskName.lnk"
         $legacyLnk = Join-Path $startupFolder 'OmbiSub.lnk'
         if ($TaskName -ne 'OmbiSub' -and (Test-Path $legacyLnk)) { Remove-Item $legacyLnk -Force }
-        if ($Mode -eq 'Service' -and (Test-Path $oldLnk)) {
+        if (($Mode -eq 'Service' -or $taskRegistered) -and (Test-Path $oldLnk)) {
             Remove-Item $oldLnk -Force
-            Ok "Removed the logon shortcut $oldLnk (Service mode starts at boot instead)."
+            Ok "Removed the logon shortcut $oldLnk (scheduled task handles startup)."
         }
-        if ($Mode -ne 'Service' -and (Test-Path $startupFolder)) {
+        if ($Mode -ne 'Service' -and -not $taskRegistered -and (Test-Path $startupFolder)) {
             $wsh = New-Object -ComObject WScript.Shell
             $lnkPath = Join-Path $startupFolder "$TaskName.lnk"
             $shortcut = $wsh.CreateShortcut($lnkPath)
@@ -262,7 +271,7 @@ if ($PSCmdlet.ShouldProcess($TaskName, "Register task as $User (Mode: $Mode, AtL
             } else {
                 $pythonw = Join-Path $Venv 'Scripts\pythonw.exe'
                 $shortcut.TargetPath = if (Test-Path $pythonw) { $pythonw } else { $VenvPy }
-                $shortcut.Arguments = "backend\run_server.py $serverArgs"
+                $shortcut.Arguments = "backend\tray_app.py --headless $serverArgs"
             }
             $shortcut.WorkingDirectory = $InstallDir
             $shortcut.Description = "Omnisub 24/7 Subtitle Translator ($Mode)"

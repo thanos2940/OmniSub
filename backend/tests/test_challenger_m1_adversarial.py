@@ -342,8 +342,9 @@ class TestUNCPathReachabilityAdversarial:
         """Test against real local filesystem on Windows host."""
         # C:\ always exists on Windows
         assert self.resolver.is_reachable(r"C:\completely_unreal_subfolder_xyz_404\ep.mkv") is True
-        # P:\ exists in this environment
-        assert self.resolver.is_reachable(r"P:\nonexistent_path_987654321\ep.mkv") is True
+        # P:\ exists in the dev PC environment, check if mounted here
+        if os.path.exists("P:\\"):
+            assert self.resolver.is_reachable(r"P:\nonexistent_path_987654321\ep.mkv") is True
 
     @pytest.mark.parametrize("invalid_path", [
         "",

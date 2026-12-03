@@ -3,6 +3,9 @@ import { api } from '../api';
 import { errorText } from './useTranslate';
 import { useDialogs } from '../context/DialogContext';
 
+const jobBelongsToProject = (job, projectName) =>
+    !!projectName && (job.project_name === projectName || job.metadata?.projectId === projectName);
+
 export const useProjectDetail = ({ projectName, addJob, activeJobs, toast }) => {
     const { confirm } = useDialogs();
     const [project, setProject] = useState(null);
@@ -77,16 +80,10 @@ export const useProjectDetail = ({ projectName, addJob, activeJobs, toast }) => 
             if (!job || !job.id) return;
             if (job.status === 'completed' && !completedJobsRef.current.has(job.id)) {
                 completedJobsRef.current.add(job.id);
-                if (
-                    job.id.includes(projectName) ||
-                    job.description?.includes(projectName) ||
-                    job.project_name === projectName ||
-                    [
-                        'create_context', 'enhance_context', 'create_glossary',
-                        'enhance_glossary', 'batch_extract_embedded', 'extract_embedded',
-                        'auto_translate', 'batch_translate', 'translate_episode'
-                    ].includes(job.type)
-                ) {
+                // Only a job of THIS project (JobContext sets project_name and metadata.projectId); the
+                // job type alone matched every project's jobs, and a substring match on the id or the
+                // description matched "Show" inside "Show 2".
+                if (jobBelongsToProject(job, projectName)) {
                     shouldReload = true;
                 }
             }

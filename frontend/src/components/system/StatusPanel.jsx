@@ -124,15 +124,15 @@ export default function StatusPanel() {
     // Restart, then wait until the server answers again (it can take a minute under the supervisor).
     const restart = async () => {
         setRestarting(true);
-        setConfirmRestart(false);
         const before = status?.started_at;
         try {
             await api.restartServer();
         } catch (err) {
-            toast.error(`Could not restart: ${err.response?.data?.detail || err.message}`);
+            toast.error(`Could not restart: ${err.response?.data?.detail || err.response?.data?.message || err.message}`);
             setRestarting(false);
             return;
         }
+        setConfirmRestart(false);
         toast.info('Restarting. This page continues when the server is back.');
         const fresh = await waitForServer({ startedBefore: before, cancelled: () => !alive.current });
         if (!alive.current) return;
@@ -160,7 +160,7 @@ export default function StatusPanel() {
         <div className="space-y-5">
             <Card
                 title="This server"
-                actions={<Button size="sm" variant="danger" icon={Power} loading={restarting} onClick={() => setConfirmRestart(true)}>Restart</Button>}
+                actions={<Button size="sm" variant="danger" icon={Power} loading={restarting} onClick={() => setConfirmRestart(true)}>{unsupervised ? 'Stop server' : 'Restart'}</Button>}
             >
                 <dl className="divide-y divide-gray-100 dark:divide-gray-750">
                     <Row label="Version" hint={status.commit_message}>
@@ -231,14 +231,15 @@ export default function StatusPanel() {
 
             <ConfirmDialog
                 open={confirmRestart}
-                title="Restart Omnisub?"
+                busy={restarting}
+                title={unsupervised ? 'Stop the server?' : 'Restart Omnisub?'}
                 message={unsupervised
                     ? 'Omnisub is not running under a supervisor. It will stop, and you need to start it again yourself.'
                     : 'Translations in progress stop and resume after the restart. This takes about a minute.'}
-                confirmLabel="Restart"
+                confirmLabel={unsupervised ? 'Stop server' : 'Restart'}
                 danger
                 onConfirm={restart}
-                onCancel={() => setConfirmRestart(false)}
+                onCancel={() => { if (!restarting) setConfirmRestart(false); }}
             />
         </div>
     );

@@ -12,7 +12,7 @@ import logging
 from fastapi import APIRouter, HTTPException
 from fastapi.responses import JSONResponse
 
-from routers.schemas import OnDemandSubtitleRequest
+from routers.schemas import OnDemandShiftRequest, OnDemandSubtitleRequest
 from services import on_demand
 
 router = APIRouter(prefix="/api/on-demand", tags=["on-demand"])
@@ -29,6 +29,8 @@ def _to_query(body: OnDemandSubtitleRequest) -> on_demand.MediaQuery:
         raise HTTPException(status_code=422, detail="media_type must be 'movie' or 'series'.")
     if not any([body.tmdb_id, body.tvdb_id, body.imdb_id, body.radarr_id, body.sonarr_id, body.title]):
         raise HTTPException(status_code=422, detail="Identify the title by an id or a title.")
+    seasons = sorted(set((body.seasons or []) + ([body.season] if body.season is not None else [])))
+    season = body.season if body.season is not None else (seasons[0] if len(seasons) == 1 else None)
     return on_demand.MediaQuery(
         media_type=media_type,
         tmdb_id=body.tmdb_id,
@@ -38,9 +40,11 @@ def _to_query(body: OnDemandSubtitleRequest) -> on_demand.MediaQuery:
         sonarr_id=body.sonarr_id,
         title=body.title,
         year=body.year,
-        season=body.season,
+        season=season,
+        seasons=seasons,
         episodes=sorted(set(body.episodes or [])),
         language=body.language,
+        retranslate=bool(body.retranslate),
     )
 
 
@@ -76,6 +80,15 @@ async def request_subtitles(body: OnDemandSubtitleRequest):
             client=body.client,
             client_ref=body.client_ref,
         )
+    except on_demand.OnDemandError as exc:
+        return _error(exc)
+
+
+@router.post("/subtitles/shift")
+async def shift_subtitles(body: OnDemandShiftRequest):
+    """Permanently move one episode's target subtitles (the viewer found the right offset in Plex)."""
+    try:
+        return await on_demand.shift_subtitles(_to_query(body), body.offset_ms)
     except on_demand.OnDemandError as exc:
         return _error(exc)
 

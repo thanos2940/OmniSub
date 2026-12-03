@@ -29,6 +29,7 @@ def create_profile_agent(
         model=create_model(
             model_name,
             temperature=temperature,
+            role="profile",
         ),
         instruction=f"""You are analyzing subtitle dialogue to build character profiles for {target_language} translation.
 

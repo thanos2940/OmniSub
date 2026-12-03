@@ -210,11 +210,10 @@ Dialogue: 0,0:00:05.00,0:00:08.00,Default,,0,0,0,,Πώς είσαι;
         assert res["translations_removed"] == 1
         assert res["queue_requeued"] >= 1
 
-        # Check metadata updated to untranslated
+        # Check metadata updated: arr_has_target is False, but stored translation is preserved!
         meta = storage.load_episode_metadata(self.project_name, self.ep_name)
         assert meta["arr_has_target"] is False
-        assert meta["translated"] is False
-        assert meta["translation_status"] == "untranslated"
+        assert meta["translated"] is True
 
         # Check queue item re-queued to pending
         item = q.get_item("disk_q_rem")

@@ -235,9 +235,9 @@ class ArrWatcher:
         if kind == _IMPORTED:
             detection = await (self._sonarr_detection if source == "sonarr" else self._radarr_detection)(
                 arr, rec, cfg)
-            if detection is None:
+            if detection is None or self._is_project_ignored(detection.get("project_name")):
                 return "ignored"
-            _, created = self.store.upsert_detection(
+            _, created = self._upsert_detection_and_cancel(
                 **detection, detected_at=when, grace_seconds=settings.grace_seconds)
             return "created" if created else "duplicate"
         if kind.lower() in _RENAMED:
@@ -372,8 +372,17 @@ class ArrWatcher:
         if item["media_path"] == new_path:
             return 0
         old_path = item["media_path"]
+        cfg = self._cfg()
         moved = await asyncio.get_running_loop().run_in_executor(
-            None, self.rename_sidecars, old_path, new_path, item.get("project_name"))
+            None,
+            self.rename_sidecars,
+            old_path,
+            new_path,
+            item.get("project_name"),
+            language.target(item.get("project_name"), cfg)[0],
+            cfg.get("arr_source_language") or "en",
+            item.get("episode_name"),
+        )
         outputs = list(item.get("outputs") or [])
         mapping = dict(moved)
         outputs = [mapping.get(o, o) for o in outputs]
@@ -382,18 +391,39 @@ class ArrWatcher:
         return 1
 
     @staticmethod
-    def rename_sidecars(old_path: str, new_path: str, project_name: Optional[str] = None) -> List[Tuple[str, str]]:
-        """Follow a video rename with its target-language sidecars (``<old stem>.el.srt`` -> ``<new stem>.el.srt``;
-        the title's language, see language.target).
+    def rename_sidecars(
+        old_path: str,
+        new_path: str,
+        project_name: Optional[str] = None,
+        lang_code: Optional[str] = None,
+        source_lang_code: Optional[str] = None,
+        episode_name: Optional[str] = None,
+    ) -> List[Tuple[str, str]]:
+        """Follow a video rename with its target and source-language sidecars.
 
-        Never overwrites; returns the ``(old, new)`` pairs that moved.
+        Updates ``subtitle_ownership.db`` and episode metadata (``arr_media_path``,
+        ``arr_target_path``, ``arr_sub_path``) when ``project_name``/``episode_name``
+        are provided. Never overwrites; returns the ``(old, new)`` pairs that moved.
         """
         from services.autopilot.media_inspect import find_language_sidecars
+        from services.autopilot import ownership
         old, new = Path(old_path), Path(new_path)
         if old.stem == new.stem or not old.parent.exists():
             return []
-        moved = []
-        for sidecar in find_language_sidecars(old_path, language.target(project_name)[0]):
+
+        tgt_code = lang_code or language.target(project_name)[0]
+        src_code = source_lang_code or (storage.load_global_config() or {}).get("arr_source_language") or "en"
+        candidates: List[str] = []
+        seen: set = set()
+        for code in (tgt_code, src_code):
+            for sidecar in find_language_sidecars(old_path, code, include_non_dialogue=True):
+                key = sidecar.lower()
+                if key not in seen:
+                    seen.add(key)
+                    candidates.append(sidecar)
+
+        moved: List[Tuple[str, str]] = []
+        for sidecar in candidates:
             src = Path(sidecar)
             target = new.parent / (new.stem + src.name[len(old.stem):])
             if target.exists() or not src.exists():
@@ -401,8 +431,31 @@ class ArrWatcher:
             try:
                 os.replace(src, target)
                 moved.append((str(src), str(target)))
+                if ownership.is_ours(src):
+                    ownership.forget(src)
+                    ownership.register_file(target, project_name, episode_name)
             except OSError as e:
                 logger.warning(f"Could not rename {src.name} to {target.name}: {e}")
+
+        if project_name and episode_name:
+            try:
+                ep_meta = storage.load_episode_metadata(project_name, episode_name)
+                if ep_meta:
+                    mapping = dict(moved)
+                    changed = False
+                    if ep_meta.get("arr_media_path") == old_path:
+                        ep_meta["arr_media_path"] = new_path
+                        changed = True
+                    if ep_meta.get("arr_target_path") in mapping:
+                        ep_meta["arr_target_path"] = mapping[ep_meta["arr_target_path"]]
+                        changed = True
+                    if ep_meta.get("arr_sub_path") in mapping:
+                        ep_meta["arr_sub_path"] = mapping[ep_meta["arr_sub_path"]]
+                        changed = True
+                    if changed:
+                        storage.save_episode_metadata(project_name, episode_name, ep_meta, update_stats=False)
+            except Exception as e:
+                logger.warning(f"Could not update episode metadata after rename for {project_name}/{episode_name}: {e}")
         return moved
 
     async def _handle_delete(self, source: str, arr, rec: Dict) -> str:
@@ -441,6 +494,30 @@ class ArrWatcher:
         except Exception as e:
             logger.warning(f"Could not cancel queue rows for {project}/{episode}: {e}")
 
+    def _upsert_detection_and_cancel(self, **kwargs) -> Tuple[Dict, bool]:
+        """Upsert a detection and cancel active queue rows if an older live row became superseded."""
+        prev_live_ids = {
+            o["id"] for o in self.store.find_for_media(kwargs["source"], kwargs["arr_item_id"])
+            if o["state"] in CANCEL_STATES
+        }
+        item, created = self.store.upsert_detection(**kwargs)
+        if prev_live_ids:
+            for o in self.store.find_for_media(kwargs["source"], kwargs["arr_item_id"]):
+                if o["id"] in prev_live_ids and o["state"] == "superseded":
+                    self._cancel_queue_rows(o)
+                    break
+        return item, created
+
+    @staticmethod
+    def _is_project_ignored(project_name: Optional[str]) -> bool:
+        if not project_name:
+            return False
+        try:
+            meta = storage.load_project_metadata(project_name)
+            return bool(meta and storage.resolve_project_priority(meta) == "ignored")
+        except Exception:
+            return False
+
     # ------------------------------------------------------------------
     # Webhooks
     # ------------------------------------------------------------------
@@ -453,12 +530,25 @@ class ArrWatcher:
         cfg = self._cfg()
         settings = AutopilotSettings.from_config(cfg)
         try:
+            if event == "Rename":
+                items = self._webhook_renames(source, payload, cfg)
+                return items[-1] if items else None
             if source == "sonarr":
                 return self._ingest_sonarr(event, payload, cfg, settings)
             return self._ingest_radarr(event, payload, cfg, settings)
         except Exception as e:
             logger.error(f"Autopilot could not ingest the {source} webhook ({event}): {e}", exc_info=True)
             return None
+
+    def ingest_rename_webhook(self, source: str, payload: Dict) -> List[Dict]:
+        """A real ``Rename`` webhook: the items whose media path followed one of its renamed files."""
+        if source not in SOURCES or not isinstance(payload, dict):
+            return []
+        try:
+            return self._webhook_renames(source, payload, self._cfg())
+        except Exception as e:
+            logger.error(f"Autopilot could not ingest the {source} rename webhook: {e}", exc_info=True)
+            return []
 
     def _ingest_sonarr(self, event: str, payload: Dict, cfg: Dict, settings: AutopilotSettings) -> Optional[Dict]:
         series = payload.get("series") or {}
@@ -470,7 +560,7 @@ class ArrWatcher:
         if event == "Download":
             fields = self._sonarr_fields(cfg, series, ep, ep.get("id"), series.get("id") or ep.get("seriesId"),
                                          file.get("id"), file["path"])
-            item, _ = self.store.upsert_detection(
+            item, _ = self._upsert_detection_and_cancel(
                 **fields, detected_at=self.now(), grace_seconds=settings.grace_seconds)
             return item
         if event == "EpisodeFileRenamed":
@@ -487,7 +577,7 @@ class ArrWatcher:
         movie["movieFile"] = file
         if event == "Download":
             fields = self._radarr_fields(cfg, movie, file)
-            item, _ = self.store.upsert_detection(
+            item, _ = self._upsert_detection_and_cancel(
                 **fields, detected_at=self.now(), grace_seconds=settings.grace_seconds)
             return item
         if event == "MovieFileRenamed":
@@ -500,14 +590,62 @@ class ArrWatcher:
         new_path = self._resolve_path(cfg, file.get("path"))
         result = None
         for item in self.store.find_for_media(source, item_id):
-            if item["arr_file_id"] == file.get("id") and item["state"] not in ("superseded", "gone") \
-                    and item["media_path"] != new_path:
-                moved = self.rename_sidecars(item["media_path"], new_path, item.get("project_name"))
-                mapping = dict(moved)
-                result = self.store.transition(
-                    item["id"], item["state"], message=f"media file renamed to {Path(new_path).name}",
-                    media_path=new_path, outputs=[mapping.get(o, o) for o in item.get("outputs") or []])
+            if item["arr_file_id"] == file.get("id"):
+                result = self._rename_item(item, new_path, cfg) or result
         return result
+
+    def _rename_item(self, item: Dict, new_path: str, cfg: Dict) -> Optional[Dict]:
+        if item["state"] in ("superseded", "gone") or item["media_path"] == new_path:
+            return None
+        moved = self.rename_sidecars(
+            item["media_path"],
+            new_path,
+            item.get("project_name"),
+            language.target(item.get("project_name"), cfg)[0],
+            source_lang_code=cfg.get("arr_source_language") or "en",
+            episode_name=item.get("episode_name"),
+        )
+        mapping = dict(moved)
+        return self.store.transition(
+            item["id"], item["state"], message=f"media file renamed to {Path(new_path).name}",
+            media_path=new_path, outputs=[mapping.get(o, o) for o in item.get("outputs") or []])
+
+    def _items_matching(self, text: Optional[str]) -> List[Dict]:
+        """Items whose title, names or media path contain ``text`` (callers filter exactly)."""
+        return self.store.list(q=text, limit=100000)[0] if text else []
+
+    def _webhook_renames(self, source: str, payload: Dict, cfg: Dict) -> List[Dict]:
+        """Every file of a ``Rename`` webhook (``renamedEpisodeFiles`` / ``renamedMovieFiles``).
+
+        An entry carries the file id, the new ``path`` and the ``previousPath`` but no episode id,
+        so an item is matched by ``(source, arr_file_id)`` among the title's items, else by its
+        old path.
+        """
+        key = "renamedEpisodeFiles" if source == "sonarr" else "renamedMovieFiles"
+        files = [f for f in payload.get(key) or [] if isinstance(f, dict) and f.get("path")]
+        if not files:
+            return []
+        if source == "sonarr":
+            series = payload.get("series") or {}
+            parent_id = series.get("id")
+            known = [i for i in self._items_matching(series.get("title"))
+                     if i["source"] == "sonarr" and (parent_id is None or i["arr_parent_id"] == parent_id)]
+        else:
+            movie_id = (payload.get("movie") or {}).get("id")
+            known = self.store.find_for_media("radarr", movie_id) if movie_id is not None else []
+        out = []
+        for f in files:
+            new_path = self._resolve_path(cfg, f["path"])
+            matches = [i for i in known if f.get("id") is not None and i["arr_file_id"] == f.get("id")]
+            old_path = self._resolve_path(cfg, f.get("previousPath") or "")
+            if not matches and old_path:
+                matches = [i for i in self._items_matching(old_path)
+                           if i["source"] == source and i["media_path"] == old_path]
+            for item in matches:
+                updated = self._rename_item(item, new_path, cfg)
+                if updated:
+                    out.append(updated)
+        return out
 
     def _webhook_delete(self, source: str, item_id, file_id) -> Optional[Dict]:
         result = None
@@ -587,6 +725,8 @@ class ArrWatcher:
                         settings: AutopilotSettings, enabled_at: datetime, candidates: List[Dict],
                         counts: Dict) -> None:
         """Queue one library file now, remember it as backlog, or leave it alone."""
+        if self._is_project_ignored(fields.get("project_name")):
+            return
         known = [i for i in self.store.find_for_media(source, fields["arr_item_id"])
                  if i["arr_file_id"] == fields["arr_file_id"]]
         if known:
@@ -605,7 +745,7 @@ class ArrWatcher:
         if is_new:
             if await self._greek_present(fields["media_path"], fields.get("project_name")):
                 return
-            _, created = self.store.upsert_detection(
+            _, created = self._upsert_detection_and_cancel(
                 **fields, detected_at=added, grace_seconds=0)
             counts["created"] += int(created)
         else:
@@ -672,9 +812,11 @@ class ArrWatcher:
         for cand in candidates:
             if added >= quota:
                 break
+            if self._is_project_ignored(cand["fields"].get("project_name")):
+                continue
             if await self._greek_present(cand["fields"]["media_path"], cand["fields"].get("project_name")):
                 continue
-            _, created = self.store.upsert_detection(
+            _, created = self._upsert_detection_and_cancel(
                 **cand["fields"], detected_at=self.now(), grace_seconds=0)
             added += int(created)
         self._backlog_used(added)

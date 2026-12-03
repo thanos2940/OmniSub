@@ -333,7 +333,7 @@ Base your guide on this research:
 
     agent = Agent(
         name="ContextGuideAgent",
-        model=create_model(model_name),
+        model=create_model(model_name, role="context"),
         instruction="Write concise subtitle translation style guides. Output only the guide — no preamble, no commentary.",
         tools=[],
         output_key="context_guide_result",

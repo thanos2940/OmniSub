@@ -190,7 +190,7 @@ async def _process_retranslation_for_comparison(
             status="completed",
             progress=100.0,
             message=f"Retranslation complete for {episode_name}",
-            result_data={
+            result={
                 "project_name": project_name,
                 "episode_name": episode_name,
                 "comparison_key": comparison_key,

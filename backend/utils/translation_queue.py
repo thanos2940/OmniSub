@@ -20,6 +20,11 @@ PRIORITY_BACKLOG = 3   # bulk "translate everything missing"
 PRIORITY_LOW     = 5   # Low-priority / deprioritized project
 PRIORITY_RUN_NOW = 10  # Explicit single-episode Run Now
 
+# Priorities that mean a person asked for this episode (same set as
+# queue_service.EXPLICIT_PRIORITIES). PRIORITY_HIGH is not in it: it is the
+# high-tier remap of *any* source, automatic work included.
+EXPLICIT_PRIORITIES = (PRIORITY_MANUAL, PRIORITY_RUN_NOW)
+
 # Queue Status constants
 QUEUE_STATUS_QUEUED = "queued"
 QUEUE_STATUS_PENDING = "pending"
@@ -297,16 +302,41 @@ class TranslationQueue:
                     # Already enqueued, check if failed/paused/cancelled to reset back to pending
                     with self._conn() as conn:
                         cursor = conn.execute(
-                            "SELECT id FROM translation_queue WHERE project_name = ? COLLATE NOCASE AND episode_name = ? COLLATE NOCASE AND lang = ? AND kind = ?",
+                            "SELECT id, status FROM translation_queue WHERE project_name = ? COLLATE NOCASE AND episode_name = ? COLLATE NOCASE AND lang = ? AND kind = ?",
                             (project_name, episode_name, lang, kind)
                         )
                         row = cursor.fetchone()
                         existing_id = row["id"] if row else item_id
+                        existing_status = row["status"] if row else None
 
+                        if existing_status == QUEUE_STATUS_QUEUED:
+                            # Run Now row (priority 10, ordered first): keep its status and
+                            # priority, take the new options only.
+                            if options_str is not None:
+                                conn.execute(
+                                    "UPDATE translation_queue SET options = ? WHERE id = ? AND status = 'queued'",
+                                    (options_str, existing_id)
+                                )
+                                conn.commit()
+                            return existing_id
+
+                        # A postponed row stays postponed for automatic work (webhook, sync,
+                        # backlog, tier-mapped priorities); only an explicit request revives it.
+                        resettable = "'completed', 'failed', 'cancelled', 'paused_daily_limit', 'pending'"
+                        if priority in EXPLICIT_PRIORITIES or (options or {}).get("force"):
+                            resettable += ", 'postponed'"
+
+                        new_rank = -3 if priority == PRIORITY_RUN_NOW else (-2 if priority == PRIORITY_MANUAL else priority)
                         conn.execute(
-                            """
+                            f"""
                             UPDATE translation_queue
-                            SET priority = CASE WHEN status = 'pending' THEN MIN(priority, ?) ELSE ? END,
+                            SET priority = CASE
+                                    WHEN status = 'pending' THEN (
+                                        CASE WHEN (CASE WHEN priority = 10 THEN -3 WHEN priority = 1 THEN -2 ELSE priority END) <= ?
+                                             THEN priority ELSE ? END
+                                    )
+                                    ELSE ?
+                                END,
                                 status = 'pending',
                                 next_retry_at = ?,
                                 attempts = 0,
@@ -316,9 +346,9 @@ class TranslationQueue:
                                 last_error = NULL,
                                 logs = NULL
                             WHERE project_name = ? COLLATE NOCASE AND episode_name = ? COLLATE NOCASE AND lang = ? AND kind = ?
-                              AND status IN ('completed', 'failed', 'cancelled', 'paused_daily_limit', 'pending')
+                              AND status IN ({resettable})
                             """,
-                            (priority, priority, next_retry_at, options_str, project_name, episode_name, lang, kind)
+                            (new_rank, priority, priority, next_retry_at, options_str, project_name, episode_name, lang, kind)
                         )
                         conn.commit()
                         return existing_id
@@ -401,7 +431,7 @@ class TranslationQueue:
                               {kind_clause}
                               {prio_clause}
                               {agent_clause}
-                            ORDER BY CASE WHEN priority = 10 THEN -2 ELSE priority END ASC, created_at ASC
+                            ORDER BY CASE WHEN priority = 10 THEN -3 WHEN priority = 1 THEN -2 ELSE priority END ASC, created_at ASC
                             LIMIT 1
                             """,
                             params
@@ -452,26 +482,35 @@ class TranslationQueue:
             self._changed("postpone_item")
             return cursor.rowcount > 0
 
+    # States Run Now / Continue may move to 'queued': waiting or finished without success.
+    # Never 'running' (a lane owns it — re-queueing it lets a second lane claim the same
+    # episode) and never 'completed'.
+    CONTINUABLE_STATUSES = ("pending", "queued", "postponed", "failed", "paused_daily_limit", "paused", "cancelled")
+
     def continue_item(self, item_id: Union[int, str], boost_priority: bool = True) -> bool:
-        """Sets status = 'queued', clears next_retry_at = None, and if boost_priority=True, sets priority = 10."""
+        """Sets status = 'queued', clears next_retry_at = None, and if boost_priority=True, sets priority = 10.
+
+        Only rows in ``CONTINUABLE_STATUSES`` change; returns False when nothing did (unknown id,
+        or a row that is running/completed)."""
         now_str = datetime.now(timezone.utc).isoformat()
         item_id_str = str(item_id)
+        status_list = ", ".join(f"'{s}'" for s in self.CONTINUABLE_STATUSES)
         with self._conn() as conn:
             if boost_priority:
                 cursor = conn.execute(
-                    """
+                    f"""
                     UPDATE translation_queue
                     SET status = 'queued', next_retry_at = NULL, priority = 10, updated_at = ?
-                    WHERE id = ? OR id = ?
+                    WHERE (id = ? OR id = ?) AND status IN ({status_list})
                     """,
                     (now_str, item_id_str, item_id)
                 )
             else:
                 cursor = conn.execute(
-                    """
+                    f"""
                     UPDATE translation_queue
                     SET status = 'queued', next_retry_at = NULL, updated_at = ?
-                    WHERE id = ? OR id = ?
+                    WHERE (id = ? OR id = ?) AND status IN ({status_list})
                     """,
                     (now_str, item_id_str, item_id)
                 )
@@ -626,6 +665,32 @@ class TranslationQueue:
             row = cursor.fetchone()
             return dict(row) if row else None
 
+    def has_active_row(self, project_name: str, episode_name: str) -> bool:
+        """True when any row (any kind, any lang) for this episode is waiting to run or
+        running — ``pending``/``queued``/``running``/``paused_daily_limit`` — or carries an
+        agent claim (``options.agent_task_id``) that is not finished. Case-insensitive."""
+        with self._conn() as conn:
+            row = conn.execute(
+                "SELECT 1 FROM translation_queue WHERE project_name = ? COLLATE NOCASE "
+                "AND episode_name = ? COLLATE NOCASE AND ("
+                "status IN ('pending', 'queued', 'running', 'paused_daily_limit') "
+                f"OR ({_json_opt('agent_task_id')} != '' AND status NOT IN ('completed', 'cancelled', 'failed'))"
+                ") LIMIT 1",
+                (project_name, episode_name),
+            ).fetchone()
+            return row is not None
+
+    def has_pending_export_retry(self, project_name: str, episode_name: str) -> bool:
+        """True when an export retry for this episode is pending, queued, or running."""
+        with self._conn() as conn:
+            row = conn.execute(
+                "SELECT 1 FROM translation_queue WHERE project_name = ? COLLATE NOCASE "
+                "AND episode_name = ? COLLATE NOCASE AND kind = ? "
+                "AND status IN ('pending', 'queued', 'running') LIMIT 1",
+                (project_name, episode_name, KIND_EXPORT_RETRY),
+            ).fetchone()
+            return row is not None
+
     def peek(self, max_priority: Optional[int] = None) -> Optional[Dict]:
         """Inspect the next claimable pending item without claiming it (status remains pending)."""
         now_str = datetime.now(timezone.utc).isoformat()
@@ -637,7 +702,7 @@ class TranslationQueue:
                 SELECT * FROM translation_queue
                 WHERE status IN ('pending', 'queued') AND kind = ? AND (next_retry_at IS NULL OR next_retry_at <= ?)
                 {prio_clause}
-                ORDER BY CASE WHEN priority = 10 THEN -2 ELSE priority END ASC, created_at ASC
+                ORDER BY CASE WHEN priority = 10 THEN -3 WHEN priority = 1 THEN -2 ELSE priority END ASC, created_at ASC
                 LIMIT 1
                 """,
                 params
@@ -693,7 +758,7 @@ class TranslationQueue:
                         WHEN 'cancelled' THEN 7
                         ELSE 8
                     END,
-                    CASE WHEN priority = 10 THEN -2 ELSE priority END ASC,
+                    CASE WHEN priority = 10 THEN -3 WHEN priority = 1 THEN -2 ELSE priority END ASC,
                     created_at DESC
                 LIMIT ?
                 """,
@@ -1034,7 +1099,7 @@ class TranslationQueue:
             return cursor.rowcount
 
     def update_project_priority(self, project_name: str, tier: str) -> Dict[str, int]:
-        """Dynamically update priority or cancel queued translation items when a project's priority tier changes."""
+        """Dynamically update priority or cancel queued translation/extraction items when a project's priority tier changes."""
         tier = (tier or "normal").lower().strip()
         now_str = datetime.now(timezone.utc).isoformat()
         with self._conn() as conn:
@@ -1044,7 +1109,7 @@ class TranslationQueue:
                     UPDATE translation_queue
                     SET status = 'cancelled', completed_at = ?, last_error = 'Project set to Ignored'
                     WHERE project_name = ? COLLATE NOCASE
-                      AND kind = 'translation'
+                      AND kind IN ('translation', 'extraction')
                       AND status IN ('pending', 'queued', 'postponed', 'paused_daily_limit')
                     """,
                     (now_str, project_name)
@@ -1058,9 +1123,9 @@ class TranslationQueue:
                     UPDATE translation_queue
                     SET priority = -1
                     WHERE project_name = ? COLLATE NOCASE
-                      AND kind = 'translation'
+                      AND kind IN ('translation', 'extraction')
                       AND status IN ('pending', 'queued', 'postponed', 'paused_daily_limit')
-                      AND priority != 10
+                      AND priority NOT IN (1, 10)
                     """,
                     (project_name,)
                 )
@@ -1073,9 +1138,9 @@ class TranslationQueue:
                     UPDATE translation_queue
                     SET priority = 5
                     WHERE project_name = ? COLLATE NOCASE
-                      AND kind = 'translation'
+                      AND kind IN ('translation', 'extraction')
                       AND status IN ('pending', 'queued', 'postponed', 'paused_daily_limit')
-                      AND priority != 10
+                      AND priority NOT IN (1, 10)
                     """,
                     (project_name,)
                 )
@@ -1086,9 +1151,12 @@ class TranslationQueue:
                 cursor = conn.execute(
                     """
                     UPDATE translation_queue
-                    SET priority = 2
+                    SET priority = COALESCE(
+                        CAST(json_extract(CASE WHEN json_valid(options) THEN options END, '$.base_priority') AS INTEGER),
+                        2
+                    )
                     WHERE project_name = ? COLLATE NOCASE
-                      AND kind = 'translation'
+                      AND kind IN ('translation', 'extraction')
                       AND status IN ('pending', 'queued', 'postponed', 'paused_daily_limit')
                       AND priority IN (-1, 5)
                     """,

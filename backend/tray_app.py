@@ -23,6 +23,7 @@ import urllib.error
 import urllib.request
 import webbrowser
 from datetime import datetime, timezone
+from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import Any, Dict, Optional
 
@@ -284,6 +285,10 @@ class ServerSupervisor:
         exit_code = proc.poll() if proc is not None else None
         if exit_code is None or self.stopping or self.restarting:
             return False
+        if exit_code in (0, 2, 3):
+            logger.info(f"Server PID {proc.pid} exited with code {exit_code}; not respawning.")
+            self.stopping = True
+            return True
         uptime = self._clock() - self.started_at
         delay = self.policy.next_delay(exit_code, uptime)
         if exit_code == EXIT_RESTART:
@@ -476,7 +481,12 @@ def main(argv=None) -> int:
         format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
         handlers=[
             *([logging.StreamHandler(sys.stdout)] if sys.stdout else []),  # pythonw has no stdout
-            logging.FileHandler(str(data_dir / "logs" / "tray_app.log"), encoding="utf-8"),
+            RotatingFileHandler(
+                str(data_dir / "logs" / "tray_app.log"),
+                maxBytes=5 * 1024 * 1024,
+                backupCount=2,
+                encoding="utf-8",
+            ),
         ],
     )
 

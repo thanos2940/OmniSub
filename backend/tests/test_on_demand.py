@@ -95,7 +95,11 @@ def od_env(tmp_path, monkeypatch):
         monkeypatch.setattr(f"{target}.get_episodes", AsyncMock(return_value=episodes))
         monkeypatch.setattr(f"{target}.get_episode_files", AsyncMock(return_value=files))
 
-    return {"queue": TranslationQueue(db), "season_dir": season, "tmp": tmp_path}
+    return {"queue": TranslationQueue(db), "season_dir": season, "tmp": tmp_path, "add_episode": lambda number, *sidecars, tracks=(): (
+        media(number, *sidecars, tracks=tracks),
+        episodes.append(_episode(number, file_id=200 + number)),
+        files.append({"id": 200 + number, "path": f"/remote/Severance/Season 01/Severance.S01E{number:02d}.mkv"}),
+    )}
 
 
 def _states(response):
@@ -660,3 +664,405 @@ async def test_an_old_extraction_for_the_main_language_is_not_another_language_i
     spanish = await on_demand.lookup(on_demand.MediaQuery(media_type="series", tvdb_id=371980, season=1, episodes=[2],
                                                           language="es"))
     assert spanish["episodes"][0]["state"] == "requestable"
+
+
+# ---------------------------------------------------------------------------
+# Retranslation, Timing fix, Rich status, Multi-season, Cancellation (Batch D)
+# ---------------------------------------------------------------------------
+
+def test_router_passes_retranslate_and_offset(client, monkeypatch):
+    from services import on_demand
+
+    seen = {}
+
+    async def create(q, **k):
+        seen["create"] = q.retranslate
+        return {"ok": True}
+
+    async def shift(q, offset_ms):
+        seen["shift"] = (q.season, q.episodes, offset_ms)
+        return {"ok": True}
+
+    monkeypatch.setattr(on_demand, "create_request", create)
+    monkeypatch.setattr(on_demand, "shift_subtitles", shift)
+    client.post("/api/on-demand/subtitles", json={"media_type": "show", "tvdb_id": 1, "season": 1, "retranslate": True})
+    client.post("/api/on-demand/subtitles/shift",
+                json={"media_type": "show", "tvdb_id": 1, "season": 1, "episodes": [3], "offset_ms": 1500})
+    assert seen == {"create": True, "shift": (1, [3], 1500)}
+
+
+@pytest.mark.asyncio
+async def test_retranslate_existing_target_queues_a_fresh_full_translation(od_env):
+    from services import on_demand
+
+    od_env["add_episode"](7, "en", "el")    # English source + a Greek file from elsewhere
+    response = await on_demand.create_request(
+        on_demand.MediaQuery(media_type="series", tvdb_id=371980, season=1, episodes=[7], retranslate=True)
+    )
+
+    assert _states(response) == {"S01E07": ("queued", None)}
+    assert response["retranslate"] is True
+    assert response["episodes"][0]["retranslate"] is True
+    opts = _options(od_env["queue"].find_item("Severance", "S01E07", "", KIND_TRANSLATION))
+    assert opts["force"] is True and opts["disable_tm"] is True
+    assert opts["translation_type"] == "original"
+    assert opts["ensure_context"] is True
+    assert storage.load_episode_metadata("Severance", "S01E07")["replace_target_once"] is True
+
+
+@pytest.mark.asyncio
+async def test_without_retranslate_an_existing_target_is_left_alone(od_env):
+    from services import on_demand
+
+    od_env["add_episode"](7, "en", "el")
+    response = await on_demand.create_request(
+        on_demand.MediaQuery(media_type="series", tvdb_id=371980, season=1, episodes=[7])
+    )
+    assert _states(response) == {"S01E07": ("available", "Severance.S01E07.el.srt")}
+    assert od_env["queue"].find_item("Severance", "S01E07", "", KIND_TRANSLATION) is None
+
+
+@pytest.mark.asyncio
+async def test_retranslate_with_nothing_to_translate_from_keeps_the_subtitle(od_env):
+    from services import on_demand
+
+    response = await on_demand.create_request(
+        on_demand.MediaQuery(media_type="series", tvdb_id=371980, season=1, episodes=[3], retranslate=True)
+    )
+    assert _states(response) == {"S01E03": ("unavailable", "no_source_language")}
+    assert od_env["queue"].find_item("Severance", "S01E03", "", KIND_TRANSLATION) is None
+    assert not (storage.load_episode_metadata("Severance", "S01E03") or {}).get("replace_target_once")
+    assert (od_env["season_dir"] / "Severance.S01E03.el.srt").exists()
+
+
+@pytest.mark.asyncio
+async def test_retranslate_from_an_embedded_source_chains_extraction(od_env):
+    from services import on_demand
+
+    od_env["add_episode"](8, "el", tracks=[ENG_ASS_TRACK])
+    response = await on_demand.create_request(
+        on_demand.MediaQuery(media_type="series", tvdb_id=371980, season=1, episodes=[8], retranslate=True)
+    )
+    assert _states(response) == {"S01E08": ("extracting", None)}
+    ext = _options(od_env["queue"].find_item("Severance", "S01E08", "", KIND_EXTRACTION))
+    assert ext["translate_after"]["options"]["force"] is True
+    assert ext["translate_after"]["options"]["disable_tm"] is True
+
+
+@pytest.mark.asyncio
+async def test_retranslate_season_also_fills_the_gaps(od_env):
+    from services import on_demand
+
+    od_env["add_episode"](7, "en", "el")
+    response = await on_demand.create_request(
+        on_demand.MediaQuery(media_type="series", tvdb_id=371980, season=1, episodes=[1, 7], retranslate=True)
+    )
+    assert _states(response) == {"S01E01": ("queued", None), "S01E07": ("queued", None)}
+    plain = _options(od_env["queue"].find_item("Severance", "S01E01", "", KIND_TRANSLATION))
+    assert "disable_tm" not in plain and "force" not in plain
+    assert not response["episodes"][0]["retranslate"]
+
+
+@pytest.mark.asyncio
+async def test_retranslate_replaces_a_completed_queue_row(od_env):
+    """The queue keeps one row per episode: a finished one must go back to pending."""
+    from services import on_demand
+
+    od_env["add_episode"](7, "en", "el")
+    queue = od_env["queue"]
+    old = queue.enqueue("Severance", "S01E07", PRIORITY_MANUAL)
+    queue.update_status(old, status="completed")
+    await on_demand.create_request(
+        on_demand.MediaQuery(media_type="series", tvdb_id=371980, season=1, episodes=[7], retranslate=True)
+    )
+    row = queue.find_item("Severance", "S01E07", "", KIND_TRANSLATION)
+    assert row["status"] == "pending"
+    assert _options(row)["force"] is True
+
+
+@pytest.mark.asyncio
+async def test_retranslation_is_not_reported_done_until_its_own_translation_finishes(od_env):
+    from services import on_demand
+
+    od_env["add_episode"](7, "en", "el")
+    created = await on_demand.create_request(
+        on_demand.MediaQuery(media_type="series", tvdb_id=371980, season=1, episodes=[7], retranslate=True)
+    )
+    queue = od_env["queue"]
+    meta = storage.load_episode_metadata("Severance", "S01E07")
+    meta.update({"arr_has_target": True, "arr_target_path": str(od_env["season_dir"] / "Severance.S01E07.el.srt")})
+    storage.save_episode_metadata("Severance", "S01E07", meta)
+    assert _states(on_demand.get_request(created["id"]))["S01E07"][0] == "queued"
+
+    row = queue.find_item("Severance", "S01E07", "", KIND_TRANSLATION)
+    queue.update_status(row["id"], status="completed", completed_at="9999-01-01T00:00:00+00:00")
+    assert _states(on_demand.get_request(created["id"]))["S01E07"][0] == "completed"
+
+
+@pytest.mark.asyncio
+async def test_lookup_says_where_an_existing_subtitle_came_from(od_env):
+    from services import on_demand
+    from services.autopilot import ownership
+
+    od_env["add_episode"](7, "en", "el")
+    od_env["add_episode"](8, "en", "el")
+    ownership.register_file(od_env["season_dir"] / "Severance.S01E08.el.srt", "Severance", "S01E08")
+
+    result = await on_demand.lookup(
+        on_demand.MediaQuery(media_type="series", tvdb_id=371980, season=1, episodes=[3, 7, 8])
+    )
+    rows = {e["episode_name"]: (e["state"], e.get("origin"), e.get("retranslatable")) for e in result["episodes"]}
+    assert rows == {
+        "S01E03": ("available", "other", False),
+        "S01E07": ("available", "other", True),
+        "S01E08": ("available", "omnisub", True),
+    }
+
+
+@pytest.mark.asyncio
+async def test_queued_episodes_report_their_place_in_line(od_env):
+    from services import on_demand
+
+    queue = od_env["queue"]
+    queue.enqueue("Other Show", "S01E01", PRIORITY_MANUAL)   # older work, same priority
+    created = await on_demand.create_request(
+        on_demand.MediaQuery(media_type="series", tvdb_id=371980, season=1, episodes=[1])
+    )
+    episode = on_demand.get_request(created["id"])["episodes"][0]
+    assert episode["state"] == "queued"
+    assert episode["queue_position"] == 2
+
+
+def test_throughput_reports_a_quota_pause(monkeypatch):
+    import time
+    import threading
+    from services import agent_runner, on_demand
+
+    storage.save_global_config({"translation_engine": "agent"})
+
+    class FakeRunner:
+        enabled = True
+        lock = threading.Lock()
+        pauses = {"gemini-pro": time.time() + 3600, "gemini-flash": time.time() + 7200}
+
+        def _models(self):
+            return ["gemini-pro", "gemini-flash"]
+
+    monkeypatch.setattr(agent_runner, "_runner", FakeRunner())
+    status = on_demand.throughput()
+    assert status["reason"] == "quota"
+    assert status["paused_until"] is not None
+
+    FakeRunner.pauses = {"gemini-pro": 0, "gemini-flash": time.time() + 7200}
+    assert on_demand.throughput() == {"reason": None, "paused_until": None}
+
+    storage.save_global_config({"queue_worker_paused": True})
+    assert on_demand.throughput()["reason"] == "paused"
+
+
+def test_shift_text_moves_every_cue_and_never_below_zero():
+    from services.subtitle_timing import shift_text
+
+    later = shift_text(SAMPLE_SRT, "srt", 1500)
+    assert "00:00:02,500 --> 00:00:05,500" in later
+    earlier = shift_text(SAMPLE_SRT, "srt", -2000)
+    assert "00:00:00,000 --> 00:00:02,000" in earlier
+    assert "00:00:03,000 --> 00:00:06,000" in earlier
+
+
+@pytest.mark.asyncio
+async def test_shift_a_foreign_subtitle_changes_only_the_file(od_env):
+    from services import on_demand
+
+    od_env["add_episode"](7, "en", "el")
+    out = await on_demand.shift_subtitles(
+        on_demand.MediaQuery(media_type="series", tvdb_id=371980, season=1, episodes=[7]), 1000
+    )
+    assert out["files"] == ["Severance.S01E07.el.srt"]
+    assert out["total_offset_ms"] is None
+    text = (od_env["season_dir"] / "Severance.S01E07.el.srt").read_text(encoding="utf-8-sig")
+    assert "00:00:02,000 --> 00:00:05,000" in text
+    # The English source is not touched.
+    assert "00:00:01,000 --> 00:00:04,000" in (od_env["season_dir"] / "Severance.S01E07.en.srt").read_text("utf-8")
+
+
+@pytest.mark.asyncio
+async def test_shift_an_own_subtitle_is_kept_by_later_exports(od_env):
+    from services import on_demand
+    from services.autopilot import ownership
+
+    od_env["add_episode"](7, "en", "el")
+    await on_demand.create_request(on_demand.MediaQuery(media_type="series", tvdb_id=371980, season=1, episodes=[7]))
+    greek = od_env["season_dir"] / "Severance.S01E07.el.srt"
+    ownership.register_file(greek, "Severance", "S01E07")
+
+    out = await on_demand.shift_subtitles(
+        on_demand.MediaQuery(media_type="series", tvdb_id=371980, season=1, episodes=[7]), -500
+    )
+    assert out["total_offset_ms"] == -500
+    assert ownership.is_ours(greek), "a shifted own file must stay ours"
+    meta = storage.load_episode_metadata("Severance", "S01E07")
+    assert meta["timing_offset_ms"] == -500
+    assert meta["timing_offsets"][-1]["offset_ms"] == -500
+
+
+@pytest.mark.asyncio
+async def test_shift_refuses_what_it_cannot_do(od_env):
+    from services import on_demand
+
+    q = on_demand.MediaQuery(media_type="series", tvdb_id=371980, season=1, episodes=[1])
+    with pytest.raises(on_demand.OnDemandError) as exc:
+        await on_demand.shift_subtitles(q, 500)          # only English beside it
+    assert exc.value.code == "no_target"
+    with pytest.raises(on_demand.OnDemandError) as exc:
+        await on_demand.shift_subtitles(q, 0)
+    assert exc.value.code == "bad_offset"
+    with pytest.raises(on_demand.OnDemandError) as exc:
+        await on_demand.shift_subtitles(on_demand.MediaQuery(media_type="series", tvdb_id=371980, season=1), 500)
+    assert exc.value.code == "episode_required"
+
+
+def _export(media, metadata, ext="srt", content="NEW"):
+    from unittest.mock import patch
+    from services.translation import export_formatter as ef
+
+    rows = [{"original": "Hello", "translated": "Γεια", "translations": {"el": "Γεια"},
+             "timecode": "00:00:01,000 --> 00:00:02,000"}]
+    with patch("utils.storage.load_project_metadata", return_value={"target_language": "Greek"}), \
+         patch("utils.storage.load_global_config", return_value={"autopilot_protect_foreign_subs": True}), \
+         patch("utils.storage.save_episode_metadata"), \
+         patch("utils.storage.load_original_subtitle", return_value=("", "." + ext)), \
+         patch("utils.source_clean.reconstruct_cleaned_srt", return_value=content):
+        return ef.auto_export_translated_subtitle("proj", "S01E01", rows, metadata)
+
+
+def test_replace_mark_overwrites_a_foreign_file_once(tmp_path):
+    media = tmp_path / "Show.S01E01.mkv"
+    media.write_text("x")
+    foreign = tmp_path / "Show.S01E01.el.srt"
+    foreign.write_text("bad greek", encoding="utf-8")
+
+    meta = {"arr_media_path": str(media), "replace_target_once": True}
+    assert _export(media, meta) == str(foreign)
+    assert foreign.read_text(encoding="utf-8-sig") == "NEW"
+    assert "replace_target_once" not in meta, "the mark is used up by one export"
+
+
+def test_replace_mark_removes_other_dialogue_sidecars_but_keeps_forced(tmp_path):
+    media = tmp_path / "Show.S01E01.mkv"
+    media.write_text("x")
+    (tmp_path / "Show.S01E01.el.ass").write_text("old styled", encoding="utf-8")
+    (tmp_path / "Show.S01E01.gr.srt").write_text("other copy", encoding="utf-8")
+    (tmp_path / "Show.S01E01.el.forced.srt").write_text("signs", encoding="utf-8")
+
+    _export(media, {"arr_media_path": str(media), "replace_target_once": True})
+
+    names = sorted(p.name for p in tmp_path.iterdir() if p.is_file())
+    assert names == ["Show.S01E01.el.forced.srt", "Show.S01E01.el.srt", "Show.S01E01.mkv"]
+
+
+def test_stored_timing_offset_is_applied_at_export(tmp_path):
+    media = tmp_path / "Show.S01E01.mkv"
+    media.write_text("x")
+    _export(media, {"arr_media_path": str(media), "timing_offset_ms": 1000}, content=SAMPLE_SRT)
+    text = (tmp_path / "Show.S01E01.el.srt").read_text(encoding="utf-8-sig")
+    assert "00:00:02,000 --> 00:00:05,000" in text
+
+
+def test_select_episodes_supports_multi_season_and_whole_show():
+    from services.on_demand import OnDemandError, _select_episodes
+
+    eps = [
+        {"seasonNumber": 0, "episodeNumber": 1, "hasFile": True},
+        {"seasonNumber": 1, "episodeNumber": 1, "hasFile": True},
+        {"seasonNumber": 1, "episodeNumber": 2, "hasFile": False},
+        {"seasonNumber": 2, "episodeNumber": 1, "hasFile": True},
+        {"seasonNumber": 3, "episodeNumber": 1, "hasFile": True},
+    ]
+    multi = _select_episodes(eps, None, [], seasons=[1, 3])
+    assert [(e["seasonNumber"], e["episodeNumber"]) for e in multi] == [(1, 1), (3, 1)]
+
+    whole = _select_episodes(eps, None, [], seasons=[])
+    assert [(e["seasonNumber"], e["episodeNumber"]) for e in whole] == [(1, 1), (2, 1), (3, 1)]
+
+    with pytest.raises(OnDemandError) as exc:
+        _select_episodes(eps, None, [1], seasons=[1, 2])
+    assert exc.value.code == "single_season_required"
+
+
+@pytest.mark.asyncio
+async def test_rich_status_errors_progress_and_logs(od_env):
+    from services import on_demand
+    from utils.jobs_manager import JobStatus, jobs, update_job
+
+    created = await on_demand.create_request(
+        on_demand.MediaQuery(media_type="series", tvdb_id=371980, season=1, episodes=[1, 2])
+    )
+    queue = od_env["queue"]
+    tr1 = queue.find_item("Severance", "S01E01", "", KIND_TRANSLATION)
+    ex2 = queue.find_item("Severance", "S01E02", "", KIND_EXTRACTION)
+
+    queue.update_status(tr1["id"], status="running", logs=["[tr] started"])
+    jid = f"bg_{tr1['id']}"
+    jobs[jid] = JobStatus(id=jid, status="running", project_name="Severance", episode_name="S01E01")
+    update_job(jid, status="running", progress=45.0, log="Translating batch 1/2")
+    try:
+        mid = on_demand.get_request(created["id"])
+        assert mid["status"] == "in_progress"
+        assert mid["stage"] == "translating"
+        assert mid["progress"] == 22  # (45 + 0) / 2
+        assert mid["last_error"] is None
+        assert any("Translating batch 1/2" in line for line in mid["logs"])
+        ep1 = next(e for e in mid["episodes"] if e["episode_name"] == "S01E01")
+        assert ep1["progress"] == 45
+        assert any("Translating batch 1/2" in line for line in ep1["logs"])
+    finally:
+        jobs.pop(jid, None)
+
+    queue.update_status(tr1["id"], status="failed", error="Quota exceeded on model")
+    queue.update_status(ex2["id"], status="cancelled")
+    err_view = on_demand.get_request(created["id"])
+    assert err_view["status"] == "failed"
+    assert err_view["last_error"] == "Quota exceeded on model"
+    assert err_view["error"] == "Quota exceeded on model"
+    ep2 = next(e for e in err_view["episodes"] if e["episode_name"] == "S01E02")
+    assert ep2["state"] == "cancelled"
+
+
+@pytest.mark.asyncio
+async def test_cancel_request_cancels_queue_and_extraction_items(od_env):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from routers.on_demand import router
+    from services import on_demand
+
+    created = await on_demand.create_request(
+        on_demand.MediaQuery(media_type="series", tvdb_id=371980, season=1, episodes=[1, 2, 3])
+    )
+    queue = od_env["queue"]
+    tr1 = queue.find_item("Severance", "S01E01", "", KIND_TRANSLATION)
+    ex2 = queue.find_item("Severance", "S01E02", "", KIND_EXTRACTION)
+    assert tr1["status"] == "pending"
+    assert ex2["status"] == "pending"
+
+    app = FastAPI()
+    app.include_router(router)
+    client = TestClient(app)
+
+    res = client.post(f"/api/on-demand/subtitles/{created['id']}/cancel")
+    assert res.status_code == 200
+    body = res.json()
+    assert body["status"] == "cancelled"
+    assert body["stage"] == "cancelled"
+    assert body["cancelled_at"] is not None
+
+    assert queue.get_item(tr1["id"])["status"] == "cancelled"
+    assert queue.get_item(ex2["id"])["status"] == "cancelled"
+
+    fetched = on_demand.get_request(created["id"])
+    assert fetched["status"] == "cancelled"
+    assert _states(fetched)["S01E01"][0] == "cancelled"
+    assert _states(fetched)["S01E02"][0] == "cancelled"
+    assert _states(fetched)["S01E03"][0] == "available"
+
+    assert client.post("/api/on-demand/subtitles/does-not-exist/cancel").status_code == 404

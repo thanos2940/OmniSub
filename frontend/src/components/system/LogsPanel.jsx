@@ -31,6 +31,8 @@ export default function LogsPanel() {
     const [auto, setAuto] = useState(false);
     const [wrap, setWrap] = useState(true);
     const [filter, setFilter] = useState('');
+    const [inlineError, setInlineError] = useState(null);
+    const failingRef = useRef(false);
     const box = useRef(null);
     const stick = useRef(true);
     const alive = useRef(true);
@@ -53,7 +55,7 @@ export default function LogsPanel() {
         return () => { alive.current = false; };
     }, [toast]);
 
-    const load = useCallback(async () => {
+    const load = useCallback(async (isManual = false) => {
         if (!name) return;
         setLoading(true);
         try {
@@ -61,13 +63,22 @@ export default function LogsPanel() {
             if (!alive.current) return;
             setData(res.data);
             setMissing(false);
+            setInlineError(null);
+            failingRef.current = false;
         } catch (err) {
             if (!alive.current) return;
             if (err.response?.status === 404) {
                 setData(null);
                 setMissing(true);
+                setInlineError(null);
+                failingRef.current = false;
             } else {
-                toast.error(`Could not read the log: ${err.response?.data?.detail || err.message}`);
+                const msg = err.response?.data?.detail || err.response?.data?.message || err.message;
+                setInlineError(`Could not load the log: ${msg}. Retrying.`);
+                if (isManual || !failingRef.current) {
+                    toast.error(`Could not read the log: ${msg}`);
+                }
+                failingRef.current = true;
             }
         } finally {
             if (alive.current) setLoading(false);
@@ -81,7 +92,7 @@ export default function LogsPanel() {
 
     useEffect(() => {
         if (!auto) return undefined;
-        const t = setInterval(() => { if (!document.hidden) load(); }, REFRESH_MS);
+        const t = setInterval(() => { if (!document.hidden) load(false); }, REFRESH_MS);
         return () => clearInterval(t);
     }, [auto, load]);
 
@@ -119,7 +130,7 @@ export default function LogsPanel() {
             subtitle={current ? `${formatBytes(current.size)} · changed ${new Date(data?.modified || current.modified).toLocaleString()}` : undefined}
             actions={(
                 <>
-                    <Button size="sm" icon={RefreshCw} loading={loading} onClick={load}>Refresh</Button>
+                    <Button size="sm" icon={RefreshCw} loading={loading} onClick={() => load(true)}>Refresh</Button>
                     <Button size="sm" icon={Download} disabled={!data?.lines?.length} onClick={download}>Download</Button>
                 </>
             )}
@@ -147,6 +158,10 @@ export default function LogsPanel() {
                     <Toggle checked={auto} onChange={setAuto} label="Refresh every 5 seconds" />
                     <Toggle checked={wrap} onChange={setWrap} label="Wrap long lines" />
                 </div>
+
+                {inlineError && (
+                    <p className="text-xs text-rose-600 dark:text-rose-400">{inlineError}</p>
+                )}
 
                 {missing ? (
                     <p className="rounded-lg bg-gray-50 p-4 text-sm text-gray-600 dark:bg-gray-900 dark:text-gray-300">This log has not been written yet.</p>

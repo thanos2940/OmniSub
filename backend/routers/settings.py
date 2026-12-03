@@ -153,12 +153,17 @@ async def delete_api_key():
     if "GOOGLE_API_KEY" in os.environ:
         del os.environ["GOOGLE_API_KEY"]
     try:
-        config = storage.load_global_config()
-        if "api_key_obfuscated" in config:
-            del config["api_key_obfuscated"]
-            import json
-            with open(storage.CONFIG_FILE, 'w', encoding='utf-8') as f:
-                json.dump(config, f, indent=2, ensure_ascii=False)
+        from utils.storage_modules import config_store
+        from utils.storage_modules.atomic_io import write_json_atomic
+
+        with config_store._config_lock:
+            current = config_store._load_raw_config()
+            if "api_key_obfuscated" in current:
+                del current["api_key_obfuscated"]
+            config_store.GLOBAL_CONFIG.clear()
+            config_store.GLOBAL_CONFIG.update(current)
+            cfg_file = config_store._get_config_file()
+            write_json_atomic(cfg_file, config_store.GLOBAL_CONFIG)
     except Exception as e:
         logger.error(f"Failed to clear API key from config: {e}")
     return {"status": "success"}
@@ -268,6 +273,7 @@ SECRET_KEYS = (
     "api_key",
     "github_webhook_secret",
     "plex_token",
+    "gemini_api_key",
 )
 # Never returned at all, not even masked — there is no legitimate reason for a
 # client to see this, and it isn't a field anyone edits through /settings.

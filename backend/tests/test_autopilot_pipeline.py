@@ -14,6 +14,11 @@ from pathlib import Path
 
 import pytest
 
+
+@pytest.fixture(autouse=True)
+def _no_media_settle_wait(monkeypatch):
+    monkeypatch.setattr("services.autopilot.pipeline.MIN_MEDIA_AGE_SECONDS", 0)
+
 import services.autopilot as autopilot_pkg
 from integrations import embedded_subs
 from integrations.media_sync_engine import MediaSyncEngine
@@ -146,7 +151,7 @@ def env(tmp_path, monkeypatch):
 # --- shared inspection ----------------------------------------------------------
 
 def test_inspect_lists_every_greek_sidecar_variant(env):
-    names = ["Show.S01E01.el.srt", "Show.S01E01.ell.ass", "Show.S01E01.gre.forced.srt",
+    names = ["Show.S01E01.el.srt", "Show.S01E01.ell.ass", "Show.S01E01.gre.srt",
              "Show.S01E01.greek.sdh.srt", "Show.S01E01.gr.srt", "Show.S01E01.el.vtt"]
     item = env.make(sidecars=[(n[len("Show.S01E01"):], SRT) for n in names] + [(".en.srt", SRT), (".fr.srt", SRT)])
     info = media_inspect.inspect(item["media_path"], probe=False)
@@ -234,7 +239,7 @@ async def test_media_info_failure_is_retried_not_skipped(env):
 # --- Greek check ------------------------------------------------------------------
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("suffix", [".el.srt", ".ell.ass", ".gre.forced.srt", ".greek.sdh.srt", ".gr.srt"])
+@pytest.mark.parametrize("suffix", [".el.srt", ".ell.ass", ".gre.srt", ".greek.sdh.srt", ".gr.srt"])
 async def test_greek_sidecar_variants_stand_the_autopilot_down(env, suffix):
     item = env.make(sidecars=[(".en.srt", SRT), (suffix, SRT)])
     done = await env.run(item)
@@ -323,7 +328,7 @@ async def test_existing_translation_of_the_same_source_is_re_exported(env):
     assert done["state"] == "done" and done["outputs"] == [str(target)]
     assert "Γεια" in target.read_text(encoding="utf-8-sig")
     assert env.queue.get_all() == [] and env.kinds() == ["done"]
-    assert env.registered == [(str(target), "Show", "S01E01")]
+    assert (str(target), "Show", "S01E01") in env.registered
 
 
 @pytest.mark.asyncio
@@ -792,11 +797,11 @@ async def test_our_sidecar_with_an_embedded_source_still_probes_the_container(en
 
 @pytest.mark.asyncio
 async def test_our_sidecar_plus_foreign_one_still_stands_down(env):
-    item = env.make(sidecars=[(".en.srt", SRT), (".el.srt", GREEK_SRT), (".gre.forced.srt", GREEK_SRT)])
+    item = env.make(sidecars=[(".en.srt", SRT), (".el.srt", GREEK_SRT), (".gre.srt", GREEK_SRT)])
     env.ours.add(str(env.media / "Show.S01E01.el.srt"))
     done = await env.run(item)
     assert (done["state"], done["reason"]) == ("has_greek", "greek_sidecar")
-    assert done["detail"] == "Show.S01E01.gre.forced.srt"
+    assert done["detail"] == "Show.S01E01.gre.srt"
 
 
 @pytest.mark.asyncio

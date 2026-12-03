@@ -44,7 +44,7 @@ async def github_webhook(
     the work in hand allows (services/update_service.request_update_when_idle). The reply says which."""
     config = storage.load_global_config()
     webhook_enabled = config.get("github_webhook_enabled", True)
-    auto_update_enabled = config.get("auto_update_enabled", True)
+    auto_update_enabled = config.get("auto_update_enabled", False)
     secret = config.get("github_webhook_secret", "")
 
     raw_body = await request.body()

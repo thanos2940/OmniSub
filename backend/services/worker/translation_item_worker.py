@@ -291,9 +291,12 @@ async def process_translation_item(*args, **kwargs) -> None:
                 update_job(job_id, log="Found saved translation. Re-exporting to disk...")
                 from services.translation.export_formatter import auto_export_translated_subtitle
                 ep_meta = storage.load_episode_metadata(project_name, episode_name) or ep_meta
-                exported_path = await asyncio.to_thread(auto_export_translated_subtitle, project_name, episode_name, ep_data["data"], ep_meta,
-                                                        force=bool(options.get("overwrite")))
-                target_srt_path = Path(exported_path) if exported_path else (Path(ep_meta.get("arr_target_path")) if ep_meta.get("arr_target_path") else None)
+                export_kwargs = {"force": bool(options.get("overwrite"))}
+                if not is_primary_lang:
+                    export_kwargs["lang_code"] = tgt_lang
+                exported_path = await asyncio.to_thread(auto_export_translated_subtitle, project_name, episode_name, ep_data["data"], ep_meta, **export_kwargs)
+                fallback_tgt = (ep_meta.get("arr_target_paths") or {}).get(tgt_lang) if not is_primary_lang else ep_meta.get("arr_target_path")
+                target_srt_path = Path(exported_path) if exported_path else (Path(fallback_tgt) if fallback_tgt else None)
                 write_success = bool(target_srt_path and target_srt_path.exists())
                 write_error_msg = ep_meta.get("translation_warning", "")
 
@@ -359,6 +362,10 @@ async def process_translation_item(*args, **kwargs) -> None:
             if ep_data and ep_data.get("data"):
                 for line in ep_data["data"]:
                     line.pop("translated", None)
+                    if options.get("disable_tm"):
+                        # A retranslation asked for because the current one is bad must
+                        # not resume from it: drop this language's lines too.
+                        (line.get("translations") or {}).pop(tgt_lang, None)
                     line.pop("from_tm", None)
                     line.pop("tm_user_edited", None)
                     line.pop("needs_review", None)
@@ -370,8 +377,8 @@ async def process_translation_item(*args, **kwargs) -> None:
                 ep_meta.pop("translation_error", None)
                 storage.save_episode(project_name, episode_name, ep_data["data"], ep_meta)
             
-            checkpoint_path = storage.episode_dir(project_name, episode_name) / "checkpoint.json"
-            if checkpoint_path.exists():
+            # Every language's resume file (checkpoint.json, checkpoint.<lang>.json).
+            for checkpoint_path in storage.episode_dir(project_name, episode_name).glob("checkpoint*.json"):
                 try:
                     checkpoint_path.unlink()
                 except Exception:
@@ -496,7 +503,7 @@ async def process_translation_item(*args, **kwargs) -> None:
             start_progress=0.0,
             model_name=model_name,
             lang_suffix="" if is_primary_lang else tgt_lang,
-            disable_tm=False,
+            disable_tm=bool(options.get("disable_tm")),
         )
 
         if success:
@@ -511,9 +518,12 @@ async def process_translation_item(*args, **kwargs) -> None:
                 from services.translation.export_formatter import auto_export_translated_subtitle
                 ep_meta = storage.load_episode_metadata(project_name, episode_name) or ep_meta
                 # ``overwrite``: the person asked to replace a subtitle there that Omnisub did not write.
-                exported_path = await asyncio.to_thread(auto_export_translated_subtitle, project_name, episode_name, translated_data["data"], ep_meta,
-                                                        force=bool(options.get("overwrite")))
-                target_srt_path = Path(exported_path) if exported_path else (Path(ep_meta.get("arr_target_path")) if ep_meta.get("arr_target_path") else None)
+                export_kwargs = {"force": bool(options.get("overwrite"))}
+                if not is_primary_lang:
+                    export_kwargs["lang_code"] = tgt_lang
+                exported_path = await asyncio.to_thread(auto_export_translated_subtitle, project_name, episode_name, translated_data["data"], ep_meta, **export_kwargs)
+                fallback_tgt = (ep_meta.get("arr_target_paths") or {}).get(tgt_lang) if not is_primary_lang else ep_meta.get("arr_target_path")
+                target_srt_path = Path(exported_path) if exported_path else (Path(fallback_tgt) if fallback_tgt else None)
                 write_success = bool(target_srt_path and target_srt_path.exists())
                 write_error_msg = ep_meta.get("translation_warning", "")
 

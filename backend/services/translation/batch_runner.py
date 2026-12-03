@@ -125,65 +125,36 @@ async def _process_batch_translation(
                 except Exception as e:
                     logger.warning(f"Failed to reset episode {ep_name} for force-translation: {e}")
 
-        # Auto-seed glossary if empty
-        if not glossary.get("terms") or len(glossary.get("terms", [])) == 0:
-            update_job(job_id, log="Glossary is empty. Selecting representative episodes to seed initial glossary...")
-            golden_episodes = _select_golden_ratio_files(episode_names)
-            seed_text_chunks = []
-            for gep in golden_episodes:
-                ep_data = storage.load_episode(project_name, gep)
-                if ep_data and ep_data.get("data"):
-                    lines = [line.get("original", "") for line in ep_data["data"][:150]]
-                    seed_text_chunks.append("\n".join(lines))
-            
-            combined_seed_text = "\n\n--- Next Episode Sample ---\n\n".join(seed_text_chunks)
-            if combined_seed_text.strip():
-                try:
-                    effective_glossary_model = resolve_model("glossary", metadata, model_override=glossary_model)
-                    update_job(job_id, log=f"Auto-generating initial glossary using {len(golden_episodes)} sample episode(s) and model {effective_glossary_model}...")
-                    new_glossary, _ = await generate_glossary_adk(
-                        combined_seed_text, project_name, target_lang,
-                        model_name=effective_glossary_model
-                    )
-                    glossary = new_glossary
-                    metadata["glossary"] = glossary
-                    storage.save_project_metadata(project_name, metadata)
-                    update_job(job_id, log=f"Auto-seeded glossary with {len(glossary.get('terms', []))} terms.")
-                    
-                    shared_agent = create_translation_pipeline(
-                        project_name=project_name,
-                        target_language=target_lang,
-                        glossary=glossary,
-                        context_guide=context_guide,
-                        cartographer_model=model,
-                        translator_model=model,
-                        skip_glossary_step=not enhance_glossary_flag,
-                        temperature=storage.get_project_setting(metadata, "temperature"),
-                        top_k=storage.get_project_setting(metadata, "top_k"),
-                        top_p=storage.get_project_setting(metadata, "top_p"),
-                    )
-                except Exception as e:
-                    update_job(job_id, log=f"Failed to auto-seed glossary (proceeding without it): {e}")
-
-        # Auto-context pipeline step
-        if is_simple_pipeline:
-            effective_context_model = resolve_model("context", metadata, model_override=context_model)
-            update_job(job_id, message="Step 1/2: Researching and creating context guide...", progress=5.0)
-            try:
-                update_job(job_id, log=f"Researching web for '{project_name}'...")
-                research_notes = await research_project_adk(project_name)
-                update_job(job_id, log=f"Generating context guide using {effective_context_model}...")
-                context_guide = await enhance_context_guide_adk(
-                    project_name, research_notes, glossary, 
-                    current_guide=context_guide, target_language=target_lang,
-                    model_name=effective_context_model
+        # Delegate initial glossary/context guide setup to ensure_project_context
+        if episode_names and (not glossary.get("terms") or is_simple_pipeline):
+            if is_simple_pipeline:
+                update_job(job_id, message="Step 1/2: Researching and creating context guide...", progress=5.0)
+            from services.project_bootstrap import ensure_project_context
+            new_glossary, new_guide = await ensure_project_context(
+                project_name,
+                episode_names[0],
+                target_lang,
+                want_context=is_simple_pipeline,
+                log=lambda msg: update_job(job_id, log=msg),
+            )
+            if new_glossary != glossary or new_guide != context_guide:
+                glossary = new_glossary
+                context_guide = new_guide
+                metadata = storage.load_project_metadata(project_name) or metadata
+                shared_agent = create_translation_pipeline(
+                    project_name=project_name,
+                    target_language=target_lang,
+                    glossary=glossary,
+                    context_guide=context_guide,
+                    cartographer_model=model,
+                    translator_model=model,
+                    skip_glossary_step=True if is_simple_pipeline else not enhance_glossary_flag,
+                    temperature=storage.get_project_setting(metadata, "temperature"),
+                    top_k=storage.get_project_setting(metadata, "top_k"),
+                    top_p=storage.get_project_setting(metadata, "top_p"),
                 )
-                metadata["context_guide"] = context_guide
-                storage.save_project_metadata(project_name, metadata)
-                update_job(job_id, log="Context guide generated and saved successfully.")
-            except Exception as e:
-                update_job(job_id, log=f"Context generation warning: {e}. Proceeding with existing context.")
 
+        if is_simple_pipeline:
             await _pipeline_pause(job_id, "context", "Context guide generated. Review before translation.")
             if jobs[job_id].cancelled:
                 update_job(job_id, status="cancelled", message="Cancelled by user")
@@ -239,7 +210,7 @@ async def _process_batch_translation(
             status="completed",
             progress=100.0,
             message=f"Batch translation complete! Translated {total} episode(s).",
-            result_data={
+            result={
                 "project_name": project_name,
                 "translated_episodes": total,
                 "episodes": episode_names
@@ -442,7 +413,7 @@ async def _process_targeted_retranslation(job_id: str, project_name: str, affect
             status="completed",
             progress=100.0,
             message=f"Targeted retranslation complete! Updated {total_lines_updated} line(s) across {total_scenes_retranslated} scene(s).",
-            result_data={
+            result={
                 "project_name": project_name,
                 "episodes_affected": episodes_to_retranslate,
                 "scenes_updated": total_scenes_retranslated,
@@ -594,7 +565,7 @@ async def _process_retranslation_for_comparison(
             status="completed",
             progress=100.0,
             message=f"Comparison translation complete for {episode_name} ({comparison_key})",
-            result_data={
+            result={
                 "project_name": project_name,
                 "episode_name": episode_name,
                 "comparison_key": comparison_key,

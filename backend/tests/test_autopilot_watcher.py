@@ -8,6 +8,11 @@ from pathlib import Path
 
 import pytest
 
+
+@pytest.fixture(autouse=True)
+def _no_media_settle_wait(monkeypatch):
+    monkeypatch.setattr("services.autopilot.pipeline.MIN_MEDIA_AGE_SECONDS", 0)
+
 from integrations import radarr as radarr_api
 from integrations import sonarr as sonarr_api
 from services.autopilot.store import AutopilotStore, iso_utc, parse_iso
@@ -319,7 +324,7 @@ async def test_renamed_video_updates_the_item_and_moves_greek_sidecars(env):
     item = env.store.get(item["id"])
     assert item["media_path"] == str(env.media / "Severance.S01E01.new.mkv") and item["state"] == "done"
     assert (env.media / "Severance.S01E01.new.el.srt").read_bytes() == b"greek"
-    assert not greek.exists() and english.exists()  # only Greek files follow the rename
+    assert not greek.exists() and not english.exists()  # both Greek and source sidecars follow the rename
     assert item["outputs"] == [str(env.media / "Severance.S01E01.new.el.srt")]
     assert old.exists()
 
@@ -524,7 +529,7 @@ async def test_reconcile_queues_new_files_without_greek_and_ignores_old_ones(env
 @pytest.mark.asyncio
 async def test_reconcile_skips_new_files_that_already_have_greek(env):
     library(env, added_after="2026-10-14T10:00:00Z", added_before="2026-01-01T00:00:00Z")
-    make_file(env, "S01E01.gre.forced.srt")
+    make_file(env, "S01E01.gre.srt")
     assert (await env.watcher.reconcile_once())["created"] == 0
 
 

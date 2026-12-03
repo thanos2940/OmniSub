@@ -69,6 +69,7 @@ def create_reviewer_agent(
         model=create_model(
             model_name,
             temperature=temperature,
+            role="review",
         ),
         instruction=f"""You are a {target_language} subtitle translation quality reviewer.
 

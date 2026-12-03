@@ -81,8 +81,17 @@ class MediaQuery:
     title: Optional[str] = None
     year: Optional[int] = None
     season: Optional[int] = None
+    seasons: List[int] = field(default_factory=list)
     episodes: List[int] = field(default_factory=list)
     language: Optional[str] = None
+    # Translate again even where a target already exists (the viewer says it is bad).
+    retranslate: bool = False
+
+
+# Queue options of a retranslation: a full new translation (``force``), not resumed from
+# translation memory or the old lines (``disable_tm``), whose export may replace a
+# subtitle Omnisub did not write (episode mark ``replace_target_once``).
+RETRANSLATE_OPTIONS = {"force": True, "translation_type": "original", "disable_tm": True, "retranslate": True}
 
 
 @dataclass
@@ -182,20 +191,29 @@ async def _resolve_series(engine, q: MediaQuery) -> Optional[Dict]:
     return None
 
 
-def _select_episodes(episodes: List[Dict], season: Optional[int], numbers: List[int]) -> List[Dict]:
-    if numbers and season is None:
-        raise OnDemandError(400, "season_required", "Episode numbers need a season number.")
-    if season is None:
-        # The whole show: every downloaded regular episode. Specials only on request.
-        chosen = [e for e in episodes if e.get("hasFile") and (e.get("seasonNumber") or 0) > 0]
-    elif numbers:
+def _select_episodes(
+    episodes: List[Dict],
+    season: Optional[int],
+    numbers: List[int],
+    seasons: Optional[List[int]] = None,
+) -> List[Dict]:
+    target_seasons = sorted(set((seasons or []) + ([season] if season is not None else [])))
+    if numbers:
+        if not target_seasons:
+            raise OnDemandError(400, "season_required", "Episode numbers need a season number.")
+        if len(target_seasons) > 1:
+            raise OnDemandError(400, "single_season_required", "Episode numbers require a single season.")
         wanted = set(numbers)
         chosen = [
             e for e in episodes
-            if e.get("seasonNumber") == season and e.get("episodeNumber") in wanted
+            if e.get("seasonNumber") == target_seasons[0] and e.get("episodeNumber") in wanted
         ]
+    elif target_seasons:
+        wanted_seasons = set(target_seasons)
+        chosen = [e for e in episodes if e.get("seasonNumber") in wanted_seasons and e.get("hasFile")]
     else:
-        chosen = [e for e in episodes if e.get("seasonNumber") == season and e.get("hasFile")]
+        # The whole show: every downloaded regular episode. Specials only on request.
+        chosen = [e for e in episodes if e.get("hasFile") and (e.get("seasonNumber") or 0) > 0]
     return sorted(chosen, key=lambda e: (e.get("seasonNumber") or 0, e.get("episodeNumber") or 0))
 
 
@@ -231,7 +249,7 @@ async def _series_units(engine, q: MediaQuery, *, require_selection: bool) -> Tu
     if not episodes:
         raise OnDemandError(502, "arr_error", "Sonarr returned no episodes for this series.")
 
-    chosen = _select_episodes(episodes, q.season, q.episodes)
+    chosen = _select_episodes(episodes, q.season, q.episodes, seasons=q.seasons)
     if not chosen and require_selection:
         raise OnDemandError(404, "no_episodes", "No matching downloaded episodes were found.")
 
@@ -270,12 +288,34 @@ def _scanner_for(engine, lang_code: str):
 
 
 def _inspect_media(engine, media_path: str, lang_code: str, probe: bool,
-                   dir_index: Optional[dict] = None) -> Dict:
-    """Filesystem (+ optional container probe) facts for one media file. Blocking."""
+                   dir_index: Optional[dict] = None, force_probe: bool = False) -> Dict:
+    """Filesystem (+ optional container probe) facts for one media file. Blocking.
+
+    ``force_probe`` also probes when a target sidecar exists — needed to know whether a
+    retranslation has an embedded source to work from.
+    """
     return media_inspect.inspect(
         media_path, target_code=lang_code, source_code=engine.source_lang_code,
-        probe=probe, engine=engine, dir_index=dir_index,
+        probe=probe, engine=engine, dir_index=dir_index, force_probe=force_probe,
     )
+
+
+def _origin(info: Dict, ep_meta: Optional[Dict]) -> Optional[str]:
+    """Who made the subtitle that is already there: ``omnisub``, ``other`` or ``embedded``."""
+    from services.autopilot import ownership
+    paths = info.get("target_paths") or []
+    if info.get("has_target") or paths:
+        return "omnisub" if any(ownership.is_ours(p, ep_meta) for p in paths) else "other"
+    if info.get("embedded_target"):
+        return "embedded"
+    return None
+
+
+def _mark_replace_target(project_name: str, episode_name: str) -> None:
+    """Let this episode's next export replace the target that is there (see export_formatter)."""
+    meta = storage.load_episode_metadata(project_name, episode_name) or {}
+    meta["replace_target_once"] = True
+    storage.save_episode_metadata(project_name, episode_name, meta)
 
 
 def _lang_key(project_meta: Optional[Dict], lang_code: str) -> str:
@@ -326,12 +366,66 @@ def _ahead(queue: TranslationQueue, row: Dict) -> Optional[int]:
     except Exception:
         return None
 
-def _live_state(queue: TranslationQueue, project_name: str, entry: Dict, lang_key: str) -> Dict:
+def _parse_log_lines(raw) -> List[str]:
+    if not raw:
+        return []
+    if isinstance(raw, list):
+        return [str(line) for line in raw if line is not None]
+    if isinstance(raw, str):
+        try:
+            parsed = json.loads(raw)
+            if isinstance(parsed, list):
+                return [str(line) for line in parsed if line is not None]
+        except Exception:
+            pass
+        return [line for line in raw.splitlines() if line.strip()]
+    return []
+
+
+def _collect_item_logs(queue: TranslationQueue, item: Optional[Dict], limit: int = 20) -> List[str]:
+    """Collect recent log lines for a queue item from jobs_manager, translation_queue, or job_history."""
+    if not item or not item.get("id"):
+        return []
+    item_id = item["id"]
+    try:
+        from utils.jobs_manager import jobs
+        job = jobs.get(f"bg_{item_id}")
+        if job is not None and job.logs:
+            return [str(line) for line in job.logs[-limit:]]
+    except Exception:
+        pass
+
+    lines = _parse_log_lines(item.get("logs"))
+    if lines:
+        return lines[-limit:]
+
+    try:
+        with queue._conn() as conn:
+            row = conn.execute(
+                "SELECT logs FROM job_history WHERE id = ?",
+                (f"bg_{item_id}",),
+            ).fetchone()
+            if row and row["logs"]:
+                return _parse_log_lines(row["logs"])[-limit:]
+    except Exception:
+        pass
+    return []
+
+
+def _live_state(
+    queue: TranslationQueue,
+    project_name: str,
+    entry: Dict,
+    lang_key: str,
+    *,
+    request_cancelled: bool = False,
+) -> Dict:
     """Current state of one requested episode, derived from queue + metadata."""
     initial = entry.get("initial_state")
     state, detail, progress = initial, entry.get("detail"), None
-    if initial == "available":
-        return {"state": state, "detail": detail, "progress": None}
+    if initial == "available" or (initial == "unavailable" and entry.get("retranslate")):
+        # A retranslation that could not start: the target on disk is the old one, not a result.
+        return {"state": state, "detail": detail, "progress": None, "last_error": None, "logs": []}
 
     ep_name = entry["episode_name"]
     try:
@@ -347,23 +441,62 @@ def _live_state(queue: TranslationQueue, project_name: str, entry: Dict, lang_ke
     if ex and not _chains_to(ex, lang_key):
         ex = None   # extracted for another language's translation (or none): not this language's progress
 
-    if has_target and (tr is None or tr["status"] == "completed"):
+    retranslate = bool(entry.get("retranslate"))
+    if retranslate and tr is not None and tr["status"] == "completed" \
+            and (tr.get("completed_at") or "") < (entry.get("requested_at") or ""):
+        tr = None  # the earlier translation's row, not this request's
+    # For a retranslation the target on disk is the old one until this request's row completes.
+    finished = tr["status"] == "completed" if tr is not None else not retranslate
+    if has_target and finished:
         target_path = (
             ((ep_meta.get("arr_targets") or {}).get(lang_key) or {}).get("target_path")
             if lang_key else ep_meta.get("arr_target_path")
         )
-        return {"state": "completed", "detail": Path(target_path).name if target_path else None, "progress": 100}
+        return {
+            "state": "completed",
+            "detail": Path(target_path).name if target_path else None,
+            "progress": 100,
+            "last_error": None,
+            "logs": _collect_item_logs(queue, tr or ex),
+        }
 
     if ex and ex["status"] in ("pending", "running"):
-        detail = _short_error(ex.get("last_error")) if ex.get("next_retry_at") else None
-        return {"state": "extracting", "detail": detail, "progress": None}
+        err = _short_error(ex.get("last_error"))
+        detail = err if ex.get("next_retry_at") else None
+        ex_progress = None
+        if ex["status"] == "running":
+            try:
+                from utils.jobs_manager import jobs
+                job = jobs.get(f"bg_{ex['id']}")
+                if job is not None:
+                    ex_progress = round(float(job.progress or 0))
+            except Exception:
+                pass
+        return {
+            "state": "extracting",
+            "detail": detail,
+            "progress": ex_progress,
+            "last_error": err,
+            "logs": _collect_item_logs(queue, ex),
+        }
 
     if tr:
         status = tr["status"]
-        if status in ("pending", "queued"):
+        err = _short_error(tr.get("last_error"))
+        logs = _collect_item_logs(queue, tr) or _collect_item_logs(queue, ex)
+        if status in ("pending", "queued", "postponed"):
             state = "queued"
-            detail = _short_error(tr.get("last_error")) if tr.get("next_retry_at") else None
-            return {"state": state, "detail": detail, "progress": None, "ahead": _ahead(queue, tr)}
+            detail = "postponed" if status == "postponed" else (err if tr.get("next_retry_at") else None)
+            if status != "postponed":
+                return {
+                    "state": state,
+                    "detail": detail,
+                    "progress": None,
+                    "ahead": _ahead(queue, tr),
+                    "queue_position": _queue_position(queue, tr),
+                    "last_error": err,
+                    "logs": logs,
+                }
         elif status == "running":
             state, detail = "translating", None
             try:
@@ -378,21 +511,97 @@ def _live_state(queue: TranslationQueue, project_name: str, entry: Dict, lang_ke
         elif status == "paused_daily_limit":
             state, detail = "paused", "daily_quota"
         elif status == "failed":
-            state, detail = "failed", _short_error(tr.get("last_error"))
+            state, detail = "failed", err
         elif status == "cancelled":
             state, detail = "cancelled", None
         elif status == "completed":
             state, detail, progress = "completed", None, 100
-        return {"state": state, "detail": detail, "progress": progress}
+        return {
+            "state": state,
+            "detail": detail,
+            "progress": progress,
+            "last_error": err if status in ("failed", "pending", "paused_daily_limit", "postponed") else None,
+            "logs": logs,
+        }
 
     if ex and ex["status"] == "failed":
-        return {"state": "failed", "detail": _short_error(ex.get("last_error")), "progress": None}
+        err = _short_error(ex.get("last_error"))
+        return {
+            "state": "failed",
+            "detail": err,
+            "progress": None,
+            "last_error": err,
+            "logs": _collect_item_logs(queue, ex),
+        }
     if ex and ex["status"] == "cancelled":
-        return {"state": "cancelled", "detail": None, "progress": None}
+        return {
+            "state": "cancelled",
+            "detail": None,
+            "progress": None,
+            "last_error": None,
+            "logs": _collect_item_logs(queue, ex),
+        }
     if ex and ex["status"] == "completed":
+        if request_cancelled:
+            return {
+                "state": "cancelled",
+                "detail": "cancelled",
+                "progress": None,
+                "last_error": None,
+                "logs": _collect_item_logs(queue, ex),
+            }
         # Extracted for this language; its chained translation is being enqueued.
-        return {"state": "queued", "detail": None, "progress": None}
-    return {"state": state, "detail": detail, "progress": progress}
+        return {
+            "state": "queued",
+            "detail": None,
+            "progress": None,
+            "last_error": None,
+            "logs": _collect_item_logs(queue, ex),
+        }
+    if request_cancelled and state in ACTIVE_STATES:
+        state = "cancelled"
+        detail = "cancelled"
+    return {"state": state, "detail": detail, "progress": progress, "last_error": None, "logs": []}
+
+
+def _queue_position(queue: TranslationQueue, row: Dict) -> Optional[int]:
+    """1-based place of a pending translation in the order the lanes take work."""
+    ahead = _ahead(queue, row)
+    return (int(ahead) + 1) if ahead is not None else None
+
+
+def throughput() -> Dict:
+    """Why queued work may not be moving right now, so a client can say "continues at HH:MM".
+
+    ``reason``: ``quota`` (every model of the agent runner is paused, usually a used-up
+    daily quota; ``paused_until`` is when the first comes back), ``paused`` (the owner
+    paused translations), ``stopped`` (the agent engine is selected but its runner is not
+    running), or None when work flows.
+    """
+    from datetime import datetime, timezone
+    out: Dict = {"reason": None, "paused_until": None}
+    try:
+        config = storage.load_global_config() or {}
+        if config.get("queue_worker_paused"):
+            out["reason"] = "paused"
+            return out
+        if config.get("translation_engine", "agent") != "agent":
+            return out
+        from services import agent_runner
+        runner = agent_runner.current_runner()
+        if runner is None or not runner.enabled:
+            out["reason"] = "stopped"
+            return out
+        import time
+        now = time.time()
+        with runner.lock:
+            untils = [runner.pauses.get(m or "default", 0) for m in runner._models()]
+        if untils and all(u > now for u in untils):
+            out["reason"] = "quota"
+            out["paused_until"] = datetime.fromtimestamp(min(untils), timezone.utc).isoformat()
+    except Exception as e:
+        logger.debug(f"Throughput unavailable: {e}")
+    return out
 
 
 def _chains_to(row: Dict, lang_key: str) -> bool:
@@ -422,23 +631,80 @@ def _rollup(states: List[str]) -> str:
     return "unavailable"
 
 
+def _detailed_stage(status: str, states: List[str]) -> str:
+    if status != "in_progress":
+        return status
+    for candidate in ("translating", "extracting", "paused", "queued"):
+        if candidate in states:
+            return candidate
+    return "queued"
+
+
+def _overall_progress(status: str, episodes: List[Dict]) -> Optional[int]:
+    if not episodes:
+        return None
+    if status == "completed":
+        return 100
+    if status in ("cancelled", "failed", "unavailable"):
+        return 0
+    weights: List[float] = []
+    for ep in episodes:
+        st = ep.get("state")
+        if st in DONE_STATES:
+            weights.append(100.0)
+        elif st in ("translating", "extracting"):
+            weights.append(float(ep.get("progress") or 0))
+        elif st in ("queued", "paused"):
+            weights.append(0.0)
+    if not weights:
+        return None
+    return round(sum(weights) / len(weights))
+
+
 def render(record: Dict) -> Dict:
     """A stored request with every episode's live state."""
     queue = TranslationQueue(paths.DB_FILE)
+    request_cancelled = bool(record.get("cancelled_at"))
     episodes = []
+    aggregated_logs: List[str] = []
+    multi = len(record.get("episodes") or []) > 1
     for entry in record.get("episodes") or []:
-        live = _live_state(queue, record["project_name"], entry, record.get("lang_key") or "")
-        episodes.append({
+        live = _live_state(
+            queue,
+            record["project_name"],
+            entry,
+            record.get("lang_key") or "",
+            request_cancelled=request_cancelled,
+        )
+        ep_row = {
             "episode_name": entry["episode_name"],
             "season": entry.get("season"),
             "episode": entry.get("episode"),
             "title": entry.get("title"),
+            "retranslate": bool(entry.get("retranslate")),
             **live,
-        })
+        }
+        episodes.append(ep_row)
+        for line in ep_row.get("logs") or []:
+            aggregated_logs.append(f"[{entry['episode_name']}] {line}" if multi else line)
     states = [e["state"] for e in episodes]
+    if request_cancelled and not any(s in ACTIVE_STATES for s in states):
+        status = "cancelled"
+    else:
+        status = _rollup(states)
+    stage = _detailed_stage(status, states)
+    last_error = next(
+        (
+            e.get("last_error") or (e.get("detail") if e.get("state") == "failed" else None)
+            for e in episodes
+            if e.get("last_error") or e.get("state") == "failed"
+        ),
+        None,
+    )
     return {
         "id": record["id"],
         "created_at": record["created_at"],
+        "cancelled_at": record.get("cancelled_at"),
         "requested_by": record.get("requested_by"),
         "client": record.get("client"),
         "client_ref": record.get("client_ref"),
@@ -447,8 +713,16 @@ def render(record: Dict) -> Dict:
         "year": record.get("year"),
         "project_name": record["project_name"],
         "language": record["language"],
-        "status": _rollup(states),
+        # Stored per episode (the table has no column for it): any retranslated episode.
+        "retranslate": any(e.get("retranslate") for e in record.get("episodes") or []),
+        "status": status,
+        "stage": stage,
+        "progress": _overall_progress(status, episodes),
+        "last_error": last_error,
+        "error": last_error,
+        "logs": aggregated_logs[-50:],
         "summary": dict(Counter(states)),
+        "throughput": throughput() if status == "in_progress" else {"reason": None, "paused_until": None},
         "episodes": episodes,
     }
 
@@ -487,6 +761,7 @@ def cancel_request(request_id: str) -> Optional[Dict]:
             if row and row["status"] in CANCELLABLE and _owner(row) == request_id:
                 cancelled += bool(cancel_item(row["id"], queue=queue))
     logger.info(f"On-demand request {request_id} cancelled: {cancelled} queue item(s) stopped.")
+    on_demand_store.mark_cancelled(request_id)
     return render(on_demand_store.get(request_id))
 
 
@@ -531,7 +806,7 @@ async def lookup(q: MediaQuery) -> Dict:
     }
 
     # A series asked about as a whole: per-season counts from the filesystem only.
-    if q.media_type != "movie" and q.season is None and not q.episodes:
+    if q.media_type != "movie" and q.season is None and not q.seasons and not q.episodes:
         seasons: Dict[int, Dict] = {}
         for ep in all_episodes:
             number = ep.get("seasonNumber") or 0
@@ -578,10 +853,22 @@ async def lookup(q: MediaQuery) -> Dict:
         media_path = engine.resolver.resolve(unit.raw_media_path)
         async with sem:
             info = await loop.run_in_executor(None, _inspect_media, engine, media_path, lang_code, probe)
-        if info["has_target"]:
-            return {**row, "state": "available", "detail": info["target_file"], "source": None}
-        if info["embedded_target"]:
-            return {**row, "state": "available", "detail": f"embedded_{info['embedded_target']}", "source": None}
+            if info["has_target"] and probe and not info["has_source"]:
+                # Whether a retranslation has anything to work from needs the container too.
+                info = await loop.run_in_executor(
+                    None, _inspect_media, engine, media_path, lang_code, probe, None, True)
+        if info["has_target"] or info["embedded_target"]:
+            try:
+                ep_meta = storage.load_episode_metadata(project_name, unit.episode_name) if project_meta else None
+            except ValueError:
+                ep_meta = None
+            retranslatable = bool(info["has_source"] or info["embedded_source"]) or (
+                None if not probe and info["embedded_source"] is None else False)
+            existing = {"origin": _origin(info, ep_meta), "retranslatable": retranslatable}
+            if info["has_target"]:
+                return {**row, "state": "available", "detail": info["target_file"], "source": None, **existing}
+            return {**row, "state": "available", "detail": f"embedded_{info['embedded_target']}", "source": None,
+                    **existing}
         if not info["reachable"]:
             return {**row, "state": "unavailable", "detail": "media_unreachable", "source": None}
         if info["has_source"]:
@@ -656,7 +943,8 @@ async def create_request(q: MediaQuery, requested_by: Optional[str] = None,
 
     sem = asyncio.Semaphore(_PROBE_CONCURRENCY)
     entries = await asyncio.gather(*[
-        _route_unit(engine, config, project_name, unit, lang_code, lang_key, translation_options, result, sem)
+        _route_unit(engine, config, project_name, unit, lang_code, lang_key, translation_options, result, sem,
+                    retranslate=q.retranslate)
         for unit in units
     ])
 
@@ -696,14 +984,17 @@ def _reenable_project(project_name: str) -> Optional[Dict]:
 
 async def _route_unit(engine, config: Dict, project_name: str, unit: _Unit, lang_code: str,
                       lang_key: str, translation_options: Dict, result, sem: asyncio.Semaphore,
-                      priority: int = PRIORITY_MANUAL) -> Dict:
+                      priority: int = PRIORITY_MANUAL, retranslate: bool = False) -> Dict:
     """Send one episode down the right entry point; return its stored disposition.
 
     Shared by on-demand requests and "Translate missing" (``translate_missing``): the
     episode must already have an entry (the filtered sync creates it from the media file).
-    """
-    from services.queue_service import enqueue_translation
 
+    ``retranslate``: an episode that already has the target is translated again from its
+    source (``RETRANSLATE_OPTIONS``), and a target sidecar there is replaced on export. With
+    no source to translate from it is reported ``unavailable`` / ``no_source_language`` and
+    the existing subtitle is left alone. Episodes without a target route as usual.
+    """
     entry = {
         "episode_name": unit.episode_name, "season": unit.season,
         "episode": unit.episode, "title": unit.title,
@@ -718,13 +1009,39 @@ async def _route_unit(engine, config: Dict, project_name: str, unit: _Unit, lang
         return {**entry, "initial_state": "unavailable", "detail": "media_unreachable"}
 
     async with sem:
-        info = await loop.run_in_executor(None, _inspect_media, engine, media_path, lang_code, True)
+        info = await loop.run_in_executor(
+            None, _inspect_media, engine, media_path, lang_code, True, None, retranslate)
 
-    if info["has_target"]:
-        return {**entry, "initial_state": "available", "detail": info["target_file"]}
-    if info["embedded_target"]:
+    existing = info["has_target"] or info["embedded_target"]
+    if existing and not retranslate:
+        if info["has_target"]:
+            return {**entry, "initial_state": "available", "detail": info["target_file"]}
         return {**entry, "initial_state": "available", "detail": f"embedded_{info['embedded_target']}"}
 
+    if not existing:
+        return await _route_to_pipeline(engine, config, project_name, unit, media_path, info, lang_key,
+                                        translation_options, result, priority, entry)
+
+    from datetime import datetime, timezone
+    entry["retranslate"] = True
+    entry["requested_at"] = datetime.now(timezone.utc).isoformat()
+    options = {**translation_options, **RETRANSLATE_OPTIONS}
+    routed = await _route_to_pipeline(engine, config, project_name, unit, media_path, info, lang_key,
+                                      options, result, priority, entry)
+    if routed["initial_state"] == "unavailable":
+        return {**routed, "detail": "no_source_language"}
+    if info["has_target"]:
+        await loop.run_in_executor(None, _mark_replace_target, project_name, unit.episode_name)
+    return routed
+
+
+async def _route_to_pipeline(engine, config: Dict, project_name: str, unit: _Unit, media_path: str,
+                             info: Dict, lang_key: str, translation_options: Dict, result, priority: int,
+                             entry: Dict) -> Dict:
+    """Queue translation (or extraction chained into it) for an episode that needs one."""
+    from services.queue_service import enqueue_translation
+
+    loop = asyncio.get_running_loop()
     has_imported_source = await loop.run_in_executor(
         None, storage.original_subtitle_exists, project_name, unit.episode_name
     )
@@ -740,7 +1057,10 @@ async def _route_unit(engine, config: Dict, project_name: str, unit: _Unit, lang
             None, engine._probe_and_enqueue_extraction,
             project_name, unit.episode_name, media_path, unit.import_metadata,
             priority, result, None,
-            {"translate_after": {"options": dict(translation_options), "lang": lang_key}},
+            {
+                "on_demand_request_id": translation_options.get("on_demand_request_id"),
+                "translate_after": {"options": dict(translation_options), "lang": lang_key},
+            },
         )
         if queued:
             return {**entry, "initial_state": "extracting", "detail": None}
@@ -750,6 +1070,103 @@ async def _route_unit(engine, config: Dict, project_name: str, unit: _Unit, lang
     # track inline when an episode has no source (translation_item_worker).
     enqueue_translation(project_name, unit.episode_name, priority, dict(translation_options), lang=lang_key)
     return {**entry, "initial_state": "queued", "detail": None}
+
+
+# ---------------------------------------------------------------------------
+# Timing fix: "the subtitles are 1.5 s early"
+# ---------------------------------------------------------------------------
+
+async def shift_subtitles(q: MediaQuery, offset_ms: int) -> Dict:
+    """Move one episode's (or the movie's) target subtitles by ``offset_ms`` (positive = later).
+
+    Every target-language sidecar beside the video is shifted on disk. For the ones Omnisub
+    wrote, the offset is also stored on the episode (``timing_offset_ms``) so the next export
+    (a retranslation, a re-export) keeps it — see ``services.subtitle_timing``.
+    """
+    from services import subtitle_timing
+    from services.autopilot import ownership
+
+    try:
+        offset_ms = int(offset_ms)
+    except (TypeError, ValueError):
+        offset_ms = 0
+    if not offset_ms or abs(offset_ms) > subtitle_timing.MAX_OFFSET_MS:
+        raise OnDemandError(400, "bad_offset",
+                            f"offset_ms must be non-zero and within ±{subtitle_timing.MAX_OFFSET_MS}.")
+
+    config = storage.load_global_config()
+    engine = _engine(config)
+    lang_code, _ = _language(config, q.language)
+    loop = asyncio.get_running_loop()
+
+    if q.media_type == "movie":
+        _, project_name, units = await _movie_units(engine, q)
+    else:
+        if q.season is None or len(q.episodes) != 1:
+            raise OnDemandError(400, "episode_required", "A timing fix is for one episode: give season and episode.")
+        _, project_name, units, _ = await _series_units(engine, q, require_selection=True)
+    unit = units[0]
+    if not unit.has_file:
+        raise OnDemandError(404, "not_downloaded", "This episode is not downloaded.")
+
+    media_path = engine.resolver.resolve(unit.raw_media_path)
+
+    def _work() -> Dict:
+        if not Path(media_path).exists():
+            raise OnDemandError(503, "media_unreachable", "The video file cannot be reached right now.")
+        sidecars = [p for p in media_inspect.find_language_sidecars(media_path, lang_code)
+                    if subtitle_timing.shiftable(p)]
+        if not sidecars:
+            raise OnDemandError(404, "no_target", "There is no subtitle file in this language to shift.")
+        try:
+            ep_meta = storage.load_episode_metadata(project_name, unit.episode_name)
+        except ValueError:
+            ep_meta = None
+
+        shifted, failed, any_ours = [], [], False
+        for path in sidecars:
+            ours = ownership.is_ours(path, ep_meta)
+            try:
+                subtitle_timing.shift_file(path, offset_ms)
+            except Exception as e:
+                logger.warning(f"Timing fix: could not shift '{path}': {e}")
+                failed.append(Path(path).name)
+                continue
+            if ours:
+                ownership.register_file(path, project_name, unit.episode_name)  # still ours, new hash
+                any_ours = True
+            shifted.append(Path(path).name)
+        if not shifted:
+            raise OnDemandError(500, "shift_failed", "The subtitle file could not be changed.")
+
+        total = None
+        if any_ours and ep_meta is not None:
+            total = int(ep_meta.get("timing_offset_ms") or 0) + offset_ms
+            ep_meta["timing_offset_ms"] = total
+            history = list(ep_meta.get("timing_offsets") or [])[-19:]
+            from datetime import datetime, timezone
+            history.append({"offset_ms": offset_ms, "at": datetime.now(timezone.utc).isoformat()})
+            ep_meta["timing_offsets"] = history
+            storage.save_episode_metadata(project_name, unit.episode_name, ep_meta)
+        try:
+            from services.plex_refresh import request_refresh
+            request_refresh(Path(sidecars[0]))
+        except Exception as e:
+            logger.debug(f"Plex refresh after timing fix not requested: {e}")
+        return {"files": shifted, "failed": failed, "total_offset_ms": total}
+
+    outcome = await loop.run_in_executor(None, _work)
+    logger.info(f"Timing fix {offset_ms:+d} ms on {project_name}/{unit.episode_name}: {outcome['files']}")
+    return {
+        "title": unit.title,
+        "project_name": project_name,
+        "episode_name": unit.episode_name,
+        "season": unit.season,
+        "episode": unit.episode,
+        "language": lang_code,
+        "offset_ms": offset_ms,
+        **outcome,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -943,4 +1360,7 @@ def capabilities() -> Dict:
         "engine": engine,
         "paused": bool(config.get("queue_worker_paused", False)),
         "runner": runner,
+        # Features newer than the first version of this API, for clients to check.
+        "retranslate": True,
+        "timing_fix": True,
     }

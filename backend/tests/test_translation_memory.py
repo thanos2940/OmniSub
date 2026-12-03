@@ -90,3 +90,30 @@ def test_add_raises_clear_error_when_table_unopenable(tm, monkeypatch):
 
     with pytest.raises(RuntimeError):
         tm.add_translations(["hello"], ["γεια"], "S01E10")
+
+
+def test_add_deduplicates_batch_and_supports_list_tables_response(tm, monkeypatch):
+    class _Resp:
+        tables = [TranslationMemory.TABLE_NAME]
+
+    class _FakeTableOpt(_FakeTable):
+        def __init__(self):
+            super().__init__()
+            self.optimized = 0
+
+        def optimize(self, **kwargs):
+            self.optimized += 1
+
+    class _FakeDBResp(_FakeDB):
+        def list_tables(self):
+            return _Resp()
+
+    fake_table = _FakeTableOpt()
+    monkeypatch.setattr(tm, "_get_db", lambda: _FakeDBResp({TranslationMemory.TABLE_NAME: fake_table}))
+    monkeypatch.setattr(TranslationMemory, "OPTIMIZE_EVERY_WRITES", 1)
+    TranslationMemory._writes_since_optimize.clear()
+
+    added = tm.add_translations(["a", "a", "a", "hello"], ["α", "α", "α", "γεια"], "S01E01")
+    assert added == 2
+    assert len(fake_table.added[0]) == 2
+    assert fake_table.optimized == 1

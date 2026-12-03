@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import os
+import random
 import re
 import shlex
 import shutil
@@ -97,7 +98,8 @@ RATE_WORDS = ("rate limit", "rate-limit", "ratelimit", "too many requests", "ove
               "try again later", "temporarily")
 AUTH_WORDS = ("not logged in", "please run /login", "/login", "authenticat", "oauth", "unauthorized",
               "not authenticated", "invalid api key", "api key not valid", "unsupported client", "no longer supported")
-BLOCK_WORDS = ("content safety", "safety filter", "prohibited use", "blocked by", "harm_category", "harm category",
+BLOCK_WORDS = ("content safety", "safety filter", "prohibited use", "prohibited_content", "prohibited content",
+               "blocked by", "blocklist", "harm_category", "harm category", "spii", "civic_integrity",
                "finish_reason: safety", "finishreason.safety", "recitation", "violate google")
 # an HTTP status only counts when it is written as one ("code 429", "error_code":401), never inside an id
 _HTTP_CODE = re.compile(r'(?:\b(?:http|code|status|error)[ _]?(?:code)?["\']?\s*[:=( ]\s*["\']?|\()(\d{3})\b', re.I)
@@ -305,9 +307,49 @@ def kill_process(proc: subprocess.Popen) -> None:
         pass
 
 
+_NUMBERED_ANSWER_RE = re.compile(r"^\s*\d+\s*[\t|:]\s*\S", re.M)
+_CONV_INIT_RETRY_MAX = 2
+_CONV_INIT_PATTERNS = ("empty conversation id", "failed to start conversation")
+
+
+def _is_stdout_safety_block(text: str) -> bool:
+    """True when a CLI exited 0 but printed a Gemini/model safety-refusal notice instead of answers."""
+    cleaned = (text or "").strip()
+    if not cleaned:
+        return False
+    # Never flag a real numbered translation reply that happens to contain dialogue like "blocked by".
+    if _NUMBERED_ANSWER_RE.search(cleaned):
+        return False
+    return classify_failure(cleaned) == "blocked"
+
+
+def _is_transient_conv_init(reply: Reply) -> bool:
+    if reply.failure != "error" or (reply.text or "").strip():
+        return False
+    msg = (reply.message or "").lower()
+    return any(p in msg for p in _CONV_INIT_PATTERNS)
+
+
 def call_model(engine: str, exe: List[str], model: str, prompt: str, cwd: Path, stop: threading.Event,
                on_proc: Callable[[subprocess.Popen], None] = lambda p: None) -> Reply:
-    """Send one prompt and read the answer from the CLI's JSON event stream."""
+    """Send one prompt and read the answer from the CLI's JSON event stream.
+
+    Retries transient concurrent conversation-init failures (e.g. ``empty conversation id``)
+    with short random jitter before surfacing an error.
+    """
+    for attempt in range(_CONV_INIT_RETRY_MAX + 1):
+        reply = _call_model_once(engine, exe, model, prompt, cwd, stop, on_proc=on_proc)
+        if not _is_transient_conv_init(reply) or attempt >= _CONV_INIT_RETRY_MAX or stop.is_set():
+            return reply
+        delay = random.uniform(1.0, 2.5) * (attempt + 1)
+        if stop.wait(delay):
+            return Reply(failure="stopped")
+    return reply
+
+
+def _call_model_once(engine: str, exe: List[str], model: str, prompt: str, cwd: Path, stop: threading.Event,
+                     on_proc: Callable[[subprocess.Popen], None] = lambda p: None) -> Reply:
+    """Single attempt: send one prompt and read the answer from the CLI's JSON event stream."""
     cmd, stdin, env = build_command(engine, exe, model, prompt)
     started = time.time()
     try:
@@ -439,4 +481,7 @@ def call_model(engine: str, exe: List[str], model: str, prompt: str, cwd: Path, 
         reply.failure = classify_failure(blob)
         reply.message = (status_error or " ".join(raw[-5:]) or f"exit code {returncode}")[:600]
         reply.wait = parse_wait(blob)
+    elif _is_stdout_safety_block(reply.text):
+        reply.failure = "blocked"
+        reply.message = reply.text.strip()[:600]
     return reply

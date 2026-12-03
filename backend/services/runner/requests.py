@@ -136,8 +136,9 @@ class RequestsMixin:
             if risky and rest:
                 self.log(f"Lane {lane + 1}: setting aside {len(risky)} line(s) that often trip the filter; "
                          f"sending the other {len(rest)} on their own.", "warn")
-                return [{"units": rest, "model": piece["model"], "tries": 1, "isolated": True, "first": piece["first"]},
-                        {"units": risky, "model": piece["model"], "tries": 1, "isolated": True, "first": False}]
+                carried = {k: piece[k] for k in ("tried", "after_rescue") if k in piece}
+                return [{"units": rest, "model": piece["model"], "tries": 1, "isolated": True, "first": piece["first"], **carried},
+                        {"units": risky, "model": piece["model"], "tries": 1, "isolated": True, "first": False, **carried}]
         if len(units) <= SMALL_BLOCK:
             own = piece["model"]
             fam = agent_cli.family(own[len(API_PREFIX):] if own.startswith(API_PREFIX) else own)
@@ -186,14 +187,14 @@ class RequestsMixin:
     def _has_gemini_api_key(self) -> bool:
         if os.environ.get("GOOGLE_API_KEY") or os.environ.get("GEMINI_API_KEY"):
             return True
-        cfg = getattr(storage, "GLOBAL_CONFIG", {}) or {}
-        return bool(cfg.get("gemini_api_key"))
+        from routers.settings import get_api_key
+        return bool(get_api_key() or (storage.load_global_config() or {}).get("gemini_api_key") or (storage.GLOBAL_CONFIG or {}).get("gemini_api_key"))
 
     def _get_gemini_api_key(self) -> str:
         key = os.environ.get("GOOGLE_API_KEY") or os.environ.get("GEMINI_API_KEY") or ""
         if not key:
-            cfg = getattr(storage, "GLOBAL_CONFIG", {}) or {}
-            key = cfg.get("gemini_api_key") or ""
+            from routers.settings import get_api_key
+            key = get_api_key() or (storage.load_global_config() or {}).get("gemini_api_key") or (storage.GLOBAL_CONFIG or {}).get("gemini_api_key") or ""
         return key
 
     def _rescue_model(self, project: str) -> Optional[str]:

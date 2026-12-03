@@ -1,4 +1,5 @@
 import asyncio
+import logging
 from typing import Any, List, Dict, Optional
 from uuid import uuid4
 from fastapi import APIRouter, HTTPException, BackgroundTasks
@@ -283,11 +284,39 @@ async def test_project_translation(project_name: str, request: TestTranslationRe
     }
 
 
+# Project fields the server keeps for itself. A client's PUT may not set them: they carry the identity of
+# the title (which Sonarr/Radarr entry and folder it is), sync bookkeeping and derived caches, and a wrong
+# value sends later syncs and exports to the wrong place.
+_SERVER_OWNED_PROJECT_KEYS = frozenset({
+    "name", "episodes", "bootstrapped_at", "bootstrap_error", "bootstrap_error_at", "song_lyrics_memory",
+    "priority_before_ignore",
+})
+_SERVER_OWNED_PROJECT_PREFIXES = ("arr_", "context_cache_", "bazarr_")
+_CLIENT_ARR_KEYS = frozenset({"arr_disabled"})
+
+
+def _client_project_fields(data: Dict) -> Dict:
+    """``data`` without the server-owned fields (dropped, not refused, so an old client that echoes the
+    whole project back keeps working)."""
+    kept, dropped = {}, []
+    for key, value in (data or {}).items():
+        owned = key in _SERVER_OWNED_PROJECT_KEYS or (
+            str(key).startswith(_SERVER_OWNED_PROJECT_PREFIXES) and key not in _CLIENT_ARR_KEYS)
+        if owned:
+            dropped.append(key)
+        else:
+            kept[key] = value
+    if dropped:
+        logging.getLogger(__name__).info("update_project: ignored server-owned fields %s", sorted(dropped))
+    return kept
+
+
 @router.put("/projects/{project_name}")
 async def update_project(project_name: str, data: Dict, background_tasks: BackgroundTasks, global_save: bool = False):
     metadata = storage.load_project_metadata(project_name)
     if not metadata:
         raise HTTPException(status_code=404, detail="Project not found")
+    data = _client_project_fields(data)
         
     old_glossary = metadata.get("glossary", {}).get("terms", [])
 

@@ -141,26 +141,26 @@ async def import_backup(
     except Exception:
         raise HTTPException(status_code=400, detail="Invalid path_replacements_json format")
 
+    # Databases and projects/ are replaced under the running server: refuse while work is in flight
+    # (the updater's check), and keep translation claiming paused for the duration.
+    from services.update_service import update_service
+    if update_service.has_active_jobs():
+        raise HTTPException(
+            status_code=409,
+            detail="A translation or sync job is running. Wait for it to finish (or stop the agent runner) and import again.",
+        )
+
     suffix = Path(file.filename or "bundle.zip").suffix or ".zip"
     with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
         tmp_path = Path(tmp.name)
         shutil.copyfileobj(file.file, tmp)
 
+    from utils import storage
+    was_paused = bool(storage.load_global_config().get("queue_worker_paused", False))
+    storage.save_global_config({"queue_worker_paused": True})
     try:
-        # Pause background worker if running
-        try:
-            from services import background_worker
-            worker = getattr(
-                background_worker,
-                "get_worker",
-                lambda: getattr(background_worker, "worker", None),
-            )()
-            if worker and hasattr(worker, "pause"):
-                worker.pause()
-        except Exception:
-            pass
-
-        # Import migration bundle
+        # Import migration bundle (the staged config keeps this server's pause switch, see
+        # backup_service.keep_target_server_settings, so claiming stays paused until the restore below)
         result = await asyncio.to_thread(
             import_migration_bundle,
             zip_path=tmp_path,
@@ -170,7 +170,6 @@ async def import_backup(
 
         # Reload storage configuration and state
         try:
-            from utils import storage
             if hasattr(storage, "load_config_and_state"):
                 storage.load_config_and_state()
         except Exception:
@@ -186,10 +185,16 @@ async def import_backup(
         except Exception:
             pass
 
+        update_service.trigger_restart(delay_seconds=1.5)
         return result
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     finally:
+        # Written into whichever config.json is live now (the imported one after a success).
+        try:
+            storage.save_global_config({"queue_worker_paused": was_paused})
+        except Exception as e:
+            logger.error(f"Could not restore queue_worker_paused={was_paused} after import: {e}")
         try:
             tmp_path.unlink(missing_ok=True)
         except Exception:

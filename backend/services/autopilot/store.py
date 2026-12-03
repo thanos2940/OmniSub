@@ -110,6 +110,10 @@ class AutopilotStore:
     def close(self) -> None:
         with self._lock:
             try:
+                self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            except sqlite3.Error:
+                pass
+            try:
                 self._conn.close()
             except sqlite3.Error:
                 pass
@@ -199,13 +203,13 @@ class AutopilotStore:
             return self._fetch(item_id), True
 
     def due_items(self, now: datetime, limit: int = 20) -> List[Dict]:
-        """Waiting items whose time has come, and failed items with a retry due, oldest first."""
+        """Waiting (or legacy detected) items whose time has come, and failed items with a retry due, oldest first."""
         stamp = iso_utc(now)
         with self._lock:
             rows = self._conn.execute(
-                "SELECT * FROM items WHERE (state = 'waiting' AND due_at <= ?) "
+                "SELECT * FROM items WHERE (state IN ('waiting', 'detected') AND due_at <= ?) "
                 "OR (state = 'failed' AND next_attempt_at IS NOT NULL AND next_attempt_at <= ?) "
-                "ORDER BY CASE WHEN state = 'waiting' THEN due_at ELSE next_attempt_at END, detected_at "
+                "ORDER BY CASE WHEN state IN ('waiting', 'detected') THEN due_at ELSE next_attempt_at END, detected_at "
                 "LIMIT ?", (stamp, stamp, int(limit))).fetchall()
         return [self._decode(r) for r in rows]
 
@@ -304,9 +308,9 @@ class AutopilotStore:
         return [self._decode(r) for r in rows]
 
     def recover(self) -> int:
-        """Startup: items interrupted mid-check go back to ``waiting``, due now."""
+        """Startup: items interrupted mid-check or stranded in legacy 'detected' go back to ``waiting``, due now."""
         with self._lock:
-            rows = self._conn.execute("SELECT id FROM items WHERE state = 'checking'").fetchall()
+            rows = self._conn.execute("SELECT id FROM items WHERE state IN ('checking', 'detected')").fetchall()
             for row in rows:
                 self.transition(row["id"], "waiting", message="recovered after restart", due_at=self.now())
             return len(rows)
@@ -318,7 +322,12 @@ class AutopilotStore:
         with self._lock:
             cur = self._conn.execute(
                 f"DELETE FROM items WHERE state IN ({marks}) AND updated_at < ?", (*TERMINAL_STATES, cutoff))
-            return cur.rowcount
+            deleted = cur.rowcount
+            try:
+                self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            except sqlite3.Error:
+                pass
+            return deleted
 
     # ------------------------------------------------------------------
     # Cursors

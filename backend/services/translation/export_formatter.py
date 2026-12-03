@@ -245,7 +245,7 @@ def _foreign_blocked(path: Path, metadata: Dict, protect: bool, force: bool) -> 
 def _register_written(path: Path, project_name: Optional[str], episode_name: Optional[str]) -> None:
     """Record ``path`` as Omnisub's own and let Plex know it is there (debounced, off-thread)."""
     from services.autopilot import ownership
-    ownership.register_file(path, project_name, episode_name)
+    ownership.register_file(str(path), project_name, episode_name)
     from services.plex_refresh import request_refresh
     request_refresh(path)
 
@@ -271,6 +271,12 @@ def _remove_superseded_target(previous: Optional[str], current: Path, metadata: 
         return
     try:
         if old.parent == current.parent and old.is_file():
+            video_exts = {".mkv", ".mp4", ".avi", ".m4v", ".ts", ".mov"}
+            if not now_srt and any(
+                f.is_file() and f.stem.lower() == old_stem.lower() and f.suffix.lower() in video_exts
+                for f in current.parent.iterdir()
+            ):
+                return
             from services.autopilot import ownership
             if not ownership.is_ours(old, metadata):
                 logger.info(f"Kept '{old.name}': it is not a file Omnisub wrote.")
@@ -280,6 +286,33 @@ def _remove_superseded_target(previous: Optional[str], current: Path, metadata: 
             logger.info(f"Removed superseded subtitle '{old.name}' (now '{current.name}').")
     except OSError as e:
         logger.warning(f"Could not remove superseded subtitle '{old}': {e}")
+
+
+# Sidecar flavours that are a different track, not another copy of the dialogue.
+_FLAVOUR_TOKENS = {"forced", "sdh", "hi", "cc", "signs"}
+
+
+def _remove_replaced_siblings(media_file: Path, tgt_lang: str, keep: set) -> None:
+    """After a retranslation, delete the other same-language dialogue sidecars of this video.
+
+    A replaced ``.el.srt`` next to a new ``.el.ass`` would leave the player with two Greek
+    tracks, one of them the bad one the viewer asked to replace.
+    """
+    from services.autopilot import media_inspect, ownership
+    for path in media_inspect.find_language_sidecars(str(media_file), tgt_lang):
+        p = Path(path)
+        if p.name.lower() in keep:
+            continue
+        middle = p.name.lower()[len(media_file.stem) + 1:-len(p.suffix)] if p.name.lower().startswith(
+            media_file.stem.lower() + ".") else ""
+        if any(tok in _FLAVOUR_TOKENS for tok in middle.split(".")):
+            continue
+        try:
+            p.unlink()
+            ownership.forget(p)
+            logger.info(f"Removed replaced subtitle '{p.name}' after retranslation.")
+        except OSError as e:
+            logger.warning(f"Could not remove replaced subtitle '{p}': {e}")
 
 
 def _ass_rows_to_srt(rows: List[Dict], tgt_lang: str) -> str:
@@ -315,17 +348,40 @@ def _ass_rows_to_srt(rows: List[Dict], tgt_lang: str) -> str:
 def _write_plain_srt_companion(rows: List[Dict], media_file: Path, tgt_lang: str,
                                metadata: Optional[Dict] = None, project_name: Optional[str] = None,
                                episode_name: Optional[str] = None, protect: bool = True,
-                               force: bool = False) -> Optional[str]:
+                               force: bool = False, global_config: Optional[Dict] = None) -> Optional[str]:
     """Write ``<video stem>.<lang>.srt`` beside the styled ``.ass`` export.
 
-    Atomic, guarded against foreign files and registered like the main export. A failure
-    is logged as an error. Returns the path written, else None.
+    Applies output conformance (sanitization & line wrapping) on a copy of the
+    dialogue rows so plain SRT companions stay readable on TV/mobile players.
+    Atomic, guarded against foreign files and registered like the main export.
+    Returns the path written, else None.
     """
-    path = media_file.parent / output_filename_from_original(f"{media_file.stem}.srt", tgt_lang)
+    import re
+
+    path = media_file.parent / f"{media_file.stem}.{tgt_lang}.srt"
     try:
-        content = _ass_rows_to_srt(rows, tgt_lang)
+        gc = global_config if global_config is not None else (storage.load_global_config() or {})
+        dialogue_rows: List[Dict] = []
+        for r in rows:
+            if not isinstance(r, dict):
+                continue
+            meta = r.get("_ass") or {}
+            if meta.get("kind") != "dialogue" or meta.get("translatable") is False:
+                continue
+            cleaned_row = copy.deepcopy(r)
+            raw_text = (cleaned_row.get("translations", {}) or {}).get(tgt_lang) or cleaned_row.get("translated") or ""
+            plain_text = re.sub(r"\{[^}]*\}", "", raw_text)
+            plain_text = re.sub(r"\\[Nn]", "\n", plain_text).replace("\\h", " ").strip()
+            cleaned_row["translated"] = plain_text
+            cleaned_row.setdefault("translations", {})[tgt_lang] = plain_text
+            dialogue_rows.append(cleaned_row)
+        if dialogue_rows:
+            _apply_output_conformance(dialogue_rows, tgt_lang, gc)
+        content = _ass_rows_to_srt(dialogue_rows, tgt_lang)
         if not content.strip():
             return None
+        from services.subtitle_timing import apply_export_offset
+        content = apply_export_offset(content, "srt", (metadata or {}).get("timing_offset_ms"))
         if _foreign_blocked(path, metadata or {}, protect, force):
             logger.warning(f"Not writing SRT companion '{path}': a subtitle Omnisub did not write is already there.")
             return None
@@ -357,8 +413,26 @@ def _has_translated_srt_sibling(project_name: str, episode_name: str, tgt_lang: 
         return False
 
 
+def _auto_export_dir_path(export_dir: str, original_filename: Optional[str], fallback_name: str,
+                          tgt_lang: str) -> Optional[Path]:
+    """Target path inside the project's auto-export folder, or None when it would land outside it.
+
+    Only the base name of the stored source name is used ("/" and "\\" both split, so an
+    uploaded "..\\..\\x.srt" or an absolute name cannot escape the folder)."""
+    from pathlib import PureWindowsPath
+    base = PureWindowsPath(original_filename or "").name
+    if base in ("", ".", ".."):
+        base = PureWindowsPath(fallback_name).name
+    path = Path(export_dir) / output_filename_from_original(base, tgt_lang)
+    try:
+        path.resolve().relative_to(Path(export_dir).resolve())
+    except ValueError:
+        return None
+    return path
+
+
 def auto_export_translated_subtitle(project_name: str, episode_name: str, parsed_srt: List[Dict], metadata: Dict,
-                                    force: bool = False) -> Optional[str]:
+                                    force: bool = False, lang_code: Optional[str] = None) -> Optional[str]:
     """Export the translated subtitle next to its media file (and to the optional
     auto-export dir). Returns the media-adjacent target path if written, else None.
 
@@ -370,13 +444,22 @@ def auto_export_translated_subtitle(project_name: str, episode_name: str, parsed
     ``autopilot_protect_foreign_subs`` (default on) an existing subtitle Omnisub did not
     write is never overwritten unless ``force`` is true (explicit user exports); the
     episode then gets a ``translation_warning`` and None is returned.
+
+    An on-demand retranslation marks the episode ``replace_target_once``: its next
+    successful export replaces whatever Greek sidecar is there (foreign or not), removes
+    the same-language sidecars of other formats so the player shows one track, and clears
+    the mark. Forced/SDH flavours and tracks inside the video are never touched.
     """
     exported_path: Optional[str] = None
+    replace = bool(metadata.get("replace_target_once"))
+    force = force or replace
     try:
         # Map target language name to code
         proj_meta = storage.load_project_metadata(project_name) or {}
         target_lang_name = proj_meta.get("target_language", "Greek")
-        tgt_lang = to_code(target_lang_name)
+        primary_lang = to_code(target_lang_name)
+        tgt_lang = to_code(lang_code) if lang_code else primary_lang
+        is_primary_lang = (tgt_lang == primary_lang)
 
         gc = storage.load_global_config()
         protect = bool(gc.get("autopilot_protect_foreign_subs", True))
@@ -388,8 +471,13 @@ def auto_export_translated_subtitle(project_name: str, episode_name: str, parsed
         ext = original_ext.lstrip('.') if original_ext else "srt"
 
         export_rows = parsed_srt
+        if not is_primary_lang:
+            export_rows = [
+                {**c, "translated": (c.get("translations") or {}).get(tgt_lang, "")} if isinstance(c, dict) else c
+                for c in parsed_srt
+            ]
         if gc.get("conformance_enabled", False) and ext not in ("ass", "ssa"):
-            export_rows = copy.deepcopy(parsed_srt)
+            export_rows = copy.deepcopy(export_rows)
             _apply_output_conformance(export_rows, tgt_lang, gc)
 
         translated_srt_content = source_clean.reconstruct_cleaned_srt(project_name, episode_name, export_rows, tgt_lang)
@@ -404,8 +492,11 @@ def auto_export_translated_subtitle(project_name: str, episode_name: str, parsed
             except Exception as e:
                 logger.warning(f"SubtitleEdit fixes failed at export for {project_name}/{episode_name}: {e}")
 
+        from services.subtitle_timing import apply_export_offset
+        translated_srt_content = apply_export_offset(translated_srt_content, ext, metadata.get("timing_offset_ms"))
+
         if media_file:
-            target_filename = output_filename_from_original(f"{media_file.stem}.{ext}", tgt_lang)
+            target_filename = f"{media_file.stem}.{tgt_lang}.{ext}"
             target_srt_path = media_file.parent / target_filename
             try:
                 if not target_srt_path.parent.exists():
@@ -421,17 +512,27 @@ def auto_export_translated_subtitle(project_name: str, episode_name: str, parsed
                     _atomic_write_text(target_srt_path, translated_srt_content, "utf-8-sig")
                     _register_written(target_srt_path, project_name, episode_name)
                     logger.info(f"Auto-exported translated subtitle next to media: {target_srt_path}")
-                    _remove_superseded_target(metadata.get("arr_target_path"), target_srt_path, metadata,
+                    prev_path = metadata.get("arr_target_path") if is_primary_lang else (metadata.get("arr_target_paths") or {}).get(tgt_lang)
+                    _remove_superseded_target(prev_path, target_srt_path, metadata,
                                               source_is_srt=(original_ext or "").lstrip(".").lower() == "srt")
                     main_written = True
 
                 if ext in ("ass", "ssa") and not _has_translated_srt_sibling(project_name, episode_name, tgt_lang):
                     _write_plain_srt_companion(
-                        export_rows, media_file, tgt_lang, metadata, project_name, episode_name, protect, force)
+                        export_rows, media_file, tgt_lang, metadata, project_name, episode_name, protect, force, global_config=gc)
+
+                if main_written and replace:
+                    _remove_replaced_siblings(media_file, tgt_lang, keep={target_srt_path.name.lower(),
+                        f"{media_file.stem}.{tgt_lang}.srt".lower()}
+                        if ext in ("ass", "ssa") else {target_srt_path.name.lower()})
+                    metadata.pop("replace_target_once", None)
 
                 if main_written:
-                    metadata["arr_has_target"] = True
-                    metadata["arr_target_path"] = str(target_srt_path)
+                    if is_primary_lang:
+                        metadata["arr_has_target"] = True
+                        metadata["arr_target_path"] = str(target_srt_path)
+                    else:
+                        metadata.setdefault("arr_target_paths", {})[tgt_lang] = str(target_srt_path)
                     metadata.pop("translation_warning", None)
                     storage.save_episode_metadata(project_name, episode_name, metadata)
                     exported_path = str(target_srt_path)
@@ -457,15 +558,14 @@ def auto_export_translated_subtitle(project_name: str, episode_name: str, parsed
             export_dir = project_settings.get("auto_export_dir")
             os.makedirs(export_dir, exist_ok=True)
             
-            orig_filename = metadata.get("original_filename")
-            if orig_filename:
-                filename = output_filename_from_original(orig_filename, tgt_lang)
+            export_path = _auto_export_dir_path(export_dir, metadata.get("original_filename"),
+                                                f"{episode_name}.{ext}", tgt_lang)
+            if export_path is None:
+                logger.warning(f"Skipped auto-export for {project_name}/{episode_name}: the file name "
+                               f"{metadata.get('original_filename')!r} would land outside {export_dir!r}")
             else:
-                filename = output_filename_from_original(f"{episode_name}.{ext}", tgt_lang)
-                
-            export_path = os.path.join(export_dir, filename)
-            _atomic_write_text(Path(export_path), translated_srt_content, "utf-8")
-            logger.info(f"Auto-exported translated subtitle to dir: {export_path}")
+                _atomic_write_text(export_path, translated_srt_content, "utf-8")
+                logger.info(f"Auto-exported translated subtitle to dir: {export_path}")
             
     except Exception as e:
         logger.error(f"Error auto-exporting translated subtitle for {project_name}/{episode_name}: {e}", exc_info=True)

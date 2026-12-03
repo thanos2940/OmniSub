@@ -34,7 +34,12 @@ const LoginPage = ({ onLoggedIn, create = false }) => {
             const res = create
                 ? await api.setCredentials(username.trim(), password)
                 : await api.login(username.trim(), password);
-            localStorage.setItem(AUTH_STORAGE_KEY, res.data.api_key);
+            try {
+                localStorage.setItem(AUTH_STORAGE_KEY, res.data.api_key);
+            } catch {
+                setError('This browser blocks site storage, so Omnisub cannot keep you signed in. Allow storage for this site, or leave private browsing.');
+                return;
+            }
             onLoggedIn?.();
         } catch (err) {
             if (err.response?.status === 429) {

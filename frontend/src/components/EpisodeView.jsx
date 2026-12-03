@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useCallback } from 'react';
 import { useParams, Link, useNavigate } from 'react-router-dom';
 import { api } from '../api';
 import EditorView from './EditorView';
@@ -42,6 +42,13 @@ const EpisodeView = () => {
     // unchanged episode short-circuits to a 304 instead of re-transferring the
     // whole (potentially thousands-of-lines) payload.
     const etagRef = React.useRef(null);
+    // Each loadData call takes the next generation; only the latest one may write its answer, so a late
+    // response (an earlier load, a poll that started before a full reload) is dropped.
+    const loadGenRef = React.useRef(0);
+    // Full ("authoritative") loads in flight; a background poll does not start while one runs.
+    const fullLoadsRef = React.useRef(0);
+    // Bumped on every edit, so a background poll that was in flight while the user typed is dropped.
+    const editGenRef = React.useRef(0);
 
     const [selectedLang, setSelectedLang] = useState('');
 
@@ -71,8 +78,15 @@ const EpisodeView = () => {
         });
     }, [data, activeLangCode, primaryLangCode]);
 
-    const handleEditorDataUpdate = (updatedEditorData) => {
-        const newData = (data || []).map((item, idx) => {
+    // The latest values the stable handlers below read (they must not change identity on every render,
+    // or every memoised SubtitleRow re-renders on each keystroke).
+    const liveRef = React.useRef({});
+    liveRef.current = { data, selectedLang, primaryLang, activeLangCode, primaryLangCode };
+
+    const handleEditorDataUpdate = useCallback((updatedEditorData) => {
+        const { activeLangCode, primaryLangCode } = liveRef.current;
+        editGenRef.current += 1;
+        setData(prev => (prev || []).map((item, idx) => {
             const updatedItem = (updatedEditorData && updatedEditorData[idx]) || {};
             const translations = { ...(item.translations || {}) };
             translations[activeLangCode] = updatedItem.translated ?? '';
@@ -92,10 +106,9 @@ const EpisodeView = () => {
                 mapped.translated = updatedItem.translated ?? '';
             }
             return mapped;
-        });
-        setData(newData);
+        }));
         setDirty(true);
-    };
+    }, []);
 
     // Guard page unload when unsaved changes exist
     useEffect(() => {
@@ -120,18 +133,74 @@ const EpisodeView = () => {
         navigate(`/project/${encodeURIComponent(projectName)}/episode/${encodeURIComponent(targetEp)}`);
     };
 
+    // silent: no full-page spinner. authoritative (default: !silent): the answer replaces the editor even
+    // if the user typed meanwhile and clears "unsaved changes" (an explicit reload, after a delete or a
+    // fix); otherwise it is a background refresh: it sends the ETag (an unchanged episode answers 304 and
+    // the project is not fetched again), it does not start while a full load runs, it is dropped if the
+    // user edited while it was in flight, and it never clears "unsaved changes".
+    const loadData = useCallback(async (silent = false, { authoritative = !silent } = {}) => {
+        if (!episodeName || !projectName) {
+            console.error("Missing projectName or episodeName");
+            if (!silent) setLoading(false);
+            return;
+        }
+        if (!authoritative && fullLoadsRef.current > 0) return;
+
+        const gen = ++loadGenRef.current;
+        const editGen = editGenRef.current;
+        const isCurrent = () => gen === loadGenRef.current && (authoritative || editGen === editGenRef.current);
+        if (authoritative) fullLoadsRef.current += 1;
+        try {
+            if (!silent) setLoading(true);
+            let epRes;
+            let projRes = null;
+            if (authoritative) {
+                [epRes, projRes] = await Promise.all([
+                    api.getEpisode(projectName, episodeName, null),
+                    api.getProject(projectName)
+                ]);
+            } else {
+                epRes = await api.getEpisode(projectName, episodeName, etagRef.current);
+                // Unchanged episode: skip the (also large) project payload too.
+                if (epRes.status !== 304 && isCurrent()) projRes = await api.getProject(projectName);
+            }
+            if (!isCurrent()) return;
+            if (projRes) {
+                setProject(projRes.data);
+                setGlossary(projRes.data.glossary || { terms: [] });
+            }
+            if (epRes.status !== 304) {
+                etagRef.current = epRes.headers?.etag || null;
+                const epData = Array.isArray(epRes.data?.data)
+                    ? epRes.data.data
+                    : (Array.isArray(epRes.data) ? epRes.data : []);
+                setData(epData);
+                setEpisodeMetadata(epRes.data?.metadata || null);
+                if (authoritative) setDirty(false);
+            }
+        } catch (err) {
+            console.error("Failed to load episode data", err);
+        } finally {
+            if (authoritative) fullLoadsRef.current -= 1;
+            // The latest load ends the spinner; an older one only when nothing else is loading.
+            if (gen === loadGenRef.current || (!silent && fullLoadsRef.current === 0)) setLoading(false);
+        }
+    }, [projectName, episodeName]);
+
     useEffect(() => {
         etagRef.current = null; // switching episodes — the old ETag doesn't apply
         loadData();
-    }, [projectName, episodeName]);
+    }, [loadData]);
 
-    // Watch for completed translation jobs (model engine)
+    // Watch for completed translation jobs (model engine) of this project: one of this episode, or one
+    // that names no episode (a project-wide run).
     const completedJob = useMemo(() => {
         const jobs = Object.values(activeJobs);
         return jobs.find(job =>
             job.status === 'completed' &&
             ['translate_episode', 'batch_translate', 'auto_translate', 'pipeline', 'retranslate_compare', 'retranslate_invalidated'].includes(job.type) &&
-            (job.metadata?.episodeName === episodeName || job.metadata?.projectId === projectName)
+            (job.metadata?.projectId ?? job.project_name) === projectName &&
+            (!job.metadata?.episodeName || job.metadata.episodeName === episodeName)
         );
     }, [activeJobs, episodeName, projectName]);
 
@@ -145,7 +214,7 @@ const EpisodeView = () => {
             }
             handledJobsRef.current.add(completedJob.id);
         }
-    }, [completedJob]);
+    }, [completedJob, loadData, toast]);
 
     // Live View Polling: reload progressively while the server lists work on THIS episode (a job or a
     // running queue row whose project and episode both match).
@@ -158,14 +227,16 @@ const EpisodeView = () => {
             // (skipped while the user has unsaved edits so polling can't clobber them)
             if (!dirtyRef.current) loadData(true);
             interval = setInterval(() => {
-                if (!dirtyRef.current) loadData(true); // Silent reload
+                // Silent reload; nothing while the tab is hidden or the user has unsaved edits.
+                if (typeof document !== 'undefined' && document.hidden) return;
+                if (!dirtyRef.current) loadData(true);
             }, 3000);
         }
 
         return () => {
             if (interval) clearInterval(interval);
         };
-    }, [isTranslating, projectName, episodeName]);
+    }, [isTranslating, loadData]);
 
     // Live update on agent task submission or disk sync completion
     useEffect(() => {
@@ -184,42 +255,7 @@ const EpisodeView = () => {
             window.removeEventListener('omnisub:agent-submitted', handleRefresh);
             window.removeEventListener('omnisub:sync-completed', handleRefresh);
         };
-    }, [projectName, episodeName]);
-
-    const loadData = async (silent = false) => {
-        if (!episodeName || !projectName) {
-            console.error("Missing projectName or episodeName");
-            if (!silent) setLoading(false);
-            return;
-        }
-
-        try {
-            if (!silent) setLoading(true);
-            const [epRes, projRes] = await Promise.all([
-                api.getEpisode(projectName, episodeName, etagRef.current),
-                api.getProject(projectName)
-            ]);
-            setProject(projRes.data);
-            setGlossary(projRes.data.glossary || { terms: [] });
-            if (epRes.status === 304) {
-                // Unchanged since the last fetch — project data above may still
-                // have moved, but the (expensive) episode payload didn't.
-                setDirty(false);
-            } else {
-                etagRef.current = epRes.headers?.etag || null;
-                const epData = Array.isArray(epRes.data?.data)
-                    ? epRes.data.data
-                    : (Array.isArray(epRes.data) ? epRes.data : []);
-                setData(epData);
-                setEpisodeMetadata(epRes.data?.metadata || null);
-                setDirty(false);
-            }
-        } catch (err) {
-            console.error("Failed to load episode data", err);
-        } finally {
-            if (!silent) setLoading(false);
-        }
-    };
+    }, [projectName, episodeName, loadData]);
 
     // The runner / worker state of this episode, and the one translate action shared with the project page.
     const engine = useTranslationEngine();
@@ -308,7 +344,8 @@ const EpisodeView = () => {
 
     // One line again through the runner's agent (10-30 s). The server stores the line and re-exports the
     // file; only that line is merged into what is on screen, so unsaved edits elsewhere stay untouched.
-    const handleRetranslateLine = async (idx) => {
+    const handleRetranslateLine = useCallback(async (idx) => {
+        const { selectedLang, primaryLang, activeLangCode, primaryLangCode } = liveRef.current;
         try {
             const res = await api.retranslateLine(projectName, episodeName, idx, selectedLang && selectedLang !== primaryLang ? selectedLang : null);
             const text = res.data?.translated ?? '';
@@ -327,48 +364,67 @@ const EpisodeView = () => {
             console.error('Failed to retranslate line', err);
             toast.error(errorText(err, 'The line could not be translated again.'));
         }
-    };
+    }, [projectName, episodeName, toast]);
 
-    const handleSave = async (updatedData = null) => {
+    // Saves with If-Match (the ETag of the copy being edited) so a change made meanwhile by a translation,
+    // another tab or the agent is not overwritten silently: the server answers 409, the edits stay on
+    // screen and the conflict dialog offers Overwrite (If-Match: *) or Reload.
+    const handleSave = useCallback(async (updatedData = null, { force = false } = {}) => {
+        const { data, selectedLang, primaryLang } = liveRef.current;
         const payload = updatedData || data;
+        const editGen = editGenRef.current;
+        const lang = selectedLang && selectedLang !== primaryLang ? selectedLang : null;
         setProcessing(true);
         try {
-            const res = await api.saveEpisode(projectName, episodeName, payload);
-            if (res.data?.etag) {
-                etagRef.current = res.data.etag;
-            }
+            const res = await api.saveEpisode(projectName, episodeName, payload, { lang, etag: force ? '*' : etagRef.current });
+            const newEtag = res.data?.etag || res.headers?.etag;
+            if (newEtag) etagRef.current = newEtag;
             const exportedPath = res.data?.exported_path;
             if (exportedPath) {
                 const filename = exportedPath.split(/[\\/]/).pop();
                 toast.success(`Saved & exported to media folder (${filename})`);
             } else {
-                toast.success('Subtitle changes saved successfully!');
+                toast.success('Subtitle changes saved.');
             }
-            setDirty(false);
+            // Edits typed while the save was in flight are not in it: they stay "unsaved".
+            if (editGenRef.current === editGen) setDirty(false);
             loadData(true);
+            return true;
         } catch (err) {
-            console.error('Failed to save episode data', err);
-            toast.error(errorText(err, 'Could not save the subtitle changes.'));
+            if (err?.response?.status === 409) {
+                setConfirm('conflict');
+            } else {
+                console.error('Failed to save episode data', err);
+                toast.error(errorText(err, 'Could not save the subtitle changes.'));
+            }
+            return false;
         } finally {
             setProcessing(false);
         }
-    };
+    }, [projectName, episodeName, toast, loadData]);
 
-    const handleUpdateGlossary = async (newGlossary, globalSave = false) => {
+    // Returns true when saved, so the glossary editor only drops its unsaved state on success.
+    const handleUpdateGlossary = useCallback(async (newGlossary, globalSave = false, suppressedTerms = null) => {
         try {
-            await api.updateProject(projectName, { glossary: newGlossary }, globalSave);
+            await api.updateGlossary(projectName, newGlossary, globalSave, suppressedTerms);
             // Reload project data to reflect resolved inherited settings
             const projRes = await api.getProject(projectName);
             setProject(projRes.data);
             setGlossary(projRes.data.glossary || { terms: [] });
-            toast.success('Glossary saved successfully!');
+            toast.success('Glossary saved.');
+            return true;
         } catch (err) {
             console.error('Failed to save glossary', err);
             toast.error(errorText(err, 'Could not save the glossary.'));
+            return false;
         }
-    };
+    }, [projectName, toast]);
 
-    const handleDeleteLines = async (indexes) => {
+    const handleDeleteLines = useCallback(async (indexes) => {
+        if (dirtyRef.current) {
+            const saved = await handleSave();
+            if (!saved) return;
+        }
         setProcessing(true);
         try {
             const res = await api.deleteLines(projectName, episodeName, indexes);
@@ -378,16 +434,17 @@ const EpisodeView = () => {
             } else {
                 toast.success(`Deleted ${n} line${n !== 1 ? 's' : ''}`);
             }
-            await loadData(true);
+            // The line indexes moved: the server copy replaces the editor (no ETag, so never a 304).
+            await loadData(true, { authoritative: true });
         } catch (err) {
             console.error('Failed to delete lines', err);
             toast.error(errorText(err, 'Could not delete the lines.'));
         } finally {
             setProcessing(false);
         }
-    };
+    }, [projectName, episodeName, toast, loadData, handleSave]);
 
-    const handleExportToPath = async () => {
+    const handleExportToPath = useCallback(async () => {
         setProcessing(true);
         try {
             const res = await api.exportToPath(projectName, episodeName);
@@ -399,7 +456,7 @@ const EpisodeView = () => {
         } finally {
             setProcessing(false);
         }
-    };
+    }, [projectName, episodeName, toast]);
 
     const activeJob = Object.values(activeJobs).find(job =>
         job.status === 'running' &&
@@ -548,6 +605,15 @@ const EpisodeView = () => {
                 onConfirm={handleClear}
             >
                 <p>The source subtitle stays, so the episode can be translated again.</p>
+            </ConfirmDialog>
+            <ConfirmDialog
+                open={confirm === 'conflict'} title="This episode changed on the server" confirmLabel="Overwrite" cancelLabel="Keep editing"
+                onCancel={() => setConfirm(null)}
+                onConfirm={() => { setConfirm(null); handleSave(null, { force: true }); }}
+            >
+                <p>It was saved by something else (a translation, the agent or another tab) after you opened it. Your edits are still here.</p>
+                <p>Overwrite saves your version over it. Reload discards your edits and shows the server version.</p>
+                <Button onClick={() => { setConfirm(null); etagRef.current = null; loadData(); }}>Reload the server version</Button>
             </ConfirmDialog>
 
             <TermHarvestModal

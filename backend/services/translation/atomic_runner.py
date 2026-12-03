@@ -5,6 +5,8 @@ translation memory lookups, structured output parsing, and QC funnels.
 """
 
 import asyncio
+import copy
+import hashlib
 import json
 import logging
 import re
@@ -25,6 +27,7 @@ from utils.api_call_wrapper import rate_limited_call
 from utils.translation_memory import TranslationMemory, filter_glossary_for_chunk, build_priority_glossary_block
 from utils.character_profiles import CharacterProfileManager
 from utils.jobs_manager import update_job, jobs
+from utils.storage_modules.atomic_io import write_json_atomic
 
 from adk_agents.translator_agent import build_translation_prompt
 from adk_config import get_ephemeral_session_service
@@ -141,6 +144,55 @@ def infer_speaker(text: str, chars: List[str] = None) -> str:
     return ""
 
 
+def _source_hash(entry: Dict) -> str:
+    """Fingerprint of a cue's source text, same hash as the entries' ``src_hash``.
+
+    Computed from the current text rather than read from ``src_hash`` so an entry
+    whose source was edited after import still gets a hash that matches its text.
+    """
+    text = (entry.get("original") or "").strip()
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
+
+
+def _build_checkpoint(translated_map: Dict[int, str], parsed_srt: List[Dict]) -> Dict[str, Dict[str, str]]:
+    """``{"<idx>": {"h": <source hash>, "t": <text>}}`` for every in-range line."""
+    return {
+        str(k): {"h": _source_hash(parsed_srt[k]), "t": v}
+        for k, v in translated_map.items()
+        if 0 <= k < len(parsed_srt)
+    }
+
+
+def _filter_checkpoint(checkpoint_data: Any, parsed_srt: List[Dict]):
+    """Entries of a checkpoint still valid for ``parsed_srt``: (map, discarded count).
+
+    A checkpoint is keyed by list index; a re-import or the lazy ASS compaction
+    changes what an index means, so an entry only counts when its source hash
+    matches the cue now at that index. Old plain-string entries carry no hash and
+    are dropped: a lost resume costs a retranslation, a wrong line goes out silently.
+    """
+    kept: Dict[int, str] = {}
+    discarded = 0
+    if not isinstance(checkpoint_data, dict):
+        return kept, len(checkpoint_data or [])
+    for k, v in checkpoint_data.items():
+        try:
+            idx = int(k)
+        except (TypeError, ValueError):
+            discarded += 1
+            continue
+        if (
+            isinstance(v, dict)
+            and isinstance(v.get("t"), str)
+            and 0 <= idx < len(parsed_srt)
+            and v.get("h") == _source_hash(parsed_srt[idx])
+        ):
+            kept[idx] = v["t"]
+        else:
+            discarded += 1
+    return kept, discarded
+
+
 async def _translate_episode_atomic(
     job_id: str,
     project_name: str,
@@ -212,12 +264,19 @@ async def _translate_episode_atomic(
     checkpoint_path = storage.episode_dir(project_name, episode_name) / _cp_name
     _last_incremental_save = {"t": 0.0}
     _incr_throttle = float(global_config.get("incremental_save_throttle_seconds", 8.0) or 0)
+    # One lock per episode run: the scene tasks share translated_map / parsed_srt and
+    # must not interleave their checkpoint + incremental-save writes.
+    _save_lock = asyncio.Lock()
     if checkpoint_path.exists():
         try:
             checkpoint_data = json.loads(checkpoint_path.read_text(encoding="utf-8"))
-            checkpoint_map = {int(k): v for k, v in checkpoint_data.items()}
+            checkpoint_map, _cp_discarded = _filter_checkpoint(checkpoint_data, parsed_srt)
             translated_map.update(checkpoint_map)
-            update_job(job_id, log=f"{episode_name}: Resumed {len(checkpoint_map)} lines from checkpoint file.")
+            logger.info(
+                f"{episode_name}: checkpoint {checkpoint_path.name}: kept {len(checkpoint_map)} "
+                f"entries, discarded {_cp_discarded} (source changed or old format)."
+            )
+            update_job(job_id, log=f"{episode_name}: Resumed {len(checkpoint_map)} lines from checkpoint file ({_cp_discarded} stale entries discarded).")
         except Exception as e:
             update_job(job_id, log=f"{episode_name}: Failed to load checkpoint (will start fresh): {e}")
 
@@ -486,6 +545,28 @@ async def _translate_episode_atomic(
             remaining = [i for i in _untranslated if i not in translated_map]
             if not remaining:
                 break
+            priority_block = ""
+            try:
+                _whole_sources = [parsed_srt[i].get("original", "") for i in remaining]
+                _whole_filtered = filter_glossary_for_chunk(glossary, _whole_sources)
+                if _whole_filtered.get("terms"):
+                    if use_context_cache and context_cache_name:
+                        from utils.translation_memory import build_priority_glossary_reminder_block
+                        priority_block = build_priority_glossary_reminder_block(_whole_filtered)
+                    else:
+                        priority_block = build_priority_glossary_block(_whole_filtered)
+            except Exception:
+                pass
+            whole_local_to_global = {k + 1: g for k, g in enumerate(remaining)}
+            negative_block = ""
+            blacklist_map = {}
+            try:
+                from utils import blacklist as _bl
+                blacklist_map = _bl.for_lines(project_name, episode_name, list(whole_local_to_global.values()))
+                if blacklist_map:
+                    negative_block = _bl.build_negative_block(blacklist_map, whole_local_to_global)
+            except Exception:
+                pass
             req = assemble_episode_request(
                 bible,
                 [parsed_srt[i] for i in remaining],
@@ -493,6 +574,8 @@ async def _translate_episode_atomic(
                 episode_context=episode_context,
                 conformance_hint=conformance_hint,
                 character_context=whole_char_block,
+                negative_examples=negative_block,
+                priority_glossary=priority_block,
                 collect_new_terms=collect_terms and _attempt == 0,
             )
             try:
@@ -528,6 +611,37 @@ async def _translate_episode_atomic(
                         parsed_srt[global_idx].setdefault("translations", {})[target_lang_code] = item["text"]
                         if target_lang_code == primary_code:
                             parsed_srt[global_idx]["translated"] = item["text"]
+                        if blacklist_map.get(global_idx) and item["text"].strip() in {b.strip() for b in blacklist_map[global_idx]}:
+                            parsed_srt[global_idx]["needs_review"] = True
+                            parsed_srt[global_idx]["review_issues"] = "Reproduced a blacklisted translation"
+                if _attempt == 0 and remaining:
+                    got = sum(1 for g in remaining if g in translated_map)
+                    if got / len(remaining) >= 0.90:
+                        still_missing = [g for g in remaining if g not in translated_map and parsed_srt[g].get("original", "").strip()]
+                        if still_missing and global_config.get("repair_pass_enabled", True):
+                            try:
+                                from utils.qc_funnel import run_repair_pass
+                                from utils.model_resolver import resolve_model as _rm
+                                _repair_model = _rm("reconciliation", project_meta) or failover_state["cache_model"]
+                                _tickets = [{"index": g, "issues": ["translation missing — line was dropped or untranslated"]} for g in still_missing]
+                                await run_repair_pass(
+                                    parsed_srt=parsed_srt,
+                                    tickets=_tickets,
+                                    target_lang_code=target_lang_code,
+                                    target_lang_name=target_lang,
+                                    primary_code=primary_code,
+                                    model_name=_repair_model,
+                                    rate_limiter=failover_state["rate_limiter"],
+                                )
+                                for g in still_missing:
+                                    repaired_val = (parsed_srt[g].get("translations") or {}).get(target_lang_code) or (
+                                        parsed_srt[g].get("translated") if target_lang_code == primary_code else ""
+                                    )
+                                    if repaired_val and str(repaired_val).strip():
+                                        translated_map[g] = repaired_val
+                            except Exception as _rep_err:
+                                logger.warning(f"Whole-episode missing-line repair failed: {_rep_err}")
+                        break
             except DailyLimitExhausted as dle:
                 if daily_limit_policy == "auto_fallback" and await _handle_daily_limit_failover(dle):
                     continue
@@ -852,20 +966,28 @@ async def _translate_episode_atomic(
                             parsed_srt[g_idx]["needs_review"] = True
                             parsed_srt[g_idx]["review_issues"] = "Translation missing — dropped line unrepaired"
 
-                try:
-                    checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
-                    checkpoint_path.write_text(json.dumps({str(k): v for k, v in translated_map.items()}, indent=2, ensure_ascii=False), encoding="utf-8")
-                except Exception as e:
-                    logger.error(f"Failed to write checkpoint for {episode_name}: {e}")
-
-                _now = time.time()
-                if (_now - _last_incremental_save["t"]) >= _incr_throttle:
-                    _last_incremental_save["t"] = _now
+                async with _save_lock:
+                    # Snapshot on the loop: other scene tasks keep mutating these while
+                    # the thread writes.
+                    cp_snapshot = _build_checkpoint(translated_map, parsed_srt)
                     try:
-                        metadata = storage.load_episode_metadata(project_name, episode_name) or {}
-                        storage.save_episode(project_name, episode_name, parsed_srt, metadata, update_stats=False)
+                        await asyncio.to_thread(write_json_atomic, checkpoint_path, cp_snapshot)
                     except Exception as e:
-                        logger.error(f"Failed to perform incremental save for {episode_name}: {e}")
+                        logger.error(f"Failed to write checkpoint for {episode_name}: {e}")
+
+                    _now = time.time()
+                    if (_now - _last_incremental_save["t"]) >= _incr_throttle:
+                        _last_incremental_save["t"] = _now
+                        srt_snapshot = copy.deepcopy(parsed_srt)
+
+                        def _incremental_save():
+                            metadata = storage.load_episode_metadata(project_name, episode_name) or {}
+                            storage.save_episode(project_name, episode_name, srt_snapshot, metadata, update_stats=False)
+
+                        try:
+                            await asyncio.to_thread(_incremental_save)
+                        except Exception as e:
+                            logger.error(f"Failed to perform incremental save for {episode_name}: {e}")
 
                 update_job(job_id, scene_status={scene_label: "completed"})
 
@@ -1250,6 +1372,7 @@ async def _translate_episode_atomic(
             review_max_pct = global_config.get("review_max_pct", 0.25)
             review_indices = select_lines_for_review(
                 parsed_srt, glossary, max_review_pct=review_max_pct,
+                target_lang_code=target_lang_code,
             )
 
             if review_indices:
@@ -1267,6 +1390,7 @@ async def _translate_episode_atomic(
                     model_name=review_model,
                     retranslation_threshold=review_threshold,
                     rate_limiter=rate_limiter,
+                    target_lang_code=target_lang_code,
                 )
 
                 if review_results:
@@ -1277,6 +1401,7 @@ async def _translate_episode_atomic(
                         project=project_name,
                         episode=episode_name,
                         lang_code=target_lang_code,
+                        primary_code=primary_code,
                     )
                     update_job(
                         job_id,
@@ -1312,7 +1437,6 @@ async def _translate_episode_atomic(
         pass
 
     storage.save_episode(project_name, episode_name, parsed_srt, metadata)
-    auto_export_translated_subtitle(project_name, episode_name, parsed_srt, metadata)
 
     if tm is not None:
         try:

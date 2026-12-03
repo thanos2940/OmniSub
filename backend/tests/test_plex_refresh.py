@@ -250,7 +250,7 @@ class TestPlexTestEndpoint:
         assert plex_http.requests[0].headers["X-Plex-Token"] == "saved-token"
 
     def test_the_masked_token_of_the_form_means_the_saved_one(self, plex_http):
-        storage.save_global_config({"plex_token": "saved-token"})
+        storage.save_global_config({"plex_url": "http://x:32400", "plex_token": "saved-token"})
         body = TestClient(app).post(
             "/integrations/plex/test", json={"url": "http://x:32400", "token": "__SECRET_UNCHANGED__"}).json()
         assert body["success"] is True

@@ -84,6 +84,15 @@ async def process_extraction_item(queue, item: dict, global_config: dict) -> Non
             except Exception:
                 pass
 
+        from services.queue_service import skips_ignored
+        proj_meta_check = storage.load_project_metadata(project_name)
+        if skips_ignored(proj_meta_check, item.get("priority", 2), options):
+            logger.info(f"Project '{project_name}' is ignored; cancelling extraction for {episode_name}.")
+            queue.update_status(item_id, status="cancelled", error="Project set to Ignored")
+            if job_id in jobs:
+                update_job(job_id, status="cancelled", message="Cancelled (project ignored)")
+            return
+
         media_path = options.get("media_path")
         stream_index = options.get("stream_index")
         source_lang = options.get("source_lang_code") or "en"
@@ -143,6 +152,7 @@ async def process_extraction_item(queue, item: dict, global_config: dict) -> Non
         scan = await loop.run_in_executor(None, scanner.scan_media_file, media_path)
 
         existing_meta = storage.load_episode_metadata(project_name, episode_name)
+        is_forced_replace = bool(options.get("force") or (existing_meta and existing_meta.get("replace_target_once")))
 
         if existing_meta:
             migrated_sibling = await loop.run_in_executor(
@@ -155,7 +165,7 @@ async def process_extraction_item(queue, item: dict, global_config: dict) -> Non
                 existing_meta = None
 
         target_content = None
-        if scan.has_target_sub and scan.target_sub_path:
+        if scan.has_target_sub and scan.target_sub_path and not is_forced_replace:
             already_translated = bool(
                 existing_meta and (existing_meta.get("translated")
                                    or existing_meta.get("translation_status") == "completed")
@@ -170,8 +180,8 @@ async def process_extraction_item(queue, item: dict, global_config: dict) -> Non
             "arr_source": True,
             "arr_sub_path": str(sidecar),
             "arr_media_path": media_path,
-            "arr_has_target": scan.has_target_sub,
-            "arr_target_path": scan.target_sub_path if scan.has_target_sub else None,
+            "arr_has_target": False if is_forced_replace else scan.has_target_sub,
+            "arr_target_path": None if is_forced_replace else (scan.target_sub_path if scan.has_target_sub else None),
             "embedded_extracted": True,
             "embedded_track": track_info,
             "embedded_track_candidates": options.get("candidates") or [],

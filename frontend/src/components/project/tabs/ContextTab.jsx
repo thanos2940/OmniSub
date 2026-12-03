@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Check, ChevronDown, ChevronRight, Compass, Copy, Edit3, Eye, Loader2, RotateCcw, Save, Sparkles } from 'lucide-react';
 import { api } from '../../../api';
 import { Button, Card, EmptyState, Notice } from '../../ui';
@@ -16,10 +16,30 @@ const ContextTab = ({ project, projectName, engine, onAiAction, onReload, toast 
     const [copied, setCopied] = useState(false);
     const [reviewing, setReviewing] = useState(false);
     const [summariesOpen, setSummariesOpen] = useState(false);
+    // The server copy the editor started from. A newer one replaces the text only while nobody edits or
+    // reviews it; otherwise a notice offers to reload it.
+    const baseRef = useRef('');
+    const [serverChanged, setServerChanged] = useState(false);
 
     useEffect(() => {
-        if (!reviewing) setContent(project?.context_guide || '');
-    }, [project?.context_guide, reviewing]);
+        const server = project?.context_guide || '';
+        if (server === baseRef.current) return;
+        if (isEditing || reviewing) {
+            setServerChanged(true);
+            return;
+        }
+        baseRef.current = server;
+        setContent(server);
+        setServerChanged(false);
+    }, [project?.context_guide, isEditing, reviewing]);
+
+    const handleReloadFromServer = () => {
+        const server = project?.context_guide || '';
+        baseRef.current = server;
+        setContent(server);
+        setReviewing(false);
+        setServerChanged(false);
+    };
 
     const running = useProjectJob(JOB_TYPES, projectName, {
         onCompleted: (job) => {
@@ -49,6 +69,9 @@ const ContextTab = ({ project, projectName, engine, onAiAction, onReload, toast 
         try {
             await api.updateProject(projectName, { context_guide: content });
             toast?.success?.('Context guide saved.');
+            // Our text is what the server has now; the refetch below brings it back as the new base.
+            baseRef.current = project?.context_guide || '';
+            setServerChanged(false);
             setReviewing(false);
             setIsEditing(false);
             onReload?.(true);
@@ -95,6 +118,13 @@ const ContextTab = ({ project, projectName, engine, onAiAction, onReload, toast 
                 <Notice tone="accent" icon={Loader2} title={running.type === 'create_context' ? 'Building the context guide…' : 'Enhancing the context guide…'}
                     actions={<span className="text-xs tabular-nums">{Math.round(running.progress || 0)}%</span>}>
                     {running.message || 'This takes a minute or two. You can leave this page; it carries on.'}
+                </Notice>
+            )}
+
+            {serverChanged && (isEditing || reviewing) && (
+                <Notice tone="warning" title="The context guide changed on the server."
+                    actions={<Button size="sm" icon={RotateCcw} onClick={handleReloadFromServer}>Reload</Button>}>
+                    Your text in the editor is kept. Reload replaces it with the server version.
                 </Notice>
             )}
 

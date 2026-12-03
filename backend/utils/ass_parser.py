@@ -166,8 +166,13 @@ def _ass_text_to_plain(text: str) -> str:
 
 
 def _plain_to_ass_text(text: str) -> str:
-    """Convert plain (possibly multi-line) text back to an ASS Text field body."""
-    return text.replace("\r\n", "\n").replace("\n", "\\N")
+    """Convert plain (possibly multi-line) text back to an ASS Text field body.
+
+    Strips braces to prevent stray curly brackets in translations from forming
+    accidental override blocks that hide text in ASS renderers.
+    """
+    clean_text = text.replace("{", "").replace("}", "")
+    return clean_text.replace("\r\n", "\n").replace("\n", "\\N")
 
 
 def _classify(style: str, raw_text: str, effect: str = "") -> str:
@@ -320,6 +325,10 @@ def find_fragmented_styles(entries: List[Dict]) -> set:
         single_words = sum(1 for t in distinct if len(t) <= 12 and not re.search(r"\s", t))
         if single_words < 0.75 * len(distinct):
             continue
+        word_counts = sorted(len(t.split()) for t in distinct)
+        char_counts = sorted(len(t) for t in distinct)
+        if word_counts[len(word_counts) // 2] > 2 and char_counts[len(char_counts) // 2] > 8:
+            continue
         # Lyrics fragments appear one after another; labels on a map or diagram appear
         # together. Only a style whose events mostly start at different moments is
         # word-by-word text — unless it is explicitly named as a song.
@@ -440,6 +449,7 @@ def reconstruct_ass(
     font_scale: float = 1.0,
     target_font: Optional[str] = None,
     target_lang_code: Optional[str] = None,
+    deleted_event_indices: Optional[set[int]] = None,
 ) -> str:
     """Rebuild an .ass file, re-injecting translations into translatable events.
 
@@ -472,7 +482,7 @@ def reconstruct_ass(
                 style.fontname = chosen_font
                 style.encoding = 1
 
-        deleted_event_indices: set[int] = set()
+        deleted_event_indices: set[int] = {int(i) for i in (deleted_event_indices or ())}
         for e in parsed_data:
             if e.get("deleted") is True:
                 for k in ("ass_event_idx", "index"):
@@ -517,10 +527,10 @@ def reconstruct_ass(
             # map translatable non-comment events sequentially to parsed_data entries.
             plain_idx = 0
             for idx, ev in enumerate(subs.events):
+                if deleted_event_indices and idx in deleted_event_indices:
+                    continue
                 if ev.is_comment:
                     kept_events.append(ev)
-                    continue
-                if idx in deleted_event_indices:
                     continue
                 kind = _classify(ev.style or "", ev.text or "", getattr(ev, "effect", "") or "")
                 prefix, suffix, visible, _ = _split_tags(ev.text or "")

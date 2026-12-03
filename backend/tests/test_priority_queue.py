@@ -52,13 +52,13 @@ def test_queue_ordering(temp_db):
     id_sync = queue.enqueue("ShowA", "Ep3", priority=PRIORITY_SYNC)
     
     # Retrieve pending tasks
-    # claim_next should claim according to priority: Webhook (0) > Manual (1) > Sync (2) > Backlog (3)
+    # claim_next should claim according to priority: Manual (1 -> -2) > Webhook (0) > Sync (2) > Backlog (3)
     claimed_1 = queue.claim_next()
-    assert claimed_1["id"] == id_webhook
+    assert claimed_1["id"] == id_manual
     assert claimed_1["status"] == "running"
     
     claimed_2 = queue.claim_next()
-    assert claimed_2["id"] == id_manual
+    assert claimed_2["id"] == id_webhook
     assert claimed_2["status"] == "running"
     
     claimed_3 = queue.claim_next()

@@ -72,8 +72,10 @@ def enqueue_translation(project_name: str, episode_name: str, priority: int = PR
         logger.info(f"Project '{project_name}' is ignored; not queueing {episode_name} (priority {priority}).")
         return ""
 
+    opts = dict(options or {})
     tier = storage.resolve_project_priority(proj_meta)
-    if priority != PRIORITY_RUN_NOW:
+    if priority not in EXPLICIT_PRIORITIES:
+        opts["base_priority"] = priority
         if tier == "high":
             priority = PRIORITY_HIGH
         elif tier == "low":
@@ -81,7 +83,7 @@ def enqueue_translation(project_name: str, episode_name: str, priority: int = PR
 
     queue = TranslationQueue()
     item_id = queue.enqueue(
-        project_name.strip(), episode_name.strip(), priority, options, lang,
+        project_name.strip(), episode_name.strip(), priority, opts, lang,
         KIND_TRANSLATION, next_retry_at=next_retry_at, delay_seconds=delay_seconds
     )
     _wake_worker()
@@ -94,8 +96,22 @@ def enqueue_extraction(project_name: str, episode_name: str, priority: int, opti
     if not project_name or not str(project_name).strip() or not episode_name or not str(episode_name).strip():
         logger.warning(f"Skipping enqueue_extraction with empty project ({project_name!r}) or episode ({episode_name!r})")
         return ""
+    proj_meta = storage.load_project_metadata(project_name) or {}
+    if skips_ignored(proj_meta, priority, options):
+        logger.info(f"Project '{project_name}' is ignored; not queueing extraction for {episode_name} (priority {priority}).")
+        return ""
+
+    opts = dict(options or {})
+    tier = storage.resolve_project_priority(proj_meta)
+    if priority not in EXPLICIT_PRIORITIES:
+        opts["base_priority"] = priority
+        if tier == "high":
+            priority = PRIORITY_HIGH
+        elif tier == "low":
+            priority = PRIORITY_LOW
+
     queue = TranslationQueue()
-    item_id = queue.enqueue(project_name.strip(), episode_name.strip(), priority, options, "", KIND_EXTRACTION)
+    item_id = queue.enqueue(project_name.strip(), episode_name.strip(), priority, opts, "", KIND_EXTRACTION)
     _wake_worker()
     return item_id
 

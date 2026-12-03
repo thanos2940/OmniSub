@@ -3,6 +3,7 @@ import { Loader2, Sparkles } from 'lucide-react';
 import { api } from '../../../api';
 import { Button, Card, Notice } from '../../ui';
 import GlossaryEditor from '../../GlossaryEditor';
+import { NO_SUPPRESSED_TERMS } from '../../glossary/useGlossaryState';
 import GlossaryReviewModal from '../../GlossaryReviewModal';
 import CharacterProfilesPanel from '../../CharacterProfilesPanel';
 import BootstrapNotice, { bootstrapCaption } from '../BootstrapNotice';
@@ -18,7 +19,8 @@ const GlossaryTab = ({ project, projectName, engine, onAiAction, onReload, toast
     const agent = engine !== 'model';
     const glossary = project?.glossary || { show_name: projectName, terms: [] };
     const parentProject = project?.parent_project || null;
-    const suppressedTerms = project?.suppressed_glossary_terms || [];
+    // The project metadata key the backend stores (suppress-terms-batch, PUT /projects/{name}).
+    const suppressedTerms = project?.suppressed_terms || NO_SUPPRESSED_TERMS;
     const isEmpty = (glossary.terms || []).length === 0;
     const model = agent ? null : (project?.settings?.glossary_model || null);
 
@@ -44,9 +46,11 @@ const GlossaryTab = ({ project, projectName, engine, onAiAction, onReload, toast
             await api.updateGlossary(projectName, newGlossary, globalSave, newSuppressed !== null ? newSuppressed : suppressedTerms);
             toast?.success?.('Glossary saved.');
             onReload?.(true);
+            return true;
         } catch (err) {
             console.error("Failed to save glossary", err);
             toast?.error?.(errorText(err, 'Could not save the glossary.'));
+            return false;
         } finally {
             setIsSaving(false);
         }

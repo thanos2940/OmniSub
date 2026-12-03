@@ -9,6 +9,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional, Callable, Dict
 
+from services.autopilot.language import target as _autopilot_target
 from utils import storage
 from utils.language_codes import output_filename_from_original
 from utils.source_clean import reconstruct_cleaned_srt
@@ -57,7 +58,7 @@ async def process_export_retry_item(queue, item: dict, global_config: dict) -> N
             options = {}
 
     target_path_str = options.get("target_path")
-    tgt_lang = options.get("lang") or "el"
+    tgt_lang = options.get("lang") or _autopilot_target(None, global_config)[0]
     is_primary_lang = options.get("is_primary_lang", True)
 
     ep_data = storage.load_episode(project_name, episode_name)
@@ -83,19 +84,26 @@ async def process_export_retry_item(queue, item: dict, global_config: dict) -> N
 
     target_path = Path(target_path_str)
     try:
-        if not target_path.parent.exists():
-            raise FileNotFoundError(f"Output directory does not exist or is unreachable: '{target_path.parent}'.")
-
-        content = reconstruct_cleaned_srt(project_name, episode_name, ep_data["data"], tgt_lang)
-        target_path.write_text(content, encoding="utf-8-sig")
-        logger.info(f"Successfully exported subtitle on retry: {target_path}")
-        from services.plex_refresh import request_refresh
-        request_refresh(target_path)
+        from services.translation.export_formatter import auto_export_translated_subtitle
+        if not ep_meta.get("arr_media_path") and target_path_str:
+            if not target_path.parent.exists():
+                raise FileNotFoundError(f"Output directory does not exist or is unreachable: '{target_path.parent}'.")
+        exported = auto_export_translated_subtitle(
+            project_name,
+            episode_name,
+            ep_data["data"],
+            ep_meta,
+            lang_code=tgt_lang,
+        )
+        if not exported:
+            raise FileNotFoundError(ep_meta.get("translation_warning") or f"Output directory unreachable for {target_path}")
+        exported_path = Path(exported)
+        logger.info(f"Successfully exported subtitle on retry: {exported_path}")
 
         # Update episode metadata
         from services.worker.translation_item_worker import _record_target
         current_src_fp = ep_meta.get("source_fingerprint", "")
-        _record_target(ep_meta, is_primary_lang, tgt_lang, target_path, current_src_fp)
+        _record_target(ep_meta, is_primary_lang, tgt_lang, exported_path, current_src_fp)
         ep_meta.pop("translation_warning", None)
         storage.save_episode_metadata(project_name, episode_name, ep_meta)
 

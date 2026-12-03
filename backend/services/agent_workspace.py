@@ -509,6 +509,7 @@ def apply_translations(
 
     Returns how many cues received text.
     """
+    from utils.script_guard import normalize_confusables
     from utils.text_normalize import sanitize_translation_text
 
     written = 0
@@ -521,6 +522,7 @@ def apply_translations(
                 continue
             cue = cues[ci]
             clean = sanitize_translation_text(text, source_text=cue.get("original", ""), target_lang_code=target_code)
+            clean, _ = normalize_confusables(clean, target_code)
             cue.setdefault("translations", {})[target_code] = clean
             if is_primary:
                 cue["translated"] = clean

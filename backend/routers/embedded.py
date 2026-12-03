@@ -545,9 +545,15 @@ async def test_media_probe_endpoint(request: ProbeMediaTestRequest):
     if not media_path:
         raise HTTPException(status_code=400, detail="media_path is required")
 
+    from utils.subtitle_naming import VIDEO_EXTS
     p = Path(media_path)
     if not p.exists():
         raise HTTPException(status_code=400, detail=f"File does not exist: {media_path}")
+    if not p.is_file() or p.suffix.lower() not in VIDEO_EXTS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Not a video file (expected one of {', '.join(sorted(VIDEO_EXTS))}): {media_path}",
+        )
 
     tools, global_config = _get_tools_and_config()
     if not tools:

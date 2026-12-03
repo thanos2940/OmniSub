@@ -7,6 +7,7 @@ from that module; ``self`` is the runner.
 from __future__ import annotations
 
 import json
+import math
 import time
 from pathlib import Path
 from typing import Dict, List, Optional
@@ -317,7 +318,8 @@ class EpisodeMixin:
         title = f"{task['project_name']} {task['episode_name']}"
         cur = current()
         left = [u for u in units if needs(u, cur)]
-        if len(left) > len(units) * 0.5:
+        max_left = min(len(units) * 0.5, max(5, math.ceil(len(units) * 0.03)))
+        if len(left) > max_left:
             outcome = self._put_back(task, f"{len(left)} of {len(units)} lines never came back")
             self.log(f"Lane {lane + 1}: {title} — {len(left)} of {len(units)} lines never came back; {outcome}.", "error")
             return

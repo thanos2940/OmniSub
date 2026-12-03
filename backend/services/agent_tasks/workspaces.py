@@ -205,10 +205,12 @@ class WorkspacesMixin:
                     "episode_name": episode_name, "message": msg}
 
         before = sum(1 for c in cues if isinstance(c.get("_ass"), dict) and c["_ass"].get("translatable") is False)
-        units, stats = aw.build_units(cues, target_code, is_primary, full=(mode == "full"))
+        before_tr = [(c.get("translated"), (c.get("translations") or {}).get(target_code)) for c in cues]
+        units, stats = aw.build_workspace(cues, proj_meta, target_code=target_code, is_primary=is_primary, full=(mode == "full"))
         after = sum(1 for c in cues if isinstance(c.get("_ass"), dict) and c["_ass"].get("translatable") is False)
-        if after != before:
-            # Newer karaoke rules reclassified cues — persist so the editor and export agree.
+        after_tr = [(c.get("translated"), (c.get("translations") or {}).get(target_code)) for c in cues]
+        if after != before or after_tr != before_tr:
+            # Newer karaoke rules reclassified cues or pre-filled song lyrics — persist so the editor and export agree.
             storage.save_episode(project_name, episode_name, cues)
 
         if not units:

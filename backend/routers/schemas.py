@@ -453,8 +453,15 @@ class OnDemandSubtitleRequest(BaseModel):
     title: Optional[str] = None
     year: Optional[int] = None
     season: Optional[int] = None
+    seasons: Optional[List[int]] = None
     episodes: Optional[List[int]] = None
     language: Optional[str] = None  # ISO code or name; defaults to the global target language
     requested_by: Optional[str] = None  # display name, for logs and the request record only
     client: Optional[str] = None
     client_ref: Optional[str] = None
+    retranslate: bool = False  # translate again where the target already exists, replacing it
+
+
+class OnDemandShiftRequest(OnDemandSubtitleRequest):
+    """A permanent timing fix for one episode (or a movie): move its target subtitles."""
+    offset_ms: int  # positive = subtitles appear later, negative = earlier

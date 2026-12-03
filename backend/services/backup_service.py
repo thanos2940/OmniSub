@@ -29,14 +29,12 @@ from utils import paths
 
 logger = logging.getLogger(__name__)
 
-# Known SQLite database file names relative to DATA_DIR
+# Known SQLite database file names relative to DATA_DIR (canonical allowlist)
 KNOWN_DB_NAMES = (
     "omnisub.db",
-    "omnisub_sessions.db",
     "autopilot.db",
     "subtitle_ownership.db",
-    "data/autopilot.db",
-    "data/subtitle_ownership.db",
+    "data/on_demand.db",
 )
 
 # Known top-level configuration / state files
@@ -46,6 +44,26 @@ CONFIG_FILES = (
     "release_version.json",
     "agent_runner.json",     # the agent runner's engine, models, lanes and fallbacks
     "library_audit.json",
+)
+
+# Import limits. Bundles are legitimately multi-GB, so the upload itself is not capped; what is
+# capped is what a hostile archive could make us read into memory or write to disk.
+MAX_MANIFEST_BYTES = 64 * 1024 * 1024
+MAX_BUNDLE_MEMBERS = 2_000_000
+MAX_EXPANSION_RATIO = 200                 # uncompressed total vs the zip's size on disk
+FREE_SPACE_MARGIN_BYTES = 512 * 1024 * 1024
+
+# config.json keys that belong to the server receiving a bundle, never to the bundle: who may log
+# in, how it is reached, and its translation pause switch (held on during the import).
+TARGET_ONLY_CONFIG_KEYS = (
+    "auth_enabled",
+    "auth_username",
+    "auth_password_hash",
+    "auth_local_bypass",
+    "api_key",
+    "url_base",
+    "trusted_proxies",
+    "queue_worker_paused",
 )
 
 
@@ -87,7 +105,7 @@ def _backup_sqlite_db(src_path: Path, dst_temp_path: Path) -> None:
 
 
 def _find_databases(data_dir: Path) -> List[Path]:
-    """Find all existing database files in data_dir (including data/ subdirectory)."""
+    """Find canonical database files in data_dir."""
     found: List[Path] = []
     seen_resolved: Set[Path] = set()
 
@@ -96,15 +114,6 @@ def _find_databases(data_dir: Path) -> List[Path]:
         if candidate.is_file() and candidate.resolve() not in seen_resolved:
             found.append(candidate)
             seen_resolved.add(candidate.resolve())
-
-    # Also discover any extra .db files directly in data_dir or data_dir / "data"
-    for search_dir in (data_dir, data_dir / "data"):
-        if search_dir.is_dir():
-            for item in search_dir.iterdir():
-                if item.is_file() and item.suffix == ".db":
-                    if not item.name.endswith(".bak") and item.resolve() not in seen_resolved:
-                        found.append(item)
-                        seen_resolved.add(item.resolve())
 
     return found
 
@@ -194,7 +203,7 @@ def _format_size(size_bytes: int) -> str:
     return f"{val:.1f} TB"
 
 
-def get_backup_estimate(data_dir: Optional[Path] = None) -> dict:
+def get_backup_estimate(data_dir: Optional[Path] = None, include_tm: bool = False) -> dict:
     """Estimate size and counts for a migration bundle."""
     base_dir = Path(data_dir) if data_dir else paths.DATA_DIR
     projects_dir = base_dir / "projects"
@@ -242,9 +251,10 @@ def get_backup_estimate(data_dir: Optional[Path] = None) -> dict:
         for root, _, files in os.walk(tm_dir):
             for f in files:
                 has_tm = True
-                sz = (Path(root) / f).stat().st_size
-                compact_bytes += sz
-                full_bytes += sz
+                if include_tm:
+                    sz = (Path(root) / f).stat().st_size
+                    compact_bytes += sz
+                    full_bytes += sz
 
     return {
         "project_count": project_count,
@@ -265,6 +275,7 @@ def create_migration_bundle(
     output_path: Optional[Path] = None,
     mode: str = "full",
     data_dir: Optional[Path] = None,
+    include_tm: bool = False,
 ) -> Path:
     """Create a .zip migration bundle."""
     if mode not in ("compact", "full"):
@@ -306,8 +317,8 @@ def create_migration_bundle(
             if cand.is_file():
                 files_to_pack[cf] = cand
 
-        # 3. Translation memory
-        if tm_dir.is_dir():
+        # 3. Translation memory (excluded by default to avoid multi-GB LanceDB bundles)
+        if include_tm and tm_dir.is_dir():
             for root, _, files in os.walk(tm_dir):
                 for f in files:
                     fp = Path(root) / f
@@ -364,8 +375,16 @@ def inspect_migration_bundle(zip_path: Path) -> dict:
         raise ValueError(f"Corrupt or invalid zip archive: {e}")
 
     with zf:
+        if len(zf.infolist()) > MAX_BUNDLE_MEMBERS:
+            raise ValueError(
+                f"Migration bundle has too many entries ({len(zf.infolist())}; the limit is {MAX_BUNDLE_MEMBERS})."
+            )
         if "manifest.json" not in zf.namelist():
             raise ValueError("Missing manifest.json in migration bundle")
+        if zf.getinfo("manifest.json").file_size > MAX_MANIFEST_BYTES:
+            raise ValueError(
+                f"manifest.json is larger than {MAX_MANIFEST_BYTES // (1024 * 1024)} MB; this is not an Omnisub bundle."
+            )
 
         try:
             manifest_raw = zf.read("manifest.json").decode("utf-8")
@@ -440,6 +459,7 @@ def import_migration_bundle(
         remapped_count = 0
         if remap_unc_to_local or path_replacements:
             remapped_count = _remap_staged_paths(staging, remap_unc_to_local, path_replacements)
+        _sanitize_staged_config(staging, target_dir)
         _install_staged(staging, target_dir, db_rels)
     finally:
         shutil.rmtree(staging, ignore_errors=True)
@@ -471,11 +491,99 @@ def import_migration_bundle(
     }
 
 
+def _check_expansion(zf: zipfile.ZipFile, members: List[str], zip_path: Path, staging: Path) -> None:
+    """Zip-bomb guard: refuse when the entries would expand far beyond the archive AND beyond the
+    free space of the staging volume (a legitimate, well-compressed bundle with room passes)."""
+    total = 0
+    for member in members:
+        try:
+            total += zf.getinfo(member).file_size
+        except KeyError:
+            raise ValueError(f"Bundle is missing file recorded in manifest: {member}")
+    zip_size = max(zip_path.stat().st_size, 1)
+    free = shutil.disk_usage(staging).free - FREE_SPACE_MARGIN_BYTES
+    if total > zip_size * MAX_EXPANSION_RATIO and total > free:
+        raise ValueError(
+            f"The bundle would unpack to {total / 1e9:.1f} GB ({total // zip_size}x its size), more than the "
+            f"{max(free, 0) / 1e9:.1f} GB free beside the data folder. Free some space or check the bundle."
+        )
+
+
+def _blank_invalid_executable_paths(cfg: dict) -> None:
+    """Run the executable paths through the same checks POST /api/settings applies; a value that
+    fails (unrelated program, or simply not present on this server) is blanked."""
+    from routers.settings import _validate_ffmpeg_path, _validate_subtitle_edit_path
+    for key, validate in (("subtitle_edit_path", _validate_subtitle_edit_path),
+                          ("ffmpeg_path", _validate_ffmpeg_path)):
+        value = cfg.get(key)
+        if not value:
+            continue
+        try:
+            if not isinstance(value, str):
+                raise ValueError("not a string")
+            validate(value)
+        except Exception as e:
+            logger.warning(f"Migration import: blanked {key}={value!r} from the bundle "
+                           f"({getattr(e, 'detail', None) or e})")
+            cfg[key] = ""
+
+
+# The login of a server: these travel with a bundle only to a server that has no login yet.
+AUTH_CONFIG_KEYS = ("auth_enabled", "auth_username", "auth_password_hash", "api_key")
+
+
+def keep_target_server_settings(cfg: dict, live_cfg: dict) -> None:
+    """Settings of the receiving server that a bundle must not change.
+
+    How the server is reached (url_base, trusted_proxies), its local-bypass switch, and its
+    translation pause switch are always its own. Its login is its own once it has one: an import
+    can neither switch login off on a server that has it on, nor replace its password or API key.
+    A server with no login yet (a new install receiving a migration) takes the bundle's login, so
+    the move keeps the username, the password and the API key other tools already use."""
+    has_login = bool(live_cfg.get("auth_enabled"))
+    for key in TARGET_ONLY_CONFIG_KEYS:
+        if key in AUTH_CONFIG_KEYS and not has_login:
+            continue
+        if key in live_cfg:
+            cfg[key] = live_cfg[key]
+        else:
+            cfg.pop(key, None)
+
+
+def _sanitize_staged_config(staging: Path, target_dir: Path) -> None:
+    """Make the staged config.json safe to install on target_dir's server."""
+    staged = staging / "config.json"
+    if not staged.is_file():
+        return
+    try:
+        with open(staged, "r", encoding="utf-8") as f:
+            cfg = json.load(f)
+    except Exception as e:
+        raise ValueError(f"Could not parse config.json in the bundle: {e}")
+    if not isinstance(cfg, dict):
+        raise ValueError("config.json in the bundle is not a JSON object")
+    live_cfg: dict = {}
+    live = target_dir / "config.json"
+    if live.is_file():
+        try:
+            with open(live, "r", encoding="utf-8") as f:
+                loaded = json.load(f)
+            live_cfg = loaded if isinstance(loaded, dict) else {}
+        except Exception as e:
+            # Unreadable live config: refuse rather than install one with the bundle's credentials.
+            raise ValueError(f"Could not read this server's config.json ({e}); fix it before importing.")
+    _blank_invalid_executable_paths(cfg)
+    keep_target_server_settings(cfg, live_cfg)
+    with open(staged, "w", encoding="utf-8") as f:
+        json.dump(cfg, f, indent=2)
+
+
 def _extract_bundle(zip_path: Path, manifest: dict, staging: Path) -> List[str]:
     """Unpack the manifest's (checksum-verified) entries into staging; return the database paths."""
     staging_resolved = staging.resolve()
     db_rels: List[str] = []
     with zipfile.ZipFile(zip_path, "r") as zf:
+        _check_expansion(zf, list(manifest.get("files", {})), Path(zip_path), staging)
         for member in manifest.get("files", {}):
             rel = member[len("databases/"):] if member.startswith("databases/") else member
             dest = staging / rel
@@ -561,6 +669,24 @@ def _remap_staged_paths(
             remapped_count += 1
         return new_val
 
+    def _remap_json_value(val: Any) -> Tuple[Any, bool]:
+        changed = False
+
+        def _walk(node: Any) -> Any:
+            nonlocal changed
+            if isinstance(node, str):
+                nv = _remap(node)
+                if nv != node:
+                    changed = True
+                return nv
+            if isinstance(node, list):
+                return [_walk(x) for x in node]
+            if isinstance(node, dict):
+                return {k: _walk(v) for k, v in node.items()}
+            return node
+
+        return _walk(val), changed
+
     # A. config.json
     cfg_file = staged_dir / "config.json"
     if cfg_file.is_file():
@@ -578,18 +704,42 @@ def _remap_staged_paths(
                                     mapping[lk] = _remap(orig)
                                     if mapping[lk] != orig:
                                         cfg_modified = True
+            if isinstance(cfg_data.get("auto_export_dir"), str):
+                orig = cfg_data["auto_export_dir"]
+                cfg_data["auto_export_dir"] = _remap(orig)
+                if cfg_data["auto_export_dir"] != orig:
+                    cfg_modified = True
+            if isinstance(cfg_data.get("library_folders"), list):
+                new_folders, folders_changed = _remap_json_value(cfg_data["library_folders"])
+                if folders_changed:
+                    cfg_data["library_folders"] = new_folders
+                    cfg_modified = True
             if cfg_modified:
                 with open(cfg_file, "w", encoding="utf-8") as f:
                     json.dump(cfg_data, f, indent=2)
         except Exception as e:
             logger.warning(f"Error remapping paths in config.json: {e}")
 
-    # B. Walk projects/*/episodes/*/metadata.json
+    # B. Walk projects/*/project.json & projects/*/episodes/*/metadata.json
     projects_dir = staged_dir / "projects"
     if projects_dir.is_dir():
         for p in projects_dir.iterdir():
             if not p.is_dir():
                 continue
+            proj_json = p / "project.json"
+            if proj_json.is_file():
+                try:
+                    with open(proj_json, "r", encoding="utf-8") as f:
+                        proj_data = json.load(f)
+                    if isinstance(proj_data, dict) and isinstance(proj_data.get("arr_path"), str):
+                        orig = proj_data["arr_path"]
+                        remapped = _remap(orig)
+                        if remapped != orig:
+                            proj_data["arr_path"] = remapped
+                            with open(proj_json, "w", encoding="utf-8") as f:
+                                json.dump(proj_data, f, indent=2)
+                except Exception as e:
+                    logger.warning(f"Error remapping paths in {proj_json}: {e}")
             ep_dir = p / "episodes"
             if not ep_dir.is_dir():
                 continue
@@ -663,22 +813,7 @@ def _remap_staged_paths(
                                     continue
                                 try:
                                     data = json.loads(raw_out)
-                                    obj_changed = False
-
-                                    def _remap_obj(val: Any) -> Any:
-                                        nonlocal obj_changed
-                                        if isinstance(val, str):
-                                            nv = _remap(val)
-                                            if nv != val:
-                                                obj_changed = True
-                                            return nv
-                                        elif isinstance(val, list):
-                                            return [_remap_obj(x) for x in val]
-                                        elif isinstance(val, dict):
-                                            return {k: _remap_obj(v) for k, v in val.items()}
-                                        return val
-
-                                    new_data = _remap_obj(data)
+                                    new_data, obj_changed = _remap_json_value(data)
                                     if obj_changed:
                                         conn.execute(
                                             f"UPDATE {item_tbl} SET {out_col} = ? WHERE id = ?",
@@ -750,6 +885,27 @@ def _remap_staged_paths(
                                     "UPDATE translation_blacklist SET file_path = ? WHERE file_path = ?",
                                     (new_fp, old_fp),
                                 )
+
+                # 5) translation_queue ('options' JSON)
+                if "translation_queue" in tables:
+                    cols = [r[1] for r in conn.execute("PRAGMA table_info(translation_queue)").fetchall()]
+                    if "options" in cols:
+                        rows = conn.execute(
+                            "SELECT id, options FROM translation_queue WHERE options IS NOT NULL"
+                        ).fetchall()
+                        for r_id, raw_opts in rows:
+                            if not raw_opts:
+                                continue
+                            try:
+                                opts = json.loads(raw_opts)
+                                new_opts, opts_changed = _remap_json_value(opts)
+                                if opts_changed:
+                                    conn.execute(
+                                        "UPDATE translation_queue SET options = ? WHERE id = ?",
+                                        (json.dumps(new_opts), r_id),
+                                    )
+                            except Exception:
+                                pass
 
                 conn.commit()
             finally:

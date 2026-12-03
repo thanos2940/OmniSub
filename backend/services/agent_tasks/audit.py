@@ -12,13 +12,15 @@ from typing import Any, Callable, Dict, List, Optional
 
 from utils import storage, text_repair
 from utils.language_codes import to_code
+from utils.translation_queue import PRIORITY_BACKLOG, PRIORITY_MANUAL
 from services import agent_workspace as aw
 from services.agent_tasks.common import logger, _now
 
 
 class AuditMixin:
     def audit_project(self, project_name: str, requeue: bool = False, full: bool = False,
-                      misplaced: bool = True, repair: bool = False) -> Dict[str, Any]:
+                      misplaced: bool = True, repair: bool = False,
+                      priority: int = PRIORITY_MANUAL) -> Dict[str, Any]:
         """Find episodes whose stored translation still has untranslated lines — or, with
         ``misplaced``, lines that carry the translation of another line (a reply that lost its
         place, a subtitle file made for a different cut) — and lines whose text is broken
@@ -56,7 +58,7 @@ class AuditMixin:
                 applied = self._repair_episode(matched, ep, cues, broken, code, requeue, fixes)
                 if applied["cleared"]:
                     cleared_eps.append(ep)
-            units, stats = aw.build_units(cues, code, True, full=False)
+            units, stats = aw.build_units(cues, code, True, full=False, project_meta=proj_meta)
             has_any = stats["already_translated_units"] > 0
             found = self._misplaced_cues(cues, code) if misplaced and has_any else []
             gaps = {"dialogue": stats["dialogue_units"], "signs": stats["sign_units"],
@@ -96,7 +98,7 @@ class AuditMixin:
             wanted = set(incomplete) | set(wrong) | set(cleared_eps)
             targets = [ep for ep in storage.list_episodes(matched) if ep in wanted]
             if targets:
-                result["enqueue"] = self.enqueue_target_project(matched, targets, full=full)
+                result["enqueue"] = self.enqueue_target_project(matched, targets, priority=priority, full=full)
         return result
 
     def audit_library(self, requeue: bool = False, repair: bool = False, misplaced: bool = True,
@@ -113,14 +115,20 @@ class AuditMixin:
         ``cleared_lines`` every line cleared for retranslation (misplaced and broken alike,
         ``broken_cleared`` being the broken part of it).
         """
-        names = storage.list_projects()
+        names = [
+            n for n in storage.list_projects()
+            if storage.resolve_project_priority(storage.load_project_metadata(n)) != "ignored"
+        ]
         totals = {"projects": len(names), "episodes_checked": 0, "incomplete": 0, "misplaced": 0,
                   "misplaced_imported": 0, "broken": 0, "broken_lines": 0, "repaired_lines": 0,
                   "cleared_lines": 0, "broken_cleared": 0, "enqueued": 0}
         projects: List[Dict[str, Any]] = []
         for done, name in enumerate(names, start=1):
             try:
-                res = self.audit_project(name, requeue=requeue, misplaced=misplaced, repair=repair)
+                res = self.audit_project(
+                    name, requeue=requeue, misplaced=misplaced, repair=repair,
+                    priority=PRIORITY_BACKLOG,
+                )
                 if not res.get("success"):
                     raise RuntimeError(res.get("message") or "audit failed")
             except Exception as e:

@@ -121,11 +121,11 @@ def test_crash_respawns_after_backoff_and_logs_the_exit_code(rig, caplog):
     rig.sup.start_server()
     with caplog.at_level("WARNING", logger="omnisub.tray"):
         for expected in (5.0, 15.0, 60.0):
-            rig.exit_server(3, after=2)
+            rig.exit_server(1, after=2)
             rig.sup.supervise_once()
             assert rig.waits[-1] == expected
     assert len(rig.procs) == 4
-    assert "exited with code 3" in caplog.text
+    assert "exited with code 1" in caplog.text
 
 
 def test_a_stable_server_that_later_crashes_gets_the_short_wait_again(rig):

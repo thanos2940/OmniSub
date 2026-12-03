@@ -40,6 +40,7 @@ def select_lines_for_review(
     glossary: Dict,
     tm_fuzzy_indices: Optional[List[int]] = None,
     max_review_pct: float = 0.25,
+    target_lang_code: Optional[str] = None,
 ) -> List[int]:
     """Heuristic filter to select lines worth reviewing.
 
@@ -77,7 +78,11 @@ def select_lines_for_review(
     candidates = []
     for i, line in enumerate(parsed_srt):
         original = (line.get("original") or "").strip()
-        translated = (line.get("translated") or "").strip()
+        translated = (
+            ((line.get("translations") or {}).get(target_lang_code) if target_lang_code else None)
+            or line.get("translated")
+            or ""
+        ).strip()
 
         if not original or not translated:
             continue
@@ -139,6 +144,7 @@ async def run_review(
     model_name: str = "gemini-flash-lite-latest",
     retranslation_threshold: float = 0.70,
     rate_limiter=None,
+    target_lang_code: Optional[str] = None,
 ) -> List[ReviewResult]:
     """Send selected lines to the Reviewer Agent and parse results.
 
@@ -175,10 +181,14 @@ async def run_review(
     line_pairs = []
     for idx in line_indices:
         if 0 <= idx < len(parsed_srt):
+            tr_val = (
+                ((parsed_srt[idx].get("translations") or {}).get(target_lang_code) if target_lang_code else None)
+                or parsed_srt[idx].get("translated", "")
+            )
             line_pairs.append({
                 "index": idx + 1,  # 1-based for the LLM
                 "original": parsed_srt[idx].get("original", ""),
-                "translated": parsed_srt[idx].get("translated", ""),
+                "translated": tr_val,
             })
 
     if not line_pairs:
@@ -271,6 +281,7 @@ def apply_review_results(
     project: Optional[str] = None,
     episode: Optional[str] = None,
     lang_code: Optional[str] = None,
+    primary_code: Optional[str] = None,
 ) -> Dict[str, int]:
     """Apply review results to the parsed subtitle data.
 
@@ -300,9 +311,14 @@ def apply_review_results(
             continue
 
         if result.needs_retranslation and result.suggestion:
-            old_trans = parsed_srt[idx].get("translated") or ""
+            old_trans = (
+                ((parsed_srt[idx].get("translations") or {}).get(lang_code) if lang_code else None)
+                or parsed_srt[idx].get("translated")
+                or ""
+            )
             # Apply the reviewer's corrected translation
-            parsed_srt[idx]["translated"] = result.suggestion
+            if not lang_code or primary_code is None or lang_code == primary_code:
+                parsed_srt[idx]["translated"] = result.suggestion
             
             if "translations" not in parsed_srt[idx]:
                 parsed_srt[idx]["translations"] = {}

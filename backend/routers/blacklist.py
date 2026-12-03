@@ -29,11 +29,27 @@ async def add_blacklist(project: str, episode: str, body: BlacklistAdd):
 
 @router.post("/projects/{project}/episodes/{episode}/blacklist-retry")
 async def blacklist_and_retry(project: str, episode: str, body: BlacklistAdd):
-    """Record the bad target and force a fresh translation that avoids it."""
+    """Record the bad target and retranslate only the affected line."""
     blacklist.add(project, episode, body.line_index, body.source_text, body.bad_target, body.reason)
-    from services.queue_service import enqueue_translation, PRIORITY_MANUAL
-    item_id = enqueue_translation(project, episode, PRIORITY_MANUAL, {"force": True, "translation_type": "original"})
-    return {"status": "success", "job_id": f"bg_{item_id}"}
+    from routers.episodes import retranslate_single_line
+    from utils import storage
+    from services.translation_service import auto_export_translated_subtitle
+
+    resp = await retranslate_single_line(project, episode, {"line_index": body.line_index})
+    ep = storage.load_episode(project, episode)
+    if ep and ep.get("data") and 0 <= body.line_index < len(ep["data"]):
+        cue = ep["data"][body.line_index]
+        if cue.get("needs_review"):
+            cue.pop("needs_review", None)
+            cue.pop("review_issues", None)
+            cue.pop("review_scores", None)
+            ep_meta = storage.load_episode_metadata(project, episode) or {}
+            storage.save_episode(project, episode, ep["data"], ep_meta)
+            try:
+                auto_export_translated_subtitle(project, episode, ep["data"], ep_meta, force=True)
+            except Exception:
+                pass
+    return resp
 
 
 @router.delete("/projects/{project}/blacklist")

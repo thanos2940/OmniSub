@@ -6,7 +6,7 @@ Measures translated lines against configurable limits, can re-wrap over-long lin
 """
 
 import re
-from typing import Dict, List
+from typing import Dict, List, Optional
 
 from utils.srt_parser import timecode_to_ms
 
@@ -45,13 +45,39 @@ def default_limits(config: Dict) -> Dict:
     }
 
 
-def measure(parsed_srt: List[Dict], limits: Dict) -> Dict:
+def _get_row_text(row: Dict, target_lang_code: Optional[str] = None) -> str:
+    if target_lang_code:
+        val = (row.get("translations") or {}).get(target_lang_code)
+        if val is not None:
+            return val
+    return row.get("translated") or ""
+
+
+def _set_row_text(
+    row: Dict,
+    text: str,
+    target_lang_code: Optional[str] = None,
+    primary_code: Optional[str] = None,
+) -> None:
+    if target_lang_code:
+        row.setdefault("translations", {})[target_lang_code] = text
+        if primary_code is None or target_lang_code == primary_code:
+            row["translated"] = text
+    else:
+        row["translated"] = text
+
+
+def measure(
+    parsed_srt: List[Dict],
+    limits: Dict,
+    target_lang_code: Optional[str] = None,
+) -> Dict:
     max_cps = limits["max_cps"]
     max_chars = limits["max_chars_per_line"]
     max_lines = limits["max_lines"]
     violations = []
     for i, line in enumerate(parsed_srt):
-        text = line.get("translated") or ""
+        text = _get_row_text(line, target_lang_code)
         if not text.strip():
             continue
         m = measure_line(text, line.get("timecode", ""))
@@ -179,7 +205,12 @@ def split_text_parts(text: str, max_chars: int, max_lines: int = 2) -> List[str]
     return [wrap_text(p, max_chars, max_lines) for p in parts]
 
 
-def autobalance_rows(rows: List[Dict], limits: Dict) -> int:
+def autobalance_rows(
+    rows: List[Dict],
+    limits: Dict,
+    target_lang_code: Optional[str] = None,
+    primary_code: Optional[str] = None,
+) -> int:
     """Auto-balance / auto-split translated lines for OUTPUT (mutates ``rows``).
 
     Equivalent of SubtitleEdit's batch auto-balance: cues whose visual lines exceed
@@ -192,7 +223,7 @@ def autobalance_rows(rows: List[Dict], limits: Dict) -> int:
     max_lines = limits["max_lines"]
     changed = 0
     for row in rows:
-        t = row.get("translated") or ""
+        t = _get_row_text(row, target_lang_code)
         if not t.strip():
             continue
         lines = t.split("\n")
@@ -205,31 +236,40 @@ def autobalance_rows(rows: List[Dict], limits: Dict) -> int:
             continue
         new = wrap_text(t, max_chars, max_lines)
         if new != t:
-            row["translated"] = new
+            _set_row_text(row, new, target_lang_code, primary_code)
             changed += 1
     return changed
 
 
-def apply_wrapping(parsed_srt: List[Dict], limits: Dict) -> int:
+def apply_wrapping(
+    parsed_srt: List[Dict],
+    limits: Dict,
+    target_lang_code: Optional[str] = None,
+    primary_code: Optional[str] = None,
+) -> int:
     """Re-wrap translated lines whose visual lines exceed the char limit. Returns count changed."""
     max_chars = limits["max_chars_per_line"]
     max_lines = limits["max_lines"]
     changed = 0
     for line in parsed_srt:
-        t = line.get("translated") or ""
+        t = _get_row_text(line, target_lang_code)
         if not t.strip():
             continue
         if any(len(_TAG_RE.sub("", vl)) > max_chars for vl in t.split("\n")):
             new = wrap_text(t, max_chars, max_lines)
             if new != t:
-                line["translated"] = new
+                _set_row_text(line, new, target_lang_code, primary_code)
                 changed += 1
     return changed
 
 
-def flag_violations(parsed_srt: List[Dict], limits: Dict) -> int:
+def flag_violations(
+    parsed_srt: List[Dict],
+    limits: Dict,
+    target_lang_code: Optional[str] = None,
+) -> int:
     """Flag residual conformance violations as needs_review. Returns count flagged."""
-    res = measure(parsed_srt, limits)
+    res = measure(parsed_srt, limits, target_lang_code=target_lang_code)
     for v in res["violations"]:
         line = parsed_srt[v["index"]]
         line["needs_review"] = True

@@ -1,0 +1,176 @@
+"""Moving a subtitle's timings by a fixed amount — the permanent fix for "out of sync".
+
+A viewer finds the right offset in the Plex player, then asks for it to be kept. Two
+places hold it:
+
+* the file on disk, shifted at once so every player sees the fix now, and
+* for a file Omnisub wrote, ``timing_offset_ms`` in the episode metadata, applied at
+  every export (``export_formatter``). The editor data stays 1:1 with the source; the
+  offset belongs to the output, like conformance wrapping. A foreign file has no
+  export to re-apply it to, so only the file changes.
+
+A constant offset is all this fixes. Drift (fine at the start, worse later) comes from
+a subtitle made for a different cut or frame rate and needs a different source.
+"""
+
+import logging
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+from typing import Optional, Tuple
+
+import pysubs2
+
+logger = logging.getLogger(__name__)
+
+MAX_OFFSET_MS = 60_000
+DEFAULT_ALASS_PATH = Path(r"C:\ServerTools\Tools\alass-cli.exe")
+DEFAULT_FFMPEG_BIN = Path(r"C:\ServerTools\ffmpeg\bin")
+ALASS_SYNC_TIMEOUT_SECONDS = 120
+_SUBPROCESS_FLAGS = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+
+# Formats pysubs2 reads and writes losslessly enough to shift. Frame-based .sub and
+# .smi are left alone rather than risk mangling them.
+_FORMATS = {".srt": "srt", ".ass": "ass", ".ssa": "ssa", ".vtt": "vtt"}
+
+
+def shiftable(path) -> bool:
+    return Path(path).suffix.lower() in _FORMATS
+
+
+def shift_text(content: str, fmt: str, offset_ms: int) -> str:
+    """``content`` with every event moved by ``offset_ms`` (positive = later), never before 0."""
+    if not offset_ms or not content.strip():
+        return content
+    subs = pysubs2.SSAFile.from_string(content, format_=fmt)
+    for event in subs.events:
+        start = max(0, event.start + offset_ms)
+        event.end = max(start, event.end + offset_ms)
+        event.start = start
+    return subs.to_string(fmt)
+
+
+def shift_file(path, offset_ms: int) -> None:
+    """Shift a subtitle file in place, atomically. Raises on an unreadable or unknown format."""
+    from services.translation.export_formatter import _atomic_write_text
+    from utils.text_repair import decode_subtitle_bytes
+
+    p = Path(path)
+    fmt = _FORMATS.get(p.suffix.lower())
+    if fmt is None:
+        raise ValueError(f"Cannot shift '{p.name}': unsupported format.")
+    text = decode_subtitle_bytes(p.read_bytes())
+    _atomic_write_text(p, shift_text(text, fmt, offset_ms), "utf-8-sig")
+    logger.info(f"Shifted '{p.name}' by {offset_ms:+d} ms.")
+
+
+def apply_export_offset(content: str, ext: str, offset_ms: Optional[int]) -> str:
+    """The export-time half: ``content`` (an export about to be written) moved by the stored offset."""
+    fmt = _FORMATS.get(f".{(ext or '').lstrip('.').lower()}")
+    if not offset_ms or fmt is None:
+        return content
+    try:
+        return shift_text(content, fmt, int(offset_ms))
+    except Exception as e:  # an unshiftable export is still better than none
+        logger.warning(f"Could not apply timing offset {offset_ms} ms at export: {e}")
+        return content
+
+
+def resolve_alass_cli(configured_path: Optional[str] = None) -> Optional[str]:
+    """Locate the static alass-cli executable (config/env -> PATH -> optional Windows fallback)."""
+    for raw in (configured_path, os.environ.get("ALASS_PATH"), os.environ.get("ALASS_CLI")):
+        if raw and str(raw).strip():
+            cand = Path(str(raw).strip())
+            if cand.is_file():
+                return str(cand)
+    found = shutil.which("alass-cli") or shutil.which("alass")
+    if found:
+        return found
+    if sys.platform == "win32" and DEFAULT_ALASS_PATH.is_file():
+        return str(DEFAULT_ALASS_PATH)
+    return None
+
+
+def sync_srt_to_media_audio(
+    media_path: str,
+    srt_content: str,
+    *,
+    alass_path: Optional[str] = None,
+    ffmpeg_path: Optional[str] = None,
+    timeout: int = ALASS_SYNC_TIMEOUT_SECONDS,
+) -> Tuple[str, bool]:
+    """Sync an external SRT's timing to the video's audio track via alass-cli.
+
+    Non-destructive: runs in a temporary directory and returns ``(synced_srt, True)``
+    on success, or safely falls back to ``(srt_content, False)`` on any error/timeout.
+    """
+    if not media_path or not (srt_content or "").strip():
+        return srt_content, False
+    if not os.path.isfile(media_path):
+        return srt_content, False
+    exe = resolve_alass_cli(alass_path)
+    if not exe:
+        logger.debug("alass-cli not found; skipping pre-translation audio sync.")
+        return srt_content, False
+
+    env = dict(os.environ)
+    extra_bins = []
+    for raw_ff in (ffmpeg_path, os.environ.get("FFMPEG_PATH"), shutil.which("ffmpeg")):
+        if raw_ff and str(raw_ff).strip():
+            fp = Path(str(raw_ff).strip())
+            bin_dir = str(fp.parent if fp.is_file() else fp)
+            if bin_dir not in extra_bins:
+                extra_bins.append(bin_dir)
+    if sys.platform == "win32" and DEFAULT_FFMPEG_BIN.is_dir():
+        win_bin = str(DEFAULT_FFMPEG_BIN)
+        if win_bin not in extra_bins:
+            extra_bins.append(win_bin)
+    if extra_bins:
+        cur_path = env.get("PATH", "")
+        env["PATH"] = os.pathsep.join([*extra_bins, cur_path]) if cur_path else os.pathsep.join(extra_bins)
+
+    try:
+        from utils.text_repair import decode_subtitle_bytes
+
+        with tempfile.TemporaryDirectory(prefix="omnisub_alass_") as tmp_dir:
+            in_srt = Path(tmp_dir) / "input.srt"
+            out_srt = Path(tmp_dir) / "synced.srt"
+            in_srt.write_text(srt_content, encoding="utf-8")
+            proc = subprocess.run(
+                [exe, str(media_path), str(in_srt), str(out_srt)],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=max(10, int(timeout)),
+                env=env,
+                creationflags=_SUBPROCESS_FLAGS,
+            )
+            if proc.returncode != 0 or not out_srt.is_file() or out_srt.stat().st_size == 0:
+                logger.warning(
+                    "alass-cli sync failed (rc=%s) for '%s'; falling back to original SRT: %s",
+                    proc.returncode,
+                    Path(media_path).name,
+                    (proc.stderr or proc.stdout or "")[:200],
+                )
+                return srt_content, False
+
+            synced = decode_subtitle_bytes(out_srt.read_bytes())
+            if not synced.strip():
+                return srt_content, False
+            parsed = pysubs2.SSAFile.from_string(synced, format_="srt")
+            if not parsed.events:
+                logger.warning("alass-cli produced 0 cues for '%s'; falling back to original SRT.", Path(media_path).name)
+                return srt_content, False
+
+            logger.info("alass-cli synced external SRT to audio for '%s' (%d cues).", Path(media_path).name, len(parsed.events))
+            return synced.replace("\r\n", "\n").replace("\r", "\n"), True
+    except subprocess.TimeoutExpired:
+        logger.warning("alass-cli timed out after %ss for '%s'; falling back to original SRT.", timeout, Path(media_path).name)
+        return srt_content, False
+    except Exception as exc:
+        logger.warning("alass-cli sync error for '%s'; falling back to original SRT: %s", Path(media_path).name, exc)
+        return srt_content, False

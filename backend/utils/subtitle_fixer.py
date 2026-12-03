@@ -3,13 +3,17 @@ import sys
 import os
 import tempfile
 import hashlib
+import logging
 from pathlib import Path
 from typing import List, Dict, Optional
 from utils.srt_parser import reconstruct_srt, parse_srt, timecode_to_ms
 from utils.storage import load_global_config
 from utils.text_normalize import sanitize_translation_text
 
+logger = logging.getLogger("omnisub.subtitle_fixer")
+
 _SUBPROCESS_FLAGS = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+SE_TIMEOUT_SECONDS = 180
 
 
 class SubtitleEditUnavailable(Exception):
@@ -147,6 +151,8 @@ def fix_subtitles_with_se(parsed_data: List[Dict], target_lang_code: Optional[st
                 encoding="utf-8",
                 errors="replace",
                 creationflags=_SUBPROCESS_FLAGS,
+                timeout=SE_TIMEOUT_SECONDS,
+                stdin=subprocess.DEVNULL,
             )
             
             # 3. Read result back
@@ -191,10 +197,16 @@ def fix_subtitles_with_se(parsed_data: List[Dict], target_lang_code: Optional[st
                         entry["original"] = matched.get("original", "")
 
                 return fixed_data
+        except subprocess.TimeoutExpired:
+            logger.warning(
+                "SubtitleEdit did not finish within %d seconds; skipping fix.",
+                SE_TIMEOUT_SECONDS,
+            )
+            return parsed_data
         except Exception as e:
-            print(f"Error running SubtitleEdit: {e}")
+            logger.error(f"Error running SubtitleEdit: {e}")
             if hasattr(e, 'stderr'):
-                print(f"SE Stderr: {e.stderr}")
+                logger.error(f"SE Stderr: {e.stderr}")
 
     return parsed_data
 
@@ -241,7 +253,23 @@ def _run_se_cli(srt_content: str) -> str:
             "/fixcommonerrors",
             f"/outputfolder:{output_dir}", "/overwrite",
         ]
-        result = subprocess.run(cmd, capture_output=True, text=True, creationflags=_SUBPROCESS_FLAGS)
+        try:
+            result = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                creationflags=_SUBPROCESS_FLAGS,
+                timeout=SE_TIMEOUT_SECONDS,
+                stdin=subprocess.DEVNULL,
+            )
+        except subprocess.TimeoutExpired as exc:
+            logger.warning(
+                "SubtitleEdit did not finish within %d seconds; skipping fix.",
+                SE_TIMEOUT_SECONDS,
+            )
+            raise SubtitleEditUnavailable(
+                f"SubtitleEdit did not finish within {SE_TIMEOUT_SECONDS} seconds."
+            ) from exc
         if result.returncode != 0:
             raise RuntimeError(
                 f"SubtitleEdit exited with code {result.returncode}. "

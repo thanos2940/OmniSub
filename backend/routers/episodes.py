@@ -165,6 +165,18 @@ async def save_episode(project_name: str, episode_name: str, request: SaveEpisod
             metadata["translated"] = True
             metadata["translation_status"] = "completed"
             metadata["last_translated_at"] = datetime.now(timezone.utc).isoformat()
+            # A hand-made save may leave lines untranslated: count them like an agent submit does, so the
+            # episode list says "Incomplete" instead of "Translated" for a partly filled episode.
+            try:
+                from services import agent_workspace as aw
+                remaining = aw.build_units(request.data, lang_code, lang_code == primary_code, full=False)[1]
+                metadata["translation_gaps"] = {
+                    "dialogue": remaining["dialogue_units"], "signs": remaining["sign_units"],
+                    "total_lines": remaining["distinct_units"],
+                    "checked_at": datetime.now(timezone.utc).isoformat(),
+                }
+            except Exception:
+                metadata.pop("translation_gaps", None)
             await asyncio.to_thread(storage.save_episode_metadata, project_name, episode_name, metadata)
             exported_path = await asyncio.to_thread(auto_export_translated_subtitle, project_name, episode_name, request.data, metadata, force=True)
         except Exception:
@@ -221,6 +233,7 @@ async def delete_episode_lines(project_name: str, episode_name: str, request: De
     from utils.source_clean import normalize_orig_indexes
     old_map = {int(k): normalize_orig_indexes(v) for k, v in (metadata.get("clean_to_orig_map") or {}).items()}
     deleted_orig = {int(i) for i in metadata.get("deleted_orig_indexes") or []}
+    deleted_ass = {int(i) for i in metadata.get("deleted_ass_event_indexes") or []}
 
     new_data = []
     new_map = {}
@@ -228,6 +241,9 @@ async def delete_episode_lines(project_name: str, episode_name: str, request: De
         if idx in deleted:
             if idx in old_map:
                 deleted_orig.update(old_map[idx])
+            ass_idx = (line.get("_ass") or {}).get("index")
+            if ass_idx is not None:
+                deleted_ass.add(int(ass_idx))
             continue
         if idx in old_map:
             new_map[str(len(new_data))] = old_map[idx]
@@ -236,6 +252,8 @@ async def delete_episode_lines(project_name: str, episode_name: str, request: De
     if old_map:
         metadata["clean_to_orig_map"] = new_map
     metadata["deleted_orig_indexes"] = sorted(deleted_orig)
+    if deleted_ass:
+        metadata["deleted_ass_event_indexes"] = sorted(deleted_ass)
     metadata["line_count"] = len(new_data)
 
     await asyncio.to_thread(storage.save_episode, project_name, episode_name, new_data, metadata)
@@ -589,7 +607,6 @@ def _delete_episode_translation(project_name: str, episode_name: str, delete_dis
 
 
 @router.delete("/projects/{project_name}/episodes/{episode_name}/translation")
-@router.delete("/{project_name}/episodes/{episode_name}/translation")
 async def delete_episode_translation(project_name: str, episode_name: str, delete_disk_file: bool = False):
     res = await asyncio.to_thread(_delete_episode_translation, project_name, episode_name, delete_disk_file=delete_disk_file)
     if res is None or res is False:
@@ -695,9 +712,21 @@ async def retranslate_episode(
 async def retranslate_single_line(
     project_name: str,
     episode_name: str,
-    request: Dict[str, Any]
+    request: Dict[str, Any],
+    request_raw: Request = None,
 ):
     validate_llm_access()
+    data_file = storage.episode_dir(project_name, episode_name) / "data.json"
+    if request_raw and data_file.exists():
+        if_match = request_raw.headers.get("if-match")
+        if if_match and if_match != "*":
+            current_etag = _etag_for(data_file.stat())
+            if if_match != current_etag:
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"Conflict: ETag mismatch. Current: {current_etag}, If-Match: {if_match}",
+                )
+
     line_index = int(request.get("line_index", 0))
     new_text = request.get("new_text")
     model = request.get("model")
@@ -742,17 +771,33 @@ async def retranslate_single_line(
         glossary = proj_meta.get("glossary", {"terms": []})
         context_guide = proj_meta.get("context_guide", "")
 
+        from utils.translation_memory import build_priority_glossary_block, filter_glossary_for_chunk
+        priority_block = build_priority_glossary_block(
+            filter_glossary_for_chunk(glossary, [entry.get("original", "")])
+        )
+        prev_lines = [
+            f"{d.get('original', '')} -> {d.get('translated', '')}"
+            if d.get("translated") else d.get("original", "")
+            for d in data[max(0, line_index - 5):line_index]
+            if d.get("original")
+        ]
+        next_lines = [
+            d.get("original", "")
+            for d in data[line_index + 1:min(len(data), line_index + 6)]
+            if d.get("original")
+        ]
+
         prompt = build_translation_prompt(
             [entry.get("original", "")],
             target_lang_name,
-            context_hint="",
+            context_hint="\n".join(prev_lines),
             few_shot_context="",
-            priority_glossary="",
+            priority_glossary=priority_block,
             character_context="",
             episode_context="",
             conformance_hint="",
             negative_examples="",
-            lookahead_line="",
+            lookahead_line="\n".join(next_lines),
         )
 
         shared_agent = create_translation_pipeline(
@@ -951,6 +996,8 @@ async def download_single_episode(project_name: str, episode_name: str, lang: Op
     lang_code = _lang_code(lang) if lang else _lang_code(proj_meta.get("target_language", "English"))
     filename = _output_filename(episode_name, ep_meta, lang_code)
     srt_content = _prepare_srt_content(project_name, episode_name, ep_data, global_config, lang_code)
+    from services.subtitle_timing import apply_export_offset
+    srt_content = apply_export_offset(srt_content, ".srt", int(ep_meta.get("timing_offset_ms") or 0))
 
     return StreamingResponse(
         BytesIO(srt_content.encode('utf-8-sig')),
@@ -981,7 +1028,9 @@ async def batch_download(project_name: str, request: BatchDownloadRequest):
             if not ep_data:
                 continue
             ep_meta = storage.load_episode_metadata(project_name, ep_name) or {}
-            filename = _output_filename(ep_name, ep_meta, lang_code)
+            # Base name only: a stored name with "..\" or a drive would make a path-traversal zip member.
+            from pathlib import PureWindowsPath
+            filename = PureWindowsPath(_output_filename(ep_name, ep_meta, lang_code)).name or f"{ep_name}.srt"
             srt_content = _prepare_srt_content(project_name, ep_name, ep_data, global_config, lang_code)
             zf.writestr(filename, srt_content.encode('utf-8-sig'))
 

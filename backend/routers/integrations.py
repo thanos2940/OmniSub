@@ -100,12 +100,52 @@ async def webhook_urls():
     }
 
 
+_DIFFERENT_ADDRESS_NEEDS_KEY = "Enter the API key to test a different address."
+
+
+def _normalize_url(url: Optional[str]) -> str:
+    """Compare-form of a URL: trimmed, scheme and host lower-cased, no trailing slash."""
+    from urllib.parse import urlsplit, urlunsplit
+    text = (url or "").strip()
+    if not text:
+        return ""
+    try:
+        parts = urlsplit(text)
+    except ValueError:
+        return text.rstrip("/")
+    return urlunsplit((parts.scheme.lower(), parts.netloc.lower(), parts.path.rstrip("/"),
+                       parts.query, parts.fragment))
+
+
+def _resolve_test_target(requested_url: Optional[str], requested_key: Optional[str],
+                         stored_url: str, stored_key: str) -> Tuple[str, str]:
+    """URL and credential for a connection test.
+
+    The stored credential is masked by GET /api/settings, so it is only sent to the stored
+    address: a caller testing a different URL must type the key, otherwise anyone able to
+    reach this endpoint could point it at their own host and receive the secret."""
+    from routers.settings import SECRET_SENTINEL
+    key = (requested_key or "").strip()
+    if key == SECRET_SENTINEL:
+        key = ""
+    url = (requested_url or "").strip()
+    if key:
+        return url or stored_url, key
+    if url and _normalize_url(url) != _normalize_url(stored_url):
+        raise HTTPException(status_code=400, detail=_DIFFERENT_ADDRESS_NEEDS_KEY)
+    return url or stored_url, stored_key or ""
+
+
 @router.post("/integrations/sonarr/test")
 async def sonarr_test(request: Optional[ArrTestRequest] = None):
     """Test Sonarr connection with saved or provided settings."""
     config = storage.load_global_config()
-    target_url = (request and (request.url or request.sonarr_url)) or config.get("sonarr_url", "http://localhost:8989")
-    target_key = (request and (request.api_key or request.sonarr_api_key)) or config.get("sonarr_api_key", "")
+    target_url, target_key = _resolve_test_target(
+        request and (request.url or request.sonarr_url),
+        request and (request.api_key or request.sonarr_api_key),
+        config.get("sonarr_url") or "http://localhost:8989",
+        config.get("sonarr_api_key", ""),
+    )
     cfg = SonarrConfig(base_url=target_url, api_key=target_key)
     if not cfg.api_key:
         return {"connected": False, "success": False, "error": "Sonarr API key not configured"}
@@ -118,8 +158,12 @@ async def sonarr_test(request: Optional[ArrTestRequest] = None):
 async def radarr_test(request: Optional[ArrTestRequest] = None):
     """Test Radarr connection with saved or provided settings."""
     config = storage.load_global_config()
-    target_url = (request and (request.url or request.radarr_url)) or config.get("radarr_url", "http://localhost:7878")
-    target_key = (request and (request.api_key or request.radarr_api_key)) or config.get("radarr_api_key", "")
+    target_url, target_key = _resolve_test_target(
+        request and (request.url or request.radarr_url),
+        request and (request.api_key or request.radarr_api_key),
+        config.get("radarr_url") or "http://localhost:7878",
+        config.get("radarr_api_key", ""),
+    )
     cfg = RadarrConfig(base_url=target_url, api_key=target_key)
     if not cfg.api_key:
         return {"connected": False, "success": False, "error": "Radarr API key not configured"}
@@ -131,13 +175,14 @@ async def radarr_test(request: Optional[ArrTestRequest] = None):
 @router.post("/integrations/plex/test")
 async def plex_test(request: Optional[PlexTestRequest] = None):
     """Test the Plex connection with saved or provided settings; lists the server's libraries."""
-    from routers.settings import SECRET_SENTINEL
     from services.autopilot.plex import check_connection
     config = storage.load_global_config()
-    url = (request and (request.url or request.plex_url)) or config.get("plex_url") or "http://localhost:32400"
-    token = (request and (request.token or request.plex_token)) or ""
-    if not token or token == SECRET_SENTINEL:
-        token = config.get("plex_token") or ""
+    url, token = _resolve_test_target(
+        request and (request.url or request.plex_url),
+        request and (request.token or request.plex_token),
+        config.get("plex_url") or "http://localhost:32400",
+        config.get("plex_token") or "",
+    )
     res = await asyncio.to_thread(check_connection, url, token)
     res["success"] = res["connected"]
     return res
@@ -403,6 +448,38 @@ async def _autopilot_ingest(source: str, payload: Dict) -> Dict:
     return {"status": "queued", "autopilot": True, "item_id": item["id"] if item else None}
 
 
+# The real *arr rename webhook (eventType "Rename"): the title plus one entry per renamed file.
+# "EpisodeFileRenamed" / "MovieFileRenamed" are history event names, still accepted in their old shape.
+_RENAMED_FILES = {"sonarr": ("series", "renamedEpisodeFiles"), "radarr": ("movie", "renamedMovieFiles")}
+
+
+async def _rename_webhook(source: str, payload: Dict, background_tasks: BackgroundTasks, autopilot: bool) -> Dict:
+    """Handle a ``Rename`` webhook: every renamed file, as the old single-file rename did one."""
+    parent_key, list_key = _RENAMED_FILES[source]
+    files = [f for f in payload.get(list_key) or [] if isinstance(f, dict) and f.get("path")]
+    if not files:
+        return {"status": "ignored", "eventType": "Rename", "files": 0}
+    entity_id = (payload.get(parent_key) or {}).get("id")
+    file_ids = ",".join(sorted(str(f.get("id")) for f in files))
+    # Keyed apart from the Download of the same file, which a rename usually follows within seconds.
+    if not autopilot and _webhook_deduplicator.is_duplicate(f"{source}:rename", entity_id, file_ids):
+        logger.info(f"{source} rename webhook deduplicated (sliding window 60s): id={entity_id}, files={file_ids}")
+        return {
+            "status": "ignored",
+            "reason": "duplicate",
+            "message": f"Deduplicated rename within 60s window for {parent_key} {entity_id}, files {file_ids}",
+            "eventType": "Rename",
+            "files": len(files),
+        }
+    if autopilot:
+        from services.autopilot.service import get_service
+        items = await asyncio.to_thread(get_service().watcher.ingest_rename_webhook, source, payload)
+        return {"status": "queued", "autopilot": True, "item_id": items[-1]["id"] if items else None,
+                "files": len(files), "renamed": len(items)}
+    background_tasks.add_task(_process_sonarr_rename if source == "sonarr" else _process_radarr_rename, payload)
+    return {"status": "queued", "files": len(files)}
+
+
 @router.post("/api/webhook/sonarr")
 async def sonarr_webhook(
     payload: Dict,
@@ -427,8 +504,10 @@ async def sonarr_webhook(
     if event_type == "Test":
         return {"status": "success", "message": "Webhook connection verified"}
     autopilot = _autopilot_enabled()
-    if event_type not in ("Download", "EpisodeFileRenamed")             and not (autopilot and event_type in _AUTOPILOT_EXTRA_EVENTS["sonarr"]):
+    if event_type not in ("Download", "EpisodeFileRenamed", "Rename")             and not (autopilot and event_type in _AUTOPILOT_EXTRA_EVENTS["sonarr"]):
         return {"status": "ignored", "eventType": event_type}
+    if event_type == "Rename":
+        return await _rename_webhook("sonarr", payload, background_tasks, autopilot)
 
     # INT-P1-02: Extract deduplication keys (series_id, episode_file_id)
     series = payload.get("series") or {}
@@ -486,8 +565,10 @@ async def radarr_webhook(
     if event_type == "Test":
         return {"status": "success", "message": "Webhook connection verified"}
     autopilot = _autopilot_enabled()
-    if event_type not in ("Download", "MovieFileRenamed")             and not (autopilot and event_type in _AUTOPILOT_EXTRA_EVENTS["radarr"]):
+    if event_type not in ("Download", "MovieFileRenamed", "Rename")             and not (autopilot and event_type in _AUTOPILOT_EXTRA_EVENTS["radarr"]):
         return {"status": "ignored", "eventType": event_type}
+    if event_type == "Rename":
+        return await _rename_webhook("radarr", payload, background_tasks, autopilot)
 
     # INT-P1-02: Extract deduplication keys (movie_id, movie_file_id)
     movie = payload.get("movie") or {}
@@ -533,3 +614,54 @@ async def _process_radarr_webhook(payload: Dict):
         await engine.process_radarr_webhook(payload, storage, parse_srt)
     except Exception as e:
         logger.error(f"Radarr webhook processing failed: {e}", exc_info=True)
+
+
+async def _process_sonarr_rename(payload: Dict):
+    """Background, Autopilot off: re-import each renamed episode file at its new path, as the
+    single-file rename does. The ``Rename`` payload names no episodes, so Sonarr is asked which
+    episodes each file holds."""
+    try:
+        from utils.srt_parser import parse_srt
+        from integrations import sonarr as sonarr_api
+        engine = _build_arr_engine(storage.load_global_config())
+        series = payload.get("series") or {}
+        if not (engine.sonarr.enabled and engine.sonarr.api_key) or series.get("id") is None:
+            logger.warning("Sonarr rename webhook: Sonarr is not configured; the renamed files wait for the next sync")
+            return
+        by_file: Dict[Any, List[Dict]] = {}
+        for ep in await sonarr_api.get_episodes(engine.sonarr, series["id"]):
+            by_file.setdefault(ep.get("episodeFileId"), []).append(ep)
+        for f in payload.get("renamedEpisodeFiles") or []:
+            episodes = sorted(by_file.get(f.get("id")) or [],
+                              key=lambda e: (e.get("seasonNumber") or 0, e.get("episodeNumber") or 0))
+            if not episodes:
+                logger.info(f"Sonarr rename webhook: no episode holds file {f.get('id')} ({f.get('path')})")
+                continue
+            try:
+                await engine.process_sonarr_webhook(
+                    {"eventType": "Rename", "series": series, "episodes": episodes,
+                     "episodeFile": {"id": f.get("id"), "path": f.get("path")}},
+                    storage, parse_srt)
+            except Exception as e:
+                logger.error(f"Sonarr rename webhook: {f.get('path')} failed: {e}", exc_info=True)
+    except Exception as e:
+        logger.error(f"Sonarr rename webhook processing failed: {e}", exc_info=True)
+
+
+async def _process_radarr_rename(payload: Dict):
+    """Background, Autopilot off: re-import each renamed movie file at its new path, as the
+    single-file rename does."""
+    try:
+        from utils.srt_parser import parse_srt
+        engine = _build_arr_engine(storage.load_global_config())
+        movie = payload.get("movie") or {}
+        for f in payload.get("renamedMovieFiles") or []:
+            try:
+                await engine.process_radarr_webhook(
+                    {"eventType": "Rename", "movie": movie,
+                     "movieFile": {"id": f.get("id"), "path": f.get("path")}},
+                    storage, parse_srt)
+            except Exception as e:
+                logger.error(f"Radarr rename webhook: {f.get('path')} failed: {e}", exc_info=True)
+    except Exception as e:
+        logger.error(f"Radarr rename webhook processing failed: {e}", exc_info=True)

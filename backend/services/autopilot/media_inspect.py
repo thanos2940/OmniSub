@@ -38,7 +38,11 @@ def no_track_reason(tracks) -> str:
 
 
 def probe_tracks(media_path: str, tools):
-    """The container's subtitle tracks (probe cache first), or None without ffprobe."""
+    """The container's subtitle tracks (probe cache first), or None without ffprobe.
+
+    A probe that fails (timeout, ffprobe error) raises ``embedded_subs.ProbeFailed`` and is
+    never cached: a share that hiccuped must not mark the file "no subtitle tracks" for good.
+    """
     from integrations import embedded_subs
     from integrations.media_sync_engine import MediaSyncEngine
     from utils import media_probe_cache
@@ -49,16 +53,20 @@ def probe_tracks(media_path: str, tools):
     cached = media_probe_cache.get(media_path, fingerprint)
     if cached is not None:
         return [embedded_subs.SubtitleTrack.from_dict(t) for t in cached]
-    tracks = embedded_subs.probe_subtitle_tracks(media_path, tools)
+    tracks = embedded_subs.probe_subtitle_tracks(media_path, tools, raise_on_failure=True)
     media_probe_cache.put(media_path, fingerprint, embedded_subs.describe_candidates(tracks))
     return tracks
 
 
-def find_language_sidecars(media_path: str, lang_code: str) -> List[str]:
+_NON_DIALOGUE_TOKENS = {"forced", "signs", "songs", "s&s"}
+
+
+def find_language_sidecars(media_path: str, lang_code: str, include_non_dialogue: bool = False) -> List[str]:
     """Every subtitle file beside the video tagged with this language, in any supported format.
 
     Matches ``<stem>.<tag>[.<more tags>].<ext>`` for any variant of the language (``el``,
-    ``ell``, ``gre``, ``greek``, ``gr``), so ``forced``/``sdh`` flavours count too.
+    ``ell``, ``gre``, ``greek``, ``gr``). When ``include_non_dialogue`` is False (default),
+    non-dialogue flavours (``forced``, ``signs``, ``songs``, ``s&s``) are excluded.
     """
     media = Path(media_path)
     tags = {v.lower() for v in variants_for(lang_code)} | _EXTRA_LANGUAGE_TOKENS.get(lang_code, set())
@@ -74,7 +82,10 @@ def find_language_sidecars(media_path: str, lang_code: str) -> List[str]:
                 if not name.startswith(stem + "."):
                     continue
                 middle = name[len(stem) + 1:-len(f.suffix)]
-                if any(tok in tags for tok in middle.split(".")):
+                tokens = middle.split(".")
+                if not include_non_dialogue and any(tok in _NON_DIALOGUE_TOKENS for tok in tokens):
+                    continue
+                if any(tok in tags for tok in tokens):
                     found.append(str(f))
                     break
     except OSError as e:
@@ -102,7 +113,8 @@ def inspect(media_path: str, target_code: str = "el", source_code: str = "en", p
     ``embedded_target_kind`` (``text``/``image``/None), ``embedded_source`` (a usable track),
     ``source_choice`` (``{"kind": embedded_ass|embedded_srt|external_ass|external_srt,
     "track"|"path"}`` or None) and ``reason`` (why there is nothing to translate from).
-    ``force_probe`` probes the container even when the scanner already sees a target sidecar
+    ``probe_failed`` / ``probe_error``: the container probe did not answer (try again later;
+    nothing was cached). ``force_probe`` probes the container even when the scanner already sees a target sidecar
     (the autopilot does so when that sidecar is Omnisub's own and a new source is needed).
     """
     from integrations import embedded_subs
@@ -111,6 +123,7 @@ def inspect(media_path: str, target_code: str = "el", source_code: str = "en", p
         "reachable": False, "has_target": False, "target_file": None, "target_paths": [],
         "has_source": False, "source_paths": [], "embedded_target": None, "embedded_target_kind": None,
         "embedded_source": None, "source_choice": None, "reason": None,
+        "probe_failed": False, "probe_error": None,
     }
     if not media_path or not Path(media_path).exists():
         info["reason"] = "media_unreachable"
@@ -146,6 +159,8 @@ def inspect(media_path: str, target_code: str = "el", source_code: str = "en", p
             logger.warning(f"Probe failed for {media_path}: {e}")
             tracks = None
             info["reason"] = "probe_failed"
+            info["probe_failed"] = True
+            info["probe_error"] = str(e) or type(e).__name__
         if tracks is None:
             info["reason"] = info["reason"] or "ffmpeg_unavailable"
         else:

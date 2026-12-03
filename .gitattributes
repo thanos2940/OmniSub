@@ -1,3 +1,5 @@
 # Batch files must keep CRLF line endings whatever core.autocrlf says (cmd.exe mis-parses labels in LF files).
 *.cmd text eol=crlf
 *.bat text eol=crlf
+# Shell scripts run inside the Linux image and must keep LF.
+*.sh text eol=lf

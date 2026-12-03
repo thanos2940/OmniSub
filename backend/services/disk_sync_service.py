@@ -21,6 +21,7 @@ Capabilities:
 5. Broadcasts real-time events to all connected clients.
 """
 
+import bisect
 import os
 import re
 import logging
@@ -36,6 +37,7 @@ from utils.metadata_index import upsert as index_upsert
 from utils.event_broadcaster import broadcast_event
 from utils.source_clean import import_and_clean_srt
 from utils.subtitle_io import parse_subtitle
+from utils.srt_parser import timecode_to_ms
 from utils.text_repair import decode_subtitle_bytes, repair_mojibake
 from services.agent_task_service import agent_task_service
 
@@ -49,6 +51,62 @@ SEASON_DIR_PATTERN = re.compile(
     r"^(?:season[._ -]?\d+|s\d+|specials|subs?|subtitles?|staffel[._ -]?\d+|part[._ -]?\d+|cour[._ -]?\d+|series[._ -]?\d+)$",
     re.IGNORECASE
 )
+
+
+# Importing a target file whose cue count differs from data.json: a row takes the
+# file cue whose start lies within this many ms of its own (each cue used once), and
+# nothing is imported unless at least this share of the rows found one.
+CUE_ALIGN_START_TOLERANCE_MS = 400
+CUE_ALIGN_MIN_MATCH_RATIO = 0.6
+
+
+_TIMESTAMP_RE = re.compile(r"^\d{1,2}:\d{2}:\d{2},\d{1,3}$")
+
+
+def _start_ms(cue: Dict[str, Any]) -> Optional[int]:
+    """Start of a row / parsed cue in ms, or None when it carries no usable time.
+
+    Rows and parsed files both use the SRT-style ``timecode`` string (the ASS parser
+    renders one too, and keeps the exact ``_ass.start_ms``); a bare ``start`` stamp
+    is accepted as a fallback.
+    """
+    ass_start = (cue.get("_ass") or {}).get("start_ms") if isinstance(cue.get("_ass"), dict) else None
+    if isinstance(ass_start, int):
+        return ass_start
+    tc = cue.get("timecode") or ""
+    stamp = tc.split("-->")[0] if "-->" in tc else (cue.get("start") or "")
+    stamp = str(stamp).strip().replace(".", ",")
+    if not _TIMESTAMP_RE.match(stamp):
+        return None
+    return timecode_to_ms(stamp)
+
+
+def _align_cues_by_start(rows: List[Dict[str, Any]], cues: List[Dict[str, Any]]) -> List[Tuple[int, int]]:
+    """(row index, file cue index) pairs whose starts are within the tolerance.
+
+    Each file cue is used at most once; a row takes the nearest unused cue. Rows
+    without a usable timecode, or with no cue close enough, are left out.
+    """
+    starts = sorted((s, j) for j, c in enumerate(cues) if (s := _start_ms(c)) is not None)
+    keys = [s for s, _ in starts]
+    used: Set[int] = set()
+    pairs: List[Tuple[int, int]] = []
+    for i, row in enumerate(rows):
+        rs = _start_ms(row) if isinstance(row, dict) else None
+        if rs is None:
+            continue
+        lo = bisect.bisect_left(keys, rs - CUE_ALIGN_START_TOLERANCE_MS)
+        hi = bisect.bisect_right(keys, rs + CUE_ALIGN_START_TOLERANCE_MS)
+        best = None
+        for s, j in starts[lo:hi]:
+            if j in used:
+                continue
+            if best is None or abs(s - rs) < abs(best[0] - rs):
+                best = (s, j)
+        if best is not None:
+            used.add(best[1])
+            pairs.append((i, best[1]))
+    return pairs
 
 
 def _clean_path(p: Path) -> Path:
@@ -372,8 +430,15 @@ class DiskSyncService:
 
         return None
 
-    def _import_cues_from_file(self, project_name: str, episode_name: str, sub_file: Path, target_code: str) -> int:
-        """Parse subtitle file and merge translations into episode data."""
+    def _import_cues_from_file(
+        self, project_name: str, episode_name: str, sub_file: Path, target_code: str,
+        report: Optional[Dict[str, Any]] = None,
+    ) -> int:
+        """Parse subtitle file and merge translations into episode data.
+
+        When the file's cue count differs from the episode's, cues are aligned by
+        start time and ``report`` (if given) is filled with what happened.
+        """
         try:
             try:
                 content = decode_subtitle_bytes(sub_file.read_bytes())
@@ -400,13 +465,42 @@ class DiskSyncService:
                 storage.save_episode(project_name, episode_name, existing_cues)
                 return len(existing_cues)
             elif existing_cues:
-                for i, c in enumerate(existing_cues):
-                    if i < len(cues):
-                        trans_text = cues[i].get("translated") or cues[i].get("original", "").strip()
+                # Different cue counts (another release, another tool, an ASS file whose
+                # drawings are not in data.json): position means nothing, align by start
+                # time and only touch rows that found their own cue.
+                pairs = _align_cues_by_start(existing_cues, cues)
+                matched = len(pairs)
+                ratio = matched / len(existing_cues)
+                if ratio < CUE_ALIGN_MIN_MATCH_RATIO:
+                    reason = (
+                        f"cue counts differ ({len(existing_cues)} rows, {len(cues)} in file) and only "
+                        f"{matched} rows ({ratio:.0%}) match by timing; nothing imported"
+                    )
+                    imported = 0
+                else:
+                    for row_idx, cue_idx in pairs:
+                        c = existing_cues[row_idx]
+                        trans_text = cues[cue_idx].get("translated") or cues[cue_idx].get("original", "").strip()
                         c["translated"] = trans_text
                         c.setdefault("translations", {})[target_code] = trans_text
-                storage.save_episode(project_name, episode_name, existing_cues)
-                return len(existing_cues)
+                    storage.save_episode(project_name, episode_name, existing_cues)
+                    reason = (
+                        f"cue counts differ ({len(existing_cues)} rows, {len(cues)} in file); "
+                        f"imported {matched} rows aligned by timing, {len(existing_cues) - matched} left as they were"
+                    )
+                    imported = matched
+                logger.warning(f"Disk sync {project_name} - {episode_name} ({sub_file.name}): {reason}")
+                if report is not None:
+                    report.update({
+                        "episode": episode_name,
+                        "file": str(sub_file),
+                        "rows": len(existing_cues),
+                        "file_cues": len(cues),
+                        "matched": matched,
+                        "imported": imported,
+                        "reason": reason,
+                    })
+                return imported
             else:
                 for c in cues:
                     t = c.get("translated") or c.get("original", "").strip()
@@ -462,6 +556,7 @@ class DiskSyncService:
         # Collect all files across candidate directories without duplicates
         all_disk_files: List[Path] = []
         seen_paths: Set[str] = set()
+        failed_dirs: Set[Path] = set()
 
         for d in candidate_dirs:
             if not d.exists() or not d.is_dir():
@@ -473,6 +568,9 @@ class DiskSyncService:
                         if p_str not in seen_paths:
                             seen_paths.add(p_str)
                             all_disk_files.append(item)
+            except OSError as e:
+                logger.warning(f"Error listing files in {d}: {e}")
+                failed_dirs.add(d)
             except Exception as e:
                 logger.debug(f"Error listing files in {d}: {e}")
 
@@ -482,6 +580,7 @@ class DiskSyncService:
         queue_requeued = 0
         cues_imported_total = 0
         new_episodes_added = 0
+        cue_imports_mismatched: List[Dict[str, Any]] = []
 
         q = TranslationQueue()
 
@@ -518,6 +617,12 @@ class DiskSyncService:
             source_sub = self._find_matching_source_sub(ep_name, ep_meta, ep_local_files, target_code=target_code, source_code=source_code)
             target_sub = self._find_matching_target_sub(ep_name, ep_meta, ep_local_files, target_code)
 
+            # Only a folder we can actually see and list without OSError can prove a
+            # subtitle was deleted; an unreachable or failing share must never clear metadata.
+            expected_dir = next((Path(p).parent for p in (ep_meta.get("arr_target_path"), ep_meta.get("arr_media_path")) if p), None)
+            folder_visible = bool(expected_dir) and self._dir_reachable(expected_dir)
+            dir_healthy = folder_visible and (expected_dir not in failed_dirs)
+
             # 1. Source Subtitle Handling
             if source_sub and source_sub.is_file() and source_sub.stat().st_size > 0:
                 new_src = str(source_sub)
@@ -529,10 +634,10 @@ class DiskSyncService:
                 # If episode has no stored cues, import source subtitle properly
                 if import_cues and not existing_cues:
                     try:
-                        src_content = source_sub.read_text(encoding="utf-8", errors="replace")
+                        src_content = decode_subtitle_bytes(source_sub.read_bytes())
                         tgt_content = None
                         if target_sub and target_sub.is_file() and target_sub.stat().st_size > 0:
-                            tgt_content = target_sub.read_text(encoding="utf-8", errors="replace")
+                            tgt_content = decode_subtitle_bytes(target_sub.read_bytes())
                         import_and_clean_srt(
                             project_name,
                             ep_name,
@@ -544,13 +649,13 @@ class DiskSyncService:
                                 "has_source_sub": True,
                             }
                         )
-                        existing_cues = storage.load_episode_data(project_name, ep_name) or []
+                        existing_cues = storage.load_episode_data(project_name, episode_name=ep_name) or []
                         cues_imported_total += len(existing_cues)
                         meta_changed = True
                     except Exception as e:
                         logger.warning(f"Failed to import source sub {source_sub}: {e}")
             else:
-                if ep_meta.get("arr_sub_path"):
+                if dir_healthy and ep_meta.get("arr_sub_path"):
                     p = Path(ep_meta["arr_sub_path"])
                     if not p.is_file():
                         ep_meta["arr_sub_path"] = None
@@ -581,8 +686,11 @@ class DiskSyncService:
                         for c in existing_cues if isinstance(c, dict)
                     )
                     if not has_translations:
-                        c_count = self._import_cues_from_file(project_name, ep_name, target_sub, target_code)
+                        cue_report: Dict[str, Any] = {}
+                        c_count = self._import_cues_from_file(project_name, ep_name, target_sub, target_code, report=cue_report)
                         cues_imported_total += c_count
+                        if cue_report:
+                            cue_imports_mismatched.append(cue_report)
 
                 if meta_changed:
                     storage.save_episode_metadata(project_name, ep_name, ep_meta, update_stats=False)
@@ -600,26 +708,11 @@ class DiskSyncService:
                     or ep_meta.get("translated")
                     or ep_meta.get("translation_status") == "completed"
                 )
-                # Only a folder we can actually see can prove a subtitle was deleted; an
-                # unreachable share must never wipe stored translations.
-                expected_dir = next((Path(p).parent for p in (ep_meta.get("arr_target_path"), ep_meta.get("arr_media_path")) if p), None)
-                folder_visible = bool(expected_dir) and self._dir_reachable(expected_dir)
 
-                if was_marked_translated and folder_visible:
+                if was_marked_translated and dir_healthy and not q.has_pending_export_retry(project_name, ep_name):
                     logger.info(f"Target subtitle for {project_name} - {ep_name} was removed from disk.")
                     ep_meta["arr_has_target"] = False
                     ep_meta["arr_target_path"] = None
-                    ep_meta["translated"] = False
-                    ep_meta["translation_status"] = "untranslated"
-
-                    # Clear translated cues while preserving original source dialogue
-                    if existing_cues:
-                        for c in existing_cues:
-                            if isinstance(c, dict):
-                                c["translated"] = ""
-                                if "translations" in c and target_code in c["translations"]:
-                                    c["translations"][target_code] = ""
-                        storage.save_episode(project_name, ep_name, existing_cues)
 
                     storage.save_episode_metadata(project_name, ep_name, ep_meta, update_stats=False)
                     index_upsert(project_name, ep_name, ep_meta, original_exists=True, disabled=proj_disabled)
@@ -705,6 +798,9 @@ class DiskSyncService:
             "subtitles_renamed": renamed_count,
             # Subtitles named after an old video file (reported when renaming is off).
             "subtitles_mismatched": mismatched,
+            # Target files whose cue count differed from the episode's: aligned by
+            # timing (or skipped when too few rows matched).
+            "cue_imports_mismatched": cue_imports_mismatched,
         }
 
         # Broadcast sync result to UI clients

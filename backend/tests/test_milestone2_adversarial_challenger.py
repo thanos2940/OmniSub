@@ -301,7 +301,7 @@ class TestWebhookAndSyncFanOutStress:
     def test_priority_ordering_webhook_over_sync_over_backlog(self, tmp_path):
         """
         Empirically verify that claim_next() strictly prioritizes:
-        PRIORITY_WEBHOOK (0) > PRIORITY_MANUAL (1) > PRIORITY_SYNC (2) > PRIORITY_BACKLOG (3).
+        PRIORITY_MANUAL (1 -> -2) > PRIORITY_WEBHOOK (0) > PRIORITY_SYNC (2) > PRIORITY_BACKLOG (3).
         """
         db_file = tmp_path / "test_prio.db"
         queue = TranslationQueue(db_path=db_file)
@@ -314,12 +314,12 @@ class TestWebhookAndSyncFanOutStress:
 
         # Claim items one by one and assert strict priority order
         claimed_1 = queue.claim_next()
-        assert claimed_1["id"] == id_webhook, "PRIORITY_WEBHOOK (0) must be claimed first"
-        assert claimed_1["priority"] == PRIORITY_WEBHOOK
+        assert claimed_1["id"] == id_manual, "PRIORITY_MANUAL (1 -> -2) must be claimed first"
+        assert claimed_1["priority"] == PRIORITY_MANUAL
 
         claimed_2 = queue.claim_next()
-        assert claimed_2["id"] == id_manual, "PRIORITY_MANUAL (1) must be claimed second"
-        assert claimed_2["priority"] == PRIORITY_MANUAL
+        assert claimed_2["id"] == id_webhook, "PRIORITY_WEBHOOK (0) must be claimed second"
+        assert claimed_2["priority"] == PRIORITY_WEBHOOK
 
         claimed_3 = queue.claim_next()
         assert claimed_3["id"] == id_sync, "PRIORITY_SYNC (2) must be claimed third"

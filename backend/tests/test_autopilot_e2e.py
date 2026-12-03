@@ -19,6 +19,11 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 
+
+@pytest.fixture(autouse=True)
+def _no_media_settle_wait(monkeypatch):
+    monkeypatch.setattr("services.autopilot.pipeline.MIN_MEDIA_AGE_SECONDS", 0)
+
 from integrations import embedded_subs, radarr, sonarr
 from main import app
 from routers import integrations as integrations_router

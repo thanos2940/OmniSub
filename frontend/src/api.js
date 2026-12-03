@@ -90,7 +90,8 @@ export const api = {
     updateGlossary: (projectName, glossary, globalSave = false, suppressedTerms = null) => {
         const payload = { glossary };
         if (suppressedTerms !== null) {
-            payload.suppressed_glossary_terms = suppressedTerms;
+            // The project metadata key the backend reads (project_store, suppress-terms-batch).
+            payload.suppressed_terms = suppressedTerms;
         }
         return axios.put(`${API_URL}/projects/${encodeURIComponent(projectName)}`, payload, { params: { global_save: globalSave } });
     },
@@ -106,7 +107,7 @@ export const api = {
     mergeGlossaryTerms: (projectName, terms) => axios.post(`${API_URL}/projects/${encodeURIComponent(projectName)}/glossary/merge-terms`, { terms }, LONG_CALL),
     harvestProjectTerms: (projectName, episodeNames = null, model = null) => axios.post(`${API_URL}/projects/${encodeURIComponent(projectName)}/harvest-terms`, { episode_names: episodeNames, model }, LONG_CALL),
     checkProjectMissing: (name) => axios.get(`${API_URL}/projects/${encodeURIComponent(name)}/check-missing`),
-    translateProjectMissing: (name) => axios.post(`${API_URL}/projects/${encodeURIComponent(name)}/translate-missing`, JOB_START),
+    translateProjectMissing: (name) => axios.post(`${API_URL}/projects/${encodeURIComponent(name)}/translate-missing`, null, JOB_START),
     // One episode: its untranslated lines and how many lines it has (`total_lines`).
     checkMissingLines: async (projectName, episodeName = null) => {
         const res = await axios.get(`${API_URL}/projects/${encodeURIComponent(projectName)}/check-missing`,
@@ -123,14 +124,14 @@ export const api = {
         return res;
     },
     translateMissingLines: (projectName) =>
-        axios.post(`${API_URL}/projects/${encodeURIComponent(projectName)}/translate-missing`, JOB_START),
+        axios.post(`${API_URL}/projects/${encodeURIComponent(projectName)}/translate-missing`, null, JOB_START),
 
     // AI Enhancement
-    enhanceContext: (name, model) => axios.post(`${API_URL}/projects/${encodeURIComponent(name)}/context/enhance`, null, { params: { model } }, JOB_START),
-    createContext: (name, model) => axios.post(`${API_URL}/projects/${encodeURIComponent(name)}/context/create`, null, { params: { model } }, JOB_START),
+    enhanceContext: (name, model) => axios.post(`${API_URL}/projects/${encodeURIComponent(name)}/context/enhance`, null, { params: { model }, ...JOB_START }),
+    createContext: (name, model) => axios.post(`${API_URL}/projects/${encodeURIComponent(name)}/context/create`, null, { params: { model }, ...JOB_START }),
     deleteContext: (name) => axios.delete(`${API_URL}/projects/${encodeURIComponent(name)}/context`),
-    enhanceGlossary: (name, data, model, enableResearch = false) => axios.post(`${API_URL}/projects/${encodeURIComponent(name)}/glossary/enhance`, data, { params: { model, enable_research: enableResearch } }, JOB_START),
-    createGlossary: (name, model) => axios.post(`${API_URL}/projects/${encodeURIComponent(name)}/glossary/create`, null, { params: { model } }, JOB_START),
+    enhanceGlossary: (name, data, model, enableResearch = false) => axios.post(`${API_URL}/projects/${encodeURIComponent(name)}/glossary/enhance`, data, { params: { model, enable_research: enableResearch }, ...JOB_START }),
+    createGlossary: (name, model) => axios.post(`${API_URL}/projects/${encodeURIComponent(name)}/glossary/create`, null, { params: { model }, ...JOB_START }),
     deleteGlossary: (name) => axios.delete(`${API_URL}/projects/${encodeURIComponent(name)}/glossary`),
 
     // Episodes
@@ -145,7 +146,14 @@ export const api = {
             validateStatus: (status) => (status >= 200 && status < 300) || status === 304,
         }
     ),
-    saveEpisode: (projectName, episodeName, data) => axios.post(`${API_URL}/projects/${encodeURIComponent(projectName)}/episodes/${encodeURIComponent(episodeName)}/save`, { data }),
+    // `lang`: the target language the edits are in (null = the primary one). `etag`: the ETag of the copy
+    // being edited, sent as If-Match so the server answers 409 when the episode changed meanwhile
+    // ('*' overwrites regardless). The response carries the new ETag (header and body).
+    saveEpisode: (projectName, episodeName, data, { lang = null, etag = null } = {}) => axios.post(
+        `${API_URL}/projects/${encodeURIComponent(projectName)}/episodes/${encodeURIComponent(episodeName)}/save`,
+        { data, lang },
+        etag ? { headers: { 'If-Match': etag } } : undefined
+    ),
     updateEpisodeMetadata: (projectName, episodeName, metadata) => axios.post(`${API_URL}/projects/${encodeURIComponent(projectName)}/episodes/${encodeURIComponent(episodeName)}/metadata`, { metadata }),
     deleteEpisode: (projectName, episodeName, deleteDiskFile = false) => apiClient.delete(`/projects/${encodeURIComponent(projectName)}/episodes/${encodeURIComponent(episodeName)}/translation`, { params: { delete_disk_file: deleteDiskFile } }),
     deleteEpisodeTranslation: (projectName, episodeName, deleteDiskFile = false) => apiClient.delete(`/projects/${encodeURIComponent(projectName)}/episodes/${encodeURIComponent(episodeName)}/translation`, { params: { delete_disk_file: deleteDiskFile } }),
@@ -228,7 +236,7 @@ export const api = {
     },
 
     exportToPath: (projectName, episodeName) =>
-        axios.post(`${API_URL}/projects/${encodeURIComponent(projectName)}/episodes/${encodeURIComponent(episodeName)}/export-to-path`, JOB_START),
+        axios.post(`${API_URL}/projects/${encodeURIComponent(projectName)}/episodes/${encodeURIComponent(episodeName)}/export-to-path`, null, JOB_START),
 
     batchExportToPath: (projectName, episodeNames = null) =>
         axios.post(`${API_URL}/projects/${encodeURIComponent(projectName)}/batch-export-to-path`, { episodes: episodeNames }, LONG_CALL),
@@ -247,7 +255,7 @@ export const api = {
     
     // Pipeline
     startPipeline: (projectName, options = {}) => axios.post(`${API_URL}/projects/${encodeURIComponent(projectName)}/pipeline/start`, options, JOB_START),
-    startFullIngestPipeline: (projectName) => axios.post(`${API_URL}/projects/${encodeURIComponent(projectName)}/pipeline/full-ingest`, JOB_START),
+    startFullIngestPipeline: (projectName) => axios.post(`${API_URL}/projects/${encodeURIComponent(projectName)}/pipeline/full-ingest`, null, JOB_START),
     continuePipeline: (projectName, jobId) => axios.post(`${API_URL}/projects/${encodeURIComponent(projectName)}/pipeline/${jobId}/continue`),
 
     // Downloads
@@ -302,7 +310,7 @@ export const api = {
     updateCharacter: (project, name, data, globalSave = false) => axios.put(`${API_URL}/projects/${encodeURIComponent(project)}/characters/${encodeURIComponent(name)}`, data, { params: { global_save: globalSave } }),
     deleteCharacter: (project, name) => axios.delete(`${API_URL}/projects/${encodeURIComponent(project)}/characters/${encodeURIComponent(name)}`),
     // Returns { job_id } — use getJob() to poll for completion
-    generateCharacters: (project, model) => axios.post(`${API_URL}/projects/${encodeURIComponent(project)}/characters/generate`, null, { params: { model } }, JOB_START),
+    generateCharacters: (project, model) => axios.post(`${API_URL}/projects/${encodeURIComponent(project)}/characters/generate`, null, { params: { model }, ...JOB_START }),
 
     // Review Queue
     // GET returns { items: [...], count: N }
@@ -315,7 +323,7 @@ export const api = {
     getGlobalReviewCount: (signal = undefined) => axios.get(`${API_URL}/projects/review-queue/count`, { signal }),
     // POST /review-queue/resolve?episode_name=X&line_index=N&translated_text=...
     resolveReviewItem: (project, episode, index, translatedText) => axios.post(`${API_URL}/projects/${encodeURIComponent(project)}/review-queue/resolve`, null, { params: { episode_name: episode, line_index: index, ...(translatedText != null ? { translated_text: translatedText } : {}) } }),
-    resolveAllReviewItems: (project) => axios.post(`${API_URL}/projects/${encodeURIComponent(project)}/review-queue/resolve-all`, LONG_CALL),
+    resolveAllReviewItems: (project) => axios.post(`${API_URL}/projects/${encodeURIComponent(project)}/review-queue/resolve-all`, null, LONG_CALL),
     // POST /review-queue/save-line?episode_name=X&line_index=N&translated_text=...
     saveReviewLine: (project, episode, index, translatedText) => axios.post(`${API_URL}/projects/${encodeURIComponent(project)}/review-queue/save-line`, null, { params: { episode_name: episode, line_index: index, translated_text: translatedText } }),
     // Wrong-alphabet contamination. The scan is a read-only preview; the repair runs as
@@ -324,10 +332,13 @@ export const api = {
     scanScriptGuard: (project) => axios.get(`${API_URL}/projects/${encodeURIComponent(project)}/script-guard/scan`),
     scanScript: (project) => axios.get(`${API_URL}/projects/${encodeURIComponent(project)}/script-guard/scan`),
     repairScriptGuard: (project, { model = null, useLlm = true, exportFiles = true } = {}) => axios.post(`${API_URL}/projects/${encodeURIComponent(project)}/script-guard/repair`, { model, use_llm: useLlm, export: exportFiles }, JOB_START),
-    fixScript: (project, episode = null, options = {}) => {
-        const opts = (episode && typeof episode === 'object') ? episode : options;
-        const payload = typeof opts === 'object' && opts !== null ? opts : {};
-        return axios.post(`${API_URL}/projects/${encodeURIComponent(project)}/script-guard/repair`, payload, JOB_START);
+    fixScript: (projectName, episodes = null, options = {}) => {
+        const opts = (!Array.isArray(episodes) && episodes && typeof episodes === 'object') ? episodes : options;
+        const payload = {
+            ...(typeof opts === 'object' && opts !== null ? opts : {}),
+            ...(Array.isArray(episodes) ? { episodes } : (typeof episodes === 'string' && episodes ? { episodes: [episodes] } : {})),
+        };
+        return axios.post(`${API_URL}/projects/${encodeURIComponent(projectName)}/script-guard/repair`, payload, JOB_START);
     },
 
     // Episode Summaries
@@ -337,7 +348,7 @@ export const api = {
     updateSummary: (project, episode, summary) => axios.put(`${API_URL}/projects/${encodeURIComponent(project)}/summaries/${encodeURIComponent(episode)}`, { summary }),
     deleteSummary: (project, episode) => axios.delete(`${API_URL}/projects/${encodeURIComponent(project)}/summaries/${encodeURIComponent(episode)}`),
     // POST /summaries/{episode}/generate?model=X — returns { job_id }
-    generateSummary: (project, episode, model) => axios.post(`${API_URL}/projects/${encodeURIComponent(project)}/summaries/${encodeURIComponent(episode)}/generate`, null, { params: { model } }, JOB_START),
+    generateSummary: (project, episode, model) => axios.post(`${API_URL}/projects/${encodeURIComponent(project)}/summaries/${encodeURIComponent(episode)}/generate`, null, { params: { model }, ...JOB_START }),
 
     // Arr Integration (Sonarr & Radarr)
     getArrStatus: () => axios.get(`${API_URL}/integrations/arr/status`),
@@ -375,11 +386,11 @@ export const api = {
     deleteQueueItem: (itemId) => axios.delete(`${API_URL}/api/queue/${itemId}`),
     prioritizeQueueItem: (itemId) => axios.post(`${API_URL}/api/queue/${itemId}/prioritize`),
     getQueueItemLogs: (itemId) => axios.get(`${API_URL}/api/queue/${itemId}/logs`),
-    enqueueMissing: (project) => axios.post(`${API_URL}/integrations/arr/library/${encodeURIComponent(project)}/enqueue-missing`, LONG_CALL),
-    enqueueAllMissing: () => axios.post(`${API_URL}/api/queue/enqueue-missing`, JOB_START),
+    enqueueMissing: (project) => axios.post(`${API_URL}/integrations/arr/library/${encodeURIComponent(project)}/enqueue-missing`, null, LONG_CALL),
+    enqueueAllMissing: () => axios.post(`${API_URL}/api/queue/enqueue-missing`, null, JOB_START),
     pauseQueue: () => axios.post(`${API_URL}/api/queue/pause`),
     resumeQueue: () => axios.post(`${API_URL}/api/queue/resume`),
-    checkDailyLimit: () => axios.post(`${API_URL}/api/queue/check-daily-limit`, JOB_START),
+    checkDailyLimit: () => axios.post(`${API_URL}/api/queue/check-daily-limit`, null, JOB_START),
     enqueueEpisodes: (project, episodes) => axios.post(`${API_URL}/api/queue/enqueue`, { project, episodes }, JOB_START),
     clearQueue: (status = 'history') => axios.delete(`${API_URL}/api/queue/clear`, { params: { status }, ...JOB_START }),
     clearQueueHistory: () => axios.delete(`${API_URL}/api/queue/clear`, { params: { status: 'history' }, ...JOB_START }),
@@ -430,11 +441,11 @@ export const api = {
 
     // System & Updates
     getUpdateStatus: (signal = undefined) => axios.get(`${API_URL}/api/system/updates/status`, { signal }),
-    checkForUpdates: () => axios.post(`${API_URL}/api/system/updates/check`, JOB_START),
+    checkForUpdates: () => axios.post(`${API_URL}/api/system/updates/check`, null, JOB_START),
     applyUpdate: (force = false) => axios.post(`${API_URL}/api/system/updates/apply`, { force }, VERY_LONG_CALL),
     // The update that waits for the work in progress (202 from applyUpdate, or a push / scheduled check).
     cancelPendingUpdate: () => axios.delete(`${API_URL}/api/system/updates/pending`),
-    restartServer: () => axios.post(`${API_URL}/api/system/restart`, JOB_START),
+    restartServer: () => axios.post(`${API_URL}/api/system/restart`, null, JOB_START),
     getBackupEstimate: () => axios.get(`${API_URL}/api/backup/estimate`, LONG_CALL),
     // A one-time link the browser downloads straight to disk (bundles are several GB).
     backupDownloadLink: async (mode = 'full') => {
@@ -446,8 +457,8 @@ export const api = {
 
     // Agent Tasks
     getPendingAgentTasks: () => axios.get(`${API_URL}/api/agent/tasks/pending`),
-    claimNextAgentTask: () => axios.post(`${API_URL}/api/agent/tasks/next`, JOB_START),
-    prepareAgentTask: (queueId) => axios.post(`${API_URL}/api/agent/tasks/${encodeURIComponent(queueId)}/prepare`, JOB_START),
+    claimNextAgentTask: () => axios.post(`${API_URL}/api/agent/tasks/next`, null, JOB_START),
+    prepareAgentTask: (queueId) => axios.post(`${API_URL}/api/agent/tasks/${encodeURIComponent(queueId)}/prepare`, null, JOB_START),
     prepareTargetAgentTask: (projectName, episodeName, lang = null) => axios.post(`${API_URL}/api/agent/tasks/target`, { project_name: projectName, episode_name: episodeName, lang }, JOB_START),
     enqueueForAgent: (projectName, episodeNames = null, priority = 1, options = {}) => axios.post(`${API_URL}/api/agent/enqueue`, { project_name: projectName, episode_names: episodeNames, priority, ...options }, JOB_START),
     getActiveAgentTasks: () => axios.get(`${API_URL}/api/agent/tasks/active`),
@@ -460,7 +471,7 @@ export const api = {
     startLibraryAudit: (options = {}) => axios.post(`${API_URL}/api/agent/library-audit`, options, JOB_START),
     getLibraryAudit: () => axios.get(`${API_URL}/api/agent/library-audit`),
     submitAgentTask: (taskId, payload = {}) => axios.post(`${API_URL}/api/agent/tasks/${encodeURIComponent(taskId)}/submit`, payload, LONG_CALL),
-    syncAgentTasks: () => axios.post(`${API_URL}/api/agent/tasks/sync`, JOB_START),
+    syncAgentTasks: () => axios.post(`${API_URL}/api/agent/tasks/sync`, null, JOB_START),
     cancelAgentTask: (taskId) => axios.post(`${API_URL}/api/agent/tasks/${encodeURIComponent(taskId)}/cancel`),
     cancelAllAgentTasks: (status = 'pending') => axios.post(`${API_URL}/api/agent/tasks/cancel-all`, null, { params: { status } }),
     clearAgentTasks: (status = 'finished') => axios.post(`${API_URL}/api/agent/tasks/clear`, null, { params: { status } }),
@@ -476,8 +487,8 @@ export const api = {
     retryAutopilotItem: (id) => axios.post(`${API_URL}/api/autopilot/items/${encodeURIComponent(id)}/retry`),
     skipAutopilotItem: (id) => axios.post(`${API_URL}/api/autopilot/items/${encodeURIComponent(id)}/skip`),
     autopilotItemNow: (id) => axios.post(`${API_URL}/api/autopilot/items/${encodeURIComponent(id)}/now`),
-    autopilotPollNow: () => axios.post(`${API_URL}/api/autopilot/poll`, JOB_START),
-    autopilotReconcileNow: () => axios.post(`${API_URL}/api/autopilot/reconcile`, LONG_CALL),
+    autopilotPollNow: () => axios.post(`${API_URL}/api/autopilot/poll`, null, JOB_START),
+    autopilotReconcileNow: () => axios.post(`${API_URL}/api/autopilot/reconcile`, null, LONG_CALL),
 
     // --- F2a: project & episode ---
     // One line through the runner's agent (10-30 s). `lang` only for a non-primary target language.

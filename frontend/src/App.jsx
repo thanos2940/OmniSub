@@ -1,5 +1,5 @@
 import { useState, useEffect, lazy, Suspense } from 'react';
-import { BrowserRouter as Router, Routes, Route, Navigate } from 'react-router-dom';
+import { BrowserRouter as Router, Routes, Route, Navigate, useParams } from 'react-router-dom';
 // Eagerly loaded: always on screen (chrome + always-mounted widgets).
 import CommandPalette from './components/CommandPalette';
 import TopBar from './components/TopBar';
@@ -38,6 +38,13 @@ import { JobProvider } from './context/JobContext';
 import { ToastProvider } from './context/ToastContext';
 import { DialogProvider } from './context/DialogContext';
 import { api, AUTH_STORAGE_KEY } from './api';
+
+// A different project or episode mounts a fresh editor, so nothing of the previous episode (state, refs,
+// a late response) carries over to the next one.
+function KeyedEpisodeView() {
+    const { projectName, episodeName } = useParams();
+    return <EpisodeView key={`${projectName}/${episodeName}`} />;
+}
 
 
 function App() {
@@ -142,7 +149,7 @@ function App() {
                                             <Route path="/settings" element={<SettingsPage />} />
                                             <Route path="/system" element={<SystemPage />} />
                                             <Route path="/project/:projectName/*" element={<ProjectDetail />} />
-                                            <Route path="/project/:projectName/episode/:episodeName" element={<EpisodeView />} />
+                                            <Route path="/project/:projectName/episode/:episodeName" element={<KeyedEpisodeView />} />
 
                                             {/* Old addresses */}
                                             <Route path="/library" element={<Navigate to="/" replace />} />

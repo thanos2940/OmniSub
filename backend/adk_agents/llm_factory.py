@@ -19,7 +19,7 @@ from google.genai import types
 logger = logging.getLogger("omnisub.llm_factory")
 
 # Default retry config shared across all Gemini models
-RETRY_CONFIG = types.HttpRetryOptions(attempts=5)
+RETRY_CONFIG = types.HttpRetryOptions(attempts=1)
 
 
 # ---------------------------------------------------------------------------
@@ -134,6 +134,16 @@ class SafetyAwareGemini(Gemini):
         except Exception as e:
             logger.debug(f"Generation config not applied: {e}")
 
+        def _record_usage(resp):
+            try:
+                if getattr(resp, "usage_metadata", None):
+                    from utils.telemetry import extract_usage, record_usage
+                    u = extract_usage(resp)
+                    if any(u.values()):
+                        record_usage(self.model, getattr(self, "telemetry_role", None) or "other", u)
+            except Exception:
+                pass
+
         from utils.gemini_models import relax_rejected_config
         # The API refused a setting Omnisub adds (see utils/gemini_models.py): ask again without it, first
         # without the thinking setting, then without the safety thresholds.
@@ -142,6 +152,7 @@ class SafetyAwareGemini(Gemini):
             try:
                 async for response in super().generate_content_async(llm_request, stream):
                     answered = True
+                    _record_usage(response)
                     yield response
                 return
             except Exception as exc:
@@ -197,6 +208,10 @@ def create_model(
 
     model_kwargs: Dict[str, Any] = {"model": model_name, "retry_options": RETRY_CONFIG}
     model = SafetyAwareGemini(**model_kwargs)
+    try:
+        object.__setattr__(model, "telemetry_role", role or "other")
+    except Exception:
+        pass
     if gen_config:
         try:
             object.__setattr__(model, "generation_config", gen_config)

@@ -87,13 +87,23 @@ def cmd_inspect(args: argparse.Namespace) -> int:
 
 
 def _running_server(data_dir: Path) -> int:
-    """PID of a live Omnisub server that owns data_dir, else 0."""
+    """PID of a live Omnisub server or tray supervisor that owns data_dir, else 0."""
     import run_server
-    try:
-        pid = int(run_server._read_lock(data_dir / run_server.LOCK_NAME).get("pid") or 0)
-    except (TypeError, ValueError):
-        return 0
-    return pid if pid and pid != os.getpid() and run_server._pid_alive(pid) else 0
+    from utils import instance_lock
+
+    if not instance_lock.acquire(data_dir):
+        holder_pid = int(instance_lock.holder(data_dir).get("pid") or 0)
+        return holder_pid if holder_pid and holder_pid != os.getpid() else 1
+    instance_lock.release(data_dir)
+
+    for lock_name in (run_server.LOCK_NAME, "omnisub_tray.lock", "ombisub_tray.lock"):
+        try:
+            pid = int(run_server._read_lock(data_dir / lock_name).get("pid") or 0)
+        except (TypeError, ValueError):
+            pid = 0
+        if pid and pid != os.getpid() and run_server._pid_alive(pid):
+            return pid
+    return 0
 
 
 def cmd_import(args: argparse.Namespace) -> int:

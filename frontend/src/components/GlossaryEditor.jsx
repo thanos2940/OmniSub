@@ -1,10 +1,10 @@
 import { useState } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { Save, Sparkles, EyeOff, Globe, RotateCcw, Trash2 } from 'lucide-react';
-import { Button } from './ui';
+import { Button, Notice } from './ui';
 import { useToast } from '../context/ToastContext';
 import TermHarvestModal from './TermHarvestModal';
-import { useGlossaryState, stripUids } from './glossary/useGlossaryState';
+import { useGlossaryState, stripUids, NO_SUPPRESSED_TERMS } from './glossary/useGlossaryState';
 import GlossaryFacetFilter from './glossary/GlossaryFacetFilter';
 import GlossaryImportExport from './glossary/GlossaryImportExport';
 import GlossaryTable from './glossary/GlossaryTable';
@@ -18,7 +18,7 @@ const GlossaryEditor = ({
     hideSaveButton = false,
     projectName = null,
     parentProject = null,
-    suppressedTerms: initialSuppressed = [],
+    suppressedTerms: initialSuppressed = NO_SUPPRESSED_TERMS,
     embedded = false,
 }) => {
     const toast = useToast();
@@ -57,6 +57,9 @@ const GlossaryEditor = ({
         handleBulkDelete,
         handleHarvestedTermsAdded,
         dirtyRef,
+        serverChanged,
+        reloadFromServer,
+        markSaved,
     } = useGlossaryState({
         glossary,
         initialSuppressed,
@@ -75,11 +78,16 @@ const GlossaryEditor = ({
     const inheritedCount = terms.filter(t => t.inherited).length;
     const overrideCount = terms.filter(t => t.is_override).length;
 
-    const handleSave = () => {
+    // The edits count as saved only once onSave resolves to anything but false, so a failed save
+    // followed by a refetch does not lose them.
+    const handleSave = async () => {
+        if (!onSave) return;
         const cleanTerms = stripUids(terms);
-        if (dirtyRef) dirtyRef.current = false;
-        if (onSave) {
-            onSave({ ...glossary, terms: cleanTerms }, false, suppressedTerms);
+        try {
+            const result = await onSave({ ...glossary, terms: cleanTerms }, false, suppressedTerms);
+            if (result !== false) markSaved();
+        } catch (err) {
+            console.error('Glossary save failed', err);
         }
     };
 
@@ -110,6 +118,13 @@ const GlossaryEditor = ({
                     </Button>
                 )}
             </div>
+
+            {serverChanged && !readOnly && (
+                <Notice tone="warning" className="m-3" title="The glossary changed on the server."
+                    actions={<Button size="sm" onClick={reloadFromServer}>Reload</Button>}>
+                    Your unsaved edits are kept. Reload discards them and shows the server version.
+                </Notice>
+            )}
 
             {/* Facet Filter Bar */}
             <GlossaryFacetFilter

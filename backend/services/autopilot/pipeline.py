@@ -14,6 +14,7 @@ import inspect as _inspect
 import logging
 import os
 import shutil
+import time
 import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -33,6 +34,7 @@ RETRY_DELAYS = (300, 1800, 7200)       # 5 min, 30 min, 2 h
 MAX_ATTEMPTS = len(RETRY_DELAYS) + 1   # the failure after the last delay parks the item
 MEDIA_MISSING_DELAY = 60
 MEDIA_MISSING_ATTEMPTS = 15            # a file that is still moving: one try a minute for 15 minutes
+MIN_MEDIA_AGE_SECONDS = 60             # a video modified more recently than this may still be copying
 LOST_JOB_SECONDS = 30 * 60             # no queue row this long after routing -> route again
 HANDOFF_SECONDS = 120                  # extraction done but the translation row not there yet
 FRESH_SLACK_SECONDS = 2.0              # filesystem timestamp granularity
@@ -104,7 +106,7 @@ class AutopilotPipeline:
     def _register(self, path: str, item: Dict) -> None:
         try:
             from services.autopilot import ownership
-            ownership.register_file(path, item.get("project_name"), item.get("episode_name"))
+            ownership.register_file(str(path), item.get("project_name"), item.get("episode_name"))
         except Exception as e:
             logger.debug(f"Could not register {path} as written by Omnisub: {e}")
 
@@ -131,7 +133,7 @@ class AutopilotPipeline:
         if item_id in self._inflight:
             return item
         current = self.store.get(item_id)
-        if current is None or current["state"] not in ("waiting", "failed"):
+        if current is None or current["state"] not in ("waiting", "detected", "failed"):
             return current or item
         self._inflight.add(item_id)
         try:
@@ -158,6 +160,13 @@ class AutopilotPipeline:
                                                 detail=updated["detail"], message="media file never appeared")
                 await self._emit("failed", updated, error=updated["detail"], reason="media_missing")
             return updated
+
+        # 1a. ... or still being written (a copy in progress). One stat: re-statting after a
+        # pause proves nothing over SMB, whose clients cache attributes for ~10 s.
+        unstable = await self._blocking(_still_being_written, media_path)
+        if unstable:
+            return await self._retry_media(item, f"media file is still being written ({unstable}): {media_path}",
+                                           "media_unstable", "media file never settled")
 
         # 1b. An upgrade under a new name leaves our subtitle files of the replaced video behind.
         try:
@@ -198,6 +207,16 @@ class AutopilotPipeline:
             return updated
 
         choice = info.get("source_choice")
+        if info.get("probe_failed"):
+            # Not "no subtitle tracks": ffprobe did not answer (share hiccup, file still copying).
+            # Try again like a missing file; only once attempts are spent does a sidecar source
+            # go ahead without knowing what the container holds.
+            attempts = int(item.get("attempts") or 0)
+            if not choice or attempts + 1 < MEDIA_MISSING_ATTEMPTS:
+                return await self._retry_media(
+                    item, f"could not probe the subtitle tracks: {info.get('probe_error') or 'ffprobe failed'}",
+                    "probe_failed", "the subtitle tracks could never be probed")
+            logger.warning(f"Autopilot: probing {media_path} keeps failing; translating from the sidecar.")
         if choice and await self._blocking(self._reuse_existing, item, engine, info, choice):
             meta = await self._blocking(storage.load_episode_metadata, item["project_name"], item["episode_name"])
             outputs = [str(p) for p in self._expected_outputs(item, meta, choice["kind"], code)]
@@ -213,6 +232,15 @@ class AutopilotPipeline:
 
         # 5. Route.
         return await self._route(item, engine, choice, cfg)
+
+    async def _retry_media(self, item: Dict, error: str, reason: str, gave_up: str) -> Dict:
+        """Try again in a minute (as for a missing file); park as failed once attempts are spent."""
+        updated = self.store.schedule_retry(item["id"], error, MEDIA_MISSING_DELAY, MEDIA_MISSING_ATTEMPTS)
+        if updated["state"] == "failed":
+            updated = self.store.transition(updated["id"], "failed", reason=reason,
+                                            detail=updated["detail"], message=gave_up)
+            await self._emit("failed", updated, error=updated["detail"], reason=reason)
+        return updated
 
     def _clean_replaced(self, item: Dict) -> List[str]:
         """Delete the subtitle files Omnisub wrote for a video this one replaced (blocking).
@@ -465,8 +493,16 @@ class AutopilotPipeline:
             queue.delete_item(stale["id"])  # a record of an earlier file; it would pass for this one's result
         media_type = "movie" if item["kind"] == "movie" else "series"
         project_meta = engine._new_project_metadata(item.get("title") or project, media_type)
+        if item["kind"] == "movie":
+            project_meta["arr_radarr_id"] = item.get("arr_item_id")
+        else:
+            project_meta["arr_sonarr_id"] = item.get("arr_parent_id")
+        if item.get("media_path"):
+            project_meta["arr_path"] = str(Path(item["media_path"]).parent)
         if facts.get("series_type"):
             project_meta["series_type"] = facts["series_type"]
+        if not storage.load_project_metadata(project):
+            storage.create_project(project, project_meta)
 
         prio = PRIORITY_WEBHOOK
         if project:
@@ -676,6 +712,23 @@ def _ownership_check(path, meta: Optional[Dict]) -> Optional[bool]:
     except Exception as e:
         logger.debug(f"Ownership check unavailable for {path}: {e}")
         return None
+
+
+def _still_being_written(media_path: str) -> Optional[str]:
+    """Why the video looks unfinished (empty, or modified within ``MIN_MEDIA_AGE_SECONDS``), else None."""
+    try:
+        st = os.stat(media_path)
+    except OSError:
+        return None  # the existence check already passed; let the probe report the problem
+    if st.st_size == 0:
+        return "empty file"
+    # A modification time in the future means the clocks of this machine and the file server differ
+    # (or the release carries such a date): that says nothing about the copy, and waiting for it
+    # would park the file until the retries run out. The probe decides for those.
+    age = time.time() - st.st_mtime
+    if 0 <= age < MIN_MEDIA_AGE_SECONDS:
+        return f"modified {int(age)}s ago"
+    return None
 
 
 def _short(text: Optional[str]) -> str:

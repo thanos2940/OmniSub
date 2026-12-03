@@ -52,7 +52,7 @@ def _record_user_edits(
         lang = primary_lang
     lang_code = to_code(lang)
 
-    for old_line, new_line in zip(old_data, new_data):
+    for idx, (old_line, new_line) in enumerate(zip(old_data, new_data)):
         old_trans = old_line.get("translations", {}).get(lang_code) or ""
         if not old_trans and lang_code == to_code(primary_lang):
             old_trans = old_line.get("translated") or ""
@@ -70,7 +70,7 @@ def _record_user_edits(
             record_feedback(
                 project=project_name,
                 episode=episode_name,
-                line_index=new_line.get("index", 0),
+                line_index=new_line.get("index", idx),
                 source=original,
                 bad_target=old_trans,
                 corrected_target=new_trans,

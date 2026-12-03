@@ -18,8 +18,10 @@ router = APIRouter(prefix="/api/auth", tags=["auth"])
 logger = logging.getLogger("omnisub.auth")
 
 _MAX_FAILURES = 5
-_LOCKOUT_SECONDS = 60
-# ip -> [consecutive_failures, locked_until_monotonic]
+_LOCKOUT_SECONDS = 60          # first lockout; each further one doubles it
+_MAX_LOCKOUT_SECONDS = 3600
+_PRUNE_ABOVE = 1000            # prune expired entries once the table grows past this
+# ip -> [consecutive_failures, locked_until_monotonic, lockout_tier, last_failure_monotonic]
 _login_failures: Dict[str, list] = {}
 
 
@@ -43,15 +45,29 @@ def _check_lockout(ip: str) -> None:
     if entry and entry[1] > time.monotonic():
         raise HTTPException(
             status_code=429,
-            detail="Too many failed login attempts. Try again in a minute.",
+            detail="Too many failed login attempts. Try again later.",
         )
 
 
+def _prune_failures(now: float) -> None:
+    """Drop entries that are no longer locked and saw no failure for the longest lockout."""
+    for ip, entry in list(_login_failures.items()):
+        if entry[1] <= now and now - entry[3] > _MAX_LOCKOUT_SECONDS:
+            _login_failures.pop(ip, None)
+
+
 def _record_failure(ip: str) -> None:
-    entry = _login_failures.setdefault(ip, [0, 0.0])
+    """Count a failure; every _MAX_FAILURES in a row lock the IP out, each lockout twice as long
+    as the previous one (capped), until a successful login resets it."""
+    now = time.monotonic()
+    if ip not in _login_failures and len(_login_failures) >= _PRUNE_ABOVE:
+        _prune_failures(now)
+    entry = _login_failures.setdefault(ip, [0, 0.0, 0, now])
     entry[0] += 1
+    entry[3] = now
     if entry[0] >= _MAX_FAILURES:
-        entry[1] = time.monotonic() + _LOCKOUT_SECONDS
+        entry[2] = min(entry[2] + 1, 7)  # 60 s * 2**6 already exceeds the cap
+        entry[1] = now + min(_LOCKOUT_SECONDS * 2 ** (entry[2] - 1), _MAX_LOCKOUT_SECONDS)
         entry[0] = 0
 
 

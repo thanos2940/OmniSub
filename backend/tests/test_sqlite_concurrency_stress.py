@@ -231,14 +231,14 @@ def test_priority_scheduling_with_offpeak_ceiling(tmp_path):
     time.sleep(0.002)
     id_webhook = queue.enqueue("P", "WebhookEp", priority=PRIORITY_WEBHOOK)
 
-    # 1. Off-peak ceiling: max_priority = 1 (only allows 0 and 1, ignores 2 and 3)
+    # 1. Off-peak ceiling: max_priority = 1 (only allows explicit/0/1, ignores 2 and 3)
     claimed_1 = queue.claim_next(max_priority=1)
-    assert claimed_1["id"] == id_webhook
-    assert claimed_1["priority"] == PRIORITY_WEBHOOK
+    assert claimed_1["id"] == id_manual
+    assert claimed_1["priority"] == PRIORITY_MANUAL
 
     claimed_2 = queue.claim_next(max_priority=1)
-    assert claimed_2["id"] == id_manual
-    assert claimed_2["priority"] == PRIORITY_MANUAL
+    assert claimed_2["id"] == id_webhook
+    assert claimed_2["priority"] == PRIORITY_WEBHOOK
 
     # No more items with priority <= 1
     assert queue.claim_next(max_priority=1) is None

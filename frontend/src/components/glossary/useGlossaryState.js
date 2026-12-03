@@ -11,6 +11,12 @@ export const stripUids = (arr) => (arr || []).map(t => {
     return copy;
 });
 
+// One shared empty list: a fresh `[]` default on every render would look like a new prop each time.
+export const NO_SUPPRESSED_TERMS = Object.freeze([]);
+
+const sameList = (a, b) => a === b || (a.length === b.length && a.every((v, i) => v === b[i]));
+const termsKey = (arr) => JSON.stringify(stripUids(arr || []));
+
 export const SOURCE_FILTERS = {
     ALL: 'all',
     INHERITED: 'inherited',
@@ -22,7 +28,7 @@ export const SOURCE_FILTERS = {
 
 export const useGlossaryState = ({
     glossary,
-    initialSuppressed = [],
+    initialSuppressed = NO_SUPPRESSED_TERMS,
     onChange,
     readOnly = false,
     projectName = null,
@@ -58,20 +64,56 @@ export const useGlossaryState = ({
         originalTermsMapRef.current = map;
     }, [glossary?.terms]);
 
-    const prevGlossaryTermsRef = useRef(glossary?.terms);
-    useEffect(() => {
-        if (glossary?.terms !== prevGlossaryTermsRef.current) {
-            setTerms(ensureUids(glossary?.terms || []));
-            dirtyRef.current = false;
-            prevGlossaryTermsRef.current = glossary?.terms;
-        }
-    }, [glossary?.terms]);
+    // The server copy (what the parent last passed in). A refetch with new content replaces the terms only
+    // while nothing is edited; with unsaved edits it only raises `serverChanged`, and reloadFromServer()
+    // takes the server copy when the user asks for it. A refetch with the same content changes nothing.
+    const [serverChanged, setServerChangedState] = useState(false);
+    const serverChangedRef = useRef(false);
+    const setServerChanged = useCallback((v) => { serverChangedRef.current = v; setServerChangedState(v); }, []);
+    const serverTermsRef = useRef(glossary?.terms);
+    const serverTermsKeyRef = useRef(termsKey(glossary?.terms));
+    const serverSuppressedRef = useRef(initialSuppressed || NO_SUPPRESSED_TERMS);
 
     useEffect(() => {
-        if (initialSuppressed) {
-            setSuppressedTerms(initialSuppressed);
+        if (glossary?.terms === serverTermsRef.current) return;
+        serverTermsRef.current = glossary?.terms;
+        const key = termsKey(glossary?.terms);
+        if (key === serverTermsKeyRef.current) return;
+        serverTermsKeyRef.current = key;
+        if (dirtyRef.current) {
+            // The parent echoing our own edits back (onChange) is not a change on the server.
+            if (key !== termsKey(termsRef.current)) setServerChanged(true);
+        } else {
+            setTerms(ensureUids(glossary?.terms || []));
         }
-    }, [initialSuppressed]);
+    }, [glossary?.terms, setServerChanged]);
+
+    useEffect(() => {
+        const next = initialSuppressed || NO_SUPPRESSED_TERMS;
+        if (sameList(next, serverSuppressedRef.current)) return;
+        serverSuppressedRef.current = next;
+        if (dirtyRef.current) {
+            setServerChanged(true);
+        } else {
+            setSuppressedTerms(prev => (sameList(prev, next) ? prev : next));
+        }
+    }, [initialSuppressed, setServerChanged]);
+
+    // Discard the unsaved edits and show the server copy.
+    const reloadFromServer = useCallback(() => {
+        dirtyRef.current = false;
+        isInternalUpdateRef.current = false;
+        setTerms(ensureUids(serverTermsRef.current || []));
+        setSuppressedTerms(serverSuppressedRef.current);
+        setSelectedTerms(new Set());
+        setServerChanged(false);
+    }, [setServerChanged]);
+
+    // After a successful save: nothing is unsaved any more; if the server copy moved meanwhile, show it.
+    const markSaved = useCallback(() => {
+        dirtyRef.current = false;
+        if (serverChangedRef.current) reloadFromServer();
+    }, [reloadFromServer]);
 
     // Debounced sync with parent
     useEffect(() => {
@@ -432,5 +474,8 @@ export const useGlossaryState = ({
         handleBulkDelete,
         handleHarvestedTermsAdded,
         dirtyRef,
+        serverChanged,
+        reloadFromServer,
+        markSaved,
     };
 };

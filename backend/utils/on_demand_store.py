@@ -47,10 +47,17 @@ def _connect() -> sqlite3.Connection:
                         project_name TEXT NOT NULL,
                         language TEXT NOT NULL,
                         lang_key TEXT NOT NULL DEFAULT '',
-                        episodes TEXT NOT NULL
+                        episodes TEXT NOT NULL,
+                        cancelled_at TEXT
                     )
                     """
                 )
+                cols = {
+                    row["name"]
+                    for row in conn.execute("PRAGMA table_info(on_demand_requests)").fetchall()
+                }
+                if "cancelled_at" not in cols:
+                    conn.execute("ALTER TABLE on_demand_requests ADD COLUMN cancelled_at TEXT")
                 conn.execute(
                     "CREATE INDEX IF NOT EXISTS idx_on_demand_created "
                     "ON on_demand_requests (created_at)"
@@ -119,3 +126,18 @@ def list_recent(limit: int = 50) -> List[Dict]:
     finally:
         conn.close()
     return [_row_to_dict(r) for r in rows]
+
+
+def mark_cancelled(request_id: str) -> Optional[Dict]:
+    """Record cancellation timestamp on a request and return the updated row."""
+    now = datetime.now(timezone.utc).isoformat()
+    conn = _connect()
+    try:
+        conn.execute(
+            "UPDATE on_demand_requests SET cancelled_at = COALESCE(cancelled_at, ?) WHERE id = ?",
+            (now, request_id),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    return get(request_id)

@@ -173,11 +173,15 @@ def output_filename_from_original(original_filename: str, code: str) -> str:
     return f"{strip_lang_tag(base)}.{code}.{ext}"
 
 
+NEUTRAL_SUBTITLE_TAGS: Set[str] = {"default", "full", "dialogue", "clean", "hi", "cc"}
+
+
 def matches_language(filename: str, stem: str, code: str) -> bool:
     """Check if a subtitle filename matches a media stem and language code.
 
-    Matches "<stem>.<variant>.<ext>" for any known variant of ``code`` and
-    supported extension (.srt, .ass, .ssa). A bare "<stem>.<ext>" (no language tag)
+    Matches "<stem>.<variant>[.<neutral>].<ext>" for any known variant of ``code``,
+    optional neutral/HI tags (``default``, ``full``, ``dialogue``, ``clean``, ``hi``, ``cc``),
+    and supported extension (.srt, .ass, .ssa). A bare "<stem>.<ext>" (no language tag)
     is accepted only when matching English, preserving the historic source-language convention.
     """
     filename_lower = filename.lower()
@@ -196,9 +200,18 @@ def matches_language(filename: str, stem: str, code: str) -> bool:
         return False
 
     remaining = filename_lower[len(stem_lower):-len(matched_ext)]  # part between stem and extension
-    for variant in variants_for(code):
-        if remaining == f".{variant}":
-            return True
     if code == "en" and remaining == "":
         return True
-    return False
+    if not remaining.startswith("."):
+        return False
+
+    tokens = [t for t in remaining[1:].split(".") if t]
+    if not tokens:
+        return False
+
+    variants = variants_for(code)
+    has_lang = any(t in variants for t in tokens)
+    if not has_lang:
+        return False
+    allowed = variants | NEUTRAL_SUBTITLE_TAGS
+    return all(t in allowed for t in tokens)

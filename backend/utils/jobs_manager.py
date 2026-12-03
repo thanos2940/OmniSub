@@ -389,10 +389,13 @@ def update_job(
     cues_total: int = None,
     scenes_done: int = None,
     scenes_total: int = None,
+    result_data: Dict = None,
 ):
     if job_id not in jobs:
         return
     job = jobs[job_id]
+    if result_data is not None and result is None:
+        result = result_data
     if project_name:
         job.project_name = project_name
     if episode_name:

@@ -111,7 +111,7 @@ def restart_standalone(python_exe: str, backend_dir: str, port: int, host: str =
     """Relaunch Omnisub in a standalone console window."""
     logger.info(f"Relaunching Omnisub standalone using Python: {python_exe} in {backend_dir}...")
 
-    cmd = [python_exe, "-m", "uvicorn", "main:app", "--host", host, "--port", str(port)]
+    cmd = [python_exe, "run_server.py", "--host", host, "--port", str(port)]
     
     flags = CREATE_NO_WINDOW
     if sys.platform == "win32":

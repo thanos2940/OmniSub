@@ -15,7 +15,7 @@ import logging
 import os
 import warnings
 from typing import List, Dict, Optional, Tuple
-from datetime import datetime
+from datetime import datetime, timedelta
 
 import numpy as np
 
@@ -155,6 +155,8 @@ class TranslationMemory:
 
     TABLE_NAME = "translations"
     EMBEDDING_DIM = 384  # all-MiniLM-L6-v2 output dimension
+    OPTIMIZE_EVERY_WRITES = 10
+    _writes_since_optimize: Dict[str, int] = {}
 
     def __init__(
         self,
@@ -234,8 +236,9 @@ class TranslationMemory:
             return 0
 
         from utils.text_normalize import sanitize_translation_text
-        # Filter out empty pairs and sanitize target translations
-        pairs = []
+        # Filter out empty pairs, sanitize target translations, and deduplicate by source hash
+        # within the batch so frame-by-frame ASS signs/karaoke don't explode LanceDB size.
+        dedup_pairs: Dict[str, Tuple[str, str]] = {}
         for src, tgt in zip(source_lines, target_lines):
             s_clean = (src or "").strip()
             t_clean = sanitize_translation_text(
@@ -244,7 +247,8 @@ class TranslationMemory:
                 target_lang_code=self._lang_code
             )
             if s_clean and t_clean:
-                pairs.append((s_clean, t_clean))
+                dedup_pairs[_text_hash(s_clean)] = (s_clean, t_clean)
+        pairs = list(dedup_pairs.values())
         if not pairs:
             return 0
 
@@ -315,6 +319,15 @@ class TranslationMemory:
             f"TM [{self._project}]: added {len(records)} records "
             f"(episode={episode_name}, user_edited={is_user_edited})"
         )
+
+        # Periodically compact LanceDB fragments and prune old versions to prevent unbounded disk bloat.
+        key = str(self._db_path)
+        writes = self._writes_since_optimize.get(key, 0) + 1
+        if writes >= self.OPTIMIZE_EVERY_WRITES:
+            self._writes_since_optimize[key] = 0
+            self.optimize(older_than_days=0)
+        else:
+            self._writes_since_optimize[key] = writes
 
         # Propagate user edits to global shared TM
         if self._project != "global_shared" and is_user_edited:
@@ -583,6 +596,26 @@ class TranslationMemory:
                 "project": self._project,
                 "error": str(e),
             }
+
+    def optimize(self, *, older_than_days: int = 0) -> bool:
+        """Compact LanceDB data fragments and prune old version snapshots."""
+        table = self._get_table()
+        if table is None:
+            return False
+        try:
+            older_than = timedelta(days=max(0, int(older_than_days)))
+            if hasattr(table, "optimize"):
+                table.optimize(cleanup_older_than=older_than, delete_unverified=True)
+            else:
+                if hasattr(table, "compact_files"):
+                    table.compact_files()
+                if hasattr(table, "cleanup_old_versions"):
+                    table.cleanup_old_versions(older_than=older_than, delete_unverified=True)
+            logger.info(f"TM [{self._project}]: compacted fragments and pruned old LanceDB versions")
+            return True
+        except Exception as e:
+            logger.warning(f"TM [{self._project}]: LanceDB optimize skipped ({e})")
+            return False
 
     def clear(self):
         """Delete all records (useful for testing or reset)."""
