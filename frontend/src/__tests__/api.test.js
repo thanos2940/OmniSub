@@ -65,4 +65,21 @@ describe('api', () => {
         expect(body).toBeNull();
         expect(config).toEqual({ params: { model: 'm1' }, timeout: 60000 });
     });
+
+    it('setCredentials omits current_password when not provided and includes it when provided', async () => {
+        await api.setCredentials('admin', 'new-secret-123');
+        expect(axios.post.mock.calls[0][1]).toEqual({
+            username: 'admin',
+            password: 'new-secret-123',
+            regenerate_api_key: false,
+        });
+
+        await api.setCredentials('admin', 'new-secret-123', true, 'old-secret');
+        expect(axios.post.mock.calls[1][1]).toEqual({
+            username: 'admin',
+            password: 'new-secret-123',
+            regenerate_api_key: true,
+            current_password: 'old-secret',
+        });
+    });
 });

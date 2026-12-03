@@ -18,7 +18,7 @@
                  CLIs keep their sign-in), a supervisor (tray_app.py --headless) restarts the server after a crash or an update; console output goes to
                  logs\service_console.log. Needs an elevated PowerShell and your Windows password.
   -Mode Tray     starts at logon with a tray icon. -Mode Headless starts at logon without one.
-  -OpenFirewall  allows inbound TCP <Port> on Private networks (MorpiceHub and other LAN devices).
+  -OpenFirewall  allows inbound TCP <Port> on Private networks (external apps and other LAN devices).
   -KeepAwake     sets the active power plan to never sleep or hibernate on AC power.
   Both change system settings and need an elevated PowerShell.
 #>
@@ -322,7 +322,7 @@ Next steps
   4. Queue page -> Agent runner -> Keep watching.
   5. Keep the machine awake while plugged in: re-run with -KeepAwake, or
      powercfg /change standby-timeout-ac 0  (and hibernate-timeout-ac 0).
-  6. Windows Firewall: only if other devices (MorpiceHub) must reach the UI, re-run with -OpenFirewall.
+  6. Windows Firewall: only if other devices or external apps must reach the UI, re-run with -OpenFirewall.
 Logs: $logDir\omnisub.log   (rotating, 10 MB x 5)
 Update later: deploy\windows\update.cmd (or Settings > System > Updates in the app)
 "@
