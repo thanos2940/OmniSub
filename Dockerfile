@@ -17,11 +17,16 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends ffmpeg gosu tini \
     && rm -rf /var/lib/apt/lists/*
 
-# Best-effort install of alass-cli on amd64 (no official arm64 binary; skip gracefully on arm64 or network failure).
+# alass-cli (re-times an external subtitle to the video) on amd64: there is no official arm64 build. Pinned to its
+# SHA-256: a download that does not match fails the build; no network just leaves it out (the feature reports itself
+# unavailable).
+ARG ALASS_URL=https://github.com/kaegi/alass/releases/download/v2.0.0/alass-linux64
+ARG ALASS_SHA256=7bd0b9ae7e035d3ba940eacffb21243614df36231d47f21f0b4ce42001ab7fcd
 RUN if [ "$(uname -m)" = "x86_64" ]; then \
-        python3 -c "import urllib.request; urllib.request.urlretrieve('https://github.com/kaegi/alass/releases/download/v2.0.0/alass-linux64', '/usr/local/bin/alass-cli')" \
-        && chmod +x /usr/local/bin/alass-cli \
-        || rm -f /usr/local/bin/alass-cli; \
+        if python3 -c "import urllib.request,sys; urllib.request.urlretrieve(sys.argv[1], '/tmp/alass')" "$ALASS_URL"; then \
+            echo "$ALASS_SHA256  /tmp/alass" | sha256sum -c - \
+            && install -m 0755 /tmp/alass /usr/local/bin/alass-cli && rm -f /tmp/alass; \
+        else echo "alass-cli could not be downloaded; timing sync stays unavailable"; fi; \
     fi
 
 WORKDIR /app

@@ -3,7 +3,8 @@ uvicorn>=0.30.0
 python-multipart>=0.0.6
 python-dotenv>=1.0.0
 pydantic>=2.10.0
-google-adk>=1.10.0
+# 2.x changes the agent API: stay on 1.x until the code is ported
+google-adk>=1.19.0,<2
 google-genai>=0.1.1
 # imported directly (utils/api_call_wrapper.py); newer google-adk no longer installs it
 google-api-core>=2.20.0
@@ -18,3 +19,9 @@ tokenizers>=0.20.0
 huggingface_hub>=0.25.0
 httpx>=0.25.0
 pysubs2>=1.7.0
+# Sign fitting measures text with real fonts (utils/ass_sign_fit.py)
+pillow>=12.0.0
+# Windows only: the tray supervisor and DirectML acceleration of the embedder
+pystray>=0.19.5 ; sys_platform == "win32"
+pywin32>=306 ; sys_platform == "win32"
+onnxruntime-directml>=1.20.0 ; sys_platform == "win32"

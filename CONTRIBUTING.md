@@ -10,7 +10,7 @@ Python 3.11+ and Node.js 20+.
 ```bash
 python -m venv .venv
 source .venv/bin/activate                         # Windows: .venv\Scripts\activate
-pip install -r backend/requirements.lock.txt      # the exact versions the app is tested with
+pip install -r backend/requirements.lock.txt -r backend/requirements-dev.txt   # tested versions + test tools
 cd backend && python run_server.py --port 2945    # http://localhost:2945 (API, and the UI once it is built)
 ```
 
