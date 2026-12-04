@@ -2,6 +2,23 @@
 
 ## 1.1.0 — 2026-12-04
 
+**Launch hardening**
+- The first login of a fresh install can only be created from the server itself or the local network (not through a
+  reverse proxy or from the internet), so a new install cannot be claimed by someone else.
+  `OMNISUB_ALLOW_REMOTE_SETUP=1` allows it once, for a VPS.
+- The web app is served with a strict Content-Security-Policy and refuses to be framed by other sites; every answer
+  carries `nosniff` and a same-origin referrer policy. The live event feed opens with a one-time ticket, so the API
+  key never appears in a URL or a reverse-proxy log. HEAD requests work (uptime monitors).
+- Settings › Security warns that in Docker Desktop and rootless Docker every visitor can look local.
+- All dependencies refreshed to current, patched versions; the lock is generated for Windows, Linux and arm64
+  at once, and test tools moved to `requirements-dev.txt`. The Docker image no longer pulls PyTorch's CUDA build
+  (an unused package still required it), and the bundled `alass-cli` download is checked against its SHA-256.
+- The updater no longer offers an older release to a copy that runs ahead of it (a checkout of main).
+- Plex, Jellyfin and Emby refreshes handle Windows-style paths the same on every system (a library moved from
+  Windows to Docker).
+- The setup wizard offers the browser's language instead of preselecting Greek; select menus keep room for their
+  arrow; the agent CLI option says it is not in the Docker image; Omnisub has an app icon.
+
 **Security & Reliability**
 - Hardened Sonarr-style authentication: unauthenticated `/api/auth/status` no longer discloses the configured username; changing credentials via `POST /api/auth/credentials` now requires verifying the current password; `/docs`, `/openapi.json`, and `/redoc` require authentication unless `OMNISUB_DEBUG=1`.
 - Hardened `browse-executable` against proxy-forwarded requests, validated rate-limit bounds, removed hardcoded local tool paths, and gated GitHub Releases and Docker publishes on passing CI tests.
@@ -19,7 +36,7 @@
 **Ecosystem, Performance & Launch**
 - Replaced PyTorch/`sentence-transformers` with a lightweight ONNX Runtime embedder (`all-MiniLM-L6-v2`) and a bounded LRU vector cache, cutting Docker image size and runtime memory significantly.
 - Added **Jellyfin** and **Emby** library refresh support alongside **Plex** (including Docker path mapping support) and best-effort `alass-cli` bundling.
-- Added an Unraid Community Applications template (`deploy/unraid/omnisub.xml`), `.github/FUNDING.yml`, a multilingual Before/After comparison in `README.md`, and clean Gemini-first onboarding.
+- Added an Unraid Community Applications template (`deploy/unraid/omnisub.xml`), `.github/FUNDING.yml`, illustrative before/after examples in `README.md`, and clean Gemini-first onboarding.
 
 ## 1.0.1 — 2026-11-30
 

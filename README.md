@@ -40,7 +40,9 @@ It is tuned first for **Greek** and works for about 70 target languages, includi
 - **Runs unattended.** Live progress and history on the Activity page, backups, update notices, and nothing in
   progress is ever cut off by a cancel or an update.
 
-### Before / After: line-by-line MT vs. Omnisub
+### What context changes (illustrative examples)
+
+These show the kind of mistakes context prevents; they are not benchmark results.
 
 | Language | English source (context) | Line-by-line MT | Omnisub (context + glossary + gender) |
 | --- | --- | --- | --- |
@@ -124,8 +126,10 @@ add the path mappings below.
 
 ## First run
 
-1. **Create your login.** Omnisub always asks for one; the first visit to a new install creates it, so open the web
-   app right after installing.
+1. **Create your login.** Omnisub always asks for one; the first visit to a new install creates it. For safety, that
+   first visit must come from the server itself or your local network (not through a reverse proxy or from the
+   internet), so nobody else can claim a new install. On a VPS with no local network, start it once with
+   `OMNISUB_ALLOW_REMOTE_SETUP=1`, create the login, then remove the variable.
 2. **The setup wizard** asks for the language to translate into, your Gemini API key, and Sonarr/Radarr. Then you
    can try a path the way Sonarr reports it, and add a path mapping when Omnisub cannot reach it.
 3. **Settings › Connections:**
@@ -175,14 +179,15 @@ Your settings and translations stay in `/config`.
 - **From source** (Python 3.11+, Node.js 20+): see [CONTRIBUTING.md](CONTRIBUTING.md).
 
 Both the Windows service and source installs can also translate through an **agent CLI** signed in on the server
-(Antigravity `agy`, Claude Code or the Gemini CLI) instead of the API key, using your own subscription.
+(Antigravity `agy`, Claude Code or the Gemini CLI) instead of the API key, using your own subscription. Check that
+your plan's terms allow this kind of automated use.
 
 ## Media servers, Bazarr, and style rules
 
 - **Plex, Jellyfin, and Emby.** Omnisub writes sidecar subtitles next to your media using standard
   `<video>.<lang>[.flags].<ext>` naming, which Plex, Jellyfin, and Emby all discover automatically. Add your Plex
-  address and token in **Settings › Connections** to trigger an immediate library rescan after each subtitle;
-  Jellyfin and Emby pick up new sidecar files on their library scan or real-time folder monitoring.
+  address and token, or your Jellyfin/Emby address and API key, in **Settings › Connections** and Omnisub asks the
+  server to rescan the folder after each subtitle, so it shows up at once.
 - **Bazarr companion workflow.** You can run Omnisub alongside Bazarr so human-made subtitles always take priority.
   When an episode or movie arrives, Autopilot waits for the configured grace period (5 minutes by default) so Bazarr
   can download an existing subtitle first. If the target subtitle already exists on disk when Omnisub checks, it
@@ -201,14 +206,27 @@ the tokens of your key, and the free tier costs nothing within its daily limits.
 200 lines: one request per part, another for the lines that need fixing, and one more per part for the review
 pass when it is on.
 
+**On Gemini's free tier, Google may use what you send (and its answers) to improve its products**, and people at
+Google may read it; on a billed key it does not. See Google's
+[Gemini API terms](https://ai.google.dev/gemini-api/terms). Subtitle dialogue is usually not personal, but
+choose a billed key if that matters to you.
+
+**What Omnisub connects to.** No telemetry and no accounts. Its outbound connections are only:
+the Gemini API (or your agent CLI) for translations; `api.github.com` to check for a new version; Hugging Face
+once, to download the small model the translation memory uses; and the services you configure yourself
+(Sonarr, Radarr, Plex, Jellyfin, Emby, OpenSubtitles, Discord).
+
 ## Security
 
 - A login is always required. Settings › Security can let devices on your own network in without it; requests
   through a reverse proxy or from the internet always need it.
 - Tools and scripts use the API key from Settings › Security (`X-Api-Key` header); Sonarr/Radarr webhooks carry
   their own token. The API refuses requests that other websites make through your browser.
+- The web app is served with a strict Content-Security-Policy and may not be framed by other sites; the live
+  event feed authenticates with one-time tickets, so the API key never appears in a URL or a proxy log.
 - Put Omnisub behind HTTPS (Caddy, Traefik, nginx) before you open it to the internet, and set the URL base and
-  trusted proxies in Settings › General.
+  trusted proxies in Settings › General. In Docker Desktop or rootless Docker every visitor can look local: leave
+  "Not for local addresses" off there.
 
 Report vulnerabilities privately: see [SECURITY.md](SECURITY.md).
 
@@ -224,11 +242,11 @@ Report vulnerabilities privately: see [SECURITY.md](SECURITY.md).
   sees the same files.
 - **Logs:** System › Logs, or `config/logs/omnisub.log`.
 
-## Support / Sponsor
+## Support
 
-Omnisub is free, open-source software built in spare time. If it saves you hours of searching for subtitles or
-improves your home media library, you can support ongoing development via
-[GitHub Sponsors](https://github.com/sponsors/thanos2940) or by starring the repository.
+Omnisub is free and open source, built and maintained in spare time. If it saves you time or makes your library
+better, you can support it with the **Sponsor** button at the top of this page, or by starring the repository.
+Bug reports and ideas are welcome in [Issues](https://github.com/thanos2940/OmniSub/issues).
 
 ## Contributing
 
