@@ -1,13 +1,13 @@
-fastapi>=0.118.0
+fastapi>=0.165.0
 uvicorn>=0.30.0
 python-multipart>=0.0.6
 python-dotenv>=1.0.0
 pydantic>=2.10.0
 # 2.x changes the agent API: stay on 1.x until the code is ported
-google-adk>=1.19.0,<2
-google-genai>=0.1.1
+google-adk>=2.15.1,<3
+google-genai>=3.6.1
 # imported directly (utils/api_call_wrapper.py); newer google-adk no longer installs it
-google-api-core>=2.20.0
+google-api-core>=2.44.0
 aiosqlite>=0.19.0
 # ADK session store uses SQLAlchemy asyncio; SQLAlchemy 2.1 no longer installs greenlet itself
 greenlet>=3.0
