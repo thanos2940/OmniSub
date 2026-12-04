@@ -54,6 +54,7 @@ function App() {
     const [authChecked, setAuthChecked] = useState(false);
     const [needsLogin, setNeedsLogin] = useState(false);
     const [noLoginYet, setNoLoginYet] = useState(false);   // a fresh install: the first login is created first
+    const [setupAllowed, setSetupAllowed] = useState(true); // ... from the local network only
 
     // First-run setup wizard (docs/PLAN_onboarding_wizard.md) — checked once
     // auth is resolved (it's a protected /api/ endpoint once auth is enabled).
@@ -78,6 +79,7 @@ function App() {
             // Login is always required (older servers answer without credentials_set: treat them as before).
             const created = res.data.credentials_set ?? true;
             setNoLoginYet(!created);
+            setSetupAllowed(res.data.setup_allowed ?? true);
             setNeedsLogin(!created || (!!res.data.auth_enabled && !res.data.authenticated));
         } catch (error) {
             console.error('Failed to check auth status:', error);
@@ -116,7 +118,7 @@ function App() {
     if (needsLogin) {
         return (
             <ErrorBoundary title="Authentication Error">
-                <LoginPage create={noLoginYet} onLoggedIn={() => { setNoLoginYet(false); setNeedsLogin(false); }} />
+                <LoginPage create={noLoginYet} setupAllowed={setupAllowed} onLoggedIn={() => { setNoLoginYet(false); setNeedsLogin(false); }} />
             </ErrorBoundary>
         );
     }

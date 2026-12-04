@@ -114,7 +114,7 @@ async def apply_update_now(payload: Optional[ApplyUpdateRequest] = None):
             "pending_update": answer["pending_update"],
         })
     if not result.get("success") and result.get("status") in ("local_changes", "local_commits", "wrong_branch",
-                                                               "already_updating", "docker", "not_git"):
+                                                               "already_updating", "docker", "not_git", "up_to_date"):
         raise HTTPException(status_code=409, detail=result.get("message"))
     if not result.get("success"):
         raise HTTPException(

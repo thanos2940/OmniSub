@@ -1,5 +1,5 @@
 import { createContext, useContext, useState, useEffect, useRef, useCallback, useMemo } from 'react';
-import { api, AUTH_STORAGE_KEY } from '../api';
+import { api } from '../api';
 import { usePoll } from '../hooks/usePoll';
 
 // Live work on the server, as one snapshot (docs/REVIEW_activity_runner_polling_2026-10-26.md, Step 2).
@@ -491,7 +491,12 @@ export const JobProvider = ({ children }) => {
             }
         };
 
-        const connectWs = () => {
+        const connectWs = async () => {
+            if (isUnmounted) return;
+            // A one-time ticket from an authenticated call, so the API key itself never travels in a URL (a
+            // reverse proxy would log it). Without one (no login needed on this network) the socket opens bare.
+            let ticket = '';
+            try { ticket = (await api.getWsTicket()).data?.ticket || ''; } catch { /* polling covers it */ }
             if (isUnmounted) return;
             try {
                 const apiBase = import.meta.env.VITE_API_URL ?? (import.meta.env.DEV ? 'http://localhost:2945' : '');
@@ -500,12 +505,7 @@ export const JobProvider = ({ children }) => {
                 const host = base.replace(/^https?:\/\//, '');
                 // Behind a reverse-proxy path the socket lives under it too (window.__OMNISUB_BASE__).
                 const wsUrl = `${proto}//${host}${apiBase ? '' : (window.__OMNISUB_BASE__ || '')}/api/ws`;
-                // A browser cannot add the X-Api-Key header to a WebSocket: the key goes in the query string.
-                let key = '';
-                try { key = localStorage.getItem(AUTH_STORAGE_KEY) || ''; } catch { /* private mode */ }
-                const wsUrlWithKey = key ? `${wsUrl}?apikey=${encodeURIComponent(key)}` : wsUrl;
-
-                ws = new WebSocket(wsUrlWithKey);
+                ws = new WebSocket(ticket ? `${wsUrl}?ticket=${encodeURIComponent(ticket)}` : wsUrl);
 
                 ws.onopen = () => {
                     wsConnectedRef.current = true;

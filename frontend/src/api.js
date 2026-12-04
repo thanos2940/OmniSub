@@ -503,6 +503,8 @@ export const api = {
 
     // --- F1: system & activity ---
     getSystemStatus: () => axios.get(`${API_URL}/api/system/status`),
+    // A one-time ticket for the event WebSocket (the API key never goes in its URL).
+    getWsTicket: () => axios.post(`${API_URL}/api/ws-ticket`),
     getSystemLogList: () => axios.get(`${API_URL}/api/system/logs/list`),
     getSystemLog: (name, lines = 500) => axios.get(`${API_URL}/api/system/logs`, { params: { name, lines } }),
     getAutoUpdateConfig: () => axios.get(`${API_URL}/api/system/auto-update`),

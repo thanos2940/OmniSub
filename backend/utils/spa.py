@@ -5,6 +5,8 @@
 client-side routes survive a hard refresh). ``index.html`` gets ``<base href>`` and
 ``window.__OMNISUB_BASE__`` so the app works under a reverse-proxy path (see utils/url_base.py).
 """
+import base64
+import hashlib
 import html
 import json
 import re
@@ -24,6 +26,23 @@ SPA_PAGES = {"project", "settings", "library", "dashboard", "health", "autopilot
              "system", "activity"}
 
 _HEAD = re.compile(r"<head[^>]*>", re.IGNORECASE)
+_INLINE_SCRIPT = re.compile(r"<script>(.*?)</script>", re.IGNORECASE | re.DOTALL)
+
+
+def content_security_policy(index_html: str) -> str:
+    """The page's Content-Security-Policy: scripts only from this server plus the page's own inline scripts by
+    hash (the early theme switch and the URL base), no framing by other sites, no plugins. Styles may be inline
+    (React sets style attributes); images may come from anywhere over HTTPS (posters)."""
+    hashes = " ".join(
+        "'sha256-" + base64.b64encode(hashlib.sha256(body.encode("utf-8")).digest()).decode() + "'"
+        for body in _INLINE_SCRIPT.findall(index_html))
+    return ("default-src 'self'; "
+            f"script-src 'self' {hashes}; ".replace("  ", " ") +
+            "style-src 'self' 'unsafe-inline'; "
+            "img-src 'self' data: blob: https:; "
+            "font-src 'self' data:; "
+            "connect-src 'self' ws: wss:; "
+            "object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'")
 
 
 def inject_base(index_html: str, url_base: str) -> str:
@@ -52,16 +71,19 @@ class SpaIndex:
         self.url_base = safe_url_base(url_base)
         self._mtime: Optional[float] = None
         self._html = ""
+        self._csp = ""
 
     def render(self) -> str:
         mtime = self.path.stat().st_mtime
         if mtime != self._mtime:
             self._html = inject_base(self.path.read_text(encoding="utf-8"), self.url_base)
+            self._csp = content_security_policy(self._html)
             self._mtime = mtime
         return self._html
 
     def response(self) -> HTMLResponse:
-        return HTMLResponse(self.render(), headers={"Cache-Control": "no-cache"})
+        body = self.render()
+        return HTMLResponse(body, headers={"Cache-Control": "no-cache", "Content-Security-Policy": self._csp})
 
 
 def install_spa(app: FastAPI, static_dir: Path, url_base: str = "") -> SpaIndex:

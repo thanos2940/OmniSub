@@ -28,7 +28,8 @@ def _reset_login_failure_tracker():
 
 @pytest.fixture
 def client(mock_config):
-    return TestClient(app)
+    # A browser on this machine: only a local address may create the first login of a fresh install.
+    return TestClient(app, client=("127.0.0.1", 50000))
 
 
 @pytest.fixture
@@ -417,3 +418,43 @@ def test_the_event_feed_needs_the_key(client, auth_configured):
         assert ws.receive_text() == "pong"
     assert client.get("/api/events").status_code == 401
     assert client.get("/api/events", headers={"X-Api-Key": auth_configured}).status_code == 200
+
+
+def test_the_first_login_cannot_be_created_from_the_internet_or_through_a_proxy(mock_config, monkeypatch):
+    """A fresh install that is reachable from the internet before its owner opened it must not be claimable."""
+    monkeypatch.delenv("OMNISUB_ALLOW_REMOTE_SETUP", raising=False)
+    remote = TestClient(app, client=("203.0.113.7", 50000))
+    assert remote.get("/api/auth/status").json()["setup_allowed"] is False
+    resp = remote.post("/api/auth/credentials", json={"username": "me", "password": "a-decent-password"})
+    assert resp.status_code == 403 and "local network" in resp.json()["detail"]
+
+    proxied = TestClient(app, client=("127.0.0.1", 50000))
+    resp = proxied.post("/api/auth/credentials", headers={"X-Forwarded-For": "203.0.113.7"},
+                        json={"username": "me", "password": "a-decent-password"})
+    assert resp.status_code == 403
+    assert storage.load_global_config().get("auth_username") in (None, "")
+
+    monkeypatch.setenv("OMNISUB_ALLOW_REMOTE_SETUP", "1")   # a VPS: allowed once on purpose
+    assert remote.post("/api/auth/credentials", json={"username": "me", "password": "a-decent-password"}).status_code == 200
+
+
+def test_the_first_login_can_be_created_from_the_local_network(mock_config, monkeypatch):
+    monkeypatch.delenv("OMNISUB_ALLOW_REMOTE_SETUP", raising=False)
+    lan = TestClient(app, client=("192.168.1.20", 50000))
+    assert lan.get("/api/auth/status").json()["setup_allowed"] is True
+    assert lan.post("/api/auth/credentials", json={"username": "me", "password": "a-decent-password"}).status_code == 200
+
+
+def test_the_event_socket_takes_a_one_time_ticket_instead_of_the_key_in_its_url(client, auth_configured):
+    """The web app opens the event WebSocket with a ticket from an authenticated call: the API key never goes in
+    a URL (reverse proxies log URLs). A ticket works once."""
+    from starlette.websockets import WebSocketDisconnect
+    key = auth_configured
+    assert client.post("/api/ws-ticket").status_code == 401
+    ticket = client.post("/api/ws-ticket", headers={"X-Api-Key": key}).json()["ticket"]
+    with client.websocket_connect(f"/api/ws?ticket={ticket}") as ws:
+        ws.send_text("ping")
+        assert ws.receive_text() == "pong"
+    with pytest.raises(WebSocketDisconnect):
+        with client.websocket_connect(f"/api/ws?ticket={ticket}") as ws:   # used up
+            ws.receive_text()

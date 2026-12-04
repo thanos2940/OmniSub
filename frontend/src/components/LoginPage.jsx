@@ -7,7 +7,7 @@ const FIELD = 'w-full px-4 py-2.5 rounded-lg border border-gray-300 dark:border-
 
 // Login is always required. `create`: no login exists yet (a fresh install), so this screen makes the first one;
 // nothing else of the server answers until then.
-const LoginPage = ({ onLoggedIn, create = false }) => {
+const LoginPage = ({ onLoggedIn, create = false, setupAllowed = true }) => {
     const [username, setUsername] = useState('');
     const [password, setPassword] = useState('');
     const [confirm, setConfirm] = useState('');
@@ -70,6 +70,15 @@ const LoginPage = ({ onLoggedIn, create = false }) => {
                 </div>
 
                 <form onSubmit={handleSubmit} className="p-6 space-y-4" noValidate>
+                    {create && !setupAllowed && (
+                        <div role="alert" className="rounded-lg border border-amber-200 bg-amber-50 p-3 text-sm text-amber-900 dark:border-amber-900/60 dark:bg-amber-950/40 dark:text-amber-200">
+                            For safety, the first login can only be created from this server or your local network, not
+                            through a reverse proxy or from the internet. Open Omnisub directly at
+                            <code className="mx-1 font-mono text-xs">http://&lt;server address&gt;:2945</code>
+                            on your network, or start it once with
+                            <code className="ml-1 font-mono text-xs">OMNISUB_ALLOW_REMOTE_SETUP=1</code>.
+                        </div>
+                    )}
                     {create && (
                         <p className="text-sm text-gray-600 dark:text-gray-300">
                             Omnisub always asks for a login. Choose the username and password you will sign in with; scripts

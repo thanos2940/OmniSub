@@ -381,6 +381,10 @@ class UpdateService:
                     target_sha = latest_release.get("target_commitish")
                     if target_sha and local_info.get("commit_hash") == target_sha:
                         update_available = False
+                    # A checkout of main is often ahead of the newest release: that release is not an update
+                    # (installing it would go back), only a newer version is.
+                    if not is_newer(latest_tag, __version__):
+                        update_available = False
 
                 if update_available:
                     release_status = "new_release_available"
@@ -1064,6 +1068,11 @@ class UpdateService:
             if not tag_name and channel == CHANNEL_RELEASES:
                 latest_rel = await asyncio.to_thread(self.fetch_latest_github_release)
                 if latest_rel and latest_rel.get("tag_name"):
+                    if not is_newer(latest_rel["tag_name"], __version__):
+                        self._updating = False
+                        return {"success": False, "status": "up_to_date",
+                                "message": f"Omnisub {__version__} is not older than release "
+                                           f"{latest_rel['tag_name']}: there is nothing to install."}
                     tag_name = latest_rel["tag_name"]
 
             if tag_name:

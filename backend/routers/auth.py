@@ -12,7 +12,8 @@ from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel
 
 from utils import storage
-from utils.auth import credentials_set, generate_api_key, hash_password, request_authorized, verify_password
+from utils.auth import (REMOTE_SETUP_REFUSED, credentials_set, first_login_allowed, generate_api_key, hash_password,
+                        request_authorized, verify_password)
 
 router = APIRouter(prefix="/api/auth", tags=["auth"])
 logger = logging.getLogger("omnisub.auth")
@@ -94,6 +95,8 @@ async def auth_status(request: Request):
         "authenticated": authenticated,
         "username": (config.get("auth_username") or "") if authenticated else "",
         "local_bypass": bool(config.get("auth_local_bypass")),
+        # A fresh install: may this browser create the first login? (Not through a proxy or from the internet.)
+        "setup_allowed": (not creds_set) and first_login_allowed(client_host, request.headers),
     }
 
 
@@ -135,6 +138,9 @@ async def set_credentials(body: CredentialsRequest, request: Request):
         raise HTTPException(status_code=422, detail="Username is required.")
 
     config = storage.load_global_config()
+    if not credentials_set(config) and not first_login_allowed(request.client.host if request.client else "",
+                                                               request.headers):
+        raise HTTPException(status_code=403, detail=REMOTE_SETUP_REFUSED)
     if credentials_set(config):
         stored_hash = config.get("auth_password_hash") or ""
         if not body.current_password or not stored_hash or not verify_password(body.current_password, stored_hash):

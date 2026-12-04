@@ -36,6 +36,13 @@ export default function SecuritySettings() {
 
     useEffect(() => { load(); }, [load]);
 
+    // In Docker the server may not see visitors' real addresses (Docker Desktop, rootless Docker): then every
+    // visitor looks local, including ones that come in through a port forward from the internet.
+    const [inDocker, setInDocker] = useState(false);
+    useEffect(() => {
+        api.getSystemStatus().then(res => setInDocker(res.data?.supervisor === 'docker')).catch(() => {});
+    }, []);
+
     const isConfigured = status?.credentials_set !== false;
 
     const submit = async (e) => {
@@ -97,6 +104,13 @@ export default function SecuritySettings() {
                     disabled={bypassBusy || !status}
                     onChange={setLocalBypass}
                 />
+                {inDocker && (
+                    <Notice tone={localBypass ? 'warning' : 'info'} className="mt-3">
+                        Omnisub runs in Docker. Docker Desktop (Windows, macOS) and rootless Docker hide visitors&apos; real
+                        addresses, so every visitor looks local, also one coming from the internet through a port forward.
+                        Leave this off unless the port is only reachable from your own network.
+                    </Notice>
+                )}
             </Card>
 
             <Card title="Login" subtitle={status?.username ? `One administrator account: ${status.username}.` : 'One administrator account.'}

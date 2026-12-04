@@ -195,3 +195,21 @@ async def test_a_copy_without_git_compares_its_version_with_the_newest_release(m
     assert (await s.check_for_updates(force=True))["update_available"] is False
     fake_github(monkeypatch, s, {"releases/latest": {"tag_name": "v1.0.1"}})
     assert (await s.check_for_updates(force=True))["update_available"] is True
+
+
+@pytest.mark.asyncio
+async def test_a_checkout_ahead_of_the_newest_release_is_not_offered_that_release(monkeypatch, tmp_path):
+    """main runs 1.1.0 while the newest release is 1.0.1: installing it would go back, so it is no update."""
+    monkeypatch.delenv("OMNISUB_DOCKER", raising=False)
+    monkeypatch.setattr(us, "__version__", "1.1.0")
+    monkeypatch.setattr(storage, "load_global_config", lambda: {"update_channel": "releases"})
+    s = UpdateService()
+    monkeypatch.setattr(s, "CHECK_CACHE_FILE", tmp_path / "update_check.json")
+    monkeypatch.setattr(s, "is_git_repo", lambda: True)
+    monkeypatch.setattr(s, "get_current_version_info", lambda: {"commit_hash": "a" * 40, "commit_short": "aaaaaaa", "branch": "main"})
+    monkeypatch.setattr(s, "get_installed_release", lambda: {"tag_name": "v1.0.1-17-gaaaaaaa", "commit_sha": "a" * 40})
+    monkeypatch.setattr(s, "fetch_latest_github_release", lambda: {"tag_name": "v1.0.1", "target_commitish": "b" * 40})
+    status = await s.check_for_updates(force=True)
+    assert status["update_available"] is False
+    monkeypatch.setattr(s, "fetch_latest_github_release", lambda: {"tag_name": "v1.2.0", "target_commitish": "b" * 40})
+    assert (await s.check_for_updates(force=True))["update_available"] is True

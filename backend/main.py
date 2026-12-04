@@ -597,6 +597,32 @@ async def health_check():
     }
 
 
+# One-time tickets for the event WebSocket: a browser cannot send the X-Api-Key header there, and a key in the
+# URL would end up in reverse-proxy access logs. The web app asks for a ticket (an authenticated call) and opens
+# the socket with it; a ticket works once, within a minute.
+_WS_TICKETS: Dict[str, float] = {}
+_WS_TICKET_SECONDS = 60
+
+
+@app.post("/api/ws-ticket")
+async def ws_ticket():
+    import secrets
+    import time
+    now = time.monotonic()
+    for t, expires in list(_WS_TICKETS.items()):
+        if expires <= now:
+            _WS_TICKETS.pop(t, None)
+    ticket = secrets.token_urlsafe(24)
+    _WS_TICKETS[ticket] = now + _WS_TICKET_SECONDS
+    return {"ticket": ticket, "expires_in": _WS_TICKET_SECONDS}
+
+
+def _redeem_ws_ticket(ticket: str) -> bool:
+    import time
+    expires = _WS_TICKETS.pop(ticket, None) if ticket else None
+    return expires is not None and expires > time.monotonic()
+
+
 @app.websocket("/api/ws")
 @app.websocket("/ws")
 async def websocket_endpoint(websocket: WebSocket):
@@ -607,8 +633,9 @@ async def websocket_endpoint(websocket: WebSocket):
         await websocket.close(code=1008)
         return
     client_host = websocket.client.host if websocket.client else ""
-    if not auth_utils.request_authorized(storage.load_global_config(), websocket.headers, client_host,
-                                         websocket.query_params.get("apikey", "")):
+    if not (_redeem_ws_ticket(websocket.query_params.get("ticket", ""))
+            or auth_utils.request_authorized(storage.load_global_config(), websocket.headers, client_host,
+                                             websocket.query_params.get("apikey", ""))):
         await websocket.close(code=1008)   # the feed names projects and episodes: login required like the API
         return
     await broadcaster.connect(websocket)
@@ -652,6 +679,32 @@ URL_BASE = safe_url_base(storage.load_global_config().get("url_base"))
 app.state.url_base = URL_BASE
 if _STATIC_DIR.is_dir():
     install_spa(app, _STATIC_DIR, URL_BASE)
+
+_SECURITY_HEADERS = {
+    "X-Content-Type-Options": "nosniff",      # a JSON or text answer is never run as a script
+    "X-Frame-Options": "DENY",                # no other site may show Omnisub in a frame (clickjacking)
+    "Referrer-Policy": "same-origin",         # links to other sites do not carry Omnisub's address
+}
+
+
+@app.middleware("http")
+async def security_headers_and_head(request: Request, call_next):
+    """Security headers on every answer (the page itself also gets a Content-Security-Policy, utils/spa.py), and
+    HEAD answered like GET without a body: uptime monitors use it."""
+    head = request.method == "HEAD"
+    if head:
+        request.scope["method"] = "GET"
+    response = await call_next(request)
+    for name, value in _SECURITY_HEADERS.items():
+        response.headers.setdefault(name, value)
+    if head:
+        async for _ in response.body_iterator:   # drain: the GET's body is not sent
+            pass
+        from starlette.responses import Response
+        headers = {k: v for k, v in response.headers.items() if k.lower() != "content-length"}
+        return Response(status_code=response.status_code, headers=headers)
+    return response
+
 
 # Added last = outermost: the prefix is gone before the API-key gate and the routers see the path.
 app.add_middleware(UrlBaseMiddleware, url_base=URL_BASE)

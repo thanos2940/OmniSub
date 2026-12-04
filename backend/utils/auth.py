@@ -75,6 +75,22 @@ def is_local_request(client_host: str, headers) -> bool:
     return any(ip in net for net in LOCAL_NETWORKS)
 
 
+def first_login_allowed(client_host: str, headers) -> bool:
+    """Whether this request may create the first login of a fresh install. Only from this machine or the local
+    network (no reverse proxy in between), so an install that is reachable from the internet before its owner
+    opened it cannot be claimed by someone else. ``OMNISUB_ALLOW_REMOTE_SETUP=1`` lifts it (a VPS with no local
+    network: set it, create the login, remove it)."""
+    if (os.environ.get("OMNISUB_ALLOW_REMOTE_SETUP") or "").strip().lower() in ("1", "true", "yes"):
+        return True
+    return is_local_request(client_host, headers)
+
+
+REMOTE_SETUP_REFUSED = (
+    "For safety, the first login can only be created from this server or your local network, not through a "
+    "reverse proxy or from the internet. Open Omnisub directly at http://<server address>:2945 on your network, "
+    "or start it once with OMNISUB_ALLOW_REMOTE_SETUP=1.")
+
+
 def request_authorized(config: dict, headers, client_host: str, query_key: str = "") -> bool:
     """Whether a request may use the API: the right ``X-Api-Key`` (or ``apikey`` query parameter, for the event
     WebSocket a browser cannot add headers to), or a local address while "not for local addresses" is on."""
