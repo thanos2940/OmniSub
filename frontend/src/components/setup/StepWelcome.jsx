@@ -15,7 +15,10 @@ const StepWelcome = ({ onNext }) => {
         api.getSettings()
             .then(res => {
                 const saved = (res.data?.default_target_language || '').trim();
-                if (alive) setLanguage(prev => prev || (saved && saved !== 'English' ? saved : (browserTargetLanguage() || '')));
+                // A fresh install only has the built-in default (Greek): offer the browser's language, or ask.
+                const fresh = !res.data?.setup_completed;
+                const guess = fresh ? (browserTargetLanguage() || '') : (saved || browserTargetLanguage());
+                if (alive) setLanguage(prev => prev || (guess && guess !== 'English' ? guess : ''));
             })
             .catch(() => { if (alive) setLanguage(prev => prev || browserTargetLanguage() || ''); });
         return () => { alive = false; };

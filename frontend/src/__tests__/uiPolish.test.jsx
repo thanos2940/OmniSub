@@ -8,6 +8,7 @@ vi.mock('../context/ToastContext', () => ({ useToast: () => toast }));
 vi.mock('../api', () => ({
     AUTH_STORAGE_KEY: 'omnisub_api_key',
     api: {
+        getSystemStatus: vi.fn(() => Promise.resolve({ data: { supervisor: 'none' } })),
         getAuthStatus: vi.fn(() => Promise.resolve({ data: { credentials_set: true, username: 'admin', local_bypass: false } })),
         setCredentials: vi.fn(() => Promise.resolve({ data: { status: 'success', api_key: 'k1' } })),
         setLocalBypass: vi.fn(() => Promise.resolve({ data: {} })),

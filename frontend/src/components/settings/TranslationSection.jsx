@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { Bot, Send, Sparkles } from 'lucide-react';
 import { api } from '../../api';
@@ -334,6 +334,12 @@ const CHOICES = [
 function EngineChoice({ settings, onChange, savedEngine, runner }) {
     const engine = settings.translation_engine || 'model';
     const agyFound = runner.info?.engines ? !!runner.info.engines.antigravity : undefined;
+    // The Docker image has no agent CLI: there the option cannot work, so it is shown as such and cannot be picked.
+    const [inDocker, setInDocker] = useState(false);
+    useEffect(() => {
+        api.getSystemStatus().then(res => setInDocker(res.data?.supervisor === 'docker')).catch(() => {});
+    }, []);
+    const unavailable = (id) => id === 'agent' && inDocker && agyFound === false && engine !== 'agent';
     return (
         <Card title="Translate with" subtitle="Applies to every Translate button, the Autopilot, and context, glossary and single-line requests.">
             <div className="space-y-3">
@@ -349,18 +355,22 @@ function EngineChoice({ settings, onChange, savedEngine, runner }) {
                                 aria-checked={selected}
                                 aria-label={o.title}
                                 aria-describedby={`engine-${o.id}-desc`}
+                                disabled={unavailable(o.id)}
                                 onClick={() => onChange('translation_engine', o.id)}
                                 className={cx(
                                     'rounded-lg border p-3 text-left transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500',
                                     selected
                                         ? 'border-indigo-500 bg-indigo-50/60 dark:border-indigo-400 dark:bg-indigo-950/30'
                                         : 'border-gray-200 hover:bg-gray-50 dark:border-gray-700 dark:hover:bg-gray-800',
+                                    unavailable(o.id) && 'cursor-not-allowed opacity-60 hover:bg-transparent',
                                 )}
                             >
                                 <span className="flex flex-wrap items-center gap-2 text-sm font-semibold text-gray-900 dark:text-white">
                                     <Icon size={16} />{o.title}
                                     {o.badge && <StatusChip tone="info">{o.badge}</StatusChip>}
-                                    {o.id === 'agent' && agyFound === false && <StatusChip tone="warning">agy not found</StatusChip>}
+                                    {o.id === 'agent' && agyFound === false && (
+                                        <StatusChip tone={inDocker ? 'neutral' : 'warning'}>{inDocker ? 'Not in the Docker image' : 'agy not found'}</StatusChip>
+                                    )}
                                 </span>
                                 <span id={`engine-${o.id}-desc`} className="mt-1 block text-xs text-gray-500 dark:text-gray-400">{o.body}</span>
                             </button>

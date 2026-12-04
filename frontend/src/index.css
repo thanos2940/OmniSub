@@ -63,3 +63,8 @@ dialog::backdrop {
     @apply bg-gray-300 dark:bg-gray-600;
   }
 }
+/* Room for the select's arrow: more specific than the px-3 of the shared INPUT class, which otherwise puts the text
+   under the arrow ("Any priority" on the Library page). */
+select:not([multiple]) {
+  padding-right: 2rem;
+}

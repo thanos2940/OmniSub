@@ -7,6 +7,7 @@ vi.mock('../context/ToastContext', () => ({ useToast: () => toast }));
 
 vi.mock('../api', () => ({
     api: {
+        getSystemStatus: vi.fn(() => Promise.resolve({ data: { supervisor: 'none' } })),
         getProjects: vi.fn(() => Promise.resolve({ data: [] })),
         getSettings: vi.fn(() => Promise.resolve({
             data: {
