@@ -126,6 +126,7 @@ def test_unc_to_local_resolution_candidate_exists(monkeypatch):
     assert resolved == r"D:\Media\test.mkv"
 
 
+@pytest.mark.windows_only   # os.path.dirname of a Windows path
 def test_unc_target_is_not_sent_to_an_unrelated_local_drive(monkeypatch):
     r"""A subtitle not written yet on \\server\e\... stays on the share when this PC merely has an E: drive."""
     resolver = path_resolver.PathResolver([])

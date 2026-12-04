@@ -4,12 +4,11 @@ Nothing here raises to callers; failures are logged and reported as ``False`` / 
 """
 
 import logging
-from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 import httpx
 
-from services.autopilot.plex import _FILE_SUFFIXES, _norm, apply_local_to_remote
+from services.autopilot.plex import _norm, apply_local_to_remote, media_folder
 
 logger = logging.getLogger(__name__)
 
@@ -71,9 +70,7 @@ class MediaServerClient:
             return None
 
     def _map_folder(self, path) -> str:
-        p = Path(str(path))
-        is_file = p.suffix.lower() in _FILE_SUFFIXES and not p.is_dir()
-        folder = str(p.parent if is_file else p)
+        folder = media_folder(path)
         if self.path_mappings:
             mapped = apply_local_to_remote(folder, self.path_mappings)
             if mapped:

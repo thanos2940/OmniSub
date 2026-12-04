@@ -5,7 +5,8 @@ Nothing here raises to callers; failures are logged and reported as ``False`` / 
 
 import logging
 import os
-from pathlib import Path
+import re
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any, Dict, List, Optional, Tuple
 
 import httpx
@@ -15,6 +16,24 @@ logger = logging.getLogger(__name__)
 
 _FILE_SUFFIXES = {".mkv", ".mp4", ".m4v", ".avi", ".mov", ".wmv", ".ts", ".m2ts", ".webm",
                   ".srt", ".ass", ".ssa", ".sub", ".vtt"}
+
+
+_WINDOWS_STYLE = re.compile(r"^(?:[A-Za-z]:[\\/]|\\\\|//)|\\")
+
+
+def pure_path(path_str: str):
+    """The path in the rules of how it is written, whatever system Omnisub runs on: ``D:\\Media`` and
+    ``\\\\server\\share`` are Windows paths (also in a Linux container), ``/media/tv`` is a POSIX path."""
+    s = str(path_str)
+    return PureWindowsPath(s) if _WINDOWS_STYLE.search(s) else PurePosixPath(s)
+
+
+def media_folder(path) -> str:
+    """The folder a media server should rescan for ``path``: its parent when it names a file."""
+    s = str(path)
+    p = pure_path(s)
+    is_file = p.suffix.lower() in _FILE_SUFFIXES and not os.path.isdir(s)
+    return str(p.parent if is_file else p)
 
 
 def _norm(p: str) -> str:
@@ -132,9 +151,7 @@ class PlexClient:
     def refresh_path(self, path) -> bool:
         """Ask Plex to scan the folder of ``path`` (a file path or a folder)."""
         try:
-            p = Path(str(path))
-            is_file = p.suffix.lower() in _FILE_SUFFIXES and not p.is_dir()
-            folder = str(p.parent if is_file else p)
+            folder = media_folder(path)
             self.last_error = None
             sections = self.sections()
             if not sections and self.last_error:
@@ -165,9 +182,7 @@ class PlexClient:
         try:
             folders: Dict[str, str] = {}
             for path in paths:
-                p = Path(str(path))
-                is_file = p.suffix.lower() in _FILE_SUFFIXES and not p.is_dir()
-                folder = str(p.parent if is_file else p)
+                folder = media_folder(path)
                 folders[_norm(folder)] = folder
             if not folders:
                 return True
@@ -226,7 +241,7 @@ def _section_of(sections: List[dict], norm_folder: str) -> Optional[dict]:
     return best
 
 
-def _common_parent(folders: List[Path]) -> Optional[Path]:
+def _common_parent(folders: List) -> Optional[Any]:
     """The deepest folder containing all of ``folders`` (original spelling of the first), or None."""
     first = folders[0].parts
     depth = len(first)
@@ -237,7 +252,7 @@ def _common_parent(folders: List[Path]) -> Optional[Path]:
             if os.path.normcase(first[i]) != os.path.normcase(parts[i]):
                 depth = i
                 break
-    return Path(*first[:depth]) if depth else None
+    return type(folders[0])(*first[:depth]) if depth else None
 
 
 def _common_parent_str(folders: List[str]) -> Optional[str]:
@@ -257,7 +272,7 @@ def _common_parent_str(folders: List[str]) -> Optional[str]:
         if depth <= 1:
             return "/" if first and first[0] == "" else None
         return "/".join(first[:depth])
-    parent = _common_parent([Path(f) for f in folders])
+    parent = _common_parent([pure_path(f) for f in folders])
     return str(parent) if parent is not None else None
 
 

@@ -563,7 +563,8 @@ async def test_an_update_requested_while_the_runner_translates_goes_in_between_e
     runner.start({"lanes": 1, "watch": True})
     try:
         end = time.monotonic() + 30
-        while not runner.work_in_hand() and time.monotonic() < end:
+        # Until the lane has claimed the episode it is only "being picked up" (no name yet): wait for the name.
+        while not any("Runner Show S01E01" in b for b in svc.busy_reasons()) and time.monotonic() < end:
             await asyncio.sleep(0.05)
         answer = svc.request_update_when_idle("Install button", hold_now=True, automatic=False)
         assert answer["status"] == "deferred" and "Runner Show S01E01 (agy runner)" in answer["busy"]

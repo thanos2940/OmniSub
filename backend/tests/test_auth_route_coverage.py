@@ -52,7 +52,20 @@ def client():
 
 
 def _http_routes():
-    return [r for r in app.routes if isinstance(r, APIRoute)]
+    """Every HTTP route of the app. Newer FastAPI keeps included routers nested (their routes are not in
+    ``app.routes`` itself), so walk into them."""
+    found = []
+
+    def walk(routes):
+        for r in routes:
+            nested = getattr(r, "effective_candidates", None)
+            if callable(nested):
+                walk(nested())
+            elif isinstance(r, APIRoute) or type(r).__name__ == "_EffectiveRouteContext":
+                found.append(r)
+
+    walk(app.routes)
+    return found
 
 
 def test_every_route_is_gated_or_explicitly_public():

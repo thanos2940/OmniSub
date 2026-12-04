@@ -157,14 +157,16 @@ def test_ass_sign_fit_partitions_runs_and_scales_proportionally():
     text = "Supercalifragilisticexpialidocious"
     ev1 = pysubs2.SSAEvent(start=0, end=100, text=f"{{\\pos(320,100)\\fs40}}{text}")
     ev2 = pysubs2.SSAEvent(start=100, end=200, text=f"{{\\pos(320,100)\\fs120}}{text}")
-    # Separated by > 150ms -> separate run
-    ev3 = pysubs2.SSAEvent(start=1000, end=1200, text=f"{{\\pos(320,100)\\fs40}}{text}")
+    # Separated by > 150ms -> separate run; short enough to fit whatever font measures it (Arial on Windows,
+    # DejaVu in the Docker image)
+    short = "Super"
+    ev3 = pysubs2.SSAEvent(start=1000, end=1200, text=f"{{\\pos(320,100)\\fs40}}{short}")
     subs.events = [ev1, ev2, ev3]
 
     raw_items = [
         (ev1, "{\\pos(320,100)\\fs40}", text, "", 0, 100),
         (ev2, "{\\pos(320,100)\\fs120}", text, "", 100, 200),
-        (ev3, "{\\pos(320,100)\\fs40}", text, "", 1000, 1200),
+        (ev3, "{\\pos(320,100)\\fs40}", short, "", 1000, 1200),
     ]
     changed = fit_sign_events(subs, raw_items)
     assert changed == 2
