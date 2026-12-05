@@ -37,6 +37,10 @@ It is tuned first for **Greek** and works for about 70 target languages, includi
   balanced and checked for reading speed.
 - **Lets you check the work.** A side-by-side editor, a review queue for the lines the checks flagged, and
   editors for each show's glossary, guide and characters.
+- **Translates what you watch first.** When someone presses play in Plex, Jellyfin or Emby (or Tautulli), the
+  episode and the next ones jump to the front of the queue, so the quota goes where it matters.
+- **Tells you what happened.** Discord, or any webhook of your own: JSON for Gotify, Home Assistant and n8n, plain
+  text for ntfy.
 - **Runs unattended.** Live progress and history on the Activity page, backups, update notices, and nothing in
   progress is ever cut off by a cancel or an update.
 
@@ -229,6 +233,16 @@ once, to download the small model the translation memory uses; and the services 
   "Not for local addresses" off there.
 
 Report vulnerabilities privately: see [SECURITY.md](SECURITY.md).
+
+## Settings
+
+Every setting, its default and what it does, plus every environment variable and the setup of the playback
+webhooks: **[docs/settings.md](docs/settings.md)**. A few worth knowing:
+
+- An empty `.omnisub-skip` file in a show's, season's or movie's folder keeps everything automatic away from it,
+  like the `omnisub-skip` Sonarr/Radarr tag.
+- **Settings › Subtitles › Language code in file names** picks `Show.S01E01.el.srt`, `.gre.srt` or `.ell.srt`.
+- Shows whose original language is already your target language are skipped (Settings › Automation).
 
 ## Troubleshooting
 

@@ -1,5 +1,21 @@
 # Changelog
 
+## 1.2.0 — 2026-12-05
+
+- **Translate what people start watching.** Plex (Plex Pass), Tautulli, Jellyfin (Webhook plugin) and Emby can
+  report playback; the episode being watched and the next ones (0–3, across seasons) go to the front of the queue,
+  a playing movie too. Off by default: Settings › Automation › When someone starts watching. Setup for each server
+  in docs/settings.md.
+- **Notifications to a webhook of your own** besides Discord: JSON (Gotify, Home Assistant, n8n) or plain text
+  (ntfy), with a test button.
+- **`.omnisub-skip` marker file** in a show's, season's or movie's folder: the Autopilot, playback and "Translate
+  all missing" leave it alone; the show page says so.
+- **Language code in file names:** `.el`, `.gre` or `.ell` (Settings › Subtitles). Every style is recognised, so
+  changing it never re-translates.
+- **docs/settings.md:** every setting, its default and meaning, the environment variables and the playback webhook
+  setups; a test keeps it complete.
+- Shows now store their TVDB/TMDB/IMDb ids from Sonarr and Radarr (for matching playback events).
+
 ## 1.1.0 — 2026-12-04
 
 **Launch hardening**
