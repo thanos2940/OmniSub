@@ -12,7 +12,15 @@ class DiscordNotifier:
         self.webhook_url = webhook_url
 
     async def notify(self, event: str, details: Dict):
-        """Send a Discord embed for a translation event."""
+        """Send a Discord embed for a translation event, and the same event to the notification webhook
+        (services/notify_webhook.py) when one is set."""
+        try:
+            from services import notify_webhook
+            await notify_webhook.send(event, f"Omnisub — {event.replace('_', ' ').title()}",
+                                      str(details.get("message", "")),
+                                      {k: v for k, v in details.items() if k != "message"})
+        except Exception as e:
+            logger.warning(f"Notification webhook skipped: {e}")
         if not self.webhook_url:
             return
 

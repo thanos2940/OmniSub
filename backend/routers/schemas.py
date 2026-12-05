@@ -286,6 +286,33 @@ class SettingsRequest(BaseModel):
     url_base: Optional[str] = ""
     # Addresses whose X-Forwarded-For/-Proto headers are trusted (comma separated; "*" = any). Takes effect after a restart.
     trusted_proxies: Optional[str] = "127.0.0.1"
+    # --- Playback started (Plex, Tautulli, Jellyfin, Emby webhooks; services/playback.py) ---
+    playback_queue_enabled: Optional[bool] = False
+    playback_queue_ahead: Optional[int] = 1        # episodes after the one being watched (0-3)
+    # --- Notifications besides Discord ---
+    notify_webhook_url: Optional[str] = ""         # a secret like the Discord URL
+    notify_webhook_format: Optional[str] = "json"  # "json" (Gotify, Home Assistant, n8n) or "text" (ntfy)
+    # --- Language code in subtitle file names: "iso639_1" (.el), "iso639_2b" (.gre) or "iso639_2t" (.ell) ---
+    subtitle_lang_style: Optional[str] = "iso639_1"
+
+    @field_validator("playback_queue_ahead")
+    @classmethod
+    def _check_ahead(cls, value):
+        return None if value is None else max(0, min(3, int(value)))
+
+    @field_validator("notify_webhook_format")
+    @classmethod
+    def _check_notify_format(cls, value):
+        if value is not None and value not in ("json", "text"):
+            raise ValueError("notify_webhook_format must be 'json' or 'text'")
+        return value
+
+    @field_validator("subtitle_lang_style")
+    @classmethod
+    def _check_lang_style(cls, value):
+        if value is not None and value not in ("iso639_1", "iso639_2b", "iso639_2t"):
+            raise ValueError("subtitle_lang_style must be iso639_1, iso639_2b or iso639_2t")
+        return value
 
     @field_validator("url_base")
     @classmethod

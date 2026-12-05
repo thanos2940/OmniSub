@@ -269,6 +269,7 @@ SECRET_KEYS = (
     "radarr_api_key",
     "webhook_secret",
     "discord_webhook_url",
+    "notify_webhook_url",
     "opensubtitles_api_key",
     "api_key",
     "github_webhook_secret",
@@ -446,3 +447,28 @@ async def list_all_models():
         "gemini": gemini_models,
         "models": gemini_models,
     }
+
+
+class NotificationTestRequest(BaseModel):
+    url: Optional[str] = None      # a URL typed but not saved yet; the sentinel or empty = the stored one
+    format: Optional[str] = None
+
+
+@router.post("/api/settings/test-notification")
+async def test_notification(request: Optional[NotificationTestRequest] = None):
+    """Send a sample event to the notification webhook (services/notify_webhook.py)."""
+    from services import notify_webhook
+    config = storage.load_global_config()
+    url = (request.url if request and request.url and request.url != SECRET_SENTINEL else
+           config.get("notify_webhook_url")) or ""
+    fmt = (request.format if request and request.format in ("json", "text") else
+           config.get("notify_webhook_format")) or "json"
+    if not str(url).strip():
+        raise HTTPException(status_code=400, detail="Enter a webhook URL first.")
+    ok = await asyncio.to_thread(
+        notify_webhook.send_sync, "test", "Omnisub test notification",
+        "If you can read this, Omnisub's notifications reach you.", {"show": "Example Show", "episode": "S01E01"},
+        config, str(url).strip(), fmt)
+    if not ok:
+        raise HTTPException(status_code=502, detail="The webhook did not accept the notification. Check the URL and the log.")
+    return {"status": "sent"}

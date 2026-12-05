@@ -72,8 +72,10 @@ class AutopilotNotifier:
               fields: Optional[Dict] = None) -> bool:
         """Send once the rate limit for (event, key) allows."""
         try:
-            url = (self._config().get("discord_webhook_url") or "").strip()
-            if not url:
+            config = self._config()
+            url = (config.get("discord_webhook_url") or "").strip()
+            hook = (config.get("notify_webhook_url") or "").strip()
+            if not url and not hook:
                 return False
             interval = _INTERVALS.get(event, DEFAULT_INTERVAL)
             now = self._clock()
@@ -83,11 +85,15 @@ class AutopilotNotifier:
                 if last is not None and (interval is None or (now - last).total_seconds() < interval):
                     return False
                 self._last[slot] = now
-            try:
-                ok = bool(self._sender(url, discord_notifier.build_embed(title, message, color, fields)))
-            except Exception as e:
-                logger.warning("Autopilot notification '%s' could not be sent: %s", event, e)
-                ok = False
+            ok = False
+            if url:
+                try:
+                    ok = bool(self._sender(url, discord_notifier.build_embed(title, message, color, fields)))
+                except Exception as e:
+                    logger.warning("Autopilot notification '%s' could not be sent: %s", event, e)
+            if hook:   # the notification webhook gets the same event (services/notify_webhook.py)
+                from services import notify_webhook
+                ok = notify_webhook.send_sync(f"autopilot_{event}", title, message, fields, config=config) or ok
             if not ok:
                 with self._lock:  # let a later attempt retry a failed delivery
                     if self._last.get(slot) == now:
