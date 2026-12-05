@@ -117,6 +117,11 @@ def work_facts(item: Dict) -> Dict:
     overview = " ".join(str(item.get("overview") or "").split())
     if overview:
         facts["arr_overview"] = overview[:1500]
+    # Provider ids: playback webhooks (services/playback.py) match a show or movie by them before the title.
+    for key, field_name in (("tvdb", "tvdbId"), ("tmdb", "tmdbId"), ("imdb", "imdbId")):
+        value = item.get(field_name)
+        if value not in (None, "", 0):
+            facts[f"arr_{key}_id"] = str(value)
     language = item.get("originalLanguage")   # Sonarr v4 / Radarr: {"id": 8, "name": "Japanese"}
     if isinstance(language, dict):
         language = language.get("name")

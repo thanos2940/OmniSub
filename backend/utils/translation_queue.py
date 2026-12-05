@@ -969,12 +969,12 @@ class TranslationQueue:
             conn.commit()
         self._changed("retry_now")
 
-    def prioritize(self, item_id: str) -> None:
-        """Bump priority of a task to high (0)."""
+    def prioritize(self, item_id: str, priority: int = 0) -> None:
+        """Bump priority of a task to high (0, or ``priority``)."""
         with self._conn() as conn:
             conn.execute(
-                "UPDATE translation_queue SET priority = 0 WHERE id = ?",
-                (item_id,)
+                "UPDATE translation_queue SET priority = ? WHERE id = ?",
+                (priority, item_id)
             )
             conn.commit()
         self._changed("prioritize")

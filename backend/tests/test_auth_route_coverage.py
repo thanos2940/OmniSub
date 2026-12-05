@@ -22,6 +22,7 @@ PUBLIC_PATHS = {
     "/api/auth/login",          # exchanges the password for the key
     "/api/webhook/sonarr",      # carries the webhook token
     "/api/webhook/radarr",
+    "/api/webhook/{source}",    # playback started (Plex, Tautulli, Jellyfin, Emby): the webhook token
     "/api/webhooks/github",     # carries GitHub's HMAC signature
     "/api/backup/download/{token}",  # one-time link minted by an authenticated call
     "/{full_path:path}",        # the web app's own files

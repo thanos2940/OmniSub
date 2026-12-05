@@ -8,7 +8,7 @@ from datetime import datetime
 from typing import List, Dict, Optional, Any, Tuple
 from pathlib import Path
 
-from fastapi import APIRouter, HTTPException, BackgroundTasks, Header, Query
+from fastapi import APIRouter, HTTPException, BackgroundTasks, Header, Query, Request
 
 from utils import storage
 from utils.jobs_manager import create_job, update_job
@@ -97,6 +97,11 @@ async def webhook_urls():
         "configured": bool(secret),
         "sonarr": f"/api/webhook/sonarr{query}",
         "radarr": f"/api/webhook/radarr{query}",
+        # Playback started: translate what is about to be watched (services/playback.py)
+        "plex": f"/api/webhook/plex{query}",
+        "tautulli": f"/api/webhook/tautulli{query}",
+        "jellyfin": f"/api/webhook/jellyfin{query}",
+        "emby": f"/api/webhook/emby{query}",
     }
 
 
@@ -697,3 +702,29 @@ async def _process_radarr_rename(payload: Dict):
                 logger.error(f"Radarr rename webhook: {f.get('path')} failed: {e}", exc_info=True)
     except Exception as e:
         logger.error(f"Radarr rename webhook processing failed: {e}", exc_info=True)
+
+
+@router.post("/api/webhook/{source}")
+async def playback_webhook(
+    source: str,
+    request: Request,
+    token: Optional[str] = Query(None),
+    x_omnisub_token: Optional[str] = Header(None),
+):
+    """Playback started in Plex, Tautulli, Jellyfin or Emby: queue the episode being watched and the next ones
+    (services/playback.py). Carries the webhook token like the Sonarr/Radarr webhooks."""
+    if source not in ("plex", "tautulli", "jellyfin", "emby"):
+        raise HTTPException(status_code=404, detail="Not found")
+    _verify_webhook_token(token, x_omnisub_token)
+    from services import playback
+    content_type = request.headers.get("content-type", "")
+    form = None
+    if content_type.startswith("multipart/") or content_type.startswith("application/x-www-form-urlencoded"):
+        raw_form = await request.form()
+        form = {k: v for k, v in raw_form.items() if isinstance(v, str)}
+        body = b""
+    else:
+        body = await request.body()
+    payload = playback.payload_from_body(body, content_type, form)
+    result = await asyncio.to_thread(playback.handle, source, payload)
+    return result

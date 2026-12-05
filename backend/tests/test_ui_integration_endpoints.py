@@ -56,11 +56,9 @@ def test_webhook_urls_carry_the_stored_token(client):
     storage.save_global_config(cfg)
 
     body = client.get("/integrations/webhooks").json()
-    assert body == {
-        "configured": True,
-        "sonarr": "/api/webhook/sonarr?token=s3cret%2F%2Btoken",
-        "radarr": "/api/webhook/radarr?token=s3cret%2F%2Btoken",
-    }
+    assert body == {"configured": True, **{
+        name: f"/api/webhook/{name}?token=s3cret%2F%2Btoken"
+        for name in ("sonarr", "radarr", "plex", "tautulli", "jellyfin", "emby")}}
     # The settings endpoint itself still masks the token.
     assert client.get("/api/settings").json().get("webhook_secret") != "s3cret/+token"
 
@@ -71,7 +69,8 @@ def test_webhook_urls_without_a_token(client):
     storage.save_global_config(cfg)
 
     body = client.get("/integrations/webhooks").json()
-    assert body == {"configured": False, "sonarr": "/api/webhook/sonarr", "radarr": "/api/webhook/radarr"}
+    assert body == {"configured": False, **{
+        name: f"/api/webhook/{name}" for name in ("sonarr", "radarr", "plex", "tautulli", "jellyfin", "emby")}}
 
 
 @pytest.mark.real_auth
