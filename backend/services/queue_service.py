@@ -3,7 +3,7 @@ import logging
 from pathlib import Path
 from typing import List, Dict, Optional, Union
 
-from utils import storage
+from utils import skip_marker, storage
 from utils.translation_queue import (
     TranslationQueue,
     PRIORITY_HIGH,
@@ -136,6 +136,11 @@ def enqueue_export_retry(project_name: str, episode_name: str, target_path: str,
 
 from utils.model_resolver import resolve_model
 
+def _skip_marked(project_name: str, episode_name: str) -> bool:
+    """The episode's video is under a folder with an .omnisub-skip file (utils/skip_marker.py)."""
+    return skip_marker.episode_skipped(storage.load_episode_metadata(project_name, episode_name))
+
+
 def enqueue_missing_for_project(project_name: str, priority: int = PRIORITY_BACKLOG) -> List[str]:
     """Enqueue all missing episodes (original exists, target doesn't) for a project."""
     proj_meta = storage.load_project_metadata(project_name)
@@ -167,6 +172,7 @@ def enqueue_missing_for_project(project_name: str, priority: int = PRIORITY_BACK
                 original_srt_exists = storage.original_subtitle_exists(project_name, ep_name)
                 if original_srt_exists and (not storage.episode_has_target(ep_meta) or storage.episode_translation_is_stale(ep_meta)):
                     missing.append(ep_name)
+        missing = [ep for ep in missing if not _skip_marked(project_name, ep)]
         return [enqueue_translation(project_name, ep_name, priority, options) for ep_name in missing]
 
     # Multi-language project (Plan 15): one queue item per (episode, language).
@@ -176,6 +182,8 @@ def enqueue_missing_for_project(project_name: str, priority: int = PRIORITY_BACK
         if not original_srt_exists:
             continue
         ep_meta = storage.load_episode_metadata(project_name, ep_name)
+        if skip_marker.episode_skipped(ep_meta):
+            continue
         for name in target_names:
             code = to_code(name)
             is_primary = (code == primary_code)

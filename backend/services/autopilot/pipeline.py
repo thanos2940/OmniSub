@@ -313,6 +313,9 @@ class AutopilotPipeline:
         tags = {str(t).strip().lower() for t in facts.get("tags") or []}
         if tags & set(settings.skip_tags):
             return "skip_tag"
+        from utils import skip_marker
+        if await self._blocking(skip_marker.is_skipped, item.get("media_path")):
+            return "skip_file"   # an .omnisub-skip file in the video's, season's or show's folder
         if settings.monitored_only and facts.get("monitored") is False:
             return "unmonitored"
         return None

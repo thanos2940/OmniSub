@@ -358,9 +358,10 @@ def _write_plain_srt_companion(rows: List[Dict], media_file: Path, tgt_lang: str
     """
     import re
 
-    path = media_file.parent / f"{media_file.stem}.{tgt_lang}.srt"
+    from utils.language_codes import file_lang_tag
+    gc = global_config if global_config is not None else (storage.load_global_config() or {})
+    path = media_file.parent / f"{media_file.stem}.{file_lang_tag(tgt_lang, gc.get('subtitle_lang_style'))}.srt"
     try:
-        gc = global_config if global_config is not None else (storage.load_global_config() or {})
         dialogue_rows: List[Dict] = []
         for r in rows:
             if not isinstance(r, dict):
@@ -496,7 +497,9 @@ def auto_export_translated_subtitle(project_name: str, episode_name: str, parsed
         translated_srt_content = apply_export_offset(translated_srt_content, ext, metadata.get("timing_offset_ms"))
 
         if media_file:
-            target_filename = f"{media_file.stem}.{tgt_lang}.{ext}"
+            from utils.language_codes import file_lang_tag
+            lang_tag = file_lang_tag(tgt_lang, (gc or {}).get("subtitle_lang_style"))
+            target_filename = f"{media_file.stem}.{lang_tag}.{ext}"
             target_srt_path = media_file.parent / target_filename
             try:
                 if not target_srt_path.parent.exists():
@@ -523,7 +526,7 @@ def auto_export_translated_subtitle(project_name: str, episode_name: str, parsed
 
                 if main_written and replace:
                     _remove_replaced_siblings(media_file, tgt_lang, keep={target_srt_path.name.lower(),
-                        f"{media_file.stem}.{tgt_lang}.srt".lower()}
+                        f"{media_file.stem}.{lang_tag}.srt".lower()}
                         if ext in ("ass", "ssa") else {target_srt_path.name.lower()})
                     metadata.pop("replace_target_once", None)
 

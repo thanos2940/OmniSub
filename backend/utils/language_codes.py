@@ -108,6 +108,39 @@ def strip_lang_tag(stem: str) -> str:
     return re.sub(r'\.[a-z]{2,3}$', '', stem, flags=re.IGNORECASE)
 
 
+# ISO 639-2/B codes that differ from the 639-2/T ones (the bibliographic codes some players and libraries prefer).
+_ISO639_2B = {"el": "gre", "de": "ger", "fr": "fre", "zh": "chi", "nl": "dut", "cs": "cze", "sk": "slo",
+              "ro": "rum", "fa": "per", "sq": "alb", "hy": "arm", "eu": "baq", "ka": "geo", "is": "ice",
+              "mk": "mac", "ms": "may", "my": "bur", "cy": "wel", "bo": "tib", "mi": "mao"}
+LANG_STYLES = ("iso639_1", "iso639_2b", "iso639_2t")
+
+
+def file_lang_tag(code: str, style: str = None) -> str:
+    """The language part of a subtitle file name written next to a video, in the chosen style (setting
+    ``subtitle_lang_style``): ``el`` (ISO 639-1, the default; regional variants keep their region, ``pt-BR``),
+    ``gre`` (ISO 639-2/B) or ``ell`` (ISO 639-2/T). Detection on disk accepts every style (LANG_VARIANTS), so
+    changing it never makes Omnisub translate an episode again."""
+    if style is None:
+        try:
+            from utils.storage import load_global_config
+            style = load_global_config().get("subtitle_lang_style") or "iso639_1"
+        except Exception:
+            style = "iso639_1"
+    if not code or style not in ("iso639_2b", "iso639_2t"):
+        return code
+    base = code.split("-")[0].lower()
+    profile = next((p for p in all_base_profiles() if p.iso639_1 == base), None)
+    if profile is None or not profile.iso639_2:
+        return code
+    t_code = next((c for c in profile.iso639_2 if c != _ISO639_2B.get(base)), profile.iso639_2[0])
+    return _ISO639_2B.get(base, t_code) if style == "iso639_2b" else t_code
+
+
+def file_lang_tags(code: str) -> set:
+    """Every style's tag for ``code`` (to find a file Omnisub may have written under another style)."""
+    return {file_lang_tag(code, s) for s in LANG_STYLES}
+
+
 def output_filename(stem: str, code: str, ext: str = "srt") -> str:
     """Build "<stem>.<code>.<ext>", stripping any existing language tag on the stem."""
     return f"{strip_lang_tag(stem)}.{code}.{ext}"

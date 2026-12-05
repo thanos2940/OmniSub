@@ -31,8 +31,9 @@ def _output_filename(ep_name: str, ep_metadata: Dict, lang_code: str) -> str:
     Strips the source language tag (e.g. .en) and appends the target tag.
     Falls back to ep_name if no original_filename is stored.
     """
+    from utils.language_codes import file_lang_tag
     orig = (ep_metadata or {}).get("original_filename") or f"{ep_name}.srt"
-    return output_filename_from_original(orig, lang_code)
+    return output_filename_from_original(orig, file_lang_tag(lang_code))
 
 
 def _prepare_srt_content(project_name: str, episode_name: str, ep_data: Dict, global_config: Dict, target_lang_code: str) -> str:
@@ -504,11 +505,10 @@ def _delete_episode_translation(project_name: str, episode_name: str, delete_dis
             from services.path_resolver import path_resolver
             resolved_media = path_resolver.resolve(media_path)
             media_file = Path(resolved_media) if resolved_media else Path(media_path)
-            candidate_paths.append(str(media_file.parent / f"{media_file.stem}.{tgt_code}.srt"))
-            candidate_paths.append(str(media_file.parent / f"{media_file.stem}.{tgt_code}.ass"))
-            candidate_paths.append(str(media_file.parent / f"{media_file.stem}.{tgt_code}.default.srt"))
-            candidate_paths.append(str(media_file.parent / f"{media_file.stem}.{tgt_code}.forced.srt"))
-            candidate_paths.append(str(media_file.parent / f"{media_file.stem}.{tgt_code}.forced.ass"))
+            from utils.language_codes import file_lang_tags
+            for tag in sorted(file_lang_tags(tgt_code)):   # whichever file-name style wrote it
+                for tail in ("srt", "ass", "default.srt", "forced.srt", "forced.ass"):
+                    candidate_paths.append(str(media_file.parent / f"{media_file.stem}.{tag}.{tail}"))
         except Exception:
             pass
 

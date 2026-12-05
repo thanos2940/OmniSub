@@ -197,7 +197,22 @@ async def get_project(project_name: str):
     prio = getattr(storage, "resolve_project_priority", lambda m: m.get("translation_priority", "normal"))(metadata)
     metadata["translation_priority"] = prio
     metadata["arr_disabled"] = (prio == "ignored")
+    metadata["skip_marker_folder"] = await asyncio.to_thread(_skip_marker_folder, metadata)
     return metadata
+
+
+def _skip_marker_folder(metadata: dict):
+    """The folder of an .omnisub-skip file that applies to this show or movie (utils/skip_marker.py), or None."""
+    try:
+        from integrations.path_resolver import PathResolver
+        from utils import skip_marker
+        remote = metadata.get("arr_path")
+        if not remote:
+            return None
+        local = PathResolver(storage.load_global_config().get("arr_path_mappings", [])).resolve(remote)
+        return skip_marker.marked_folder(local)
+    except Exception:
+        return None
 
 
 from utils.model_resolver import resolve_model
