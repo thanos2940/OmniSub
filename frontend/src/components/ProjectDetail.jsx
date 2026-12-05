@@ -255,6 +255,13 @@ const ProjectDetail = () => {
                         Nothing is translated automatically. Translating an episode yourself still works.
                     </Notice>
                 )}
+                {project?.skip_marker_folder && (
+                    <Notice tone="info" icon={EyeOff} title="Skipped by an .omnisub-skip file">
+                        The file in <code className="break-all font-mono text-xs">{project.skip_marker_folder}</code> keeps the
+                        Autopilot, playback and &quot;Translate all missing&quot; away from this title. Translating an episode
+                        yourself still works; delete the file to include it again.
+                    </Notice>
+                )}
                 {runnerPaused && (
                     <Notice tone="warning" icon={PauseCircle} title="The runner is paused"
                         actions={<Link to="/activity" className="text-sm font-medium underline">Open Activity</Link>}>

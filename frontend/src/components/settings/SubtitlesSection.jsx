@@ -69,6 +69,14 @@ function FormattingCard({ settings, onChange }) {
     return (
         <Card title="Formatting" subtitle="Applied to the exported file only. The text you see in the editor is never changed by it.">
             <div className="space-y-5">
+                <Field label="Language code in file names" htmlFor="lang-style"
+                    hint="How the subtitle next to the video is named. Plex, Jellyfin and Emby read all three; changing it never translates an episode again, and Omnisub renames its own files at their next export.">
+                    <select id="lang-style" className={cx(INPUT, 'sm:w-80')} value={settings.subtitle_lang_style || 'iso639_1'} onChange={(e) => onChange('subtitle_lang_style', e.target.value)}>
+                        <option value="iso639_1">Two letters: Show.S01E01.el.srt</option>
+                        <option value="iso639_2b">Three letters, bibliographic: Show.S01E01.gre.srt</option>
+                        <option value="iso639_2t">Three letters, terminology: Show.S01E01.ell.srt</option>
+                    </select>
+                </Field>
                 <Toggle
                     label="Conform to reading limits"
                     description="Re-wraps lines that are too long or too fast to read."

@@ -351,13 +351,21 @@ function WebhooksCard({ settings, onChange }) {
     }, [stored, known]);
     // A token generated or typed here wins until it is saved; then the server's copy is the same one.
     const fromServer = !known && served?.configured;
+    const toUrl = h => ({
+        ...h,
+        url: `${webhookOrigin()}${fromServer && served[h.key] ? served[h.key] : `${h.path}?token=${known ? encodeURIComponent(secret) : 'YOUR_TOKEN'}`}`,
+    });
     const hooks = [
         { name: 'Sonarr', key: 'sonarr', path: '/api/webhook/sonarr' },
         { name: 'Radarr', key: 'radarr', path: '/api/webhook/radarr' },
-    ].map(h => ({
-        ...h,
-        url: `${webhookOrigin()}${fromServer ? served[h.key] : `${h.path}?token=${known ? encodeURIComponent(secret) : 'YOUR_TOKEN'}`}`,
-    }));
+    ].map(toUrl);
+    // Playback started (Settings › Automation › When someone starts watching)
+    const playbackHooks = [
+        { name: 'Plex', key: 'plex', path: '/api/webhook/plex' },
+        { name: 'Tautulli', key: 'tautulli', path: '/api/webhook/tautulli' },
+        { name: 'Jellyfin', key: 'jellyfin', path: '/api/webhook/jellyfin' },
+        { name: 'Emby', key: 'emby', path: '/api/webhook/emby' },
+    ].map(toUrl);
     const placeholder = !known && !fromServer;
     return (
         <Card title="Webhooks" subtitle="Lets Sonarr and Radarr tell Omnisub about an import at once, instead of waiting for the next check.">
@@ -371,6 +379,19 @@ function WebhooksCard({ settings, onChange }) {
                     {hooks.map(h => (
                         <div key={h.name} className="flex items-center gap-2 rounded-lg border border-gray-200 bg-gray-50 px-3 py-2 dark:border-gray-750 dark:bg-gray-900">
                             <span className="w-14 shrink-0 text-xs font-semibold text-gray-600 dark:text-gray-300">{h.name}</span>
+                            <code className="min-w-0 flex-1 break-all font-mono text-xs text-gray-800 dark:text-gray-200">{h.url}</code>
+                            <CopyButton text={h.url} onCopied={() => placeholder && toast.info('Generate a token and save before you paste this URL.')} />
+                        </div>
+                    ))}
+                </div>
+                <div className="space-y-2">
+                    <p className="text-sm text-gray-600 dark:text-gray-300">
+                        Playback started, for <span className="font-medium">When someone starts watching</span> (Settings › Automation).
+                        Setup for each server: <a className="font-medium underline" href="https://github.com/thanos2940/OmniSub/blob/main/docs/settings.md#playback-webhooks" target="_blank" rel="noreferrer">docs/settings.md</a>.
+                    </p>
+                    {playbackHooks.map(h => (
+                        <div key={h.name} className="flex items-center gap-2 rounded-lg border border-gray-200 bg-gray-50 px-3 py-2 dark:border-gray-750 dark:bg-gray-900">
+                            <span className="w-16 shrink-0 text-xs font-semibold text-gray-600 dark:text-gray-300">{h.name}</span>
                             <code className="min-w-0 flex-1 break-all font-mono text-xs text-gray-800 dark:text-gray-200">{h.url}</code>
                             <CopyButton text={h.url} onCopied={() => placeholder && toast.info('Generate a token and save before you paste this URL.')} />
                         </div>

@@ -53,6 +53,7 @@ export const REASON_LABEL = {
     arr_disabled: 'project disabled',
     get original_greek() { return `original language is ${targetName}`; },
     skip_tag: 'skip tag',
+    skip_file: '.omnisub-skip file',
     unmonitored: 'not monitored',
     manual: 'skipped manually',
     cancelled: 'cancelled in the queue',
