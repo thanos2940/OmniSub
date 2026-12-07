@@ -12,7 +12,6 @@ import logging
 import re
 import time
 from datetime import datetime
-from pathlib import Path
 from typing import List, Dict, Optional, Any
 from uuid import uuid4
 
@@ -33,7 +32,6 @@ from adk_agents.translator_agent import build_translation_prompt
 from adk_config import get_ephemeral_session_service
 from google.adk.runners import types as adk_types, Runner as _Runner
 
-from services.translation.export_formatter import auto_export_translated_subtitle
 from services.translation.line_recovery import (
     _retranslate_minority_lines,
     _translate_missing_line_with_context,
@@ -548,7 +546,10 @@ async def _translate_episode_atomic(
                 break
             priority_block = ""
             try:
-                if len((glossary or {}).get("terms") or []) > 80:
+                # A glossary past SYSTEM_GLOSSARY_LIMIT is not in the translator's instruction: the lines'
+                # own terms must come with the request.
+                from adk_agents.translator_agent import SYSTEM_GLOSSARY_LIMIT
+                if len((glossary or {}).get("terms") or []) > SYSTEM_GLOSSARY_LIMIT:
                     _whole_sources = [parsed_srt[i].get("original", "") for i in remaining]
                     _whole_filtered = filter_glossary_for_chunk(glossary, _whole_sources)
                     if _whole_filtered.get("terms"):
@@ -1190,6 +1191,33 @@ async def _translate_episode_atomic(
                         update_job(job_id, log=f"Fixed missing translation at line {i + 1} via context fallback: '{fallback_trans}'")
                 except Exception as fb_err:
                     logger.warning(f"Context fallback failed for line {i + 1}: {fb_err}")
+
+        # Lines the Gemini API still could not translate (a safety block, a dropped line) go to the agent CLI when
+        # the API is the first engine and the CLI the second (services/engine_policy.py).
+        cli_todo = [
+            i for i in range(len(parsed_srt))
+            if parsed_srt[i].get("original", "").strip() and not str(translated_map.get(i, "")).strip()
+        ]
+        if cli_todo and not _is_cancelled():
+            try:
+                from services import agy_llm, engine_policy
+                if (engine_policy.first(global_config) == "model" and engine_policy.crosses_refusals(global_config)
+                        and agy_llm.cli_ready()):
+                    update_job(job_id, log=f"{episode_name}: sending {len(cli_todo)} line(s) the Gemini API could not "
+                                           f"translate to the agent CLI.")
+                    got = await agy_llm.atranslate_lines(project_name, episode_name, parsed_srt, cli_todo,
+                                                         target_lang_code, target_lang_code == primary_code)
+                    for i, text in got.items():
+                        translated_map[i] = text
+                        parsed_srt[i].setdefault("translations", {})[target_lang_code] = text
+                        if target_lang_code == primary_code:
+                            parsed_srt[i]["translated"] = text
+                        if str(parsed_srt[i].get("review_issues") or "").startswith("Translation missing"):
+                            parsed_srt[i].pop("needs_review", None)
+                            parsed_srt[i].pop("review_issues", None)
+                    update_job(job_id, log=f"{episode_name}: the agent CLI translated {len(got)} of them.")
+            except Exception as cli_err:
+                update_job(job_id, log=f"{episode_name}: the agent CLI could not translate them ({cli_err}).")
 
         # Final check on missing lines
         final_missing = [

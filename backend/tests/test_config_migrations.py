@@ -43,7 +43,8 @@ def test_install_from_before_the_overhaul(agy_installed):
     assert cfg["update_channel"] == "auto"
     assert cfg["sonarr_url"] == "http://sonarr:8989"  # everything else untouched
     assert cfg[APPLIED_KEY] == [mid for mid, _ in MIGRATIONS]
-    assert len(changes) == 3
+    assert cfg["second_engine"] == "refused"   # the runner's refused-line rescue was on (its default)
+    assert len(changes) == 4
     assert config_store.GLOBAL_CONFIG["translation_engine"] == "agent"
 
 
@@ -158,3 +159,35 @@ def test_a_chosen_engine_is_kept(no_agent_cli):
     _write({"translation_engine": "agent"})
     apply_config_migrations()
     assert _read()["translation_engine"] == "agent"
+
+
+def test_the_runner_rescue_switch_becomes_the_second_engine(agy_installed, tmp_path):
+    """An install whose runner had "send refused lines to the Gemini API" off keeps that: second_engine "off". A
+    plain-text Gemini key in the settings is moved to the obfuscated field."""
+    import json
+    from utils import paths
+    (paths.DATA_DIR / "agent_runner.json").write_text(json.dumps({"config": {"api_rescue": False}}), encoding="utf-8")
+    _write({"translation_engine": "agent", "gemini_api_key": "plain-key", "config_migrations": [
+        mid for mid, _ in MIGRATIONS if mid != "2026-12-07-second-engine"]})
+    apply_config_migrations()
+    cfg = _read()
+    assert cfg["second_engine"] == "off"
+    assert "gemini_api_key" not in cfg and cfg["api_key_obfuscated"]
+
+
+def test_project_models_that_copied_the_default_follow_settings_again(agy_installed):
+    """New projects used to get a copy of the default models; the copies go (behaviour unchanged today), a model chosen
+    for one project stays, and a new project gets none."""
+    from utils import storage
+    storage.create_project("Copied", {"settings": {"translation_model": "gemini-flash-lite-latest",
+                                                   "apply_subtitle_edit_fixes": True}})
+    storage.create_project("Chosen", {"settings": {"translation_model": "gemini-3-pro"}})
+    _write({"default_translation_model": "gemini-flash-lite-latest", "config_migrations": [
+        mid for mid, _ in MIGRATIONS if mid != "2026-12-07-project-models-follow-settings"]})
+    apply_config_migrations()
+    assert "translation_model" not in storage.load_project_metadata("Copied")["settings"]
+    assert "apply_subtitle_edit_fixes" not in storage.load_project_metadata("Copied")["settings"]
+    assert storage.load_project_metadata("Chosen")["settings"]["translation_model"] == "gemini-3-pro"
+    storage.create_project("Fresh")
+    assert set(storage.load_project_metadata("Fresh")["settings"]) == {"inherit_glossary", "inherit_context",
+                                                                       "inherit_characters"}

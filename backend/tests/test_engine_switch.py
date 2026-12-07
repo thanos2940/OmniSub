@@ -60,7 +60,8 @@ def test_switching_to_the_gemini_api_stops_the_runner_and_hands_over_the_queue(c
 
     res = client.post("/api/settings", json={"translation_engine": "model"}).json()
 
-    assert res["engine_change"] == {"engine": "model", "runner_stopping": True, "handed_to_worker": 2}
+    assert res["engine_change"] == {"first": "model", "second_engine": "refused", "runner_stopping": True,
+                                    "handed_to_worker": 2}
     assert "Gemini API" in runner.stopped
     assert _options(queue, gaps) == {}
     assert _options(queue, full) == {"force": True}
@@ -75,7 +76,7 @@ def test_switching_back_starts_the_runner(client, monkeypatch):
     monkeypatch.setattr(agent_runner, "autostart", lambda: calls.append(1) or True)
     _engine("model")
     res = client.post("/api/settings", json={"translation_engine": "agent"}).json()
-    assert res["engine_change"] == {"engine": "agent", "runner_started": True}
+    assert res["engine_change"] == {"first": "agent", "second_engine": "refused", "runner_started": True}
     assert calls == [1]
 
 

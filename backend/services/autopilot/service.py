@@ -314,8 +314,8 @@ class AutopilotService:
         runner = self._runner_info()
         worker_paused = bool(cfg.get("queue_worker_paused", False))
         runner_active = runner["status"] in RUNNER_ACTIVE_STATUSES
-        agent_mode = cfg.get("translation_engine", "agent") == "agent"
-        worker_translates = not worker_paused and not agent_mode
+        from services import engine_policy
+        worker_translates = not worker_paused and engine_policy.can_take_over("model", cfg)
         missing = 0
         if worker_paused:
             missing += int(counts.get("extracting", 0))

@@ -51,7 +51,6 @@ async def test_atomic_runner_get_or_create_cache_sync_call(tmp_path, monkeypatch
     monkeypatch.setattr(storage, "episode_dir", lambda p, e: tmp_path)
     monkeypatch.setattr(storage, "save_episode", lambda *a, **k: None)
     monkeypatch.setattr(storage, "load_episode_metadata", lambda *a, **k: {})
-    monkeypatch.setattr("services.translation.atomic_runner.auto_export_translated_subtitle", lambda *a, **k: None)
     monkeypatch.setattr("services.translation.atomic_runner.get_ephemeral_session_service", lambda: MagicMock())
     monkeypatch.setattr("utils.jobs_manager.jobs", {})
 
@@ -310,11 +309,12 @@ def test_parse_translation_response_wires_verify_echo():
 
 
 # ============================================================================
-# Item 5: Agent Runner api_rescue, _VALID_MODES, and config.json Key (F-12)
+# Item 5: Agent Runner rescue settings, _VALID_MODES, and config.json Key (F-12)
 # ============================================================================
 
 def test_routers_agent_valid_modes_and_runner_start_request():
-    """Verify _VALID_MODES has 'gaps' and RunnerStartRequest contains api_rescue and rescue_model."""
+    """Verify _VALID_MODES has 'gaps' and RunnerStartRequest carries rescue_model (whether refused lines go to the
+    Gemini API is the global second_engine)."""
     from routers.agent import _VALID_MODES, RunnerStartRequest
 
     assert "gaps" in _VALID_MODES
@@ -323,37 +323,28 @@ def test_routers_agent_valid_modes_and_runner_start_request():
     assert "missing" in _VALID_MODES
     assert "Sign" in _VALID_MODES
 
-    req = RunnerStartRequest(api_rescue=True, rescue_model="gemini-2.5-flash")
-    assert req.api_rescue is True
+    req = RunnerStartRequest(rescue_model="gemini-2.5-flash")
     assert req.rescue_model == "gemini-2.5-flash"
 
 
-def test_agent_runner_rescue_model_resolves_key_from_global_config(monkeypatch):
-    """Verify _rescue_model finds Gemini API key in storage.GLOBAL_CONFIG even when os.environ has none."""
+def test_agent_runner_rescue_model_follows_the_second_engine_and_the_key(monkeypatch):
+    """_rescue_model needs the second engine on (second_engine other than "off") and a Gemini API key, which may be
+    stored in the settings (obfuscated) rather than the environment."""
+    import base64
     from services.agent_runner import AgentRunner
     from utils import storage
 
     monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)
-
-    monkeypatch.setattr(storage, "GLOBAL_CONFIG", {
-        "gemini_api_key": "cfg-key-test-12345"
-    })
+    key = base64.b64encode(b"cfg-key-test-12345").decode()
+    storage.save_global_config({"api_key_obfuscated": key, "second_engine": "refused"})
 
     runner = AgentRunner()
-    runner.config = {
-        "api_rescue": True,
-        "rescue_model": "gemini-2.5-flash"
-    }
+    runner.config = {"rescue_model": "gemini-2.5-flash"}
+    assert runner._rescue_model("TestProject") == "gemini-2.5-flash"
 
-    model = runner._rescue_model("TestProject")
-    assert model == "gemini-2.5-flash"
-
-    # If api_rescue is False, it should return None
-    runner.config["api_rescue"] = False
+    storage.save_global_config({"second_engine": "off"})
     assert runner._rescue_model("TestProject") is None
 
-    # If no key in env and no key in storage, it should return None
-    runner.config["api_rescue"] = True
-    monkeypatch.setattr(storage, "GLOBAL_CONFIG", {})
+    storage.save_global_config({"second_engine": "refused", "api_key_obfuscated": ""})
     assert runner._rescue_model("TestProject") is None

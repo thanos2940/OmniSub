@@ -185,22 +185,17 @@ class RequestsMixin:
         return reply
 
     def _has_gemini_api_key(self) -> bool:
-        if os.environ.get("GOOGLE_API_KEY") or os.environ.get("GEMINI_API_KEY"):
-            return True
-        from routers.settings import get_api_key
-        return bool(get_api_key() or (storage.load_global_config() or {}).get("gemini_api_key") or (storage.GLOBAL_CONFIG or {}).get("gemini_api_key"))
+        return bool(self._get_gemini_api_key())
 
     def _get_gemini_api_key(self) -> str:
-        key = os.environ.get("GOOGLE_API_KEY") or os.environ.get("GEMINI_API_KEY") or ""
-        if not key:
-            from routers.settings import get_api_key
-            key = get_api_key() or (storage.load_global_config() or {}).get("gemini_api_key") or (storage.GLOBAL_CONFIG or {}).get("gemini_api_key") or ""
-        return key
+        from routers.settings import get_api_key
+        return get_api_key() or ""
 
     def _rescue_model(self, project: str) -> Optional[str]:
-        """The Gemini API model for lines the CLI model's filter refused; None when the rescue is off,
-        there is no Gemini API key, or the project translates with a local model."""
-        if not self.config.get("api_rescue", True) or not self._has_gemini_api_key():
+        """The Gemini API model for lines the CLI model's filter refused; None when the second engine is off
+        (services/engine_policy.py), there is no Gemini API key, or the project translates with a local model."""
+        from services import engine_policy
+        if not engine_policy.crosses_refusals() or not self._has_gemini_api_key():
             return None
         model = (self.config.get("rescue_model") or "").strip()
         if not model:

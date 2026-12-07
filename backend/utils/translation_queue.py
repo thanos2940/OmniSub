@@ -47,8 +47,10 @@ def _json_opt(key: str) -> str:
     return f"COALESCE(json_extract(CASE WHEN json_valid(options) THEN options END, '$.{key}'), '')"
 
 
-# Items routed to external AI agents carry options.engine == "agent".
+# options.engine on a translation is a hand-over (services/engine_policy.py): "agent" for one given to the agent
+# runner, "model" for one given to the Gemini worker. No value: either engine may take it.
 NOT_AGENT_SQL = f"{_json_opt('engine')} != 'agent'"
+MODEL_ONLY_SQL = f"{_json_opt('engine')} = 'model'"
 
 _UNSET = object()
 
@@ -358,15 +360,41 @@ class TranslationQueue:
                     continue
                 raise
 
-    def claim_next(self, max_priority: Optional[int] = None, exclude_agent: bool = False) -> Optional[Dict]:
+    def claim_next(self, max_priority: Optional[int] = None, exclude_agent: bool = False,
+                   model_only: bool = False) -> Optional[Dict]:
         """Claim the next pending translation atomically (status -> 'running', attempts += 1).
 
         If ``max_priority`` is given, only items with ``priority <= max_priority`` are
         eligible (used by the off-peak scheduler to keep webhook/manual flowing while
-        deferring sync/backlog). ``exclude_agent`` skips items routed to external AI
-        agents (``options.engine == "agent"``) — the background worker must never take those.
+        deferring sync/backlog). ``exclude_agent`` skips items handed to the agent runner
+        (``options.engine == "agent"``); ``model_only`` takes only those handed to the Gemini
+        worker (``options.engine == "model"``).
         """
-        return self._claim(KIND_TRANSLATION, max_priority, exclude_agent=exclude_agent)
+        return self.dequeue_next(work_types=(KIND_TRANSLATION,), max_priority=max_priority,
+                                 exclude_agent=exclude_agent, model_only=model_only)
+
+    def hand_over(self, item_id: str, engine: str, note: str) -> bool:
+        """Give a translation to the other engine (``engine``: "agent" or "model"): it waits in the queue again, marked
+        for that engine, with ``note`` as its last message. True when the item was still there to hand over."""
+        import json as _json
+        with self._conn() as conn:
+            row = conn.execute("SELECT options FROM translation_queue WHERE id = ?", (item_id,)).fetchone()
+            if not row:
+                return False
+            try:
+                opts = _json.loads(row["options"] or "{}") or {}
+            except Exception:
+                opts = {}
+            opts["engine"] = engine
+            opts.pop("agent_task_id", None)
+            cur = conn.execute(
+                "UPDATE translation_queue SET status = 'pending', started_at = NULL, next_retry_at = NULL, "
+                "last_error = ?, options = ? WHERE id = ? AND status IN ('pending', 'queued', 'running', "
+                "'paused_daily_limit')",
+                (note[:2000], _json.dumps(opts, ensure_ascii=False), item_id))
+            conn.commit()
+        self._changed("hand_over")
+        return cur.rowcount > 0
 
     def claim_next_for_agent(self, max_priority: Optional[int] = None) -> Optional[Dict]:
         """Claim the next pending translation for an external agent (any engine)."""
@@ -390,6 +418,7 @@ class TranslationQueue:
         work_types: Optional[Union[tuple, list, str]] = None,
         max_priority: Optional[int] = None,
         exclude_agent: bool = False,
+        model_only: bool = False,
     ) -> Optional[Dict]:
         """Claim and dequeue the next active item for the specified work_types.
 
@@ -412,7 +441,8 @@ class TranslationQueue:
                     conn.execute("BEGIN IMMEDIATE")
                     try:
                         prio_clause = "AND priority <= ?" if max_priority is not None else ""
-                        agent_clause = f"AND {NOT_AGENT_SQL}" if exclude_agent else ""
+                        agent_clause = (f"AND {MODEL_ONLY_SQL}" if model_only
+                                        else f"AND {NOT_AGENT_SQL}" if exclude_agent else "")
 
                         kind_clause = ""
                         params = [now_str]

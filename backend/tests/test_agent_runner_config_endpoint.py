@@ -38,19 +38,19 @@ def client():
 def test_saving_while_stopped_does_not_start_and_persists(runner, client, tmp_path):
     res = client.put("/api/agent/runner/config", json={
         "model": "gemini-4-argon-high", "fallback_models": ["claude-sonnet-5-5-low", "gpt-oss-120b-medium"],
-        "lanes": 2, "per_show": 1, "api_rescue": False, "rescue_model": "gemini-2.5-flash",
+        "lanes": 2, "per_show": 1, "rescue_model": "gemini-2.5-flash",
     })
     assert res.status_code == 200
     body = res.json()
     assert body["running"] is False and body["enabled"] is False and runner.threads == []
     assert body["config"]["model"] == "gemini-4-argon-high"
     assert body["config"]["fallback_models"] == ["claude-sonnet-5-5-low", "gpt-oss-120b-medium"]
-    assert body["config"]["lanes"] == 2 and body["config"]["api_rescue"] is False
+    assert body["config"]["lanes"] == 2
     assert body["config"]["rescue_model"] == "gemini-2.5-flash"
     # Stored: a new runner over the same state directory sees it.
     again = _new_runner(tmp_path)
     assert again.config["model"] == "gemini-4-argon-high" and again.config["lanes"] == 2
-    assert again.config["api_rescue"] is False
+    assert again.config["rescue_model"] == "gemini-2.5-flash"
 
 
 def test_keys_left_out_keep_their_values(runner, client):
@@ -58,7 +58,7 @@ def test_keys_left_out_keep_their_values(runner, client):
     body = client.put("/api/agent/runner/config", json={"fix_rounds": 1}).json()
     assert body["config"]["model"] == "gemini-3.8-flash-high"
     assert body["config"]["chunk_lines"] == 120 and body["config"]["fix_rounds"] == 1
-    assert body["config"]["api_rescue"] is True  # the default, never reset by a save that did not mention it
+    assert body["config"]["bootstrap"] is True  # the default, never reset by a save that did not mention it
 
 
 def test_bad_engine_is_rejected_and_nothing_changes(runner, client):

@@ -81,12 +81,11 @@ def deobfuscate_api_key(obfuscated_api_key: str) -> str:
 
 
 def get_api_key() -> Optional[str]:
-    # Try environment variable first
-    key = os.environ.get("GOOGLE_API_KEY")
+    """The Gemini API key: the GOOGLE_API_KEY or GEMINI_API_KEY environment variable, else the one stored in the
+    settings (kept obfuscated in config.json)."""
+    key = os.environ.get("GOOGLE_API_KEY") or os.environ.get("GEMINI_API_KEY")
     if key:
         return key
-    
-    # Fallback to config.json
     try:
         config = storage.load_global_config()
         obfuscated = config.get("api_key_obfuscated")
@@ -94,6 +93,9 @@ def get_api_key() -> Optional[str]:
             decrypted = deobfuscate_api_key(obfuscated)
             if decrypted:
                 return decrypted
+        plain = str(config.get("gemini_api_key") or "").strip()
+        if plain and plain != SECRET_SENTINEL:
+            return plain
     except Exception:
         pass
     return None
@@ -305,12 +307,13 @@ async def update_settings(settings: SettingsRequest):
     # never resets the others to their schema defaults.
     payload = settings.model_dump(exclude_unset=True)
     
-    # If api_key was supplied and changed, update GOOGLE_API_KEY environment & obfuscation
-    if "api_key" in payload:
-        raw_key = payload.pop("api_key", None)
-        if raw_key and raw_key != SECRET_SENTINEL:
-            os.environ["GOOGLE_API_KEY"] = raw_key
-            payload["api_key_obfuscated"] = obfuscate_api_key(raw_key)
+    # A Gemini API key sent here (as api_key or gemini_api_key) is stored obfuscated, never as plain text.
+    for field in ("api_key", "gemini_api_key"):
+        if field in payload:
+            raw_key = (payload.pop(field, None) or "").strip()
+            if raw_key and raw_key != SECRET_SENTINEL:
+                os.environ["GOOGLE_API_KEY"] = raw_key
+                payload["api_key_obfuscated"] = obfuscate_api_key(raw_key)
             
     for key in SECRET_KEYS:
         if payload.get(key) == SECRET_SENTINEL:
@@ -333,16 +336,21 @@ async def update_settings(settings: SettingsRequest):
             from services.autopilot.store import iso_utc
             from datetime import datetime, timezone
             payload["autopilot_enabled_at"] = iso_utc(datetime.now(timezone.utc))
-    engine_before = storage.load_global_config().get("translation_engine", "agent")
-    if "translation_engine" in payload and payload["translation_engine"] not in ("agent", "model"):
+    from services import engine_policy
+    stored = storage.load_global_config()
+    engines_before = {k: stored.get(k) for k in ("translation_engine", "second_engine")}
+    if "translation_engine" in payload and payload["translation_engine"] not in engine_policy.ENGINES:
         raise HTTPException(status_code=422, detail="translation_engine must be 'agent' or 'model'.")
+    if "second_engine" in payload and payload["second_engine"] not in engine_policy.SECOND_MODES:
+        raise HTTPException(status_code=422, detail="second_engine must be one of: " + ", ".join(engine_policy.SECOND_MODES))
     storage.save_global_config(payload)
     # Reload rate-limit config in case rpm/rpd or model limits changed.
     per_model_rate_limiter.load_config_and_state()
     result = {"status": "success"}
-    if payload.get("translation_engine", engine_before) != engine_before:
+    engines_after = {k: payload.get(k, v) for k, v in engines_before.items()}
+    if engines_after != engines_before:
         from services import engine_switch
-        result["engine_change"] = await asyncio.to_thread(engine_switch.apply, engine_before, payload["translation_engine"])
+        result["engine_change"] = await asyncio.to_thread(engine_switch.apply, engines_before, engines_after)
     return result
 
 

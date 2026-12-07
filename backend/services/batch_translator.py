@@ -21,13 +21,12 @@ strand the backlog.
 import asyncio
 import logging
 from datetime import datetime, timezone
-from pathlib import Path
 from typing import Dict, List, Optional
 
 from utils.translation_queue import TranslationQueue
 from utils import storage
 from utils.language_codes import to_code
-from utils.srt_parser import reconstruct_srt, build_scene_ast
+from utils.srt_parser import build_scene_ast
 from utils.structured_output import parse_structured, parse_new_terms
 from utils.model_resolver import resolve_model
 from adk_agents.llm_factory import get_recommended_chunk_size, resolve_thinking_budget
@@ -280,8 +279,9 @@ class BatchTranslator:
     async def run_once(self, config: Dict) -> int:
         if not config.get("batch_api_enabled", False):
             return 0
-        # Paused queue, or translations handed to external agents: no model calls.
-        if config.get("queue_worker_paused", False) or config.get("translation_engine", "agent") == "agent":
+        # Paused queue, or the Gemini API does not take the queue now (services/engine_policy.py): no model calls.
+        from services import engine_policy
+        if config.get("queue_worker_paused", False) or not engine_policy.takes_queue("model", config):
             return 0
         if self._over_budget(config):
             logger.info("Batch: daily budget cap reached; deferring backlog drain.")

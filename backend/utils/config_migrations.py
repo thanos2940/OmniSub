@@ -107,6 +107,70 @@ def _english_source(cfg: Dict) -> str:
     return f"source language set back to English (was {code!r})"
 
 
+def _second_engine(cfg: Dict) -> str:
+    """Both engines can now work together (services/engine_policy.py: ``second_engine``). The runner's own switch for
+    sending refused lines to the Gemini API (``api_rescue`` in agent_runner.json) became that setting: off when it
+    was off with the agent CLI first, else "refused" (lines one engine refuses go to the other). A plain-text
+    ``gemini_api_key`` is moved into the obfuscated key field."""
+    notes = []
+    raw = str(cfg.get("gemini_api_key") or "").strip()
+    if raw and raw != "__SECRET_UNCHANGED__":
+        import base64
+        if not cfg.get("api_key_obfuscated"):   # the same encoding as routers/settings.obfuscate_api_key
+            cfg["api_key_obfuscated"] = base64.b64encode(raw.encode("utf-8")).decode("utf-8")
+        notes.append("plain-text Gemini key moved to the obfuscated field")
+    if "gemini_api_key" in cfg:
+        cfg.pop("gemini_api_key", None)
+    if cfg.get("second_engine") in ("off", "refused", "standby", "both"):
+        return "; ".join(notes)
+    rescue = True
+    try:
+        import json
+        from utils import paths
+        state = json.loads((paths.DATA_DIR / "agent_runner.json").read_text(encoding="utf-8"))
+        rescue = (state.get("config") or {}).get("api_rescue", True) not in (False, "false", 0, "0")
+    except Exception:
+        pass
+    agent_first = cfg.get("translation_engine", "agent") == "agent"
+    cfg["second_engine"] = "off" if agent_first and not rescue else "refused"
+    notes.append(f"second engine set to {cfg['second_engine']}")
+    return "; ".join(notes)
+
+
+_PROJECT_MODEL_KEYS = {
+    "translation_model": "default_translation_model",
+    "fallback_translation_model": "fallback_translation_model",
+    "scan_model": "default_scan_model",
+    "context_model": "default_context_model",
+    "glossary_model": "default_glossary_model",
+    "review_model": "review_model",
+}
+
+
+def _project_models_follow_settings(cfg: Dict) -> str:
+    """New projects used to get a copy of the default model names, so a later change of a default in Settings never
+    reached them. A project's model that is the same as the default now is removed (nothing changes today, and it
+    follows Settings from now on); a model chosen for the project stays. The unused ``apply_subtitle_edit_fixes`` copy
+    goes too."""
+    from utils.storage_modules import project_store
+    changed = 0
+    for name in project_store.list_projects():
+        meta = project_store.load_project_metadata(name) or {}
+        settings = meta.get("settings")
+        if not isinstance(settings, dict):
+            continue
+        drop = [k for k, g in _PROJECT_MODEL_KEYS.items()
+                if k in settings and (not settings[k] or (cfg.get(g) and settings[k] == cfg.get(g)))]
+        if "apply_subtitle_edit_fixes" in settings:
+            drop.append("apply_subtitle_edit_fixes")
+        if drop:
+            for k in drop:
+                settings.pop(k, None)
+            project_store.save_project_metadata(name, meta)
+            changed += 1
+    return f"{changed} project(s) now follow the default models in Settings" if changed else ""
+
+
 MIGRATIONS: List[Tuple[str, Callable[[Dict], Optional[str]]]] = [
     ("2026-10-19-agent-engine", _agent_engine),
     ("2026-10-19-autopilot-only", _autopilot_only),
@@ -114,6 +178,8 @@ MIGRATIONS: List[Tuple[str, Callable[[Dict], Optional[str]]]] = [
     ("2026-10-23-google-sampling-defaults", _google_sampling_defaults),
     ("2026-11-30-english-source", _english_source),
     ("2026-11-30-engine-chosen", _engine_chosen),
+    ("2026-12-07-second-engine", _second_engine),
+    ("2026-12-07-project-models-follow-settings", _project_models_follow_settings),
 ]
 
 

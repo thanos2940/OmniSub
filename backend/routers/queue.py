@@ -138,6 +138,7 @@ def _queue_status(project: Optional[str]):
         "rate_limits": per_model_rate_limiter.get_all_stats(),
         "paused": global_config.get("queue_worker_paused", False),
         "translation_engine": global_config.get("translation_engine", "agent"),
+        "second_engine": global_config.get("second_engine", "refused"),
         "concurrency": concurrency_manager.stats(),
         "extractions": extractions,
     }

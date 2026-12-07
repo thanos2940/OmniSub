@@ -19,7 +19,7 @@ const DOT = {
 // background jobs run beside it, and on click a panel listing all of it with Cancel, Put back and Log, and a
 // way into Activity. It reads the activity snapshot JobContext already polls: no request of its own.
 export default function ActivityIndicator() {
-    const { info, engine, queue, loading } = useRunnerStatus();
+    const { info, engine, engines, queue, loading } = useRunnerStatus();
     const live = useLiveWork();
     const [open, setOpen] = useState(false);
     const box = useRef(null);
@@ -43,7 +43,7 @@ export default function ActivityIndicator() {
     }, [open]);
 
     if (loading && !info && !queue) return null;
-    const { label, tone } = describeRunner(info, engine, queue);
+    const { label, tone } = describeRunner(info, engine, queue, engines);
     const background = live.jobs.length;
     const failed = live.finished.some(j => j.status === 'failed');
     const summary = live.snapshot?.summary || {};

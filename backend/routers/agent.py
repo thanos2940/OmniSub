@@ -79,8 +79,7 @@ class RunnerStartRequest(BaseModel):
     fix_rounds: Optional[int] = None
     max_episodes: Optional[int] = None
     watch: Optional[bool] = None
-    api_rescue: bool = True
-    rescue_model: Optional[str] = None
+    rescue_model: Optional[str] = None   # the Gemini API model for refused lines (whether they go there: second_engine)
     review: Optional[str] = None
 
 
@@ -95,8 +94,7 @@ class RunnerConfigRequest(BaseModel):
     fix_rounds: Optional[int] = None
     max_episodes: Optional[int] = None
     watch: Optional[bool] = None
-    api_rescue: Optional[bool] = None
-    rescue_model: Optional[str] = None
+    rescue_model: Optional[str] = None   # the Gemini API model for refused lines (whether they go there: second_engine)
     bootstrap: Optional[bool] = None
     review: Optional[str] = None   # "fix" | "flag" | "off": the second pass over every translated part
 
@@ -261,9 +259,6 @@ async def runner_start(payload: Optional[RunnerStartRequest] = None):
     from services.agent_runner import RunnerConfig, get_runner
     req = payload or RunnerStartRequest()
     params = {k: v for k, v in req.model_dump().items() if v is not None}
-    params["api_rescue"] = req.api_rescue
-    if req.rescue_model is not None:
-        params["rescue_model"] = req.rescue_model
     config = RunnerConfig(**params)
     try:
         return await asyncio.to_thread(get_runner().start, config)

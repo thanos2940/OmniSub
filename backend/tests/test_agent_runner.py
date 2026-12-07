@@ -222,8 +222,8 @@ class TestReplies:
             clean_config({"engine": "notepad"})
 
     def test_rescue_settings_are_cleaned(self):
-        assert clean_config({"api_rescue": "false", "rescue_model": " gemini-x "}) == {"api_rescue": False,
-                                                                                      "rescue_model": "gemini-x"}
+        # whether refused lines go to the Gemini API is the global second_engine now; the runner keeps the model
+        assert clean_config({"api_rescue": "false", "rescue_model": " gemini-x "}) == {"rescue_model": "gemini-x"}
 
     def test_every_prompt_says_what_the_job_is(self):
         static = ap.static_part("Greek", "", "")
@@ -355,7 +355,8 @@ class TestRunner:
         monkeypatch.setenv("FAKE_AGY_BLOCK_MODELS", "gemini")
         monkeypatch.setenv("FAKE_AGY_BLOCK_WORD", "phone")
         _show()
-        runner = _run(tmp_path, api_rescue=False, fallback_models=[])
+        storage.save_global_config({"second_engine": "off"})
+        runner = _run(tmp_path, fallback_models=[])
         assert gemini_api["calls"] == [] and "set aside" not in _log(runner)
         greek = dict(_greek())
         assert greek["No. His phone was off."] is None
@@ -1117,7 +1118,7 @@ class TestWaitingForExtractions:
         runner = _runner(tmp_path)
         monkeypatch.setattr(agent_runner, "_runner", runner)
         monkeypatch.setattr(storage, "load_global_config", lambda: {"translation_engine": "model"})
-        assert agent_runner.ensure_running("for a test") == "the translation engine is the Gemini API"
+        assert agent_runner.ensure_running("for a test") == "the Gemini API translates the queue"
         assert not runner.running()
         monkeypatch.setattr(storage, "load_global_config", lambda: {"translation_engine": "agent"})
         assert agent_runner.ensure_running("Started for a test.") is None

@@ -3,8 +3,8 @@ import { api } from '../../api';
 import { useJobs } from '../../context/JobContext';
 import { usePoll } from '../../hooks/usePoll';
 
-// Live state of whatever translates: the agent runner (default) or, when `translation_engine` is "model",
-// the Gemini worker. Without `withLog` it is a view of the `/api/activity` snapshot JobContext already
+// Live state of whatever translates: the agent runner or, when `translation_engine` is "model", the Gemini worker
+// (and `engines`: whether the second engine takes episodes too, services/engine_policy.py). Without `withLog` it is a view of the `/api/activity` snapshot JobContext already
 // polls and makes no request of its own. With `withLog` (the Activity page) it polls
 // `GET /api/agent/runner?since=` for the log lines and refreshes at once on runner events.
 
@@ -12,9 +12,21 @@ export const ENGINE_LABEL = { antigravity: 'agy', claude: 'Claude Code', gemini:
 
 const LOG_EVENTS = ['agent_runner', 'agent_runner_log', 'agent_runner_submitted'];
 
-// One short description of the runner for the top-bar pill and the Activity panel.
+// One short description of who translates for the top-bar pill and the Activity panel: the first engine, plus the
+// second when it takes episodes from the queue right now (`engines`: the snapshot's engine_policy state).
 // -> { label, tone: neutral | success | warning | danger | info | accent }
-export function describeRunner(info, engine, queue) {
+export function describeRunner(info, engine, queue, engines) {
+    const base = describeFirst(info, engine, queue);
+    const other = engine === 'model' ? 'agent' : 'model';
+    const state = engines?.engines?.[other];
+    if (state && state.role === 'second' && state.takes_queue && state.available) {
+        const name = other === 'model' ? 'Gemini' : (ENGINE_LABEL[info?.config?.engine] || 'agy');
+        return { ...base, label: `${base.label} + ${name}` };
+    }
+    return base;
+}
+
+function describeFirst(info, engine, queue) {
     if (engine === 'model') {
         const summary = queue?.summary || {};
         if (queue?.held) return { label: 'Gemini · update waiting', tone: 'warning' };
@@ -74,10 +86,11 @@ export default function useRunnerStatus({ intervalMs = 3000, withLog = false } =
     }, [withLog, refreshLog, refreshSnapshot]);
 
     const engine = snapshot?.translation_engine === 'model' ? 'model' : 'agent';
+    const engines = snapshot?.engines || null;
     const info = withLog ? (own || snapshot?.runner || null) : (snapshot?.runner || null);
     // `held`: an update waits for the work in hand and no new work starts (its reason, else null).
     const queue = snapshot ? { summary: snapshot.summary || {}, paused: !!snapshot.worker?.paused, held: snapshot.worker?.held || null } : null;
     const loading = !snapshot && !(withLog && own);
 
-    return { info, engine, queue, log, loading, refresh };
+    return { info, engine, engines, queue, log, loading, refresh };
 }

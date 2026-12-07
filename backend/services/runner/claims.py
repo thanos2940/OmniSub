@@ -12,7 +12,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, List, Optional
 
-from utils.translation_queue import TranslationQueue, KIND_TRANSLATION
+from utils.translation_queue import TranslationQueue, KIND_TRANSLATION, _json_opt
 from services import work_hold
 from services.runner.common import (
     MAX_FAILURES,
@@ -46,17 +46,30 @@ class ClaimsMixin:
     def _pending_items(self) -> List[Dict]:
         """Pending translation items in claim order (``list_pending_tasks``' order), without its per-episode
         metadata reads: id, project and episode are all a claim needs. An item whose retry time has not come
-        (a media share that was offline, a delayed request) waits for it, as it does for the worker."""
+        (a media share that was offline, a delayed request) waits for it, as it does for the worker.
+
+        Which items (services/engine_policy.py): every one not handed to the Gemini worker while the agent CLI takes
+        the queue (it is first, or second in "both", or in "standby" while the Gemini API cannot translate); else
+        only the ones handed to the runner."""
+        from services import engine_policy
         now = datetime.now(timezone.utc).isoformat()
+        engine = _json_opt("engine")
+        mine = f"{engine} != 'model'" if engine_policy.takes_queue("agent") else f"{engine} = 'agent'"
         with TranslationQueue()._conn() as conn:
-            rows = conn.execute("""
+            rows = conn.execute(f"""
                 SELECT id, project_name, episode_name
                 FROM translation_queue
                 WHERE status IN ('pending', 'queued') AND kind = ?
                   AND (next_retry_at IS NULL OR next_retry_at <= ?)
+                  AND {mine}
                 ORDER BY CASE WHEN priority = 10 THEN -2 ELSE priority END ASC, created_at ASC
             """, (KIND_TRANSLATION, now)).fetchall()
         return [{k: r[k] for k in ("id", "project_name", "episode_name")} for r in rows]
+
+    def _standing_by(self) -> bool:
+        """The runner does not take the queue now (the Gemini API translates it) while episodes wait there."""
+        from services import engine_policy
+        return not engine_policy.takes_queue("agent") and self._pending_count() > 0
 
     def _pending_count(self) -> int:
         """Pending translation items for the panel (read at most every few seconds)."""
@@ -171,6 +184,8 @@ class ClaimsMixin:
             pass
 
     def _empty_message(self) -> str:
+        if self._standing_by():
+            return "Nothing in the queue is for the agent CLI: the Gemini API translates it. Runner stopped."
         if self.gave_up:
             return (f"The queue is empty. {self.gave_up} episode(s) failed {MAX_FAILURES} times and are marked failed "
                     f"(see the log; Retry them in Activity > History). Runner stopped.")
@@ -197,6 +212,10 @@ class ClaimsMixin:
                         self._crash_run_failed.append(queue_id)
             if n < MAX_FAILURES:
                 return "put back in the queue"
+            if not crash and self._hand_to_api(queue_id, why, n):
+                with self.lock:
+                    self.gave_up = max(0, self.gave_up - 1)   # not failed: the other engine has it
+                return f"handed to the Gemini API after {n} attempts"
             try:
                 with TranslationQueue()._conn() as conn:
                     conn.execute("UPDATE translation_queue SET status = 'failed', last_error = ?, completed_at = ? "
@@ -208,3 +227,24 @@ class ClaimsMixin:
             except Exception as exc:
                 logger.warning(f"Could not mark {queue_id} failed: {exc}")
         return f"marked failed after {n} attempts (Retry it in Activity > History)"
+
+    def _hand_to_api(self, queue_id: str, why: str, attempts: int) -> bool:
+        """The runner gave up on an episode: when the Gemini API may take whole episodes and can translate now
+        (services/engine_policy.py), it goes there instead of being marked failed. True when handed over."""
+        from services import engine_policy
+        if engine_policy.handover_target("agent") != "model":
+            return False
+        try:
+            if not TranslationQueue().hand_over(
+                    queue_id, "model", f"The agent runner gave up after {attempts} attempts ({why}); the Gemini API "
+                                       f"takes it."):
+                return False
+        except Exception as exc:
+            logger.warning(f"Could not hand {queue_id} to the Gemini API: {exc}")
+            return False
+        try:
+            from services.background_worker import worker
+            worker.trigger()
+        except Exception:
+            pass
+        return True

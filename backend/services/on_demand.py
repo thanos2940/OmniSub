@@ -34,7 +34,7 @@ from typing import Dict, List, Optional, Tuple
 
 from services.autopilot import media_inspect
 from utils import on_demand_store, paths, storage
-from utils.language_codes import LANG_CODES, to_code, variants_for
+from utils.language_codes import LANG_CODES, to_code
 from utils.translation_queue import (
     KIND_EXTRACTION,
     KIND_TRANSLATION,
@@ -585,20 +585,23 @@ def throughput() -> Dict:
         if config.get("queue_worker_paused"):
             out["reason"] = "paused"
             return out
-        if config.get("translation_engine", "agent") != "agent":
+        from services import engine_policy
+        if engine_policy.first(config) != "agent":
             return out
         from services import agent_runner
         runner = agent_runner.current_runner()
         if runner is None or not runner.enabled:
             out["reason"] = "stopped"
-            return out
-        import time
-        now = time.time()
-        with runner.lock:
-            untils = [runner.pauses.get(m or "default", 0) for m in runner._models()]
-        if untils and all(u > now for u in untils):
-            out["reason"] = "quota"
-            out["paused_until"] = datetime.fromtimestamp(min(untils), timezone.utc).isoformat()
+        else:
+            import time
+            now = time.time()
+            with runner.lock:
+                untils = [runner.pauses.get(m or "default", 0) for m in runner._models()]
+            if untils and all(u > now for u in untils):
+                out["reason"] = "quota"
+                out["paused_until"] = datetime.fromtimestamp(min(untils), timezone.utc).isoformat()
+        if out["reason"] and engine_policy.takes_queue("model", config) and engine_policy.model_available(config):
+            out = {"reason": None, "paused_until": None}   # the Gemini API translates meanwhile (second engine)
     except Exception as e:
         logger.debug(f"Throughput unavailable: {e}")
     return out
@@ -1343,9 +1346,10 @@ def capabilities() -> Dict:
     from integrations import embedded_subs
     config = storage.load_global_config()
     code, name = _language(config, None)
-    engine = config.get("translation_engine", "agent")
+    from services import engine_policy
+    engine = engine_policy.first(config)
     runner = None
-    if engine == "agent":   # whether anything takes the queue right now: a client can say why a request waits
+    if engine_policy.runner_needed(config):   # whether the runner takes the queue now: a client can say why a request waits
         from services import agent_runner
         current = agent_runner.current_runner()
         runner = current.status if current is not None else "stopped"
@@ -1358,6 +1362,7 @@ def capabilities() -> Dict:
         "default_language_name": name,
         "max_episodes": int(config.get("on_demand_max_episodes", 30) or 30),
         "engine": engine,
+        "second_engine": engine_policy.second_mode(config),
         "paused": bool(config.get("queue_worker_paused", False)),
         "runner": runner,
         # Features newer than the first version of this API, for clients to check.

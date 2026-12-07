@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { Bot, Send, Sparkles } from 'lucide-react';
 import { api } from '../../api';
-import { Button, Card, Field, INPUT, StatusChip, Toggle } from '../ui';
+import { Button, Card, ChoiceGroup, Field, INPUT, StatusChip, Toggle } from '../ui';
 import ModelCombobox from '../ModelCombobox';
 import { cx, errorText, FieldGrid, Notice, NumberInput, Disclosure, Divider } from './parts';
 import GeminiKeyField from './GeminiKeyField';
@@ -52,7 +52,9 @@ function EngineTile({ engine, selected, found, onSelect }) {
     );
 }
 
-function RunnerCard({ settings, onChange, runner }) {
+// The agent CLI's settings. `linesOnly`: it is the second engine for the lines the Gemini API leaves out, so the
+// lanes and the runner's own switches do not apply.
+function RunnerCard({ settings, onChange, runner, role, linesOnly = false }) {
     const { form, info, set } = runner;
     const found = info?.engines;
     const suggestions = SUGGESTIONS[form.engine] || [];
@@ -60,12 +62,15 @@ function RunnerCard({ settings, onChange, runner }) {
     const missing = found && form.engine && !found[form.engine];
     return (
         <Card
-            title="Translation runner"
-            subtitle="The agent CLI that translates queued episodes."
-            actions={info && (
+            title="Agent CLI"
+            subtitle={linesOnly
+                ? 'Translates the lines the Gemini API refuses or leaves out, in one request per episode.'
+                : 'The runner translates queued episodes through an agent CLI signed in on this server.'}
+            actions={(
                 <>
-                    <StatusChip tone={running ? 'success' : 'neutral'}>{running ? 'Running' : 'Stopped'}</StatusChip>
-                    {info.paused && <StatusChip tone="warning">Paused</StatusChip>}
+                    {role}
+                    {info && !linesOnly && <StatusChip tone={running ? 'success' : 'neutral'}>{running ? 'Running' : 'Stopped'}</StatusChip>}
+                    {info?.paused && !linesOnly && <StatusChip tone="warning">Paused</StatusChip>}
                 </>
             )}
         >
@@ -91,7 +96,7 @@ function RunnerCard({ settings, onChange, runner }) {
                             )}
                         </Notice>
                     )}
-                    {running && <p className="mt-2 text-xs text-gray-500 dark:text-gray-400">A running runner switches CLI and lane count the next time it starts.</p>}
+                    {running && !linesOnly && <p className="mt-2 text-xs text-gray-500 dark:text-gray-400">A running runner switches CLI and lane count the next time it starts.</p>}
                 </div>
 
                 <FieldGrid>
@@ -117,7 +122,7 @@ function RunnerCard({ settings, onChange, runner }) {
                         />
                     </Field>
                 </FieldGrid>
-
+                {!linesOnly && (<>
                 <div className="grid grid-cols-2 gap-4 md:grid-cols-4">
                     <Field label="Lanes" htmlFor="runner-lanes" hint="Episodes at once (1 to 8).">
                         <NumberInput id="runner-lanes" min={1} max={8} value={form.lanes} onChange={(v) => set('lanes', v)} />
@@ -166,6 +171,7 @@ function RunnerCard({ settings, onChange, runner }) {
                         <span className="text-sm text-gray-500 dark:text-gray-400">hours</span>
                     </div>
                 </Field>
+                </>)}
             </div>
         </Card>
     );
@@ -236,43 +242,6 @@ function SafetyFilterField({ settings, onChange }) {
     );
 }
 
-// The Gemini API with agy translating: only for the lines agy's safety filter refuses.
-function ApiRescueCard({ settings, onChange, runner }) {
-    const { form, set } = runner;
-    const [hasKey, setHasKey] = useState(null);
-    return (
-        <Card
-            title="Gemini API for refused lines"
-            subtitle="A safety filter in the agent CLI can refuse violent or crude dialogue. Those lines are retried through the Gemini API."
-        >
-            <div className="space-y-5">
-                <Toggle
-                    label="Retry refused lines through the Gemini API"
-                    description="Runs at the end of each episode, only for the lines the CLI refused."
-                    checked={form.api_rescue}
-                    onChange={(v) => set('api_rescue', v)}
-                />
-                {form.api_rescue && hasKey === false && (
-                    <Notice tone="warning">Refused lines cannot be retried until a Gemini API key is stored below. They stay untranslated and are reported.</Notice>
-                )}
-                <FieldGrid>
-                    <Field label="Model for refused lines" hint="Empty uses the default Gemini model.">
-                        <ModelCombobox
-                            value={form.rescue_model}
-                            onChange={(v) => set('rescue_model', v)}
-                            placeholder="Default Gemini model"
-                        />
-                    </Field>
-                    <SafetyFilterField settings={settings} onChange={onChange} />
-                </FieldGrid>
-                <Divider />
-                <GeminiKeyField onStatus={setHasKey} />
-                {hasKey && <TestModelLine defaultModel={form.rescue_model || settings.default_translation_model} />}
-            </div>
-        </Card>
-    );
-}
-
 function DailyBudgetField({ settings, onChange }) {
     const budget = settings.daily_budget_usd ?? 0;
     return (
@@ -299,54 +268,113 @@ function DailyBudgetField({ settings, onChange }) {
     );
 }
 
-// The Gemini API translating everything.
-function GeminiApiCard({ settings, onChange }) {
+// The Gemini API: the key, the safety filter and a test line; the daily budget when it translates episodes; the model
+// for the lines the agent CLI refuses when the CLI is first.
+function GeminiApiCard({ settings, onChange, runner, role, takesEpisodes, refusedLinesModel }) {
     const [hasKey, setHasKey] = useState(null);
+    const { form, set } = runner;
     return (
-        <Card title="Gemini API" subtitle="Your key, the safety filter, daily budget cap, and a quick check that a model answers.">
+        <Card
+            title="Gemini API"
+            subtitle={takesEpisodes
+                ? 'Your key, the safety filter, a daily budget cap, and a quick check that a model answers.'
+                : 'Translates the lines the agent CLI’s safety filter refuses, at the end of each episode.'}
+            actions={role}
+        >
             <div className="space-y-5">
                 {hasKey === false && (
-                    <Notice tone="warning">No Gemini API key is stored, so nothing can be translated. Add one below.</Notice>
+                    <Notice tone="warning">
+                        {takesEpisodes
+                            ? 'No Gemini API key is stored, so the Gemini API cannot translate. Add one below.'
+                            : 'No Gemini API key is stored, so refused lines stay untranslated and are reported. Add one below.'}
+                    </Notice>
                 )}
                 <GeminiKeyField onStatus={setHasKey} />
                 <FieldGrid>
+                    {refusedLinesModel && (
+                        <Field label="Model for refused lines" hint="Empty uses the default Gemini model.">
+                            <ModelCombobox value={form.rescue_model} onChange={(v) => set('rescue_model', v)} placeholder="Default Gemini model" />
+                        </Field>
+                    )}
                     <SafetyFilterField settings={settings} onChange={onChange} />
-                    <DailyBudgetField settings={settings} onChange={onChange} />
+                    {takesEpisodes && <DailyBudgetField settings={settings} onChange={onChange} />}
                 </FieldGrid>
-                {hasKey && <TestModelLine defaultModel={settings.default_translation_model} />}
+                {hasKey && <TestModelLine defaultModel={(refusedLinesModel && form.rescue_model) || settings.default_translation_model} />}
             </div>
         </Card>
     );
 }
 
-const CHOICES = [
+const FIRST_CHOICES = [
     {
         id: 'model', icon: Sparkles, title: 'Gemini API', badge: 'Recommended',
-        body: 'Episodes go straight to the Gemini API with your key and its quota. No agent CLI needed.',
+        body: 'Your Gemini API key and its quota (free tier or pay per use). Nothing to install; works in Docker.',
     },
     {
-        id: 'agent', icon: Bot, title: 'Antigravity (agy)', badge: 'Advanced',
-        body: 'The runner translates through the agy CLI and your Antigravity plan. The Gemini API only gets the lines agy’s safety filter refuses.',
+        id: 'agent', icon: Bot, title: 'Agent CLI', badge: 'Windows · source',
+        body: 'Antigravity (agy), Claude Code or the Gemini CLI, signed in on this server. Uses that account’s plan.',
     },
 ];
+const NAME = { agent: 'the agent CLI', model: 'the Gemini API' };
+const cap = (text) => text.charAt(0).toUpperCase() + text.slice(1);
+const otherOf = (engine) => (engine === 'agent' ? 'model' : 'agent');
+const takesEpisodes = (engine, first, second) => engine === first || second === 'standby' || second === 'both';
 
-// Who translates the queue. Everything else on this page follows from it.
-function EngineChoice({ settings, onChange, savedEngine, runner }) {
-    const engine = settings.translation_engine || 'model';
-    const agyFound = runner.info?.engines ? !!runner.info.engines.antigravity : undefined;
+const secondChoices = (first) => {
+    const one = NAME[first];
+    const two = NAME[otherOf(first)];
+    return [
+        { id: 'off', label: 'Off', description: `Only ${one} translates.` },
+        { id: 'refused', label: 'Refused lines', description: `${cap(two)} translates only the lines ${one} refuses or leaves out.` },
+        { id: 'standby', label: 'Standby', description: `That, and whole episodes while ${one} cannot (${first === 'agent' ? 'out of quota, signed out, stopped' : 'daily limit used up, no key'}).` },
+        { id: 'both', label: 'Both at once', description: 'Both take episodes from the queue at the same time. Faster; each keeps its own limits.' },
+    ];
+};
+
+// The chip on an engine's card: what it does with the current choice.
+function RoleChip({ engine, first, second }) {
+    if (engine === first) return <StatusChip tone="accent">First</StatusChip>;
+    const label = { off: 'Not used', refused: 'Refused lines', standby: 'Standby', both: 'Shares the queue' }[second];
+    return <StatusChip tone={second === 'off' ? 'neutral' : 'info'}>{label}</StatusChip>;
+}
+
+// What saving the engine choice will do, in one sentence.
+function changeNotice(before, after, autostart) {
+    const runnerBefore = takesEpisodes('agent', before.first, before.second);
+    const runnerAfter = takesEpisodes('agent', after.first, after.second);
+    if (runnerBefore && !runnerAfter) {
+        return 'When you save, the agent CLI runner finishes the episodes in hand and stops; the episodes waiting for it go to the Gemini API.';
+    }
+    if (!runnerBefore && runnerAfter) {
+        return autostart
+            ? 'When you save, the agent CLI runner starts and watches the queue.'
+            : 'When you save, the agent CLI may take episodes. “Start with Omnisub” is off, so start the runner on the Activity page.';
+    }
+    return 'When you save, both engines follow the new choice from their next episode.';
+}
+
+// Who translates: the first engine and what the other one does. Everything else on this page follows from it.
+function WhoTranslates({ settings, onChange, saved, runner, hasKey }) {
+    const first = settings.translation_engine || 'model';
+    const second = settings.second_engine || 'refused';
+    const other = otherOf(first);
+    const agyFound = runner.info?.engines ? !!runner.info.engines[runner.form.engine || 'antigravity'] : undefined;
     // The Docker image has no agent CLI: there the option cannot work, so it is shown as such and cannot be picked.
     const [inDocker, setInDocker] = useState(false);
     useEffect(() => {
         api.getSystemStatus().then(res => setInDocker(res.data?.supervisor === 'docker')).catch(() => {});
     }, []);
-    const unavailable = (id) => id === 'agent' && inDocker && agyFound === false && engine !== 'agent';
+    const unavailable = (id) => id === 'agent' && inDocker && agyFound === false && first !== 'agent';
+    const before = { first: saved.translation_engine || 'model', second: saved.second_engine || 'refused' };
+    const changed = before.first !== first || before.second !== second;
+    const otherMissing = second !== 'off' && (other === 'agent' ? agyFound === false : hasKey === false);
     return (
-        <Card title="Translate with" subtitle="Applies to every Translate button, the Autopilot, and context, glossary and single-line requests.">
-            <div className="space-y-3">
-                <div role="radiogroup" aria-label="Translate with" className="grid grid-cols-1 gap-2 md:grid-cols-2">
-                    {CHOICES.map(o => {
+        <Card title="Who translates" subtitle="Applies to every Translate button, the Autopilot, Sonarr and Radarr, and on-demand requests.">
+            <div className="space-y-5">
+                <div role="radiogroup" aria-label="First engine" className="grid grid-cols-1 gap-2 md:grid-cols-2">
+                    {FIRST_CHOICES.map(o => {
                         const Icon = o.icon;
-                        const selected = engine === o.id;
+                        const selected = first === o.id;
                         return (
                             <button
                                 key={o.id}
@@ -367,9 +395,9 @@ function EngineChoice({ settings, onChange, savedEngine, runner }) {
                             >
                                 <span className="flex flex-wrap items-center gap-2 text-sm font-semibold text-gray-900 dark:text-white">
                                     <Icon size={16} />{o.title}
-                                    {o.badge && <StatusChip tone="info">{o.badge}</StatusChip>}
+                                    {selected ? <StatusChip tone="accent">First</StatusChip> : o.badge && <StatusChip tone="info">{o.badge}</StatusChip>}
                                     {o.id === 'agent' && agyFound === false && (
-                                        <StatusChip tone={inDocker ? 'neutral' : 'warning'}>{inDocker ? 'Not in the Docker image' : 'agy not found'}</StatusChip>
+                                        <StatusChip tone={inDocker ? 'neutral' : 'warning'}>{inDocker ? 'Not in the Docker image' : 'CLI not found'}</StatusChip>
                                     )}
                                 </span>
                                 <span id={`engine-${o.id}-desc`} className="mt-1 block text-xs text-gray-500 dark:text-gray-400">{o.body}</span>
@@ -377,15 +405,22 @@ function EngineChoice({ settings, onChange, savedEngine, runner }) {
                         );
                     })}
                 </div>
-                {engine !== savedEngine && (
-                    <Notice tone="info">
-                        {engine === 'model'
-                            ? 'When you save, the agy runner finishes the episodes in hand and stops, and the waiting episodes go to the Gemini API.'
-                            : (settings.agent_runner_autostart ?? true)
-                                ? 'When you save, the Gemini worker takes no new episodes and the agy runner starts on the queue.'
-                                : 'When you save, the Gemini worker takes no new episodes. “Start with Omnisub” is off, so start the runner on the Activity page.'}
+                <ChoiceGroup
+                    label={`${cap(NAME[other])} as the second engine`}
+                    value={second}
+                    onChange={(v) => onChange('second_engine', v)}
+                    options={secondChoices(first)}
+                />
+                {otherMissing && (
+                    <Notice tone="warning">
+                        {other === 'agent'
+                            ? (inDocker
+                                ? 'The Docker image has no agent CLI, so nothing goes to it. Choose Off, or run Omnisub from source or as the Windows service.'
+                                : 'No agent CLI was found on this server, so nothing goes to it until one is installed and signed in (see Agent CLI below).')
+                            : 'No Gemini API key is stored, so nothing goes to the Gemini API until you add one (see Gemini API below).'}
                     </Notice>
                 )}
+                {changed && <Notice tone="info">{changeNotice(before, { first, second }, settings.agent_runner_autostart ?? true)}</Notice>}
             </div>
         </Card>
     );
@@ -432,36 +467,59 @@ function TranslationStyleCard({ settings, onChange }) {
     );
 }
 
-export default function TranslationSection({ settings, onChange, runner, savedEngine }) {
-    const engine = settings.translation_engine || 'model';
+export default function TranslationSection({ settings, onChange, runner, saved = settings }) {
+    const first = settings.translation_engine || 'model';
+    const second = settings.second_engine || 'refused';
+    const [hasKey, setHasKey] = useState(null);
+    useEffect(() => {
+        api.getApiKeyStatus().then(res => setHasKey(!!res.data?.has_key)).catch(() => setHasKey(null));
+    }, []);
+    const used = (engine) => engine === first || second !== 'off';
+    const role = (engine) => <RoleChip engine={engine} first={first} second={second} />;
+
+    const agent = (
+        <RunnerCard settings={settings} onChange={onChange} runner={runner} role={role('agent')}
+            linesOnly={!takesEpisodes('agent', first, second)} />
+    );
+    const gemini = (
+        <>
+            <GeminiApiCard settings={settings} onChange={onChange} runner={runner} role={role('model')}
+                takesEpisodes={takesEpisodes('model', first, second)} refusedLinesModel={first === 'agent' && second !== 'off'} />
+            {takesEpisodes('model', first, second) && (
+                <Card title="Gemini models and quality" subtitle="Which Gemini models translate episodes, and how carefully.">
+                    <ModelEngineSettings settings={settings} onChange={onChange} />
+                </Card>
+            )}
+        </>
+    );
+    const cards = (engine) => {
+        const body = engine === 'agent' ? agent : gemini;
+        if (used(engine)) return body;
+        return (
+            <Disclosure
+                title={engine === 'agent' ? 'Agent CLI settings' : 'Gemini API settings'}
+                subtitle="Not used with the choice above. Kept for when you change it."
+            >
+                {body}
+            </Disclosure>
+        );
+    };
+
     return (
         <div className="space-y-5">
-            <EngineChoice settings={settings} onChange={onChange} savedEngine={savedEngine || 'model'} runner={runner} />
-            <TranslationStyleCard settings={settings} onChange={onChange} />
-            {engine === 'agent' ? (
-                <>
-                    <Notice tone="info">
-                        Everything that is queued, by you, by the Autopilot or from Sonarr and Radarr, is translated by the runner through an
-                        agent CLI, Antigravity (<code className="font-mono">agy</code>) by default. <Link to="/activity" className="font-medium underline">Activity</Link> shows
-                        its progress and has Pause and Resume.
-                    </Notice>
-                    {!runner.info && (
-                        <Notice tone="warning">The runner’s state could not be read, so its settings cannot be saved right now. Reload the page to try again.</Notice>
-                    )}
-                    <RunnerCard settings={settings} onChange={onChange} runner={runner} />
-                    <ApiRescueCard settings={settings} onChange={onChange} runner={runner} />
-                </>
-            ) : (
-                <>
-                    <GeminiApiCard settings={settings} onChange={onChange} />
-                    <Card title="Models and quality" subtitle="Which Gemini models translate, and how carefully.">
-                        <ModelEngineSettings settings={settings} onChange={onChange} />
-                    </Card>
-                    <Disclosure title="agy runner settings" subtitle="Not used while the Gemini API translates. Kept for when you switch back.">
-                        <RunnerCard settings={settings} onChange={onChange} runner={runner} />
-                    </Disclosure>
-                </>
+            <WhoTranslates settings={settings} onChange={onChange} saved={saved} runner={runner} hasKey={hasKey} />
+            {takesEpisodes('agent', first, second) && (
+                <Notice tone="info">
+                    The agent CLI runner works through the queue in lanes. <Link to="/activity" className="font-medium underline">Activity</Link> shows
+                    its progress and has Pause and Resume.
+                </Notice>
             )}
+            {used('agent') && !runner.info && (
+                <Notice tone="warning">The runner’s state could not be read, so its settings cannot be saved right now. Reload the page to try again.</Notice>
+            )}
+            {cards(first)}
+            {cards(otherOf(first))}
+            <TranslationStyleCard settings={settings} onChange={onChange} />
         </div>
     );
 }

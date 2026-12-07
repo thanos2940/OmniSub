@@ -1,5 +1,5 @@
 from pydantic import BaseModel, field_validator
-from typing import List, Dict, Optional, Any, Union
+from typing import List, Dict, Optional
 
 class CreateProjectRequest(BaseModel):
     name: str
@@ -163,11 +163,12 @@ class SettingsRequest(BaseModel):
     webhook_secret: Optional[str] = ""
     # --- CORS (Plan 06) ---
     cors_allow_origins: Optional[List[str]] = None
-    # --- Translation engine: "agent" (default) = the agent runner translates through the agent
-    # CLI (Antigravity first; the Gemini API only for lines its safety filter refuses);
-    # "model" = the background worker translates with the configured Gemini/local model.
-    # Extraction and export lanes run either way. ---
+    # --- Who translates (services/engine_policy.py). translation_engine: the first engine, "agent" (the runner,
+    # through an agent CLI) or "model" (the background worker, through the Gemini API). second_engine: what the
+    # other one does, "off", "refused" (the lines the first refuses or leaves out), "standby" (that, and whole
+    # episodes while the first cannot translate) or "both" (both take episodes). Extraction and export run either way.
     translation_engine: Optional[str] = "agent"
+    second_engine: Optional[str] = "refused"
     # An agent claim with no workspace activity for this long goes back to the queue.
     agent_claim_ttl_hours: Optional[float] = 12
     # Gemini API content filter for every Gemini request (utils/gemini_safety.py):
@@ -202,7 +203,7 @@ class SettingsRequest(BaseModel):
     update_channel: Optional[str] = "auto"
     github_webhook_enabled: Optional[bool] = True
     github_webhook_secret: Optional[str] = ""
-    # --- Agent runner boot (its API-rescue settings live in the runner config, PUT /api/agent/runner/config) ---
+    # --- Agent runner boot (its model and lanes live in the runner config, PUT /api/agent/runner/config) ---
     agent_runner_autostart: Optional[bool] = True
     gemini_api_key: Optional[str] = None
     morphology_stemming: Optional[bool] = True

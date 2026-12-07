@@ -11,7 +11,9 @@ A test keeps this page complete: every setting the server accepts must be listed
 - [Translation](#translation) · [Connections](#connections) · [Subtitles](#subtitles) ·
   [Automation](#automation) · [Security](#security) · [General](#general) · [System › Updates](#system--updates)
 - [Advanced](#advanced) (no field in the app; for tuning and troubleshooting)
+- [Spending fewer tokens](#spending-fewer-tokens)
 - [Playback webhooks](#playback-webhooks): setting up Plex, Tautulli, Jellyfin and Emby
+- [Two engines](#two-engines): the agent CLI and the Gemini API together
 
 ## Environment variables
 
@@ -24,7 +26,7 @@ A test keeps this page complete: every setting the server accepts must be listed
 | `OMNISUB_DATA_DIR` | `/config` in Docker, `backend/` from source | Where settings, databases, projects and logs live. |
 | `OMNISUB_ALLOW_REMOTE_SETUP` | off | `1` lets the first login of a fresh install be created through a reverse proxy or from the internet (a VPS). Remove it afterwards. |
 | `OMNISUB_DEBUG` | off | `1` serves the API documentation at `/docs` without a login. |
-| `GOOGLE_API_KEY` | | A Gemini API key, as an alternative to entering it in Settings. |
+| `GOOGLE_API_KEY` (or `GEMINI_API_KEY`) | | A Gemini API key, as an alternative to entering it in Settings. |
 | `OMNISUB_ANTIGRAVITY_CMD`, `OMNISUB_CLAUDE_CMD`, `OMNISUB_GEMINI_CMD` | | Windows/source installs: the command of an agent CLI, when it is not found on PATH. |
 
 ## Translation
@@ -33,7 +35,8 @@ A test keeps this page complete: every setting the server accepts must be listed
 
 | Setting | Key | Default | What it does |
 | --- | --- | --- | --- |
-| Translate with | `translation_engine` | Gemini API without an agent CLI; agent CLI when one is installed | `model` = the Gemini API with your key; `agent` = an agent CLI signed in on the server (Windows/source installs). |
+| First engine | `translation_engine` | Gemini API without an agent CLI; agent CLI when one is installed | `model` = the Gemini API with your key; `agent` = an agent CLI signed in on the server (Windows/source installs). |
+| The other engine | `second_engine` | `refused` | What the engine that is not first does. `off`: nothing. `refused`: it translates only the lines the first refuses or leaves out. `standby`: that, and whole episodes while the first cannot translate (out of quota, signed out, no key). `both`: both translate episodes at the same time. See [Two engines](#two-engines). |
 | Gemini API key | `gemini_api_key`, `api_key_obfuscated` | | The key from Google AI Studio. Stored obfuscated; shown only as "set". |
 | Translation model | `default_translation_model` | `gemini-flash-lite-latest` | The model that translates episodes. |
 | When that one is out of quota | `fallback_translation_model` | `gemini-3.1-flash-lite` | Used when the main model's daily quota is spent. |
@@ -63,6 +66,41 @@ A test keeps this page complete: every setting the server accepts must be listed
 | Episode summaries | `episode_summaries_enabled` | on | What happened before is part of each request. |
 | Summaries remembered | `episode_summary_window` | `3` | How many earlier episodes' summaries are sent. |
 | Translate song lyrics | `translate_lyrics` | on | Openings, endings and inserted songs; karaoke effects stay untouched. |
+
+### Agent CLI
+
+Kept with the runner (`agent_runner.json`; `PUT /api/agent/runner/config`), not in `config.json`.
+
+| Setting | Key | Default | What it does |
+| --- | --- | --- | --- |
+| Agent CLI | `engine` | `antigravity` | `antigravity` (`agy`), `claude` (Claude Code) or `gemini` (Gemini CLI). |
+| Model | `model` | `gemini-3.8-flash-low` | The CLI's model; empty for its own default. |
+| Fallback models | `fallback_models` | `claude-sonnet-5-5-low` | Tried in order while the main model's quota is used up. |
+| Lanes | `lanes` | `3` | Episodes translated at the same time (1–8). |
+| Per show | `per_show` | `2` | At most this many of them from one show, so later episodes still get the story so far. |
+| Lines per request | `chunk_lines` | `250` | Longer episodes are split at scene changes. |
+| Fix rounds | `fix_rounds` | `2` | Follow-up requests for lines that came back missing or wrong. |
+| Prepare a new show first | `bootstrap` | on | One request builds the context guide and glossary before a show's first episode. |
+| Second pass (review) | `review` | `fix` | `fix` corrects real errors (unsure ones go to Review), `flag` only flags, `off`. One more request per part. |
+| Model for refused lines | `rescue_model` | the default Gemini model | The Gemini API model for lines the CLI refuses (when the Gemini API is the second engine). |
+
+## Spending fewer tokens
+
+Omnisub already avoids the usual waste: a show's shared instructions come first in every request so the provider's
+prompt cache serves them, only the glossary terms a part uses are sent, lines found in translation memory are
+not translated again, fix rounds resend only the lines that need it, a long glossary is not repeated in every
+Gemini API request, and an episode with a subtitle already on disk (from Bazarr, say) costs nothing. On top of that:
+
+| Lever | Where | Trade-off |
+| --- | --- | --- |
+| Turn the review pass to `flag` or `off` | Agent CLI › Second pass | The review is about one more request per part; it catches gender, forms of address and lines on the wrong cue. |
+| Fewer, longer requests | Agent CLI › Lines per request (`chunk_lines`) | Fewer copies of the shared part; very long parts drift more and need more fixing. |
+| One fix round | Agent CLI › Fix rounds | Lines still wrong after it are flagged instead of retried. |
+| The Batch API for backlogs | `batch_api_enabled` | About half the price; results take minutes to hours. |
+| Context caching | `context_cache_enabled` (Advanced) | A long guide and glossary are cached for an hour and billed at Google's reduced rate for cached tokens (plus a small storage fee). |
+| Reuse short lines from memory | `tm_exact_reuse_max_words` (Advanced) | "Yes.", "Thank you." and other short lines are reused without a request. |
+| Let titles share a universe | Library › select › Universe… | One glossary and guide instead of the same terms in each title's own. |
+| Skip what you will not watch | Priority *Ignored*, an `.omnisub-skip` file, *Translate what you watch first* | Nothing is spent on titles nobody opens. |
 
 ## Connections
 
@@ -229,3 +267,20 @@ sends its own JSON; nothing else to set.
 
 Don't connect two of them to the same library: each would report the same playback (Omnisub counts it once per
 episode within ten minutes, but there is no reason to send it twice).
+
+## Two engines
+
+Omnisub can translate with an agent CLI (Antigravity `agy`, Claude Code or the Gemini CLI, signed in on the server;
+it uses that account's plan) and with the Gemini API (your key; free tier or pay per use). **Settings › Translation**
+picks the first engine and what the other one does:
+
+| The other engine | What happens |
+| --- | --- |
+| Off | Only the first engine translates. Lines the agent CLI refuses go to another model family of the same CLI, or stay untranslated and show up in the episode audit. |
+| Refused lines (default) | The other engine translates only what the first refuses or leaves out. Agent CLI first: lines its safety filter refuses go to the Gemini API at the end of the episode. Gemini API first: lines it still has not translated after its own repair passes go to the agent CLI before the episode is saved. |
+| Standby | As above, and the other engine takes whole episodes while the first cannot translate: the agent CLI's runner is stopped, the CLI is signed out, or every model is paused for quota; the Gemini API has no key or its daily limit is used up. An episode the runner gives up on goes to the Gemini API instead of being marked failed, and one waiting for the Gemini API's daily limit goes to the agent CLI. |
+| Both at once | Both engines take episodes from the queue at the same time: more throughput, each with its own limits (runner lanes, episodes at once). |
+
+The runner keeps an episode it has started (its workspace holds the work so far). "Pause translations" pauses both
+engines. Context guides, glossaries, summaries and single-line requests use the first engine.
+

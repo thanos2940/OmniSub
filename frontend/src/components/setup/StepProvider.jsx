@@ -1,7 +1,7 @@
 import { useState, useEffect } from 'react';
 import { Bot, Sparkles } from 'lucide-react';
 import { api } from '../../api';
-import { Button, StatusChip } from '../ui';
+import { Button, Checkbox, StatusChip } from '../ui';
 import { cx, errorText, Notice } from '../settings/parts';
 import GeminiKeyField from '../settings/GeminiKeyField';
 
@@ -41,6 +41,7 @@ const StepProvider = ({ onNext, onBack, onSkip }) => {
     const [mode, setMode] = useState(null);       // 'agent' | 'model'
     const [engine, setEngine] = useState('antigravity');
     const [hasKey, setHasKey] = useState(false);
+    const [standby, setStandby] = useState(false); // the other engine takes episodes while the first cannot
     const [saving, setSaving] = useState(false);
     const [saveError, setSaveError] = useState(null);
 
@@ -68,7 +69,7 @@ const StepProvider = ({ onNext, onBack, onSkip }) => {
         setSaveError(null);
         try {
             if (mode === 'agent') await api.saveAgentRunnerConfig({ engine });
-            await api.updateSettings({ translation_engine: mode });
+            await api.updateSettings({ translation_engine: mode, second_engine: standby ? 'standby' : 'refused' });
             onNext();
         } catch (err) {
             setSaveError(errorText(err, 'Could not save the choice'));
@@ -85,7 +86,7 @@ const StepProvider = ({ onNext, onBack, onSkip }) => {
                     <h2 className="text-xl font-bold text-gray-900 dark:text-white">How translation runs</h2>
                 </div>
                 <p className="text-sm text-gray-500 dark:text-gray-400">
-                    Pick who translates the queue. You can switch later in Settings › Translation.
+                    Pick who translates first. The other engine can take the lines it refuses, or step in when it is out of quota. You can change this later in Settings › Translation.
                 </p>
             </div>
 
@@ -137,9 +138,15 @@ const StepProvider = ({ onNext, onBack, onSkip }) => {
                     <div className="space-y-2 rounded-xl border border-gray-200 p-4 dark:border-gray-700">
                         <div>
                             <h3 className="text-sm font-semibold text-gray-900 dark:text-white">Gemini API key <span className="font-normal text-gray-500 dark:text-gray-400">(optional)</span></h3>
-                            <p className="text-xs text-gray-500 dark:text-gray-400">Only used for lines the CLI refuses, such as violent or crude dialogue. Without a key those lines stay untranslated and are reported.</p>
+                            <p className="text-xs text-gray-500 dark:text-gray-400">Used for lines the CLI refuses, such as violent or crude dialogue. Without a key those lines stay untranslated and are reported.</p>
                         </div>
                         <GeminiKeyField compact onStatus={setHasKey} />
+                        <Checkbox
+                            checked={standby}
+                            onChange={setStandby}
+                            label="Also translate whole episodes with the Gemini API while the CLI cannot"
+                            description="When the CLI’s quota is used up or it is signed out, the queue keeps moving with your key."
+                        />
                     </div>
                 </>
             )}
@@ -154,6 +161,14 @@ const StepProvider = ({ onNext, onBack, onSkip }) => {
                     </div>
                     <GeminiKeyField compact onStatus={setHasKey} />
                     {!hasKey && <Notice tone="warning">Without a key nothing is translated. You can add it now or later in Settings › Translation.</Notice>}
+                    {anyFound && (
+                        <Checkbox
+                            checked={standby}
+                            onChange={setStandby}
+                            label="Use the agent CLI found here while the Gemini API’s daily limit is used up"
+                            description="It already takes the lines the Gemini API refuses; this lets it translate whole episodes too."
+                        />
+                    )}
                 </div>
             )}
 

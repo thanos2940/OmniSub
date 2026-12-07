@@ -17,9 +17,13 @@ conversation. This runner drives the same workspaces directly:
 * Quota: Antigravity's own quota report is read before each episode; on a quota stop the whole
   quota group pauses until it refills and the fallback model (another family) takes over.
 * Safety refusals: a part the CLI model's filter refuses is set aside, and once the rest of the
-  episode is done its lines go on their own to the Gemini API (``api_rescue``; Omnisub's Gemini
-  safety setting applies, see utils/gemini_safety.py) or, without one, to a model of another
-  family. What still does not come back is narrowed down (split, another family) as before.
+  episode is done its lines go on their own to the Gemini API (unless the second engine is off,
+  services/engine_policy.py; Omnisub's Gemini safety setting applies, see utils/gemini_safety.py) or,
+  without one, to a model of another family. What still does not come back is narrowed down (split,
+  another family) as before.
+* Two engines: with the Gemini API as the second engine in standby or both, the runner shares the
+  queue with the background worker (services/engine_policy.py decides who takes what), and an
+  episode it gives up on goes to the worker instead of being marked failed.
 * A show without a context guide or without glossary terms gets both from one request before its
   first episode (``bootstrap``; services/project_bootstrap.py): the show's facts, a spread of its
   dialogue and the model's own knowledge. A failure never holds the translation up. Every few
@@ -92,14 +96,13 @@ DEFAULT_CONFIG = {
     "max_episodes": 0,           # 0: until the queue is empty or the runner is stopped
     "watch": False,              # keep running on an empty queue and take new episodes as they are queued
     "keep_watching": False,      # alias for watch / daemon mode
-    "api_rescue": True,          # lines the CLI model's safety filter refuses go to the Gemini API at the end
-    "rescue_model": "",          # ... with this model ("": the project's translation model)
+    "rescue_model": "",          # the Gemini API model for lines the CLI refuses ("": the project's translation model)
     "bootstrap": True,           # a show without a context guide or glossary gets both before its first episode
     "review": "fix",             # second pass per part: "fix" corrects real errors (unsure ones flagged), "flag", "off"
     "api_url": DEFAULT_API_URL,
 }
 LIVE_KEYS = ("model", "fallback_models", "per_show", "chunk_lines", "fix_rounds", "max_episodes", "watch",
-             "api_rescue", "rescue_model", "bootstrap", "review", "api_url")
+             "rescue_model", "bootstrap", "review", "api_url")
 WATCH_SECONDS = 60
 PAUSE_CACHE_SECONDS = 3          # the "Pause translations" switch is read at most this often
 
@@ -161,7 +164,7 @@ def clean_config(cfg: Optional[Dict]) -> Dict:
             out["review"] = DEFAULT_CONFIG["review"]
     if "api_url" in out:
         out["api_url"] = normalize_api_url(str(out["api_url"] or "").strip())
-    for key in ("watch", "keep_watching", "api_rescue", "bootstrap"):
+    for key in ("watch", "keep_watching", "bootstrap"):
         if key in out:
             out[key] = out[key] in (True, 1, "1", "true", "True", "yes", "on")
     # keep_watching is an input alias of watch; only watch is stored.
@@ -747,6 +750,8 @@ class AgentRunner(ModelsMixin, ClaimsMixin, EpisodeMixin, ReviewMixin, RequestsM
                     if coming:
                         self._set_status("idle", f"Waiting for {coming} subtitle extraction(s) to finish; "
                                                  f"those episodes are translated next.")
+                    elif not others_busy and self._standing_by():
+                        self._set_status("idle", "Standing by: the Gemini API translates the queue.")
                     elif not others_busy:
                         self._set_status("idle", "The queue is empty — watching for new episodes.")
                     self._lane_set(lane, state="idle", **NO_WORK)
@@ -945,15 +950,15 @@ def work_coming() -> int:
 
 
 def ensure_running(why: str) -> Optional[str]:
-    """Start a stopped runner for work someone asked for (the agent engine only; a running one is nudged).
-    Returns None when the runner is on, else why it is not."""
+    """Start a stopped runner for work someone asked for (when the agent CLI translates episodes; a running one
+    is nudged). Returns None when the runner is on, else why it is not."""
+    from services import engine_policy
     r = get_runner()
     if r.running():
         r.nudge()
         return None
-    cfg = storage.load_global_config() or {}
-    if cfg.get("translation_engine", "agent") != "agent":
-        return "the translation engine is the Gemini API"
+    if not engine_policy.runner_needed():
+        return "the Gemini API translates the queue"
     try:
         r.start({})
         r.log(why)
@@ -991,7 +996,8 @@ def recover() -> bool:
     if now - _error_seen_at < RECOVER_AFTER_SECONDS:
         return False
     cfg = storage.load_global_config() or {}
-    if cfg.get("translation_engine", "agent") != "agent" or cfg.get("agent_runner_autostart", True) is not True:
+    from services import engine_policy
+    if not engine_policy.runner_needed(cfg) or cfg.get("agent_runner_autostart", True) is not True:
         return False
     _error_seen_at = None
     try:
@@ -1004,14 +1010,13 @@ def recover() -> bool:
 
 
 def autostart() -> bool:
-    """Resume the runner if it was on when Omnisub last stopped, or start it (watching the queue) when the
-    translation engine is 'agent' — the default — and ``agent_runner_autostart`` has not been turned off."""
+    """Resume the runner if it was on when Omnisub last stopped, or start it (watching the queue) when the agent
+    CLI translates episodes (first engine, or second in standby/both; services/engine_policy.py) and
+    ``agent_runner_autostart`` has not been turned off."""
+    from services import engine_policy
     r = get_runner()
     global_cfg = storage.load_global_config() or {}
-    agent_auto = (
-        global_cfg.get("translation_engine", "agent") == "agent"
-        and global_cfg.get("agent_runner_autostart", True) is True
-    )
+    agent_auto = engine_policy.runner_needed(global_cfg) and global_cfg.get("agent_runner_autostart", True) is True
     if (r.enabled or agent_auto) and not r.running():
         try:
             r.start({**r.config, "watch": True}, resumed=r.enabled)

@@ -35,7 +35,6 @@ ALLOWLIST = {
     "macro_chunking",
     # Agent runner keys read from the runner's own config (self.config), saved through
     # PUT /api/agent/runner/config, not the global settings.
-    "api_rescue",
     "rescue_model",
     "review",                # the runner's second pass (services/runner/review.py)
 }

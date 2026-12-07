@@ -97,7 +97,7 @@ class TestComplete:
     def test_a_refusal_without_a_rescue_goes_to_another_model_family(self, agy, tmp_path, monkeypatch, gemini_api):
         monkeypatch.setenv("FAKE_AGY_BLOCK_MODELS", "gemini")
         monkeypatch.setenv("FAKE_AGY_BLOCK_WORD", "Hello")
-        agy.config["api_rescue"] = False
+        storage.save_global_config({"second_engine": "off"})
         assert agy_llm.complete(LINE_PROMPT, purpose="test") == "1| Ελ: Hello there"
         assert not gemini_api["calls"]
         assert _prompts(tmp_path)[-1].startswith("model: claude-sonnet-5-5-low")
@@ -105,7 +105,7 @@ class TestComplete:
     def test_a_refusal_nothing_can_answer_raises_and_spends_no_api(self, agy, monkeypatch, gemini_api):
         monkeypatch.setenv("FAKE_AGY_BLOCK_MODELS", "gemini,claude")
         monkeypatch.setenv("FAKE_AGY_BLOCK_WORD", "Hello")
-        agy.config["api_rescue"] = False
+        storage.save_global_config({"second_engine": "off"})
         with pytest.raises(agy_llm.AgyError, match="safety filter") as err:
             agy_llm.complete(LINE_PROMPT, purpose="test")
         assert err.value.kind == "blocked" and not gemini_api["calls"]

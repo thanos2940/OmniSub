@@ -14,7 +14,7 @@ import SecuritySettings from './settings/SecuritySettings';
 import GeneralSection, { validateGeneral } from './settings/GeneralSection';
 
 const SECTIONS = [
-    { id: 'translation', label: 'Translation', icon: Languages, blurb: 'Who translates, agy or the Gemini API, and how.' },
+    { id: 'translation', label: 'Translation', icon: Languages, blurb: 'Who translates (the Gemini API, an agent CLI, or both) and how.' },
     { id: 'connections', label: 'Connections', icon: Plug, blurb: 'Sonarr, Radarr, Plex, path mappings and webhooks.' },
     { id: 'subtitles', label: 'Subtitles', icon: Captions, blurb: 'Source formats, extraction, formatting and SubtitleEdit.' },
     { id: 'automation', label: 'Automation', icon: Plane, blurb: 'The Autopilot and its notifications.' },
@@ -37,7 +37,6 @@ const runnerToForm = (cfg = {}) => ({
     fix_rounds: cfg.fix_rounds ?? 2,
     bootstrap: cfg.bootstrap ?? true,
     review: cfg.review || 'fix',
-    api_rescue: cfg.api_rescue ?? true,
     rescue_model: cfg.rescue_model || '',
 });
 
@@ -50,16 +49,15 @@ const runnerToPayload = (form) => ({
 
 const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 
-// What the server did when the translation engine changed (POST /api/settings `engine_change`).
+// What the server did when who translates changed (POST /api/settings `engine_change`).
 const engineChangeText = (change) => {
-    if (!change?.engine) return null;
-    if (change.engine === 'model') {
-        const parts = ['Saved. Translation now goes to the Gemini API.'];
-        if (change.runner_stopping) parts.push('The agy runner finishes the episodes in hand, then stops.');
-        if (change.handed_to_worker) parts.push(`${change.handed_to_worker} queued episode${change.handed_to_worker === 1 ? '' : 's'} moved to the Gemini API.`);
-        return parts.join(' ');
-    }
-    return `Saved. Translation now goes to agy${change.runner_started ? '; the runner has started' : '. Start the runner on the Activity page'}.`;
+    if (!change?.first) return null;
+    const parts = [`Saved. ${change.first === 'agent' ? 'The agent CLI' : 'The Gemini API'} translates first.`];
+    if (change.runner_stopping) parts.push('The agent CLI runner finishes the episodes in hand, then stops.');
+    if (change.handed_to_worker) parts.push(`${change.handed_to_worker} waiting episode${change.handed_to_worker === 1 ? '' : 's'} moved to the Gemini API.`);
+    if (change.runner_started === true) parts.push('The agent CLI runner has started.');
+    if (change.runner_started === false) parts.push('Start the agent CLI runner on the Activity page.');
+    return parts.join(' ');
 };
 
 const normalizeLoaded = (data) => ({
@@ -144,19 +142,19 @@ export default function SettingsPage() {
         const savedEngine = saved.translation_engine || 'agent';
         if (currentEngine !== savedEngine) {
             const message = currentEngine === 'agent'
-                ? 'Translations will be done by the agent runner. The Gemini worker stops taking new episodes, and episodes waiting in the queue are handed to the runner.'
-                : 'Translations will be done through the Gemini API. The agent runner stops after the episode it has in hand, and episodes waiting in the queue are handed to the Gemini worker.';
+                ? 'The agent CLI translates first. The Gemini API keeps only what the second-engine choice gives it.'
+                : 'The Gemini API translates first. The agent CLI keeps only what the second-engine choice gives it; a runner that no longer takes episodes finishes the ones in hand and stops.';
             const ok = await confirm({
-                title: 'Switch the translation engine?',
+                title: 'Change the first engine?',
                 message,
-                confirmLabel: 'Switch and save',
+                confirmLabel: 'Change and save',
                 danger: false,
             });
             if (!ok) return;
         }
         setSaving(true);
         try {
-            // Runner first: switching the engine to agy starts the runner with the config saved here.
+            // Runner first: an engine change that starts the runner starts it with the config saved here.
             if (runnerDirty) await api.saveAgentRunnerConfig(runnerToPayload(runnerForm));
             let change = null;
             if (changedKeys.length) {
@@ -220,7 +218,7 @@ export default function SettingsPage() {
                             <h2 className="text-lg font-semibold text-gray-900 dark:text-white">{current.label}</h2>
                             <p className="text-sm text-gray-500 dark:text-gray-400">{current.blurb}</p>
                         </div>
-                        {section === 'translation' && <TranslationSection settings={settings} onChange={onChange} runner={runner} savedEngine={saved.translation_engine} />}
+                        {section === 'translation' && <TranslationSection settings={settings} onChange={onChange} runner={runner} saved={saved} />}
                         {section === 'connections' && <ConnectionsSection settings={settings} onChange={onChange} />}
                         {section === 'subtitles' && <SubtitlesSection settings={settings} onChange={onChange} />}
                         {section === 'automation' && <AutopilotSettings settings={settings} onChange={onChange} />}

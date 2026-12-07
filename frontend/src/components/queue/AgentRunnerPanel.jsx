@@ -16,11 +16,76 @@ const LOG_STYLE = {
 
 const errorText = (err) => err.response?.data?.detail || err.response?.data?.message || err.message;
 
-// State, controls and log of whatever translates. With the agent engine it shows the runner (lanes,
-// quota pauses, speed); with the model engine it shows the Gemini worker. Its settings live in
-// Settings > Translation.
-export default function AgentRunnerPanel({ runner, queuePaused, onTogglePause, toast }) {
-    const { info, engine, queue, log, refresh } = runner;
+const SECOND_ROLE = {
+    standby: 'Second engine: takes episodes while the first cannot translate.',
+    both: 'Second engine: shares the queue with the first.',
+};
+
+// State, controls and log of whatever translates: the agent CLI runner (lanes, quota pauses, speed) and/or the
+// Gemini worker, the first engine on top and the second below it while it may take episodes
+// (services/engine_policy.py). Their settings live in Settings > Translation.
+export default function AgentRunnerPanel(props) {
+    const { engine, engines } = props.runner;
+    const second = engines?.second_engine;
+    const shown = (e) => e === engine || ((second === 'standby' || second === 'both') && engines?.engines?.[e]?.role === 'second');
+    const order = engine === 'model' ? ['model', 'agent'] : ['agent', 'model'];
+    return (
+        <div className="space-y-4">
+            {order.filter(shown).map(e => (e === 'model'
+                ? <GeminiSection key="model" {...props} role={e === engine ? null : SECOND_ROLE[second]} />
+                : <RunnerSection key="agent" {...props} role={e === engine ? null : SECOND_ROLE[second]} />))}
+        </div>
+    );
+}
+
+function GeminiSection({ runner, queuePaused, onTogglePause, role }) {
+    const { queue, engines } = runner;
+    const summary = queue?.summary || {};
+    const paused = !!(queue?.paused ?? queuePaused);
+    const settingsLink = (
+        <Link to="/settings?section=translation" className="inline-flex items-center gap-1 text-xs font-medium text-indigo-600 hover:underline dark:text-indigo-400">
+            <Settings size={13} /> Translation settings
+        </Link>
+    );
+    if (role) {
+        // The second engine: whether it takes episodes right now, in one line (the queue's counts are below).
+        const state = engines?.engines?.model || {};
+        const now = state.available === false
+            ? { tone: 'warning', label: 'Cannot translate', text: 'No Gemini API key, or its daily limit is used up.' }
+            : state.takes_queue
+                ? { tone: 'success', label: 'Taking episodes', text: 'It translates episodes from the queue now.' }
+                : { tone: 'neutral', label: 'Standing by', text: 'It steps in when the agent CLI cannot translate.' };
+        return (
+            <Card title="Gemini API" subtitle={role} actions={<><StatusChip tone={now.tone}>{now.label}</StatusChip>{settingsLink}</>}>
+                <p className="text-sm text-gray-600 dark:text-gray-300">{now.text}</p>
+            </Card>
+        );
+    }
+    const state = describeRunner(null, 'model', queue);
+    return (
+        <Card
+            title="Gemini API"
+            subtitle="Translating with your Gemini API key."
+            actions={(
+                <>
+                    <StatusChip tone={state.tone}>{state.label}</StatusChip>
+                    <Button size="sm" icon={paused ? Play : Pause} onClick={onTogglePause}>{paused ? 'Resume translations' : 'Pause translations'}</Button>
+                    {settingsLink}
+                </>
+            )}
+        >
+            <div className="grid grid-cols-2 gap-4 sm:grid-cols-4">
+                <Stat label="Running" value={summary.running || 0} tone={summary.running ? 'accent' : 'neutral'} />
+                <Stat label="Waiting" value={summary.pending || 0} />
+                <Stat label="Done today" value={summary.completed_today || 0} tone="success" />
+                <Stat label="Failed" value={summary.failed || 0} tone={summary.failed ? 'danger' : 'neutral'} />
+            </div>
+        </Card>
+    );
+}
+
+function RunnerSection({ runner, queuePaused, toast, role }) {
+    const { info, log, refresh } = runner;
     const [busy, setBusy] = useState(false);
     const [showLog, setShowLog] = useState(false);
     const logBox = useRef(null);
@@ -45,39 +110,12 @@ export default function AgentRunnerPanel({ runner, queuePaused, onTogglePause, t
 
     const settingsLink = (
         <Link to="/settings?section=translation" className="inline-flex items-center gap-1 text-xs font-medium text-indigo-600 hover:underline dark:text-indigo-400">
-            <Settings size={13} /> {engine === 'model' ? 'Translation settings' : 'Runner settings'}
+            <Settings size={13} /> Runner settings
         </Link>
     );
 
-    // ---- model engine: the Gemini worker
-    if (engine === 'model') {
-        const summary = queue?.summary || {};
-        const paused = !!(queue?.paused ?? queuePaused);
-        const state = describeRunner(null, 'model', queue);
-        return (
-            <Card
-                title="Gemini"
-                subtitle="Translating with your Gemini API key."
-                actions={(
-                    <>
-                        <StatusChip tone={state.tone}>{state.label}</StatusChip>
-                        <Button size="sm" icon={paused ? Play : Pause} onClick={onTogglePause}>{paused ? 'Resume translations' : 'Pause translations'}</Button>
-                        {settingsLink}
-                    </>
-                )}
-            >
-                <div className="grid grid-cols-2 gap-4 sm:grid-cols-4">
-                    <Stat label="Running" value={summary.running || 0} tone={summary.running ? 'accent' : 'neutral'} />
-                    <Stat label="Waiting" value={summary.pending || 0} />
-                    <Stat label="Done today" value={summary.completed_today || 0} tone="success" />
-                    <Stat label="Failed" value={summary.failed || 0} tone={summary.failed ? 'danger' : 'neutral'} />
-                </div>
-            </Card>
-        );
-    }
-
     if (!info) {
-        return <Card title="Translation runner"><div className="flex items-center gap-2 text-sm text-gray-500"><Loader2 size={16} className="animate-spin" /> Loading...</div></Card>;
+        return <Card title="Agent CLI runner"><div className="flex items-center gap-2 text-sm text-gray-500"><Loader2 size={16} className="animate-spin" /> Loading...</div></Card>;
     }
 
     // ---- agent engine: the runner
@@ -117,8 +155,8 @@ export default function AgentRunnerPanel({ runner, queuePaused, onTogglePause, t
 
     return (
         <Card
-            title="Translation runner"
-            subtitle={info.message || `${cli}${config.model ? ` · ${config.model}` : ' · default model'}`}
+            title="Agent CLI runner"
+            subtitle={[role, info.message || `${cli}${config.model ? ` · ${config.model}` : ' · default model'}`].filter(Boolean).join(' ')}
             actions={(
                 <>
                     <StatusChip tone={state.tone}>{state.label}</StatusChip>

@@ -1,14 +1,13 @@
-import os
 import asyncio
 import logging
 from pathlib import Path
-from typing import List, Dict, Optional, Any
+from typing import List, Dict, Optional
 from datetime import datetime, timezone
 
-from fastapi import APIRouter, HTTPException, BackgroundTasks, Query
+from fastapi import APIRouter, HTTPException, BackgroundTasks
 
 from utils import storage, media_probe_cache, metadata_index
-from utils.jobs_manager import create_job, update_job, JobStatus, jobs
+from utils.jobs_manager import create_job, update_job, jobs
 from utils.language_codes import to_code
 from integrations import embedded_subs
 from integrations.media_sync_engine import MediaSyncEngine, prefer_ass_for_project
@@ -283,7 +282,8 @@ async def _extract_batch(job_id: str, project_name: str, episode_names: Optional
             prefer = None   # the usual pick: ASS when the video has both
         queued_for_translation = 0
         runner_problem = None
-        engine_is_agent = global_config.get("translation_engine", "agent") == "agent"
+        from services import engine_policy
+        engine_is_agent = engine_policy.first(global_config) == "agent"
         if translate_after:
             from services import agent_runner
             from services.queue_service import PRIORITY_MANUAL, enqueue_translation, translation_options_for

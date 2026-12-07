@@ -14,9 +14,9 @@ from typing import Dict, List, Optional
 from utils.translation_queue import TranslationQueue
 from utils import storage
 from services import work_hold
-from services.worker.scheduler import is_within_window, get_schedule_ceiling
+from services.worker.scheduler import get_schedule_ceiling
 from services.worker.daily_probe import recover_daily_limits
-from services.worker.extraction_worker import dispatch_extractions, process_extraction_item
+from services.worker.extraction_worker import dispatch_extractions
 from services.worker.translation_item_worker import process_translation_item, _record_target
 
 logger = logging.getLogger(__name__)
@@ -76,6 +76,18 @@ class BackgroundTranslationWorker:
         self.trigger()
         return cancelled
 
+    def _claim_translation(self, cfg: Dict, max_priority: Optional[int]) -> Optional[Dict]:
+        """The next episode for the Gemini API (services/engine_policy.py). While the API takes the queue: any waiting
+        episode, except those handed to a runner that can translate them; none while the API cannot translate (no
+        key, daily limit used up) and the runner can take over. Otherwise only the episodes handed to the API."""
+        from services import engine_policy
+        if not engine_policy.takes_queue("model", cfg):
+            return self.queue.claim_next(max_priority=max_priority, model_only=True)
+        runner_works = engine_policy.runner_needed(cfg) and engine_policy.agent_available()
+        if runner_works and not engine_policy.model_available(cfg):
+            return None
+        return self.queue.claim_next(max_priority=max_priority, exclude_agent=runner_works)
+
     def start(self):
         if not self.running_task or self.running_task.done():
             self._loop = asyncio.get_running_loop()
@@ -107,11 +119,6 @@ class BackgroundTranslationWorker:
         else:
             loop.call_soon_threadsafe(self._new_item_event.set)
 
-    @staticmethod
-    def _within_window(now, start_str: str, end_str: str) -> bool:
-        """True if local time ``now`` falls within [start, end) (handles midnight wrap)."""
-        return is_within_window(now, start_str, end_str)
-
     def _schedule_ceiling(self, config: dict) -> Optional[int]:
         """Off-peak scheduling: max claimable priority right now, or None for unrestricted."""
         return get_schedule_ceiling(config)
@@ -120,10 +127,6 @@ class BackgroundTranslationWorker:
                               max_priority: Optional[int]) -> None:
         """Fill the embedded-extraction lane up to its own concurrency cap."""
         dispatch_extractions(self.queue, extraction_tasks, global_config, max_priority, self.trigger)
-
-    async def _process_extraction_item(self, item: dict, global_config: dict):
-        """Process one embedded extraction task."""
-        await process_extraction_item(self.queue, item, global_config)
 
     async def _process_item(self, item: dict, global_config: dict):
         """Process one translation queue item."""
@@ -198,11 +201,10 @@ class BackgroundTranslationWorker:
                     active_tasks.difference_update(done)
                     continue
 
-                # 2. Get next pending item and claim it atomically. In agent mode the
-                # translations wait for external agents; only the lanes above run.
-                agent_mode = global_config.get("translation_engine", "agent") == "agent"
-                no_claim = agent_mode or work_hold.reason()   # the awaits above may have let a hold in
-                item = None if no_claim else self.queue.claim_next(max_priority=max_priority, exclude_agent=True)
+                # 2. Get next pending item and claim it atomically: which ones depends on who translates
+                # (services/engine_policy.py). The awaits above may have let an update hold in.
+                item = None if work_hold.reason() else await asyncio.to_thread(
+                    self._claim_translation, global_config, max_priority)
                 if not item:
                     timeout_val = 15.0
                     try:

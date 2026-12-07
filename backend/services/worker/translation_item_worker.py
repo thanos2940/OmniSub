@@ -9,7 +9,7 @@ import threading
 import traceback
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Optional, Dict, Any
+from typing import Dict
 
 from utils import storage
 from utils.language_codes import to_code as get_lang_code
@@ -17,7 +17,6 @@ from utils.rate_limiter import per_model_rate_limiter, active_model_var
 from integrations.subtitle_scanner import SubtitleScannerService
 from services.worker.notification_handler import WorkerNotifier
 from services.translation_service import _translate_episode_atomic, create_translation_pipeline
-from integrations.embedded_subs import write_sidecar
 
 # Alias for external callers and tests
 translate_episode_atomic = _translate_episode_atomic
@@ -33,6 +32,24 @@ class UnrecoverableTranslationError(ValueError):
 
 _glossary_save_locks: Dict[str, threading.RLock] = {}
 _glossary_registry_lock = threading.Lock()
+
+
+def _hand_to_runner(queue, item_id: str, why: str) -> bool:
+    """The Gemini API cannot translate this episode today (its daily limit is used up): when the agent CLI may take
+    whole episodes and can translate now (services/engine_policy.py), the episode goes to it instead of waiting for
+    the limit to reset. True when handed over."""
+    try:
+        from services import agent_runner, engine_policy
+        if engine_policy.handover_target("model") != "agent":
+            return False
+        if not queue.hand_over(item_id, "agent", f"{why}; the agent CLI takes it."):
+            return False
+        agent_runner.nudge()
+        logger.info(f"Queue item {item_id} handed to the agent runner: {why}.")
+        return True
+    except Exception as exc:
+        logger.warning(f"Could not hand {item_id} to the agent runner: {exc}")
+        return False
 
 def _worker_stopping() -> bool:
     """The background worker is shutting down (its tasks are cancelled because the server stops)."""
@@ -160,7 +177,8 @@ async def process_translation_item(*args, **kwargs) -> None:
                     pass
 
         translation_type = options.get("translation_type", "saved")
-        force_new = (translation_type == "original" or options.get("force", False))
+        # "mode": "full" is how a request for the agent runner asks for a fresh translation (handed over here).
+        force_new = (translation_type == "original" or options.get("force", False) or options.get("mode") == "full")
 
         ep_meta = storage.load_episode_metadata(project_name, episode_name)
         if not ep_meta:
@@ -445,6 +463,10 @@ async def process_translation_item(*args, **kwargs) -> None:
                     limiter = fb_limiter
                     is_exhausted = False
 
+        if is_exhausted and _hand_to_runner(queue, item_id, f"Daily limit of {model_name} used up"):
+            update_job(job_id, status="pending", message="The Gemini API's daily limit is used up: the agent CLI takes it.")
+            return
+
         if is_exhausted:
             policy_suffix = " (policy: pause_and_wait)" if daily_limit_policy == "pause_and_wait" else ""
             logger.info(f"Daily rate limit exhausted for model {model_name}. Pausing task{policy_suffix}.")
@@ -650,6 +672,11 @@ async def process_translation_item(*args, **kwargs) -> None:
             e_name == "DailyLimitExhausted" or
             "Daily limit" in str(e)
         )
+
+        if is_daily and _hand_to_runner(queue, item_id, f"Daily limit reached ({e})"):
+            if 'job_id' in locals() and job_id in jobs:
+                update_job(job_id, status="pending", message="The Gemini API's daily limit is used up: the agent CLI takes it.")
+            return
 
         if is_daily:
             logger.warning(f"Daily rate limit exhausted for task {item_id} ({project_name} - {episode_name}): {e}")

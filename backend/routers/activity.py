@@ -207,7 +207,18 @@ def _compute() -> Dict[str, Any]:
         "summary": summary,
         "by_project": by_project,
         "translation_engine": config.get("translation_engine", "agent"),
+        "engines": _engines(config),
     }
+
+
+def _engines(config: Dict[str, Any]) -> Dict[str, Any]:
+    """Who translates (services/engine_policy.py): the first engine, what the second does, and for each engine its
+    role, whether it takes the queue now and whether it can translate."""
+    try:
+        from services import engine_policy
+        return engine_policy.state(config)
+    except Exception:
+        return {}
 
 
 def snapshot(force: bool = False) -> Dict[str, Any]:

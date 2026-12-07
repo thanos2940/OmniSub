@@ -410,7 +410,8 @@ export function ChoiceGroup({ label, value, onChange, options, className }) {
     return (
         <fieldset className={className}>
             {label && <legend className="mb-2 text-sm font-medium text-gray-700 dark:text-gray-300">{label}</legend>}
-            <div className="grid gap-2" style={{ gridTemplateColumns: `repeat(${Math.min(options.length, 3)}, minmax(0, 1fr))` }}>
+            <div className={cx('grid grid-cols-1 gap-2', options.length === 2 && 'sm:grid-cols-2', options.length === 3 && 'sm:grid-cols-3',
+                options.length >= 4 && 'sm:grid-cols-2 xl:grid-cols-4')}>
                 {options.map(o => {
                     const active = o.id === value;
                     return (
