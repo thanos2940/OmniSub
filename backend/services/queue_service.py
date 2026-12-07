@@ -73,6 +73,54 @@ def enqueue_translation(project_name: str, episode_name: str, priority: int = PR
         return ""
 
     opts = dict(options or {})
+    # Before queueing an AI translation, check whether the video already has an
+    # embedded text subtitle in the target language and extract it directly (0 AI tokens).
+    # Explicit force / full-redo requests bypass this so users can still retranslate if desired.
+    if (
+        not opts.get("force")
+        and opts.get("mode") != "full"
+        and opts.get("translation_type") != "full"
+    ):
+        try:
+            gc = storage.load_global_config() or {}
+            if gc.get("autopilot_count_embedded_greek", True) and gc.get("autopilot_extract_embedded_target", True):
+                ep_meta = storage.load_episode_metadata(project_name, episode_name) or {}
+                media_path = ep_meta.get("arr_media_path")
+                if media_path and not ep_meta.get("arr_has_target") and Path(media_path).is_file():
+                    from integrations import embedded_subs
+                    from utils.language_codes import to_code, variants_for
+                    from services.autopilot import media_inspect
+                    tgt_code = to_code(lang) if lang else to_code(proj_meta.get("target_language") or gc.get("default_target_language") or "Greek")
+                    tools = embedded_subs.resolve_tools(gc)
+                    tracks = media_inspect.probe_tracks(media_path, tools)
+                    if tracks:
+                        wanted = {v.lower() for v in variants_for(tgt_code)}
+                        has_target_text = any(
+                            t.is_supported_text and (t.language or "").strip().lower() in wanted
+                            for t in tracks
+                        )
+                        if has_target_text:
+                            keywords = embedded_subs.parse_keywords(gc.get("embedded_deprioritize_keywords"))
+                            best_target = embedded_subs.select_track(tracks, tgt_code, keywords)
+                            if best_target is not None and not media_inspect.find_language_sidecars(media_path, tgt_code):
+                                extracted = media_inspect.extract_embedded_target(
+                                    media_path,
+                                    best_target.to_dict(),
+                                    tgt_code,
+                                    gc.get("subtitle_lang_style"),
+                                )
+                                if extracted:
+                                    ep_meta["arr_has_target"] = True
+                                    ep_meta["arr_target_path"] = extracted[0]
+                                    storage.save_episode_metadata(project_name, episode_name, ep_meta)
+                                    logger.info(
+                                        f"Skipped AI translation for {project_name}/{episode_name}: "
+                                        f"extracted embedded {tgt_code} track -> {Path(extracted[0]).name}"
+                                    )
+                                    return ""
+        except Exception as emb_err:
+            logger.debug(f"Embedded target pre-check skipped for {project_name}/{episode_name}: {emb_err}")
+
     tier = storage.resolve_project_priority(proj_meta)
     if priority not in EXPLICIT_PRIORITIES:
         opts["base_priority"] = priority

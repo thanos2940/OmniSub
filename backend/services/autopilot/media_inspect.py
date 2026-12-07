@@ -271,6 +271,10 @@ def probe_into(
             kind = "text" if any(t.is_supported_text for t in target_tracks) else "image"
             info["embedded_target"] = kind
             info["embedded_target_kind"] = kind
+            if kind == "text":
+                best_target = embedded_subs.select_track(tracks, target_code, keywords)
+                if best_target is not None:
+                    info["embedded_target_track"] = best_target.to_dict()
         track = embedded_subs.select_track(tracks, src, keywords)
         info["tracks"] = list(tracks)
         info["candidates"] = embedded_subs.describe_candidates(tracks)
@@ -307,7 +311,7 @@ def inspect(media_path: str, target_code: str = "el", source_code: str = "en", p
     info: Dict = {
         "reachable": False, "has_target": False, "target_file": None, "target_paths": [],
         "has_source": False, "source_paths": [], "embedded_target": None, "embedded_target_kind": None,
-        "embedded_source": None, "source_choice": None, "reason": None,
+        "embedded_target_track": None, "embedded_source": None, "source_choice": None, "reason": None,
         "probe_failed": False, "probe_error": None,
         "scan": None, "tracks": None, "candidates": None,
     }
@@ -345,3 +349,81 @@ def inspect(media_path: str, target_code: str = "el", source_code: str = "en", p
             engine=engine, force_probe=True,
         )
     return info
+
+
+def extract_embedded_target(
+    media_path: str,
+    track: Dict,
+    target_code: str = "el",
+    lang_style: Optional[str] = None,
+) -> List[str]:
+    """Extract an embedded text target-language subtitle track directly to a sidecar file (0 AI tokens).
+
+    Returns the list of written sidecar paths (e.g. ``[...el.srt]`` or ``[...el.ass, ...el.srt]``).
+    """
+    import os
+    import shutil
+    import subprocess
+    import uuid
+    import pysubs2
+    from utils.language_codes import file_lang_tag, to_code
+
+    media = Path(media_path)
+    if not media.is_file():
+        return []
+    stream_idx = track.get("stream_index") if track.get("stream_index") is not None else track.get("index")
+    if stream_idx is None:
+        return []
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        return []
+
+    codec = str(track.get("codec") or track.get("codec_name") or "").lower()
+    is_ass = bool(track.get("is_ass")) or codec in ("ass", "ssa")
+    ext = ".ass" if is_ass else ".srt"
+    lang_tag = file_lang_tag(to_code(target_code) or "el", lang_style)
+    out_main = media.parent / f"{media.stem}.{lang_tag}{ext}"
+    if out_main.is_file():
+        return [str(out_main)]
+
+    tmp = out_main.with_name(f"{out_main.name}.omnisub-tmp-{uuid.uuid4().hex[:8]}{ext}")
+    try:
+        res = subprocess.run(
+            [ffmpeg, "-y", "-nostdin", "-i", str(media), "-map", f"0:{stream_idx}", str(tmp)],
+            capture_output=True,
+            timeout=90,
+            check=False,
+        )
+        if res.returncode != 0 or not tmp.is_file() or tmp.stat().st_size == 0:
+            return []
+        # Normalize to UTF-8-SIG so Plex & players always render Greek cleanly
+        raw = tmp.read_bytes()
+        try:
+            text = raw.decode("utf-8-sig")
+        except UnicodeDecodeError:
+            from utils import text_repair
+            text = text_repair.decode_subtitle_bytes(raw)
+        tmp.write_text(text, encoding="utf-8-sig")
+        os.replace(tmp, out_main)
+    except Exception as e:
+        logger.warning(f"Failed to extract embedded {target_code} track from {media.name}: {e}")
+        return []
+    finally:
+        tmp.unlink(missing_ok=True)
+
+    outputs = [str(out_main)]
+    if is_ass:
+        out_srt = media.parent / f"{media.stem}.{lang_tag}.srt"
+        if not out_srt.is_file():
+            tmp_srt = out_srt.with_name(f"{out_srt.name}.omnisub-tmp-{uuid.uuid4().hex[:8]}.srt")
+            try:
+                subs = pysubs2.load(str(out_main))
+                tmp_srt.write_text(subs.to_string("srt"), encoding="utf-8-sig")
+                os.replace(tmp_srt, out_srt)
+                outputs.append(str(out_srt))
+            except Exception as e:
+                logger.debug(f"Could not write SRT companion for extracted {out_main.name}: {e}")
+            finally:
+                tmp_srt.unlink(missing_ok=True)
+    logger.info(f"Extracted embedded {target_code} subtitle (0 AI tokens) -> {out_main.name}")
+    return outputs

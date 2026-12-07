@@ -200,10 +200,33 @@ class AutopilotPipeline:
         info = await self._blocking(media_inspect.probe_into, info, media_path, code, source_code, engine)
         if info["embedded_target_kind"] and settings.count_embedded_greek:
             kind = info["embedded_target_kind"]
+            extracted: List[str] = []
+            if (
+                kind == "text"
+                and info.get("embedded_target_track")
+                and cfg.get("autopilot_extract_embedded_target", True)
+            ):
+                extracted = await self._blocking(
+                    media_inspect.extract_embedded_target,
+                    media_path,
+                    info["embedded_target_track"],
+                    code,
+                    cfg.get("subtitle_lang_style"),
+                )
+            msg = (
+                f"extracted embedded {lang_name} text track ({', '.join(Path(p).name for p in extracted)})"
+                if extracted
+                else f"embedded {lang_name} {kind} track found"
+            )
             updated = await self._blocking(
-                self.store.transition, item["id"], "has_greek", reason=f"embedded_greek_{kind}",
-                message=f"embedded {lang_name} {kind} track found")
-            await self._emit("has_greek", updated, reason=updated["reason"])
+                self.store.transition,
+                item["id"],
+                "has_greek",
+                reason=f"embedded_greek_{kind}",
+                outputs=extracted,
+                message=msg,
+            )
+            await self._emit("has_greek", updated, reason=updated["reason"], paths=extracted or None)
             return updated
 
         choice = info.get("source_choice")
