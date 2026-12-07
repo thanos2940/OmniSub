@@ -1,6 +1,6 @@
 import { useMemo, useRef, useState, useEffect } from 'react';
 import { Link } from 'react-router-dom';
-import { AlertTriangle, BookPlus, ChevronDown, ChevronRight, Download, ExternalLink, Film, FileText, FolderOutput, Languages, Layers, Loader2, MoreHorizontal, RotateCcw, Search, ShieldAlert, Trash2, Upload, Wrench, Clock, ListChecks } from 'lucide-react';
+import { AlertTriangle, BookPlus, ChevronDown, ChevronRight, Download, Film, FileText, FolderOutput, Languages, Layers, Loader2, MoreHorizontal, RotateCcw, Search, ShieldAlert, Trash2, Upload, Wrench, Clock, ListChecks } from 'lucide-react';
 import { Button, Card, EmptyState, INPUT, OverflowMenu, ProgressBar, StatusChip } from '../../ui';
 import { canTranslate, episodeCode, episodeTitle, formatDate, gapInfo, hasSourceSubtitle, lastTranslated, lineProgress, matchesFilter, seasonLabel, seasonNumber } from '../episodeUtils';
 
@@ -144,7 +144,7 @@ function SeasonCheckbox({ names, selected, onToggle, label = 'Select the whole s
 }
 
 const EpisodesTab = ({
-    project, projectName, episodes, subprojects, selection, queue, busy,
+    projectName, episodes, selection, queue, busy,
     onTranslate, onAction, onUpload, onBulk,
 }) => {
     const [search, setSearch] = useState('');
@@ -188,29 +188,6 @@ const EpisodesTab = ({
 
     const toggleSeason = (n) => setCollapsed(prev => ({ ...prev, [n]: !prev[n] }));
     const showSeasonHeaders = seasons.length > 1 || (seasons.length === 1 && seasons[0][0] > 0);
-
-    if (project?.type === 'parent') {
-        return (
-            <Card title={`Shows in this universe (${subprojects.length})`} subtitle="A universe shares its glossary, context and character profiles with the shows linked to it.">
-                {subprojects.length === 0 ? (
-                    <EmptyState icon={Layers} title="No shows linked yet" description="Link a show to this universe from the show's project settings." />
-                ) : (
-                    <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
-                        {subprojects.map(sp => (
-                            <Link key={sp.name} to={`/project/${encodeURIComponent(sp.name)}`}
-                                className="flex items-center justify-between rounded-lg border border-gray-200 p-3 hover:border-indigo-400 dark:border-gray-700">
-                                <div className="min-w-0">
-                                    <div className="truncate text-sm font-medium text-gray-900 dark:text-white">{sp.name}</div>
-                                    <div className="text-xs text-gray-500">{sp.target_language || 'Default language'} · {sp.episodes_count || 0} episodes</div>
-                                </div>
-                                <ExternalLink size={16} className="shrink-0 text-gray-400" />
-                            </Link>
-                        ))}
-                    </div>
-                )}
-            </Card>
-        );
-    }
 
     return (
         <div className="space-y-4">

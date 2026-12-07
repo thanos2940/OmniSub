@@ -9,7 +9,7 @@ from utils.token_helper import estimate_tokens, estimate_glossary_tokens, get_ba
 from utils.cache_manager import invalidate_cache as _invalidate_translation_cache
 from utils.jobs_manager import create_job
 from services.translation_service import _process_targeted_retranslation
-from adk_config import adk_runner_factory, adk_session_manager, get_ephemeral_session_service
+from adk_config import adk_session_manager, get_ephemeral_session_service
 from routers.schemas import (
     CreateProjectRequest, ImportRequest, TestTranslationRequest, PromoteTermRequest,
     ArrSyncRequest, BatchPromoteTermsRequest, BatchSuppressTermsRequest,
@@ -326,13 +326,28 @@ def _client_project_fields(data: Dict) -> Dict:
     return kept
 
 
+def _check_parent(project_name: str, parent: Optional[str]) -> None:
+    """A universe (``parent_project``) must exist and must not be the project itself or one of the projects that
+    share it (that would be a loop)."""
+    if not parent:
+        return
+    if parent == project_name:
+        raise HTTPException(status_code=400, detail="A title cannot be its own universe.")
+    if not storage.load_project_metadata(parent):
+        raise HTTPException(status_code=400, detail=f"No project named {parent!r}.")
+    if parent in storage.get_descendant_projects(project_name):
+        raise HTTPException(status_code=400, detail=f"{parent!r} already shares {project_name!r}; that would make a loop.")
+
+
 @router.put("/projects/{project_name}")
 async def update_project(project_name: str, data: Dict, background_tasks: BackgroundTasks, global_save: bool = False):
     metadata = storage.load_project_metadata(project_name)
     if not metadata:
         raise HTTPException(status_code=404, detail="Project not found")
     data = _client_project_fields(data)
-        
+    if "parent_project" in data:
+        _check_parent(project_name, data.get("parent_project"))
+
     old_glossary = metadata.get("glossary", {}).get("terms", [])
 
     glossary_changed = "glossary" in data
@@ -507,23 +522,8 @@ async def update_project(project_name: str, data: Dict, background_tasks: Backgr
 
 @router.post("/projects/{project_name}/promote-term")
 async def promote_term_to_parent(project_name: str, request: PromoteTermRequest):
-    """Promote a single term from a child project directly to its parent universe."""
-    child_meta = storage.load_project_metadata(project_name)
-    if not child_meta:
-        raise HTTPException(status_code=404, detail="Project not found")
-        
-    parent_name = child_meta.get("parent_project")
-    if not parent_name:
-        raise HTTPException(status_code=400, detail="Project has no parent universe to promote to")
-        
-    parent_meta = storage.load_project_metadata(parent_name)
-    if not parent_meta:
-        raise HTTPException(status_code=404, detail="Parent universe project not found")
-        
-    parent_glossary = parent_meta.get("glossary", {})
-    parent_terms = parent_glossary.get("terms", [])
-    
-    target_term_lower = request.term.lower().strip()
+    """Share one of a show's terms with its universe (services/universe.share_terms): the universe gets it, and the
+    shows in it whose own copy says the same thing inherit it from now on."""
     term_dict = {
         "term": request.term.strip(),
         "translation": request.translation.strip(),
@@ -533,56 +533,19 @@ async def promote_term_to_parent(project_name: str, request: PromoteTermRequest)
         "keep_original": bool(request.keep_original),
         "description": request.description or "",
     }
-    
-    # Check if term already exists in parent, update it or append
-    found = False
-    for i, pt in enumerate(parent_terms):
-        if pt.get("term", "").lower().strip() == target_term_lower:
-            parent_terms[i] = term_dict
-            found = True
-            break
-            
-    if not found:
-        parent_terms.append(term_dict)
-        
-    parent_meta["glossary"] = {"terms": parent_terms}
-    _invalidate_translation_cache(parent_meta)
-    storage.save_project_metadata(parent_name, parent_meta)
-    await adk_session_manager.update_glossary(parent_name, parent_meta["glossary"])
-    
-    # Also invalidate child and sibling caches
-    for desc_name in storage.get_descendant_projects(parent_name):
-        desc_meta = storage.load_project_metadata(desc_name)
-        if desc_meta:
-            _invalidate_translation_cache(desc_meta)
-            
+    parent_name = await _share_with_parent(project_name, [term_dict])
     return {"status": "promoted", "parent_project": parent_name, "term": term_dict}
 
 
 @router.post("/projects/{project_name}/promote-terms-batch")
 async def promote_terms_batch(project_name: str, request: BatchPromoteTermsRequest):
-    """Promote multiple terms from a child project to its parent universe project."""
-    child_meta = storage.load_project_metadata(project_name)
-    if not child_meta:
-        raise HTTPException(status_code=404, detail="Project not found")
-        
-    parent_name = child_meta.get("parent_project")
-    if not parent_name:
-        raise HTTPException(status_code=400, detail="Project has no parent project configured")
-        
-    parent_meta = storage.load_project_metadata(parent_name)
-    if not parent_meta:
-        raise HTTPException(status_code=404, detail=f"Parent project '{parent_name}' not found")
-        
-    parent_terms = list(parent_meta.get("glossary", {}).get("terms", []))
-    parent_map = {t.get("term", "").lower().strip(): i for i, t in enumerate(parent_terms)}
-    
-    promoted_count = 0
+    """Share several of a show's terms with its universe (see promote-term)."""
+    terms = []
     for term_data in request.terms:
-        term_name = term_data.get("term", "").strip()
+        term_name = str(term_data.get("term", "")).strip()
         if not term_name:
             continue
-        term_dict = {
+        terms.append({
             "term": term_name,
             "translation": term_data.get("translation", ""),
             "type": term_data.get("type", "other"),
@@ -590,26 +553,27 @@ async def promote_terms_batch(project_name: str, request: BatchPromoteTermsReque
             "description": term_data.get("description", ""),
             "case_sensitive": term_data.get("case_sensitive", True),
             "keep_original": term_data.get("keep_original", False),
-        }
-        term_lower = term_name.lower().strip()
-        if term_lower in parent_map:
-            parent_terms[parent_map[term_lower]] = term_dict
-        else:
-            parent_terms.append(term_dict)
-            parent_map[term_lower] = len(parent_terms) - 1
-        promoted_count += 1
+        })
+    parent_name = await _share_with_parent(project_name, terms)
+    return {"status": "promoted", "parent_project": parent_name, "count": len(terms)}
 
-    parent_meta["glossary"] = {"terms": parent_terms}
-    _invalidate_translation_cache(parent_meta)
-    storage.save_project_metadata(parent_name, parent_meta)
-    await adk_session_manager.update_glossary(parent_name, parent_meta["glossary"])
-    
-    for desc_name in storage.get_descendant_projects(parent_name):
-        desc_meta = storage.load_project_metadata(desc_name)
-        if desc_meta:
-            _invalidate_translation_cache(desc_meta)
-            
-    return {"status": "promoted", "parent_project": parent_name, "count": promoted_count}
+
+async def _share_with_parent(project_name: str, terms: List[Dict]) -> str:
+    import asyncio
+    from services import universe
+    child_meta = storage.load_project_metadata(project_name)
+    if not child_meta:
+        raise HTTPException(status_code=404, detail="Project not found")
+    parent_name = child_meta.get("parent_project")
+    if not parent_name:
+        raise HTTPException(status_code=400, detail="This show is not part of a universe")
+    if not storage.load_project_metadata(parent_name):
+        raise HTTPException(status_code=404, detail=f"The universe '{parent_name}' was not found")
+    if terms:
+        await asyncio.to_thread(universe.share_terms, parent_name, terms)
+        parent_meta = storage.load_project_metadata(parent_name) or {}
+        await adk_session_manager.update_glossary(parent_name, parent_meta.get("glossary") or {"terms": []})
+    return parent_name
 
 
 @router.post("/projects/{project_name}/suppress-terms-batch")
@@ -674,7 +638,7 @@ async def harvest_project_terms_endpoint(
     request: Optional[HarvestTermsRequest] = None,
 ):
     """Harvest terms across multiple episodes or dialogue text in a project."""
-    from services.term_harvester import harvest_terms_for_episode, harvest_terms_from_lines
+    from services.term_harvester import harvest_terms_for_episode
     meta = storage.load_resolved_project_metadata(project_name)
     if not meta:
         raise HTTPException(status_code=404, detail="Project not found")
@@ -778,7 +742,6 @@ async def _run_project_sync(
     import logging
     logger = logging.getLogger(__name__)
     from utils.jobs_manager import update_job
-    from integrations.media_sync_engine import MediaSyncEngine
     from routers.integrations import _build_arr_engine
     
     try:

@@ -57,7 +57,7 @@ export default function NewProjectModal({ open, onClose, onCreated, parents = []
                         <select id="np-type" className={INPUT} value={type} onChange={e => setType(e.target.value)}>
                             <option value="show">Series</option>
                             <option value="movie">Movie</option>
-                            <option value="parent">Parent (groups other projects)</option>
+                            <option value="parent">Universe (shared by several titles)</option>
                         </select>
                     </Field>
                 </div>
@@ -69,10 +69,10 @@ export default function NewProjectModal({ open, onClose, onCreated, parents = []
                         <span className="block text-xs text-gray-500 dark:text-gray-400">Japanese names follow their own spelling rules, and ASS subtitles are preferred.</span>
                     </span>
                 </label>
-                {parents.length > 0 && (
-                    <Field label="Belongs to" htmlFor="np-parent" hint="Optional. Shares context with the parent project.">
+                {parents.length > 0 && type !== 'parent' && (
+                    <Field label="Universe" htmlFor="np-parent" hint="Optional. Uses the universe’s glossary, context guide and characters.">
                         <select id="np-parent" className={INPUT} value={parent} onChange={e => setParent(e.target.value)}>
-                            <option value="">Nothing</option>
+                            <option value="">None</option>
                             {parents.map(p => <option key={p.name} value={p.name}>{p.show_name || p.name}</option>)}
                         </select>
                     </Field>

@@ -45,13 +45,22 @@ const ProjectSettingsModal = ({ isOpen, onClose, project, settings: initialSetti
     const [allProjects, setAllProjects] = useState([]);
     const [globalSettings, setGlobalSettings] = useState(null);
     const [extraLangs, setExtraLangs] = useState('');
-    // Model pickers and sampling only matter when the Gemini engine translates (the agent runner ignores them).
-    const modelEngine = globalSettings?.translation_engine === 'model';
+    // Model pickers and sampling only matter when the Gemini API translates episodes (the agent runner ignores them):
+    // as the first engine, or as the second in standby or both.
+    const modelEngine = globalSettings?.translation_engine === 'model'
+        || ['standby', 'both'].includes(globalSettings?.second_engine);
 
     useEffect(() => {
         if (!isOpen) return;
         import('../api').then(({ api }) => {
-            api.getProjects().then(res => setAllProjects(res.data.filter(p => p.name !== project?.name && p.type !== 'episode')));
+            // The library's lean index (names, types, links), not every project's full metadata. The title itself and
+            // the titles that share it are left out: picking one would make a loop.
+            api.getLibrary().then(res => {
+                const all = ['universes', 'series', 'movies', 'other', 'ignored'].flatMap(g => res.data?.[g] || []);
+                setAllProjects(all
+                    .filter(p => p.name !== project?.name && p.parent_project !== project?.name && p.type !== 'episode')
+                    .sort((a, b) => a.name.localeCompare(b.name)));
+            }).catch(() => setAllProjects([]));
             api.getSettings().then(res => {
                 const g = res.data;
                 setGlobalSettings(g);
@@ -81,6 +90,11 @@ const ProjectSettingsModal = ({ isOpen, onClose, project, settings: initialSetti
     }, [project, initialSettings, isOpen]);
 
     const set = (key, value) => setSettings(prev => ({ ...prev, [key]: value }));
+    // Universes first; any other title can still be the shared one (a main series its movies link to).
+    const universeOptions = {
+        universes: allProjects.filter(p => p.type === 'parent'),
+        titles: allProjects.filter(p => p.type !== 'parent'),
+    };
 
     const handleSave = () => {
         if (project?.name) {
@@ -188,11 +202,20 @@ const ProjectSettingsModal = ({ isOpen, onClose, project, settings: initialSetti
                     )}
                 </Section>
 
-                <Section title="Shared with a group of shows" description="Shows of one franchise can share one glossary, context guide and characters.">
-                    <Field label="Group" htmlFor="ps-parent">
+                <Section title="Universe" description="The series and movies of one franchise share a universe: one glossary, context guide and characters, so names and terms come out the same in all of them.">
+                    <Field label="Part of" htmlFor="ps-parent" hint="This title’s own terms always win over the universe’s.">
                         <select id="ps-parent" className={INPUT} value={parentProject} onChange={(e) => setParentProject(e.target.value)}>
-                            <option value="">None: this show stands alone</option>
-                            {allProjects.map(p => <option key={p.name} value={p.name}>{p.name}</option>)}
+                            <option value="">No universe: this title stands alone</option>
+                            {universeOptions.universes.length > 0 && (
+                                <optgroup label="Universes">
+                                    {universeOptions.universes.map(p => <option key={p.name} value={p.name}>{p.name}</option>)}
+                                </optgroup>
+                            )}
+                            {universeOptions.titles.length > 0 && (
+                                <optgroup label="Another title (its glossary becomes the shared one)">
+                                    {universeOptions.titles.map(p => <option key={p.name} value={p.name}>{p.name}</option>)}
+                                </optgroup>
+                            )}
                         </select>
                     </Field>
                     {parentProject && (

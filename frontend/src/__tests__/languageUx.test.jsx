@@ -9,6 +9,7 @@ vi.mock('../api', () => ({
     api: {
         getSystemStatus: vi.fn(() => Promise.resolve({ data: { supervisor: 'none' } })),
         getProjects: vi.fn(() => Promise.resolve({ data: [] })),
+        getLibrary: vi.fn(() => Promise.resolve({ data: { series: [], universes: [] } })),
         getSettings: vi.fn(() => Promise.resolve({
             data: {
                 translation_engine: 'model',

@@ -1,6 +1,6 @@
 import { memo } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
-import { Film, Tv, Folder, Check, Clock, Loader2, Eye, EyeOff, Languages, Search } from 'lucide-react';
+import { Film, Tv, Check, Clock, Loader2, Eye, EyeOff, Languages, Layers, Search } from 'lucide-react';
 import { Button, OverflowMenu, ProgressBar, StatusChip } from '../ui';
 import { PRIORITY_OPTIONS, isMovieItem, itemPriority } from './libraryUtils';
 
@@ -28,10 +28,11 @@ function LibraryRow({
     const movie = isMovieItem(item);
     const manual = !item.arr_source;
     const parent = item.type === 'parent';
-    const Icon = parent ? Folder : movie ? Film : Tv;
+    const Icon = parent ? Layers : movie ? Film : Tv;
     const priority = itemPriority(item);
     const ignored = priority === 'ignored';
-    const status = statusFor(item, queued, running);
+    // A universe holds no episodes of its own: no status, priority or progress, only how many titles share it.
+    const status = parent ? null : statusFor(item, queued, running);
     const total = item.episode_count;
     const done = item.translated_count || 0;
     const pct = total > 0 ? Math.round((done / total) * 100) : 0;
@@ -62,8 +63,14 @@ function LibraryRow({
                 <div className="mt-0.5 flex flex-wrap items-center gap-x-3 text-xs text-gray-500 dark:text-gray-400">
                     {item.target_language && <span>to {item.target_language}</span>}
                     {!movie && total != null && !parent && <span>{total} episode{total === 1 ? '' : 's'}</span>}
-                    {parent && <span>Groups other projects</span>}
-                    {item.parent_project && <span>in {item.parent_project}</span>}
+                    {(parent || item.members_count > 0) && (
+                        <span>{item.members_count || 0} title{item.members_count === 1 ? '' : 's'} share{item.members_count === 1 ? 's' : ''} its glossary</span>
+                    )}
+                    {item.parent_project && (
+                        <span className="inline-flex items-center gap-1"><Layers size={11} aria-hidden="true" />
+                            <Link to={`/project/${encodeURIComponent(item.parent_project)}`} className="hover:text-indigo-600 hover:underline dark:hover:text-indigo-400">{item.parent_project}</Link>
+                        </span>
+                    )}
                 </div>
             </div>
 
@@ -71,8 +78,8 @@ function LibraryRow({
                 {status && (
                     <StatusChip tone={status.tone} icon={status.icon} className={status.spin ? '[&>svg]:animate-spin' : ''}>{status.label}</StatusChip>
                 )}
-                <label className="sr-only" htmlFor={`prio-${item.name}`}>Priority of {title}</label>
-                <select
+                {!parent && <label className="sr-only" htmlFor={`prio-${item.name}`}>Priority of {title}</label>}
+                {!parent && <select
                     id={`prio-${item.name}`}
                     value={priority}
                     onChange={e => onPriorityChange(item.name, e.target.value)}
@@ -80,10 +87,10 @@ function LibraryRow({
                     title="Which titles Omnisub translates first"
                 >
                     {PRIORITY_OPTIONS.map(o => <option key={o.id} value={o.id}>{o.label}</option>)}
-                </select>
+                </select>}
             </div>
 
-            {total > 0 && !ignored && (
+            {total > 0 && !ignored && !parent && (
                 <div className="w-full shrink-0 sm:w-40" title={`${done} of ${total} translated`}>
                     <ProgressBar value={done} max={total} tone={done >= total ? 'success' : 'accent'} />
                     <div className="mt-1 text-xs tabular-nums text-gray-500 dark:text-gray-400">{done}/{total} translated · {pct}%</div>

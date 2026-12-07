@@ -205,7 +205,7 @@ def get_library() -> Dict:
         return _library_cache
     from utils.storage_modules.project_store import list_projects, load_project_metadata, resolve_project_priority
 
-    groups: Dict[str, list] = {"series": [], "movies": [], "other": [], "ignored": []}
+    groups: Dict[str, list] = {"series": [], "movies": [], "universes": [], "other": [], "ignored": []}
     last_sync = None
     for p_name in list_projects():
         meta = load_project_metadata(p_name)
@@ -222,13 +222,24 @@ def get_library() -> Dict:
                 last_sync = ts
         if prio == "ignored":
             groups["ignored"].append(entry)
+        elif meta.get("type") == "parent":
+            groups["universes"].append(entry)
         elif not meta.get("arr_source"):
             groups["other"].append(entry)
         elif meta.get("arr_media_type") == "movie" or meta.get("type") == "movie":
             groups["movies"].append(entry)
         else:
             groups["series"].append(entry)
+    # A universe's row says how many titles share it (any project others link to counts as one).
+    linked: Dict[str, int] = {}
     for entries in groups.values():
+        for e in entries:
+            if e.get("parent_project") and e["parent_project"] != e["name"]:
+                linked[e["parent_project"]] = linked.get(e["parent_project"], 0) + 1
+    for entries in groups.values():
+        for e in entries:
+            if e["name"] in linked:
+                e["members_count"] = linked[e["name"]]
         entries.sort(key=lambda e: (e.get("show_name") or e["name"]).lower())
     result = {**groups, "last_sync": last_sync, "totals": {k: len(v) for k, v in groups.items()}}
     _library_cache = result

@@ -103,6 +103,12 @@ export const api = {
     syncProject: (projectName, options = {}) => axios.post(`${API_URL}/projects/${encodeURIComponent(projectName)}/sync`, options, JOB_START),
     syncProjectDisk: (projectName, options = {}) => axios.post(`${API_URL}/projects/${encodeURIComponent(projectName)}/sync-disk`, options, LONG_CALL),
     renameProjectSubtitles: (projectName, apply = true) => axios.post(`${API_URL}/projects/${encodeURIComponent(projectName)}/rename-subtitles`, null, { params: { apply } }),
+    // Universes: shows of one franchise sharing a glossary, a context guide and characters (services/universe.py).
+    getUniverses: () => axios.get(`${API_URL}/api/universes`),
+    createUniverse: (name, members = [], targetLanguage = null) => axios.post(`${API_URL}/api/universes`, { name, members, target_language: targetLanguage }),
+    getUniverse: (projectName) => axios.get(`${API_URL}/api/projects/${encodeURIComponent(projectName)}/universe`),
+    changeUniverseMembers: (universe, { add = [], remove = [] }) => axios.post(`${API_URL}/api/projects/${encodeURIComponent(universe)}/universe/members`, { add, remove }),
+    shareUniverseTerms: (universe, terms) => axios.post(`${API_URL}/api/projects/${encodeURIComponent(universe)}/universe/share-terms`, { terms }),
     promoteTerm: (projectName, termData) => axios.post(`${API_URL}/projects/${encodeURIComponent(projectName)}/promote-term`, termData),
     promoteTermsBatch: (projectName, terms) => axios.post(`${API_URL}/projects/${encodeURIComponent(projectName)}/promote-terms-batch`, { terms }),
     suppressTermsBatch: (projectName, terms) => axios.post(`${API_URL}/projects/${encodeURIComponent(projectName)}/suppress-terms-batch`, { terms }),

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useParams, useSearchParams } from 'react-router-dom';
-import { AlertCircle, EyeOff, Languages, Loader2, PauseCircle, RefreshCw, Settings as SettingsIcon } from 'lucide-react';
+import { AlertCircle, EyeOff, Languages, Layers, Loader2, PauseCircle, RefreshCw, Settings as SettingsIcon } from 'lucide-react';
 import { useToast } from '../context/ToastContext';
 import { useJobs } from '../context/JobContext';
 import { useProjectDetail } from '../hooks/useProjectDetail';
@@ -21,6 +21,7 @@ import TermHarvestModal from './TermHarvestModal';
 import PriorityControl from './project/PriorityControl';
 
 import EpisodesTab from './project/tabs/EpisodesTab';
+import UniverseShows from './project/UniverseShows';
 import ContextTab from './project/tabs/ContextTab';
 import GlossaryTab from './project/tabs/GlossaryTab';
 import HistoryTab from './project/tabs/HistoryTab';
@@ -59,7 +60,7 @@ const ProjectDetail = () => {
     const [runner, setRunner] = useState(null);
 
     const {
-        project, episodes, subprojects, tokenSummary, loading, error, loadData,
+        project, episodes, subprojects, universe, tokenSummary, loading, error, loadData,
         handleSaveSettings, handleUpload, handleDeleteEpisode, handleBatchExtractEmbedded, handleBatchDelete, handleAiAction,
         handleBatchDownload, handleBatchExportToPath,
     } = useProjectDetail({ projectName: effectiveProjectName, addJob, activeJobs, toast });
@@ -209,17 +210,24 @@ const ProjectDetail = () => {
     }
 
     const isParent = project.type === 'parent';
+    // The universe this title is part of (not the one it is): linked in the breadcrumb and the subtitle.
+    const memberOf = universe && !universe.is_universe ? universe.universe : null;
     const ignored = currentPriority === 'ignored';
     const runnerPaused = engine === 'agent' && queuedCount > 0 && (runner?.paused || runner?.status === 'paused');
     const subtitle = [
         typeLabel(project),
         project.target_language || 'Default language',
-        isParent ? `${subprojects.length} shows` : `${stats.total} ${stats.total === 1 ? 'episode' : 'episodes'}`,
+        isParent ? `${subprojects.length} title${subprojects.length === 1 ? '' : 's'}` : `${stats.total} ${stats.total === 1 ? 'episode' : 'episodes'}`,
         !isParent && stats.total > 0 ? `${stats.percent}% translated` : null,
     ].filter(Boolean).join(' · ');
+    const breadcrumb = [
+        { label: 'Library', to: '/' },
+        ...(memberOf ? [{ label: memberOf, to: `/project/${encodeURIComponent(memberOf)}` }] : []),
+        { label: project.name || effectiveProjectName },
+    ];
 
     const tabs = [
-        { id: 'episodes', label: isParent ? 'Shows' : 'Episodes', count: isParent ? subprojects.length : stats.total },
+        { id: 'episodes', label: isParent ? 'Titles' : 'Episodes', count: isParent ? subprojects.length : stats.total },
         { id: 'glossary', label: 'Glossary', count: project.glossary?.terms?.length || undefined },
         { id: 'context', label: 'Context' },
         { id: 'history', label: 'Quality' },
@@ -228,23 +236,37 @@ const ProjectDetail = () => {
     return (
         <Page>
             <PageHeader
-                breadcrumb={[{ label: 'Library', to: '/' }, { label: project.name || effectiveProjectName }]}
+                breadcrumb={breadcrumb}
                 title={project.name || effectiveProjectName}
                 subtitle={subtitle}
                 actions={(
                     <>
-                        <Button variant="primary" icon={Languages} loading={busy} disabled={isParent || stats.total === 0} onClick={handleTranslateMissing}
-                            title="Queue every episode that has no translation yet">
-                            Translate missing
-                        </Button>
-                        <Button icon={RefreshCw} onClick={() => setSyncOpen(true)} title="Check the disk and the media server for changes">Sync</Button>
-                        <IconButton icon={SettingsIcon} label="Show settings" onClick={() => setSettingsOpen(true)} />
+                        {!isParent && (
+                            <>
+                                <Button variant="primary" icon={Languages} loading={busy} disabled={stats.total === 0} onClick={handleTranslateMissing}
+                                    title="Queue every episode that has no translation yet">
+                                    Translate missing
+                                </Button>
+                                <Button icon={RefreshCw} onClick={() => setSyncOpen(true)} title="Check the disk and the media server for changes">Sync</Button>
+                            </>
+                        )}
+                        <IconButton icon={SettingsIcon} label={isParent ? 'Universe settings' : 'Show settings'} onClick={() => setSettingsOpen(true)} />
                     </>
                 )}
             >
-                <div className="flex flex-wrap items-center gap-2 text-sm text-gray-600 dark:text-gray-300">
-                    <span>Priority</span>
-                    <PriorityControl value={currentPriority} onChange={handlePriorityChange} disabled={changingPriority} />
+                <div className="flex flex-wrap items-center gap-x-4 gap-y-2 text-sm text-gray-600 dark:text-gray-300 empty:hidden">
+                    {!isParent && (
+                        <span className="flex items-center gap-2">
+                            <span>Priority</span>
+                            <PriorityControl value={currentPriority} onChange={handlePriorityChange} disabled={changingPriority} />
+                        </span>
+                    )}
+                    {memberOf && (
+                        <span className="inline-flex items-center gap-1.5" title="This title uses the universe’s glossary, context guide and characters">
+                            <Layers size={14} aria-hidden="true" /> Part of
+                            <Link to={`/project/${encodeURIComponent(memberOf)}`} className="font-medium text-indigo-600 hover:underline dark:text-indigo-400">{memberOf}</Link>
+                        </span>
+                    )}
                 </div>
             </PageHeader>
 
@@ -281,16 +303,21 @@ const ProjectDetail = () => {
 
             <Tabs tabs={tabs} value={activeTab} onChange={setTab} />
 
-            {activeTab === 'episodes' && (
+            {activeTab === 'episodes' && (isParent || universe?.is_universe) && (
+                <div className={isParent ? '' : 'mb-4'}>
+                    <UniverseShows universe={effectiveProjectName} members={subprojects} onChanged={reload} toast={toast} compact={!isParent} />
+                </div>
+            )}
+            {activeTab === 'episodes' && !isParent && (
                 <EpisodesTab
-                    project={project} projectName={effectiveProjectName} episodes={episodes} subprojects={subprojects}
+                    projectName={effectiveProjectName} episodes={episodes}
                     selection={{ ...selection, selected: selection.selectedEpisodes, toggleEpisode: selection.toggleEpisode }}
                     queue={queue} busy={busy}
                     onTranslate={handleTranslate} onAction={handleAction} onBulk={handleBulk} onUpload={handleUpload}
                 />
             )}
             {activeTab === 'glossary' && (
-                <GlossaryTab project={project} projectName={effectiveProjectName} engine={engine} onAiAction={handleAiAction} onReload={loadData} toast={toast} />
+                <GlossaryTab project={project} projectName={effectiveProjectName} engine={engine} universe={universe} onAiAction={handleAiAction} onReload={loadData} toast={toast} />
             )}
             {activeTab === 'context' && (
                 <ContextTab project={project} projectName={effectiveProjectName} engine={engine} onAiAction={handleAiAction} onReload={loadData} toast={toast} />

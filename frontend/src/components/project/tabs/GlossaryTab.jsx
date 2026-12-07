@@ -1,4 +1,5 @@
 import { useState } from 'react';
+import { Link } from 'react-router-dom';
 import { Loader2, Sparkles } from 'lucide-react';
 import { api } from '../../../api';
 import { Button, Card, Notice } from '../../ui';
@@ -6,13 +7,14 @@ import GlossaryEditor from '../../GlossaryEditor';
 import { NO_SUPPRESSED_TERMS } from '../../glossary/useGlossaryState';
 import GlossaryReviewModal from '../../GlossaryReviewModal';
 import CharacterProfilesPanel from '../../CharacterProfilesPanel';
+import SharedTermsCard from '../SharedTermsCard';
 import BootstrapNotice, { bootstrapCaption } from '../BootstrapNotice';
 import { useProjectJob } from '../useProjectJob';
 import { errorText } from '../../../hooks/useTranslate';
 
 const JOB_TYPES = ['create_glossary', 'enhance_glossary'];
 
-const GlossaryTab = ({ project, projectName, engine, onAiAction, onReload, toast }) => {
+const GlossaryTab = ({ project, projectName, engine, universe, onAiAction, onReload, toast }) => {
     const [isSaving, setIsSaving] = useState(false);
     const [reviewCandidates, setReviewCandidates] = useState(null);
 
@@ -85,10 +87,16 @@ const GlossaryTab = ({ project, projectName, engine, onAiAction, onReload, toast
                 </Notice>
             )}
 
-            <Card padded={false} title="Glossary"
+            {universe?.is_universe && (
+                <SharedTermsCard universe={projectName} overview={universe} onShared={() => onReload?.(true)} toast={toast} />
+            )}
+
+            <Card padded={false} title={universe?.is_universe ? 'Universe glossary' : 'Glossary'}
                 subtitle={parentProject
-                    ? `Shares terms with the universe "${parentProject}".`
-                    : (bootstrapCaption(project) || 'Names and terms the translator must render the same way every time.')}
+                    ? <>Terms marked with a universe come from <Link to={`/project/${encodeURIComponent(parentProject)}?tab=glossary`} className="font-medium text-indigo-600 hover:underline dark:text-indigo-400">{parentProject}</Link> and apply to every title in it. Your own terms win here; share one to give it to them all.</>
+                    : universe?.is_universe
+                        ? `Every title in this universe uses these terms (${universe.members?.length || 0} titles). A title’s own term wins in its episodes.`
+                        : (bootstrapCaption(project) || 'Names and terms the translator must render the same way every time.')}
                 actions={(
                     <Button size="sm" variant={isEmpty ? 'primary' : 'secondary'} icon={Sparkles} disabled={!!running} onClick={isEmpty ? startBuild : startEnhance}>
                         {isEmpty ? buildLabel : enhanceLabel}

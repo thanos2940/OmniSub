@@ -1,6 +1,6 @@
 import { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { Link } from 'react-router-dom';
-import { AlertTriangle, EyeOff, Film, FolderPlus, Languages, Library, RefreshCw, Search, Settings2, Tv, Folder } from 'lucide-react';
+import { AlertTriangle, EyeOff, Film, FolderPlus, Languages, Layers, Library, RefreshCw, Search, Settings2, Tv, Folder } from 'lucide-react';
 import { api } from '../../api';
 import { useJobs } from '../../context/JobContext';
 import { useToast } from '../../context/ToastContext';
@@ -9,6 +9,7 @@ import EmbeddedTracksModal from '../project/modals/EmbeddedTracksModal';
 import LibrarySyncModal from '../LibrarySyncModal';
 import LibraryRow from './LibraryRow';
 import NewProjectModal from './NewProjectModal';
+import AddToUniverseModal from './AddToUniverseModal';
 import { describeEnqueueResult, itemPriority } from './libraryUtils';
 import { getSavedSyncOptions } from './syncOptions';
 
@@ -46,6 +47,7 @@ export default function LibraryPage() {
     const [translatingProject, setTranslatingProject] = useState('');
     const [bulkBusy, setBulkBusy] = useState(false);
     const [embeddedTarget, setEmbeddedTarget] = useState(null);
+    const [universeFor, setUniverseFor] = useState(null);   // titles to add to a universe
 
     // ------------------------------------------------------------------ data
 
@@ -126,11 +128,12 @@ export default function LibraryPage() {
     const groups = useMemo(() => ({
         series: library?.series || [],
         movies: library?.movies || [],
+        universes: library?.universes || [],
         other: library?.other || [],
         ignored: library?.ignored || [],
     }), [library]);
     const parents = useMemo(
-        () => [...groups.other, ...groups.ignored].filter(p => !p.arr_source && p.type === 'parent'),
+        () => [...groups.universes, ...groups.ignored.filter(p => p.type === 'parent')],
         [groups],
     );
 
@@ -160,6 +163,7 @@ export default function LibraryPage() {
     const tabs = [
         { id: 'series', label: 'Series', icon: Tv, count: groups.series.length },
         { id: 'movies', label: 'Movies', icon: Film, count: groups.movies.length },
+        ...(groups.universes.length ? [{ id: 'universes', label: 'Universes', icon: Layers, count: groups.universes.length }] : []),
         { id: 'other', label: 'Other', icon: Folder, count: groups.other.length },
         { id: 'ignored', label: 'Ignored', icon: EyeOff, count: groups.ignored.length },
     ];
@@ -484,6 +488,8 @@ export default function LibraryPage() {
                     <Button size="sm" disabled={bulkBusy} onClick={() => bulkPriority('normal')}>Normal</Button>
                     <Button size="sm" disabled={bulkBusy} onClick={() => bulkPriority('low')}>Low</Button>
                     <Button size="sm" disabled={bulkBusy} onClick={() => bulkPriority('ignored')}>Ignore</Button>
+                    <Button size="sm" icon={Layers} disabled={bulkBusy} onClick={() => setUniverseFor([...selected])}
+                        title="Let these titles share one glossary, context guide and characters">Universe…</Button>
                     <Button size="sm" variant="primary" icon={Languages} loading={bulkBusy} onClick={bulkTranslate}>Translate missing</Button>
                     <Button size="sm" variant="ghost" onClick={() => setSelected(new Set())}>Clear</Button>
                 </div>
@@ -513,6 +519,13 @@ export default function LibraryPage() {
                 onCreated={loadLibrary}
                 parents={parents}
                 defaultLanguage={defaultLanguage}
+            />
+
+            <AddToUniverseModal
+                titles={universeFor}
+                universes={groups.universes}
+                onClose={() => setUniverseFor(null)}
+                onDone={() => { setUniverseFor(null); setSelected(new Set()); loadLibrary(); }}
             />
 
             <EmbeddedTracksModal

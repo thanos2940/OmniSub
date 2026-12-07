@@ -11,6 +11,8 @@ export const useProjectDetail = ({ projectName, addJob, activeJobs, toast }) => 
     const [project, setProject] = useState(null);
     const [episodes, setEpisodes] = useState([]);
     const [subprojects, setSubprojects] = useState([]);
+    // The universe this page is about (services/universe.py overview): its shows, terms worth sharing, conflicts.
+    const [universe, setUniverse] = useState(null);
     const [tokenSummary, setTokenSummary] = useState(null);
     const [loading, setLoading] = useState(true);
     const [error, setError] = useState(null);
@@ -36,10 +38,11 @@ export const useProjectDetail = ({ projectName, addJob, activeJobs, toast }) => 
         }
         setError(null);
         try {
-            const [projRes, tokenRes, epRes] = await Promise.all([
+            const [projRes, tokenRes, epRes, uniRes] = await Promise.all([
                 api.getProject(projectName),
                 api.getProjectTokenSummary(projectName).catch(() => ({ data: null })),
-                api.getEpisodes(projectName).catch(() => ({ data: [] }))
+                api.getEpisodes(projectName).catch(() => ({ data: [] })),
+                api.getUniverse(projectName).catch(() => ({ data: null })),
             ]);
 
             if (!isMounted.current) return;
@@ -47,15 +50,9 @@ export const useProjectDetail = ({ projectName, addJob, activeJobs, toast }) => 
             const projData = projRes.data;
             setProject(projData);
             setTokenSummary(tokenRes.data);
-
-            if (projData.type === 'parent') {
-                const allProjRes = await api.getProjects();
-                if (isMounted.current) {
-                    setSubprojects((allProjRes.data || []).filter(p => p && p.parent_project === projectName));
-                }
-            } else {
-                setEpisodes(epRes.data || []);
-            }
+            setUniverse(uniRes.data || null);
+            setSubprojects(uniRes.data?.is_universe ? (uniRes.data.members || []) : []);
+            if (projData.type !== 'parent') setEpisodes(epRes.data || []);
         } catch (err) {
             console.error("Failed to load project data", err);
             if (isMounted.current) {
@@ -352,6 +349,7 @@ export const useProjectDetail = ({ projectName, addJob, activeJobs, toast }) => 
         episodes,
         setEpisodes,
         subprojects,
+        universe,
         tokenSummary,
         loading,
         error,

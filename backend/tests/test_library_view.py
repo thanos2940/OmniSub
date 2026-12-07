@@ -59,7 +59,7 @@ def test_the_library_groups_every_project_with_only_what_a_row_shows():
     assert "glossary" not in show and "context_guide" not in show
     assert lib["ignored"][0]["arr_disabled"] is True
     assert lib["last_sync"] == "2026-10-31T09:00:00"
-    assert lib["totals"] == {"series": 1, "movies": 1, "other": 1, "ignored": 2}
+    assert lib["totals"] == {"series": 1, "movies": 1, "universes": 0, "other": 1, "ignored": 2}
 
 
 def test_a_changed_project_is_seen_at_once():

@@ -12,7 +12,7 @@ from contextlib import asynccontextmanager
 from typing import Dict, Optional
 from pathlib import Path
 
-from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from dotenv import load_dotenv
@@ -25,7 +25,7 @@ from utils.auth import generate_api_key, generate_webhook_secret
 from utils.spa import install_spa
 from utils.url_base import UrlBaseMiddleware, safe_url_base
 from version import __version__
-from routers.settings import has_api_key, validate_api_key
+from routers.settings import has_api_key
 
 from routers import (
     activity,
@@ -55,6 +55,7 @@ from routers import (
     agent,
     on_demand,
     autopilot,
+    universes,
 )
 
 # Configure logging with bounded RotatingFileHandler (INT-P1-05)
@@ -581,6 +582,7 @@ app.include_router(webhooks.router)
 app.include_router(agent.router)
 app.include_router(on_demand.router)
 app.include_router(autopilot.router)
+app.include_router(universes.router)
 
 
 @app.get("/api/health")
