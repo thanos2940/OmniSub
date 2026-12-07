@@ -8,7 +8,7 @@ workflow), or running the workflow by hand from the Actions tab, publishes it on
 import re
 from typing import Tuple
 
-__version__ = "1.3.0"
+__version__ = "1.3.1"
 
 
 def parse_version(text: str) -> Tuple[int, ...]:

@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.3.1 — 2026-12-07
+
+- Docker: with `PUID=0` the container started over and over without ever starting the server (the entrypoint
+  handed over to root again and again). It now runs as root in that case, and says that a media user is the better
+  choice.
+
 ## 1.3.0 — 2026-12-07
 
 **Two engines, either one first**

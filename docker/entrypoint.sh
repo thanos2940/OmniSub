@@ -9,7 +9,9 @@ set -eu
 DATA="${OMNISUB_DATA_DIR:-/config}"
 PORT="${PORT:-2945}"
 
-if [ "$(id -u)" = "0" ]; then
+# OMNISUB_USER_SET marks the second run: with PUID=0 the server stays root, and without the mark the root branch
+# would hand over to "root" again and again, so the server never started.
+if [ "$(id -u)" = "0" ] && [ -z "${OMNISUB_USER_SET:-}" ]; then
     PUID="${PUID:-1000}"
     PGID="${PGID:-1000}"
     mkdir -p "$DATA" "$DATA/home" "$DATA/cache"
@@ -19,6 +21,10 @@ if [ "$(id -u)" = "0" ]; then
     fi
     # No other server can be using this folder from inside this container: a lock left behind is stale.
     rm -f "$DATA/omnisub_server.lock" "$DATA/ombisub_server.lock"
+    if [ "$PUID" = "0" ]; then
+        echo "omnisub: PUID is 0, so Omnisub runs as root. Set PUID and PGID to the user that owns your media instead."
+    fi
+    export OMNISUB_USER_SET=1
     exec gosu "$PUID:$PGID" "$0" "$@"
 fi
 
