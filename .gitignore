@@ -117,3 +117,6 @@ secrets/
 # Local planning notes and code-graph output (not part of the app)
 /conductor/
 graphify-out/
+
+backend/subtitle_archive/
+

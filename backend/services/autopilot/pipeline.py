@@ -222,6 +222,15 @@ class AutopilotPipeline:
             outputs = [str(p) for p in self._expected_outputs(item, meta, choice["kind"], code)]
             return await self._finish(item, outputs, "re-exported the existing translation")
 
+        if cfg.get("autopilot_archive_resync_enabled", True):
+            restored = await self._blocking(self._restore_from_archive, item, choice, code, cfg)
+            if restored:
+                return await self._finish(
+                    item,
+                    restored["outputs"],
+                    f"restored & resynced archived {lang_name} translation ({restored['detail']})",
+                )
+
         # 4. Source choice.
         if not choice:
             no_source = _REASON_MAP.get(info.get("reason"), info.get("reason") or "no_source")
@@ -436,6 +445,44 @@ class AutopilotPipeline:
             except Exception as e:
                 logger.warning(f"Top-up export failed for {project}/{episode}: {e}")
         return all(p.exists() for p in expected)
+
+    def _restore_from_archive(
+        self, item: Dict, choice: Optional[Dict], code: str, cfg: Dict
+    ) -> Optional[Dict[str, Any]]:
+        """Restore and resync a previously archived Omnisub translation for this title/episode (blocking)."""
+        project, episode = item.get("project_name"), item.get("episode_name")
+        if not project or not episode:
+            return None
+        try:
+            from services import subtitle_archive
+            proj_meta = storage.load_project_metadata(project)
+            ep_meta = storage.load_episode_metadata(project, episode)
+            new_source_path = None
+            emb_index = None
+            emb_ext = None
+            if choice:
+                if choice.get("path"):
+                    new_source_path = choice["path"]
+                elif choice.get("track"):
+                    track = choice["track"]
+                    emb_index = track.get("stream_index") if track.get("stream_index") is not None else track.get("index")
+                    emb_ext = "ass" if str(choice.get("kind", "")).endswith("_ass") else "srt"
+            return subtitle_archive.restore_and_resync(
+                media_path=item["media_path"],
+                project_name=project,
+                episode_name=episode,
+                lang=code,
+                new_source_path=new_source_path,
+                embedded_stream_index=emb_index,
+                embedded_ext=emb_ext,
+                proj_meta=proj_meta,
+                ep_meta=ep_meta,
+                item=item,
+                lang_style=(cfg or {}).get("subtitle_lang_style"),
+            )
+        except Exception as e:
+            logger.warning(f"Archive restore/resync failed for {project}/{episode}: {e}")
+            return None
 
     async def _finish(self, item: Dict, outputs: List[str], message: str) -> Dict:
         for path in outputs:

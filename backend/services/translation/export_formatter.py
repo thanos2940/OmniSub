@@ -577,7 +577,7 @@ def auto_export_translated_subtitle(project_name: str, episode_name: str, parsed
         # 1. Export next to the media file, named after the video as it is named now
         media_file = _current_media_file(episode_name, metadata, gc, project_name=project_name)
 
-        _, original_ext = storage.load_original_subtitle(project_name, episode_name)
+        original_content, original_ext = storage.load_original_subtitle(project_name, episode_name)
         ext = original_ext.lstrip('.') if original_ext else "srt"
 
         export_rows = parsed_srt
@@ -648,6 +648,20 @@ def auto_export_translated_subtitle(project_name: str, episode_name: str, parsed
                     metadata.pop("translation_warning", None)
                     storage.save_episode_metadata(project_name, episode_name, metadata)
                     exported_path = str(target_srt_path)
+                    try:
+                        from services import subtitle_archive
+                        subtitle_archive.archive_subtitle(
+                            project_name=project_name,
+                            episode_name=episode_name,
+                            lang=tgt_lang,
+                            target_path=target_srt_path,
+                            source_content=original_content,
+                            source_ext=original_ext,
+                            proj_meta=proj_meta,
+                            ep_meta=metadata,
+                        )
+                    except Exception as arch_err:
+                        logger.debug(f"Subtitle archive skipped for {project_name}/{episode_name}: {arch_err}")
             except (OSError, FileNotFoundError) as write_err:
                 logger.error(f"Failed to auto-export subtitle to '{target_srt_path}': {write_err}")
                 try:
