@@ -2,6 +2,8 @@
 
 A new version pushed to main is released by .github/workflows/release.yml: it tags the commit ``vX.Y.Z`` and
 publishes the release and its Docker images, so a release, its image and what the app says about itself agree.
+A release whose tests failed is not published; the next push to main that changes this file (or the release
+workflow), or running the workflow by hand from the Actions tab, publishes it once the tests pass.
 """
 import re
 from typing import Tuple
