@@ -49,14 +49,24 @@ _TYPE_ABBREV = {"person": "P", "location": "L", "organization": "O", "object": "
 _GENDER_ABBREV = {"masculine": "m", "feminine": "f", "neuter": "n", "n/a": ""}
 
 
-def _build_glossary_context(glossary: Dict) -> str:
+# A glossary longer than this is not written into the translator's instruction when every request carries the terms
+# its own lines use ("Priority glossary for this scene"): a show with hundreds of terms would otherwise send all of
+# them with every scene, for the handful each scene needs. Smaller glossaries stay, for the model's overview.
+SYSTEM_GLOSSARY_LIMIT = 60
+
+
+def _build_glossary_context(glossary: Dict, limit: Optional[int] = None) -> str:
     """Format glossary as a compact pipe-delimited table to minimize tokens.
 
     Format: source|translation|type|gender|flags
     Flags: cs=case-sensitive, ci=case-insensitive, ko=keep-original
+    ``limit``: with more terms than this, only a note that each batch lists the terms its lines use.
     """
     if not glossary or not glossary.get("terms"):
         return "(none)"
+    if limit is not None and len(glossary["terms"]) > limit:
+        return ("(the show's glossary is long: each batch of lines comes with the glossary terms those lines use, "
+                "under \"Priority glossary for this scene\"; follow those renderings)")
 
     rows = []
     for term in glossary["terms"]:
@@ -223,9 +233,11 @@ def create_translator_agent(
     temperature: Optional[float] = None,
     top_k: Optional[int] = None,
     top_p: Optional[float] = None,
+    glossary_limit: Optional[int] = None,
 ) -> Agent:
-    """Create Translator Agent for context-aware subtitle translation."""
-    glossary_context = _build_glossary_context(glossary)
+    """Create Translator Agent for context-aware subtitle translation. ``glossary_limit``: see
+    SYSTEM_GLOSSARY_LIMIT (only for callers whose prompts carry each batch's own glossary terms)."""
+    glossary_context = _build_glossary_context(glossary, glossary_limit)
 
     from utils.structured_output import SceneTranslationResponse, use_structured_output
     structured = use_structured_output(model_name)

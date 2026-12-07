@@ -5,7 +5,6 @@ Provides ADK-based implementations of all agent operations.
 Uses ADK Runner for proper session management and observability.
 """
 
-import json
 import logging
 import re
 from uuid import uuid4
@@ -363,30 +362,6 @@ Base your guide on this research:
 # Parsing Helpers
 # ---------------------------------------------------------------------------
 
-def _sanitize_json(text: str) -> str:
-    """Pre-clean common LLM JSON output errors before parsing.
-    
-    Handles:
-    - Missing opening quote on keys: /key": → "key":
-    - Trailing commas before } or ]
-    - JS-style // comments
-    - Mixed quote styles
-    """
-    # Fix common mistake: missing opening quote for JSON keys (e.g., `ingender":` or `/gender":`)
-    # This catches cases where a model accidentally omits the leading quote.
-    text = re.sub(r'(?<![\w"])([a-zA-Z0-9_]+)":', r'"\1":', text)
-    
-    # Still replace trailing slashes/dashes directly if they got attached (e.g. `"/gender":` -> `"gender":`)
-    text = re.sub(r'"[/_\-\u2014]+(\w+)":', r'"\1":', text)
-    
-    # Remove JS-style single-line comments
-    text = re.sub(r'//[^\n]*', '', text)
-    
-    # Remove trailing commas before closing braces/brackets
-    text = re.sub(r',\s*([\}\]])', r'\1', text)
-    
-    return text
-
 def _parse_glossary_from_text(text: str) -> Dict:
     """Parse glossary from AI response text using shared utility."""
     return parse_glossary_from_text(text)
@@ -456,8 +431,9 @@ async def generate_episode_summary_adk(
     to produce a 2–3 sentence / ≤50-word summary focused on events and
     character developments — not dialogue transcription.
 
-    Uses the translated text if available so the summary reflects the
-    target-language interpretation of the episode.
+    Reads the English lines: they say what happens without a translation's slips, and English costs about
+    half the tokens of most target languages (Greek, Japanese, Arabic). The translation stands in for a line
+    without English.
 
     Args:
         parsed_srt: Full translated episode data.
@@ -468,9 +444,8 @@ async def generate_episode_summary_adk(
     Returns:
         Stripped summary string. Empty string on failure.
     """
-    # Prefer translated text; fall back to original if not yet translated
     lines = [
-        (entry.get("translated") or entry.get("original") or "").strip()
+        (entry.get("original") or entry.get("translated") or "").strip()
         for entry in parsed_srt
     ]
     lines = [l for l in lines if l]

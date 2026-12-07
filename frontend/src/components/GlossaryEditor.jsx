@@ -8,6 +8,7 @@ import { useGlossaryState, stripUids, NO_SUPPRESSED_TERMS } from './glossary/use
 import GlossaryFacetFilter from './glossary/GlossaryFacetFilter';
 import GlossaryImportExport from './glossary/GlossaryImportExport';
 import GlossaryTable from './glossary/GlossaryTable';
+import { TERM_TYPES, normalizeType, typeLabel } from './glossary/termKinds';
 
 const GlossaryEditor = ({
     glossary,
@@ -70,9 +71,8 @@ const GlossaryEditor = ({
         toast,
     });
 
-    const defaultTypes = ['Person', 'Location', 'Item', 'Organization', 'Technique', 'Concept', 'Other'];
-    const termTypes = [...new Set(terms.map(t => t.type || 'other'))].map(t => t.charAt(0).toUpperCase() + t.slice(1));
-    const allTypes = [...new Set([...defaultTypes, ...termTypes])];
+    // The server's types first, then any other a term of this glossary uses (shown, never dropped).
+    const allTypes = [...new Set([...TERM_TYPES, ...terms.map(t => normalizeType(t.type))])].map(typeLabel);
 
     const upstreamModifiedCount = terms.filter(t => t.upstream_modified).length;
     const inheritedCount = terms.filter(t => t.inherited).length;
@@ -265,6 +265,7 @@ const GlossaryEditor = ({
                 parentProject={parentProject}
                 readOnly={readOnly}
                 allTypes={allTypes}
+                totalTerms={terms.length}
             />
 
             {/* Term Harvester Modal */}

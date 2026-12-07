@@ -20,3 +20,12 @@ System › Updates in the app.
   Radarr webhooks carry their own token.
 - The API refuses requests that other websites make through your browser.
 - Expose Omnisub to the internet only through HTTPS (Caddy, Traefik, nginx).
+- Keys, tokens and webhook URLs are stored in `config.json` in the data folder (on Linux and in Docker readable
+  only by the account Omnisub runs as). The web app shows only whether one is set, never the value.
+- Subtitles come from the internet and go into translation requests as text to translate. Every agent CLI
+  request runs in an empty folder of its own and asks the model not to use tools; Claude Code also runs with its
+  tools switched off. Run Omnisub as an ordinary account (the Docker image does: `PUID`/`PGID`), never as root or
+  an administrator.
+- Uploaded subtitle files and backups are checked before use: size limits, no paths outside the data folder, and
+  a backup's checksums.
+

@@ -10,7 +10,7 @@ the Translator.
 
 from google.adk.agents import Agent, SequentialAgent
 from .cartographer_agent import create_cartographer_agent
-from .translator_agent import create_translator_agent
+from .translator_agent import SYSTEM_GLOSSARY_LIMIT, create_translator_agent
 from typing import Dict, Optional, Union
 
 
@@ -35,11 +35,14 @@ def create_translation_pipeline(
     """
     shared_kwargs = dict(temperature=temperature, top_k=top_k, top_p=top_p)
 
+    # Every caller of the pipeline puts the glossary terms of each batch into its prompt
+    # (utils.translation_memory.build_priority_glossary_block), so a long glossary need not be repeated in full.
     translator = create_translator_agent(
         model_name=translator_model,
         glossary=glossary,
         target_language=target_language,
         context_guide=context_guide,
+        glossary_limit=SYSTEM_GLOSSARY_LIMIT,
         **shared_kwargs,
     )
 

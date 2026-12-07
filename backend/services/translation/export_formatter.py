@@ -11,7 +11,7 @@ from typing import List, Dict, Optional
 
 from utils import storage
 from utils.language_codes import to_code, output_filename_from_original
-from utils.subtitle_fixer import _run_se_cli, SubtitleEditUnavailable
+from utils.subtitle_fixer import _run_se_cli, SubtitleEditUnavailable  # noqa: F401 — _run_se_cli: re-exported by translation_service
 import utils.source_clean as source_clean
 import utils.subtitle_fixer as subtitle_fixer
 
@@ -204,11 +204,23 @@ def _current_media_file(episode_name: str, metadata: Dict, global_config: Dict, 
     return Path(resolved) if resolved else None
 
 
+def _process_umask() -> int:
+    """The umask this process creates files with (Docker: UMASK), read once."""
+    mask = os.umask(0o022)
+    os.umask(mask)
+    return mask
+
+
+_FILE_MODE = 0o666 & ~_process_umask()
+
+
 def _atomic_write_text(path: Path, content: str, encoding: str = "utf-8-sig") -> None:
     """Write ``content`` to ``path`` via a temp file in the same folder + ``os.replace``.
 
     Readers (Plex, players) therefore see either the old file or the complete new one,
-    never a half-written file. The temp file is removed on failure.
+    never a half-written file. The temp file is removed on failure. The file gets the usual
+    permissions (0666 less the umask), not the temp file's owner-only 0600: a media server that
+    runs as another user must be able to read it.
     """
     path = Path(path)
     fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp")
@@ -220,6 +232,10 @@ def _atomic_write_text(path: Path, content: str, encoding: str = "utf-8-sig") ->
                 os.fsync(f.fileno())
             except OSError:
                 pass
+        try:
+            os.chmod(tmp_name, _FILE_MODE)
+        except OSError:
+            pass   # a share that ignores modes (SMB, some NAS mounts)
         os.replace(tmp_name, path)
     except BaseException:
         try:

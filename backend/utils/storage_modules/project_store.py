@@ -145,17 +145,12 @@ def create_project(project_name: str, metadata: Optional[Dict] = None) -> Dict:
     (project_dir / "episodes").mkdir(exist_ok=True)
     
     global_config = load_global_config()
+    # Only what a project decides for itself. Models and everything else are left out on purpose: an empty setting
+    # follows Settings (config_store.get_project_setting), so changing a default there reaches every project.
     default_settings = {
-        "apply_subtitle_edit_fixes": global_config.get("apply_subtitle_edit_fixes", True),
         "inherit_glossary": True,
         "inherit_context": True,
         "inherit_characters": True,
-        "translation_model": global_config.get("default_translation_model", "gemini-2.5-flash"),
-        "fallback_translation_model": global_config.get("fallback_translation_model", "gemini-2.5-flash"),
-        "scan_model": global_config.get("default_scan_model", "gemini-2.5-flash"),
-        "context_model": global_config.get("default_context_model", "gemini-2.5-flash"),
-        "glossary_model": global_config.get("default_glossary_model", "gemini-2.5-flash"),
-        "review_model": global_config.get("review_model", "gemini-2.5-flash"),
     }
     
     default_metadata = {

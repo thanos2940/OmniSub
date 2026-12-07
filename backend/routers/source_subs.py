@@ -8,15 +8,24 @@ translation even if an old target is on disk), and enqueues a re-translation.
 Phase B (stub): provider search — returns empty unless a provider is configured.
 """
 
-import hashlib
-from pathlib import Path
 from fastapi import APIRouter, UploadFile, HTTPException
 
 from utils import storage
-from utils.subtitle_io import parse_subtitle
 from utils.text_repair import decode_subtitle_bytes
 
 router = APIRouter()
+
+
+MAX_SUBTITLE_BYTES = 20 * 1024 * 1024   # a subtitle file is kilobytes; anything near this is not one
+
+
+async def read_subtitle_upload(file: UploadFile) -> str:
+    """An uploaded subtitle file as text, whatever its encoding (UTF-8, UTF-16, Windows code pages); 413 when it is
+    far too large to be a subtitle, 400 when it cannot be decoded."""
+    raw = await file.read(MAX_SUBTITLE_BYTES + 1)
+    if len(raw) > MAX_SUBTITLE_BYTES:
+        raise HTTPException(status_code=413, detail="That file is too large to be a subtitle (the limit is 20 MB).")
+    return _decode(raw)
 
 
 def _decode(raw: bytes) -> str:
@@ -28,7 +37,7 @@ def _decode(raw: bytes) -> str:
 
 @router.post("/projects/{project}/episodes/{episode}/source/upload")
 async def upload_source(project: str, episode: str, file: UploadFile):
-    text = _decode(await file.read())
+    text = await read_subtitle_upload(file)
     from utils.source_clean import import_and_clean_srt
     try:
         res = import_and_clean_srt(project, episode, text, filename=file.filename)

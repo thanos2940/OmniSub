@@ -1,4 +1,5 @@
 import { useState, useRef, useEffect, useCallback, useMemo } from 'react';
+import { normalizeType } from './termKinds';
 import { api } from '../../api';
 import { useDialogs } from '../../context/DialogContext';
 
@@ -320,8 +321,7 @@ export const useGlossaryState = ({
                 else if (sourceFilter === SOURCE_FILTERS.PROJECT_ONLY) matchesSource = !term.inherited && !term.is_override;
                 else if (sourceFilter === SOURCE_FILTERS.UPSTREAM_MODIFIED) matchesSource = !!term.upstream_modified;
 
-                const matchesType = typeFilter === 'All' ||
-                    (term.type && term.type.toLowerCase() === typeFilter.toLowerCase());
+                const matchesType = typeFilter === 'All' || normalizeType(term.type) === normalizeType(typeFilter);
 
                 return matchesSearch && matchesSource && matchesType;
             });

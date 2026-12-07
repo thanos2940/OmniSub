@@ -1,10 +1,11 @@
 import { useState, useEffect } from 'react';
+import { TERM_TYPES, normalizeGender, normalizeType, typeLabel } from './glossary/termKinds';
 import { Check, Plus, AlertCircle, Trash2, ChevronDown, ChevronUp, Merge } from 'lucide-react';
 import { useDialogs } from '../context/DialogContext';
 import { Button, Modal } from './ui';
 
 const TYPE_COLORS = {
-    person: "text-blue-700 bg-blue-100 dark:bg-blue-900/30 dark:text-blue-300",
+    character: "text-blue-700 bg-blue-100 dark:bg-blue-900/30 dark:text-blue-300",
     location: "text-emerald-700 bg-emerald-100 dark:bg-emerald-900/30 dark:text-emerald-300",
     organization: "text-orange-700 bg-orange-100 dark:bg-orange-900/30 dark:text-orange-300",
     event: "text-red-700 bg-red-100 dark:bg-red-900/30 dark:text-red-300",
@@ -275,13 +276,7 @@ const GlossaryReviewModal = ({ isOpen, onClose, onConfirm, newTerms, existingTer
                                     defaultValue=""
                                 >
                                     <option value="" disabled>Type...</option>
-                                    <option value="person">Person</option>
-                                    <option value="location">Location</option>
-                                    <option value="organization">Organization</option>
-                                    <option value="event">Event</option>
-                                    <option value="object">Object</option>
-                                    <option value="technique">Technique</option>
-                                    <option value="other">Other</option>
+                                    {TERM_TYPES.map(t => <option key={t} value={t}>{typeLabel(t)}</option>)}
                                 </select>
                                 <select
                                     onChange={(e) => handleBulkChange('gender', e.target.value)}
@@ -292,7 +287,7 @@ const GlossaryReviewModal = ({ isOpen, onClose, onConfirm, newTerms, existingTer
                                     <option value="masculine">Masculine</option>
                                     <option value="feminine">Feminine</option>
                                     <option value="neuter">Neuter</option>
-                                    <option value="n/a">N/A</option>
+                                    <option value="n/a">Not set</option>
                                 </select>
                             </div>
                         )}
@@ -308,7 +303,7 @@ const GlossaryReviewModal = ({ isOpen, onClose, onConfirm, newTerms, existingTer
                         ) : (
                             editableTerms.map((term, idx) => {
                                 const isMerged = !!mergeTargets[idx];
-                                const typeColorClass = TYPE_COLORS[term.type] || TYPE_COLORS.other;
+                                const typeColorClass = TYPE_COLORS[normalizeType(term.type)] || TYPE_COLORS.other;
                                 
                                 return (
                                     <div
@@ -346,32 +341,28 @@ const GlossaryReviewModal = ({ isOpen, onClose, onConfirm, newTerms, existingTer
                                                         placeholder="Term"
                                                     />
                                                     <select
-                                                        value={term.type}
+                                                        value={normalizeType(term.type)}
+                                                        aria-label={`Type of ${term.term}`}
                                                         onChange={(e) => handleTermChange(idx, 'type', e.target.value)}
                                                         onClick={(e) => e.stopPropagation()}
                                                         className={`text-sm px-2 py-0.5 rounded-full border-none outline-none cursor-pointer ${typeColorClass}`}
                                                     >
-                                                        <option value="person">Person</option>
-                                                        <option value="location">Location</option>
-                                                        <option value="organization">Organization</option>
-                                                        <option value="event">Event</option>
-                                                        <option value="object">Object</option>
-                                                        <option value="technique">Technique</option>
-                                                        <option value="other">Other</option>
-                                                        {!['person', 'location', 'organization', 'event', 'object', 'technique', 'other'].includes(term.type) && (
-                                                            <option value={term.type}>{term.type}</option>
+                                                        {TERM_TYPES.map(t => <option key={t} value={t}>{typeLabel(t)}</option>)}
+                                                        {!TERM_TYPES.includes(normalizeType(term.type)) && (
+                                                            <option value={normalizeType(term.type)}>{typeLabel(term.type)}</option>
                                                         )}
                                                     </select>
                                                     <select
-                                                        value={term.gender || 'n/a'}
+                                                        value={normalizeGender(term.gender)}
+                                                        aria-label={`Gender of ${term.term}`}
                                                         onChange={(e) => handleTermChange(idx, 'gender', e.target.value)}
                                                         onClick={(e) => e.stopPropagation()}
                                                         className="text-sm px-2 py-0.5 rounded-full bg-gray-100 dark:bg-gray-700 text-gray-600 dark:text-gray-300 border-none outline-none cursor-pointer"
                                                     >
+                                                        <option value="">Not set</option>
                                                         <option value="masculine">Masculine</option>
                                                         <option value="feminine">Feminine</option>
                                                         <option value="neuter">Neuter</option>
-                                                        <option value="n/a">N/A</option>
                                                     </select>
                                                 </div>
                                                 <textarea

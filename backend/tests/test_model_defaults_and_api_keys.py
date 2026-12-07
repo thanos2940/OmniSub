@@ -46,11 +46,13 @@ def test_new_project_inherits_user_configured_model_parameters(mock_storage, mon
     assert storage.get_project_setting(proj, "temperature") == 0.75
     assert storage.get_project_setting(proj, "top_k") == 80
     assert storage.get_project_setting(proj, "top_p") == 0.85
-    assert settings.get("translation_model") == "gemini-1.5-pro"
-    assert settings.get("scan_model") == "gemini-1.5-flash"
-    assert settings.get("context_model") == "gemini-1.5-pro"
-    assert settings.get("glossary_model") == "gemini-1.5-pro"
-    assert settings.get("review_model") == "gemini-1.5-flash"
+    # Models are not copied in either: the project follows Settings, so a later change there reaches it.
+    assert not {"translation_model", "scan_model", "context_model", "glossary_model", "review_model"} & set(settings)
+    assert storage.get_project_setting(proj, "translation_model") == "gemini-1.5-pro"
+    assert storage.get_project_setting(proj, "scan_model") == "gemini-1.5-flash"
+    assert storage.get_project_setting(proj, "context_model") == "gemini-1.5-pro"
+    assert storage.get_project_setting(proj, "glossary_model") == "gemini-1.5-pro"
+    assert storage.get_project_setting(proj, "review_model") == "gemini-1.5-flash"
     assert proj.get("target_language") == "Greek"
 
 

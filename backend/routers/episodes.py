@@ -6,10 +6,10 @@ from typing import Any, List, Dict, Optional
 from fastapi import APIRouter, HTTPException, UploadFile, BackgroundTasks, Request, Response
 from fastapi.responses import StreamingResponse, JSONResponse
 from utils import storage
-from utils.srt_parser import parse_srt, reconstruct_srt
+from utils.srt_parser import reconstruct_srt
 from utils.subtitle_fixer import fix_subtitles_with_se
 from utils.jobs_manager import create_job
-from services.translation_service import _record_user_edits, _process_retranslation_for_comparison, auto_export_translated_subtitle
+from services.translation_service import _record_user_edits, auto_export_translated_subtitle
 from routers.schemas import SaveEpisodeRequest, TranslateRequest, MergeTranslationRequest, BatchDownloadRequest, DeleteLinesRequest, ApplyFixesRequest, BatchApplyFixesRequest
 from routers.settings import validate_api_key, validate_llm_access
 
@@ -22,7 +22,7 @@ router = APIRouter()
 
 # Language-code helpers now live in utils.language_codes (single source of truth).
 # Kept as module-level aliases for the download endpoints below.
-from utils.language_codes import LANG_CODES, to_code as _lang_code, output_filename_from_original
+from utils.language_codes import to_code as _lang_code, output_filename_from_original
 
 
 def _output_filename(ep_name: str, ep_metadata: Dict, lang_code: str) -> str:
@@ -107,7 +107,8 @@ async def get_episode(project_name: str, episode_name: str, request: Request):
 
 @router.post("/projects/{project_name}/episodes/{episode_name}/upload")
 async def upload_episode(project_name: str, episode_name: str, file: UploadFile):
-    content = (await file.read()).decode('utf-8')
+    from routers.source_subs import read_subtitle_upload
+    content = await read_subtitle_upload(file)
     from utils.source_clean import import_and_clean_srt
     try:
         res = import_and_clean_srt(project_name, episode_name, content, filename=file.filename)

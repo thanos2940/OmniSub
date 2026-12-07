@@ -24,10 +24,11 @@ const GlossaryFacetFilter = ({
             {/* Search & Source Filter Tabs */}
             <div className="p-4 border-b border-gray-100 dark:border-gray-700 flex flex-wrap items-center justify-between gap-3 bg-gray-50/50 dark:bg-gray-850">
                 <div className="flex items-center gap-3 flex-wrap flex-1 min-w-[280px]">
-                    <div className="relative flex-1 max-w-sm">
+                    <div className="relative min-w-[12rem] flex-1 basis-full sm:basis-0 sm:max-w-sm">
                         <Search className="w-4 h-4 text-gray-400 absolute left-3 top-2.5" />
                         <input
-                            type="text"
+                            type="search"
+                            aria-label="Search the glossary"
                             placeholder="Search terms, translations, notes..."
                             value={searchFilter}
                             onChange={(e) => setSearchFilter(e.target.value)}

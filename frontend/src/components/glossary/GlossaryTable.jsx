@@ -2,6 +2,7 @@ import React from 'react';
 import {
     Book, Globe, AlertCircle, ChevronDown, ChevronUp, Check, RotateCcw, ArrowUpCircle, Trash2, EyeOff
 } from 'lucide-react';
+import { normalizeGender, normalizeType } from './termKinds';
 
 const GlossaryTable = ({
     filteredTerms,
@@ -19,8 +20,11 @@ const GlossaryTable = ({
     promotingTerm,
     parentProject,
     readOnly = false,
-    allTypes = ['Person', 'Location', 'Item', 'Organization', 'Technique', 'Concept', 'Other'],
+    allTypes = ['Character', 'Location', 'Organization', 'Object', 'Technique', 'Other'],
+    totalTerms = null,
 }) => {
+    // An empty glossary is not the same as a filter that hides everything: say which one it is.
+    const empty = totalTerms === 0;
     return (
         <div className="overflow-x-auto">
             <table className="w-full text-left border-collapse">
@@ -32,14 +36,15 @@ const GlossaryTable = ({
                                     type="checkbox"
                                     checked={filteredTerms.length > 0 && filteredTerms.every(t => selectedTerms.has(t.term._uid))}
                                     onChange={toggleSelectAllFiltered}
+                                    aria-label="Select all shown terms"
                                     className="rounded text-indigo-600 focus:ring-indigo-500 w-3.5 h-3.5 border-gray-300"
                                 />
                             </th>
                         )}
                         <th className="p-3 min-w-[180px]">Source Term</th>
                         <th className="p-3 min-w-[200px]">Translation</th>
-                        <th className="p-3 w-32">Type</th>
-                        <th className="p-3 w-28">Gender</th>
+                        <th className="p-3 w-36 min-w-[9rem]">Type</th>
+                        <th className="p-3 w-32 min-w-[8rem]">Gender</th>
                         <th className="p-3 min-w-[200px]">Notes &amp; Used as</th>
                         <th className="p-3 w-28 text-center">Actions</th>
                     </tr>
@@ -49,8 +54,8 @@ const GlossaryTable = ({
                         <tr>
                             <td colSpan={readOnly ? 6 : 7} className="text-center py-12 text-gray-400">
                                 <Book className="w-8 h-8 mx-auto mb-2 opacity-40" />
-                                <p className="font-semibold text-gray-500 dark:text-gray-400">No glossary terms match your filter</p>
-                                <p className="text-[11px] mt-0.5">Try clearing your search or adding new terms.</p>
+                                <p className="font-semibold text-gray-500 dark:text-gray-400">{empty ? 'No terms yet' : 'No glossary terms match your filter'}</p>
+                                <p className="text-[11px] mt-0.5">{empty ? 'Add a term, find terms in the dialogue, or let the AI build the glossary.' : 'Try clearing your search or adding new terms.'}</p>
                             </td>
                         </tr>
                     ) : (
@@ -137,7 +142,7 @@ const GlossaryTable = ({
                                         {/* Type Dropdown */}
                                         <td className="p-3">
                                             <select
-                                                value={term.type || 'other'}
+                                                value={normalizeType(term.type)}
                                                 disabled={readOnly}
                                                 onChange={(e) => handleTermChange(index, 'type', e.target.value)}
                                                 className="w-full text-xs font-semibold rounded-lg border-gray-200 dark:border-gray-700 bg-gray-50 dark:bg-gray-750 text-gray-800 dark:text-gray-200 py-1 px-2 focus:ring-1 focus:ring-indigo-500"
@@ -151,15 +156,16 @@ const GlossaryTable = ({
                                         {/* Gender Dropdown */}
                                         <td className="p-3">
                                             <select
-                                                value={term.gender || 'neuter'}
+                                                value={normalizeGender(term.gender)}
                                                 disabled={readOnly}
+                                                aria-label={`Gender of ${term.term || 'this term'}`}
                                                 onChange={(e) => handleTermChange(index, 'gender', e.target.value)}
                                                 className="w-full text-xs rounded-lg border-gray-200 dark:border-gray-700 bg-gray-50 dark:bg-gray-750 text-gray-800 dark:text-gray-200 py-1 px-2 focus:ring-1 focus:ring-indigo-500"
                                             >
+                                                <option value="">Not set</option>
                                                 <option value="masculine">Masculine</option>
                                                 <option value="feminine">Feminine</option>
                                                 <option value="neuter">Neuter</option>
-                                                <option value="n/a">None</option>
                                             </select>
                                         </td>
 

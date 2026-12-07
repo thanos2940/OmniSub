@@ -5,6 +5,10 @@ on:
     branches: [main]
   pull_request:
 
+# Tests only read the code; a pull request from a fork must not get a token that can write anything.
+permissions:
+  contents: read
+
 jobs:
   backend:
     runs-on: ubuntu-latest
