@@ -2,7 +2,7 @@ import inspect
 import asyncio
 import logging
 import time
-from typing import Any, Callable, Awaitable, Optional
+from typing import Any, Callable, Awaitable
 import google.api_core.exceptions
 import re
 

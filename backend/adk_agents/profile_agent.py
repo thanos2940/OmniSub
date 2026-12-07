@@ -10,7 +10,7 @@ adjectives, articles, and verb forms differ by speaker gender.
 
 from google.adk.agents import Agent
 from .llm_factory import create_model
-from typing import Dict, Optional
+from typing import Optional
 
 
 def create_profile_agent(

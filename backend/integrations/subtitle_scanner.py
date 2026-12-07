@@ -122,22 +122,6 @@ class SubtitleScannerService:
             logger.error(f"Directory index scan failed for {dir_path}: {e}")
         return results
 
-    def scan_directory(self, dir_path: str) -> List[ScanResult]:
-        """Scan all video files in a directory for subtitle presence.
-
-        Only processes common video extensions. Does not recurse into
-        subdirectories — series season folders should be scanned individually.
-        """
-        video_exts = {".mkv", ".mp4", ".avi", ".m4v", ".ts", ".mov"}
-        results = []
-        try:
-            index = self.scan_directory_index(dir_path)
-            results = list(index.values())
-        except Exception as e:
-            logger.error(f"Directory scan failed for {dir_path}: {e}")
-
-        return results
-
     # ------------------------------------------------------------------
     # Helpers
     # ------------------------------------------------------------------

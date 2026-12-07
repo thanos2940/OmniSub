@@ -7,12 +7,11 @@ import asyncio
 import logging
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Optional, Callable, Dict
+from typing import Callable
 
 from services.autopilot.language import target as _autopilot_target
 from utils import storage
 from utils.language_codes import output_filename_from_original
-from utils.source_clean import reconstruct_cleaned_srt
 
 logger = logging.getLogger(__name__)
 

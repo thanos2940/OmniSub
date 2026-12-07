@@ -1,5 +1,5 @@
 import logging
-from typing import Dict, Optional, Any
+from typing import Dict, Optional
 from utils import storage
 
 logger = logging.getLogger(__name__)

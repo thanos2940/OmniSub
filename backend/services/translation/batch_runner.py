@@ -3,7 +3,6 @@ Batch Translation, Targeted Retranslation, and Comparison Workflows.
 """
 
 import asyncio
-import json
 import logging
 import re
 from typing import List, Dict, Optional
@@ -14,24 +13,21 @@ from utils.language_codes import to_code
 from utils.srt_parser import build_scene_ast, get_scene_context_hint
 from utils.llm_utils import strip_reasoning_blocks
 from utils.structured_output import parse_structured
-from utils.rate_limiter import translation_rate_limiter, active_model_var, DailyLimitExhausted
+from utils.rate_limiter import translation_rate_limiter, active_model_var
 from utils.api_call_wrapper import rate_limited_call
-from utils.translation_memory import TranslationMemory, build_priority_glossary_block, filter_glossary_for_chunk
+from utils.translation_memory import build_priority_glossary_block, filter_glossary_for_chunk
 from utils.character_profiles import CharacterProfileManager
 from utils.jobs_manager import update_job, jobs
 
 from adk_agents import (
     create_translation_pipeline,
-    generate_glossary_adk,
-    research_project_adk,
-    enhance_context_guide_adk,
 )
 from adk_agents.translator_agent import build_translation_prompt
 from adk_config import get_ephemeral_session_service
 from google.adk.runners import types as adk_types, Runner as _Runner
 
 from services.translation.atomic_runner import _translate_episode_atomic
-from services.translation.helpers import _select_golden_ratio_files, _merge_glossaries, _pipeline_pause
+from services.translation.helpers import _pipeline_pause
 
 logger = logging.getLogger(__name__)
 

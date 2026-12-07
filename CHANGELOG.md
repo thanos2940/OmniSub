@@ -1,5 +1,54 @@
 # Changelog
 
+## 1.3.0 — 2026-12-07
+
+**Two engines, either one first**
+- The Gemini API and an agent CLI can work together. Settings › Translation › Who translates picks the first
+  engine and what the other does: nothing, the lines the first refuses or leaves out (the default), also whole
+  episodes while the first cannot translate (out of quota, signed out, no key), or both at once. An episode the
+  runner gives up on goes to the Gemini API instead of failing; one waiting for the Gemini API's daily limit goes
+  to the agent CLI. With the Gemini API first, the lines it still could not translate go to the CLI.
+- The Activity page and the top bar show both engines while both take episodes. The setup wizard offers the
+  standby choice. Existing installs keep what they had (the runner's "refused lines to the Gemini API" switch
+  became this setting).
+
+**Universes**
+- Titles of one franchise share a universe: one glossary, context guide and characters. Create one from titles
+  selected in the Library (*Universe…*), link and take out titles on the universe's page, and see the universe in
+  a title's header and breadcrumb. The Library has a Universes tab.
+- The universe's Glossary tab lists the terms two or more of its titles define on their own (with each rendering
+  and who uses it) and shares them in one click; the titles' identical copies go, so they inherit them. Titles
+  that render a universe term their own way are listed too. Promoting a term from a title does the same.
+- Linking can no longer make a loop (a universe inside its own member).
+
+**Fewer tokens**
+- A long glossary (over 60 terms) is no longer repeated in every Gemini API request: each part carries the terms
+  its lines use, as with the agent CLI.
+- Episode summaries read the English lines (half the tokens of most target languages).
+- docs/settings.md: the agent CLI's settings, and a page on spending fewer tokens.
+
+**Fixes and safety**
+- Subtitles written next to videos get the usual permissions (0666 less the umask) instead of owner-only, so a
+  media server running as another user can read them.
+- New titles no longer freeze the default model names into their own settings: they follow Settings, as the page
+  says. Existing copies of the defaults are removed (a model chosen for a title stays).
+- An uploaded subtitle in Windows-1252, UTF-16 or another encoding imports (it failed unless UTF-8); uploads over
+  20 MB are refused.
+- A Gemini API key sent with the settings is always stored obfuscated; an old plain-text copy is moved.
+- CI runs with a read-only token. SECURITY.md says how secrets, CLI requests and uploads are handled.
+
+**Interface**
+- Glossaries use the same term types and genders everywhere (character, location, organization, object,
+  technique, other); a term with no gender says "Not set" instead of passing for neuter, and older spellings
+  ("person", "item", "male") show as their usual form. An empty glossary says so instead of "no match".
+- A universe's page shows no Translate, Sync or priority (it has no episodes of its own); its Library row shows
+  how many titles share it. The glossary search fits on a phone.
+
+**Cleanup**
+- docs/architecture.md: how the queue, the two engines and a show's context fit together.
+- Removed a show-specific repair script, a stray dev script, a stale example config and 100+ unused imports and
+  functions.
+
 ## 1.2.0 — 2026-12-05
 
 - **Translate what people start watching.** Plex (Plex Pass), Tautulli, Jellyfin (Webhook plugin) and Emby can

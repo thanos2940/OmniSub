@@ -21,7 +21,7 @@ the audit, the write path (``sanitize_translation_text``) and the subtitle reade
 
 import re
 import unicodedata
-from typing import Dict, Iterable, List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
 from utils.language_profiles import script_regex_for
 

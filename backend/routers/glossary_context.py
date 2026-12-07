@@ -1,15 +1,12 @@
-import re
-import json
 from uuid import uuid4
 from datetime import datetime
 from typing import List, Dict, Optional
 from fastapi import APIRouter, HTTPException, BackgroundTasks
 from utils import storage
-from utils.srt_parser import extract_text_only
 from utils.cache_manager import invalidate_cache as _invalidate_translation_cache
 from utils.jobs_manager import create_job, update_job
 from utils.llm_utils import parse_glossary_from_text
-from adk_config import adk_runner_factory, adk_session_manager, get_ephemeral_session_service
+from adk_config import adk_session_manager, get_ephemeral_session_service
 from adk_agents import (
     create_research_agent,
     create_cartographer_agent,
@@ -21,7 +18,7 @@ from google.adk.runners import Runner, types as adk_types
 from routers.schemas import EnhanceGlossaryRequest, SyncImportRequest
 from utils.character_profiles import CharacterProfileManager, CharacterProfile
 from routers.settings import validate_llm_access
-from services.translation_service import _gather_project_text, _merge_glossaries
+from services.translation_service import _gather_project_text
 
 router = APIRouter()
 

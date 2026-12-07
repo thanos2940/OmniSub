@@ -6,9 +6,6 @@ Provides unified thinking token budget resolution (D2), telemetry recording (D8)
 and response cleaning.
 """
 
-import os
-import re
-import asyncio
 import logging
 from typing import Optional, Type, Dict, Any, Callable
 from pydantic import BaseModel

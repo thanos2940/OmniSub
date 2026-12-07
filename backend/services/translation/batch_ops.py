@@ -5,7 +5,7 @@ Batch operations for translation and comparison workflows.
 import asyncio
 import logging
 from datetime import datetime, timezone
-from typing import Dict, List, Optional
+from typing import Dict, List
 from uuid import uuid4
 
 from utils import storage

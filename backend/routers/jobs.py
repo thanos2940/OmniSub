@@ -1,9 +1,8 @@
 import json
-import sqlite3
 from datetime import datetime
 from fastapi import APIRouter, HTTPException
 from utils.jobs_manager import jobs, update_job
-from utils.translation_queue import DB_FILE, TranslationQueue
+from utils.translation_queue import TranslationQueue
 
 router = APIRouter()
 

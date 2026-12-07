@@ -133,19 +133,3 @@ class EpisodeSummaryManager:
             return ""
         return "\n".join(lines)
 
-    def get_recent_summaries(
-        self,
-        current_episode: str,
-        window: int = 3,
-    ) -> str:
-        """Get the last N episode summaries before the current episode.
-
-        Returns a formatted context string ready for prompt injection.
-        """
-        prev = self.get_previous_summaries(current_episode, count=window)
-        return self.format_summaries_for_prompt(prev)
-
-    def has_summary(self, episode_name: str) -> bool:
-        """Check whether a summary exists for an episode."""
-        return episode_name in self.load_all()
-

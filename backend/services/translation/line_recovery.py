@@ -8,7 +8,6 @@ from typing import List, Dict, Optional
 
 from utils import storage
 from utils.rate_limiter import RateLimiter, DailyLimitExhausted, translation_rate_limiter, active_model_var
-from utils.api_call_wrapper import rate_limited_call
 from utils.llm_utils import strip_reasoning_blocks, parse_translations_from_text
 from utils.jobs_manager import update_job, jobs
 from services.translation.export_formatter import auto_export_translated_subtitle

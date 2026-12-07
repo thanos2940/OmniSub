@@ -30,7 +30,6 @@ from utils.ass_parser import (
     _srt_timecode_to_ms,
     _SONG_STYLE_RE,
     apply_song_lyrics_memory,
-    record_song_lyrics_memory,
 )
 from utils.language_profiles import get_profile, is_likely_english, script_regex_for
 

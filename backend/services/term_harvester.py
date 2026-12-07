@@ -5,11 +5,8 @@ Scans translated dialogue for high-value entities (characters, locations, organi
 unique lore items/jargon) not yet present in the project or parent universe glossaries.
 """
 
-import json
 import logging
-import os
-import re
-from typing import List, Dict, Optional, Tuple
+from typing import List, Dict, Optional
 
 from utils import storage
 from utils.llm_utils import loads_tolerant, strip_reasoning_blocks

@@ -4,7 +4,7 @@ Glossary Tools for ADK Agents
 Provides validation and utility functions for glossary management.
 """
 
-from typing import Dict, List
+from typing import Dict
 from google.adk.tools import FunctionTool
 
 

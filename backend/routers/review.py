@@ -1,16 +1,12 @@
 import asyncio
 import copy
 import logging
-import time
-from typing import Dict, List, Optional, Tuple, Any
-from pathlib import Path
-import re
+from typing import Dict, List, Optional, Tuple
 
 from fastapi import APIRouter, BackgroundTasks, HTTPException
 
 from utils import storage
 from utils.jobs_manager import create_job
-from utils.srt_parser import reconstruct_srt
 from utils.language_codes import to_code
 
 router = APIRouter()

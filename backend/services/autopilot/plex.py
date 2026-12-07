@@ -6,7 +6,7 @@ Nothing here raises to callers; failures are logged and reported as ``False`` / 
 import logging
 import os
 import re
-from pathlib import Path, PurePosixPath, PureWindowsPath
+from pathlib import PurePosixPath, PureWindowsPath
 from typing import Any, Dict, List, Optional, Tuple
 
 import httpx

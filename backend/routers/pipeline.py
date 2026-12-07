@@ -1,17 +1,12 @@
-import os
-import re
-import json
 import asyncio
 import logging
 from datetime import datetime
 from uuid import uuid4
-from typing import List, Dict, Optional, Any
-from pathlib import Path
+from typing import List, Dict, Optional
 
 logger = logging.getLogger(__name__)
 
 from fastapi import APIRouter, HTTPException, BackgroundTasks
-from pydantic import BaseModel
 
 from utils import storage
 from utils.srt_parser import extract_text_only, build_scene_ast
@@ -41,20 +36,17 @@ def _get_pipeline_async_lock() -> asyncio.Lock:
     return lock
 
 from services.translation_service import (
-    _process_batch_translation, 
     _select_golden_ratio_files, 
-    _merge_glossaries,
     _gather_project_text
 )
 
 from adk_agents import (
     create_cartographer_agent,
-    create_translation_pipeline,
     generate_glossary_adk,
     research_project_adk,
     enhance_context_guide_adk
 )
-from adk_config import adk_runner_factory, adk_session_manager, get_ephemeral_session_service
+from adk_config import adk_session_manager, get_ephemeral_session_service
 from google.adk.runners import Runner, types as adk_types
 from utils.cache_manager import invalidate_cache as _invalidate_translation_cache
 from utils.llm_utils import parse_glossary_from_text

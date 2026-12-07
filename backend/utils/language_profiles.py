@@ -558,11 +558,6 @@ _DEFAULT_PROFILE = LanguageProfile(
 )
 
 
-def get_profile_or_default(code_or_name: Optional[str]) -> LanguageProfile:
-    """Return the resolved ``LanguageProfile``, or a generic Latin-script default."""
-    return get_profile(code_or_name) or _DEFAULT_PROFILE
-
-
 @lru_cache(maxsize=128)
 def script_regex_for(code_or_name: Optional[str]) -> Optional[re.Pattern]:
     """Compiled regex matching the target's non-Latin script, or ``None`` for Latin/unknown."""

@@ -6,7 +6,6 @@ endpoints into one pass/fail view: Gemini API key, Sonarr, Radarr, path mappings
 write access, the background worker, disk space, and webhook configuration.
 """
 
-import os
 import asyncio
 import shutil
 import logging

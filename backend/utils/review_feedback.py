@@ -5,7 +5,7 @@ Reviewer and User Correction Feedback Loop (Plan 28).
 from contextlib import contextmanager
 import sqlite3
 from datetime import datetime, timezone
-from typing import List, Dict, Tuple, Optional
+from typing import List, Dict, Optional
 import logging
 
 from utils import storage

@@ -37,6 +37,11 @@ It is tuned first for **Greek** and works for about 70 target languages, includi
   balanced and checked for reading speed.
 - **Lets you check the work.** A side-by-side editor, a review queue for the lines the checks flagged, and
   editors for each show's glossary, guide and characters.
+- **Two engines, either one first.** The Gemini API with your key, an agent CLI signed in on the server
+  (Antigravity, Claude Code, Gemini CLI), or both: the second takes the lines the first refuses, steps in when the
+  first is out of quota, or shares the queue.
+- **Universes.** The series and movies of one franchise share one glossary, context guide and characters, so a
+  name comes out the same in all of them. Omnisub suggests the terms your shows already have in common.
 - **Translates what you watch first.** When someone presses play in Plex, Jellyfin or Emby (or Tautulli), the
   episode and the next ones jump to the front of the queue, so the quota goes where it matters.
 - **Tells you what happened.** Discord, or any webhook of your own: JSON for Gotify, Home Assistant and n8n, plain
@@ -183,8 +188,9 @@ Your settings and translations stay in `/config`.
 - **From source** (Python 3.11+, Node.js 20+): see [CONTRIBUTING.md](CONTRIBUTING.md).
 
 Both the Windows service and source installs can also translate through an **agent CLI** signed in on the server
-(Antigravity `agy`, Claude Code or the Gemini CLI) instead of the API key, using your own subscription. Check that
-your plan's terms allow this kind of automated use.
+(Antigravity `agy`, Claude Code or the Gemini CLI), using your own subscription, instead of the API key or together
+with it (Settings › Translation › Who translates: the second engine can take the lines the first refuses, step in
+when it is out of quota, or share the queue). Check that your plan's terms allow this kind of automated use.
 
 ## Media servers, Bazarr, and style rules
 
@@ -243,6 +249,11 @@ webhooks: **[docs/settings.md](docs/settings.md)**. A few worth knowing:
   like the `omnisub-skip` Sonarr/Radarr tag.
 - **Settings › Subtitles › Language code in file names** picks `Show.S01E01.el.srt`, `.gre.srt` or `.ell.srt`.
 - Shows whose original language is already your target language are skipped (Settings › Automation).
+- **Universes:** select a few titles in the Library and choose *Universe…* to let them share one glossary, context
+  guide and characters.
+- **Fewer tokens:** see [Spending fewer tokens](docs/settings.md#spending-fewer-tokens).
+
+How the code fits together: [docs/architecture.md](docs/architecture.md).
 
 ## Troubleshooting
 

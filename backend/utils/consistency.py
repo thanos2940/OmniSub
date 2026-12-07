@@ -13,10 +13,6 @@ from typing import Dict, List
 from utils import storage
 
 
-def _word_re(term: str):
-    return re.compile(r"\b" + re.escape(term) + r"\b", re.IGNORECASE)
-
-
 def build_report(project_name: str) -> Dict:
     meta = storage.load_project_metadata(project_name) or {}
     terms = [t for t in meta.get("glossary", {}).get("terms", []) if t.get("term") and t.get("translation")]

@@ -59,20 +59,6 @@ def _calculate_next_daily_reset(now_ts: float) -> float:
         return now_ts + 86400
 
 
-def _daily_recheck_seconds() -> float:
-    """How long to wait between automatic probes of a daily-exhausted model.
-
-    Driven by global config ``daily_limit_recheck_minutes`` (default 30).
-    Clamped to a 1-minute floor so a misconfigured value can't hammer the API.
-    """
-    try:
-        from utils.storage import load_global_config
-        minutes = load_global_config().get("daily_limit_recheck_minutes", 30)
-        return max(60.0, float(minutes) * 60.0)
-    except Exception:
-        return 1800.0
-
-
 class DailyLimitExhausted(Exception):
     """Raised when the daily API request limit has been reached."""
     def __init__(self, daily_count, daily_limit, reset_time=None):

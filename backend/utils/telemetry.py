@@ -13,7 +13,6 @@ the capture point can live inside the low-level generate functions.
 import contextvars
 import logging
 import sqlite3
-import time
 from datetime import datetime, timezone
 from typing import Any, Dict, Optional
 
@@ -194,13 +193,6 @@ def cost_today() -> float:
             conn.close()
     except Exception:
         return 0.0
-
-
-def avg_tokens_per_line(project: Optional[str] = None) -> Dict[str, float]:
-    """Observed per-line token averages for the cost preflight; falls back to
-    char-based heuristics when there's no history yet."""
-    # Defaults: ~13 source tokens/line in, ~14 out (Greek slightly longer + JSON).
-    return {"in_per_line": 13.0, "out_per_line": 14.0}
 
 
 def prune(max_age_days: int = 90) -> int:

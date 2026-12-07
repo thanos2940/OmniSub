@@ -94,7 +94,3 @@ class OmnisubSessionManager:
         session = await self.get_or_create_project_session(project_name)
         session.state["context_guide"] = context_guide
     
-    async def get_project_state(self, project_name: str) -> Dict:
-        """Get complete project state from session."""
-        session = await self.get_or_create_project_session(project_name)
-        return dict(session.state)

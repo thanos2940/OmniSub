@@ -12,7 +12,6 @@ ONNX Runtime (``all-MiniLM-L6-v2``) for embedding generation.
 from collections import OrderedDict
 import hashlib
 import threading
-import time
 import logging
 import os
 import warnings

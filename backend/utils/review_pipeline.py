@@ -15,7 +15,7 @@ gender mismatches, untranslated words, and overly long lines.
 import re
 import json
 import logging
-from typing import List, Dict, Tuple, Optional
+from typing import List, Dict, Optional
 from dataclasses import dataclass, field, asdict
 
 logger = logging.getLogger(__name__)

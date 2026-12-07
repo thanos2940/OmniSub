@@ -26,7 +26,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Dict, List, Optional, Any
 
-from .sonarr import SonarrConfig, get_all_series, get_episodes, get_episode_file, get_episode_files
+from .sonarr import SonarrConfig, get_all_series, get_episodes, get_episode_files
 from .radarr import RadarrConfig, get_all_movies
 from .subtitle_scanner import SubtitleScannerService
 from .path_resolver import PathResolver
@@ -367,7 +367,7 @@ class MediaSyncEngine:
         if not ep_data or not ep_data.get("data"):
             return False
 
-        from utils.language_codes import to_code, output_filename_from_original
+        from utils.language_codes import to_code
         target_lang = self.target_language or "Greek"
         target_code = to_code(target_lang) or "el"
 

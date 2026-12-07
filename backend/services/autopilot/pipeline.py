@@ -739,6 +739,3 @@ def _short(text: Optional[str]) -> str:
     return first[0][:200] if first else ""
 
 
-def _is_greek_language(value: Optional[str]) -> bool:
-    """Kept for callers of the old name: the media's language is Greek."""
-    return language.is_language(value, "el")

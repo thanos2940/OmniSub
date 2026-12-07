@@ -320,9 +320,3 @@ def flag_violations(
     return res["count"]
 
 
-def conformance_prompt_hint(limits: Dict) -> str:
-    return (
-        f"Keep subtitles readable: aim for <= {limits['max_chars_per_line']} characters per line, "
-        f"<= {limits['max_lines']} lines, and a reading speed under {int(limits['max_cps'])} "
-        f"characters/second. Prefer concise, natural phrasing over literal length."
-    )

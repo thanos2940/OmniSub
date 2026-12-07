@@ -7,7 +7,7 @@ Strictly enforces Target Language translations while keeping descriptions in Eng
 
 from google.adk.agents import Agent
 from .llm_factory import create_model
-from typing import Dict, List, Literal, Optional
+from typing import Optional
 
 
 def _build_instruction(target_language: str) -> str:

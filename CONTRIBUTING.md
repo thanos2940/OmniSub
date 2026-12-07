@@ -24,7 +24,7 @@ Point it at a scratch folder when you try things out, so your real library is ne
 ## Tests
 
 ```bash
-cd backend && python -m pytest -q                 # ~2,000 offline tests
+cd backend && python -m pytest -q                 # ~2,300 offline tests
 cd frontend && npm run lint && npm test && npm run build
 ```
 
@@ -35,6 +35,8 @@ semantics are marked `windows_only`; tests that need file permissions to hold ar
 CI runs both suites, and builds the Docker image when a change touches it.
 
 ## How the code is laid out
+
+A fuller tour, with how work flows through the queue and the two engines: [docs/architecture.md](docs/architecture.md).
 
 | Where | What |
 | --- | --- |

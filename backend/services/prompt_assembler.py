@@ -23,7 +23,6 @@ Strict byte-order prefix stability for Gemini implicit prefix caching:
 """
 
 import hashlib
-import json
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional
 

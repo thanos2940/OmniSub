@@ -11,7 +11,7 @@ language / forced / SDH tags.
 import os
 import re
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import Any, Dict, List, Optional, Tuple
 
 from utils.language_codes import LANG_VARIANTS
 

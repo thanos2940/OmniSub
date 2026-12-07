@@ -27,10 +27,8 @@ import re
 import logging
 from pathlib import Path
 from typing import Dict, List, Optional, Any, Set, Tuple
-from datetime import datetime, timezone
 
 from utils import storage
-from utils.paths import DATA_DIR
 from utils.language_codes import to_code, matches_language, variants_for
 from utils.translation_queue import TranslationQueue, KIND_TRANSLATION, PRIORITY_SYNC
 from utils.metadata_index import upsert as index_upsert
