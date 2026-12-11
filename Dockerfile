@@ -2,7 +2,7 @@
 # docker compose up -d with the docker-compose.yml next to this file, or: docker build -t omnisub .
 
 # The web interface: built once, on the build machine's own architecture (it is plain HTML/JS).
-FROM --platform=$BUILDPLATFORM node:20-alpine AS web
+FROM --platform=$BUILDPLATFORM node:25-alpine AS web
 WORKDIR /src/frontend
 COPY frontend/package.json frontend/package-lock.json ./
 RUN npm ci --no-audit --no-fund
