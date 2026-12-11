@@ -65,11 +65,11 @@ distro==1.9.0
     # via google-genai
 docstring-parser==0.18.0
     # via google-cloud-aiplatform
-fastapi==0.141.1
+fastapi==0.165.2
     # via
     #   -r backend/requirements.txt
     #   google-adk
-filelock==4.3.2
+filelock==4.3.3
     # via huggingface-hub
 flatbuffers==25.12.19
     # via
@@ -81,9 +81,9 @@ frozenlist==1.8.0
     #   aiosignal
 fsspec==2026.9.0
     # via huggingface-hub
-google-adk==1.39.1
+google-adk==2.16.0
     # via -r backend/requirements.txt
-google-api-core==2.34.0
+google-api-core==2.46.0
     # via
     #   -r backend/requirements.txt
     #   google-api-python-client
@@ -132,7 +132,7 @@ google-auth==2.63.3
     #   google-genai
 google-auth-httplib2==0.4.4
     # via google-api-python-client
-google-cloud-aiplatform==1.165.1
+google-cloud-aiplatform==2.11.0
     # via google-adk
 google-cloud-appengine-logging==1.11.0
     # via google-cloud-logging
@@ -146,7 +146,7 @@ google-cloud-bigquery-storage==2.44.0
     # via google-adk
 google-cloud-bigtable==2.51.1
     # via google-adk
-google-cloud-core==2.8.0
+google-cloud-core==2.9.0
     # via
     #   google-cloud-bigquery
     #   google-cloud-bigtable
@@ -155,7 +155,7 @@ google-cloud-core==2.8.0
     #   google-cloud-storage
 google-cloud-dataplex==2.22.0
     # via google-adk
-google-cloud-discoveryengine==0.13.12
+google-cloud-discoveryengine==0.20.9
     # via google-adk
 google-cloud-logging==3.17.2
     # via
@@ -170,7 +170,7 @@ google-cloud-pubsub==2.44.0
     # via google-adk
 google-cloud-resource-manager==1.19.0
     # via google-cloud-aiplatform
-google-cloud-secret-manager==2.33.0
+google-cloud-secret-manager==2.34.0
     # via google-adk
 google-cloud-spanner==3.72.2
     # via
@@ -189,7 +189,7 @@ google-crc32c==1.9.1
     #   google-cloud-bigtable
     #   google-cloud-storage
     #   google-resumable-media
-google-genai==2.34.0
+google-genai==3.8.0
     # via
     #   -r backend/requirements.txt
     #   google-adk
@@ -252,7 +252,7 @@ hf-xet==1.8.0 ; platform_machine == 'AMD64' or platform_machine == 'ARM64' or pl
     # via huggingface-hub
 httpcore==1.0.9
     # via httpx
-httpcore2==2.18.0 ; sys_platform != 'emscripten'
+httpcore2==2.18.1 ; sys_platform != 'emscripten'
     # via httpx2
 httplib2==0.32.1
     # via
@@ -266,7 +266,7 @@ httpx==0.29.0
     #   mcp
 httpx-sse==0.4.3
     # via mcp
-httpx2==2.18.0
+httpx2==2.18.1
     # via huggingface-hub
 httpx2-jsfetch==1.0 ; python_full_version >= '3.12' and sys_platform == 'emscripten'
     # via httpx2
@@ -281,7 +281,7 @@ idna==3.21
     #   httpx2
     #   requests
     #   yarl
-importlib-metadata==8.7.1
+importlib-metadata==10.2.0
     # via opentelemetry-api
 joserfc==1.8.0
     # via authlib
@@ -301,11 +301,11 @@ mako==1.4.3
     # via alembic
 markupsafe==3.0.4
     # via mako
-mcp==1.30.0
+mcp==2.3.0
     # via google-adk
 mmh3==5.3.2
     # via google-cloud-spanner
-mpmath==1.3.0 ; sys_platform == 'win32'
+mpmath==1.4.1 ; sys_platform == 'win32'
     # via sympy
 multidict==7.2.1
     # via
@@ -327,7 +327,7 @@ onnxruntime==1.32.0
     # via -r backend/requirements.txt
 onnxruntime-directml==1.24.4 ; sys_platform == 'win32'
     # via -r backend/requirements.txt
-opentelemetry-api==1.41.1
+opentelemetry-api==1.46.1
     # via
     #   google-adk
     #   google-cloud-bigtable
@@ -341,7 +341,7 @@ opentelemetry-api==1.41.1
     #   opentelemetry-resourcedetector-gcp
     #   opentelemetry-sdk
     #   opentelemetry-semantic-conventions
-opentelemetry-exporter-gcp-logging==1.12.0a0
+opentelemetry-exporter-gcp-logging==1.15.0a0
     # via
     #   google-adk
     #   google-cloud-aiplatform
@@ -349,13 +349,13 @@ opentelemetry-exporter-gcp-monitoring==1.15.0a0
     # via google-adk
 opentelemetry-exporter-gcp-trace==1.15.0
     # via google-adk
-opentelemetry-exporter-otlp-proto-common==1.41.1
+opentelemetry-exporter-otlp-proto-common==1.46.1
     # via opentelemetry-exporter-otlp-proto-http
-opentelemetry-exporter-otlp-proto-http==1.41.1
+opentelemetry-exporter-otlp-proto-http==1.46.1
     # via
     #   google-adk
     #   google-cloud-aiplatform
-opentelemetry-proto==1.41.1
+opentelemetry-proto==1.46.1
     # via
     #   opentelemetry-exporter-otlp-proto-common
     #   opentelemetry-exporter-otlp-proto-http
@@ -366,7 +366,7 @@ opentelemetry-resourcedetector-gcp==1.14.0
     #   opentelemetry-exporter-gcp-logging
     #   opentelemetry-exporter-gcp-monitoring
     #   opentelemetry-exporter-gcp-trace
-opentelemetry-sdk==1.41.1
+opentelemetry-sdk==1.46.1
     # via
     #   google-adk
     #   google-cloud-aiplatform
@@ -378,7 +378,7 @@ opentelemetry-sdk==1.41.1
     #   opentelemetry-exporter-gcp-trace
     #   opentelemetry-exporter-otlp-proto-http
     #   opentelemetry-resourcedetector-gcp
-opentelemetry-semantic-conventions==0.62b1
+opentelemetry-semantic-conventions==0.67b1
     # via
     #   google-cloud-spanner
     #   opentelemetry-sdk
@@ -418,7 +418,7 @@ proto-plus==1.29.0
     #   google-cloud-spanner
     #   google-cloud-speech
     #   google-cloud-trace
-protobuf==6.33.6
+protobuf==7.36.2
     # via
     #   google-api-core
     #   google-cloud-aiplatform
@@ -479,7 +479,7 @@ pysubs2==1.8.1 ; python_full_version < '3.12'
     # via -r backend/requirements.txt
 pysubs2==1.9.1 ; python_full_version >= '3.12'
     # via -r backend/requirements.txt
-python-dateutil==2.9.0.post0
+python-dateutil==4.0.0
     # via
     #   google-adk
     #   google-cloud-bigquery
@@ -525,7 +525,7 @@ six==1.17.0
     #   python-dateutil
 sniffio==1.3.1
     # via google-genai
-sqlalchemy==2.1.9
+sqlalchemy==2.1.10
     # via
     #   alembic
     #   google-adk
@@ -544,7 +544,7 @@ starlette==1.10.0
     #   sse-starlette
 sympy==1.14.0 ; sys_platform == 'win32'
     # via onnxruntime-directml
-tenacity==9.1.4
+tenacity==9.2.1
     # via
     #   google-adk
     #   google-genai
@@ -602,14 +602,14 @@ urllib3==2.8.0
     # via
     #   lance-namespace-urllib3-client
     #   requests
-uvicorn==0.55.0
+uvicorn==0.56.0
     # via
     #   -r backend/requirements.txt
     #   google-adk
     #   mcp
-watchdog==6.0.0
+watchdog==7.1.1
     # via google-adk
-websockets==15.0.1
+websockets==17.4
     # via
     #   google-adk
     #   google-genai
