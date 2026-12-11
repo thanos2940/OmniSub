@@ -10,7 +10,7 @@ COPY frontend/ ./
 RUN npm run build
 
 # The server.
-FROM python:3.11-slim
+FROM python:3.13-slim
 
 # ffmpeg reads and extracts the subtitle tracks inside videos; gosu drops root to PUID:PGID; tini is PID 1.
 RUN apt-get update \
