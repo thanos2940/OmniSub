@@ -5,7 +5,9 @@ Rolls up library progress, queue state, recent throughput, per-model quota, and 
 estimated time to drain the backlog at the current rate.
 """
 
+import asyncio
 import time
+from typing import Optional
 
 from fastapi import APIRouter
 
@@ -21,6 +23,17 @@ _AVG_SCENES_PER_EPISODE = 8  # rough request-per-episode estimate when no histor
 # 10s frontend poll doesn't recompute it from scratch every time.
 _DASHBOARD_TTL = 8.0
 _dashboard_cache = {"ts": 0.0, "data": None}
+_dashboard_lock: Optional[asyncio.Lock] = None
+_dashboard_lock_loop: Optional[asyncio.AbstractEventLoop] = None
+
+
+def _get_dashboard_lock() -> asyncio.Lock:
+    global _dashboard_lock, _dashboard_lock_loop
+    loop = asyncio.get_running_loop()
+    if _dashboard_lock is None or _dashboard_lock_loop is not loop:
+        _dashboard_lock = asyncio.Lock()
+        _dashboard_lock_loop = loop
+    return _dashboard_lock
 
 
 @router.get("/api/dashboard")
@@ -28,13 +41,17 @@ async def get_dashboard():
     now = time.time()
     if _dashboard_cache["data"] is not None and (now - _dashboard_cache["ts"]) < _DASHBOARD_TTL:
         return _dashboard_cache["data"]
-    result = await _build_dashboard()
-    _dashboard_cache["data"] = result
-    _dashboard_cache["ts"] = now
-    return result
+    async with _get_dashboard_lock():
+        now = time.time()
+        if _dashboard_cache["data"] is not None and (now - _dashboard_cache["ts"]) < _DASHBOARD_TTL:
+            return _dashboard_cache["data"]
+        result = await asyncio.to_thread(_build_dashboard)
+        _dashboard_cache["data"] = result
+        _dashboard_cache["ts"] = time.time()
+        return result
 
 
-async def _build_dashboard():
+def _build_dashboard():
     library = storage.get_arr_library()
     series = library.get("series", [])
     movies = library.get("movies", [])
