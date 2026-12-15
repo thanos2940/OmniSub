@@ -12,14 +12,15 @@ record which bible they were translated under (targeted re-translation later).
 
 Strict byte-order prefix stability for Gemini implicit prefix caching:
 1. System Instruction / Bible (System rules + sorted Glossary table)
-2. Episode Context Guide & Conformance hints
-3. Priority Glossary Block
-4. Character Profiles Context
-5. Translation Memory (TM) Few-shot Examples
-6. Negative Blacklist Examples
-7. Forced Translations
-8. Dialogue Flow Hints (Previous scene trailing context + Lookahead peek)
-9. Numbered Input Cues
+2. Conformance Hints (episode-static)
+3. Episode Context Guide (episode-static)
+4. Forced Translations (episode-static)
+5. Character Profiles Context (per-scene)
+6. Negative Blacklist Examples (per-scene)
+7. Priority Glossary Block (per-scene)
+8. Translation Memory (TM) Few-shot Examples (per-scene)
+9. Dialogue Flow Hints: Previous scene trailing context + Lookahead peek (per-scene)
+10. Numbered Input Cues (per-scene)
 """
 
 import hashlib

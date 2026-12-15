@@ -10,6 +10,7 @@ import re
 from google.adk.agents import Agent
 from .llm_factory import create_model
 from typing import Dict, List, Optional
+from utils.cache_manager import glossary_term_sort_key
 
 from utils.translation_rules import (  # noqa: F401 — re-exported for callers/tests
     GLOSSARY_JUDGMENT_RULE,
@@ -69,7 +70,7 @@ def _build_glossary_context(glossary: Dict, limit: Optional[int] = None) -> str:
                 "under \"Priority glossary for this scene\"; follow those renderings)")
 
     rows = []
-    for term in glossary["terms"]:
+    for term in sorted(glossary["terms"], key=glossary_term_sort_key):
         src = term.get("term", "")
         if not src:
             continue
@@ -189,11 +190,13 @@ def build_translation_prompt(
     """Build a compact translation prompt for a batch of subtitle lines.
 
     Prompt section ordering (most → least stable) for Gemini cache efficiency:
+      Episode-static tier (shared across all scenes in the episode):
         1. conformance_hint    — stable episode-level conformance rules
         2. episode_context     — same for every scene in the episode
-        3. character_context   — episode-level character profiles
-        4. negative_examples   — episode-level blacklist constraints
-        5. forced_translations — episode-level forced translations
+        3. forced_translations — episode-level forced translations
+      Per-scene tier (varies per scene / chunk):
+        4. character_context   — per-scene filtered character profiles
+        5. negative_examples   — per-scene retry blacklist constraints
         6. priority_glossary   — per-chunk filtered glossary
         7. few_shot_context    — per-chunk TM examples
         8. context_line        — previous scene hint
@@ -217,7 +220,7 @@ def build_translation_prompt(
     cf = f"{conformance_hint}\n\n" if conformance_hint else ""
     neg = f"{negative_examples}\n\n" if negative_examples else ""
     forced = f"{forced_translations}\n\n" if forced_translations else ""
-    return f"Translate to {target_language}:\n\n{cf}{ep}{ch}{neg}{forced}{pg}{fs}{ctx}{la}{numbered}"
+    return f"Translate to {target_language}:\n\n{cf}{ep}{forced}{ch}{neg}{pg}{fs}{ctx}{la}{numbered}"
 
 
 def build_translator_instruction(target_language: str = "English", glossary: Dict = None, context_guide: str = "", structured: bool = False) -> str:
