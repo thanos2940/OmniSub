@@ -53,6 +53,7 @@ describe('JobContext', () => {
         api.getActivity.mockReset();
     });
     afterEach(() => {
+        Object.defineProperty(document, 'hidden', { configurable: true, value: false });
         vi.unstubAllGlobals();
         vi.useRealTimers();
     });
@@ -175,5 +176,159 @@ describe('JobContext', () => {
         await tick(0);
         expect(result.current.activeJobs.stale).toBeUndefined();
         expect(result.current.activeJobs.fresh).toMatchObject({ status: 'pending' });
+    });
+
+    it('records 0 post-initial re-renders across 60s of identical visible polls and preserves references', async () => {
+        let ts = 1000;
+        api.getActivity.mockImplementation(() => {
+            ts += 5;
+            // Alternate key order across polls while keeping identical semantic content
+            const payload = ts % 10 === 0
+                ? {
+                    engines: { primary: 'agent', secondary: 'model' },
+                    translation_engine: 'agent',
+                    by_project: { Show: { pending: 0, running: 0 } },
+                    summary: { pending: 0, running: 0, completed: 0, failed: 0 },
+                    worker: { paused: false, pending: 0, running: 0 },
+                    runner: { status: 'idle', running: false, paused: false, message: '', lanes: [], config: {} },
+                    queue: [],
+                    jobs: [],
+                    ts,
+                }
+                : emptySnapshot({
+                    ts,
+                    by_project: { Show: { running: 0, pending: 0 } },
+                    engines: { secondary: 'model', primary: 'agent' },
+                });
+            return Promise.resolve({ data: payload });
+        });
+
+        let renders = 0;
+        const { result } = renderHook(() => {
+            renders += 1;
+            return useJobs();
+        }, { wrapper });
+
+        await tick(0);
+        const initialRenders = renders;
+        const initialContext = result.current;
+        const initialSnapshot = result.current.snapshot;
+        const initialActiveJobs = result.current.activeJobs;
+        const initialIsLive = result.current.isLive;
+
+        for (let i = 0; i < 12; i += 1) {
+            await tick(5000);
+        }
+
+        expect(api.getActivity).toHaveBeenCalledTimes(13); // 1 initial + 12 polls at 5s
+        expect(renders - initialRenders).toBe(0);
+        expect(result.current).toBe(initialContext);
+        expect(result.current.snapshot).toBe(initialSnapshot);
+        expect(result.current.activeJobs).toBe(initialActiveJobs);
+        expect(result.current.isLive).toBe(initialIsLive);
+    });
+
+    it('records 0 post-initial re-renders across 60s of identical hidden polls', async () => {
+        Object.defineProperty(document, 'hidden', { configurable: true, value: true });
+        let ts = 2000;
+        api.getActivity.mockImplementation(() => {
+            ts += 15;
+            return Promise.resolve({ data: emptySnapshot({ ts }) });
+        });
+
+        let renders = 0;
+        renderHook(() => {
+            renders += 1;
+            return useJobs();
+        }, { wrapper });
+
+        await tick(0);
+        const initialRenders = renders;
+
+        for (let i = 0; i < 4; i += 1) {
+            await tick(15000);
+        }
+
+        expect(api.getActivity).toHaveBeenCalledTimes(5); // 1 initial + 4 hidden polls at 15s
+        expect(renders - initialRenders).toBe(0);
+    });
+
+    it('records 0 post-initial re-renders across 60s of idle housekeeping clock ticks', async () => {
+        let calls = 0;
+        api.getActivity.mockImplementation(() => {
+            calls += 1;
+            if (calls === 1) return Promise.resolve({ data: emptySnapshot({ ts: 1 }) });
+            // Keep subsequent polls pending so only the 30s housekeeping interval fires
+            return new Promise(() => {});
+        });
+
+        let renders = 0;
+        renderHook(() => {
+            renders += 1;
+            return useJobs();
+        }, { wrapper });
+
+        await tick(0);
+        const initialRenders = renders;
+
+        for (let i = 0; i < 2; i += 1) {
+            await tick(30000);
+        }
+        expect(renders - initialRenders).toBe(0);
+
+        // Also verify while hidden
+        Object.defineProperty(document, 'hidden', { configurable: true, value: true });
+        for (let i = 0; i < 2; i += 1) {
+            await tick(30000);
+        }
+        expect(renders - initialRenders).toBe(0);
+    });
+
+    it('commits a new snapshot immediately when any meaningful field changes', async () => {
+        serveSnapshots([
+            emptySnapshot({ ts: 1, by_project: {}, engines: { primary: 'agent' } }),
+            emptySnapshot({ ts: 2, by_project: { Show: { pending: 1, running: 0 } }, engines: { primary: 'agent' } }),
+            emptySnapshot({ ts: 3, by_project: { Show: { pending: 1, running: 0 } }, engines: { primary: 'model' } }),
+            emptySnapshot({ ts: 4, by_project: { Show: { pending: 1, running: 0 } }, engines: { primary: 'model' }, worker: { paused: true, pending: 0, running: 0 } }),
+        ]);
+
+        const { result } = renderHook(() => useJobs(), { wrapper });
+        await tick(0);
+        expect(result.current.snapshot.by_project).toEqual({});
+
+        await tick(5000);
+        expect(result.current.snapshot.by_project).toEqual({ Show: { pending: 1, running: 0 } });
+
+        await tick(5000);
+        expect(result.current.snapshot.engines).toEqual({ primary: 'model' });
+
+        await tick(5000);
+        expect(result.current.snapshot.worker.paused).toBe(true);
+    });
+
+    it('skips intermediate housekeeping ticks for active finals and expires them after FINAL_TTL_MS', async () => {
+        serveSnapshots([emptySnapshot({ ts: 1 })]);
+        api.getJob.mockResolvedValue({ data: { status: 'completed', progress: 100, message: 'Done', logs: [] } });
+
+        let renders = 0;
+        const { result } = renderHook(() => {
+            renders += 1;
+            return useJobs();
+        }, { wrapper });
+        await tick(0);
+
+        act(() => { result.current.addJob('j10', 'create_context', 'Guide', { projectId: 'Show' }); });
+        await tick(31000);
+        expect(result.current.activeJobs.j10).toMatchObject({ status: 'completed', message: 'Done' });
+
+        // During the 10-minute FINAL_TTL_MS window, identical polls and housekeeping ticks should not re-render
+        const afterFinalRenders = renders;
+        await tick(60000);
+        expect(renders - afterFinalRenders).toBe(0);
+        expect(result.current.activeJobs.j10).toBeDefined();
+
+        // Once 10 minutes pass since finished_at, housekeeping prunes it
+        await tick(10 * 60 * 1000);
+        expect(result.current.activeJobs.j10).toBeUndefined();
     });
 });
