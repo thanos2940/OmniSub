@@ -128,18 +128,24 @@ async def test_series_sync_single_directory_listing_for_dual_format_episodes(
     monkeypatch.setattr("integrations.media_sync_engine.get_episode_files", mock_get_episode_files)
 
     iterdir_calls = []
-    listdir_calls = []
+    direct_listdir_calls = []
+    in_iterdir = threading.local()
     real_iterdir = Path.iterdir
     real_listdir = os.listdir
 
     def counted_iterdir(self):
         if str(self) == str(season_dir):
             iterdir_calls.append(str(self))
-        return real_iterdir(self)
+        prev = getattr(in_iterdir, "active", False)
+        in_iterdir.active = True
+        try:
+            yield from real_iterdir(self)
+        finally:
+            in_iterdir.active = prev
 
     def counted_listdir(p="."):
-        if str(p) == str(season_dir):
-            listdir_calls.append(str(p))
+        if not getattr(in_iterdir, "active", False) and str(p) == str(season_dir):
+            direct_listdir_calls.append(str(p))
         return real_listdir(p)
 
     monkeypatch.setattr(Path, "iterdir", counted_iterdir)
@@ -164,7 +170,9 @@ async def test_series_sync_single_directory_listing_for_dual_format_episodes(
     )
 
     assert len(iterdir_calls) == 1, f"Expected 1 iterdir for season folder, got {iterdir_calls}"
-    assert len(listdir_calls) == 1, f"Expected 1 OS listdir for season folder, got {listdir_calls}"
+    assert direct_listdir_calls == [], (
+        f"Expected 0 direct os.listdir calls for season folder, got {direct_listdir_calls}"
+    )
     eps = storage.list_episodes(project_name)
     for i in range(1, num_episodes + 1):
         assert f"S01E{i:02d}" in eps
@@ -195,18 +203,24 @@ async def test_movie_sync_single_directory_listing_for_dual_format(
     })
 
     iterdir_calls = []
-    listdir_calls = []
+    direct_listdir_calls = []
+    in_iterdir = threading.local()
     real_iterdir = Path.iterdir
     real_listdir = os.listdir
 
     def counted_iterdir(self):
         if str(self) == str(movie_dir):
             iterdir_calls.append(str(self))
-        return real_iterdir(self)
+        prev = getattr(in_iterdir, "active", False)
+        in_iterdir.active = True
+        try:
+            yield from real_iterdir(self)
+        finally:
+            in_iterdir.active = prev
 
     def counted_listdir(p="."):
-        if str(p) == str(movie_dir):
-            listdir_calls.append(str(p))
+        if not getattr(in_iterdir, "active", False) and str(p) == str(movie_dir):
+            direct_listdir_calls.append(str(p))
         return real_listdir(p)
 
     monkeypatch.setattr(Path, "iterdir", counted_iterdir)
@@ -230,7 +244,9 @@ async def test_movie_sync_single_directory_listing_for_dual_format(
     await engine._sync_movie(movie_data, project_name, result, storage, parse_srt, {project_name})
 
     assert len(iterdir_calls) == 1, f"Expected 1 iterdir for movie folder, got {iterdir_calls}"
-    assert len(listdir_calls) == 1, f"Expected 1 OS listdir for movie folder, got {listdir_calls}"
+    assert direct_listdir_calls == [], (
+        f"Expected 0 direct os.listdir calls for movie folder, got {direct_listdir_calls}"
+    )
     eps = storage.list_episodes(project_name)
     assert project_name in eps
     assert f"{project_name} [srt]" in eps
