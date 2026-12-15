@@ -1,4 +1,4 @@
-import { useState, useEffect, useMemo } from 'react';
+import { useState, useEffect, useMemo, useRef, useCallback, memo } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import { ShieldAlert, Check, CheckCircle, RefreshCw, BookOpen, Plus, Filter, X } from 'lucide-react';
 import { api } from '../api';
@@ -6,6 +6,82 @@ import { useToast } from '../context/ToastContext';
 import { useDialogs } from '../context/DialogContext';
 import ReviewLineResolver from './ReviewLineResolver';
 import { Spinner } from './ui';
+
+export const ReviewQueueRow = memo(function ReviewQueueRow({
+    item,
+    index,
+    isActive,
+    isResolving,
+    resolvedProject,
+    showProjectBadge,
+    onSelect,
+    onResolve,
+    onResolved,
+    onUpdateLineText,
+    onSkip,
+}) {
+    return (
+        <div
+            id={`queue-item-${index}`}
+            onClick={() => onSelect(index)}
+            className={`p-4 transition-colors cursor-pointer ${
+                isActive
+                    ? 'bg-indigo-50/20 dark:bg-indigo-950/10 border-l-4 border-indigo-500'
+                    : 'hover:bg-gray-50 dark:hover:bg-gray-800/50'
+            }`}
+        >
+            <div className="flex justify-between items-start mb-3">
+                <div className="flex items-center gap-2">
+                    {showProjectBadge && (
+                        <span className="text-xs font-bold px-2 py-0.5 rounded bg-indigo-50 dark:bg-indigo-950 text-indigo-700 dark:text-indigo-300 border border-indigo-100 dark:border-indigo-900">
+                            {item.project_name}
+                        </span>
+                    )}
+                    <span className="text-xs font-semibold px-2 py-0.5 rounded bg-gray-100 dark:bg-gray-700 text-gray-600 dark:text-gray-300">
+                        {item.episode}
+                    </span>
+                    <span className="text-xs font-mono text-gray-400">Idx: {item.index + 1}</span>
+                </div>
+                {!isActive && (
+                    <button
+                        onClick={(e) => {
+                            e.stopPropagation();
+                            onResolve(item.project_name, item.episode, item.index);
+                        }}
+                        disabled={isResolving}
+                        className="flex items-center gap-1 text-xs font-medium text-emerald-600 hover:text-emerald-700 bg-emerald-50 hover:bg-emerald-100 dark:bg-emerald-900/20 dark:hover:bg-emerald-900/40 px-2 py-1 rounded transition-colors disabled:opacity-50"
+                    >
+                        <Check size={12} /> Resolve
+                    </button>
+                )}
+            </div>
+
+            {isActive ? (
+                <div onClick={(e) => e.stopPropagation()}>
+                    <ReviewLineResolver
+                        projectName={resolvedProject}
+                        episodeName={item.episode}
+                        line={item}
+                        onResolved={() => onResolved(resolvedProject, item.episode, item.index)}
+                        onUpdateLineText={(lineIdx, newTxt) => onUpdateLineText(item.episode, lineIdx, newTxt, resolvedProject)}
+                        onSkip={onSkip}
+                    />
+                </div>
+            ) : (
+                <div className="grid grid-cols-2 gap-4">
+                    <div className="text-xs text-gray-600 dark:text-gray-400 line-clamp-2">
+                        <span className="font-bold text-[9px] text-gray-400 block uppercase mb-0.5">Source</span>
+                        {item.original}
+                    </div>
+                    <div className="text-xs font-medium text-gray-900 dark:text-white line-clamp-2">
+                        <span className="font-bold text-[9px] text-indigo-400 block uppercase mb-0.5">Translation</span>
+                        {item.translated}
+                    </div>
+                </div>
+            )}
+        </div>
+    );
+});
 
 const ReviewQueuePanel = ({ projectName }) => {
     const [searchParams, setSearchParams] = useSearchParams();
@@ -69,60 +145,138 @@ const ReviewQueuePanel = ({ projectName }) => {
         return queue.filter(item => item.episode === activeEpisodeFilter);
     }, [queue, activeEpisodeFilter]);
 
-    // Keyboard navigation listener
-    useEffect(() => {
-        if (displayedQueue.length === 0) return;
+    const queueRef = useRef(queue);
+    queueRef.current = queue;
 
+    const displayedQueueRef = useRef(displayedQueue);
+    displayedQueueRef.current = displayedQueue;
+
+    const latestRef = useRef({
+        displayedQueue,
+        activeIndex,
+        effectiveProject,
+        handleResolve: null,
+        toast,
+        confirm,
+    });
+
+    const handleSelect = useCallback((idx) => {
+        setActiveIndex(idx);
+    }, []);
+
+    const handleResolve = useCallback(async (itemProjectName, episode, index) => {
+        const { effectiveProject: curProject, toast: curToast } = latestRef.current;
+        const targetProj = itemProjectName || curProject;
+        setResolvingId(`${targetProj}-${episode}-${index}`);
+        try {
+            const activeItem = queueRef.current.find(item =>
+                (item.project_name || curProject) === targetProj &&
+                item.episode === episode &&
+                item.index === index
+            );
+            const text = activeItem ? activeItem.translated : "";
+            await api.resolveReviewItem(targetProj, episode, index, text);
+            curToast.success("Item resolved");
+
+            // Remove from queue
+            setQueue(prev => prev.filter(item => !(
+                (item.project_name || curProject) === targetProj &&
+                item.episode === episode &&
+                item.index === index
+            )));
+            setActiveIndex(prev => Math.max(0, Math.min(displayedQueueRef.current.length - 2, prev)));
+        } catch (err) {
+            console.error("Failed to resolve item", err);
+            curToast.error("Failed to resolve item.");
+        } finally {
+            setResolvingId(null);
+        }
+    }, []);
+
+    const handleItemResolved = useCallback((resolvedProject, episode, index) => {
+        const { effectiveProject: curProject } = latestRef.current;
+        setQueue(prev => prev.filter(it => !(
+            (it.project_name || curProject) === resolvedProject &&
+            it.episode === episode &&
+            it.index === index
+        )));
+        setActiveIndex(prev => Math.max(0, Math.min(displayedQueueRef.current.length - 2, prev)));
+    }, []);
+
+    const handleSkip = useCallback(() => {
+        setActiveIndex(prev => Math.min(Math.max(0, displayedQueueRef.current.length - 1), prev + 1));
+    }, []);
+
+    latestRef.current = {
+        displayedQueue,
+        activeIndex,
+        effectiveProject,
+        handleResolve,
+        toast,
+        confirm,
+    };
+
+    // Keyboard navigation listener — registered once on mount, reads latest state from ref
+    useEffect(() => {
         const handleKeyDown = (e) => {
-            if (displayedQueue.length === 0) return;
+            const {
+                displayedQueue: curDisplayedQueue,
+                activeIndex: curActiveIndex,
+                effectiveProject: curEffectiveProject,
+                handleResolve: curHandleResolve,
+                toast: curToast,
+                confirm: curConfirm,
+            } = latestRef.current;
+
+            if (curDisplayedQueue.length === 0) return;
             if (document.querySelector('dialog[open]')) return;   // a question is open: the keys belong to it
 
-            const isTypingField = document.activeElement.tagName === 'INPUT' || document.activeElement.tagName === 'TEXTAREA';
+            const isTypingField = document.activeElement?.tagName === 'INPUT' || document.activeElement?.tagName === 'TEXTAREA';
             if (isTypingField && (e.key === 'j' || e.key === 'k' || e.key === 'b')) {
                 return;
             }
 
             if (e.key === 'j') {
                 e.preventDefault();
-                setActiveIndex(prev => Math.min(displayedQueue.length - 1, prev + 1));
+                setActiveIndex(prev => Math.min(curDisplayedQueue.length - 1, prev + 1));
             } else if (e.key === 'k') {
                 e.preventDefault();
                 setActiveIndex(prev => Math.max(0, prev - 1));
             } else if (e.key === 'Enter' && e.ctrlKey) {
                 e.preventDefault();
-                const activeItem = displayedQueue[activeIndex];
+                const activeItem = curDisplayedQueue[curActiveIndex];
                 if (activeItem) {
-                    handleResolve(activeItem.project_name, activeItem.episode, activeItem.index);
+                    curHandleResolve(activeItem.project_name, activeItem.episode, activeItem.index);
                 }
             } else if (e.key === 'b') {
                 e.preventDefault();
-                const activeItem = displayedQueue[activeIndex];
+                const activeItem = curDisplayedQueue[curActiveIndex];
                 if (activeItem) {
-                    confirm({
+                    curConfirm({
                         title: `Reject the translation of line ${activeItem.index + 1}?`,
                         message: 'It is never offered again for this line, and the line is translated once more.',
                         confirmLabel: 'Reject and retranslate',
                     }).then((ok) => {
-                    if (ok) {
-                        const targetProj = activeItem.project_name || effectiveProject;
-                        api.blacklistAndRetry(targetProj, activeItem.episode, {
-                            line_index: activeItem.index,
-                            bad_target: activeItem.translated,
-                            source_text: activeItem.original,
-                            reason: "Keyboard shortcut blacklist"
-                        }).then(() => {
-                            toast.success("Rejected: the line is translated again.");
-                            setQueue(prev => prev.filter(it => !(
-                                (it.project_name || effectiveProject) === targetProj && 
-                                it.episode === activeItem.episode && 
-                                it.index === activeItem.index
-                            )));
-                            setActiveIndex(prev => Math.max(0, Math.min(displayedQueue.length - 2, prev)));
-                        }).catch(err => {
-                            console.error("Failed to blacklist and retry", err);
-                            toast.error("Could not reject the translation.");
-                        });
-                    }
+                        if (ok) {
+                            const targetProj = activeItem.project_name || curEffectiveProject;
+                            api.blacklistAndRetry(targetProj, activeItem.episode, {
+                                line_index: activeItem.index,
+                                bad_target: activeItem.translated,
+                                source_text: activeItem.original,
+                                reason: "Keyboard shortcut blacklist"
+                            }).then(() => {
+                                curToast.success("Rejected: the line is translated again.");
+                                setQueue(prev => prev.filter(it => !(
+                                    (it.project_name || curEffectiveProject) === targetProj &&
+                                    it.episode === activeItem.episode &&
+                                    it.index === activeItem.index
+                                )));
+                                setActiveIndex(prev => Math.max(0, Math.min(displayedQueueRef.current.length - 2, prev)));
+                            }).catch(err => {
+                                console.error("Failed to blacklist and retry", err);
+                                curToast.error("Could not reject the translation.");
+                            });
+                        }
                     });
                 }
             }
@@ -130,7 +284,7 @@ const ReviewQueuePanel = ({ projectName }) => {
 
         window.addEventListener('keydown', handleKeyDown);
         return () => window.removeEventListener('keydown', handleKeyDown);
-    }, [displayedQueue, activeIndex, effectiveProject, toast, confirm]);
+    }, []);
 
     useEffect(() => {
         const activeElement = document.getElementById(`queue-item-${activeIndex}`);
@@ -138,34 +292,6 @@ const ReviewQueuePanel = ({ projectName }) => {
             activeElement.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
         }
     }, [activeIndex]);
-
-    const handleResolve = async (itemProjectName, episode, index) => {
-        const targetProj = itemProjectName || effectiveProject;
-        setResolvingId(`${targetProj}-${episode}-${index}`);
-        try {
-            const activeItem = queue.find(item => 
-                (item.project_name || effectiveProject) === targetProj && 
-                item.episode === episode && 
-                item.index === index
-            );
-            const text = activeItem ? activeItem.translated : "";
-            await api.resolveReviewItem(targetProj, episode, index, text);
-            toast.success("Item resolved");
-            
-            // Remove from queue
-            setQueue(prev => prev.filter(item => !(
-                (item.project_name || effectiveProject) === targetProj && 
-                item.episode === episode && 
-                item.index === index
-            )));
-            setActiveIndex(prev => Math.max(0, Math.min(displayedQueue.length - 2, prev)));
-        } catch (err) {
-            console.error("Failed to resolve item", err);
-            toast.error("Failed to resolve item.");
-        } finally {
-            setResolvingId(null);
-        }
-    };
 
     const handleResolveAll = async () => {
         if (!effectiveProject) return;
@@ -186,13 +312,13 @@ const ReviewQueuePanel = ({ projectName }) => {
         }
     };
 
-    const handleLocalLineUpdate = (arg1, arg2, arg3, arg4) => {
-        let episodeName, lineIndex, newText, projectName;
+    const handleLocalLineUpdate = useCallback((arg1, arg2, arg3, arg4) => {
+        let episodeName, lineIndex, newText, targetProjectName;
         if (typeof arg1 === 'string' && typeof arg2 === 'number') {
             episodeName = arg1;
             lineIndex = arg2;
             newText = arg3;
-            projectName = arg4;
+            targetProjectName = arg4;
         } else {
             lineIndex = arg1;
             newText = arg2;
@@ -201,10 +327,10 @@ const ReviewQueuePanel = ({ projectName }) => {
         setQueue(prev => prev.map(item => {
             const matchesIndex = item.index === lineIndex;
             const matchesEp = !episodeName || item.episode === episodeName;
-            const matchesProj = !projectName || !item.project_name || item.project_name === projectName;
+            const matchesProj = !targetProjectName || !item.project_name || item.project_name === targetProjectName;
             return (matchesIndex && matchesEp && matchesProj) ? { ...item, translated: newText } : item;
         }));
-    };
+    }, []);
 
     const handleAcceptSuggestion = async (sug) => {
         if (!effectiveProject) return;
@@ -305,75 +431,23 @@ const ReviewQueuePanel = ({ projectName }) => {
                     ) : (
                         <div className="divide-y divide-gray-100 dark:divide-gray-700 max-h-[600px] overflow-y-auto">
                             {displayedQueue.map((item, i) => {
-                                const isActive = i === activeIndex;
+                                const resolvedProject = item.project_name || effectiveProject;
+                                const rowKey = `${resolvedProject || ''}-${item.episode}-${item.index}`;
                                 return (
-                                    <div 
-                                        key={`${item.episode}-${item.index}-${i}`} 
-                                        id={`queue-item-${i}`}
-                                        onClick={() => setActiveIndex(i)}
-                                        className={`p-4 transition-colors cursor-pointer ${
-                                            isActive 
-                                                ? 'bg-indigo-50/20 dark:bg-indigo-950/10 border-l-4 border-indigo-500' 
-                                                : 'hover:bg-gray-50 dark:hover:bg-gray-800/50'
-                                        }`}
-                                    >
-                                        <div className="flex justify-between items-start mb-3">
-                                            <div className="flex items-center gap-2">
-                                                {!projectName && item.project_name && (
-                                                    <span className="text-xs font-bold px-2 py-0.5 rounded bg-indigo-50 dark:bg-indigo-950 text-indigo-700 dark:text-indigo-300 border border-indigo-100 dark:border-indigo-900">
-                                                        {item.project_name}
-                                                    </span>
-                                                )}
-                                                <span className="text-xs font-semibold px-2 py-0.5 rounded bg-gray-100 dark:bg-gray-700 text-gray-600 dark:text-gray-300">
-                                                    {item.episode}
-                                                </span>
-                                                <span className="text-xs font-mono text-gray-400">Idx: {item.index + 1}</span>
-                                            </div>
-                                            {!isActive && (
-                                                <button
-                                                    onClick={(e) => {
-                                                        e.stopPropagation();
-                                                        handleResolve(item.project_name, item.episode, item.index);
-                                                    }}
-                                                    disabled={resolvingId === `${item.project_name || effectiveProject}-${item.episode}-${item.index}`}
-                                                    className="flex items-center gap-1 text-xs font-medium text-emerald-600 hover:text-emerald-700 bg-emerald-50 hover:bg-emerald-100 dark:bg-emerald-900/20 dark:hover:bg-emerald-900/40 px-2 py-1 rounded transition-colors disabled:opacity-50"
-                                                >
-                                                    <Check size={12} /> Resolve
-                                                </button>
-                                            )}
-                                        </div>
-
-                                        {isActive ? (
-                                            <div onClick={(e) => e.stopPropagation()}>
-                                                <ReviewLineResolver
-                                                    projectName={item.project_name || effectiveProject}
-                                                    episodeName={item.episode}
-                                                    line={item}
-                                                    onResolved={() => {
-                                                        setQueue(prev => prev.filter(it => !(
-                                                            (it.project_name || effectiveProject) === (item.project_name || effectiveProject) && 
-                                                            it.episode === item.episode && 
-                                                            it.index === item.index
-                                                        )));
-                                                        setActiveIndex(prev => Math.max(0, Math.min(displayedQueue.length - 2, prev)));
-                                                    }}
-                                                    onUpdateLineText={(lineIdx, newTxt) => handleLocalLineUpdate(item.episode, lineIdx, newTxt, item.project_name || effectiveProject)}
-                                                    onSkip={() => setActiveIndex(prev => Math.min(displayedQueue.length - 1, prev + 1))}
-                                                />
-                                            </div>
-                                        ) : (
-                                            <div className="grid grid-cols-2 gap-4">
-                                                <div className="text-xs text-gray-600 dark:text-gray-400 line-clamp-2">
-                                                    <span className="font-bold text-[9px] text-gray-400 block uppercase mb-0.5">Source</span>
-                                                    {item.original}
-                                                </div>
-                                                <div className="text-xs font-medium text-gray-900 dark:text-white line-clamp-2">
-                                                    <span className="font-bold text-[9px] text-indigo-400 block uppercase mb-0.5">Translation</span>
-                                                    {item.translated}
-                                                </div>
-                                            </div>
-                                        )}
-                                    </div>
+                                    <ReviewQueueRow
+                                        key={rowKey}
+                                        item={item}
+                                        index={i}
+                                        isActive={i === activeIndex}
+                                        isResolving={resolvingId === `${resolvedProject}-${item.episode}-${item.index}`}
+                                        resolvedProject={resolvedProject}
+                                        showProjectBadge={!projectName && Boolean(item.project_name)}
+                                        onSelect={handleSelect}
+                                        onResolve={handleResolve}
+                                        onResolved={handleItemResolved}
+                                        onUpdateLineText={handleLocalLineUpdate}
+                                        onSkip={handleSkip}
+                                    />
                                 );
                             })}
                         </div>
