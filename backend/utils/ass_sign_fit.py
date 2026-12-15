@@ -201,6 +201,33 @@ def fit_translated_sign_group(
     return changed
 
 
+def _strip_transforms(prefix: str) -> str:
+    """Remove ``\\t(...)`` animation blocks using balanced parenthesis scanning."""
+    if "\\t(" not in prefix:
+        return prefix
+    out: List[str] = []
+    i = 0
+    n = len(prefix)
+    while i < n:
+        if prefix.startswith("\\t(", i):
+            depth = 1
+            j = i + 3
+            while j < n and depth > 0:
+                ch = prefix[j]
+                if ch == "}":
+                    break
+                if ch == "(":
+                    depth += 1
+                elif ch == ")":
+                    depth -= 1
+                j += 1
+            i = j
+        else:
+            out.append(prefix[i])
+            i += 1
+    return "".join(out)
+
+
 def fit_sign_events(subs, raw_items: List[Tuple]) -> int:
     """Wrap / condense translated sign events so they fit the frame.
 
@@ -215,17 +242,18 @@ def fit_sign_events(subs, raw_items: List[Tuple]) -> int:
 
     items: List[_Item] = []
     for ev, prefix, text, suffix, start, end in raw_items:
-        pm = _POS.search(prefix) or _MOVE.search(prefix)
+        static_prefix = _strip_transforms(prefix)
+        pm = _POS.search(static_prefix) or _MOVE.search(static_prefix)
         if not pm or not text.strip():
             continue  # un-pinned events are wrapped by the player inside the margins
         style = subs.styles.get(ev.style)
-        an_m = _AN.search(prefix)
+        an_m = _AN.search(static_prefix)
         an = int(an_m.group(1)) if an_m else int(getattr(style, "alignment", 2) or 2)
-        fs_all = _FS.findall(prefix)
+        fs_all = _FS.findall(static_prefix)
         fs = float(fs_all[-1]) if fs_all else float(getattr(style, "fontsize", 40) or 40)
-        fx = _FSCX.findall(prefix)
+        fx = _FSCX.findall(static_prefix)
         fscx = float(fx[-1]) if fx else float(getattr(style, "scalex", 100) or 100)
-        b = _BOLD.findall(prefix)
+        b = _BOLD.findall(static_prefix)
         bold = (b[-1] == "1") if b else bool(getattr(style, "bold", False))
         items.append(_Item(ev, prefix, text, suffix, float(pm.group(1)), float(pm.group(2)), an, fs, fscx, bold, start, end))
 
@@ -257,15 +285,21 @@ def _collides(it: _Item, items: List[_Item], n_lines: int, lines: List[str], fra
         return False
     old_top, old_bot = _vband(it, it.lines)
     new_top, new_bot = _vband(it, n_lines)
+    grown_strips: List[Tuple[float, float]] = []
+    if new_top < old_top:
+        grown_strips.append((new_top, old_top))
+    if new_bot > old_bot:
+        grown_strips.append((old_bot, new_bot))
+    if not grown_strips:
+        return False
     width = max(text_width(l, it.fs, it.bold) for l in lines) * it.fscx / 100.0
     x0, x1 = _hspan(it, width)
     for other in items:
         if other is it or other.start >= it.end or other.end <= it.start:
             continue
         o_top, o_bot = _vband(other, other.lines)
-        # only the newly occupied strip matters
-        grew_top, grew_bot = (new_top, old_top) if new_top < old_top else (old_bot, new_bot)
-        if o_bot <= grew_top or o_top >= grew_bot:
+        # only the newly occupied strip(s) matter
+        if not any(o_bot > grew_top and o_top < grew_bot for grew_top, grew_bot in grown_strips):
             continue
         ox0, ox1 = _hspan(other, _widest(other))
         if ox1 > x0 and ox0 < x1:
