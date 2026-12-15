@@ -581,6 +581,24 @@ async def _translate_episode_atomic(
                 pass
         return False
 
+    # Prefetch TM semantic matches once per episode for both whole-episode and scene modes
+    episode_tm_search_results: Dict[int, List[Dict]] = {}
+    if tm is not None and _untranslated:
+        try:
+            tm_sim_threshold = float(global_config.get("tm_similarity_threshold", 0.80))
+            untranslated_sources = [parsed_srt[i].get("original", "") for i in _untranslated]
+            raw_tm_hits = await asyncio.to_thread(
+                tm.search,
+                untranslated_sources,
+                2,
+                tm_sim_threshold,
+            )
+            for local_i, matches in raw_tm_hits.items():
+                if 0 <= local_i < len(_untranslated):
+                    episode_tm_search_results[_untranslated[local_i]] = matches
+        except Exception as e:
+            logger.debug(f"{episode_name}: Episode-level TM semantic search skipped: {e}")
+
     bible = None
     if use_whole_episode:
         from services.prompt_assembler import compile_bible, assemble_episode_request
@@ -635,6 +653,21 @@ async def _translate_episode_atomic(
                     negative_block = _bl.build_negative_block(blacklist_map, whole_local_to_global)
             except Exception:
                 pass
+            whole_few_shot_block = ""
+            if episode_tm_search_results:
+                _whole_hits = {
+                    g: episode_tm_search_results[g]
+                    for g in remaining
+                    if g in episode_tm_search_results
+                }
+                if _whole_hits:
+                    whole_few_shot_block = TranslationMemory.format_few_shot_block(
+                        _whole_hits,
+                        target_language=target_lang,
+                        max_examples=5,
+                        exact_threshold=float(global_config.get("tm_exact_match_threshold", 0.95)),
+                        reused_indices=set(),
+                    )
             req = assemble_episode_request(
                 bible,
                 [parsed_srt[i] for i in remaining],
@@ -644,6 +677,7 @@ async def _translate_episode_atomic(
                 character_context=whole_char_block,
                 negative_examples=negative_block,
                 priority_glossary=priority_block,
+                few_shot_context=whole_few_shot_block,
                 collect_new_terms=collect_terms and _attempt == 0,
                 force_echo=(_attempt > 0 and _force_echo_retry),
             )
@@ -781,18 +815,21 @@ async def _translate_episode_atomic(
             source_texts = [line.get("original", "") for line in lines_to_translate]
 
             few_shot_block = ""
-            if tm is not None:
+            if episode_tm_search_results:
                 try:
-                    tm_threshold = global_config.get("tm_similarity_threshold", 0.80)
-                    few_shot_block = await asyncio.to_thread(
-                        tm.build_few_shot_block,
-                        source_texts,
-                        target_lang,
-                        5,
-                        tm_threshold,
-                        global_config.get("tm_exact_match_threshold", 0.95),
-                        set(),
-                    )
+                    scene_hits = {
+                        scene["start_index"] + orig_j: episode_tm_search_results[scene["start_index"] + orig_j]
+                        for orig_j in original_scene_indices
+                        if (scene["start_index"] + orig_j) in episode_tm_search_results
+                    }
+                    if scene_hits:
+                        few_shot_block = TranslationMemory.format_few_shot_block(
+                            scene_hits,
+                            target_language=target_lang,
+                            max_examples=5,
+                            exact_threshold=float(global_config.get("tm_exact_match_threshold", 0.95)),
+                            reused_indices=set(),
+                        )
                 except Exception:
                     pass
 
@@ -1577,7 +1614,9 @@ async def _translate_episode_atomic(
             
             filtered_sources = []
             filtered_targets = []
-            for src, tgt in zip(source_lines, target_lines):
+            for line, src, tgt in zip(parsed_srt, source_lines, target_lines):
+                if line.get("from_tm"):
+                    continue
                 src_clean = src.strip()
                 tgt_clean = tgt.strip()
                 if not src_clean or not tgt_clean:
