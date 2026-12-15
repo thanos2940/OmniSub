@@ -120,8 +120,10 @@ def script_of(ch: str) -> str:
     except ValueError:
         return "UNKNOWN"
     head = name.split()[0]
-    if head == "CJK":
+    if head in ("CJK", "IDEOGRAPHIC"):
         return "CJK"
+    if head == "KATAKANA-HIRAGANA":
+        return "KATAKANA"
     return head
 
 
@@ -214,7 +216,8 @@ def foreign_issues(original: str, translated: str, target_lang_code: str) -> Lis
 
     allowed = allowed_scripts(target_lang_code)
     target_scripts = set(profile.scripts)
-    is_latin_target = "LATIN" in target_scripts and len(target_scripts) == 1
+    allow_extended_latin = "LATIN" in target_scripts
+    non_latin_scripts = target_scripts - {"LATIN"}
 
     src = strip_subtitle_markup(original or "")
     visible_translated = strip_subtitle_markup(translated)
@@ -222,7 +225,7 @@ def foreign_issues(original: str, translated: str, target_lang_code: str) -> Lis
 
     stray = {
         c for c in visible_translated
-        if _is_foreign(c, allowed, allow_extended_latin=is_latin_target) and c not in src
+        if _is_foreign(c, allowed, allow_extended_latin=allow_extended_latin) and c not in src
     }
     if stray:
         scripts = sorted({script_of(c) for c in stray})
@@ -233,13 +236,13 @@ def foreign_issues(original: str, translated: str, target_lang_code: str) -> Lis
             f"rewrite the line using only the target language's alphabet"
         )
 
-    if not is_latin_target:
+    if non_latin_scripts:
         # Latin spliced into a target-script word (ακούsheτε) — only where the word is
         # mostly target-script, so real Latin names and acronyms are not flagged.
         for token in _WORD_RE.findall(visible_translated):
             if len(token) < 2 or token in src:
                 continue
-            native = [c for c in token if script_of(c) in target_scripts]
+            native = [c for c in token if script_of(c) in non_latin_scripts]
             latin = [c for c in token if script_of(c) == "LATIN"]
             if latin and len(native) > len(latin):
                 issues.append(

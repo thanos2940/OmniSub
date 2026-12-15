@@ -13,6 +13,7 @@ from utils.script_guard import (
     foreign_issues,
     latin_ratio,
     normalize_confusables,
+    script_of,
     scrub_rows,
     strip_subtitle_markup,
 )
@@ -223,4 +224,61 @@ def test_untranslated_styled_cue_still_fails_latin_leakage():
     src = r"{\an8}This line was\Nnot translated"
     assert latin_ratio(src) == 1.0
     assert detect_latin_leakage(src, src, "el") is True
+
+
+# --------------------------------------------------------------------------
+# CJK script mark normalization and dual-script Serbian Latin checks
+# --------------------------------------------------------------------------
+
+def test_script_of_normalizes_cjk_and_kana_marks():
+    assert script_of("ー") == "KATAKANA"
+    assert script_of("々") == "CJK"
+
+
+@pytest.mark.parametrize("lang, text", [
+    ("ja", "コーヒーを飲みましょう。"),
+    ("ja", "人々が集まっている。"),
+    ("ja", "スーパーで色々な物を買う。"),
+    ("zh", "人们常常在树下聊天，偶尔也能见到々字。"),
+    ("zh-Hans", "日々努力，天天向上。"),
+    ("zh-Hant", "人們常說々是疊字記號。"),
+    ("sr", "Čovek koji traži sreću, čuje šapat žabe kod đaka."),
+    ("sr", "Ćao, šta ima novo? Želim ti srećan rođendan!"),
+    ("sr", "Човек који тражи срећу."),
+])
+def test_cjk_marks_and_serbian_latin_are_not_falsely_flagged(lang, text):
+    assert foreign_issues("An English source line", text, lang) == []
+
+
+@pytest.mark.parametrize("lang, text", [
+    ("ja", "コーヒーを飲む人々"),
+    ("zh", "日々努力"),
+    ("zh-Hans", "日々努力"),
+    ("zh-Hant", "日々努力"),
+    ("sr", "Čovek ćuti dok šeta žutom đakovačkom ulicom."),
+])
+def test_flag_rows_leaves_valid_cjk_and_serbian_latin_clean(lang, text):
+    rows = [{"original": "An English source line", "translated": text, "translations": {lang: text}}]
+    assert flag_rows(rows, lang) == 0
+    assert "needs_review" not in rows[0]
+    assert "review_issues" not in rows[0]
+
+
+@pytest.mark.parametrize("lang, bad, expected_fragment", [
+    ("el", "Καλημέραー", "writing system"),
+    ("el", "Καλημέρα々", "writing system"),
+    ("sr", "Zdravoー", "writing system"),
+    ("sr", "Zdravo々", "writing system"),
+    ("sr", "Човеk је дошао.", "mixes alphabets"),
+    ("ru", "Привет čovek", "writing system"),
+])
+def test_cjk_marks_and_mixed_cyrillic_latin_still_fail_negative_cases(lang, bad, expected_fragment):
+    issues = foreign_issues("An English source line", bad, lang)
+    assert issues
+    assert expected_fragment in issues[0]
+    rows = [{"original": "An English source line", "translated": bad, "translations": {lang: bad}}]
+    assert flag_rows(rows, lang) == 1
+    assert rows[0]["needs_review"] is True
+    assert "Wrong-script" in rows[0]["review_issues"]
+
 
