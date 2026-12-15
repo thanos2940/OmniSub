@@ -279,3 +279,64 @@ def test_settings_invalid_values_fall_back():
 def test_settings_hide_the_plex_token():
     s = AutopilotSettings.from_config({"plex_token": "secret"})
     assert s.to_dict()["plex_token"] == "***" and s.to_dict(hide_secrets=False)["plex_token"] == "secret"
+
+
+# --- indexes & direct file lookup ------------------------------------------
+
+def test_items_source_item_index_is_created_and_used_by_query_plans(tmp_path, clock):
+    db = tmp_path / "idx.db"
+    s = AutopilotStore(db, clock=clock)
+    detect(s, file_id=10, item_id=100)
+    s.close()
+
+    # Reopening an existing database is idempotent and keeps the composite index.
+    s = AutopilotStore(db, clock=clock)
+    try:
+        indexes = {
+            row["name"]
+            for row in s._conn.execute("SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'items'")
+        }
+        assert "items_source_item" in indexes
+
+        find_plan = [
+            row["detail"]
+            for row in s._conn.execute(
+                "EXPLAIN QUERY PLAN SELECT * FROM items WHERE source = ? AND arr_item_id = ? "
+                "ORDER BY detected_at DESC, rowid DESC",
+                ("sonarr", 100),
+            )
+        ]
+        assert any("USING INDEX items_source_item" in d for d in find_plan), find_plan
+        assert not any("SCAN items" in d for d in find_plan), find_plan
+
+        upsert_plan = [
+            row["detail"]
+            for row in s._conn.execute(
+                "EXPLAIN QUERY PLAN SELECT * FROM items WHERE source = ? AND arr_item_id = ? "
+                "AND state NOT IN ('superseded', 'gone')",
+                ("sonarr", 100),
+            )
+        ]
+        assert any("USING INDEX items_source_item" in d for d in upsert_plan), upsert_plan
+        assert not any("SCAN items" in d for d in upsert_plan), upsert_plan
+
+        by_file_plan = [
+            row["detail"]
+            for row in s._conn.execute(
+                "EXPLAIN QUERY PLAN SELECT * FROM items WHERE source = ? AND arr_file_id = ?",
+                ("sonarr", 10),
+            )
+        ]
+        assert any("USING INDEX" in d for d in by_file_plan), by_file_plan
+        assert not any("SCAN items" in d for d in by_file_plan), by_file_plan
+    finally:
+        s.close()
+
+
+def test_find_by_file_returns_matching_item_or_none(store):
+    item, _ = detect(store, source="sonarr", file_id=42, item_id=100)
+    assert store.find_by_file("sonarr", 42)["id"] == item["id"]
+    assert store.find_by_file("radarr", 42) is None
+    assert store.find_by_file("sonarr", 999) is None
+    assert store.find_by_file("sonarr", None) is None
+

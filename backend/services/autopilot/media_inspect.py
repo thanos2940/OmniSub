@@ -61,12 +61,19 @@ def probe_tracks(media_path: str, tools):
 _NON_DIALOGUE_TOKENS = {"forced", "signs", "songs", "s&s"}
 
 
-def find_language_sidecars(media_path: str, lang_code: str, include_non_dialogue: bool = False) -> List[str]:
+def find_language_sidecars(
+    media_path: str,
+    lang_code: str,
+    include_non_dialogue: bool = False,
+    dir_entries: Optional[List[Path]] = None,
+) -> List[str]:
     """Every subtitle file beside the video tagged with this language, in any supported format.
 
     Matches ``<stem>.<tag>[.<more tags>].<ext>`` for any variant of the language (``el``,
     ``ell``, ``gre``, ``greek``, ``gr``). When ``include_non_dialogue`` is False (default),
     non-dialogue flavours (``forced``, ``signs``, ``songs``, ``s&s``) are excluded.
+    When ``dir_entries`` is provided (pre-listed regular files in ``media.parent``),
+    the directory is not listed again.
     """
     media = Path(media_path)
     tags = {v.lower() for v in variants_for(lang_code)} | _EXTRA_LANGUAGE_TOKENS.get(lang_code, set())
@@ -74,9 +81,17 @@ def find_language_sidecars(media_path: str, lang_code: str, include_non_dialogue
     stems = {media.stem.lower(), SubtitleScannerService._get_clean_stem(media).lower()}
     found: List[str] = []
     try:
-        for f in sorted(media.parent.iterdir(), key=lambda p: p.name.lower()):
+        if dir_entries is not None:
+            entries = sorted((Path(f) for f in dir_entries), key=lambda p: p.name.lower())
+            check_is_file = False
+        else:
+            entries = sorted(media.parent.iterdir(), key=lambda p: p.name.lower())
+            check_is_file = True
+        for f in entries:
             name = f.name.lower()
-            if not f.is_file() or f.suffix.lower() not in SIDECAR_EXTENSIONS:
+            if f.suffix.lower() not in SIDECAR_EXTENSIONS:
+                continue
+            if check_is_file and not f.is_file():
                 continue
             for stem in stems:
                 if not name.startswith(stem + "."):

@@ -89,18 +89,20 @@ class SubtitleScannerService:
 
         return result
 
-    def scan_directory_index(self, dir_path: str) -> dict:
+    def scan_directory_index(self, dir_path: str, files: Optional[List[Path]] = None) -> dict:
         """Scan a directory once and build a mapping of clean stems to ScanResults."""
         results = {}
         video_exts = {".mkv", ".mp4", ".avi", ".m4v", ".ts", ".mov"}
         try:
-            directory = Path(dir_path)
-            if not directory.exists():
-                return results
+            if files is None:
+                directory = Path(dir_path)
+                if not directory.exists():
+                    return results
+                # List directory once
+                files = [f for f in directory.iterdir() if f.is_file()]
+            else:
+                files = [Path(f) for f in files]
 
-            # List directory once
-            files = [f for f in directory.iterdir() if f.is_file()]
-            
             # Find all video files
             video_files = [f for f in files if f.suffix.lower() in video_exts]
             
