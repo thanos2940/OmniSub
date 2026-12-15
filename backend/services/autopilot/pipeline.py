@@ -151,8 +151,11 @@ class AutopilotPipeline:
         settings = AutopilotSettings.from_config(cfg)
         media_path = item["media_path"]
 
-        # 1. The file may still be moving into place.
-        if not await self._blocking(os.path.exists, media_path):
+        # 1. The file may still be moving into place or still being written (a copy in progress).
+        # One stat covers both checks: re-statting after a pause proves nothing over SMB,
+        # whose clients cache attributes for ~10 s.
+        exists, unstable = await self._blocking(_stat_media_readiness, media_path)
+        if not exists:
             updated = self.store.schedule_retry(
                 item["id"], f"media file not found: {media_path}", MEDIA_MISSING_DELAY, MEDIA_MISSING_ATTEMPTS)
             if updated["state"] == "failed":
@@ -161,9 +164,6 @@ class AutopilotPipeline:
                 await self._emit("failed", updated, error=updated["detail"], reason="media_missing")
             return updated
 
-        # 1a. ... or still being written (a copy in progress). One stat: re-statting after a
-        # pause proves nothing over SMB, whose clients cache attributes for ~10 s.
-        unstable = await self._blocking(_still_being_written, media_path)
         if unstable:
             return await self._retry_media(item, f"media file is still being written ({unstable}): {media_path}",
                                            "media_unstable", "media file never settled")
@@ -194,11 +194,7 @@ class AutopilotPipeline:
             return await self._greek_sidecar(item, foreign, settings, code, lang_name)
 
         engine = self._engine_factory()
-        info = await self._blocking(media_inspect.inspect, media_path, code, source_code, True, engine,
-                                    None, bool(info["target_paths"]))
-        foreign = await self._blocking(self._foreign_paths, info["target_paths"], ep_meta)
-        if foreign:
-            return await self._greek_sidecar(item, foreign, settings, code, lang_name)
+        info = await self._blocking(media_inspect.probe_into, info, media_path, code, source_code, engine)
         if info["embedded_target_kind"] and settings.count_embedded_greek:
             kind = info["embedded_target_kind"]
             updated = self.store.transition(item["id"], "has_greek", reason=f"embedded_greek_{kind}",
@@ -217,7 +213,7 @@ class AutopilotPipeline:
                     item, f"could not probe the subtitle tracks: {info.get('probe_error') or 'ffprobe failed'}",
                     "probe_failed", "the subtitle tracks could never be probed")
             logger.warning(f"Autopilot: probing {media_path} keeps failing; translating from the sidecar.")
-        if choice and await self._blocking(self._reuse_existing, item, engine, info, choice):
+        if choice and await self._blocking(self._reuse_existing, item, engine, info, choice, info.get("scan")):
             meta = await self._blocking(storage.load_episode_metadata, item["project_name"], item["episode_name"])
             outputs = [str(p) for p in self._expected_outputs(item, meta, choice["kind"], code)]
             return await self._finish(item, outputs, "re-exported the existing translation")
@@ -231,7 +227,7 @@ class AutopilotPipeline:
             return updated
 
         # 5. Route.
-        return await self._route(item, engine, choice, cfg)
+        return await self._route(item, engine, choice, cfg, info=info)
 
     async def _retry_media(self, item: Dict, error: str, reason: str, gave_up: str) -> Dict:
         """Try again in a minute (as for a missing file); park as failed once attempts are spent."""
@@ -398,8 +394,9 @@ class AutopilotPipeline:
             names.append(output_filename_from_original(f"{media.stem}.srt", code))
         return [media.parent / n for n in names]
 
-    def _reuse_existing(self, item: Dict, engine, info: Dict, choice: Dict) -> bool:
+    def _reuse_existing(self, item: Dict, engine, info: Dict, choice: Dict, scan=None) -> bool:
         """Re-export a translation Omnisub already holds for this exact source (blocking)."""
+        from dataclasses import replace
         from integrations.media_sync_engine import MediaSyncEngine
         project, episode = item.get("project_name"), item.get("episode_name")
         if not project or not episode:
@@ -410,7 +407,12 @@ class AutopilotPipeline:
             return False
         if not any(MediaSyncEngine._fingerprint(p) == fingerprint for p in info.get("source_paths") or []):
             return False
-        scan = engine.scanner.scan_media_file(item["media_path"])
+        if scan is None:
+            scan = info.get("scan")
+        if scan is None:
+            scan = engine.scanner.scan_media_file(item["media_path"])
+        else:
+            scan = replace(scan, source_subs=list(scan.source_subs))
         # The target-language files beside the video are Omnisub's own (the check ruled foreign ones out):
         # re-export over them rather than treating them as someone else's subtitle.
         scan.has_target_sub = False
@@ -438,7 +440,7 @@ class AutopilotPipeline:
     # Routing
     # ------------------------------------------------------------------
 
-    async def _route(self, item: Dict, engine, choice: Dict, cfg: Dict) -> Dict:
+    async def _route(self, item: Dict, engine, choice: Dict, cfg: Dict, info: Optional[Dict] = None) -> Dict:
         kind = choice["kind"]
         project, episode = item["project_name"], item["episode_name"]
         facts = self._media_info(item)
@@ -455,12 +457,12 @@ class AutopilotPipeline:
                     message="cannot extract the embedded subtitle: the extraction lane is disabled")
                 await self._emit("failed", updated, error=updated["detail"], reason="extraction_disabled")
                 return updated
-            queued = await self._blocking(self._queue_extraction, item, engine, opts, facts)
+            queued = await self._blocking(self._queue_extraction, item, engine, opts, facts, choice, info)
             if not queued:
                 return await self._fail_attempt(item, "the embedded subtitle extraction could not be queued")
             state, message = "extracting", f"queued extraction of the embedded {kind[-3:].upper()} track"
         else:
-            error = await self._import_external(item, engine, choice["path"], opts)
+            error = await self._import_external(item, engine, choice["path"], opts, scan=(info or {}).get("scan"))
             if error:
                 return await self._fail_attempt(item, error)
             state, message = "translating", f"queued translation from {Path(choice['path']).name}"
@@ -487,7 +489,15 @@ class AutopilotPipeline:
             "episode": item.get("episode"),
         }
 
-    def _queue_extraction(self, item: Dict, engine, opts: Dict, facts: Dict) -> bool:
+    def _queue_extraction(
+        self,
+        item: Dict,
+        engine,
+        opts: Dict,
+        facts: Dict,
+        choice: Optional[Dict] = None,
+        info: Optional[Dict] = None,
+    ) -> bool:
         from integrations.media_sync_engine import SyncResult
         project, episode = item["project_name"], item["episode_name"]
         queue = TranslationQueue()
@@ -517,19 +527,28 @@ class AutopilotPipeline:
             elif tier == "low":
                 prio = 5
 
+        track = (choice or {}).get("track")
+        if track is not None:
+            return bool(engine._enqueue_extraction_track(
+                project, episode, item["media_path"], track, (info or {}).get("candidates"),
+                self._import_metadata(item, facts), prio, project_meta,
+                {"translate_after": {"options": opts, "lang": ""}},
+            ))
+
         return bool(engine._probe_and_enqueue_extraction(
             project, episode, item["media_path"], self._import_metadata(item, facts), prio,
             SyncResult(), project_meta,
             {"translate_after": {"options": opts, "lang": ""}},
         ))
 
-    async def _import_external(self, item: Dict, engine, source_path: str, opts: Dict) -> Optional[str]:
+    async def _import_external(self, item: Dict, engine, source_path: str, opts: Dict, scan=None) -> Optional[str]:
         """Import the English sidecar as the episode's source and queue its translation. Returns an error text."""
         from integrations.media_sync_engine import SyncResult
         from services.queue_service import enqueue_translation
         from utils.srt_parser import parse_srt
         project, episode = item["project_name"], item["episode_name"]
-        scan = await self._blocking(engine.scanner.scan_media_file, item["media_path"])
+        if scan is None:
+            scan = await self._blocking(engine.scanner.scan_media_file, item["media_path"])
         if not scan.has_source_sub:
             return "the English sidecar disappeared"
         await engine._import_episode_file(
@@ -673,7 +692,7 @@ class AutopilotPipeline:
 
         media_path = item["media_path"]
         found = await self._blocking(media_inspect.find_language_sidecars, media_path, code)
-        if found and self._has_foreign(found, meta):
+        if found and await self._blocking(self._has_foreign, found, meta):
             # The exporter refused to overwrite it (translation_warning on the episode): it wins.
             names = ", ".join(Path(p).name for p in found)
             updated = self.store.transition(
@@ -717,12 +736,13 @@ def _ownership_check(path, meta: Optional[Dict]) -> Optional[bool]:
         return None
 
 
-def _still_being_written(media_path: str) -> Optional[str]:
+def _still_being_written(media_path: str, st: Optional[os.stat_result] = None) -> Optional[str]:
     """Why the video looks unfinished (empty, or modified within ``MIN_MEDIA_AGE_SECONDS``), else None."""
-    try:
-        st = os.stat(media_path)
-    except OSError:
-        return None  # the existence check already passed; let the probe report the problem
+    if st is None:
+        try:
+            st = os.stat(media_path)
+        except OSError:
+            return None  # the existence check already passed; let the probe report the problem
     if st.st_size == 0:
         return "empty file"
     # A modification time in the future means the clocks of this machine and the file server differ
@@ -732,6 +752,15 @@ def _still_being_written(media_path: str) -> Optional[str]:
     if 0 <= age < MIN_MEDIA_AGE_SECONDS:
         return f"modified {int(age)}s ago"
     return None
+
+
+def _stat_media_readiness(media_path: str) -> tuple[bool, Optional[str]]:
+    """Check media file existence and write-stability with a single ``os.stat`` call."""
+    try:
+        st = os.stat(media_path)
+    except OSError:
+        return False, None
+    return True, _still_being_written(media_path, st=st)
 
 
 def _short(text: Optional[str]) -> str:
