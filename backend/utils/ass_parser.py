@@ -84,6 +84,9 @@ _SIGN_STYLE_RE = re.compile(
 # Style names that mark song typesetting (OP/ED/insert songs, lyrics).
 _SONG_STYLE_RE = re.compile(r"(?<![a-z])(?:op|ed|song|lyrics?|insert)(?![a-z])", re.IGNORECASE)
 
+# Positioning/clipping override tags used to identify on-screen positioned events.
+_POSITIONED_RE = re.compile(r"\\(?:pos|move|clip)\b")
+
 
 # Typesetting filler such as "bbbbbbbb" (a placeholder glyph repeated, e.g. redaction bars).
 _FILLER_RE = re.compile(r"(\w)\1{3,}")
@@ -202,7 +205,7 @@ def _classify(style: str, raw_text: str, effect: str = "") -> str:
         return "sign"
     # Positioned / moving events are on-screen signs (books, panels, moving text)
     # rather than dialogue — readable, so translatable.
-    if re.search(r"\\(?:pos|move|clip)\b", raw_text):
+    if _POSITIONED_RE.search(raw_text):
         return "sign"
     return "dialogue"
 
@@ -311,11 +314,21 @@ def find_fragmented_styles(entries: List[Dict]) -> set:
             continue
         by_style.setdefault(meta.get("style") or "", []).append(e)
 
+    def _is_positioned(entry: Dict) -> bool:
+        meta = entry.get("_ass") or {}
+        if meta.get("kind") == "sign":
+            return True
+        if _POSITIONED_RE.search(meta.get("raw_text") or ""):
+            return True
+        if _POSITIONED_RE.search(meta.get("prefix_tags") or ""):
+            return True
+        return False
+
     fragmented = set()
     for style, members in by_style.items():
         if _SIGN_STYLE_RE.search(style) and not _SONG_STYLE_RE.search(style):
             continue
-        positioned = sum(1 for m in members if (m.get("_ass") or {}).get("kind") == "sign")
+        positioned = sum(1 for m in members if _is_positioned(m))
         if positioned < 0.8 * len(members):
             continue
         distinct = {(m.get("original") or "").strip() for m in members} - {""}
@@ -337,6 +350,38 @@ def find_fragmented_styles(entries: List[Dict]) -> set:
             continue
         fragmented.add(style)
     return fragmented
+
+
+def _find_fragmented_styles_in_subs(subs: pysubs2.SSAFile) -> set:
+    """Compute fragmented style names directly from a parsed SSAFile.
+
+    Mirrors ``parse_ass`` filtering (comments, karaoke, drawings, and empty
+    visible text are excluded) and delegates to ``find_fragmented_styles``.
+    """
+    entries: List[Dict] = []
+    for ev in subs.events:
+        if ev.is_comment:
+            continue
+        raw_text = ev.text or ""
+        style = ev.style or ""
+        kind = _classify(style, raw_text, getattr(ev, "effect", "") or "")
+        if kind in ("karaoke", "drawing"):
+            continue
+        prefix, _, visible, _ = _split_tags(raw_text)
+        if not visible.strip():
+            continue
+        entries.append({
+            "original": visible,
+            "_ass": {
+                "style": style,
+                "kind": kind,
+                "translatable": True,
+                "raw_text": raw_text,
+                "prefix_tags": prefix,
+                "start_ms": int(ev.start),
+            },
+        })
+    return find_fragmented_styles(entries)
 
 
 def refresh_passthrough(entries: List[Dict]) -> int:
@@ -482,6 +527,8 @@ def reconstruct_ass(
                 style.fontname = chosen_font
                 style.encoding = 1
 
+        fragmented_styles = _find_fragmented_styles_in_subs(subs)
+
         deleted_event_indices: set[int] = {int(i) for i in (deleted_event_indices or ())}
         for e in parsed_data:
             if e.get("deleted") is True:
@@ -534,7 +581,11 @@ def reconstruct_ass(
                     continue
                 kind = _classify(ev.style or "", ev.text or "", getattr(ev, "effect", "") or "")
                 prefix, suffix, visible, _ = _split_tags(ev.text or "")
-                translatable = kind not in ("karaoke", "drawing") and bool(visible.strip())
+                translatable = (
+                    kind not in ("karaoke", "drawing")
+                    and bool(visible.strip())
+                    and (ev.style or "") not in fragmented_styles
+                )
                 if translatable and plain_idx < len(parsed_data):
                     entry = parsed_data[plain_idx]
                     plain_idx += 1
@@ -551,24 +602,26 @@ def reconstruct_ass(
             subs.events = kept_events
             return subs.to_string("ass")
 
+        has_lyrics_in_parsed = any(
+            (e.get("_ass") or {}).get("reason") == "lyrics" or (e.get("_ass") or {}).get("kind") == "lyrics"
+            for e in parsed_data
+        )
         for idx, ev in enumerate(subs.events):
             if idx in deleted_event_indices:
                 continue
             entries = by_index.get(idx)
             if not entries:
                 # Check why it's not in by_index: passthrough events (drawing, karaoke,
-                # empty, or non-translated lyrics) are omitted from zero-duplication storage.
+                # empty, fragmented styles, or non-translated lyrics) are omitted from
+                # zero-duplication storage.
                 kind = _classify(ev.style or "", ev.text or "", getattr(ev, "effect", "") or "")
                 _, _, visible, _ = _split_tags(ev.text or "")
-                has_lyrics_in_parsed = any(
-                    (e.get("_ass") or {}).get("reason") == "lyrics" or (e.get("_ass") or {}).get("kind") == "lyrics"
-                    for e in parsed_data
-                )
                 is_passthrough = (
                     kind in ("karaoke", "drawing")
                     or not visible.strip()
                     or is_untranslatable_text(visible)
                     or (kind == "lyrics" and not has_lyrics_in_parsed)
+                    or (ev.style or "") in fragmented_styles
                 )
 
                 if is_passthrough or ev.is_comment or not can_prune:
