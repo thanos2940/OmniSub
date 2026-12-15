@@ -2227,13 +2227,9 @@ class MediaSyncEngine:
         if not tools:
             return False
 
-        fingerprint = self._fingerprint(media_path)
-        cached = media_probe_cache.get(media_path, fingerprint)
-        if cached is not None:
-            tracks = [embedded_subs.SubtitleTrack.from_dict(t) for t in cached]
-        else:
-            tracks = embedded_subs.probe_subtitle_tracks(media_path, tools)
-            media_probe_cache.put(media_path, fingerprint, embedded_subs.describe_candidates(tracks))
+        tracks = media_probe_cache.get_or_probe_tracks(
+            media_path, tools, raise_on_failure=False
+        )
 
         if not tracks:
             return False

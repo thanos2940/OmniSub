@@ -107,15 +107,29 @@ async def probe_episode_embedded(project_name: str, episode_name: str, force_ref
             "current_format": (ep_meta.get("original_format") or ep_meta.get("original_extension") or "srt").lstrip(".").lower(),
         }
 
-    fingerprint = MediaSyncEngine._fingerprint(media_path)
-    cached = None if force_refresh else media_probe_cache.get(media_path, fingerprint)
-
-    if cached is not None:
-        tracks = [embedded_subs.SubtitleTrack.from_dict(t) for t in cached]
-    else:
-        loop = asyncio.get_running_loop()
-        tracks = await loop.run_in_executor(None, embedded_subs.probe_subtitle_tracks, media_path, tools)
-        media_probe_cache.put(media_path, fingerprint, embedded_subs.describe_candidates(tracks))
+    loop = asyncio.get_running_loop()
+    try:
+        tracks = await loop.run_in_executor(
+            None,
+            lambda: media_probe_cache.get_or_probe_tracks(
+                media_path,
+                tools,
+                config=global_config,
+                force_refresh=force_refresh,
+                raise_on_failure=True,
+            ),
+        )
+    except embedded_subs.ProbeFailed as e:
+        logger.warning(f"Probe failed for {project_name}/{episode_name} ({media_path}): {e}")
+        return {
+            "has_media": True,
+            "media_path": media_path,
+            "media_filename": Path(media_path).name,
+            "tools_available": True,
+            "error": f"Failed to probe media file: {e}",
+            "tracks": [],
+            "current_format": (ep_meta.get("original_format") or ep_meta.get("original_extension") or "srt").lstrip(".").lower(),
+        }
 
     source_lang, keywords, prefer_ass = _get_project_embedded_settings(proj_meta, global_config)
     analysis = embedded_subs.analyze_tracks_for_ui(tracks, source_lang, keywords)
@@ -356,13 +370,16 @@ async def _extract_batch(job_id: str, project_name: str, episode_names: Optional
 
             # Probe media
             try:
-                fingerprint = MediaSyncEngine._fingerprint(media_path)
-                cached = media_probe_cache.get(media_path, fingerprint)
-                if cached is not None:
-                    tracks = [embedded_subs.SubtitleTrack.from_dict(t) for t in cached]
-                else:
-                    tracks = await loop.run_in_executor(None, embedded_subs.probe_subtitle_tracks, media_path, tools)
-                    media_probe_cache.put(media_path, fingerprint, embedded_subs.describe_candidates(tracks))
+                tracks = await loop.run_in_executor(
+                    None,
+                    lambda mp=media_path: media_probe_cache.get_or_probe_tracks(
+                        mp,
+                        tools,
+                        config=global_config,
+                        force_refresh=force,
+                        raise_on_failure=True,
+                    ),
+                )
 
                 chosen_track = embedded_subs.select_track(tracks, source_lang, keywords, prefer_ass=prefer_ass,
                                                           prefer_format=prefer)

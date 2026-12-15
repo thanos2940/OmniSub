@@ -105,13 +105,19 @@ async def extract_embedded_for_episode(
         raise ValueError("ffmpeg / ffprobe not found. Configure ffmpeg_path in Settings.")
 
     loop = asyncio.get_running_loop()
-    fingerprint = MediaSyncEngine._fingerprint(media_path)
-    cached = None if force else media_probe_cache.get(media_path, fingerprint)
-    if cached is not None:
-        tracks = [embedded_subs.SubtitleTrack.from_dict(t) for t in cached]
-    else:
-        tracks = await loop.run_in_executor(None, embedded_subs.probe_subtitle_tracks, media_path, tools)
-        media_probe_cache.put(media_path, fingerprint, embedded_subs.describe_candidates(tracks))
+    try:
+        tracks = await loop.run_in_executor(
+            None,
+            lambda: media_probe_cache.get_or_probe_tracks(
+                media_path,
+                tools,
+                config=global_config,
+                force_refresh=force,
+                raise_on_failure=True,
+            ),
+        )
+    except embedded_subs.ProbeFailed as e:
+        raise ValueError(f"Failed to probe media file {Path(media_path).name}: {e}") from e
 
     if not tracks:
         raise ValueError(f"No subtitle tracks found in media file: {Path(media_path).name}")

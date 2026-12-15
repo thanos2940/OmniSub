@@ -34,6 +34,12 @@ from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
 
 from utils.language_codes import output_filename, variants_for
+from utils.media_probe_cache import (
+    BoundedLRUCache,
+    L1_CACHE_MAX_ENTRIES,
+    compute_fingerprint,
+    normalize_media_path,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -243,7 +249,10 @@ def parse_probe_output(raw: str) -> List[SubtitleTrack]:
     return tracks
 
 
-_PROBE_STAT_CACHE: Dict[str, Tuple[float, int, List[SubtitleTrack]]] = {}
+_PROBE_STAT_CACHE: BoundedLRUCache = BoundedLRUCache(
+    maxsize=L1_CACHE_MAX_ENTRIES,
+    key_normalizer=normalize_media_path,
+)
 
 
 def _copy_tracks(tracks: Sequence[SubtitleTrack]) -> List[SubtitleTrack]:
@@ -254,24 +263,26 @@ def _copy_tracks(tracks: Sequence[SubtitleTrack]) -> List[SubtitleTrack]:
 def probe_subtitle_tracks(media_path: str, tools: Optional[EmbeddedTools] = None,
                           config: Optional[Dict] = None,
                           force_refresh: bool = False,
-                          raise_on_failure: bool = False) -> List[SubtitleTrack]:
+                          raise_on_failure: bool = False,
+                          fingerprint: Optional[str] = None) -> List[SubtitleTrack]:
     """List the subtitle streams in ``media_path``.
 
     Reads container headers only, so this is cheap even over a network share.
-    Caches successful results against file mtime and size for instant repeated
-    lookups (each call gets its own copies). Returns [] when ffmpeg is missing, the
-    file is unreadable, or ffprobe fails — an unprobeable file is simply one with no
-    candidates — unless ``raise_on_failure``, which raises ``ProbeFailed`` for a
-    timeout, a non-zero exit or an ffprobe that could not start. A failure is never cached.
+    Caches successful results against the file's ``mtime_ns_size`` fingerprint for
+    instant repeated lookups (each call gets its own copies). Returns [] when ffmpeg
+    is missing, the file is unreadable, or ffprobe fails — an unprobeable file is
+    simply one with no candidates — unless ``raise_on_failure``, which raises
+    ``ProbeFailed`` for a timeout, a non-zero exit or an ffprobe that could not start.
+    A failure is never cached.
     """
+    fp = fingerprint
     if not force_refresh:
-        try:
-            st = os.stat(media_path)
+        if fp is None:
+            fp = compute_fingerprint(media_path)
+        if fp is not None:
             cached = _PROBE_STAT_CACHE.get(media_path)
-            if cached and cached[0] == st.st_mtime and cached[1] == st.st_size:
-                return _copy_tracks(cached[2])
-        except Exception:
-            pass
+            if cached and cached[0] == fp:
+                return _copy_tracks(cached[1])
 
     tools = tools or resolve_tools(config)
     if not tools:
@@ -312,11 +323,10 @@ def probe_subtitle_tracks(media_path: str, tools: Optional[EmbeddedTools] = None
         return []
 
     tracks = parse_probe_output(result.stdout)
-    try:
-        st = os.stat(media_path)
-        _PROBE_STAT_CACHE[media_path] = (st.st_mtime, st.st_size, _copy_tracks(tracks))
-    except Exception:
-        pass
+    if fp is None:
+        fp = compute_fingerprint(media_path)
+    if fp is not None:
+        _PROBE_STAT_CACHE[media_path] = (fp, _copy_tracks(tracks))
     return tracks
 
 
