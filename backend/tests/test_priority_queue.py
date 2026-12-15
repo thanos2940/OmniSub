@@ -170,6 +170,169 @@ def test_scan_directory_index(tmp_path):
     assert res_index.has_target_sub is True
 
 
+def test_scan_directory_index_reduces_os_stat_on_large_dir(tmp_path, monkeypatch):
+    from integrations.subtitle_scanner import SubtitleScannerService
+
+    for i in range(100):
+        stem = f"ShowName.S01E{i:03d}"
+        (tmp_path / f"{stem}.mkv").touch()
+        (tmp_path / f"{stem}.en.srt").touch()
+        (tmp_path / f"{stem}.el.srt").touch()
+    # Unrelated files and a subdirectory that should be skipped before stat/is_file
+    for i in range(20):
+        (tmp_path / f"poster_{i}.jpg").touch()
+        (tmp_path / f"episode_{i}.nfo").touch()
+    (tmp_path / "extras").mkdir()
+
+    stat_calls = 0
+    real_stat = os.stat
+
+    def counting_stat(*args, **kwargs):
+        nonlocal stat_calls
+        stat_calls += 1
+        return real_stat(*args, **kwargs)
+
+    monkeypatch.setattr(os, "stat", counting_stat)
+
+    scanner = SubtitleScannerService(source_lang_code="en", target_lang_code="el")
+    index = scanner.scan_directory_index(str(tmp_path))
+
+    assert len(index) == 100
+    assert stat_calls == 0
+    sample = index["ShowName.S01E050"]
+    assert sample.has_source_sub is True
+    assert sample.has_target_sub is True
+    assert Path(sample.source_sub_path).name == "ShowName.S01E050.en.srt"
+    assert Path(sample.target_sub_path).name == "ShowName.S01E050.el.srt"
+
+
+def test_scan_media_file_case_insensitive_dir_index_no_fallback(tmp_path, monkeypatch):
+    from integrations.subtitle_scanner import SubtitleScannerService
+
+    (tmp_path / "ShowName.S01E01.mkv").touch()
+    (tmp_path / "ShowName.S01E01.en.srt").touch()
+    (tmp_path / "ShowName.S01E01.el.srt").touch()
+
+    scanner = SubtitleScannerService(source_lang_code="en", target_lang_code="el")
+    index = scanner.scan_directory_index(str(tmp_path))
+
+    def fail_scandir(*args, **kwargs):
+        raise AssertionError("scan_media_file should not walk filesystem on case-insensitive dir_index hit")
+
+    monkeypatch.setattr(os, "scandir", fail_scandir)
+
+    res = scanner.scan_media_file(str(tmp_path / "showname.s01e01.mkv"), dir_index=index)
+    assert res.has_source_sub is True
+    assert res.has_target_sub is True
+    assert Path(res.source_sub_path).name == "ShowName.S01E01.en.srt"
+    assert Path(res.target_sub_path).name == "ShowName.S01E01.el.srt"
+
+
+def test_scan_media_file_unreachable_dir_index_no_fallback(tmp_path, monkeypatch):
+    from integrations.subtitle_scanner import SubtitleScannerService
+
+    missing_dir = tmp_path / "unreachable_mount"
+    scanner = SubtitleScannerService(source_lang_code="en", target_lang_code="el")
+    index = scanner.scan_directory_index(str(missing_dir))
+
+    assert index == {}
+    assert index.reachable is False
+
+    def fail_scandir(*args, **kwargs):
+        raise AssertionError("scan_media_file should not walk filesystem when dir_index is unreachable")
+
+    monkeypatch.setattr(os, "scandir", fail_scandir)
+
+    res = scanner.scan_media_file(str(missing_dir / "Show.S01E01.mkv"), dir_index=index)
+    assert res.has_source_sub is False
+    assert res.has_target_sub is False
+    assert res.source_sub_path is None
+    assert res.target_sub_path is None
+
+
+def test_scan_media_file_unlisted_video_extension_resolved_from_dir_index(tmp_path, monkeypatch):
+    from integrations.subtitle_scanner import SubtitleScannerService
+
+    # Unlisted extension (.rmvb) plus expanded indexed extension (.webm)
+    unlisted = tmp_path / "ShowName.S01E01.rmvb"
+    unlisted.touch()
+    (tmp_path / "ShowName.S01E01.en.srt").touch()
+    (tmp_path / "ShowName.S01E01.el.srt").touch()
+
+    webm_video = tmp_path / "ShowName.S01E02.webm"
+    webm_video.touch()
+    (tmp_path / "ShowName.S01E02.en.ass").touch()
+
+    scanner = SubtitleScannerService(source_lang_code="en", target_lang_code="el")
+    index = scanner.scan_directory_index(str(tmp_path))
+
+    assert "ShowName.S01E02" in index
+    assert index["ShowName.S01E02"].has_source_sub is True
+    assert "ShowName.S01E01" not in index
+
+    def fail_scandir(*args, **kwargs):
+        raise AssertionError("scan_media_file should resolve unlisted extension from dir_index.subs_by_stem")
+
+    monkeypatch.setattr(os, "scandir", fail_scandir)
+
+    res = scanner.scan_media_file(str(unlisted), dir_index=index)
+    assert res.media_path == str(unlisted)
+    assert res.has_source_sub is True
+    assert res.has_target_sub is True
+    assert Path(res.source_sub_path).name == "ShowName.S01E01.en.srt"
+    assert Path(res.target_sub_path).name == "ShowName.S01E01.el.srt"
+
+
+def test_scan_directory_index_stem_ending_in_neutral_tag(tmp_path):
+    from integrations.subtitle_scanner import SubtitleScannerService
+
+    video = tmp_path / "Show.S01E01.Clean.mkv"
+    video.touch()
+    (tmp_path / "Show.S01E01.Clean.en.srt").touch()
+    (tmp_path / "Show.S01E01.Clean.el.srt").touch()
+
+    scanner = SubtitleScannerService(source_lang_code="en", target_lang_code="el")
+    index = scanner.scan_directory_index(str(tmp_path))
+
+    assert "Show.S01E01.Clean" in index
+    res = index["Show.S01E01.Clean"]
+    assert res.has_source_sub is True
+    assert res.has_target_sub is True
+    assert Path(res.source_sub_path).name == "Show.S01E01.Clean.en.srt"
+    assert Path(res.target_sub_path).name == "Show.S01E01.Clean.el.srt"
+
+
+def test_scan_media_file_plain_dict_miss_keeps_fallback_and_symlinks(tmp_path):
+    from integrations.subtitle_scanner import SubtitleScannerService
+
+    real_dir = tmp_path / "real"
+    real_dir.mkdir()
+    real_video = real_dir / "Show.S01E01.mkv"
+    real_sub = real_dir / "Show.S01E01.en.srt"
+    real_video.touch()
+    real_sub.touch()
+
+    link_dir = tmp_path / "links"
+    link_dir.mkdir()
+    link_video = link_dir / "Show.S01E01.mkv"
+    link_sub = link_dir / "Show.S01E01.en.srt"
+    os.symlink(real_video, link_video)
+    os.symlink(real_sub, link_sub)
+
+    scanner = SubtitleScannerService(source_lang_code="en", target_lang_code="el")
+
+    # Plain dict miss falls back to scanning link_dir and follows symlinks
+    res_fallback = scanner.scan_media_file(str(link_video), dir_index={})
+    assert res_fallback.has_source_sub is True
+    assert Path(res_fallback.source_sub_path) == link_sub
+
+    # scan_directory_index also follows symlinks
+    index = scanner.scan_directory_index(str(link_dir))
+    assert "Show.S01E01" in index
+    assert index["Show.S01E01"].has_source_sub is True
+    assert Path(index["Show.S01E01"].source_sub_path) == link_sub
+
+
 def test_arr_library_cached_stats(monkeypatch, tmp_path):
     import utils.storage as storage
     monkeypatch.setattr(storage, "PROJECTS_DIR", tmp_path)
