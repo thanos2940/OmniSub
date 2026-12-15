@@ -353,17 +353,20 @@ def _runner_progress(project_name: str, episode_name: str) -> Optional[int]:
 
 
 def _ahead(queue: TranslationQueue, row: Dict) -> Optional[int]:
-    """How many waiting translations come before this one in claim order (priority, then age). Approximate: an
-    item waiting for its retry time, or held back by a per-show limit, still counts."""
+    """How many waiting translations come before this one in claim order (priority, then age, then insertion
+    order for equal timestamps). Approximate: an item waiting for its retry time, or held back by a per-show limit,
+    still counts."""
     rank = "CASE WHEN priority = 10 THEN -3 WHEN priority = 1 THEN -2 ELSE priority END"
     prio = row.get("priority")
     mine = -3 if prio == 10 else (-2 if prio == 1 else prio)
+    created = row.get("created_at") or ""
     try:
         with queue._conn() as conn:
             return conn.execute(
                 f"SELECT COUNT(*) FROM translation_queue WHERE kind = ? AND status IN ('pending', 'queued') AND id != ? "
-                f"AND ({rank} < ? OR ({rank} = ? AND created_at < ?))",
-                (KIND_TRANSLATION, row["id"], mine, mine, row.get("created_at") or "")).fetchone()[0]
+                f"AND ({rank} < ? OR ({rank} = ? AND (created_at < ? OR (created_at = ? AND rowid < "
+                f"(SELECT rowid FROM translation_queue WHERE id = ?)))))",
+                (KIND_TRANSLATION, row["id"], mine, mine, created, created, row["id"])).fetchone()[0]
     except Exception:
         return None
 

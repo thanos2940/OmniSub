@@ -1,5 +1,6 @@
 import { useState, useEffect, lazy, Suspense } from 'react';
 import { BrowserRouter as Router, Routes, Route, Navigate, useParams } from 'react-router-dom';
+import { MotionConfig } from 'framer-motion';
 // Eagerly loaded: always on screen (chrome + always-mounted widgets).
 import CommandPalette from './components/CommandPalette';
 import TopBar from './components/TopBar';
@@ -7,6 +8,7 @@ import LoginPage from './components/LoginPage';
 import ErrorBoundary from './components/common/ErrorBoundary';
 import LoadingFallback from './components/common/LoadingFallback';
 import { Page, PageHeader } from './components/ui';
+import { isMotionReduced, subscribeMotion } from './utils/motion';
 
 // Route components are code-split with automatic reload retry on stale Vite/HMR chunks
 const lazyWithRetry = (componentImport) =>
@@ -60,6 +62,9 @@ function App() {
     // auth is resolved (it's a protected /api/ endpoint once auth is enabled).
     const [setupChecked, setSetupChecked] = useState(false);
     const [needsSetup, setNeedsSetup] = useState(false);
+    const [motionReduced, setMotionReduced] = useState(() => isMotionReduced());
+
+    useEffect(() => subscribeMotion(setMotionReduced), []);
 
     useEffect(() => {
         checkAuthStatus();
@@ -124,6 +129,7 @@ function App() {
     }
 
     return (
+        <MotionConfig reducedMotion={motionReduced ? 'always' : 'user'}>
         <ErrorBoundary title="Application Error">
             <Router basename={window.__OMNISUB_BASE__ || undefined}>
                 <JobProvider>
@@ -171,6 +177,7 @@ function App() {
                 </JobProvider>
             </Router>
         </ErrorBoundary>
+        </MotionConfig>
     );
 }
 

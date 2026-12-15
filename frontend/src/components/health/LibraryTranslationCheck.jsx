@@ -127,9 +127,9 @@ const Chip = ({ tone = 'gray', title, children }) => (
 
 const Stat = ({ label, note, value, tone = 'neutral', title }) => (
     <div title={title} className="p-3 rounded-xl border border-gray-100 dark:border-gray-800 bg-gray-50/60 dark:bg-gray-900/30">
-        <div className="text-[10px] font-semibold text-gray-400 uppercase tracking-wider leading-tight">{label}</div>
+        <div className="text-[10px] font-semibold text-muted uppercase tracking-wider leading-tight">{label}</div>
         <div className={`text-xl font-bold mt-1 tabular-nums ${value > 0 ? VALUE_TONES[tone] : VALUE_TONES.neutral}`}>{value}</div>
-        {note && <div className="text-[10px] text-gray-400 leading-tight">{note}</div>}
+        {note && <div className="text-[10px] text-muted leading-tight">{note}</div>}
     </div>
 );
 
@@ -173,7 +173,7 @@ const EpisodeRow = ({ projectName, row }) => {
                 {broken.other > 0 && <Chip tone="rose" title={BROKEN_HINTS.other}>{broken.other} {BROKEN_LABELS.other}</Chip>}
             </div>
             {toCount(row.total_lines) > 0 && (
-                <span className="ml-auto text-[10px] text-gray-400 tabular-nums">
+                <span className="ml-auto text-[10px] text-muted tabular-nums">
                     {toCount(row.translated_lines)} / {toCount(row.total_lines)} lines translated
                 </span>
             )}
@@ -193,7 +193,7 @@ const ProjectGroup = ({ project, isOpen, onToggle }) => {
                 className="w-full flex flex-wrap items-center gap-x-2 gap-y-1.5 px-3 py-2.5 text-left bg-gray-50/60 dark:bg-gray-900/30 hover:bg-gray-100/70 dark:hover:bg-gray-800/50 transition-colors"
             >
                 <span className="flex items-center gap-2 min-w-0">
-                    {isOpen ? <ChevronDown size={16} className="text-gray-400 shrink-0" /> : <ChevronRight size={16} className="text-gray-400 shrink-0" />}
+                    {isOpen ? <ChevronDown size={16} className="text-icon-muted shrink-0" /> : <ChevronRight size={16} className="text-icon-muted shrink-0" />}
                     <span className="font-bold text-sm text-gray-900 dark:text-white truncate">{name}</span>
                 </span>
                 <span className="ml-auto flex flex-wrap items-center justify-end gap-1.5">
@@ -374,7 +374,7 @@ const LibraryTranslationCheck = () => {
                 <div className="space-y-1.5">
                     <div className="flex items-center justify-between gap-3 text-xs font-semibold text-gray-600 dark:text-gray-300">
                         <span className="flex items-center gap-1.5 min-w-0">
-                            <Loader2 size={12} className="animate-spin text-purple-500 shrink-0" />
+                            <Loader2 size={12} className="motion-safe:animate-spin text-purple-500 shrink-0" />
                             <span className="truncate">
                                 {progress.project ? `${activityLabel(job.options)} ${progress.project}` : `${activityLabel(job.options)}…`}
                             </span>
@@ -386,7 +386,7 @@ const LibraryTranslationCheck = () => {
                         role="progressbar" aria-valuemin={0} aria-valuemax={100} aria-valuenow={pct}
                     >
                         <div
-                            className={`h-full rounded-full bg-gradient-to-r from-purple-500 to-indigo-500 transition-all duration-500 ${total > 0 ? '' : 'animate-pulse'}`}
+                            className={`h-full rounded-full bg-gradient-to-r from-purple-500 to-indigo-500 transition-all duration-500 ${total > 0 ? '' : 'motion-safe:animate-pulse'}`}
                             style={{ width: total > 0 ? `${Math.max(pct, 3)}%` : '100%' }}
                         />
                     </div>
@@ -394,8 +394,8 @@ const LibraryTranslationCheck = () => {
             )}
 
             {!loaded && (
-                <div className="flex items-center gap-2 text-xs text-gray-400">
-                    <Loader2 size={12} className="animate-spin" /> Loading the last result…
+                <div className="flex items-center gap-2 text-xs text-muted">
+                    <Loader2 size={12} className="motion-safe:animate-spin" /> Loading the last result…
                 </div>
             )}
 
@@ -413,7 +413,7 @@ const LibraryTranslationCheck = () => {
             )}
 
             {loaded && job && !running && !result && job.status !== 'error' && (
-                <p className="text-xs text-gray-400">
+                <p className="text-xs text-muted">
                     {job.status === 'idle'
                         ? 'No library check has been run yet. Press “Check library” to scan every project.'
                         : 'The last library check left no result. Press “Check library” to run it again.'}
@@ -422,7 +422,7 @@ const LibraryTranslationCheck = () => {
 
             {result && (
                 <>
-                    <p className="text-[11px] text-gray-400">
+                    <p className="text-[11px] text-muted">
                         {runLabel(job.options)} finished {fmtWhen(job.finished_at)}
                         {fmtTook(job.started_at, job.finished_at) ? ` · took ${fmtTook(job.started_at, job.finished_at)}` : ''}
                         {toCount(totals.projects) ? ` · ${toCount(totals.projects)} project(s)` : ''}
@@ -456,7 +456,7 @@ const LibraryTranslationCheck = () => {
                     ) : (
                         <div className="space-y-2">
                             <div className="flex items-center justify-between">
-                                <h3 className="text-[11px] font-bold text-gray-400 uppercase tracking-wider">
+                                <h3 className="text-[11px] font-bold text-muted uppercase tracking-wider">
                                     Projects with issues ({projects.length})
                                 </h3>
                                 {projects.length > 1 && (
@@ -470,7 +470,7 @@ const LibraryTranslationCheck = () => {
                                 <ProjectGroup key={p.name} project={p} isOpen={isOpen(p.name)} onToggle={() => toggle(p.name)} />
                             ))}
                             {n.imported > 0 && (
-                                <p className="text-[11px] text-gray-400">
+                                <p className="text-[11px] text-muted">
                                     Imported subtitles that do not match the source are left as they are and never queued; retranslate them in full if needed.
                                 </p>
                             )}

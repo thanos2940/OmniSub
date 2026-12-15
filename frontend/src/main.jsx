@@ -5,9 +5,12 @@ import App from './App.jsx'
 import '@fontsource-variable/quicksand'
 import './index.css'
 import { applyTheme, followSystemTheme } from './utils/theme'
+import { applyMotion, followSystemMotion } from './utils/motion'
 
 applyTheme()
 followSystemTheme()
+applyMotion()
+followSystemMotion()
 
 ReactDOM.createRoot(document.getElementById('root')).render(
     <React.StrictMode>

@@ -6,7 +6,7 @@ import { api } from '../../api';
 const ChecklistRow = ({ done, label }) => (
     <div className="flex items-center gap-2 text-sm">
         {done ? <CheckCircle2 size={16} className="text-emerald-500" /> : <Circle size={16} className="text-gray-300 dark:text-gray-600" />}
-        <span className={done ? 'text-gray-700 dark:text-gray-300' : 'text-gray-400 dark:text-gray-500'}>{label}</span>
+        <span className={done ? 'text-gray-700 dark:text-gray-300' : 'text-muted'}>{label}</span>
     </div>
 );
 
@@ -47,7 +47,7 @@ const StepFinish = ({ onBack, onFinish }) => {
             )}
 
             <div className="flex items-center justify-between pt-2">
-                <button onClick={onBack} disabled={!onBack} className="text-sm text-gray-400 hover:text-gray-600 dark:hover:text-gray-300 disabled:opacity-0">Back</button>
+                <button onClick={onBack} disabled={!onBack} className="text-sm text-muted hover:text-gray-600 dark:hover:text-gray-300 disabled:opacity-0">Back</button>
                 <button onClick={handlePrimaryAction} className="px-6 py-2.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg text-sm font-medium">
                     {status?.arr_configured ? 'Open the library' : 'Create your first project'}
                 </button>

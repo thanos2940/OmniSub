@@ -2,6 +2,7 @@ import { useState, useEffect } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { X } from 'lucide-react';
 import { api } from '../../api';
+import { IconButton } from '../ui';
 import StepWelcome from './StepWelcome';
 import StepProvider from './StepProvider';
 import StepArr from './StepArr';
@@ -74,9 +75,7 @@ const SetupWizard = ({ onFinished }) => {
                             />
                         ))}
                     </div>
-                    <button onClick={handleSkipAll} className="text-gray-400 hover:text-gray-600 dark:hover:text-gray-300" title="Close setup">
-                        <X size={18} />
-                    </button>
+                    <IconButton icon={X} label="Close setup" size={18} onClick={handleSkipAll} />
                 </div>
 
                 <div className="p-6 overflow-y-auto flex-1">
@@ -102,7 +101,7 @@ const SetupWizard = ({ onFinished }) => {
 
                 {stepIndex === 0 && (
                     <div className="px-6 pb-5 text-center">
-                        <button onClick={handleSkipAll} className="text-sm text-gray-400 hover:text-gray-600 dark:hover:text-gray-300 underline">
+                        <button onClick={handleSkipAll} className="text-sm text-muted hover:text-gray-600 dark:hover:text-gray-300 underline">
                             Skip setup — I’ll configure things myself
                         </button>
                     </div>

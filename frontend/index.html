@@ -14,6 +14,15 @@
           if (dark) document.documentElement.classList.add('dark');
         } catch (e) { /* storage blocked: light until the app starts */ }
       })();
+      // Before the first paint: the motion preference, else the OS setting (src/utils/motion.js).
+      (function () {
+        var motion = null;
+        try {
+          motion = localStorage.getItem('motion');
+        } catch (e) { /* storage blocked: follow the system */ }
+        var reduce = motion === 'reduce' || (motion !== 'no-preference' && typeof window.matchMedia === 'function' && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
+        if (reduce) document.documentElement.classList.add('reduce-motion');
+      })();
     </script>
   </head>
   <body>

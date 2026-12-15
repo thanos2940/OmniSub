@@ -1,7 +1,8 @@
 import { useState } from 'react';
-import { Tv, Film, CheckCircle2, XCircle, Loader2, Copy } from 'lucide-react';
+import { Tv, Film, CheckCircle2, XCircle, Loader2 } from 'lucide-react';
 import { api } from '../../api';
 import { webhookUrl as fullWebhookUrl } from '../../utils/webhooks';
+import { CopyText } from '../ui';
 
 const ServiceBlock = ({ label, Icon, url, setUrl, apiKey, setApiKey, status, onTest, webhookUrl }) => (
     <div className="border border-gray-200 dark:border-gray-600 rounded-xl p-3 space-y-2">
@@ -11,7 +12,7 @@ const ServiceBlock = ({ label, Icon, url, setUrl, apiKey, setApiKey, status, onT
         <input type="text" value={url} onChange={(e) => setUrl(e.target.value)} placeholder={`http://localhost:${label === 'Sonarr' ? '8989' : '7878'}`} className="w-full px-3 py-1.5 text-sm rounded-lg border border-gray-200 dark:border-gray-600 bg-white dark:bg-gray-700 outline-none" />
         <input type="password" value={apiKey} onChange={(e) => setApiKey(e.target.value)} placeholder="API key" className="w-full px-3 py-1.5 text-sm rounded-lg border border-gray-200 dark:border-gray-600 bg-white dark:bg-gray-700 outline-none" />
         <button onClick={onTest} disabled={!url.trim() || !apiKey.trim() || status === 'testing'} className="w-full px-3 py-1.5 rounded-lg bg-gray-100 dark:bg-gray-700 text-xs font-medium flex items-center justify-center gap-1.5 disabled:opacity-50">
-            {status === 'testing' && <Loader2 size={14} className="animate-spin" />}
+            {status === 'testing' && <Loader2 size={14} className="motion-safe:animate-spin" />}
             {status === 'ok' && <CheckCircle2 size={14} className="text-emerald-500" />}
             {status === 'error' && <XCircle size={14} className="text-red-500" />}
             {status === 'ok' ? 'Connected' : 'Test connection'}
@@ -19,11 +20,8 @@ const ServiceBlock = ({ label, Icon, url, setUrl, apiKey, setApiKey, status, onT
         {status === 'error' && <p className="text-[11px] text-red-500">Couldn’t connect — check the URL and key.</p>}
         {status === 'ok' && webhookUrl && (
             <div className="pt-1">
-                <p className="text-[11px] text-gray-500 mb-1">Optional: for instant imports, add a Webhook in {label} → Settings → Connect with this URL:</p>
-                <div className="flex items-center gap-1.5 bg-gray-50 dark:bg-gray-900/40 rounded px-2 py-1">
-                    <code className="flex-1 text-[10px] font-mono truncate">{webhookUrl}</code>
-                    <button onClick={() => navigator.clipboard.writeText(webhookUrl)} className="text-gray-400 hover:text-gray-600 flex-shrink-0"><Copy size={12} /></button>
-                </div>
+                <p className="text-[11px] text-muted mb-1">Optional: for instant imports, add a Webhook in {label} → Settings → Connect with this URL:</p>
+                <CopyText text={webhookUrl} label={`${label} webhook URL`} />
             </div>
         )}
     </div>
@@ -116,9 +114,9 @@ const StepArr = ({ onNext, onBack, onSkip, setArrConfiguredThisRun }) => {
             </div>
 
             <div className="flex items-center justify-between pt-2">
-                <button onClick={onBack} disabled={!onBack} className="text-sm text-gray-400 hover:text-gray-600 dark:hover:text-gray-300 disabled:opacity-0">Back</button>
+                <button onClick={onBack} disabled={!onBack} className="text-sm text-muted hover:text-gray-600 dark:hover:text-gray-300 disabled:opacity-0">Back</button>
                 <div className="flex gap-3">
-                    <button onClick={onSkip} className="text-sm text-gray-400 hover:text-gray-600 dark:hover:text-gray-300">Skip</button>
+                    <button onClick={onSkip} className="text-sm text-muted hover:text-gray-600 dark:hover:text-gray-300">Skip</button>
                     <button onClick={handleNext} disabled={saving} className="px-5 py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg text-sm font-medium disabled:opacity-50">
                         {saving ? 'Saving...' : 'Continue'}
                     </button>

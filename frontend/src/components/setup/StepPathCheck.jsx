@@ -1,6 +1,7 @@
 import { useState } from 'react';
-import { FolderOpen, CheckCircle2, XCircle, Loader2 } from 'lucide-react';
+import { FolderOpen, CheckCircle2, XCircle, Loader2, X } from 'lucide-react';
 import { api } from '../../api';
+import { IconButton } from '../ui';
 
 // Only shown when the previous step actually connected to Sonarr or Radarr
 // (SetupWizard filters this step out otherwise — see arrConfiguredThisRun).
@@ -56,7 +57,7 @@ const StepPathCheck = ({ onNext, onBack, onSkip }) => {
 
             <div className="flex gap-2">
                 <div className="relative flex-1">
-                    <FolderOpen className="absolute left-3 top-1/2 -translate-y-1/2 text-gray-400 w-4 h-4" />
+                    <FolderOpen className="absolute left-3 top-1/2 -translate-y-1/2 text-icon-muted w-4 h-4" />
                     <input
                         type="text"
                         value={samplePath}
@@ -66,7 +67,7 @@ const StepPathCheck = ({ onNext, onBack, onSkip }) => {
                     />
                 </div>
                 <button onClick={runTest} disabled={!samplePath.trim() || testing} className="px-4 py-2 rounded-lg bg-gray-100 dark:bg-gray-700 text-sm font-medium flex items-center gap-1.5 disabled:opacity-50">
-                    {testing && <Loader2 size={14} className="animate-spin" />}
+                    {testing && <Loader2 size={14} className="motion-safe:animate-spin" />}
                     Test
                 </button>
             </div>
@@ -88,7 +89,7 @@ const StepPathCheck = ({ onNext, onBack, onSkip }) => {
                         <div key={i} className="flex gap-2 items-center">
                             <input type="text" value={m.remote} onChange={(e) => updateMapping(i, 'remote', e.target.value)} placeholder="Remote prefix (e.g. /tv)" className="flex-1 px-2 py-1.5 text-xs rounded-lg border border-gray-200 dark:border-gray-600 bg-white dark:bg-gray-700 outline-none font-mono" />
                             <input type="text" value={m.local} onChange={(e) => updateMapping(i, 'local', e.target.value)} placeholder="Local prefix (e.g. D:\Media\TV)" className="flex-1 px-2 py-1.5 text-xs rounded-lg border border-gray-200 dark:border-gray-600 bg-white dark:bg-gray-700 outline-none font-mono" />
-                            <button onClick={() => removeMapping(i)} className="text-gray-400 hover:text-red-500 text-xs px-1">✕</button>
+                            <IconButton icon={X} label={`Remove path mapping ${i + 1}`} onClick={() => removeMapping(i)} className="shrink-0 hover:text-rose-600 dark:hover:text-rose-400" />
                         </div>
                     ))}
                     <div className="flex gap-2">
@@ -99,9 +100,9 @@ const StepPathCheck = ({ onNext, onBack, onSkip }) => {
             )}
 
             <div className="flex items-center justify-between pt-2">
-                <button onClick={onBack} disabled={!onBack} className="text-sm text-gray-400 hover:text-gray-600 dark:hover:text-gray-300 disabled:opacity-0">Back</button>
+                <button onClick={onBack} disabled={!onBack} className="text-sm text-muted hover:text-gray-600 dark:hover:text-gray-300 disabled:opacity-0">Back</button>
                 <div className="flex gap-3">
-                    <button onClick={onSkip} className="text-sm text-gray-400 hover:text-gray-600 dark:hover:text-gray-300">Skip</button>
+                    <button onClick={onSkip} className="text-sm text-muted hover:text-gray-600 dark:hover:text-gray-300">Skip</button>
                     <button onClick={handleNext} disabled={saving} className="px-5 py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg text-sm font-medium disabled:opacity-50">
                         {saving ? 'Saving...' : 'Continue'}
                     </button>

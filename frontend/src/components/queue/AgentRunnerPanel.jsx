@@ -84,10 +84,12 @@ function GeminiSection({ runner, queuePaused, onTogglePause, role }) {
     );
 }
 
-function RunnerSection({ runner, queuePaused, toast, role }) {
+function RunnerSection({ runner, queuePaused, toast, role, showLog: controlledShowLog, onToggleLog }) {
     const { info, log, refresh } = runner;
     const [busy, setBusy] = useState(false);
-    const [showLog, setShowLog] = useState(false);
+    const [internalShowLog, setInternalShowLog] = useState(false);
+    const showLog = controlledShowLog ?? internalShowLog;
+    const toggleLog = onToggleLog ?? (() => setInternalShowLog(v => !v));
     const logBox = useRef(null);
 
     useEffect(() => {
@@ -115,7 +117,7 @@ function RunnerSection({ runner, queuePaused, toast, role }) {
     );
 
     if (!info) {
-        return <Card title="Agent CLI runner"><div className="flex items-center gap-2 text-sm text-gray-500"><Loader2 size={16} className="animate-spin" /> Loading...</div></Card>;
+        return <Card title="Agent CLI runner"><div className="flex items-center gap-2 text-sm text-muted"><Loader2 size={16} className="motion-safe:animate-spin" aria-hidden="true" /> Loading...</div></Card>;
     }
 
     // ---- agent engine: the runner
@@ -221,14 +223,14 @@ function RunnerSection({ runner, queuePaused, toast, role }) {
                             return (
                                 <li key={l.lane}>
                                     <div className="flex items-center gap-2 text-sm text-gray-800 dark:text-gray-100">
-                                        <Loader2 size={14} className="shrink-0 animate-spin text-indigo-500" />
+                                        <Loader2 size={14} className="shrink-0 motion-safe:animate-spin text-indigo-500" />
                                         <span className="truncate font-medium">{workLabel(l.project, l.episode)}</span>
                                         <span className="ml-auto shrink-0 text-xs text-gray-500 dark:text-gray-400">{l.state}{l.progress ? ` (${l.progress})` : ''}</span>
                                     </div>
                                     {total > 0 && (
                                         <div className="mt-1.5 flex items-center gap-2" title={`${done} of ${total} lines`}>
                                             <ProgressBar value={done} max={total} />
-                                            <span className="w-10 shrink-0 text-right text-xs tabular-nums text-gray-500">{Math.round((done / total) * 100)}%</span>
+                                            <span className="w-10 shrink-0 text-right text-xs tabular-nums text-muted">{Math.round((done / total) * 100)}%</span>
                                         </div>
                                     )}
                                 </li>
@@ -257,7 +259,7 @@ function RunnerSection({ runner, queuePaused, toast, role }) {
                 )}
 
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                    <Button size="sm" variant="ghost" icon={ScrollText} onClick={() => setShowLog(v => !v)}>{showLog ? 'Hide log' : `Show log${log.length ? ` (${log.length})` : ''}`}</Button>
+                    <Button size="sm" variant="ghost" icon={ScrollText} onClick={toggleLog}>{showLog ? 'Hide log' : `Show log${log.length ? ` (${log.length})` : ''}`}</Button>
                     {settingsLink}
                 </div>
                 {showLog && (
@@ -267,7 +269,7 @@ function RunnerSection({ runner, queuePaused, toast, role }) {
                             <div ref={logBox} className="max-h-60 select-text space-y-0.5 overflow-y-auto rounded-lg bg-gray-950 p-3 font-mono text-xs leading-relaxed" role="log">
                                 {log.map(e => (
                                     <div key={e.seq} className={`break-words ${LOG_STYLE[e.level] || LOG_STYLE.info}`}>
-                                        <span className="text-gray-500">{e.t}</span> {e.text}
+                                        <span className="text-gray-400">{e.t}</span> {e.text}
                                     </div>
                                 ))}
                             </div>

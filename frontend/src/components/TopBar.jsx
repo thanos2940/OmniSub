@@ -1,9 +1,10 @@
-import { useState, useEffect, useCallback } from 'react';
+import { useState, useEffect, useCallback, useRef } from 'react';
 import { Link, NavLink, useLocation } from 'react-router-dom';
 import { LayoutGrid, Lock, Unlock, Menu, Search, X } from 'lucide-react';
 import { api } from '../api';
 import { usePoll } from '../hooks/usePoll';
 import ActivityIndicator from './activity/ActivityIndicator';
+import { CountBadge } from './ui';
 
 const REVIEW_EVENTS = ['queue_updated', 'agent_submission', 'task_completed'];
 
@@ -23,17 +24,21 @@ const TopBar = () => {
 
     useEffect(() => { setMenuOpen(false); }, [location.pathname, location.search]);
 
+    const reviewCountEtagRef = useRef(null);
+
     const fetchCount = useCallback(async ({ signal } = {}) => {
-        const res = await api.getGlobalReviewCount(signal);
+        const res = await api.getGlobalReviewCount(signal, reviewCountEtagRef.current);
+        if (res.status === 304) return;
+        if (res.headers?.etag) reviewCountEtagRef.current = res.headers.etag;
         setReviewCount(res.data?.count || 0);
     }, []);
-    usePoll(fetchCount, { intervalMs: 60000, hiddenIntervalMs: 300000, refreshOn: REVIEW_EVENTS });
+    usePoll(fetchCount, { intervalMs: 60000, refreshOn: REVIEW_EVENTS });
 
     const checkUpdates = useCallback(async ({ signal } = {}) => {
         const res = await api.getUpdateStatus(signal);
         setUpdateAvailable(!!res.data?.update_available);
     }, []);
-    usePoll(checkUpdates, { intervalMs: 60000, hiddenIntervalMs: 300000 });
+    usePoll(checkUpdates, { intervalMs: 60000 });
 
     useEffect(() => {
         api.getAuthStatus()
@@ -52,7 +57,7 @@ const TopBar = () => {
             <NavLink to="/review" className={linkClass}>
                 Review
                 {reviewCount > 0 && (
-                    <span className="rounded-full bg-rose-500 px-1.5 text-xs font-semibold tabular-nums text-white">{reviewCount}</span>
+                    <CountBadge tone="danger">{reviewCount}</CountBadge>
                 )}
             </NavLink>
             <NavLink to="/settings" className={linkClass}>Settings</NavLink>

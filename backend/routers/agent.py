@@ -13,12 +13,13 @@ a live event. Service calls do file and database I/O, so they run in a thread.
 import asyncio
 from typing import Optional, Any, Dict
 
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
 from services import library_audit_job
 from services.agent_task_service import agent_task_service
+from utils.http_etag import conditional_json_response
 
 router = APIRouter(prefix="/api/agent", tags=["agent"])
 
@@ -247,10 +248,11 @@ async def cancel_single_agent_task(task_id: str):
 # ---------------------------------------------------------------- direct runner
 
 @router.get("/runner")
-async def runner_status(since: int = Query(0), quota: bool = Query(False)):
+async def runner_status(since: int = Query(0), quota: bool = Query(False), request: Request = None):
     """The direct runner: status, lanes, pauses, Antigravity quota and the log after ``since``."""
     from services.agent_runner import get_runner
-    return await asyncio.to_thread(get_runner().info, since, quota)
+    body = await asyncio.to_thread(get_runner().info, since, quota)
+    return conditional_json_response(request, body)
 
 
 @router.post("/runner/start")

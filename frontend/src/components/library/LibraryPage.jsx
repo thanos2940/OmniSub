@@ -382,7 +382,7 @@ export default function LibraryPage() {
                             <p className="truncate text-sm text-gray-700 dark:text-gray-200">{syncJob?.message || 'Starting the sync...'}</p>
                             <ProgressBar value={syncJob?.progress || 0} className="mt-2" />
                         </div>
-                        <span className="text-xs tabular-nums text-gray-500">{Math.round(syncJob?.progress || 0)}%</span>
+                        <span className="text-xs tabular-nums text-muted">{Math.round(syncJob?.progress || 0)}%</span>
                     </div>
                 </Card>
             )}
@@ -391,7 +391,7 @@ export default function LibraryPage() {
 
             <div className="mb-4 flex flex-wrap items-center gap-2">
                 <div className="relative min-w-[12rem] flex-1 sm:max-w-xs">
-                    <Search size={14} className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-gray-400" />
+                    <Search size={14} className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-icon-muted" aria-hidden="true" />
                     <input
                         type="search"
                         className={`${INPUT} pl-8`}

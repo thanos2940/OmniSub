@@ -166,6 +166,31 @@ const toMillis = (value) => {
     return value < 1e11 ? value * 1000 : value;
 };
 
+const stableStringify = (value) => {
+    if (value === null || typeof value !== 'object') return JSON.stringify(value);
+    if (Array.isArray(value)) {
+        return `[${value.map(item => (item === undefined ? 'null' : stableStringify(item))).join(',')}]`;
+    }
+    const keys = Object.keys(value).sort();
+    const parts = [];
+    for (const key of keys) {
+        if (value[key] === undefined) continue;
+        parts.push(`${JSON.stringify(key)}:${stableStringify(value[key])}`);
+    }
+    return `{${parts.join(',')}}`;
+};
+
+// Deterministic fingerprint of /api/activity excluding the volatile top-level `ts` field.
+const snapshotFingerprint = (data) => {
+    const keys = Object.keys(data).sort();
+    const parts = [];
+    for (const key of keys) {
+        if (key === 'ts' || data[key] === undefined) continue;
+        parts.push(`${JSON.stringify(key)}:${stableStringify(data[key])}`);
+    }
+    return `{${parts.join(',')}}`;
+};
+
 export const JobProvider = ({ children }) => {
     const [snapshot, setSnapshot] = useState(null);
     const [connected, setConnected] = useState(false);
@@ -179,10 +204,14 @@ export const JobProvider = ({ children }) => {
     startedRef.current = started;
     const finalsRef = useRef(finals);
     finalsRef.current = finals;
+    const gracedRef = useRef(graced);
+    gracedRef.current = graced;
+    const lastSnapshotFingerprintRef = useRef(null);
     const lastCardsRef = useRef({});            // cards of the previous snapshot, to notice what vanished
     const lastSummaryRef = useRef(null);
     const fetchingRef = useRef(new Set());
     const attemptsRef = useRef({});
+    const [wsConnected, setWsConnected] = useState(false);
     const wsConnectedRef = useRef(false);
 
     const updateStarted = useCallback((updater) => {
@@ -260,23 +289,41 @@ export const JobProvider = ({ children }) => {
         }
     }, []);
 
+    const activityEtagRef = useRef(null);
+
     // ---- the snapshot poll
     const fetchActivity = useCallback(async ({ signal } = {}) => {
         try {
-            const res = await api.getActivity(signal);
+            const res = await api.getActivity(signal, activityEtagRef.current);
+            if (res.status === 304) return;
+            if (res.headers?.etag) activityEtagRef.current = res.headers.etag;
             const data = res.data;
             if (!data || typeof data !== 'object') return;
-            setSnapshot(data);
+            const fingerprint = snapshotFingerprint(data);
+            if (fingerprint !== lastSnapshotFingerprintRef.current) {
+                lastSnapshotFingerprintRef.current = fingerprint;
+                setSnapshot(data);
+            }
             setConnected(true);
         } catch (err) {
-            if (!signal?.aborted) setConnected(false);
+            if (!signal?.aborted) {
+                activityEtagRef.current = null;
+                setConnected(false);
+            }
             throw err;
         }
     }, []);
 
+    const hasWaitingStarted = Object.keys(started).some(id => !finals[id]);
+    const isIdle = !!snapshot
+        && (snapshot.jobs || []).length === 0
+        && (snapshot.queue || []).length === 0
+        && !hasWaitingStarted
+        && !snapshot.runner?.running;
+
     const { refresh } = usePoll(fetchActivity, {
-        intervalMs: 5000,
-        hiddenIntervalMs: 15000,
+        intervalMs: wsConnected && isIdle ? 60000 : 5000,
+        hiddenIntervalMs: null,
         refreshOn: REFRESH_EVENTS,
     });
 
@@ -326,26 +373,40 @@ export const JobProvider = ({ children }) => {
     // Housekeeping: expire started ids (localStorage), finals, grace entries and hidden ids.
     useEffect(() => {
         const sweep = () => {
+            const startedEntries = Object.entries(startedRef.current);
+            const finalsEntries = Object.entries(finalsRef.current);
+            const gracedEntries = Object.entries(gracedRef.current);
+            if (!startedEntries.length && !finalsEntries.length && !gracedEntries.length) return;
+
             const now = Date.now();
-            updateStarted(prev => pruneStarted(prev, now));
-            setFinals(prev => {
-                const next = {};
-                let changed = false;
-                for (const [id, card] of Object.entries(prev)) {
-                    if (now - card.finished_at < FINAL_TTL_MS) next[id] = card;
-                    else changed = true;
-                }
-                return changed ? next : prev;
-            });
-            setGraced(prev => {
-                const next = {};
-                let changed = false;
-                for (const [id, g] of Object.entries(prev)) {
-                    if (g.until > now) next[id] = g;
-                    else changed = true;
-                }
-                return changed ? next : prev;
-            });
+            const hasExpiredStarted = startedEntries.some(([, entry]) => !entry || now - entry.started_at >= STARTED_TTL_MS);
+            const hasExpiredFinals = finalsEntries.some(([, card]) => now - card.finished_at >= FINAL_TTL_MS);
+            const hasExpiredGraced = gracedEntries.some(([, g]) => g.until <= now);
+            if (!hasExpiredStarted && !hasExpiredFinals && !hasExpiredGraced) return;
+
+            if (hasExpiredStarted) updateStarted(prev => pruneStarted(prev, now));
+            if (hasExpiredFinals) {
+                setFinals(prev => {
+                    const next = {};
+                    let changed = false;
+                    for (const [id, card] of Object.entries(prev)) {
+                        if (now - card.finished_at < FINAL_TTL_MS) next[id] = card;
+                        else changed = true;
+                    }
+                    return changed ? next : prev;
+                });
+            }
+            if (hasExpiredGraced) {
+                setGraced(prev => {
+                    const next = {};
+                    let changed = false;
+                    for (const [id, g] of Object.entries(prev)) {
+                        if (g.until > now) next[id] = g;
+                        else changed = true;
+                    }
+                    return changed ? next : prev;
+                });
+            }
             setClock(now);
         };
         const interval = setInterval(sweep, HOUSEKEEPING_MS);
@@ -509,6 +570,7 @@ export const JobProvider = ({ children }) => {
 
                 ws.onopen = () => {
                     wsConnectedRef.current = true;
+                    setWsConnected(true);
                     ws._pingInterval = setInterval(() => {
                         if (ws && ws.readyState === WebSocket.OPEN) {
                             ws.send('ping');
@@ -528,6 +590,7 @@ export const JobProvider = ({ children }) => {
 
                 ws.onclose = () => {
                     wsConnectedRef.current = false;
+                    setWsConnected(false);
                     if (ws && ws._pingInterval) clearInterval(ws._pingInterval);
                     if (!isUnmounted) {
                         reconnectTimeout = setTimeout(connectWs, 3000);
@@ -536,10 +599,12 @@ export const JobProvider = ({ children }) => {
 
                 ws.onerror = () => {
                     wsConnectedRef.current = false;
+                    setWsConnected(false);
                     if (ws) ws.close();
                 };
             } catch {
                 wsConnectedRef.current = false;
+                setWsConnected(false);
                 if (!isUnmounted) {
                     reconnectTimeout = setTimeout(connectWs, 5000);
                 }

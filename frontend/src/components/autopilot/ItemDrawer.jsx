@@ -10,7 +10,7 @@ import StateChip from './StateChip';
 
 const Row = ({ label, children }) => (
     <div className="grid grid-cols-[110px_1fr] gap-2 py-1.5 border-b border-gray-100 dark:border-gray-800 last:border-0 text-xs">
-        <dt className="text-gray-400 font-semibold">{label}</dt>
+        <dt className="text-muted font-semibold">{label}</dt>
         <dd className="text-gray-800 dark:text-gray-200 break-words min-w-0">{children}</dd>
     </div>
 );
@@ -117,16 +117,16 @@ const ItemDrawer = ({ itemId, toast, onClose, onChanged }) => {
                         </dl>
 
                         <div>
-                            <h4 className="text-xs font-semibold text-gray-400 uppercase tracking-wider mb-2">Timeline</h4>
+                            <h4 className="text-xs font-semibold text-muted uppercase tracking-wider mb-2">Timeline</h4>
                             {events.length === 0 ? (
-                                <p className="text-xs text-gray-400">No events yet.</p>
+                                <p className="text-xs text-muted">No events yet.</p>
                             ) : (
                                 <ol className="relative border-l border-gray-200 dark:border-gray-700 ml-1.5 space-y-3">
                                     {events.map((ev, i) => (
                                         <li key={i} className="pl-4 relative">
                                             <span className="absolute -left-[5px] top-1 w-2.5 h-2.5 rounded-full bg-indigo-500" />
                                             <div className="flex items-center gap-2 flex-wrap">
-                                                <span className="text-[10px] text-gray-400 tabular-nums">{fmtDateTime(ev.t)}</span>
+                                                <span className="text-[10px] text-muted tabular-nums">{fmtDateTime(ev.t)}</span>
                                                 {ev.state && <StateChip state={ev.state} />}
                                             </div>
                                             <div className="text-xs text-gray-700 dark:text-gray-300 mt-0.5 break-words">{ev.message}</div>

@@ -52,9 +52,9 @@ const GlossaryTable = ({
                 <tbody className="divide-y divide-gray-100 dark:divide-gray-750 text-xs">
                     {filteredTerms.length === 0 ? (
                         <tr>
-                            <td colSpan={readOnly ? 6 : 7} className="text-center py-12 text-gray-400">
-                                <Book className="w-8 h-8 mx-auto mb-2 opacity-40" />
-                                <p className="font-semibold text-gray-500 dark:text-gray-400">{empty ? 'No terms yet' : 'No glossary terms match your filter'}</p>
+                            <td colSpan={readOnly ? 6 : 7} className="text-center py-12 text-muted">
+                                <Book className="w-8 h-8 mx-auto mb-2 text-icon-muted" aria-hidden="true" />
+                                <p className="font-semibold text-muted">{empty ? 'No terms yet' : 'No glossary terms match your filter'}</p>
                                 <p className="text-[11px] mt-0.5">{empty ? 'Add a term, find terms in the dialogue, or let the AI build the glossary.' : 'Try clearing your search or adding new terms.'}</p>
                             </td>
                         </tr>
@@ -115,7 +115,7 @@ const GlossaryTable = ({
                                                         <button
                                                             type="button"
                                                             onClick={() => setExpandedDiffUid(isModifiedDiffOpen ? null : term._uid)}
-                                                            className="text-[10px] font-bold px-1.5 py-0.2 rounded bg-amber-500 text-white flex items-center gap-1 animate-pulse shadow-sm"
+                                                            className="text-[10px] font-bold px-1.5 py-0.2 rounded bg-badge-warning text-white flex items-center gap-1 shadow-sm"
                                                             title="Parent definition changed upstream. Click to compare."
                                                         >
                                                             <AlertCircle className="w-2.5 h-2.5" />
@@ -189,7 +189,7 @@ const GlossaryTable = ({
                                                     placeholder="Used as… (only for words with an everyday meaning)"
                                                     title={'The sense in which this rendering applies, e.g. "the menu command" for Load. Elsewhere the word is translated by its meaning ("a heavy load").'}
                                                 />
-                                                <div className="flex items-center gap-3 pl-1.5 text-[11px] text-gray-400">
+                                                <div className="flex items-center gap-3 pl-1.5 text-[11px] text-muted">
                                                     <label className="flex items-center gap-1 cursor-pointer select-none">
                                                         <input
                                                             type="checkbox"
@@ -247,7 +247,7 @@ const GlossaryTable = ({
                                                     <button
                                                         type="button"
                                                         onClick={() => handleRemoveTerm(index)}
-                                                        className="p-1.5 text-gray-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/50 rounded-lg transition-colors"
+                                                        className="p-1.5 text-icon-muted hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/50 rounded-lg transition-colors"
                                                         title={term.inherited ? "Suppress from this show" : "Delete term"}
                                                         aria-label={term.inherited ? `Suppress ${term.term} from this show` : `Delete ${term.term}`}
                                                     >

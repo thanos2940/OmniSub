@@ -56,6 +56,15 @@ axios.interceptors.response.use(
     }
 );
 
+export const conditionalGet = (url, { etag = null, headers, ...config } = {}) => {
+    const mergedHeaders = etag ? { ...headers, 'If-None-Match': etag } : (headers ? { ...headers } : {});
+    return axios.get(url, {
+        ...config,
+        headers: mergedHeaders,
+        validateStatus: (status) => (status >= 200 && status < 300) || status === 304,
+    });
+};
+
 export const apiClient = {
     get: (url, config) => axios.get(url.startsWith('http') ? url : `${API_URL}${url.startsWith('/') ? url : '/' + url}`, config),
     post: (url, data, config) => axios.post(url.startsWith('http') ? url : `${API_URL}${url.startsWith('/') ? url : '/' + url}`, data, config),
@@ -86,7 +95,7 @@ export const api = {
     // Projects
     getProjects: () => axios.get(`${API_URL}/projects`),
     createProject: (name, targetLanguage, parentProject = null, type = 'show', isAnime = null) => axios.post(`${API_URL}/projects`, { name, target_language: targetLanguage, parent_project: parentProject, type, is_anime: isAnime }),
-    getProject: (name) => axios.get(`${API_URL}/projects/${encodeURIComponent(name)}`),
+    getProject: (name, signal = undefined) => axios.get(`${API_URL}/projects/${encodeURIComponent(name)}`, { signal }),
     getProjectTokenSummary: (name) => axios.get(`${API_URL}/projects/${encodeURIComponent(name)}/token-summary`),
     testTranslation: (name, data) => axios.post(`${API_URL}/projects/${encodeURIComponent(name)}/test-translation`, data),
     updateProject: (name, data, globalSave = false) => axios.put(`${API_URL}/projects/${encodeURIComponent(name)}`, data, { params: { global_save: globalSave } }),
@@ -150,12 +159,9 @@ export const api = {
     // `etag` is optional — pass the value of a previous response's ETag header
     // to let an unchanged episode short-circuit to a 304 (EpisodeView.jsx's
     // live-view poll does this; see docs/PLAN_structural_polish.md Part A).
-    getEpisode: (projectName, episodeName, etag = null) => axios.get(
+    getEpisode: (projectName, episodeName, etag = null, signal = undefined) => conditionalGet(
         `${API_URL}/projects/${encodeURIComponent(projectName)}/episodes/${encodeURIComponent(episodeName)}`,
-        {
-            headers: etag ? { 'If-None-Match': etag } : {},
-            validateStatus: (status) => (status >= 200 && status < 300) || status === 304,
-        }
+        { etag, signal }
     ),
     // `lang`: the target language the edits are in (null = the primary one). `etag`: the ETag of the copy
     // being edited, sent as If-Match so the server answers 409 when the episode changed meanwhile
@@ -257,7 +263,7 @@ export const api = {
     cancelJob: (jobId) => axios.post(`${API_URL}/jobs/${jobId}/cancel`),
     // One snapshot of everything live on the server (jobs, running queue rows, runner, worker, summary).
     // JobContext polls this; nothing else polls jobs.
-    getActivity: (signal = undefined) => axios.get(`${API_URL}/api/activity`, { signal }),
+    getActivity: (signal = undefined, etag = null) => conditionalGet(`${API_URL}/api/activity`, { signal, etag }),
 
     // Simplified Pipeline
     startSimplePipeline: (name, model) => axios.post(`${API_URL}/projects/${encodeURIComponent(name)}/simple-pipeline/start`, { model }, JOB_START),
@@ -331,7 +337,7 @@ export const api = {
     },
     getGlobalReviewQueue: (params = {}) => axios.get(`${API_URL}/projects/review-queue`, { params }),
     // Lightweight badge count — no flagged-line data, just the number.
-    getGlobalReviewCount: (signal = undefined) => axios.get(`${API_URL}/projects/review-queue/count`, { signal }),
+    getGlobalReviewCount: (signal = undefined, etag = null) => conditionalGet(`${API_URL}/projects/review-queue/count`, { signal, etag }),
     // POST /review-queue/resolve?episode_name=X&line_index=N&translated_text=...
     resolveReviewItem: (project, episode, index, translatedText) => axios.post(`${API_URL}/projects/${encodeURIComponent(project)}/review-queue/resolve`, null, { params: { episode_name: episode, line_index: index, ...(translatedText != null ? { translated_text: translatedText } : {}) } }),
     resolveAllReviewItems: (project) => axios.post(`${API_URL}/projects/${encodeURIComponent(project)}/review-queue/resolve-all`, null, LONG_CALL),
@@ -382,7 +388,12 @@ export const api = {
     
     // Background Queue & Sync
     // `project` narrows the list to one project's items, past the 100-row cap of the full list.
-    getQueue: (reconcile = false, project = undefined, signal = undefined) => axios.get(`${API_URL}/api/queue`, { params: { reconcile, project }, signal }),
+    // `etag`: a previous response's ETag (an unchanged queue answers 304). `activeOnly`: only running/queued
+    // rows, without the summaries (a project page's live episode states).
+    getQueue: (reconcile = false, project = undefined, signal = undefined, etag = null, activeOnly = false) => conditionalGet(
+        `${API_URL}/api/queue`,
+        { params: activeOnly ? { reconcile, project, active_only: true } : { reconcile, project }, signal, etag },
+    ),
     syncDisk: (options = {}) => axios.post(`${API_URL}/api/sync/disk`, null, { params: options, ...LONG_CALL }),
     getEvents: (since = 0) => axios.get(`${API_URL}/api/events/poll`, { params: { since } }),
     retryQueueItem: (itemId) => axios.post(`${API_URL}/api/queue/${itemId}/retry`),
@@ -429,7 +440,12 @@ export const api = {
     // Feedback and Conformance (Plan 28/29)
     getFeedbackSuggestions: (project, minFreq = 2) => axios.get(`${API_URL}/projects/${encodeURIComponent(project)}/feedback/suggestions`, { params: { min_freq: minFreq } }),
     acceptFeedbackSuggestion: (project, data) => axios.post(`${API_URL}/projects/${encodeURIComponent(project)}/feedback/suggestions/accept`, data),
-    measureConformance: (project, text, timecode) => axios.post(`${API_URL}/projects/${encodeURIComponent(project)}/conformance/measure`, { text, timecode }),
+    measureConformance: (project, text, timecode, signal = undefined) =>
+        axios.post(
+            `${API_URL}/projects/${encodeURIComponent(project)}/conformance/measure`,
+            { text, timecode },
+            signal ? { signal } : undefined
+        ),
     blacklistAndRetry: (project, episode, data) => axios.post(`${API_URL}/projects/${encodeURIComponent(project)}/episodes/${encodeURIComponent(episode)}/blacklist-retry`, data, LONG_CALL),
 
     // Embedded ASS Subtitle Lookup & Extraction
@@ -487,7 +503,7 @@ export const api = {
     cancelAllAgentTasks: (status = 'pending') => axios.post(`${API_URL}/api/agent/tasks/cancel-all`, null, { params: { status } }),
     clearAgentTasks: (status = 'finished') => axios.post(`${API_URL}/api/agent/tasks/clear`, null, { params: { status } }),
     // Direct agent runner (translates the queue through an agent CLI)
-    getAgentRunner: (since = 0, quota = false, signal = undefined) => axios.get(`${API_URL}/api/agent/runner`, { params: { since, quota }, signal }),
+    getAgentRunner: (since = 0, quota = false, signal = undefined, etag = null) => conditionalGet(`${API_URL}/api/agent/runner`, { params: { since, quota }, signal, etag }),
     startAgentRunner: (config = {}) => axios.post(`${API_URL}/api/agent/runner/start`, config, JOB_START),
     stopAgentRunner: (now = false) => axios.post(`${API_URL}/api/agent/runner/stop`, null, { params: { now } }),
     resumeAgentRunnerNow: () => axios.post(`${API_URL}/api/agent/runner/resume-now`),

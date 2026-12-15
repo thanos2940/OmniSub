@@ -185,13 +185,13 @@ MIGRATIONS: List[Tuple[str, Callable[[Dict], Optional[str]]]] = [
 
 def apply_config_migrations() -> List[str]:
     """Run the migrations this config has not had yet; returns the descriptions of what changed."""
-    with config_store._config_lock:
-        cfg = config_store._load_raw_config()
+    changes: List[str] = []
+
+    def _migrate(cfg: Dict) -> bool:
         applied = list(cfg.get(APPLIED_KEY) or [])
         pending = [(mid, fn) for mid, fn in MIGRATIONS if mid not in applied]
         if not pending:
-            return []
-        changes: List[str] = []
+            return False
         for mid, fn in pending:
             try:
                 note = fn(cfg)
@@ -204,11 +204,11 @@ def apply_config_migrations() -> List[str]:
             if note:
                 changes.append(f"{mid}: {note}")
         if len(applied) == len(cfg.get(APPLIED_KEY) or []):
-            return []  # only migrations that wait for later: nothing to write
+            return False  # only migrations that wait for later: nothing to write
         cfg[APPLIED_KEY] = applied
-        config_store._atomic_write_json(config_store._get_config_file(), cfg)
-        config_store.GLOBAL_CONFIG.clear()
-        config_store.GLOBAL_CONFIG.update(cfg)
+        return True
+
+    config_store.update_global_config(_migrate)
     for change in changes:
         logger.info(f"Config migration {change}")
     return changes

@@ -11,12 +11,28 @@ vi.mock('axios', () => {
 });
 
 import axios from 'axios';
-import { api } from '../api';
+import { api, conditionalGet } from '../api';
 
 describe('api', () => {
     beforeEach(() => {
+        axios.get.mockClear();
         axios.post.mockClear();
         axios.put.mockClear();
+    });
+
+    it('getProject and getEpisode forward optional AbortSignal to axios.get', async () => {
+        const controller = new AbortController();
+        await api.getProject('Show', controller.signal);
+        expect(axios.get.mock.calls[0][0]).toMatch(/\/projects\/Show$/);
+        expect(axios.get.mock.calls[0][1]).toEqual({ signal: controller.signal });
+
+        await api.getEpisode('Show', 'S01E01', 'W/"e1"', controller.signal);
+        expect(axios.get.mock.calls[1][0]).toMatch(/\/projects\/Show\/episodes\/S01E01$/);
+        expect(axios.get.mock.calls[1][1]).toMatchObject({
+            headers: { 'If-None-Match': 'W/"e1"' },
+            signal: controller.signal,
+        });
+        expect(axios.get.mock.calls[1][1].validateStatus(304)).toBe(true);
     });
 
     it('updateGlossary sends suppressed_terms, the key the backend stores', async () => {
@@ -81,5 +97,99 @@ describe('api', () => {
             regenerate_api_key: true,
             current_password: 'old-secret',
         });
+    });
+
+    it('getQueue omits active_only by default and sends active_only: true when enabled', async () => {
+        const controller = new AbortController();
+        await api.getQueue(false, 'ShowA', controller.signal);
+        expect(axios.get.mock.calls[0][0]).toMatch(/\/api\/queue$/);
+        expect(axios.get.mock.calls[0][1].params).toEqual({ reconcile: false, project: 'ShowA' });
+        expect(axios.get.mock.calls[0][1].signal).toBe(controller.signal);
+        expect(axios.get.mock.calls[0][1].params).not.toHaveProperty('active_only');
+
+        await api.getQueue(false, 'ShowA', controller.signal, null, true);
+        expect(axios.get.mock.calls[1][1].params).toEqual({ reconcile: false, project: 'ShowA', active_only: true });
+        expect(axios.get.mock.calls[1][1].signal).toBe(controller.signal);
+    });
+
+    it('conditionalGet attaches If-None-Match when etag is provided and allows status 304', async () => {
+        const controller = new AbortController();
+        await conditionalGet('/api/test', { etag: 'W/"abc"', signal: controller.signal, params: { a: 1 } });
+        const [url, config] = axios.get.mock.calls[0];
+        expect(url).toBe('/api/test');
+        expect(config.headers).toEqual({ 'If-None-Match': 'W/"abc"' });
+        expect(config.signal).toBe(controller.signal);
+        expect(config.params).toEqual({ a: 1 });
+        expect(config.validateStatus(200)).toBe(true);
+        expect(config.validateStatus(304)).toBe(true);
+        expect(config.validateStatus(404)).toBe(false);
+        expect(config.validateStatus(500)).toBe(false);
+    });
+
+    it('conditionalGet omits If-None-Match when etag is null', async () => {
+        await conditionalGet('/api/test', { etag: null });
+        const [, config] = axios.get.mock.calls[0];
+        expect(config.headers).toEqual({});
+        expect(config.validateStatus(304)).toBe(true);
+    });
+
+    it('getActivity forwards optional etag and allows status 304', async () => {
+        const controller = new AbortController();
+        await api.getActivity(controller.signal);
+        expect(axios.get.mock.calls[0][0]).toMatch(/\/api\/activity$/);
+        expect(axios.get.mock.calls[0][1].headers).toEqual({});
+        expect(axios.get.mock.calls[0][1].signal).toBe(controller.signal);
+        expect(axios.get.mock.calls[0][1].validateStatus(304)).toBe(true);
+
+        await api.getActivity(controller.signal, 'W/"act-1"');
+        expect(axios.get.mock.calls[1][1].headers).toEqual({ 'If-None-Match': 'W/"act-1"' });
+    });
+
+    it('getGlobalReviewCount forwards optional etag and allows status 304', async () => {
+        const controller = new AbortController();
+        await api.getGlobalReviewCount(controller.signal);
+        expect(axios.get.mock.calls[0][0]).toMatch(/\/projects\/review-queue\/count$/);
+        expect(axios.get.mock.calls[0][1].headers).toEqual({});
+        expect(axios.get.mock.calls[0][1].validateStatus(304)).toBe(true);
+
+        await api.getGlobalReviewCount(controller.signal, 'W/"count-3"');
+        expect(axios.get.mock.calls[1][1].headers).toEqual({ 'If-None-Match': 'W/"count-3"' });
+    });
+
+    it('getQueue forwards optional etag while keeping existing signature', async () => {
+        const controller = new AbortController();
+        await api.getQueue(true, 'Show', controller.signal, 'W/"q-1"');
+        const [url, config] = axios.get.mock.calls[0];
+        expect(url).toMatch(/\/api\/queue$/);
+        expect(config.params).toEqual({ reconcile: true, project: 'Show' });
+        expect(config.signal).toBe(controller.signal);
+        expect(config.headers).toEqual({ 'If-None-Match': 'W/"q-1"' });
+        expect(config.validateStatus(304)).toBe(true);
+    });
+
+    it('getAgentRunner forwards optional etag while keeping existing signature', async () => {
+        const controller = new AbortController();
+        await api.getAgentRunner(12, true, controller.signal, 'W/"r-1"');
+        const [url, config] = axios.get.mock.calls[0];
+        expect(url).toMatch(/\/api\/agent\/runner$/);
+        expect(config.params).toEqual({ since: 12, quota: true });
+        expect(config.signal).toBe(controller.signal);
+        expect(config.headers).toEqual({ 'If-None-Match': 'W/"r-1"' });
+        expect(config.validateStatus(304)).toBe(true);
+    });
+
+    it('measureConformance omits config when no signal is given and forwards { signal } when provided', async () => {
+        await api.measureConformance('Show', 'Hello world', '00:00:01,000 --> 00:00:03,000');
+        const [url1, body1, config1] = axios.post.mock.calls[0];
+        expect(url1).toMatch(/\/projects\/Show\/conformance\/measure$/);
+        expect(body1).toEqual({ text: 'Hello world', timecode: '00:00:01,000 --> 00:00:03,000' });
+        expect(config1).toBeUndefined();
+
+        const controller = new AbortController();
+        await api.measureConformance('Show', 'Hello world', '00:00:01,000 --> 00:00:03,000', controller.signal);
+        const [url2, body2, config2] = axios.post.mock.calls[1];
+        expect(url2).toMatch(/\/projects\/Show\/conformance\/measure$/);
+        expect(body2).toEqual({ text: 'Hello world', timecode: '00:00:01,000 --> 00:00:03,000' });
+        expect(config2).toEqual({ signal: controller.signal });
     });
 });

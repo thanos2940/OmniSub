@@ -122,7 +122,7 @@ const ModelCombobox = ({ value, onChange, label, placeholder = "Select or type m
                 <button
                     type="button"
                     onClick={() => setIsOpen(!isOpen)}
-                    className="absolute right-2 top-1/2 -translate-y-1/2 p-1 text-gray-400 hover:text-gray-600 dark:hover:text-gray-200"
+                    className="absolute right-2 top-1/2 -translate-y-1/2 p-1 text-icon-muted hover:text-gray-600 dark:hover:text-gray-200"
                 >
                     <ChevronDown size={16} className={`transition-transform ${isOpen ? 'rotate-180' : ''}`} />
                 </button>
@@ -130,7 +130,7 @@ const ModelCombobox = ({ value, onChange, label, placeholder = "Select or type m
 
             {isOpen && (
                 <div className="absolute z-50 mt-1 w-full max-h-72 overflow-auto rounded-lg border border-gray-200 bg-white shadow-lg dark:border-gray-700 dark:bg-gray-850">
-                    <div className="px-4 py-1.5 text-xs font-semibold text-gray-500 uppercase tracking-wider bg-gray-50 dark:bg-gray-700/50 sticky top-0 flex items-center gap-1.5">
+                    <div className="px-4 py-1.5 text-xs font-semibold text-muted uppercase tracking-wider bg-gray-50 dark:bg-gray-700/50 sticky top-0 flex items-center gap-1.5">
                         <Sparkles size={12} className="text-indigo-500" />
                         Google Gemini Models
                     </div>
@@ -150,7 +150,7 @@ const ModelCombobox = ({ value, onChange, label, placeholder = "Select or type m
                             </button>
                         ))
                     ) : (
-                        <div className="px-4 py-2.5 text-xs text-gray-400">
+                        <div className="px-4 py-2.5 text-xs text-muted">
                             No matching models
                         </div>
                     )}

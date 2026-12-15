@@ -23,7 +23,15 @@ export default {
                 },
                 rose: {
                     450: '#F43F5E',
-                }
+                },
+                muted: 'rgb(var(--text-muted) / <alpha-value>)',
+                subtle: 'rgb(var(--text-subtle) / <alpha-value>)',
+                'icon-muted': 'rgb(var(--icon-muted) / <alpha-value>)',
+                'badge-danger': 'rgb(var(--badge-danger-bg) / <alpha-value>)',
+                'badge-warning': 'rgb(var(--badge-warning-bg) / <alpha-value>)',
+                'badge-selected': 'rgb(var(--badge-selected-bg) / <alpha-value>)',
+                'status-pass': 'rgb(var(--status-pass) / <alpha-value>)',
+                'status-fail': 'rgb(var(--status-fail) / <alpha-value>)',
             }
         },
     },

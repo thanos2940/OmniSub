@@ -54,7 +54,7 @@ export default function LiveWorkList({
                                 <Row
                                     key={r.id}
                                     icon={r.orphaned ? AlertTriangle : Loader2}
-                                    iconClass={r.orphaned ? 'text-amber-500' : 'animate-spin text-indigo-500'}
+                                    iconClass={r.orphaned ? 'text-amber-500' : 'motion-safe:animate-spin text-indigo-500'}
                                     title={title}
                                     subtitle={subtitle}
                                     link={r.link}
@@ -84,7 +84,7 @@ export default function LiveWorkList({
                             <Row
                                 key={job.id}
                                 icon={Loader2}
-                                iconClass="animate-spin text-indigo-500"
+                                iconClass="motion-safe:animate-spin text-indigo-500"
                                 title={jobTitle(job)}
                                 subtitle={job.message}
                                 link={job.metadata?.link}
@@ -113,7 +113,7 @@ export default function LiveWorkList({
                                 <Row
                                     key={job.id}
                                     icon={ok ? CheckCircle2 : XCircle}
-                                    iconClass={ok ? 'text-emerald-500' : job.status === 'failed' ? 'text-rose-500' : 'text-gray-400'}
+                                    iconClass={ok ? 'text-emerald-500' : job.status === 'failed' ? 'text-rose-500' : 'text-icon-muted'}
                                     title={jobTitle(job)}
                                     subtitle={job.message || (ok ? 'Done' : job.status === 'failed' ? 'Failed' : 'Cancelled')}
                                     link={job.metadata?.link}

@@ -18,11 +18,12 @@ import re
 import shutil
 import socket
 import sqlite3
+import stat
 import tempfile
 import time
 import zipfile
 from datetime import datetime, timezone
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 from utils import paths
@@ -45,6 +46,58 @@ CONFIG_FILES = (
     "agent_runner.json",     # the agent runner's engine, models, lanes and fallbacks
     "library_audit.json",
 )
+
+_ALLOWED_CONFIG_FILES = frozenset(CONFIG_FILES)
+_ALLOWED_DB_RELS = frozenset(PurePosixPath(name.replace("\\", "/")).as_posix() for name in KNOWN_DB_NAMES)
+_ALLOWED_SUBTREE_PREFIXES = ("projects", "translation_memory")
+_DISALLOWED_LEAF_SUFFIXES = ("-wal", "-shm", "-journal", ".pre_import.bak")
+_DRIVE_PREFIX_RE = re.compile(r"^[a-zA-Z]:")
+
+
+def _validate_bundle_member(member: str) -> str:
+    """Normalize and validate a manifest member path against the canonical backup allowlist.
+
+    Allowed targets:
+      - Exact matches in ``CONFIG_FILES``
+      - ``databases/<rel>`` where ``<rel>`` is in ``KNOWN_DB_NAMES``
+      - Relative files under ``projects/`` or ``translation_memory/``
+    """
+    if not isinstance(member, str) or not member:
+        raise ValueError("Migration bundle contains an empty or non-string member path")
+    if "\x00" in member or "\\" in member:
+        raise ValueError(f"Invalid path separator or character in bundle entry: {member!r}")
+    if member.startswith("/") or member.endswith("/") or _DRIVE_PREFIX_RE.match(member):
+        raise ValueError(f"Absolute or drive-qualified path not allowed in bundle entry: {member!r}")
+
+    parts = member.split("/")
+    if any(part in ("", ".", "..") for part in parts):
+        raise ValueError(f"Invalid path segment in bundle entry: {member!r}")
+
+    normalized = PurePosixPath(*parts).as_posix()
+    if parts[-1].lower().endswith(_DISALLOWED_LEAF_SUFFIXES):
+        raise ValueError(f"Disallowed sidecar or backup filename in bundle entry: {member!r}")
+
+    if normalized in _ALLOWED_CONFIG_FILES:
+        return normalized
+
+    if parts[0] == "databases":
+        db_rel = PurePosixPath(*parts[1:]).as_posix() if len(parts) > 1 else ""
+        if db_rel in _ALLOWED_DB_RELS:
+            return normalized
+        raise ValueError(f"Unknown database path in migration bundle: {member!r}")
+
+    if parts[0] in _ALLOWED_SUBTREE_PREFIXES and len(parts) >= 2:
+        return normalized
+
+    raise ValueError(f"Path outside backup allowlist in migration bundle: {member!r}")
+
+
+def _validate_zip_entry_info(info: zipfile.ZipInfo, member: str) -> None:
+    """Reject directory and symlink entries inside migration bundles."""
+    if info.is_dir():
+        raise ValueError(f"Directory entry is not allowed in migration bundle: {member!r}")
+    if stat.S_ISLNK(info.external_attr >> 16):
+        raise ValueError(f"Symlink entry is not allowed in migration bundle: {member!r}")
 
 # Import limits. Bundles are legitimately multi-GB, so the upload itself is not capped; what is
 # capped is what a hostile archive could make us read into memory or write to disk.
@@ -392,12 +445,24 @@ def inspect_migration_bundle(zip_path: Path) -> dict:
         except Exception as e:
             raise ValueError(f"Could not parse manifest.json: {e}")
 
-        files_meta = manifest.get("files", {})
-        for zip_rel, expected in files_meta.items():
-            if zip_rel not in zf.namelist():
-                raise ValueError(f"Bundle is missing file recorded in manifest: {zip_rel}")
+        if not isinstance(manifest, dict):
+            raise ValueError("manifest.json must be a JSON object")
 
-            with zf.open(zip_rel, "r") as f:
+        files_meta = manifest.get("files", {})
+        if not isinstance(files_meta, dict):
+            raise ValueError("manifest.json 'files' must be a JSON object")
+
+        for zip_rel, expected in files_meta.items():
+            normalized_rel = _validate_bundle_member(zip_rel)
+            if not isinstance(expected, dict):
+                raise ValueError(f"Invalid manifest metadata for {zip_rel!r}")
+            try:
+                info = zf.getinfo(normalized_rel)
+            except KeyError:
+                raise ValueError(f"Bundle is missing file recorded in manifest: {zip_rel}")
+            _validate_zip_entry_info(info, normalized_rel)
+
+            with zf.open(normalized_rel, "r") as f:
                 hasher = hashlib.sha256()
                 size = 0
                 while True:
@@ -512,9 +577,10 @@ def _check_expansion(zf: zipfile.ZipFile, members: List[str], zip_path: Path, st
 def _blank_invalid_executable_paths(cfg: dict) -> None:
     """Run the executable paths through the same checks POST /api/settings applies; a value that
     fails (unrelated program, or simply not present on this server) is blanked."""
-    from routers.settings import _validate_ffmpeg_path, _validate_subtitle_edit_path
+    from routers.settings import _validate_alass_path, _validate_ffmpeg_path, _validate_subtitle_edit_path
     for key, validate in (("subtitle_edit_path", _validate_subtitle_edit_path),
-                          ("ffmpeg_path", _validate_ffmpeg_path)):
+                          ("ffmpeg_path", _validate_ffmpeg_path),
+                          ("alass_path", _validate_alass_path)):
         value = cfg.get(key)
         if not value:
             continue
@@ -581,10 +647,16 @@ def _sanitize_staged_config(staging: Path, target_dir: Path) -> None:
 def _extract_bundle(zip_path: Path, manifest: dict, staging: Path) -> List[str]:
     """Unpack the manifest's (checksum-verified) entries into staging; return the database paths."""
     staging_resolved = staging.resolve()
+    files_meta = manifest.get("files", {})
+    if not isinstance(files_meta, dict):
+        raise ValueError("manifest.json 'files' must be a JSON object")
+    members = [_validate_bundle_member(member) for member in files_meta]
     db_rels: List[str] = []
     with zipfile.ZipFile(zip_path, "r") as zf:
-        _check_expansion(zf, list(manifest.get("files", {})), Path(zip_path), staging)
-        for member in manifest.get("files", {}):
+        _check_expansion(zf, members, Path(zip_path), staging)
+        for member in members:
+            info = zf.getinfo(member)
+            _validate_zip_entry_info(info, member)
             rel = member[len("databases/"):] if member.startswith("databases/") else member
             dest = staging / rel
             try:  # Zip Slip: every entry must land inside the staging folder
@@ -613,6 +685,42 @@ def _replace_file(src: Path, dest: Path, attempts: int = 5) -> None:
 
 def _install_staged(staging: Path, target_dir: Path, db_rels: List[str]) -> None:
     """Move the staged bundle into target_dir (databases through SQLite, after a snapshot)."""
+    target_resolved = target_dir.resolve()
+    normalized_db_rels: List[str] = []
+    for rel in db_rels:
+        if not isinstance(rel, str) or "\\" in rel or rel.startswith("/") or _DRIVE_PREFIX_RE.match(rel):
+            raise ValueError(f"Disallowed database path in staged bundle: {rel!r}")
+        rel_posix = PurePosixPath(rel).as_posix()
+        if rel_posix not in _ALLOWED_DB_RELS:
+            raise ValueError(f"Disallowed database path in staged bundle: {rel!r}")
+        dest = (target_dir / rel_posix).resolve()
+        try:
+            dest.relative_to(target_resolved)
+        except ValueError:
+            raise ValueError(f"Database path escapes target directory: {rel!r}")
+        normalized_db_rels.append(rel_posix)
+
+    db_set = {Path(r) for r in normalized_db_rels}
+    staged_files: List[Tuple[Path, Path]] = []
+    for src in sorted(staging.rglob("*")):
+        if src.is_symlink():
+            raise ValueError(
+                f"Symlink is not allowed in staged bundle: {src.relative_to(staging).as_posix()!r}"
+            )
+        if not src.is_file():
+            continue
+        rel = src.relative_to(staging)
+        if rel in db_set or src.name.endswith(("-wal", "-shm", "-journal")):
+            continue
+        rel_posix = rel.as_posix()
+        _validate_bundle_member(rel_posix)
+        dest = target_dir / rel
+        try:
+            dest.resolve().relative_to(target_resolved)
+        except ValueError:
+            raise ValueError(f"Staged file path escapes target directory: {rel_posix!r}")
+        staged_files.append((src, dest))
+
     # Translation memory is one LanceDB dataset: swap the whole folder, never merge two.
     staged_tm = staging / "translation_memory"
     live_tm = target_dir / "translation_memory"
@@ -629,21 +737,16 @@ def _install_staged(staging: Path, target_dir: Path, db_rels: List[str]) -> None
     cfg = target_dir / "config.json"
     if cfg.is_file() and (staging / "config.json").is_file():
         shutil.copy2(cfg, target_dir / "config.json.pre_import.bak")
-    for rel in db_rels:
+    for rel in normalized_db_rels:
         dest = target_dir / rel
         if dest.is_file():
             _backup_sqlite_db(dest, dest.with_name(dest.name + ".pre_import.bak"))
-    for rel in db_rels:
+    for rel in normalized_db_rels:
         dest = target_dir / rel
         dest.parent.mkdir(parents=True, exist_ok=True)
         _sqlite_copy(sqlite3.connect(str(staging / rel), timeout=30.0), dest)
 
-    db_set = {Path(r) for r in db_rels}
-    for src in sorted(p for p in staging.rglob("*") if p.is_file()):
-        rel = src.relative_to(staging)
-        if rel in db_set or src.name.endswith(("-wal", "-shm", "-journal")):
-            continue
-        dest = target_dir / rel
+    for src, dest in staged_files:
         dest.parent.mkdir(parents=True, exist_ok=True)
         _replace_file(src, dest)
 

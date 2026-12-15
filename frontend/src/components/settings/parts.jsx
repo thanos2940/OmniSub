@@ -63,7 +63,7 @@ export function SecretInput({ value, onChange, isSet, placeholder, id, mono = tr
                 type="button"
                 onClick={() => setShown(s => !s)}
                 aria-label={shown ? 'Hide' : 'Show'}
-                className="absolute right-2 top-1/2 -translate-y-1/2 rounded p-1 text-gray-400 hover:text-gray-600 dark:hover:text-gray-200"
+                className="absolute right-2 top-1/2 -translate-y-1/2 rounded p-1 text-icon-muted hover:text-gray-900 dark:hover:text-white"
             >
                 {shown ? <EyeOff size={16} /> : <Eye size={16} />}
             </button>
@@ -134,7 +134,7 @@ export function Disclosure({ title, subtitle, children, defaultOpen = false }) {
                     <span className="block text-sm font-semibold text-gray-900 dark:text-white">{title}</span>
                     {subtitle && <span className="mt-0.5 block text-xs text-gray-500 dark:text-gray-400">{subtitle}</span>}
                 </span>
-                <ChevronDown size={18} className={cx('shrink-0 text-gray-400 transition-transform', open && 'rotate-180')} />
+                <ChevronDown size={18} className={cx('shrink-0 text-icon-muted transition-transform', open && 'rotate-180')} aria-hidden="true" />
             </button>
             {open && (
                 <div id={panelId} className="space-y-5 border-t border-gray-100 p-4 dark:border-gray-750 sm:p-5">
@@ -162,7 +162,7 @@ export function Slider({ label, hint, value, min, max, step, onChange, format = 
                         </button>
                     )}
                     <span className={cx('rounded px-2 py-0.5 text-xs', unset
-                        ? 'bg-gray-100 text-gray-500 dark:bg-gray-800 dark:text-gray-400'
+                        ? 'bg-gray-100 text-muted dark:bg-gray-800'
                         : 'bg-gray-100 font-mono text-gray-700 dark:bg-gray-800 dark:text-gray-300')}>
                         {unset ? unsetLabel : format(value)}
                     </span>
@@ -176,7 +176,7 @@ export function Slider({ label, hint, value, min, max, step, onChange, format = 
                 step={step}
                 value={unset ? (unsetAt ?? min) : value}
                 onChange={(e) => onChange(Number(e.target.value))}
-                className={cx('h-2 w-full cursor-pointer appearance-none rounded-lg bg-gray-200 dark:bg-gray-700', unset ? 'accent-gray-400 opacity-70' : 'accent-indigo-600')}
+                className={cx('h-2 w-full cursor-pointer appearance-none rounded-lg bg-gray-200 dark:bg-gray-700', unset ? 'accent-gray-600 dark:accent-gray-300' : 'accent-indigo-600')}
             />
             {hint && <p className="text-xs text-gray-500 dark:text-gray-400">{hint}</p>}
         </div>

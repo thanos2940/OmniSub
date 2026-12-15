@@ -101,7 +101,7 @@ const ItemsTable = ({ state, onStateChange, toast, onChanged, refreshKey }) => {
                         {STATE_ORDER.map(s => <option key={s} value={s}>{STATE_LABEL[s]}</option>)}
                     </select>
                     <div className="relative">
-                        <Search size={14} className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-gray-400" />
+                        <Search size={14} className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-icon-muted" aria-hidden="true" />
                         <input
                             type="search" value={query} onChange={(e) => setQuery(e.target.value)} placeholder="Search title or file" aria-label="Search items"
                             className={`${INPUT} w-44 pl-8`}
@@ -132,7 +132,7 @@ const ItemsTable = ({ state, onStateChange, toast, onChanged, refreshKey }) => {
                                 onClick={() => setOpenId(it.id)}
                                 className="flex cursor-pointer flex-wrap items-center gap-x-4 gap-y-2 px-4 py-3 hover:bg-gray-50 dark:hover:bg-gray-800/50 sm:px-5"
                             >
-                                <Kind size={16} className="shrink-0 text-gray-400" aria-hidden="true" />
+                                <Kind size={16} className="shrink-0 text-icon-muted" aria-hidden="true" />
                                 <div className="min-w-0 flex-1 basis-56">
                                     <div className="truncate text-sm font-semibold text-gray-900 dark:text-white" title={it.media_path}>{itemTitle(it)}</div>
                                     <div className="truncate text-xs text-gray-500 dark:text-gray-400">{baseName(it.media_path)}</div>
@@ -145,7 +145,7 @@ const ItemsTable = ({ state, onStateChange, toast, onChanged, refreshKey }) => {
                                         </div>
                                     )}
                                     {it.state === 'failed' && it.attempts > 0 && (
-                                        <div className="mt-1 text-xs text-gray-500">after {it.attempts} attempt{it.attempts === 1 ? '' : 's'}</div>
+                                        <div className="mt-1 text-xs text-muted">after {it.attempts} attempt{it.attempts === 1 ? '' : 's'}</div>
                                     )}
                                 </div>
                                 <div className="min-w-0 flex-1 basis-56 text-xs text-gray-500 dark:text-gray-400">

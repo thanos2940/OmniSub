@@ -67,6 +67,34 @@ def _validate_ffmpeg_path(path: str) -> None:
         )
 
 
+def _validate_alass_path(path: str) -> None:
+    """Same arbitrary-executable guard as subtitle_edit_path and ffmpeg_path:
+    this value is passed to subprocess.run() during pre-translation audio sync
+    (services/subtitle_timing.py). Empty means fall back to env/PATH.
+    """
+    if not path:
+        return
+    p = Path(path)
+    if not p.is_absolute():
+        raise HTTPException(status_code=422, detail="alass_path must be an absolute path.")
+    if not p.is_file():
+        raise HTTPException(status_code=422, detail=f"alass_path does not exist: {path}")
+    if not p.stem.lower().startswith("alass"):
+        raise HTTPException(
+            status_code=422,
+            detail="alass_path must point to an alass executable.",
+        )
+    try:
+        resolved = p.resolve()
+    except OSError:
+        raise HTTPException(status_code=422, detail=f"alass_path could not be resolved: {path}")
+    if not resolved.is_file() or not resolved.stem.lower().startswith("alass"):
+        raise HTTPException(
+            status_code=422,
+            detail="alass_path must point to an alass executable.",
+        )
+
+
 def obfuscate_api_key(api_key: str) -> str:
     """Base64-obfuscate the API key."""
     return base64.b64encode(api_key.encode('utf-8')).decode('utf-8')
@@ -156,16 +184,12 @@ async def delete_api_key():
         del os.environ["GOOGLE_API_KEY"]
     try:
         from utils.storage_modules import config_store
-        from utils.storage_modules.atomic_io import write_json_atomic
 
-        with config_store._config_lock:
-            current = config_store._load_raw_config()
-            if "api_key_obfuscated" in current:
-                del current["api_key_obfuscated"]
-            config_store.GLOBAL_CONFIG.clear()
-            config_store.GLOBAL_CONFIG.update(current)
-            cfg_file = config_store._get_config_file()
-            write_json_atomic(cfg_file, config_store.GLOBAL_CONFIG)
+        def _remove_api_key(current: Dict[str, Any]) -> bool:
+            current.pop("api_key_obfuscated", None)
+            return True
+
+        config_store.update_global_config(_remove_api_key)
     except Exception as e:
         logger.error(f"Failed to clear API key from config: {e}")
     return {"status": "success"}
@@ -329,6 +353,8 @@ async def update_settings(settings: SettingsRequest):
         _validate_subtitle_edit_path(payload["subtitle_edit_path"])
     if "ffmpeg_path" in payload:
         _validate_ffmpeg_path(payload["ffmpeg_path"])
+    if "alass_path" in payload:
+        _validate_alass_path(payload["alass_path"])
     if payload.get("autopilot_enabled"):
         # Switching the autopilot on starts its clock: only files imported after this are "new".
         known = payload["autopilot_enabled_at"] if "autopilot_enabled_at" in payload             else storage.load_global_config().get("autopilot_enabled_at")

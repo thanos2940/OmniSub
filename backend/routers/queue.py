@@ -1,9 +1,10 @@
 import asyncio
 
-from fastapi import APIRouter, BackgroundTasks
+from fastapi import APIRouter, BackgroundTasks, Request
 from pydantic import BaseModel
 from typing import List, Optional
 
+from utils.http_etag import conditional_json_response
 from utils.translation_queue import TranslationQueue
 from utils.rate_limiter import per_model_rate_limiter
 
@@ -22,9 +23,16 @@ _last_queue_reconcile_at = 0.0
 
 @router.get("/api/queue")
 @router.get("/queue")
-async def get_queue_status(reconcile: bool = False, project: Optional[str] = None):
+async def get_queue_status(
+    reconcile: bool = False,
+    project: Optional[str] = None,
+    active_only: bool = False,
+    request: Request = None,
+):
     """Queue items (100 at most) and summary. ``project`` narrows items and extractions to that project
-    (case-insensitive) with a much higher cap, so a page about one show sees all its queued work."""
+    (case-insensitive) with a much higher cap, so a page about one show sees all its queued work.
+    ``active_only`` restricts to active statuses (running/pending/queued) and skips completed metadata
+    disk reads and global summaries."""
     global _last_queue_reconcile_at
     import time
     from services.agent_task_service import agent_task_service
@@ -39,23 +47,22 @@ async def get_queue_status(reconcile: bool = False, project: Optional[str] = Non
             pass
     # SQLite and an episode metadata file per finished item: off the event loop, which the WebSocket, every
     # other request and the worker share.
-    return await asyncio.to_thread(_queue_status, project)
+    body = await asyncio.to_thread(_queue_status, project, active_only)
+    return conditional_json_response(request, body)
 
 
-def _queue_status(project: Optional[str]):
+def _queue_status(project: Optional[str], active_only: bool = False):
     from services.agent_task_service import agent_task_service
     queue = TranslationQueue()
     from utils import storage
-    from utils.concurrency_controller import concurrency_manager
     from utils.jobs_manager import jobs
-    global_config = storage.load_global_config()
 
     # One project's rows sort active work first, so a wide cap still leaves nothing queued out.
     limit = 1000 if project else 100
-    items = queue.get_all(limit=limit, include_all_kinds=True, project=project)
+    items = queue.get_all(limit=limit, include_all_kinds=True, project=project, active_only=active_only)
     # Embedded-subtitle extractions run on their own lane and are listed
     # separately so the translation queue keeps its existing shape.
-    extractions = queue.get_extractions(limit=limit if project else 50, project=project)
+    extractions = queue.get_extractions(limit=limit if project else 50, project=project, active_only=active_only)
     # Agent-routed items: tag them, and give claimed ones the agent's live progress
     # (measured from its work file, since no in-process job tracks an external agent).
     try:
@@ -108,11 +115,20 @@ def _queue_status(project: Optional[str]):
                 it["cues_translated"] = job.cues_translated
                 it["cues_total"] = job.cues_total
                 it["eta_seconds"] = job.eta_seconds
-        elif it.get("status") == "completed":
+        elif not active_only and it.get("status") == "completed":
             ep_meta = storage.load_episode_metadata(it.get("project_name"), it.get("episode_name")) or {}
             it["auto_repaired_count"] = ep_meta.get("auto_repaired_count", 0)
             if not it.get("review_count"):
                 it["review_count"] = ep_meta.get("needs_review_count", 0)
+
+    if active_only:
+        return {
+            "items": items,
+            "extractions": extractions,
+        }
+
+    from utils.concurrency_controller import concurrency_manager
+    global_config = storage.load_global_config()
 
     by_project = {}
     try:

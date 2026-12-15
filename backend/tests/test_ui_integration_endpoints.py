@@ -50,6 +50,79 @@ def test_project_filter_applies_to_extractions(queue, client):
     assert len(client.get("/api/queue").json()["extractions"]) == 2
 
 
+def test_active_only_filters_rows_skips_metadata_and_omits_global_summaries(queue, client, monkeypatch):
+    from types import SimpleNamespace
+    from utils.jobs_manager import jobs
+
+    running_id = queue.enqueue("ShowA", "S01E01", priority=1)
+    pending_id = queue.enqueue("ShowA", "S01E02", priority=2)
+    queued_id = queue.enqueue("ShowA", "S01E03", priority=2)
+    done1_id = queue.enqueue("ShowA", "S01E04", priority=2)
+    done2_id = queue.enqueue("ShowA", "S01E05", priority=2)
+    failed_id = queue.enqueue("ShowA", "S01E06", priority=2)
+    cancelled_id = queue.enqueue("ShowA", "S01E07", priority=2)
+    ext_running_id = queue.enqueue("ShowA", "S01E08", priority=1, kind="extraction")
+    ext_done_id = queue.enqueue("ShowA", "S01E09", priority=1, kind="extraction")
+    other_id = queue.enqueue("ShowB", "S01E01", priority=1)
+
+    with queue._conn() as conn:
+        conn.execute("UPDATE translation_queue SET status = 'running' WHERE id IN (?, ?)", (running_id, ext_running_id))
+        conn.execute("UPDATE translation_queue SET status = 'queued' WHERE id = ?", (queued_id,))
+        conn.execute("UPDATE translation_queue SET status = 'completed' WHERE id IN (?, ?, ?)", (done1_id, done2_id, ext_done_id))
+        conn.execute("UPDATE translation_queue SET status = 'failed' WHERE id = ?", (failed_id,))
+        conn.execute("UPDATE translation_queue SET status = 'cancelled' WHERE id = ?", (cancelled_id,))
+        conn.execute("UPDATE translation_queue SET status = 'running' WHERE id = ?", (other_id,))
+
+    # Seed an in-memory job to verify running progress enrichment still works in active_only mode.
+    bg_job_id = f"bg_{running_id}"
+    monkeypatch.setitem(
+        jobs,
+        bg_job_id,
+        SimpleNamespace(
+            progress=42.5,
+            scene_status={"0": "completed", "1": "running"},
+            cues_translated=85,
+            cues_total=200,
+            eta_seconds=30,
+        ),
+    )
+
+    meta_calls = []
+    monkeypatch.setattr(
+        storage,
+        "load_episode_metadata",
+        lambda project, ep: meta_calls.append((project, ep)) or {"auto_repaired_count": 1, "needs_review_count": 2},
+    )
+
+    active = client.get("/api/queue", params={"project": "showa", "active_only": "true"}).json()
+    assert meta_calls == []
+    assert set(active.keys()) == {"items", "extractions"}
+    for omitted in ("summary", "by_project", "rate_limits", "concurrency", "paused", "translation_engine", "second_engine"):
+        assert omitted not in active
+
+    assert {it["id"] for it in active["items"]} == {running_id, pending_id, queued_id, ext_running_id}
+    assert all(it["status"] in ("running", "pending", "queued") for it in active["items"])
+    assert [it["id"] for it in active["extractions"]] == [ext_running_id]
+
+    running_item = next(it for it in active["items"] if it["id"] == running_id)
+    assert running_item["progress"] == 42.5
+    assert running_item["scenes_done"] == 1
+    assert running_item["scenes_total"] == 2
+    assert running_item["cues_translated"] == 85
+    assert running_item["cues_total"] == 200
+    assert running_item["eta_seconds"] == 30
+
+    # Default (active_only omitted) preserves full history, completed metadata reads, and global summaries.
+    full = client.get("/api/queue", params={"project": "showa"}).json()
+    assert len(meta_calls) == 3  # done1_id, done2_id, ext_done_id
+    assert {it["id"] for it in full["items"]} == {
+        running_id, pending_id, queued_id, done1_id, done2_id, failed_id, cancelled_id, ext_running_id, ext_done_id
+    }
+    assert {it["id"] for it in full["extractions"]} == {ext_running_id, ext_done_id}
+    for key in ("summary", "by_project", "rate_limits", "concurrency", "paused", "translation_engine", "second_engine"):
+        assert key in full
+
+
 def test_webhook_urls_carry_the_stored_token(client):
     cfg = storage.load_global_config()
     cfg["webhook_secret"] = "s3cret/+token"

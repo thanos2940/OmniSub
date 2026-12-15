@@ -53,7 +53,7 @@ function LibraryRow({
                 className="h-4 w-4 shrink-0 rounded border-gray-300 text-indigo-600 focus:ring-indigo-500 dark:border-gray-600"
                 aria-label={`Select ${title}`}
             />
-            <Icon size={20} className="shrink-0 text-gray-400" aria-hidden="true" />
+            <Icon size={20} className="shrink-0 text-icon-muted" aria-hidden="true" />
 
             <div className="min-w-0 flex-1 basis-48">
                 <Link to={`/project/${encodeURIComponent(item.name)}`} title={item.arr_last_sync ? `Last synced ${new Date(item.arr_last_sync).toLocaleString()}` : undefined}
@@ -76,7 +76,7 @@ function LibraryRow({
 
             <div className="flex shrink-0 items-center gap-2">
                 {status && (
-                    <StatusChip tone={status.tone} icon={status.icon} className={status.spin ? '[&>svg]:animate-spin' : ''}>{status.label}</StatusChip>
+                    <StatusChip tone={status.tone} icon={status.icon} spinning={!!status.spin}>{status.label}</StatusChip>
                 )}
                 {!parent && <label className="sr-only" htmlFor={`prio-${item.name}`}>Priority of {title}</label>}
                 {!parent && <select

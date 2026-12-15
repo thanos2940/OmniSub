@@ -537,3 +537,19 @@ def test_on_demand_live_state_calls_ahead_once_and_derives_queue_position(temp_d
     live_none = on_demand._live_state(q, "Show", {"episode_name": "S01E02", "initial_state": "queued"}, "")
     assert live_none["ahead"] is None
     assert live_none["queue_position"] is None
+
+
+def test_on_demand_ahead_breaks_equal_timestamps_by_insertion_order(temp_db):
+    """On coarse clocks (Windows) two enqueues can share created_at: claim order and the reported position must
+    still agree, both falling back to insertion order."""
+    q = TranslationQueue(temp_db)
+    q.enqueue("Show", "S01E01", PRIORITY_MANUAL)
+    q.enqueue("Show", "S01E02", PRIORITY_MANUAL)
+    with q._conn() as conn:
+        conn.execute("UPDATE translation_queue SET created_at = '2026-01-01 00:00:00'")
+        rows = {r["episode_name"]: dict(r) for r in conn.execute("SELECT * FROM translation_queue")}
+
+    assert on_demand._ahead(q, rows["S01E01"]) == 0
+    assert on_demand._ahead(q, rows["S01E02"]) == 1
+    claimed = q.claim_next()
+    assert claimed["episode_name"] == "S01E01"

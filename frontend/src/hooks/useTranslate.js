@@ -160,6 +160,17 @@ export function useTranslate({ projectName, engine, toast, addJob }) {
     return { translate, translateMissing, busy, notice, clearNotice };
 }
 
+function sameActiveMap(prev, next) {
+    if (prev.size !== next.size) return false;
+    for (const [name, entry] of next) {
+        const prevEntry = prev.get(name);
+        if (!prevEntry || prevEntry.phase !== entry.phase || prevEntry.progress !== entry.progress) {
+            return false;
+        }
+    }
+    return true;
+}
+
 // Live queue state of one project's episodes: Map(episodeName -> {phase: 'running'|'queued'|'extracting', progress}).
 // `onSettled` fires when an episode that was in the queue is no longer there (so the page can reload it).
 export function useEpisodeQueue(projectName, onSettled) {
@@ -170,7 +181,7 @@ export function useEpisodeQueue(projectName, onSettled) {
 
     const poll = useCallback(async ({ signal } = {}) => {
         if (!projectName) return '';
-        const res = await api.getQueue(false, projectName, signal);
+        const res = await api.getQueue(false, projectName, signal, null, true);
         const mine = String(projectName).toLowerCase();
         const next = new Map();
         const consider = (item, kind) => {
@@ -185,7 +196,7 @@ export function useEpisodeQueue(projectName, onSettled) {
         (res.data?.extractions || []).forEach(i => consider(i, 'extraction'));
         const gone = [...previous.current].some(name => !next.has(name));
         previous.current = new Set(next.keys());
-        setActive(next);
+        setActive(prev => (sameActiveMap(prev, next) ? prev : next));
         if (gone) settledRef.current?.();
         return JSON.stringify([...next.entries()]);
     }, [projectName]);
@@ -194,7 +205,7 @@ export function useEpisodeQueue(projectName, onSettled) {
     // something of this show is queued or running, every few seconds, so the row follows the runner's progress; a
     // runner claiming an episode (agent_task_claimed) or changing state shows at once.
     const { refresh } = usePoll(poll, {
-        intervalMs: active.size ? 4000 : 15000, hiddenIntervalMs: 60000, enabled: !!projectName,
+        intervalMs: active.size ? 4000 : 15000, enabled: !!projectName,
         refreshOn: ['queue_updated', 'job_updated', 'agent_submission', 'agent_runner_submitted', 'agent_task_claimed',
             'agent_runner', 'sync_completed'],
     });

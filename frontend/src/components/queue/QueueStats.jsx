@@ -47,7 +47,7 @@ export default function QueueStats({ summary = {}, rateLimits = {}, engine = 'ag
                                 <div key={model} className="space-y-1.5">
                                     <div className="flex justify-between gap-2 text-xs font-medium">
                                         <span className="truncate text-gray-700 dark:text-gray-300">{model}</span>
-                                        <span className={stats.daily_exhausted ? 'font-semibold text-rose-500' : 'text-gray-500'}>{stats.daily_count} / {stats.daily_limit} per day</span>
+                                        <span className={stats.daily_exhausted ? 'font-semibold text-status-fail' : 'text-muted'}>{stats.daily_count} / {stats.daily_limit} per day</span>
                                     </div>
                                     <ProgressBar value={stats.daily_count} max={stats.daily_limit} tone={stats.daily_exhausted ? 'danger' : pct > 80 ? 'warning' : 'accent'} />
                                     {stats.is_backing_off && (
@@ -56,7 +56,7 @@ export default function QueueStats({ summary = {}, rateLimits = {}, engine = 'ag
                                     {stats.daily_exhausted && (
                                         <div className="flex items-center gap-1 text-xs font-medium text-rose-500">
                                             <Pause size={11} /> Daily limit reached.
-                                            {stats.next_probe_in != null && <span className="font-normal text-gray-500">Checking again in {Math.ceil(stats.next_probe_in / 60)} min.</span>}
+                                            {stats.next_probe_in != null && <span className="font-normal text-muted">Checking again in {Math.ceil(stats.next_probe_in / 60)} min.</span>}
                                         </div>
                                     )}
                                 </div>

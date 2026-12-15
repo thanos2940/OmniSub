@@ -180,7 +180,7 @@ const ContextTab = ({ project, projectName, engine, onAiAction, onReload, toast 
                         <span className="block text-sm font-semibold text-gray-900 dark:text-white">Episode summaries</span>
                         <span className="block text-xs text-gray-500 dark:text-gray-400">Written after each episode so the next one knows what happened.</span>
                     </span>
-                    {summariesOpen ? <ChevronDown size={18} className="text-gray-400" /> : <ChevronRight size={18} className="text-gray-400" />}
+                    {summariesOpen ? <ChevronDown size={18} className="text-icon-muted" /> : <ChevronRight size={18} className="text-icon-muted" />}
                 </button>
                 {summariesOpen && (
                     <div className="border-t border-gray-100 p-4 dark:border-gray-750 sm:p-5">

@@ -9,6 +9,7 @@ import { useDialogs } from '../context/DialogContext';
 import TermHarvestModal from './TermHarvestModal';
 import { Button, ConfirmDialog, Notice, OverflowMenu, PageHeader, ProgressBar, StatusChip } from './ui';
 import { errorText, useEpisodeQueue, useTranslate, useTranslationEngine } from '../hooks/useTranslate';
+import { usePoll } from '../hooks/usePoll';
 
 const LANG_MAP = {
     "Greek": "el", "English": "en", "Spanish": "es", "French": "fr",
@@ -65,40 +66,40 @@ const EpisodeView = () => {
     const activeLangCode = getLangCode(selectedLang || primaryLang);
     const primaryLangCode = getLangCode(primaryLang);
 
-    const editorDataCacheRef = React.useRef({
+    const projectionCacheRef = React.useRef({
         activeLangCode: null,
         primaryLangCode: null,
-        byItem: new WeakMap(),
+        map: new WeakMap(),
     });
 
     const editorData = useMemo(() => {
-        const cache = editorDataCacheRef.current;
-        const sameLangs = cache.activeLangCode === activeLangCode && cache.primaryLangCode === primaryLangCode;
-        const prevByItem = sameLangs ? cache.byItem : new WeakMap();
-        const nextByItem = new WeakMap();
-
-        const projected = (data || []).map(item => {
-            if (item && typeof item === 'object' && prevByItem.has(item)) {
-                const cached = prevByItem.get(item);
-                nextByItem.set(item, cached);
+        if (
+            projectionCacheRef.current.activeLangCode !== activeLangCode ||
+            projectionCacheRef.current.primaryLangCode !== primaryLangCode
+        ) {
+            projectionCacheRef.current = {
+                activeLangCode,
+                primaryLangCode,
+                map: new WeakMap(),
+            };
+        }
+        const cache = projectionCacheRef.current.map;
+        return (data || []).map(item => {
+            const resolvedText = item.translations?.[activeLangCode] || (activeLangCode === primaryLangCode ? item.translated : '') || '';
+            if (item.translated === resolvedText) {
+                return item;
+            }
+            const cached = cache.get(item);
+            if (cached && cached.translated === resolvedText) {
                 return cached;
             }
-            const resolvedText = item.translations?.[activeLangCode] || (activeLangCode === primaryLangCode ? item.translated : '') || '';
-            const result = item.translated === resolvedText
-                ? item
-                : { ...item, translated: resolvedText };
-            if (item && typeof item === 'object') {
-                nextByItem.set(item, result);
-            }
-            return result;
+            const projected = {
+                ...item,
+                translated: resolvedText
+            };
+            cache.set(item, projected);
+            return projected;
         });
-
-        editorDataCacheRef.current = {
-            activeLangCode,
-            primaryLangCode,
-            byItem: nextByItem,
-        };
-        return projected;
     }, [data, activeLangCode, primaryLangCode]);
 
     // The latest values the stable handlers below read (they must not change identity on every render,
@@ -110,27 +111,43 @@ const EpisodeView = () => {
         const { editorData: prevEditorData, activeLangCode, primaryLangCode } = liveRef.current;
         editGenRef.current += 1;
         setData(prev => (prev || []).map((item, idx) => {
-            const updatedItem = updatedEditorData && updatedEditorData[idx];
-            if (updatedItem && (updatedItem === item || (prevEditorData && updatedItem === prevEditorData[idx]))) {
+            const updatedItem = (updatedEditorData && updatedEditorData[idx]) || {};
+            const prevEditorItem = prevEditorData && prevEditorData[idx];
+            if (updatedItem === item || (prevEditorItem != null && updatedItem === prevEditorItem)) {
                 return item;
             }
-            const sourceItem = updatedItem || {};
+
+            const nextTranslated = updatedItem.translated ?? '';
+            const currentTranslated = item.translations?.[activeLangCode] || (activeLangCode === primaryLangCode ? item.translated : '') || '';
+            const nextPreviousTranslated = updatedItem.previous_translated !== undefined ? updatedItem.previous_translated : item.previous_translated;
+            if (
+                nextTranslated === currentTranslated &&
+                updatedItem.is_edited === item.is_edited &&
+                updatedItem.update_tm === item.update_tm &&
+                updatedItem.needs_review === item.needs_review &&
+                updatedItem.review_issues === item.review_issues &&
+                updatedItem.review_scores === item.review_scores &&
+                nextPreviousTranslated === item.previous_translated
+            ) {
+                return item;
+            }
+
             const translations = { ...(item.translations || {}) };
-            translations[activeLangCode] = sourceItem.translated ?? '';
+            translations[activeLangCode] = nextTranslated;
 
             const mapped = {
                 ...item,
                 translations,
-                is_edited: sourceItem.is_edited,
-                update_tm: sourceItem.update_tm,
-                needs_review: sourceItem.needs_review,
-                review_issues: sourceItem.review_issues,
-                review_scores: sourceItem.review_scores,
-                previous_translated: sourceItem.previous_translated !== undefined ? sourceItem.previous_translated : item.previous_translated,
+                is_edited: updatedItem.is_edited,
+                update_tm: updatedItem.update_tm,
+                needs_review: updatedItem.needs_review,
+                review_issues: updatedItem.review_issues,
+                review_scores: updatedItem.review_scores,
+                previous_translated: nextPreviousTranslated,
             };
 
             if (activeLangCode === primaryLangCode) {
-                mapped.translated = sourceItem.translated ?? '';
+                mapped.translated = nextTranslated;
             }
             return mapped;
         }));
@@ -162,10 +179,10 @@ const EpisodeView = () => {
 
     // silent: no full-page spinner. authoritative (default: !silent): the answer replaces the editor even
     // if the user typed meanwhile and clears "unsaved changes" (an explicit reload, after a delete or a
-    // fix); otherwise it is a background refresh: it sends the ETag (an unchanged episode answers 304 and
-    // the project is not fetched again), it does not start while a full load runs, it is dropped if the
-    // user edited while it was in flight, and it never clears "unsaved changes".
-    const loadData = useCallback(async (silent = false, { authoritative = !silent } = {}) => {
+    // fix); otherwise it is a background refresh: it sends the ETag (an unchanged episode answers 304),
+    // skips refetching the project, does not start while a full load runs, is dropped if the user edited
+    // while it was in flight, and never clears "unsaved changes".
+    const loadData = useCallback(async (silent = false, { authoritative = !silent, signal = undefined, rethrow = false } = {}) => {
         if (!episodeName || !projectName) {
             console.error("Missing projectName or episodeName");
             if (!silent) setLoading(false);
@@ -183,15 +200,13 @@ const EpisodeView = () => {
             let projRes = null;
             if (authoritative) {
                 [epRes, projRes] = await Promise.all([
-                    api.getEpisode(projectName, episodeName, null),
-                    api.getProject(projectName)
+                    api.getEpisode(projectName, episodeName, null, signal),
+                    api.getProject(projectName, signal)
                 ]);
             } else {
-                epRes = await api.getEpisode(projectName, episodeName, etagRef.current);
-                // Unchanged episode: skip the (also large) project payload too.
-                if (epRes.status !== 304 && isCurrent()) projRes = await api.getProject(projectName);
+                epRes = await api.getEpisode(projectName, episodeName, etagRef.current, signal);
             }
-            if (!isCurrent()) return;
+            if (!isCurrent() || signal?.aborted) return;
             if (projRes) {
                 setProject(projRes.data);
                 setGlossary(projRes.data.glossary || { terms: [] });
@@ -206,17 +221,23 @@ const EpisodeView = () => {
                 if (authoritative) setDirty(false);
             }
         } catch (err) {
-            console.error("Failed to load episode data", err);
+            const canceled = signal?.aborted || err?.code === 'ERR_CANCELED' || err?.name === 'CanceledError' || err?.name === 'AbortError';
+            if (!canceled) {
+                console.error("Failed to load episode data", err);
+                if (rethrow) throw err;
+            }
         } finally {
             if (authoritative) fullLoadsRef.current -= 1;
             // The latest load ends the spinner; an older one only when nothing else is loading.
-            if (gen === loadGenRef.current || (!silent && fullLoadsRef.current === 0)) setLoading(false);
+            if (!signal?.aborted && (gen === loadGenRef.current || (!silent && fullLoadsRef.current === 0))) setLoading(false);
         }
     }, [projectName, episodeName]);
 
     useEffect(() => {
         etagRef.current = null; // switching episodes — the old ETag doesn't apply
-        loadData();
+        const controller = typeof AbortController === 'function' ? new AbortController() : null;
+        loadData(false, { signal: controller?.signal });
+        return () => controller?.abort();
     }, [loadData]);
 
     // Watch for completed translation jobs (model engine) of this project: one of this episode, or one
@@ -247,23 +268,14 @@ const EpisodeView = () => {
     // running queue row whose project and episode both match).
     const isTranslating = isLive(projectName, episodeName);
 
-    useEffect(() => {
-        let interval;
-        if (isTranslating) {
-            // Load once immediately to catch any scenes finished before effect triggered
-            // (skipped while the user has unsaved edits so polling can't clobber them)
-            if (!dirtyRef.current) loadData(true);
-            interval = setInterval(() => {
-                // Silent reload; nothing while the tab is hidden or the user has unsaved edits.
-                if (typeof document !== 'undefined' && document.hidden) return;
-                if (!dirtyRef.current) loadData(true);
-            }, 3000);
-        }
+    const pollLive = useCallback(async ({ signal }) => {
+        // Silent reload; nothing while the tab is hidden or the user has unsaved edits.
+        if (typeof document !== 'undefined' && document.hidden) return;
+        if (dirtyRef.current) return;
+        await loadData(true, { signal, rethrow: true });
+    }, [loadData]);
 
-        return () => {
-            if (interval) clearInterval(interval);
-        };
-    }, [isTranslating, loadData]);
+    usePoll(pollLive, { intervalMs: 3000, enabled: isTranslating });
 
     // Live update on agent task submission or disk sync completion
     useEffect(() => {
@@ -415,7 +427,7 @@ const EpisodeView = () => {
             }
             // Edits typed while the save was in flight are not in it: they stay "unsaved".
             if (editGenRef.current === editGen) setDirty(false);
-            loadData(true);
+            if (!newEtag) loadData(true);
             return true;
         } catch (err) {
             if (err?.response?.status === 409) {
@@ -494,19 +506,20 @@ const EpisodeView = () => {
     const runProgress = activeJob ? activeJob.progress : queueEntry?.progress;
 
     const { hasTranslation, missingLines } = useMemo(() => {
-        let translated = false;
+        let has = false;
         let missing = 0;
-        for (const d of editorData) {
+        for (let i = 0; i < editorData.length; i++) {
+            const d = editorData[i];
             if (d.translated) {
-                translated = true;
+                has = true;
             } else if (isTranslatableLine(d)) {
-                missing += 1;
+                missing++;
             }
         }
-        return { hasTranslation: translated, missingLines: missing };
+        return { hasTranslation: has, missingLines: missing };
     }, [editorData]);
 
-    if (loading) return <div className="flex h-[60vh] items-center justify-center gap-2 text-sm text-gray-500"><Loader2 size={18} className="animate-spin text-indigo-600" /> Loading {episodeName}…</div>;
+    if (loading) return <div className="flex h-[60vh] items-center justify-center gap-2 text-sm text-muted"><Loader2 size={18} className="animate-spin text-indigo-600" /> Loading {episodeName}…</div>;
 
     // SubtitleEdit fixes are SRT-only: not offered for ASS/SSA episodes (the backend
     // also refuses them, but hide the affordance so the intent is clear).
@@ -535,7 +548,8 @@ const EpisodeView = () => {
                         <>
                             {queueEntry && !activeJob ? (
                                 <StatusChip tone={queueEntry.phase === 'queued' ? 'info' : 'accent'} icon={queueEntry.phase === 'queued' ? Clock : Loader2}
-                                    className={`px-3 py-1.5 text-sm ${queueEntry.phase === 'queued' ? '' : '[&>svg]:animate-spin'}`}>
+                                    spinning={queueEntry.phase !== 'queued'}
+                                    className="px-3 py-1.5 text-sm">
                                     {queueEntry.phase === 'running' ? 'Translating…' : queueEntry.phase === 'extracting' ? 'Extracting the subtitle…' : 'Queued'}
                                 </StatusChip>
                             ) : complete ? (

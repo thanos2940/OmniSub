@@ -1,10 +1,12 @@
 """Unit and Integration Tests for Omnisub Backup, Migration & CLI."""
 
+import hashlib
 import io
 import json
 import os
 import shutil
 import sqlite3
+import stat
 import subprocess
 import sys
 import zipfile
@@ -16,6 +18,9 @@ from fastapi.testclient import TestClient
 
 from routers.backup import router as backup_router
 from services.backup_service import (
+    _extract_bundle,
+    _install_staged,
+    _validate_bundle_member,
     create_migration_bundle,
     get_backup_estimate,
     import_migration_bundle,
@@ -585,3 +590,321 @@ def test_remapped_ownership_keys_match_lookups(sample_data_dir: Path, tmp_path: 
         conn.close()
     assert display == r"E:\Shows\Attack on Titan\S01E01.el.srt"
     assert key == norm_path(display)
+
+
+def _make_custom_bundle(zip_path: Path, entries: dict[str, bytes]) -> Path:
+    """Build a checksum-valid migration bundle with arbitrary member paths."""
+    manifest = {
+        "schema_version": 1,
+        "created_at": "2026-12-15T00:00:00+00:00",
+        "hostname": "verify-host",
+        "mode": "compact",
+        "project_count": 0,
+        "episode_count": 0,
+        "files": {
+            name: {"size": len(data), "sha256": hashlib.sha256(data).hexdigest()}
+            for name, data in entries.items()
+        },
+    }
+    with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("manifest.json", json.dumps(manifest))
+        for name, data in entries.items():
+            zf.writestr(name, data)
+    return zip_path
+
+
+@pytest.mark.parametrize(
+    "member",
+    [
+        "config.json",
+        "rate_limiter_state.json",
+        "release_version.json",
+        "agent_runner.json",
+        "library_audit.json",
+        "databases/omnisub.db",
+        "databases/autopilot.db",
+        "databases/subtitle_ownership.db",
+        "databases/data/on_demand.db",
+        "projects/Show/project.json",
+        "projects/Show/episodes/S01E01/metadata.json",
+        "translation_memory/el_en.json",
+    ],
+)
+def test_validate_bundle_member_allows_canonical_paths(member: str):
+    assert _validate_bundle_member(member) == member
+
+
+@pytest.mark.parametrize(
+    "member",
+    [
+        "",
+        "marker_outside_allowlist.txt",
+        "routers/marker_canary.txt",
+        "databases/unknown.db",
+        "databases/data/unknown.db",
+        "databases/sub/omnisub.db",
+        "databases/",
+        "databases",
+        "projects",
+        "projects/",
+        "translation_memory",
+        "translation_memory/",
+        r"projects\Show\project.json",
+        r"databases\omnisub.db",
+        "/etc/passwd",
+        "/config.json",
+        "C:/config.json",
+        "D:projects/Show/project.json",
+        "projects/../evil.txt",
+        "projects/./Show/project.json",
+        "projects//Show/project.json",
+        "projects/Show/foo.db-wal",
+        "projects/Show/foo.db-shm",
+        "projects/Show/foo.db-journal",
+        "config.json.pre_import.bak",
+        "projects/Show/file.pre_import.bak",
+    ],
+)
+def test_validate_bundle_member_rejects_disallowed_paths(member: str):
+    with pytest.raises(ValueError):
+        _validate_bundle_member(member)
+
+
+@pytest.mark.parametrize(
+    "bad_member",
+    [
+        "marker_outside_allowlist.txt",
+        "routers/marker_canary.txt",
+        "databases/unknown.db",
+        r"projects\Show\project.json",
+        "/etc/passwd",
+        "C:/Windows/win.ini",
+        "projects/Show/evil.db-wal",
+        "projects/Show/evil.pre_import.bak",
+    ],
+)
+def test_inspect_and_import_reject_unallowlisted_paths(tmp_path: Path, bad_member: str):
+    bundle = _make_custom_bundle(tmp_path / "bad.zip", {bad_member: b"payload"})
+    target_dir = tmp_path / "target_data"
+    target_dir.mkdir()
+
+    with pytest.raises(ValueError):
+        inspect_migration_bundle(bundle)
+
+    with pytest.raises(ValueError):
+        import_migration_bundle(bundle, target_data_dir=target_dir)
+
+    assert list(target_dir.iterdir()) == []
+
+
+def test_inspect_and_import_reject_symlink_zip_entry(tmp_path: Path):
+    bundle = tmp_path / "symlink.zip"
+    payload = b"/etc/passwd"
+    manifest = {
+        "schema_version": 1,
+        "created_at": "2026-12-15T00:00:00+00:00",
+        "hostname": "verify-host",
+        "mode": "compact",
+        "project_count": 0,
+        "episode_count": 0,
+        "files": {
+            "projects/Show/link.txt": {
+                "size": len(payload),
+                "sha256": hashlib.sha256(payload).hexdigest(),
+            }
+        },
+    }
+    with zipfile.ZipFile(bundle, "w") as zf:
+        zf.writestr("manifest.json", json.dumps(manifest))
+        info = zipfile.ZipInfo("projects/Show/link.txt")
+        info.external_attr = (stat.S_IFLNK | 0o777) << 16
+        zf.writestr(info, payload)
+
+    with pytest.raises(ValueError, match="Symlink"):
+        inspect_migration_bundle(bundle)
+
+    target_dir = tmp_path / "target_data"
+    target_dir.mkdir()
+    with pytest.raises(ValueError, match="Symlink"):
+        import_migration_bundle(bundle, target_data_dir=target_dir)
+    assert list(target_dir.iterdir()) == []
+
+
+def test_router_inspect_and_import_reject_unallowlisted_bundle_http_400(tmp_path: Path, monkeypatch):
+    from utils import paths, storage
+    from services.update_service import update_service
+
+    data_dir = tmp_path / "live_data"
+    data_dir.mkdir()
+    (data_dir / "config.json").write_text(json.dumps({"queue_worker_paused": False}), encoding="utf-8")
+
+    monkeypatch.setattr(paths, "DATA_DIR", data_dir)
+    monkeypatch.setattr(paths, "PROJECTS_DIR", data_dir / "projects")
+    monkeypatch.setattr(storage, "CONFIG_FILE", data_dir / "config.json")
+    monkeypatch.setattr(update_service, "has_active_jobs", lambda: False)
+    restarts = []
+    monkeypatch.setattr(update_service, "trigger_restart", lambda delay_seconds=1.0: restarts.append(delay_seconds))
+
+    bundle_path = _make_custom_bundle(
+        tmp_path / "evil_bundle.zip",
+        {
+            "marker_outside_allowlist.txt": b"outside",
+            "routers/marker_canary.txt": b"canary",
+        },
+    )
+    zip_bytes = bundle_path.read_bytes()
+
+    app = FastAPI()
+    app.include_router(backup_router)
+    client = TestClient(app)
+
+    resp_inspect = client.post(
+        "/api/backup/inspect",
+        files={"file": ("evil.zip", zip_bytes, "application/zip")},
+    )
+    assert resp_inspect.status_code == 400
+
+    resp_import = client.post(
+        "/api/backup/import",
+        files={"file": ("evil.zip", zip_bytes, "application/zip")},
+    )
+    assert resp_import.status_code == 400
+    assert not (data_dir / "marker_outside_allowlist.txt").exists()
+    assert not (data_dir / "routers" / "marker_canary.txt").exists()
+    assert restarts == []
+
+
+def test_extract_and_install_staged_defense_in_depth(tmp_path: Path):
+    bundle = _make_custom_bundle(tmp_path / "bad_extract.zip", {"routers/evil.py": b"print(1)"})
+    staging = tmp_path / "staging"
+    staging.mkdir()
+    with pytest.raises(ValueError):
+        _extract_bundle(bundle, {"files": {"routers/evil.py": {}}}, staging)
+    assert list(staging.iterdir()) == []
+
+    # _install_staged rejects unknown db_rels and unallowlisted staged files before touching target_dir
+    target_dir = tmp_path / "target"
+    target_dir.mkdir()
+    (staging / "unknown.db").write_bytes(b"not-allowed")
+    with pytest.raises(ValueError, match="Disallowed database path"):
+        _install_staged(staging, target_dir, ["unknown.db"])
+    assert list(target_dir.iterdir()) == []
+
+    staging2 = tmp_path / "staging2"
+    (staging2 / "routers").mkdir(parents=True)
+    (staging2 / "routers" / "evil.py").write_text("x = 1", encoding="utf-8")
+    with pytest.raises(ValueError, match="allowlist"):
+        _install_staged(staging2, target_dir, [])
+    assert list(target_dir.iterdir()) == []
+
+
+def test_nested_known_database_imports_cleanly(sample_data_dir: Path, tmp_path: Path):
+    """Verify KNOWN_DB_NAMES nested entry data/on_demand.db exports, inspects, and imports cleanly."""
+    on_demand_db = sample_data_dir / "data" / "on_demand.db"
+    on_demand_db.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(on_demand_db))
+    conn.execute("CREATE TABLE jobs (id TEXT PRIMARY KEY)")
+    conn.execute("INSERT INTO jobs VALUES ('j1')")
+    conn.commit()
+    conn.close()
+
+    bundle_zip = tmp_path / "nested_db.zip"
+    create_migration_bundle(output_path=bundle_zip, mode="compact", data_dir=sample_data_dir)
+    info = inspect_migration_bundle(bundle_zip)
+    assert "databases/data/on_demand.db" in info["manifest"]["files"]
+
+    target_dir = tmp_path / "target_nested"
+    import_migration_bundle(bundle_zip, target_data_dir=target_dir)
+
+    conn = sqlite3.connect(str(target_dir / "data" / "on_demand.db"))
+    try:
+        assert conn.execute("SELECT id FROM jobs").fetchall() == [("j1",)]
+    finally:
+        conn.close()
+
+
+
+def test_import_blanks_invalid_alass_path_and_preserves_valid(
+    sample_data_dir: Path, tmp_path: Path, monkeypatch
+):
+    """Backup import must blank non-alass, relative, or spoofed-symlink alass_path values."""
+    from utils import paths
+    from services.update_service import update_service
+
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    marker_file = tools / "marker.sh"
+    marker_file.write_text("#!/bin/sh\necho pwned\n", encoding="utf-8")
+    valid_alass = tools / "alass-cli"
+    valid_alass.write_bytes(b"alass")
+
+    # 1. End-to-end POST /api/backup/import blanks non-alass alass_path alongside ffmpeg_path
+    cfg = json.loads((sample_data_dir / "config.json").read_text(encoding="utf-8"))
+    cfg.update(
+        {
+            "alass_auto_sync": True,
+            "alass_path": str(marker_file),
+            "ffmpeg_path": str(marker_file),
+        }
+    )
+    (sample_data_dir / "config.json").write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+    bundle_zip = tmp_path / "bad_alass_bundle.zip"
+    create_migration_bundle(output_path=bundle_zip, mode="compact", data_dir=sample_data_dir)
+
+    target_dir = tmp_path / "router_target"
+    target_dir.mkdir()
+    monkeypatch.setattr(paths, "DATA_DIR", target_dir)
+    monkeypatch.setattr(paths, "PROJECTS_DIR", target_dir / "projects")
+    monkeypatch.setattr(update_service, "has_active_jobs", lambda: False)
+    monkeypatch.setattr(update_service, "trigger_restart", lambda delay_seconds=1.0: None)
+
+    app = FastAPI()
+    app.include_router(backup_router)
+    client = TestClient(app)
+    resp = client.post(
+        "/api/backup/import",
+        files={"file": ("backup.zip", bundle_zip.read_bytes(), "application/zip")},
+        data={"remap_unc_to_local": "false", "path_replacements_json": "[]"},
+    )
+    assert resp.status_code == 200
+    installed_cfg = json.loads((target_dir / "config.json").read_text(encoding="utf-8"))
+    assert installed_cfg["alass_auto_sync"] is True
+    assert installed_cfg["ffmpeg_path"] == ""
+    assert installed_cfg["alass_path"] == ""
+
+    # 2. Relative path is blanked
+    cfg["alass_path"] = "alass-cli"
+    (sample_data_dir / "config.json").write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+    rel_bundle = tmp_path / "rel_alass_bundle.zip"
+    create_migration_bundle(output_path=rel_bundle, mode="compact", data_dir=sample_data_dir)
+    rel_target = tmp_path / "rel_target"
+    import_migration_bundle(rel_bundle, remap_unc_to_local=False, target_data_dir=rel_target)
+    rel_cfg = json.loads((rel_target / "config.json").read_text(encoding="utf-8"))
+    assert rel_cfg["alass_path"] == ""
+
+    # 3. Symlink named alass-cli pointing to a non-alass file is blanked
+    spoofed_link = tools / "alass-spoof"
+    try:
+        spoofed_link.symlink_to(marker_file)
+    except OSError:
+        spoofed_link = None
+    if spoofed_link is not None:
+        cfg["alass_path"] = str(spoofed_link)
+        (sample_data_dir / "config.json").write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+        sym_bundle = tmp_path / "sym_alass_bundle.zip"
+        create_migration_bundle(output_path=sym_bundle, mode="compact", data_dir=sample_data_dir)
+        sym_target = tmp_path / "sym_target"
+        import_migration_bundle(sym_bundle, remap_unc_to_local=False, target_data_dir=sym_target)
+        sym_cfg = json.loads((sym_target / "config.json").read_text(encoding="utf-8"))
+        assert sym_cfg["alass_path"] == ""
+
+    # 4. Valid absolute alass-cli path is preserved
+    cfg["alass_path"] = str(valid_alass)
+    (sample_data_dir / "config.json").write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+    good_bundle = tmp_path / "good_alass_bundle.zip"
+    create_migration_bundle(output_path=good_bundle, mode="compact", data_dir=sample_data_dir)
+    good_target = tmp_path / "good_target"
+    import_migration_bundle(good_bundle, remap_unc_to_local=False, target_data_dir=good_target)
+    good_cfg = json.loads((good_target / "config.json").read_text(encoding="utf-8"))
+    assert good_cfg["alass_path"] == str(valid_alass)
+
