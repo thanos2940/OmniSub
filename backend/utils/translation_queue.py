@@ -486,7 +486,7 @@ class TranslationQueue:
                               {kind_clause}
                               {prio_clause}
                               {agent_clause}
-                            ORDER BY CASE WHEN priority = 10 THEN -3 WHEN priority = 1 THEN -2 ELSE priority END ASC, created_at ASC
+                            ORDER BY CASE WHEN priority = 10 THEN -3 WHEN priority = 1 THEN -2 ELSE priority END ASC, created_at ASC, rowid ASC
                             LIMIT 1
                             """,
                             params
@@ -624,7 +624,7 @@ class TranslationQueue:
                             WHERE status = 'pending' AND kind = 'translation' AND priority = ?
                               AND (next_retry_at IS NULL OR next_retry_at <= ?)
                               AND {NOT_AGENT_SQL}
-                            ORDER BY created_at ASC LIMIT ?
+                            ORDER BY created_at ASC, rowid ASC LIMIT ?
                             """,
                             (PRIORITY_BACKLOG, now_str, limit),
                         )
@@ -757,7 +757,7 @@ class TranslationQueue:
                 SELECT * FROM translation_queue
                 WHERE status IN ('pending', 'queued') AND kind = ? AND (next_retry_at IS NULL OR next_retry_at <= ?)
                 {prio_clause}
-                ORDER BY CASE WHEN priority = 10 THEN -3 WHEN priority = 1 THEN -2 ELSE priority END ASC, created_at ASC
+                ORDER BY CASE WHEN priority = 10 THEN -3 WHEN priority = 1 THEN -2 ELSE priority END ASC, created_at ASC, rowid ASC
                 LIMIT 1
                 """,
                 params
