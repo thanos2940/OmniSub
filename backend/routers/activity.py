@@ -235,6 +235,6 @@ def snapshot(force: bool = False) -> Dict[str, Any]:
 
 
 @router.get("/api/activity")
-async def get_activity(request: Request, force: bool = False):
+async def get_activity(force: bool = False, request: Request = None):
     body = await asyncio.to_thread(snapshot, force)
     return conditional_json_response(request, body, exclude_keys=("ts",))

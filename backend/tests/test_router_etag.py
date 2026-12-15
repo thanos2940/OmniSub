@@ -12,7 +12,7 @@ from fastapi.testclient import TestClient
 from main import app
 from routers import activity
 from utils import metadata_index
-from utils.http_etag import etag_from_payload, etag_matches, make_weak_etag
+from utils.http_etag import conditional_json_response, etag_from_payload, etag_matches, make_weak_etag
 from utils.jobs_manager import create_job, jobs
 from utils.translation_queue import KIND_TRANSLATION, PRIORITY_MANUAL, TranslationQueue
 
@@ -68,6 +68,10 @@ class TestHttpEtagUtils:
         assert etag_matches('W/"different"', tag) is False
         assert etag_matches("", tag) is False
         assert etag_matches(None, tag) is False
+
+    def test_conditional_json_response_returns_payload_when_request_is_none(self):
+        payload = {"count": 3, "items": []}
+        assert conditional_json_response(None, payload) is payload
 
 
 # ---------------------------------------------------------------------------

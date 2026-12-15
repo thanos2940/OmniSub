@@ -188,7 +188,7 @@ async def get_global_review_queue(
 
 
 @router.get("/projects/review-queue/count")
-async def get_global_review_count(request: Request):
+async def get_global_review_count(request: Request = None):
     """Just the badge number — a single indexed SUM() over the metadata index, no
     episode data loaded or serialized. The TopBar polls this instead of the full
     /review-queue (which returns every flagged line's text/scores) so navigating

@@ -61,13 +61,19 @@ def etag_matches(if_none_match: Optional[str], etag: str) -> bool:
 
 
 def conditional_json_response(
-    request: Request,
+    request: Optional[Request],
     payload: Any,
     *,
     etag: Optional[str] = None,
     exclude_keys: Optional[Iterable[str]] = None,
-) -> Response:
-    """Return HTTP 304 when ``If-None-Match`` matches, else HTTP 200 JSON with ``ETag``."""
+) -> Any:
+    """Return HTTP 304 when ``If-None-Match`` matches, else HTTP 200 JSON with ``ETag``.
+
+    When ``request`` is ``None`` (direct Python invocation outside FastAPI), returns
+    ``payload`` unchanged so direct callers keep receiving the raw payload.
+    """
+    if request is None:
+        return payload
     tag = etag if etag is not None else etag_from_payload(payload, exclude_keys=exclude_keys)
     if etag_matches(request.headers.get("if-none-match"), tag):
         return Response(status_code=304, headers={"ETag": tag})

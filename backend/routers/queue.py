@@ -23,7 +23,7 @@ _last_queue_reconcile_at = 0.0
 
 @router.get("/api/queue")
 @router.get("/queue")
-async def get_queue_status(request: Request, reconcile: bool = False, project: Optional[str] = None):
+async def get_queue_status(reconcile: bool = False, project: Optional[str] = None, request: Request = None):
     """Queue items (100 at most) and summary. ``project`` narrows items and extractions to that project
     (case-insensitive) with a much higher cap, so a page about one show sees all its queued work."""
     global _last_queue_reconcile_at

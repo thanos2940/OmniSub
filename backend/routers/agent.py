@@ -248,7 +248,7 @@ async def cancel_single_agent_task(task_id: str):
 # ---------------------------------------------------------------- direct runner
 
 @router.get("/runner")
-async def runner_status(request: Request, since: int = Query(0), quota: bool = Query(False)):
+async def runner_status(since: int = Query(0), quota: bool = Query(False), request: Request = None):
     """The direct runner: status, lanes, pauses, Antigravity quota and the log after ``since``."""
     from services.agent_runner import get_runner
     body = await asyncio.to_thread(get_runner().info, since, quota)
