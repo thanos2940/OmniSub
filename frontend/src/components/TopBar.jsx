@@ -27,13 +27,13 @@ const TopBar = () => {
         const res = await api.getGlobalReviewCount(signal);
         setReviewCount(res.data?.count || 0);
     }, []);
-    usePoll(fetchCount, { intervalMs: 60000, hiddenIntervalMs: 300000, refreshOn: REVIEW_EVENTS });
+    usePoll(fetchCount, { intervalMs: 60000, refreshOn: REVIEW_EVENTS });
 
     const checkUpdates = useCallback(async ({ signal } = {}) => {
         const res = await api.getUpdateStatus(signal);
         setUpdateAvailable(!!res.data?.update_available);
     }, []);
-    usePoll(checkUpdates, { intervalMs: 60000, hiddenIntervalMs: 300000 });
+    usePoll(checkUpdates, { intervalMs: 60000 });
 
     useEffect(() => {
         api.getAuthStatus()

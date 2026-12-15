@@ -1,16 +1,23 @@
-import { useState, useRef, useCallback } from 'react';
+import { useState, useRef, useCallback, useEffect } from 'react';
 import { api } from '../../api';
 import { useJobs } from '../../context/JobContext';
 import { usePoll } from '../../hooks/usePoll';
 
 // Live state of whatever translates: the agent runner or, when `translation_engine` is "model", the Gemini worker
 // (and `engines`: whether the second engine takes episodes too, services/engine_policy.py). Without `withLog` it is a view of the `/api/activity` snapshot JobContext already
-// polls and makes no request of its own. With `withLog` (the Activity page) it polls
-// `GET /api/agent/runner?since=` for the log lines and refreshes at once on runner events.
+// polls and makes no request of its own. With `withLog` (the Activity page) it fetches
+// `GET /api/agent/runner?since=` when the runner section is shown, refreshes on runner events,
+// and polls periodically only while the runner is active or the log drawer is open.
 
 export const ENGINE_LABEL = { antigravity: 'agy', claude: 'Claude Code', gemini: 'Gemini CLI' };
 
 const LOG_EVENTS = ['agent_runner', 'agent_runner_log', 'agent_runner_submitted'];
+
+// Matches AgentRunnerPanel's visibility rule for RunnerSection.
+export function isRunnerSectionShown(engine, engines) {
+    const second = engines?.second_engine;
+    return engine === 'agent' || ((second === 'standby' || second === 'both') && engines?.engines?.agent?.role === 'second');
+}
 
 // One short description of who translates for the top-bar pill and the Activity panel: the first engine, plus the
 // second when it takes episodes from the queue right now (`engines`: the snapshot's engine_policy state).
@@ -49,12 +56,20 @@ function describeFirst(info, engine, queue) {
     return { label: `${name} · idle`, tone: 'info' };
 }
 
-export default function useRunnerStatus({ intervalMs = 3000, withLog = false } = {}) {
+export default function useRunnerStatus({ intervalMs = 3000, withLog = false, showLog = false } = {}) {
     const { snapshot, refresh: refreshSnapshot } = useJobs();
     const [own, setOwn] = useState(null);     // the runner as GET /api/agent/runner last reported it (withLog)
     const [log, setLog] = useState([]);
     const seq = useRef(0);
     const quotaRef = useRef(false);
+
+    const engine = snapshot?.translation_engine === 'model' ? 'model' : 'agent';
+    const engines = snapshot?.engines || null;
+    const runnerShown = !!snapshot && isRunnerSectionShown(engine, engines);
+    const info = withLog ? (own || snapshot?.runner || null) : (snapshot?.runner || null);
+    const runnerActive = !!(info?.running || snapshot?.runner?.running);
+    const pollEnabled = withLog && runnerShown;
+    const pollIntervalMs = (runnerActive || showLog) ? intervalMs : null;
 
     const fetchLog = useCallback(async ({ signal } = {}) => {
         const quota = quotaRef.current;
@@ -73,21 +88,31 @@ export default function useRunnerStatus({ intervalMs = 3000, withLog = false } =
         }
     }, []);
 
-    const { refresh: refreshLog } = usePoll(fetchLog, { intervalMs, enabled: withLog, refreshOn: LOG_EVENTS });
+    const { refresh: refreshLog } = usePoll(fetchLog, {
+        intervalMs: pollIntervalMs,
+        enabled: pollEnabled,
+        refreshOn: LOG_EVENTS,
+    });
+
+    const prevShowLog = useRef(showLog);
+    useEffect(() => {
+        const wasOpen = prevShowLog.current;
+        prevShowLog.current = showLog;
+        if (!wasOpen && showLog && pollEnabled) {
+            refreshLog();
+        }
+    }, [showLog, pollEnabled, refreshLog]);
 
     // refresh(quota): with the log view, asks the runner (and agy's quota when `quota`); otherwise
     // refreshes the shared snapshot.
     const refresh = useCallback(async (quota = false) => {
-        if (withLog) {
+        if (pollEnabled) {
             if (quota) quotaRef.current = true;
             await refreshLog();
         }
         await refreshSnapshot();
-    }, [withLog, refreshLog, refreshSnapshot]);
+    }, [pollEnabled, refreshLog, refreshSnapshot]);
 
-    const engine = snapshot?.translation_engine === 'model' ? 'model' : 'agent';
-    const engines = snapshot?.engines || null;
-    const info = withLog ? (own || snapshot?.runner || null) : (snapshot?.runner || null);
     // `held`: an update waits for the work in hand and no new work starts (its reason, else null).
     const queue = snapshot ? { summary: snapshot.summary || {}, paused: !!snapshot.worker?.paused, held: snapshot.worker?.held || null } : null;
     const loading = !snapshot && !(withLog && own);

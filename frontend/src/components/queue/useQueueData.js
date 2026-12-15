@@ -5,7 +5,7 @@ import { usePoll } from '../../hooks/usePoll';
 // A runner claiming an episode (agent_task_claimed) turns its row from Waiting to Translating: show that at once.
 const QUEUE_EVENTS = ['queue_updated', 'agent_submission', 'sync_completed', 'agent_runner_submitted', 'agent_task_claimed'];
 
-export const useQueueData = ({ toast, activeJobs }) => {
+export const useQueueData = ({ toast, activeJobs, isVisibleTab = true }) => {
     const [queueData, setQueueData] = useState({ items: [], summary: {}, rate_limits: {}, paused: false });
     const [loading, setLoading] = useState(true);
     const [error, setError] = useState(null);
@@ -34,9 +34,22 @@ export const useQueueData = ({ toast, activeJobs }) => {
         }
     }, []);
 
-    // The queue list: every 10 s (60 s hidden), and at once when the server says it changed.
-    const { refresh } = usePoll(loadQueue, { intervalMs: 10000, hiddenIntervalMs: 60000, refreshOn: QUEUE_EVENTS });
+    // The queue list: every 10 s while the queue or history tab is visible, paused while hidden or on autopilot,
+    // and refreshed at once when the server says it changed.
+    const { refresh } = usePoll(loadQueue, {
+        intervalMs: isVisibleTab ? 10000 : null,
+        refreshOn: QUEUE_EVENTS,
+    });
     const fetchQueue = useCallback(() => refresh().catch(() => {}), [refresh]);
+
+    const prevVisibleTab = useRef(isVisibleTab);
+    useEffect(() => {
+        const wasVisible = prevVisibleTab.current;
+        prevVisibleTab.current = isVisibleTab;
+        if (!wasVisible && isVisibleTab) {
+            fetchQueue();
+        }
+    }, [isVisibleTab, fetchQueue]);
 
     useEffect(() => {
         isMounted.current = true;

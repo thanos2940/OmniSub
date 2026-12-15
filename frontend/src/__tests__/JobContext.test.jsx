@@ -7,6 +7,7 @@ vi.mock('../api', () => ({
         getJob: vi.fn(),
         cancelJob: vi.fn(() => Promise.resolve({ data: {} })),
         getEvents: vi.fn(() => Promise.resolve({ data: { events: [], latest_id: 0 } })),
+        getWsTicket: vi.fn(() => Promise.resolve({ data: { ticket: 't1' } })),
     },
 }));
 
@@ -175,5 +176,67 @@ describe('JobContext', () => {
         await tick(0);
         expect(result.current.activeJobs.stale).toBeUndefined();
         expect(result.current.activeJobs.fresh).toMatchObject({ status: 'pending' });
+    });
+
+    it('drops GET /api/activity to 60s when WebSocket is open and idle, and returns to 5s on job start or WS close', async () => {
+        class MockWebSocket {
+            static OPEN = 1;
+            static CLOSED = 3;
+            static instances = [];
+            constructor(url) {
+                this.url = url;
+                this.readyState = 0;
+                MockWebSocket.instances.push(this);
+            }
+            open() {
+                this.readyState = MockWebSocket.OPEN;
+                this.onopen?.();
+            }
+            send() {}
+            close() {
+                this.readyState = MockWebSocket.CLOSED;
+                this.onclose?.();
+            }
+        }
+        vi.stubGlobal('WebSocket', MockWebSocket);
+        serveSnapshots([emptySnapshot()]);
+
+        const { result } = renderHook(() => useJobs(), { wrapper });
+        await tick(0);
+        expect(api.getActivity).toHaveBeenCalledTimes(1);
+
+        // Open WebSocket while snapshot is idle -> interval drops to 60s safety net
+        act(() => { MockWebSocket.instances[0].open(); });
+        await tick(0);
+        api.getActivity.mockClear();
+
+        await tick(55000);
+        expect(api.getActivity).toHaveBeenCalledTimes(0);
+
+        await tick(5000);
+        expect(api.getActivity).toHaveBeenCalledTimes(1);
+
+        // Starting a job restores 5s polling immediately
+        api.getActivity.mockClear();
+        act(() => { result.current.addJob('j10', 'create_context', 'Building context', { projectId: 'Show' }); });
+        await tick(0);
+        expect(api.getActivity).toHaveBeenCalledTimes(1); // immediate refresh on addJob
+
+        await tick(5000);
+        expect(api.getActivity).toHaveBeenCalledTimes(2);
+
+        // Clearing local started jobs returns to idle 60s polling while WS is still open
+        act(() => { result.current.clearAll(); });
+        await tick(0);
+        api.getActivity.mockClear();
+        await tick(10000);
+        expect(api.getActivity).toHaveBeenCalledTimes(0);
+
+        // Closing WebSocket immediately restores 5s polling even while idle
+        act(() => { MockWebSocket.instances[0].close(); });
+        await tick(0);
+        api.getActivity.mockClear();
+        await tick(5000);
+        expect(api.getActivity).toHaveBeenCalledTimes(1);
     });
 });

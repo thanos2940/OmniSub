@@ -183,6 +183,7 @@ export const JobProvider = ({ children }) => {
     const lastSummaryRef = useRef(null);
     const fetchingRef = useRef(new Set());
     const attemptsRef = useRef({});
+    const [wsConnected, setWsConnected] = useState(false);
     const wsConnectedRef = useRef(false);
 
     const updateStarted = useCallback((updater) => {
@@ -274,9 +275,16 @@ export const JobProvider = ({ children }) => {
         }
     }, []);
 
+    const hasWaitingStarted = Object.keys(started).some(id => !finals[id]);
+    const isIdle = !!snapshot
+        && (snapshot.jobs || []).length === 0
+        && (snapshot.queue || []).length === 0
+        && !hasWaitingStarted
+        && !snapshot.runner?.running;
+
     const { refresh } = usePoll(fetchActivity, {
-        intervalMs: 5000,
-        hiddenIntervalMs: 15000,
+        intervalMs: wsConnected && isIdle ? 60000 : 5000,
+        hiddenIntervalMs: null,
         refreshOn: REFRESH_EVENTS,
     });
 
@@ -509,6 +517,7 @@ export const JobProvider = ({ children }) => {
 
                 ws.onopen = () => {
                     wsConnectedRef.current = true;
+                    setWsConnected(true);
                     ws._pingInterval = setInterval(() => {
                         if (ws && ws.readyState === WebSocket.OPEN) {
                             ws.send('ping');
@@ -528,6 +537,7 @@ export const JobProvider = ({ children }) => {
 
                 ws.onclose = () => {
                     wsConnectedRef.current = false;
+                    setWsConnected(false);
                     if (ws && ws._pingInterval) clearInterval(ws._pingInterval);
                     if (!isUnmounted) {
                         reconnectTimeout = setTimeout(connectWs, 3000);
@@ -536,10 +546,12 @@ export const JobProvider = ({ children }) => {
 
                 ws.onerror = () => {
                     wsConnectedRef.current = false;
+                    setWsConnected(false);
                     if (ws) ws.close();
                 };
             } catch {
                 wsConnectedRef.current = false;
+                setWsConnected(false);
                 if (!isUnmounted) {
                     reconnectTimeout = setTimeout(connectWs, 5000);
                 }
