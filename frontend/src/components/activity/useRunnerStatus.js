@@ -55,16 +55,21 @@ export default function useRunnerStatus({ intervalMs = 3000, withLog = false } =
     const [log, setLog] = useState([]);
     const seq = useRef(0);
     const quotaRef = useRef(false);
+    const etagRef = useRef(null);
 
     const fetchLog = useCallback(async ({ signal } = {}) => {
         const quota = quotaRef.current;
         quotaRef.current = false;
-        const res = await api.getAgentRunner(seq.current, quota, signal);
+        if (quota) etagRef.current = null;
+        const res = await api.getAgentRunner(seq.current, quota, signal, quota ? null : etagRef.current);
+        if (res.status === 304) return;
+        if (res.headers?.etag) etagRef.current = res.headers.etag;
         const data = res.data || {};
         setOwn(data);
         const since = seq.current;
         if ((data.log_seq || 0) < since) { // the server restarted: reload the whole log next time
             seq.current = 0;
+            etagRef.current = null;
             setLog([]);
         } else {
             const fresh = (data.log || []).filter(e => e.seq > since);

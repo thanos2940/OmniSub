@@ -1,0 +1,216 @@
+import { render, renderHook, act, screen } from '@testing-library/react';
+import { MemoryRouter } from 'react-router-dom';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+
+vi.mock('../api', () => ({
+    api: {
+        getActivity: vi.fn(),
+        getJob: vi.fn(),
+        cancelJob: vi.fn(() => Promise.resolve({ data: {} })),
+        getEvents: vi.fn(() => Promise.resolve({ data: { events: [], latest_id: 0 } })),
+        getQueue: vi.fn(),
+        getAgentRunner: vi.fn(),
+        getGlobalReviewCount: vi.fn(),
+        getUpdateStatus: vi.fn(() => Promise.resolve({ status: 200, data: { update_available: false } })),
+        getAuthStatus: vi.fn(() => Promise.resolve({ status: 200, data: { auth_enabled: false } })),
+    },
+}));
+
+vi.mock('../components/activity/ActivityIndicator', () => ({
+    default: () => null,
+}));
+
+import { api } from '../api';
+import { JobProvider, useJobs } from '../context/JobContext';
+import { useQueueData } from '../components/queue/useQueueData';
+import useRunnerStatus from '../components/activity/useRunnerStatus';
+import TopBar from '../components/TopBar';
+
+const tick = async (ms) => {
+    await act(async () => {
+        await vi.advanceTimersByTimeAsync(ms);
+    });
+};
+
+const emptySnapshot = (over = {}) => ({
+    ts: 1,
+    jobs: [],
+    queue: [],
+    runner: { status: 'idle', running: false, paused: false, message: '', lanes: [], config: {} },
+    worker: { paused: false, pending: 0, running: 0 },
+    summary: { pending: 0, running: 0, completed: 0, failed: 0 },
+    translation_engine: 'agent',
+    ...over,
+});
+
+describe('conditional polling hooks (ETag + HTTP 304)', () => {
+    beforeEach(() => {
+        vi.useFakeTimers();
+        vi.stubGlobal('WebSocket', undefined);
+        localStorage.clear();
+        api.getActivity.mockReset();
+        api.getQueue.mockReset();
+        api.getAgentRunner.mockReset();
+        api.getGlobalReviewCount.mockReset();
+    });
+
+    afterEach(() => {
+        vi.unstubAllGlobals();
+        vi.useRealTimers();
+    });
+
+    it('JobContext stores ETag, forwards it on next poll, and skips setState on 304', async () => {
+        const snap1 = emptySnapshot({ ts: 100 });
+        api.getActivity
+            .mockResolvedValueOnce({ status: 200, headers: { etag: 'W/"act-1"' }, data: snap1 })
+            .mockResolvedValueOnce({ status: 304, headers: { etag: 'W/"act-1"' }, data: '' })
+            .mockResolvedValueOnce({ status: 200, headers: { etag: 'W/"act-2"' }, data: emptySnapshot({ ts: 200 }) });
+
+        let renderCount = 0;
+        const wrapper = ({ children }) => <JobProvider>{children}</JobProvider>;
+        const { result } = renderHook(() => {
+            renderCount += 1;
+            return useJobs();
+        }, { wrapper });
+
+        await tick(0);
+        expect(api.getActivity).toHaveBeenCalledTimes(1);
+        expect(api.getActivity.mock.calls[0][1]).toBeNull();
+        expect(result.current.snapshot).toBe(snap1);
+
+        const rendersBefore304 = renderCount;
+        await tick(5000);
+        expect(api.getActivity).toHaveBeenCalledTimes(2);
+        expect(api.getActivity.mock.calls[1][1]).toBe('W/"act-1"');
+        // 304 must not trigger setState or replace snapshot reference
+        expect(renderCount).toBe(rendersBefore304);
+        expect(result.current.snapshot).toBe(snap1);
+
+        await tick(5000);
+        expect(api.getActivity).toHaveBeenCalledTimes(3);
+        expect(api.getActivity.mock.calls[2][1]).toBe('W/"act-1"');
+        expect(result.current.snapshot.ts).toBe(200);
+    });
+
+    it('useQueueData stores ETag, forwards it on next poll, and skips setState on 304', async () => {
+        const payload1 = { items: [{ id: 'q1' }], summary: { pending: 1 }, rate_limits: {}, paused: false };
+        const payload2 = { items: [{ id: 'q1' }, { id: 'q2' }], summary: { pending: 2 }, rate_limits: {}, paused: false };
+        api.getQueue
+            .mockResolvedValueOnce({ status: 200, headers: { etag: 'W/"q-1"' }, data: payload1 })
+            .mockResolvedValueOnce({ status: 304, headers: { etag: 'W/"q-1"' }, data: '' })
+            .mockResolvedValueOnce({ status: 200, headers: { etag: 'W/"q-2"' }, data: payload2 });
+
+        let renderCount = 0;
+        const { result } = renderHook(() => {
+            renderCount += 1;
+            return useQueueData({ toast: null, activeJobs: {} });
+        });
+
+        await tick(0);
+        expect(api.getQueue).toHaveBeenCalledTimes(1);
+        expect(api.getQueue.mock.calls[0][3]).toBeNull();
+        expect(result.current.queueData).toBe(payload1);
+        expect(result.current.loading).toBe(false);
+
+        const rendersBefore304 = renderCount;
+        await tick(10000);
+        expect(api.getQueue).toHaveBeenCalledTimes(2);
+        expect(api.getQueue.mock.calls[1][3]).toBe('W/"q-1"');
+        expect(renderCount).toBe(rendersBefore304);
+        expect(result.current.queueData).toBe(payload1);
+
+        await tick(10000);
+        expect(api.getQueue).toHaveBeenCalledTimes(3);
+        expect(api.getQueue.mock.calls[2][3]).toBe('W/"q-1"');
+        expect(result.current.queueData).toBe(payload2);
+    });
+
+    it('useRunnerStatus forwards ETag, skips setState on 304, and clears ETag on quota or server restart', async () => {
+        api.getActivity.mockResolvedValue({ status: 200, headers: { etag: 'W/"act-r"' }, data: emptySnapshot() });
+
+        const info1 = { status: 'running', running: true, log: [{ seq: 1, text: 'a' }], log_seq: 1 };
+        const infoQuota = { status: 'running', running: true, log: [], log_seq: 5, quota: [{ name: 'pro' }] };
+        const infoRestart = { status: 'running', running: true, log: [], log_seq: 0 };
+        const infoAfterRestart = { status: 'running', running: true, log: [{ seq: 1, text: 'fresh' }], log_seq: 1 };
+
+        api.getAgentRunner
+            .mockResolvedValueOnce({ status: 200, headers: { etag: 'W/"run-1"' }, data: info1 })
+            .mockResolvedValueOnce({ status: 304, headers: { etag: 'W/"run-1"' }, data: '' })
+            .mockResolvedValueOnce({ status: 200, headers: { etag: 'W/"run-q"' }, data: infoQuota })
+            .mockResolvedValueOnce({ status: 200, headers: { etag: 'W/"run-restart"' }, data: infoRestart })
+            .mockResolvedValueOnce({ status: 200, headers: { etag: 'W/"run-fresh"' }, data: infoAfterRestart });
+
+        let renderCount = 0;
+        const wrapper = ({ children }) => <JobProvider>{children}</JobProvider>;
+        const { result } = renderHook(() => {
+            renderCount += 1;
+            return useRunnerStatus({ intervalMs: 3000, withLog: true });
+        }, { wrapper });
+
+        await tick(0);
+        expect(api.getAgentRunner).toHaveBeenCalledTimes(1);
+        expect(api.getAgentRunner.mock.calls[0][3]).toBeNull();
+        expect(result.current.info).toBe(info1);
+        expect(result.current.log).toEqual([{ seq: 1, text: 'a' }]);
+
+        // Next poll sends ETag and receives 304 -> no re-render
+        const rendersBefore304 = renderCount;
+        await tick(3000);
+        expect(api.getAgentRunner).toHaveBeenCalledTimes(2);
+        expect(api.getAgentRunner.mock.calls[1][3]).toBe('W/"run-1"');
+        expect(renderCount).toBe(rendersBefore304);
+        expect(result.current.info).toBe(info1);
+
+        // Forced quota refresh clears ETag (passes null)
+        await act(async () => {
+            await result.current.refresh(true);
+        });
+        expect(api.getAgentRunner).toHaveBeenCalledTimes(3);
+        expect(api.getAgentRunner.mock.calls[2][1]).toBe(true);
+        expect(api.getAgentRunner.mock.calls[2][3]).toBeNull();
+        expect(result.current.info).toBe(infoQuota);
+
+        // Server restart (log_seq=0 < since=5) resets seq=0 and clears ETag
+        await tick(3000);
+        expect(api.getAgentRunner).toHaveBeenCalledTimes(4);
+        expect(api.getAgentRunner.mock.calls[3][3]).toBe('W/"run-q"');
+        expect(result.current.log).toEqual([]);
+
+        // Next poll after restart sends since=0 and etag=null
+        await tick(3000);
+        expect(api.getAgentRunner).toHaveBeenCalledTimes(5);
+        expect(api.getAgentRunner.mock.calls[4][0]).toBe(0);
+        expect(api.getAgentRunner.mock.calls[4][3]).toBeNull();
+        expect(result.current.log).toEqual([{ seq: 1, text: 'fresh' }]);
+    });
+
+    it('TopBar stores ETag for review count, forwards it, and skips state update on 304', async () => {
+        api.getGlobalReviewCount
+            .mockResolvedValueOnce({ status: 200, headers: { etag: 'W/"count-3"' }, data: { count: 3 } })
+            .mockResolvedValueOnce({ status: 304, headers: { etag: 'W/"count-3"' }, data: '' })
+            .mockResolvedValueOnce({ status: 200, headers: { etag: 'W/"count-7"' }, data: { count: 7 } });
+
+        render(
+            <MemoryRouter>
+                <TopBar />
+            </MemoryRouter>
+        );
+
+        await tick(0);
+        expect(api.getGlobalReviewCount).toHaveBeenCalledTimes(1);
+        expect(api.getGlobalReviewCount.mock.calls[0][1]).toBeNull();
+        expect(screen.getAllByText('3').length).toBeGreaterThan(0);
+
+        // Next poll at 60s sends W/"count-3", receives 304 -> badge stays 3 (not reset to 0!)
+        await tick(60000);
+        expect(api.getGlobalReviewCount).toHaveBeenCalledTimes(2);
+        expect(api.getGlobalReviewCount.mock.calls[1][1]).toBe('W/"count-3"');
+        expect(screen.getAllByText('3').length).toBeGreaterThan(0);
+
+        // Next poll returns 200 with count 7 -> badge updates to 7
+        await tick(60000);
+        expect(api.getGlobalReviewCount).toHaveBeenCalledTimes(3);
+        expect(api.getGlobalReviewCount.mock.calls[2][1]).toBe('W/"count-3"');
+        expect(screen.getAllByText('7').length).toBeGreaterThan(0);
+    });
+});

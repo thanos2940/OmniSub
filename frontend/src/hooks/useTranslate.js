@@ -181,7 +181,7 @@ export function useEpisodeQueue(projectName, onSettled) {
 
     const poll = useCallback(async ({ signal } = {}) => {
         if (!projectName) return '';
-        const res = await api.getQueue(false, projectName, signal, true);
+        const res = await api.getQueue(false, projectName, signal, null, true);
         const mine = String(projectName).toLowerCase();
         const next = new Map();
         const consider = (item, kind) => {

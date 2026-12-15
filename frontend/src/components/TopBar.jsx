@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback } from 'react';
+import { useState, useEffect, useCallback, useRef } from 'react';
 import { Link, NavLink, useLocation } from 'react-router-dom';
 import { LayoutGrid, Lock, Unlock, Menu, Search, X } from 'lucide-react';
 import { api } from '../api';
@@ -23,8 +23,12 @@ const TopBar = () => {
 
     useEffect(() => { setMenuOpen(false); }, [location.pathname, location.search]);
 
+    const reviewCountEtagRef = useRef(null);
+
     const fetchCount = useCallback(async ({ signal } = {}) => {
-        const res = await api.getGlobalReviewCount(signal);
+        const res = await api.getGlobalReviewCount(signal, reviewCountEtagRef.current);
+        if (res.status === 304) return;
+        if (res.headers?.etag) reviewCountEtagRef.current = res.headers.etag;
         setReviewCount(res.data?.count || 0);
     }, []);
     usePoll(fetchCount, { intervalMs: 60000, hiddenIntervalMs: 300000, refreshOn: REVIEW_EVENTS });

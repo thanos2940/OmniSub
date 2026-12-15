@@ -1,9 +1,10 @@
 import asyncio
 
-from fastapi import APIRouter, BackgroundTasks
+from fastapi import APIRouter, BackgroundTasks, Request
 from pydantic import BaseModel
 from typing import List, Optional
 
+from utils.http_etag import conditional_json_response
 from utils.translation_queue import TranslationQueue
 from utils.rate_limiter import per_model_rate_limiter
 
@@ -22,7 +23,12 @@ _last_queue_reconcile_at = 0.0
 
 @router.get("/api/queue")
 @router.get("/queue")
-async def get_queue_status(reconcile: bool = False, project: Optional[str] = None, active_only: bool = False):
+async def get_queue_status(
+    reconcile: bool = False,
+    project: Optional[str] = None,
+    active_only: bool = False,
+    request: Request = None,
+):
     """Queue items (100 at most) and summary. ``project`` narrows items and extractions to that project
     (case-insensitive) with a much higher cap, so a page about one show sees all its queued work.
     ``active_only`` restricts to active statuses (running/pending/queued) and skips completed metadata
@@ -41,7 +47,8 @@ async def get_queue_status(reconcile: bool = False, project: Optional[str] = Non
             pass
     # SQLite and an episode metadata file per finished item: off the event loop, which the WebSocket, every
     # other request and the worker share.
-    return await asyncio.to_thread(_queue_status, project, active_only)
+    body = await asyncio.to_thread(_queue_status, project, active_only)
+    return conditional_json_response(request, body)
 
 
 def _queue_status(project: Optional[str], active_only: bool = False):

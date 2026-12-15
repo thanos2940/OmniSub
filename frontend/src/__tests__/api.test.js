@@ -11,7 +11,7 @@ vi.mock('axios', () => {
 });
 
 import axios from 'axios';
-import { api } from '../api';
+import { api, conditionalGet } from '../api';
 
 describe('api', () => {
     beforeEach(() => {
@@ -88,16 +88,78 @@ describe('api', () => {
         const controller = new AbortController();
         await api.getQueue(false, 'ShowA', controller.signal);
         expect(axios.get.mock.calls[0][0]).toMatch(/\/api\/queue$/);
-        expect(axios.get.mock.calls[0][1]).toEqual({
-            params: { reconcile: false, project: 'ShowA' },
-            signal: controller.signal,
-        });
+        expect(axios.get.mock.calls[0][1].params).toEqual({ reconcile: false, project: 'ShowA' });
+        expect(axios.get.mock.calls[0][1].signal).toBe(controller.signal);
         expect(axios.get.mock.calls[0][1].params).not.toHaveProperty('active_only');
 
-        await api.getQueue(false, 'ShowA', controller.signal, true);
-        expect(axios.get.mock.calls[1][1]).toEqual({
-            params: { reconcile: false, project: 'ShowA', active_only: true },
-            signal: controller.signal,
-        });
+        await api.getQueue(false, 'ShowA', controller.signal, null, true);
+        expect(axios.get.mock.calls[1][1].params).toEqual({ reconcile: false, project: 'ShowA', active_only: true });
+        expect(axios.get.mock.calls[1][1].signal).toBe(controller.signal);
+    });
+
+    it('conditionalGet attaches If-None-Match when etag is provided and allows status 304', async () => {
+        const controller = new AbortController();
+        await conditionalGet('/api/test', { etag: 'W/"abc"', signal: controller.signal, params: { a: 1 } });
+        const [url, config] = axios.get.mock.calls[0];
+        expect(url).toBe('/api/test');
+        expect(config.headers).toEqual({ 'If-None-Match': 'W/"abc"' });
+        expect(config.signal).toBe(controller.signal);
+        expect(config.params).toEqual({ a: 1 });
+        expect(config.validateStatus(200)).toBe(true);
+        expect(config.validateStatus(304)).toBe(true);
+        expect(config.validateStatus(404)).toBe(false);
+        expect(config.validateStatus(500)).toBe(false);
+    });
+
+    it('conditionalGet omits If-None-Match when etag is null', async () => {
+        await conditionalGet('/api/test', { etag: null });
+        const [, config] = axios.get.mock.calls[0];
+        expect(config.headers).toEqual({});
+        expect(config.validateStatus(304)).toBe(true);
+    });
+
+    it('getActivity forwards optional etag and allows status 304', async () => {
+        const controller = new AbortController();
+        await api.getActivity(controller.signal);
+        expect(axios.get.mock.calls[0][0]).toMatch(/\/api\/activity$/);
+        expect(axios.get.mock.calls[0][1].headers).toEqual({});
+        expect(axios.get.mock.calls[0][1].signal).toBe(controller.signal);
+        expect(axios.get.mock.calls[0][1].validateStatus(304)).toBe(true);
+
+        await api.getActivity(controller.signal, 'W/"act-1"');
+        expect(axios.get.mock.calls[1][1].headers).toEqual({ 'If-None-Match': 'W/"act-1"' });
+    });
+
+    it('getGlobalReviewCount forwards optional etag and allows status 304', async () => {
+        const controller = new AbortController();
+        await api.getGlobalReviewCount(controller.signal);
+        expect(axios.get.mock.calls[0][0]).toMatch(/\/projects\/review-queue\/count$/);
+        expect(axios.get.mock.calls[0][1].headers).toEqual({});
+        expect(axios.get.mock.calls[0][1].validateStatus(304)).toBe(true);
+
+        await api.getGlobalReviewCount(controller.signal, 'W/"count-3"');
+        expect(axios.get.mock.calls[1][1].headers).toEqual({ 'If-None-Match': 'W/"count-3"' });
+    });
+
+    it('getQueue forwards optional etag while keeping existing signature', async () => {
+        const controller = new AbortController();
+        await api.getQueue(true, 'Show', controller.signal, 'W/"q-1"');
+        const [url, config] = axios.get.mock.calls[0];
+        expect(url).toMatch(/\/api\/queue$/);
+        expect(config.params).toEqual({ reconcile: true, project: 'Show' });
+        expect(config.signal).toBe(controller.signal);
+        expect(config.headers).toEqual({ 'If-None-Match': 'W/"q-1"' });
+        expect(config.validateStatus(304)).toBe(true);
+    });
+
+    it('getAgentRunner forwards optional etag while keeping existing signature', async () => {
+        const controller = new AbortController();
+        await api.getAgentRunner(12, true, controller.signal, 'W/"r-1"');
+        const [url, config] = axios.get.mock.calls[0];
+        expect(url).toMatch(/\/api\/agent\/runner$/);
+        expect(config.params).toEqual({ since: 12, quota: true });
+        expect(config.signal).toBe(controller.signal);
+        expect(config.headers).toEqual({ 'If-None-Match': 'W/"r-1"' });
+        expect(config.validateStatus(304)).toBe(true);
     });
 });

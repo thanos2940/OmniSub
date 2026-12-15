@@ -31,7 +31,7 @@ describe('useEpisodeQueue', () => {
         const { result } = renderHook(() => useEpisodeQueue('ShowA'));
         await act(async () => { await vi.advanceTimersByTimeAsync(0); });
 
-        expect(api.getQueue).toHaveBeenCalledWith(false, 'ShowA', expect.any(Object), true);
+        expect(api.getQueue).toHaveBeenCalledWith(false, 'ShowA', expect.any(Object), null, true);
         const firstMap = result.current.active;
         expect(firstMap.get('S01E01')).toEqual({ phase: 'running', progress: 25 });
 
