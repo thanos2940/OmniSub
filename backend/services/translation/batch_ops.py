@@ -19,7 +19,7 @@ from utils.translation_memory import build_priority_glossary_block, filter_gloss
 from utils.character_profiles import CharacterProfileManager
 from utils.jobs_manager import update_job, jobs
 from adk_agents import create_translation_pipeline
-from adk_agents.translator_agent import build_translation_prompt
+from adk_agents.translator_agent import SYSTEM_GLOSSARY_LIMIT, build_translation_prompt
 from adk_config import get_ephemeral_session_service
 from google.adk.runners import types as adk_types, Runner as _Runner
 from services.translation_service import auto_export_translated_subtitle
@@ -92,7 +92,9 @@ async def _process_retranslation_for_comparison(
                     return
 
                 context_hint = get_scene_context_hint(prev_lines) if prev_lines else ""
-                priority_block = build_priority_glossary_block(filter_glossary_for_chunk(glossary, source_texts))
+                priority_block = ""
+                if len((glossary or {}).get("terms") or []) > SYSTEM_GLOSSARY_LIMIT:
+                    priority_block = build_priority_glossary_block(filter_glossary_for_chunk(glossary, source_texts))
 
                 character_block = ""
                 if profiles_enabled:

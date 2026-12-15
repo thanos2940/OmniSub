@@ -28,7 +28,11 @@ from utils.character_profiles import CharacterProfileManager
 from utils.jobs_manager import update_job, jobs
 from utils.storage_modules.atomic_io import write_json_atomic
 
-from adk_agents.translator_agent import build_translation_prompt
+from adk_agents.translator_agent import (
+    SYSTEM_GLOSSARY_LIMIT,
+    build_translation_prompt,
+    build_translator_instruction,
+)
 from adk_config import get_ephemeral_session_service
 from google.adk.runners import types as adk_types, Runner as _Runner
 
@@ -214,7 +218,6 @@ def _resolve_translator_instruction(
             if isinstance(sub_inst, str) and sub_inst.strip():
                 return sub_inst
 
-    from adk_agents.translator_agent import build_translator_instruction
     from utils.structured_output import use_structured_output
 
     structured = use_structured_output(model_name) if model_name else False
@@ -223,6 +226,7 @@ def _resolve_translator_instruction(
         glossary=glossary,
         context_guide=context_guide,
         structured=structured,
+        glossary_limit=SYSTEM_GLOSSARY_LIMIT,
     )
 
 
@@ -523,10 +527,16 @@ async def _translate_episode_atomic(
 
             failover_state["cached_system_instruction"] = cached_system_instruction
             cache_structured = use_structured_output(cache_model)
+            full_cache_instruction = build_translator_instruction(
+                target_language=target_lang,
+                glossary=glossary,
+                context_guide=context_guide,
+                structured=cache_structured,
+            )
             cache_info = get_or_create_cache(
                 project_meta if project_meta is not None else {},
                 cache_model,
-                cached_system_instruction,
+                full_cache_instruction,
                 target_language=target_lang,
                 structured=cache_structured,
             )
@@ -586,7 +596,13 @@ async def _translate_episode_atomic(
         from services.prompt_assembler import compile_bible, assemble_episode_request
         from utils.structured_output import parse_new_terms
         from utils.consistency import save_suggestions
-        bible = compile_bible(project_name, project_meta or {}, cache_model, target_language=target_lang)
+        bible = compile_bible(
+            project_name,
+            project_meta or {},
+            cache_model,
+            target_language=target_lang,
+            explicit_cache=bool(failover_state["context_cache_name"]),
+        )
         collect_terms = (
             bool(global_config.get("new_terms_suggest_enabled", True))
             and not context_cache_name
@@ -613,12 +629,11 @@ async def _translate_episode_atomic(
             try:
                 # A glossary past SYSTEM_GLOSSARY_LIMIT is not in the translator's instruction: the lines'
                 # own terms must come with the request.
-                from adk_agents.translator_agent import SYSTEM_GLOSSARY_LIMIT
                 if len((glossary or {}).get("terms") or []) > SYSTEM_GLOSSARY_LIMIT:
                     _whole_sources = [parsed_srt[i].get("original", "") for i in remaining]
                     _whole_filtered = filter_glossary_for_chunk(glossary, _whole_sources)
                     if _whole_filtered.get("terms"):
-                        if use_context_cache and context_cache_name:
+                        if use_context_cache and failover_state["context_cache_name"]:
                             from utils.translation_memory import build_priority_glossary_reminder_block
                             priority_block = build_priority_glossary_reminder_block(_whole_filtered)
                         else:
@@ -736,6 +751,13 @@ async def _translate_episode_atomic(
                         break
             except DailyLimitExhausted as dle:
                 if daily_limit_policy == "auto_fallback" and await _handle_daily_limit_failover(dle):
+                    bible = compile_bible(
+                        project_name,
+                        project_meta or {},
+                        failover_state["cache_model"],
+                        target_language=target_lang,
+                        explicit_cache=bool(failover_state["context_cache_name"]),
+                    )
                     continue
                 raise
             except Exception as e:
@@ -797,13 +819,14 @@ async def _translate_episode_atomic(
                     pass
 
             priority_block = ""
-            filtered = filter_glossary_for_chunk(glossary, source_texts)
-            if filtered.get("terms"):
-                if use_context_cache and context_cache_name:
-                    from utils.translation_memory import build_priority_glossary_reminder_block
-                    priority_block = build_priority_glossary_reminder_block(filtered)
-                else:
-                    priority_block = build_priority_glossary_block(filtered)
+            if len((glossary or {}).get("terms") or []) > SYSTEM_GLOSSARY_LIMIT:
+                filtered = filter_glossary_for_chunk(glossary, source_texts)
+                if filtered.get("terms"):
+                    if use_context_cache and failover_state["context_cache_name"]:
+                        from utils.translation_memory import build_priority_glossary_reminder_block
+                        priority_block = build_priority_glossary_reminder_block(filtered)
+                    else:
+                        priority_block = build_priority_glossary_block(filtered)
 
             character_block = ""
             if profiles_enabled:
