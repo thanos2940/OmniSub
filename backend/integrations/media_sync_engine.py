@@ -28,7 +28,7 @@ from typing import Dict, List, Optional, Any
 
 from .sonarr import SonarrConfig, get_all_series, get_episodes, get_episode_files
 from .radarr import RadarrConfig, get_all_movies
-from .subtitle_scanner import SubtitleScannerService
+from .subtitle_scanner import ScanResult, SubtitleScannerService
 from .path_resolver import PathResolver
 from utils.text_repair import decode_subtitle_bytes
 
@@ -778,7 +778,8 @@ class MediaSyncEngine:
         # and NOT in here is pruned below so the dashboard mirrors the directory.
         seen_episode_names: set = set()
 
-        # Step 1: Pre-resolve paths and find unique parent directories
+        # Step 1: Pre-resolve paths (batched off the event loop) and find unique parent directories
+        pending_episodes = []
         resolved_episodes = []
         parent_dirs = set()
 
@@ -806,44 +807,45 @@ class MediaSyncEngine:
             if not raw_media_path:
                 continue
 
-            media_path = self.resolver.resolve(raw_media_path)
-            resolved_episodes.append({
+            pending_episodes.append({
                 "ep": ep,
                 "episode_name": episode_name,
-                "media_path": media_path,
+                "raw_media_path": raw_media_path,
                 "season": season,
                 "episode_num": episode_num,
                 "ep_title": ep_title,
             })
-            parent_dirs.add(str(Path(media_path).parent))
 
-        # Step 2: Scan unique directories in parallel.
+        if pending_episodes:
+            raw_paths = [item["raw_media_path"] for item in pending_episodes]
+            resolved_paths = await loop.run_in_executor(
+                None, lambda: [self.resolver.resolve(p) for p in raw_paths]
+            )
+            for item, media_path in zip(pending_episodes, resolved_paths):
+                resolved_episodes.append({
+                    "ep": item["ep"],
+                    "episode_name": item["episode_name"],
+                    "media_path": media_path,
+                    "season": item["season"],
+                    "episode_num": item["episode_num"],
+                    "ep_title": item["ep_title"],
+                })
+                parent_dirs.add(str(Path(media_path).parent))
+
+        # Step 2: Scan unique directories in parallel in a single pass.
         # Iterate a fixed list, not the set — the zip below pairs results back up by
         # position, so the two traversals must be in the same order.
         parent_dir_list = sorted(parent_dirs)
-        scan_tasks = []
-        for d_path in parent_dir_list:
-            # Check directory accessibility
-            def check_dir(p):
-                try:
-                    dp = Path(p)
-                    if not dp.exists():
-                        return False
-                    os.listdir(p)
-                    return True
-                except Exception:
-                    return False
-            
-            accessible = await loop.run_in_executor(None, check_dir, d_path)
-            if not accessible:
+        scan_tasks = [
+            loop.run_in_executor(None, self.scanner.scan_directory, d_path)
+            for d_path in parent_dir_list
+        ]
+        scan_results = await asyncio.gather(*scan_tasks)
+        dir_scans = dict(zip(parent_dir_list, scan_results))
+        for d_path, d_scan in dir_scans.items():
+            if not d_scan.accessible:
                 if d_path not in result.unreachable_paths:
                     result.unreachable_paths.append(d_path)
-            
-            scan_tasks.append(
-                loop.run_in_executor(None, self.scanner.scan_directory_index, d_path)
-            )
-        scan_results = await asyncio.gather(*scan_tasks)
-        dir_indices = dict(zip(parent_dir_list, scan_results))
 
         logger.debug(f"Step 3: Processing {len(resolved_episodes)} resolved episodes...")
         # Media files with no source sidecar — probed for embedded ASS after the loop
@@ -858,10 +860,17 @@ class MediaSyncEngine:
             ep_title = item["ep_title"]
 
             p_dir = str(Path(media_path).parent)
-            dir_index = dir_indices.get(p_dir)
+            dir_scan = dir_scans.get(p_dir)
 
             logger.debug(f"  [{episode_name}] Scanning media file...")
-            scan = await loop.run_in_executor(None, self.scanner.scan_media_file, media_path, dir_index)
+            if dir_scan is not None and not dir_scan.accessible:
+                scan = ScanResult(media_path=media_path, has_source_sub=False, has_target_sub=False)
+            else:
+                dir_index = dir_scan.index if dir_scan is not None else None
+                dir_files = dir_scan.files if dir_scan is not None else None
+                scan = await loop.run_in_executor(
+                    None, self.scanner.scan_media_file, media_path, dir_index, dir_files
+                )
             logger.debug(f"  [{episode_name}] Scan complete: has_source={scan.has_source_sub}, has_target={scan.has_target_sub}")
 
             total_with_file += 1
@@ -909,19 +918,21 @@ class MediaSyncEngine:
                         storage.save_episode(project_name, episode_name, [], new_meta)
                     await loop.run_in_executor(None, _init_empty_ep)
                     if scan.has_target_sub:
-                        self._mark_queue_item_completed(project_name, episode_name)
+                        await loop.run_in_executor(None, self._mark_queue_item_completed, project_name, episode_name)
                     imported_count += 1
                     result.new_episodes += 1
                 else:
                     meta_changed = False
                     # INT-P1-04: Reuse existing translation if media was upgraded/renamed
                     if not scan.has_target_sub:
-                        reused = self._reuse_and_export_existing_translation(
-                            project_name, episode_name, media_path, scan, storage, existing_meta
+                        reused = await loop.run_in_executor(
+                            None,
+                            self._reuse_and_export_existing_translation,
+                            project_name, episode_name, media_path, scan, storage, existing_meta,
                         )
                         if reused:
                             meta_changed = True
-                            self._mark_queue_item_completed(project_name, episode_name)
+                            await loop.run_in_executor(None, self._mark_queue_item_completed, project_name, episode_name)
                     if existing_meta.get("arr_media_path") != media_path:
                         existing_meta["arr_media_path"] = media_path
                         meta_changed = True
@@ -930,11 +941,13 @@ class MediaSyncEngine:
                         if scan.has_target_sub:
                             existing_meta["translated"] = True
                             existing_meta["translation_status"] = "completed"
-                            self._mark_queue_item_completed(project_name, episode_name)
+                            await loop.run_in_executor(None, self._mark_queue_item_completed, project_name, episode_name)
                         meta_changed = True
-                    if existing_meta.get("has_source_sub") is not False and not existing_meta.get("line_count") and not storage.original_subtitle_exists(project_name, episode_name):
-                        existing_meta["has_source_sub"] = False
-                        meta_changed = True
+                    if existing_meta.get("has_source_sub") is not False and not existing_meta.get("line_count"):
+                        orig_exists = await loop.run_in_executor(None, storage.original_subtitle_exists, project_name, episode_name)
+                        if not orig_exists:
+                            existing_meta["has_source_sub"] = False
+                            meta_changed = True
                     if meta_changed:
                         await loop.run_in_executor(None, storage.save_episode_metadata, project_name, episode_name, existing_meta, False)
                     imported_count += 1
@@ -955,7 +968,8 @@ class MediaSyncEngine:
             if existing_meta:
                 data_file = storage.episode_dir(project_name, episode_name) / "data.json"
                 old_fp = existing_meta.get("arr_sub_fingerprint")
-                if not data_file.exists() or not existing_meta.get("arr_media_path"):
+                data_file_exists = await loop.run_in_executor(None, data_file.exists)
+                if not data_file_exists or not existing_meta.get("arr_media_path"):
                     should_import = True
                 elif fingerprint is None:
                     should_import = False
@@ -1024,7 +1038,7 @@ class MediaSyncEngine:
                     )
                 await loop.run_in_executor(None, _do_import)
                 if scan.has_target_sub:
-                    self._mark_queue_item_completed(project_name, episode_name)
+                    await loop.run_in_executor(None, self._mark_queue_item_completed, project_name, episode_name)
                 imported_count += 1
                 result.new_episodes += 1
             else:
@@ -1037,19 +1051,21 @@ class MediaSyncEngine:
 
                 # INT-P1-04: Reuse existing translation if media was upgraded/renamed
                 if not scan.has_target_sub:
-                    reused = self._reuse_and_export_existing_translation(
-                        project_name, episode_name, media_path, scan, storage, existing_meta
+                    reused = await loop.run_in_executor(
+                        None,
+                        self._reuse_and_export_existing_translation,
+                        project_name, episode_name, media_path, scan, storage, existing_meta,
                     )
                     if reused:
                         meta_changed = True
-                        self._mark_queue_item_completed(project_name, episode_name)
+                        await loop.run_in_executor(None, self._mark_queue_item_completed, project_name, episode_name)
 
                 if existing_meta.get("arr_has_target") != scan.has_target_sub:
                     existing_meta["arr_has_target"] = scan.has_target_sub
                     if scan.has_target_sub:
                         existing_meta["translated"] = True
                         existing_meta["translation_status"] = "completed"
-                        self._mark_queue_item_completed(project_name, episode_name)
+                        await loop.run_in_executor(None, self._mark_queue_item_completed, project_name, episode_name)
                     meta_changed = True
                 
                 tgt_path_on_disk = scan.target_sub_path if scan.has_target_sub else None
@@ -1104,6 +1120,10 @@ class MediaSyncEngine:
             ep_title = item["ep_title"]
             ep = item["ep"]
 
+            p_dir = str(Path(media_path).parent)
+            dir_scan = dir_scans.get(p_dir)
+            dir_files = dir_scan.files if dir_scan is not None and dir_scan.accessible else None
+
             base_extra_meta = {
                 "episode_title": ep_title,
                 "season": season,
@@ -1120,7 +1140,8 @@ class MediaSyncEngine:
                 base_extra_meta,
                 create_alt,
                 result,
-                storage
+                storage,
+                dir_files,
             )
             seen_episode_names.update(seen_siblings)
 
@@ -1223,7 +1244,8 @@ class MediaSyncEngine:
 
     def _sync_secondary_formats(
         self, project_name: str, base_episode_name: str, scan, media_path: str,
-        base_extra_meta: Dict, create_new: bool, result: SyncResult, storage
+        base_extra_meta: Dict, create_new: bool, result: SyncResult, storage,
+        dir_files=None,
     ) -> set:
         """Import/maintain sibling episodes for every non-primary source format in
         scan.source_subs. Returns the set of sibling episode names that are 'seen'
@@ -1238,14 +1260,17 @@ class MediaSyncEngine:
             return seen_siblings
 
         media = Path(media_path)
-        if not media.parent.exists():
-            return seen_siblings
         stem = self.scanner._get_clean_stem(media)
-        try:
-            files = [f for f in media.parent.iterdir() if f.is_file()]
-        except Exception as e:
-            logger.warning(f"Failed to list directory for secondary formats: {e}")
-            files = []
+        if dir_files is not None:
+            files = list(dir_files)
+        else:
+            if not media.parent.exists():
+                return seen_siblings
+            try:
+                files = [f for f in media.parent.iterdir() if f.is_file()]
+            except Exception as e:
+                logger.warning(f"Failed to list directory for secondary formats: {e}")
+                files = []
 
         # Two source files can share an extension (e.g. "Show.en.srt" AND
         # "Show.eng.srt") — both would otherwise map to the same sibling episode
@@ -1430,25 +1455,19 @@ class MediaSyncEngine:
                 "is_new": is_new,
             }
 
-        media_path = self.resolver.resolve(raw_media_path)
-        
-        # Check parent directory accessibility
+        media_path = await loop.run_in_executor(None, self.resolver.resolve, raw_media_path)
+
+        # Single-pass parent directory scan (accessibility + file list + stem index)
         parent_dir = str(Path(media_path).parent)
-        def check_dir(p):
-            try:
-                dp = Path(p)
-                if not dp.exists():
-                    return False
-                os.listdir(p)
-                return True
-            except Exception:
-                return False
-        accessible = await loop.run_in_executor(None, check_dir, parent_dir)
-        if not accessible:
+        dir_scan = await loop.run_in_executor(None, self.scanner.scan_directory, parent_dir)
+        if not dir_scan.accessible:
             if parent_dir not in result.unreachable_paths:
                 result.unreachable_paths.append(parent_dir)
-
-        scan = await loop.run_in_executor(None, self.scanner.scan_media_file, media_path)
+            scan = ScanResult(media_path=media_path, has_source_sub=False, has_target_sub=False)
+        else:
+            scan = await loop.run_in_executor(
+                None, self.scanner.scan_media_file, media_path, dir_scan.index, dir_scan.files
+            )
 
         project_meta = await loop.run_in_executor(None, storage.load_project_metadata, project_name)
         prefer_ass = prefer_ass_for_project(project_meta)
@@ -1473,7 +1492,8 @@ class MediaSyncEngine:
             if existing_meta:
                 data_file = storage.episode_dir(project_name, episode_name) / "data.json"
                 old_fp = existing_meta.get("arr_sub_fingerprint")
-                if not data_file.exists() or not existing_meta.get("arr_media_path"):
+                data_file_exists = await loop.run_in_executor(None, data_file.exists)
+                if not data_file_exists or not existing_meta.get("arr_media_path"):
                     should_import = True
                 elif fingerprint is None:
                     should_import = False
@@ -1535,7 +1555,7 @@ class MediaSyncEngine:
                         )
                     await loop.run_in_executor(None, _do_import_movie)
                     if has_target:
-                        self._mark_queue_item_completed(project_name, episode_name)
+                        await loop.run_in_executor(None, self._mark_queue_item_completed, project_name, episode_name)
                     imported = True
                     result.new_episodes += 1
                 else:
@@ -1548,7 +1568,7 @@ class MediaSyncEngine:
                     if has_target:
                         existing_meta["translated"] = True
                         existing_meta["translation_status"] = "completed"
-                        self._mark_queue_item_completed(project_name, episode_name)
+                        await loop.run_in_executor(None, self._mark_queue_item_completed, project_name, episode_name)
                     meta_changed = True
                 
                 tgt_path_on_disk = scan.target_sub_path if has_target else None
@@ -1592,7 +1612,7 @@ class MediaSyncEngine:
                     storage.save_episode(project_name, episode_name, [], new_meta)
                 await loop.run_in_executor(None, _init_empty_movie)
                 if has_target:
-                    self._mark_queue_item_completed(project_name, episode_name)
+                    await loop.run_in_executor(None, self._mark_queue_item_completed, project_name, episode_name)
                 imported = True
                 result.new_episodes += 1
             else:
@@ -1605,11 +1625,13 @@ class MediaSyncEngine:
                     if has_target:
                         existing_meta["translated"] = True
                         existing_meta["translation_status"] = "completed"
-                        self._mark_queue_item_completed(project_name, episode_name)
+                        await loop.run_in_executor(None, self._mark_queue_item_completed, project_name, episode_name)
                     meta_changed = True
-                if existing_meta.get("has_source_sub") is not False and not existing_meta.get("line_count") and not storage.original_subtitle_exists(project_name, episode_name):
-                    existing_meta["has_source_sub"] = False
-                    meta_changed = True
+                if existing_meta.get("has_source_sub") is not False and not existing_meta.get("line_count"):
+                    orig_exists = await loop.run_in_executor(None, storage.original_subtitle_exists, project_name, episode_name)
+                    if not orig_exists:
+                        existing_meta["has_source_sub"] = False
+                        meta_changed = True
                 if meta_changed:
                     await loop.run_in_executor(None, storage.save_episode_metadata, project_name, episode_name, existing_meta, False)
                 imported = True
@@ -1653,7 +1675,8 @@ class MediaSyncEngine:
                 base_extra_meta,
                 create_alt,
                 result,
-                storage
+                storage,
+                dir_scan.files if dir_scan.accessible else None,
             )
             _seen.update(seen_siblings)
 
@@ -1704,7 +1727,7 @@ class MediaSyncEngine:
             return None
 
         loop = asyncio.get_running_loop()
-        media_path = self.resolver.resolve(raw_media_path)
+        media_path = await loop.run_in_executor(None, self.resolver.resolve, raw_media_path)
         scan = await loop.run_in_executor(None, self.scanner.scan_media_file, media_path)
 
         project_name = make_project_name(series_title)
@@ -1812,7 +1835,7 @@ class MediaSyncEngine:
             return None
 
         loop = asyncio.get_running_loop()
-        media_path = self.resolver.resolve(raw_media_path)
+        media_path = await loop.run_in_executor(None, self.resolver.resolve, raw_media_path)
         scan = await loop.run_in_executor(None, self.scanner.scan_media_file, media_path)
 
         radarr_id = movie.get("id")
@@ -1996,7 +2019,7 @@ class MediaSyncEngine:
             )
         await loop.run_in_executor(None, _do_import_webhook)
         if scan.has_target_sub:
-            self._mark_queue_item_completed(project_name, episode_name)
+            await loop.run_in_executor(None, self._mark_queue_item_completed, project_name, episode_name)
         result.new_episodes += 1
 
         project_meta = await loop.run_in_executor(None, storage.load_project_metadata, project_name)
