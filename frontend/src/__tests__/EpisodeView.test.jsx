@@ -68,7 +68,11 @@ describe('EpisodeView loads', () => {
         api.saveEpisode.mockReset();
         api.getProject.mockImplementation(() => Promise.resolve(project));
     });
-    afterEach(() => vi.useRealTimers());
+    afterEach(() => {
+        vi.useRealTimers();
+        vi.restoreAllMocks();
+        Object.defineProperty(document, 'hidden', { configurable: true, value: false });
+    });
 
     it("ignores a late answer for the previous episode", async () => {
         const first = deferred();
@@ -140,5 +144,200 @@ describe('EpisodeView loads', () => {
         await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Overwrite' })); });
         await flush();
         expect(api.saveEpisode).toHaveBeenLastCalledWith('Show', 'E1', expect.any(Array), { lang: null, etag: '*' });
+    });
+
+    it('does not overlap slow live polls while a poll is in flight', async () => {
+        vi.useFakeTimers();
+        live = true;
+        const slowPoll = deferred();
+        api.getEpisode
+            .mockImplementationOnce(() => Promise.resolve(episode('server v1', 'e1')))
+            .mockImplementationOnce(() => slowPoll.promise)
+            .mockImplementation(() => Promise.resolve(episode('server v3', 'e3')));
+
+        renderAt('/project/Show/episode/E1');
+        await flush();
+        expect(api.getEpisode).toHaveBeenCalledTimes(1);
+
+        // First poll starts at 3s and stays in flight for 12s: no overlapping polls are fired.
+        await act(async () => { await vi.advanceTimersByTimeAsync(3000); });
+        expect(api.getEpisode).toHaveBeenCalledTimes(2);
+        await act(async () => { await vi.advanceTimersByTimeAsync(12000); });
+        expect(api.getEpisode).toHaveBeenCalledTimes(2);
+
+        // Once the slow poll finishes, the next poll runs 3s later.
+        await act(async () => { slowPoll.resolve(episode('server v2', 'e2')); });
+        await flush();
+        expect(screen.getByLabelText('line 0')).toHaveValue('server v2');
+        await act(async () => { await vi.advanceTimersByTimeAsync(3000); });
+        await flush();
+        expect(api.getEpisode).toHaveBeenCalledTimes(3);
+        expect(api.getEpisode.mock.calls[2][2]).toBe('e2');
+    });
+
+    it('backs off exponentially on live poll errors and recovers on success', async () => {
+        vi.useFakeTimers();
+        live = true;
+        const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+        api.getEpisode
+            .mockImplementationOnce(() => Promise.resolve(episode('server v1', 'e1')))
+            .mockImplementationOnce(() => Promise.reject(new Error('network down 1')))
+            .mockImplementationOnce(() => Promise.reject(new Error('network down 2')))
+            .mockImplementation(() => Promise.resolve(episode('server v2', 'e2')));
+
+        renderAt('/project/Show/episode/E1');
+        await flush();
+        expect(api.getEpisode).toHaveBeenCalledTimes(1);
+
+        // First poll at 3s fails -> backoff to 6s (3000 * 2^1).
+        await act(async () => { await vi.advanceTimersByTimeAsync(3000); });
+        await flush();
+        expect(api.getEpisode).toHaveBeenCalledTimes(2);
+
+        await act(async () => { await vi.advanceTimersByTimeAsync(3000); });
+        expect(api.getEpisode).toHaveBeenCalledTimes(2); // still waiting
+
+        // At +6s, second poll fails -> backoff to 12s (3000 * 2^2).
+        await act(async () => { await vi.advanceTimersByTimeAsync(3000); });
+        await flush();
+        expect(api.getEpisode).toHaveBeenCalledTimes(3);
+
+        await act(async () => { await vi.advanceTimersByTimeAsync(9000); });
+        expect(api.getEpisode).toHaveBeenCalledTimes(3); // still waiting
+
+        // At +12s, third poll succeeds -> resets interval back to 3s.
+        await act(async () => { await vi.advanceTimersByTimeAsync(3000); });
+        await flush();
+        expect(api.getEpisode).toHaveBeenCalledTimes(4);
+        expect(screen.getByLabelText('line 0')).toHaveValue('server v2');
+
+        await act(async () => { await vi.advanceTimersByTimeAsync(3000); });
+        await flush();
+        expect(api.getEpisode).toHaveBeenCalledTimes(5);
+        expect(errSpy).toHaveBeenCalledTimes(2);
+    });
+
+    it('catches up immediately on visibilitychange when returning from hidden', async () => {
+        vi.useFakeTimers();
+        live = true;
+        api.getEpisode
+            .mockImplementationOnce(() => Promise.resolve(episode('server v1', 'e1')))
+            .mockImplementation(() => Promise.resolve(episode('server v2', 'e2')));
+
+        renderAt('/project/Show/episode/E1');
+        await flush();
+        expect(api.getEpisode).toHaveBeenCalledTimes(1);
+
+        // Hide the tab: polling does not fetch while hidden.
+        Object.defineProperty(document, 'hidden', { configurable: true, value: true });
+        await act(async () => { await vi.advanceTimersByTimeAsync(3000); });
+        await flush();
+        expect(api.getEpisode).toHaveBeenCalledTimes(1);
+
+        // Become visible again: usePoll triggers an immediate catch-up poll.
+        Object.defineProperty(document, 'hidden', { configurable: true, value: false });
+        await act(async () => {
+            document.dispatchEvent(new Event('visibilitychange'));
+            await vi.advanceTimersByTimeAsync(0);
+        });
+        await flush();
+        expect(api.getEpisode).toHaveBeenCalledTimes(2);
+        expect(screen.getByLabelText('line 0')).toHaveValue('server v2');
+    });
+
+    it('does not refetch api.getProject on non-304 silent polls', async () => {
+        vi.useFakeTimers();
+        live = true;
+        api.getEpisode
+            .mockImplementationOnce(() => Promise.resolve(episode('v1', 'e1')))
+            .mockImplementationOnce(() => Promise.resolve(episode('v2', 'e2')))
+            .mockImplementationOnce(() => Promise.resolve(episode('v3', 'e3')))
+            .mockImplementationOnce(() => Promise.resolve(episode('v4', 'e4')));
+
+        renderAt('/project/Show/episode/E1');
+        await flush();
+        expect(api.getProject).toHaveBeenCalledTimes(1);
+
+        for (let i = 0; i < 3; i++) {
+            await act(async () => { await vi.advanceTimersByTimeAsync(3000); });
+            await flush();
+        }
+        expect(api.getEpisode).toHaveBeenCalledTimes(4);
+        expect(api.getProject).toHaveBeenCalledTimes(1);
+        expect(screen.getByLabelText('line 0')).toHaveValue('v4');
+    });
+
+    it('skips post-save getEpisode when saveEpisode returns an ETag and falls back when ETag is omitted', async () => {
+        api.getEpisode
+            .mockImplementationOnce(() => Promise.resolve(episode('v1', 'e1')))
+            .mockImplementationOnce(() => Promise.resolve(episode('v4', 'e4')));
+        api.saveEpisode
+            .mockImplementationOnce(() => Promise.resolve({ data: { etag: 'e2' }, headers: {} }))
+            .mockImplementationOnce(() => Promise.resolve({ data: {}, headers: { etag: 'e3' } }))
+            .mockImplementationOnce(() => Promise.resolve({ data: {}, headers: {} }));
+
+        renderAt('/project/Show/episode/E1');
+        await flush();
+        expect(api.getEpisode).toHaveBeenCalledTimes(1);
+
+        // Save 1 (body etag): skips redundant GET and updates etagRef to e2.
+        fireEvent.change(screen.getByLabelText('line 0'), { target: { value: 'edit 1' } });
+        await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Save' })); });
+        await flush();
+        expect(api.saveEpisode).toHaveBeenNthCalledWith(1, 'Show', 'E1', expect.any(Array), { lang: null, etag: 'e1' });
+        expect(api.getEpisode).toHaveBeenCalledTimes(1);
+
+        // Save 2 (header etag): sends updated e2, skips redundant GET, updates etagRef to e3.
+        fireEvent.change(screen.getByLabelText('line 0'), { target: { value: 'edit 2' } });
+        await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Save' })); });
+        await flush();
+        expect(api.saveEpisode).toHaveBeenNthCalledWith(2, 'Show', 'E1', expect.any(Array), { lang: null, etag: 'e2' });
+        expect(api.getEpisode).toHaveBeenCalledTimes(1);
+
+        // Save 3 (no etag returned): falls back to loadData(true) to re-sync ETag.
+        fireEvent.change(screen.getByLabelText('line 0'), { target: { value: 'edit 3' } });
+        await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Save' })); });
+        await flush();
+        expect(api.saveEpisode).toHaveBeenNthCalledWith(3, 'Show', 'E1', expect.any(Array), { lang: null, etag: 'e3' });
+        expect(api.getEpisode).toHaveBeenCalledTimes(2);
+    });
+
+    it('passes AbortSignal and cancels in-flight fetches on episode switch and unmount without error logging', async () => {
+        vi.useFakeTimers();
+        live = true;
+        const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+        const signals = [];
+        const abortable = (signal) => new Promise((_resolve, reject) => {
+            signal?.addEventListener('abort', () => reject(Object.assign(new Error('canceled'), { code: 'ERR_CANCELED' })));
+        });
+        api.getEpisode.mockImplementation((p, ep, etag, signal) => {
+            signals.push(signal);
+            if (ep === 'E1') return abortable(signal);
+            if (signals.length === 2) return Promise.resolve(episode('ep2', 'e2'));
+            return abortable(signal);
+        });
+
+        const { unmount } = renderAt('/project/Show/episode/E1');
+        await flush();
+        expect(signals[0]).toBeInstanceOf(AbortSignal);
+        expect(signals[0].aborted).toBe(false);
+        expect(api.getProject.mock.calls[0][1]).toBe(signals[0]);
+
+        // Switching episodes aborts E1's in-flight request.
+        await act(async () => { navigateTo('/project/Show/episode/E2'); });
+        await flush();
+        expect(signals[0].aborted).toBe(true);
+        expect(signals[1]).toBeInstanceOf(AbortSignal);
+        expect(signals[1].aborted).toBe(false);
+
+        // Start a live poll for E2, then unmount while it is in flight.
+        await act(async () => { await vi.advanceTimersByTimeAsync(3000); });
+        expect(signals[2]).toBeInstanceOf(AbortSignal);
+        expect(signals[2].aborted).toBe(false);
+
+        unmount();
+        await flush();
+        expect(signals[2].aborted).toBe(true);
+        expect(errSpy).not.toHaveBeenCalled();
     });
 });

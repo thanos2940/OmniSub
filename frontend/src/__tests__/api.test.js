@@ -20,6 +20,21 @@ describe('api', () => {
         axios.put.mockClear();
     });
 
+    it('getProject and getEpisode forward optional AbortSignal to axios.get', async () => {
+        const controller = new AbortController();
+        await api.getProject('Show', controller.signal);
+        expect(axios.get.mock.calls[0][0]).toMatch(/\/projects\/Show$/);
+        expect(axios.get.mock.calls[0][1]).toEqual({ signal: controller.signal });
+
+        await api.getEpisode('Show', 'S01E01', 'W/"e1"', controller.signal);
+        expect(axios.get.mock.calls[1][0]).toMatch(/\/projects\/Show\/episodes\/S01E01$/);
+        expect(axios.get.mock.calls[1][1]).toMatchObject({
+            headers: { 'If-None-Match': 'W/"e1"' },
+            signal: controller.signal,
+        });
+        expect(axios.get.mock.calls[1][1].validateStatus(304)).toBe(true);
+    });
+
     it('updateGlossary sends suppressed_terms, the key the backend stores', async () => {
         await api.updateGlossary('Show', { terms: [] }, false, ['Ghoul']);
         const [url, body, config] = axios.put.mock.calls[0];
