@@ -18,12 +18,13 @@ import re
 from typing import Dict, List, Optional
 
 from utils.language_profiles import get_profile, is_likely_english
-from utils.script_guard import strip_subtitle_markup
 
 logger = logging.getLogger(__name__)
 
 # Inline tags worth preserving verbatim: HTML-ish (<i>, <b>, <font …>) and ASS ({\an8…}).
 _TAG_RE = re.compile(r"</?[a-zA-Z][^>]*>|\{\\[^}]*\}")
+# Case-sensitive ASS line/space escapes (\N, \n, \h) that are markup, not Latin letters.
+_ASS_ESCAPE_RE = re.compile(r"\\[Nnh]")
 
 # Sentence-final punctuation across the scripts we target. ';' is the Greek question
 # mark; the CJK/Arabic marks let a complete line read as "terminated".
@@ -31,8 +32,15 @@ _TERMINAL_CHARS = ".!?…;。！？؟"
 _TRAILING_TRIM = "\"'»”’)]）」』 \t\r\n"
 
 
+def _strip_tags(text: str) -> str:
+    """Remove inline HTML and ASS override tags and trim outer whitespace."""
+    if not text:
+        return ""
+    return _TAG_RE.sub("", text).strip()
+
+
 def _latin_ratio(text: str) -> float:
-    visible = strip_subtitle_markup(text)
+    visible = _ASS_ESCAPE_RE.sub(" ", _strip_tags(text))
     cleaned = re.sub(r"[0-9\s\W]", "", visible, flags=re.UNICODE)
     if not cleaned:
         return 0.0
@@ -43,7 +51,7 @@ def _latin_ratio(text: str) -> float:
 def _ends_terminal(text: str) -> bool:
     """True if the text ends in sentence-final punctuation (ignoring trailing
     quotes/brackets/whitespace) — i.e. it reads as a complete utterance."""
-    t = text.rstrip(_TRAILING_TRIM)
+    t = _strip_tags(text).rstrip(_TRAILING_TRIM)
     return bool(t) and t[-1] in _TERMINAL_CHARS
 
 
@@ -76,11 +84,13 @@ def _looks_truncated(original: str, translated: str, target_lang_code: str) -> b
     profile = get_profile(target_lang_code)
     if profile and profile.compact:
         return False
-    if len(original) < 60:
+    orig_visible = _strip_tags(original)
+    trans_visible = _strip_tags(translated)
+    if len(orig_visible) < 60:
         return False
-    if not _ends_terminal(original) or _ends_terminal(translated):
+    if not _ends_terminal(orig_visible) or _ends_terminal(trans_visible):
         return False
-    return len(translated) < 0.6 * len(original)
+    return len(trans_visible) < 0.6 * len(orig_visible)
 
 
 def validate_lines(
@@ -144,9 +154,11 @@ def validate_lines(
             issues.append("inline formatting tags were changed; copy the source tags verbatim around the translated text")
 
         # Untranslated detection for non-Latin targets, or multi-word English in Latin targets.
-        if check_latin and len(original.split()) >= 2 and _latin_ratio(translated) > 0.6:
+        stripped_original = _strip_tags(original)
+        stripped_translated = _strip_tags(translated)
+        if check_latin and len(stripped_original.split()) >= 2 and _latin_ratio(translated) > 0.6:
             issues.append("line appears untranslated (mostly Latin characters)")
-        elif is_latin_target and is_likely_english(translated):
+        elif is_latin_target and is_likely_english(stripped_translated):
             issues.append("line appears untranslated (English text in target language)")
 
         # Wrong writing system: a stray Hebrew/Arabic/CJK character or a

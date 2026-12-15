@@ -3,7 +3,15 @@
 import pytest
 from unittest.mock import AsyncMock, patch
 
-from utils.qc_funnel import validate_lines, build_repair_prompt, run_repair_pass
+from utils.qc_funnel import (
+    _ends_terminal,
+    _latin_ratio,
+    _looks_truncated,
+    _strip_tags,
+    build_repair_prompt,
+    run_repair_pass,
+    validate_lines,
+)
 
 
 def _line(orig, trans):
@@ -199,4 +207,118 @@ def test_validator_still_flags_untranslated_or_wrong_script_styled_cues():
     assert "writing system" in tickets[1]["issues"][0]
     assert "mixes alphabets" in tickets[2]["issues"][0]
     assert "tags" in tickets[3]["issues"][0]
+
+
+def test_validator_passes_styled_greek_font_and_ass_cues():
+    rows = [
+        _line(
+            '<font color="#ffcc00" face="Arial">Yes</font>',
+            '<font color="#ffcc00" face="Arial">Ναι</font>',
+        ),
+        _line(
+            '<font color="#ffffff" size="24">How are you?</font>',
+            '<font color="#ffffff" size="24">Πώς είσαι;</font>',
+        ),
+        _line(
+            r"{\an8\pos(320,240)\fs28\fnArial}Let's go!",
+            r"{\an8\pos(320,240)\fs28\fnArial}Πάμε!",
+        ),
+        # Single-word source whose tag attributes contain spaces must not inflate word count.
+        _line(
+            '<font color="#ffffff" face="Arial">OK</font>',
+            '<font color="#ffffff" face="Arial">OK</font>',
+        ),
+    ]
+    assert validate_lines(rows, "el") == []
+
+
+def test_tag_only_strings_and_literal_brackets_edge_cases():
+    for tag_only in ("<i></i>", r"{\an8}"):
+        assert _strip_tags(tag_only) == ""
+        assert _latin_ratio(tag_only) == 0.0
+        assert _ends_terminal(tag_only) is False
+        assert _looks_truncated(tag_only, tag_only, "el") is False
+
+    assert validate_lines([_line("<i></i>", "<i></i>"), _line(r"{\an8}", r"{\an8}")], "el") == []
+
+    # Literal angle brackets and non-ASS braces stay intact.
+    assert _strip_tags("2 < 3") == "2 < 3"
+    assert _strip_tags("{laughs}") == "{laughs}"
+    assert _latin_ratio("{laughs}") == 1.0
+    assert _ends_terminal("2 < 3.") is True
+    assert _ends_terminal("{laughs}.") is True
+
+    rows = [
+        _line("{laughs} very loudly", "{laughs} very loudly"),
+        _line("Check 2 < 3 now", "Έλεγξε 2 < 3 τώρα"),
+    ]
+    tickets = validate_lines(rows, "el")
+    assert [t["index"] for t in tickets] == [0]
+    assert "untranslated" in tickets[0]["issues"][0]
+
+
+def test_validator_truncation_checks_on_styled_cues():
+    long_en = (
+        "Even if my Archer-class ability to sustain my life reaches its limits, "
+        "given the vast difference in our fighting abilities, it won't even prove "
+        "to be a handicap."
+    )
+    trunc_el = "Ακόμη κι αν η ικανότητα του Τοξότη να με συντηρεί φτάσει στα όριά της,"
+    full_el = (
+        "Ακόμη κι αν η ικανότητα του Τοξότη να με συντηρεί φτάσει στα όριά της, "
+        "δεδομένης της τεράστιας διαφοράς στις ικανότητές μας στη μάχη, δεν θα "
+        "αποδειχθεί καν μειονέκτημα."
+    )
+
+    # Truncated cues ending in closing HTML/ASS tags must still trigger truncation tickets.
+    truncated_rows = [
+        _line(f"<i>{long_en}</i>", f"<i>{trunc_el}</i>"),
+        _line(
+            f'<font color="#ffcc00" face="Arial">{long_en}</font>',
+            f'<font color="#ffcc00" face="Arial">{trunc_el}</font>',
+        ),
+        _line(f"{{\\i1}}{long_en}{{\\i0}}", f"{{\\i1}}{trunc_el}{{\\i0}}"),
+    ]
+    tickets = validate_lines(truncated_rows, "el")
+    assert [t["index"] for t in tickets] == [0, 1, 2]
+    for ticket in tickets:
+        assert any("truncated" in issue for issue in ticket["issues"])
+
+    # Complete styled long cues and short cues padded by long tags must pass.
+    complete_rows = [
+        _line(f"<i>{long_en}</i>", f"<i>{full_el}</i>"),
+        _line(
+            f'<font color="#ffcc00" face="Arial">{long_en}</font>',
+            f'<font color="#ffcc00" face="Arial">{full_el}</font>',
+        ),
+        _line(f"{{\\i1}}{long_en}{{\\i0}}", f"{{\\i1}}{full_el}{{\\i0}}"),
+        _line(
+            '<font color="#ffcc00" face="Helvetica Neue" size="28">Short sentence here.</font>',
+            '<font color="#ffcc00" face="Helvetica Neue" size="28">Σύντομη</font>',
+        ),
+    ]
+    assert validate_lines(complete_rows, "el") == []
+
+
+def test_validator_strips_tags_before_latin_target_english_check():
+    rows = [
+        {
+            "original": '<font face="Helvetica" color="#ffffff" size="24">This is the</font>',
+            "translated": '<font face="Helvetica" color="#ffffff" size="24">This is the</font>',
+            "translations": {
+                "nl": '<font face="Helvetica" color="#ffffff" size="24">This is the</font>'
+            },
+        },
+        {
+            "original": '<font face="Helvetica" color="#ffffff" size="24">Hello there friend</font>',
+            "translated": '<font face="Helvetica" color="#ffffff" size="24">Hallo daar vriend</font>',
+            "translations": {
+                "nl": '<font face="Helvetica" color="#ffffff" size="24">Hallo daar vriend</font>'
+            },
+        },
+    ]
+    tickets = validate_lines(rows, "nl")
+    assert [t["index"] for t in tickets] == [0]
+    assert "untranslated" in tickets[0]["issues"][0]
+
 
