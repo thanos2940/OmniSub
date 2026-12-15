@@ -187,7 +187,7 @@ def test_concurrent_writers_persist_all_keys_without_data_loss(tmp_path, monkeyp
 @pytest.mark.asyncio
 async def test_readers_and_event_loop_do_not_stall_during_slow_fsync(tmp_path, monkeypatch):
     """A 150 ms os.fsync delay in save_global_config causes zero lock wait in load_global_config
-    and keeps event-loop heartbeat ticks well below 10 ms."""
+    and keeps event-loop heartbeat ticks far below the 150 ms delay."""
     cfg_file = tmp_path / "config.json"
     cfg_file.write_text(json.dumps({"sonarr_url": "http://initial:8989"}), encoding="utf-8")
     monkeypatch.setattr(storage, "CONFIG_FILE", cfg_file)
@@ -254,7 +254,9 @@ async def test_readers_and_event_loop_do_not_stall_during_slow_fsync(tmp_path, m
         stop_heartbeat = True
         await asyncio.gather(hb_task, rd_task)
 
-    assert max_tick_ms < 10.0, f"Event loop heartbeat stalled for {max_tick_ms:.2f} ms"
+    # The save sleeps 150 ms in fsync: a blocked loop would show a gap of that size. The bound stays well under it
+    # but above Windows' ~15.6 ms timer tick, which rounds every asyncio.sleep(0.002) up on its own.
+    assert max_tick_ms < 50.0, f"Event loop heartbeat stalled for {max_tick_ms:.2f} ms"
     assert max(read_latencies_ms) < 10.0, f"Reader stalled for {max(read_latencies_ms):.2f} ms"
     # After save completes, reader immediately sees the updated value
     assert storage.load_global_config()["sonarr_url"] == "http://updated:8989"
