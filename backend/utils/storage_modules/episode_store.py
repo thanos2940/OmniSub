@@ -366,12 +366,12 @@ def delete_episode(project_name: str, episode_name: str) -> bool:
     invalidate_arr_library_cache()
     _invalidate_episodes_list_cache(project_name)
     if existed:
-        update_project_stats_on_change(project_name)
         try:
             from utils import metadata_index
             metadata_index.remove(project_name, episode_name)
         except Exception:
             pass
+        update_project_stats_on_change(project_name)
         return True
     return False
 

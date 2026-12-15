@@ -1,4 +1,5 @@
 import asyncio
+import functools
 import logging
 from pathlib import Path
 from typing import List, Dict, Optional
@@ -6,7 +7,7 @@ from datetime import datetime, timezone
 
 from fastapi import APIRouter, HTTPException, BackgroundTasks
 
-from utils import storage, media_probe_cache, metadata_index
+from utils import storage, media_probe_cache
 from utils.jobs_manager import create_job, update_job, jobs
 from utils.language_codes import to_code
 from integrations import embedded_subs
@@ -309,6 +310,29 @@ async def _extract_batch(job_id: str, project_name: str, episode_names: Optional
         from integrations.path_resolver import PathResolver
         cfg = storage.load_global_config()
         path_resolver = PathResolver(cfg.get("arr_path_mappings", []))
+        tgt_code = to_code(proj_meta.get("target_language", "Greek"))
+        scanner = SubtitleScannerService(source_lang_code=source_lang, target_lang_code=tgt_code)
+        dir_files_cache: Dict[str, List[Path]] = {}
+        dir_index_cache: Dict[str, dict] = {}
+
+        def _get_or_build_dir_index(media_dir: str) -> dict:
+            if media_dir not in dir_index_cache:
+                dir_path = Path(media_dir)
+                files = [f for f in dir_path.iterdir() if f.is_file()] if dir_path.exists() else []
+                dir_files_cache[media_dir] = files
+                dir_index_cache[media_dir] = scanner.scan_directory_index(media_dir, files=files)
+            return dir_index_cache[media_dir]
+
+        def _refresh_dir_index_entry(media_path_str: str, sidecar_path: Path) -> None:
+            media_dir = str(Path(media_path_str).parent)
+            if media_dir not in dir_index_cache:
+                return
+            files = dir_files_cache.setdefault(media_dir, [])
+            sidecar_str = str(sidecar_path)
+            if not any(str(f) == sidecar_str for f in files):
+                files.append(sidecar_path)
+            stem = scanner._get_clean_stem(Path(media_path_str))
+            dir_index_cache[media_dir][stem] = scanner.scan_media_file(media_path_str, dir_files=files)
 
         for idx, ep_name in enumerate(target_list):
             if job_id in jobs and getattr(jobs[job_id], "cancelled", False):
@@ -372,23 +396,38 @@ async def _extract_batch(job_id: str, project_name: str, episode_names: Optional
                     continue
 
                 sidecar = embedded_subs.sidecar_path_for(media_path, source_lang, ext=chosen_track.output_format)
-                update_job(
-                    job_id,
-                    log=f"[{ep_name}] Extracting stream #{chosen_track.index} [{chosen_track.output_format.upper()}] "
-                        f"({chosen_track.title or 'untitled'}, {chosen_track.frames or '?'} cues) from {Path(media_path).name}...",
+                content = ""
+                wrote_sidecar = False
+                if sidecar.exists() and not force:
+                    existing = await loop.run_in_executor(None, MediaSyncEngine._read_file, str(sidecar))
+                    if existing and embedded_subs.looks_like_usable_sub(existing, ext=chosen_track.output_format):
+                        content = existing
+                        update_job(
+                            job_id,
+                            log=f"[{ep_name}] Reusing existing sidecar {sidecar.name}.",
+                        )
+
+                if not content:
+                    update_job(
+                        job_id,
+                        log=f"[{ep_name}] Extracting stream #{chosen_track.index} [{chosen_track.output_format.upper()}] "
+                            f"({chosen_track.title or 'untitled'}, {chosen_track.frames or '?'} cues) from {Path(media_path).name}...",
+                    )
+                    content = await embedded_subs.extract_track(media_path, chosen_track, tools=tools, config=global_config)
+                    if not embedded_subs.looks_like_usable_sub(content, ext=chosen_track.output_format):
+                        update_job(job_id, log=f"[{ep_name}] Extracted track had no dialogue events — skipped.")
+                        skipped += 1
+                        continue
+                    await loop.run_in_executor(None, embedded_subs.write_sidecar, sidecar, content)
+                    wrote_sidecar = True
+
+                media_dir = str(Path(media_path).parent)
+                if wrote_sidecar and media_dir in dir_index_cache:
+                    _refresh_dir_index_entry(media_path, sidecar)
+                dir_index = await loop.run_in_executor(None, _get_or_build_dir_index, media_dir)
+                scan = await loop.run_in_executor(
+                    None, functools.partial(scanner.scan_media_file, media_path, dir_index=dir_index)
                 )
-
-                content = await embedded_subs.extract_track(media_path, chosen_track, tools=tools, config=global_config)
-                if not embedded_subs.looks_like_usable_sub(content, ext=chosen_track.output_format):
-                    update_job(job_id, log=f"[{ep_name}] Extracted track had no dialogue events — skipped.")
-                    skipped += 1
-                    continue
-
-                await loop.run_in_executor(None, embedded_subs.write_sidecar, sidecar, content)
-
-                tgt_code = to_code(proj_meta.get("target_language", "Greek"))
-                scanner = SubtitleScannerService(source_lang_code=source_lang, target_lang_code=tgt_code)
-                scan = await loop.run_in_executor(None, scanner.scan_media_file, media_path)
 
                 migrated_sibling = None
                 if migrate_srt and ep_meta:
@@ -467,11 +506,6 @@ async def _extract_batch(job_id: str, project_name: str, episode_names: Optional
                 log="[CANCELLED] Batch extraction cancelled by user.",
             )
             return
-
-        try:
-            await loop.run_in_executor(None, metadata_index.backfill)
-        except Exception:
-            pass
 
         storage._invalidate_episodes_list_cache(project_name)
 

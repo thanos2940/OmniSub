@@ -1,0 +1,437 @@
+"""Tests for surgical index fallback guards, event-loop offloading, batch extraction
+sidecar reuse / directory index caching, covering SQLite indexes, and deletion ordering."""
+
+import asyncio
+import sqlite3
+import threading
+from pathlib import Path
+from unittest.mock import MagicMock
+
+import pytest
+
+from integrations import embedded_subs
+from integrations.embedded_subs import SubtitleTrack
+from integrations.subtitle_scanner import SubtitleScannerService
+from routers import embedded as embedded_router
+from routers import episodes as episodes_router
+from routers import queue as queue_router
+from routers import review as review_router
+from services import embedded_extractor, queue_service
+from utils import metadata_index, storage
+from utils.jobs_manager import create_job, jobs
+
+
+SAMPLE_ASS = (
+    "[Script Info]\n"
+    "Title: Test\n"
+    "ScriptType: v4.00+\n"
+    "PlayResX: 1920\n"
+    "PlayResY: 1080\n\n"
+    "[V4+ Styles]\n"
+    "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, "
+    "BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, "
+    "BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n"
+    "Style: Default,Arial,48,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,"
+    "100,0,0,1,2,2,2,10,10,10,1\n\n"
+    "[Events]\n"
+    "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+    "Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,Hello World\n"
+)
+
+SAMPLE_SRT = "1\n00:00:01,000 --> 00:00:02,000\nHello World\n"
+
+
+@pytest.fixture
+def isolated_env(tmp_path, monkeypatch):
+    projects_dir = tmp_path / "projects"
+    projects_dir.mkdir(parents=True, exist_ok=True)
+    db_file = tmp_path / "test_index.db"
+    monkeypatch.setattr(storage, "PROJECTS_DIR", projects_dir)
+    monkeypatch.setattr(metadata_index, "DB_FILE", db_file)
+    metadata_index._init()
+    return tmp_path, projects_dir, db_file
+
+
+# ---------------------------------------------------------------------------
+# 1 & 2. Queue enqueue: populated empty index guard + fallback + asyncio.to_thread
+# ---------------------------------------------------------------------------
+
+def test_enqueue_missing_for_project_skips_disk_walk_when_populated_index_is_empty(isolated_env, monkeypatch):
+    proj = "CompletedShow"
+    storage.create_project(proj, {"show_name": proj, "target_language": "Greek"})
+    storage.save_episode(
+        proj,
+        "S01E01",
+        [{"id": "1", "timecode": "00:00:01,000 --> 00:00:02,000", "original": "Hi", "translated": "Γεια"}],
+        {"translated": True, "arr_has_target": True},
+    )
+    storage.save_original_subtitle(proj, "S01E01", SAMPLE_SRT, filename="S01E01.en.srt")
+
+    assert metadata_index.is_populated() is True
+    assert metadata_index.list_untranslated(proj) == []
+
+    list_eps_mock = MagicMock(side_effect=AssertionError("storage.list_episodes must not be called"))
+    monkeypatch.setattr(storage, "list_episodes", list_eps_mock)
+
+    result = queue_service.enqueue_missing_for_project(proj)
+    assert result == []
+    assert not list_eps_mock.called
+
+
+def test_enqueue_missing_for_project_falls_back_when_unpopulated_or_error(isolated_env, monkeypatch):
+    proj = "FallbackShow"
+    storage.create_project(proj, {"show_name": proj, "target_language": "Greek"})
+    storage.save_episode(
+        proj,
+        "S01E01",
+        [{"id": "1", "timecode": "00:00:01,000 --> 00:00:02,000", "original": "Hi", "translated": ""}],
+        {"translated": False, "arr_has_target": False},
+    )
+    storage.save_original_subtitle(proj, "S01E01", SAMPLE_SRT, filename="S01E01.en.srt")
+
+    enqueued = []
+    monkeypatch.setattr(queue_service, "enqueue_translation", lambda p, e, pr, opts: enqueued.append(e) or f"id-{e}")
+
+    # Case A: index not populated -> falls back to disk scan
+    monkeypatch.setattr(metadata_index, "is_populated", lambda: False)
+    res = queue_service.enqueue_missing_for_project(proj)
+    assert res == ["id-S01E01"]
+    assert enqueued == ["S01E01"]
+
+    # Case B: index raises -> falls back to disk scan
+    enqueued.clear()
+    monkeypatch.setattr(metadata_index, "is_populated", lambda: True)
+    monkeypatch.setattr(metadata_index, "list_untranslated", MagicMock(side_effect=RuntimeError("db locked")))
+    res = queue_service.enqueue_missing_for_project(proj)
+    assert res == ["id-S01E01"]
+    assert enqueued == ["S01E01"]
+
+
+@pytest.mark.asyncio
+async def test_queue_enqueue_endpoint_runs_enqueue_missing_off_event_loop(monkeypatch):
+    main_thread_id = threading.get_ident()
+    observed_threads = []
+
+    def fake_enqueue_missing(project_name, priority):
+        observed_threads.append(threading.get_ident())
+        return ["item-1"]
+
+    monkeypatch.setattr(queue_service, "enqueue_missing_for_project", fake_enqueue_missing)
+
+    req = queue_router.EnqueueRequest(project="SomeProject", episodes=None)
+    resp = await queue_router.enqueue_episodes(req)
+    assert resp == {"status": "success", "enqueued_count": 1, "item_ids": ["item-1"]}
+    assert len(observed_threads) == 1
+    assert observed_threads[0] != main_thread_id
+
+
+# ---------------------------------------------------------------------------
+# 3. Review resolve-all: populated empty index guard + fallback + worker thread
+# ---------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_resolve_all_review_items_skips_disk_walk_when_clean_and_populated(isolated_env, monkeypatch):
+    proj = "CleanShow"
+    storage.create_project(proj, {"show_name": proj, "target_language": "Greek"})
+    storage.save_episode(
+        proj,
+        "S01E01",
+        [{"id": "1", "timecode": "00:00:01,000 --> 00:00:02,000", "original": "Hi", "translated": "Γεια"}],
+        {"translated": True},
+    )
+
+    assert metadata_index.is_populated() is True
+    assert metadata_index.list_with_review(proj) == []
+
+    main_thread_id = threading.get_ident()
+    index_threads = []
+    orig_list_with_review = metadata_index.list_with_review
+
+    def tracked_list_with_review(project=None):
+        index_threads.append(threading.get_ident())
+        return orig_list_with_review(project)
+
+    monkeypatch.setattr(metadata_index, "list_with_review", tracked_list_with_review)
+    list_eps_mock = MagicMock(side_effect=AssertionError("storage.list_episodes must not be called"))
+    monkeypatch.setattr(storage, "list_episodes", list_eps_mock)
+
+    res = await review_router.resolve_all_review_items(proj)
+    assert res == {"status": "resolved", "count": 0, "delivered_episodes": []}
+    assert not list_eps_mock.called
+    assert index_threads and index_threads[0] != main_thread_id
+
+
+@pytest.mark.asyncio
+async def test_resolve_all_review_items_falls_back_when_unpopulated_or_error(isolated_env, monkeypatch):
+    proj = "ReviewFallback"
+    storage.create_project(proj, {"show_name": proj, "target_language": "Greek"})
+    monkeypatch.setattr("services.translation.export_formatter.auto_export_translated_subtitle", lambda *a, **k: None)
+
+    # Case A: unpopulated index
+    storage.save_episode(
+        proj,
+        "S01E01",
+        [{"id": "1", "timecode": "00:00:01,000 --> 00:00:02,000", "original": "Hi", "translated": "Γεια", "needs_review": True}],
+        {"translated": True},
+    )
+    monkeypatch.setattr(metadata_index, "list_with_review", lambda p=None: [])
+    monkeypatch.setattr(metadata_index, "is_populated", lambda: False)
+
+    res = await review_router.resolve_all_review_items(proj)
+    assert res["count"] == 1
+
+    # Case B: index raises exception
+    storage.save_episode(
+        proj,
+        "S01E01",
+        [{"id": "1", "timecode": "00:00:01,000 --> 00:00:02,000", "original": "Hi", "translated": "Γεια", "needs_review": True}],
+        {"translated": True},
+    )
+    monkeypatch.setattr(metadata_index, "list_with_review", MagicMock(side_effect=RuntimeError("boom")))
+    res = await review_router.resolve_all_review_items(proj)
+    assert res["count"] == 1
+
+
+# ---------------------------------------------------------------------------
+# 4. embedded_extractor: no missing method, dir_index cache, executor import
+# ---------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_extract_embedded_for_episode_no_update_episode_metadata(isolated_env, monkeypatch):
+    tmp_path, _, _ = isolated_env
+    proj = "SingleExtract"
+    storage.create_project(proj, {"show_name": proj, "target_language": "Greek", "series_type": "anime"})
+
+    media_file = tmp_path / "SingleExtract.S01E01.mkv"
+    media_file.write_bytes(b"video")
+    storage.save_episode(proj, "S01E01", [], {"arr_media_path": str(media_file)})
+
+    tracks = [SubtitleTrack(index=2, codec="ass", language="eng", title="Full", frames=10)]
+    monkeypatch.setattr(embedded_subs, "resolve_tools", lambda *a, **k: embedded_subs.EmbeddedTools("ffmpeg", "ffprobe"))
+    monkeypatch.setattr(embedded_subs, "probe_subtitle_tracks", lambda *a, **k: tracks)
+
+    async def fake_extract(*a, **k):
+        return SAMPLE_ASS
+
+    monkeypatch.setattr(embedded_subs, "extract_track", fake_extract)
+    assert not hasattr(metadata_index, "update_episode_metadata")
+
+    res = await embedded_extractor.extract_embedded_for_episode(proj, "S01E01", force=True)
+    assert res["status"] == "success"
+    assert res["line_count"] == 1
+
+
+@pytest.mark.asyncio
+async def test_auto_extract_caches_dir_index_and_offloads_import(isolated_env, monkeypatch):
+    tmp_path, _, _ = isolated_env
+    proj = "AutoDirCache"
+    storage.create_project(proj, {"show_name": proj, "target_language": "Greek"})
+
+    media_dir = tmp_path / "Season 01"
+    media_dir.mkdir()
+    for ep in ("S01E01", "S01E02"):
+        mkv = media_dir / f"Show.{ep}.mkv"
+        mkv.write_bytes(b"video")
+        srt = media_dir / f"Show.{ep}.en.srt"
+        srt.write_text(SAMPLE_SRT, encoding="utf-8")
+        storage.save_episode(proj, ep, [], {"arr_media_path": str(mkv), "has_source_sub": False, "line_count": 0})
+
+    scan_dir_calls = []
+    scan_file_dir_indexes = []
+    orig_scan_dir = SubtitleScannerService.scan_directory_index
+    orig_scan_file = SubtitleScannerService.scan_media_file
+
+    def tracked_scan_dir(self, dir_path, files=None):
+        scan_dir_calls.append(dir_path)
+        return orig_scan_dir(self, dir_path, files=files)
+
+    def tracked_scan_file(self, media_path, dir_index=None, dir_files=None):
+        scan_file_dir_indexes.append(dir_index)
+        return orig_scan_file(self, media_path, dir_index=dir_index, dir_files=dir_files)
+
+    monkeypatch.setattr(SubtitleScannerService, "scan_directory_index", tracked_scan_dir)
+    monkeypatch.setattr(SubtitleScannerService, "scan_media_file", tracked_scan_file)
+
+    main_thread_id = threading.get_ident()
+    import_threads = []
+    orig_import = embedded_extractor.import_and_clean_srt
+
+    def tracked_import(*a, **k):
+        import_threads.append(threading.get_ident())
+        return orig_import(*a, **k)
+
+    monkeypatch.setattr(embedded_extractor, "import_and_clean_srt", tracked_import)
+
+    count = await embedded_extractor.auto_extract_embedded_subs_for_episodes(proj)
+    assert count == 2
+    assert len(scan_dir_calls) == 1
+    assert len(scan_file_dir_indexes) == 2
+    assert all(di is not None for di in scan_file_dir_indexes)
+    assert len(import_threads) == 2
+    assert all(tid != main_thread_id for tid in import_threads)
+
+
+# ---------------------------------------------------------------------------
+# 5. routers/embedded.py _extract_batch: sidecar reuse, dir_index, no backfill
+# ---------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_batch_extract_reuses_sidecar_caches_dir_index_and_skips_backfill(isolated_env, monkeypatch):
+    tmp_path, _, _ = isolated_env
+    proj = "BatchShow"
+    storage.create_project(proj, {"show_name": proj, "target_language": "Greek", "series_type": "anime"})
+
+    media_dir = tmp_path / "Season 01"
+    media_dir.mkdir()
+    mkv1 = media_dir / "BatchShow.S01E01.mkv"
+    mkv2 = media_dir / "BatchShow.S01E02.mkv"
+    mkv1.write_bytes(b"video1")
+    mkv2.write_bytes(b"video2")
+
+    # Pre-create a valid sidecar for S01E01 so force=False should reuse it.
+    sidecar1 = embedded_subs.sidecar_path_for(str(mkv1), "en", ext="ass")
+    sidecar1.write_text(SAMPLE_ASS, encoding="utf-8")
+
+    storage.save_episode(proj, "S01E01", [], {"arr_media_path": str(mkv1), "has_source_sub": False, "line_count": 0})
+    storage.save_episode(proj, "S01E02", [], {"arr_media_path": str(mkv2), "has_source_sub": False, "line_count": 0})
+
+    tracks = [SubtitleTrack(index=2, codec="ass", language="eng", title="Full", frames=10)]
+    monkeypatch.setattr(embedded_subs, "resolve_tools", lambda *a, **k: embedded_subs.EmbeddedTools("ffmpeg", "ffprobe"))
+    monkeypatch.setattr(embedded_subs, "probe_subtitle_tracks", lambda *a, **k: tracks)
+
+    extract_calls = []
+
+    async def fake_extract(media_path, track, **kwargs):
+        extract_calls.append(Path(media_path).name)
+        return SAMPLE_ASS
+
+    monkeypatch.setattr(embedded_subs, "extract_track", fake_extract)
+
+    backfill_mock = MagicMock(side_effect=AssertionError("metadata_index.backfill must not be called"))
+    monkeypatch.setattr(metadata_index, "backfill", backfill_mock)
+
+    scan_dir_calls = []
+    scan_file_calls = []
+    orig_scan_dir = SubtitleScannerService.scan_directory_index
+    orig_scan_file = SubtitleScannerService.scan_media_file
+
+    def tracked_scan_dir(self, dir_path, files=None):
+        scan_dir_calls.append(dir_path)
+        return orig_scan_dir(self, dir_path, files=files)
+
+    def tracked_scan_file(self, media_path, dir_index=None, dir_files=None):
+        scan_file_calls.append((Path(media_path).name, dir_index is not None, dir_files is not None))
+        return orig_scan_file(self, media_path, dir_index=dir_index, dir_files=dir_files)
+
+    monkeypatch.setattr(SubtitleScannerService, "scan_directory_index", tracked_scan_dir)
+    monkeypatch.setattr(SubtitleScannerService, "scan_media_file", tracked_scan_file)
+
+    job_id = create_job("embedded_batch", project_name=proj)
+    await embedded_router._extract_batch(job_id, proj, ["S01E01", "S01E02"], force=False, migrate_srt=True, prefer=None, translate_after=False)
+
+    assert jobs[job_id].status == "completed"
+    # S01E01 reused its existing valid sidecar; only S01E02 called extract_track.
+    assert extract_calls == ["BatchShow.S01E02.mkv"]
+    # Directory scanned at most once via scan_directory_index.
+    assert len(scan_dir_calls) == 1
+    # Both episodes passed dir_index to scan_media_file (plus one in-memory dir_files refresh for S01E02).
+    dir_index_calls = [c for c in scan_file_calls if c[1]]
+    assert len(dir_index_calls) == 2
+    assert not backfill_mock.called
+
+
+# ---------------------------------------------------------------------------
+# 6. metadata_index: covering indexes + backfill avoids original_subtitle_exists
+# ---------------------------------------------------------------------------
+
+def test_metadata_index_creates_covering_indexes_and_backfill_avoids_double_read(isolated_env, monkeypatch):
+    _, _, db_file = isolated_env
+    conn = sqlite3.connect(db_file)
+    indexes = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='index'").fetchall()}
+    conn.close()
+
+    assert "idx_ei_review" in indexes
+    assert "idx_ei_translated" in indexes
+    assert "idx_ei_project_untranslated" in indexes
+
+    proj = "BackfillShow"
+    storage.create_project(proj, {"show_name": proj, "target_language": "Greek"})
+    storage.save_episode(proj, "S01E01", [{"id": "1", "timecode": "00:00:01,000 --> 00:00:02,000", "original": "Hi", "translated": ""}], {})
+    storage.save_original_subtitle(proj, "S01E01", SAMPLE_SRT, filename="S01E01.en.srt")
+
+    orig_exists_mock = MagicMock(side_effect=AssertionError("storage.original_subtitle_exists must not be called by backfill"))
+    monkeypatch.setattr(storage, "original_subtitle_exists", orig_exists_mock)
+
+    count = metadata_index.backfill()
+    assert count == 1
+    assert not orig_exists_mock.called
+    assert metadata_index.list_untranslated(proj) == [(proj, "S01E01")]
+
+
+# ---------------------------------------------------------------------------
+# 7 & 8. Deletion fixes: no 3-arg upsert; remove from index before stats update
+# ---------------------------------------------------------------------------
+
+def test_delete_episode_translation_does_not_call_broken_upsert(isolated_env, monkeypatch):
+    proj = "DelTransShow"
+    storage.create_project(proj, {"show_name": proj, "target_language": "Greek"})
+    storage.save_episode(
+        proj,
+        "S01E01",
+        [{"id": "1", "timecode": "00:00:01,000 --> 00:00:02,000", "original": "Hi", "translated": "Γεια"}],
+        {"translated": True, "arr_has_target": True},
+    )
+
+    upsert_calls = []
+    orig_upsert = metadata_index.upsert
+
+    def tracked_upsert(*args, **kwargs):
+        upsert_calls.append(len(args))
+        return orig_upsert(*args, **kwargs)
+
+    monkeypatch.setattr(metadata_index, "upsert", tracked_upsert)
+
+    res = episodes_router._delete_episode_translation(proj, "S01E01", delete_disk_file=False)
+    assert isinstance(res, dict)
+    assert res["status"] == "translation-deleted"
+    # Every upsert call must have the valid 5-argument signature (none with 3 args).
+    assert upsert_calls and all(n == 5 for n in upsert_calls)
+
+
+def test_delete_episode_removes_from_index_before_updating_project_stats(isolated_env, monkeypatch):
+    proj = "DelOrderShow"
+    storage.create_project(proj, {"show_name": proj, "target_language": "Greek"})
+    storage.save_episode(
+        proj,
+        "S01E01",
+        [{"id": "1", "timecode": "00:00:01,000 --> 00:00:02,000", "original": "Hi", "translated": "Γεια"}],
+        {"translated": True, "arr_has_target": True},
+    )
+    storage.save_episode(
+        proj,
+        "S01E02",
+        [{"id": "1", "timecode": "00:00:01,000 --> 00:00:02,000", "original": "Bye", "translated": "Αντίο"}],
+        {"translated": True, "arr_has_target": True},
+    )
+
+    call_order = []
+    orig_remove = metadata_index.remove
+
+    def tracked_remove(p, e):
+        call_order.append("remove")
+        return orig_remove(p, e)
+
+    from utils.storage_modules import stats_and_index
+    orig_update_stats = stats_and_index.update_project_stats_on_change
+
+    def tracked_update_stats(p):
+        call_order.append("update_stats")
+        return orig_update_stats(p)
+
+    monkeypatch.setattr(metadata_index, "remove", tracked_remove)
+    monkeypatch.setattr(stats_and_index, "update_project_stats_on_change", tracked_update_stats)
+
+    assert storage.delete_episode(proj, "S01E01") is True
+    assert call_order == ["remove", "update_stats"]
+    pmeta = storage.load_project_metadata(proj)
+    assert pmeta["arr_translated_episodes"] == 1
