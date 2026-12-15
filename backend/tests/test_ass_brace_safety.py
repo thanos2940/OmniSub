@@ -65,3 +65,200 @@ def test_reconstruct_ass_with_stray_brace_and_trailing_tag():
     assert "{\\i1}Translated with stray open brace{\\i0}" in out
     # Verify no accidental "{with stray open brace..." block exists
     assert "{with" not in out
+
+
+_ASS_HEADER = (
+    "[Script Info]\n"
+    "Title: Sample\n"
+    "ScriptType: v4.00+\n"
+    "PlayResX: 1920\n"
+    "PlayResY: 1080\n\n"
+    "[V4+ Styles]\n"
+    "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n"
+    "Style: Default,Arial,48,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,2,10,10,10,1\n"
+    "Style: Sign,Arial,48,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,2,10,10,10,1\n\n"
+    "[Events]\n"
+    "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+)
+
+
+def _assert_balanced_ass_braces(text: str) -> None:
+    """Assert that ASS curly braces are balanced with no nesting (depth 0 or 1)."""
+    depth = 0
+    for ch in text:
+        if ch == "{":
+            depth += 1
+            assert depth == 1, f"Nested open brace in {text!r}"
+        elif ch == "}":
+            depth -= 1
+            assert depth == 0, f"Unmatched close brace in {text!r}"
+    assert depth == 0, f"Unclosed open brace in {text!r}"
+
+
+def _dialogue_texts(ass_content: str):
+    texts = []
+    for line in ass_content.splitlines():
+        if line.startswith("Dialogue:"):
+            # Format has 9 commas before Text
+            parts = line.split(",", 9)
+            texts.append(parts[9])
+    return texts
+
+
+def test_parse_ass_strips_unclosed_source_override_tails():
+    sample_ass = (
+        _ASS_HEADER
+        + "Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,{\\i1Hello world\n"
+        + "Dialogue: 0,0:00:04.00,0:00:06.00,Default,,0,0,0,,Wait for me{\\i0\n"
+        + "Dialogue: 0,0:00:07.00,0:00:09.00,Default,,0,0,0,,{\\an8\\i1Hello again\n"
+        + "Dialogue: 0,0:00:10.00,0:00:12.00,Default,,0,0,0,,{\\pos(100,200)Pinned sign\n"
+    )
+    entries = parse_ass(sample_ass)
+    assert [e["original"] for e in entries] == [
+        "Hello world",
+        "Wait for me",
+        "Hello again",
+        "Pinned sign",
+    ]
+    for e in entries:
+        assert "{" not in e["original"] and "}" not in e["original"]
+        assert "\\i1" not in e["original"] and "\\i0" not in e["original"]
+        assert "\\an8" not in e["original"] and "\\pos" not in e["original"]
+
+
+def test_parse_ass_normalizes_nested_prefix_braces():
+    sample_ass = (
+        _ASS_HEADER
+        + "Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,{{\\i1}First line{\\i0}\n"
+        + "Dialogue: 0,0:00:04.00,0:00:06.00,Default,,0,0,0,,{\\an8{\\i1}Second line\n"
+    )
+    entries = parse_ass(sample_ass)
+    assert len(entries) == 2
+    assert entries[0]["_ass"]["prefix_tags"] == "{\\i1}"
+    assert entries[0]["_ass"]["suffix_tags"] == "{\\i0}"
+    assert entries[0]["original"] == "First line"
+
+    assert entries[1]["_ass"]["prefix_tags"] == "{\\an8\\i1}"
+    assert entries[1]["_ass"]["suffix_tags"] == ""
+    assert entries[1]["original"] == "Second line"
+
+    entries[0]["translated"] = "Πρώτη γραμμή"
+    entries[1]["translated"] = "Δεύτερη γραμμή"
+    out = reconstruct_ass(entries, original_content=sample_ass)
+    texts = _dialogue_texts(out)
+    assert texts == ["{\\i1}Πρώτη γραμμή{\\i0}", "{\\an8\\i1}Δεύτερη γραμμή"]
+    for t in texts:
+        _assert_balanced_ass_braces(t)
+
+
+def test_plain_to_ass_text_strips_override_blocks_and_truncated_tags():
+    assert _plain_to_ass_text("{\\an8}Κάτι άλλο;") == "Κάτι άλλο;"
+    assert _plain_to_ass_text("{\\i1}Hello{\\i0}") == "Hello"
+    assert _plain_to_ass_text("{{\\an8}Hello") == "Hello"
+    assert _plain_to_ass_text("{\\an8{\\i1}Hello") == "Hello"
+    assert _plain_to_ass_text("{\\i1Hello world") == "Hello world"
+    assert _plain_to_ass_text("Wait for me{\\i0") == "Wait for me"
+    assert _plain_to_ass_text("Hello {\\pos(100,200") == "Hello "
+    assert _plain_to_ass_text("{\\c&H00FF00&Green") == "Green"
+    # Non-override braces still preserve inner words
+    assert _plain_to_ass_text("a {b} c") == "a b c"
+    assert _plain_to_ass_text("x {y") == "x y"
+
+
+def test_sanitize_translation_text_and_ass_reconstruct_interaction():
+    from utils.text_normalize import sanitize_translation_text
+
+    # Valid leading {\an8} is still preserved by sanitize_translation_text for SRT
+    sanitized_valid = sanitize_translation_text(r"{\an8}Anything besides this? -> Κάτι άλλο;")
+    assert sanitized_valid == r"{\an8}Κάτι άλλο;"
+
+    # Malformed nested prefix is NOT captured/re-attached by _sanitize_line
+    sanitized_nested = sanitize_translation_text(r"{\an8{\i1}Anything besides this? -> Κάτι άλλο;")
+    assert sanitized_nested == "Κάτι άλλο;"
+
+    # Passing sanitized_valid (carrying {\an8}) into ASS export must not leak literal \an8
+    sample_ass = (
+        _ASS_HEADER
+        + "Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,{\\an8}Anything besides this?\n"
+    )
+    entries = parse_ass(sample_ass)
+    entries[0]["translated"] = sanitized_valid
+    out = reconstruct_ass(entries, original_content=sample_ass)
+    texts = _dialogue_texts(out)
+    assert texts == ["{\\an8}Κάτι άλλο;"]
+    _assert_balanced_ass_braces(texts[0])
+
+
+def test_reconstruct_ass_all_three_paths_sanitize_legacy_and_translated_tags():
+    sample_ass = (
+        _ASS_HEADER
+        + "Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,{{\\i1}Original line{\\i0}\n"
+    )
+
+    # Path 1: index-less / plain-rows fallback with original_content
+    plain_entries = [{"id": "1", "original": "Original line", "translated": "{\\an8}Translated{\\i0"}]
+    out_plain = reconstruct_ass(plain_entries, original_content=sample_ass)
+    texts_plain = _dialogue_texts(out_plain)
+    assert texts_plain == ["{\\i1}Translated{\\i0}"]
+    _assert_balanced_ass_braces(texts_plain[0])
+
+    # Path 2: indexed path with legacy stored malformed _ass.prefix_tags / suffix_tags
+    legacy_indexed = [
+        {
+            "id": "1",
+            "timecode": "00:00:01,000 --> 00:00:03,000",
+            "original": "Original line",
+            "translated": "{\\an8}Translated{\\i0",
+            "_ass": {
+                "index": 0,
+                "translatable": True,
+                "kind": "dialogue",
+                "prefix_tags": "{\\an8{\\i1}",
+                "suffix_tags": "{{\\i0}",
+                "start_ms": 1000,
+                "end_ms": 3000,
+            },
+        }
+    ]
+    out_indexed = reconstruct_ass(legacy_indexed, original_content=sample_ass)
+    texts_indexed = _dialogue_texts(out_indexed)
+    assert texts_indexed == ["{\\an8\\i1}Translated{\\i0}"]
+    _assert_balanced_ass_braces(texts_indexed[0])
+
+    # Path 3: fallback without original_content and legacy malformed _ass metadata
+    out_no_orig = reconstruct_ass(legacy_indexed, original_content=None)
+    texts_no_orig = _dialogue_texts(out_no_orig)
+    assert texts_no_orig == ["{\\an8\\i1}Translated{\\i0}"]
+    _assert_balanced_ass_braces(texts_no_orig[0])
+
+
+def test_reconstruct_ass_sign_fit_sanitizes_legacy_nested_prefix():
+    sample_ass = (
+        _ASS_HEADER
+        + "Dialogue: 0,0:00:01.00,0:00:03.00,Sign,,0,0,0,,{{\\an5\\pos(960,540)\\fs60}OPEN\n"
+    )
+    legacy_sign = [
+        {
+            "id": "1",
+            "timecode": "00:00:01,000 --> 00:00:03,000",
+            "original": "OPEN",
+            "translated": "{\\an8}Αυτό είναι ένα πολύ μακρύ κείμενο πινακίδας που χρειάζεται προσαρμογή{\\i0",
+            "_ass": {
+                "index": 0,
+                "translatable": True,
+                "kind": "sign",
+                "prefix_tags": "{{\\an5\\pos(960,540)\\fs60}",
+                "suffix_tags": "{{\\r}",
+                "start_ms": 1000,
+                "end_ms": 3000,
+            },
+        }
+    ]
+    out = reconstruct_ass(legacy_sign, original_content=sample_ass)
+    texts = _dialogue_texts(out)
+    assert len(texts) == 1
+    _assert_balanced_ass_braces(texts[0])
+    assert "{{" not in texts[0]
+    assert "\\an8" not in texts[0]
+    assert "\\i0" not in texts[0]
+

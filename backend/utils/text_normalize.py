@@ -688,7 +688,7 @@ def sanitize_translation_text(
 
         # C. ASS position tag prefix
         ass_prefix = ""
-        pos_m = re.match(r'^(\{\\[^}]+\})', s)
+        pos_m = re.match(r'^(\{\\[^{}]+\})', s)
         if pos_m:
             ass_prefix = pos_m.group(1)
 

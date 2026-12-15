@@ -45,6 +45,29 @@ import pysubs2
 # A single override block: ``{ ... }`` (non-greedy, never spans a closing brace).
 _TAG_BLOCK_RE = re.compile(r"\{[^}]*\}")
 
+# Closed ASS override block(s) starting with one or more ``{`` followed by ``\``.
+# Plain non-override braces like ``a {b} c`` do not match because no ``\`` follows ``{``.
+_CLOSED_OVERRIDE_RE = re.compile(r"\{+\\[^}]*\}")
+
+# Single ASS override command inside an unclosed ``{\...`` tail:
+#   * parenthesized tags: \pos(100,200), \fad(200,200), \t(0,500,\fscx120), or truncated at EOL
+#   * hex colour/alpha tags: \c&H00FF00&, \1a&H80&, or truncated hex
+#   * numeric tags: \i1, \i0, \an8, \fs40, \fscx80, \frz-10.5 (stops before following letters!)
+#   * bare word tags (\r, \fnArial, or truncated \an) before \, whitespace, or EOL
+_ASS_SINGLE_CMD = (
+    r"\\(?:"
+    r"[a-zA-Z]+\([^)]*\)"
+    r"|[a-zA-Z]+\([0-9,.\-+a-zA-Z\\&]*$"
+    r"|[1-4]?(?:c|a|alpha)&H[0-9A-Fa-f]*&?"
+    r"|[a-zA-Z]+-?\d+(?:\.\d+)?"
+    r"|[a-zA-Z]+(?=[\\\s]|$)"
+    r"|(?=$)"
+    r")"
+)
+_UNCLOSED_OVERRIDE_RE = re.compile(
+    rf"\{{+(?:{_ASS_SINGLE_CMD})(?:\{{*{_ASS_SINGLE_CMD})*"
+)
+
 # Karaoke timing tags: \k, \K, \kf, \ko (followed by a duration digit).
 _KARAOKE_RE = re.compile(r"\\(?:[kK]o?|kf)\d", re.IGNORECASE)
 
@@ -118,6 +141,29 @@ def _ms_to_srt_timecode(start_ms: int, end_ms: int) -> str:
     return f"{fmt(start_ms)} --> {fmt(end_ms)}"
 
 
+def _sanitize_tag_blocks(tags: str) -> str:
+    """Normalize ASS tag block strings so every emitted block has balanced braces.
+
+    Strips nested ``{`` inside ``{...}`` blocks (e.g. ``{{\\i1}`` -> ``{\\i1}``,
+    ``{\\an8{\\i1}`` -> ``{\\an8\\i1}``) and drops any unbalanced stray braces.
+    """
+    if not tags:
+        return ""
+    cleaned: List[str] = []
+    for m in _TAG_BLOCK_RE.finditer(tags):
+        inner = m.group(0)[1:-1].replace("{", "").replace("}", "")
+        if inner:
+            cleaned.append(f"{{{inner}}}")
+    return "".join(cleaned)
+
+
+def _strip_unclosed_override_tags(text: str) -> str:
+    """Remove unclosed ``{\\...`` override command prefixes while keeping visible text."""
+    if not text or "{" not in text:
+        return text
+    return _UNCLOSED_OVERRIDE_RE.sub("", text)
+
+
 def _tokenize(text: str) -> List[Tuple[str, str]]:
     """Split a Text field into ordered ('tag'|'text', value) tokens."""
     tokens: List[Tuple[str, str]] = []
@@ -125,10 +171,14 @@ def _tokenize(text: str) -> List[Tuple[str, str]]:
     for m in _TAG_BLOCK_RE.finditer(text):
         if m.start() > pos:
             tokens.append(("text", text[pos:m.start()]))
-        tokens.append(("tag", m.group(0)))
+        inner = m.group(0)[1:-1].replace("{", "").replace("}", "")
+        if inner:
+            tokens.append(("tag", f"{{{inner}}}"))
         pos = m.end()
     if pos < len(text):
-        tokens.append(("text", text[pos:]))
+        tail = _strip_unclosed_override_tags(text[pos:])
+        if tail:
+            tokens.append(("text", tail))
     return tokens
 
 
@@ -171,10 +221,14 @@ def _ass_text_to_plain(text: str) -> str:
 def _plain_to_ass_text(text: str) -> str:
     """Convert plain (possibly multi-line) text back to an ASS Text field body.
 
-    Strips braces to prevent stray curly brackets in translations from forming
-    accidental override blocks that hide text in ASS renderers.
+    Strips closed ``{\\...}`` override blocks and unclosed ``{\\...`` command
+    prefixes before removing stray curly braces, so neither leaked override
+    commands nor accidental override blocks can appear in ASS renderers while
+    preserving plain words inside non-override braces (e.g. ``a {b} c``).
     """
-    clean_text = text.replace("{", "").replace("}", "")
+    clean_text = _CLOSED_OVERRIDE_RE.sub("", text)
+    clean_text = _strip_unclosed_override_tags(clean_text)
+    clean_text = clean_text.replace("{", "").replace("}", "")
     return clean_text.replace("\r\n", "\n").replace("\n", "\\N")
 
 
@@ -595,6 +649,8 @@ def reconstruct_ass(
                     if target_lang_code:
                         text = (entry.get("translations", {}) or {}).get(target_lang_code) or text
                     if text:
+                        prefix = _sanitize_tag_blocks(prefix)
+                        suffix = _sanitize_tag_blocks(suffix)
                         if chosen_font and "\\fn" in prefix:
                             prefix = re.sub(r"\\fn[^\}\\]+", lambda m: f"\\fn{chosen_font}", prefix)
                         ev.text = prefix + _plain_to_ass_text(text) + suffix
@@ -643,18 +699,19 @@ def reconstruct_ass(
                     # An event nobody translated keeps its authored text — blanking it
                     # would silently delete signs and info cards from the output.
                     if text and not is_untranslatable_text(entry.get("original", "")):
-                        prefix = meta.get("prefix_tags", "")
+                        prefix = _sanitize_tag_blocks(meta.get("prefix_tags", ""))
+                        suffix = _sanitize_tag_blocks(meta.get("suffix_tags", ""))
                         if chosen_font and "\\fn" in prefix:
                             prefix = re.sub(r"\\fn[^\}\\]+", lambda m: f"\\fn{chosen_font}", prefix)
                         target.text = (
                             prefix
                             + _plain_to_ass_text(text)
-                            + meta.get("suffix_tags", "")
+                            + suffix
                         )
                         # Text left as authored keeps the typesetter's layout; only real
                         # translations need to be fitted to the frame.
                         if meta.get("kind") == "sign" and text.strip() != (entry.get("original") or "").strip():
-                            sign_items.append((target, prefix, text, meta.get("suffix_tags", ""),
+                            sign_items.append((target, prefix, text, suffix,
                                                int(meta.get("start_ms", target.start)),
                                                int(meta.get("end_ms", target.end))))
                     # else: pure round trip without translation — target.text remains untouched (ev.text)
@@ -693,13 +750,14 @@ def reconstruct_ass(
             if target_lang_code:
                 text = (entry.get("translations", {}) or {}).get(target_lang_code) or text
         if meta.get("translatable", True) and (text or "raw_text" not in meta):
-            prefix = meta.get("prefix_tags", "")
+            prefix = _sanitize_tag_blocks(meta.get("prefix_tags", ""))
+            suffix = _sanitize_tag_blocks(meta.get("suffix_tags", ""))
             if chosen_font and "\\fn" in prefix:
                 prefix = re.sub(r"\\fn[^\}\\]+", lambda m: f"\\fn{chosen_font}", prefix)
             body = (
                 prefix
                 + _plain_to_ass_text(text)
-                + meta.get("suffix_tags", "")
+                + suffix
             )
         else:
             body = meta.get("raw_text", entry.get("original", ""))
