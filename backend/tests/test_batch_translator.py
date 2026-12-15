@@ -509,3 +509,75 @@ def test_tm_disabled_and_exception_fallback(monkeypatch):
     rc = bt._write_target(plan3, stats={"ok": True, "review_count": 0, "gap_count": 0})
     assert rc == 0
 
+def test_plan_item_glossary_boundaries_and_150_term_reduction(monkeypatch):
+    """BatchTranslator._plan_item caps Bible at SYSTEM_GLOSSARY_LIMIT and sends per-scene terms above 60."""
+    from adk_agents.translator_agent import build_translator_instruction
+    from utils import storage
+
+    # 4 scenes (10 cues each, separated by >3000ms gaps) so build_scene_ast yields 4 scenes
+    scene_templates = [
+        ("Name0 meets Name1.", 0),
+        ("Name10 enters the hall.", 60),
+        ("Name20 speaks to Name21.", 120),
+        ("Name59 waits outside.", 180),
+    ]
+    rows = []
+    idx = 1
+    for line_text, base_sec in scene_templates:
+        for k in range(10):
+            sec = base_sec + k * 2
+            mm, ss = divmod(sec, 60)
+            mm2, ss2 = divmod(sec + 1, 60)
+            rows.append({
+                "index": idx,
+                "original": line_text if k == 0 else f"Filler dialogue line {idx}.",
+                "timecode": f"00:{mm:02d}:{ss:02d},000 --> 00:{mm2:02d}:{ss2:02d},000",
+            })
+            idx += 1
+
+    def _run_plan(n_terms):
+        glossary = {
+            "terms": [
+                {"term": f"Name{i}", "translation": f"Όνομα{i}", "type": "person", "gender": "masculine"}
+                for i in range(n_terms)
+            ]
+        }
+        proj_meta = {"show_name": "BigShow", "target_language": "Greek", "glossary": glossary, "context_guide": "Guide"}
+        monkeypatch.setattr(storage, "load_episode", lambda p, e: {"data": [dict(r) for r in rows]})
+        monkeypatch.setattr(storage, "load_project_metadata", lambda p: proj_meta)
+        monkeypatch.setattr(storage, "load_resolved_project_metadata", lambda p: proj_meta)
+        bt = BatchTranslator()
+        item = {"id": "item1", "project_name": "BigShow", "episode_name": "S01E01", "lang": "el"}
+        return glossary, bt._plan_item(item, {"max_lines_per_scene": 10})
+
+    # 60 terms: full table embedded in system_instruction, no duplicate priority block
+    _, (plan60, reqs60) = _run_plan(60)
+    assert plan60.n_scenes == 4 and len(reqs60) == 4
+    for req in reqs60:
+        assert "Name59|Όνομα59" in req.system_instruction
+        assert "Priority glossary for this scene:" not in req.prompt
+
+    # 61, 80, 150 terms: placeholder in system_instruction + per-scene matched terms in prompt
+    for n in (61, 80, 150):
+        glossary, (plan, reqs) = _run_plan(n)
+        assert plan.n_scenes == 4 and len(reqs) == 4
+        for req in reqs:
+            assert "Name0|" not in req.system_instruction
+            assert "Priority glossary for this scene" in req.system_instruction
+            assert "Priority glossary for this scene:" in req.prompt
+        assert "Name0 -> Όνομα0" in reqs[0].prompt and "Name59 -> Όνομα59" not in reqs[0].prompt
+        assert "Name59 -> Όνομα59" in reqs[3].prompt and "Name0 -> Όνομα0" not in reqs[3].prompt
+
+        if n == 150:
+            uncapped_sys = build_translator_instruction("Greek", glossary, "Guide", structured=reqs[0].structured)
+            # Measure glossary overhead across 4 scenes: uncapped repeats full table 4x + priority blocks
+            base_sys_len = len(build_translator_instruction("Greek", {"terms": []}, "Guide", structured=reqs[0].structured))
+            uncapped_glossary_chars = 4 * (len(uncapped_sys) - base_sys_len) + sum(
+                len(r.prompt.split("1|")[0]) for r in reqs
+            )
+            capped_glossary_chars = sum(
+                (len(r.system_instruction) - base_sys_len) + len(r.prompt.split("1|")[0]) for r in reqs
+            )
+            reduction = 1.0 - (capped_glossary_chars / uncapped_glossary_chars)
+            assert reduction > 0.85
+

@@ -223,9 +223,20 @@ def build_translation_prompt(
     return f"Translate to {target_language}:\n\n{cf}{ep}{forced}{ch}{neg}{pg}{fs}{ctx}{la}{numbered}"
 
 
-def build_translator_instruction(target_language: str = "English", glossary: Dict = None, context_guide: str = "", structured: bool = False) -> str:
+def build_translator_instruction(
+    target_language: str = "English",
+    glossary: Dict = None,
+    context_guide: str = "",
+    structured: bool = False,
+    glossary_limit: Optional[int] = None,
+) -> str:
     """Public helper: the stable translator system-instruction text (for context caching, Plan 02)."""
-    return _build_instruction(target_language, _build_glossary_context(glossary), context_guide, structured)
+    return _build_instruction(
+        target_language,
+        _build_glossary_context(glossary, glossary_limit),
+        context_guide,
+        structured,
+    )
 
 
 def create_translator_agent(

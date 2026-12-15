@@ -27,7 +27,11 @@ import hashlib
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional
 
-from adk_agents.translator_agent import build_translator_instruction, build_translation_prompt
+from adk_agents.translator_agent import (
+    SYSTEM_GLOSSARY_LIMIT,
+    build_translator_instruction,
+    build_translation_prompt,
+)
 from utils.cache_manager import compute_fingerprint
 from utils.structured_output import (
     SceneTranslationResponse,
@@ -48,6 +52,7 @@ class Bible:
     glossary: Dict
     structured: bool
     model_name: str
+    glossary_in_system: bool = True
 
 
 @dataclass
@@ -99,6 +104,7 @@ def compile_bible(
     project_meta: Dict,
     model_name: str,
     target_language: Optional[str] = None,
+    explicit_cache: bool = False,
 ) -> Bible:
     """Build the stable system instruction + fingerprint for a project."""
     from utils import storage
@@ -112,7 +118,16 @@ def compile_bible(
     context_guide = (resolved_meta or {}).get("context_guide", "")
     target = target_language or (resolved_meta or {}).get("target_language", "English")
     structured = use_structured_output(model_name)
-    instruction = build_translator_instruction(target, glossary, context_guide, structured=structured)
+    terms = (glossary or {}).get("terms") or []
+    glossary_limit = None if explicit_cache else SYSTEM_GLOSSARY_LIMIT
+    glossary_in_system = bool(explicit_cache or len(terms) <= SYSTEM_GLOSSARY_LIMIT)
+    instruction = build_translator_instruction(
+        target,
+        glossary,
+        context_guide,
+        structured=structured,
+        glossary_limit=glossary_limit,
+    )
     return Bible(
         project_name=project_name,
         target_language=target,
@@ -127,6 +142,7 @@ def compile_bible(
         glossary=glossary,
         structured=structured,
         model_name=model_name,
+        glossary_in_system=glossary_in_system,
     )
 
 
@@ -145,10 +161,13 @@ _SOURCE_ECHO_RULE = (
 
 
 def _should_omit_priority_glossary(bible: Bible) -> bool:
-    """True when the full glossary in system_instruction is small enough (<= 80 terms)
-    that repeating a priority_glossary block in the user prompt is pure token bloat."""
+    """True when the full glossary is embedded in system_instruction and small
+    enough (<= SYSTEM_GLOSSARY_LIMIT terms) that repeating a priority_glossary
+    block in the user prompt is pure token bloat."""
+    if bible.glossary_in_system is False:
+        return False
     terms = (bible.glossary or {}).get("terms") or []
-    return 0 < len(terms) <= 80
+    return 0 < len(terms) <= SYSTEM_GLOSSARY_LIMIT
 
 
 def assemble_episode_request(

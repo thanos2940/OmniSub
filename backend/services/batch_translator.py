@@ -100,7 +100,9 @@ class BatchTranslator:
         model = options.get("model") or resolve_model("translation", proj_meta) \
             or config.get("default_translation_model", "gemini-flash-lite-latest")
 
-        bible = compile_bible(project, proj_meta, model, target_language=target_name)
+        bible = compile_bible(
+            project, proj_meta, model, target_language=target_name, explicit_cache=False
+        )
 
         # ASS/SSA passthrough events (karaoke timing, vector drawings) are never
         # translated. Seed their raw text as the "translation" — same as the live worker
@@ -201,9 +203,11 @@ class BatchTranslator:
                     logger.warning(f"Batch: TM few-shot lookup failed for {project}/{episode}: {e}")
 
             priority_block = ""
-            filtered = filter_glossary_for_chunk(bible.glossary, source_texts)
-            if filtered.get("terms"):
-                priority_block = build_priority_glossary_block(filtered)
+            if not bible.glossary_in_system:
+                from utils.translation_memory import filter_glossary_for_chunk, build_priority_glossary_block
+                filtered = filter_glossary_for_chunk(bible.glossary, source_texts)
+                if filtered.get("terms"):
+                    priority_block = build_priority_glossary_block(filtered)
             reqs.append(assemble_scene_request(
                 bible,
                 source_texts,

@@ -83,12 +83,20 @@ async def test_atomic_runner_get_or_create_cache_sync_call(tmp_path, monkeypatch
     )
 
     assert success is True
-    # Verify synchronous call with (metadata, model_name, system_instruction)
+    # Verify synchronous call with (metadata, model_name, uncapped system_instruction)
+    from adk_agents.translator_agent import build_translator_instruction
+    from utils.structured_output import use_structured_output
+    expected_inst = build_translator_instruction(
+        target_language="Greek",
+        glossary=project_meta["glossary"],
+        context_guide="Guide",
+        structured=use_structured_output("gemini-2.5-flash"),
+    )
     assert mock_get_or_create_cache.call_count == 1
     args, _ = mock_get_or_create_cache.call_args
     assert args[0] == project_meta
     assert args[1] == "gemini-2.5-flash"
-    assert args[2] == "Instruction for cache"
+    assert args[2] == expected_inst
 
     # Verify character_context was passed to assemble_episode_request
     assert captured_char_context == "### Character: Hero\nBrave character"
