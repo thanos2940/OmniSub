@@ -651,3 +651,146 @@ async def test_media_info_radarr_and_unconfigured(env):
     assert await ArrMediaInfo()({"source": "radarr", "arr_item_id": 60}) == {}
     with pytest.raises(RuntimeError):
         await ArrMediaInfo()({"source": "sonarr", "arr_parent_id": 999, "arr_item_id": 1})
+
+
+# --- reconcile caches & thread offloading ------------------------------------
+
+@pytest.mark.asyncio
+async def test_reconcile_radarr_reads_each_project_metadata_at_most_once(env, monkeypatch):
+    from integrations.media_sync_engine import MediaSyncEngine
+
+    storage.create_project("Legacy Dune", {"arr_radarr_id": 50, "show_name": "Dune"})
+    storage.create_project("Ignored Film (2020)", {"arr_radarr_id": 51, "translation_priority": "ignored"})
+    storage.create_project("Spanish Film (2021)", {"arr_radarr_id": 52, "target_language": "Spanish"})
+    for idx in range(3):
+        storage.create_project(f"Other Project {idx}", {"show_name": f"Other {idx}"})
+
+    for mid, title, year, fname in [
+        (50, "Dune", 2021, "Dune.mkv"),
+        (51, "Ignored Film", 2020, "Ignored.mkv"),
+        (52, "Spanish Film", 2021, "Spanish.mkv"),
+        (53, "Arrival", 2016, "Arrival.mkv"),
+        (54, "Heat", 1995, "Heat.mkv"),
+    ]:
+        make_file(env, fname)
+        env.arr.add_movie(mid, title, year, 700 + mid, f"{SONARR_ROOT}/{fname}", "2026-10-14T09:00:00Z")
+    make_file(env, "Spanish.es.srt")  # satisfies Spanish Film's per-project target language
+
+    meta_reads = []
+    orig_load_meta = storage.load_project_metadata
+
+    def spy_load_meta(project_name):
+        meta_reads.append(project_name)
+        return orig_load_meta(project_name)
+
+    def fail_find_by_radarr(*args, **kwargs):
+        raise AssertionError("_find_project_by_radarr_id must not be called during reconcile_once")
+
+    monkeypatch.setattr(storage, "load_project_metadata", spy_load_meta)
+    monkeypatch.setattr(MediaSyncEngine, "_find_project_by_radarr_id", staticmethod(fail_find_by_radarr))
+
+    summary = await env.watcher.reconcile_once()
+    assert summary["created"] == 3
+    # P = 6 projects, M = 5 movies -> each project.json read at most once (O(P), not O(M * P)).
+    assert len(meta_reads) == 6
+    assert len(set(meta_reads)) == 6
+
+    projects = sorted(i["project_name"] for i in env.store.list()[0])
+    assert projects == ["Arrival (2016)", "Heat (1995)", "Legacy Dune"]
+
+
+@pytest.mark.asyncio
+async def test_reconcile_lists_each_season_directory_once_per_pass_and_resets_between_passes(env, monkeypatch):
+    storage.save_global_config({"autopilot_backlog_mode": "oldest", "autopilot_backlog_daily_limit": 2})
+    env.arr.add_series()
+    season_dir = env.media / "Season 01"
+    season_dir.mkdir(parents=True, exist_ok=True)
+
+    # Ep 1: already tracked as no_source, now has an external English subtitle -> requeued
+    make_file(env, "Season 01/S01E01.mkv")
+    make_file(env, "Season 01/S01E01.en.srt")
+    env.arr.add_episode(101, 1, 201, f"{SONARR_ROOT}/Season 01/S01E01.mkv", "2026-10-14T10:00:00Z")
+    it1, _ = env.store.upsert_detection(
+        source="sonarr", kind="episode", arr_item_id=101, arr_parent_id=7, arr_file_id=201,
+        media_path=str(season_dir / "S01E01.mkv"), project_name="Severance", episode_name="S01E01",
+        title="Severance", season=1, episode=1, detected_at=T0, grace_seconds=0,
+    )
+    env.store.transition(it1["id"], "no_source", reason="no_subtitles")
+
+    # Ep 2: new, already has Greek sidecar -> skipped
+    make_file(env, "Season 01/S01E02.mkv")
+    make_file(env, "Season 01/S01E02.el.srt")
+    env.arr.add_episode(102, 2, 202, f"{SONARR_ROOT}/Season 01/S01E02.mkv", "2026-10-14T10:00:00Z")
+
+    # Ep 3: new, no Greek -> created
+    make_file(env, "Season 01/S01E03.mkv")
+    env.arr.add_episode(103, 3, 203, f"{SONARR_ROOT}/Season 01/S01E03.mkv", "2026-10-14T10:00:00Z")
+
+    # Ep 4: old backlog candidate, no Greek -> added to backlog
+    make_file(env, "Season 01/S01E04.mkv")
+    env.arr.add_episode(104, 4, 204, f"{SONARR_ROOT}/Season 01/S01E04.mkv", "2026-01-01T00:00:00Z")
+
+    season_iterdir_calls = 0
+    orig_iterdir = Path.iterdir
+
+    def spy_iterdir(self):
+        nonlocal season_iterdir_calls
+        if self == season_dir:
+            season_iterdir_calls += 1
+        return orig_iterdir(self)
+
+    monkeypatch.setattr(Path, "iterdir", spy_iterdir)
+
+    summary1 = await env.watcher.reconcile_once()
+    assert summary1["requeued"] == 1
+    assert summary1["created"] == 1
+    assert summary1["backlog"] == 1
+    assert season_iterdir_calls == 1
+    assert env.store.get(it1["id"])["state"] == "waiting"
+
+    # A second pass starts with a fresh cache and sees newly arrived files on disk.
+    make_file(env, "Season 01/S01E05.mkv")
+    env.arr.add_episode(105, 5, 205, f"{SONARR_ROOT}/Season 01/S01E05.mkv", "2026-10-14T11:00:00Z")
+    summary2 = await env.watcher.reconcile_once()
+    assert summary2["created"] == 1
+    assert season_iterdir_calls == 2
+
+
+@pytest.mark.asyncio
+async def test_apply_rename_resolves_target_language_and_transitions_off_event_loop(env, monkeypatch):
+    import threading
+    from services.autopilot import language as ap_language
+
+    old_vid = make_file(env, "Severance.S01E01.old.mkv")
+    old_sub = make_file(env, "Severance.S01E01.old.el.srt", b"greek")
+    item, _ = env.store.upsert_detection(
+        source="sonarr", kind="episode", arr_item_id=101, arr_parent_id=7, arr_file_id=201,
+        media_path=str(old_vid), project_name="Severance", episode_name="S01E01",
+        title="Severance", season=1, episode=1, detected_at=T0, grace_seconds=0,
+    )
+    item = env.store.transition(item["id"], "done", outputs=[str(old_sub)])
+
+    loop_thread = threading.get_ident()
+    seen_threads = {}
+
+    orig_target = ap_language.target
+    orig_transition = env.store.transition
+
+    def spy_target(*args, **kwargs):
+        seen_threads["language_target"] = threading.get_ident()
+        return orig_target(*args, **kwargs)
+
+    def spy_transition(*args, **kwargs):
+        seen_threads["store_transition"] = threading.get_ident()
+        return orig_transition(*args, **kwargs)
+
+    monkeypatch.setattr(ap_language, "target", spy_target)
+    monkeypatch.setattr(env.store, "transition", spy_transition)
+
+    new_path = str(env.media / "Severance.S01E01.new.mkv")
+    assert await env.watcher._apply_rename(item, new_path) == 1
+    assert seen_threads["language_target"] != loop_thread
+    assert seen_threads["store_transition"] != loop_thread
+    assert (env.media / "Severance.S01E01.new.el.srt").exists()
+    assert env.store.get(item["id"])["media_path"] == new_path
+

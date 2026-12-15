@@ -8,10 +8,11 @@ history polling (``poll_once``), the library walk (``reconcile_once``) and webho
 import asyncio
 import logging
 import os
+import threading
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 from integrations import radarr as radarr_api
 from integrations import sonarr as sonarr_api
@@ -56,6 +57,152 @@ class _SourceState:
         self.error: Optional[str] = None
         self.fail_count = 0
         self.next_try: Optional[datetime] = None
+
+
+class _ReconcileContext:
+    """Short-lived per-pass caches scoped strictly to a single ``reconcile_once`` call."""
+
+    def __init__(
+        self,
+        cfg: Dict,
+        radarr_id_to_project: Dict[str, str],
+        ignored_projects: Set[str],
+        project_target_codes: Dict[str, str],
+        default_target_code: str,
+        source_lang_code: str,
+    ) -> None:
+        self.cfg = cfg
+        self.radarr_id_to_project = radarr_id_to_project
+        self.ignored_projects = ignored_projects
+        self.project_target_codes = project_target_codes
+        self.default_target_code = default_target_code
+        self.source_lang_code = source_lang_code
+        self._lock = threading.Lock()
+        self._dir_files: Dict[str, Optional[List[Path]]] = {}
+        self._dir_file_names: Dict[str, Set[str]] = {}
+        self._dir_indexes: Dict[str, Dict] = {}
+        self._scanner = None
+
+    @classmethod
+    def build(cls, cfg: Dict, *, load_projects: bool = True) -> "_ReconcileContext":
+        from utils.language_codes import to_code
+        radarr_id_to_project: Dict[str, str] = {}
+        ignored_projects: Set[str] = set()
+        project_target_codes: Dict[str, str] = {}
+        if load_projects:
+            try:
+                projects = storage.list_projects() or []
+            except Exception as e:
+                logger.warning(f"Could not list projects during reconcile: {e}")
+                projects = []
+            for p_name in projects:
+                try:
+                    meta = storage.load_project_metadata(p_name)
+                except Exception as e:
+                    logger.warning(f"Failed to load metadata for project '{p_name}': {e}")
+                    meta = None
+                if not meta:
+                    continue
+                rid = meta.get("arr_radarr_id")
+                if rid is not None:
+                    radarr_id_to_project.setdefault(str(rid), p_name)
+                try:
+                    if storage.resolve_project_priority(meta) == "ignored":
+                        ignored_projects.add(p_name)
+                except Exception:
+                    pass
+                target_lang = meta.get("target_language")
+                if target_lang:
+                    project_target_codes[p_name] = to_code(target_lang)
+        default_target_code = language.default_target(cfg)[0]
+        source_lang_code = cfg.get("arr_source_language") or "en"
+        return cls(
+            cfg=cfg,
+            radarr_id_to_project=radarr_id_to_project,
+            ignored_projects=ignored_projects,
+            project_target_codes=project_target_codes,
+            default_target_code=default_target_code,
+            source_lang_code=source_lang_code,
+        )
+
+    def is_project_ignored(self, project_name: Optional[str]) -> bool:
+        return bool(project_name and project_name in self.ignored_projects)
+
+    def target_code(self, project_name: Optional[str]) -> str:
+        if project_name and project_name in self.project_target_codes:
+            return self.project_target_codes[project_name]
+        return self.default_target_code
+
+    @staticmethod
+    def _dir_key(parent: Path) -> str:
+        return os.path.normcase(os.path.normpath(str(parent)))
+
+    def get_dir_files(self, media_path: str) -> Optional[List[Path]]:
+        """List ``Path(media_path).parent`` at most once per reconcile pass."""
+        parent = Path(media_path).parent
+        key = self._dir_key(parent)
+        with self._lock:
+            if key in self._dir_files:
+                return self._dir_files[key]
+        try:
+            files = sorted((f for f in parent.iterdir() if f.is_file()), key=lambda p: p.name.lower())
+            names = {os.path.normcase(f.name) for f in files}
+        except OSError as e:
+            logger.debug(f"Could not list {parent}: {e}")
+            files = None
+            names = set()
+        with self._lock:
+            self._dir_files[key] = files
+            self._dir_file_names[key] = names
+        return files
+
+    def media_exists(self, media_path: str) -> bool:
+        """Check whether ``media_path`` exists using the per-pass parent directory cache."""
+        if not media_path:
+            return False
+        media = Path(media_path)
+        files = self.get_dir_files(media_path)
+        if files is None:
+            return False
+        key = self._dir_key(media.parent)
+        with self._lock:
+            names = self._dir_file_names.get(key)
+        return os.path.normcase(media.name) in names if names is not None else False
+
+    @property
+    def scanner(self):
+        if self._scanner is None:
+            from integrations.subtitle_scanner import SubtitleScannerService
+            self._scanner = SubtitleScannerService(self.source_lang_code, self.default_target_code)
+        return self._scanner
+
+    def get_dir_index(self, media_path: str) -> Optional[Dict]:
+        """Return a per-pass ``SubtitleScannerService`` directory index built from cached files."""
+        from integrations.subtitle_scanner import ScanResult
+        files = self.get_dir_files(media_path)
+        if files is None:
+            return None
+        media = Path(media_path)
+        key = self._dir_key(media.parent)
+        scanner = self.scanner
+        with self._lock:
+            dir_index = self._dir_indexes.get(key)
+        if dir_index is None:
+            dir_index = scanner.scan_directory_index(str(media.parent), files=files)
+            with self._lock:
+                self._dir_indexes[key] = dir_index
+        stem = scanner._get_clean_stem(media)
+        if stem not in dir_index:
+            src_path, _src_ext, tgt_path, src_all = scanner._match_source_target(files, stem)
+            dir_index[stem] = ScanResult(
+                media_path=media_path,
+                has_source_sub=bool(src_path),
+                has_target_sub=bool(tgt_path),
+                source_sub_path=src_path,
+                target_sub_path=tgt_path,
+                source_subs=src_all,
+            )
+        return dir_index
 
 
 class ArrWatcher:
@@ -320,12 +467,22 @@ class ArrWatcher:
         return await asyncio.get_running_loop().run_in_executor(
             None, self._radarr_fields, cfg, movie, mf)
 
-    def _radarr_fields(self, cfg: Dict, movie: Dict, mf: Dict) -> Dict:
+    def _radarr_fields(
+        self,
+        cfg: Dict,
+        movie: Dict,
+        mf: Dict,
+        radarr_id_to_project: Optional[Dict[str, str]] = None,
+    ) -> Dict:
         from integrations.media_sync_engine import MediaSyncEngine, movie_project_name
-        adopted = MediaSyncEngine._find_project_by_radarr_id(storage, movie.get("id"))
+        movie_id = movie.get("id")
+        if radarr_id_to_project is not None:
+            adopted = radarr_id_to_project.get(str(movie_id)) if movie_id is not None else None
+        else:
+            adopted = MediaSyncEngine._find_project_by_radarr_id(storage, movie_id)
         project = movie_project_name(movie, adopted=adopted)
         return dict(
-            source="radarr", kind="movie", arr_item_id=movie.get("id"), arr_parent_id=None,
+            source="radarr", kind="movie", arr_item_id=movie_id, arr_parent_id=None,
             arr_file_id=mf.get("id"), media_path=self._resolve_path(cfg, mf.get("path")),
             project_name=project, episode_name=project, title=movie.get("title"), season=None, episode=None,
         )
@@ -372,22 +529,30 @@ class ArrWatcher:
         if item["media_path"] == new_path:
             return 0
         old_path = item["media_path"]
-        cfg = self._cfg()
-        moved = await asyncio.get_running_loop().run_in_executor(
-            None,
-            self.rename_sidecars,
-            old_path,
-            new_path,
-            item.get("project_name"),
-            language.target(item.get("project_name"), cfg)[0],
-            cfg.get("arr_source_language") or "en",
-            item.get("episode_name"),
-        )
-        outputs = list(item.get("outputs") or [])
-        mapping = dict(moved)
-        outputs = [mapping.get(o, o) for o in outputs]
-        self.store.transition(item["id"], item["state"], message=f"media file renamed to {Path(new_path).name}",
-                              media_path=new_path, outputs=outputs)
+
+        def _run() -> None:
+            cfg = self._cfg()
+            project_name = item.get("project_name")
+            moved = self.rename_sidecars(
+                old_path,
+                new_path,
+                project_name,
+                language.target(project_name, cfg)[0],
+                cfg.get("arr_source_language") or "en",
+                item.get("episode_name"),
+            )
+            outputs = list(item.get("outputs") or [])
+            mapping = dict(moved)
+            outputs = [mapping.get(o, o) for o in outputs]
+            self.store.transition(
+                item["id"],
+                item["state"],
+                message=f"media file renamed to {Path(new_path).name}",
+                media_path=new_path,
+                outputs=outputs,
+            )
+
+        await asyncio.to_thread(_run)
         return 1
 
     @staticmethod
@@ -687,12 +852,18 @@ class ArrWatcher:
         count = used.get("count", 0) if used.get("day") == day else 0
         self.store.set_cursor("backlog", {"day": day, "count": count + added})
 
-    async def reconcile_once(self) -> Dict:
-        """Walk the libraries: queue files that have no item and no subtitle in the target language (new ones, plus
-        backlog)."""
+    def _prepare_reconcile(self) -> Tuple[Dict, AutopilotSettings, datetime, _ReconcileContext]:
         cfg = self._cfg()
         settings = AutopilotSettings.from_config(cfg)
         enabled_at = self._enabled_at(settings)
+        any_configured = any(self.arr_config(source, cfg) is not None for source in SOURCES)
+        ctx = _ReconcileContext.build(cfg, load_projects=any_configured)
+        return cfg, settings, enabled_at, ctx
+
+    async def reconcile_once(self) -> Dict:
+        """Walk the libraries: queue files that have no item and no subtitle in the target language (new ones, plus
+        backlog)."""
+        cfg, settings, enabled_at, ctx = await asyncio.to_thread(self._prepare_reconcile)
         candidates: List[Dict] = []  # older files, backlog only
         summary: Dict[str, Any] = {"created": 0, "requeued": 0, "backlog": 0}
         for source in SOURCES:
@@ -702,7 +873,7 @@ class ArrWatcher:
                 continue
             try:
                 walker = self._walk_sonarr if source == "sonarr" else self._walk_radarr
-                found = await walker(arr, cfg, settings, enabled_at, candidates)
+                found = await walker(arr, cfg, settings, enabled_at, candidates, ctx=ctx)
             except Exception as e:
                 self._record_failure(source, e)
                 summary[source] = {"ok": False, "error": self._state[source].error}
@@ -711,56 +882,131 @@ class ArrWatcher:
             summary[source] = {"ok": True, **found}
             summary["created"] += found["created"]
             summary["requeued"] += found["requeued"]
-        summary["backlog"] = await self._add_backlog(candidates, settings)
+        summary["backlog"] = await self._add_backlog(candidates, settings, ctx=ctx)
         return summary
 
-    async def _greek_present(self, media_path: str, project_name: Optional[str] = None) -> bool:
+    async def _greek_present(
+        self,
+        media_path: str,
+        project_name: Optional[str] = None,
+        *,
+        ctx: Optional[_ReconcileContext] = None,
+    ) -> bool:
         """A subtitle in the title's target language is already beside the video (the name is historical)."""
         from services.autopilot.media_inspect import find_language_sidecars
-        loop = asyncio.get_running_loop()
-        code = (await loop.run_in_executor(None, language.target, project_name))[0]
-        return bool(await loop.run_in_executor(None, find_language_sidecars, media_path, code))
+        if ctx is not None:
+            code = ctx.target_code(project_name)
 
-    async def _consider(self, source: str, fields: Dict, added: Optional[datetime], cfg: Dict,
-                        settings: AutopilotSettings, enabled_at: datetime, candidates: List[Dict],
-                        counts: Dict) -> None:
+            def _check_cached() -> bool:
+                dir_entries = ctx.get_dir_files(media_path)
+                if dir_entries is None:
+                    return False
+                return bool(find_language_sidecars(media_path, code, dir_entries=dir_entries))
+
+            return await asyncio.to_thread(_check_cached)
+
+        def _check() -> bool:
+            code = language.target(project_name)[0]
+            return bool(find_language_sidecars(media_path, code))
+
+        return await asyncio.to_thread(_check)
+
+    async def _consider(
+        self,
+        source: str,
+        fields: Dict,
+        added: Optional[datetime],
+        cfg: Dict,
+        settings: AutopilotSettings,
+        enabled_at: datetime,
+        candidates: List[Dict],
+        counts: Dict,
+        *,
+        ctx: Optional[_ReconcileContext] = None,
+    ) -> None:
         """Queue one library file now, remember it as backlog, or leave it alone."""
-        if self._is_project_ignored(fields.get("project_name")):
+        project_name = fields.get("project_name")
+        if ctx is not None:
+            if ctx.is_project_ignored(project_name):
+                return
+        elif await asyncio.to_thread(self._is_project_ignored, project_name):
             return
-        known = [i for i in self.store.find_for_media(source, fields["arr_item_id"])
-                 if i["arr_file_id"] == fields["arr_file_id"]]
-        if known:
-            item = known[0]
-            if item["state"] == "no_source" and await self._has_external_source(fields["media_path"]):
-                self.store.transition(item["id"], "waiting", message="a source subtitle appeared",
-                                      due_at=self.now(), attempts=0)
+
+        arr_file_id = fields.get("arr_file_id")
+        if arr_file_id is not None:
+            item = await asyncio.to_thread(self.store.find_by_file, source, arr_file_id)
+        else:
+            rows = await asyncio.to_thread(self.store.find_for_media, source, fields["arr_item_id"])
+            item = next((i for i in rows if i["arr_file_id"] is None), None)
+        if item is not None:
+            if item["state"] == "no_source" and await self._has_external_source(fields["media_path"], ctx=ctx):
+                await asyncio.to_thread(
+                    self.store.transition,
+                    item["id"],
+                    "waiting",
+                    message="a source subtitle appeared",
+                    due_at=self.now(),
+                    attempts=0,
+                )
                 counts["requeued"] += 1
             return
         is_new = added is not None and added >= enabled_at
         if not is_new and settings.backlog_mode == "off":
             return
-        loop = asyncio.get_running_loop()
-        if not await loop.run_in_executor(None, os.path.exists, fields["media_path"]):
+        if ctx is not None:
+            exists = await asyncio.to_thread(ctx.media_exists, fields["media_path"])
+        else:
+            exists = await asyncio.to_thread(os.path.exists, fields["media_path"])
+        if not exists:
             return
         if is_new:
-            if await self._greek_present(fields["media_path"], fields.get("project_name")):
+            if await self._greek_present(fields["media_path"], project_name, ctx=ctx):
                 return
-            _, created = self._upsert_detection_and_cancel(
-                **fields, detected_at=added, grace_seconds=0)
+            _, created = await asyncio.to_thread(
+                self._upsert_detection_and_cancel,
+                **fields,
+                detected_at=added,
+                grace_seconds=0,
+            )
             counts["created"] += int(created)
         else:
             candidates.append({"fields": fields, "added": added})
 
-    async def _has_external_source(self, media_path: str) -> bool:
+    async def _has_external_source(
+        self,
+        media_path: str,
+        *,
+        ctx: Optional[_ReconcileContext] = None,
+    ) -> bool:
         from integrations.subtitle_scanner import SubtitleScannerService
-        cfg = self._cfg()
-        source = cfg.get("arr_source_language") or "en"
-        scan = await asyncio.get_running_loop().run_in_executor(
-            None, SubtitleScannerService(source, language.default_target(cfg)[0]).scan_media_file, media_path)
-        return bool(scan.has_source_sub)
+        if ctx is not None:
+            def _scan_cached() -> bool:
+                dir_index = ctx.get_dir_index(media_path)
+                if dir_index is None:
+                    return False
+                scan = ctx.scanner.scan_media_file(media_path, dir_index=dir_index)
+                return bool(scan.has_source_sub)
 
-    async def _walk_sonarr(self, arr, cfg: Dict, settings: AutopilotSettings, enabled_at: datetime,
-                           candidates: List[Dict]) -> Dict:
+            return await asyncio.to_thread(_scan_cached)
+
+        def _scan() -> bool:
+            cfg = self._cfg()
+            source = cfg.get("arr_source_language") or "en"
+            scan = SubtitleScannerService(source, language.default_target(cfg)[0]).scan_media_file(media_path)
+            return bool(scan.has_source_sub)
+
+        return await asyncio.to_thread(_scan)
+
+    async def _walk_sonarr(
+        self,
+        arr,
+        cfg: Dict,
+        settings: AutopilotSettings,
+        enabled_at: datetime,
+        candidates: List[Dict],
+        *,
+        ctx: Optional[_ReconcileContext] = None,
+    ) -> Dict:
         counts = {"created": 0, "requeued": 0}
         for series in await sonarr_api.get_all_series(arr):
             if settings.monitored_only and not series.get("monitored", True):
@@ -784,26 +1030,43 @@ class ArrWatcher:
                 used.add(file_id)
                 fields = self._sonarr_fields(cfg, series, ep, ep.get("id"), series["id"], file_id, file["path"])
                 await self._consider("sonarr", fields, parse_iso(file.get("dateAdded")), cfg, settings,
-                                     enabled_at, candidates, counts)
+                                     enabled_at, candidates, counts, ctx=ctx)
         return counts
 
-    async def _walk_radarr(self, arr, cfg: Dict, settings: AutopilotSettings, enabled_at: datetime,
-                           candidates: List[Dict]) -> Dict:
+    async def _walk_radarr(
+        self,
+        arr,
+        cfg: Dict,
+        settings: AutopilotSettings,
+        enabled_at: datetime,
+        candidates: List[Dict],
+        *,
+        ctx: Optional[_ReconcileContext] = None,
+    ) -> Dict:
         counts = {"created": 0, "requeued": 0}
-        loop = asyncio.get_running_loop()
+        radarr_map = ctx.radarr_id_to_project if ctx is not None else None
         for movie in await radarr_api.get_all_movies(arr):
             mf = movie.get("movieFile") or {}
             if not movie.get("hasFile", bool(mf)) or not mf.get("path"):
                 continue
             if settings.monitored_only and not movie.get("monitored", True):
                 continue
-            fields = await loop.run_in_executor(None, self._radarr_fields, cfg, movie, mf)
+            if radarr_map is not None:
+                fields = self._radarr_fields(cfg, movie, mf, radarr_id_to_project=radarr_map)
+            else:
+                fields = await asyncio.to_thread(self._radarr_fields, cfg, movie, mf)
             await self._consider("radarr", fields, parse_iso(mf.get("dateAdded")), cfg, settings,
-                                 enabled_at, candidates, counts)
+                                 enabled_at, candidates, counts, ctx=ctx)
         return counts
 
-    async def _add_backlog(self, candidates: List[Dict], settings: AutopilotSettings) -> int:
-        quota = self._backlog_quota(settings)
+    async def _add_backlog(
+        self,
+        candidates: List[Dict],
+        settings: AutopilotSettings,
+        *,
+        ctx: Optional[_ReconcileContext] = None,
+    ) -> int:
+        quota = await asyncio.to_thread(self._backlog_quota, settings)
         if not quota or not candidates:
             return 0
         floor = datetime.min.replace(tzinfo=timezone.utc)
@@ -812,14 +1075,22 @@ class ArrWatcher:
         for cand in candidates:
             if added >= quota:
                 break
-            if self._is_project_ignored(cand["fields"].get("project_name")):
+            project_name = cand["fields"].get("project_name")
+            if ctx is not None:
+                if ctx.is_project_ignored(project_name):
+                    continue
+            elif await asyncio.to_thread(self._is_project_ignored, project_name):
                 continue
-            if await self._greek_present(cand["fields"]["media_path"], cand["fields"].get("project_name")):
+            if await self._greek_present(cand["fields"]["media_path"], project_name, ctx=ctx):
                 continue
-            _, created = self._upsert_detection_and_cancel(
-                **cand["fields"], detected_at=self.now(), grace_seconds=0)
+            _, created = await asyncio.to_thread(
+                self._upsert_detection_and_cancel,
+                **cand["fields"],
+                detected_at=self.now(),
+                grace_seconds=0,
+            )
             added += int(created)
-        self._backlog_used(added)
+        await asyncio.to_thread(self._backlog_used, added)
         return added
 
 

@@ -14,10 +14,11 @@ and the API can drive it without sleeping.
 
 import asyncio
 import logging
+import threading
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from services.autopilot.config import AutopilotSettings
 from services.autopilot.notify import AutopilotNotifier, item_label
@@ -53,7 +54,11 @@ class AutopilotService:
                  config_provider: Optional[Callable[[], Dict]] = None,
                  runner_provider: Optional[Callable[[], Any]] = None):
         self._clock = clock or _utcnow
+        self._custom_config_provider = config_provider is not None
         self._config_provider = config_provider or storage.load_global_config
+        self._cfg_lock = threading.Lock()
+        self._cfg_cache_key: Optional[Tuple] = None
+        self._cfg_cache_value: Optional[Dict] = None
         self._runner_provider = runner_provider
         self._store = store
         self._watcher = watcher
@@ -101,7 +106,39 @@ class AutopilotService:
     def now(self) -> datetime:
         return self._clock()
 
+    @staticmethod
+    def _config_stat_key() -> Optional[Tuple]:
+        """Stat fingerprint of ``config.json`` so unchanged files are not re-parsed."""
+        try:
+            from utils.storage_modules.config_store import _get_config_file
+            cfg_file = _get_config_file()
+        except Exception:
+            return None
+        try:
+            st = cfg_file.stat()
+            return (str(cfg_file), st.st_mtime_ns, st.st_ctime_ns, st.st_size, st.st_ino)
+        except FileNotFoundError:
+            return (str(cfg_file), None)
+        except OSError:
+            return None
+
     def _cfg(self) -> Dict:
+        if not self._custom_config_provider:
+            stat_key = self._config_stat_key()
+            if stat_key is not None:
+                with self._cfg_lock:
+                    if self._cfg_cache_key == stat_key and self._cfg_cache_value is not None:
+                        return dict(self._cfg_cache_value)
+            try:
+                cfg = self._config_provider() or {}
+            except Exception as e:
+                logger.warning(f"Autopilot could not read the config: {e}")
+                return {}
+            if stat_key is not None:
+                with self._cfg_lock:
+                    self._cfg_cache_key = stat_key
+                    self._cfg_cache_value = dict(cfg)
+            return dict(cfg)
         try:
             return self._config_provider() or {}
         except Exception as e:
@@ -188,7 +225,7 @@ class AutopilotService:
         was_enabled = False
         while not self._stopping.is_set():
             try:
-                cfg = self._cfg()
+                cfg = await asyncio.to_thread(self._cfg)
                 settings = AutopilotSettings.from_config(cfg)
                 if not settings.enabled:
                     was_enabled = False
@@ -203,7 +240,7 @@ class AutopilotService:
                     await self._sleep(min(wait, IDLE_SECONDS))
                     continue
                 await self.run_loop_once(name)
-                next_at = time.monotonic() + self._interval(name, self.settings())
+                next_at = time.monotonic() + self._interval(name, await asyncio.to_thread(self.settings))
             except asyncio.CancelledError:
                 raise
             except Exception as e:  # defensive: run_loop_once already catches the tick's own errors
@@ -333,7 +370,7 @@ class AutopilotService:
                 "message": message, "missing": missing}
 
     async def _health_tick(self) -> None:
-        cfg = self._cfg()
+        cfg = await asyncio.to_thread(self._cfg)
         settings = AutopilotSettings.from_config(cfg)
         now = self.now()
         await self._check_arr(now)

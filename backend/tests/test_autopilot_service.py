@@ -440,3 +440,68 @@ def test_status_shape(env):
     due = [i["due_at"] for i in status["next_due"]]
     assert len(due) == 5 and due == sorted(due)
     assert "secret-token" not in str(status)
+
+
+# --- config offloading & stat caching ------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_loop_offloads_config_reads_and_caches_unchanged_config_file(tmp_path, monkeypatch):
+    import threading
+
+    monkeypatch.setattr(service_module, "IDLE_SECONDS", 0.02)
+    monkeypatch.setattr(service_module, "PIPELINE_SECONDS", 0.02)
+    monkeypatch.setattr(service_module, "RECONCILE_FIRST_DELAY", 0.02)
+    storage.save_global_config({"autopilot_enabled": False, "autopilot_enabled_at": iso_utc(T0)})
+
+    loop_thread = threading.get_ident()
+    load_threads = []
+    orig_load = storage.load_global_config
+
+    def spy_load():
+        load_threads.append(threading.get_ident())
+        return orig_load()
+
+    monkeypatch.setattr(storage, "load_global_config", spy_load)
+
+    store = AutopilotStore(tmp_path / "cfg_cache.db", clock=Clock())
+    watcher, pipeline = FakeWatcher(), FakePipeline()
+    svc = AutopilotService(store=store, watcher=watcher, pipeline=pipeline, notifier=MagicMock(),
+                           clock=Clock(), runner_provider=lambda: FakeRunner())
+    await svc.start()
+    try:
+        # Let all 4 idle loops tick multiple times with an unchanged config.json.
+        await asyncio.sleep(0.18)
+        assert len(load_threads) == 1
+        assert all(tid != loop_thread for tid in load_threads)
+
+        # Updating config.json changes its stat fingerprint and is picked up immediately.
+        storage.save_global_config({"autopilot_enabled": True})
+        for _ in range(100):
+            if watcher.polls and pipeline.tracked:
+                break
+            await asyncio.sleep(0.02)
+        assert watcher.polls >= 1 and pipeline.tracked >= 1
+        assert len(load_threads) >= 2
+        assert all(tid != loop_thread for tid in load_threads)
+    finally:
+        await svc.stop()
+        store.close()
+
+
+def test_custom_config_provider_is_preserved_without_stat_caching(tmp_path):
+    state = {"autopilot_enabled": False, "calls": 0}
+
+    def custom_provider():
+        state["calls"] += 1
+        return {"autopilot_enabled": state["autopilot_enabled"]}
+
+    store = AutopilotStore(tmp_path / "custom_cfg.db", clock=Clock())
+    try:
+        svc = AutopilotService(store=store, config_provider=custom_provider)
+        assert svc._cfg()["autopilot_enabled"] is False
+        state["autopilot_enabled"] = True
+        assert svc._cfg()["autopilot_enabled"] is True
+        assert state["calls"] == 2
+    finally:
+        store.close()
+

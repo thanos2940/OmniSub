@@ -85,6 +85,7 @@ def find_language_sidecars(
     lang_code: str,
     include_non_dialogue: bool = False,
     dir_files: Optional[Sequence] = None,
+    dir_entries: Optional[Sequence] = None,
 ) -> List[str]:
     """Every subtitle file beside the video tagged with this language, in any supported format.
 
@@ -92,13 +93,15 @@ def find_language_sidecars(
     ``ell``, ``gre``, ``greek``, ``gr``). When ``include_non_dialogue`` is False (default),
     non-dialogue flavours (``forced``, ``signs``, ``songs``, ``s&s``) are excluded.
     When ``dir_files`` is supplied, those pre-listed file entries are reused without
-    re-walking ``media.parent``.
+    re-walking ``media.parent``. ``dir_entries`` is an alias of ``dir_files``.
     """
     media = Path(media_path)
     tags = {v.lower() for v in variants_for(lang_code)} | _EXTRA_LANGUAGE_TOKENS.get(lang_code, set())
     from integrations.subtitle_scanner import SubtitleScannerService
     stems = {media.stem.lower(), SubtitleScannerService._get_clean_stem(media).lower()}
     found: List[str] = []
+    if dir_files is None:
+        dir_files = dir_entries
     if dir_files is None:
         try:
             files = _list_dir_files(media.parent)

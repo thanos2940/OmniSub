@@ -52,6 +52,7 @@ CREATE TABLE IF NOT EXISTS items (
 );
 CREATE INDEX IF NOT EXISTS items_state_due ON items(state, due_at);
 CREATE INDEX IF NOT EXISTS items_project ON items(project_name, episode_name);
+CREATE INDEX IF NOT EXISTS items_source_item ON items(source, arr_item_id);
 CREATE TABLE IF NOT EXISTS cursors (source TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL);
 """
 
@@ -306,6 +307,16 @@ class AutopilotStore:
                 "SELECT * FROM items WHERE source = ? AND arr_item_id = ? ORDER BY detected_at DESC, rowid DESC",
                 (source, arr_item_id)).fetchall()
         return [self._decode(r) for r in rows]
+
+    def find_by_file(self, source: str, arr_file_id: Optional[int]) -> Optional[Dict]:
+        """Direct lookup by the unique ``(source, arr_file_id)`` index."""
+        if arr_file_id is None:
+            return None
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM items WHERE source = ? AND arr_file_id = ?",
+                (source, arr_file_id)).fetchone()
+        return self._decode(row)
 
     def recover(self) -> int:
         """Startup: items interrupted mid-check or stranded in legacy 'detected' go back to ``waiting``, due now."""
