@@ -825,11 +825,15 @@ async def _translate_episode_atomic(
                 if _is_cancelled():
                     return
                 attempt_model = failover_state["model_name"]
+                use_direct_generate = not failover_state["shared_agent"] or use_context_cache
                 try:
-                    response_text = await rate_limited_call(
-                        _perform_translation,
-                        rate_limiter=failover_state["rate_limiter"]
-                    )
+                    if use_direct_generate:
+                        response_text = await _perform_translation()
+                    else:
+                        response_text = await rate_limited_call(
+                            _perform_translation,
+                            rate_limiter=failover_state["rate_limiter"]
+                        )
                     break
                 except DailyLimitExhausted as dle:
                     if attempt_idx == 0 and daily_limit_policy == "auto_fallback":
@@ -948,10 +952,13 @@ async def _translate_episode_atomic(
                             return sub_resp
 
                         try:
-                            sub_resp_text = await rate_limited_call(
-                                _perform_sub_repair,
-                                rate_limiter=failover_state["rate_limiter"]
-                            )
+                            if not failover_state["shared_agent"] or use_context_cache:
+                                sub_resp_text = await _perform_sub_repair()
+                            else:
+                                sub_resp_text = await rate_limited_call(
+                                    _perform_sub_repair,
+                                    rate_limiter=failover_state["rate_limiter"]
+                                )
                             sub_parsed = parse_structured(strip_reasoning_blocks(sub_resp_text or ""), expected_count=len(sub_source_texts))
                             repaired_count = 0
                             for item in sub_parsed:
