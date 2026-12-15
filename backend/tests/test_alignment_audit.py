@@ -1,6 +1,11 @@
 """Alignment audit — deterministic, zero-token detection of translation/source drift."""
 
-from utils.alignment_audit import audit_alignment, alignment_tickets, flag_drift
+from utils.alignment_audit import (
+    _expanded_finding_indices,
+    audit_alignment,
+    alignment_tickets,
+    flag_drift,
+)
 from utils.structured_output import _fix_line_count_mismatch
 
 
@@ -148,6 +153,118 @@ def test_flag_drift_marks_needs_review_without_repair():
     assert n >= 2
     assert rows[1].get("needs_review") is True
     assert "alignment shift" in rows[1]["review_issues"]
+
+
+def test_negative_shift_includes_leaked_start_boundary_cue():
+    # Voters at 1 and 3 with delta=-1; slot 0 holds line 1's leaked translation.
+    rows = [
+        _line("Hello there friend", "Η χρονιά 1985 ήταν κρύα"),
+        _line("Year 1985 was cold", "Μια ήσυχη στιγμή πέρασε"),
+        _line("A quiet moment passed", "Η χρονιά 1990 ήταν ζεστή"),
+        _line("Year 1990 was warm", "Η χρονιά 2001 ήταν νέα"),
+    ]
+    findings = audit_alignment(rows, "el")
+    assert findings == [{"start": 1, "end": 3, "delta": -1, "lines": [1, 3], "strength": 4}]
+
+    tickets = alignment_tickets(rows, "el")
+    assert [t["index"] for t in tickets] == [0, 1, 2, 3]
+
+    flagged = flag_drift(rows, "el")
+    assert flagged == 4
+    assert all(r.get("needs_review") is True for r in rows)
+
+
+def test_positive_shift_includes_leaked_end_boundary_cue():
+    # Voters at 0, 1, 2 with delta=+1; slot 3 holds line 2's leaked translation.
+    rows = [
+        _line("Year 1985 begins", "Κάτι άσχετο στην αρχή"),
+        _line("Year 1990 follows", "Η χρονιά 1985 ξεκινά"),
+        _line("Year 2001 arrives", "Η χρονιά 1990 ακολουθεί"),
+        _line("Plain closing line", "Η χρονιά 2001 φτάνει"),
+    ]
+    findings = audit_alignment(rows, "el")
+    assert findings == [{"start": 0, "end": 2, "delta": 1, "lines": [0, 1, 2], "strength": 4}]
+
+    tickets = alignment_tickets(rows, "el")
+    assert [t["index"] for t in tickets] == [0, 1, 2, 3]
+
+    flagged = flag_drift(rows, "el")
+    assert flagged == 4
+    assert all(r.get("needs_review") is True for r in rows)
+
+
+def test_expanded_spans_clamp_and_deduplicate_overlapping_findings():
+    # Two adjacent findings whose expanded boundaries overlap on cues 1 and 2:
+    # line 1 votes delta=+1 (1985 leaked to 2) -> expanded [1, 2]
+    # line 2 votes delta=-1 (1990 leaked to 1) -> expanded [1, 2]
+    rows = [
+        _line("Intro line", "Εισαγωγή"),
+        _line("Year 1985 here", "Έτος 1990 εδώ"),
+        _line("Year 1990 here", "Έτος 1985 εδώ"),
+        _line("Outro line", "Επίλογος"),
+    ]
+    findings = audit_alignment(rows, "el")
+    assert len(findings) == 2
+    assert [(f["start"], f["end"], f["delta"]) for f in findings] == [(1, 1, 1), (2, 2, -1)]
+
+    tickets = alignment_tickets(rows, "el")
+    assert [t["index"] for t in tickets] == [1, 2]
+
+    flagged = flag_drift(rows, "el")
+    assert flagged == 2
+    assert rows[1]["review_issues"].count("possible alignment shift") == 1
+    assert rows[2]["review_issues"].count("possible alignment shift") == 1
+
+    # Direct clamping checks at start == 0 and end == n - 1
+    assert _expanded_finding_indices(
+        [{"start": 0, "end": 1, "delta": -2}, {"start": 2, "end": 3, "delta": 2}],
+        n=4,
+    ) == [0, 1, 2, 3]
+    assert _expanded_finding_indices([{"start": 0, "end": 0, "delta": -1}], n=0) == []
+
+
+def test_ass_override_tags_excluded_from_digit_anchors():
+    # ASS positioning coordinates must not be treated as spoken digits or cause
+    # false alignment drift when neighbouring lines share tags.
+    rows = [
+        _line(r"{\pos(320,240)}Hello there", "Γεια σου"),
+        _line("How are you", r"{\pos(320,240)}Πώς είσαι"),
+        _line(r"{\fs24}See you soon", "Τα λέμε σύντομα"),
+    ]
+    assert audit_alignment(rows, "el") == []
+    assert alignment_tickets(rows, "el") == []
+
+
+def test_ass_inline_tags_replaced_with_space_preserve_word_boundaries():
+    # Stripping inline ASS tags with a space keeps adjacent words separated so
+    # verbatim glossary terms remain detectable across shifts.
+    rows = [
+        _line(r"Meet{\i1}Art{\i0}today", "Κάτι άλλο"),
+        _line("Plain line", r"Γνώρισε τον{\i1}Art{\i0}σήμερα"),
+    ]
+    findings = audit_alignment(rows, "el", verbatim_terms=["Art"])
+    assert len(findings) == 1
+    assert findings[0]["delta"] == 1
+    assert findings[0]["lines"] == [0]
+
+
+def test_verbatim_glossary_matching_uses_word_boundaries():
+    # "Art" must NOT match inside "Start" (no false positive).
+    false_pos_rows = [
+        _line("Start the engine now", "Ξεκίνα τη μηχανή τώρα"),
+        _line("Keep going", "Start τώρα"),
+    ]
+    assert audit_alignment(false_pos_rows, "el", verbatim_terms=["Art"]) == []
+
+    # "Art" MUST still match possessive/punctuated forms like "Art's".
+    real_shift_rows = [
+        _line("That is Art's jacket", "Κάτι εντελώς άσχετο"),
+        _line("Plain follow-up", "Αυτό είναι το μπουφάν του Art's"),
+    ]
+    findings = audit_alignment(real_shift_rows, "el", verbatim_terms=["Art"])
+    assert len(findings) == 1
+    assert findings[0]["delta"] == 1
+    assert findings[0]["lines"] == [0]
 
 
 # --- renumber-guard regression (the other silent-shift source) ----------------

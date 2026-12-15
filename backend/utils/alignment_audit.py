@@ -35,6 +35,7 @@ import re
 from typing import Dict, List, Optional
 
 _DIGIT_RE = re.compile(r"\d+")
+_ASS_TAG_BLOCK_RE = re.compile(r"\{[^}]*\}")
 
 # Anchors shorter than this (as a string) are too weak to stand alone as the sole
 # evidence for a one-line finding — a coincidental single-digit match is common.
@@ -69,14 +70,16 @@ def _anchors(text: str, verbatim_terms: List[str]) -> set:
     Each anchor is a typed tuple so a digit run and a glossary term can never
     collide: ``("d", "1985")`` / ``("g", "sephiroth")``.
     """
+    clean = _ASS_TAG_BLOCK_RE.sub(" ", text or "")
     out = set()
-    for d in _DIGIT_RE.findall(text or ""):
+    for d in _DIGIT_RE.findall(clean):
         out.add(("d", d))
     if verbatim_terms:
-        low = (text or "").lower()
+        low = clean.lower()
         for term in verbatim_terms:
-            if term.lower() in low:
-                out.add(("g", term.lower()))
+            t = term.lower()
+            if re.search(rf"(?<!\w){re.escape(t)}(?!\w)", low):
+                out.add(("g", t))
     return out
 
 
@@ -167,20 +170,40 @@ _DRIFT_ISSUE = (
 )
 
 
+def _expanded_finding_indices(findings: List[Dict], n: int) -> List[int]:
+    """Return sorted unique cue indices across all findings, expanded to include
+    leaked boundary cues at ``start + delta`` (negative shift) or ``end + delta``
+    (positive shift), clamped to ``[0, n - 1]``.
+    """
+    if n <= 0:
+        return []
+    indices = set()
+    for f in findings:
+        start = f["start"]
+        end = f["end"]
+        delta = f["delta"]
+        lo = max(0, min(start, start + delta))
+        hi = min(n - 1, max(end, end + delta))
+        for idx in range(lo, hi + 1):
+            indices.add(idx)
+    return sorted(indices)
+
+
 def alignment_tickets(
     parsed_srt: List[Dict],
     target_lang_code: str,
     verbatim_terms: Optional[List[str]] = None,
 ) -> List[Dict]:
     """Repair tickets (``{"index", "issues"}``) for every line in a detected shift
-    span. Fed into the existing QC repair pass, which re-translates each line from
-    its own source — fixing the shift no matter what wrong text is currently there.
+    span (including leaked boundary cues). Fed into the existing QC repair pass,
+    which re-translates each line from its own source — fixing the shift no matter
+    what wrong text is currently there.
     """
-    tickets: List[Dict] = []
-    for f in audit_alignment(parsed_srt, target_lang_code, verbatim_terms):
-        for idx in range(f["start"], f["end"] + 1):
-            tickets.append({"index": idx, "issues": [_DRIFT_ISSUE]})
-    return tickets
+    findings = audit_alignment(parsed_srt, target_lang_code, verbatim_terms)
+    return [
+        {"index": idx, "issues": [_DRIFT_ISSUE]}
+        for idx in _expanded_finding_indices(findings, len(parsed_srt))
+    ]
 
 
 _ECHO_TOKEN_RE = re.compile(r"[^\W\d_]+|\d+", re.UNICODE)
@@ -252,11 +275,11 @@ def flag_drift(
     """
     flagged = 0
     note = "possible alignment shift — verify this line against its source"
-    for f in audit_alignment(parsed_srt, target_lang_code, verbatim_terms):
-        for idx in range(f["start"], f["end"] + 1):
-            line = parsed_srt[idx]
-            line["needs_review"] = True
-            existing = line.get("review_issues") or ""
-            line["review_issues"] = (existing + "; " + note) if existing else note
-            flagged += 1
+    findings = audit_alignment(parsed_srt, target_lang_code, verbatim_terms)
+    for idx in _expanded_finding_indices(findings, len(parsed_srt)):
+        line = parsed_srt[idx]
+        line["needs_review"] = True
+        existing = line.get("review_issues") or ""
+        line["review_issues"] = (existing + "; " + note) if existing else note
+        flagged += 1
     return flagged
