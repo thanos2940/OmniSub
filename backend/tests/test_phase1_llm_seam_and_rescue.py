@@ -210,6 +210,174 @@ async def test_line_recovery_calls_generate_directly(monkeypatch):
     assert res == "Λείπουσα γραμμή"
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "context_cache_enabled,use_shared_agent",
+    [
+        (True, True),
+        (False, False),
+    ],
+)
+async def test_atomic_runner_cached_scene_and_sub_repair_bypass_outer_rate_limit(
+    tmp_path, monkeypatch, context_cache_enabled, use_shared_agent
+):
+    """Cached scene translation and sub-chunk repair call generate() directly without outer rate_limited_call."""
+    from services.translation.atomic_runner import _translate_episode_atomic
+    from utils import storage
+    from utils.jobs_manager import create_job
+
+    projects_dir = tmp_path / "projects"
+    projects_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(storage, "PROJECTS_DIR", projects_dir)
+
+    if context_cache_enabled:
+        monkeypatch.setattr(
+            "utils.cache_manager.get_or_create_cache",
+            MagicMock(return_value=("cache-scene-1", {"context_cache_name": "cache-scene-1"})),
+        )
+
+    proj = f"TestCachedScene_{context_cache_enabled}_{use_shared_agent}"
+    ep = "S01E01"
+    storage.create_project(proj)
+    storage.save_project_metadata(proj, {"target_language": "Greek", "settings": {}})
+    cues = [
+        {"id": str(i + 1), "timecode": f"00:00:{i:02d},000 --> 00:00:{i+1:02d},000", "original": f"Line {i + 1}"}
+        for i in range(5)
+    ]
+    storage.save_episode(proj, ep, cues, {})
+    job_id = create_job("translate", f"Translating {ep}")
+
+    outer_rate_limit_calls = []
+
+    async def fake_outer_rate_limited_call(fn, *args, **kwargs):
+        outer_rate_limit_calls.append(fn.__name__)
+        return await fn()
+
+    monkeypatch.setattr("services.translation.atomic_runner.rate_limited_call", fake_outer_rate_limited_call)
+
+    generate_roles = []
+
+    async def fake_generate(**kwargs):
+        role = kwargs.get("role")
+        generate_roles.append(role)
+        if role == "translation":
+            # Omit line 3 (index 3) to trigger localized sub-chunk repair
+            return json.dumps({
+                "translations": [
+                    {"index": i + 1, "text": f"Γραμμή {i + 1}"}
+                    for i in range(5) if i != 2
+                ]
+            })
+        if role == "repair":
+            return json.dumps({"translations": [{"index": 1, "text": "Γραμμή 3 (Επισκευασμένη)"}]})
+        return "{}"
+
+    monkeypatch.setattr("adk_agents.llm_factory.generate", fake_generate)
+
+    shared_agent = MagicMock() if use_shared_agent else None
+    if shared_agent is not None:
+        shared_agent.instruction = "System instruction"
+
+    success = await _translate_episode_atomic(
+        job_id=job_id,
+        project_name=proj,
+        episode_name=ep,
+        target_lang="Greek",
+        shared_agent=shared_agent,
+        rate_limiter=MagicMock(),
+        model_name="gemini-2.5-flash",
+        global_config={
+            "context_cache_enabled": context_cache_enabled,
+            "episode_request_mode": "scenes",
+            "sequential_scenes": True,
+            "character_profiles_enabled": False,
+            "tm_enabled": False,
+            "enable_qc_repair": False,
+            "enable_post_qc": False,
+        },
+    )
+
+    assert success is True
+    assert outer_rate_limit_calls == []
+    assert [r for r in generate_roles if r in ("translation", "repair")] == ["translation", "repair"]
+
+    ep_data = storage.load_episode(proj, ep)
+    assert len(ep_data["data"]) == 5
+    assert ep_data["data"][2]["translated"] == "Γραμμή 3 (Επισκευασμένη)"
+
+
+@pytest.mark.asyncio
+async def test_atomic_runner_adk_runner_path_keeps_outer_rate_limit(tmp_path, monkeypatch):
+    """ADK Runner scene translation and sub-chunk repair still wrap calls in atomic_runner.rate_limited_call."""
+    from services.translation.atomic_runner import _translate_episode_atomic
+    from utils import storage
+    from utils.jobs_manager import create_job
+
+    projects_dir = tmp_path / "projects"
+    projects_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(storage, "PROJECTS_DIR", projects_dir)
+
+    proj = "TestAdkRunnerRateLimit"
+    ep = "S01E01"
+    storage.create_project(proj)
+    storage.save_project_metadata(proj, {"target_language": "Greek", "settings": {}})
+    cues = [
+        {"id": str(i + 1), "timecode": f"00:00:{i:02d},000 --> 00:00:{i+1:02d},000", "original": f"Line {i + 1}"}
+        for i in range(5)
+    ]
+    storage.save_episode(proj, ep, cues, {})
+    job_id = create_job("translate", f"Translating {ep}")
+
+    outer_rate_limit_calls = []
+
+    async def fake_outer_rate_limited_call(fn, rate_limiter=None, **kwargs):
+        outer_rate_limit_calls.append(fn.__name__)
+        if len(outer_rate_limit_calls) == 1:
+            return json.dumps({
+                "translations": [
+                    {"index": i + 1, "text": f"Γραμμή {i + 1}"}
+                    for i in range(5) if i != 2
+                ]
+            })
+        return json.dumps({"translations": [{"index": 1, "text": "Γραμμή 3 (ADK)"}]})
+
+    monkeypatch.setattr("services.translation.atomic_runner.rate_limited_call", fake_outer_rate_limited_call)
+
+    generate_roles = []
+
+    async def fake_generate(**kwargs):
+        generate_roles.append(kwargs.get("role"))
+        return "{}"
+
+    monkeypatch.setattr("adk_agents.llm_factory.generate", fake_generate)
+
+    success = await _translate_episode_atomic(
+        job_id=job_id,
+        project_name=proj,
+        episode_name=ep,
+        target_lang="Greek",
+        shared_agent=MagicMock(),
+        rate_limiter=MagicMock(),
+        model_name="gemini-2.5-flash",
+        global_config={
+            "context_cache_enabled": False,
+            "episode_request_mode": "scenes",
+            "sequential_scenes": True,
+            "character_profiles_enabled": False,
+            "tm_enabled": False,
+            "enable_qc_repair": False,
+            "enable_post_qc": False,
+        },
+    )
+
+    assert success is True
+    assert [r for r in generate_roles if r in ("translation", "repair")] == []
+    assert outer_rate_limit_calls == ["_perform_translation", "_perform_sub_repair"]
+
+    ep_data = storage.load_episode(proj, ep)
+    assert ep_data["data"][2]["translated"] == "Γραμμή 3 (ADK)"
+
+
 # ============================================================================
 # Item 3: SafetyAwareGemini generation_config Propagation (F-08)
 # ============================================================================
