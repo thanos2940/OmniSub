@@ -101,7 +101,8 @@ def test_single_download_handles_backslash_and_non_latin1_unicode():
     cd1 = r1.headers.get("content-disposition", "")
     assert "\\" not in cd1
     assert 'filename="bad_name_x=1.el.srt"' in cd1
-    assert f"filename*=UTF-8''{quote('bad\"name;x=1.el.srt', safe='')}" in cd1
+    expected_encoded = quote('bad"name;x=1.el.srt', safe="")
+    assert f"filename*=UTF-8''{expected_encoded}" in cd1
 
     _setup_episode("cd-unicode-proj", "ep01", "Επεισόδιο_日本語.en.srt")
     r2 = client.get("/projects/cd-unicode-proj/episodes/ep01/download")
