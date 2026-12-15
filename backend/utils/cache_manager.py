@@ -21,19 +21,43 @@ import hashlib
 import json
 import logging
 import os
+import threading
 from datetime import datetime, timezone
-from typing import Dict, Optional, Tuple
+from typing import Any, Dict, Optional, Tuple
 
 from google import genai
 from google.genai import types as genai_types
 
 logger = logging.getLogger(__name__)
 
+_CACHE_METADATA_KEYS = (
+    "context_cache_name",
+    "context_cache_fingerprint",
+    "context_cache_expiry",
+)
 
-def _get_client() -> genai.Client:
-    """Get a configured Gemini client."""
-    api_key = os.environ.get("GOOGLE_API_KEY", "")
-    return genai.Client(api_key=api_key)
+_client_lock = threading.Lock()
+_client_cache: Dict[Tuple[str, Any], Any] = {}
+
+
+def _get_client(api_key: Optional[str] = None) -> genai.Client:
+    """Return a cached thread-safe genai.Client keyed by sha256 of api_key."""
+    effective_key = api_key or os.environ.get("GOOGLE_API_KEY") or os.environ.get("GEMINI_API_KEY") or ""
+    key_hash = hashlib.sha256(effective_key.encode("utf-8")).hexdigest()
+    # Key by (sha256(api_key), genai.Client) so monkeypatched test clients never collide.
+    cache_key = (key_hash, genai.Client)
+    with _client_lock:
+        client = _client_cache.get(cache_key)
+        if client is None:
+            client = genai.Client(api_key=effective_key) if effective_key else genai.Client()
+            _client_cache[cache_key] = client
+        return client
+
+
+def clear_client_cache() -> None:
+    """Clear the cached genai.Client instances (for tests)."""
+    with _client_lock:
+        _client_cache.clear()
 
 
 def compute_fingerprint(
@@ -91,10 +115,53 @@ def invalidate_cache(metadata: Dict) -> Dict:
     return metadata
 
 
+def invalidate_project_cache(project_name: str) -> Optional[Dict]:
+    """
+    Delete the remote cache, clear context_cache_* fields, and persist project.json
+    atomically under storage.get_project_lock(project_name).
+    """
+    from utils import storage
+
+    with storage.get_project_lock(project_name):
+        metadata = storage.load_project_metadata(project_name)
+        if not metadata:
+            return None
+        invalidate_cache(metadata)
+        storage.save_project_metadata(project_name, metadata)
+        return metadata
+
+
+def persist_cache_metadata(project_name: str, cache_metadata: Dict) -> Optional[Dict]:
+    """
+    Atomically merge only context_cache_* keys into fresh disk metadata under the
+    project lock so concurrent glossary/context edits are never overwritten.
+    """
+    if not project_name or not isinstance(cache_metadata, dict):
+        return None
+
+    from utils import storage
+
+    with storage.get_project_lock(project_name):
+        fresh = storage.load_project_metadata(project_name)
+        if not fresh:
+            return None
+        merged = dict(fresh)
+        changed = False
+        for key in _CACHE_METADATA_KEYS:
+            if key in cache_metadata and merged.get(key) != cache_metadata[key]:
+                merged[key] = cache_metadata[key]
+                changed = True
+        if changed:
+            storage.save_project_metadata(project_name, merged)
+        return merged
+
+
 def get_or_create_cache(
     metadata: Dict,
     model_name: str,
     system_instruction: str,
+    target_language: Optional[str] = None,
+    structured: Optional[bool] = None,
 ) -> Tuple[Optional[str], Dict]:
     """
     Get an existing cache or create a new one for translation.
@@ -107,17 +174,23 @@ def get_or_create_cache(
         metadata: Project metadata dict (modified in-place with cache info)
         model_name: Gemini model name (caches are model-specific)
         system_instruction: Full system instruction for the translator agent
+        target_language: Optional active target language (defaults to metadata["target_language"])
+        structured: Optional structured output mode flag for fingerprinting
         
     Returns:
         Tuple of (cache_name or None, updated metadata)
     """
     glossary = metadata.get("glossary", {"terms": []})
     context_guide = metadata.get("context_guide", "")
+    effective_target_language = (
+        target_language if target_language is not None else metadata.get("target_language", "")
+    )
     current_fingerprint = compute_fingerprint(
         glossary,
         context_guide,
         model_name=model_name,
-        target_language=metadata.get("target_language", ""),
+        target_language=effective_target_language,
+        structured=structured,
     )
 
     # Check if existing cache is still valid

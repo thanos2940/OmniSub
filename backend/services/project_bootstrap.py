@@ -115,8 +115,8 @@ async def ensure_project_context(
         if changed:
             storage.save_project_metadata(project_name, fresh)
             try:
-                from utils.cache_manager import invalidate_cache
-                invalidate_cache(fresh)
+                from utils.cache_manager import invalidate_project_cache
+                invalidate_project_cache(project_name)
             except Exception:
                 pass
             try:

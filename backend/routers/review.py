@@ -498,8 +498,8 @@ async def accept_feedback_suggestion(project_name: str, req: AcceptSuggestionReq
         except Exception:
             pass
             
-    from utils.cache_manager import invalidate_cache
-    invalidate_cache(project_name)
+    from utils.cache_manager import invalidate_project_cache
+    invalidate_project_cache(project_name)
     
     return {"status": "success", "term": req.term}
 
