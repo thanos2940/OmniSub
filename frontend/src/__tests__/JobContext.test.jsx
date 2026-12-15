@@ -7,6 +7,7 @@ vi.mock('../api', () => ({
         getJob: vi.fn(),
         cancelJob: vi.fn(() => Promise.resolve({ data: {} })),
         getEvents: vi.fn(() => Promise.resolve({ data: { events: [], latest_id: 0 } })),
+        getWsTicket: vi.fn(() => Promise.resolve({ data: { ticket: 't1' } })),
     },
 }));
 
@@ -228,8 +229,8 @@ describe('JobContext', () => {
         expect(result.current.isLive).toBe(initialIsLive);
     });
 
-    it('records 0 post-initial re-renders across 60s of identical hidden polls', async () => {
-        Object.defineProperty(document, 'hidden', { configurable: true, value: true });
+    // The tab is visible: since #51 a hidden tab does not poll the activity snapshot at all.
+    it('records 0 post-initial re-renders across identical polls', async () => {
         let ts = 2000;
         api.getActivity.mockImplementation(() => {
             ts += 15;
@@ -246,10 +247,19 @@ describe('JobContext', () => {
         const initialRenders = renders;
 
         for (let i = 0; i < 4; i += 1) {
-            await tick(15000);
+            await tick(5000);
         }
 
-        expect(api.getActivity).toHaveBeenCalledTimes(5); // 1 initial + 4 hidden polls at 15s
+        expect(api.getActivity).toHaveBeenCalledTimes(5); // 1 initial + 4 polls at 5s
+        expect(renders - initialRenders).toBe(0);
+
+        // Hidden: no further polls, and so no re-renders either.
+        Object.defineProperty(document, 'hidden', { configurable: true, value: true });
+        document.dispatchEvent(new Event('visibilitychange'));
+        for (let i = 0; i < 4; i += 1) {
+            await tick(15000);
+        }
+        expect(api.getActivity).toHaveBeenCalledTimes(5);
         expect(renders - initialRenders).toBe(0);
     });
 
@@ -330,5 +340,67 @@ describe('JobContext', () => {
         // Once 10 minutes pass since finished_at, housekeeping prunes it
         await tick(10 * 60 * 1000);
         expect(result.current.activeJobs.j10).toBeUndefined();
+    });
+
+    it('drops GET /api/activity to 60s when WebSocket is open and idle, and returns to 5s on job start or WS close', async () => {
+        class MockWebSocket {
+            static OPEN = 1;
+            static CLOSED = 3;
+            static instances = [];
+            constructor(url) {
+                this.url = url;
+                this.readyState = 0;
+                MockWebSocket.instances.push(this);
+            }
+            open() {
+                this.readyState = MockWebSocket.OPEN;
+                this.onopen?.();
+            }
+            send() {}
+            close() {
+                this.readyState = MockWebSocket.CLOSED;
+                this.onclose?.();
+            }
+        }
+        vi.stubGlobal('WebSocket', MockWebSocket);
+        serveSnapshots([emptySnapshot()]);
+
+        const { result } = renderHook(() => useJobs(), { wrapper });
+        await tick(0);
+        expect(api.getActivity).toHaveBeenCalledTimes(1);
+
+        // Open WebSocket while snapshot is idle -> interval drops to 60s safety net
+        act(() => { MockWebSocket.instances[0].open(); });
+        await tick(0);
+        api.getActivity.mockClear();
+
+        await tick(55000);
+        expect(api.getActivity).toHaveBeenCalledTimes(0);
+
+        await tick(5000);
+        expect(api.getActivity).toHaveBeenCalledTimes(1);
+
+        // Starting a job restores 5s polling immediately
+        api.getActivity.mockClear();
+        act(() => { result.current.addJob('j10', 'create_context', 'Building context', { projectId: 'Show' }); });
+        await tick(0);
+        expect(api.getActivity).toHaveBeenCalledTimes(1); // immediate refresh on addJob
+
+        await tick(5000);
+        expect(api.getActivity).toHaveBeenCalledTimes(2);
+
+        // Clearing local started jobs returns to idle 60s polling while WS is still open
+        act(() => { result.current.clearAll(); });
+        await tick(0);
+        api.getActivity.mockClear();
+        await tick(10000);
+        expect(api.getActivity).toHaveBeenCalledTimes(0);
+
+        // Closing WebSocket immediately restores 5s polling even while idle
+        act(() => { MockWebSocket.instances[0].close(); });
+        await tick(0);
+        api.getActivity.mockClear();
+        await tick(5000);
+        expect(api.getActivity).toHaveBeenCalledTimes(1);
     });
 });

@@ -5,8 +5,9 @@ import { useCallback, useEffect, useRef } from 'react';
 //
 //   usePoll(fn, { intervalMs, hiddenIntervalMs, enabled, refreshOn })
 //
-// - runs `fn({ signal })` at once and then every `intervalMs` (`hiddenIntervalMs` while the tab is hidden,
-//   and at once when it becomes visible again);
+// - runs `fn({ signal })` at once and then every `intervalMs` (paused while the tab is hidden unless
+//   `hiddenIntervalMs` is set, and at once when it becomes visible again);
+// - supports `intervalMs: null` to keep `omnisub:event` listeners active without periodic timer ticks;
 // - never overlaps itself: a tick that lands while a call is in flight is skipped, a refresh asked for
 //   while one is in flight runs once after it (coalesced);
 // - backs off x2 per consecutive error, up to 60 s;
@@ -21,7 +22,7 @@ const EVENT_THROTTLE_MS = 1000;
 
 export function usePoll(fn, {
     intervalMs = 5000,
-    hiddenIntervalMs = intervalMs * 3,
+    hiddenIntervalMs = null,
     enabled = true,
     refreshOn = [],
 } = {}) {
@@ -88,8 +89,10 @@ export function usePoll(fn, {
             return;
         }
         const base = (typeof document !== 'undefined' && document.hidden) ? st.hiddenIntervalMs : st.intervalMs;
-        const delay = ok ? base : Math.min(base * (2 ** st.errors), MAX_BACKOFF_MS);
-        st.timer = setTimeout(runOnce, delay);
+        if (base != null && base > 0) {
+            const delay = ok ? base : Math.min(base * (2 ** st.errors), MAX_BACKOFF_MS);
+            st.timer = setTimeout(runOnce, delay);
+        }
     }, [st]);
 
     const refresh = useCallback(() => runOnce(), [runOnce]);
@@ -101,11 +104,27 @@ export function usePoll(fn, {
         st.again = false;
 
         const onVisible = () => {
-            if (typeof document !== 'undefined' && !document.hidden) runOnce();
+            if (typeof document === 'undefined') return;
+            if (document.hidden) {
+                if (st.timer) {
+                    clearTimeout(st.timer);
+                    st.timer = null;
+                }
+                if (st.eventTimer) {
+                    clearTimeout(st.eventTimer);
+                    st.eventTimer = null;
+                }
+                if (!st.inFlight && st.hiddenIntervalMs != null && st.hiddenIntervalMs > 0) {
+                    st.timer = setTimeout(runOnce, st.hiddenIntervalMs);
+                }
+            } else {
+                runOnce();
+            }
         };
         const onEvent = (e) => {
             const type = e?.detail?.type;
             if (!type || !refreshOnKey.split('|').includes(type)) return;
+            if (typeof document !== 'undefined' && document.hidden && st.hiddenIntervalMs == null) return;
             const now = Date.now();
             const wait = EVENT_THROTTLE_MS - (now - st.lastEvent);
             if (wait <= 0) {
@@ -122,7 +141,9 @@ export function usePoll(fn, {
 
         document.addEventListener('visibilitychange', onVisible);
         if (refreshOnKey) window.addEventListener('omnisub:event', onEvent);
-        runOnce();
+        if (typeof document === 'undefined' || !document.hidden || st.hiddenIntervalMs != null) {
+            runOnce();
+        }
 
         return () => {
             st.alive = false;
@@ -135,6 +156,26 @@ export function usePoll(fn, {
             if (st.controller) st.controller.abort();
         };
     }, [enabled, refreshOnKey, runOnce, st]);
+
+    // Reschedule or pause the armed timer immediately when intervalMs changes while mounted.
+    const prevIntervalRef = useRef(intervalMs);
+    useEffect(() => {
+        const prev = prevIntervalRef.current;
+        prevIntervalRef.current = intervalMs;
+        if (!enabled || !st.alive || prev === intervalMs) return;
+        if (typeof document !== 'undefined' && document.hidden) return;
+        if (st.timer) {
+            clearTimeout(st.timer);
+            st.timer = null;
+        }
+        if (st.inFlight) return;
+        if (intervalMs != null && intervalMs > 0) {
+            const delay = st.errors > 0
+                ? Math.min(intervalMs * (2 ** st.errors), MAX_BACKOFF_MS)
+                : intervalMs;
+            st.timer = setTimeout(runOnce, delay);
+        }
+    }, [intervalMs, enabled, runOnce, st]);
 
     return { refresh };
 }

@@ -24,15 +24,16 @@ export default function ActivityPage() {
     const tab = TAB_IDS.includes(searchParams.get('tab')) ? searchParams.get('tab') : 'queue';
     const [confirm, setConfirm] = useState(null); // { title, message, confirmLabel, run }
     const [confirming, setConfirming] = useState(false);
+    const [showLog, setShowLog] = useState(false);
 
-    const runner = useRunnerStatus({ intervalMs: 3000, withLog: true });
+    const runner = useRunnerStatus({ intervalMs: 3000, withLog: true, showLog });
     const live = useLiveWork();
     const liveById = useMemo(() => Object.fromEntries(live.rows.map(r => [r.id, r])), [live.rows]);
     const {
         queueData, loading, error, selectedJobLogs, setSelectedJobLogs, checkingLimit, fetchQueue,
         handleAction, handlePauseResume, handleCheckDailyLimit, handleCancelAll, handleClearQueue,
         handleDeleteQueueItem, handleBulkDelete, handleViewLogs, handleSyncTasks, handleSyncDisk,
-    } = useQueueData({ toast, activeJobs });
+    } = useQueueData({ toast, activeJobs, isVisibleTab: tab !== 'autopilot' });
 
     const items = useMemo(() => queueData.items || [], [queueData.items]);
     const queueCount = useMemo(() => items.filter(i => isQueueStatus(i.status)).length, [items]);
@@ -91,7 +92,14 @@ export default function ActivityPage() {
             />
 
             <div className="space-y-5">
-                <AgentRunnerPanel runner={runner} queuePaused={queueData.paused} onTogglePause={handlePauseResume} toast={toast} />
+                <AgentRunnerPanel
+                    runner={runner}
+                    queuePaused={queueData.paused}
+                    onTogglePause={handlePauseResume}
+                    toast={toast}
+                    showLog={showLog}
+                    onToggleLog={() => setShowLog(v => !v)}
+                />
 
                 {(live.jobs.length > 0 || live.finished.length > 0) && (
                     <Card title="Background jobs" subtitle="Library syncs, context and glossary builds, summaries and other work beside the queue.">

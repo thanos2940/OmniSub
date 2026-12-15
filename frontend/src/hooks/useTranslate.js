@@ -205,7 +205,7 @@ export function useEpisodeQueue(projectName, onSettled) {
     // something of this show is queued or running, every few seconds, so the row follows the runner's progress; a
     // runner claiming an episode (agent_task_claimed) or changing state shows at once.
     const { refresh } = usePoll(poll, {
-        intervalMs: active.size ? 4000 : 15000, hiddenIntervalMs: 60000, enabled: !!projectName,
+        intervalMs: active.size ? 4000 : 15000, enabled: !!projectName,
         refreshOn: ['queue_updated', 'job_updated', 'agent_submission', 'agent_runner_submitted', 'agent_task_claimed',
             'agent_runner', 'sync_completed'],
     });

@@ -84,10 +84,12 @@ function GeminiSection({ runner, queuePaused, onTogglePause, role }) {
     );
 }
 
-function RunnerSection({ runner, queuePaused, toast, role }) {
+function RunnerSection({ runner, queuePaused, toast, role, showLog: controlledShowLog, onToggleLog }) {
     const { info, log, refresh } = runner;
     const [busy, setBusy] = useState(false);
-    const [showLog, setShowLog] = useState(false);
+    const [internalShowLog, setInternalShowLog] = useState(false);
+    const showLog = controlledShowLog ?? internalShowLog;
+    const toggleLog = onToggleLog ?? (() => setInternalShowLog(v => !v));
     const logBox = useRef(null);
 
     useEffect(() => {
@@ -257,7 +259,7 @@ function RunnerSection({ runner, queuePaused, toast, role }) {
                 )}
 
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                    <Button size="sm" variant="ghost" icon={ScrollText} onClick={() => setShowLog(v => !v)}>{showLog ? 'Hide log' : `Show log${log.length ? ` (${log.length})` : ''}`}</Button>
+                    <Button size="sm" variant="ghost" icon={ScrollText} onClick={toggleLog}>{showLog ? 'Hide log' : `Show log${log.length ? ` (${log.length})` : ''}`}</Button>
                     {settingsLink}
                 </div>
                 {showLog && (

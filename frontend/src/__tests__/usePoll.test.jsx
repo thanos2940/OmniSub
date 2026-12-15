@@ -4,11 +4,18 @@ import { usePoll } from '../hooks/usePoll';
 
 const fire = (type) => window.dispatchEvent(new CustomEvent('omnisub:event', { detail: { type } }));
 
+const setHidden = (hidden) => {
+    Object.defineProperty(document, 'hidden', { value: hidden, configurable: true });
+    document.dispatchEvent(new Event('visibilitychange'));
+};
+
 describe('usePoll', () => {
     beforeEach(() => {
         vi.useFakeTimers();
+        Object.defineProperty(document, 'hidden', { value: false, configurable: true });
     });
     afterEach(() => {
+        Object.defineProperty(document, 'hidden', { value: false, configurable: true });
         vi.useRealTimers();
     });
 
@@ -75,5 +82,83 @@ describe('usePoll', () => {
         await act(async () => { await vi.advanceTimersByTimeAsync(10000); });
         expect(fn).toHaveBeenCalledTimes(1);
         expect(seen[0]).toBeDefined();
+    });
+
+    it('cancels armed visible timers and produces 0 requests while hidden', async () => {
+        const fn = vi.fn(() => Promise.resolve());
+        renderHook(() => usePoll(fn, { intervalMs: 1000, refreshOn: ['queue_updated'] }));
+        await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+        expect(fn).toHaveBeenCalledTimes(1);
+
+        // Hide the tab while the 1 s timer is armed
+        act(() => { setHidden(true); });
+        await act(async () => { await vi.advanceTimersByTimeAsync(300000); });
+        expect(fn).toHaveBeenCalledTimes(1);
+
+        // Events while hidden also do not fire periodic/background HTTP requests
+        act(() => { fire('queue_updated'); });
+        await act(async () => { await vi.advanceTimersByTimeAsync(5000); });
+        expect(fn).toHaveBeenCalledTimes(1);
+    });
+
+    it('triggers exactly one immediate refresh on visibility resume and resumes normal polling', async () => {
+        const fn = vi.fn(() => Promise.resolve());
+        renderHook(() => usePoll(fn, { intervalMs: 2000 }));
+        await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+        expect(fn).toHaveBeenCalledTimes(1);
+
+        act(() => { setHidden(true); });
+        await act(async () => { await vi.advanceTimersByTimeAsync(60000); });
+        expect(fn).toHaveBeenCalledTimes(1);
+
+        // Returning to visible triggers exactly one immediate refresh
+        await act(async () => {
+            setHidden(false);
+            await vi.advanceTimersByTimeAsync(0);
+        });
+        expect(fn).toHaveBeenCalledTimes(2);
+
+        // Normal 2 s polling resumes
+        await act(async () => { await vi.advanceTimersByTimeAsync(2000); });
+        expect(fn).toHaveBeenCalledTimes(3);
+    });
+
+    it('supports intervalMs: null to keep omnisub:event listeners active without periodic ticks', async () => {
+        const fn = vi.fn(() => Promise.resolve());
+        renderHook(() => usePoll(fn, { intervalMs: null, refreshOn: ['queue_updated'] }));
+        await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+        expect(fn).toHaveBeenCalledTimes(1);
+
+        await act(async () => { await vi.advanceTimersByTimeAsync(120000); });
+        expect(fn).toHaveBeenCalledTimes(1);
+
+        await act(async () => {
+            fire('queue_updated');
+            await vi.advanceTimersByTimeAsync(0);
+        });
+        expect(fn).toHaveBeenCalledTimes(2);
+
+        await act(async () => { await vi.advanceTimersByTimeAsync(120000); });
+        expect(fn).toHaveBeenCalledTimes(2);
+    });
+
+    it('reschedules or cancels timers immediately when intervalMs changes', async () => {
+        const fn = vi.fn(() => Promise.resolve());
+        const { rerender } = renderHook(
+            ({ intervalMs }) => usePoll(fn, { intervalMs }),
+            { initialProps: { intervalMs: 60000 } },
+        );
+        await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+        expect(fn).toHaveBeenCalledTimes(1);
+
+        // Switching from 60s to 5s immediately cancels the 60s timer and arms a 5s timer
+        rerender({ intervalMs: 5000 });
+        await act(async () => { await vi.advanceTimersByTimeAsync(5000); });
+        expect(fn).toHaveBeenCalledTimes(2);
+
+        // Switching to null cancels the armed 5s timer
+        rerender({ intervalMs: null });
+        await act(async () => { await vi.advanceTimersByTimeAsync(30000); });
+        expect(fn).toHaveBeenCalledTimes(2);
     });
 });
