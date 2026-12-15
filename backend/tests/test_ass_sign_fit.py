@@ -170,15 +170,13 @@ class TestMiddleAlignedBidirectionalCollisions:
     def test_middle_aligned_sign_wraps_when_below_neighbor_is_horizontally_disjoint(self):
         """A simultaneous sign below a middle-aligned sign that does not overlap
         horizontally must still allow wrapping."""
-        subs = _make_subs(play_res_x=1920, fontsize=60.0, alignment=4)
-        # Left-anchored at x=100; neighbor is right-anchored at x=1850 with short text
-        # so their horizontal spans never intersect.
-        long_text = (
-            "Αυτή Είναι Μια Πολύ Μεγάλη Μεταφρασμένη Επιγραφή Που Δεν Χωράει Σε Μία Γραμμή "
-            "Και Πρέπει Να Τυλιχτεί Κανονικά"
-        )
-        main_prefix = r"{\pos(100,500)\an4\fs60}"
-        disjoint_prefix = r"{\pos(1850,590)\an6\fs60}"
+        subs = _make_subs(play_res_x=1920, fontsize=60.0, alignment=5)
+        # Center-anchored at x=1400 -> room = 2 * (1920 * 0.96 - 1400) = 886.4px,
+        # so any wrapped line stays strictly within [956.8, 1843.2] regardless of font.
+        # Neighbor is left-anchored at x=100 with short text, staying well left of x=956.8.
+        long_text = "Μεγάλη Μεταφρασμένη Επιγραφή Που Τυλίγεται Σε Δύο Γραμμές"
+        main_prefix = r"{\pos(1400,500)\an5\fs60}"
+        disjoint_prefix = r"{\pos(100,590)\an4\fs60}"
 
         ev_main = pysubs2.SSAEvent(start=0, end=3000, style="Sign", text=main_prefix + long_text)
         ev_disjoint = pysubs2.SSAEvent(start=0, end=3000, style="Sign", text=disjoint_prefix + "ΟΚ")
