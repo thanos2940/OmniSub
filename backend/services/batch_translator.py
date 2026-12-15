@@ -38,9 +38,10 @@ logger = logging.getLogger(__name__)
 class _ItemPlan:
     """Per-episode reassembly state."""
     __slots__ = ("item", "rows", "target_code", "is_primary", "n_scenes",
-                 "scenes_applied", "bible_fp", "model")
+                 "scenes_applied", "bible_fp", "model", "tm", "tm_enabled")
 
-    def __init__(self, item, rows, target_code, is_primary, n_scenes, bible_fp="", model=""):
+    def __init__(self, item, rows, target_code, is_primary, n_scenes, bible_fp="", model="",
+                 tm=None, tm_enabled=True):
         self.item = item
         self.rows = rows
         self.target_code = target_code
@@ -49,6 +50,16 @@ class _ItemPlan:
         self.scenes_applied = 0
         self.bible_fp = bible_fp
         self.model = model
+        self.tm = tm
+        self.tm_enabled = tm_enabled
+
+
+def _has_translation(row: Dict, target_code: str, is_primary: bool) -> bool:
+    """Return True if the row already has a non-empty translation for target_code."""
+    tgt = (row.get("translations") or {}).get(target_code)
+    if not str(tgt or "").strip() and is_primary:
+        tgt = row.get("translated")
+    return bool(str(tgt or "").strip())
 
 
 class BatchTranslator:
@@ -101,25 +112,110 @@ class BatchTranslator:
                 r["translated"] = r.get("original", "")
                 r.setdefault("translations", {})[target_code] = r.get("original", "")
 
+        # TranslationMemory exact-match pre-filling (parity with live lane).
+        tm_enabled = bool(config.get("tm_enabled", True)) and not bool(options.get("disable_tm", False))
+        tm = None
+        if tm_enabled:
+            try:
+                from utils.translation_memory import TranslationMemory
+                tm = TranslationMemory(project, lang_code=target_code)
+                tm_threshold = float(config.get("tm_exact_match_threshold", 0.95))
+                max_words = config.get("tm_exact_reuse_max_words", None)
+                require_same_speaker = bool(config.get("tm_exact_reuse_require_same_speaker", False))
+                speakers = [r.get("character", "") for r in rows] if require_same_speaker else None
+                exact_matches = tm.get_exact_matches(
+                    [r.get("original", "") for r in rows],
+                    threshold=tm_threshold,
+                    max_words=max_words,
+                    require_same_speaker=require_same_speaker,
+                    speakers=speakers,
+                )
+                tm_exact_count = 0
+                for idx, match_info in exact_matches.items():
+                    if not (0 <= idx < len(rows)):
+                        continue
+                    row = rows[idx]
+                    if row.get("_ass", {}).get("translatable") is False:
+                        continue
+                    if _has_translation(row, target_code, is_primary):
+                        continue
+                    trans_text = match_info.get("target") if isinstance(match_info, dict) else match_info
+                    if not trans_text:
+                        continue
+                    row.setdefault("translations", {})[target_code] = trans_text
+                    if is_primary:
+                        row["translated"] = trans_text
+                    row["from_tm"] = True
+                    tm_exact_count += 1
+                if tm_exact_count > 0:
+                    logger.info(
+                        f"Batch: {project}/{episode}: pre-filled {tm_exact_count} exact match(es) "
+                        "from Translation Memory."
+                    )
+            except Exception as e:
+                logger.warning(f"Batch: TM exact match check failed for {project}/{episode}: {e}")
+
         # Scene chunking with the model-aware budget (same as the live worker).
         configured_max = config.get("max_lines_per_scene", 200)
         max_lines = max(10, min(configured_max, get_recommended_chunk_size(model)))
         scenes = build_scene_ast(rows, gap_threshold_ms=3000, max_lines_per_scene=max_lines)
 
-        plan = _ItemPlan(item, rows, target_code, is_primary, len(scenes), bible.fingerprint, model=model)
+        from utils.translation_memory import filter_glossary_for_chunk, build_priority_glossary_block
+        tm_sim_threshold = float(config.get("tm_similarity_threshold", 0.80))
+        tm_exact_threshold = float(config.get("tm_exact_match_threshold", 0.95))
+
         reqs: List[TranslationRequest] = []
         for scene in scenes:
             lines = scene.get("lines", [])
-            indices = list(range(scene["start_index"], scene["start_index"] + len(lines)))
-            source_texts = [l.get("original", "") for l in lines]
-            from utils.translation_memory import filter_glossary_for_chunk, build_priority_glossary_block
+            start_idx = scene["start_index"]
+            source_texts: List[str] = []
+            indices: List[int] = []
+            for j, line in enumerate(lines):
+                global_idx = start_idx + j
+                row = rows[global_idx] if 0 <= global_idx < len(rows) else line
+                orig = row.get("original") or ""
+                if not orig.strip():
+                    continue
+                if row.get("_ass", {}).get("translatable") is False:
+                    continue
+                if _has_translation(row, target_code, is_primary):
+                    continue
+                source_texts.append(orig)
+                indices.append(global_idx)
+
+            if not source_texts:
+                continue
+
+            few_shot_block = ""
+            if tm is not None:
+                try:
+                    few_shot_block = tm.build_few_shot_block(
+                        source_texts,
+                        target_language=target_name,
+                        max_examples=5,
+                        similarity_threshold=tm_sim_threshold,
+                        exact_threshold=tm_exact_threshold,
+                        reused_indices=set(),
+                    )
+                except Exception as e:
+                    logger.warning(f"Batch: TM few-shot lookup failed for {project}/{episode}: {e}")
+
             priority_block = ""
             filtered = filter_glossary_for_chunk(bible.glossary, source_texts)
             if filtered.get("terms"):
                 priority_block = build_priority_glossary_block(filtered)
             reqs.append(assemble_scene_request(
-                bible, source_texts, indices, priority_block=priority_block,
+                bible,
+                source_texts,
+                indices,
+                few_shot_block=few_shot_block,
+                priority_block=priority_block,
             ))
+
+        plan = _ItemPlan(
+            item, rows, target_code, is_primary, len(reqs), bible.fingerprint,
+            model=model, tm=tm, tm_enabled=tm_enabled,
+        )
         return plan, reqs
 
     @staticmethod
@@ -238,6 +334,47 @@ class BatchTranslator:
         meta["bible_fp"] = plan.bible_fp  # D4: which bible this run used
         storage.save_episode(project, episode, plan.rows, meta)
 
+        # Write clean recurring/short completed lines back to Translation Memory.
+        if plan.tm_enabled:
+            try:
+                tm = plan.tm
+                if tm is None:
+                    from utils.translation_memory import TranslationMemory
+                    tm = TranslationMemory(project, lang_code=plan.target_code)
+                frequencies = storage.get_project_line_frequencies(project) or {}
+                duplicate_lines = {line for line, count in frequencies.items() if count >= 2}
+
+                filtered_sources: List[str] = []
+                filtered_targets: List[str] = []
+                for row in plan.rows:
+                    if row.get("_ass", {}).get("translatable") is False:
+                        continue
+                    if row.get("needs_review"):
+                        continue
+                    src = row.get("original") or ""
+                    tgt = (row.get("translations") or {}).get(plan.target_code)
+                    if not str(tgt or "").strip() and plan.is_primary:
+                        tgt = row.get("translated") or ""
+                    src_clean = str(src).strip()
+                    tgt_clean = str(tgt or "").strip()
+                    if not src_clean or not tgt_clean:
+                        continue
+
+                    normalized_src = src_clean.lower()
+                    word_count = len(src_clean.split())
+                    if normalized_src in duplicate_lines or word_count <= 3:
+                        filtered_sources.append(src)
+                        filtered_targets.append(str(tgt))
+
+                if filtered_sources:
+                    added = tm.add_translations(filtered_sources, filtered_targets, episode)
+                    logger.info(
+                        f"Batch: {project}/{episode}: stored {added} common/duplicate line(s) "
+                        f"in Translation Memory (filtered from {len(plan.rows)} total lines)."
+                    )
+            except Exception as e:
+                logger.warning(f"Batch: TM writeback failed for {project}/{episode} (non-critical): {e}")
+
         media_path = meta.get("arr_media_path")
         if media_path:
             try:
@@ -337,14 +474,39 @@ class BatchTranslator:
         plans: Dict[str, _ItemPlan] = {}
         ordered: List = []  # (item_id, TranslationRequest)
         src = []
+        local_applied = 0
         for it in items:
             try:
                 plan, reqs = await asyncio.to_thread(self._plan_item, it, config)
             except Exception as e:
                 logger.warning(f"Batch: planning failed for {it['id']}: {e}")
                 plan, reqs = None, []
-            if not plan or not reqs:
+            if not plan:
                 await asyncio.to_thread(self.queue.repend, it["id"])
+                continue
+            if not reqs:
+                # 100% TM-hit (or already-translated) episode: finalize and complete locally
+                # without calling Gemini or re-pending into a loop.
+                try:
+                    stats = await asyncio.to_thread(self._finalize_item, plan)
+                    if not stats["ok"]:
+                        logger.info(
+                            f"Batch: item {it['id']} had {stats['gap_count']} gap line(s) (>20%); re-pending."
+                        )
+                        await asyncio.to_thread(self.queue.repend, it["id"])
+                        continue
+                    review_count = await run_in_export_executor(self._write_target, plan, stats)
+                    await asyncio.to_thread(
+                        self.queue.update_status,
+                        it["id"],
+                        status="completed",
+                        completed_at=datetime.now(timezone.utc).isoformat(),
+                        review_count=review_count,
+                    )
+                    local_applied += 1
+                except Exception as e:
+                    logger.warning(f"Batch: local completion failed for {it['id']}: {e}")
+                    await asyncio.to_thread(self.queue.repend, it["id"])
                 continue
             plans[it["id"]] = plan
             # Each request rides on its own project-resolved model (honoring per-project
@@ -355,7 +517,7 @@ class BatchTranslator:
                 src.append(self._to_inline_request(req, plan.model or default_model))
 
         if not src:
-            return 0
+            return local_applied
 
         # Top-level batch default; each InlinedRequest carries its own model anyway.
         submit_model = next((p.model for p in plans.values() if p.model), default_model)
@@ -375,7 +537,7 @@ class BatchTranslator:
             else:
                 logger.error(f"Batch submit failed ({e}); re-pending {len(plans)} item(s).")
             await asyncio.to_thread(self._repend_items, list(plans))
-            return 0
+            return local_applied
 
         # Poll (bounded). On terminal failure, re-pend everything.
         poll = max(30, config.get("batch_poll_seconds", 120))
@@ -392,10 +554,10 @@ class BatchTranslator:
             if any(s in state for s in ("FAILED", "CANCELLED", "EXPIRED", "ERROR")):
                 logger.error(f"Batch {name} state {state}; re-pending.")
                 await asyncio.to_thread(self._repend_items, list(plans))
-                return 0
+                return local_applied
         else:
             await asyncio.to_thread(self._repend_items, list(plans))
-            return 0
+            return local_applied
 
         # Extract inline responses (ordered, index-aligned to `ordered`).
         dest = getattr(job, "dest", None)
@@ -410,7 +572,7 @@ class BatchTranslator:
                 "re-pending all (cannot safely correlate by order)."
             )
             await asyncio.to_thread(self._repend_items, list(plans))
-            return 0
+            return local_applied
 
         await asyncio.to_thread(self._apply_inlined_responses, ordered, inlined, plans, submit_model)
 
@@ -437,8 +599,8 @@ class BatchTranslator:
             )
             applied += 1
 
-        logger.info(f"Batch: applied {applied}/{len(plans)} item(s).")
-        return applied
+        logger.info(f"Batch: applied {local_applied + applied}/{local_applied + len(plans)} item(s).")
+        return local_applied + applied
 
 
 batch_translator = BatchTranslator()
