@@ -237,3 +237,243 @@ class TestPerModelAndProxyRateLimiter:
 
         assert len(errors) == 0
         assert len(pml._limiters) == 6  # default + 5 models
+
+
+class TestLockDecouplingAndNonBlockingDualLock:
+    """Regression tests for AB-BA deadlock elimination and non-blocking DualLock.__aenter__."""
+
+    @pytest.mark.asyncio
+    async def test_duallock_aenter_does_not_block_event_loop_under_thread_contention(self):
+        lock = DualLock()
+        thread_acquired = threading.Event()
+        release_thread = threading.Event()
+        waiter_entered = asyncio.Event()
+
+        def holder():
+            with lock:
+                thread_acquired.set()
+                release_thread.wait(timeout=5.0)
+
+        t = threading.Thread(target=holder)
+        t.start()
+        assert thread_acquired.wait(timeout=2.0)
+
+        ticks_while_contended = 0
+
+        async def waiter():
+            async with lock:
+                waiter_entered.set()
+
+        async def heartbeat():
+            nonlocal ticks_while_contended
+            for _ in range(10):
+                await asyncio.sleep(0.005)
+                ticks_while_contended += 1
+                if ticks_while_contended >= 5:
+                    release_thread.set()
+
+        try:
+            await asyncio.wait_for(asyncio.gather(waiter(), heartbeat()), timeout=5.0)
+        finally:
+            release_thread.set()
+            t.join(timeout=2.0)
+
+        assert not t.is_alive()
+        assert waiter_entered.is_set()
+        assert ticks_while_contended >= 5
+
+    @pytest.mark.asyncio
+    async def test_duallock_aenter_cancellation_does_not_leak_lock(self):
+        lock = DualLock()
+        thread_acquired = threading.Event()
+        release_thread = threading.Event()
+
+        def holder():
+            with lock:
+                thread_acquired.set()
+                release_thread.wait(timeout=5.0)
+
+        t = threading.Thread(target=holder)
+        t.start()
+        assert thread_acquired.wait(timeout=2.0)
+
+        async def waiter():
+            async with lock:
+                pass
+
+        task = asyncio.create_task(waiter())
+        await asyncio.sleep(0.02)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        release_thread.set()
+        t.join(timeout=2.0)
+        assert not t.is_alive()
+
+        # Verify lock is completely free from both another thread and the event loop
+        acquired_from_other_thread = []
+
+        def probe():
+            got = lock.acquire(blocking=False)
+            acquired_from_other_thread.append(got)
+            if got:
+                lock.release()
+
+        probe_thread = threading.Thread(target=probe)
+        probe_thread.start()
+        probe_thread.join(timeout=2.0)
+        assert acquired_from_other_thread == [True]
+
+        async with lock:
+            assert True
+
+    def test_concurrent_acquire_sync_and_get_all_stats_no_deadlock(self, tmp_path, monkeypatch):
+        """Concurrent acquire_sync() mutations + save_state() and get_all_stats() polling must never deadlock."""
+        state_file = tmp_path / "rate_limiter_stress.json"
+        monkeypatch.setattr(PerModelRateLimiter, "STATE_FILE", state_file)
+
+        pml = PerModelRateLimiter()
+        pml._SAVE_MIN_INTERVAL = 0.0  # force save_state() on every on_change()
+        limiter = pml.get_limiter("stress-model")
+        limiter.requests_per_minute = 100000
+        limiter._tokens = 100000.0
+        limiter.daily_limit = 50000
+
+        num_mutators = 6
+        calls_per_mutator = 40
+        num_pollers = 4
+        stop_pollers = threading.Event()
+        errors = []
+        poll_counts = [0] * num_pollers
+
+        def mutator():
+            try:
+                for _ in range(calls_per_mutator):
+                    limiter.acquire_sync()
+            except Exception as e:
+                errors.append(e)
+
+        def poller(idx):
+            try:
+                while not stop_pollers.is_set():
+                    stats = pml.get_all_stats()
+                    assert "stress-model" in stats
+                    poll_counts[idx] += 1
+            except Exception as e:
+                errors.append(e)
+
+        mutator_threads = [threading.Thread(target=mutator) for _ in range(num_mutators)]
+        poller_threads = [threading.Thread(target=poller, args=(i,)) for i in range(num_pollers)]
+
+        for t in poller_threads:
+            t.start()
+        for t in mutator_threads:
+            t.start()
+
+        for t in mutator_threads:
+            t.join(timeout=10.0)
+        stop_pollers.set()
+        for t in poller_threads:
+            t.join(timeout=5.0)
+
+        assert all(not t.is_alive() for t in mutator_threads), "Mutator thread deadlocked"
+        assert all(not t.is_alive() for t in poller_threads), "Poller thread deadlocked"
+        assert errors == []
+        assert limiter._daily_count == num_mutators * calls_per_mutator
+        assert sum(poll_counts) > 0
+
+    @pytest.mark.asyncio
+    async def test_on_change_runs_outside_rate_limiter_lock_and_once_per_acquire(self):
+        lock_free_observations = []
+        call_count = 0
+
+        limiter = RateLimiter(requests_per_minute=100000, daily_limit=50000)
+
+        def on_change():
+            nonlocal call_count
+            call_count += 1
+            result = []
+
+            def check_lock():
+                got = limiter._lock.acquire(blocking=False)
+                result.append(got)
+                if got:
+                    limiter._lock.release()
+
+            probe = threading.Thread(target=check_lock)
+            probe.start()
+            probe.join(timeout=2.0)
+            lock_free_observations.append(result == [True])
+
+        limiter.on_change = on_change
+
+        # 1. acquire() with simultaneous daily reset + token debit should fire on_change once
+        limiter._daily_reset = time.time() - 10
+        await limiter.acquire()
+        assert call_count == 1
+
+        # 2. acquire_sync() with simultaneous daily reset + token debit should fire on_change once
+        limiter._daily_reset = time.time() - 10
+        limiter.acquire_sync()
+        assert call_count == 2
+
+        # 3. report_rate_limit
+        limiter.report_rate_limit(retry_after=0.0)
+        assert call_count == 3
+
+        # 4. trigger_daily_limit
+        limiter.trigger_daily_limit()
+        assert call_count == 4
+
+        # 5. defer_probe
+        limiter.defer_probe()
+        assert call_count == 5
+
+        # 6. clear_daily_exhausted_latch
+        limiter.clear_daily_exhausted_latch()
+        assert call_count == 6
+
+        # 7. clear_daily_limit
+        limiter.clear_daily_limit()
+        assert call_count == 7
+
+        # 8. maybe_reset_daily (when reset due)
+        limiter._daily_reset = time.time() - 10
+        limiter.maybe_reset_daily()
+        assert call_count == 8
+
+        assert len(lock_free_observations) == 8
+        assert all(lock_free_observations), "on_change() was invoked while RateLimiter._lock was still held"
+
+    def test_get_limiter_persists_outside_per_model_lock(self, tmp_path, monkeypatch):
+        state_file = tmp_path / "rate_limiter_get_limiter.json"
+        monkeypatch.setattr(PerModelRateLimiter, "STATE_FILE", state_file)
+
+        pml = PerModelRateLimiter()
+        pml._SAVE_MIN_INTERVAL = 0.0
+        lock_free_during_write = []
+
+        orig_write = pml._write_state_to_disk
+
+        def spy_write(payload: str):
+            result = []
+
+            def check_lock():
+                got = pml._lock.acquire(blocking=False)
+                result.append(got)
+                if got:
+                    pml._lock.release()
+
+            probe = threading.Thread(target=check_lock)
+            probe.start()
+            probe.join(timeout=2.0)
+            lock_free_during_write.append(result == [True])
+            orig_write(payload)
+
+        monkeypatch.setattr(pml, "_write_state_to_disk", spy_write)
+
+        limiter = pml.get_limiter("brand-new-model-for-lock-test")
+        assert limiter.model_name == "brand-new-model-for-lock-test"
+        assert lock_free_during_write == [True], "_write_state_to_disk ran while PerModelRateLimiter._lock was held"
+
