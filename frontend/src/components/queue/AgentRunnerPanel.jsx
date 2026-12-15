@@ -115,7 +115,7 @@ function RunnerSection({ runner, queuePaused, toast, role }) {
     );
 
     if (!info) {
-        return <Card title="Agent CLI runner"><div className="flex items-center gap-2 text-sm text-gray-500"><Loader2 size={16} className="animate-spin" /> Loading...</div></Card>;
+        return <Card title="Agent CLI runner"><div className="flex items-center gap-2 text-sm text-muted"><Loader2 size={16} className="animate-spin" aria-hidden="true" /> Loading...</div></Card>;
     }
 
     // ---- agent engine: the runner
@@ -228,7 +228,7 @@ function RunnerSection({ runner, queuePaused, toast, role }) {
                                     {total > 0 && (
                                         <div className="mt-1.5 flex items-center gap-2" title={`${done} of ${total} lines`}>
                                             <ProgressBar value={done} max={total} />
-                                            <span className="w-10 shrink-0 text-right text-xs tabular-nums text-gray-500">{Math.round((done / total) * 100)}%</span>
+                                            <span className="w-10 shrink-0 text-right text-xs tabular-nums text-muted">{Math.round((done / total) * 100)}%</span>
                                         </div>
                                     )}
                                 </li>
@@ -267,7 +267,7 @@ function RunnerSection({ runner, queuePaused, toast, role }) {
                             <div ref={logBox} className="max-h-60 select-text space-y-0.5 overflow-y-auto rounded-lg bg-gray-950 p-3 font-mono text-xs leading-relaxed" role="log">
                                 {log.map(e => (
                                     <div key={e.seq} className={`break-words ${LOG_STYLE[e.level] || LOG_STYLE.info}`}>
-                                        <span className="text-gray-500">{e.t}</span> {e.text}
+                                        <span className="text-gray-400">{e.t}</span> {e.text}
                                     </div>
                                 ))}
                             </div>

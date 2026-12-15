@@ -189,7 +189,7 @@ export default function CommandPalette() {
                     >
                         {/* Search Input Bar */}
                         <div className="flex items-center px-4 py-3.5 border-b border-gray-100 dark:border-gray-750 gap-3">
-                            <Search className="w-5 h-5 text-gray-400 dark:text-gray-500 flex-shrink-0" />
+                            <Search className="w-5 h-5 text-icon-muted flex-shrink-0" aria-hidden="true" />
                             <input
                                 ref={inputRef}
                                 type="text"
@@ -197,13 +197,16 @@ export default function CommandPalette() {
                                 onChange={(e) => setQuery(e.target.value)}
                                 onKeyDown={handleInputKeyDown}
                                 placeholder="Search titles, pages and actions..."
-                                className="w-full text-base bg-transparent border-none outline-none text-gray-900 dark:text-white placeholder-gray-400 dark:placeholder-gray-500"
+                                aria-label="Search titles, pages and actions"
+                                className="w-full text-base bg-transparent border-none outline-none text-gray-900 dark:text-white placeholder-muted"
                             />
                             <button
+                                type="button"
+                                aria-label="Close command palette"
                                 onClick={() => setIsOpen(false)}
-                                className="p-1 text-gray-400 hover:text-gray-600 dark:hover:text-gray-200 rounded-lg"
+                                className="p-1 text-icon-muted hover:text-gray-900 dark:hover:text-white rounded-lg"
                             >
-                                <X size={18} />
+                                <X size={18} aria-hidden="true" />
                             </button>
                         </div>
 
@@ -215,7 +218,7 @@ export default function CommandPalette() {
                                 </div>
                             )}
                             {filteredItems.length === 0 ? (
-                                <div className="text-center py-8 text-gray-400 text-sm">
+                                <div className="text-center py-8 text-muted text-sm">
                                     No results found for &ldquo;{query}&rdquo;
                                 </div>
                             ) : (
@@ -237,16 +240,16 @@ export default function CommandPalette() {
                                                 <div className={`p-1.5 rounded-lg ${
                                                     isSelected
                                                         ? 'bg-white/20 text-white'
-                                                        : 'bg-gray-100 dark:bg-gray-750 text-gray-500 dark:text-gray-400'
+                                                        : 'bg-gray-100 dark:bg-gray-750 text-icon-muted dark:text-gray-200'
                                                 }`}>
-                                                    <Icon size={16} />
+                                                    <Icon size={16} aria-hidden="true" />
                                                 </div>
                                                 <div className="min-w-0">
                                                     <div className="font-semibold text-sm truncate">
                                                         {item.title}
                                                     </div>
                                                     {item.subtitle && (
-                                                        <div className={`text-xs truncate ${isSelected ? 'text-indigo-100' : 'text-gray-400 dark:text-gray-500'}`}>
+                                                        <div className={`text-xs truncate ${isSelected ? 'text-indigo-100' : 'text-muted'}`}>
                                                             {item.subtitle}
                                                         </div>
                                                     )}
@@ -256,13 +259,13 @@ export default function CommandPalette() {
                                             <div className="flex items-center gap-2 flex-shrink-0">
                                                 <span className={`text-[10px] font-bold uppercase tracking-wider px-2 py-0.5 rounded-md ${
                                                     isSelected
-                                                        ? 'bg-white/20 text-white'
-                                                        : 'bg-gray-100 dark:bg-gray-750 text-gray-500 dark:text-gray-400'
+                                                        ? 'bg-badge-selected text-white'
+                                                        : 'bg-gray-100 dark:bg-gray-750 text-gray-700 dark:text-gray-200'
                                                 }`}>
                                                     {item.category}
                                                 </span>
                                                 {isSelected && (
-                                                    <CornerDownLeft size={14} className="text-white opacity-80" />
+                                                    <CornerDownLeft size={14} className="text-white" aria-hidden="true" />
                                                 )}
                                             </div>
                                         </div>
@@ -272,13 +275,13 @@ export default function CommandPalette() {
                         </div>
 
                         {/* Footer Hints */}
-                        <div className="px-4 py-2 bg-gray-50 dark:bg-gray-800/80 border-t border-gray-100 dark:border-gray-750 flex items-center justify-between text-[11px] text-gray-400">
+                        <div className="px-4 py-2 bg-gray-50 dark:bg-gray-800/80 border-t border-gray-100 dark:border-gray-750 flex items-center justify-between text-[11px] text-muted">
                             <div className="flex items-center gap-3">
-                                <span><kbd className="font-mono bg-white dark:bg-gray-700 px-1.5 py-0.5 rounded border border-gray-200 dark:border-gray-600">↑↓</kbd> to navigate</span>
-                                <span><kbd className="font-mono bg-white dark:bg-gray-700 px-1.5 py-0.5 rounded border border-gray-200 dark:border-gray-600">↵</kbd> to select</span>
-                                <span><kbd className="font-mono bg-white dark:bg-gray-700 px-1.5 py-0.5 rounded border border-gray-200 dark:border-gray-600">esc</kbd> to close</span>
+                                <span><kbd className="font-mono bg-white dark:bg-gray-750 text-gray-700 dark:text-gray-200 px-1.5 py-0.5 rounded border border-gray-300 dark:border-gray-600">↑↓</kbd> to navigate</span>
+                                <span><kbd className="font-mono bg-white dark:bg-gray-750 text-gray-700 dark:text-gray-200 px-1.5 py-0.5 rounded border border-gray-300 dark:border-gray-600">↵</kbd> to select</span>
+                                <span><kbd className="font-mono bg-white dark:bg-gray-750 text-gray-700 dark:text-gray-200 px-1.5 py-0.5 rounded border border-gray-300 dark:border-gray-600">esc</kbd> to close</span>
                             </div>
-                            <span className="font-medium text-indigo-500 dark:text-indigo-400">Omnisub</span>
+                            <span className="font-semibold text-indigo-700 dark:text-indigo-300">Omnisub</span>
                         </div>
                     </motion.div>
                 </div>

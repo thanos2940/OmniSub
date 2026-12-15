@@ -149,7 +149,7 @@ export default function LogsPanel() {
                     </Field>
                     <Field label="Filter" htmlFor="log-filter" className="sm:col-span-2">
                         <div className="relative">
-                            <Search size={14} className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-gray-400" />
+                            <Search size={14} className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-icon-muted" aria-hidden="true" />
                             <input id="log-filter" type="search" className={`${INPUT} pl-8`} placeholder="Show only lines containing..." value={filter} onChange={e => setFilter(e.target.value)} />
                         </div>
                     </Field>
@@ -174,7 +174,7 @@ export default function LogsPanel() {
                         aria-label="Log lines"
                     >
                         {shown.length === 0 ? (
-                            <span className="text-gray-500">{data ? 'No line matches the filter.' : 'Loading...'}</span>
+                            <span className="text-muted">{data ? 'No line matches the filter.' : 'Loading...'}</span>
                         ) : shown.map((line, i) => (
                             <div key={i} className={`${wrap ? 'whitespace-pre-wrap break-words' : 'whitespace-pre'} ${lineClass(line)}`}>{line}</div>
                         ))}

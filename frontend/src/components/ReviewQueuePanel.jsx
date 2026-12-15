@@ -240,8 +240,8 @@ const ReviewQueuePanel = ({ projectName }) => {
                             <ShieldAlert size={16} className="text-rose-500" /> Lines to review
                             <span className="rounded-full bg-gray-100 px-2 py-0.5 text-xs font-medium tabular-nums text-gray-600 dark:bg-gray-800 dark:text-gray-300">{displayedQueue.length}</span>
                         </h2>
-                        <p className="mt-0.5 hidden text-xs text-gray-500 dark:text-gray-400 sm:block">
-                            Keyboard shortcuts: <kbd className="px-1.5 py-0.5 rounded bg-gray-100 border text-gray-600 font-mono text-[9px]">j</kbd> next, <kbd className="px-1.5 py-0.5 rounded bg-gray-100 border text-gray-600 font-mono text-[9px]">k</kbd> prev, <kbd className="px-1.5 py-0.5 rounded bg-gray-100 border text-gray-600 font-mono text-[9px]">ctrl+enter</kbd> resolve, <kbd className="px-1.5 py-0.5 rounded bg-gray-100 border text-gray-600 font-mono text-[9px]">b</kbd> blacklist
+                        <p className="mt-0.5 hidden text-xs text-muted sm:block">
+                            Keyboard shortcuts: <kbd className="px-1.5 py-0.5 rounded bg-gray-100 dark:bg-gray-800 border border-gray-200 dark:border-gray-700 text-gray-700 dark:text-gray-200 font-mono text-[9px]">j</kbd> next, <kbd className="px-1.5 py-0.5 rounded bg-gray-100 dark:bg-gray-800 border border-gray-200 dark:border-gray-700 text-gray-700 dark:text-gray-200 font-mono text-[9px]">k</kbd> prev, <kbd className="px-1.5 py-0.5 rounded bg-gray-100 dark:bg-gray-800 border border-gray-200 dark:border-gray-700 text-gray-700 dark:text-gray-200 font-mono text-[9px]">ctrl+enter</kbd> resolve, <kbd className="px-1.5 py-0.5 rounded bg-gray-100 dark:bg-gray-800 border border-gray-200 dark:border-gray-700 text-gray-700 dark:text-gray-200 font-mono text-[9px]">b</kbd> blacklist
                         </p>
                     </div>
                     <div className="flex items-center gap-2">
@@ -255,11 +255,13 @@ const ReviewQueuePanel = ({ projectName }) => {
                             </button>
                         )}
                         <button
+                            type="button"
                             onClick={loadQueue}
-                            className="p-1.5 text-gray-400 hover:text-indigo-600 hover:bg-indigo-50 dark:hover:bg-indigo-900/20 rounded-lg transition-colors"
+                            aria-label="Refresh Queue"
+                            className="p-1.5 text-icon-muted hover:text-indigo-600 hover:bg-indigo-50 dark:hover:text-indigo-300 dark:hover:bg-indigo-900/20 rounded-lg transition-colors"
                             title="Refresh Queue"
                         >
-                            <RefreshCw size={16} />
+                            <RefreshCw size={16} aria-hidden="true" />
                         </button>
                     </div>
                 </div>
@@ -298,7 +300,7 @@ const ReviewQueuePanel = ({ projectName }) => {
                                 <CheckCircle size={32} className="text-emerald-500" />
                             </div>
                             <h4 className="text-lg font-medium text-gray-900 dark:text-white mb-1">You’re all caught up!</h4>
-                            <p className="text-gray-500 text-sm">
+                            <p className="text-muted text-sm">
                                 {activeEpisodeFilter ? `No items in episode "${activeEpisodeFilter}" need manual review.` : 'No items currently need manual review.'}
                             </p>
                         </div>
@@ -327,7 +329,7 @@ const ReviewQueuePanel = ({ projectName }) => {
                                                 <span className="text-xs font-semibold px-2 py-0.5 rounded bg-gray-100 dark:bg-gray-700 text-gray-600 dark:text-gray-300">
                                                     {item.episode}
                                                 </span>
-                                                <span className="text-xs font-mono text-gray-400">Idx: {item.index + 1}</span>
+                                                <span className="text-xs font-mono text-muted">Idx: {item.index + 1}</span>
                                             </div>
                                             {!isActive && (
                                                 <button
@@ -336,7 +338,7 @@ const ReviewQueuePanel = ({ projectName }) => {
                                                         handleResolve(item.project_name, item.episode, item.index);
                                                     }}
                                                     disabled={resolvingId === `${item.project_name || effectiveProject}-${item.episode}-${item.index}`}
-                                                    className="flex items-center gap-1 text-xs font-medium text-emerald-600 hover:text-emerald-700 bg-emerald-50 hover:bg-emerald-100 dark:bg-emerald-900/20 dark:hover:bg-emerald-900/40 px-2 py-1 rounded transition-colors disabled:opacity-50"
+                                                    className="flex items-center gap-1 text-xs font-medium text-status-pass hover:text-emerald-800 dark:hover:text-emerald-200 bg-emerald-50 hover:bg-emerald-100 dark:bg-emerald-900/20 dark:hover:bg-emerald-900/40 px-2 py-1 rounded transition-colors disabled:opacity-50"
                                                 >
                                                     <Check size={12} /> Resolve
                                                 </button>
@@ -364,11 +366,11 @@ const ReviewQueuePanel = ({ projectName }) => {
                                         ) : (
                                             <div className="grid grid-cols-2 gap-4">
                                                 <div className="text-xs text-gray-600 dark:text-gray-400 line-clamp-2">
-                                                    <span className="font-bold text-[9px] text-gray-400 block uppercase mb-0.5">Source</span>
+                                                    <span className="font-bold text-[9px] text-muted block uppercase mb-0.5">Source</span>
                                                     {item.original}
                                                 </div>
                                                 <div className="text-xs font-medium text-gray-900 dark:text-white line-clamp-2">
-                                                    <span className="font-bold text-[9px] text-indigo-400 block uppercase mb-0.5">Translation</span>
+                                                    <span className="font-bold text-[9px] text-indigo-700 dark:text-indigo-300 block uppercase mb-0.5">Translation</span>
                                                     {item.translated}
                                                 </div>
                                             </div>
@@ -395,7 +397,7 @@ const ReviewQueuePanel = ({ projectName }) => {
                     </div>
 
                     {suggestions.length === 0 ? (
-                        <div className="py-6 text-center text-xs text-gray-400">
+                        <div className="py-6 text-center text-xs text-muted">
                             Nothing yet. Terms show up here as more episodes are translated.
                         </div>
                     ) : (
@@ -404,7 +406,7 @@ const ReviewQueuePanel = ({ projectName }) => {
                                 <div key={`${sug.term}-${i}`} className="py-3 flex items-center justify-between gap-3 group">
                                     <div className="flex flex-col gap-1 min-w-0">
                                         <span className="text-xs font-bold text-gray-900 dark:text-white truncate">{sug.term}</span>
-                                        <div className="flex items-center gap-2 text-[10px] text-gray-400">
+                                        <div className="flex items-center gap-2 text-[10px] text-muted">
                                             <span className="truncate text-indigo-600 dark:text-indigo-400 font-medium">{sug.suggested_translation}</span>
                                             <span>•</span>
                                             <span>{sug.occurrences}x</span>

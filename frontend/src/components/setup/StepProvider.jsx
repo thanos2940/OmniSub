@@ -174,9 +174,9 @@ const StepProvider = ({ onNext, onBack, onSkip }) => {
 
             {saveError && <Notice tone="danger">{saveError}</Notice>}
             <div className="flex items-center justify-between pt-1">
-                <button type="button" onClick={onBack} disabled={!onBack} className="text-sm text-gray-400 hover:text-gray-600 disabled:opacity-0 dark:hover:text-gray-300">Back</button>
+                <button type="button" onClick={onBack} disabled={!onBack} className="text-sm text-muted hover:text-gray-600 disabled:opacity-0 dark:hover:text-gray-300">Back</button>
                 <div className="flex items-center gap-3">
-                    <button type="button" onClick={onSkip} className="text-sm text-gray-400 hover:text-gray-600 dark:hover:text-gray-300">Configure later</button>
+                    <button type="button" onClick={onSkip} className="text-sm text-muted hover:text-gray-600 dark:hover:text-gray-300">Configure later</button>
                     <Button variant="primary" onClick={handleNext} loading={saving} disabled={!mode}>Continue</Button>
                 </div>
             </div>

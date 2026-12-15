@@ -74,7 +74,7 @@ const SetupWizard = ({ onFinished }) => {
                             />
                         ))}
                     </div>
-                    <button onClick={handleSkipAll} className="text-gray-400 hover:text-gray-600 dark:hover:text-gray-300" title="Close setup">
+                    <button onClick={handleSkipAll} className="text-icon-muted hover:text-gray-600 dark:hover:text-gray-300" title="Close setup">
                         <X size={18} />
                     </button>
                 </div>
@@ -102,7 +102,7 @@ const SetupWizard = ({ onFinished }) => {
 
                 {stepIndex === 0 && (
                     <div className="px-6 pb-5 text-center">
-                        <button onClick={handleSkipAll} className="text-sm text-gray-400 hover:text-gray-600 dark:hover:text-gray-300 underline">
+                        <button onClick={handleSkipAll} className="text-sm text-muted hover:text-gray-600 dark:hover:text-gray-300 underline">
                             Skip setup — I’ll configure things myself
                         </button>
                     </div>

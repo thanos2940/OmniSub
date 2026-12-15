@@ -170,7 +170,7 @@ const GlossaryEditor = ({
                                     key={tName}
                                     className="flex items-center gap-2 px-3 py-1.5 rounded-lg bg-white dark:bg-gray-800 border border-amber-200 dark:border-amber-900 text-xs font-semibold text-gray-700 dark:text-gray-300 shadow-sm"
                                 >
-                                    <span className="line-through text-gray-400">{tName}</span>
+                                    <span className="line-through text-muted">{tName}</span>
                                     <button
                                         type="button"
                                         onClick={() => handleUnsuppressTerm(tName)}
@@ -237,7 +237,7 @@ const GlossaryEditor = ({
                             <button
                                 type="button"
                                 onClick={handleBulkDelete}
-                                className="px-3 py-1.5 bg-rose-500 hover:bg-rose-600 text-white rounded-lg text-xs font-bold flex items-center gap-1.5 transition-colors"
+                                className="px-3 py-1.5 bg-badge-danger hover:bg-rose-700 text-white rounded-lg text-xs font-bold flex items-center gap-1.5 transition-colors"
                             >
                                 <Trash2 className="w-3.5 h-3.5" />
                                 <span>Delete</span>

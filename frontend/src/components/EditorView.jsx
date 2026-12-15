@@ -38,7 +38,7 @@ function shortTimes(timecode) {
 function TimeCell({ timecode }) {
     const [start, end] = shortTimes(timecode);
     return (
-        <div className="hidden sm:flex flex-col justify-center gap-0.5 px-2 py-3 text-[11px] leading-tight font-mono tabular-nums text-gray-400 dark:text-gray-500 border-r border-gray-100 dark:border-gray-700" title={timecode}>
+        <div className="hidden sm:flex flex-col justify-center gap-0.5 px-2 py-3 text-[11px] leading-tight font-mono tabular-nums text-muted border-r border-gray-100 dark:border-gray-700" title={timecode}>
             <span>{start}</span>
             {end && <span className="text-gray-300 dark:text-gray-600">{end}</span>}
         </div>
@@ -81,11 +81,11 @@ const SubtitleRow = React.memo(function SubtitleRow({
                     className="w-4 h-4 rounded border-gray-300 dark:border-gray-600 text-indigo-600 focus:ring-indigo-500"
                 />
                 <span className="font-bold text-gray-700 dark:text-gray-300">Cue #{idx + 1}</span>
-                <span className="font-mono text-[11px] text-gray-400 dark:text-gray-500">{item.timecode}</span>
+                <span className="font-mono text-[11px] text-muted">{item.timecode}</span>
             </div>
             <button
                 onClick={() => onDeleteLine(idx)}
-                className="p-1 text-gray-400 hover:text-red-500 rounded"
+                className="p-1 text-icon-muted hover:text-red-500 rounded"
                 title="Delete this line permanently"
             >
                 <Trash2 size={13} />
@@ -161,7 +161,7 @@ const SubtitleRow = React.memo(function SubtitleRow({
                             disabled={isLoading || isPassthrough || retranslating}
                             readOnly={isPassthrough}
                             title={isPassthrough ? "This ASS event (karaoke/vector effect) is passed through unchanged." : undefined}
-                            className={`w-full h-full min-h-[72px] p-3 sm:p-4 pb-7 bg-transparent border-none outline-none resize-y text-gray-900 dark:text-gray-100 font-medium leading-relaxed focus:bg-white/50 dark:focus:bg-gray-800/50 focus:ring-2 transition-all placeholder:italic placeholder:text-gray-300 dark:placeholder:text-gray-600 disabled:opacity-50 focus:ring-indigo-500/20 ${isPassthrough ? 'text-gray-400 dark:text-gray-500 italic' : ''}`}
+                            className={`w-full h-full min-h-[72px] p-3 sm:p-4 pb-7 bg-transparent border-none outline-none resize-y text-gray-900 dark:text-gray-100 font-medium leading-relaxed focus:bg-white/50 dark:focus:bg-gray-800/50 focus:ring-2 transition-all placeholder:italic placeholder:text-muted disabled:opacity-50 focus:ring-indigo-500/20 ${isPassthrough ? 'text-muted italic' : ''}`}
                         />
                         {retranslating && (
                             <div className="absolute inset-0 z-10 flex flex-col items-center justify-center gap-1 bg-white/80 text-center dark:bg-gray-900/80" role="status">
@@ -195,7 +195,7 @@ const SubtitleRow = React.memo(function SubtitleRow({
                                     className={`px-1.5 py-0.5 rounded ${
                                         isCplWarning
                                             ? 'bg-amber-100 dark:bg-amber-900/50 text-amber-800 dark:text-amber-200 font-bold border border-amber-300 dark:border-amber-700'
-                                            : 'bg-gray-100/80 dark:bg-gray-800/80 text-gray-400 dark:text-gray-500'
+                                            : 'bg-gray-100/80 dark:bg-gray-800/80 text-muted'
                                     }`}
                                     title={`Max Characters per Line: ${maxCpl} (Recommended ≤ 40-42)`}
                                 >
@@ -206,7 +206,7 @@ const SubtitleRow = React.memo(function SubtitleRow({
                                         className={`px-1.5 py-0.5 rounded ${
                                             isCpsWarning
                                                 ? 'bg-rose-100 dark:bg-rose-900/50 text-rose-800 dark:text-rose-200 font-bold border border-rose-300 dark:border-rose-700'
-                                                : 'bg-gray-100/80 dark:bg-gray-800/80 text-gray-400 dark:text-gray-500'
+                                                : 'bg-gray-100/80 dark:bg-gray-800/80 text-muted'
                                         }`}
                                         title={`Characters per Second: ${cps} (Recommended ≤ 18-20 CPS)`}
                                     >
@@ -535,7 +535,7 @@ const EditorView = ({ data, glossary, onRetranslateLine, onUpdateGlossary, onDat
             {/* Filter / Search / Selection Toolbar */}
             <div className="bg-white dark:bg-gray-800 border-b border-gray-200 dark:border-gray-700 px-6 py-2.5 flex flex-wrap items-center gap-3 z-10">
                 <div className="relative flex-1 min-w-[220px] max-w-md">
-                    <Search className="absolute left-3 top-2 h-4 w-4 text-gray-400" />
+                    <Search className="absolute left-3 top-2 h-4 w-4 text-icon-muted" aria-hidden="true" />
                     <input
                         type="text"
                         placeholder="Search original or translated text..."
@@ -544,7 +544,7 @@ const EditorView = ({ data, glossary, onRetranslateLine, onUpdateGlossary, onDat
                         className="w-full pl-9 pr-8 py-1.5 text-sm bg-gray-50 dark:bg-gray-700 border border-gray-200 dark:border-gray-600 text-gray-900 dark:text-gray-100 rounded-lg focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:bg-white dark:focus:bg-gray-800"
                     />
                     {searchQuery && (
-                        <button onClick={() => setSearchQuery('')} className="absolute right-2 top-2 text-gray-400 hover:text-gray-600 dark:hover:text-gray-300">
+                        <button onClick={() => setSearchQuery('')} className="absolute right-2 top-2 text-icon-muted hover:text-gray-600 dark:hover:text-gray-300">
                             <X size={14} />
                         </button>
                     )}
@@ -574,7 +574,7 @@ const EditorView = ({ data, glossary, onRetranslateLine, onUpdateGlossary, onDat
                         <span className="text-xs font-semibold text-indigo-600 dark:text-indigo-400">{selected.size} selected</span>
                         {selected.size === 1 && (
                             <div className="flex items-center gap-1.5 pr-2 mr-1 border-r border-gray-200 dark:border-gray-700">
-                                <span className="text-[11px] font-medium text-gray-400 dark:text-gray-500 select-none">Realign:</span>
+                                <span className="text-[11px] font-medium text-muted select-none">Realign:</span>
                                 <button
                                     onClick={() => handleShiftTranslations('up')}
                                     disabled={isLoading}
@@ -638,7 +638,7 @@ const EditorView = ({ data, glossary, onRetranslateLine, onUpdateGlossary, onDat
                     {/* Table Body */}
                     <div className="divide-y divide-gray-100 dark:divide-gray-700">
                         {visibleRows.length === 0 ? (
-                            <div className="p-10 text-center text-sm text-gray-400 dark:text-gray-500">
+                            <div className="p-10 text-center text-sm text-muted">
                                 No lines match the current search/filter.
                             </div>
                         ) : (
@@ -667,7 +667,7 @@ const EditorView = ({ data, glossary, onRetranslateLine, onUpdateGlossary, onDat
 
                     {/* Windowed pagination / expansion bar */}
                     {renderedRows.length < visibleRows.length && (
-                        <div className="p-4 bg-slate-50 dark:bg-gray-900 border-t border-gray-200 dark:border-gray-700 flex flex-col sm:flex-row items-center justify-between gap-3 text-xs text-gray-500">
+                        <div className="p-4 bg-slate-50 dark:bg-gray-900 border-t border-gray-200 dark:border-gray-700 flex flex-col sm:flex-row items-center justify-between gap-3 text-xs text-muted">
                             <span>Showing {renderedRows.length} of {visibleRows.length} cues</span>
                             <div className="flex items-center gap-2">
                                 <button

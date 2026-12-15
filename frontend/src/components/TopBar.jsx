@@ -4,6 +4,7 @@ import { LayoutGrid, Lock, Unlock, Menu, Search, X } from 'lucide-react';
 import { api } from '../api';
 import { usePoll } from '../hooks/usePoll';
 import ActivityIndicator from './activity/ActivityIndicator';
+import { CountBadge } from './ui';
 
 const REVIEW_EVENTS = ['queue_updated', 'agent_submission', 'task_completed'];
 
@@ -52,7 +53,7 @@ const TopBar = () => {
             <NavLink to="/review" className={linkClass}>
                 Review
                 {reviewCount > 0 && (
-                    <span className="rounded-full bg-rose-500 px-1.5 text-xs font-semibold tabular-nums text-white">{reviewCount}</span>
+                    <CountBadge tone="danger">{reviewCount}</CountBadge>
                 )}
             </NavLink>
             <NavLink to="/settings" className={linkClass}>Settings</NavLink>

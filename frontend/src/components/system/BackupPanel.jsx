@@ -144,7 +144,7 @@ export default function BackupPanel() {
                 <div className="space-y-4">
                     <label htmlFor="backup-file-input" className={`block rounded-lg border-2 border-dashed border-gray-300 p-6 text-center transition-colors dark:border-gray-700 ${inspecting || importing ? 'cursor-not-allowed opacity-60' : 'cursor-pointer hover:border-indigo-400 dark:hover:border-indigo-500'}`}>
                         <input id="backup-file-input" ref={fileInputRef} type="file" accept=".zip" disabled={inspecting || importing} onChange={pickFile} className="sr-only" />
-                        <Archive size={28} className="mx-auto text-gray-400" />
+                        <Archive size={28} className="mx-auto text-icon-muted" aria-hidden="true" />
                         <span className="mt-2 block text-sm font-medium text-gray-700 dark:text-gray-300">{file ? file.name : 'Choose an Omnisub bundle (.zip)'}</span>
                         <span className="block text-xs text-gray-500 dark:text-gray-400">Full and compact bundles both work.</span>
                     </label>
@@ -158,10 +158,10 @@ export default function BackupPanel() {
                                 <span className="break-all font-mono text-xs text-gray-500 dark:text-gray-400">SHA-256 {inspect.sha256}</span>
                             </div>
                             <dl className="grid grid-cols-2 gap-3 text-sm sm:grid-cols-4">
-                                <div><dt className="text-xs text-gray-500">From</dt><dd className="font-mono">{inspect.hostname}</dd></div>
-                                <div><dt className="text-xs text-gray-500">Projects</dt><dd>{inspect.project_count}</dd></div>
-                                <div><dt className="text-xs text-gray-500">Episodes</dt><dd>{inspect.episode_count}</dd></div>
-                                <div><dt className="text-xs text-gray-500">Kind</dt><dd className="capitalize">{inspect.mode}</dd></div>
+                                <div><dt className="text-xs text-muted">From</dt><dd className="font-mono">{inspect.hostname}</dd></div>
+                                <div><dt className="text-xs text-muted">Projects</dt><dd>{inspect.project_count}</dd></div>
+                                <div><dt className="text-xs text-muted">Episodes</dt><dd>{inspect.episode_count}</dd></div>
+                                <div><dt className="text-xs text-muted">Kind</dt><dd className="capitalize">{inspect.mode}</dd></div>
                             </dl>
                             <label className="flex items-start gap-2 text-sm text-gray-700 dark:text-gray-300">
                                 <input type="checkbox" checked={convertUnc} onChange={e => setConvertUnc(e.target.checked)} className="mt-0.5 h-4 w-4 rounded border-gray-300 text-indigo-600 focus:ring-indigo-500" />

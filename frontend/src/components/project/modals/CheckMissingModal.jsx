@@ -82,7 +82,7 @@ const CheckMissingModal = ({ isOpen, onClose, projectName, episodeName, onSucces
                                         {idx + 1}
                                     </span>
                                 ))}
-                                {indices.length > 80 && <span className="px-1 text-xs text-gray-500">and {indices.length - 80} more</span>}
+                                {indices.length > 80 && <span className="px-1 text-xs text-muted">and {indices.length - 80} more</span>}
                             </div>
                         </div>
                     )}

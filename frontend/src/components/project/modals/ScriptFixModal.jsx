@@ -80,7 +80,7 @@ const ScriptFixModal = ({ isOpen, onClose, projectName, episodeName, onSuccess, 
                                 {scanData.samples.map((sample, i) => (
                                     <li key={i} className="rounded bg-white px-2 py-1 shadow-sm dark:bg-gray-800">
                                         <span className="font-medium text-rose-600 dark:text-rose-400">{sample.word}</span>
-                                        <span className="mx-2 text-gray-400" aria-hidden="true">→</span>
+                                        <span className="mx-2 text-muted" aria-hidden="true">→</span>
                                         <span className="sr-only"> becomes </span>
                                         <span className="font-medium text-emerald-700 dark:text-emerald-400">{sample.fixed}</span>
                                     </li>

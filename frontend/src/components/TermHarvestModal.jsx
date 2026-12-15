@@ -184,7 +184,7 @@ const TermHarvestModal = ({
                                     <span>Select all ({filteredTerms.length})</span>
                                 </label>
                                 <div className="relative flex-1 max-w-xs">
-                                    <Search className="w-3.5 h-3.5 text-gray-400 absolute left-2.5 top-2.5" />
+                                    <Search className="w-3.5 h-3.5 text-icon-muted absolute left-2.5 top-2.5" aria-hidden="true" />
                                     <input
                                         type="text"
                                         placeholder="Filter terms…" aria-label="Filter terms"
@@ -224,12 +224,12 @@ const TermHarvestModal = ({
                                     <Sparkles className="w-8 h-8 animate-spin" />
                                 </div>
                                 <h4 className="font-bold text-gray-800 dark:text-gray-200 text-sm">Looking for names and terms…</h4>
-                                <p className="text-xs text-gray-400 max-w-sm mt-1">
+                                <p className="text-xs text-muted max-w-sm mt-1">
                                     Reading the dialogue for recurring names of people, places and groups, and the show&apos;s own terms.
                                 </p>
                             </div>
                         ) : filteredTerms.length === 0 ? (
-                            <div className="py-16 text-center text-gray-400">
+                            <div className="py-16 text-center text-muted">
                                 <BookOpen className="w-10 h-10 mx-auto mb-2 opacity-40" />
                                 <p className="text-sm font-semibold text-gray-500 dark:text-gray-400">No new names or terms</p>
                                 <p className="text-xs mt-1">Everything found is already in the glossary.</p>
@@ -261,7 +261,7 @@ const TermHarvestModal = ({
                                                         <span className="font-bold text-sm text-gray-900 dark:text-white">
                                                             {item.term}
                                                         </span>
-                                                        <span className="text-gray-400 text-xs">→</span>
+                                                        <span className="text-muted text-xs">→</span>
                                                         <span className="font-bold text-sm text-indigo-600 dark:text-indigo-400">
                                                             {item.translation}
                                                         </span>
@@ -312,7 +312,7 @@ const TermHarvestModal = ({
                                                 )}
                                                 <button
                                                     onClick={() => handleDismissSingle(item.term)}
-                                                    className="p-1.5 text-xs font-semibold text-gray-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/40 rounded-lg transition-colors"
+                                                    className="p-1.5 text-xs font-semibold text-icon-muted hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/40 rounded-lg transition-colors"
                                                     title="Leave it out" aria-label={`Leave ${item.term} out`}
                                                 >
                                                     <X className="w-4 h-4" />

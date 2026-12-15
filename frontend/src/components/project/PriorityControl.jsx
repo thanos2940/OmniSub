@@ -1,7 +1,7 @@
 import { ArrowDown, Clock, EyeOff, Flame } from 'lucide-react';
 
 const TIERS = [
-    { id: 'high', label: 'High', title: 'High: translated first', icon: Flame, active: 'bg-amber-500 text-white' },
+    { id: 'high', label: 'High', title: 'High: translated first', icon: Flame, active: 'bg-badge-warning text-white' },
     { id: 'normal', label: 'Normal', title: 'Normal', icon: Clock, active: 'bg-indigo-600 text-white' },
     { id: 'low', label: 'Low', title: 'Low: translated last', icon: ArrowDown, active: 'bg-sky-600 text-white' },
     { id: 'ignored', label: 'Ignored', title: 'Ignored: no automatic translation', icon: EyeOff, active: 'bg-rose-600 text-white' },

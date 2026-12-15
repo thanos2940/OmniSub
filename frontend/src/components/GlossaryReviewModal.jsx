@@ -262,7 +262,7 @@ const GlossaryReviewModal = ({ isOpen, onClose, onConfirm, newTerms, existingTer
                             >
                                 Select none
                             </button>
-                            <span className="text-xs text-gray-400 ml-2">
+                            <span className="text-xs text-muted ml-2">
                                 {selectedTerms.size} selected
                             </span>
                         </div>
