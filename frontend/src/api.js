@@ -86,7 +86,7 @@ export const api = {
     // Projects
     getProjects: () => axios.get(`${API_URL}/projects`),
     createProject: (name, targetLanguage, parentProject = null, type = 'show', isAnime = null) => axios.post(`${API_URL}/projects`, { name, target_language: targetLanguage, parent_project: parentProject, type, is_anime: isAnime }),
-    getProject: (name) => axios.get(`${API_URL}/projects/${encodeURIComponent(name)}`),
+    getProject: (name, signal = undefined) => axios.get(`${API_URL}/projects/${encodeURIComponent(name)}`, { signal }),
     getProjectTokenSummary: (name) => axios.get(`${API_URL}/projects/${encodeURIComponent(name)}/token-summary`),
     testTranslation: (name, data) => axios.post(`${API_URL}/projects/${encodeURIComponent(name)}/test-translation`, data),
     updateProject: (name, data, globalSave = false) => axios.put(`${API_URL}/projects/${encodeURIComponent(name)}`, data, { params: { global_save: globalSave } }),
@@ -150,11 +150,12 @@ export const api = {
     // `etag` is optional — pass the value of a previous response's ETag header
     // to let an unchanged episode short-circuit to a 304 (EpisodeView.jsx's
     // live-view poll does this; see docs/PLAN_structural_polish.md Part A).
-    getEpisode: (projectName, episodeName, etag = null) => axios.get(
+    getEpisode: (projectName, episodeName, etag = null, signal = undefined) => axios.get(
         `${API_URL}/projects/${encodeURIComponent(projectName)}/episodes/${encodeURIComponent(episodeName)}`,
         {
             headers: etag ? { 'If-None-Match': etag } : {},
             validateStatus: (status) => (status >= 200 && status < 300) || status === 304,
+            signal,
         }
     ),
     // `lang`: the target language the edits are in (null = the primary one). `etag`: the ETag of the copy

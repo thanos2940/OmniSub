@@ -9,6 +9,7 @@ import { useDialogs } from '../context/DialogContext';
 import TermHarvestModal from './TermHarvestModal';
 import { Button, ConfirmDialog, Notice, OverflowMenu, PageHeader, ProgressBar, StatusChip } from './ui';
 import { errorText, useEpisodeQueue, useTranslate, useTranslationEngine } from '../hooks/useTranslate';
+import { usePoll } from '../hooks/usePoll';
 
 const LANG_MAP = {
     "Greek": "el", "English": "en", "Spanish": "es", "French": "fr",
@@ -135,10 +136,10 @@ const EpisodeView = () => {
 
     // silent: no full-page spinner. authoritative (default: !silent): the answer replaces the editor even
     // if the user typed meanwhile and clears "unsaved changes" (an explicit reload, after a delete or a
-    // fix); otherwise it is a background refresh: it sends the ETag (an unchanged episode answers 304 and
-    // the project is not fetched again), it does not start while a full load runs, it is dropped if the
-    // user edited while it was in flight, and it never clears "unsaved changes".
-    const loadData = useCallback(async (silent = false, { authoritative = !silent } = {}) => {
+    // fix); otherwise it is a background refresh: it sends the ETag (an unchanged episode answers 304),
+    // skips refetching the project, does not start while a full load runs, is dropped if the user edited
+    // while it was in flight, and never clears "unsaved changes".
+    const loadData = useCallback(async (silent = false, { authoritative = !silent, signal = undefined, rethrow = false } = {}) => {
         if (!episodeName || !projectName) {
             console.error("Missing projectName or episodeName");
             if (!silent) setLoading(false);
@@ -156,15 +157,13 @@ const EpisodeView = () => {
             let projRes = null;
             if (authoritative) {
                 [epRes, projRes] = await Promise.all([
-                    api.getEpisode(projectName, episodeName, null),
-                    api.getProject(projectName)
+                    api.getEpisode(projectName, episodeName, null, signal),
+                    api.getProject(projectName, signal)
                 ]);
             } else {
-                epRes = await api.getEpisode(projectName, episodeName, etagRef.current);
-                // Unchanged episode: skip the (also large) project payload too.
-                if (epRes.status !== 304 && isCurrent()) projRes = await api.getProject(projectName);
+                epRes = await api.getEpisode(projectName, episodeName, etagRef.current, signal);
             }
-            if (!isCurrent()) return;
+            if (!isCurrent() || signal?.aborted) return;
             if (projRes) {
                 setProject(projRes.data);
                 setGlossary(projRes.data.glossary || { terms: [] });
@@ -179,17 +178,23 @@ const EpisodeView = () => {
                 if (authoritative) setDirty(false);
             }
         } catch (err) {
-            console.error("Failed to load episode data", err);
+            const canceled = signal?.aborted || err?.code === 'ERR_CANCELED' || err?.name === 'CanceledError' || err?.name === 'AbortError';
+            if (!canceled) {
+                console.error("Failed to load episode data", err);
+                if (rethrow) throw err;
+            }
         } finally {
             if (authoritative) fullLoadsRef.current -= 1;
             // The latest load ends the spinner; an older one only when nothing else is loading.
-            if (gen === loadGenRef.current || (!silent && fullLoadsRef.current === 0)) setLoading(false);
+            if (!signal?.aborted && (gen === loadGenRef.current || (!silent && fullLoadsRef.current === 0))) setLoading(false);
         }
     }, [projectName, episodeName]);
 
     useEffect(() => {
         etagRef.current = null; // switching episodes — the old ETag doesn't apply
-        loadData();
+        const controller = typeof AbortController === 'function' ? new AbortController() : null;
+        loadData(false, { signal: controller?.signal });
+        return () => controller?.abort();
     }, [loadData]);
 
     // Watch for completed translation jobs (model engine) of this project: one of this episode, or one
@@ -220,23 +225,14 @@ const EpisodeView = () => {
     // running queue row whose project and episode both match).
     const isTranslating = isLive(projectName, episodeName);
 
-    useEffect(() => {
-        let interval;
-        if (isTranslating) {
-            // Load once immediately to catch any scenes finished before effect triggered
-            // (skipped while the user has unsaved edits so polling can't clobber them)
-            if (!dirtyRef.current) loadData(true);
-            interval = setInterval(() => {
-                // Silent reload; nothing while the tab is hidden or the user has unsaved edits.
-                if (typeof document !== 'undefined' && document.hidden) return;
-                if (!dirtyRef.current) loadData(true);
-            }, 3000);
-        }
+    const pollLive = useCallback(async ({ signal }) => {
+        // Silent reload; nothing while the tab is hidden or the user has unsaved edits.
+        if (typeof document !== 'undefined' && document.hidden) return;
+        if (dirtyRef.current) return;
+        await loadData(true, { signal, rethrow: true });
+    }, [loadData]);
 
-        return () => {
-            if (interval) clearInterval(interval);
-        };
-    }, [isTranslating, loadData]);
+    usePoll(pollLive, { intervalMs: 3000, enabled: isTranslating });
 
     // Live update on agent task submission or disk sync completion
     useEffect(() => {
@@ -388,7 +384,7 @@ const EpisodeView = () => {
             }
             // Edits typed while the save was in flight are not in it: they stay "unsaved".
             if (editGenRef.current === editGen) setDirty(false);
-            loadData(true);
+            if (!newEtag) loadData(true);
             return true;
         } catch (err) {
             if (err?.response?.status === 409) {
