@@ -771,6 +771,7 @@ class TranslationQueue:
         work_types: Optional[Union[tuple, list, str]] = None,
         include_all_kinds: bool = False,
         project: Optional[str] = None,
+        active_only: bool = False,
     ) -> List[Dict]:
         """Retrieve items from queue ordered by status, priority, and created time (optionally one project's)."""
         if limit <= 0:
@@ -783,15 +784,21 @@ class TranslationQueue:
         else:
             types_list = None
 
-        status_groups = (
-            ("running",),
-            ("pending", "queued"),
-            ("paused_daily_limit",),
-            ("postponed",),
-            ("failed",),
-            ("completed",),
-            ("cancelled",),
-        )
+        if active_only:
+            status_groups = (
+                ("running",),
+                ("pending", "queued"),
+            )
+        else:
+            status_groups = (
+                ("running",),
+                ("pending", "queued"),
+                ("paused_daily_limit",),
+                ("postponed",),
+                ("failed",),
+                ("completed",),
+                ("cancelled",),
+            )
         known_statuses = tuple(s for grp in status_groups for s in grp)
         prio_order_sql = (
             "CASE WHEN priority = 10 THEN -3 WHEN priority = 1 THEN -2 ELSE priority END ASC, "
@@ -898,7 +905,7 @@ class TranslationQueue:
 
             # Fallback for any unrecognized status values (preserves ELSE 8 ordering)
             remaining = limit - len(items)
-            if remaining > 0:
+            if not active_only and remaining > 0:
                 where_clauses = []
                 params = []
                 if kinds:
@@ -936,22 +943,29 @@ class TranslationQueue:
     ) -> List[Dict]:
         return self.get_all(limit=limit, work_types=work_types, include_all_kinds=include_all_kinds)
 
-    def get_extractions(self, limit: int = 50, project: Optional[str] = None) -> List[Dict]:
+    def get_extractions(
+        self,
+        limit: int = 50,
+        project: Optional[str] = None,
+        active_only: bool = False,
+    ) -> List[Dict]:
         """Pending/running/failed embedded-subtitle extractions, newest first.
 
         Kept out of ``get_all`` so the translation queue UI keeps its existing shape
         (review counts, per-scene progress) — extractions are surfaced as their own
         list by the queue endpoint.
         """
+        status_clause = "AND status IN ('running', 'pending', 'queued')" if active_only else ""
         with self._conn() as conn:
             cursor = conn.execute(
-                """
+                f"""
                 SELECT * FROM translation_queue
-                WHERE kind = ? AND (? IS NULL OR project_name = ? COLLATE NOCASE)
+                WHERE kind = ? AND (? IS NULL OR project_name = ? COLLATE NOCASE) {status_clause}
                 ORDER BY
                     CASE status
                         WHEN 'running' THEN 1
                         WHEN 'pending' THEN 2
+                        WHEN 'queued' THEN 2
                         WHEN 'failed' THEN 3
                         WHEN 'completed' THEN 4
                         ELSE 5

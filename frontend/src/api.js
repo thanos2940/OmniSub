@@ -382,7 +382,10 @@ export const api = {
     
     // Background Queue & Sync
     // `project` narrows the list to one project's items, past the 100-row cap of the full list.
-    getQueue: (reconcile = false, project = undefined, signal = undefined) => axios.get(`${API_URL}/api/queue`, { params: { reconcile, project }, signal }),
+    getQueue: (reconcile = false, project = undefined, signal = undefined, activeOnly = false) => axios.get(
+        `${API_URL}/api/queue`,
+        { params: activeOnly ? { reconcile, project, active_only: true } : { reconcile, project }, signal },
+    ),
     syncDisk: (options = {}) => axios.post(`${API_URL}/api/sync/disk`, null, { params: options, ...LONG_CALL }),
     getEvents: (since = 0) => axios.get(`${API_URL}/api/events/poll`, { params: { since } }),
     retryQueueItem: (itemId) => axios.post(`${API_URL}/api/queue/${itemId}/retry`),
