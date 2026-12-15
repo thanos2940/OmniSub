@@ -15,6 +15,7 @@ import { api } from '../api';
 
 describe('api', () => {
     beforeEach(() => {
+        axios.get.mockClear();
         axios.post.mockClear();
         axios.put.mockClear();
     });
@@ -80,6 +81,23 @@ describe('api', () => {
             password: 'new-secret-123',
             regenerate_api_key: true,
             current_password: 'old-secret',
+        });
+    });
+
+    it('getQueue omits active_only by default and sends active_only: true when enabled', async () => {
+        const controller = new AbortController();
+        await api.getQueue(false, 'ShowA', controller.signal);
+        expect(axios.get.mock.calls[0][0]).toMatch(/\/api\/queue$/);
+        expect(axios.get.mock.calls[0][1]).toEqual({
+            params: { reconcile: false, project: 'ShowA' },
+            signal: controller.signal,
+        });
+        expect(axios.get.mock.calls[0][1].params).not.toHaveProperty('active_only');
+
+        await api.getQueue(false, 'ShowA', controller.signal, true);
+        expect(axios.get.mock.calls[1][1]).toEqual({
+            params: { reconcile: false, project: 'ShowA', active_only: true },
+            signal: controller.signal,
         });
     });
 });
