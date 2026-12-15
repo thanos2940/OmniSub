@@ -62,19 +62,13 @@ def probe_tracks(media_path: str, tools):
     A probe that fails (timeout, ffprobe error) raises ``embedded_subs.ProbeFailed`` and is
     never cached: a share that hiccuped must not mark the file "no subtitle tracks" for good.
     """
-    from integrations import embedded_subs
-    from integrations.media_sync_engine import MediaSyncEngine
     from utils import media_probe_cache
 
     if not tools:
         return None
-    fingerprint = MediaSyncEngine._fingerprint(media_path)
-    cached = media_probe_cache.get(media_path, fingerprint)
-    if cached is not None:
-        return [embedded_subs.SubtitleTrack.from_dict(t) for t in cached]
-    tracks = embedded_subs.probe_subtitle_tracks(media_path, tools, raise_on_failure=True)
-    media_probe_cache.put(media_path, fingerprint, embedded_subs.describe_candidates(tracks))
-    return tracks
+    return media_probe_cache.get_or_probe_tracks(
+        media_path, tools, raise_on_failure=True
+    )
 
 
 _NON_DIALOGUE_TOKENS = {"forced", "signs", "songs", "s&s"}
