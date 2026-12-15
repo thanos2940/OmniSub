@@ -858,7 +858,7 @@ async def _translate_episode_atomic(
                 response_text_clean = strip_reasoning_blocks(response_text)
                 parsed_lines = parse_structured(response_text_clean, expected_count=len(source_texts))
 
-                scene_mapped = []
+                scene_mapped = set()
                 for item in parsed_lines:
                     llm_idx = item["index"] - 1
                     if 0 <= llm_idx < len(original_scene_indices):
@@ -878,7 +878,7 @@ async def _translate_episode_atomic(
                         parsed_srt[global_idx]["translations"][target_lang_code] = translated_text
                         if target_lang_code == primary_code:
                             parsed_srt[global_idx]["translated"] = translated_text
-                        scene_mapped.append(global_idx)
+                        scene_mapped.add(global_idx)
                         if blacklist_map.get(global_idx) and translated_text.strip() in {b.strip() for b in blacklist_map[global_idx]}:
                             parsed_srt[global_idx]["needs_review"] = True
                             parsed_srt[global_idx]["review_issues"] = "Reproduced a blacklisted translation"
@@ -893,7 +893,7 @@ async def _translate_episode_atomic(
 
                     # Automated localized sub-chunk repair pass (up to 25 missing cues in scene)
                     if 0 < missing_in_scene <= 25:
-                        missing_scene_locals = [orig_idx for orig_idx in original_scene_indices if (scene["start_index"] + orig_idx) not in set(scene_mapped)]
+                        missing_scene_locals = [orig_idx for orig_idx in original_scene_indices if (scene["start_index"] + orig_idx) not in scene_mapped]
                         sub_missing_global = [scene["start_index"] + orig_idx for orig_idx in missing_scene_locals]
                         sub_source_texts = [parsed_srt[g_idx].get("original", "") for g_idx in sub_missing_global]
 
@@ -972,8 +972,9 @@ async def _translate_episode_atomic(
                                         parsed_srt[g_idx]["translations"][target_lang_code] = repaired_txt
                                         if target_lang_code == primary_code:
                                             parsed_srt[g_idx]["translated"] = repaired_txt
-                                        scene_mapped.append(g_idx)
-                                        repaired_count += 1
+                                        if g_idx not in scene_mapped:
+                                            scene_mapped.add(g_idx)
+                                            repaired_count += 1
 
                             update_job(
                                 job_id,
@@ -989,7 +990,7 @@ async def _translate_episode_atomic(
                     # neutralizes the >20% atomic failure guard and bypasses the downstream batched repair pass.
                     for orig_idx in original_scene_indices:
                         g_idx = scene["start_index"] + orig_idx
-                        if g_idx not in set(scene_mapped):
+                        if g_idx not in scene_mapped:
                             parsed_srt[g_idx]["needs_review"] = True
                             parsed_srt[g_idx]["review_issues"] = "Translation missing — dropped line unrepaired"
 
@@ -1151,8 +1152,10 @@ async def _translate_episode_atomic(
 
         # Update translated_map from repaired entries
         for i in missing_indices:
-            repaired_text = parsed_srt[i].get("translations", {}).get(target_lang_code) or parsed_srt[i].get("translated") or ""
-            if repaired_text:
+            repaired_text = (parsed_srt[i].get("translations") or {}).get(target_lang_code) or (
+                parsed_srt[i].get("translated") if target_lang_code == primary_code else ""
+            ) or ""
+            if repaired_text and str(repaired_text).strip():
                 translated_map[i] = repaired_text
                 parsed_srt[i]["needs_review"] = True
                 parsed_srt[i]["review_issues"] = "Translation missing — API failure (Fixed via batched repair)"
