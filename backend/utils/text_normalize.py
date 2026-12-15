@@ -662,7 +662,7 @@ def sanitize_translation_text(
             return s
 
         # A. Strip outer quotes wrapping the whole line first
-        # Only if the opening quote is not closed before an arrow
+        # Only if the opening quote is not closed before an arrow (or inside the line when there is no arrow)
         for q_open, q_close in (('"', '"'), ("'", "'"), ('“', '”')):
             if s.startswith(q_open) and s.endswith(q_close) and len(s) >= 2:
                 inner = s[1:-1]
@@ -671,6 +671,8 @@ def sanitize_translation_text(
                     first_arrow = min(arrow_indices)
                     if inner.find(q_close, 0, first_arrow) != -1:
                         break
+                elif q_open in inner or q_close in inner:
+                    break
                 s = inner.strip()
                 break
 
@@ -738,14 +740,12 @@ def sanitize_translation_text(
         # H. Strip stray leading colons or equals (PRESERVING leading '-' for dialogue dashes!)
         s = re.sub(r'^[:=]+\s*', '', s).strip()
 
-        # I. Clean up quotes around target candidate
+        # I. Clean up matched outer quotes around target candidate (preserving multi-phrase quotes and unmatched edge quotes)
         for q_open, q_close in (('"', '"'), ("'", "'"), ('“', '”')):
             if s.startswith(q_open) and s.endswith(q_close) and len(s) >= 2:
-                s = s[1:-1].strip()
-            if s.endswith(q_close) and not s.startswith(q_open):
-                s = s[:-1].strip()
-            if s.startswith(q_open) and not s.endswith(q_close):
-                s = s[1:].strip()
+                inner = s[1:-1]
+                if q_open not in inner and q_close not in inner:
+                    s = inner.strip()
 
         # J. Re-attach outer HTML or ASS tag if needed
         if tag_prefix and tag_suffix:

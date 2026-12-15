@@ -3,7 +3,6 @@ Missing Line Recovery, Minority Term Reconciliation, and Project-Wide Gap Repair
 """
 
 import logging
-import re
 from typing import List, Dict, Optional
 
 from utils import storage
@@ -166,7 +165,7 @@ async def _translate_missing_line_with_context(
         if res:
             res_stripped = res.strip()
             res_stripped = strip_reasoning_blocks(res_stripped)
-            res_stripped = re.sub(r'^["\'\s]+|["\'\s]+$', '', res_stripped)
+            res_stripped = res_stripped.strip()
             from utils.text_normalize import sanitize_translation_text
             res_stripped = sanitize_translation_text(
                 res_stripped,
