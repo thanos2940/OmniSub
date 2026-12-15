@@ -1,5 +1,51 @@
 # Changelog
 
+## 1.4.0 — 2026-12-15
+
+**Translation quality**
+- Lines repaired after QC are checked again with the same rules as the first pass (tags, untranslated text, the
+  target's writing system, glossary). A repair that still fails is not applied, and fixing one problem no longer
+  clears a line's other review notes.
+- QC ignores formatting tags (`<i>`, `<font …>`, ASS `{\…}` overrides) when it checks for untranslated, truncated
+  or English text, so styled lines are no longer flagged for their markup.
+- Translation memory: exact matches are reused without a similarity search, repeated lines are stored once, and
+  the batch lane now uses the memory as the live lane does (exact hits filled in, close ones shown as examples).
+  Lines that are already translated are skipped by the batch lane too.
+- The glossary is sent in a fixed order, and a short glossary (60 terms or fewer) is sent once, not again for
+  every scene. Prompt sections that rarely change come first, so more of each request can be cached.
+- ASS: malformed braces and unclosed override tags are cleaned up, `\t(…)` transforms no longer confuse sign
+  fitting, positioned song fragments are kept as they are, and edge quotes that belong to the line are kept.
+- Script checks: CJK and Japanese kana are recognised correctly, and Serbian accepts both Latin and Cyrillic.
+- Alignment audits look at the cues around a shifted block and ignore tags in their anchors.
+
+**Faster**
+- Library scans, episode lists, disk sync and the autopilot read each folder once and do their file and database
+  work off the web server's event loop. Media probes are cached in memory as well as on disk.
+- The queue database has indexes for the queries the app makes, and the queue page reads less.
+- The rate limiter no longer waits twice after a 429, and no longer hands out requests during a back-off.
+- Settings are read from memory and reread only when `config.json` changes on disk.
+- The web interface polls less: not at all while its tab is hidden (it refreshes as soon as you come back), less
+  often when nothing is running, and an unchanged answer is a short "not modified". The editor, review queue
+  and glossary re-render only the rows that changed, which keeps typing fast in long episodes.
+
+**Fixes**
+- Editor: editing a cue could also change the cue after it.
+- Queue: two episodes queued at the same moment are worked on, and shown, in the order they were added.
+- Downloads of episodes or projects whose names have quotes or non-English characters get a correct file name.
+
+**Safety**
+- Backup import accepts only the files a backup contains (settings, databases, projects, translation memory):
+  paths outside them, links and folders in the archive stop the import.
+- The alass path (settings, backups, `ALASS_PATH`) must be an absolute path to an `alass` program, like the
+  ffmpeg and Subtitle Edit paths.
+
+**Accessibility**
+- Buttons and controls are at least 24×24 px, and animations follow the system's reduced-motion setting.
+- Muted text, badges and status colours have enough contrast in light and dark mode.
+
+**Under the hood**
+- The Docker image runs Python 3.13 and builds the web interface on Node 26; CI uses Node 26 too.
+
 ## 1.3.1 — 2026-12-07
 
 - Docker: with `PUID=0` the container started over and over without ever starting the server (the entrypoint
