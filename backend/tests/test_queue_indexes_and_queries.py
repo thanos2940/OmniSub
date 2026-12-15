@@ -1,0 +1,539 @@
+"""
+Regression tests for composite/partial SQLite indexes and consolidated queue queries.
+
+Verifies:
+1. Idempotent creation of all five indexes on both fresh and existing databases without
+   modifying existing rows.
+2. EXPLAIN QUERY PLAN uses indexes (no full-table SCAN translation_queue) on all hot
+   queue, activity, dashboard, worker, runner, and on-demand queries.
+3. Exact return schemas, counts, and status/priority ordering for get_summary, get_all,
+   dequeue_next, peek, and on_demand._ahead / _live_state.
+4. _live_state invokes _ahead once per waiting episode and derives queue_position from it.
+"""
+import os
+import re
+import sqlite3
+import tempfile
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+import pytest
+
+from services import on_demand
+from utils.translation_queue import (
+    KIND_EXPORT_RETRY,
+    KIND_EXTRACTION,
+    KIND_TRANSLATION,
+    PRIORITY_BACKLOG,
+    PRIORITY_HIGH,
+    PRIORITY_LOW,
+    PRIORITY_MANUAL,
+    PRIORITY_RUN_NOW,
+    PRIORITY_SYNC,
+    PRIORITY_WEBHOOK,
+    TranslationQueue,
+)
+
+EXPECTED_INDEXES = {
+    "idx_tq_kind_status_priority_created",
+    "idx_tq_running_started",
+    "idx_tq_completed_at",
+    "idx_tq_pending_next_retry",
+    "idx_tq_active_kind_project",
+}
+
+
+@pytest.fixture
+def temp_db():
+    fd, path = tempfile.mkstemp(suffix=".db")
+    os.close(fd)
+    db_path = Path(path)
+    yield db_path
+    TranslationQueue._initialized_dbs.discard(str(db_path.resolve()))
+    for ext in ("", "-wal", "-shm"):
+        p = path + ext
+        if os.path.exists(p):
+            try:
+                os.unlink(p)
+            except OSError:
+                pass
+
+
+def _index_names(conn: sqlite3.Connection) -> set:
+    rows = conn.execute("PRAGMA index_list(translation_queue)").fetchall()
+    return {row["name"] for row in rows}
+
+
+def _assert_uses_index(conn: sqlite3.Connection, sql: str, params=(), label: str = ""):
+    plan = [row["detail"] for row in conn.execute(f"EXPLAIN QUERY PLAN {sql}", params).fetchall()]
+    assert plan, f"Empty query plan for {label}"
+    for line in plan:
+        # Bare full-table scan looks like: "SCAN translation_queue" (with optional alias)
+        # without "USING INDEX" or "USING COVERING INDEX".
+        if re.search(r"\bSCAN\s+translation_queue\b", line) and "USING" not in line:
+            pytest.fail(f"Full-table SCAN detected for {label}: {plan}")
+    assert any(
+        "USING INDEX" in line or "USING COVERING INDEX" in line or "USING PRIMARY KEY" in line
+        for line in plan
+    ), f"No index usage found for {label}: {plan}"
+
+
+def test_indexes_created_idempotently_on_fresh_and_existing_db(temp_db):
+    # Pre-seed an existing DB with the pre-index schema and rows
+    conn = sqlite3.connect(temp_db)
+    conn.row_factory = sqlite3.Row
+    conn.execute(
+        """
+        CREATE TABLE translation_queue (
+            id TEXT PRIMARY KEY,
+            project_name TEXT NOT NULL,
+            episode_name TEXT NOT NULL,
+            priority INTEGER NOT NULL,
+            status TEXT NOT NULL,
+            attempts INTEGER NOT NULL DEFAULT 0,
+            last_error TEXT,
+            created_at TEXT NOT NULL,
+            started_at TEXT,
+            completed_at TEXT,
+            next_retry_at TEXT,
+            options TEXT,
+            logs TEXT,
+            kind TEXT NOT NULL DEFAULT 'translation',
+            review_count INTEGER NOT NULL DEFAULT 0,
+            lang TEXT NOT NULL DEFAULT '',
+            UNIQUE(project_name, episode_name, lang, kind)
+        )
+        """
+    )
+    now_iso = datetime.now(timezone.utc).isoformat()
+    conn.execute(
+        """
+        INSERT INTO translation_queue
+        (id, project_name, episode_name, priority, status, created_at, completed_at, kind, lang)
+        VALUES ('existing-1', 'ShowA', 'S01E01', 1, 'completed', ?, ?, 'translation', '')
+        """,
+        (now_iso, now_iso),
+    )
+    conn.commit()
+    assert not (EXPECTED_INDEXES & _index_names(conn))
+    conn.close()
+
+    # Initialize TranslationQueue against the existing DB
+    TranslationQueue._initialized_dbs.discard(str(temp_db.resolve()))
+    q = TranslationQueue(temp_db)
+    with q._conn() as qconn:
+        assert EXPECTED_INDEXES.issubset(_index_names(qconn))
+        assert "idx_translation_queue_nocase" in _index_names(qconn)
+        row = qconn.execute("SELECT * FROM translation_queue WHERE id = 'existing-1'").fetchone()
+        assert row is not None
+        assert row["project_name"] == "ShowA"
+        assert row["status"] == "completed"
+
+    # Re-running _init_db must be idempotent and leave rows untouched
+    q._init_db()
+    with q._conn() as qconn:
+        assert EXPECTED_INDEXES.issubset(_index_names(qconn))
+        assert qconn.execute("SELECT COUNT(*) FROM translation_queue").fetchone()[0] == 1
+
+
+def test_explain_query_plan_no_full_table_scans(temp_db):
+    q = TranslationQueue(temp_db)
+    now = datetime.now(timezone.utc)
+    # Seed a realistic mix of rows so SQLite exercises all indexes
+    with q._conn() as conn:
+        rows = []
+        for i in range(200):
+            ts = (now - timedelta(days=i % 10, minutes=i)).isoformat()
+            rows.append((
+                f"c-{i}", f"Show{i % 5}", f"S01E{i:03d}", PRIORITY_BACKLOG, "completed",
+                1, None, ts, ts, ts, None, None, None, KIND_TRANSLATION, 0, ""
+            ))
+        for i in range(5):
+            ts = (now - timedelta(minutes=i)).isoformat()
+            retry = (now + timedelta(minutes=5 + i)).isoformat() if i == 4 else None
+            rows.append((
+                f"p-{i}", f"Show{i}", f"S02E{i:03d}", PRIORITY_MANUAL, "pending",
+                0, None, ts, None, None, retry, None, None, KIND_TRANSLATION, 0, ""
+            ))
+        rows.append((
+            "r-0", "Show0", "S03E01", PRIORITY_MANUAL, "running",
+            1, None, now.isoformat(), now.isoformat(), None, None, None, None, KIND_TRANSLATION, 0, ""
+        ))
+        conn.executemany(
+            """
+            INSERT INTO translation_queue
+            (id, project_name, episode_name, priority, status, attempts, last_error,
+             created_at, started_at, completed_at, next_retry_at, options, logs, kind, review_count, lang)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            rows,
+        )
+        conn.commit()
+
+        now_iso = now.isoformat()
+        today = now.date().isoformat()
+
+        # 1. dequeue_next
+        _assert_uses_index(
+            conn,
+            """
+            SELECT * FROM translation_queue
+            WHERE status IN ('queued', 'pending')
+              AND (next_retry_at IS NULL OR next_retry_at <= ?)
+              AND kind IN (?)
+            ORDER BY CASE WHEN priority = 10 THEN -3 WHEN priority = 1 THEN -2 ELSE priority END ASC, created_at ASC
+            LIMIT 1
+            """,
+            (now_iso, KIND_TRANSLATION),
+            "dequeue_next",
+        )
+        # 2. peek
+        _assert_uses_index(
+            conn,
+            """
+            SELECT * FROM translation_queue
+            WHERE status IN ('pending', 'queued') AND kind = ?
+              AND (next_retry_at IS NULL OR next_retry_at <= ?)
+            ORDER BY CASE WHEN priority = 10 THEN -3 WHEN priority = 1 THEN -2 ELSE priority END ASC, created_at ASC
+            LIMIT 1
+            """,
+            (KIND_TRANSLATION, now_iso),
+            "peek",
+        )
+        # 3. claim_backlog_window
+        _assert_uses_index(
+            conn,
+            """
+            SELECT * FROM translation_queue
+            WHERE status = 'pending' AND kind = 'translation' AND priority = ?
+              AND (next_retry_at IS NULL OR next_retry_at <= ?)
+            ORDER BY created_at ASC LIMIT 200
+            """,
+            (PRIORITY_BACKLOG, now_iso),
+            "claim_backlog_window",
+        )
+        # 4. get_summary (grouped + completed_today)
+        _assert_uses_index(
+            conn,
+            "SELECT kind, status, COUNT(*) as cnt FROM translation_queue GROUP BY kind, status",
+            (),
+            "get_summary_grouped",
+        )
+        _assert_uses_index(
+            conn,
+            "SELECT COUNT(*) as cnt FROM translation_queue "
+            "WHERE kind = 'translation' AND status = 'completed' AND completed_at IS NOT NULL AND completed_at >= ?",
+            (today,),
+            "get_summary_completed_today",
+        )
+        # 5. get_all (distinct kinds, pending/queued group, single-status priority bucket, project filter)
+        _assert_uses_index(
+            conn,
+            "SELECT DISTINCT kind FROM translation_queue",
+            (),
+            "get_all_distinct_kinds",
+        )
+        _assert_uses_index(
+            conn,
+            "SELECT * FROM translation_queue WHERE kind IN (?) AND status IN ('pending', 'queued') "
+            "ORDER BY CASE WHEN priority = 10 THEN -3 WHEN priority = 1 THEN -2 ELSE priority END ASC, created_at DESC LIMIT 100",
+            (KIND_TRANSLATION,),
+            "get_all_pending_queued",
+        )
+        _assert_uses_index(
+            conn,
+            "SELECT * FROM translation_queue WHERE kind = ? AND status = 'completed' AND priority = ? "
+            "ORDER BY created_at DESC LIMIT 100",
+            (KIND_TRANSLATION, PRIORITY_BACKLOG),
+            "get_all_completed_bucket",
+        )
+        _assert_uses_index(
+            conn,
+            "SELECT * FROM translation_queue WHERE status = 'pending' AND project_name = ? COLLATE NOCASE "
+            "ORDER BY CASE WHEN priority = 10 THEN -3 WHEN priority = 1 THEN -2 ELSE priority END ASC, created_at DESC LIMIT 100",
+            ("Show0",),
+            "get_all_project_filter",
+        )
+        # 6. _ahead
+        rank = "CASE WHEN priority = 10 THEN -3 WHEN priority = 1 THEN -2 ELSE priority END"
+        _assert_uses_index(
+            conn,
+            f"SELECT COUNT(*) FROM translation_queue WHERE kind = ? AND status IN ('pending', 'queued') AND id != ? "
+            f"AND ({rank} < ? OR ({rank} = ? AND created_at < ?))",
+            (KIND_TRANSLATION, "p-2", -2, -2, now_iso),
+            "_ahead",
+        )
+        # 7. _queue_part
+        _assert_uses_index(
+            conn,
+            "SELECT id, project_name, episode_name, kind, status, options, started_at "
+            "FROM translation_queue WHERE status = 'running' ORDER BY started_at",
+            (),
+            "_queue_part",
+        )
+        # 8. _by_project (activity.py and queue.py)
+        _assert_uses_index(
+            conn,
+            "SELECT project_name, status = 'running' AS running, COUNT(*) AS n FROM translation_queue "
+            "WHERE kind IN ('translation', 'extraction') AND status IN ('pending', 'queued', 'running', 'paused_daily_limit') "
+            "GROUP BY project_name, status = 'running'",
+            (),
+            "_by_project_activity",
+        )
+        _assert_uses_index(
+            conn,
+            "SELECT project_name, status, COUNT(*) as cnt FROM translation_queue "
+            "WHERE kind = 'translation' AND status IN ('pending', 'queued', 'running') "
+            "GROUP BY project_name, status",
+            (),
+            "_by_project_queue",
+        )
+        # 9. completions_by_day & counts_by_priority
+        _assert_uses_index(
+            conn,
+            "SELECT substr(completed_at, 1, 10) AS d, COUNT(*) AS c FROM translation_queue "
+            "WHERE kind = 'translation' AND status = 'completed' AND completed_at IS NOT NULL "
+            "GROUP BY d ORDER BY d DESC LIMIT 14",
+            (),
+            "completions_by_day",
+        )
+        _assert_uses_index(
+            conn,
+            "SELECT priority, COUNT(*) AS c FROM translation_queue "
+            "WHERE kind = 'translation' AND status IN ('pending','running','paused_daily_limit') GROUP BY priority",
+            (),
+            "counts_by_priority",
+        )
+        # 10. MIN(next_retry_at)
+        _assert_uses_index(
+            conn,
+            "SELECT MIN(next_retry_at) as earliest FROM translation_queue "
+            "WHERE status = 'pending' AND next_retry_at IS NOT NULL",
+            (),
+            "min_next_retry_at",
+        )
+        # 11. reset_orphaned_running
+        _assert_uses_index(
+            conn,
+            "UPDATE translation_queue SET status = 'pending', started_at = NULL WHERE status = 'running'",
+            (),
+            "reset_orphaned_running",
+        )
+        # 12. runner claims (_pending_items and _pending_count)
+        _assert_uses_index(
+            conn,
+            "SELECT id, project_name, episode_name FROM translation_queue "
+            "WHERE status IN ('pending', 'queued') AND kind = ? "
+            "AND (next_retry_at IS NULL OR next_retry_at <= ?) "
+            "ORDER BY CASE WHEN priority = 10 THEN -2 ELSE priority END ASC, created_at ASC",
+            (KIND_TRANSLATION, now_iso),
+            "claims_pending_items",
+        )
+        _assert_uses_index(
+            conn,
+            "SELECT COUNT(*) FROM translation_queue WHERE status IN ('pending', 'queued') AND kind = ?",
+            (KIND_TRANSLATION,),
+            "claims_pending_count",
+        )
+
+
+def test_get_summary_consolidated_matches_expected_schema_and_counts(temp_db):
+    q = TranslationQueue(temp_db)
+    now = datetime.now(timezone.utc)
+    today_ts = now.isoformat()
+    yesterday_ts = (now - timedelta(days=2)).isoformat()
+
+    # Translation rows across every status
+    id_pending = q.enqueue("S", "E1", PRIORITY_MANUAL)
+    id_queued = q.enqueue("S", "E2", PRIORITY_MANUAL)
+    q.continue_item(id_queued)
+    id_running = q.enqueue("S", "E3", PRIORITY_MANUAL)
+    q.update_status(id_running, status="running")
+    id_comp_today = q.enqueue("S", "E4", PRIORITY_MANUAL)
+    q.update_status(id_comp_today, status="completed", completed_at=today_ts)
+    id_comp_old = q.enqueue("S", "E5", PRIORITY_MANUAL)
+    q.update_status(id_comp_old, status="completed", completed_at=yesterday_ts)
+    id_failed = q.enqueue("S", "E6", PRIORITY_MANUAL)
+    q.update_status(id_failed, status="failed")
+    id_paused = q.enqueue("S", "E7", PRIORITY_MANUAL)
+    q.update_status(id_paused, status="paused_daily_limit")
+    id_cancelled = q.enqueue("S", "E8", PRIORITY_MANUAL)
+    q.update_status(id_cancelled, status="cancelled")
+    id_postponed_tr = q.enqueue("S", "E9", PRIORITY_MANUAL)
+    q.update_status(id_postponed_tr, status="postponed")
+
+    # Extraction rows (active + completed + postponed)
+    q.enqueue("S", "X1", PRIORITY_MANUAL, kind=KIND_EXTRACTION)
+    id_ex_run = q.enqueue("S", "X2", PRIORITY_MANUAL, kind=KIND_EXTRACTION)
+    q.update_status(id_ex_run, status="running")
+    id_ex_done = q.enqueue("S", "X3", PRIORITY_MANUAL, kind=KIND_EXTRACTION)
+    q.update_status(id_ex_done, status="completed", completed_at=today_ts)
+    id_ex_post = q.enqueue("S", "X4", PRIORITY_MANUAL, kind=KIND_EXTRACTION)
+    q.update_status(id_ex_post, status="postponed")
+
+    # Export retry rows (active + completed)
+    q.enqueue("S", "R1", PRIORITY_MANUAL, kind=KIND_EXPORT_RETRY)
+    id_er_done = q.enqueue("S", "R2", PRIORITY_MANUAL, kind=KIND_EXPORT_RETRY)
+    q.update_status(id_er_done, status="completed", completed_at=today_ts)
+
+    assert id_pending  # silence unused lint
+    summary = q.get_summary()
+    assert summary == {
+        "pending": 2,             # pending (1) + queued (1)
+        "queued": 1,
+        "running": 1,
+        "completed": 2,
+        "completed_today": 1,     # only today's translation completion
+        "failed": 1,
+        "paused_daily_limit": 1,
+        "cancelled": 1,
+        "postponed": 2,           # across translation + extraction
+        "postponed_count": 2,
+        "extraction_count": 2,    # pending + running
+        "export_retry_count": 1,  # pending
+    }
+
+
+def test_get_all_preserves_display_order_priority_and_filters(temp_db):
+    q = TranslationQueue(temp_db)
+    base = datetime(2026, 1, 1, 12, 0, 0, tzinfo=timezone.utc)
+
+    def _insert(rid, project, status, priority, offset_sec, kind=KIND_TRANSLATION):
+        ts = (base + timedelta(seconds=offset_sec)).isoformat()
+        with q._conn() as conn:
+            conn.execute(
+                """
+                INSERT INTO translation_queue
+                (id, project_name, episode_name, priority, status, created_at, kind, lang)
+                VALUES (?, ?, ?, ?, ?, ?, ?, '')
+                """,
+                (rid, project, rid, priority, status, ts, kind),
+            )
+            conn.commit()
+
+    # Running (group 1)
+    _insert("run-1", "ShowA", "running", PRIORITY_BACKLOG, 1)
+    # Pending & queued interleaved by priority (group 2):
+    # RUN_NOW (10 -> -3) > MANUAL (1 -> -2) > HIGH (-1) > WEBHOOK (0) > SYNC (2) > BACKLOG (3) > LOW (5)
+    _insert("p-low", "ShowA", "pending", PRIORITY_LOW, 10)
+    _insert("p-backlog", "ShowA", "pending", PRIORITY_BACKLOG, 11)
+    _insert("p-manual-old", "ShowA", "pending", PRIORITY_MANUAL, 12)
+    _insert("p-manual-new", "ShowA", "pending", PRIORITY_MANUAL, 13)
+    _insert("q-run-now", "ShowA", "queued", PRIORITY_RUN_NOW, 5)
+    _insert("p-high", "ShowB", "pending", PRIORITY_HIGH, 14)
+    _insert("p-webhook", "ShowB", "pending", PRIORITY_WEBHOOK, 15)
+    # Later groups
+    _insert("paused-1", "ShowA", "paused_daily_limit", PRIORITY_MANUAL, 20)
+    _insert("post-1", "ShowA", "postponed", PRIORITY_MANUAL, 21)
+    _insert("fail-1", "ShowA", "failed", PRIORITY_MANUAL, 22)
+    _insert("comp-old", "ShowA", "completed", PRIORITY_BACKLOG, 1)
+    _insert("comp-new", "ShowA", "completed", PRIORITY_BACKLOG, 50)
+    _insert("comp-manual", "ShowB", "completed", PRIORITY_MANUAL, 2)
+    _insert("canc-1", "ShowA", "cancelled", PRIORITY_MANUAL, 25)
+    _insert("custom-1", "ShowA", "weird_status", PRIORITY_MANUAL, 26)
+    # Extraction item
+    _insert("ext-1", "ShowA", "completed", PRIORITY_MANUAL, 60, kind=KIND_EXTRACTION)
+
+    ids = [r["id"] for r in q.get_all(limit=100)]
+    assert ids == [
+        "run-1",
+        "q-run-now",
+        "p-manual-new",
+        "p-manual-old",
+        "p-high",
+        "p-webhook",
+        "p-backlog",
+        "p-low",
+        "paused-1",
+        "post-1",
+        "fail-1",
+        "comp-manual",
+        "comp-new",
+        "comp-old",
+        "canc-1",
+        "custom-1",
+    ]
+    assert all(r["work_type"] == KIND_TRANSLATION for r in q.get_all(limit=100))
+
+    # Limit stops early without scanning later groups
+    assert [r["id"] for r in q.get_all(limit=3)] == ["run-1", "q-run-now", "p-manual-new"]
+    assert q.get_all(limit=0) == []
+
+    # include_all_kinds=True merges extraction into completed bucket at right priority/created_at
+    all_kinds_ids = [r["id"] for r in q.get_all(limit=100, include_all_kinds=True)]
+    assert all_kinds_ids.index("ext-1") < all_kinds_ids.index("comp-manual")
+    assert all_kinds_ids.index("comp-manual") < all_kinds_ids.index("comp-new")
+
+    # Project filter (case-insensitive)
+    show_b_ids = [r["id"] for r in q.get_all(limit=100, project="showb")]
+    assert show_b_ids == ["p-high", "p-webhook", "comp-manual"]
+
+
+def test_exact_priority_ordering_across_dequeue_peek_and_ahead(temp_db):
+    q = TranslationQueue(temp_db)
+    base = datetime(2026, 1, 1, 12, 0, 0, tzinfo=timezone.utc)
+
+    ordered_specs = [
+        ("run_now_1", PRIORITY_RUN_NOW, "queued", 10),
+        ("run_now_2", PRIORITY_RUN_NOW, "queued", 20),
+        ("manual_1", PRIORITY_MANUAL, "pending", 10),
+        ("manual_2", PRIORITY_MANUAL, "pending", 20),
+        ("high_1", PRIORITY_HIGH, "pending", 1),
+        ("webhook_1", PRIORITY_WEBHOOK, "pending", 1),
+        ("sync_1", PRIORITY_SYNC, "pending", 1),
+        ("backlog_1", PRIORITY_BACKLOG, "pending", 1),
+        ("low_1", PRIORITY_LOW, "pending", 1),
+    ]
+    with q._conn() as conn:
+        for rid, prio, st, sec in reversed(ordered_specs):
+            conn.execute(
+                """
+                INSERT INTO translation_queue
+                (id, project_name, episode_name, priority, status, created_at, kind, lang)
+                VALUES (?, 'Show', ?, ?, ?, ?, 'translation', '')
+                """,
+                (rid, rid, prio, st, (base + timedelta(seconds=sec)).isoformat()),
+            )
+        conn.commit()
+
+    # _ahead must agree with exact dequeue order for every item
+    for expected_ahead, (rid, _, _, _) in enumerate(ordered_specs):
+        row = q.get_item(rid)
+        assert on_demand._ahead(q, row) == expected_ahead, f"Wrong _ahead for {rid}"
+
+    # peek + dequeue_next must drain in exact order
+    for expected_id, _, _, _ in ordered_specs:
+        peeked = q.peek()
+        assert peeked is not None and peeked["id"] == expected_id
+        claimed = q.dequeue_next(work_types=(KIND_TRANSLATION,))
+        assert claimed is not None and claimed["id"] == expected_id
+    assert q.peek() is None
+    assert q.dequeue_next(work_types=(KIND_TRANSLATION,)) is None
+
+
+def test_on_demand_live_state_calls_ahead_once_and_derives_queue_position(temp_db, monkeypatch):
+    q = TranslationQueue(temp_db)
+    q.enqueue("Show", "S01E01", PRIORITY_MANUAL)
+    q.enqueue("Show", "S01E02", PRIORITY_MANUAL)
+
+    calls = []
+    real_ahead = on_demand._ahead
+
+    def spy_ahead(queue, row):
+        calls.append(row["id"])
+        return real_ahead(queue, row)
+
+    monkeypatch.setattr(on_demand, "_ahead", spy_ahead)
+    monkeypatch.setattr(on_demand.storage, "load_episode_metadata", lambda p, e: {})
+
+    live = on_demand._live_state(q, "Show", {"episode_name": "S01E02", "initial_state": "queued"}, "")
+    assert live["state"] == "queued"
+    assert live["ahead"] == 1
+    assert live["queue_position"] == 2
+    assert len(calls) == 1
+
+    # When _ahead returns None, queue_position must also be None
+    monkeypatch.setattr(on_demand, "_ahead", lambda queue, row: None)
+    live_none = on_demand._live_state(q, "Show", {"episode_name": "S01E02", "initial_state": "queued"}, "")
+    assert live_none["ahead"] is None
+    assert live_none["queue_position"] is None

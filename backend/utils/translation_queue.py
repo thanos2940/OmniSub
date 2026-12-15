@@ -221,6 +221,31 @@ class TranslationQueue:
                 "ON translation_queue (project_name COLLATE NOCASE, episode_name COLLATE NOCASE, lang, kind)"
             )
 
+            # Composite and partial indexes for hot queue, activity, dashboard, and worker queries
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_tq_kind_status_priority_created "
+                "ON translation_queue (kind, status, priority, created_at)"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_tq_running_started "
+                "ON translation_queue (started_at) WHERE status = 'running'"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_tq_completed_at "
+                "ON translation_queue (kind, completed_at) "
+                "WHERE status = 'completed' AND completed_at IS NOT NULL"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_tq_pending_next_retry "
+                "ON translation_queue (next_retry_at) "
+                "WHERE status = 'pending' AND next_retry_at IS NOT NULL"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_tq_active_kind_project "
+                "ON translation_queue (kind, status, project_name) "
+                "WHERE status IN ('pending', 'queued', 'running', 'paused_daily_limit')"
+            )
+
             # Create job_history table
             conn.execute("""
                 CREATE TABLE IF NOT EXISTS job_history (
@@ -748,6 +773,9 @@ class TranslationQueue:
         project: Optional[str] = None,
     ) -> List[Dict]:
         """Retrieve items from queue ordered by status, priority, and created time (optionally one project's)."""
+        if limit <= 0:
+            return []
+
         if isinstance(work_types, str):
             types_list = [work_types]
         elif work_types is not None:
@@ -755,50 +783,149 @@ class TranslationQueue:
         else:
             types_list = None
 
-        where_clauses = []
-        params = []
+        status_groups = (
+            ("running",),
+            ("pending", "queued"),
+            ("paused_daily_limit",),
+            ("postponed",),
+            ("failed",),
+            ("completed",),
+            ("cancelled",),
+        )
+        known_statuses = tuple(s for grp in status_groups for s in grp)
+        prio_order_sql = (
+            "CASE WHEN priority = 10 THEN -3 WHEN priority = 1 THEN -2 ELSE priority END ASC, "
+            "created_at DESC"
+        )
 
-        if types_list:
-            placeholders = ",".join("?" for _ in types_list)
-            where_clauses.append(f"kind IN ({placeholders})")
-            params.extend(types_list)
-        elif not include_all_kinds:
-            where_clauses.append("kind = 'translation'")
-        if project:
-            where_clauses.append("project_name = ? COLLATE NOCASE")
-            params.append(project)
-
-        where_sql = f"WHERE {' AND '.join(where_clauses)}" if where_clauses else ""
-        params.append(limit)
+        def _prio_rank(p: int) -> int:
+            return -3 if p == PRIORITY_RUN_NOW else (-2 if p == PRIORITY_MANUAL else p)
 
         with self._conn() as conn:
-            cursor = conn.execute(
-                f"""
-                SELECT * FROM translation_queue
-                {where_sql}
-                ORDER BY 
-                    CASE status 
-                        WHEN 'running' THEN 1
-                        WHEN 'pending' THEN 2
-                        WHEN 'queued' THEN 2
-                        WHEN 'paused_daily_limit' THEN 3
-                        WHEN 'postponed' THEN 4
-                        WHEN 'failed' THEN 5
-                        WHEN 'completed' THEN 6
-                        WHEN 'cancelled' THEN 7
-                        ELSE 8
-                    END,
-                    CASE WHEN priority = 10 THEN -3 WHEN priority = 1 THEN -2 ELSE priority END ASC,
-                    created_at DESC
-                LIMIT ?
-                """,
-                params
-            )
-            items = []
-            for row in cursor.fetchall():
-                d = dict(row)
-                d["work_type"] = d.get("kind") or "translation"
-                items.append(d)
+            if types_list:
+                kinds = types_list
+            elif not include_all_kinds:
+                kinds = [KIND_TRANSLATION]
+            elif project:
+                kinds = None
+            else:
+                kinds = [r[0] for r in conn.execute("SELECT DISTINCT kind FROM translation_queue").fetchall()]
+                if not kinds:
+                    return []
+
+            items: List[Dict] = []
+
+            for grp in status_groups:
+                remaining = limit - len(items)
+                if remaining <= 0:
+                    break
+
+                # For single-status, non-project queries with known kinds, walk
+                # idx_tq_kind_status_priority_created by (kind, status, priority)
+                # in reverse created_at order so large historical buckets (e.g.
+                # 10,000+ completed rows) avoid temp-sorting the entire bucket.
+                if len(grp) == 1 and kinds and not project:
+                    st = grp[0]
+                    k_ph = ",".join("?" for _ in kinds)
+                    prio_rows = conn.execute(
+                        f"SELECT DISTINCT priority FROM translation_queue "
+                        f"WHERE kind IN ({k_ph}) AND status = ?",
+                        [*kinds, st],
+                    ).fetchall()
+                    if not prio_rows:
+                        continue
+                    for prio in sorted((r[0] for r in prio_rows), key=_prio_rank):
+                        remaining = limit - len(items)
+                        if remaining <= 0:
+                            break
+                        if len(kinds) == 1:
+                            rows = conn.execute(
+                                "SELECT * FROM translation_queue "
+                                "WHERE kind = ? AND status = ? AND priority = ? "
+                                "ORDER BY created_at DESC LIMIT ?",
+                                (kinds[0], st, prio, remaining),
+                            ).fetchall()
+                        else:
+                            cand = []
+                            for k in kinds:
+                                cand.extend(
+                                    conn.execute(
+                                        "SELECT * FROM translation_queue "
+                                        "WHERE kind = ? AND status = ? AND priority = ? "
+                                        "ORDER BY created_at DESC LIMIT ?",
+                                        (k, st, prio, remaining),
+                                    ).fetchall()
+                                )
+                            cand.sort(key=lambda r: r["created_at"] or "", reverse=True)
+                            rows = cand[:remaining]
+                        for row in rows:
+                            d = dict(row)
+                            d["work_type"] = d.get("kind") or "translation"
+                            items.append(d)
+                    continue
+
+                where_clauses = []
+                params: List[Any] = []
+                if kinds:
+                    k_ph = ",".join("?" for _ in kinds)
+                    where_clauses.append(f"kind IN ({k_ph})")
+                    params.extend(kinds)
+                if len(grp) == 1:
+                    where_clauses.append("status = ?")
+                    params.append(grp[0])
+                else:
+                    s_ph = ",".join("?" for _ in grp)
+                    where_clauses.append(f"status IN ({s_ph})")
+                    params.extend(grp)
+                if project:
+                    where_clauses.append("project_name = ? COLLATE NOCASE")
+                    params.append(project)
+                params.append(remaining)
+
+                cursor = conn.execute(
+                    f"""
+                    SELECT * FROM translation_queue
+                    WHERE {' AND '.join(where_clauses)}
+                    ORDER BY {prio_order_sql}
+                    LIMIT ?
+                    """,
+                    params,
+                )
+                for row in cursor.fetchall():
+                    d = dict(row)
+                    d["work_type"] = d.get("kind") or "translation"
+                    items.append(d)
+
+            # Fallback for any unrecognized status values (preserves ELSE 8 ordering)
+            remaining = limit - len(items)
+            if remaining > 0:
+                where_clauses = []
+                params = []
+                if kinds:
+                    k_ph = ",".join("?" for _ in kinds)
+                    where_clauses.append(f"kind IN ({k_ph})")
+                    params.extend(kinds)
+                ks_ph = ",".join("?" for _ in known_statuses)
+                where_clauses.append(f"status NOT IN ({ks_ph})")
+                params.extend(known_statuses)
+                if project:
+                    where_clauses.append("project_name = ? COLLATE NOCASE")
+                    params.append(project)
+                params.append(remaining)
+                cursor = conn.execute(
+                    f"""
+                    SELECT * FROM translation_queue
+                    WHERE {' AND '.join(where_clauses)}
+                    ORDER BY {prio_order_sql}
+                    LIMIT ?
+                    """,
+                    params,
+                )
+                for row in cursor.fetchall():
+                    d = dict(row)
+                    d["work_type"] = d.get("kind") or "translation"
+                    items.append(d)
+
             return items
 
     def list_items(
@@ -839,32 +966,38 @@ class TranslationQueue:
 
     def get_summary(self) -> Dict:
         """Get counts of tasks by status and limits consumed today."""
+        counts: Dict[str, int] = {}
+        postponed_count = 0
+        extraction_count = 0
+        export_retry_count = 0
+        active_statuses = ("pending", "queued", "running")
+
         with self._conn() as conn:
-            cursor = conn.execute("SELECT status, COUNT(*) as cnt FROM translation_queue WHERE kind = 'translation' GROUP BY status")
-            counts = {row["status"]: row["cnt"] for row in cursor.fetchall()}
-            
-            # Count completed today (UTC)
+            cursor = conn.execute(
+                "SELECT kind, status, COUNT(*) as cnt FROM translation_queue GROUP BY kind, status"
+            )
+            for row in cursor.fetchall():
+                kind = row["kind"]
+                status = row["status"]
+                cnt = row["cnt"]
+                if kind == KIND_TRANSLATION:
+                    counts[status] = cnt
+                elif kind == KIND_EXTRACTION and status in active_statuses:
+                    extraction_count += cnt
+                elif kind == KIND_EXPORT_RETRY and status in active_statuses:
+                    export_retry_count += cnt
+                if status == "postponed":
+                    postponed_count += cnt
+
+            # Count completed today (UTC) via partial index idx_tq_completed_at
             today_start = datetime.now(timezone.utc).date().isoformat()
             cursor_today = conn.execute(
-                "SELECT COUNT(*) as cnt FROM translation_queue WHERE kind = 'translation' AND status = 'completed' AND completed_at >= ?",
+                "SELECT COUNT(*) as cnt FROM translation_queue "
+                "WHERE kind = 'translation' AND status = 'completed' "
+                "AND completed_at IS NOT NULL AND completed_at >= ?",
                 (today_start,)
             )
             completed_today = cursor_today.fetchone()["cnt"]
-
-            cursor_postponed = conn.execute(
-                "SELECT COUNT(*) as cnt FROM translation_queue WHERE status = 'postponed'"
-            )
-            postponed_count = cursor_postponed.fetchone()["cnt"]
-
-            cursor_extraction = conn.execute(
-                "SELECT COUNT(*) as cnt FROM translation_queue WHERE kind = 'extraction' AND status IN ('pending', 'queued', 'running')"
-            )
-            extraction_count = cursor_extraction.fetchone()["cnt"]
-
-            cursor_export = conn.execute(
-                "SELECT COUNT(*) as cnt FROM translation_queue WHERE kind = 'export_retry' AND status IN ('pending', 'queued', 'running')"
-            )
-            export_retry_count = cursor_export.fetchone()["cnt"]
 
         return {
             "pending": counts.get("pending", 0) + counts.get("queued", 0),
