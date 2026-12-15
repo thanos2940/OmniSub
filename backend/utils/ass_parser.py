@@ -132,23 +132,24 @@ def _tokenize(text: str) -> List[Tuple[str, str]]:
 def _split_tags(text: str) -> Tuple[str, str, str, List[str]]:
     """Separate a Text field into (prefix_tags, suffix_tags, visible, inline_tags).
 
-    ``prefix_tags`` / ``suffix_tags`` are the contiguous tag blocks at the very
-    start/end of the line (positioning, fades, line-wide italics). ``visible``
-    is the human-readable text with ``\\N`` converted to newlines and ``\\h`` to
-    spaces. ``inline_tags`` are any tag blocks left in the middle — dropped in
-    this first version but reported so the caller can flag the line.
+    ``prefix_tags`` / ``suffix_tags`` are the leading/trailing tag runs at the
+    start/end of the line (positioning, fades, line-wide italics), ignoring
+    intervening whitespace-only text tokens. ``visible`` is the human-readable
+    text with ``\\N`` converted to newlines and ``\\h`` to spaces.
+    ``inline_tags`` are any tag blocks left in the middle — dropped in this
+    first version but reported so the caller can flag the line.
     """
     tokens = _tokenize(text)
 
     start = 0
-    while start < len(tokens) and tokens[start][0] == "tag":
+    while start < len(tokens) and (tokens[start][0] == "tag" or not tokens[start][1].strip()):
         start += 1
     end = len(tokens)
-    while end > start and tokens[end - 1][0] == "tag":
+    while end > start and (tokens[end - 1][0] == "tag" or not tokens[end - 1][1].strip()):
         end -= 1
 
-    prefix = "".join(t[1] for t in tokens[:start])
-    suffix = "".join(t[1] for t in tokens[end:])
+    prefix = "".join(t[1] for t in tokens[:start] if t[0] == "tag")
+    suffix = "".join(t[1] for t in tokens[end:] if t[0] == "tag")
 
     middle = tokens[start:end]
     inline_tags = [t[1] for t in middle if t[0] == "tag"]
