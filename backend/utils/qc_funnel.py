@@ -18,6 +18,7 @@ import re
 from typing import Dict, List, Optional
 
 from utils.language_profiles import get_profile, is_likely_english
+from utils.script_guard import strip_subtitle_markup
 
 logger = logging.getLogger(__name__)
 
@@ -31,7 +32,8 @@ _TRAILING_TRIM = "\"'»”’)]）」』 \t\r\n"
 
 
 def _latin_ratio(text: str) -> float:
-    cleaned = re.sub(r"[0-9\s\W]", "", text, flags=re.UNICODE)
+    visible = strip_subtitle_markup(text)
+    cleaned = re.sub(r"[0-9\s\W]", "", visible, flags=re.UNICODE)
     if not cleaned:
         return 0.0
     latin = sum(1 for c in cleaned if "A" <= c <= "Z" or "a" <= c <= "z")
