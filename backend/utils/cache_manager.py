@@ -60,6 +60,15 @@ def clear_client_cache() -> None:
         _client_cache.clear()
 
 
+def glossary_term_sort_key(term: Dict[str, Any]) -> Tuple[str, str, str]:
+    """Deterministic sort key for glossary entries matching rendered table order."""
+    return (
+        str(term.get("term") or ""),
+        str(term.get("sense") or "").strip(),
+        str(term.get("translation") or ""),
+    )
+
+
 def compute_fingerprint(
     glossary: Dict,
     context_guide: str,
@@ -74,10 +83,10 @@ def compute_fingerprint(
     Changes to glossary terms, context guide text, model, target language, or
     structured mode will produce a different fingerprint.
     """
-    # Sort terms by 'term' field for deterministic ordering
+    # Sort terms by (term, sense, translation) for deterministic ordering matching rendered rows
     terms = sorted(
-        glossary.get("terms", []),
-        key=lambda t: t.get("term", "")
+        glossary.get("terms") or [],
+        key=glossary_term_sort_key,
     )
     data = {"terms": terms, "context_guide": context_guide}
     if model_name:

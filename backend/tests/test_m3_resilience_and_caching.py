@@ -2,7 +2,7 @@
 M3 Test Suite: Gemini Free-Tier Resilience, Prefix Caching & Fallback.
 
 Tests covering:
-1. Prompt Assembler: Deterministic byte-order prefix stability (Bible -> Context -> Glossary -> Profiles -> TM -> Blacklist -> Lookahead/Prev -> Cues) and cache fingerprints.
+1. Prompt Assembler: Deterministic byte-order prefix stability (Bible -> Conformance -> Episode Context -> Forced -> Profiles -> Blacklist -> Priority Glossary -> TM -> Prev/Lookahead -> Cues) and cache fingerprints.
 2. DualLock & Rate Limiter: 15 RPM / 1,500 RPD token bucket enforcement, thread/asyncio safety, and daily reset mechanics.
 3. API Call Wrapper & Model Resolver: Response-driven 429 classification (RPM vs RPD), parse_retry_after, exponential backoff, and seamless failover to Flash-Lite.
 """
@@ -67,13 +67,15 @@ class TestPromptAssemblerAndPrefixCaching:
         """Glossary order permutation produces identical fingerprint and system instruction."""
         terms_1 = [
             {"term": "Zeta", "translation": "Ζήτα", "type": "person"},
-            {"term": "Alpha", "translation": "Άλφα", "type": "location"},
+            {"term": "Alpha", "translation": "Άλφα", "type": "location", "sense": "city"},
+            {"term": "Alpha", "translation": "Αλφα", "type": "other", "sense": "letter"},
             {"term": "Mu", "translation": "Μι", "type": "object"},
         ]
         terms_2 = [
-            {"term": "Alpha", "translation": "Άλφα", "type": "location"},
+            {"term": "Alpha", "translation": "Αλφα", "type": "other", "sense": "letter"},
             {"term": "Mu", "translation": "Μι", "type": "object"},
             {"term": "Zeta", "translation": "Ζήτα", "type": "person"},
+            {"term": "Alpha", "translation": "Άλφα", "type": "location", "sense": "city"},
         ]
         meta_1 = {"glossary": {"terms": terms_1}, "context_guide": "Episode 1 Guide", "target_language": "Greek"}
         meta_2 = {"glossary": {"terms": terms_2}, "context_guide": "Episode 1 Guide", "target_language": "Greek"}
@@ -82,12 +84,14 @@ class TestPromptAssemblerAndPrefixCaching:
         bible_2 = compile_bible("ShowA", meta_2, "gemini-flash-lite-latest")
 
         assert bible_1.fingerprint == bible_2.fingerprint
+        assert bible_1.system_instruction == bible_2.system_instruction
         assert len(bible_1.fingerprint) == 16
         assert bible_1.structured is True
 
     def test_strict_byte_order_prefix_hierarchy(self):
-        """Prompt sections must strictly follow the stability hierarchy:
-        Conformance -> Episode Context -> Character Profiles -> Negative Blacklist -> Forced -> Priority Glossary -> Few-shot TM -> Prev Context -> Lookahead -> Cues.
+        """Prompt sections must strictly follow the two-tier stability hierarchy:
+        Episode-static: Conformance -> Episode Context -> Forced Translations
+        Per-scene: Character Profiles -> Negative Blacklist -> Priority Glossary -> Few-shot TM -> Prev Context -> Lookahead -> Cues.
         """
         bible = Bible(
             project_name="TestProj",
@@ -117,9 +121,9 @@ class TestPromptAssemblerAndPrefixCaching:
         prompt = req.prompt
         pos_cf = prompt.find("CONFORMANCE_HINT_BLOCK")
         pos_ep = prompt.find("EPISODE_CONTEXT_GUIDE_BLOCK")
+        pos_forced = prompt.find("FORCED_TRANSLATIONS_BLOCK")
         pos_ch = prompt.find("CHARACTER_PROFILES_BLOCK")
         pos_neg = prompt.find("NEGATIVE_BLACKLIST_BLOCK")
-        pos_forced = prompt.find("FORCED_TRANSLATIONS_BLOCK")
         pos_pg = prompt.find("PRIORITY_GLOSSARY_BLOCK")
         pos_fs = prompt.find("FEW_SHOT_TM_BLOCK")
         pos_prev = prompt.find("[prev] Previous scene dialogue")
@@ -132,7 +136,56 @@ class TestPromptAssemblerAndPrefixCaching:
         assert pos_fs != -1 and pos_neg != -1 and pos_forced != -1
         assert pos_prev != -1 and pos_la != -1 and pos_cue1 != -1 and pos_cue2 != -1
 
-        assert pos_cf < pos_ep < pos_ch < pos_neg < pos_forced < pos_pg < pos_fs < pos_prev < pos_la < pos_cue1 < pos_cue2
+        assert pos_cf < pos_ep < pos_forced < pos_ch < pos_neg < pos_pg < pos_fs < pos_prev < pos_la < pos_cue1 < pos_cue2
+
+    def test_multi_scene_shared_prefix_through_forced_translations(self):
+        """Scenes in the same episode share a byte-identical prefix through forced_translations
+        even when per-scene character_context and negative_examples differ."""
+        bible = Bible(
+            project_name="TestProj",
+            target_language="Greek",
+            system_instruction="Fixed System Instruction",
+            fingerprint="fp12345678901234",
+            glossary={"terms": []},
+            structured=False,
+            model_name="gemini-flash-lite-latest",
+        )
+
+        forced_block = "FORCED_TRANSLATIONS_BLOCK"
+        req_scene_1 = assemble_scene_request(
+            bible=bible,
+            source_texts=["Scene 1 line."],
+            indices=[0],
+            conformance_hint="CONFORMANCE_HINT_BLOCK",
+            episode_context="EPISODE_CONTEXT_GUIDE_BLOCK",
+            forced_translations=forced_block,
+            character_block="Alice: formal",
+            negative_block="Avoid: bad phrase 1",
+            priority_block="Term1|Όρος1",
+            few_shot_block="TM_1",
+            context_hint="Prev 1",
+            lookahead_hint="Next 1",
+        )
+        req_scene_2 = assemble_scene_request(
+            bible=bible,
+            source_texts=["Scene 2 line."],
+            indices=[10],
+            conformance_hint="CONFORMANCE_HINT_BLOCK",
+            episode_context="EPISODE_CONTEXT_GUIDE_BLOCK",
+            forced_translations=forced_block,
+            character_block="Bob: casual, Charlie: gruff",
+            negative_block="Avoid: bad phrase 2",
+            priority_block="Term2|Όρος2",
+            few_shot_block="TM_2",
+            context_hint="Prev 2",
+            lookahead_hint="Next 2",
+        )
+
+        end_1 = req_scene_1.prompt.index(forced_block) + len(forced_block)
+        end_2 = req_scene_2.prompt.index(forced_block) + len(forced_block)
+        assert end_1 == end_2
+        assert req_scene_1.prompt[:end_1] == req_scene_2.prompt[:end_2]
+        assert req_scene_1.prompt[end_1:] != req_scene_2.prompt[end_2:]
 
     def test_priority_glossary_omitted_when_full_glossary_small(self):
         """When system_instruction already has <= 80 terms, priority_glossary is omitted to save tokens."""
