@@ -205,3 +205,121 @@ class TestPromptInstructionsPurity:
         assert "->" not in rule
         assert "Tanjiro" in rule
         assert "Τάντζιρο" in rule
+
+
+class TestEdgeQuotePreservation:
+    """Regression tests ensuring valid edge quotes and apostrophes are preserved."""
+
+    def test_straight_quotes_preserved(self):
+        assert sanitize_translation_text('"Καλημέρα", είπε.') == '"Καλημέρα", είπε.'
+        assert sanitize_translation_text('Είπε "καλημέρα"') == 'Είπε "καλημέρα"'
+        assert sanitize_translation_text('"Καλημέρα", είπε "ναι"') == '"Καλημέρα", είπε "ναι"'
+
+    def test_curly_quotes_preserved(self):
+        assert sanitize_translation_text('“Καλημέρα”, είπε.') == '“Καλημέρα”, είπε.'
+        assert sanitize_translation_text('Είπε “καλημέρα”') == 'Είπε “καλημέρα”'
+        assert sanitize_translation_text('“Καλημέρα”, είπε “ναι”') == '“Καλημέρα”, είπε “ναι”'
+
+    def test_speaker_dash_quotes_preserved(self):
+        assert sanitize_translation_text('- "Καλημέρα"') == '- "Καλημέρα"'
+        assert sanitize_translation_text('- “Καλημέρα”') == '- “Καλημέρα”'
+        assert sanitize_translation_text('— "Πώς είσαι;"') == '— "Πώς είσαι;"'
+
+    def test_two_line_quotes_preserved(self):
+        straight = '"Πρώτη γραμμή\nδεύτερη γραμμή."'
+        assert sanitize_translation_text(straight) == straight
+
+        curly = '“Πρώτη γραμμή\nδεύτερη γραμμή.”'
+        assert sanitize_translation_text(curly) == curly
+
+        italicized = '<i>"Πρώτη γραμμή</i>\n<i>δεύτερη γραμμή."</i>'
+        assert sanitize_translation_text(italicized) == italicized
+
+    def test_leading_and_trailing_apostrophes_preserved(self):
+        assert sanitize_translation_text("'Cause I know.") == "'Cause I know."
+        assert sanitize_translation_text("'Til tomorrow.") == "'Til tomorrow."
+        assert sanitize_translation_text("Runnin'") == "Runnin'"
+        assert sanitize_translation_text("My parents'") == "My parents'"
+        assert sanitize_translation_text("'Ασε με") == "'Ασε με"
+        assert sanitize_translation_text("'Cause he's runnin'") == "'Cause he's runnin'"
+
+    def test_quoted_dual_format_leaks_still_unwrap(self):
+        assert sanitize_translation_text('"How are you" -> "Πως είσαι"') == "Πως είσαι"
+        assert sanitize_translation_text("'How are you -> Πως είσαι'") == "Πως είσαι"
+        assert sanitize_translation_text('“How are you” -> “Πως είσαι”') == "Πως είσαι"
+        assert sanitize_translation_text('"How are you -> Είπε "καλημέρα""') == 'Είπε "καλημέρα"'
+
+    def test_parse_structured_preserves_edge_quotes(self):
+        import json
+
+        payload = json.dumps({
+            "lines": [
+                {"i": 1, "t": '"Καλημέρα", είπε "ναι"'},
+                {"i": 2, "t": '- "Πώς είσαι;"'},
+                {"i": 3, "t": '"Πρώτη γραμμή<br>δεύτερη γραμμή."'},
+                {"i": 4, "t": "'Cause I know."},
+                {"i": 5, "t": "My parents'"},
+                {"i": 6, "t": '“Καλημέρα”, είπε “ναι”'},
+            ]
+        })
+        parsed = parse_structured(payload, expected_count=6)
+        assert [p["text"] for p in parsed] == [
+            '"Καλημέρα", είπε "ναι"',
+            '- "Πώς είσαι;"',
+            '"Πρώτη γραμμή\nδεύτερη γραμμή."',
+            "'Cause I know.",
+            "My parents'",
+            '“Καλημέρα”, είπε “ναι”',
+        ]
+
+    def test_parse_translations_from_text_preserves_edge_quotes(self):
+        text_output = (
+            '1| "Καλημέρα", είπε "ναι"\n'
+            '2| - "Πώς είσαι;"\n'
+            '3| "Πρώτη γραμμή<br>δεύτερη γραμμή."\n'
+            "4| 'Cause I know.\n"
+            "5| Runnin'\n"
+            '6| “Καλημέρα”, είπε “ναι”'
+        )
+        parsed = parse_translations_from_text(text_output)
+        assert [p["text"] for p in parsed] == [
+            '"Καλημέρα", είπε "ναι"',
+            '- "Πώς είσαι;"',
+            '"Πρώτη γραμμή\nδεύτερη γραμμή."',
+            "'Cause I know.",
+            "Runnin'",
+            '“Καλημέρα”, είπε “ναι”',
+        ]
+
+    @pytest.mark.asyncio
+    async def test_translate_missing_line_with_context_preserves_edge_quotes(self, monkeypatch):
+        from unittest.mock import AsyncMock
+        from services.translation.line_recovery import _translate_missing_line_with_context
+
+        monkeypatch.setattr("utils.storage.load_project_metadata", lambda _name: {})
+
+        cases = [
+            ('  "Καλημέρα", είπε "ναι"  ', '"Καλημέρα", είπε "ναι"'),
+            ('  - "Πώς είσαι;"  ', '- "Πώς είσαι;"'),
+            ('  “Πρώτη γραμμή\nδεύτερη γραμμή.”  ', '“Πρώτη γραμμή\nδεύτερη γραμμή.”'),
+            ("  'Cause I know.  ", "'Cause I know."),
+            ("  My parents'  ", "My parents'"),
+            ('  "How are you" -> "Πως είσαι"  ', "Πως είσαι"),
+        ]
+
+        parsed_srt = [{"original": "Source line", "translated": ""}]
+        for raw_output, expected in cases:
+            monkeypatch.setattr("adk_agents.llm_factory.generate", AsyncMock(return_value=raw_output))
+            result = await _translate_missing_line_with_context(
+                project_name="TestProj",
+                episode_name="E01",
+                line_idx=0,
+                parsed_srt=parsed_srt,
+                translated_map={},
+                target_lang_name="Greek",
+                target_lang_code="el",
+                model_name="gemini-2.5-flash",
+                rate_limiter=None,
+            )
+            assert result == expected
+
