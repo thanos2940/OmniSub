@@ -8,6 +8,13 @@ import { useToast } from '../context/ToastContext';
 import { Button, Modal } from './ui';
 import { useDialogs } from '../context/DialogContext';
 
+function isTranslatable(item) {
+    if (!item) return false;
+    if (item.translatable === false) return false;
+    if (item._ass && item._ass.translatable === false) return false;
+    return true;
+}
+
 function getDurationSeconds(timecode) {
     if (!timecode || !timecode.includes('-->')) return 0;
     try {
@@ -398,38 +405,53 @@ const EditorView = ({ data, glossary, onRetranslateLine, onUpdateGlossary, onDat
         }
     };
 
-    const isTranslatable = (item) => {
-        if (!item) return false;
-        if (item.translatable === false) return false;
-        if (item._ass && item._ass.translatable === false) return false;
-        return true;
-    };
-
     // Search + status filtering. Each visible row keeps its true index into `data`
     // so deletions and the review resolver still target the right line.
-    const query = searchQuery.trim().toLowerCase();
-    const matchesStatus = (item) => {
-        if (filterStatus === 'untranslated') return isTranslatable(item) && !item.translated && !item.needs_review;
-        if (filterStatus === 'review') return !!item.needs_review;
-        if (filterStatus === 'edited') return !!(item.is_edited || item.tm_user_edited);
-        return true;
-    };
-    const visibleRows = data
-        .map((item, idx) => ({ item, idx }))
-        .filter(({ item }) =>
-            matchesStatus(item) &&
-            (!query ||
-                (item.original || '').toLowerCase().includes(query) ||
-                (item.translated || '').toLowerCase().includes(query) ||
-                (item.timecode || '').toLowerCase().includes(query))
-        );
+    const visibleRows = useMemo(() => {
+        const query = searchQuery.trim().toLowerCase();
+        const matchesStatus = (item) => {
+            if (filterStatus === 'untranslated') return isTranslatable(item) && !item.translated && !item.needs_review;
+            if (filterStatus === 'review') return !!item.needs_review;
+            if (filterStatus === 'edited') return !!(item.is_edited || item.tm_user_edited);
+            return true;
+        };
+        const rows = [];
+        for (let idx = 0; idx < data.length; idx++) {
+            const item = data[idx];
+            if (
+                matchesStatus(item) &&
+                (!query ||
+                    (item.original || '').toLowerCase().includes(query) ||
+                    (item.translated || '').toLowerCase().includes(query) ||
+                    (item.timecode || '').toLowerCase().includes(query))
+            ) {
+                rows.push({ item, idx });
+            }
+        }
+        return rows;
+    }, [data, filterStatus, searchQuery]);
 
-    const counts = {
-        all: data.length,
-        untranslated: data.filter(it => isTranslatable(it) && !it.translated && !it.needs_review).length,
-        review: data.filter(it => it.needs_review).length,
-        edited: data.filter(it => it.is_edited || it.tm_user_edited).length,
-    };
+    const counts = useMemo(() => {
+        let untranslated = 0;
+        let review = 0;
+        let edited = 0;
+        for (const it of data) {
+            if (it.needs_review) {
+                review += 1;
+            } else if (isTranslatable(it) && !it.translated) {
+                untranslated += 1;
+            }
+            if (it.is_edited || it.tm_user_edited) {
+                edited += 1;
+            }
+        }
+        return {
+            all: data.length,
+            untranslated,
+            review,
+            edited,
+        };
+    }, [data]);
 
     const [visibleLimit, setVisibleLimit] = useState(300);
 
@@ -460,8 +482,22 @@ const EditorView = ({ data, glossary, onRetranslateLine, onUpdateGlossary, onDat
         }
     }, [visibleRows.length]);
 
-    const allVisibleSelected = visibleRows.length > 0 && visibleRows.every(({ item }) => selected.has(item.id));
-    const someVisibleSelected = visibleRows.some(({ item }) => selected.has(item.id));
+    const { allVisibleSelected, someVisibleSelected } = useMemo(() => {
+        if (selected.size === 0 || visibleRows.length === 0) {
+            return { allVisibleSelected: false, someVisibleSelected: false };
+        }
+        let all = true;
+        let some = false;
+        for (const { item } of visibleRows) {
+            if (selected.has(item.id)) {
+                some = true;
+            } else {
+                all = false;
+            }
+            if (some && !all) break;
+        }
+        return { allVisibleSelected: all, someVisibleSelected: some };
+    }, [visibleRows, selected]);
 
     useEffect(() => {
         if (selectAllRef.current) {

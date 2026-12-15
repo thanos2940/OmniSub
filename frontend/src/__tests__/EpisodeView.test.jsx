@@ -23,18 +23,23 @@ vi.mock('../hooks/useTranslate', () => ({
     useTranslationEngine: () => 'agent',
 }));
 vi.mock('../components/TermHarvestModal', () => ({ default: () => null }));
+let lastEditorProps = null;
 // A minimal editor: one textarea per line, and the Save button.
 vi.mock('../components/EditorView', () => ({
-    default: ({ data, onDataUpdate, onSave, dirty }) => (
-        <div>
-            {dirty && <span>Unsaved changes</span>}
-            {data.map((item, idx) => (
-                <textarea key={idx} aria-label={`line ${idx}`} value={item.translated || ''}
-                    onChange={e => onDataUpdate(data.map((it, i) => (i === idx ? { ...it, translated: e.target.value } : it)))} />
-            ))}
-            <button type="button" onClick={() => onSave()}>Save</button>
-        </div>
-    ),
+    default: (props) => {
+        lastEditorProps = props;
+        const { data, onDataUpdate, onSave, dirty } = props;
+        return (
+            <div>
+                {dirty && <span>Unsaved changes</span>}
+                {data.map((item, idx) => (
+                    <textarea key={idx} aria-label={`line ${idx}`} value={item.translated || ''}
+                        onChange={e => onDataUpdate(data.map((it, i) => (i === idx ? { ...it, translated: e.target.value, is_edited: true } : it)))} />
+                ))}
+                <button type="button" onClick={() => onSave()}>Save</button>
+            </div>
+        );
+    },
 }));
 
 import { api } from '../api';
@@ -63,6 +68,7 @@ const flush = () => act(async () => { await Promise.resolve(); await Promise.res
 describe('EpisodeView loads', () => {
     beforeEach(() => {
         live = false;
+        lastEditorProps = null;
         api.getEpisode.mockReset();
         api.getProject.mockReset();
         api.saveEpisode.mockReset();
@@ -140,5 +146,125 @@ describe('EpisodeView loads', () => {
         await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Overwrite' })); });
         await flush();
         expect(api.saveEpisode).toHaveBeenLastCalledWith('Show', 'E1', expect.any(Array), { lang: null, etag: '*' });
+    });
+
+    it('preserves untouched row references on single-line edit in primary language', async () => {
+        const multiLineEpisode = {
+            status: 200,
+            headers: { etag: 'e1' },
+            data: {
+                data: [
+                    { id: 1, original: 'One', translated: 'Ένα', translations: { el: 'Ένα' } },
+                    { id: 2, original: 'Two', translated: '', translations: { el: '' } },
+                    { id: 3, original: 'Three', translated: 'Τρία', translations: { el: 'Τρία' } },
+                ],
+                metadata: {},
+            },
+        };
+        api.getEpisode.mockImplementation(() => Promise.resolve(multiLineEpisode));
+        api.saveEpisode.mockImplementation(() => Promise.resolve({ data: { etag: 'e2' }, headers: {} }));
+        renderAt('/project/Show/episode/E1');
+        await flush();
+
+        expect(screen.getByText(/1 not translated yet/)).toBeInTheDocument();
+        const beforeRows = lastEditorProps.data;
+        expect(beforeRows).toHaveLength(3);
+
+        fireEvent.change(screen.getByLabelText('line 1'), { target: { value: 'Δύο' } });
+        const afterRows = lastEditorProps.data;
+
+        expect(afterRows[0]).toBe(beforeRows[0]);
+        expect(afterRows[2]).toBe(beforeRows[2]);
+        expect(afterRows[1]).not.toBe(beforeRows[1]);
+        expect(afterRows[1].translated).toBe('Δύο');
+        expect(afterRows[1].translations.el).toBe('Δύο');
+        expect(afterRows[1].is_edited).toBe(true);
+        expect(screen.getByText('Unsaved changes')).toBeInTheDocument();
+        expect(screen.getByText(/fully translated/)).toBeInTheDocument();
+
+        await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Save' })); });
+        await flush();
+        const savedPayload = api.saveEpisode.mock.calls[0][2];
+        expect(savedPayload[0]).toBe(beforeRows[0]);
+        expect(savedPayload[2]).toBe(beforeRows[2]);
+        expect(savedPayload[1].translated).toBe('Δύο');
+        expect(savedPayload[1].translations.el).toBe('Δύο');
+    });
+
+    it('preserves untouched row references on single-line edit in secondary language and resets cache on language switch', async () => {
+        const multiLangProject = {
+            status: 200,
+            data: {
+                name: 'Show',
+                target_language: 'Greek',
+                target_languages: ['Greek', 'Spanish'],
+                glossary: { terms: [] },
+                episodes: [],
+            },
+        };
+        const multiLineEpisode = {
+            status: 200,
+            headers: { etag: 'e1' },
+            data: {
+                data: [
+                    { id: 1, original: 'One', translated: 'Ένα', translations: { el: 'Ένα', es: 'Uno' } },
+                    { id: 2, original: 'Two', translated: 'Δύο', translations: { el: 'Δύο', es: 'Dos' } },
+                    { id: 3, original: 'Three', translated: 'Τρία', translations: { el: 'Τρία', es: 'Tres' } },
+                ],
+                metadata: {},
+            },
+        };
+        api.getProject.mockImplementation(() => Promise.resolve(multiLangProject));
+        api.getEpisode.mockImplementation(() => Promise.resolve(multiLineEpisode));
+        renderAt('/project/Show/episode/E1');
+        await flush();
+
+        // Switch to secondary language (Spanish)
+        fireEvent.change(screen.getByLabelText('Language'), { target: { value: 'Spanish' } });
+        const spanishBefore = lastEditorProps.data;
+        expect(spanishBefore.map(r => r.translated)).toEqual(['Uno', 'Dos', 'Tres']);
+
+        // Edit line 1 in Spanish
+        fireEvent.change(screen.getByLabelText('line 1'), { target: { value: 'Dos editado' } });
+        const spanishAfter = lastEditorProps.data;
+
+        expect(spanishAfter[0]).toBe(spanishBefore[0]);
+        expect(spanishAfter[2]).toBe(spanishBefore[2]);
+        expect(spanishAfter[1]).not.toBe(spanishBefore[1]);
+        expect(spanishAfter[1].translated).toBe('Dos editado');
+        expect(spanishAfter[1].translations.es).toBe('Dos editado');
+        expect(spanishAfter[1].translations.el).toBe('Δύο');
+
+        // Switch back to primary language (Greek): cache must be bypassed and Greek text intact
+        fireEvent.change(screen.getByLabelText('Language'), { target: { value: 'Greek' } });
+        const greekAfter = lastEditorProps.data;
+        expect(greekAfter.map(r => r.translated)).toEqual(['Ένα', 'Δύο', 'Τρία']);
+    });
+
+    it('processes all rows when a bulk update replaces every row', async () => {
+        const multiLineEpisode = {
+            status: 200,
+            headers: { etag: 'e1' },
+            data: {
+                data: [
+                    { id: 1, original: 'One', translated: 'A', translations: { el: 'A' } },
+                    { id: 2, original: 'Two', translated: 'B', translations: { el: 'B' } },
+                ],
+                metadata: {},
+            },
+        };
+        api.getEpisode.mockImplementation(() => Promise.resolve(multiLineEpisode));
+        renderAt('/project/Show/episode/E1');
+        await flush();
+
+        act(() => {
+            lastEditorProps.onDataUpdate([
+                { ...lastEditorProps.data[0], translated: 'B', is_edited: true },
+                { ...lastEditorProps.data[1], translated: '', is_edited: true },
+            ]);
+        });
+
+        expect(lastEditorProps.data.map(r => r.translated)).toEqual(['B', '']);
+        expect(lastEditorProps.data.every(r => r.is_edited)).toBe(true);
     });
 });

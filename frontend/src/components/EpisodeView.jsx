@@ -65,45 +65,72 @@ const EpisodeView = () => {
     const activeLangCode = getLangCode(selectedLang || primaryLang);
     const primaryLangCode = getLangCode(primaryLang);
 
+    const editorDataCacheRef = React.useRef({
+        activeLangCode: null,
+        primaryLangCode: null,
+        byItem: new WeakMap(),
+    });
+
     const editorData = useMemo(() => {
-        return (data || []).map(item => {
-            const resolvedText = item.translations?.[activeLangCode] || (activeLangCode === primaryLangCode ? item.translated : '') || '';
-            if (item.translated === resolvedText) {
-                return item;
+        const cache = editorDataCacheRef.current;
+        const sameLangs = cache.activeLangCode === activeLangCode && cache.primaryLangCode === primaryLangCode;
+        const prevByItem = sameLangs ? cache.byItem : new WeakMap();
+        const nextByItem = new WeakMap();
+
+        const projected = (data || []).map(item => {
+            if (item && typeof item === 'object' && prevByItem.has(item)) {
+                const cached = prevByItem.get(item);
+                nextByItem.set(item, cached);
+                return cached;
             }
-            return {
-                ...item,
-                translated: resolvedText
-            };
+            const resolvedText = item.translations?.[activeLangCode] || (activeLangCode === primaryLangCode ? item.translated : '') || '';
+            const result = item.translated === resolvedText
+                ? item
+                : { ...item, translated: resolvedText };
+            if (item && typeof item === 'object') {
+                nextByItem.set(item, result);
+            }
+            return result;
         });
+
+        editorDataCacheRef.current = {
+            activeLangCode,
+            primaryLangCode,
+            byItem: nextByItem,
+        };
+        return projected;
     }, [data, activeLangCode, primaryLangCode]);
 
     // The latest values the stable handlers below read (they must not change identity on every render,
     // or every memoised SubtitleRow re-renders on each keystroke).
     const liveRef = React.useRef({});
-    liveRef.current = { data, selectedLang, primaryLang, activeLangCode, primaryLangCode };
+    liveRef.current = { data, editorData, selectedLang, primaryLang, activeLangCode, primaryLangCode };
 
     const handleEditorDataUpdate = useCallback((updatedEditorData) => {
-        const { activeLangCode, primaryLangCode } = liveRef.current;
+        const { editorData: prevEditorData, activeLangCode, primaryLangCode } = liveRef.current;
         editGenRef.current += 1;
         setData(prev => (prev || []).map((item, idx) => {
-            const updatedItem = (updatedEditorData && updatedEditorData[idx]) || {};
+            const updatedItem = updatedEditorData && updatedEditorData[idx];
+            if (updatedItem && (updatedItem === item || (prevEditorData && updatedItem === prevEditorData[idx]))) {
+                return item;
+            }
+            const sourceItem = updatedItem || {};
             const translations = { ...(item.translations || {}) };
-            translations[activeLangCode] = updatedItem.translated ?? '';
+            translations[activeLangCode] = sourceItem.translated ?? '';
 
             const mapped = {
                 ...item,
                 translations,
-                is_edited: updatedItem.is_edited,
-                update_tm: updatedItem.update_tm,
-                needs_review: updatedItem.needs_review,
-                review_issues: updatedItem.review_issues,
-                review_scores: updatedItem.review_scores,
-                previous_translated: updatedItem.previous_translated !== undefined ? updatedItem.previous_translated : item.previous_translated,
+                is_edited: sourceItem.is_edited,
+                update_tm: sourceItem.update_tm,
+                needs_review: sourceItem.needs_review,
+                review_issues: sourceItem.review_issues,
+                review_scores: sourceItem.review_scores,
+                previous_translated: sourceItem.previous_translated !== undefined ? sourceItem.previous_translated : item.previous_translated,
             };
 
             if (activeLangCode === primaryLangCode) {
-                mapped.translated = updatedItem.translated ?? '';
+                mapped.translated = sourceItem.translated ?? '';
             }
             return mapped;
         }));
@@ -466,13 +493,24 @@ const EpisodeView = () => {
     const running = !!activeJob || queueEntry?.phase === 'running';
     const runProgress = activeJob ? activeJob.progress : queueEntry?.progress;
 
+    const { hasTranslation, missingLines } = useMemo(() => {
+        let translated = false;
+        let missing = 0;
+        for (const d of editorData) {
+            if (d.translated) {
+                translated = true;
+            } else if (isTranslatableLine(d)) {
+                missing += 1;
+            }
+        }
+        return { hasTranslation: translated, missingLines: missing };
+    }, [editorData]);
+
     if (loading) return <div className="flex h-[60vh] items-center justify-center gap-2 text-sm text-gray-500"><Loader2 size={18} className="animate-spin text-indigo-600" /> Loading {episodeName}…</div>;
 
     // SubtitleEdit fixes are SRT-only: not offered for ASS/SSA episodes (the backend
     // also refuses them, but hide the affordance so the intent is clear).
     const isAssFormat = ['ass', 'ssa'].includes((episodeMetadata?.original_format || episodeMetadata?.original_extension || '').toLowerCase());
-    const hasTranslation = editorData.some(d => d.translated);
-    const missingLines = editorData.filter(d => isTranslatableLine(d) && !d.translated).length;
     const complete = hasTranslation && missingLines === 0;
     const busy = processing || running || queueing;
     const subtitle = [
