@@ -40,6 +40,22 @@ logger = logging.getLogger(__name__)
 # Letters only (no digits/underscore), Unicode-aware.
 _WORD_RE = re.compile(r"[^\W\d_]+", re.UNICODE)
 
+# Subtitle presentation markup that must never be rewritten or counted as visible
+# language text: ASS override blocks ({\an8…}), inline HTML tags (<i>…), and
+# case-sensitive ASS escape sequences (\N, \n, \h).
+_SUBTITLE_MARKUP_RE = re.compile(r"\{[^}]*\}|</?[a-zA-Z][^>]*>|\\[Nnh]")
+
+
+def strip_subtitle_markup(text: str) -> str:
+    """Replace ASS override blocks, inline HTML tags, and ASS escapes with spaces.
+
+    Replacing each span with a single space keeps adjacent visible words separate
+    (e.g. ``Πρώτη\\NΔεύτερη`` → ``Πρώτη Δεύτερη``).
+    """
+    if not text:
+        return ""
+    return _SUBTITLE_MARKUP_RE.sub(" ", text)
+
 # Latin beyond this point (Extended-A and up: ł ś ę ầ ậ ƒ …) is not plausible in a
 # non-Latin target unless the source has it. Basic Latin + Latin-1 Supplement stay
 # allowed so ordinary proper nouns (Café, Müller, José) never trip the guard.
@@ -171,7 +187,17 @@ def normalize_confusables(text: str, target_lang_code: str) -> Tuple[str, int]:
         fixed += len(alien)
         return "".join(table.get(c, c) for c in token)
 
-    return _WORD_RE.sub(_fix_token, clean_text), fixed
+    parts: List[str] = []
+    last = 0
+    for match in _SUBTITLE_MARKUP_RE.finditer(clean_text):
+        start, end = match.span()
+        if start > last:
+            parts.append(_WORD_RE.sub(_fix_token, clean_text[last:start]))
+        parts.append(match.group(0))
+        last = end
+    if last < len(clean_text):
+        parts.append(_WORD_RE.sub(_fix_token, clean_text[last:]))
+    return "".join(parts), fixed
 
 
 def foreign_issues(original: str, translated: str, target_lang_code: str) -> List[str]:
@@ -190,11 +216,12 @@ def foreign_issues(original: str, translated: str, target_lang_code: str) -> Lis
     target_scripts = set(profile.scripts)
     is_latin_target = "LATIN" in target_scripts and len(target_scripts) == 1
 
-    src = original or ""
+    src = strip_subtitle_markup(original or "")
+    visible_translated = strip_subtitle_markup(translated)
     issues: List[str] = []
 
     stray = {
-        c for c in translated
+        c for c in visible_translated
         if _is_foreign(c, allowed, allow_extended_latin=is_latin_target) and c not in src
     }
     if stray:
@@ -209,7 +236,7 @@ def foreign_issues(original: str, translated: str, target_lang_code: str) -> Lis
     if not is_latin_target:
         # Latin spliced into a target-script word (ακούsheτε) — only where the word is
         # mostly target-script, so real Latin names and acronyms are not flagged.
-        for token in _WORD_RE.findall(translated):
+        for token in _WORD_RE.findall(visible_translated):
             if len(token) < 2 or token in src:
                 continue
             native = [c for c in token if script_of(c) in target_scripts]
@@ -276,9 +303,10 @@ def flag_rows(rows: List[Dict], target_lang_code: str) -> int:
 
 def latin_ratio(text: str) -> float:
     """Compute the ratio of Latin alphabetic characters to total alphabetic characters."""
-    if not text:
+    visible = strip_subtitle_markup(text)
+    if not visible:
         return 0.0
-    letters = [c for c in text if c.isalpha()]
+    letters = [c for c in visible if c.isalpha()]
     if not letters:
         return 0.0
     latin = sum(1 for c in letters if script_of(c) == "LATIN")
@@ -297,10 +325,16 @@ def detect_latin_leakage(
     target_scripts = set(profile.scripts) if profile else set()
     if not target_scripts or "LATIN" in target_scripts:
         return False
-    words = _WORD_RE.findall(translated or "")
+    visible_translated = strip_subtitle_markup(translated or "")
+    words = _WORD_RE.findall(visible_translated)
     if len(words) < min_words:
         return False
-    if original and translated and original.strip().lower() == translated.strip().lower():
+    visible_original = strip_subtitle_markup(original or "")
+    if (
+        visible_original
+        and visible_translated
+        and visible_original.strip().lower() == visible_translated.strip().lower()
+    ):
         return True
-    return latin_ratio(translated) >= threshold
+    return latin_ratio(visible_translated) >= threshold
 
