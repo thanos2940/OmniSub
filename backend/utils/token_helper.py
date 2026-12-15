@@ -1,28 +1,40 @@
-from typing import Dict, Any
-import json
+from typing import Any, Dict, Optional
+
+from adk_agents.translator_agent import (
+    SYSTEM_GLOSSARY_LIMIT,
+    _build_glossary_context,
+    build_translator_instruction,
+)
+
 
 def estimate_tokens(text: str) -> int:
-    """
-    Heuristic token estimator (characters / 4).
-    Adds a 15% buffer for safety and XML tag overhead common in Omnisub.
-    """
+    """Estimate tokens using the 4-characters-per-token heuristic (len(text) // 4)."""
     if not text:
         return 0
-    
-    # Simple heuristic + 15% buffer
-    base_tokens = len(text) / 3.8
-    return int(base_tokens * 1.15)
+    return len(text) // 4
 
-def estimate_glossary_tokens(glossary: Dict[str, Any]) -> int:
-    """Estimates tokens for the glossary as it would be formatted in a prompt."""
-    if not glossary or 'terms' not in glossary:
+
+def estimate_glossary_tokens(
+    glossary: Optional[Dict[str, Any]],
+    limit: Optional[int] = SYSTEM_GLOSSARY_LIMIT,
+) -> int:
+    """Estimate tokens for the glossary formatted as a compact prompt pipe-table."""
+    if not glossary or not glossary.get("terms"):
         return 0
-    
-    # The prompt usually includes terms in a list format
-    # Example: "Term (Gender): Translation. Description."
-    glossary_str = json.dumps(glossary.get("terms", []), ensure_ascii=False)
-    return estimate_tokens(glossary_str)
 
-def get_base_instruction_tokens() -> int:
-    """Estimated tokens for the static TranslatorAgent instructions."""
-    return 1200 # Fixed estimate for the system instructions + few-shot examples
+    glossary_context = _build_glossary_context(glossary, limit=limit)
+    return estimate_tokens(glossary_context)
+
+
+def get_base_instruction_tokens(
+    target_language: str = "English",
+    structured: bool = False,
+) -> int:
+    """Estimate tokens for the static TranslatorAgent system instructions."""
+    instruction = build_translator_instruction(
+        target_language=target_language,
+        glossary=None,
+        context_guide="",
+        structured=structured,
+    )
+    return estimate_tokens(instruction)
