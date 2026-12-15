@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import { Check, Save, Sparkles, AlertTriangle, Ban } from 'lucide-react';
 import { api } from '../api';
 import { useToast } from '../context/ToastContext';
@@ -17,6 +17,7 @@ const ReviewLineResolver = ({
     const [, setMeasuring] = useState(false);
     const [promoting, setPromoting] = useState(false);
     const [blacklisting, setBlacklisting] = useState(false);
+    const requestIdRef = useRef(0);
     const toast = useToast();
     const { confirm, prompt } = useDialogs();
 
@@ -29,28 +30,44 @@ const ReviewLineResolver = ({
     }, [line.index, line.episode, line.translated]);
 
     useEffect(() => {
-        const delayDebounce = setTimeout(() => {
-            measureConformance();
-        }, 300);
+        const reqId = ++requestIdRef.current;
 
-        return () => clearTimeout(delayDebounce);
-    }, [text]);
-
-    const measureConformance = async () => {
         if (!text.trim()) {
             setConformance(null);
-            return;
-        }
-        setMeasuring(true);
-        try {
-            const res = await api.measureConformance(projectName, text, line.timecode);
-            setConformance(res.data);
-        } catch (err) {
-            console.error("Conformance check failed", err);
-        } finally {
             setMeasuring(false);
+            return undefined;
         }
-    };
+
+        const controller = new AbortController();
+        const delayDebounce = setTimeout(async () => {
+            setMeasuring(true);
+            try {
+                const res = await api.measureConformance(projectName, text, line.timecode, controller.signal);
+                if (controller.signal.aborted || reqId !== requestIdRef.current) return;
+                setConformance(res.data);
+            } catch (err) {
+                if (
+                    controller.signal.aborted ||
+                    reqId !== requestIdRef.current ||
+                    err?.name === 'CanceledError' ||
+                    err?.name === 'AbortError' ||
+                    err?.code === 'ERR_CANCELED'
+                ) {
+                    return;
+                }
+                console.error("Conformance check failed", err);
+            } finally {
+                if (!controller.signal.aborted && reqId === requestIdRef.current) {
+                    setMeasuring(false);
+                }
+            }
+        }, 300);
+
+        return () => {
+            clearTimeout(delayDebounce);
+            controller.abort();
+        };
+    }, [text, projectName, line.timecode]);
 
     const [saving, setSaving] = useState(false);
     const [resolving, setResolving] = useState(false);

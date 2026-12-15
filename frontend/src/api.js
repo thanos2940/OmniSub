@@ -440,7 +440,12 @@ export const api = {
     // Feedback and Conformance (Plan 28/29)
     getFeedbackSuggestions: (project, minFreq = 2) => axios.get(`${API_URL}/projects/${encodeURIComponent(project)}/feedback/suggestions`, { params: { min_freq: minFreq } }),
     acceptFeedbackSuggestion: (project, data) => axios.post(`${API_URL}/projects/${encodeURIComponent(project)}/feedback/suggestions/accept`, data),
-    measureConformance: (project, text, timecode) => axios.post(`${API_URL}/projects/${encodeURIComponent(project)}/conformance/measure`, { text, timecode }),
+    measureConformance: (project, text, timecode, signal = undefined) =>
+        axios.post(
+            `${API_URL}/projects/${encodeURIComponent(project)}/conformance/measure`,
+            { text, timecode },
+            signal ? { signal } : undefined
+        ),
     blacklistAndRetry: (project, episode, data) => axios.post(`${API_URL}/projects/${encodeURIComponent(project)}/episodes/${encodeURIComponent(episode)}/blacklist-retry`, data, LONG_CALL),
 
     // Embedded ASS Subtitle Lookup & Extraction

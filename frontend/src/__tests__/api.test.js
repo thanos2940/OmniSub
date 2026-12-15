@@ -177,4 +177,19 @@ describe('api', () => {
         expect(config.headers).toEqual({ 'If-None-Match': 'W/"r-1"' });
         expect(config.validateStatus(304)).toBe(true);
     });
+
+    it('measureConformance omits config when no signal is given and forwards { signal } when provided', async () => {
+        await api.measureConformance('Show', 'Hello world', '00:00:01,000 --> 00:00:03,000');
+        const [url1, body1, config1] = axios.post.mock.calls[0];
+        expect(url1).toMatch(/\/projects\/Show\/conformance\/measure$/);
+        expect(body1).toEqual({ text: 'Hello world', timecode: '00:00:01,000 --> 00:00:03,000' });
+        expect(config1).toBeUndefined();
+
+        const controller = new AbortController();
+        await api.measureConformance('Show', 'Hello world', '00:00:01,000 --> 00:00:03,000', controller.signal);
+        const [url2, body2, config2] = axios.post.mock.calls[1];
+        expect(url2).toMatch(/\/projects\/Show\/conformance\/measure$/);
+        expect(body2).toEqual({ text: 'Hello world', timecode: '00:00:01,000 --> 00:00:03,000' });
+        expect(config2).toEqual({ signal: controller.signal });
+    });
 });
