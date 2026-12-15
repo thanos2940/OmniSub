@@ -69,6 +69,14 @@ class ScanResult:
     target_sub_path: Optional[str] = None
     source_subs: List[str] = field(default_factory=list)  # ALL source-language files, primary first
 
+
+@dataclass
+class DirectoryScanResult:
+    """Result of a single-pass directory scan."""
+    accessible: bool
+    files: List[Path] = field(default_factory=list)
+    index: dict = field(default_factory=dict)
+
 class SubtitleScannerService:
     """Detect subtitle presence by inspecting the filesystem directly.
 
@@ -189,6 +197,20 @@ class SubtitleScannerService:
             logger.warning(f"Subtitle scan failed for {media_path}: {e}")
 
         return result
+
+    def scan_directory(self, dir_path: str) -> DirectoryScanResult:
+        """Scan a directory once, returning accessibility, regular files, and stem index."""
+        try:
+            directory = Path(dir_path)
+            if not directory.exists():
+                return DirectoryScanResult(accessible=False)
+            files = [f for f in directory.iterdir() if f.is_file()]
+        except Exception as e:
+            logger.debug(f"Directory scan inaccessible for {dir_path}: {e}")
+            return DirectoryScanResult(accessible=False)
+
+        index = self.scan_directory_index(dir_path, files=files)
+        return DirectoryScanResult(accessible=True, files=files, index=index)
 
     def scan_directory_index(self, dir_path: str, files: Optional[List[Path]] = None) -> dict:
         """Scan a directory once and build a mapping of clean stems to ScanResults."""
