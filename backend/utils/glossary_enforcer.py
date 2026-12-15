@@ -104,15 +104,14 @@ def enforce_glossary(
         return translated_lines, 0
 
     from utils import storage
-    from utils.text_normalize import contains_term
+    from utils.text_normalize import GlossaryTermIndex
 
     config = storage.load_global_config()
     morphology_normalization = config.get("morphology_normalization", True)
     morphology_stemming = config.get("morphology_stemming", True)
 
-    lines = list(translated_lines)
-    correction_count = 0
-
+    active_terms = []
+    index_entries = []
     for term_def in terms:
         term = term_def.get("term", "")
         translation = term_def.get("translation", "")
@@ -126,18 +125,42 @@ def enforce_glossary(
         # Build word-boundary regex for safe replacement
         flags = 0 if case_sensitive else re.IGNORECASE
         pattern = re.compile(rf"(?<!\w){re.escape(term)}(?!\w)", flags=flags)
+        active_terms.append((term, translation, pattern))
+        index_entries.append((term, translation))
 
-        for i, (src_line, trans_line) in enumerate(zip(source_lines, lines)):
-            if not src_line or not trans_line:
-                continue
+    if not active_terms:
+        return translated_lines, 0
 
-            # Check: does the source line contain this term?
-            if not contains_term(src_line, term, lang="English", normalization=morphology_normalization, stemming=False):
-                continue
+    term_index = GlossaryTermIndex(
+        index_entries,
+        source_lang="English",
+        target_lang=target_lang,
+        normalization=morphology_normalization,
+        stemming=morphology_stemming,
+    )
+
+    lines = list(translated_lines)
+    correction_count = 0
+    is_greek_target = target_lang.lower() == "greek"
+
+    for i, (src_line, trans_line) in enumerate(zip(source_lines, lines)):
+        if not src_line or not trans_line:
+            continue
+
+        matched_indices = term_index.match_source(src_line)
+        if not matched_indices:
+            continue
+
+        prepared_target = None
+        for term_idx in matched_indices:
+            if prepared_target is None:
+                prepared_target = term_index.prepare_target(trans_line)
 
             # Check: does the translated line already contain the expected translation (including inflections)?
-            if contains_term(trans_line, translation, lang=target_lang, normalization=morphology_normalization, stemming=morphology_stemming):
+            if term_index.target_contains(prepared_target, term_idx):
                 continue
+
+            _, translation, pattern = active_terms[term_idx]
 
             # Violation detected — check if safe non-destructive correction is possible
             match = pattern.search(trans_line)
@@ -145,13 +168,16 @@ def enforce_glossary(
                 continue
 
             # In Greek, avoid destructive raw nominative replacement in oblique inflected clauses
-            if target_lang.lower() == "greek" and _is_destructive_in_greek(trans_line, match.start(), translation):
+            if is_greek_target and _is_destructive_in_greek(trans_line, match.start(), translation):
                 continue
 
             corrected, n = pattern.subn(translation, trans_line, count=1)
             if n > 0:
+                trans_line = corrected
                 lines[i] = corrected
                 correction_count += 1
+                # Invalidate cached target tokens/stems so later terms see updated text
+                prepared_target = None
 
     return lines, correction_count
 
@@ -173,12 +199,13 @@ def detect_glossary_violations(
         return violations
 
     from utils import storage
-    from utils.text_normalize import contains_term
+    from utils.text_normalize import GlossaryTermIndex
 
     config = storage.load_global_config()
     morphology_normalization = config.get("morphology_normalization", True)
     morphology_stemming = config.get("morphology_stemming", True)
 
+    active_entries = []
     for term_def in terms:
         src_term = term_def.get("term", "")
         tgt_term = term_def.get("translation", "")
@@ -186,23 +213,44 @@ def detect_glossary_violations(
 
         if keep_original or not src_term or not tgt_term:
             continue
+        active_entries.append((src_term, tgt_term))
 
-        for i, (src_line, trans_line) in enumerate(zip(source_lines, translated_lines)):
-            if not src_line or not trans_line:
+    if not active_entries:
+        return violations
+
+    term_index = GlossaryTermIndex(
+        active_entries,
+        source_lang="English",
+        target_lang=target_lang,
+        normalization=morphology_normalization,
+        stemming=morphology_stemming,
+    )
+
+    # Bucket violations by term index to preserve exact (term_idx, line_idx) ordering
+    violations_by_term: List[List[Dict]] = [[] for _ in range(len(active_entries))]
+
+    for i, (src_line, trans_line) in enumerate(zip(source_lines, translated_lines)):
+        if not src_line or not trans_line:
+            continue
+
+        matched_indices = term_index.match_source(src_line)
+        if not matched_indices:
+            continue
+
+        prepared_target = term_index.prepare_target(trans_line)
+        for term_idx in matched_indices:
+            if term_index.target_contains(prepared_target, term_idx):
                 continue
-
-            if not contains_term(src_line, src_term, lang="English", normalization=morphology_normalization, stemming=False):
-                continue
-
-            if contains_term(trans_line, tgt_term, lang=target_lang, normalization=morphology_normalization, stemming=morphology_stemming):
-                continue
-
-            violations.append({
+            src_term, tgt_term = active_entries[term_idx]
+            violations_by_term[term_idx].append({
                 "index": i,
                 "term": src_term,
                 "expected": tgt_term,
                 "source_line": src_line,
                 "translated_line": trans_line,
             })
+
+    for bucket in violations_by_term:
+        violations.extend(bucket)
 
     return violations

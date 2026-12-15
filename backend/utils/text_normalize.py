@@ -4,7 +4,7 @@ Text Normalization and Morphology-aware Matching utilities.
 
 import unicodedata
 import re
-from typing import List, Optional
+from typing import Dict, List, Optional, Sequence, Set, Tuple
 
 from utils.language_codes import to_code
 from utils.text_repair import salvage_leak
@@ -432,6 +432,164 @@ def contains_term(
             return True
             
     return False
+
+
+class PreparedTarget:
+    """Per-line tokenized/stemmed cache for target-language glossary checks."""
+
+    __slots__ = ("lower", "tokens", "token_set", "stems", "stem_set")
+
+    def __init__(
+        self,
+        lower: str = "",
+        tokens: Optional[List[str]] = None,
+        token_set: Optional[Set[str]] = None,
+    ) -> None:
+        self.lower = lower
+        self.tokens: List[str] = tokens if tokens is not None else []
+        self.token_set: Set[str] = token_set if token_set is not None else set()
+        self.stems: Optional[List[str]] = None
+        self.stem_set: Optional[Set[str]] = None
+
+
+class GlossaryTermIndex:
+    """Pre-indexed glossary matcher with exact `contains_term` semantics.
+
+    Indexes source terms into a token-tuple n-gram map and pre-tokenizes /
+    pre-stems target terms once, allowing subtitle lines to be tokenized once
+    instead of once per (line, term) pair.
+    """
+
+    def __init__(
+        self,
+        entries: Sequence[Tuple[str, str]],
+        source_lang: str = "English",
+        target_lang: str = "Greek",
+        normalization: bool = True,
+        stemming: bool = True,
+    ) -> None:
+        self.source_lang = source_lang
+        self.target_lang = target_lang
+        self.normalization = normalization
+        self.stemming = stemming
+        self._use_target_stemming = stemming and target_lang.lower() == "greek"
+        self._size = len(entries)
+
+        self._src_ngram_index: Dict[Tuple[str, ...], List[int]] = {}
+        self._src_lengths: Tuple[int, ...] = ()
+        self._src_lower: List[Tuple[int, str]] = []
+
+        self._tgt_tokens: List[List[str]] = []
+        self._tgt_stems: List[List[str]] = []
+        self._tgt_lower: List[str] = []
+
+        if not normalization:
+            for idx, (src_term, tgt_term) in enumerate(entries):
+                if src_term:
+                    self._src_lower.append((idx, src_term.lower()))
+                self._tgt_lower.append(tgt_term.lower() if tgt_term else "")
+            return
+
+        src_lengths: Set[int] = set()
+        for idx, (src_term, tgt_term) in enumerate(entries):
+            if src_term:
+                src_toks = tuple(tokenize_and_normalize(src_term, source_lang, stem_tokens=False))
+                if src_toks:
+                    bucket = self._src_ngram_index.get(src_toks)
+                    if bucket is None:
+                        self._src_ngram_index[src_toks] = [idx]
+                    else:
+                        bucket.append(idx)
+                    src_lengths.add(len(src_toks))
+
+            if tgt_term:
+                tgt_toks = tokenize_and_normalize(tgt_term, target_lang, stem_tokens=False)
+            else:
+                tgt_toks = []
+            self._tgt_tokens.append(tgt_toks)
+
+            if self._use_target_stemming and tgt_toks:
+                self._tgt_stems.append([stem_greek(t) for t in tgt_toks])
+            else:
+                self._tgt_stems.append([])
+
+        self._src_lengths = tuple(sorted(src_lengths))
+
+    def __len__(self) -> int:
+        return self._size
+
+    def match_source(self, text: str) -> List[int]:
+        """Return glossary entry indices whose source term appears in `text`, in glossary order."""
+        if not text or self._size == 0:
+            return []
+
+        if not self.normalization:
+            text_lower = text.lower()
+            return [idx for idx, src_lower in self._src_lower if src_lower in text_lower]
+
+        if not self._src_ngram_index:
+            return []
+
+        tokens = tuple(tokenize_and_normalize(text, self.source_lang, stem_tokens=False))
+        num_tokens = len(tokens)
+        if num_tokens == 0:
+            return []
+
+        matched: Set[int] = set()
+        ngram_index = self._src_ngram_index
+        for n in self._src_lengths:
+            if n > num_tokens:
+                break
+            for i in range(num_tokens - n + 1):
+                hits = ngram_index.get(tokens[i:i + n])
+                if hits is not None:
+                    matched.update(hits)
+
+        if not matched:
+            return []
+        return sorted(matched)
+
+    def prepare_target(self, text: str) -> PreparedTarget:
+        """Tokenize (or lowercase) a target line once; Greek stemming is computed lazily."""
+        if not text:
+            return PreparedTarget()
+        if not self.normalization:
+            return PreparedTarget(lower=text.lower())
+        tokens = tokenize_and_normalize(text, self.target_lang, stem_tokens=False)
+        return PreparedTarget(tokens=tokens, token_set=set(tokens))
+
+    def target_contains(self, prepared: PreparedTarget, term_idx: int) -> bool:
+        """Check whether `prepared` contains the expected target term for `term_idx`."""
+        if not self.normalization:
+            if not prepared.lower:
+                return False
+            tgt_lower = self._tgt_lower[term_idx]
+            return bool(tgt_lower) and (tgt_lower in prepared.lower)
+
+        tgt_tokens = self._tgt_tokens[term_idx]
+        if not tgt_tokens or not prepared.tokens:
+            return False
+
+        if len(tgt_tokens) == 1:
+            if tgt_tokens[0] in prepared.token_set:
+                return True
+        else:
+            if tgt_tokens[0] in prepared.token_set and is_sublist(tgt_tokens, prepared.tokens):
+                return True
+
+        if self._use_target_stemming:
+            tgt_stems = self._tgt_stems[term_idx]
+            if prepared.stems is None:
+                prepared.stems = [stem_greek(t) for t in prepared.tokens]
+                prepared.stem_set = set(prepared.stems)
+            if len(tgt_stems) == 1:
+                if tgt_stems[0] in prepared.stem_set:
+                    return True
+            else:
+                if tgt_stems[0] in prepared.stem_set and is_sublist(tgt_stems, prepared.stems):
+                    return True
+
+        return False
  
  
 def sanitize_translation_text(
