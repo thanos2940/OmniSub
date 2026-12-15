@@ -70,6 +70,9 @@ def _init():
                 c.execute("ALTER TABLE episodes_index ADD COLUMN needs_review INTEGER DEFAULT 0")
             if "arr_secondary_of" not in cols:
                 c.execute("ALTER TABLE episodes_index ADD COLUMN arr_secondary_of TEXT")
+            c.execute("CREATE INDEX IF NOT EXISTS idx_ei_review ON episodes_index(disabled, needs_review, project, episode)")
+            c.execute("CREATE INDEX IF NOT EXISTS idx_ei_translated ON episodes_index(disabled, translated, project, episode)")
+            c.execute("CREATE INDEX IF NOT EXISTS idx_ei_project_untranslated ON episodes_index(project, disabled, original_exists, has_target, episode)")
             c.commit()
     except Exception as e:
         logger.warning(f"metadata_index init failed: {e}")
@@ -300,6 +303,7 @@ def backfill() -> int:
     run it off the event loop via ``asyncio.to_thread``. Collects rows in memory first
     to avoid holding any SQLite write lock during filesystem I/O, then commits in fast batches."""
     from utils import storage
+    from utils.storage_modules.episode_store import _has_original_file
     count = 0
     batch = []
     try:
@@ -308,7 +312,7 @@ def backfill() -> int:
             disabled = bool(pmeta.get("arr_disabled"))
             for ep in storage.list_episodes(p):
                 meta = storage.load_episode_metadata(p, ep) or {}
-                original_exists = storage.original_subtitle_exists(p, ep)
+                original_exists = _has_original_file(storage.episode_dir(p, ep), meta)
                 batch.append((
                     p, ep,
                     1 if meta.get("arr_has_target") else 0,

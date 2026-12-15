@@ -150,13 +150,12 @@ async def enqueue_episodes(request: EnqueueRequest):
     priority = request.priority if request.priority is not None else PRIORITY_MANUAL
     
     if request.episodes:
-        enqueued_ids = []
-        for ep_name in request.episodes:
-            item_id = enqueue_translation(request.project, ep_name, priority)
-            enqueued_ids.append(item_id)
+        def _enqueue_explicit():
+            return [enqueue_translation(request.project, ep_name, priority) for ep_name in request.episodes]
+        enqueued_ids = await asyncio.to_thread(_enqueue_explicit)
         return {"status": "success", "enqueued_count": len(enqueued_ids), "item_ids": enqueued_ids}
     else:
-        enqueued_ids = enqueue_missing_for_project(request.project, priority)
+        enqueued_ids = await asyncio.to_thread(enqueue_missing_for_project, request.project, priority)
         return {"status": "success", "enqueued_count": len(enqueued_ids), "item_ids": enqueued_ids}
 
 

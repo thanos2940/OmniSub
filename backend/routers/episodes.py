@@ -593,7 +593,6 @@ def _delete_episode_translation(project_name: str, episode_name: str, delete_dis
     try:
         from utils import metadata_index
         metadata_index.set_review_count(project_name, episode_name, 0)
-        metadata_index.upsert(project_name, episode_name, metadata)
     except Exception:
         pass
 

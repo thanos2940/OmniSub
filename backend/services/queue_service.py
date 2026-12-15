@@ -159,14 +159,15 @@ def enqueue_missing_for_project(project_name: str, priority: int = PRIORITY_BACK
     # Single-language project: keep the fast index path (Plan 03).
     if len(target_names) <= 1:
         options = {"model": model, "ai_provider": ai_provider}
-        missing: List[str] = []
+        missing: Optional[List[str]] = None
         try:
             from utils import metadata_index
             if metadata_index.is_populated():
                 missing = [ep for (_p, ep) in metadata_index.list_untranslated(project_name)]
         except Exception:
+            missing = None
+        if missing is None:
             missing = []
-        if not missing:
             for ep_name in storage.list_episodes(project_name):
                 ep_meta = storage.load_episode_metadata(project_name, ep_name)
                 original_srt_exists = storage.original_subtitle_exists(project_name, ep_name)

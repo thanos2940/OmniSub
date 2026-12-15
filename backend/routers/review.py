@@ -298,22 +298,22 @@ async def resolve_review_item(
     }
 
 
-@router.post("/projects/{project_name}/review-queue/resolve-all")
-async def resolve_all_review_items(project_name: str):
-    """Mark all review-flagged lines as resolved across all episodes."""
+def _resolve_all_review_episodes_sync(project_name: str):
+    """Run index lookup and review-flag clearing off the event loop."""
     from utils import metadata_index
-    from services.translation.export_formatter import auto_export_translated_subtitle
 
     resolved_count = 0
-    delivered_episodes = []
+    to_export = []
 
-    ep_names = []
+    ep_names: Optional[List[str]] = None
     try:
         pairs = metadata_index.list_with_review(project_name)
         ep_names = [ep for proj, ep in pairs if proj == project_name]
+        if not ep_names and not metadata_index.is_populated():
+            ep_names = None
     except Exception:
-        pass
-    if not ep_names:
+        ep_names = None
+    if ep_names is None:
         ep_names = storage.list_episodes(project_name)
 
     for ep_name in ep_names:
@@ -331,28 +331,41 @@ async def resolve_all_review_items(project_name: str):
                 modified = True
 
         if modified:
-            key = (project_name, ep_name)
-            existing_task = _export_tasks.pop(key, None)
-            if existing_task and not existing_task.done():
-                existing_task.cancel()
-
             metadata = storage.load_episode_metadata(project_name, ep_name) or {}
             metadata["review_status"] = "approved"
             storage.save_episode(project_name, ep_name, data["data"], metadata)
+            to_export.append((ep_name, data["data"], metadata))
 
-            try:
-                out_path = await asyncio.to_thread(
-                    auto_export_translated_subtitle,
-                    project_name,
-                    ep_name,
-                    data["data"],
-                    metadata,
-                    True,
-                )
-                if out_path:
-                    delivered_episodes.append(ep_name)
-            except Exception as e:
-                logger.error(f"Failed to deliver approved subtitle {ep_name}: {e}")
+    return resolved_count, to_export
+
+
+@router.post("/projects/{project_name}/review-queue/resolve-all")
+async def resolve_all_review_items(project_name: str):
+    """Mark all review-flagged lines as resolved across all episodes."""
+    from services.translation.export_formatter import auto_export_translated_subtitle
+
+    resolved_count, to_export = await asyncio.to_thread(_resolve_all_review_episodes_sync, project_name)
+    delivered_episodes = []
+
+    for ep_name, lines, metadata in to_export:
+        key = (project_name, ep_name)
+        existing_task = _export_tasks.pop(key, None)
+        if existing_task and not existing_task.done():
+            existing_task.cancel()
+
+        try:
+            out_path = await asyncio.to_thread(
+                auto_export_translated_subtitle,
+                project_name,
+                ep_name,
+                lines,
+                metadata,
+                True,
+            )
+            if out_path:
+                delivered_episodes.append(ep_name)
+        except Exception as e:
+            logger.error(f"Failed to deliver approved subtitle {ep_name}: {e}")
 
     _invalidate_global_review_cache()
     return {"status": "resolved", "count": resolved_count, "delivered_episodes": delivered_episodes}
