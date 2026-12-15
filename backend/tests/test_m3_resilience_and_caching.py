@@ -562,3 +562,157 @@ class TestApiCallWrapperAndModelResolverFallback:
         res = await call_with_retry(sync_compute, 10, 20, rate_limiter=limiter)
         assert res == 30
         assert limiter._daily_count == 1
+
+    @pytest.mark.asyncio
+    async def test_rate_limited_call_single_sleep_per_retry_with_rate_limiter(self, monkeypatch):
+        """rate_limited_call delegates 429 waiting to RateLimiter/ProxyRateLimiter without double sleeping."""
+        import utils.rate_limiter as rl_mod
+        import utils.api_call_wrapper as wrapper_mod
+
+        now = [5000.0]
+        sleeps = []
+
+        async def fake_sleep(duration):
+            sleeps.append(duration)
+            now[0] += duration
+
+        monkeypatch.setattr(rl_mod.time, "time", lambda: now[0])
+        monkeypatch.setattr(rl_mod.asyncio, "sleep", fake_sleep)
+        monkeypatch.setattr(wrapper_mod.asyncio, "sleep", fake_sleep)
+
+        # 1. Structured TooManyRequests path with RateLimiter
+        limiter = RateLimiter(requests_per_minute=15, daily_limit=1500)
+        attempts = {"count": 0}
+
+        async def structured_429_once():
+            attempts["count"] += 1
+            if attempts["count"] == 1:
+                raise google.api_core.exceptions.TooManyRequests("429 rpm exceeded, retry in 2s")
+            return "OK_STRUCTURED"
+
+        res = await rate_limited_call(
+            structured_429_once,
+            rate_limiter=limiter,
+            max_retries=2,
+            base_delay=4.0,
+        )
+        assert res == "OK_STRUCTURED"
+        assert attempts["count"] == 2
+        # Single sleep inside acquire() for max(base_delay=4.0, retry_after=2.0) == 4.0s
+        assert sleeps == [pytest.approx(4.0)]
+
+        # 2. Fallback Exception("429 ...") path with ProxyRateLimiter
+        sleeps.clear()
+        pml = PerModelRateLimiter()
+        pml._limiters["proxy-test-model"] = RateLimiter(requests_per_minute=15, daily_limit=1500)
+        proxy = ProxyRateLimiter(pml)
+        token = active_model_var.set("proxy-test-model")
+        try:
+            attempts["count"] = 0
+
+            async def generic_429_once():
+                attempts["count"] += 1
+                if attempts["count"] == 1:
+                    raise RuntimeError("429 resource_exhausted retry after 5s")
+                return "OK_FALLBACK"
+
+            res2 = await rate_limited_call(
+                generic_429_once,
+                rate_limiter=proxy,
+                max_retries=2,
+                base_delay=2.0,
+            )
+            assert res2 == "OK_FALLBACK"
+            assert attempts["count"] == 2
+            assert sleeps == [pytest.approx(5.0)]
+        finally:
+            active_model_var.reset(token)
+
+    @pytest.mark.asyncio
+    async def test_rate_limited_call_fallback_sleep_with_noop_and_stub_limiter(self, monkeypatch):
+        """When limiter reports is_backing_off=False or lacks get_stats, rate_limited_call sleeps as fallback."""
+        import utils.api_call_wrapper as wrapper_mod
+        from utils.rate_limiter import NoOpRateLimiter
+
+        sleeps = []
+
+        async def fake_sleep(duration):
+            sleeps.append(duration)
+
+        monkeypatch.setattr(wrapper_mod.asyncio, "sleep", fake_sleep)
+
+        # 1. NoOpRateLimiter reports is_backing_off=False
+        attempts = {"count": 0}
+
+        async def fail_once():
+            attempts["count"] += 1
+            if attempts["count"] == 1:
+                raise google.api_core.exceptions.TooManyRequests("429 rpm exceeded, retry in 3s")
+            return "OK_NOOP"
+
+        res = await rate_limited_call(
+            fail_once,
+            rate_limiter=NoOpRateLimiter(),
+            max_retries=2,
+            base_delay=2.0,
+        )
+        assert res == "OK_NOOP"
+        assert sleeps == [pytest.approx(3.0)]
+
+        # 2. Minimal stub without get_stats
+        sleeps.clear()
+        reported = []
+
+        class StubLimiter:
+            async def acquire(self):
+                return None
+
+            def report_rate_limit(self, retry_after=None):
+                reported.append(retry_after)
+
+        attempts["count"] = 0
+
+        async def fail_once_generic():
+            attempts["count"] += 1
+            if attempts["count"] == 1:
+                raise Exception("429 quota exceeded retry after 4s")
+            return "OK_STUB"
+
+        res2 = await rate_limited_call(
+            fail_once_generic,
+            rate_limiter=StubLimiter(),
+            max_retries=2,
+            base_delay=2.0,
+        )
+        assert res2 == "OK_STUB"
+        assert reported == [pytest.approx(4.0)]
+        assert sleeps == [pytest.approx(4.0)]
+
+    @pytest.mark.asyncio
+    async def test_rate_limited_call_max_retries_reports_without_sleeping(self, monkeypatch):
+        """At max_retries, rate_limited_call still reports the 429 to protect sibling tasks and raises without sleeping."""
+        import utils.rate_limiter as rl_mod
+        import utils.api_call_wrapper as wrapper_mod
+
+        now = [6000.0]
+        sleeps = []
+
+        async def fake_sleep(duration):
+            sleeps.append(duration)
+            now[0] += duration
+
+        monkeypatch.setattr(rl_mod.time, "time", lambda: now[0])
+        monkeypatch.setattr(rl_mod.asyncio, "sleep", fake_sleep)
+        monkeypatch.setattr(wrapper_mod.asyncio, "sleep", fake_sleep)
+
+        limiter = RateLimiter(requests_per_minute=15, daily_limit=1500)
+
+        async def always_429():
+            raise google.api_core.exceptions.TooManyRequests("429 rpm exceeded, retry in 10s")
+
+        with pytest.raises(google.api_core.exceptions.TooManyRequests):
+            await rate_limited_call(always_429, rate_limiter=limiter, max_retries=0, base_delay=2.0)
+
+        assert limiter._backoff_until == pytest.approx(6010.0)
+        assert sleeps == []
+
