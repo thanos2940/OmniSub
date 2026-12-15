@@ -19,6 +19,12 @@ from typing import Dict, List, Optional
 from utils import storage
 from utils.jobs_manager import update_job
 from utils.language_codes import to_code
+from utils.qc_funnel import (
+    FOREIGN_SCRIPT_NOTE_PATTERNS,
+    normalize_post_repair_text,
+    reconcile_review_flags,
+    validate_line,
+)
 from utils.rate_limiter import DailyLimitExhausted, active_model_var, translation_rate_limiter
 from utils.script_guard import foreign_issues, scrub_rows
 
@@ -168,17 +174,21 @@ async def repair_project_scripts(
                     continue
 
                 for n, ticket in enumerate(chunk, start=1):
-                    new_text = by_item.get(n) or ""
-                    if not new_text:
+                    raw_text = (by_item.get(n) or "").strip()
+                    if not raw_text:
                         continue
+                    new_text = normalize_post_repair_text(raw_text, target_code)
                     row = episodes[ticket["episode"]][ticket["index"]]
-                    # Only accept a correction that actually resolved the contamination.
-                    if foreign_issues(ticket["source"], new_text, target_code):
+                    # Only accept a correction that passes the full per-line validator.
+                    if validate_line(ticket["source"], new_text, target_code):
                         continue
                     row.setdefault("translations", {})[target_code] = new_text
                     row["translated"] = new_text
-                    row.pop("needs_review", None)
-                    row.pop("review_issues", None)
+                    reconcile_review_flags(
+                        row,
+                        resolved_issues=[_REVIEW_NOTE, *(ticket.get("issues") or [])],
+                        resolved_patterns=FOREIGN_SCRIPT_NOTE_PATTERNS,
+                    )
                     ticket["repaired"] = True
                     repaired += 1
 
@@ -191,10 +201,7 @@ async def repair_project_scripts(
             if ticket.get("repaired"):
                 continue
             row = episodes[ticket["episode"]][ticket["index"]]
-            row["needs_review"] = True
-            existing = row.get("review_issues") or ""
-            if _REVIEW_NOTE not in existing:
-                row["review_issues"] = f"{existing}; {_REVIEW_NOTE}" if existing else _REVIEW_NOTE
+            reconcile_review_flags(row, residual_issues=[_REVIEW_NOTE])
             flagged += 1
 
         update_job(job_id, progress=85.0, message="Saving episodes...")

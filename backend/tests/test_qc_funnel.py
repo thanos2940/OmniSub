@@ -3,7 +3,14 @@
 import pytest
 from unittest.mock import AsyncMock, patch
 
-from utils.qc_funnel import validate_lines, build_repair_prompt, run_repair_pass
+from utils.qc_funnel import (
+    FOREIGN_SCRIPT_NOTE_PATTERNS,
+    build_repair_prompt,
+    reconcile_review_flags,
+    run_repair_pass,
+    validate_line,
+    validate_lines,
+)
 
 
 def _line(orig, trans):
@@ -199,4 +206,274 @@ def test_validator_still_flags_untranslated_or_wrong_script_styled_cues():
     assert "writing system" in tickets[1]["issues"][0]
     assert "mixes alphabets" in tickets[2]["issues"][0]
     assert "tags" in tickets[3]["issues"][0]
+
+
+class _NoLimiter:
+    async def acquire(self):
+        return
+
+
+def test_validate_line_runs_all_deterministic_checks():
+    glossary = {"terms": [{"term": "Guild", "translation": "Συντεχνία"}]}
+
+    assert validate_line("How are you today?", "Πώς είσαι σήμερα;", "el") == []
+    assert any("tags" in i for i in validate_line("<i>Hello</i>", "Γεια", "el"))
+    assert any("untranslated" in i for i in validate_line("This is English", "This is English", "el"))
+    assert any(
+        "untranslated" in i
+        for i in validate_line("I don't know what you are talking about", "I don't know what you are talking about", "es")
+    )
+    assert any("writing system" in i for i in validate_line("Major!", "Ταγματάρχה!", "el"))
+    long_src = (
+        "Even if my Archer-class ability to sustain my life reaches its limits, "
+        "given the vast difference in our fighting abilities, it won't even prove "
+        "to be a handicap."
+    )
+    assert any(
+        "truncated" in i
+        for i in validate_line(long_src, "Ακόμη κι αν η ικανότητα του Τοξότη να με συντηρεί φτάσει στα όριά της,", "el")
+    )
+    assert any(
+        "missing glossary term" in i
+        for i in validate_line("Welcome to the Guild.", "Καλώς ήρθες στην ομάδα.", "el", glossary=glossary)
+    )
+    assert validate_line("Welcome to the Guild.", "Καλώς ήρθες στη Συντεχνία.", "el", glossary=glossary) == []
+
+
+def test_reconcile_review_flags_handles_pipe_and_legacy_semicolon_separators():
+    row_pipe = {
+        "needs_review": True,
+        "review_issues": "Conformance: line too long (45>42); too many lines (3>2) | Wrong-script characters in translation",
+    }
+    still_flagged = reconcile_review_flags(
+        row_pipe,
+        resolved_issues=["Wrong-script characters in translation"],
+        resolved_patterns=FOREIGN_SCRIPT_NOTE_PATTERNS,
+    )
+    assert still_flagged is True
+    assert row_pipe["needs_review"] is True
+    assert row_pipe["review_issues"] == "Conformance: line too long (45>42); too many lines (3>2)"
+
+    row_semi = {
+        "needs_review": True,
+        "review_issues": "Conformance: CPS 24 > 20; line too long; Wrong-script characters in translation",
+    }
+    still_flagged = reconcile_review_flags(
+        row_semi,
+        resolved_issues=["Wrong-script characters in translation"],
+        resolved_patterns=FOREIGN_SCRIPT_NOTE_PATTERNS,
+    )
+    assert still_flagged is True
+    assert row_semi["review_issues"] == "Conformance: CPS 24 > 20; line too long"
+
+    row_clean = {
+        "needs_review": True,
+        "review_issues": "inline formatting tags were changed; copy the source tags verbatim around the translated text",
+    }
+    still_flagged = reconcile_review_flags(
+        row_clean,
+        resolved_issues=["inline formatting tags were changed; copy the source tags verbatim around the translated text"],
+    )
+    assert still_flagged is False
+    assert "needs_review" not in row_clean
+    assert "review_issues" not in row_clean
+
+
+@pytest.mark.asyncio
+async def test_repair_pass_rejects_untranslated_english_and_retains_unrelated_flags():
+    rows = [_line("This line was not translated", "This line was not translated")]
+    rows[0]["needs_review"] = True
+    rows[0]["review_issues"] = "Conformance: CPS 25 > 20"
+    tickets = validate_lines(rows, "el")
+    assert len(tickets) == 1
+
+    async def fake_generate(model_name, prompt, **kwargs):
+        return "1| This line was not translated"
+
+    with patch("adk_agents.llm_factory.generate", fake_generate):
+        fixed = await run_repair_pass(
+            rows, tickets, "el", "Greek", "el", "gemini-2.5-flash", _NoLimiter()
+        )
+
+    assert fixed == 0
+    assert rows[0]["needs_review"] is True
+    assert "Conformance: CPS 25 > 20" in rows[0]["review_issues"]
+    assert "untranslated" in rows[0]["review_issues"]
+
+
+@pytest.mark.asyncio
+async def test_repair_pass_rejects_missing_html_and_ass_tags():
+    rows = [
+        _line("<i>Whispering</i> in the dark", "Ψιθυρίζοντας στο σκοτάδι"),
+        _line(r"{\an8}Stay alert", "Μείνε σε εγρήγορση"),
+    ]
+    tickets = validate_lines(rows, "el")
+    assert len(tickets) == 2
+
+    async def fake_generate(model_name, prompt, **kwargs):
+        return "1| Ψιθυρίζοντας στο σκοτάδι\n2| Μείνε σε εγρήγορση"
+
+    with patch("adk_agents.llm_factory.generate", fake_generate):
+        fixed = await run_repair_pass(
+            rows, tickets, "el", "Greek", "el", "gemini-2.5-flash", _NoLimiter()
+        )
+
+    assert fixed == 0
+    assert rows[0]["needs_review"] is True
+    assert "tags" in rows[0]["review_issues"]
+    assert rows[1]["needs_review"] is True
+    assert "tags" in rows[1]["review_issues"]
+
+
+@pytest.mark.asyncio
+async def test_repair_pass_rejects_truncated_greek_reply():
+    long_src = (
+        "Even if my Archer-class ability to sustain my life reaches its limits, "
+        "given the vast difference in our fighting abilities, it won't even prove "
+        "to be a handicap."
+    )
+    truncated = "Ακόμη κι αν η ικανότητα του Τοξότη να με συντηρεί φτάσει στα όριά της,"
+    rows = [_line(long_src, truncated)]
+    tickets = validate_lines(rows, "el")
+    assert len(tickets) == 1
+
+    async def fake_generate(model_name, prompt, **kwargs):
+        return f"1| {truncated}"
+
+    with patch("adk_agents.llm_factory.generate", fake_generate):
+        fixed = await run_repair_pass(
+            rows, tickets, "el", "Greek", "el", "gemini-2.5-flash", _NoLimiter()
+        )
+
+    assert fixed == 0
+    assert rows[0]["needs_review"] is True
+    assert "truncated" in rows[0]["review_issues"]
+
+
+@pytest.mark.asyncio
+async def test_repair_pass_rejects_missing_glossary_term_and_accepts_fixed_term():
+    glossary = {"terms": [{"term": "Guild", "translation": "Συντεχνία"}]}
+    rows = [_line("Welcome to the Guild.", "Καλώς ήρθες στην ομάδα.")]
+    tickets = validate_lines(rows, "el", glossary=glossary)
+    assert len(tickets) == 1
+
+    async def bad_generate(model_name, prompt, **kwargs):
+        return "1| Καλώς ήρθες στην παρέα."
+
+    with patch("adk_agents.llm_factory.generate", bad_generate):
+        fixed = await run_repair_pass(
+            rows, tickets, "el", "Greek", "el", "gemini-2.5-flash", _NoLimiter(), glossary=glossary
+        )
+
+    assert fixed == 0
+    assert rows[0]["needs_review"] is True
+    assert "missing glossary term" in rows[0]["review_issues"]
+    assert rows[0]["translated"] == "Καλώς ήρθες στην ομάδα."
+
+    async def good_generate(model_name, prompt, **kwargs):
+        return "1| Καλώς ήρθες στη Συντεχνία."
+
+    with patch("adk_agents.llm_factory.generate", good_generate):
+        fixed = await run_repair_pass(
+            rows, tickets, "el", "Greek", "el", "gemini-2.5-flash", _NoLimiter(), glossary=glossary
+        )
+
+    assert fixed == 1
+    assert rows[0]["translated"] == "Καλώς ήρθες στη Συντεχνία."
+    assert "needs_review" not in rows[0]
+    assert "review_issues" not in rows[0]
+
+
+@pytest.mark.asyncio
+async def test_repair_pass_revalidates_alignment_drift_tickets():
+    # Three consecutive lines shifted by +1 using strong numeric anchors.
+    rows = [
+        _line("Sector 1042 is clear.", "Ο τομέας 2089 δέχεται επίθεση."),
+        _line("Sector 2089 is under attack.", "Ο τομέας 3095 χρειάζεται ενισχύσεις."),
+        _line("Sector 3095 needs backup.", "Ο τομέας 4011 είναι ασφαλής."),
+        _line("Sector 4011 is secure.", "Ο τομέας 4011 είναι ασφαλής."),
+    ]
+    tickets = validate_lines(rows, "el")
+    drift_indices = [t["index"] for t in tickets if any("mis-aligned" in i for i in t["issues"])]
+    assert len(drift_indices) >= 2
+
+    # Returning the same shifted translations must be rejected.
+    async def still_shifted(model_name, prompt, **kwargs):
+        lines = []
+        for n, t in enumerate(tickets, start=1):
+            lines.append(f"{n}| {rows[t['index']]['translated']}")
+        return "\n".join(lines)
+
+    with patch("adk_agents.llm_factory.generate", still_shifted):
+        fixed = await run_repair_pass(
+            rows, tickets, "el", "Greek", "el", "gemini-2.5-flash", _NoLimiter()
+        )
+
+    assert fixed == 0
+    for idx in drift_indices:
+        assert rows[idx]["needs_review"] is True
+        assert "mis-aligned" in rows[idx]["review_issues"]
+
+    # Returning properly aligned translations must be accepted and cleared.
+    corrected_map = {
+        0: "Ο τομέας 1042 είναι καθαρός.",
+        1: "Ο τομέας 2089 δέχεται επίθεση.",
+        2: "Ο τομέας 3095 χρειάζεται ενισχύσεις.",
+        3: "Ο τομέας 4011 είναι ασφαλής.",
+    }
+
+    async def fixed_alignment(model_name, prompt, **kwargs):
+        return "\n".join(f"{n}| {corrected_map[t['index']]}" for n, t in enumerate(tickets, start=1))
+
+    with patch("adk_agents.llm_factory.generate", fixed_alignment):
+        fixed = await run_repair_pass(
+            rows, tickets, "el", "Greek", "el", "gemini-2.5-flash", _NoLimiter()
+        )
+
+    assert fixed == len(tickets)
+    for idx in drift_indices:
+        assert rows[idx]["translated"] == corrected_map[idx]
+        assert "needs_review" not in rows[idx]
+        assert "review_issues" not in rows[idx]
+
+
+@pytest.mark.asyncio
+async def test_repair_pass_preserves_unrelated_flags_and_normalizes_greek_question_mark():
+    rows = [
+        {
+            **_line("<i>Hi</i> there", "Γεια σου"),
+            "needs_review": True,
+            "review_issues": "Conformance: CPS 24 > 20; line too long",
+        },
+        {
+            **_line("This was not translated", "This was not translated"),
+            "needs_review": True,
+            "review_issues": "Reproduced a blacklisted translation",
+        },
+        _line("How are you today?", "How are you today?"),
+    ]
+    tickets = validate_lines(rows, "el")
+    assert len(tickets) == 3
+
+    async def fake_generate(model_name, prompt, **kwargs):
+        return "1| <i>Γεια</i> σου\n2| Αυτό δεν μεταφράστηκε\n3| Πώς είσαι σήμερα?"
+
+    with patch("adk_agents.llm_factory.generate", fake_generate):
+        fixed = await run_repair_pass(
+            rows, tickets, "el", "Greek", "el", "gemini-2.5-flash", _NoLimiter()
+        )
+
+    assert fixed == 3
+    assert rows[0]["translated"] == "<i>Γεια</i> σου"
+    assert rows[0]["needs_review"] is True
+    assert rows[0]["review_issues"] == "Conformance: CPS 24 > 20; line too long"
+
+    assert rows[1]["translated"] == "Αυτό δεν μεταφράστηκε"
+    assert rows[1]["needs_review"] is True
+    assert rows[1]["review_issues"] == "Reproduced a blacklisted translation"
+
+    assert rows[2]["translated"] == "Πώς είσαι σήμερα;"
+    assert "needs_review" not in rows[2]
+    assert "review_issues" not in rows[2]
+
 

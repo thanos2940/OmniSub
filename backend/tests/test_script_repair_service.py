@@ -186,3 +186,138 @@ async def test_clean_project_completes_without_touching_anything(project):
     assert recorder.prompts == []
     assert jobs[job_id].status == "completed"
     assert jobs[job_id].result["episodes_changed"] == 0
+
+
+@pytest.mark.asyncio
+async def test_rejects_untranslated_english_regression_without_overwriting(project):
+    rows = [
+        {
+            "original": "Major are you there?",
+            "translated": "Ταγματάρχה είσαι εκεί;",
+            "translations": {"el": "Ταγματάρχה είσαι εκεί;"},
+            "needs_review": True,
+            "review_issues": "Conformance: CPS 25 > 20",
+        }
+    ]
+    storage.save_episode(project, "S01E01", rows, {"translated": True})
+
+    recorder = _Recorder(reply="1| Major are you there?")
+    with patch("adk_agents.llm_factory.generate", recorder):
+        from utils.jobs_manager import create_job
+        job_id = create_job("script_repair", project_name=project)
+        await srs.repair_project_scripts(job_id, project, model="fake-model", export=False)
+
+    result = jobs[job_id].result
+    assert result["lines_repaired"] == 0
+    assert result["lines_flagged"] == 1
+    saved = storage.load_episode(project, "S01E01")["data"][0]
+    assert saved["translated"] == "Ταγματάρχה είσαι εκεί;"
+    assert saved["needs_review"] is True
+    assert "Conformance: CPS 25 > 20" in saved["review_issues"]
+    assert "Wrong-script" in saved["review_issues"]
+
+
+@pytest.mark.asyncio
+async def test_rejects_dropped_inline_tags_regression_without_overwriting(project):
+    _seed(project, {
+        "S01E01": [
+            ("<i>Major!</i>", "<i>Ταγματάρχה!</i>"),
+            (r"{\an8}Watch out!", r"{\an8}Πρόσεχεה!"),
+        ]
+    })
+
+    recorder = _Recorder(reply="1| Ταγματάρχη!\n2| Πρόσεχε!")
+    with patch("adk_agents.llm_factory.generate", recorder):
+        from utils.jobs_manager import create_job
+        job_id = create_job("script_repair", project_name=project)
+        await srs.repair_project_scripts(job_id, project, model="fake-model", export=False)
+
+    result = jobs[job_id].result
+    assert result["lines_repaired"] == 0
+    assert result["lines_flagged"] == 2
+    ep = storage.load_episode(project, "S01E01")["data"]
+    assert ep[0]["translated"] == "<i>Ταγματάρχה!</i>"
+    assert ep[1]["translated"] == r"{\an8}Πρόσεχεה!"
+    assert ep[0]["needs_review"] is True
+    assert ep[1]["needs_review"] is True
+
+
+@pytest.mark.asyncio
+async def test_rejects_truncated_greek_regression_without_overwriting(project):
+    long_src = (
+        "Even if my Archer-class ability to sustain my life reaches its limits, "
+        "given the vast difference in our fighting abilities, it won't even prove "
+        "to be a handicap."
+    )
+    orig_trans = (
+        "Ακόμη κι αν η ικανότητα του Τοξότηה να με συντηρεί φτάσει στα όριά της, "
+        "δεδομένης της τεράστιας διαφοράς στις ικανότητές μας στη μάχη, δεν θα "
+        "αποδειχθεί καν μειονέκτημα."
+    )
+    _seed(project, {"S01E01": [(long_src, orig_trans)]})
+
+    truncated_reply = "1| Ακόμη κι αν η ικανότητα του Τοξότη να με συντηρεί φτάσει στα όριά της,"
+    recorder = _Recorder(reply=truncated_reply)
+    with patch("adk_agents.llm_factory.generate", recorder):
+        from utils.jobs_manager import create_job
+        job_id = create_job("script_repair", project_name=project)
+        await srs.repair_project_scripts(job_id, project, model="fake-model", export=False)
+
+    result = jobs[job_id].result
+    assert result["lines_repaired"] == 0
+    assert result["lines_flagged"] == 1
+    saved = storage.load_episode(project, "S01E01")["data"][0]
+    assert saved["translated"] == orig_trans
+    assert saved["needs_review"] is True
+
+
+@pytest.mark.asyncio
+async def test_verified_repair_selectively_clears_flags_and_normalizes_greek_question_mark(project):
+    rows = [
+        {
+            "original": "Major!",
+            "translated": "Ταγματάρχה!",
+            "translations": {"el": "Ταγματάρχה!"},
+            "needs_review": True,
+            "review_issues": "Conformance: line too long (45>42); too many lines (3>2) | Wrong-script characters in translation",
+        },
+        {
+            "original": "Colonel!",
+            "translated": "Συνταγματάρχה!",
+            "translations": {"el": "Συνταγματάρχה!"},
+            "needs_review": True,
+            "review_issues": "Reproduced a blacklisted translation; Wrong-script characters in translation",
+        },
+        {
+            "original": "Can you hear me?",
+            "translated": "Με ακούsheτε;",
+            "translations": {"el": "Με ακούsheτε;"},
+            "needs_review": True,
+            "review_issues": "Wrong-script characters in translation",
+        },
+    ]
+    storage.save_episode(project, "S01E01", rows, {"translated": True})
+
+    recorder = _Recorder(reply="1| Ταγματάρχη!\n2| Συνταγματάρχη!\n3| Με ακούτε?")
+    with patch("adk_agents.llm_factory.generate", recorder):
+        from utils.jobs_manager import create_job
+        job_id = create_job("script_repair", project_name=project)
+        await srs.repair_project_scripts(job_id, project, model="fake-model", export=False)
+
+    result = jobs[job_id].result
+    assert result["lines_repaired"] == 3
+    assert result["lines_flagged"] == 0
+
+    ep = storage.load_episode(project, "S01E01")["data"]
+    assert ep[0]["translated"] == "Ταγματάρχη!"
+    assert ep[0]["needs_review"] is True
+    assert ep[0]["review_issues"] == "Conformance: line too long (45>42); too many lines (3>2)"
+
+    assert ep[1]["translated"] == "Συνταγματάρχη!"
+    assert ep[1]["needs_review"] is True
+    assert ep[1]["review_issues"] == "Reproduced a blacklisted translation"
+
+    assert ep[2]["translated"] == "Με ακούτε;"
+    assert "needs_review" not in ep[2]
+    assert "review_issues" not in ep[2]
+

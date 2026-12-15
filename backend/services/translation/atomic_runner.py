@@ -1423,6 +1423,7 @@ async def _translate_episode_atomic(
                 _fixed = await run_repair_pass(
                     parsed_srt, _tickets, target_lang_code, target_lang,
                     primary_code, _repair_model, failover_state["rate_limiter"],
+                    glossary=glossary,
                 )
                 update_job(job_id, log=f"{episode_name}: repair pass fixed {_fixed}/{len(_tickets)} line(s).")
                 qc_stages["repair"] = f"ok ({_fixed}/{len(_tickets)})"
@@ -1434,6 +1435,7 @@ async def _translate_episode_atomic(
                     _fixed = await run_repair_pass(
                         parsed_srt, _tickets, target_lang_code, target_lang,
                         primary_code, failover_state["model_name"], failover_state["rate_limiter"],
+                        glossary=glossary,
                     )
                     update_job(job_id, log=f"{episode_name}: repair pass fixed {_fixed}/{len(_tickets)} line(s).")
                     qc_stages["repair"] = f"ok ({_fixed}/{len(_tickets)})"

@@ -15,10 +15,11 @@ validators that previously existed only as ideas.
 
 import logging
 import re
-from typing import Dict, List, Optional
+from typing import Dict, Iterable, List, Optional, Tuple
 
 from utils.language_profiles import get_profile, is_likely_english
 from utils.script_guard import strip_subtitle_markup
+from utils.text_normalize import greek_question_marks
 
 logger = logging.getLogger(__name__)
 
@@ -29,6 +30,51 @@ _TAG_RE = re.compile(r"</?[a-zA-Z][^>]*>|\{\\[^}]*\}")
 # mark; the CJK/Arabic marks let a complete line read as "terminated".
 _TERMINAL_CHARS = ".!?…;。！？؟"
 _TRAILING_TRIM = "\"'»”’)]）」』 \t\r\n"
+
+# Whole-clause patterns matching wrong-script review notes emitted by script_guard
+# and script_repair_service so selective clearing only removes script-related flags.
+FOREIGN_SCRIPT_NOTE_PATTERNS: Tuple[str, ...] = (
+    r"Wrong-script characters in translation",
+    r"contains characters from the wrong writing system \([^)]*\);\s*rewrite the line using only the target language's alphabet",
+    r"the word '[^']*' mixes alphabets \(Latin letters inside a target-language word\);\s*write it entirely in the target alphabet",
+)
+
+
+def _is_greek_code(target_lang_code: Optional[str]) -> bool:
+    return (target_lang_code or "").strip().lower() in ("el", "ell", "gre", "grk", "greek")
+
+
+def normalize_post_repair_text(text: str, target_lang_code: str) -> str:
+    """Normalize target-language punctuation on a model repair reply before validation."""
+    if not text:
+        return text
+    if _is_greek_code(target_lang_code):
+        return greek_question_marks(text)
+    return text
+
+
+def _build_glossary_index(glossary: Optional[Dict], target_lang_name: str):
+    """Build (glossary_entries, GlossaryTermIndex) once for a glossary dict."""
+    glossary_entries: List[Tuple[str, str]] = []
+    glossary_index = None
+    if glossary and glossary.get("terms"):
+        for term_def in glossary.get("terms", []):
+            src_term = (term_def.get("term") or "").strip()
+            tgt_term = (term_def.get("translation") or "").strip()
+            keep_orig = term_def.get("keep_original", False)
+            if keep_orig or not src_term or not tgt_term:
+                continue
+            glossary_entries.append((src_term, tgt_term))
+        if glossary_entries:
+            from utils.text_normalize import GlossaryTermIndex
+            glossary_index = GlossaryTermIndex(
+                glossary_entries,
+                source_lang="English",
+                target_lang=target_lang_name,
+                normalization=True,
+                stemming=True,
+            )
+    return glossary_entries, glossary_index
 
 
 def _latin_ratio(text: str) -> float:
@@ -83,6 +129,152 @@ def _looks_truncated(original: str, translated: str, target_lang_code: str) -> b
     return len(translated) < 0.6 * len(original)
 
 
+def validate_line(
+    original: str,
+    translated: str,
+    target_lang_code: str,
+    glossary: Optional[Dict] = None,
+    *,
+    _glossary_entries: Optional[List[Tuple[str, str]]] = None,
+    _glossary_index=None,
+) -> List[str]:
+    """Run all deterministic per-line checks on a single (original, translated) pair.
+
+    Returns a list of issue descriptions (empty when the line passes all checks).
+    """
+    orig = (original or "").strip()
+    trans = (translated or "").strip()
+    if not orig or not trans:
+        return []
+
+    profile = get_profile(target_lang_code)
+    check_latin = profile is not None and "LATIN" not in profile.scripts
+    is_latin_target = not check_latin and (target_lang_code or "").lower() != "en"
+    target_lang_name = "Greek" if _is_greek_code(target_lang_code) else target_lang_code
+
+    glossary_entries = _glossary_entries
+    glossary_index = _glossary_index
+    if glossary_index is None and glossary and glossary.get("terms"):
+        glossary_entries, glossary_index = _build_glossary_index(glossary, target_lang_name)
+
+    issues: List[str] = []
+
+    # Inline tag preservation: same multiset of tags in source and target.
+    src_tags = sorted(_TAG_RE.findall(orig))
+    tgt_tags = sorted(_TAG_RE.findall(trans))
+    if src_tags != tgt_tags:
+        issues.append("inline formatting tags were changed; copy the source tags verbatim around the translated text")
+
+    # Untranslated detection for non-Latin targets, or multi-word English in Latin targets.
+    if check_latin and len(orig.split()) >= 2 and _latin_ratio(trans) > 0.6:
+        issues.append("line appears untranslated (mostly Latin characters)")
+    elif is_latin_target and is_likely_english(trans):
+        issues.append("line appears untranslated (English text in target language)")
+
+    # Wrong writing system: a stray Hebrew/Arabic/CJK character or a
+    # transliteration fragment spliced into a target-language word. The
+    # unambiguous visual-twin cases were already repaired for free by the
+    # script-guard scrub, so whatever reaches here genuinely needs the source.
+    issues.extend(_script_issues(orig, trans, target_lang_code))
+
+    # Half-translated long line: a complete source rendered as a short
+    # fragment that stops mid-clause (whole-episode split/shift bug).
+    if _looks_truncated(orig, trans, target_lang_code):
+        issues.append(
+            "translation appears truncated — it is much shorter than the source and "
+            "stops mid-sentence; translate the entire source line in full"
+        )
+
+    # Zero-token morphology-aware glossary validation
+    if glossary_index is not None and glossary_entries:
+        matched_indices = glossary_index.match_source(orig)
+        if matched_indices:
+            prepared_tgt = glossary_index.prepare_target(trans)
+            for term_idx in matched_indices:
+                if not glossary_index.target_contains(prepared_tgt, term_idx):
+                    src_term, tgt_term = glossary_entries[term_idx]
+                    issues.append(
+                        f"missing glossary term '{src_term}' -> render as '{tgt_term}' "
+                        f"(inflect case/article naturally for {target_lang_name} syntax)"
+                    )
+
+    return issues
+
+
+def _strip_clause_from_segment(segment: str, pattern: str) -> str:
+    """Remove whole semicolon-delimited clauses matching ``pattern`` from ``segment``."""
+    regex = re.compile(rf"(?:^|;\s*)(?:{pattern})(?=\s*;|$)")
+    cleaned = regex.sub("", segment)
+    cleaned = re.sub(r"^\s*;\s*|\s*;\s*$", "", cleaned)
+    cleaned = re.sub(r"\s*;\s*;\s*", "; ", cleaned)
+    return cleaned.strip()
+
+
+def _segment_contains_clause(segment: str, clause: str) -> bool:
+    regex = re.compile(rf"(?:^|;\s*){re.escape(clause)}(?=\s*;|$)")
+    return bool(regex.search(segment))
+
+
+def reconcile_review_flags(
+    row: Dict,
+    resolved_issues: Optional[Iterable[str]] = None,
+    residual_issues: Optional[Iterable[str]] = None,
+    resolved_patterns: Optional[Iterable[str]] = None,
+) -> bool:
+    """Selectively reconcile ``needs_review`` and ``review_issues`` on ``row`` in place.
+
+    Parses existing ``review_issues`` joined with ``" | "`` or legacy ``"; "`` without
+    corrupting intact clauses that contain internal semicolons (e.g. ``Conformance: a; b``).
+    Removes only clauses matching ``resolved_issues`` or ``resolved_patterns``, merges any
+    ``residual_issues`` without duplicates, and pops ``needs_review`` / ``review_issues``
+    only when zero issues remain.
+
+    Returns True if the row remains flagged ``needs_review``, False if cleared.
+    """
+    raw_existing = row.get("review_issues")
+    if isinstance(raw_existing, list):
+        raw_segments = [str(item).strip() for item in raw_existing if str(item).strip()]
+    elif isinstance(raw_existing, str) and raw_existing.strip():
+        raw_segments = [seg.strip() for seg in raw_existing.split(" | ") if seg.strip()]
+    else:
+        raw_segments = []
+
+    exact_clauses = sorted(
+        {c.strip() for c in (resolved_issues or []) if c and c.strip()},
+        key=len,
+        reverse=True,
+    )
+    removal_patterns = [re.escape(c) for c in exact_clauses]
+    if resolved_patterns:
+        removal_patterns.extend(p for p in resolved_patterns if p)
+
+    kept_segments: List[str] = []
+    for seg in raw_segments:
+        cleaned = seg
+        for pattern in removal_patterns:
+            cleaned = _strip_clause_from_segment(cleaned, pattern)
+            if not cleaned:
+                break
+        if cleaned and cleaned not in kept_segments:
+            kept_segments.append(cleaned)
+
+    for res in (residual_issues or []):
+        clause = (res or "").strip()
+        if not clause:
+            continue
+        if not any(_segment_contains_clause(seg, clause) for seg in kept_segments):
+            kept_segments.append(clause)
+
+    if kept_segments:
+        row["needs_review"] = True
+        row["review_issues"] = " | ".join(kept_segments)
+        return True
+
+    row.pop("needs_review", None)
+    row.pop("review_issues", None)
+    return False
+
+
 def validate_lines(
     parsed_srt: List[Dict],
     target_lang_code: str,
@@ -101,30 +293,8 @@ def validate_lines(
     verbatim proper nouns as extra anchors alongside digits.
     """
     issues_by_index: Dict[int, List[str]] = {}
-    profile = get_profile(target_lang_code)
-    check_latin = profile is not None and "LATIN" not in profile.scripts
-    is_latin_target = not check_latin and (target_lang_code or "").lower() != "en"
-
-    target_lang_name = "Greek" if target_lang_code.lower() in ("el", "greek") else target_lang_code
-    glossary_entries = []
-    glossary_index = None
-    if glossary and glossary.get("terms"):
-        for term_def in glossary.get("terms", []):
-            src_term = (term_def.get("term") or "").strip()
-            tgt_term = (term_def.get("translation") or "").strip()
-            keep_orig = term_def.get("keep_original", False)
-            if keep_orig or not src_term or not tgt_term:
-                continue
-            glossary_entries.append((src_term, tgt_term))
-        if glossary_entries:
-            from utils.text_normalize import GlossaryTermIndex
-            glossary_index = GlossaryTermIndex(
-                glossary_entries,
-                source_lang="English",
-                target_lang=target_lang_name,
-                normalization=True,
-                stemming=True,
-            )
+    target_lang_name = "Greek" if _is_greek_code(target_lang_code) else target_lang_code
+    glossary_entries, glossary_index = _build_glossary_index(glossary, target_lang_name)
 
     for i, line in enumerate(parsed_srt):
         original = (line.get("original") or "").strip()
@@ -135,47 +305,13 @@ def validate_lines(
         if not translated:
             continue  # gaps are handled by the gap-fill/flag logic, not repair
 
-        issues = []
-
-        # Inline tag preservation: same multiset of tags in source and target.
-        src_tags = sorted(_TAG_RE.findall(original))
-        tgt_tags = sorted(_TAG_RE.findall(translated))
-        if src_tags != tgt_tags:
-            issues.append("inline formatting tags were changed; copy the source tags verbatim around the translated text")
-
-        # Untranslated detection for non-Latin targets, or multi-word English in Latin targets.
-        if check_latin and len(original.split()) >= 2 and _latin_ratio(translated) > 0.6:
-            issues.append("line appears untranslated (mostly Latin characters)")
-        elif is_latin_target and is_likely_english(translated):
-            issues.append("line appears untranslated (English text in target language)")
-
-        # Wrong writing system: a stray Hebrew/Arabic/CJK character or a
-        # transliteration fragment spliced into a target-language word. The
-        # unambiguous visual-twin cases were already repaired for free by the
-        # script-guard scrub, so whatever reaches here genuinely needs the source.
-        issues.extend(_script_issues(original, translated, target_lang_code))
-
-        # Half-translated long line: a complete source rendered as a short
-        # fragment that stops mid-clause (whole-episode split/shift bug).
-        if _looks_truncated(original, translated, target_lang_code):
-            issues.append(
-                "translation appears truncated — it is much shorter than the source and "
-                "stops mid-sentence; translate the entire source line in full"
-            )
-
-        # Zero-token morphology-aware glossary validation
-        if glossary_index is not None:
-            matched_indices = glossary_index.match_source(original)
-            if matched_indices:
-                prepared_tgt = glossary_index.prepare_target(translated)
-                for term_idx in matched_indices:
-                    if not glossary_index.target_contains(prepared_tgt, term_idx):
-                        src_term, tgt_term = glossary_entries[term_idx]
-                        issues.append(
-                            f"missing glossary term '{src_term}' -> render as '{tgt_term}' "
-                            f"(inflect case/article naturally for {target_lang_name} syntax)"
-                        )
-
+        issues = validate_line(
+            original,
+            translated,
+            target_lang_code,
+            _glossary_entries=glossary_entries,
+            _glossary_index=glossary_index,
+        )
         if issues:
             issues_by_index.setdefault(i, []).extend(issues)
 
@@ -236,6 +372,18 @@ def build_repair_prompt(
     return build_repair_prompt_items(items, target_lang_name)
 
 
+def _is_alignment_ticket(ticket: Dict) -> bool:
+    return any("mis-aligned" in (issue or "") for issue in (ticket.get("issues") or []))
+
+
+def _has_foreign_script_issue(issues: Iterable[str]) -> bool:
+    return any(
+        re.search(pattern, issue or "")
+        for issue in (issues or [])
+        for pattern in FOREIGN_SCRIPT_NOTE_PATTERNS
+    )
+
+
 async def run_repair_pass(
     parsed_srt: List[Dict],
     tickets: List[Dict],
@@ -244,10 +392,14 @@ async def run_repair_pass(
     primary_code: str,
     model_name: str,
     rate_limiter,
+    glossary: Optional[Dict] = None,
 ) -> int:
     """Apply one batched LLM repair call for all tickets. Returns lines fixed.
 
-    Lines the model doesn't return stay flagged for human review.
+    Every candidate reply is revalidated against the full deterministic per-line
+    validator (plus alignment revalidation for alignment-ticketed lines). Replies
+    that fail validation or are missing are rejected without wiping unrelated
+    review flags.
     """
     if not tickets:
         return 0
@@ -265,29 +417,91 @@ async def run_repair_pass(
         role="repair",
     )
     parsed = parse_translations_from_text(strip_reasoning_blocks(response or ""))
-
     by_item = {p["index"]: p["text"] for p in parsed}
-    fixed = 0
+
+    glossary_entries, glossary_index = _build_glossary_index(glossary, target_lang_name)
+
+    candidates: Dict[int, Tuple[Dict, str]] = {}
     for n, t in enumerate(tickets, start=1):
-        new_text = (by_item.get(n) or "").strip()
         idx = t["index"]
-        if new_text:
-            parsed_srt[idx].setdefault("translations", {})[target_lang_code] = new_text
-            if target_lang_code == primary_code:
-                parsed_srt[idx]["translated"] = new_text
-            # A returned line still carrying wrong-script characters is not a fix —
-            # keep the text (it is usually closer) but leave it flagged for a human
-            # rather than reporting a repair that didn't happen.
-            residual = _script_issues(parsed_srt[idx].get("original") or "",
-                                      new_text, target_lang_code)
-            if residual:
-                parsed_srt[idx]["needs_review"] = True
-                parsed_srt[idx]["review_issues"] = "; ".join(residual)
-                continue
-            parsed_srt[idx].pop("needs_review", None)
-            parsed_srt[idx].pop("review_issues", None)
-            fixed += 1
-        else:
-            parsed_srt[idx]["needs_review"] = True
-            parsed_srt[idx]["review_issues"] = "; ".join(t["issues"])
+        raw_text = (by_item.get(n) or "").strip()
+        if not raw_text:
+            reconcile_review_flags(
+                parsed_srt[idx],
+                resolved_issues=[],
+                residual_issues=t.get("issues") or [],
+            )
+            continue
+
+        new_text = normalize_post_repair_text(raw_text, target_lang_code)
+        residual = validate_line(
+            parsed_srt[idx].get("original") or "",
+            new_text,
+            target_lang_code,
+            _glossary_entries=glossary_entries,
+            _glossary_index=glossary_index,
+        )
+        if residual:
+            reconcile_review_flags(
+                parsed_srt[idx],
+                resolved_issues=t.get("issues") or [],
+                residual_issues=residual,
+                resolved_patterns=(
+                    FOREIGN_SCRIPT_NOTE_PATTERNS
+                    if _has_foreign_script_issue(t.get("issues") or [])
+                    else None
+                ),
+            )
+            continue
+
+        candidates[idx] = (t, new_text)
+
+    residual_drift_by_idx: Dict[int, List[str]] = {}
+    alignment_candidate_indices = {
+        idx for idx, (t, _) in candidates.items() if _is_alignment_ticket(t)
+    }
+    if alignment_candidate_indices:
+        try:
+            from utils.alignment_audit import alignment_tickets, _verbatim_terms
+
+            candidate_srt = list(parsed_srt)
+            for idx, (_, new_text) in candidates.items():
+                row_copy = dict(parsed_srt[idx])
+                translations_copy = dict(row_copy.get("translations") or {})
+                translations_copy[target_lang_code] = new_text
+                row_copy["translations"] = translations_copy
+                if target_lang_code == primary_code:
+                    row_copy["translated"] = new_text
+                candidate_srt[idx] = row_copy
+
+            for dt in alignment_tickets(candidate_srt, target_lang_code, _verbatim_terms(glossary)):
+                residual_drift_by_idx.setdefault(dt["index"], []).extend(dt["issues"])
+        except Exception as e:
+            logger.warning(f"Post-repair alignment revalidation failed (non-critical): {e}")
+
+    fixed = 0
+    for idx, (t, new_text) in candidates.items():
+        if idx in alignment_candidate_indices and idx in residual_drift_by_idx:
+            reconcile_review_flags(
+                parsed_srt[idx],
+                resolved_issues=t.get("issues") or [],
+                residual_issues=residual_drift_by_idx[idx],
+            )
+            continue
+
+        parsed_srt[idx].setdefault("translations", {})[target_lang_code] = new_text
+        if target_lang_code == primary_code:
+            parsed_srt[idx]["translated"] = new_text
+        reconcile_review_flags(
+            parsed_srt[idx],
+            resolved_issues=t.get("issues") or [],
+            residual_issues=[],
+            resolved_patterns=(
+                FOREIGN_SCRIPT_NOTE_PATTERNS
+                if _has_foreign_script_issue(t.get("issues") or [])
+                else None
+            ),
+        )
+        fixed += 1
+
     return fixed
