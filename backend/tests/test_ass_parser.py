@@ -314,3 +314,95 @@ def test_reconstruct_ass_greek_font_remapping():
     assert ".VnClarendon" not in out
     # Verify inline \fn tag remapped to \fnArial
     assert "{\\fnArial\\pos(960,800)}Κράτα την ασπίδα!" in out
+
+
+@pytest.mark.parametrize(
+    "raw_text,expected_prefix,expected_suffix,expected_visible,expected_inline",
+    [
+        # Whitespace before a leading tag
+        ("  {\\pos(960,820)}Hello", "{\\pos(960,820)}", "", "Hello", []),
+        # Whitespace between leading tags
+        ("{\\an8}  {\\pos(960,820)}Hello", "{\\an8}{\\pos(960,820)}", "", "Hello", []),
+        # Whitespace after a trailing tag
+        ("{\\i1}Hello{\\i0}  ", "{\\i1}", "{\\i0}", "Hello", []),
+        # Whitespace between trailing tags and after them
+        ("Hello{\\i0}  {\\r}  ", "", "{\\i0}{\\r}", "Hello", []),
+        # Whitespace before, between, and after both leading and trailing tags
+        (" \t{\\an8} {\\i1} Hello world {\\i0} {\\r}\t ", "{\\an8}{\\i1}", "{\\i0}{\\r}", "Hello world", []),
+        # Tag-only line with surrounding and intervening whitespace
+        ("  {\\pos(100,200)}  {\\fad(100,100)}  ", "{\\pos(100,200)}{\\fad(100,100)}", "", "", []),
+        # Explicit ASS escapes (\N, \h) remain non-empty under .strip() and stop edge scanning
+        ("\\N{\\an8}Hello", "", "", "Hello", ["{\\an8}"]),
+        ("{\\an8}\\h{\\i1}Hello", "{\\an8}", "", "Hello", ["{\\i1}"]),
+        ("Hello{\\i0}\\h", "", "", "Hello", ["{\\i0}"]),
+        # True mid-line tags still go to inline_tags even when edge tags have whitespace
+        ("  {\\an8} Wait, {\\i1}what{\\i0} did you say? {\\r}  ", "{\\an8}", "{\\r}", "Wait, what did you say?", ["{\\i1}", "{\\i0}"]),
+    ],
+)
+def test_split_tags_whitespace_edge_cases(
+    raw_text, expected_prefix, expected_suffix, expected_visible, expected_inline
+):
+    prefix, suffix, visible, inline_tags = ass_parser._split_tags(raw_text)
+    assert prefix == expected_prefix
+    assert suffix == expected_suffix
+    assert visible == expected_visible
+    assert inline_tags == expected_inline
+
+
+def test_whitespace_adjacent_edge_tags_parse_and_reconstruct():
+    """Whitespace before, after, or between leading/trailing tags must not cause
+    false needs_review flags or dropped tags in indexed or sequential export."""
+    ass = (
+        "[Script Info]\nScriptType: v4.00+\nPlayResX: 1920\nPlayResY: 1080\n\n"
+        "[V4+ Styles]\n"
+        "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n"
+        "Style: Default,Arial,48,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,2,10,10,10,1\n\n"
+        "[Events]\n"
+        "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+        "Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,  {\\an8}  {\\i1}Leading spaced tags{\\i0}  {\\r}  \n"
+        "Dialogue: 0,0:00:03.00,0:00:04.00,Default,,0,0,0,,  {\\pos(100,200)}  {\\fad(50,50)}  \n"
+        "Dialogue: 0,0:00:05.00,0:00:06.00,Default,,0,0,0,,  {\\an8} Keep {\\i1}midline{\\i0} flagged {\\r}  \n"
+    )
+
+    entries = ass_parser.parse_ass(ass)
+    assert len(entries) == 3
+
+    leading_spaced, tag_only, midline = entries
+
+    # 1. Whitespace-bordered edge tags: no false needs_review, tags preserved without stray spaces.
+    assert leading_spaced["original"] == "Leading spaced tags"
+    assert leading_spaced["needs_review"] is False
+    assert leading_spaced["_ass"]["translatable"] is True
+    assert leading_spaced["_ass"]["prefix_tags"] == "{\\an8}{\\i1}"
+    assert leading_spaced["_ass"]["suffix_tags"] == "{\\i0}{\\r}"
+    assert leading_spaced["_ass"]["inline_tags_dropped"] == []
+
+    # 2. Tag-only + whitespace line: classified as non-translatable empty, needs_review False.
+    assert tag_only["_ass"]["translatable"] is False
+    assert tag_only["_ass"]["reason"] == "empty"
+    assert tag_only["needs_review"] is False
+    assert tag_only["_ass"]["inline_tags_dropped"] == []
+
+    # 3. Mid-line tags still flagged for review while preserving whitespace-bordered edge tags.
+    assert midline["original"] == "Keep midline flagged"
+    assert midline["needs_review"] is True
+    assert midline["_ass"]["prefix_tags"] == "{\\an8}"
+    assert midline["_ass"]["suffix_tags"] == "{\\r}"
+    assert midline["_ass"]["inline_tags_dropped"] == ["{\\i1}", "{\\i0}"]
+
+    # Indexed reconstruction path preserves edge tags without stray whitespace.
+    leading_spaced["translated"] = "Μεταφρασμένο κείμενο"
+    midline["translated"] = "Κράτα τη σημαία"
+    out_indexed = ass_parser.reconstruct_ass(entries, original_content=ass)
+    assert "{\\an8}{\\i1}Μεταφρασμένο κείμενο{\\i0}{\\r}" in out_indexed
+    assert "{\\an8}Κράτα τη σημαία{\\r}" in out_indexed
+
+    # Sequential fallback export path (plain rows without _ass index metadata).
+    plain_rows = [
+        {"id": "1", "original": "Leading spaced tags", "translated": "Ακολουθιακή εξαγωγή"},
+        {"id": "2", "original": "Keep midline flagged", "translated": "Δεύτερη γραμμή"},
+    ]
+    out_sequential = ass_parser.reconstruct_ass(plain_rows, original_content=ass)
+    assert "{\\an8}{\\i1}Ακολουθιακή εξαγωγή{\\i0}{\\r}" in out_sequential
+    assert "{\\an8}Δεύτερη γραμμή{\\r}" in out_sequential
+
