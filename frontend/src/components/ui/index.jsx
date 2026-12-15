@@ -36,7 +36,7 @@ export const Button = forwardRef(function Button({ variant = 'secondary', size =
             aria-busy={loading || undefined}
             {...rest}
         >
-            {loading ? <Loader2 className="animate-spin" size={size === 'sm' ? 14 : 16} aria-hidden="true" /> : Icon && <Icon size={size === 'sm' ? 14 : 16} aria-hidden="true" />}
+            {loading ? <Loader2 className="motion-safe:animate-spin" size={size === 'sm' ? 14 : 16} aria-hidden="true" /> : Icon && <Icon size={size === 'sm' ? 14 : 16} aria-hidden="true" />}
             {children}
         </button>
     );
@@ -200,10 +200,10 @@ const CHIP_TONES = {
     accent: 'bg-indigo-50 text-indigo-700 dark:bg-indigo-950/50 dark:text-indigo-300',
 };
 
-export function StatusChip({ tone = 'neutral', icon: Icon, children, title, className }) {
+export function StatusChip({ tone = 'neutral', icon: Icon, spinning = false, children, title, className }) {
     return (
         <span title={title} className={cx('inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-xs font-medium', CHIP_TONES[tone], className)}>
-            {Icon && <Icon size={12} />}
+            {Icon && <Icon size={12} className={spinning ? 'motion-safe:animate-spin' : undefined} aria-hidden="true" />}
             {children}
         </span>
     );
@@ -497,10 +497,10 @@ export function CopyText({ text, label = 'this', className }) {
         setTimeout(() => setCopied(false), 2000);
     };
     return (
-        <div className={cx('flex items-center gap-2 rounded-lg border border-gray-200 bg-gray-50 px-3 py-2 dark:border-gray-700 dark:bg-gray-900', className)}>
+        <div className={cx('flex items-center gap-2 rounded-lg border border-gray-200 bg-gray-50 py-1.5 pl-3 pr-1.5 dark:border-gray-700 dark:bg-gray-900', className)}>
             <code className="min-w-0 flex-1 truncate font-mono text-xs text-gray-800 dark:text-gray-200" title={text}>{text}</code>
             <button type="button" onClick={copy} aria-label={copied ? 'Copied' : `Copy ${label}`} title={copied ? 'Copied' : `Copy ${label}`}
-                className="shrink-0 rounded p-1 text-gray-400 hover:bg-gray-200 hover:text-gray-700 focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 dark:hover:bg-gray-800 dark:hover:text-gray-200">
+                className="inline-flex h-7 w-7 min-h-6 min-w-6 shrink-0 items-center justify-center rounded-md text-gray-400 transition-colors hover:bg-gray-200 hover:text-gray-700 focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 dark:hover:bg-gray-800 dark:hover:text-gray-200">
                 {copied ? <Check size={14} aria-hidden="true" /> : <Copy size={14} aria-hidden="true" />}
             </button>
         </div>
@@ -510,7 +510,7 @@ export function CopyText({ text, label = 'this', className }) {
 export function Spinner({ label, className }) {
     return (
         <div className={cx('flex items-center justify-center gap-2 py-10 text-sm text-gray-500 dark:text-gray-400', className)} role="status">
-            <Loader2 className="animate-spin" size={18} />
+            <Loader2 className="motion-safe:animate-spin" size={18} />
             {label && <span>{label}</span>}
         </div>
     );

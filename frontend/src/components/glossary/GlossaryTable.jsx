@@ -115,7 +115,7 @@ const GlossaryTable = ({
                                                         <button
                                                             type="button"
                                                             onClick={() => setExpandedDiffUid(isModifiedDiffOpen ? null : term._uid)}
-                                                            className="text-[10px] font-bold px-1.5 py-0.2 rounded bg-amber-500 text-white flex items-center gap-1 animate-pulse shadow-sm"
+                                                            className="text-[10px] font-bold px-1.5 py-0.2 rounded bg-amber-500 text-white flex items-center gap-1 shadow-sm"
                                                             title="Parent definition changed upstream. Click to compare."
                                                         >
                                                             <AlertCircle className="w-2.5 h-2.5" />

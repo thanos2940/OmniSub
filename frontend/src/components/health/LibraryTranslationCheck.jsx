@@ -374,7 +374,7 @@ const LibraryTranslationCheck = () => {
                 <div className="space-y-1.5">
                     <div className="flex items-center justify-between gap-3 text-xs font-semibold text-gray-600 dark:text-gray-300">
                         <span className="flex items-center gap-1.5 min-w-0">
-                            <Loader2 size={12} className="animate-spin text-purple-500 shrink-0" />
+                            <Loader2 size={12} className="motion-safe:animate-spin text-purple-500 shrink-0" />
                             <span className="truncate">
                                 {progress.project ? `${activityLabel(job.options)} ${progress.project}` : `${activityLabel(job.options)}…`}
                             </span>
@@ -386,7 +386,7 @@ const LibraryTranslationCheck = () => {
                         role="progressbar" aria-valuemin={0} aria-valuemax={100} aria-valuenow={pct}
                     >
                         <div
-                            className={`h-full rounded-full bg-gradient-to-r from-purple-500 to-indigo-500 transition-all duration-500 ${total > 0 ? '' : 'animate-pulse'}`}
+                            className={`h-full rounded-full bg-gradient-to-r from-purple-500 to-indigo-500 transition-all duration-500 ${total > 0 ? '' : 'motion-safe:animate-pulse'}`}
                             style={{ width: total > 0 ? `${Math.max(pct, 3)}%` : '100%' }}
                         />
                     </div>
@@ -395,7 +395,7 @@ const LibraryTranslationCheck = () => {
 
             {!loaded && (
                 <div className="flex items-center gap-2 text-xs text-gray-400">
-                    <Loader2 size={12} className="animate-spin" /> Loading the last result…
+                    <Loader2 size={12} className="motion-safe:animate-spin" /> Loading the last result…
                 </div>
             )}
 

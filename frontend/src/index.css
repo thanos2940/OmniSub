@@ -49,6 +49,37 @@ dialog::backdrop {
   from { opacity: 0; transform: translateY(8px); }
 }
 
+/* Reduced motion: honour both the OS preference and the in-app pause toggle (src/utils/motion.js). */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+  .animate-spin,
+  .animate-pulse,
+  [class*="animate-"] {
+    animation: none !important;
+  }
+}
+
+:root.reduce-motion *,
+:root.reduce-motion *::before,
+:root.reduce-motion *::after {
+  animation-duration: 0.01ms !important;
+  animation-iteration-count: 1 !important;
+  transition-duration: 0.01ms !important;
+  scroll-behavior: auto !important;
+}
+:root.reduce-motion .animate-spin,
+:root.reduce-motion .animate-pulse,
+:root.reduce-motion [class*="animate-"] {
+  animation: none !important;
+}
+
 @layer utilities {
   .custom-scrollbar::-webkit-scrollbar {
     width: 6px;

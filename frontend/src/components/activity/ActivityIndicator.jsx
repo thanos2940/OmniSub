@@ -1,14 +1,16 @@
 import { useEffect, useRef, useState } from 'react';
 import { Link, useLocation } from 'react-router-dom';
-import { ChevronDown } from 'lucide-react';
+import { ChevronDown, Pause } from 'lucide-react';
 import LiveWorkList from './LiveWorkList';
 import QueueLogsModal from '../queue/QueueLogsModal';
 import useRunnerStatus, { describeRunner } from './useRunnerStatus';
 import { useLiveWork } from './useLiveWork';
+import { useToast } from '../../context/ToastContext';
+import { isMotionReduced, setMotion, subscribeMotion } from '../../utils/motion';
 
 const DOT = {
     neutral: 'bg-gray-400',
-    success: 'bg-emerald-500 animate-pulse',
+    success: 'bg-emerald-500 motion-safe:animate-pulse',
     warning: 'bg-amber-500',
     danger: 'bg-rose-500',
     info: 'bg-sky-500',
@@ -21,7 +23,9 @@ const DOT = {
 export default function ActivityIndicator() {
     const { info, engine, engines, queue, loading } = useRunnerStatus();
     const live = useLiveWork();
+    const toast = useToast();
     const [open, setOpen] = useState(false);
+    const [motionReduced, setMotionReduced] = useState(() => isMotionReduced());
     const box = useRef(null);
     const location = useLocation();
     const [lastPath, setLastPath] = useState(location.pathname);
@@ -29,6 +33,13 @@ export default function ActivityIndicator() {
         setLastPath(location.pathname);
         setOpen(false);
     }
+
+    useEffect(() => subscribeMotion(setMotionReduced), []);
+
+    const toggleMotion = () => {
+        const reduced = setMotion(motionReduced ? 'no-preference' : 'reduce');
+        toast.info(reduced ? 'Animations paused across Omnisub' : 'Animations resumed');
+    };
 
     useEffect(() => {
         if (!open) return undefined;
@@ -91,9 +102,25 @@ export default function ActivityIndicator() {
                             </p>
                             {message && <p className="mt-0.5 text-xs text-gray-500 dark:text-gray-400">{message}</p>}
                         </div>
-                        <Link to="/activity" onClick={close} className="shrink-0 text-xs font-medium text-indigo-600 hover:underline dark:text-indigo-400">
-                            Open Activity
-                        </Link>
+                        <div className="flex shrink-0 items-center gap-2">
+                            <button
+                                type="button"
+                                onClick={toggleMotion}
+                                aria-pressed={motionReduced}
+                                title={motionReduced ? 'Animations paused — click to resume' : 'Pause animations across Omnisub'}
+                                className={`inline-flex h-7 min-h-6 items-center gap-1.5 rounded-full border px-2.5 text-[11px] font-medium transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 ${
+                                    motionReduced
+                                        ? 'border-indigo-200 bg-indigo-50 text-indigo-700 hover:bg-indigo-100 dark:border-indigo-800 dark:bg-indigo-950/60 dark:text-indigo-300 dark:hover:bg-indigo-950'
+                                        : 'border-gray-200 bg-gray-50 text-gray-600 hover:bg-gray-100 dark:border-gray-700 dark:bg-gray-800 dark:text-gray-300 dark:hover:bg-gray-750'
+                                }`}
+                            >
+                                <Pause size={11} aria-hidden="true" />
+                                <span>{motionReduced ? 'Motion paused' : 'Pause motion'}</span>
+                            </button>
+                            <Link to="/activity" onClick={close} className="shrink-0 text-xs font-medium text-indigo-600 hover:underline dark:text-indigo-400">
+                                Open Activity
+                            </Link>
+                        </div>
                     </div>
                     <LiveWorkList
                         compact

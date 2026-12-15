@@ -76,7 +76,7 @@ function LibraryRow({
 
             <div className="flex shrink-0 items-center gap-2">
                 {status && (
-                    <StatusChip tone={status.tone} icon={status.icon} className={status.spin ? '[&>svg]:animate-spin' : ''}>{status.label}</StatusChip>
+                    <StatusChip tone={status.tone} icon={status.icon} spinning={!!status.spin}>{status.label}</StatusChip>
                 )}
                 {!parent && <label className="sr-only" htmlFor={`prio-${item.name}`}>Priority of {title}</label>}
                 {!parent && <select

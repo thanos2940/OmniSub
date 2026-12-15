@@ -117,7 +117,7 @@ function RunnerSection({ runner, queuePaused, toast, role, showLog: controlledSh
     );
 
     if (!info) {
-        return <Card title="Agent CLI runner"><div className="flex items-center gap-2 text-sm text-gray-500"><Loader2 size={16} className="animate-spin" /> Loading...</div></Card>;
+        return <Card title="Agent CLI runner"><div className="flex items-center gap-2 text-sm text-gray-500"><Loader2 size={16} className="motion-safe:animate-spin" /> Loading...</div></Card>;
     }
 
     // ---- agent engine: the runner
@@ -223,7 +223,7 @@ function RunnerSection({ runner, queuePaused, toast, role, showLog: controlledSh
                             return (
                                 <li key={l.lane}>
                                     <div className="flex items-center gap-2 text-sm text-gray-800 dark:text-gray-100">
-                                        <Loader2 size={14} className="shrink-0 animate-spin text-indigo-500" />
+                                        <Loader2 size={14} className="shrink-0 motion-safe:animate-spin text-indigo-500" />
                                         <span className="truncate font-medium">{workLabel(l.project, l.episode)}</span>
                                         <span className="ml-auto shrink-0 text-xs text-gray-500 dark:text-gray-400">{l.state}{l.progress ? ` (${l.progress})` : ''}</span>
                                     </div>
