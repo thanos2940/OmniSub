@@ -355,8 +355,9 @@ def _runner_progress(project_name: str, episode_name: str) -> Optional[int]:
 def _ahead(queue: TranslationQueue, row: Dict) -> Optional[int]:
     """How many waiting translations come before this one in claim order (priority, then age). Approximate: an
     item waiting for its retry time, or held back by a per-show limit, still counts."""
-    rank = "CASE WHEN priority = 10 THEN -2 ELSE priority END"
-    mine = -2 if row.get("priority") == 10 else row.get("priority")
+    rank = "CASE WHEN priority = 10 THEN -3 WHEN priority = 1 THEN -2 ELSE priority END"
+    prio = row.get("priority")
+    mine = -3 if prio == 10 else (-2 if prio == 1 else prio)
     try:
         with queue._conn() as conn:
             return conn.execute(
@@ -488,12 +489,13 @@ def _live_state(
             state = "queued"
             detail = "postponed" if status == "postponed" else (err if tr.get("next_retry_at") else None)
             if status != "postponed":
+                ahead = _ahead(queue, tr)
                 return {
                     "state": state,
                     "detail": detail,
                     "progress": None,
-                    "ahead": _ahead(queue, tr),
-                    "queue_position": _queue_position(queue, tr),
+                    "ahead": ahead,
+                    "queue_position": (int(ahead) + 1) if ahead is not None else None,
                     "last_error": err,
                     "logs": logs,
                 }
