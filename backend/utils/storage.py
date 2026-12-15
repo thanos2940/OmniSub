@@ -39,6 +39,7 @@ from utils.storage_modules.config_store import (
 from utils.storage_modules.project_store import (
     _UNIVERSE_CONTEXT_PREFIX,
     VALID_PRIORITY_TIERS,
+    get_project_lock,
     resolve_project_priority,
     project_target_languages,
     list_projects,
@@ -99,6 +100,7 @@ __all__ = [
     "episode_dir",
     "ensure_projects_dir",
     "get_episode_lock",
+    "get_project_lock",
     "write_json_atomic",
     "load_global_config",
     "save_global_config",

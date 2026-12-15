@@ -609,10 +609,9 @@ async def process_translation_item(*args, **kwargs) -> None:
                                 if added_count > 0:
                                     cur_proj_meta.setdefault("glossary", {})["terms"] = existing_terms
                                     storage.save_project_metadata(project_name, cur_proj_meta)
-                                    storage.invalidate_project_cache(project_name)
                                     try:
-                                        from utils.cache_manager import invalidate_cache as _inv_trans_cache
-                                        _inv_trans_cache(cur_proj_meta)
+                                        from utils.cache_manager import invalidate_project_cache as _inv_trans_cache
+                                        _inv_trans_cache(project_name)
                                     except Exception:
                                         pass
                                     try:

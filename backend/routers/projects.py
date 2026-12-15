@@ -425,6 +425,7 @@ async def update_project(project_name: str, data: Dict, background_tasks: Backgr
                         else:
                             updated_parent_terms.append(pt)
                     parent_meta["glossary"] = {"terms": updated_parent_terms}
+                    _invalidate_translation_cache(parent_meta)
                     storage.save_project_metadata(parent_name, parent_meta)
                     await adk_session_manager.update_glossary(parent_name, parent_meta["glossary"])
                     
@@ -467,11 +468,10 @@ async def update_project(project_name: str, data: Dict, background_tasks: Backgr
     if glossary_changed or context_changed:
         _invalidate_translation_cache(metadata)
         # Cascading invalidation to all child and grandchild descendant projects
+        from utils.cache_manager import invalidate_project_cache
         descendant_names = storage.get_descendant_projects(project_name)
         for desc_name in descendant_names:
-            desc_meta = storage.load_project_metadata(desc_name)
-            if desc_meta:
-                _invalidate_translation_cache(desc_meta)
+            if invalidate_project_cache(desc_name):
                 resolved_desc = storage.load_resolved_project_metadata(desc_name)
                 if resolved_desc:
                     await adk_session_manager.update_glossary(desc_name, resolved_desc.get("glossary", {"terms": []}))

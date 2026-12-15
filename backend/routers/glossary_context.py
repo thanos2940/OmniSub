@@ -611,13 +611,12 @@ async def sync_import(project_name: str, request: SyncImportRequest):
         await adk_session_manager.update_glossary(project_name, parent_metadata["glossary"])
         
         # Cascade cache invalidation to all descendants
+        from utils.cache_manager import invalidate_project_cache
         for desc in storage.get_descendant_projects(project_name):
             desc_name = desc.get("name") if isinstance(desc, dict) else desc
             if not desc_name:
                 continue
-            desc_meta = storage.load_project_metadata(desc_name)
-            if desc_meta:
-                _invalidate_translation_cache(desc_meta)
+            invalidate_project_cache(desc_name)
         
     # Import character profiles
     if request.characters:

@@ -191,6 +191,41 @@ def _filter_checkpoint(checkpoint_data: Any, parsed_srt: List[Dict]):
     return kept, discarded
 
 
+def _resolve_translator_instruction(
+    agent: Any,
+    target_language: str,
+    glossary: Optional[Dict],
+    context_guide: str = "",
+    model_name: str = "",
+) -> str:
+    """Resolve the translator system instruction from an Agent, SequentialAgent, or fallback builder."""
+    if agent is not None:
+        direct = getattr(agent, "instruction", None)
+        if isinstance(direct, str) and direct.strip():
+            return direct
+        sub_agents = getattr(agent, "sub_agents", None) or []
+        for sub in sub_agents:
+            if getattr(sub, "name", "") == "TranslatorAgent":
+                sub_inst = getattr(sub, "instruction", None)
+                if isinstance(sub_inst, str) and sub_inst.strip():
+                    return sub_inst
+        for sub in reversed(sub_agents):
+            sub_inst = getattr(sub, "instruction", None)
+            if isinstance(sub_inst, str) and sub_inst.strip():
+                return sub_inst
+
+    from adk_agents.translator_agent import build_translator_instruction
+    from utils.structured_output import use_structured_output
+
+    structured = use_structured_output(model_name) if model_name else False
+    return build_translator_instruction(
+        target_language=target_language,
+        glossary=glossary,
+        context_guide=context_guide,
+        structured=structured,
+    )
+
+
 async def _translate_episode_atomic(
     job_id: str,
     project_name: str,
@@ -373,13 +408,21 @@ async def _translate_episode_atomic(
     from utils.model_resolver import get_daily_limit_policy, resolve_model
     daily_limit_policy = get_daily_limit_policy(project_meta)
 
+    cached_system_instruction = _resolve_translator_instruction(
+        shared_agent,
+        target_language=target_lang,
+        glossary=glossary,
+        context_guide=context_guide,
+        model_name=effective_model,
+    )
+
     failover_state = {
         "model_name": effective_model,
         "rate_limiter": rate_limiter or per_model_rate_limiter.get_limiter(effective_model),
         "shared_agent": shared_agent,
         "cache_model": effective_model,
         "context_cache_name": None,
-        "cached_system_instruction": "",
+        "cached_system_instruction": cached_system_instruction,
         "lock": asyncio.Lock(),
         "failover_count": 0,
     }
@@ -458,30 +501,52 @@ async def _translate_episode_atomic(
                 logger.warning(f"Could not re-create shared_agent for fallback model {fallback_model}: {pipe_err}")
                 failover_state["shared_agent"] = None
 
+            failover_state["cached_system_instruction"] = _resolve_translator_instruction(
+                failover_state["shared_agent"],
+                target_language=target_lang,
+                glossary=glossary,
+                context_guide=context_guide,
+                model_name=fallback_model,
+            )
+
             return True
 
     use_context_cache = global_config.get("context_cache_enabled", False)
     context_cache_name = None
     cache_model = effective_model
-    cached_system_instruction = ""
     conformance_hint = ""
 
     if use_context_cache:
         try:
-            from utils.cache_manager import get_or_create_cache
-            cached_system_instruction = getattr(shared_agent, "instruction", "")
+            from utils.cache_manager import get_or_create_cache, persist_cache_metadata
+            from utils.structured_output import use_structured_output
+
             failover_state["cached_system_instruction"] = cached_system_instruction
+            cache_structured = use_structured_output(cache_model)
             cache_info = get_or_create_cache(
                 project_meta if project_meta is not None else {},
                 cache_model,
                 cached_system_instruction,
+                target_language=target_lang,
+                structured=cache_structured,
             )
+            updated_cache_meta = None
             if isinstance(cache_info, tuple):
                 context_cache_name = cache_info[0]
+                if len(cache_info) > 1 and isinstance(cache_info[1], dict):
+                    updated_cache_meta = cache_info[1]
             elif isinstance(cache_info, dict):
-                context_cache_name = cache_info.get("name")
+                context_cache_name = cache_info.get("name") or cache_info.get("context_cache_name")
+                updated_cache_meta = cache_info
             else:
                 context_cache_name = cache_info
+
+            if updated_cache_meta is not None:
+                try:
+                    persist_cache_metadata(project_name, updated_cache_meta)
+                except Exception as persist_err:
+                    logger.warning(f"{episode_name}: Failed to persist context cache metadata: {persist_err}")
+
             if context_cache_name:
                 failover_state["context_cache_name"] = context_cache_name
                 update_job(job_id, log=f"{episode_name}: using Gemini context cache '{context_cache_name}' (model: {cache_model})")
