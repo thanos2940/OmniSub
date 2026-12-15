@@ -1,4 +1,4 @@
-﻿"""Tests for alass-cli pre-translation audio sync and plain SRT companion conformance."""
+"""Tests for alass-cli pre-translation audio sync and plain SRT companion conformance."""
 
 import subprocess
 from pathlib import Path
@@ -96,3 +96,111 @@ def test_plain_srt_companion_applies_output_conformance(tmp_path):
     assert len(cue_lines) >= 2
     # Original caller rows were not mutated
     assert "{\\i1}" in rows[0]["translated"]
+
+
+def test_resolve_alass_cli_rejects_invalid_paths_and_falls_through(tmp_path, monkeypatch, caplog):
+    monkeypatch.delenv("ALASS_PATH", raising=False)
+    monkeypatch.delenv("ALASS_CLI", raising=False)
+    monkeypatch.setattr(subtitle_timing.shutil, "which", lambda _name: None)
+
+    marker = tmp_path / "marker.sh"
+    marker.write_text("#!/bin/sh\necho hi\n", encoding="utf-8")
+    alass_dir = tmp_path / "alass-dir"
+    alass_dir.mkdir()
+
+    with caplog.at_level("WARNING", logger=subtitle_timing.__name__):
+        assert subtitle_timing.resolve_alass_cli(str(marker)) is None
+        assert subtitle_timing.resolve_alass_cli("alass-cli") is None
+        assert subtitle_timing.resolve_alass_cli(str(alass_dir)) is None
+    assert "Ignoring invalid configured alass_path" in caplog.text
+
+    # Symlink named alass-cli pointing to a non-alass binary must also be rejected
+    spoofed = tmp_path / "alass-cli"
+    try:
+        spoofed.symlink_to(marker)
+    except OSError:
+        spoofed = None
+    if spoofed is not None:
+        assert subtitle_timing.resolve_alass_cli(str(spoofed)) is None
+
+    # Falls through to valid ALASS_PATH env var when configured_path is invalid
+    valid_env = tmp_path / "alass-cli.exe"
+    valid_env.write_bytes(b"exe")
+    monkeypatch.setenv("ALASS_PATH", str(valid_env))
+    assert subtitle_timing.resolve_alass_cli(str(marker)) == str(valid_env)
+
+    # Falls through to PATH lookup when both configured_path and env are invalid/unset
+    monkeypatch.delenv("ALASS_PATH", raising=False)
+    monkeypatch.setattr(
+        subtitle_timing.shutil,
+        "which",
+        lambda name: "/usr/bin/alass-cli" if name == "alass-cli" else None,
+    )
+    assert subtitle_timing.resolve_alass_cli(str(marker)) == "/usr/bin/alass-cli"
+    assert subtitle_timing.resolve_alass_cli("") == "/usr/bin/alass-cli"
+
+
+def test_resolve_alass_cli_accepts_valid_alass_binaries(tmp_path, monkeypatch):
+    monkeypatch.delenv("ALASS_PATH", raising=False)
+    monkeypatch.delenv("ALASS_CLI", raising=False)
+    monkeypatch.setattr(subtitle_timing.shutil, "which", lambda _name: None)
+
+    for name in ("alass", "alass-cli", "alass-cli.exe"):
+        exe = tmp_path / name
+        exe.write_bytes(b"exe")
+        assert subtitle_timing.resolve_alass_cli(str(exe)) == str(exe)
+
+
+def test_validate_alass_path_rules(tmp_path):
+    import pytest
+    from fastapi import HTTPException
+    from routers.settings import _validate_alass_path
+
+    # Empty string is allowed (falls back to PATH)
+    _validate_alass_path("")
+
+    # Valid alass* absolute paths succeed
+    for name in ("alass", "alass-cli", "alass-cli.exe"):
+        exe = tmp_path / name
+        exe.write_bytes(b"exe")
+        _validate_alass_path(str(exe))
+
+    # Relative path rejected
+    with pytest.raises(HTTPException) as exc:
+        _validate_alass_path("alass-cli")
+    assert exc.value.status_code == 422
+
+    # Missing file rejected
+    with pytest.raises(HTTPException) as exc:
+        _validate_alass_path(str(tmp_path / "alass-missing"))
+    assert exc.value.status_code == 422
+
+    # Directory rejected
+    d = tmp_path / "alass"
+    if not d.exists():
+        d.mkdir()
+    else:
+        d = tmp_path / "alass-folder"
+        d.mkdir()
+    with pytest.raises(HTTPException) as exc:
+        _validate_alass_path(str(d))
+    assert exc.value.status_code == 422
+
+    # Non-alass file rejected
+    other = tmp_path / "not_alass.exe"
+    other.write_bytes(b"exe")
+    with pytest.raises(HTTPException) as exc:
+        _validate_alass_path(str(other))
+    assert exc.value.status_code == 422
+
+    # Symlink named alass-link pointing to non-alass target rejected
+    link = tmp_path / "alass-link"
+    try:
+        link.symlink_to(other)
+    except OSError:
+        link = None
+    if link is not None:
+        with pytest.raises(HTTPException) as exc:
+            _validate_alass_path(str(link))
+        assert exc.value.status_code == 422
+

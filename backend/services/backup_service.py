@@ -512,9 +512,10 @@ def _check_expansion(zf: zipfile.ZipFile, members: List[str], zip_path: Path, st
 def _blank_invalid_executable_paths(cfg: dict) -> None:
     """Run the executable paths through the same checks POST /api/settings applies; a value that
     fails (unrelated program, or simply not present on this server) is blanked."""
-    from routers.settings import _validate_ffmpeg_path, _validate_subtitle_edit_path
+    from routers.settings import _validate_alass_path, _validate_ffmpeg_path, _validate_subtitle_edit_path
     for key, validate in (("subtitle_edit_path", _validate_subtitle_edit_path),
-                          ("ffmpeg_path", _validate_ffmpeg_path)):
+                          ("ffmpeg_path", _validate_ffmpeg_path),
+                          ("alass_path", _validate_alass_path)):
         value = cfg.get(key)
         if not value:
             continue
