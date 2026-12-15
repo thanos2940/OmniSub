@@ -178,3 +178,49 @@ def test_partial_overflow_does_not_renumber():
     # "Stop." keeps its echoed index 3, NOT a renumbered 2.
     assert {m["index"] for m in merged} == {1, 3, 4}
     assert merged[0]["text"] == "Wait, please"
+
+
+def test_greek_question_mark_not_merged_when_later_split_exists():
+    # In Greek, ';' is the question mark, not an incomplete clause. A +1 overflow
+    # must leave the complete question intact and merge the genuine comma-split cue.
+    results = [
+        {"index": 1, "text": "Πού πας;"},
+        {"index": 2, "text": "Φεύγω τώρα,"},
+        {"index": 3, "text": "θα τα πούμε αύριο."},
+        {"index": 4, "text": "Καληνύχτα."},
+    ]
+    merged = _fix_line_count_mismatch(results, expected_count=3)
+    assert [m["index"] for m in merged] == [1, 2, 3]
+    assert [m["text"] for m in merged] == [
+        "Πού πας;",
+        "Φεύγω τώρα, θα τα πούμε αύριο.",
+        "Καληνύχτα.",
+    ]
+
+
+def test_greek_question_mark_overflow_without_split_leaves_surplus_unmerged():
+    # Without a genuine split, a Greek question mark must not be falsely merged to
+    # hide the overflow — callers rely on len(parsed) != expected_count to trigger
+    # source_echo retry.
+    results = [
+        {"index": 1, "text": "Είσαι καλά;"},
+        {"index": 2, "text": "Ναι, είμαι."},
+        {"index": 3, "text": "Ωραία."},
+    ]
+    merged = _fix_line_count_mismatch(results, expected_count=2)
+    assert len(merged) == 3
+    assert [m["index"] for m in merged] == [1, 2, 3]
+    assert [m["text"] for m in merged] == ["Είσαι καλά;", "Ναι, είμαι.", "Ωραία."]
+
+
+def test_non_greek_semicolon_with_lowercase_continuation_still_merges():
+    # A non-Greek clause split at ';' followed by a lowercase continuation still
+    # merges via next_starts_lower.
+    results = [
+        {"index": 1, "text": "He stayed;"},
+        {"index": 2, "text": "she left."},
+        {"index": 3, "text": "The end."},
+    ]
+    merged = _fix_line_count_mismatch(results, expected_count=2)
+    assert [m["index"] for m in merged] == [1, 2]
+    assert [m["text"] for m in merged] == ["He stayed; she left.", "The end."]

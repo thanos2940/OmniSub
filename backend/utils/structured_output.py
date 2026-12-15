@@ -132,8 +132,10 @@ def _fix_line_count_mismatch(results: List[Dict[str, Any]], expected_count: int)
             next_item = results[i + 1]
 
             # Heuristic: merge if the current line ends with a comma, conjunction,
-            # or the next line starts lowercase (continuation)
-            ends_incomplete = current_text and current_text[-1] in (',', ';', '–', '—', '-', '…')
+            # or the next line starts lowercase (continuation).
+            # Exclude ';' because it is the Greek question mark (matching _COMPLETE
+            # in line_alignment.py and terminal_punct in language_profiles.py).
+            ends_incomplete = current_text and current_text[-1] in (',', '–', '—', '-', '…')
             next_text = next_item["text"].strip()
             next_starts_lower = next_text and next_text[0].islower()
 
