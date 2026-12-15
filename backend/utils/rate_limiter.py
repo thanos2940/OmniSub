@@ -32,7 +32,9 @@ class DualLock:
         return self._lock.__exit__(exc_type, exc_val, exc_tb)
 
     async def __aenter__(self):
-        return self._lock.__enter__()
+        while not self._lock.acquire(blocking=False):
+            await asyncio.sleep(0.001)
+        return True
 
     async def __aexit__(self, exc_type, exc_val, exc_tb):
         return self._lock.__exit__(exc_type, exc_val, exc_tb)
@@ -104,6 +106,7 @@ class RateLimiter:
         while True:
             wait_time = 0.0
             backoff_wait = 0.0
+            changed = False
             async with self._lock:
                 # Check daily reset
                 now = time.time()
@@ -111,8 +114,7 @@ class RateLimiter:
                     self._daily_count = 0
                     self._daily_exhausted = False
                     self._daily_reset = _calculate_next_daily_reset(now)
-                    if self.on_change:
-                        self.on_change()
+                    changed = True
 
                 # Daily exhaustion is detected from the API's own 429 responses
                 if self._daily_exhausted:
@@ -141,8 +143,10 @@ class RateLimiter:
 
                     # Increment daily count since we are committing to make a request
                     self._daily_count += 1
-                    if self.on_change:
-                        self.on_change()
+                    changed = True
+
+            if changed and self.on_change:
+                self.on_change()
 
             # If backing off from an RPM limit, sleep outside the lock without claiming a token
             if backoff_wait > 0.0:
@@ -167,14 +171,14 @@ class RateLimiter:
             now = time.time()
             wait_time = 0.0
             backoff_wait = 0.0
+            changed = False
 
             with self._lock:
                 if now >= self._daily_reset:
                     self._daily_count = 0
                     self._daily_exhausted = False
                     self._daily_reset = _calculate_next_daily_reset(now)
-                    if self.on_change:
-                        self.on_change()
+                    changed = True
 
                 if self._daily_exhausted:
                     raise DailyLimitExhausted(self._daily_count, self.daily_limit, self._daily_reset)
@@ -197,8 +201,10 @@ class RateLimiter:
 
                     wait_time = token_wait
                     self._daily_count += 1
-                    if self.on_change:
-                        self.on_change()
+                    changed = True
+
+            if changed and self.on_change:
+                self.on_change()
 
             if backoff_wait > 0.0:
                 time.sleep(backoff_wait)
@@ -218,6 +224,7 @@ class RateLimiter:
         """Called when a 429 is received."""
         now = time.time()
         delay = retry_after if retry_after is not None else 60.0
+        changed = False
         with self._lock:
             self._backoff_until = now + delay
             # Temporarily halve tokens to slow down proactively
@@ -227,8 +234,9 @@ class RateLimiter:
                 concurrency_manager.on_rate_limited(self.model_name)
             except Exception:
                 pass
-            if self.on_change:
-                self.on_change()
+            changed = True
+        if changed and self.on_change:
+            self.on_change()
 
     def trigger_daily_limit(self, reset_time: float = None):
         """Latch the daily limit as exhausted.
@@ -238,6 +246,7 @@ class RateLimiter:
         guess exhaustion by counting. ``reset_time`` may carry an API-provided
         retry hint; otherwise we fall back to the next local daily-reset boundary.
         """
+        changed = False
         with self._lock:
             self._daily_exhausted = True
             if reset_time and reset_time > time.time():
@@ -247,8 +256,9 @@ class RateLimiter:
             # Schedule the next automatic probe directly at the reset boundary
             # instead of pinging the API every 30 minutes while latched.
             self._next_daily_probe = self._daily_reset
-            if self.on_change:
-                self.on_change()
+            changed = True
+        if changed and self.on_change:
+            self.on_change()
 
     def should_probe_daily(self) -> bool:
         """True when this model is daily-latched and its next probe window is due."""
@@ -260,10 +270,12 @@ class RateLimiter:
 
         Called after a probe confirms the daily limit is still in effect.
         """
+        changed = False
         with self._lock:
             self._next_daily_probe = _calculate_next_daily_reset(time.time())
-            if self.on_change:
-                self.on_change()
+            changed = True
+        if changed and self.on_change:
+            self.on_change()
 
     def clear_daily_limit(self) -> None:
         """Lift the daily-exhausted latch (a probe found the quota available again).
@@ -271,22 +283,26 @@ class RateLimiter:
         Resets the informational counter and recomputes the next reset boundary so
         normal accounting resumes. Idempotent.
         """
+        changed = False
         with self._lock:
             self._daily_exhausted = False
             self._daily_count = 0
             self._next_daily_probe = 0.0
             self._daily_reset = _calculate_next_daily_reset(time.time())
-            if self.on_change:
-                self.on_change()
+            changed = True
+        if changed and self.on_change:
+            self.on_change()
 
     def clear_daily_exhausted_latch(self) -> None:
         """Clear the exhausted flag without resetting the daily count."""
+        changed = False
         with self._lock:
             if self._daily_exhausted:
                 self._daily_exhausted = False
                 self._next_daily_probe = 0.0
-                if self.on_change:
-                    self.on_change()
+                changed = True
+        if changed and self.on_change:
+            self.on_change()
 
     def maybe_reset_daily(self) -> bool:
         """Clear the daily-exhausted latch if we've passed the reset boundary.
@@ -297,14 +313,17 @@ class RateLimiter:
         Returns the current exhausted state.
         """
         now = time.time()
+        changed = False
         with self._lock:
             if now >= self._daily_reset:
                 self._daily_count = 0
                 self._daily_exhausted = False
                 self._daily_reset = _calculate_next_daily_reset(now)
-                if self.on_change:
-                    self.on_change()
-            return self._daily_exhausted
+                changed = True
+            exhausted = self._daily_exhausted
+        if changed and self.on_change:
+            self.on_change()
+        return exhausted
 
     def estimate_requests(self, episode_names: List[str], avg_scenes_per_episode: float = 8) -> Dict:
         """Estimate usage for a list of episodes."""
@@ -541,6 +560,7 @@ class PerModelRateLimiter:
 
     def get_limiter(self, model_name: str) -> RateLimiter:
         model_key = model_name or "default"
+        created = False
         with self._lock:
             if model_key not in self._limiters:
                 # Try to get from config, fallback to default (15 RPM / 1500 RPD)
@@ -553,12 +573,16 @@ class PerModelRateLimiter:
                     on_change=self.save_state,
                     model_name=model_key,
                 )
-                self.save_state()
-            return self._limiters[model_key]
+                created = True
+            limiter = self._limiters[model_key]
+        if created:
+            self.save_state()
+        return limiter
 
     def get_all_stats(self) -> Dict:
         with self._lock:
-            return {model: limiter.get_stats() for model, limiter in self._limiters.items()}
+            limiters = list(self._limiters.items())
+        return {model: limiter.get_stats() for model, limiter in limiters}
 
     def exhausted_models(self) -> List[str]:
         """Models currently latched as daily-exhausted."""
