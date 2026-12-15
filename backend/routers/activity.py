@@ -11,7 +11,9 @@ import threading
 import time
 from typing import Any, Dict, List, Optional
 
-from fastapi import APIRouter
+from fastapi import APIRouter, Request
+
+from utils.http_etag import conditional_json_response
 
 router = APIRouter()
 
@@ -233,5 +235,6 @@ def snapshot(force: bool = False) -> Dict[str, Any]:
 
 
 @router.get("/api/activity")
-async def get_activity(force: bool = False):
-    return await asyncio.to_thread(snapshot, force)
+async def get_activity(request: Request, force: bool = False):
+    body = await asyncio.to_thread(snapshot, force)
+    return conditional_json_response(request, body, exclude_keys=("ts",))

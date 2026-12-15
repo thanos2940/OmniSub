@@ -12,25 +12,27 @@ export const useQueueData = ({ toast, activeJobs }) => {
     const [selectedJobLogs, setSelectedJobLogs] = useState(null);
     const [checkingLimit, setCheckingLimit] = useState(false);
     const isMounted = useRef(true);
+    const etagRef = useRef(null);
 
     const loadQueue = useCallback(async ({ signal } = {}) => {
         try {
-            const res = await api.getQueue(false, undefined, signal);
+            const res = await api.getQueue(false, undefined, signal, etagRef.current);
+            if (res.status === 304) return;
+            if (res.headers?.etag) etagRef.current = res.headers.etag;
             if (isMounted.current) {
                 setQueueData(res.data || { items: [], summary: {}, rate_limits: {} });
                 setError(null);
+                setLoading(false);
             }
         } catch (e) {
             if (signal?.aborted) return;
+            etagRef.current = null;
             console.error("Failed to fetch queue:", e);
             if (isMounted.current) {
                 setError("Failed to fetch queue data");
-            }
-            throw e; // lets the poller back off
-        } finally {
-            if (isMounted.current) {
                 setLoading(false);
             }
+            throw e; // lets the poller back off
         }
     }, []);
 

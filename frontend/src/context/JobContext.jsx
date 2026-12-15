@@ -260,16 +260,23 @@ export const JobProvider = ({ children }) => {
         }
     }, []);
 
+    const activityEtagRef = useRef(null);
+
     // ---- the snapshot poll
     const fetchActivity = useCallback(async ({ signal } = {}) => {
         try {
-            const res = await api.getActivity(signal);
+            const res = await api.getActivity(signal, activityEtagRef.current);
+            if (res.status === 304) return;
+            if (res.headers?.etag) activityEtagRef.current = res.headers.etag;
             const data = res.data;
             if (!data || typeof data !== 'object') return;
             setSnapshot(data);
             setConnected(true);
         } catch (err) {
-            if (!signal?.aborted) setConnected(false);
+            if (!signal?.aborted) {
+                activityEtagRef.current = null;
+                setConnected(false);
+            }
             throw err;
         }
     }, []);
