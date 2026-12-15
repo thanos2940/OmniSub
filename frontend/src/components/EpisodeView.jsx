@@ -519,7 +519,7 @@ const EpisodeView = () => {
         return { hasTranslation: has, missingLines: missing };
     }, [editorData]);
 
-    if (loading) return <div className="flex h-[60vh] items-center justify-center gap-2 text-sm text-gray-500"><Loader2 size={18} className="animate-spin text-indigo-600" /> Loading {episodeName}…</div>;
+    if (loading) return <div className="flex h-[60vh] items-center justify-center gap-2 text-sm text-muted"><Loader2 size={18} className="animate-spin text-indigo-600" /> Loading {episodeName}…</div>;
 
     // SubtitleEdit fixes are SRT-only: not offered for ASS/SSA episodes (the backend
     // also refuses them, but hide the affordance so the intent is clear).

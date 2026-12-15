@@ -270,7 +270,7 @@ export default function UpdatesPanel() {
                     <ul className="max-h-72 space-y-1.5 overflow-y-auto text-sm">
                         {commits.map(c => (
                             <li key={c.hash} className="flex items-start gap-2">
-                                <GitCommit size={14} className="mt-1 shrink-0 text-gray-400" />
+                                <GitCommit size={14} className="mt-1 shrink-0 text-icon-muted" aria-hidden="true" />
                                 <span className="font-mono text-xs text-gray-500 dark:text-gray-400">{c.hash}</span>
                                 <span className="min-w-0 break-words text-gray-800 dark:text-gray-200">{c.message}</span>
                             </li>

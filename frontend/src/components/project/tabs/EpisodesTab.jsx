@@ -194,7 +194,7 @@ const EpisodesTab = ({
             <Card padded={false}>
                 <div className="flex flex-wrap items-center gap-3 p-3 sm:px-4">
                     <div className="relative w-full sm:w-64">
-                        <Search size={15} className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-gray-400" />
+                        <Search size={15} className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-icon-muted" aria-hidden="true" />
                         <input type="search" value={search} onChange={(e) => setSearch(e.target.value)} placeholder="Search episodes" aria-label="Search episodes" className={`${INPUT} pl-9`} />
                     </div>
                     <div className="flex flex-wrap gap-1.5">
@@ -204,7 +204,7 @@ const EpisodesTab = ({
                                     ? 'border-indigo-600 bg-indigo-600 text-white'
                                     : 'border-gray-200 text-gray-600 hover:bg-gray-50 dark:border-gray-700 dark:text-gray-300 dark:hover:bg-gray-800'}`}>
                                 {f.label}
-                                <span className={`tabular-nums ${filter === f.id ? 'text-indigo-100' : 'text-gray-400'}`}>{counts[f.id]}</span>
+                                <span className={`tabular-nums ${filter === f.id ? 'text-indigo-100' : 'text-muted'}`}>{counts[f.id]}</span>
                             </button>
                         ))}
                     </div>
@@ -267,7 +267,7 @@ const EpisodesTab = ({
                     <div className="flex items-center gap-2 text-sm text-gray-700 dark:text-gray-200">
                         <ListChecks size={16} className="text-indigo-600" />
                         <span className="font-medium">{selected.size} selected</span>
-                        <button type="button" onClick={clearSelection} className="text-xs text-gray-500 underline hover:text-gray-900 dark:hover:text-white">Clear</button>
+                        <button type="button" onClick={clearSelection} className="text-xs text-muted underline hover:text-gray-900 dark:hover:text-white">Clear</button>
                     </div>
                     <div className="flex flex-wrap items-center gap-2">
                         <Button size="sm" variant="primary" icon={Languages} disabled={busy} onClick={() => onBulk('translate')}>Translate…</Button>

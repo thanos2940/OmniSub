@@ -6,9 +6,26 @@
    made in the command palette), not only the system preference. */
 :root {
   color-scheme: light;
+  forced-color-adjust: auto;
+  --text-muted: 75 85 99;        /* #4b5563 (gray-600): 7.56:1 on #fff, 6.87:1 on #f3f4f6 */
+  --text-subtle: 82 91 105;      /* #525b69: 6.86:1 on #fff, 6.24:1 on #f3f4f6 */
+  --icon-muted: 75 85 99;        /* #4b5563: 7.56:1 on #fff (>= 3:1 G207) */
+  --badge-danger-bg: 225 29 72;  /* #e11d48 (rose-600): 4.70:1 with #fff */
+  --badge-warning-bg: 180 83 9;  /* #b45309 (amber-700): 5.02:1 with #fff */
+  --badge-selected-bg: 55 48 163;/* #3730a3 (indigo-800): 9.93:1 with #fff */
+  --status-pass: 4 120 87;       /* #047857 (emerald-700): 5.48:1 on #fff */
+  --status-fail: 190 18 60;      /* #be123c (rose-700): 6.29:1 on #fff */
 }
 :root.dark {
   color-scheme: dark;
+  --text-muted: 156 163 175;     /* #9ca3af (gray-400): 6.38:1 on gray-850, 7.42:1 on gray-950 */
+  --text-subtle: 156 163 175;    /* #9ca3af: 6.38:1 on gray-850, 7.42:1 on gray-950 */
+  --icon-muted: 156 163 175;     /* #9ca3af: 6.38:1 on gray-850 (>= 3:1 G207) */
+  --badge-danger-bg: 225 29 72;  /* #e11d48 (rose-600): 4.70:1 with #fff */
+  --badge-warning-bg: 180 83 9;  /* #b45309 (amber-700): 5.02:1 with #fff */
+  --badge-selected-bg: 55 48 163;/* #3730a3 (indigo-800): 9.93:1 with #fff */
+  --status-pass: 110 231 183;    /* #6ee7b7 (emerald-300): 10.62:1 on gray-850 */
+  --status-fail: 253 164 175;    /* #fda4af (rose-300): 8.56:1 on gray-850 */
 }
 
 body {

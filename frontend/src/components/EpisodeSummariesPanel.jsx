@@ -177,7 +177,7 @@ const EpisodeSummariesPanel = ({ projectName, projectSettings, embedded = false 
     );
 
     const body = loading ? (
-        <div className="flex items-center justify-center gap-2 py-8 text-sm text-gray-500"><Loader2 size={16} className="animate-spin" /> Loading summaries…</div>
+        <div className="flex items-center justify-center gap-2 py-8 text-sm text-muted"><Loader2 size={16} className="animate-spin" /> Loading summaries…</div>
     ) : (
         <div className="space-y-3">
             {addForm}

@@ -65,7 +65,7 @@ function ArrCard({ kind, settings, onChange }) {
 
     return (
         <Card
-            title={<span className="inline-flex items-center gap-2"><Icon size={16} className="text-gray-400" />{cfg.label}</span>}
+            title={<span className="inline-flex items-center gap-2"><Icon size={16} className="text-icon-muted" aria-hidden="true" />{cfg.label}</span>}
             subtitle={cfg.subtitle}
             actions={<StatusChip tone={settings[`${kind}_enabled`] ? 'success' : 'neutral'}>{settings[`${kind}_enabled`] ? 'Enabled' : 'Off'}</StatusChip>}
         >

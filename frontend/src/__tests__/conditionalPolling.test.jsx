@@ -64,7 +64,12 @@ describe('conditional polling hooks (ETag + HTTP 304)', () => {
         api.getActivity
             .mockResolvedValueOnce({ status: 200, headers: { etag: 'W/"act-1"' }, data: snap1 })
             .mockResolvedValueOnce({ status: 304, headers: { etag: 'W/"act-1"' }, data: '' })
-            .mockResolvedValueOnce({ status: 200, headers: { etag: 'W/"act-2"' }, data: emptySnapshot({ ts: 200 }) });
+            // A real change (not just ts, which JobContext's snapshot fingerprint ignores, as the server's ETag does).
+            .mockResolvedValueOnce({
+                status: 200,
+                headers: { etag: 'W/"act-2"' },
+                data: emptySnapshot({ ts: 200, summary: { pending: 0, running: 0, completed: 1, failed: 0 } }),
+            });
 
         let renderCount = 0;
         const wrapper = ({ children }) => <JobProvider>{children}</JobProvider>;
@@ -90,6 +95,7 @@ describe('conditional polling hooks (ETag + HTTP 304)', () => {
         expect(api.getActivity).toHaveBeenCalledTimes(3);
         expect(api.getActivity.mock.calls[2][1]).toBe('W/"act-1"');
         expect(result.current.snapshot.ts).toBe(200);
+        expect(result.current.snapshot.summary.completed).toBe(1);
     });
 
     it('useQueueData stores ETag, forwards it on next poll, and skips setState on 304', async () => {

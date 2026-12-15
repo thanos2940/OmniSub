@@ -160,8 +160,8 @@ const CharacterProfilesPanel = ({ projectName, projectSettings }) => {
                 {charsList.length === 0 ? (
                     <div className="text-center py-8">
                         <FileText size={40} className="mx-auto text-gray-300 dark:text-gray-600 mb-3" />
-                        <p className="text-gray-500">No character profiles found.</p>
-                        <p className="text-sm text-gray-400 mt-1">Use Find characters to pick them out of the first episode, or add them yourself.</p>
+                        <p className="text-muted">No character profiles found.</p>
+                        <p className="text-sm text-muted mt-1">Use Find characters to pick them out of the first episode, or add them yourself.</p>
                     </div>
                 ) : (
                     <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
@@ -186,11 +186,11 @@ const CharacterProfilesPanel = ({ projectName, projectSettings }) => {
                                             )}
                                         </div>
                                         <div className="flex items-center gap-1">
-                                            <button type="button" onClick={() => openEditModal(name)} className="p-1.5 text-gray-400 hover:text-indigo-600 hover:bg-indigo-50 dark:hover:bg-indigo-900/20 rounded transition-colors" title="Edit" aria-label={`Edit ${name}`}>
+                                            <button type="button" onClick={() => openEditModal(name)} className="p-1.5 text-icon-muted hover:text-indigo-600 hover:bg-indigo-50 dark:hover:bg-indigo-900/20 rounded transition-colors" title="Edit" aria-label={`Edit ${name}`}>
                                                 <Edit2 size={14} />
                                             </button>
                                             {!char.inherited && (
-                                                <button type="button" onClick={() => handleDelete(name)} className="p-1.5 text-gray-400 hover:text-red-500 hover:bg-red-50 dark:hover:bg-red-900/20 rounded transition-colors" title="Delete" aria-label={`Delete ${name}`}>
+                                                <button type="button" onClick={() => handleDelete(name)} className="p-1.5 text-icon-muted hover:text-red-500 hover:bg-red-50 dark:hover:bg-red-900/20 rounded transition-colors" title="Delete" aria-label={`Delete ${name}`}>
                                                     <Trash2 size={14} />
                                                 </button>
                                             )}
@@ -211,7 +211,7 @@ const CharacterProfilesPanel = ({ projectName, projectSettings }) => {
                                         </p>
                                     )}
                                     {char.notes && (
-                                        <p className="text-xs text-gray-500 italic line-clamp-1">{char.notes}</p>
+                                        <p className="text-xs text-muted italic line-clamp-1">{char.notes}</p>
                                     )}
                                 </div>
                             );

@@ -3,7 +3,7 @@
 import { forwardRef, useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { Link } from 'react-router-dom';
-import { Check, ChevronRight, Copy, Loader2, MoreHorizontal, X } from 'lucide-react';
+import { AlertTriangle, Check, CheckCircle2, ChevronRight, Copy, Loader2, MoreHorizontal, X } from 'lucide-react';
 
 const cx = (...parts) => parts.filter(Boolean).join(' ');
 
@@ -14,7 +14,7 @@ const BUTTON_VARIANTS = {
     secondary: 'bg-white text-gray-800 border border-gray-250 hover:bg-gray-50 active:bg-gray-100 dark:bg-gray-800 dark:text-gray-100 dark:border-gray-700 dark:hover:bg-gray-750',
     ghost: 'text-gray-600 hover:bg-gray-100 hover:text-gray-900 active:bg-gray-150 dark:text-gray-300 dark:hover:bg-gray-800 dark:hover:text-white',
     danger: 'bg-white text-rose-600 border border-rose-200 hover:bg-rose-50 active:bg-rose-100 dark:bg-gray-800 dark:text-rose-400 dark:border-rose-900/60 dark:hover:bg-rose-950/40',
-    dangerSolid: 'bg-rose-600 text-white hover:bg-rose-500 active:bg-rose-700 disabled:bg-rose-600/50 shadow-sm',
+    dangerSolid: 'bg-badge-danger text-white hover:bg-rose-700 active:bg-rose-800 disabled:bg-badge-danger/50 shadow-sm',
 };
 const BUTTON_SIZES = {
     sm: 'h-8 px-2.5 text-xs gap-1.5',
@@ -76,7 +76,7 @@ export function PageHeader({ title, subtitle, actions, breadcrumb, children }) {
                 <nav aria-label="Breadcrumb" className="flex items-center gap-1 text-sm text-gray-500 dark:text-gray-400">
                     {breadcrumb.map((crumb, i) => (
                         <span key={crumb.label} className="flex items-center gap-1">
-                            {i > 0 && <ChevronRight size={14} className="text-gray-400" />}
+                            {i > 0 && <ChevronRight size={14} className="text-icon-muted" aria-hidden="true" />}
                             {crumb.to ? <Link to={crumb.to} className="hover:text-gray-900 dark:hover:text-white">{crumb.label}</Link> : <span>{crumb.label}</span>}
                         </span>
                     ))}
@@ -200,12 +200,51 @@ const CHIP_TONES = {
     accent: 'bg-indigo-50 text-indigo-700 dark:bg-indigo-950/50 dark:text-indigo-300',
 };
 
-export function StatusChip({ tone = 'neutral', icon: Icon, spinning = false, children, title, className }) {
+const SOLID_CHIP_TONES = {
+    neutral: 'bg-gray-700 text-white dark:bg-gray-600 dark:text-white',
+    success: 'bg-emerald-700 text-white',
+    warning: 'bg-badge-warning text-white',
+    danger: 'bg-badge-danger text-white',
+    info: 'bg-sky-700 text-white',
+    accent: 'bg-indigo-700 text-white',
+    selected: 'bg-badge-selected text-white',
+};
+
+export function StatusChip({ tone = 'neutral', variant = 'subtle', icon: Icon, spinning = false, children, title, className }) {
+    const palette = variant === 'solid' ? SOLID_CHIP_TONES : CHIP_TONES;
     return (
-        <span title={title} className={cx('inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-xs font-medium', CHIP_TONES[tone], className)}>
+        <span title={title} className={cx('inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-xs font-medium', palette[tone] || palette.neutral, className)}>
             {Icon && <Icon size={12} className={spinning ? 'motion-safe:animate-spin' : undefined} aria-hidden="true" />}
             {children}
         </span>
+    );
+}
+
+export function CountBadge({ tone = 'danger', children, className, ...rest }) {
+    return (
+        <StatusChip
+            tone={tone}
+            variant="solid"
+            className={cx('px-1.5 font-semibold tabular-nums', className)}
+            {...rest}
+        >
+            {children}
+        </StatusChip>
+    );
+}
+
+export function ConformanceMetric({ label, value, limit, pass, className }) {
+    const Icon = pass ? CheckCircle2 : AlertTriangle;
+    const statusText = pass ? 'Pass' : 'Exceeds limit';
+    return (
+        <div className={cx('flex flex-col', className)}>
+            <span className="text-muted text-[10px] uppercase font-bold tracking-wider">{label}</span>
+            <span className={cx('inline-flex items-center gap-1 font-mono text-sm font-bold', pass ? 'text-status-pass' : 'text-status-fail')}>
+                <Icon size={14} className="shrink-0" aria-hidden="true" />
+                <span>{value} / {limit}</span>
+                <span className="sr-only"> ({statusText})</span>
+            </span>
+        </div>
     );
 }
 
@@ -363,9 +402,9 @@ export function OverflowMenu({ items, label = 'More actions', align = 'right', i
 
 // ------------------------------------------------------------------ forms
 
-export const INPUT = 'block w-full rounded-lg border border-gray-250 bg-white px-3 py-2 text-sm text-gray-900 placeholder-gray-400 '
+export const INPUT = 'block w-full rounded-lg border border-gray-250 bg-white px-3 py-2 text-sm text-gray-900 placeholder-muted '
     + 'focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/30 '
-    + 'dark:border-gray-700 dark:bg-gray-900 dark:text-white dark:placeholder-gray-500 disabled:opacity-60';
+    + 'dark:border-gray-700 dark:bg-gray-900 dark:text-white disabled:opacity-60';
 
 export function Field({ label, hint, error, children, htmlFor, className }) {
     return (
@@ -500,7 +539,7 @@ export function CopyText({ text, label = 'this', className }) {
         <div className={cx('flex items-center gap-2 rounded-lg border border-gray-200 bg-gray-50 py-1.5 pl-3 pr-1.5 dark:border-gray-700 dark:bg-gray-900', className)}>
             <code className="min-w-0 flex-1 truncate font-mono text-xs text-gray-800 dark:text-gray-200" title={text}>{text}</code>
             <button type="button" onClick={copy} aria-label={copied ? 'Copied' : `Copy ${label}`} title={copied ? 'Copied' : `Copy ${label}`}
-                className="inline-flex h-7 w-7 min-h-6 min-w-6 shrink-0 items-center justify-center rounded-md text-gray-400 transition-colors hover:bg-gray-200 hover:text-gray-700 focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 dark:hover:bg-gray-800 dark:hover:text-gray-200">
+                className="inline-flex h-7 w-7 min-h-6 min-w-6 shrink-0 items-center justify-center rounded-md text-icon-muted transition-colors hover:bg-gray-200 hover:text-gray-700 focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 dark:hover:bg-gray-800 dark:hover:text-gray-200">
                 {copied ? <Check size={14} aria-hidden="true" /> : <Copy size={14} aria-hidden="true" />}
             </button>
         </div>

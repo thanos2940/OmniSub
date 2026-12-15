@@ -79,7 +79,7 @@ function LinkShowsModal({ open, universe, members, onClose, onLinked, toast }) {
         >
             <div className="space-y-3">
                 <div className="relative">
-                    <Search size={15} className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-gray-400" />
+                    <Search size={15} className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-icon-muted" aria-hidden="true" />
                     <input type="search" value={search} onChange={(e) => setSearch(e.target.value)} placeholder="Search titles"
                         aria-label="Search titles" className={`${INPUT} pl-9`} data-autofocus />
                 </div>
@@ -94,7 +94,7 @@ function LinkShowsModal({ open, universe, members, onClose, onLinked, toast }) {
                                     <label className="flex cursor-pointer items-center gap-3 px-3 py-2 text-sm hover:bg-gray-50 dark:hover:bg-gray-800">
                                         <input type="checkbox" checked={picked.has(t.name)} onChange={() => toggle(t.name)}
                                             className="h-4 w-4 rounded border-gray-300 text-indigo-600 focus:ring-indigo-500 dark:border-gray-600" />
-                                        <Icon size={15} className="shrink-0 text-gray-400" aria-hidden="true" />
+                                        <Icon size={15} className="shrink-0 text-icon-muted" aria-hidden="true" />
                                         <span className="min-w-0 flex-1 truncate text-gray-900 dark:text-white">{t.show_name || t.name}</span>
                                         {t.parent_project && <span className="shrink-0 text-xs text-amber-600 dark:text-amber-400">moves from {t.parent_project}</span>}
                                     </label>
@@ -146,7 +146,7 @@ export default function UniverseShows({ universe, members = [], onChanged, toast
                         const Icon = m.arr_media_type === 'movie' || m.type === 'movie' ? Film : Tv;
                         return (
                             <li key={m.name} className="flex flex-wrap items-center gap-x-3 gap-y-1 py-2.5">
-                                <Icon size={16} className="shrink-0 text-gray-400" aria-hidden="true" />
+                                <Icon size={16} className="shrink-0 text-icon-muted" aria-hidden="true" />
                                 <div className="min-w-0 flex-1">
                                     <Link to={`/project/${encodeURIComponent(m.name)}`} className="block truncate text-sm font-medium text-gray-900 hover:text-indigo-600 dark:text-white dark:hover:text-indigo-400">
                                         {m.show_name || m.name}

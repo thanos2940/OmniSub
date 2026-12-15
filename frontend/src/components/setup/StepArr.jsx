@@ -20,7 +20,7 @@ const ServiceBlock = ({ label, Icon, url, setUrl, apiKey, setApiKey, status, onT
         {status === 'error' && <p className="text-[11px] text-red-500">Couldn’t connect — check the URL and key.</p>}
         {status === 'ok' && webhookUrl && (
             <div className="pt-1">
-                <p className="text-[11px] text-gray-500 mb-1">Optional: for instant imports, add a Webhook in {label} → Settings → Connect with this URL:</p>
+                <p className="text-[11px] text-muted mb-1">Optional: for instant imports, add a Webhook in {label} → Settings → Connect with this URL:</p>
                 <CopyText text={webhookUrl} label={`${label} webhook URL`} />
             </div>
         )}
@@ -114,9 +114,9 @@ const StepArr = ({ onNext, onBack, onSkip, setArrConfiguredThisRun }) => {
             </div>
 
             <div className="flex items-center justify-between pt-2">
-                <button onClick={onBack} disabled={!onBack} className="text-sm text-gray-400 hover:text-gray-600 dark:hover:text-gray-300 disabled:opacity-0">Back</button>
+                <button onClick={onBack} disabled={!onBack} className="text-sm text-muted hover:text-gray-600 dark:hover:text-gray-300 disabled:opacity-0">Back</button>
                 <div className="flex gap-3">
-                    <button onClick={onSkip} className="text-sm text-gray-400 hover:text-gray-600 dark:hover:text-gray-300">Skip</button>
+                    <button onClick={onSkip} className="text-sm text-muted hover:text-gray-600 dark:hover:text-gray-300">Skip</button>
                     <button onClick={handleNext} disabled={saving} className="px-5 py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg text-sm font-medium disabled:opacity-50">
                         {saving ? 'Saving...' : 'Continue'}
                     </button>

@@ -113,7 +113,7 @@ export default function LiveWorkList({
                                 <Row
                                     key={job.id}
                                     icon={ok ? CheckCircle2 : XCircle}
-                                    iconClass={ok ? 'text-emerald-500' : job.status === 'failed' ? 'text-rose-500' : 'text-gray-400'}
+                                    iconClass={ok ? 'text-emerald-500' : job.status === 'failed' ? 'text-rose-500' : 'text-icon-muted'}
                                     title={jobTitle(job)}
                                     subtitle={job.message || (ok ? 'Done' : job.status === 'failed' ? 'Failed' : 'Cancelled')}
                                     link={job.metadata?.link}

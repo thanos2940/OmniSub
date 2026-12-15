@@ -54,7 +54,7 @@ const StepWelcome = ({ onNext }) => {
                     Which language should subtitles be translated into?
                 </label>
                 <LanguageSelect id="wizard-target-language" value={language} onChange={setLanguage} autoFocus />
-                <p className="text-xs text-gray-500 mt-1">The default for new projects — each project can still override it.</p>
+                <p className="text-xs text-muted mt-1">The default for new projects — each project can still override it.</p>
             </div>
 
             <button

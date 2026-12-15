@@ -3,6 +3,7 @@ import { Check, Save, Sparkles, AlertTriangle, Ban } from 'lucide-react';
 import { api } from '../api';
 import { useToast } from '../context/ToastContext';
 import { useDialogs } from '../context/DialogContext';
+import { ConformanceMetric } from './ui';
 
 const ReviewLineResolver = ({
     projectName,
@@ -161,12 +162,12 @@ const ReviewLineResolver = ({
         <div className="bg-slate-50 dark:bg-gray-900/40 p-5 rounded-2xl border border-gray-200 dark:border-gray-700/60 shadow-inner">
             <div className="flex flex-col gap-4">
                 {/* Meta details */}
-                <div className="flex justify-between items-center text-xs text-gray-500 dark:text-gray-400">
+                <div className="flex justify-between items-center text-xs text-muted">
                     <span className="font-mono bg-white dark:bg-gray-800 px-2.5 py-1 rounded-lg border border-gray-200 dark:border-gray-700">
                         Timecode: {line.timecode}
                     </span>
-                    <span className="font-semibold text-rose-500 flex items-center gap-1">
-                        <AlertTriangle size={14} />
+                    <span className="font-semibold text-status-fail flex items-center gap-1">
+                        <AlertTriangle size={14} aria-hidden="true" />
                         {line.review_issues || "Manual review flagged"}
                     </span>
                 </div>
@@ -175,13 +176,13 @@ const ReviewLineResolver = ({
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                     {/* Source */}
                     <div className="bg-white dark:bg-gray-800 p-4 rounded-xl border border-gray-200 dark:border-gray-700 flex flex-col gap-2">
-                        <span className="text-[10px] font-bold text-gray-400 uppercase tracking-wider">Source (English)</span>
+                        <span className="text-[10px] font-bold text-muted uppercase tracking-wider">Source (English)</span>
                         <p className="text-gray-800 dark:text-gray-200 text-sm leading-relaxed whitespace-pre-wrap">{line.original}</p>
                     </div>
 
                     {/* Target Translation */}
                     <div className="bg-indigo-50/20 dark:bg-indigo-950/5 p-4 rounded-xl border border-indigo-100 dark:border-indigo-900/30 flex flex-col gap-2 relative">
-                        <span className="text-[10px] font-bold text-indigo-400 uppercase tracking-wider">Target Translation</span>
+                        <span className="text-[10px] font-bold text-indigo-700 dark:text-indigo-300 uppercase tracking-wider">Target Translation</span>
                         <textarea
                             value={text}
                             onChange={(e) => {
@@ -207,47 +208,42 @@ const ReviewLineResolver = ({
                 {conformance && conformance.metrics && (
                     <div className="bg-white dark:bg-gray-800/80 p-4 rounded-xl border border-gray-100 dark:border-gray-800 flex flex-wrap items-center gap-6 justify-between transition-all">
                         <div className="flex items-center gap-2">
-                            <span className="text-xs font-bold text-gray-400 dark:text-gray-500 uppercase tracking-wider">Live Conformance:</span>
+                            <span className="text-xs font-bold text-muted uppercase tracking-wider">Live Conformance:</span>
                             {conformance.is_conformant ? (
-                                <span className="bg-emerald-50 dark:bg-emerald-950/20 text-emerald-700 dark:text-emerald-400 border border-emerald-200 dark:border-emerald-900 text-[10px] font-bold px-2 py-0.5 rounded-full uppercase tracking-wide">
+                                <span className="bg-emerald-50 dark:bg-emerald-950/40 text-status-pass border border-emerald-200 dark:border-emerald-900 text-[10px] font-bold px-2 py-0.5 rounded-full uppercase tracking-wide">
                                     Conformant
                                 </span>
                             ) : (
-                                <span className="bg-rose-50 dark:bg-rose-950/20 text-rose-700 dark:text-rose-400 border border-rose-200 dark:border-rose-900 text-[10px] font-bold px-2 py-0.5 rounded-full uppercase tracking-wide">
+                                <span className="bg-rose-50 dark:bg-rose-950/40 text-status-fail border border-rose-200 dark:border-rose-900 text-[10px] font-bold px-2 py-0.5 rounded-full uppercase tracking-wide">
                                     Out of limits
                                 </span>
                             )}
                         </div>
 
                         <div className="flex items-center gap-6 text-xs">
-                            {/* CPS */}
-                            <div className="flex flex-col">
-                                <span className="text-gray-400 text-[10px] uppercase font-bold tracking-wider">CPS</span>
-                                <span className={`font-mono text-sm font-bold ${conformance.metrics.cps > conformance.limits.max_cps ? 'text-rose-500' : 'text-emerald-500'}`}>
-                                    {conformance.metrics.cps} / {conformance.limits.max_cps}
-                                </span>
-                            </div>
-
-                            {/* Line Length */}
-                            <div className="flex flex-col">
-                                <span className="text-gray-400 text-[10px] uppercase font-bold tracking-wider">Max Line Length</span>
-                                <span className={`font-mono text-sm font-bold ${conformance.metrics.max_line_len > conformance.limits.max_chars_per_line ? 'text-rose-500' : 'text-emerald-500'}`}>
-                                    {conformance.metrics.max_line_len} / {conformance.limits.max_chars_per_line}
-                                </span>
-                            </div>
-
-                            {/* Line Count */}
-                            <div className="flex flex-col">
-                                <span className="text-gray-400 text-[10px] uppercase font-bold tracking-wider">Line Count</span>
-                                <span className={`font-mono text-sm font-bold ${conformance.metrics.line_count > conformance.limits.max_lines ? 'text-rose-500' : 'text-emerald-500'}`}>
-                                    {conformance.metrics.line_count} / {conformance.limits.max_lines}
-                                </span>
-                            </div>
+                            <ConformanceMetric
+                                label="CPS"
+                                value={conformance.metrics.cps}
+                                limit={conformance.limits.max_cps}
+                                pass={conformance.metrics.cps <= conformance.limits.max_cps}
+                            />
+                            <ConformanceMetric
+                                label="Max Line Length"
+                                value={conformance.metrics.max_line_len}
+                                limit={conformance.limits.max_chars_per_line}
+                                pass={conformance.metrics.max_line_len <= conformance.limits.max_chars_per_line}
+                            />
+                            <ConformanceMetric
+                                label="Line Count"
+                                value={conformance.metrics.line_count}
+                                limit={conformance.limits.max_lines}
+                                pass={conformance.metrics.line_count <= conformance.limits.max_lines}
+                            />
                         </div>
 
                         {conformance.issues.length > 0 && (
-                            <div className="w-full mt-2 text-xs text-rose-500 bg-rose-50/50 dark:bg-rose-950/10 p-2.5 rounded-lg border border-rose-100/30 flex items-center gap-2">
-                                <AlertTriangle size={14} className="flex-shrink-0" />
+                            <div className="w-full mt-2 text-xs text-status-fail bg-rose-50/70 dark:bg-rose-950/30 p-2.5 rounded-lg border border-rose-200/70 dark:border-rose-900/50 flex items-center gap-2">
+                                <AlertTriangle size={14} className="flex-shrink-0" aria-hidden="true" />
                                 <span>Issues: {conformance.issues.join(", ")}</span>
                             </div>
                         )}
@@ -284,7 +280,7 @@ const ReviewLineResolver = ({
                         {onSkip && (
                             <button
                                 onClick={onSkip}
-                                className="px-4 py-2 hover:bg-gray-100 dark:hover:bg-gray-800 text-gray-500 rounded-xl text-xs font-semibold transition-all active:scale-[0.98]"
+                                className="px-4 py-2 hover:bg-gray-100 dark:hover:bg-gray-800 text-muted rounded-xl text-xs font-semibold transition-all active:scale-[0.98]"
                             >
                                 Skip
                             </button>
@@ -292,7 +288,7 @@ const ReviewLineResolver = ({
                         <button
                             onClick={handleResolve}
                             disabled={resolving}
-                            className="flex items-center gap-1.5 px-5 py-2 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-bold transition-all shadow-md shadow-emerald-600/10 active:scale-[0.98] disabled:opacity-50"
+                            className="flex items-center gap-1.5 px-5 py-2 bg-emerald-700 hover:bg-emerald-800 text-white rounded-xl text-xs font-bold transition-all shadow-md shadow-emerald-700/10 active:scale-[0.98] disabled:opacity-50"
                         >
                             <Check size={14} /> {resolving ? 'Resolving...' : 'Accept & Resolve'}
                         </button>

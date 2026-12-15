@@ -255,7 +255,7 @@ const ProjectSettingsModal = ({ isOpen, onClose, project, settings: initialSetti
 
                 {tokenSummary && (
                     <details className="group rounded-lg border border-gray-200 px-3 py-2 text-sm dark:border-gray-700">
-                        <summary className="cursor-pointer select-none font-medium text-gray-700 marker:text-gray-400 dark:text-gray-300">
+                        <summary className="cursor-pointer select-none font-medium text-gray-700 marker:text-icon-muted dark:text-gray-300">
                             Prompt size: {tokenSummary.total_static_tokens.toLocaleString()} tokens with every request
                         </summary>
                         <dl className="mt-2 grid grid-cols-[1fr_auto] gap-x-4 gap-y-1 text-xs text-gray-600 dark:text-gray-400">
