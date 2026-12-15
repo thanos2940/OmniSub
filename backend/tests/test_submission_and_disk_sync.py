@@ -343,6 +343,189 @@ Dialogue: 0,0:00:01.00,0:00:04.00,Default,,0,0,0,,Αυτό είναι καθαρ
         # Both files are recorded, whichever the folder listing gave first.
         assert meta["arr_media_path"].endswith("S01E04.mkv") and meta["arr_sub_path"].endswith("S01E04.en.srt")
 
+    def test_disk_sync_linear_stat_scaling_and_zero_load_episode_on_noop(self):
+        from utils.storage_modules import episode_store
+
+        def measure_noop_sync(project_label: str, ep_count: int):
+            media_root = self.tmp_dir / "ScaleMedia" / project_label
+            season_dir = media_root / "Season 1"
+            season_dir.mkdir(parents=True, exist_ok=True)
+            storage.create_project(project_label, {
+                "show_name": project_label,
+                "target_language": "Greek",
+                "media_path": str(media_root),
+            })
+            cues = [
+                {
+                    "id": 1,
+                    "start": "00:00:01,000",
+                    "end": "00:00:03,000",
+                    "original": "Hello",
+                    "translated": "Γεια",
+                    "translations": {"el": "Γεια"},
+                }
+            ]
+            for idx in range(1, ep_count + 1):
+                ep_name = f"S01E{idx:02d}"
+                mkv = season_dir / f"{project_label} - {ep_name}.mkv"
+                en_srt = season_dir / f"{project_label} - {ep_name}.en.srt"
+                el_srt = season_dir / f"{project_label} - {ep_name}.el.srt"
+                mkv.write_text("video", encoding="utf-8")
+                en_srt.write_text("1\n00:00:01,000 --> 00:00:03,000\nHello\n", encoding="utf-8")
+                el_srt.write_text("1\n00:00:01,000 --> 00:00:03,000\nΓεια\n", encoding="utf-8")
+                storage.save_episode(project_label, ep_name, cues, metadata={
+                    "arr_media_path": str(mkv),
+                    "arr_sub_path": str(en_srt),
+                    "arr_target_path": str(el_srt),
+                    "has_source_sub": True,
+                    "arr_has_target": True,
+                    "translated": True,
+                    "translation_status": "completed",
+                    "line_count": len(cues),
+                }, update_stats=False)
+
+            service = DiskSyncService()
+            orig_stat = Path.stat
+            stat_calls = 0
+
+            def counting_stat(path_self, *args, **kwargs):
+                nonlocal stat_calls
+                stat_calls += 1
+                return orig_stat(path_self, *args, **kwargs)
+
+            with patch.object(Path, "stat", counting_stat), \
+                 patch.object(episode_store, "load_episode", wraps=episode_store.load_episode) as load_spy:
+                res = service.sync_project_disk(project_label, auto_rename_matching_media=False)
+                assert res["success"] is True
+                assert res["translations_found"] == 0
+                assert res["translations_removed"] == 0
+                assert load_spy.call_count == 0
+            return stat_calls
+
+        small_stats = measure_noop_sync("ScaleSmall", 15)
+        large_stats = measure_noop_sync("ScaleLarge", 45)
+        # 3x more episodes should scale linearly (~3x), far below quadratic (9x).
+        assert large_stats < small_stats * 4.0
+
+    def test_disk_sync_matches_multi_episode_filenames(self):
+        multi_en = self.media_dir / "DiskSyncShow.S01E05E06.en.srt"
+        multi_el = self.media_dir / "DiskSyncShow.S01E05E06.el.srt"
+        multi_en.write_text("1\n00:00:01,000 --> 00:00:03,000\nDouble episode.\n", encoding="utf-8")
+        multi_el.write_text("1\n00:00:01,000 --> 00:00:03,000\nΔιπλό επεισόδιο.\n", encoding="utf-8")
+
+        for ep_name in ("S01E05", "S01E06"):
+            storage.save_episode_metadata(self.project_name, ep_name, {
+                "arr_media_path": str(self.media_dir / "DiskSyncShow.S01E05E06.mkv"),
+                "arr_has_target": False,
+                "translated": False,
+                "translation_status": "untranslated",
+            })
+
+        service = DiskSyncService()
+        res = service.sync_project_disk(self.project_name, auto_rename_matching_media=False)
+        assert res["success"] is True
+
+        for ep_name in ("S01E05", "S01E06"):
+            meta = storage.load_episode_metadata(self.project_name, ep_name)
+            assert meta["has_source_sub"] is True
+            assert meta["arr_sub_path"] == str(multi_en)
+            assert meta["arr_has_target"] is True
+            assert meta["arr_target_path"] == str(multi_el)
+            assert meta["translation_status"] == "completed"
+
+    def test_disk_sync_matches_untagged_subtitle_files(self):
+        ep_name = "SpecialMovie"
+        mkv = self.media_dir / "SpecialMovie.2025.mkv"
+        en_srt = self.media_dir / "SpecialMovie.2025.en.srt"
+        el_srt = self.media_dir / "SpecialMovie.2025.el.srt"
+        mkv.write_text("video", encoding="utf-8")
+        en_srt.write_text("1\n00:00:01,000 --> 00:00:03,000\nMovie line.\n", encoding="utf-8")
+        el_srt.write_text("1\n00:00:01,000 --> 00:00:03,000\nΓραμμή ταινίας.\n", encoding="utf-8")
+
+        storage.save_episode_metadata(self.project_name, ep_name, {
+            "arr_media_path": str(mkv),
+            "arr_has_target": False,
+            "translated": False,
+            "translation_status": "untranslated",
+        })
+
+        service = DiskSyncService()
+        res = service.sync_project_disk(self.project_name, auto_rename_matching_media=False)
+        assert res["success"] is True
+
+        meta = storage.load_episode_metadata(self.project_name, ep_name)
+        assert meta["arr_sub_path"] == str(en_srt)
+        assert meta["arr_target_path"] == str(el_srt)
+        assert meta["translation_status"] == "completed"
+
+    def test_disk_sync_upgrades_srt_to_ass_format(self):
+        el_srt = self.media_dir / "DiskSyncShow - S01E01.el.srt"
+        el_srt.write_text("1\n00:00:01,000 --> 00:00:04,000\nΓεια σου Κόσμε\n", encoding="utf-8")
+
+        service = DiskSyncService()
+        service.sync_project_disk(self.project_name, auto_rename_matching_media=False)
+        meta = storage.load_episode_metadata(self.project_name, self.ep_name)
+        assert meta["arr_target_path"] == str(el_srt)
+
+        el_ass = self.media_dir / "DiskSyncShow - S01E01.el.ass"
+        el_ass.write_text("""[Script Info]
+Title: DiskSyncShow S01E01
+ScriptType: v4.00+
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:01.00,0:00:04.00,Default,,0,0,0,,Γεια σου Κόσμε
+Dialogue: 0,0:00:05.00,0:00:08.00,Default,,0,0,0,,Πώς είσαι;
+""", encoding="utf-8")
+
+        res = service.sync_project_disk(self.project_name, auto_rename_matching_media=False)
+        assert res["success"] is True
+        meta = storage.load_episode_metadata(self.project_name, self.ep_name)
+        assert meta["arr_target_path"] == str(el_ass)
+
+    def test_disk_sync_imports_missing_cues_when_completed_without_data_json(self):
+        ep_name = "S01E07"
+        el_srt = self.media_dir / "DiskSyncShow - S01E07.el.srt"
+        el_srt.write_text("1\n00:00:01,000 --> 00:00:04,000\nΕισαγόμενη γραμμή\n", encoding="utf-8")
+
+        # Marked completed by Arr sync before any cues were imported (no data.json, line_count=0)
+        storage.save_episode_metadata(self.project_name, ep_name, {
+            "arr_media_path": str(self.media_dir / "DiskSyncShow - S01E07.mkv"),
+            "arr_has_target": True,
+            "arr_target_path": str(el_srt),
+            "translated": True,
+            "translation_status": "completed",
+            "line_count": 0,
+        })
+
+        service = DiskSyncService()
+        res = service.sync_project_disk(self.project_name, import_cues=True, auto_rename_matching_media=False)
+        assert res["success"] is True
+        assert res["cues_imported"] >= 1
+
+        cues = storage.load_episode_data(self.project_name, ep_name)
+        assert cues and len(cues) == 1
+        assert "Εισαγόμενη γραμμή" in cues[0].get("translated", "")
+
+    def test_disk_sync_falls_back_to_stat_for_target_outside_candidate_dirs(self):
+        external_dir = self.tmp_dir / "ExternalSubs"
+        external_dir.mkdir(parents=True, exist_ok=True)
+        ext_target = external_dir / "DiskSyncShow - S01E08.el.srt"
+        ext_target.write_text("1\n00:00:01,000 --> 00:00:03,000\nΕξωτερικός υπότιτλος\n", encoding="utf-8")
+
+        service = DiskSyncService()
+        size_cache = {}
+        found = service._find_matching_target_sub(
+            "S01E08",
+            {"arr_target_path": str(ext_target)},
+            [],
+            "el",
+            size_cache=size_cache,
+        )
+        assert found == ext_target
+        assert size_cache  # cached on demand after single stat
+
+
 
 class TestWebSocketBroadcasterThreads:
     """Test thread-safe broadcasting to connected WebSockets."""
