@@ -77,13 +77,44 @@ def apply_export_offset(content: str, ext: str, offset_ms: Optional[int]) -> str
         return content
 
 
+def _is_valid_alass_executable(cand: Path) -> bool:
+    """Return True iff ``cand`` is an absolute path to an existing alass* executable file."""
+    try:
+        if not cand.is_absolute() or not cand.is_file():
+            return False
+        if not cand.stem.lower().startswith("alass"):
+            return False
+        resolved = cand.resolve()
+        if not resolved.is_file() or not resolved.stem.lower().startswith("alass"):
+            return False
+        return True
+    except OSError:
+        return False
+
+
 def resolve_alass_cli(configured_path: Optional[str] = None) -> Optional[str]:
     """Locate the static alass-cli executable (config/env -> PATH)."""
-    for raw in (configured_path, os.environ.get("ALASS_PATH"), os.environ.get("ALASS_CLI")):
-        if raw and str(raw).strip():
-            cand = Path(str(raw).strip())
-            if cand.is_file():
-                return str(cand)
+    for source, raw in (
+        ("configured alass_path", configured_path),
+        ("ALASS_PATH", os.environ.get("ALASS_PATH")),
+        ("ALASS_CLI", os.environ.get("ALASS_CLI")),
+    ):
+        if raw is None:
+            continue
+        if not isinstance(raw, str):
+            logger.warning("Ignoring invalid %s %r: must be an absolute path to an existing alass executable.", source, raw)
+            continue
+        stripped = raw.strip()
+        if not stripped:
+            continue
+        cand = Path(stripped)
+        if _is_valid_alass_executable(cand):
+            return str(cand)
+        logger.warning(
+            "Ignoring invalid %s %r: must be an absolute path to an existing alass executable.",
+            source,
+            raw,
+        )
     found = shutil.which("alass-cli") or shutil.which("alass")
     if found:
         return found

@@ -822,3 +822,89 @@ def test_nested_known_database_imports_cleanly(sample_data_dir: Path, tmp_path: 
     finally:
         conn.close()
 
+
+
+def test_import_blanks_invalid_alass_path_and_preserves_valid(
+    sample_data_dir: Path, tmp_path: Path, monkeypatch
+):
+    """Backup import must blank non-alass, relative, or spoofed-symlink alass_path values."""
+    from utils import paths
+    from services.update_service import update_service
+
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    marker_file = tools / "marker.sh"
+    marker_file.write_text("#!/bin/sh\necho pwned\n", encoding="utf-8")
+    valid_alass = tools / "alass-cli"
+    valid_alass.write_bytes(b"alass")
+
+    # 1. End-to-end POST /api/backup/import blanks non-alass alass_path alongside ffmpeg_path
+    cfg = json.loads((sample_data_dir / "config.json").read_text(encoding="utf-8"))
+    cfg.update(
+        {
+            "alass_auto_sync": True,
+            "alass_path": str(marker_file),
+            "ffmpeg_path": str(marker_file),
+        }
+    )
+    (sample_data_dir / "config.json").write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+    bundle_zip = tmp_path / "bad_alass_bundle.zip"
+    create_migration_bundle(output_path=bundle_zip, mode="compact", data_dir=sample_data_dir)
+
+    target_dir = tmp_path / "router_target"
+    target_dir.mkdir()
+    monkeypatch.setattr(paths, "DATA_DIR", target_dir)
+    monkeypatch.setattr(paths, "PROJECTS_DIR", target_dir / "projects")
+    monkeypatch.setattr(update_service, "has_active_jobs", lambda: False)
+    monkeypatch.setattr(update_service, "trigger_restart", lambda delay_seconds=1.0: None)
+
+    app = FastAPI()
+    app.include_router(backup_router)
+    client = TestClient(app)
+    resp = client.post(
+        "/api/backup/import",
+        files={"file": ("backup.zip", bundle_zip.read_bytes(), "application/zip")},
+        data={"remap_unc_to_local": "false", "path_replacements_json": "[]"},
+    )
+    assert resp.status_code == 200
+    installed_cfg = json.loads((target_dir / "config.json").read_text(encoding="utf-8"))
+    assert installed_cfg["alass_auto_sync"] is True
+    assert installed_cfg["ffmpeg_path"] == ""
+    assert installed_cfg["alass_path"] == ""
+
+    # 2. Relative path is blanked
+    cfg["alass_path"] = "alass-cli"
+    (sample_data_dir / "config.json").write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+    rel_bundle = tmp_path / "rel_alass_bundle.zip"
+    create_migration_bundle(output_path=rel_bundle, mode="compact", data_dir=sample_data_dir)
+    rel_target = tmp_path / "rel_target"
+    import_migration_bundle(rel_bundle, remap_unc_to_local=False, target_data_dir=rel_target)
+    rel_cfg = json.loads((rel_target / "config.json").read_text(encoding="utf-8"))
+    assert rel_cfg["alass_path"] == ""
+
+    # 3. Symlink named alass-cli pointing to a non-alass file is blanked
+    spoofed_link = tools / "alass-spoof"
+    try:
+        spoofed_link.symlink_to(marker_file)
+    except OSError:
+        spoofed_link = None
+    if spoofed_link is not None:
+        cfg["alass_path"] = str(spoofed_link)
+        (sample_data_dir / "config.json").write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+        sym_bundle = tmp_path / "sym_alass_bundle.zip"
+        create_migration_bundle(output_path=sym_bundle, mode="compact", data_dir=sample_data_dir)
+        sym_target = tmp_path / "sym_target"
+        import_migration_bundle(sym_bundle, remap_unc_to_local=False, target_data_dir=sym_target)
+        sym_cfg = json.loads((sym_target / "config.json").read_text(encoding="utf-8"))
+        assert sym_cfg["alass_path"] == ""
+
+    # 4. Valid absolute alass-cli path is preserved
+    cfg["alass_path"] = str(valid_alass)
+    (sample_data_dir / "config.json").write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+    good_bundle = tmp_path / "good_alass_bundle.zip"
+    create_migration_bundle(output_path=good_bundle, mode="compact", data_dir=sample_data_dir)
+    good_target = tmp_path / "good_target"
+    import_migration_bundle(good_bundle, remap_unc_to_local=False, target_data_dir=good_target)
+    good_cfg = json.loads((good_target / "config.json").read_text(encoding="utf-8"))
+    assert good_cfg["alass_path"] == str(valid_alass)
+
