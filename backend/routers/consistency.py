@@ -1,5 +1,6 @@
 """Cross-episode consistency endpoints (Plan 12)."""
 
+import asyncio
 from typing import List, Optional
 from fastapi import APIRouter, BackgroundTasks
 from pydantic import BaseModel
@@ -17,7 +18,7 @@ class ConsistencyFix(BaseModel):
 
 @router.get("/projects/{project}/consistency")
 async def get_consistency(project: str):
-    return consistency.build_report(project)
+    return await asyncio.to_thread(consistency.build_report, project)
 
 
 from utils.model_resolver import resolve_model

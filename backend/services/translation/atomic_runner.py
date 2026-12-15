@@ -191,6 +191,41 @@ def _filter_checkpoint(checkpoint_data: Any, parsed_srt: List[Dict]):
     return kept, discarded
 
 
+def _resolve_translator_instruction(
+    agent: Any,
+    target_language: str,
+    glossary: Optional[Dict],
+    context_guide: str = "",
+    model_name: str = "",
+) -> str:
+    """Resolve the translator system instruction from an Agent, SequentialAgent, or fallback builder."""
+    if agent is not None:
+        direct = getattr(agent, "instruction", None)
+        if isinstance(direct, str) and direct.strip():
+            return direct
+        sub_agents = getattr(agent, "sub_agents", None) or []
+        for sub in sub_agents:
+            if getattr(sub, "name", "") == "TranslatorAgent":
+                sub_inst = getattr(sub, "instruction", None)
+                if isinstance(sub_inst, str) and sub_inst.strip():
+                    return sub_inst
+        for sub in reversed(sub_agents):
+            sub_inst = getattr(sub, "instruction", None)
+            if isinstance(sub_inst, str) and sub_inst.strip():
+                return sub_inst
+
+    from adk_agents.translator_agent import build_translator_instruction
+    from utils.structured_output import use_structured_output
+
+    structured = use_structured_output(model_name) if model_name else False
+    return build_translator_instruction(
+        target_language=target_language,
+        glossary=glossary,
+        context_guide=context_guide,
+        structured=structured,
+    )
+
+
 async def _translate_episode_atomic(
     job_id: str,
     project_name: str,
@@ -373,13 +408,21 @@ async def _translate_episode_atomic(
     from utils.model_resolver import get_daily_limit_policy, resolve_model
     daily_limit_policy = get_daily_limit_policy(project_meta)
 
+    cached_system_instruction = _resolve_translator_instruction(
+        shared_agent,
+        target_language=target_lang,
+        glossary=glossary,
+        context_guide=context_guide,
+        model_name=effective_model,
+    )
+
     failover_state = {
         "model_name": effective_model,
         "rate_limiter": rate_limiter or per_model_rate_limiter.get_limiter(effective_model),
         "shared_agent": shared_agent,
         "cache_model": effective_model,
         "context_cache_name": None,
-        "cached_system_instruction": "",
+        "cached_system_instruction": cached_system_instruction,
         "lock": asyncio.Lock(),
         "failover_count": 0,
     }
@@ -458,30 +501,52 @@ async def _translate_episode_atomic(
                 logger.warning(f"Could not re-create shared_agent for fallback model {fallback_model}: {pipe_err}")
                 failover_state["shared_agent"] = None
 
+            failover_state["cached_system_instruction"] = _resolve_translator_instruction(
+                failover_state["shared_agent"],
+                target_language=target_lang,
+                glossary=glossary,
+                context_guide=context_guide,
+                model_name=fallback_model,
+            )
+
             return True
 
     use_context_cache = global_config.get("context_cache_enabled", False)
     context_cache_name = None
     cache_model = effective_model
-    cached_system_instruction = ""
     conformance_hint = ""
 
     if use_context_cache:
         try:
-            from utils.cache_manager import get_or_create_cache
-            cached_system_instruction = getattr(shared_agent, "instruction", "")
+            from utils.cache_manager import get_or_create_cache, persist_cache_metadata
+            from utils.structured_output import use_structured_output
+
             failover_state["cached_system_instruction"] = cached_system_instruction
+            cache_structured = use_structured_output(cache_model)
             cache_info = get_or_create_cache(
                 project_meta if project_meta is not None else {},
                 cache_model,
                 cached_system_instruction,
+                target_language=target_lang,
+                structured=cache_structured,
             )
+            updated_cache_meta = None
             if isinstance(cache_info, tuple):
                 context_cache_name = cache_info[0]
+                if len(cache_info) > 1 and isinstance(cache_info[1], dict):
+                    updated_cache_meta = cache_info[1]
             elif isinstance(cache_info, dict):
-                context_cache_name = cache_info.get("name")
+                context_cache_name = cache_info.get("name") or cache_info.get("context_cache_name")
+                updated_cache_meta = cache_info
             else:
                 context_cache_name = cache_info
+
+            if updated_cache_meta is not None:
+                try:
+                    persist_cache_metadata(project_name, updated_cache_meta)
+                except Exception as persist_err:
+                    logger.warning(f"{episode_name}: Failed to persist context cache metadata: {persist_err}")
+
             if context_cache_name:
                 failover_state["context_cache_name"] = context_cache_name
                 update_job(job_id, log=f"{episode_name}: using Gemini context cache '{context_cache_name}' (model: {cache_model})")
@@ -825,11 +890,15 @@ async def _translate_episode_atomic(
                 if _is_cancelled():
                     return
                 attempt_model = failover_state["model_name"]
+                use_direct_generate = not failover_state["shared_agent"] or use_context_cache
                 try:
-                    response_text = await rate_limited_call(
-                        _perform_translation,
-                        rate_limiter=failover_state["rate_limiter"]
-                    )
+                    if use_direct_generate:
+                        response_text = await _perform_translation()
+                    else:
+                        response_text = await rate_limited_call(
+                            _perform_translation,
+                            rate_limiter=failover_state["rate_limiter"]
+                        )
                     break
                 except DailyLimitExhausted as dle:
                     if attempt_idx == 0 and daily_limit_policy == "auto_fallback":
@@ -858,7 +927,7 @@ async def _translate_episode_atomic(
                 response_text_clean = strip_reasoning_blocks(response_text)
                 parsed_lines = parse_structured(response_text_clean, expected_count=len(source_texts))
 
-                scene_mapped = []
+                scene_mapped = set()
                 for item in parsed_lines:
                     llm_idx = item["index"] - 1
                     if 0 <= llm_idx < len(original_scene_indices):
@@ -878,7 +947,7 @@ async def _translate_episode_atomic(
                         parsed_srt[global_idx]["translations"][target_lang_code] = translated_text
                         if target_lang_code == primary_code:
                             parsed_srt[global_idx]["translated"] = translated_text
-                        scene_mapped.append(global_idx)
+                        scene_mapped.add(global_idx)
                         if blacklist_map.get(global_idx) and translated_text.strip() in {b.strip() for b in blacklist_map[global_idx]}:
                             parsed_srt[global_idx]["needs_review"] = True
                             parsed_srt[global_idx]["review_issues"] = "Reproduced a blacklisted translation"
@@ -893,7 +962,7 @@ async def _translate_episode_atomic(
 
                     # Automated localized sub-chunk repair pass (up to 25 missing cues in scene)
                     if 0 < missing_in_scene <= 25:
-                        missing_scene_locals = [orig_idx for orig_idx in original_scene_indices if (scene["start_index"] + orig_idx) not in set(scene_mapped)]
+                        missing_scene_locals = [orig_idx for orig_idx in original_scene_indices if (scene["start_index"] + orig_idx) not in scene_mapped]
                         sub_missing_global = [scene["start_index"] + orig_idx for orig_idx in missing_scene_locals]
                         sub_source_texts = [parsed_srt[g_idx].get("original", "") for g_idx in sub_missing_global]
 
@@ -948,10 +1017,13 @@ async def _translate_episode_atomic(
                             return sub_resp
 
                         try:
-                            sub_resp_text = await rate_limited_call(
-                                _perform_sub_repair,
-                                rate_limiter=failover_state["rate_limiter"]
-                            )
+                            if not failover_state["shared_agent"] or use_context_cache:
+                                sub_resp_text = await _perform_sub_repair()
+                            else:
+                                sub_resp_text = await rate_limited_call(
+                                    _perform_sub_repair,
+                                    rate_limiter=failover_state["rate_limiter"]
+                                )
                             sub_parsed = parse_structured(strip_reasoning_blocks(sub_resp_text or ""), expected_count=len(sub_source_texts))
                             repaired_count = 0
                             for item in sub_parsed:
@@ -972,8 +1044,9 @@ async def _translate_episode_atomic(
                                         parsed_srt[g_idx]["translations"][target_lang_code] = repaired_txt
                                         if target_lang_code == primary_code:
                                             parsed_srt[g_idx]["translated"] = repaired_txt
-                                        scene_mapped.append(g_idx)
-                                        repaired_count += 1
+                                        if g_idx not in scene_mapped:
+                                            scene_mapped.add(g_idx)
+                                            repaired_count += 1
 
                             update_job(
                                 job_id,
@@ -989,7 +1062,7 @@ async def _translate_episode_atomic(
                     # neutralizes the >20% atomic failure guard and bypasses the downstream batched repair pass.
                     for orig_idx in original_scene_indices:
                         g_idx = scene["start_index"] + orig_idx
-                        if g_idx not in set(scene_mapped):
+                        if g_idx not in scene_mapped:
                             parsed_srt[g_idx]["needs_review"] = True
                             parsed_srt[g_idx]["review_issues"] = "Translation missing — dropped line unrepaired"
 
@@ -1151,8 +1224,10 @@ async def _translate_episode_atomic(
 
         # Update translated_map from repaired entries
         for i in missing_indices:
-            repaired_text = parsed_srt[i].get("translations", {}).get(target_lang_code) or parsed_srt[i].get("translated") or ""
-            if repaired_text:
+            repaired_text = (parsed_srt[i].get("translations") or {}).get(target_lang_code) or (
+                parsed_srt[i].get("translated") if target_lang_code == primary_code else ""
+            ) or ""
+            if repaired_text and str(repaired_text).strip():
                 translated_map[i] = repaired_text
                 parsed_srt[i]["needs_review"] = True
                 parsed_srt[i]["review_issues"] = "Translation missing — API failure (Fixed via batched repair)"

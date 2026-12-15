@@ -8,10 +8,13 @@ between "fix for free" and "send to the repair pass" is anchored to what models
 import pytest
 
 from utils.script_guard import (
+    detect_latin_leakage,
     flag_rows,
     foreign_issues,
+    latin_ratio,
     normalize_confusables,
     scrub_rows,
+    strip_subtitle_markup,
 )
 
 
@@ -144,3 +147,80 @@ def test_flag_rows_preserves_an_existing_review_reason():
     flag_rows(rows, "el")
     assert "batch API gap" in rows[0]["review_issues"]
     assert "Wrong-script" in rows[0]["review_issues"]
+
+
+# --------------------------------------------------------------------------
+# ASS escapes and inline markup
+# --------------------------------------------------------------------------
+
+def test_strip_subtitle_markup_replaces_spans_without_merging_words():
+    assert strip_subtitle_markup(r"Πρώτη\NΔεύτερη") == "Πρώτη Δεύτερη"
+    assert strip_subtitle_markup(r"{\an8\pos(320,240)}<i>Γεια</i>\n<b>σου</b>\hφίλε") == "  Γεια   σου  φίλε"
+    # Case-sensitive: malformed escapes like \X or \H are not stripped.
+    assert r"\X" in strip_subtitle_markup(r"Πρώτη\XΔεύτερη")
+    assert r"\H" in strip_subtitle_markup(r"Πρώτη\HΔεύτερη")
+
+
+@pytest.mark.parametrize("text", [
+    r"Πρώτη γραμμή\NΔεύτερη γραμμή",
+    r"Πρώτη γραμμή\nΔεύτερη γραμμή",
+    r"Μία\hλέξη",
+    r"{\an8}Πρώτη\NΔεύτερη",
+    r"{\an8\pos(320,240)\fs28}<i>Καλημέρα</i>\N<b>Κόσμε</b>",
+])
+def test_ass_escapes_and_markup_stay_intact_in_normalize_and_foreign_issues(text):
+    fixed, n = normalize_confusables(text, "el")
+    assert fixed == text
+    assert n == 0
+    # Ensure \N was not rewritten to Greek Nu (\u039D).
+    assert "\\\u039d" not in fixed
+    assert foreign_issues("Source line", text, "el") == []
+
+
+@pytest.mark.parametrize("bad, good, expected_fixes", [
+    (r"Πρώτη\NΔεv", r"Πρώτη\NΔεν", 1),
+    (r"{\an8}Δεv\Nξέρω.", r"{\an8}Δεν\Nξέρω.", 1),
+    (r"<i>Tόνι</i>\hΣοk!", r"<i>Τόνι</i>\hΣοκ!", 2),
+    (r"Πρώτη\nΕίμαι σε έvα μέρος.", r"Πρώτη\nΕίμαι σε ένα μέρος.", 1),
+])
+def test_visual_twins_adjacent_to_markup_still_repair(bad, good, expected_fixes):
+    fixed, n = normalize_confusables(bad, "el")
+    assert fixed == good
+    assert n == expected_fixes
+    assert "\\\u039d" not in fixed
+
+
+def test_malformed_escape_is_not_silently_hidden_by_foreign_issues():
+    issues = foreign_issues("First line", r"Πρώτη\XΔεύτερη", "el")
+    assert issues
+    assert "mixes alphabets" in issues[0]
+
+
+@pytest.mark.parametrize("bad", [
+    r"{\an8}Ταγματάρχה!\NΠάμε",
+    r"<i>Με ακούsheτε;</i>\NΝαι",
+])
+def test_wrong_script_inside_styled_cues_is_still_detected(bad):
+    issues = foreign_issues("An English source line", bad, "el")
+    assert issues
+
+
+def test_styled_non_latin_and_markup_only_cues_pass_latin_leakage():
+    styled = r"{\an8\pos(320,240)\fs28\fnArial}<i>Καλημέρα</i>\N<b>σου</b>\hφίλε"
+    assert latin_ratio(styled) == 0.0
+    assert detect_latin_leakage(
+        r"{\an8\pos(320,240)\fs28\fnArial}<i>Good morning</i>\N<b>to you</b>\hfriend",
+        styled,
+        "el",
+    ) is False
+
+    # Markup-only cues with zero visible words must not trigger leakage.
+    assert latin_ratio(r"{\an8\pos(320,240)}\N<i></i>\h") == 0.0
+    assert detect_latin_leakage(r"{\an8}\N", r"{\an8}\N", "el") is False
+
+
+def test_untranslated_styled_cue_still_fails_latin_leakage():
+    src = r"{\an8}This line was\Nnot translated"
+    assert latin_ratio(src) == 1.0
+    assert detect_latin_leakage(src, src, "el") is True
+

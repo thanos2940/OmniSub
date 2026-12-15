@@ -18,6 +18,7 @@ import re
 from typing import Dict, List, Optional
 
 from utils.language_profiles import get_profile, is_likely_english
+from utils.script_guard import strip_subtitle_markup
 
 logger = logging.getLogger(__name__)
 
@@ -31,7 +32,8 @@ _TRAILING_TRIM = "\"'»”’)]）」』 \t\r\n"
 
 
 def _latin_ratio(text: str) -> float:
-    cleaned = re.sub(r"[0-9\s\W]", "", text, flags=re.UNICODE)
+    visible = strip_subtitle_markup(text)
+    cleaned = re.sub(r"[0-9\s\W]", "", visible, flags=re.UNICODE)
     if not cleaned:
         return 0.0
     latin = sum(1 for c in cleaned if "A" <= c <= "Z" or "a" <= c <= "z")
@@ -103,6 +105,27 @@ def validate_lines(
     check_latin = profile is not None and "LATIN" not in profile.scripts
     is_latin_target = not check_latin and (target_lang_code or "").lower() != "en"
 
+    target_lang_name = "Greek" if target_lang_code.lower() in ("el", "greek") else target_lang_code
+    glossary_entries = []
+    glossary_index = None
+    if glossary and glossary.get("terms"):
+        for term_def in glossary.get("terms", []):
+            src_term = (term_def.get("term") or "").strip()
+            tgt_term = (term_def.get("translation") or "").strip()
+            keep_orig = term_def.get("keep_original", False)
+            if keep_orig or not src_term or not tgt_term:
+                continue
+            glossary_entries.append((src_term, tgt_term))
+        if glossary_entries:
+            from utils.text_normalize import GlossaryTermIndex
+            glossary_index = GlossaryTermIndex(
+                glossary_entries,
+                source_lang="English",
+                target_lang=target_lang_name,
+                normalization=True,
+                stemming=True,
+            )
+
     for i, line in enumerate(parsed_srt):
         original = (line.get("original") or "").strip()
         if not original:
@@ -141,18 +164,13 @@ def validate_lines(
             )
 
         # Zero-token morphology-aware glossary validation
-        if glossary and glossary.get("terms"):
-            from utils.text_normalize import contains_term
-            target_lang_name = "Greek" if target_lang_code.lower() in ("el", "greek") else target_lang_code
-            for term_def in glossary.get("terms", []):
-                src_term = (term_def.get("term") or "").strip()
-                tgt_term = (term_def.get("translation") or "").strip()
-                keep_orig = term_def.get("keep_original", False)
-                if keep_orig or not src_term or not tgt_term:
-                    continue
-
-                if contains_term(original, src_term, lang="English", normalization=True, stemming=False):
-                    if not contains_term(translated, tgt_term, lang=target_lang_name, normalization=True, stemming=True):
+        if glossary_index is not None:
+            matched_indices = glossary_index.match_source(original)
+            if matched_indices:
+                prepared_tgt = glossary_index.prepare_target(translated)
+                for term_idx in matched_indices:
+                    if not glossary_index.target_contains(prepared_tgt, term_idx):
+                        src_term, tgt_term = glossary_entries[term_idx]
                         issues.append(
                             f"missing glossary term '{src_term}' -> render as '{tgt_term}' "
                             f"(inflect case/article naturally for {target_lang_name} syntax)"

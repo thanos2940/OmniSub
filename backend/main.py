@@ -462,6 +462,13 @@ async def lifespan(app: FastAPI):
     except Exception:
         pass
 
+    # Shut down bounded export/SubtitleEdit executor
+    try:
+        from utils.executors import shutdown_executors
+        shutdown_executors(wait=False, cancel_futures=True)
+    except Exception:
+        pass
+
 
 app = FastAPI(title="Omnisub API", version=__version__, lifespan=lifespan)
 

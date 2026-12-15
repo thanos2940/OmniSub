@@ -163,14 +163,12 @@ def _ancestors(name: str) -> List[str]:
 
 
 def _invalidate(names: Iterable[str]) -> None:
-    from utils.cache_manager import invalidate_cache
+    from utils.cache_manager import invalidate_project_cache
     for name in names:
-        meta = storage.load_project_metadata(name)
-        if meta:
-            try:
-                invalidate_cache(meta)
-            except Exception:
-                pass
+        try:
+            invalidate_project_cache(name)
+        except Exception:
+            pass
 
 
 def link(universe: str, names: Iterable[str]) -> List[str]:

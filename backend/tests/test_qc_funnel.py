@@ -154,3 +154,49 @@ def test_repair_prompt_contains_sources_and_issues():
     assert "EN: Stay close" in prompt
     assert "ISSUES:" in prompt
     assert "1|" in prompt
+
+
+def test_validator_passes_styled_and_multiline_greek_cues():
+    rows = [
+        _line(
+            r"{\an8\pos(320,240)\fs28\fnArial}First line\NSecond line",
+            r"{\an8\pos(320,240)\fs28\fnArial}Πρώτη\NΔεύτερη",
+        ),
+        _line(
+            r"<i>Quiet</i>\n<b>now</b>",
+            r"<i>Ησυχία</i>\n<b>τώρα</b>",
+        ),
+        _line(
+            r"One\htwo",
+            r"Ένα\hδύο",
+        ),
+    ]
+    assert validate_lines(rows, "el") == []
+
+
+def test_validator_still_flags_untranslated_or_wrong_script_styled_cues():
+    rows = [
+        _line(
+            r"{\an8}This line was\Nnot translated",
+            r"{\an8}This line was\Nnot translated",
+        ),
+        _line(
+            r"{\an8}Major!\NLet's go",
+            r"{\an8}Ταγματάρχה!\NΠάμε",
+        ),
+        _line(
+            r"<i>Can you hear me?</i>",
+            r"<i>Με ακούsheτε;</i>",
+        ),
+        _line(
+            r"{\an8}Hello there",
+            r"Γεια σου",
+        ),
+    ]
+    tickets = validate_lines(rows, "el")
+    assert [t["index"] for t in tickets] == [0, 1, 2, 3]
+    assert "untranslated" in tickets[0]["issues"][0]
+    assert "writing system" in tickets[1]["issues"][0]
+    assert "mixes alphabets" in tickets[2]["issues"][0]
+    assert "tags" in tickets[3]["issues"][0]
+

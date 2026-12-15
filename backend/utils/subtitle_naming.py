@@ -52,7 +52,7 @@ def split_subtitle_name(name: str) -> Tuple[str, str]:
     return ".".join(parts), suffix
 
 
-def plan_directory(directory: Path) -> List[Dict[str, str]]:
+def plan_directory(directory: Path, files: Optional[List[Path]] = None) -> List[Dict[str, str]]:
     """Subtitles in ``directory`` whose stem matches no video, with the rename that fixes each.
 
     Each entry: ``{"old": path, "new": path | "", "status": ...}`` where status is
@@ -61,10 +61,11 @@ def plan_directory(directory: Path) -> List[Dict[str, str]]:
     (no video for it). A folder with exactly one video (a movie) matches any
     subtitle without an episode tag to that video.
     """
-    try:
-        files = [f for f in directory.iterdir() if f.is_file()]
-    except OSError:
-        return []
+    if files is None:
+        try:
+            files = [f for f in directory.iterdir() if f.is_file()]
+        except OSError:
+            return []
     videos = [f for f in files if f.suffix.lower() in VIDEO_EXTS]
     if not videos:
         return []

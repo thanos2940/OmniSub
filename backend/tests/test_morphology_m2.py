@@ -8,7 +8,13 @@ Comprehensive M2 Test Suite:
 import pytest
 from unittest.mock import patch
 
-from utils.text_normalize import stem_greek, contains_term, tokenize_and_normalize, strip_accents_and_normalize
+from utils.text_normalize import (
+    stem_greek,
+    contains_term,
+    tokenize_and_normalize,
+    strip_accents_and_normalize,
+    GlossaryTermIndex,
+)
 from utils.glossary_enforcer import enforce_glossary, detect_glossary_violations
 from utils.qc_funnel import validate_lines, build_repair_prompt
 
@@ -363,3 +369,251 @@ class TestQCFunnelMorphologyAwareValidation:
         assert "CURRENT: Συνάντησα τον Peter." in prompt
         assert "missing glossary term 'Peter' -> render as 'Πέτρος'" in prompt
         assert "inflect case/article naturally for Greek syntax" in prompt
+
+
+# ==============================================================================
+# SECTION 4: GlossaryTermIndex Equivalence & Edge-Case Tests
+# ==============================================================================
+
+class TestGlossaryTermIndex:
+
+    def test_multiword_overlapping_and_duplicate_terms_preserve_glossary_order(self):
+        """Overlapping multi-word n-grams and duplicate source terms match once each in glossary order."""
+        entries = [
+            ("Demon", "Δαίμονας"),
+            ("Demon Slayer", "Κυνηγός Δαιμόνων"),
+            ("Slayer Corps", "Σώμα Κυνηγών"),
+            ("Demon", "Δαίμονας Β"),
+            ("Demon Slayer Corps", "Σώμα Κυνηγών Δαιμόνων"),
+        ]
+        index = GlossaryTermIndex(entries, source_lang="English", target_lang="Greek")
+
+        line = "The Demon Slayer Corps fought a Demon twice."
+        assert index.match_source(line) == [0, 1, 2, 3, 4]
+
+        # Greek inflected multi-word target matching
+        prepared = index.prepare_target("Το Σώματος Κυνηγών Δαιμόνων νίκησε τον δαίμονα.")
+        assert index.target_contains(prepared, 0) is True
+        assert index.target_contains(prepared, 4) is True
+        assert index.target_contains(prepared, 2) is True
+        assert index.target_contains(prepared, 3) is False
+
+    def test_punctuation_only_terms_never_match_when_normalized(self):
+        """Punctuation-only source/target terms tokenize to [] and must never match with normalization=True."""
+        entries = [
+            ("---", "Πέτρος"),
+            ("Peter", "!!!"),
+            ("...", "..."),
+        ]
+        index = GlossaryTermIndex(entries, source_lang="English", target_lang="Greek", normalization=True, stemming=True)
+
+        assert index.match_source("Hello --- Peter ...") == [1]
+        prepared = index.prepare_target("Πέτρος !!! ...")
+        assert index.target_contains(prepared, 1) is False
+        assert index.target_contains(prepared, 2) is False
+
+    def test_normalization_false_path_matches_contains_term(self):
+        """normalization=False preserves case-insensitive substring matching for index, enforcer, and violations."""
+        entries = [
+            ("Sub-Zero", "Σαμπ-Ζίρο"),
+            ("---", "παύλα"),
+        ]
+        index = GlossaryTermIndex(entries, source_lang="English", target_lang="Greek", normalization=False, stemming=True)
+
+        assert index.match_source("Watch out for sub-zero!") == [0]
+        assert index.match_source("Break --- here") == [1]
+
+        prepared_hit = index.prepare_target("Πρόσεχε τον σαμπ-ζίρο!")
+        prepared_miss = index.prepare_target("Πρόσεχε τον Σαμπ Ζίρο!")
+        assert index.target_contains(prepared_hit, 0) is True
+        assert index.target_contains(prepared_miss, 0) is False
+
+        glossary = {
+            "terms": [
+                {"term": "Winterfell", "translation": "Γουίντερφελ", "case_sensitive": False},
+            ]
+        }
+        with patch("utils.storage.load_global_config", return_value={
+            "morphology_normalization": False,
+            "morphology_stemming": True,
+        }):
+            corrected, count = enforce_glossary(
+                ["Καλώς ήρθατε στο winterfell."],
+                glossary,
+                ["Welcome to winterfell."],
+                target_lang="Greek",
+            )
+            assert count == 1
+            assert corrected == ["Καλώς ήρθατε στο Γουίντερφελ."]
+
+            violations = detect_glossary_violations(
+                ["Welcome to winterfell."],
+                ["Καλώς ήρθατε στο winterfell."],
+                glossary,
+                target_lang="Greek",
+            )
+            assert len(violations) == 1
+            assert violations[0]["term"] == "Winterfell"
+
+    def test_multi_term_line_edit_invalidates_target_cache(self):
+        """When an earlier term edits lines[i], later terms on the same line see the updated text."""
+        glossary = {
+            "terms": [
+                {"term": "Alpha", "translation": "Άλφα Βήτα"},
+                # Second term expects 'Βήτα', which only appears AFTER first term's replacement
+                {"term": "Beta", "translation": "Βήτα"},
+                # Third term still needs replacement on the same already-edited line
+                {"term": "Gamma", "translation": "Γάμμα"},
+            ]
+        }
+        src = ["Alpha and Beta met Gamma."]
+        trans = ["Η Alpha και η Beta συνάντησαν την Gamma."]
+
+        with patch("utils.storage.load_global_config", return_value={
+            "morphology_normalization": True,
+            "morphology_stemming": True,
+        }):
+            corrected, count = enforce_glossary(trans, glossary, src, target_lang="Greek")
+
+        # Alpha -> Άλφα Βήτα (count=1), Beta is now satisfied by the refreshed target cache
+        # (no replacement), and oblique 'την Gamma' stays protected.
+        assert "Άλφα Βήτα" in corrected[0]
+        assert "η Beta" in corrected[0]
+        assert count == 1
+
+        # Now test two sequential safe replacements on the same line
+        src2 = ["Alpha met Winterfell."]
+        trans2 = ["Η Alpha πήγε στο Winterfell."]
+        glossary2 = {
+            "terms": [
+                {"term": "Alpha", "translation": "Άλφα"},
+                {"term": "Winterfell", "translation": "Γουίντερφελ"},
+            ]
+        }
+        with patch("utils.storage.load_global_config", return_value={
+            "morphology_normalization": True,
+            "morphology_stemming": True,
+        }):
+            corrected2, count2 = enforce_glossary(trans2, glossary2, src2, target_lang="Greek")
+        assert count2 == 2
+        assert corrected2[0] == "Η Άλφα πήγε στο Γουίντερφελ."
+
+    def test_detect_glossary_violations_preserves_term_then_line_order(self):
+        """Violations are returned in exact (glossary_term_index, line_index) order."""
+        glossary = {
+            "terms": [
+                {"term": "Peter", "translation": "Πέτρος"},
+                {"term": "Elder", "translation": "Πρεσβύτερος"},
+            ]
+        }
+        src = [
+            "The Elder met Peter.",
+            "Only Elder arrived.",
+            "Peter left early.",
+        ]
+        trans = [
+            "Ο Γέροντας συνάντησε τον Peter.",
+            "Μόνο ο Γέροντας έφτασε.",
+            "Ο Peter έφυγε νωρίς.",
+        ]
+        with patch("utils.storage.load_global_config", return_value={
+            "morphology_normalization": True,
+            "morphology_stemming": True,
+        }):
+            violations = detect_glossary_violations(src, trans, glossary, target_lang="Greek")
+
+        assert [(v["term"], v["index"]) for v in violations] == [
+            ("Peter", 0),
+            ("Peter", 2),
+            ("Elder", 0),
+            ("Elder", 1),
+        ]
+
+    @pytest.mark.parametrize("normalization", [True, False])
+    @pytest.mark.parametrize("stemming", [True, False])
+    def test_exact_equivalence_with_contains_term(self, normalization, stemming):
+        """GlossaryTermIndex matches contains_term identically across all (line, term) pairs."""
+        entries = [
+            ("Peter", "Πέτρος"),
+            ("Shadow Blade", "Σκιώδης Λεπίδα"),
+            ("Blade", "Λεπίδα"),
+            ("program", "πρόγραμμα"),
+            ("city", "πόλη"),
+            ("Peter", "Πέτρος"),  # duplicate
+            ("---", "παύλα"),     # punctuation-only
+            ("Winterfell", "Γουίντερφελ"),
+        ]
+        src_lines = [
+            "I saw Peter with the Shadow Blade in the city.",
+            "The program ran in Winterfell --- fast.",
+            "Nothing matches here at all.",
+            "",
+        ]
+        tgt_lines = [
+            "Είδα τον Πέτρο με τη σκιώδη λεπίδα στην πόλεως.",
+            "Το προγράμματος έτρεξε στο Γουίντερφελ παύλα.",
+            "Τίποτα δεν ταιριάζει εδώ.",
+            "",
+        ]
+
+        index = GlossaryTermIndex(
+            entries,
+            source_lang="English",
+            target_lang="Greek",
+            normalization=normalization,
+            stemming=stemming,
+        )
+
+        for src_line, tgt_line in zip(src_lines, tgt_lines):
+            expected_src_matches = [
+                idx
+                for idx, (s_term, _) in enumerate(entries)
+                if contains_term(src_line, s_term, lang="English", normalization=normalization, stemming=False)
+            ]
+            assert index.match_source(src_line) == expected_src_matches
+
+            prepared = index.prepare_target(tgt_line)
+            for idx, (_, t_term) in enumerate(entries):
+                expected_tgt = contains_term(
+                    tgt_line,
+                    t_term,
+                    lang="Greek",
+                    normalization=normalization,
+                    stemming=stemming,
+                )
+                assert index.target_contains(prepared, idx) is expected_tgt
+
+    def test_validate_lines_multi_term_ticket_order_and_truncation(self):
+        """validate_lines emits missing glossary tickets in glossary order and honors max_tickets."""
+        glossary = {
+            "terms": [
+                {"term": "Shadow Blade", "translation": "Σκιώδης Λεπίδα"},
+                {"term": "Peter", "translation": "Πέτρος"},
+                {"term": "Blade", "translation": "Λεπίδα"},
+            ]
+        }
+        lines = [
+            {
+                "original": "Peter drew the Shadow Blade.",
+                "translated": "Κάποιος τράβηξε το όπλο.",
+                "translations": {"el": "Κάποιος τράβηξε το όπλο."},
+            },
+            {
+                "original": "Peter spoke.",
+                "translated": "Κάποιος μίλησε.",
+                "translations": {"el": "Κάποιος μίλησε."},
+            },
+        ]
+
+        tickets = validate_lines(lines, target_lang_code="el", max_tickets=40, glossary=glossary)
+        assert len(tickets) == 2
+        assert tickets[0]["index"] == 0
+        assert len(tickets[0]["issues"]) == 3
+        assert "'Shadow Blade'" in tickets[0]["issues"][0]
+        assert "'Peter'" in tickets[0]["issues"][1]
+        assert "'Blade'" in tickets[0]["issues"][2]
+
+        truncated = validate_lines(lines, target_lang_code="el", max_tickets=1, glossary=glossary)
+        assert len(truncated) == 1
+        assert truncated[0]["index"] == 0
+

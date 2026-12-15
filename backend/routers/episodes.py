@@ -6,6 +6,7 @@ from typing import Any, List, Dict, Optional
 from fastapi import APIRouter, HTTPException, UploadFile, BackgroundTasks, Request, Response
 from fastapi.responses import StreamingResponse, JSONResponse
 from utils import storage
+from utils.executors import run_in_export_executor
 from utils.srt_parser import reconstruct_srt
 from utils.subtitle_fixer import fix_subtitles_with_se
 from utils.jobs_manager import create_job
@@ -902,9 +903,7 @@ async def merge_episode_translation(project_name: str, episode_name: str, reques
 # Export to Original Path (manual trigger)
 # ---------------------------------------------------------------------------
 
-@router.post("/projects/{project_name}/episodes/{episode_name}/export-to-path")
-async def export_episode_to_path(project_name: str, episode_name: str):
-    """Manually trigger export of the translated subtitle next to its source media file."""
+def _export_episode_to_path_sync(project_name: str, episode_name: str) -> Dict[str, Any]:
     ep_data = storage.load_episode(project_name, episode_name)
     if not ep_data:
         raise HTTPException(status_code=404, detail="Episode not found")
@@ -935,37 +934,47 @@ async def export_episode_to_path(project_name: str, episode_name: str):
         raise HTTPException(status_code=500, detail=f"Export failed: {str(e)}")
 
 
+@router.post("/projects/{project_name}/episodes/{episode_name}/export-to-path")
+async def export_episode_to_path(project_name: str, episode_name: str):
+    """Manually trigger export of the translated subtitle next to its source media file."""
+    return await run_in_export_executor(_export_episode_to_path_sync, project_name, episode_name)
+
+
+def _export_single_batch_item_sync(project_name: str, ep_name: str) -> tuple[bool, Optional[str]]:
+    try:
+        ep_data = storage.load_episode(project_name, ep_name)
+        if not ep_data:
+            return False, "not found"
+
+        ep_meta = storage.load_episode_metadata(project_name, ep_name) or {}
+        if not any(line.get("translated") for line in ep_data.get("data", [])):
+            return False, "no translation"
+
+        media_path = ep_meta.get("arr_media_path")
+        if not media_path:
+            return False, "no media path"
+
+        exported_path = auto_export_translated_subtitle(project_name, ep_name, ep_data["data"], ep_meta, force=True)
+        if not exported_path:
+            return False, f"could not write next to {media_path} (stale/unreachable media path)"
+        return True, None
+    except Exception as e:
+        return False, str(e)
+
+
 @router.post("/projects/{project_name}/batch-export-to-path")
 async def batch_export_to_path(project_name: str, request: BatchDownloadRequest):
     """Manually trigger export for multiple episodes to their original media paths."""
-    episode_names = request.episodes or storage.list_episodes(project_name)
+    episode_names = request.episodes or await asyncio.to_thread(storage.list_episodes, project_name)
     exported = []
     failed = []
 
     for ep_name in episode_names:
-        try:
-            ep_data = storage.load_episode(project_name, ep_name)
-            if not ep_data:
-                failed.append({"name": ep_name, "reason": "not found"})
-                continue
-
-            ep_meta = storage.load_episode_metadata(project_name, ep_name) or {}
-            if not any(line.get("translated") for line in ep_data.get("data", [])):
-                failed.append({"name": ep_name, "reason": "no translation"})
-                continue
-
-            media_path = ep_meta.get("arr_media_path")
-            if not media_path:
-                failed.append({"name": ep_name, "reason": "no media path"})
-                continue
-
-            exported_path = auto_export_translated_subtitle(project_name, ep_name, ep_data["data"], ep_meta, force=True)
-            if not exported_path:
-                failed.append({"name": ep_name, "reason": f"could not write next to {media_path} (stale/unreachable media path)"})
-                continue
+        ok, reason = await run_in_export_executor(_export_single_batch_item_sync, project_name, ep_name)
+        if ok:
             exported.append(ep_name)
-        except Exception as e:
-            failed.append({"name": ep_name, "reason": str(e)})
+        else:
+            failed.append({"name": ep_name, "reason": reason})
 
     return {
         "exported": exported,
@@ -978,6 +987,27 @@ async def batch_export_to_path(project_name: str, request: BatchDownloadRequest)
 # Browser Download (single + batch ZIP)
 # ---------------------------------------------------------------------------
 
+def _build_single_download_sync(
+    project_name: str,
+    episode_name: str,
+    lang: Optional[str],
+    global_config: Dict[str, Any],
+) -> tuple[str, bytes]:
+    proj_meta = storage.load_project_metadata(project_name)
+    ep_data = storage.load_episode(project_name, episode_name)
+    if not proj_meta or not ep_data:
+        raise HTTPException(status_code=404, detail="Project or episode not found")
+
+    ep_meta = storage.load_episode_metadata(project_name, episode_name) or {}
+
+    lang_code = _lang_code(lang) if lang else _lang_code(proj_meta.get("target_language", "English"))
+    filename = _output_filename(episode_name, ep_meta, lang_code)
+    srt_content = _prepare_srt_content(project_name, episode_name, ep_data, global_config, lang_code)
+    from services.subtitle_timing import apply_export_offset
+    srt_content = apply_export_offset(srt_content, ".srt", int(ep_meta.get("timing_offset_ms") or 0))
+    return filename, srt_content.encode("utf-8-sig")
+
+
 @router.get("/projects/{project_name}/episodes/{episode_name}/download")
 async def download_single_episode(project_name: str, episode_name: str, lang: Optional[str] = None):
     """Download a single translated episode as a subtitle file, the same way the export writes it (ASS stays
@@ -986,41 +1016,34 @@ async def download_single_episode(project_name: str, episode_name: str, lang: Op
     Uses the original source filename (adjusted language tag).
     Applies SubtitleEdit fixes if enabled.
     """
-    proj_meta = storage.load_project_metadata(project_name)
-    ep_data = storage.load_episode(project_name, episode_name)
-    if not proj_meta or not ep_data:
-        raise HTTPException(status_code=404, detail="Project or episode not found")
-
-    ep_meta = storage.load_episode_metadata(project_name, episode_name) or {}
-    global_config = storage.load_global_config()
-
-    lang_code = _lang_code(lang) if lang else _lang_code(proj_meta.get("target_language", "English"))
-    filename = _output_filename(episode_name, ep_meta, lang_code)
-    srt_content = _prepare_srt_content(project_name, episode_name, ep_data, global_config, lang_code)
-    from services.subtitle_timing import apply_export_offset
-    srt_content = apply_export_offset(srt_content, ".srt", int(ep_meta.get("timing_offset_ms") or 0))
+    global_config = await asyncio.to_thread(storage.load_global_config) or {}
+    if global_config.get("apply_subtitle_edit_fixes"):
+        filename, payload = await run_in_export_executor(
+            _build_single_download_sync, project_name, episode_name, lang, global_config
+        )
+    else:
+        filename, payload = await asyncio.to_thread(
+            _build_single_download_sync, project_name, episode_name, lang, global_config
+        )
 
     return StreamingResponse(
-        BytesIO(srt_content.encode('utf-8-sig')),
+        BytesIO(payload),
         media_type="text/plain; charset=utf-8",
         headers={"Content-Disposition": f'attachment; filename="{filename}"'}
     )
 
 
-@router.post("/projects/{project_name}/batch-download")
-async def batch_download(project_name: str, request: BatchDownloadRequest):
-    """Download multiple translated episodes as a ZIP archive.
-
-    Each file inside the ZIP uses the original source filename with the target
-    language tag.  SubtitleEdit fixes are applied per-file if enabled.
-    """
+def _build_batch_download_zip_sync(
+    project_name: str,
+    episodes: Optional[List[str]],
+    global_config: Dict[str, Any],
+) -> BytesIO:
     proj_meta = storage.load_project_metadata(project_name)
     if not proj_meta:
         raise HTTPException(status_code=404, detail="Project not found")
 
-    episode_names = request.episodes or storage.list_episodes(project_name)
+    episode_names = episodes or storage.list_episodes(project_name)
     lang_code = _lang_code(proj_meta.get("target_language", "English"))
-    global_config = storage.load_global_config()
 
     buffer = BytesIO()
     with ZipFile(buffer, 'w') as zf:
@@ -1036,6 +1059,26 @@ async def batch_download(project_name: str, request: BatchDownloadRequest):
             zf.writestr(filename, srt_content.encode('utf-8-sig'))
 
     buffer.seek(0)
+    return buffer
+
+
+@router.post("/projects/{project_name}/batch-download")
+async def batch_download(project_name: str, request: BatchDownloadRequest):
+    """Download multiple translated episodes as a ZIP archive.
+
+    Each file inside the ZIP uses the original source filename with the target
+    language tag.  SubtitleEdit fixes are applied per-file if enabled.
+    """
+    global_config = await asyncio.to_thread(storage.load_global_config) or {}
+    if global_config.get("apply_subtitle_edit_fixes"):
+        buffer = await run_in_export_executor(
+            _build_batch_download_zip_sync, project_name, request.episodes, global_config
+        )
+    else:
+        buffer = await asyncio.to_thread(
+            _build_batch_download_zip_sync, project_name, request.episodes, global_config
+        )
+
     return StreamingResponse(
         buffer,
         media_type="application/zip",
