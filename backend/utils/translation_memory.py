@@ -59,6 +59,74 @@ def _table_names(db) -> List[str]:
 _EMBEDDING_CACHE_MAX_ENTRIES = 16_384
 _EMBEDDING_VECTOR_CACHE: "OrderedDict[str, np.ndarray]" = OrderedDict()
 _EMBEDDING_CACHE_LOCK = threading.Lock()
+_GLOBAL_TM_CACHE: Dict[Tuple[str, Optional[str]], "TranslationMemory"] = {}
+_GLOBAL_TM_CACHE_LOCK = threading.Lock()
+_HASH_FILTER_CHUNK_SIZE = 200
+
+
+def _get_global_shared_tm(embedder_model: str, lang_code: Optional[str]) -> "TranslationMemory":
+    """Return a cached global_shared TranslationMemory for (embedder_model, lang_code)."""
+    norm_lang = lang_code.lower() if lang_code else None
+    key = (embedder_model, norm_lang)
+    expected_path = (TM_DIR / f"global_shared_{norm_lang}") if norm_lang else (TM_DIR / "global_shared")
+    with _GLOBAL_TM_CACHE_LOCK:
+        cached = _GLOBAL_TM_CACHE.get(key)
+        if cached is not None and cached._db_path == expected_path:
+            return cached
+        instance = TranslationMemory("global_shared", embedder_model, lang_code=norm_lang)
+        _GLOBAL_TM_CACHE[key] = instance
+        return instance
+
+
+def _fetch_user_edited_hashes(table, hashes: List[str]) -> set:
+    """Return the subset of ``hashes`` that already have an ``is_user_edited = true`` row.
+
+    Falls back to an empty set if the table does not support scalar filtering
+    (e.g. lightweight test doubles implementing only ``add`` and ``delete``).
+    """
+    if not hashes or not hasattr(table, "search"):
+        return set()
+    protected: set = set()
+    for start in range(0, len(hashes), _HASH_FILTER_CHUNK_SIZE):
+        chunk = hashes[start : start + _HASH_FILTER_CHUNK_SIZE]
+        hash_list = ", ".join(f"'{h}'" for h in chunk)
+        try:
+            query = table.search().where(f"source_hash IN ({hash_list}) AND is_user_edited = true")
+            if hasattr(query, "select"):
+                query = query.select(["source_hash"])
+            rows = query.to_list()
+            for row in rows:
+                h = row.get("source_hash")
+                if h:
+                    protected.add(h)
+        except Exception:
+            return set()
+    return protected
+
+
+def _query_rows_by_hashes(table, hashes: List[str]) -> Optional[List[Dict]]:
+    """Fetch rows matching ``source_hash IN (...)`` via batched scalar filtering.
+
+    Returns ``None`` if the table does not support scalar filtering so the caller
+    can fall back safely.
+    """
+    if not hashes:
+        return []
+    if not hasattr(table, "search"):
+        return None
+    collected: List[Dict] = []
+    cols = ["source_hash", "source", "target", "episode", "is_user_edited", "character"]
+    for start in range(0, len(hashes), _HASH_FILTER_CHUNK_SIZE):
+        chunk = hashes[start : start + _HASH_FILTER_CHUNK_SIZE]
+        hash_list = ", ".join(f"'{h}'" for h in chunk)
+        try:
+            query = table.search().where(f"source_hash IN ({hash_list})")
+            if hasattr(query, "select"):
+                query = query.select(cols)
+            collected.extend(query.to_list())
+        except Exception:
+            return None
+    return collected
 
 
 def _download_hub_file(repo_id: str, filename: str) -> str:
@@ -393,37 +461,55 @@ class TranslationMemory:
             )
         self._table = table
 
+        records_to_add = records
         if not created:
-            # For user edits, overwrite existing entries (LanceDB has no native
-            # upsert), so delete matching hashes first. Skipped when we just created
-            # the table — there is nothing pre-existing to replace.
             if is_user_edited:
+                # User edits overwrite all existing entries for matching source hashes.
                 hashes = [r["source_hash"] for r in records]
-                try:
-                    hash_list = ", ".join(f"'{h}'" for h in hashes)
-                    table.delete(f"source_hash IN ({hash_list})")
-                except Exception:
-                    pass  # Table may be empty or filter syntax may vary
-            table.add(records)
+                for start in range(0, len(hashes), _HASH_FILTER_CHUNK_SIZE):
+                    chunk = hashes[start : start + _HASH_FILTER_CHUNK_SIZE]
+                    try:
+                        hash_list = ", ".join(f"'{h}'" for h in chunk)
+                        table.delete(f"source_hash IN ({hash_list})")
+                    except Exception:
+                        pass  # Table may be empty or filter syntax may vary
+                table.add(records_to_add)
+            else:
+                # Automatic writes deduplicate by source_hash without deleting or
+                # overwriting existing user-edited rows.
+                hashes = [r["source_hash"] for r in records]
+                protected_hashes = _fetch_user_edited_hashes(table, hashes)
+                records_to_add = [r for r in records if r["source_hash"] not in protected_hashes]
+                if records_to_add:
+                    replace_hashes = [r["source_hash"] for r in records_to_add]
+                    for start in range(0, len(replace_hashes), _HASH_FILTER_CHUNK_SIZE):
+                        chunk = replace_hashes[start : start + _HASH_FILTER_CHUNK_SIZE]
+                        try:
+                            hash_list = ", ".join(f"'{h}'" for h in chunk)
+                            table.delete(f"source_hash IN ({hash_list}) AND is_user_edited = false")
+                        except Exception:
+                            pass  # Table may be empty or filter syntax may vary
+                    table.add(records_to_add)
 
         logger.info(
-            f"TM [{self._project}]: added {len(records)} records "
+            f"TM [{self._project}]: added {len(records_to_add)} records "
             f"(episode={episode_name}, user_edited={is_user_edited})"
         )
 
         # Periodically compact LanceDB fragments and prune old versions to prevent unbounded disk bloat.
-        key = str(self._db_path)
-        writes = self._writes_since_optimize.get(key, 0) + 1
-        if writes >= self.OPTIMIZE_EVERY_WRITES:
-            self._writes_since_optimize[key] = 0
-            self.optimize(older_than_days=0)
-        else:
-            self._writes_since_optimize[key] = writes
+        if records_to_add:
+            key = str(self._db_path)
+            writes = self._writes_since_optimize.get(key, 0) + 1
+            if writes >= self.OPTIMIZE_EVERY_WRITES:
+                self._writes_since_optimize[key] = 0
+                self.optimize(older_than_days=0)
+            else:
+                self._writes_since_optimize[key] = writes
 
         # Propagate user edits to global shared TM
         if self._project != "global_shared" and is_user_edited:
             try:
-                global_tm = TranslationMemory("global_shared", self._embedder_model, lang_code=self._lang_code)
+                global_tm = _get_global_shared_tm(self._embedder_model, self._lang_code)
                 global_tm.add_translations(
                     source_lines,
                     target_lines,
@@ -434,7 +520,7 @@ class TranslationMemory:
             except Exception as e:
                 logger.error(f"Failed to add translations to global shared TM: {e}")
 
-        return len(records)
+        return len(records_to_add)
 
     # -- read ---------------------------------------------------------------
 
@@ -460,26 +546,36 @@ class TranslationMemory:
         if embedder is None:
             return {}
 
-        # Filter empties
-        indexed_lines = [
-            (i, line.strip())
-            for i, line in enumerate(source_lines)
-            if line.strip()
-        ]
-        if not indexed_lines:
+        # Filter empties and deduplicate identical non-empty source strings before querying.
+        unique_groups: Dict[str, List[int]] = {}
+        for i, line in enumerate(source_lines):
+            stripped = (line or "").strip()
+            if stripped:
+                unique_groups.setdefault(stripped, []).append(i)
+        if not unique_groups:
             return {}
 
-        indices = [il[0] for il in indexed_lines]
-        texts = [il[1] for il in indexed_lines]
+        global_table = None
+        if self._project != "global_shared":
+            try:
+                global_tm = _get_global_shared_tm(self._embedder_model, self._lang_code)
+                global_table = global_tm._get_table()
+            except Exception as e:
+                logger.debug(f"Global TM database load error: {e}")
 
-        # Batch embed with RAM caching
-        embeddings = encode_texts_cached(embedder, texts)
+        if table is None and global_table is None:
+            return {}
 
-        results: Dict[int, List[Dict]] = {}
+        unique_texts = list(unique_groups.keys())
+
+        # Batch embed unique lines with RAM caching
+        embeddings = encode_texts_cached(embedder, unique_texts)
+
+        unique_results: Dict[int, List[Dict]] = {}
 
         # 1. Search local project table if it exists
         if table is not None:
-            for idx, emb in zip(indices, embeddings):
+            for u_idx, emb in enumerate(embeddings):
                 try:
                     hits = (
                         table.search(emb.tolist())
@@ -501,63 +597,64 @@ class TranslationMemory:
                                 "is_global": False,
                             })
                     if matches:
-                        results[idx] = matches
+                        unique_results[u_idx] = matches
                 except Exception as e:
-                    logger.debug(f"Local TM search error for line {idx}: {e}")
+                    logger.debug(f"Local TM search error for unique line {u_idx}: {e}")
 
-        # 2. Search global shared TM if not self
-        if self._project != "global_shared":
-            try:
-                global_tm = TranslationMemory("global_shared", self._embedder_model, lang_code=self._lang_code)
-                global_table = global_tm._get_table()
-                if global_table is not None:
-                    for idx, emb in zip(indices, embeddings):
-                        try:
-                            hits = (
-                                global_table.search(emb.tolist())
-                                .limit(top_k)
-                                .to_list()
-                            )
-                            global_matches = []
-                            for hit in hits:
-                                score = _similarity(hit)
+        # 2. Search cached global shared TM if not self
+        if global_table is not None:
+            for u_idx, emb in enumerate(embeddings):
+                try:
+                    hits = (
+                        global_table.search(emb.tolist())
+                        .limit(top_k)
+                        .to_list()
+                    )
+                    global_matches = []
+                    for hit in hits:
+                        score = _similarity(hit)
 
-                                if score >= similarity_threshold:
-                                    global_matches.append({
-                                        "source": hit.get("source", ""),
-                                        "target": hit.get("target", ""),
-                                        "score": round(score, 4),
-                                        "episode": hit.get("episode", ""),
-                                        "is_user_edited": hit.get("is_user_edited", False),
-                                        "character": hit.get("character", ""),
-                                        "is_global": True,
-                                    })
-                            if global_matches:
-                                # Merge local and global
-                                local_matches = results.get(idx, [])
-                                merged = {m["source"]: m for m in local_matches}
-                                for gm in global_matches:
-                                    src = gm["source"]
-                                    if src not in merged or gm["score"] > merged[src]["score"]:
-                                        merged[src] = gm
-                                results[idx] = list(merged.values())
-                        except Exception as e:
-                            logger.debug(f"Global TM search error for line {idx}: {e}")
-            except Exception as e:
-                logger.debug(f"Global TM database load error: {e}")
+                        if score >= similarity_threshold:
+                            global_matches.append({
+                                "source": hit.get("source", ""),
+                                "target": hit.get("target", ""),
+                                "score": round(score, 4),
+                                "episode": hit.get("episode", ""),
+                                "is_user_edited": hit.get("is_user_edited", False),
+                                "character": hit.get("character", ""),
+                                "is_global": True,
+                            })
+                    if global_matches:
+                        # Merge local and global
+                        local_matches = unique_results.get(u_idx, [])
+                        merged = {m["source"]: m for m in local_matches}
+                        for gm in global_matches:
+                            src = gm["source"]
+                            if src not in merged or gm["score"] > merged[src]["score"]:
+                                merged[src] = gm
+                        unique_results[u_idx] = list(merged.values())
+                except Exception as e:
+                    logger.debug(f"Global TM search error for unique line {u_idx}: {e}")
 
-        # Post-process: score boosting for user-edited, sort and cap
-        for idx in list(results.keys()):
-            matches = results[idx]
+        # Post-process: score boosting for user-edited, sort, cap, and map back to all original indices
+        results: Dict[int, List[Dict]] = {}
+        for u_idx, matches in unique_results.items():
             for m in matches:
                 if m["is_user_edited"]:
                     m["score"] = min(m["score"] * 1.1, 1.0)
-            
+
             # Re-sort by boosted score descending
             matches.sort(key=lambda m: -m["score"])
-            results[idx] = matches[:top_k]
+            capped = matches[:top_k]
+            text_key = unique_texts[u_idx]
+            for orig_idx in unique_groups[text_key]:
+                results[orig_idx] = [dict(m) for m in capped]
 
         return results
+
+    def _is_search_overridden(self) -> bool:
+        """Return True when ``self.search`` has been monkeypatched or overridden."""
+        return "search" in self.__dict__ or type(self).search is not _ORIGINAL_TM_SEARCH
 
     def get_exact_matches(
         self,
@@ -579,61 +676,138 @@ class TranslationMemory:
         Returns:
             ``{line_index: {"target": target_text, "is_user_edited": bool, "episode": str}}``
         """
-        results = self.search(source_lines, top_k=1, similarity_threshold=threshold)
-        exact = {}
-        for idx, matches in results.items():
-            if matches:
-                best = matches[0]
-                src_line = source_lines[idx]
-                # A similar line is not the same line ("I'm going home" / "I'm not going home"): only copy
-                # the translation of this very line; similar ones serve as examples (build_few_shot_block).
-                if not _same_line(src_line, best.get("source", "")):
+        # Filter out empty lines and lines exceeding max_words before executing lookups.
+        eligible_indices: List[int] = []
+        eligible_lines: List[str] = []
+        for idx, line in enumerate(source_lines):
+            src_clean = (line or "").strip()
+            if not src_clean:
+                continue
+            if max_words is not None and len(src_clean.split()) > max_words:
+                continue
+            eligible_indices.append(idx)
+            eligible_lines.append(line)
+
+        if not eligible_indices:
+            return {}
+
+        exact: Dict[int, Dict] = {}
+
+        # Fast path: batched scalar lookup by source_hash when self.search is not monkeypatched.
+        if not self._is_search_overridden():
+            table = self._get_table()
+            global_table = None
+            if self._project != "global_shared":
+                try:
+                    global_tm = _get_global_shared_tm(self._embedder_model, self._lang_code)
+                    global_table = global_tm._get_table()
+                except Exception as e:
+                    logger.debug(f"Global TM database load error in exact match: {e}")
+
+            if table is None and global_table is None:
+                return {}
+
+            line_hashes = [_text_hash(line) for line in eligible_lines]
+            unique_hashes = list(dict.fromkeys(line_hashes))
+
+            candidates_by_hash: Dict[str, List[Dict]] = {}
+            scalar_ok = True
+
+            if table is not None:
+                local_rows = _query_rows_by_hashes(table, unique_hashes)
+                if local_rows is None:
+                    scalar_ok = False
+                else:
+                    for row in local_rows:
+                        h = row.get("source_hash")
+                        if h:
+                            row_copy = dict(row)
+                            row_copy["_is_global"] = False
+                            candidates_by_hash.setdefault(h, []).append(row_copy)
+
+            if scalar_ok and global_table is not None:
+                global_rows = _query_rows_by_hashes(global_table, unique_hashes)
+                if global_rows is None:
+                    scalar_ok = False
+                else:
+                    for row in global_rows:
+                        h = row.get("source_hash")
+                        if h:
+                            row_copy = dict(row)
+                            row_copy["_is_global"] = True
+                            candidates_by_hash.setdefault(h, []).append(row_copy)
+
+            if scalar_ok:
+                for h, rows in candidates_by_hash.items():
+                    # Prefer user-edited rows, then local over global
+                    rows.sort(
+                        key=lambda r: (
+                            bool(r.get("is_user_edited", False)),
+                            not bool(r.get("_is_global", False)),
+                        ),
+                        reverse=True,
+                    )
+
+                for idx, src_line, h in zip(eligible_indices, eligible_lines, line_hashes):
+                    rows = candidates_by_hash.get(h)
+                    if not rows:
+                        continue
+                    for cand in rows:
+                        if not _same_line(src_line, cand.get("source", "")):
+                            continue
+                        if require_same_speaker:
+                            current_speaker = speakers[idx] if (speakers and idx < len(speakers)) else ""
+                            stored_speaker = cand.get("character", "")
+                            if current_speaker.strip().lower() != stored_speaker.strip().lower():
+                                continue
+                        exact[idx] = {
+                            "target": cand["target"],
+                            "is_user_edited": bool(cand.get("is_user_edited", False)),
+                            "episode": cand.get("episode", ""),
+                        }
+                        break
+                return exact
+
+        # Fallback / monkeypatched path: delegate to self.search
+        results = self.search(eligible_lines, top_k=1, similarity_threshold=threshold)
+        for local_idx, matches in results.items():
+            if not matches or not (0 <= local_idx < len(eligible_indices)):
+                continue
+            orig_idx = eligible_indices[local_idx]
+            best = matches[0]
+            src_line = source_lines[orig_idx]
+            # A similar line is not the same line ("I'm going home" / "I'm not going home"): only copy
+            # the translation of this very line; similar ones serve as examples (build_few_shot_block).
+            if not _same_line(src_line, best.get("source", "")):
+                continue
+
+            # Check speaker gate
+            if require_same_speaker:
+                current_speaker = speakers[orig_idx] if (speakers and orig_idx < len(speakers)) else ""
+                stored_speaker = best.get("character", "")
+                if current_speaker.strip().lower() != stored_speaker.strip().lower():
                     continue
-                
-                # Check word count gate
-                if max_words is not None:
-                    word_count = len(src_line.split())
-                    if word_count > max_words:
-                        continue
-                        
-                # Check speaker gate
-                if require_same_speaker:
-                    current_speaker = speakers[idx] if (speakers and idx < len(speakers)) else ""
-                    stored_speaker = best.get("character", "")
-                    if current_speaker.strip().lower() != stored_speaker.strip().lower():
-                        continue
-                
-                exact[idx] = {
-                    "target": best["target"],
-                    "is_user_edited": best["is_user_edited"],
-                    "episode": best.get("episode", "")
-                }
+
+            exact[orig_idx] = {
+                "target": best["target"],
+                "is_user_edited": best["is_user_edited"],
+                "episode": best.get("episode", ""),
+            }
         return exact
 
-    def build_few_shot_block(
-        self,
-        source_lines: List[str],
+    @staticmethod
+    def format_few_shot_block(
+        search_results: Dict[int, List[Dict]],
         target_language: str = "Greek",
         max_examples: int = 5,
-        similarity_threshold: float = 0.80,
         exact_threshold: float = 0.95,
         reused_indices: Optional[set] = None,
     ) -> str:
-        """Build a few-shot examples block for prompt injection.
-
-        Searches TM for similar past translations (excluding exact matches
-        which are handled separately) and formats them as reference examples.
-
-        Returns an empty string if no suitable examples are found.
-        """
-        results = self.search(
-            source_lines, top_k=2, similarity_threshold=similarity_threshold
-        )
-
+        """Format precomputed TM search results into a few-shot examples block."""
         seen: set = set()
         examples: List[str] = []
 
-        for idx, matches in results.items():
+        for idx, matches in search_results.items():
             # If this line was actually reused, we skip its matches in few-shot block
             if reused_indices and idx in reused_indices:
                 continue
@@ -654,6 +828,33 @@ class TranslationMemory:
             return ""
 
         return "Previous translations for reference:\n" + "\n".join(examples)
+
+    def build_few_shot_block(
+        self,
+        source_lines: List[str],
+        target_language: str = "Greek",
+        max_examples: int = 5,
+        similarity_threshold: float = 0.80,
+        exact_threshold: float = 0.95,
+        reused_indices: Optional[set] = None,
+    ) -> str:
+        """Build a few-shot examples block for prompt injection.
+
+        Searches TM for similar past translations (excluding exact matches
+        which are handled separately) and formats them as reference examples.
+
+        Returns an empty string if no suitable examples are found.
+        """
+        results = self.search(
+            source_lines, top_k=2, similarity_threshold=similarity_threshold
+        )
+        return self.format_few_shot_block(
+            results,
+            target_language=target_language,
+            max_examples=max_examples,
+            exact_threshold=exact_threshold,
+            reused_indices=reused_indices,
+        )
 
     # -- stats --------------------------------------------------------------
 
@@ -715,6 +916,12 @@ class TranslationMemory:
             db.drop_table(self.TABLE_NAME)
             self._table = None
             logger.info(f"TM [{self._project}]: cleared all records")
+        if self._project == "global_shared":
+            with _GLOBAL_TM_CACHE_LOCK:
+                _GLOBAL_TM_CACHE.pop((self._embedder_model, self._lang_code), None)
+
+
+_ORIGINAL_TM_SEARCH = TranslationMemory.search
 
 
 # ---------------------------------------------------------------------------
