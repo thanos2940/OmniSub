@@ -966,3 +966,168 @@ def test_language_names_and_matching():
     assert language.name_of("es") == "Spanish"
     assert language.is_language("Greek (Modern)", "el") and language.is_language("ell", "el")
     assert not language.is_language("Elvish", "el") and not language.is_language("", "el")
+
+
+# --- single-pass inspection & offloaded verification ------------------------------
+
+def _count_dir_walks(monkeypatch, target_dir: Path):
+    """Count every os.scandir / Path.iterdir walk of ``target_dir``."""
+    walks = []
+    target = os.path.normpath(str(target_dir))
+    real_scandir = os.scandir
+    real_iterdir = Path.iterdir
+
+    def spy_scandir(path="."):
+        if os.path.normpath(str(path)) == target:
+            walks.append(("scandir", str(path)))
+        return real_scandir(path)
+
+    def spy_iterdir(self):
+        if os.path.normpath(str(self)) == target:
+            walks.append(("iterdir", str(self)))
+        return real_iterdir(self)
+
+    monkeypatch.setattr(os, "scandir", spy_scandir)
+    monkeypatch.setattr(Path, "iterdir", spy_iterdir)
+    return walks
+
+
+def test_inspect_probe_false_walks_media_parent_once(env, monkeypatch):
+    item = env.make(sidecars=[(".en.srt", SRT), (".el.srt", GREEK_SRT)])
+    walks = _count_dir_walks(monkeypatch, env.media)
+
+    info = media_inspect.inspect(item["media_path"], probe=False)
+
+    assert len(walks) == 1
+    assert info["scan"] is not None
+    assert info["has_source"] and info["has_target"]
+    assert [Path(p).name for p in info["source_paths"]] == ["Show.S01E01.en.srt"]
+    assert [Path(p).name for p in info["target_paths"]] == ["Show.S01E01.el.srt"]
+
+
+def test_find_language_sidecars_reuses_dir_files_snapshot(env, monkeypatch):
+    item = env.make(sidecars=[(".el.srt", GREEK_SRT), (".el.forced.srt", GREEK_SRT), (".en.srt", SRT)])
+    snapshot = list(env.media.iterdir())
+    walks = _count_dir_walks(monkeypatch, env.media)
+
+    found = media_inspect.find_language_sidecars(item["media_path"], "el", dir_files=snapshot)
+
+    assert walks == []
+    assert [Path(p).name for p in found] == ["Show.S01E01.el.srt"]
+
+
+@pytest.mark.asyncio
+async def test_check_to_route_embedded_does_single_walk_single_foreign_check_and_single_probe(env, monkeypatch):
+    item = env.make(tracks=[track(2, "ass", title="Full"), track(3, "subrip", title="Signs")])
+    walks = _count_dir_walks(monkeypatch, env.media)
+
+    foreign_calls = 0
+    real_foreign = AutopilotPipeline._foreign_paths
+
+    def spy_foreign(found, meta):
+        nonlocal foreign_calls
+        foreign_calls += 1
+        return real_foreign(found, meta)
+
+    monkeypatch.setattr(AutopilotPipeline, "_foreign_paths", staticmethod(spy_foreign))
+
+    probe_cache_gets = 0
+    probe_calls = 0
+
+    def spy_cache_get(*a, **k):
+        nonlocal probe_cache_gets
+        probe_cache_gets += 1
+        return None
+
+    def spy_probe(path, *a, **k):
+        nonlocal probe_calls
+        probe_calls += 1
+        return list(env.tracks.get(Path(path).name, []))
+
+    monkeypatch.setattr("utils.media_probe_cache.get", spy_cache_get)
+    monkeypatch.setattr(embedded_subs, "probe_subtitle_tracks", spy_probe)
+
+    routed = await env.run(item)
+
+    assert (routed["state"], routed["source_kind"]) == ("extracting", "embedded_ass")
+    assert len(walks) == 1
+    assert foreign_calls == 1
+    assert probe_cache_gets == 1
+    assert probe_calls == 1
+
+    row = env.queue.find_item("Show", "S01E01", "", KIND_EXTRACTION)
+    opts = json.loads(row["options"])
+    assert opts["stream_index"] == 2
+    assert opts["track"]["index"] == 2
+    assert len(opts["candidates"]) == 2
+
+
+@pytest.mark.asyncio
+async def test_check_to_route_external_does_single_walk_and_reuses_scan(env, monkeypatch):
+    item = env.make(sidecars=[(".en.srt", SRT)])
+    walks = _count_dir_walks(monkeypatch, env.media)
+
+    foreign_calls = 0
+    real_foreign = AutopilotPipeline._foreign_paths
+
+    def spy_foreign(found, meta):
+        nonlocal foreign_calls
+        foreign_calls += 1
+        return real_foreign(found, meta)
+
+    monkeypatch.setattr(AutopilotPipeline, "_foreign_paths", staticmethod(spy_foreign))
+
+    routed = await env.run(item)
+
+    assert (routed["state"], routed["source_kind"]) == ("translating", "external_srt")
+    assert len(walks) == 1
+    assert foreign_calls == 1
+
+
+@pytest.mark.asyncio
+async def test_reuse_existing_reuses_cached_scan_without_rewalking(env, monkeypatch):
+    storage.create_project("Show", {"show_name": "Show", "target_language": "Greek"})
+    item = env.make(sidecars=[(".en.srt", SRT)])
+    fingerprint = MediaSyncEngine._fingerprint(str(env.media / "Show.S01E01.en.srt"))
+    rows = [{"id": 1, "index": 1, "timecode": "00:00:01,000 --> 00:00:04,000", "original": "Hello, Mark.",
+             "translated": "Γεια, Μαρκ.", "translations": {"el": "Γεια, Μαρκ."}}]
+    storage.save_episode("Show", "S01E01", rows, {
+        "arr_source": True, "translated": True, "translation_status": "completed",
+        "original_filename": "Show.S01E01.old.en.srt", "arr_sub_fingerprint": fingerprint})
+
+    walks = _count_dir_walks(monkeypatch, env.media)
+    done = await env.run(item)
+
+    assert done["state"] == "done"
+    assert len(walks) == 1
+
+
+@pytest.mark.asyncio
+async def test_verify_runs_has_foreign_off_event_loop_thread(env, monkeypatch):
+    import threading
+
+    item = env.make(sidecars=[(".en.srt", SRT)])
+    await env.run(item)
+    foreign = env.media / "Show.S01E01.el.srt"
+    foreign.write_text(GREEK_SRT, encoding="utf-8")
+    row = env.queue.find_item("Show", "S01E01", "", KIND_TRANSLATION)
+    old = (env.clock() - timedelta(hours=1)).timestamp()
+    os.utime(foreign, (old, old))
+    env.queue.update_status(row["id"], status="completed", completed_at=env.clock().isoformat())
+
+    loop_thread_id = threading.get_ident()
+    has_foreign_threads = []
+    real_has_foreign = AutopilotPipeline._has_foreign
+
+    def spy_has_foreign(found, meta):
+        has_foreign_threads.append(threading.get_ident())
+        return real_has_foreign(found, meta)
+
+    monkeypatch.setattr(AutopilotPipeline, "_has_foreign", staticmethod(spy_has_foreign))
+
+    await env.pipeline.track_active()
+
+    done = env.store.get(item["id"])
+    assert (done["state"], done["reason"]) == ("has_greek", "appeared_during_translation")
+    assert len(has_foreign_threads) == 1
+    assert has_foreign_threads[0] != loop_thread_id

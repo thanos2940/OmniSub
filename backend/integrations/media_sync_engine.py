@@ -2250,8 +2250,51 @@ class MediaSyncEngine:
                 )
             return False
 
+        return self._enqueue_extraction_track(
+            project_name=project_name,
+            episode_name=episode_name,
+            media_path=media_path,
+            track=track,
+            candidates=embedded_subs.describe_candidates(tracks),
+            import_metadata=import_metadata,
+            priority=priority,
+            project_metadata=project_metadata,
+            extra_options=extra_options,
+        )
+
+    def _enqueue_extraction_track(
+        self,
+        project_name: str,
+        episode_name: str,
+        media_path: str,
+        track,
+        candidates: Optional[List[Dict]],
+        import_metadata: Dict,
+        priority: int,
+        project_metadata: Optional[Dict] = None,
+        extra_options: Optional[Dict] = None,
+    ) -> bool:
+        """Enqueue an extraction job for an already-selected track without re-probing."""
+        from integrations import embedded_subs
+        from utils import storage
+
+        existing_proj_meta = storage.load_project_metadata(project_name)
+        if existing_proj_meta and (
+            existing_proj_meta.get("arr_disabled")
+            or storage.resolve_project_priority(existing_proj_meta) == "ignored"
+        ):
+            return False
+
+        if isinstance(track, dict):
+            track = embedded_subs.SubtitleTrack.from_dict(track)
+        if not track:
+            return False
+
         if not existing_proj_meta and project_metadata:
             storage.create_project(project_name, project_metadata)
+
+        track_dict = track.to_dict()
+        candidate_list = list(candidates) if candidates is not None else [track_dict]
 
         from services.queue_service import enqueue_extraction
         enqueue_extraction(
@@ -2263,8 +2306,8 @@ class MediaSyncEngine:
                 "stream_index": track.index,
                 "source_lang_code": self.source_lang_code,
                 "output_format": track.output_format,
-                "track": track.to_dict(),
-                "candidates": embedded_subs.describe_candidates(tracks),
+                "track": track_dict,
+                "candidates": candidate_list,
                 "import_metadata": import_metadata,
                 "project_metadata": project_metadata,
                 **(extra_options or {}),

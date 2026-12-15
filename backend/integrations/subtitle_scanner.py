@@ -2,7 +2,7 @@ import logging
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import List, Optional
+from typing import List, Optional, Sequence
 
 from utils.language_codes import matches_language as _matches_language
 
@@ -49,12 +49,19 @@ class SubtitleScannerService:
     # Public API
     # ------------------------------------------------------------------
 
-    def scan_media_file(self, media_path: str, dir_index: Optional[dict] = None) -> ScanResult:
+    def scan_media_file(
+        self,
+        media_path: str,
+        dir_index: Optional[dict] = None,
+        dir_files: Optional[Sequence] = None,
+    ) -> ScanResult:
         """Scan for subtitles adjacent to a specific media file.
 
         Looks for files matching the stem and source/target language variants.
         If dir_index is provided (a mapping of stem -> ScanResult), it attempts
         to resolve from the pre-computed index first.
+        If dir_files is provided (a pre-listed sequence of files in media.parent),
+        it reuses them without listing the directory again.
         """
         if dir_index is not None:
             media = Path(media_path)
@@ -67,14 +74,16 @@ class SubtitleScannerService:
 
         try:
             media = Path(media_path)
-            if not media.parent.exists():
-                logger.debug(f"Media directory unreachable: {media.parent}")
-                return result
+            if dir_files is None:
+                if not media.parent.exists():
+                    logger.debug(f"Media directory unreachable: {media.parent}")
+                    return result
+                # Look through all files in the directory (same-format target per D2)
+                files = [f for f in media.parent.iterdir() if f.is_file()]
+            else:
+                files = list(dir_files)
 
             stem = self._get_clean_stem(media)
-
-            # Look through all files in the directory (same-format target per D2)
-            files = [f for f in media.parent.iterdir() if f.is_file()]
             src_path, _src_ext, tgt_path, src_all = self._match_source_target(files, stem)
             if src_path:
                 result.has_source_sub = True
