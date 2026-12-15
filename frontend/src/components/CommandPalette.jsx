@@ -3,11 +3,12 @@ import { useNavigate } from 'react-router-dom';
 import { motion, AnimatePresence } from 'framer-motion';
 import {
     Search, Film, Tv, Settings, Library, ShieldAlert,
-    Activity, Server, Plane, ScrollText, RefreshCw, Moon, Monitor, CornerDownLeft, X
+    Activity, Server, Plane, ScrollText, RefreshCw, Moon, Monitor, CornerDownLeft, X, Pause, Play
 } from 'lucide-react';
 import { api } from '../api';
 import { useToast } from '../context/ToastContext';
 import { setTheme } from '../utils/theme';
+import { isMotionReduced, setMotion, subscribeMotion } from '../utils/motion';
 
 export default function CommandPalette() {
     const [isOpen, setIsOpen] = useState(false);
@@ -15,9 +16,12 @@ export default function CommandPalette() {
     const [selectedIndex, setSelectedIndex] = useState(0);
     const [projects, setProjects] = useState([]);
     const [titlesError, setTitlesError] = useState(false);
+    const [motionReduced, setMotionReduced] = useState(() => isMotionReduced());
     const inputRef = useRef(null);
     const navigate = useNavigate();
     const toast = useToast();
+
+    useEffect(() => subscribeMotion(setMotionReduced), []);
 
     // Global Keybindings (Cmd+K / Ctrl+K / Escape)
     useEffect(() => {
@@ -106,8 +110,28 @@ export default function CommandPalette() {
                 const dark = setTheme(null);
                 toast.info(`Following the system theme (${dark ? 'dark' : 'light'} now)`);
             }
+        },
+        {
+            id: 'action-motion-toggle',
+            title: motionReduced ? 'Resume animations' : 'Pause animations',
+            category: 'Action',
+            icon: motionReduced ? Play : Pause,
+            action: () => {
+                const reduced = setMotion(motionReduced ? 'no-preference' : 'reduce');
+                toast.info(reduced ? 'Animations paused across Omnisub' : 'Animations resumed');
+            }
+        },
+        {
+            id: 'action-motion-system',
+            title: 'Use system motion setting',
+            category: 'Action',
+            icon: Monitor,
+            action: () => {
+                const reduced = setMotion(null);
+                toast.info(`Following system motion setting (${reduced ? 'reduced' : 'full'} now)`);
+            }
         }
-    ], [toast]);
+    ], [toast, motionReduced]);
 
     const projectItems = useMemo(() => {
         return projects.map((p) => {

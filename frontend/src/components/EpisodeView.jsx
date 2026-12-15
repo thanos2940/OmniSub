@@ -497,7 +497,8 @@ const EpisodeView = () => {
                         <>
                             {queueEntry && !activeJob ? (
                                 <StatusChip tone={queueEntry.phase === 'queued' ? 'info' : 'accent'} icon={queueEntry.phase === 'queued' ? Clock : Loader2}
-                                    className={`px-3 py-1.5 text-sm ${queueEntry.phase === 'queued' ? '' : '[&>svg]:animate-spin'}`}>
+                                    spinning={queueEntry.phase !== 'queued'}
+                                    className="px-3 py-1.5 text-sm">
                                     {queueEntry.phase === 'running' ? 'Translating…' : queueEntry.phase === 'extracting' ? 'Extracting the subtitle…' : 'Queued'}
                                 </StatusChip>
                             ) : complete ? (

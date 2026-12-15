@@ -511,7 +511,7 @@ const EditorView = ({ data, glossary, onRetranslateLine, onUpdateGlossary, onDat
                 <div className="flex flex-wrap items-center gap-2 sm:gap-3">
                     {dirty && (
                         <span className="flex items-center gap-1.5 text-xs font-semibold text-amber-600 dark:text-amber-400 bg-amber-50 dark:bg-amber-900/20 px-2.5 py-1 rounded-full">
-                            <span className="w-1.5 h-1.5 rounded-full bg-amber-500 animate-pulse" />
+                            <span className="w-1.5 h-1.5 rounded-full bg-amber-500" aria-hidden="true" />
                             Unsaved changes
                         </span>
                     )}

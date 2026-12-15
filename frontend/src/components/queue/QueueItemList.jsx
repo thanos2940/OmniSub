@@ -59,7 +59,7 @@ function StatusCell({ item, live }) {
     return (
         <div className="min-w-0 space-y-1.5">
             <div className="flex flex-wrap items-center gap-1.5">
-                <StatusChip tone={s.tone} icon={s.icon} className={s.spin ? '[&>svg]:animate-spin' : ''}>{s.label}</StatusChip>
+                <StatusChip tone={s.tone} icon={s.icon} spinning={!!s.spin}>{s.label}</StatusChip>
                 {item.engine === 'agent' && !['completed', 'cancelled'].includes(item.status) && (
                     <StatusChip tone="neutral" icon={Bot} title={item.agent?.task_id ? 'Claimed by the agent runner' : 'Waits for the agent runner'}>agent</StatusChip>
                 )}

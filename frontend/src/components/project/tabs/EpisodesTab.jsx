@@ -68,7 +68,7 @@ function ActionCell({ ep, entry, busy, onTranslate, onRetranslate }) {
     if (entry) {
         const label = entry.phase === 'running' ? 'Translating…' : entry.phase === 'extracting' ? 'Extracting…' : 'Queued';
         return (
-            <StatusChip tone={entry.phase === 'queued' ? 'info' : 'accent'} icon={entry.phase === 'queued' ? Clock : Loader2} className={entry.phase === 'queued' ? '' : '[&>svg]:animate-spin'}>
+            <StatusChip tone={entry.phase === 'queued' ? 'info' : 'accent'} icon={entry.phase === 'queued' ? Clock : Loader2} spinning={entry.phase !== 'queued'}>
                 {label}
             </StatusChip>
         );

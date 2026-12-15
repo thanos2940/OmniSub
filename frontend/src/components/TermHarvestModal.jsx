@@ -220,8 +220,8 @@ const TermHarvestModal = ({
                     <div className="p-5 overflow-y-auto space-y-3 flex-1">
                         {loading ? (
                             <div className="py-16 flex flex-col items-center justify-center text-center">
-                                <div className="p-4 rounded-2xl bg-indigo-50 dark:bg-indigo-950/50 text-indigo-600 dark:text-indigo-400 mb-4 animate-pulse">
-                                    <Sparkles className="w-8 h-8 animate-spin" />
+                                <div className="p-4 rounded-2xl bg-indigo-50 dark:bg-indigo-950/50 text-indigo-600 dark:text-indigo-400 mb-4 motion-safe:animate-pulse">
+                                    <Sparkles className="w-8 h-8 motion-safe:animate-spin" />
                                 </div>
                                 <h4 className="font-bold text-gray-800 dark:text-gray-200 text-sm">Looking for names and terms…</h4>
                                 <p className="text-xs text-gray-400 max-w-sm mt-1">
@@ -249,12 +249,15 @@ const TermHarvestModal = ({
                                         }`}
                                     >
                                         <div className="flex items-start gap-3">
-                                            <input
-                                                type="checkbox"
-                                                checked={isSelected}
-                                                onChange={() => toggleSelect(idx)}
-                                                className="mt-1 rounded text-indigo-600 focus:ring-indigo-500 w-3.5 h-3.5 border-gray-300"
-                                            />
+                                            <label className="-ml-1.5 -mt-0.5 inline-flex h-7 w-7 min-h-6 min-w-6 shrink-0 cursor-pointer items-center justify-center rounded-md">
+                                                <input
+                                                    type="checkbox"
+                                                    checked={isSelected}
+                                                    onChange={() => toggleSelect(idx)}
+                                                    className="h-3.5 w-3.5 rounded border-gray-300 text-indigo-600 focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 focus-visible:ring-offset-1"
+                                                />
+                                                <span className="sr-only">Select {item.term}</span>
+                                            </label>
                                             <div className="flex-1">
                                                 <div className="flex flex-wrap items-center justify-between gap-2">
                                                     <div className="flex items-center gap-2">
