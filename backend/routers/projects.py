@@ -6,6 +6,8 @@ from fastapi import APIRouter, HTTPException, BackgroundTasks
 from pydantic import BaseModel
 from utils import storage
 from utils.token_helper import estimate_tokens, estimate_glossary_tokens, get_base_instruction_tokens
+from utils.model_resolver import resolve_model
+from utils.structured_output import use_structured_output
 from utils.cache_manager import invalidate_cache as _invalidate_translation_cache
 from utils.jobs_manager import create_job
 from services.translation_service import _process_targeted_retranslation
@@ -175,10 +177,16 @@ async def get_project_token_summary(project_name: str):
     
     glossary = metadata.get("glossary", {"terms": []})
     context = metadata.get("context_guide", "")
-    
+    target_language = metadata.get("target_language") or "English"
+    model = resolve_model("translation", metadata)
+    structured = use_structured_output(model)
+
     glossary_tokens = estimate_glossary_tokens(glossary)
     context_tokens = estimate_tokens(context)
-    base_instructions = get_base_instruction_tokens()
+    base_instructions = get_base_instruction_tokens(
+        target_language=target_language,
+        structured=structured,
+    )
     
     return {
         "glossary_tokens": glossary_tokens,
@@ -214,8 +222,6 @@ def _skip_marker_folder(metadata: dict):
     except Exception:
         return None
 
-
-from utils.model_resolver import resolve_model
 
 @router.post("/projects/{project_name}/test-translation")
 async def test_project_translation(project_name: str, request: TestTranslationRequest):
