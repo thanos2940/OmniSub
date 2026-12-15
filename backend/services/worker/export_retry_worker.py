@@ -11,6 +11,7 @@ from typing import Callable
 
 from services.autopilot.language import target as _autopilot_target
 from utils import storage
+from utils.executors import run_in_export_executor
 from utils.language_codes import output_filename_from_original
 
 logger = logging.getLogger(__name__)
@@ -41,8 +42,8 @@ def dispatch_export_retries(
         task.add_done_callback(_done)
 
 
-async def process_export_retry_item(queue, item: dict, global_config: dict) -> None:
-    """Attempt writing subtitle file to target destination."""
+def _process_export_retry_item_sync(queue, item: dict, global_config: dict) -> None:
+    """Synchronous implementation of export retry executed on the bounded export executor."""
     item_id = item["id"]
     project_name = item["project_name"]
     episode_name = item["episode_name"]
@@ -120,3 +121,8 @@ async def process_export_retry_item(queue, item: dict, global_config: dict) -> N
             next_retry_ts = datetime.now(timezone.utc).timestamp() + delay
             next_retry_str = datetime.fromtimestamp(next_retry_ts, timezone.utc).isoformat()
             queue.update_status(item_id, status="pending", next_retry_at=next_retry_str, error=str(e))
+
+
+async def process_export_retry_item(queue, item: dict, global_config: dict) -> None:
+    """Attempt writing subtitle file to target destination on the bounded export executor."""
+    await run_in_export_executor(_process_export_retry_item_sync, queue, item, global_config)

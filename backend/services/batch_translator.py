@@ -274,16 +274,50 @@ class BatchTranslator:
         except Exception:
             return False
 
+    def _repend_items(self, item_ids: List[str]) -> None:
+        for k in item_ids:
+            self.queue.repend(k)
+
+    def _apply_inlined_responses(
+        self,
+        ordered: List,
+        inlined: List,
+        plans: Dict[str, _ItemPlan],
+        submit_model: str,
+    ) -> None:
+        for (item_id, req), r in zip(ordered, inlined):
+            resp = getattr(r, "response", None) or (r.get("response") if isinstance(r, dict) else None)
+            text = getattr(resp, "text", None) if resp is not None else None
+            plan = plans.get(item_id)
+            if plan is None:
+                continue
+            # Telemetry (D8) — batch lane usage rides on the response objects too.
+            try:
+                from utils.telemetry import extract_usage, record_usage, usage_ctx
+                usage_ctx.set({"project": plan.item["project_name"],
+                               "episode": plan.item["episode_name"], "lane": "batch"})
+                if resp is not None:
+                    record_usage(plan.model or submit_model, "translation", extract_usage(resp), lane="batch")
+            except Exception:
+                pass
+            try:
+                self._apply_scene(plan, req, text or "", project=plan.item["project_name"])
+            except Exception as e:
+                logger.warning(f"Batch apply failed for {item_id}: {e}")
+                plan.scenes_applied += 1  # count it so the item can finalize/repend
+
     # -- driver -------------------------------------------------------------
 
     async def run_once(self, config: Dict) -> int:
+        from utils.executors import run_in_export_executor
+
         if not config.get("batch_api_enabled", False):
             return 0
         # Paused queue, or the Gemini API does not take the queue now (services/engine_policy.py): no model calls.
         from services import engine_policy
         if config.get("queue_worker_paused", False) or not engine_policy.takes_queue("model", config):
             return 0
-        if self._over_budget(config):
+        if await asyncio.to_thread(self._over_budget, config):
             logger.info("Batch: daily budget cap reached; deferring backlog drain.")
             return 0
         try:
@@ -293,7 +327,7 @@ class BatchTranslator:
             logger.warning(f"Batch API client unavailable ({e}); skipping batch run.")
             return 0
 
-        items = self.queue.claim_backlog_window(config.get("batch_window_size", 200))
+        items = await asyncio.to_thread(self.queue.claim_backlog_window, config.get("batch_window_size", 200))
         if not items:
             return 0
         logger.info(f"Batch: claimed {len(items)} backlog item(s) for batch submission.")
@@ -305,12 +339,12 @@ class BatchTranslator:
         src = []
         for it in items:
             try:
-                plan, reqs = self._plan_item(it, config)
+                plan, reqs = await asyncio.to_thread(self._plan_item, it, config)
             except Exception as e:
                 logger.warning(f"Batch: planning failed for {it['id']}: {e}")
                 plan, reqs = None, []
             if not plan or not reqs:
-                self.queue.repend(it["id"])
+                await asyncio.to_thread(self.queue.repend, it["id"])
                 continue
             plans[it["id"]] = plan
             # Each request rides on its own project-resolved model (honoring per-project
@@ -340,8 +374,7 @@ class BatchTranslator:
                 )
             else:
                 logger.error(f"Batch submit failed ({e}); re-pending {len(plans)} item(s).")
-            for k in plans:
-                self.queue.repend(k)
+            await asyncio.to_thread(self._repend_items, list(plans))
             return 0
 
         # Poll (bounded). On terminal failure, re-pend everything.
@@ -358,12 +391,10 @@ class BatchTranslator:
                 break
             if any(s in state for s in ("FAILED", "CANCELLED", "EXPIRED", "ERROR")):
                 logger.error(f"Batch {name} state {state}; re-pending.")
-                for k in plans:
-                    self.queue.repend(k)
+                await asyncio.to_thread(self._repend_items, list(plans))
                 return 0
         else:
-            for k in plans:
-                self.queue.repend(k)
+            await asyncio.to_thread(self._repend_items, list(plans))
             return 0
 
         # Extract inline responses (ordered, index-aligned to `ordered`).
@@ -378,47 +409,29 @@ class BatchTranslator:
                 f"Batch: response count {len(inlined)} != request count {len(ordered)}; "
                 "re-pending all (cannot safely correlate by order)."
             )
-            for k in plans:
-                self.queue.repend(k)
+            await asyncio.to_thread(self._repend_items, list(plans))
             return 0
 
-        for (item_id, req), r in zip(ordered, inlined):
-            resp = getattr(r, "response", None) or (r.get("response") if isinstance(r, dict) else None)
-            text = getattr(resp, "text", None) if resp is not None else None
-            plan = plans.get(item_id)
-            if plan is None:
-                continue
-            # Telemetry (D8) — batch lane usage rides on the response objects too.
-            try:
-                from utils.telemetry import extract_usage, record_usage, usage_ctx
-                usage_ctx.set({"project": plan.item["project_name"],
-                               "episode": plan.item["episode_name"], "lane": "batch"})
-                if resp is not None:
-                    record_usage(plan.model or submit_model, "translation", extract_usage(resp), lane="batch")
-            except Exception:
-                pass
-            try:
-                self._apply_scene(plan, req, text or "", project=plan.item["project_name"])
-            except Exception as e:
-                logger.warning(f"Batch apply failed for {item_id}: {e}")
-                plan.scenes_applied += 1  # count it so the item can finalize/repend
+        await asyncio.to_thread(self._apply_inlined_responses, ordered, inlined, plans, submit_model)
 
         # Finalize each item: write if all scenes applied and gaps acceptable, else re-pend.
         applied = 0
         for item_id, plan in plans.items():
             if plan.scenes_applied < plan.n_scenes:
-                self.queue.repend(item_id)
+                await asyncio.to_thread(self.queue.repend, item_id)
                 continue
-            stats = self._finalize_item(plan)
+            stats = await asyncio.to_thread(self._finalize_item, plan)
             if not stats["ok"]:
                 logger.info(f"Batch: item {item_id} had {stats['gap_count']} gap line(s) (>20%); re-pending.")
-                self.queue.repend(item_id)
+                await asyncio.to_thread(self.queue.repend, item_id)
                 continue
             # Reuse the stats we just computed — avoids a second (non-idempotent)
             # finalize pass that would double-append drift notes to review_issues.
-            review_count = self._write_target(plan, stats)
-            self.queue.update_status(
-                item_id, status="completed",
+            review_count = await run_in_export_executor(self._write_target, plan, stats)
+            await asyncio.to_thread(
+                self.queue.update_status,
+                item_id,
+                status="completed",
                 completed_at=datetime.now(timezone.utc).isoformat(),
                 review_count=review_count,
             )
