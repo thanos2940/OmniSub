@@ -1,6 +1,9 @@
 import asyncio
+import re
 from datetime import datetime, timezone
 from io import BytesIO
+from pathlib import PureWindowsPath
+from urllib.parse import quote
 from zipfile import ZipFile
 from typing import Any, List, Dict, Optional
 from fastapi import APIRouter, HTTPException, UploadFile, BackgroundTasks, Request, Response
@@ -24,6 +27,37 @@ router = APIRouter()
 # Language-code helpers now live in utils.language_codes (single source of truth).
 # Kept as module-level aliases for the download endpoints below.
 from utils.language_codes import to_code as _lang_code, output_filename_from_original
+
+
+def _content_disposition_attachment(filename: str, fallback: str = "subtitle.srt") -> str:
+    """Build a safe RFC 5987 Content-Disposition attachment header.
+
+    Strips control characters (including CR/LF) and path separators, provides a
+    sanitized ASCII fallback ``filename="..."``, and appends an RFC 5987
+    ``filename*=UTF-8''...`` parameter so special or non-ASCII characters cannot
+    break header syntax or fail HTTP header encoding.
+    """
+    cleaned = re.sub(r"[\x00-\x1f\x7f]+", "", filename or "")
+    cleaned = PureWindowsPath(cleaned).name if cleaned else ""
+    cleaned = cleaned.replace("/", "").replace("\\", "").strip()
+    if not cleaned or cleaned in (".", ".."):
+        cleaned = fallback
+
+    ascii_chars = []
+    for ch in cleaned:
+        if ch in ('"', "\\", ";"):
+            ascii_chars.append("_")
+        elif 0x20 <= ord(ch) <= 0x7E:
+            ascii_chars.append(ch)
+    ascii_name = "".join(ascii_chars).strip()
+    if ascii_name != cleaned:
+        ascii_name = ascii_name.lstrip(" _-")
+    stem = ascii_name.split(".", 1)[0]
+    if not ascii_name or ascii_name.startswith(".") or not stem.strip(" ._-"):
+        ascii_name = fallback
+
+    encoded = quote(cleaned, safe="")
+    return f'attachment; filename="{ascii_name}"; filename*=UTF-8\'\'{encoded}'
 
 
 def _output_filename(ep_name: str, ep_metadata: Dict, lang_code: str) -> str:
@@ -1028,7 +1062,7 @@ async def download_single_episode(project_name: str, episode_name: str, lang: Op
     return StreamingResponse(
         BytesIO(payload),
         media_type="text/plain; charset=utf-8",
-        headers={"Content-Disposition": f'attachment; filename="{filename}"'}
+        headers={"Content-Disposition": _content_disposition_attachment(filename)}
     )
 
 
@@ -1081,5 +1115,9 @@ async def batch_download(project_name: str, request: BatchDownloadRequest):
     return StreamingResponse(
         buffer,
         media_type="application/zip",
-        headers={"Content-Disposition": f'attachment; filename="{project_name}_export.zip"'}
+        headers={
+            "Content-Disposition": _content_disposition_attachment(
+                f"{project_name}_export.zip", fallback="export.zip"
+            )
+        }
     )
