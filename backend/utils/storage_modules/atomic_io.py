@@ -69,8 +69,10 @@ def _safe_project_dir(project_name: str) -> Path:
 
 def _safe_episode_dir(project_name: str, episode_name: str) -> Path:
     """Resolve an episode's directory, guaranteed to stay inside PROJECTS_DIR."""
-    candidate = (_safe_project_dir(project_name) / "episodes" / safe_name(episode_name)).resolve()
     root = _get_projects_dir().resolve()
+    proj = safe_name(project_name)
+    ep = safe_name(episode_name)
+    candidate = (root / proj / "episodes" / ep).resolve()
     if not candidate.is_relative_to(root):
         raise ValueError(f"Path escapes projects directory: {episode_name!r}")
     return candidate

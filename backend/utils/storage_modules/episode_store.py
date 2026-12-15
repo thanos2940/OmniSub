@@ -5,23 +5,26 @@ Episode Persistence, Loading, Metadata Caching, and Query Helpers.
 import hashlib
 import json
 import logging
+import os
 import shutil
 from pathlib import Path
-from typing import List, Dict, Optional
+from typing import List, Dict, Optional, Tuple
 
 from utils.storage_modules.atomic_io import (
     _safe_project_dir,
     _safe_episode_dir,
+    safe_name,
     get_episode_lock,
     write_json_atomic,
 )
-from utils.storage_modules.subtitle_store import original_subtitle_exists
 import utils.paths as paths
 
 
 PROJECTS_DIR = paths.PROJECTS_DIR
 
 logger = logging.getLogger(__name__)
+
+_VIDEO_EXTS = frozenset({".mkv", ".mp4", ".avi", ".m4v", ".ts", ".mov"})
 
 # Per-project cache of the assembled episode-list-with-metadata (the project page).
 _episodes_list_cache: Dict[str, List[Dict]] = {}
@@ -76,35 +79,70 @@ def list_episodes_with_metadata(project_name: str) -> List[Dict]:
     cached = _episodes_list_cache.get(project_name)
     if cached is not None:
         return cached
+
+    proj_dir = _safe_project_dir(project_name)
+    episodes_dir = proj_dir / "episodes"
+    episodes_is_symlink = episodes_dir.is_symlink()
+
+    ep_entries: List[Tuple[str, str, bool]] = []
+    try:
+        with os.scandir(episodes_dir) as it:
+            for entry in it:
+                if entry.is_dir():
+                    ep_entries.append((entry.name, entry.path, entry.is_symlink()))
+    except (FileNotFoundError, NotADirectoryError):
+        pass
+    ep_entries.sort(key=lambda item: item[0])
+
+    proj_videos: Optional[List[Tuple[str, str]]] = None
     result = []
-    for ep_name in list_episodes(project_name):
-        meta = load_episode_metadata(project_name, ep_name) or {}
+    for ep_name, ep_path, is_symlink in ep_entries:
+        safe_name(ep_name)
+        ep_dir = _safe_episode_dir(project_name, ep_name) if (is_symlink or episodes_is_symlink) else Path(ep_path)
+
+        raw_meta, has_orig = _load_episode_metadata_from_dir(project_name, ep_name, ep_dir)
+        meta = raw_meta or {}
         has_source = meta.get("has_source_sub", True)
-        orig_ex = original_subtitle_exists(project_name, ep_name)
-        if meta.get("line_count", 0) > 0 or meta.get("arr_sub_path") or orig_ex:
+        if meta.get("line_count", 0) > 0 or meta.get("arr_sub_path"):
             has_source = True
-        elif meta.get("line_count", 0) == 0 and not meta.get("arr_sub_path") and not orig_ex:
-            has_source = False
+        else:
+            orig_ex = has_orig if has_orig is not None else _has_original_file(ep_dir, meta)
+            if orig_ex:
+                has_source = True
+            elif meta.get("line_count", 0) == 0:
+                has_source = False
 
         media_path = meta.get("arr_media_path") or meta.get("media_path")
         if not media_path:
-            ep_d = _safe_episode_dir(project_name, ep_name)
-            if ep_d.exists():
-                video_exts = {".mkv", ".mp4", ".avi", ".m4v", ".ts", ".mov"}
-                for vf in ep_d.iterdir():
-                    if vf.is_file() and vf.suffix.lower() in video_exts:
-                        media_path = str(vf)
+            try:
+                with os.scandir(ep_dir) as it:
+                    for vf in it:
+                        if vf.is_file():
+                            _, ext = os.path.splitext(vf.name)
+                            if ext.lower() in _VIDEO_EXTS:
+                                media_path = vf.path
+                                meta["arr_media_path"] = media_path
+                                break
+            except OSError:
+                pass
+            if not media_path:
+                if proj_videos is None:
+                    proj_videos = []
+                    try:
+                        with os.scandir(proj_dir) as it:
+                            for vf in it:
+                                if vf.is_file():
+                                    stem, ext = os.path.splitext(vf.name)
+                                    if ext.lower() in _VIDEO_EXTS:
+                                        proj_videos.append((stem.lower(), vf.path))
+                    except OSError:
+                        pass
+                ep_lower = ep_name.lower()
+                for stem_lower, vf_path in proj_videos:
+                    if ep_lower in stem_lower:
+                        media_path = vf_path
                         meta["arr_media_path"] = media_path
                         break
-            if not media_path:
-                proj_dir = _safe_project_dir(project_name)
-                if proj_dir.exists():
-                    video_exts = {".mkv", ".mp4", ".avi", ".m4v", ".ts", ".mov"}
-                    for vf in proj_dir.iterdir():
-                        if vf.is_file() and vf.suffix.lower() in video_exts and ep_name.lower() in vf.stem.lower():
-                            media_path = str(vf)
-                            meta["arr_media_path"] = media_path
-                            break
 
         needs_review = meta.get("needs_review_count", 0)
         auto_repaired = meta.get("auto_repaired_count", 0)
@@ -259,23 +297,47 @@ def _has_original_file(ep_dir: Path, meta: Dict) -> bool:
     return any((ep_dir / f"original.{e}").exists() for e in _ORIGINAL_EXTENSIONS if e != ext)
 
 
-def load_episode_metadata(project_name: str, episode_name: str) -> Optional[Dict]:
-    """Load episode metadata only."""
-    metadata_file = _safe_episode_dir(project_name, episode_name) / "metadata.json"
+def _load_episode_metadata_from_dir(
+    project_name: str,
+    episode_name: str,
+    ep_dir: Path,
+) -> Tuple[Optional[Dict], Optional[bool]]:
+    """Load episode metadata from an already-validated episode directory.
+
+    Returns ``(meta, has_original_file)`` where ``has_original_file`` is a bool
+    if ``_has_original_file`` was evaluated during loading, or ``None`` if it was
+    not needed (missing/corrupt metadata, ``line_count > 0``, or ``has_source_sub``
+    already truthy).
+    """
+    metadata_file = ep_dir / "metadata.json"
     if not metadata_file.exists():
-        return None
+        return None, None
 
     lock = get_episode_lock(project_name, episode_name)
     with lock:
         try:
             with open(metadata_file, 'r', encoding='utf-8') as f:
                 meta = json.load(f)
-                if meta:
-                    if meta.get("line_count", 0) > 0 or _has_original_file(metadata_file.parent, meta):
-                        meta["has_source_sub"] = True
-                return meta
+            if not meta:
+                return meta, None
+            if meta.get("line_count", 0) > 0:
+                meta["has_source_sub"] = True
+                return meta, None
+            if meta.get("has_source_sub"):
+                return meta, None
+            has_orig = _has_original_file(ep_dir, meta)
+            if has_orig:
+                meta["has_source_sub"] = True
+            return meta, has_orig
         except Exception:
-            return None
+            return None, None
+
+
+def load_episode_metadata(project_name: str, episode_name: str) -> Optional[Dict]:
+    """Load episode metadata only."""
+    ep_dir = _safe_episode_dir(project_name, episode_name)
+    meta, _ = _load_episode_metadata_from_dir(project_name, episode_name, ep_dir)
+    return meta
 
 
 
