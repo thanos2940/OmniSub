@@ -223,10 +223,11 @@ class RateLimiter:
     def report_rate_limit(self, retry_after: float = None):
         """Called when a 429 is received."""
         now = time.time()
-        delay = retry_after if retry_after is not None else 60.0
+        delay = max(0.0, retry_after) if retry_after is not None else 60.0
         changed = False
         with self._lock:
-            self._backoff_until = now + delay
+            self._backoff_until = max(self._backoff_until, now + delay)
+            self._last_refill = max(self._last_refill, self._backoff_until)
             # Temporarily halve tokens to slow down proactively
             self._tokens = self._tokens * 0.5
             try:
@@ -495,6 +496,7 @@ class PerModelRateLimiter:
                     limiter._backoff_until = m_state.get("backoff_until", 0.0)
                     limiter._tokens = m_state.get("tokens", float(rpm))
                     limiter._last_refill = m_state.get("last_refill", time.time())
+                    limiter._last_refill = max(limiter._last_refill, limiter._backoff_until)
                     limiter._next_daily_probe = 0.0 if not limiter._daily_exhausted else m_state.get("next_daily_probe", 0.0)
 
                 self._limiters[model] = limiter

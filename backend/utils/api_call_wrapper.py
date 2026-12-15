@@ -121,6 +121,15 @@ def is_daily_quota_error(exception: Exception) -> bool:
     return any(m in msg for m in daily_markers)
 
 
+def _limiter_is_backing_off(rate_limiter: Any) -> bool:
+    """Return True when the limiter actively tracks and enforces a backoff window."""
+    get_stats = getattr(rate_limiter, "get_stats", None)
+    if not callable(get_stats):
+        return False
+    stats = get_stats()
+    return isinstance(stats, dict) and bool(stats.get("is_backing_off"))
+
+
 async def rate_limited_call(
     coro_factory: Callable[[], Awaitable[Any]],
     rate_limiter: Any,
@@ -163,18 +172,17 @@ async def rate_limited_call(
                 reset_time = getattr(rate_limiter, "_daily_reset", None)
                 raise DailyLimitExhausted(getattr(rate_limiter, "_daily_count", 0), getattr(rate_limiter, "daily_limit", 0), reset_time)
 
-            logger.warning(f"Rate limit hit (429). Attempt {attempt + 1}/{max_retries + 1}. Retrying after {retry_after}s.")
-            rate_limiter.report_rate_limit(retry_after)
+            # Exponential backoff, ensuring we wait at least as long as the API suggested
+            delay = max(min(base_delay * (2 ** attempt), max_delay), retry_after)
+            logger.warning(f"Rate limit hit (429). Attempt {attempt + 1}/{max_retries + 1}. Retrying after {delay}s.")
+            rate_limiter.report_rate_limit(delay)
 
             if attempt == max_retries:
                 logger.error("Max retries reached for rate limit.")
                 raise
 
-            # Exponential backoff
-            delay = min(base_delay * (2 ** attempt), max_delay)
-            # Ensure we wait at least as long as the API suggested
-            delay = max(delay, retry_after)
-            await asyncio.sleep(delay)
+            if not _limiter_is_backing_off(rate_limiter):
+                await asyncio.sleep(delay)
 
         except (google.api_core.exceptions.ServiceUnavailable,
                 google.api_core.exceptions.DeadlineExceeded) as e:
@@ -215,15 +223,15 @@ async def rate_limited_call(
                     reset_time = getattr(rate_limiter, "_daily_reset", None)
                     raise DailyLimitExhausted(getattr(rate_limiter, "_daily_count", 0), getattr(rate_limiter, "daily_limit", 0), reset_time)
 
+                delay = max(min(base_delay * (2 ** attempt), max_delay), retry_after)
                 logger.warning(f"Throttling (caught as {e_name}). Attempt {attempt + 1}/{max_retries + 1}. Retrying...")
-                rate_limiter.report_rate_limit(retry_after)
+                rate_limiter.report_rate_limit(delay)
 
                 if attempt == max_retries:
                     raise
 
-                delay = min(base_delay * (2 ** attempt), max_delay)
-                delay = max(delay, retry_after)
-                await asyncio.sleep(delay)
+                if not _limiter_is_backing_off(rate_limiter):
+                    await asyncio.sleep(delay)
                 continue
 
             # The google-genai SDK raises its own ServerError (with .code) instead of the

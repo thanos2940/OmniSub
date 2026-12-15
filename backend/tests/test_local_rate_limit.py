@@ -267,3 +267,113 @@ async def test_acquire_waits_for_backoff_until_without_token_consumption():
     assert duration >= 0.09
     assert limiter._daily_count == start_count + 1
 
+
+@pytest.mark.asyncio
+async def test_report_rate_limit_prevents_full_bucket_burst_after_60s_backoff(monkeypatch):
+    """After a 60s 429 backoff on an empty bucket, acquire/acquire_sync must not refill the full RPM bucket."""
+    import utils.rate_limiter as rl_mod
+
+    now = [1000.0]
+    monkeypatch.setattr(rl_mod.time, "time", lambda: now[0])
+
+    async_sleeps = []
+
+    async def fake_async_sleep(duration):
+        async_sleeps.append(duration)
+        now[0] += duration
+
+    sync_sleeps = []
+
+    def fake_sync_sleep(duration):
+        sync_sleeps.append(duration)
+        now[0] += duration
+
+    monkeypatch.setattr(rl_mod.asyncio, "sleep", fake_async_sleep)
+    monkeypatch.setattr(rl_mod.time, "sleep", fake_sync_sleep)
+
+    limiter = RateLimiter(requests_per_minute=15, daily_limit=1500)
+    for _ in range(15):
+        await limiter.acquire()
+    assert limiter._tokens == pytest.approx(0.0)
+    assert async_sleeps == []
+
+    # Trigger a 60s cooldown and jump to its end
+    limiter.report_rate_limit(retry_after=60.0)
+    assert limiter._backoff_until == pytest.approx(1060.0)
+    assert limiter._last_refill == pytest.approx(1060.0)
+    assert limiter._tokens == pytest.approx(0.0)
+
+    now[0] = 1060.0
+    await limiter.acquire()
+    # Must pace at 15 RPM (4.0s per token) instead of refilling 15 tokens immediately
+    assert async_sleeps == [pytest.approx(4.0)]
+
+    # Verify acquire_sync also does not refill across a 60s backoff
+    limiter.report_rate_limit(retry_after=60.0)
+    now[0] = limiter._backoff_until
+    limiter.acquire_sync()
+    assert sync_sleeps == [pytest.approx(4.0)]
+
+
+def test_report_rate_limit_monotonic_and_clamps_non_positive(monkeypatch):
+    """A shorter 429 hint must not truncate a longer cooldown, and <=0 hints clamp to 0.0."""
+    import utils.rate_limiter as rl_mod
+
+    now = [1000.0]
+    monkeypatch.setattr(rl_mod.time, "time", lambda: now[0])
+
+    limiter = RateLimiter(requests_per_minute=15, daily_limit=1500)
+    limiter.report_rate_limit(retry_after=60.0)
+    assert limiter._backoff_until == pytest.approx(1060.0)
+    assert limiter._last_refill == pytest.approx(1060.0)
+
+    # A shorter 5s report 5s later must not shorten the 60s cooldown
+    now[0] = 1005.0
+    limiter.report_rate_limit(retry_after=5.0)
+    assert limiter._backoff_until == pytest.approx(1060.0)
+    assert limiter._last_refill == pytest.approx(1060.0)
+
+    # Negative and zero hints must never move deadlines backward
+    limiter.report_rate_limit(retry_after=-10.0)
+    limiter.report_rate_limit(retry_after=0.0)
+    assert limiter._backoff_until == pytest.approx(1060.0)
+    assert limiter._last_refill == pytest.approx(1060.0)
+
+    # On a fresh limiter, negative retry_after clamps to 0.0
+    now[0] = 2000.0
+    fresh = RateLimiter(requests_per_minute=15, daily_limit=1500)
+    fresh.report_rate_limit(retry_after=-5.0)
+    assert fresh._backoff_until == pytest.approx(2000.0)
+    assert fresh._last_refill == pytest.approx(2000.0)
+
+
+def test_load_state_aligns_last_refill_with_active_backoff(monkeypatch, tmp_path):
+    """Loading persisted state with an active cooldown aligns _last_refill to _backoff_until."""
+    import json
+    import utils.storage as storage_mod
+
+    state_file = tmp_path / "rate_limiter_state.json"
+    monkeypatch.setattr(PerModelRateLimiter, "STATE_FILE", state_file)
+    monkeypatch.setattr(storage_mod, "load_global_config", lambda: {
+        "rate_limits": {"model-a": {"rpm": 15, "rpd": 1500}}
+    })
+
+    now = time.time()
+    backoff_until = now + 60.0
+    state_file.write_text(json.dumps({
+        "model-a": {
+            "daily_count": 15,
+            "daily_reset": now + 3600,
+            "daily_exhausted": False,
+            "backoff_until": backoff_until,
+            "tokens": 0.0,
+            "last_refill": now - 10.0,
+            "next_daily_probe": 0.0,
+        }
+    }))
+
+    limiter = PerModelRateLimiter().get_limiter("model-a")
+    assert limiter._backoff_until == pytest.approx(backoff_until)
+    assert limiter._last_refill == pytest.approx(backoff_until)
+
+
