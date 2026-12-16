@@ -346,3 +346,316 @@ class TestDiskSyncOptimizations:
         assert plan_default == plan_prelisted
         assert len(plan_prelisted) == 1
         assert plan_prelisted[0]["status"] == "rename"
+
+
+class TestSubtitleIndexEquivalenceAndScaling:
+    """Verify pre-indexed subtitle matching is behaviorally identical to linear scanning
+    and scales linearly with episode count on multi-season projects.
+    """
+
+    @staticmethod
+    def _assert_matches_linear(
+        service: DiskSyncService,
+        ep_name: str,
+        ep_meta: dict,
+        all_files: list,
+        *,
+        target_code: str = "el",
+        source_code: str = "en",
+        extra_files: list | None = None,
+    ):
+        linear_files = list(all_files) + list(extra_files or [])
+        idx = service._build_subtitle_index(all_files, target_code=target_code, source_code=source_code)
+
+        linear_src = service._find_matching_source_sub(
+            ep_name, ep_meta, linear_files,
+            target_code=target_code, source_code=source_code,
+        )
+        indexed_src = service._find_matching_source_sub(
+            ep_name, ep_meta, all_files,
+            target_code=target_code, source_code=source_code,
+            subtitle_index=idx, extra_files=extra_files,
+        )
+        assert indexed_src == linear_src
+
+        linear_tgt = service._find_matching_target_sub(
+            ep_name, ep_meta, linear_files, target_code,
+        )
+        indexed_tgt = service._find_matching_target_sub(
+            ep_name, ep_meta, all_files, target_code,
+            subtitle_index=idx, extra_files=extra_files,
+        )
+        assert indexed_tgt == linear_tgt
+        return indexed_src, indexed_tgt
+
+    def test_ass_over_srt_upgrade_and_arr_fallback_precedence(self, tmp_path):
+        service = DiskSyncService()
+        video = tmp_path / "Show.S01E01.mkv"
+        en_srt = tmp_path / "Show.S01E01.en.srt"
+        en_ass = tmp_path / "Show.S01E01.en.ass"
+        el_srt = tmp_path / "Show.S01E01.el.srt"
+        el_ass = tmp_path / "Show.S01E01.el.ass"
+        for p in (video, en_srt, en_ass, el_srt, el_ass):
+            p.write_text(SAMPLE_EN_SRT, encoding="utf-8")
+
+        # 1. Direct match prefers .ass over .srt; existing .srt in metadata upgrades to .ass
+        src, tgt = self._assert_matches_linear(
+            service,
+            "S01E01",
+            {
+                "arr_media_path": str(video),
+                "arr_sub_path": str(en_srt),
+                "arr_target_path": str(el_srt),
+            },
+            [video, en_srt, en_ass, el_srt, el_ass],
+        )
+        assert src == en_ass
+        assert tgt == el_ass
+
+        # 2. Existing .ass in metadata is kept over .srt candidate
+        src2, tgt2 = self._assert_matches_linear(
+            service,
+            "S01E01",
+            {
+                "arr_media_path": str(video),
+                "arr_sub_path": str(en_ass),
+                "arr_target_path": str(el_ass),
+            },
+            [video, en_srt, el_srt],
+        )
+        assert src2 == en_ass
+        assert tgt2 == el_ass
+
+        # 3. Fallback to arr_sub_path / arr_target_path when no candidate matches
+        other_src = tmp_path / "Legacy.en.srt"
+        other_tgt = tmp_path / "Legacy.el.srt"
+        other_src.write_text(SAMPLE_EN_SRT, encoding="utf-8")
+        other_tgt.write_text(SAMPLE_EL_SRT, encoding="utf-8")
+        src3, tgt3 = self._assert_matches_linear(
+            service,
+            "S01E09",
+            {
+                "arr_media_path": str(tmp_path / "Show.S01E09.mkv"),
+                "arr_sub_path": str(other_src),
+                "arr_target_path": str(other_tgt),
+            },
+            [video, en_srt, el_srt],
+        )
+        assert src3 == other_src
+        assert tgt3 == other_tgt
+
+    def test_bare_subtitles_and_neutral_tags(self, tmp_path):
+        service = DiskSyncService()
+        video = tmp_path / "Show.S01E01.mkv"
+        bare_sub = tmp_path / "Show.S01E01.srt"
+        el_default = tmp_path / "Show.S01E01.el.default.srt"
+        video.write_bytes(b"v")
+        bare_sub.write_text(SAMPLE_EN_SRT, encoding="utf-8")
+        el_default.write_text(SAMPLE_EL_SRT, encoding="utf-8")
+
+        # Bare source subtitle + neutral-tagged target subtitle (.el.default.srt)
+        src, tgt = self._assert_matches_linear(
+            service,
+            "S01E01",
+            {"arr_media_path": str(video)},
+            [video, bare_sub, el_default],
+            target_code="el",
+            source_code="en",
+        )
+        assert src == bare_sub
+        assert tgt == el_default
+
+        # Bare target subtitle when target_code == "en"
+        _, tgt_en = self._assert_matches_linear(
+            service,
+            "S01E01",
+            {"arr_media_path": str(video)},
+            [video, bare_sub],
+            target_code="en",
+            source_code="ja",
+        )
+        assert tgt_en == bare_sub
+
+        # Neutral-tagged source subtitle (.en.hi.srt) and .greek.cc.ass target
+        en_hi = tmp_path / "Show.S01E02.en.hi.srt"
+        gr_cc = tmp_path / "Show.S01E02.greek.cc.ass"
+        vid2 = tmp_path / "Show.S01E02.mkv"
+        for p in (vid2, en_hi, gr_cc):
+            p.write_text(SAMPLE_EN_SRT, encoding="utf-8")
+
+        src2, tgt2 = self._assert_matches_linear(
+            service,
+            "S01E02",
+            {"arr_media_path": str(vid2)},
+            [vid2, en_hi, gr_cc],
+            target_code="el",
+            source_code="en",
+        )
+        assert src2 == en_hi
+        assert tgt2 == gr_cc
+
+    def test_double_episode_and_seasonless_tags(self, tmp_path):
+        service = DiskSyncService()
+        double_en = tmp_path / "Show.S01E01-S01E02.en.srt"
+        double_el = tmp_path / "Show.S01E01-S01E02.el.srt"
+        compact_el = tmp_path / "Anime.S01E03E04.el.srt"
+        for p in (double_en, double_el, compact_el):
+            p.write_text(SAMPLE_EN_SRT, encoding="utf-8")
+
+        files = [double_en, double_el, compact_el]
+
+        # Both S01E01 and S01E02 match the double-episode file
+        src1, tgt1 = self._assert_matches_linear(service, "S01E01", {}, files)
+        assert src1 == double_en
+        assert tgt1 == double_el
+
+        src2, tgt2 = self._assert_matches_linear(service, "S01E02", {}, files)
+        assert src2 == double_en
+        assert tgt2 == double_el
+
+        # Seasonless E04 matches S01E03E04
+        _, tgt4 = self._assert_matches_linear(service, "E04", {}, files)
+        assert tgt4 == compact_el
+
+    def test_untagged_movie_and_priority2_fallback_and_ep_dir_extras(self, tmp_path):
+        service = DiskSyncService()
+        movie_mkv = tmp_path / "The Great Movie (2024).mkv"
+        movie_en = tmp_path / "The Great Movie (2024).en.srt"
+        movie_el = tmp_path / "The Great Movie (2024).el.srt"
+        tagged_pilot = tmp_path / "Show.S01E01.Pilot.el.srt"
+        for p in (movie_mkv, movie_en, movie_el, tagged_pilot):
+            p.write_text(SAMPLE_EN_SRT, encoding="utf-8")
+
+        files = [movie_mkv, movie_en, movie_el, tagged_pilot]
+
+        # Untagged movie matches via by_stem / untagged
+        src_m, tgt_m = self._assert_matches_linear(
+            service,
+            "The Great Movie (2024)",
+            {"arr_media_path": str(movie_mkv)},
+            files,
+        )
+        assert src_m == movie_en
+        assert tgt_m == movie_el
+
+        # Untagged episode name ("Pilot") with no media path falls back to Priority 2 on tagged file
+        _, tgt_pilot = self._assert_matches_linear(
+            service,
+            "Pilot",
+            {},
+            files,
+        )
+        assert tgt_pilot == tagged_pilot
+
+        # ep_dir-local subtitle passed via extra_files
+        ep_dir = tmp_path / "internal_ep"
+        ep_dir.mkdir()
+        local_el = ep_dir / "Show.S01E05.el.ass"
+        local_el.write_text(SAMPLE_EL_SRT, encoding="utf-8")
+        _, tgt_extra = self._assert_matches_linear(
+            service,
+            "S01E05",
+            {},
+            files,
+            extra_files=[local_el],
+        )
+        assert tgt_extra == local_el
+
+    def test_deterministic_tie_breaking_by_original_order(self, tmp_path):
+        service = DiskSyncService()
+        dir_a = tmp_path / "a"
+        dir_b = tmp_path / "b"
+        dir_a.mkdir()
+        dir_b.mkdir()
+        first = dir_a / "Show.S01E01.el.srt"
+        second = dir_b / "Show.S01E01.el.srt"
+        first.write_text(SAMPLE_EL_SRT, encoding="utf-8")
+        second.write_text(SAMPLE_EL_SRT, encoding="utf-8")
+
+        _, tgt_ab = self._assert_matches_linear(service, "S01E01", {}, [first, second])
+        assert tgt_ab == first
+
+        _, tgt_ba = self._assert_matches_linear(service, "S01E01", {}, [second, first])
+        assert tgt_ba == second
+
+    def test_multi_season_scaling_is_linear_not_quadratic(self, tmp_path, monkeypatch):
+        """Assert candidate evaluations and matches_language calls scale O(M) instead of O(M * F)."""
+        import services.disk_sync_service as dss
+
+        project = "MultiSeasonScalingShow"
+        show_root = tmp_path / "media" / project
+        num_seasons = 4
+        eps_per_season = 25
+        total_eps = num_seasons * eps_per_season  # 100 episodes, 300 files
+
+        storage.create_project(project, {
+            "show_name": project,
+            "target_language": "Greek",
+            "path": str(show_root),
+        })
+
+        for season in range(1, num_seasons + 1):
+            s_dir = show_root / f"Season {season:02d}"
+            s_dir.mkdir(parents=True, exist_ok=True)
+            for ep_num in range(1, eps_per_season + 1):
+                ep = f"S{season:02d}E{ep_num:02d}"
+                video = s_dir / f"{project} - {ep}.mkv"
+                # Mix bare source subtitles (even episodes) and tagged .en.srt (odd episodes)
+                en_sub = s_dir / (f"{project} - {ep}.srt" if ep_num % 2 == 0 else f"{project} - {ep}.en.srt")
+                el_sub = s_dir / f"{project} - {ep}.el.srt"
+                video.write_bytes(b"v")
+                en_sub.write_text(SAMPLE_EN_SRT, encoding="utf-8")
+                el_sub.write_text(SAMPLE_EL_SRT, encoding="utf-8")
+                storage.save_episode(
+                    project,
+                    ep,
+                    [{
+                        "id": "1",
+                        "timecode": "00:00:01,000 --> 00:00:02,000",
+                        "original": "Hello world",
+                        "translated": "Γεια σου κόσμε",
+                        "translations": {"el": "Γεια σου κόσμε"},
+                    }],
+                    {
+                        "episode_name": ep,
+                        "line_count": 1,
+                        "arr_media_path": str(video),
+                        "arr_sub_path": str(en_sub),
+                        "arr_target_path": str(el_sub),
+                        "has_source_sub": True,
+                        "arr_has_target": True,
+                        "translated": True,
+                        "translation_status": "completed",
+                    },
+                    update_stats=False,
+                )
+
+        service = DiskSyncService()
+        gathered_total = 0
+        ml_calls = 0
+        orig_gather = service._gather_indexed_candidates
+        orig_ml = dss.matches_language
+
+        def counting_gather(*args, **kwargs):
+            nonlocal gathered_total
+            candidates, seen_orders = orig_gather(*args, **kwargs)
+            gathered_total += len(candidates)
+            return candidates, seen_orders
+
+        def counting_ml(*args, **kwargs):
+            nonlocal ml_calls
+            ml_calls += 1
+            return orig_ml(*args, **kwargs)
+
+        monkeypatch.setattr(service, "_gather_indexed_candidates", counting_gather)
+        monkeypatch.setattr(dss, "matches_language", counting_ml)
+
+        res = service.sync_project_disk(project, import_cues=False, auto_rename_matching_media=False)
+        assert res["success"] is True
+        assert res["scanned_episodes"] == total_eps
+
+        # Quadratic scan would evaluate 2 * M * F = 60,000 candidates and ~30,000 matches_language calls.
+        # Indexed matching evaluates only ~2 candidates per episode (1 source + 1 target) and O(M) matches_language calls.
+        assert gathered_total <= total_eps * 4, f"Expected linear candidate evaluations, got {gathered_total}"
+        assert ml_calls <= total_eps * 2, f"Expected linear matches_language calls, got {ml_calls}"
+

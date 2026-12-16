@@ -29,7 +29,7 @@ from pathlib import Path
 from typing import Dict, List, Optional, Any, Set, Tuple
 
 from utils import storage
-from utils.language_codes import to_code, matches_language, variants_for
+from utils.language_codes import to_code, matches_language, variants_for, NEUTRAL_SUBTITLE_TAGS
 from utils.translation_queue import TranslationQueue, KIND_TRANSLATION, PRIORITY_SYNC
 from utils.event_broadcaster import broadcast_event
 from utils.source_clean import import_and_clean_srt
@@ -109,6 +109,111 @@ def _align_cues_by_start(rows: List[Dict[str, Any]], cues: List[Dict[str, Any]])
 def _clean_path(p: Path) -> Path:
     """Normalize path without slow network RPC calls on UNC shares."""
     return Path(os.path.normpath(str(p)))
+
+
+_EPISODE_TAG_RE = re.compile(r"(?:S(\d{1,3}))?[._ -]?E(\d{1,4})", re.IGNORECASE)
+_TRAILING_LANG_TAG_RE = re.compile(r"[._-][a-z]{2,3}$")
+_EXTRA_STRIP_TAGS: Set[str] = NEUTRAL_SUBTITLE_TAGS | {"sdh", "forced"}
+
+
+def _extract_normalized_stems(stem_lower: str, known_tags: Set[str]) -> Set[str]:
+    """Return ``stem_lower`` and base stems with trailing language/neutral tags stripped."""
+    stems: Set[str] = {stem_lower}
+    cur = stem_lower
+    while cur:
+        stripped = None
+        for sep in (".", "_", "-"):
+            idx = cur.rfind(sep)
+            if idx > 0:
+                tail = cur[idx + 1:]
+                if tail in known_tags:
+                    stripped = cur[:idx]
+                    break
+        if stripped is None:
+            m = _TRAILING_LANG_TAG_RE.search(cur)
+            if m and m.start() > 0:
+                stripped = cur[:m.start()]
+        if not stripped or stripped == cur:
+            break
+        stems.add(stripped)
+        cur = stripped
+    return stems
+
+
+class _SubtitleEntry:
+    """Precomputed metadata for a single subtitle file on disk."""
+
+    __slots__ = (
+        "order_idx",
+        "path",
+        "name",
+        "name_lower",
+        "stem_lower",
+        "suffix_lower",
+        "fmt_prio",
+        "is_target_sub",
+        "has_target_variant",
+        "has_source_variant",
+    )
+
+    def __init__(
+        self,
+        order_idx: int,
+        path: Path,
+        name: str,
+        name_lower: str,
+        stem_lower: str,
+        suffix_lower: str,
+        fmt_prio: int,
+        is_target_sub: bool,
+        has_target_variant: bool,
+        has_source_variant: bool,
+    ) -> None:
+        self.order_idx = order_idx
+        self.path = path
+        self.name = name
+        self.name_lower = name_lower
+        self.stem_lower = stem_lower
+        self.suffix_lower = suffix_lower
+        self.fmt_prio = fmt_prio
+        self.is_target_sub = is_target_sub
+        self.has_target_variant = has_target_variant
+        self.has_source_variant = has_source_variant
+
+
+class _SubtitleBucket:
+    """Indexed subtitle entries for either target or source matching."""
+
+    __slots__ = ("all_entries", "by_stem", "by_tag", "untagged")
+
+    def __init__(self) -> None:
+        self.all_entries: List[_SubtitleEntry] = []
+        self.by_stem: Dict[str, List[_SubtitleEntry]] = {}
+        self.by_tag: Dict[str, List[_SubtitleEntry]] = {}
+        self.untagged: List[_SubtitleEntry] = []
+
+    def add(self, entry: _SubtitleEntry, stems: Set[str], tags: Set[str]) -> None:
+        self.all_entries.append(entry)
+        for s in stems:
+            self.by_stem.setdefault(s, []).append(entry)
+        if tags:
+            for t in tags:
+                self.by_tag.setdefault(t, []).append(entry)
+        else:
+            self.untagged.append(entry)
+
+
+class _SubtitleIndex:
+    """Per-sync pre-indexed subtitle lookup table partitioned into target and source buckets."""
+
+    __slots__ = ("target_code", "source_code", "total_entries", "target", "source")
+
+    def __init__(self, target_code: str, source_code: str, total_entries: int) -> None:
+        self.target_code = target_code
+        self.source_code = source_code
+        self.total_entries = total_entries
+        self.target = _SubtitleBucket()
+        self.source = _SubtitleBucket()
 
 
 class DiskSyncService:
@@ -236,7 +341,7 @@ class DiskSyncService:
 
     def _extract_episode_tag(self, text: str) -> Optional[str]:
         """Extract standard SxxExx or Exx from filename or string."""
-        m = re.search(r"(?:S(\d{1,3}))?[._ -]?E(\d{1,4})", text, re.IGNORECASE)
+        m = _EPISODE_TAG_RE.search(text)
         if m:
             s_val = m.group(1)
             e_val = int(m.group(2))
@@ -254,6 +359,140 @@ class DiskSyncService:
             return 1
         return 2
 
+    def _make_subtitle_entry(
+        self,
+        order_idx: int,
+        path: Path,
+        target_variants: Set[str],
+        source_variants: Set[str],
+    ) -> Optional[_SubtitleEntry]:
+        """Build a precomputed ``_SubtitleEntry`` for ``path`` if it has a subtitle suffix."""
+        suffix_lower = path.suffix.lower()
+        if suffix_lower not in SUB_EXTS:
+            return None
+
+        name = path.name
+        name_lower = name.lower()
+        stem_lower = path.stem.lower()
+        fmt_prio = self._format_priority(suffix_lower)
+
+        is_target_sub = any(
+            f".{v}." in name_lower
+            or f"_{v}." in name_lower
+            or f"-{v}." in name_lower
+            or name_lower.endswith(f".{v}{suffix_lower}")
+            for v in target_variants
+        )
+        has_target_variant = is_target_sub or any(
+            stem_lower.endswith(f".{v}") or stem_lower.endswith(f"_{v}")
+            for v in target_variants
+        )
+        has_source_variant = any(
+            f".{v}." in name_lower
+            or f"_{v}." in name_lower
+            or f"-{v}." in name_lower
+            or name_lower.endswith(f".{v}{suffix_lower}")
+            or stem_lower.endswith(f".{v}")
+            or stem_lower.endswith(f"_{v}")
+            for v in source_variants
+        )
+        return _SubtitleEntry(
+            order_idx=order_idx,
+            path=path,
+            name=name,
+            name_lower=name_lower,
+            stem_lower=stem_lower,
+            suffix_lower=suffix_lower,
+            fmt_prio=fmt_prio,
+            is_target_sub=is_target_sub,
+            has_target_variant=has_target_variant,
+            has_source_variant=has_source_variant,
+        )
+
+    def _build_subtitle_index(
+        self,
+        all_disk_files: List[Path],
+        target_code: str,
+        source_code: str = "en",
+    ) -> _SubtitleIndex:
+        """Index subtitle files once per project sync for near-linear per-episode matching."""
+        target_variants = variants_for(target_code)
+        source_variants = variants_for(source_code)
+        known_tags = target_variants | source_variants | _EXTRA_STRIP_TAGS
+
+        index = _SubtitleIndex(
+            target_code=target_code,
+            source_code=source_code,
+            total_entries=len(all_disk_files),
+        )
+
+        for order_idx, f in enumerate(all_disk_files):
+            entry = self._make_subtitle_entry(order_idx, f, target_variants, source_variants)
+            if entry is None:
+                continue
+
+            in_target = entry.has_target_variant or target_code == "en"
+            in_source = not entry.is_target_sub
+            if not in_target and not in_source:
+                continue
+
+            stems = _extract_normalized_stems(entry.stem_lower, known_tags)
+            tags: Set[str] = set()
+            for m in _EPISODE_TAG_RE.finditer(entry.name_lower):
+                s_val = m.group(1)
+                e_val = int(m.group(2))
+                tags.add(f"e{e_val:02d}")
+                if s_val:
+                    tags.add(f"s{int(s_val):02d}e{e_val:02d}")
+
+            if in_target:
+                index.target.add(entry, stems, tags)
+            if in_source:
+                index.source.add(entry, stems, tags)
+
+        return index
+
+    def _gather_indexed_candidates(
+        self,
+        bucket: _SubtitleBucket,
+        media_stem: Optional[str],
+        ep_tag: Optional[str],
+        ep_name_lower: str,
+        extra_entries: Optional[List[_SubtitleEntry]] = None,
+    ) -> Tuple[List[_SubtitleEntry], Set[int]]:
+        """Collect deduplicated candidate entries from ``bucket`` and ``extra_entries``."""
+        seen_orders: Set[int] = set()
+        gathered: List[_SubtitleEntry] = []
+
+        def _add_all(entries: List[_SubtitleEntry]) -> None:
+            for e in entries:
+                if e.order_idx not in seen_orders:
+                    seen_orders.add(e.order_idx)
+                    gathered.append(e)
+
+        if media_stem:
+            if media_stem in bucket.by_stem:
+                _add_all(bucket.by_stem[media_stem])
+            if not ep_tag:
+                media_tag = self._extract_episode_tag(media_stem)
+                if media_tag:
+                    media_tag_lower = media_tag.lower()
+                    if media_tag_lower in bucket.by_tag:
+                        _add_all(bucket.by_tag[media_tag_lower])
+        if ep_name_lower in bucket.by_stem:
+            _add_all(bucket.by_stem[ep_name_lower])
+        if ep_tag:
+            ep_tag_lower = ep_tag.lower()
+            if ep_tag_lower in bucket.by_tag:
+                _add_all(bucket.by_tag[ep_tag_lower])
+        if bucket.untagged:
+            _add_all(bucket.untagged)
+        if extra_entries:
+            _add_all(extra_entries)
+
+        gathered.sort(key=lambda e: e.order_idx)
+        return gathered, seen_orders
+
     def _find_matching_target_sub(
         self,
         ep_name: str,
@@ -262,12 +501,16 @@ class DiskSyncService:
         target_code: str,
         size_cache: Optional[Dict[str, int]] = None,
         scandir_entries: Optional[Dict[str, Any]] = None,
+        subtitle_index: Optional[_SubtitleIndex] = None,
+        extra_files: Optional[List[Path]] = None,
     ) -> Optional[Path]:
         """Find a target language subtitle file matching this episode."""
         target_variants = variants_for(target_code)
 
         # Normalize episode name tag (e.g. S01E02)
         ep_tag = self._extract_episode_tag(ep_name)
+        ep_tag_lower = ep_tag.lower() if ep_tag else None
+        ep_name_lower = ep_name.lower()
 
         # Candidate stem to match against
         media_path = ep_meta.get("arr_media_path")
@@ -275,55 +518,103 @@ class DiskSyncService:
         if media_stem:
             media_stem = re.sub(r'\.[a-z]{2,3}$', '', media_stem, flags=re.IGNORECASE).lower()
 
-        matched_files: List[Tuple[int, Path]] = []  # (score, path)
+        matched_files: List[Tuple[int, int, Path]] = []  # (score, order_idx, path)
 
-        for f in candidate_files:
-            if f.suffix.lower() not in SUB_EXTS:
-                continue
+        if subtitle_index is not None and subtitle_index.target_code == target_code:
+            source_variants = variants_for(subtitle_index.source_code)
+            extra_entries: Optional[List[_SubtitleEntry]] = None
+            if extra_files:
+                extra_entries = []
+                base_idx = subtitle_index.total_entries
+                for offset, ef in enumerate(extra_files):
+                    entry = self._make_subtitle_entry(base_idx + offset, ef, target_variants, source_variants)
+                    if entry is not None:
+                        extra_entries.append(entry)
 
-            f_name_lower = f.name.lower()
-            f_stem = f.stem.lower()
-
-            # Check if file has target language variant tag
-            is_media_lang = bool(media_stem and matches_language(f.name, media_stem, target_code))
-            has_lang = is_media_lang or any(
-                f".{v}." in f_name_lower
-                or f"_{v}." in f_name_lower
-                or f"-{v}." in f_name_lower
-                or f_name_lower.endswith(f".{v}{f.suffix.lower()}")
-                or f_stem.endswith(f".{v}")
-                or f_stem.endswith(f"_{v}")
-                for v in target_variants
+            candidates, seen_orders = self._gather_indexed_candidates(
+                subtitle_index.target,
+                media_stem=media_stem,
+                ep_tag=ep_tag,
+                ep_name_lower=ep_name_lower,
+                extra_entries=extra_entries,
             )
 
-            if not has_lang:
-                continue
+            def _score_target_entries(entries: List[_SubtitleEntry]) -> None:
+                for entry in entries:
+                    has_lang = entry.has_target_variant or bool(
+                        media_stem and matches_language(entry.name, media_stem, target_code)
+                    )
+                    if not has_lang:
+                        continue
 
-            fmt_prio = self._format_priority(f.suffix)
+                    score: Optional[int] = None
+                    if media_stem and media_stem in entry.stem_lower:
+                        score = 0 + entry.fmt_prio
+                    elif ep_tag_lower and ep_tag_lower in entry.name_lower:
+                        score = 10 + entry.fmt_prio
+                    elif ep_name_lower in entry.name_lower:
+                        score = 20 + entry.fmt_prio
 
-            # Match filename before calling stat()
-            score: Optional[int] = None
-            # Priority 0: Exact match with media stem
-            if media_stem and media_stem in f_stem:
-                score = 0 + fmt_prio
-            # Priority 1: Exact match with episode tag (SxxExx)
-            elif ep_tag and ep_tag.lower() in f_name_lower:
-                score = 10 + fmt_prio
-            # Priority 2: Episode name in filename
-            elif ep_name.lower() in f_name_lower:
-                score = 20 + fmt_prio
+                    if score is None:
+                        continue
 
-            if score is None:
-                continue
+                    if not self._is_nonempty_file(entry.path, size_cache, scandir_entries):
+                        continue
 
-            if not self._is_nonempty_file(f, size_cache, scandir_entries):
-                continue
+                    matched_files.append((score, entry.order_idx, entry.path))
 
-            matched_files.append((score, f))
+            _score_target_entries(candidates)
+            if ep_tag is None and not matched_files:
+                remaining = [e for e in subtitle_index.target.all_entries if e.order_idx not in seen_orders]
+                _score_target_entries(remaining)
+        else:
+            for order_idx, f in enumerate(candidate_files):
+                if f.suffix.lower() not in SUB_EXTS:
+                    continue
+
+                f_name_lower = f.name.lower()
+                f_stem = f.stem.lower()
+
+                # Check if file has target language variant tag
+                is_media_lang = bool(media_stem and matches_language(f.name, media_stem, target_code))
+                has_lang = is_media_lang or any(
+                    f".{v}." in f_name_lower
+                    or f"_{v}." in f_name_lower
+                    or f"-{v}." in f_name_lower
+                    or f_name_lower.endswith(f".{v}{f.suffix.lower()}")
+                    or f_stem.endswith(f".{v}")
+                    or f_stem.endswith(f"_{v}")
+                    for v in target_variants
+                )
+
+                if not has_lang:
+                    continue
+
+                fmt_prio = self._format_priority(f.suffix)
+
+                # Match filename before calling stat()
+                score: Optional[int] = None
+                # Priority 0: Exact match with media stem
+                if media_stem and media_stem in f_stem:
+                    score = 0 + fmt_prio
+                # Priority 1: Exact match with episode tag (SxxExx)
+                elif ep_tag_lower and ep_tag_lower in f_name_lower:
+                    score = 10 + fmt_prio
+                # Priority 2: Episode name in filename
+                elif ep_name_lower in f_name_lower:
+                    score = 20 + fmt_prio
+
+                if score is None:
+                    continue
+
+                if not self._is_nonempty_file(f, size_cache, scandir_entries):
+                    continue
+
+                matched_files.append((score, order_idx, f))
 
         if matched_files:
-            matched_files.sort(key=lambda x: x[0])
-            best_candidate = _clean_path(matched_files[0][1])
+            matched_files.sort(key=lambda x: (x[0], x[1]))
+            best_candidate = _clean_path(matched_files[0][2])
 
             # If existing arr_target_path exists on disk, check if candidate has better format
             existing_tgt = ep_meta.get("arr_target_path")
@@ -371,80 +662,144 @@ class DiskSyncService:
         source_code: str = "en",
         size_cache: Optional[Dict[str, int]] = None,
         scandir_entries: Optional[Dict[str, Any]] = None,
+        subtitle_index: Optional[_SubtitleIndex] = None,
+        extra_files: Optional[List[Path]] = None,
     ) -> Optional[Path]:
         """Find a source language subtitle file matching this episode."""
         source_variants = variants_for(source_code)
         target_variants = variants_for(target_code)
 
         ep_tag = self._extract_episode_tag(ep_name)
+        ep_tag_lower = ep_tag.lower() if ep_tag else None
+        ep_name_lower = ep_name.lower()
         media_path = ep_meta.get("arr_media_path")
         media_stem = Path(media_path).stem if media_path else None
         if media_stem:
             media_stem = re.sub(r'\.[a-z]{2,3}$', '', media_stem, flags=re.IGNORECASE).lower()
 
-        matched_files: List[Tuple[int, Path]] = []
+        matched_files: List[Tuple[int, int, Path]] = []
 
-        for f in candidate_files:
-            if f.suffix.lower() not in SUB_EXTS:
-                continue
+        if (
+            subtitle_index is not None
+            and subtitle_index.target_code == target_code
+            and subtitle_index.source_code == source_code
+        ):
+            extra_entries: Optional[List[_SubtitleEntry]] = None
+            if extra_files:
+                extra_entries = []
+                base_idx = subtitle_index.total_entries
+                for offset, ef in enumerate(extra_files):
+                    entry = self._make_subtitle_entry(base_idx + offset, ef, target_variants, source_variants)
+                    if entry is not None and not entry.is_target_sub:
+                        extra_entries.append(entry)
 
-            f_name_lower = f.name.lower()
-            f_stem = f.stem.lower()
-
-            # Reject target subtitles
-            is_target_sub = any(
-                f".{v}." in f_name_lower
-                or f"_{v}." in f_name_lower
-                or f"-{v}." in f_name_lower
-                or f_name_lower.endswith(f".{v}{f.suffix.lower()}")
-                for v in target_variants
-            )
-            if is_target_sub:
-                continue
-
-            is_media_lang = bool(media_stem and matches_language(f.name, media_stem, source_code))
-            has_lang = is_media_lang or any(
-                f".{v}." in f_name_lower
-                or f"_{v}." in f_name_lower
-                or f"-{v}." in f_name_lower
-                or f_name_lower.endswith(f".{v}{f.suffix.lower()}")
-                or f_stem.endswith(f".{v}")
-                or f_stem.endswith(f"_{v}")
-                for v in source_variants
+            candidates, seen_orders = self._gather_indexed_candidates(
+                subtitle_index.source,
+                media_stem=media_stem,
+                ep_tag=ep_tag,
+                ep_name_lower=ep_name_lower,
+                extra_entries=extra_entries,
             )
 
-            # Bare subtitle without language tag matching media stem or episode tag
-            if not has_lang:
-                if media_stem and f_stem == media_stem:
-                    has_lang = True
-                elif ep_tag and (ep_tag.lower() == f_stem or ep_tag.lower() in f_name_lower):
-                    has_lang = True
+            def _score_source_entries(entries: List[_SubtitleEntry]) -> None:
+                for entry in entries:
+                    if entry.is_target_sub:
+                        continue
 
-            if not has_lang:
-                continue
+                    has_lang = entry.has_source_variant or bool(
+                        media_stem and matches_language(entry.name, media_stem, source_code)
+                    )
+                    if not has_lang:
+                        if media_stem and entry.stem_lower == media_stem:
+                            has_lang = True
+                        elif ep_tag_lower and (ep_tag_lower == entry.stem_lower or ep_tag_lower in entry.name_lower):
+                            has_lang = True
 
-            fmt_prio = self._format_priority(f.suffix)
+                    if not has_lang:
+                        continue
 
-            # Match filename before calling stat()
-            score: Optional[int] = None
-            if media_stem and media_stem in f_stem:
-                score = 0 + fmt_prio
-            elif ep_tag and ep_tag.lower() in f_name_lower:
-                score = 10 + fmt_prio
-            elif ep_name.lower() in f_name_lower:
-                score = 20 + fmt_prio
+                    score: Optional[int] = None
+                    if media_stem and media_stem in entry.stem_lower:
+                        score = 0 + entry.fmt_prio
+                    elif ep_tag_lower and ep_tag_lower in entry.name_lower:
+                        score = 10 + entry.fmt_prio
+                    elif ep_name_lower in entry.name_lower:
+                        score = 20 + entry.fmt_prio
 
-            if score is None:
-                continue
+                    if score is None:
+                        continue
 
-            if not self._is_nonempty_file(f, size_cache, scandir_entries):
-                continue
+                    if not self._is_nonempty_file(entry.path, size_cache, scandir_entries):
+                        continue
 
-            matched_files.append((score, f))
+                    matched_files.append((score, entry.order_idx, entry.path))
+
+            _score_source_entries(candidates)
+            if ep_tag is None and not matched_files:
+                remaining = [e for e in subtitle_index.source.all_entries if e.order_idx not in seen_orders]
+                _score_source_entries(remaining)
+        else:
+            for order_idx, f in enumerate(candidate_files):
+                if f.suffix.lower() not in SUB_EXTS:
+                    continue
+
+                f_name_lower = f.name.lower()
+                f_stem = f.stem.lower()
+
+                # Reject target subtitles
+                is_target_sub = any(
+                    f".{v}." in f_name_lower
+                    or f"_{v}." in f_name_lower
+                    or f"-{v}." in f_name_lower
+                    or f_name_lower.endswith(f".{v}{f.suffix.lower()}")
+                    for v in target_variants
+                )
+                if is_target_sub:
+                    continue
+
+                is_media_lang = bool(media_stem and matches_language(f.name, media_stem, source_code))
+                has_lang = is_media_lang or any(
+                    f".{v}." in f_name_lower
+                    or f"_{v}." in f_name_lower
+                    or f"-{v}." in f_name_lower
+                    or f_name_lower.endswith(f".{v}{f.suffix.lower()}")
+                    or f_stem.endswith(f".{v}")
+                    or f_stem.endswith(f"_{v}")
+                    for v in source_variants
+                )
+
+                # Bare subtitle without language tag matching media stem or episode tag
+                if not has_lang:
+                    if media_stem and f_stem == media_stem:
+                        has_lang = True
+                    elif ep_tag_lower and (ep_tag_lower == f_stem or ep_tag_lower in f_name_lower):
+                        has_lang = True
+
+                if not has_lang:
+                    continue
+
+                fmt_prio = self._format_priority(f.suffix)
+
+                # Match filename before calling stat()
+                score: Optional[int] = None
+                if media_stem and media_stem in f_stem:
+                    score = 0 + fmt_prio
+                elif ep_tag_lower and ep_tag_lower in f_name_lower:
+                    score = 10 + fmt_prio
+                elif ep_name_lower in f_name_lower:
+                    score = 20 + fmt_prio
+
+                if score is None:
+                    continue
+
+                if not self._is_nonempty_file(f, size_cache, scandir_entries):
+                    continue
+
+                matched_files.append((score, order_idx, f))
 
         if matched_files:
-            matched_files.sort(key=lambda x: x[0])
-            best_candidate = _clean_path(matched_files[0][1])
+            matched_files.sort(key=lambda x: (x[0], x[1]))
+            best_candidate = _clean_path(matched_files[0][2])
 
             existing_src = ep_meta.get("arr_sub_path")
             if existing_src:
@@ -690,6 +1045,11 @@ class DiskSyncService:
                     file_size_cache[new_k] = size_val
                     file_size_cache[new_ck] = size_val
 
+        # Pre-index all subtitle files once for O(F + M) per-episode matching
+        subtitle_index = self._build_subtitle_index(
+            all_disk_files, target_code=target_code, source_code=source_code
+        )
+
         translations_found = 0
         translations_removed = 0
         queue_completed = 0
@@ -756,22 +1116,24 @@ class DiskSyncService:
                         ep_meta["arr_media_path"] = str(resolved_media)
                         meta_changed = True
 
-            ep_local_files = all_disk_files
+            ep_extra_subs: Optional[List[Path]] = None
             if ep_dir.exists():
-                ep_local_files = list(all_disk_files)
-                for f in ep_dir.iterdir():
-                    if f.is_file() and str(f).lower() not in seen_paths:
-                        ep_local_files.append(f)
+                ep_extra_subs = [
+                    f for f in ep_dir.iterdir()
+                    if f.suffix.lower() in SUB_EXTS and str(f).lower() not in seen_paths and f.is_file()
+                ]
 
             # Discover Subtitles on Disk
             source_sub = self._find_matching_source_sub(
-                ep_name, ep_meta, ep_local_files,
+                ep_name, ep_meta, all_disk_files,
                 target_code=target_code, source_code=source_code,
                 size_cache=file_size_cache, scandir_entries=scandir_entries,
+                subtitle_index=subtitle_index, extra_files=ep_extra_subs,
             )
             target_sub = self._find_matching_target_sub(
-                ep_name, ep_meta, ep_local_files, target_code,
+                ep_name, ep_meta, all_disk_files, target_code,
                 size_cache=file_size_cache, scandir_entries=scandir_entries,
+                subtitle_index=subtitle_index, extra_files=ep_extra_subs,
             )
 
             # Only a folder we can actually see and list without OSError can prove a
