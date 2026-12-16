@@ -434,7 +434,7 @@ def repair_reply(order: List[int], updates: Dict[int, str], sources: Dict[int, s
     answered = [n for n in order if (updates.get(n) or "").strip()]
     if len(answered) < 3:
         return updates, None
-    last = max(pos[n] for n in updates if n in pos)
+    last = max(pos[n] for n in answered)
     gap = len(order) - 1 - last
     if gap == 0 and extra:
         gap = -min(extra, 10)
@@ -450,10 +450,11 @@ def repair_reply(order: List[int], updates: Dict[int, str], sources: Dict[int, s
     res = realign(order, answers, src, gap, model, use_caps=use_caps)
     if not res["slipped"] or res["evidence"] < DROP_EVIDENCE:
         return updates, None
-    out = {n: u for n, u in updates.items() if n not in res["slipped"] and n not in res["unsure"]}
+    out = {n: u for n, u in updates.items() if (u or "").strip() and n not in res["slipped"] and n not in res["unsure"]}
     first = min(res["slipped"], key=lambda n: pos[n])
-    summary = {"from": first, "gap": gap, "moved": 0, "dropped": len(res["slipped"]) + len(res["unsure"]),
-               "evidence": res["evidence"]}
+    dropped_ids = sorted(set(res["slipped"]) | set(res["unsure"]))
+    summary = {"from": first, "gap": gap, "moved": 0, "dropped": len(dropped_ids),
+               "dropped_ids": dropped_ids, "evidence": res["evidence"]}
     if res["evidence"] < REALIGN_EVIDENCE:  # probably slipped, too little to go on: ask for those lines again
         return out, summary
     moved: Dict[int, str] = {}
@@ -467,7 +468,8 @@ def repair_reply(order: List[int], updates: Dict[int, str], sources: Dict[int, s
         moved.pop(real, None)
         out.pop(real, None)
     out.update(moved)
-    return out, dict(summary, moved=len(moved), dropped=len(res["unsure"]) + len(clash))
+    dropped_ids = sorted((set(res["unsure"]) | clash) - set(out))
+    return out, dict(summary, moved=len(moved), dropped=len(dropped_ids), dropped_ids=dropped_ids)
 
 
 def retrain_from_library(projects_dir: Path, target_code: str = "el", limit: int = 900) -> Model:

@@ -240,6 +240,14 @@ class EpisodeMixin:
                                          result["extra"], code)
             if slip:
                 self._log_slip(lane, slip)
+                dropped = set(slip.get("dropped_ids") or ()) | {
+                    n for n, v in result["answers"].items() if (v or "").strip() and n not in answers
+                }
+                if dropped:
+                    work.write_text(
+                        aw.write_answers(work.read_text(encoding="utf-8"), {n: "" for n in dropped}, clear=True),
+                        encoding="utf-8",
+                    )
             if answers:
                 work.write_text(aw.write_answers(work.read_text(encoding="utf-8"), answers), encoding="utf-8")
             self._keep_extras(folder, result, ctx)

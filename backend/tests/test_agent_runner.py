@@ -1125,3 +1125,139 @@ class TestWaitingForExtractions:
         assert runner.running() or runner.status == "done"
         _join(runner, 60)
         assert any("Started for a test." in (e.get("text") or e.get("message") or "") for e in runner.info()["log"])
+
+
+class TestSlipFixRounds:
+    """Slip recovery with trailing blank markers and dropped-slot clearing during fix rounds."""
+
+    def test_trailing_blank_marker_still_triggers_slip_recovery(self, tmp_path, monkeypatch):
+        from tests.test_line_alignment import LINES as ALIGN_LINES
+
+        prompts = []
+
+        def fake_call(engine, exe, model, prompt, *a, **k):
+            prompts.append(prompt)
+            if len(prompts) == 1:
+                # Skip line 6, shift lines 6..23 -> 7..24, and echo a blank trailing "24|" marker
+                out = [f"{n}| Ελ: {ALIGN_LINES[n - 1]}" for n in range(1, 6)]
+                out += [f"{n}| Ελ: {ALIGN_LINES[n]}" for n in range(6, len(ALIGN_LINES))]
+                out.append(f"{len(ALIGN_LINES)}|")
+                return agent_cli.Reply(text="\n".join(out), seconds=0.01)
+            return agent_cli.Reply(text=_api_answers(prompt), seconds=0.01)
+
+        monkeypatch.setattr(agent_cli, "call_model", fake_call)
+        _show(lines=ALIGN_LINES)
+        runner = _run(tmp_path)
+        assert all(t == f"Ελ: {s}" for s, t in _greek())
+        assert "lost its place at line 6" in _log(runner)
+        assert len(prompts) == 2 and "## Lines to fix" in prompts[1]
+        assert "6| " in prompts[1] and "not translated yet" in prompts[1]
+
+    def test_fix_round_dropped_slots_are_cleared_and_reasked(self, tmp_path, monkeypatch):
+        from tests.test_line_alignment import LINES as ALIGN_LINES
+        from utils import line_alignment as la
+
+        prompts = []
+        work_after_drop = {}
+
+        def fake_call(engine, exe, model, prompt, *a, **k):
+            prompts.append(prompt)
+            if len(prompts) == 1:
+                # Round 0: all 24 slots answered, but lines 9..18 carry shifted text (so misplaced_lines flags them)
+                out = []
+                for idx, src in enumerate(ALIGN_LINES, 1):
+                    shifted = ALIGN_LINES[idx] if 9 <= idx <= 18 else src
+                    out.append(f"{idx}| Ελ: {shifted}")
+                return agent_cli.Reply(text="\n".join(out), seconds=0.01)
+            if len(prompts) == 2:
+                # Fix round 1: 9..14 fixed, 15..17 slipped (gap=1, line 18 omitted)
+                out = [f"{n}| Ελ: {ALIGN_LINES[n - 1]}" for n in range(9, 15)]
+                out += [f"{n}| Ελ: {ALIGN_LINES[n]}" for n in range(15, 18)]
+                return agent_cli.Reply(text="\n".join(out), seconds=0.01)
+            # Capture work file before fix round 2 answers
+            for wf in (tmp_path / "agent_tasks").rglob(aw.WORK_FILE):
+                work_after_drop["parsed"] = aw.parse_work_file(wf.read_text(encoding="utf-8"))[0]
+            return agent_cli.Reply(text=_api_answers(prompt), seconds=0.01)
+
+        real_realign = la.realign
+
+        def intermediate_realign(*a, **k):
+            res = real_realign(*a, **k)
+            if len(prompts) == 2:
+                return {"slipped": {15: 16, 16: 17, 17: 18}, "unsure": [], "evidence": 12.0}
+            return res
+
+        monkeypatch.setattr(agent_cli, "call_model", fake_call)
+        monkeypatch.setattr(la, "realign", intermediate_realign)
+        _show(lines=ALIGN_LINES)
+        runner = _run(tmp_path, fix_rounds=2)
+
+        assert len(prompts) == 3
+        # Dropped lines 15, 16, 17 were cleared to empty on disk after fix round 1
+        for n in (15, 16, 17):
+            assert work_after_drop["parsed"][n] == ""
+            assert f"{n}| " in prompts[2]
+        assert "not translated yet" in prompts[2]
+        cues = storage.load_episode_data("Runner Show", "S01E01")
+        for n in range(9, 18):
+            assert cues[n - 1]["translations"]["el"] == f"Ελ: {ALIGN_LINES[n - 1]}"
+        assert "3 answer(s) are asked again" in _log(runner)
+
+    def test_exhausted_fix_rounds_leave_dropped_slots_blank_on_disk(self, tmp_path, monkeypatch):
+        from tests.test_line_alignment import LINES as ALIGN_LINES
+        from utils import line_alignment as la
+
+        prompts = []
+
+        def fake_call(engine, exe, model, prompt, *a, **k):
+            prompts.append(prompt)
+            if len(prompts) == 1:
+                out = []
+                for idx, src in enumerate(ALIGN_LINES, 1):
+                    shifted = ALIGN_LINES[idx] if 9 <= idx <= 18 else src
+                    out.append(f"{idx}| Ελ: {shifted}")
+                return agent_cli.Reply(text="\n".join(out), seconds=0.01)
+            # Fix round 1 (the only fix round): reply for 9..17 (gap=1) with intermediate evidence drop on 15..17
+            out = [f"{n}| Ελ: {ALIGN_LINES[n - 1]}" for n in range(9, 15)]
+            out += [f"{n}| Ελ: {ALIGN_LINES[n]}" for n in range(15, 18)]
+            return agent_cli.Reply(text="\n".join(out), seconds=0.01)
+
+        monkeypatch.setattr(agent_cli, "call_model", fake_call)
+        monkeypatch.setattr(
+            la,
+            "realign",
+            lambda *a, **k: {"slipped": {15: 16, 16: 17, 17: 18}, "unsure": [], "evidence": 12.0},
+        )
+        _show(lines=ALIGN_LINES)
+        _run(tmp_path, fix_rounds=1)
+
+        assert len(prompts) == 2
+        cues = storage.load_episode_data("Runner Show", "S01E01")
+        # Dropped lines 15, 16, 17 stay blank (untranslated) instead of shipping stale shifted text
+        for idx in (15, 16, 17):
+            assert not (cues[idx - 1].get("translations") or {}).get("el")
+        # Lines 9..14 were properly fixed
+        for idx in range(9, 15):
+            assert cues[idx - 1]["translations"]["el"] == f"Ελ: {ALIGN_LINES[idx - 1]}"
+
+    def test_unchanged_non_slipped_answer_is_still_accepted(self, tmp_path, monkeypatch):
+        prompts = []
+
+        def fake_call(engine, exe, model, prompt, *a, **k):
+            prompts.append(prompt)
+            return agent_cli.Reply(text=_api_answers(prompt), seconds=0.01)
+
+        # Simulate a false-positive misplaced flag on line 5; model returns the exact same non-slipped text
+        monkeypatch.setattr(
+            aw,
+            "misplaced_lines",
+            lambda chunk, cur, code: [{"id": 5, "belongs_to": 6, "evidence": 35.0}],
+        )
+        monkeypatch.setattr(agent_cli, "call_model", fake_call)
+        _show()
+        _run(tmp_path, fix_rounds=3)
+
+        # Round 0 + 1 fix round only: unchanged non-slipped answer on line 5 is accepted via flagged_before == cur
+        assert len(prompts) == 2
+        assert all(t == f"Ελ: {s}" for s, t in _greek())
+
