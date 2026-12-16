@@ -340,3 +340,35 @@ def test_find_by_file_returns_matching_item_or_none(store):
     assert store.find_by_file("sonarr", 999) is None
     assert store.find_by_file("sonarr", None) is None
 
+
+def test_list_lookup_keys_projects_lightweight_columns_and_orders_newest_first(store, clock):
+    older_no_file, _ = detect(
+        store, source="radarr", kind="movie", file_id=None, item_id=50, arr_parent_id=None,
+        media_path="/movies/Old.mkv", detected_at=T0,
+    )
+    store.transition(older_no_file["id"], "done", outputs=["/movies/Old.el.srt"])
+
+    clock.advance(minutes=5)
+    newer_no_file, _ = detect(
+        store, source="radarr", kind="movie", file_id=None, item_id=50, arr_parent_id=None,
+        media_path="/movies/New.mkv", detected_at=clock(),
+    )
+
+    clock.advance(minutes=5)
+    ep, _ = detect(store, source="sonarr", file_id=201, item_id=101, detected_at=clock())
+    store.transition(ep["id"], "no_source", reason="no_subtitles")
+
+    rows = store.list_lookup_keys()
+    assert [r["id"] for r in rows] == [ep["id"], newer_no_file["id"], older_no_file["id"]]
+    for row in rows:
+        assert set(row.keys()) == {"id", "source", "arr_item_id", "arr_file_id", "state"}
+    assert rows[0] == {
+        "id": ep["id"],
+        "source": "sonarr",
+        "arr_item_id": 101,
+        "arr_file_id": 201,
+        "state": "no_source",
+    }
+    assert rows[1]["arr_file_id"] is None and rows[1]["state"] == "waiting"
+    assert rows[2]["arr_file_id"] is None and rows[2]["state"] == "superseded"
+

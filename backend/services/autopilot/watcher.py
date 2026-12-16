@@ -37,6 +37,7 @@ BACKOFF_SECONDS = (60, 120, 300, 600)
 # given up on after this many polls instead of blocking the cursor forever.
 MAX_RECORD_ATTEMPTS = 5
 MEDIA_INFO_TTL_SECONDS = 300
+SONARR_RECONCILE_CONCURRENCY = 8
 LIVE_STATES = ("waiting", "checking", "extracting", "translating", "no_source", "failed")
 CANCEL_STATES = ("waiting", "checking", "extracting", "translating")
 
@@ -70,6 +71,10 @@ class _ReconcileContext:
         project_target_codes: Dict[str, str],
         default_target_code: str,
         source_lang_code: str,
+        *,
+        items_by_file: Optional[Dict[Tuple[str, int], Dict[str, Any]]] = None,
+        items_by_media_no_file: Optional[Dict[Tuple[str, Optional[int]], Dict[str, Any]]] = None,
+        has_store_index: bool = False,
     ) -> None:
         self.cfg = cfg
         self.radarr_id_to_project = radarr_id_to_project
@@ -77,6 +82,11 @@ class _ReconcileContext:
         self.project_target_codes = project_target_codes
         self.default_target_code = default_target_code
         self.source_lang_code = source_lang_code
+        self.has_store_index = has_store_index
+        self._items_by_file: Dict[Tuple[str, int], Dict[str, Any]] = items_by_file if items_by_file is not None else {}
+        self._items_by_media_no_file: Dict[Tuple[str, Optional[int]], Dict[str, Any]] = (
+            items_by_media_no_file if items_by_media_no_file is not None else {}
+        )
         self._lock = threading.Lock()
         self._dir_files: Dict[str, Optional[List[Path]]] = {}
         self._dir_file_names: Dict[str, Set[str]] = {}
@@ -85,7 +95,13 @@ class _ReconcileContext:
         self._scanner = None
 
     @classmethod
-    def build(cls, cfg: Dict, *, load_projects: bool = True) -> "_ReconcileContext":
+    def build(
+        cls,
+        cfg: Dict,
+        *,
+        load_projects: bool = True,
+        store: Optional[AutopilotStore] = None,
+    ) -> "_ReconcileContext":
         from utils.language_codes import to_code
         radarr_id_to_project: Dict[str, str] = {}
         ignored_projects: Set[str] = set()
@@ -115,6 +131,16 @@ class _ReconcileContext:
                 target_lang = meta.get("target_language")
                 if target_lang:
                     project_target_codes[p_name] = to_code(target_lang)
+        items_by_file: Dict[Tuple[str, int], Dict[str, Any]] = {}
+        items_by_media_no_file: Dict[Tuple[str, Optional[int]], Dict[str, Any]] = {}
+        has_store_index = False
+        if store is not None:
+            for row in store.list_lookup_keys():
+                if row["arr_file_id"] is not None:
+                    items_by_file[(row["source"], row["arr_file_id"])] = row
+                else:
+                    items_by_media_no_file.setdefault((row["source"], row["arr_item_id"]), row)
+            has_store_index = True
         default_target_code = language.default_target(cfg)[0]
         source_lang_code = cfg.get("arr_source_language") or "en"
         return cls(
@@ -124,7 +150,37 @@ class _ReconcileContext:
             project_target_codes=project_target_codes,
             default_target_code=default_target_code,
             source_lang_code=source_lang_code,
+            items_by_file=items_by_file,
+            items_by_media_no_file=items_by_media_no_file,
+            has_store_index=has_store_index,
         )
+
+    def find_item(
+        self,
+        source: str,
+        arr_item_id: Optional[int],
+        arr_file_id: Optional[int],
+    ) -> Optional[Dict[str, Any]]:
+        """Look up an item from the pass-scoped store index."""
+        with self._lock:
+            if arr_file_id is not None:
+                return self._items_by_file.get((source, arr_file_id))
+            return self._items_by_media_no_file.get((source, arr_item_id))
+
+    def record_item(self, item: Dict[str, Any]) -> None:
+        """Update the pass-scoped store index after an in-pass insert or state transition."""
+        entry = {
+            "id": item["id"],
+            "source": item["source"],
+            "arr_item_id": item.get("arr_item_id"),
+            "arr_file_id": item.get("arr_file_id"),
+            "state": item["state"],
+        }
+        with self._lock:
+            if entry["arr_file_id"] is not None:
+                self._items_by_file[(entry["source"], entry["arr_file_id"])] = entry
+            else:
+                self._items_by_media_no_file[(entry["source"], entry["arr_item_id"])] = entry
 
     def is_project_ignored(self, project_name: Optional[str]) -> bool:
         return bool(project_name and project_name in self.ignored_projects)
@@ -887,7 +943,11 @@ class ArrWatcher:
         settings = AutopilotSettings.from_config(cfg)
         enabled_at = self._enabled_at(settings)
         any_configured = any(self.arr_config(source, cfg) is not None for source in SOURCES)
-        ctx = _ReconcileContext.build(cfg, load_projects=any_configured)
+        ctx = _ReconcileContext.build(
+            cfg,
+            load_projects=any_configured,
+            store=self.store if any_configured else None,
+        )
         return cfg, settings, enabled_at, ctx
 
     async def reconcile_once(self) -> Dict:
@@ -967,14 +1027,16 @@ class ArrWatcher:
             return
 
         arr_file_id = fields.get("arr_file_id")
-        if arr_file_id is not None:
+        if ctx is not None and ctx.has_store_index:
+            item = ctx.find_item(source, fields.get("arr_item_id"), arr_file_id)
+        elif arr_file_id is not None:
             item = await asyncio.to_thread(self.store.find_by_file, source, arr_file_id)
         else:
             rows = await asyncio.to_thread(self.store.find_for_media, source, fields["arr_item_id"])
             item = next((i for i in rows if i["arr_file_id"] is None), None)
         if item is not None:
             if item["state"] == "no_source" and await self._has_external_source(fields["media_path"], ctx=ctx):
-                await asyncio.to_thread(
+                updated = await asyncio.to_thread(
                     self.store.transition,
                     item["id"],
                     "waiting",
@@ -982,6 +1044,8 @@ class ArrWatcher:
                     due_at=self.now(),
                     attempts=0,
                 )
+                if ctx is not None and ctx.has_store_index:
+                    ctx.record_item(updated if isinstance(updated, dict) else {**item, "state": "waiting"})
                 counts["requeued"] += 1
             return
         is_new = added is not None and added >= enabled_at
@@ -996,12 +1060,14 @@ class ArrWatcher:
         if is_new:
             if await self._greek_present(fields["media_path"], project_name, ctx=ctx):
                 return
-            _, created = await asyncio.to_thread(
+            created_item, created = await asyncio.to_thread(
                 self._upsert_detection_and_cancel,
                 **fields,
                 detected_at=added,
                 grace_seconds=0,
             )
+            if ctx is not None and ctx.has_store_index and isinstance(created_item, dict):
+                ctx.record_item(created_item)
             counts["created"] += int(created)
         else:
             candidates.append({"fields": fields, "added": added})
@@ -1042,14 +1108,45 @@ class ArrWatcher:
         ctx: Optional[_ReconcileContext] = None,
     ) -> Dict:
         counts = {"created": 0, "requeued": 0}
+        eligible_series: List[Dict] = []
         for series in await sonarr_api.get_all_series(arr):
             if settings.monitored_only and not series.get("monitored", True):
                 continue
             stats = series.get("statistics")
             if stats is not None and not stats.get("episodeFileCount"):
                 continue
-            episodes = await sonarr_api.get_episodes(arr, series["id"])
-            files = await sonarr_api.get_episode_files(arr, series["id"])
+            eligible_series.append(series)
+
+        if not eligible_series:
+            return counts
+
+        sem = asyncio.Semaphore(SONARR_RECONCILE_CONCURRENCY)
+
+        async def _fetch_series(series: Dict) -> Tuple[Dict, Any, Any]:
+            async with sem:
+                ep_task = asyncio.create_task(sonarr_api.get_episodes(arr, series["id"]))
+                file_task = asyncio.create_task(sonarr_api.get_episode_files(arr, series["id"]))
+                try:
+                    episodes, files = await asyncio.gather(ep_task, file_task)
+                except BaseException:
+                    for t in (ep_task, file_task):
+                        if not t.done():
+                            t.cancel()
+                    await asyncio.gather(ep_task, file_task, return_exceptions=True)
+                    raise
+                return series, episodes, files
+
+        tasks = [asyncio.create_task(_fetch_series(series)) for series in eligible_series]
+        try:
+            fetched = await asyncio.gather(*tasks)
+        except BaseException:
+            for t in tasks:
+                if not t.done():
+                    t.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            raise
+
+        for series, episodes, files in fetched:
             if not episodes or files is None:
                 continue
             by_id = {f.get("id"): f for f in files}

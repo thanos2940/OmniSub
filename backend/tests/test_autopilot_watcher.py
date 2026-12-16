@@ -966,3 +966,265 @@ def test_sorted_sidecars_bisect_matches_uncached_find_language_sidecars_parity(e
     ]
 
 
+@pytest.mark.asyncio
+async def test_reconcile_sonarr_bounded_concurrency_and_pre_filtering(env, monkeypatch):
+    import asyncio
+
+    # 20 eligible series + 2 unmonitored + 2 with 0 episodeFileCount
+    for sid in range(1, 21):
+        env.arr.add_series(sid=sid, title=f"Show {sid:02d}")
+        make_file(env, f"Show {sid:02d}/S01E01.mkv")
+        env.arr.add_episode(
+            1000 + sid, 1, 2000 + sid,
+            f"{SONARR_ROOT}/Show {sid:02d}/S01E01.mkv",
+            "2026-10-14T10:00:00Z",
+            series_id=sid,
+        )
+    env.arr.add_series(sid=101, title="Unmonitored 1", monitored=False)
+    env.arr.add_series(sid=102, title="Unmonitored 2", monitored=False)
+    env.arr.add_series(sid=103, title="Empty 1", statistics={"episodeFileCount": 0})
+    env.arr.add_series(sid=104, title="Empty 2", statistics={"episodeFileCount": 0})
+
+    in_flight = 0
+    peak_in_flight = 0
+    fetched_series_ids = []
+    orig_get_episodes = sonarr_api.get_episodes
+    orig_get_episode_files = sonarr_api.get_episode_files
+
+    async def slow_get_episodes(cfg, series_id):
+        nonlocal in_flight, peak_in_flight
+        fetched_series_ids.append(("episodes", series_id))
+        in_flight += 1
+        peak_in_flight = max(peak_in_flight, in_flight)
+        try:
+            await asyncio.sleep(0.01)
+            return await orig_get_episodes(cfg, series_id)
+        finally:
+            in_flight -= 1
+
+    async def slow_get_episode_files(cfg, series_id):
+        nonlocal in_flight, peak_in_flight
+        fetched_series_ids.append(("files", series_id))
+        in_flight += 1
+        peak_in_flight = max(peak_in_flight, in_flight)
+        try:
+            await asyncio.sleep(0.01)
+            return await orig_get_episode_files(cfg, series_id)
+        finally:
+            in_flight -= 1
+
+    monkeypatch.setattr(sonarr_api, "get_episodes", slow_get_episodes)
+    monkeypatch.setattr(sonarr_api, "get_episode_files", slow_get_episode_files)
+
+    summary = await env.watcher.reconcile_once()
+    assert summary["created"] == 20
+    assert 2 < peak_in_flight <= 16
+    seen_sids = {sid for _, sid in fetched_series_ids}
+    assert seen_sids == set(range(1, 21))
+    assert seen_sids.isdisjoint({101, 102, 103, 104})
+
+
+@pytest.mark.asyncio
+async def test_reconcile_sonarr_deterministic_order_when_fetches_finish_out_of_order(env, monkeypatch):
+    import asyncio
+
+    # 10 series; each has episodes inserted in reverse order (S02E01, S01E02, S01E01)
+    for sid in range(1, 11):
+        env.arr.add_series(sid=sid, title=f"Series {sid:02d}")
+        for idx, (season, ep_num) in enumerate([(2, 1), (1, 2), (1, 1)], start=1):
+            ep_id = sid * 100 + idx
+            file_id = sid * 1000 + idx
+            fname = f"Series {sid:02d}/S{season:02d}E{ep_num:02d}.mkv"
+            make_file(env, fname)
+            env.arr.add_episode(
+                ep_id, ep_num, file_id, f"{SONARR_ROOT}/{fname}",
+                "2026-10-14T10:00:00Z", series_id=sid, season=season,
+            )
+
+    orig_get_episodes = sonarr_api.get_episodes
+    orig_get_episode_files = sonarr_api.get_episode_files
+
+    async def staggered_get_episodes(cfg, series_id):
+        # Earlier series finish later so gather results complete out of order
+        await asyncio.sleep((11 - series_id) * 0.005)
+        return await orig_get_episodes(cfg, series_id)
+
+    async def staggered_get_episode_files(cfg, series_id):
+        await asyncio.sleep((11 - series_id) * 0.005)
+        return await orig_get_episode_files(cfg, series_id)
+
+    monkeypatch.setattr(sonarr_api, "get_episodes", staggered_get_episodes)
+    monkeypatch.setattr(sonarr_api, "get_episode_files", staggered_get_episode_files)
+
+    considered_order = []
+    orig_consider = env.watcher._consider
+
+    async def spy_consider(source, fields, *args, **kwargs):
+        if source == "sonarr":
+            considered_order.append((fields["arr_parent_id"], fields["season"], fields["episode"]))
+        return await orig_consider(source, fields, *args, **kwargs)
+
+    monkeypatch.setattr(env.watcher, "_consider", spy_consider)
+
+    summary = await env.watcher.reconcile_once()
+    assert summary["created"] == 30
+    expected_order = [
+        (sid, season, ep_num)
+        for sid in range(1, 11)
+        for season, ep_num in [(1, 1), (1, 2), (2, 1)]
+    ]
+    assert considered_order == expected_order
+
+
+@pytest.mark.asyncio
+async def test_reconcile_sonarr_skips_empty_or_none_series_and_propagates_401(env, monkeypatch):
+    # Series 1: empty episodes; Series 2: files is None; Series 3: valid
+    for sid in (1, 2, 3):
+        env.arr.add_series(sid=sid, title=f"Show {sid}")
+        make_file(env, f"Show {sid}/S01E01.mkv")
+        env.arr.add_episode(
+            100 + sid, 1, 200 + sid, f"{SONARR_ROOT}/Show {sid}/S01E01.mkv",
+            "2026-10-14T10:00:00Z", series_id=sid,
+        )
+
+    orig_get_episodes = sonarr_api.get_episodes
+    orig_get_episode_files = sonarr_api.get_episode_files
+
+    async def partial_get_episodes(cfg, series_id):
+        if series_id == 1:
+            return []
+        return await orig_get_episodes(cfg, series_id)
+
+    async def partial_get_episode_files(cfg, series_id):
+        if series_id == 2:
+            return None
+        return await orig_get_episode_files(cfg, series_id)
+
+    monkeypatch.setattr(sonarr_api, "get_episodes", partial_get_episodes)
+    monkeypatch.setattr(sonarr_api, "get_episode_files", partial_get_episode_files)
+
+    summary = await env.watcher.reconcile_once()
+    assert summary["sonarr"]["ok"] is True
+    assert summary["created"] == 1
+    items, _ = env.store.list()
+    assert [i["arr_parent_id"] for i in items] == [3]
+
+    # Now simulate HTTP 401 PermissionError from Sonarr while Radarr remains healthy
+    make_file(env, "Heat.mkv")
+    env.arr.add_movie(60, "Heat", 1995, 700, f"{SONARR_ROOT}/Heat.mkv", "2026-10-14T09:00:00Z")
+
+    async def auth_fail_episodes(cfg, series_id):
+        if series_id == 2:
+            raise PermissionError("Sonarr returned 401 Unauthorized")
+        return await orig_get_episodes(cfg, series_id)
+
+    monkeypatch.setattr(sonarr_api, "get_episodes", auth_fail_episodes)
+    monkeypatch.setattr(sonarr_api, "get_episode_files", orig_get_episode_files)
+
+    summary2 = await env.watcher.reconcile_once()
+    assert summary2["sonarr"]["ok"] is False
+    assert "401" in summary2["sonarr"]["error"]
+    assert env.watcher.health()["sonarr"]["ok"] is False
+    assert summary2["radarr"]["ok"] is True
+    assert summary2["created"] == 1
+
+
+@pytest.mark.asyncio
+async def test_reconcile_preloads_store_once_updates_in_pass_index_and_keeps_fallback(env, monkeypatch):
+    from services.autopilot.config import AutopilotSettings
+    from services.autopilot.watcher import _ReconcileContext
+
+    # Populate Sonarr (3 episodes: 1 done, 1 no_source with external .en.srt, 1 old ignored) and Radarr (1 done movie)
+    env.arr.add_series(sid=7, title="Severance")
+    for idx, (ep_id, fid, state) in enumerate([(101, 201, "done"), (102, 202, "no_source")], start=1):
+        p = make_file(env, f"S01E0{idx}.mkv")
+        env.arr.add_episode(ep_id, idx, fid, f"{SONARR_ROOT}/S01E0{idx}.mkv", "2026-10-14T10:00:00Z")
+        it, _ = env.store.upsert_detection(
+            source="sonarr", kind="episode", arr_item_id=ep_id, arr_parent_id=7, arr_file_id=fid,
+            media_path=str(p), project_name="Severance", episode_name=f"S01E0{idx}",
+            title="Severance", season=1, episode=idx, detected_at=T0, grace_seconds=0,
+        )
+        env.store.transition(it["id"], state)
+    make_file(env, "S01E02.en.srt")
+
+    movie_p = make_file(env, "Heat.mkv")
+    env.arr.add_movie(60, "Heat", 1995, 700, f"{SONARR_ROOT}/Heat.mkv", "2026-10-14T09:00:00Z")
+    m_it, _ = env.store.upsert_detection(
+        source="radarr", kind="movie", arr_item_id=60, arr_parent_id=None, arr_file_id=700,
+        media_path=str(movie_p), project_name="Heat (1995)", episode_name="Heat (1995)",
+        title="Heat", season=None, episode=None, detected_at=T0, grace_seconds=0,
+    )
+    env.store.transition(m_it["id"], "done")
+
+    calls = {"list_lookup_keys": 0, "find_by_file": 0, "find_for_media": 0}
+    orig_bulk = env.store.list_lookup_keys
+    orig_by_file = env.store.find_by_file
+    orig_for_media = env.store.find_for_media
+
+    def spy_bulk():
+        calls["list_lookup_keys"] += 1
+        return orig_bulk()
+
+    def spy_by_file(*args, **kwargs):
+        calls["find_by_file"] += 1
+        return orig_by_file(*args, **kwargs)
+
+    def spy_for_media(*args, **kwargs):
+        calls["find_for_media"] += 1
+        return orig_for_media(*args, **kwargs)
+
+    monkeypatch.setattr(env.store, "list_lookup_keys", spy_bulk)
+    monkeypatch.setattr(env.store, "find_by_file", spy_by_file)
+    monkeypatch.setattr(env.store, "find_for_media", spy_for_media)
+
+    summary = await env.watcher.reconcile_once()
+    assert summary["requeued"] == 1
+    assert summary["created"] == 0
+    assert calls["list_lookup_keys"] == 1
+    assert calls["find_by_file"] == 0
+    assert calls["find_for_media"] == 0
+
+    # Verify in-pass index updates prevent duplicate requeue or duplicate creation within the same pass
+    cfg = storage.load_global_config()
+    settings = AutopilotSettings.from_config(cfg)
+    enabled_at = T0 - timedelta(days=1)
+
+    no_src_p = make_file(env, "S01E09.mkv")
+    make_file(env, "S01E09.en.srt")
+    ns_item, _ = env.store.upsert_detection(
+        source="sonarr", kind="episode", arr_item_id=109, arr_parent_id=7, arr_file_id=209,
+        media_path=str(no_src_p), project_name="Severance", episode_name="S01E09",
+        title="Severance", season=1, episode=9, detected_at=T0, grace_seconds=0,
+    )
+    env.store.transition(ns_item["id"], "no_source")
+    new_p = make_file(env, "S01E10.mkv")
+
+    ctx = _ReconcileContext.build(cfg, store=env.store)
+    counts = {"created": 0, "requeued": 0}
+    candidates = []
+    ns_fields = dict(
+        source="sonarr", kind="episode", arr_item_id=109, arr_parent_id=7, arr_file_id=209,
+        media_path=str(no_src_p), project_name="Severance", episode_name="S01E09",
+        title="Severance", season=1, episode=9,
+    )
+    new_fields = dict(
+        source="sonarr", kind="episode", arr_item_id=110, arr_parent_id=7, arr_file_id=210,
+        media_path=str(new_p), project_name="Severance", episode_name="S01E10",
+        title="Severance", season=1, episode=10,
+    )
+
+    await env.watcher._consider("sonarr", ns_fields, T0, cfg, settings, enabled_at, candidates, counts, ctx=ctx)
+    await env.watcher._consider("sonarr", ns_fields, T0, cfg, settings, enabled_at, candidates, counts, ctx=ctx)
+    await env.watcher._consider("sonarr", new_fields, T0, cfg, settings, enabled_at, candidates, counts, ctx=ctx)
+    await env.watcher._consider("sonarr", new_fields, T0, cfg, settings, enabled_at, candidates, counts, ctx=ctx)
+    assert counts == {"created": 1, "requeued": 1}
+    assert calls["find_by_file"] == 0
+
+    # Verify fallback when _consider is called without a _ReconcileContext
+    await env.watcher._consider("sonarr", ns_fields, T0, cfg, settings, enabled_at, candidates, counts, ctx=None)
+    assert calls["find_by_file"] == 1
+    no_file_fields = dict(new_fields, arr_item_id=111, arr_file_id=None)
+    prev_for_media = calls["find_for_media"]
+    await env.watcher._consider("sonarr", no_file_fields, T0, cfg, settings, enabled_at, candidates, counts, ctx=None)
+    assert calls["find_for_media"] > prev_for_media
+
