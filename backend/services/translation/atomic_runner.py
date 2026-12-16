@@ -522,7 +522,11 @@ async def _translate_episode_atomic(
 
     if use_context_cache:
         try:
-            from utils.cache_manager import get_or_create_cache, persist_cache_metadata
+            from utils.cache_manager import (
+                _CACHE_METADATA_KEYS,
+                get_or_create_cache_async,
+                persist_cache_metadata_async,
+            )
             from utils.structured_output import use_structured_output
 
             failover_state["cached_system_instruction"] = cached_system_instruction
@@ -533,8 +537,9 @@ async def _translate_episode_atomic(
                 context_guide=context_guide,
                 structured=cache_structured,
             )
-            cache_info = get_or_create_cache(
-                project_meta if project_meta is not None else {},
+            cache_meta_copy = dict(project_meta) if project_meta is not None else {}
+            cache_info = await get_or_create_cache_async(
+                cache_meta_copy,
                 cache_model,
                 full_cache_instruction,
                 target_language=target_lang,
@@ -552,8 +557,14 @@ async def _translate_episode_atomic(
                 context_cache_name = cache_info
 
             if updated_cache_meta is not None:
+                if isinstance(project_meta, dict):
+                    merged_meta = dict(project_meta)
+                    for key in _CACHE_METADATA_KEYS:
+                        if key in updated_cache_meta:
+                            merged_meta[key] = updated_cache_meta[key]
+                    project_meta = merged_meta
                 try:
-                    persist_cache_metadata(project_name, updated_cache_meta)
+                    await persist_cache_metadata_async(project_name, updated_cache_meta)
                 except Exception as persist_err:
                     logger.warning(f"{episode_name}: Failed to persist context cache metadata: {persist_err}")
 

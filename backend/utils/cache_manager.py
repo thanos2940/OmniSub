@@ -17,7 +17,9 @@ How it works:
    `invalidate_cache()` to clear the stored cache name.
 """
 
+import asyncio
 import hashlib
+import inspect
 import json
 import logging
 import os
@@ -165,6 +167,40 @@ def persist_cache_metadata(project_name: str, cache_metadata: Dict) -> Optional[
         return merged
 
 
+async def persist_cache_metadata_async(project_name: str, cache_metadata: Dict) -> Optional[Dict]:
+    """
+    Async wrapper around persist_cache_metadata that offloads the project lock
+    and disk I/O to a worker thread so the asyncio event loop is never blocked.
+    """
+    cache_snapshot = dict(cache_metadata) if isinstance(cache_metadata, dict) else cache_metadata
+    return await asyncio.to_thread(persist_cache_metadata, project_name, cache_snapshot)
+
+
+async def _invalidate_cache_async(metadata: Dict) -> Dict:
+    """
+    Async counterpart of invalidate_cache that offloads remote cache deletion
+    to a worker thread while clearing metadata keys on the event loop.
+    """
+    old_cache_name = metadata.get("context_cache_name")
+
+    if old_cache_name:
+        try:
+            def _delete_old_cache() -> None:
+                client = _get_client()
+                client.caches.delete(name=old_cache_name)
+
+            await asyncio.to_thread(_delete_old_cache)
+            logger.debug(f"Deleted old cache: {old_cache_name}")
+        except Exception as e:
+            # Cache may have already expired or been deleted — that's fine
+            logger.debug(f"Could not delete cache '{old_cache_name}': {e}")
+
+    metadata["context_cache_name"] = None
+    metadata["context_cache_expiry"] = None
+    metadata["context_cache_fingerprint"] = None
+    return metadata
+
+
 def get_or_create_cache(
     metadata: Dict,
     model_name: str,
@@ -268,4 +304,122 @@ def get_or_create_cache(
 
 # Backward-compatibility alias
 get_or_create_context_cache = get_or_create_cache
+
+# Reference to the unpatched synchronous implementation so get_or_create_cache_async
+# can honor monkeypatches applied to utils.cache_manager.get_or_create_cache in tests.
+_DEFAULT_GET_OR_CREATE_CACHE = get_or_create_cache
+
+
+async def get_or_create_cache_async(
+    metadata: Dict,
+    model_name: str,
+    system_instruction: str,
+    target_language: Optional[str] = None,
+    structured: Optional[bool] = None,
+) -> Tuple[Optional[str], Dict]:
+    """
+    Async version of get_or_create_cache for asyncio callers.
+
+    Checks fingerprint and expiry in memory (returning immediately on valid
+    hits without a thread-pool hop), awaits RateLimiter.acquire() instead of
+    blocking in acquire_sync(), and offloads synchronous Gemini SDK calls
+    (get, delete, create) to worker threads via asyncio.to_thread.
+    """
+    if get_or_create_cache is not _DEFAULT_GET_OR_CREATE_CACHE:
+        result = get_or_create_cache(
+            metadata,
+            model_name,
+            system_instruction,
+            target_language=target_language,
+            structured=structured,
+        )
+        if inspect.isawaitable(result):
+            return await result
+        return result
+
+    glossary = metadata.get("glossary", {"terms": []})
+    context_guide = metadata.get("context_guide", "")
+    effective_target_language = (
+        target_language if target_language is not None else metadata.get("target_language", "")
+    )
+    current_fingerprint = compute_fingerprint(
+        glossary,
+        context_guide,
+        model_name=model_name,
+        target_language=effective_target_language,
+        structured=structured,
+    )
+
+    # Check if existing cache is still valid
+    stored_name = metadata.get("context_cache_name")
+    stored_fingerprint = metadata.get("context_cache_fingerprint")
+    stored_expiry = metadata.get("context_cache_expiry")
+
+    if stored_name and stored_fingerprint == current_fingerprint:
+        # Check if cache hasn't expired (pure in-memory fast path, no thread-pool hop)
+        if stored_expiry:
+            try:
+                expiry_dt = datetime.fromisoformat(stored_expiry)
+                if expiry_dt > datetime.now(timezone.utc):
+                    logger.debug(f"Reusing valid cache: {stored_name}")
+                    return stored_name, metadata
+            except (ValueError, TypeError):
+                pass
+        # If we can't parse the expiry, verify the cache still exists off the event loop
+        try:
+            def _get_existing_cache() -> Any:
+                client = _get_client()
+                return client.caches.get(name=stored_name)
+
+            await asyncio.to_thread(_get_existing_cache)
+            logger.debug(f"Reusing valid cache (no expiry check): {stored_name}")
+            return stored_name, metadata
+        except Exception:
+            logger.debug(f"Stored cache '{stored_name}' no longer exists")
+
+    # Fingerprint mismatch or cache expired/missing — invalidate and recreate
+    if stored_name:
+        await _invalidate_cache_async(metadata)
+
+    # Create new cache with non-blocking rate limiter pacing
+    try:
+        from utils.rate_limiter import per_model_rate_limiter
+
+        limiter = per_model_rate_limiter.get_limiter(model_name)
+        acquire_result = limiter.acquire()
+        if inspect.isawaitable(acquire_result):
+            await acquire_result
+
+        display_name = f"omnisub_{metadata.get('show_name', 'project')}"
+
+        def _create_remote_cache() -> Any:
+            client = _get_client()
+            return client.caches.create(
+                model=model_name,
+                config=genai_types.CreateCachedContentConfig(
+                    display_name=display_name,
+                    system_instruction=system_instruction,
+                    ttl="3600s",  # 1 hour
+                ),
+            )
+
+        cache = await asyncio.to_thread(_create_remote_cache)
+
+        # Parse expiry from cache response
+        cache_expiry = None
+        if hasattr(cache, "expire_time") and cache.expire_time:
+            cache_expiry = cache.expire_time.isoformat()
+
+        metadata["context_cache_name"] = cache.name
+        metadata["context_cache_fingerprint"] = current_fingerprint
+        metadata["context_cache_expiry"] = cache_expiry
+        logger.debug(f"Created new cache: {cache.name} (fingerprint: {current_fingerprint})")
+        return cache.name, metadata
+
+    except Exception as e:
+        logger.debug(f"Failed to create cache (will proceed without): {e}")
+        metadata["context_cache_name"] = None
+        metadata["context_cache_fingerprint"] = current_fingerprint
+        metadata["context_cache_expiry"] = None
+        return None, metadata
 
