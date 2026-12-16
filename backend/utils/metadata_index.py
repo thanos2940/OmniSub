@@ -226,6 +226,9 @@ class MetadataIndex:
     def backfill(self) -> int:
         return backfill()
 
+    def ensure_populated(self) -> int:
+        return ensure_populated()
+
 
 _metadata_index_singleton = MetadataIndex()
 
@@ -360,3 +363,15 @@ def backfill() -> int:
     except Exception as e:
         logger.warning(f"metadata_index backfill failed: {e}")
     return count
+
+
+def ensure_populated() -> int:
+    """Populate the index from disk only when episodes_index is empty.
+
+    Blocking (SQLite read plus potential filesystem backfill) — callers MUST
+    run it off the event loop via ``asyncio.to_thread``. Returns the number of
+    episodes backfilled (0 when already populated).
+    """
+    if is_populated():
+        return 0
+    return backfill()
