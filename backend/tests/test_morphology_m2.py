@@ -305,6 +305,87 @@ class TestNonDestructiveGlossaryEnforcer:
         assert violations[0]["term"] == "Peter"
         assert violations[0]["expected"] == "Πέτρος"
 
+    def test_html_attributes_preserved_and_count_one_replaces_dialogue(self):
+        """HTML tag attributes must stay intact and not consume count=1 before visible dialogue."""
+        glossary = {
+            "terms": [
+                {"term": "Red", "translation": "Κόκκινο", "case_sensitive": False}
+            ]
+        }
+        src = ["Red is the signal."]
+        trans = ['<font color="red">Red</font>']
+
+        corrected, count = enforce_glossary(trans, glossary, src, target_lang="Greek")
+        assert count == 1
+        assert corrected[0] == '<font color="red">Κόκκινο</font>'
+
+    def test_ass_override_commands_preserved_when_matching_glossary_term(self):
+        """ASS override blocks like {\\move(...)} must never be modified by glossary enforcement."""
+        glossary = {
+            "terms": [
+                {"term": "Move", "translation": "Κίνηση", "case_sensitive": False}
+            ]
+        }
+        src = [
+            "Move out of the way.",
+            "Move now!",
+        ]
+        trans = [
+            r"{\move(10,20,30,40)}Φύγε από τη μέση.",
+            r"{\move(10,20,30,40)}Move τώρα!",
+        ]
+
+        corrected, count = enforce_glossary(trans, glossary, src, target_lang="Greek")
+        assert count == 1
+        assert corrected[0] == r"{\move(10,20,30,40)}Φύγε από τη μέση."
+        assert corrected[1] == r"{\move(10,20,30,40)}Κίνηση τώρα!"
+
+    def test_ass_escapes_preserved_and_separate_greek_oblique_context(self):
+        """ASS escapes (\\N, \\n, \\h) remain immutable and preserve word boundaries."""
+        glossary = {
+            "terms": [
+                {"term": "N", "translation": "Ν", "case_sensitive": True},
+                {"term": "Peter", "translation": "Πέτρος", "case_sensitive": True},
+            ]
+        }
+        src = [
+            "Agent N arrived.",
+            "I saw Peter yesterday.",
+        ]
+        trans = [
+            r"Πράκτορας\Nέφτασε N.",
+            r"Συνάντησα τον\NPeter χθες.",
+        ]
+
+        corrected, count = enforce_glossary(trans, glossary, src, target_lang="Greek")
+        assert count == 1
+        assert corrected[0] == r"Πράκτορας\Nέφτασε Ν."
+        assert corrected[1] == r"Συνάντησα τον\NPeter χθες."
+
+    def test_greek_oblique_guard_detects_article_across_inline_html_and_ass_tags(self):
+        """Oblique articles preceding <i> or {\\i1} tags still block destructive nominative injection."""
+        glossary = {
+            "terms": [
+                {"term": "Peter", "translation": "Πέτρος", "type": "person"}
+            ]
+        }
+        src = [
+            "I saw Peter yesterday.",
+            "I saw Peter yesterday.",
+            "Peter is here.",
+        ]
+        trans = [
+            "Συνάντησα τον <i>Peter</i> χθες.",
+            r"Συνάντησα τον {\i1}Peter{\i0} χθες.",
+            "Ο Peter είναι εδώ.",
+        ]
+
+        corrected, count = enforce_glossary(trans, glossary, src, target_lang="Greek")
+        assert count == 1
+        assert corrected[0] == "Συνάντησα τον <i>Peter</i> χθες."
+        assert corrected[1] == r"Συνάντησα τον {\i1}Peter{\i0} χθες."
+        assert corrected[2] == "Ο Πέτρος είναι εδώ."
+
 
 # ==============================================================================
 # SECTION 3: QC Funnel Zero-Token Morphology-Aware Validation Tests
