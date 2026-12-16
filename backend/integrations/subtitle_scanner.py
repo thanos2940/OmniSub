@@ -21,6 +21,9 @@ _VIDEO_EXTENSIONS = frozenset({
     ".mkv", ".mp4", ".avi", ".m4v", ".ts", ".mov",
     ".webm", ".wmv", ".flv", ".mpg", ".mpeg", ".m2ts", ".vob", ".ogm",
 })
+# Subtitle formats scan_directory lists in ``files`` whatever the scanner indexes
+# (kept in step with media_inspect.SIDECAR_EXTENSIONS).
+_LISTED_SIDECAR_EXTENSIONS = frozenset({".srt", ".ass", ".ssa", ".vtt", ".sub", ".smi"})
 
 # Precompiled regex for stripping trailing 2-3 letter language code from media stems
 _TRAILING_LANG_RE = re.compile(r"\.[a-z]{2,3}$", re.IGNORECASE)
@@ -223,7 +226,8 @@ class SubtitleScannerService:
         return results
 
     def scan_directory(self, dir_path: str) -> DirectoryScanResult:
-        """Scan a directory once, returning accessibility, media/subtitle files, and stem index."""
+        """Scan a directory once, returning accessibility, video and subtitle files (every sidecar
+        format), and the stem index of the formats this scanner reads."""
         supported_exts = self.supported_extensions
         files: List[Path] = []
         subs_by_stem: Dict[str, List[str]] = {}
@@ -236,7 +240,9 @@ class SubtitleScannerService:
                     ext = os.path.splitext(name)[1].lower()
                     is_video = ext in _VIDEO_EXTENSIONS
                     is_sub = ext in supported_exts
-                    if not is_video and not is_sub:
+                    # ``files`` stands in for a directory listing (media_inspect's sidecar lookup,
+                    # secondary formats), so it keeps every subtitle format, not only the indexed ones.
+                    if not is_video and not is_sub and ext not in _LISTED_SIDECAR_EXTENSIONS:
                         continue
                     try:
                         if not entry.is_file(follow_symlinks=True):

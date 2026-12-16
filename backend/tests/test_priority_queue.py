@@ -290,6 +290,26 @@ def test_scan_directory_edge_cases(tmp_path, monkeypatch):
     assert denied_scan.index == {}
 
 
+def test_scan_directory_files_list_every_sidecar_format(tmp_path):
+    """``files`` stands in for a directory listing, so it keeps subtitle formats the scanner
+    does not index (.vtt, and .ass when include_ass is off); unrelated files stay out."""
+    from integrations.subtitle_scanner import SubtitleScannerService
+
+    for name in ("Show.S01E01.mkv", "Show.S01E01.en.srt", "Show.S01E01.el.ass",
+                 "Show.S01E01.gr.vtt", "Show.S01E01.el.sub", "Show.S01E01.nfo"):
+        (tmp_path / name).touch()
+
+    scanner = SubtitleScannerService(source_lang_code="en", target_lang_code="el", include_ass=False)
+    scan = scanner.scan_directory(str(tmp_path))
+    names = sorted(p.name for p in scan.files)
+    assert names == sorted([
+        "Show.S01E01.mkv", "Show.S01E01.en.srt", "Show.S01E01.el.ass",
+        "Show.S01E01.gr.vtt", "Show.S01E01.el.sub",
+    ])
+    # Indexing still covers only the formats this scanner reads.
+    assert scan.index["Show.S01E01"].has_target_sub is False
+
+
 def test_scan_media_file_case_insensitive_dir_index_no_fallback(tmp_path, monkeypatch):
     from integrations.subtitle_scanner import SubtitleScannerService
 
