@@ -184,11 +184,10 @@ class TestRateLimiterConcurrencyStress:
 
     def test_backoff_until_and_429_report(self):
         limiter = RateLimiter(requests_per_minute=6000, daily_limit=1000)
-        initial_tokens = limiter._tokens
 
         # Report 429
         limiter.report_rate_limit(retry_after=0.2)
-        assert limiter._tokens == initial_tokens * 0.5
+        assert limiter._tokens == 1.0
         stats = limiter.get_stats()
         assert stats["is_backing_off"] is True
         assert stats["backoff_remaining"] > 0
@@ -198,6 +197,150 @@ class TestRateLimiterConcurrencyStress:
         limiter.acquire_sync()
         duration = time.time() - start
         assert duration >= 0.15  # Waited approximately the backoff delay
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "rpm,pre_acquires,waiters",
+        [
+            (15, 0, 8),
+            (15, 5, 8),
+            (60, 0, 12),
+        ],
+    )
+    async def test_concurrent_post_429_wake_limits_immediate_burst(
+        self, monkeypatch, rpm, pre_acquires, waiters
+    ):
+        """When _backoff_until expires with concurrent waiters, at most 1 dispatches immediately."""
+        import utils.rate_limiter as rl_mod
+
+        now = [1000.0]
+        monkeypatch.setattr(rl_mod.time, "time", lambda: now[0])
+
+        orig_sleep = asyncio.sleep
+        backoff_entered = 0
+        backoff_release = asyncio.Event()
+        token_waits = []
+        backoff_waits = []
+
+        async def fake_sleep(duration):
+            nonlocal backoff_entered
+            if now[0] < limiter._backoff_until:
+                backoff_waits.append(duration)
+                backoff_entered += 1
+                if backoff_entered == waiters:
+                    now[0] = limiter._backoff_until
+                    backoff_release.set()
+                await backoff_release.wait()
+            else:
+                token_waits.append(duration)
+                await orig_sleep(0)
+
+        monkeypatch.setattr(rl_mod.asyncio, "sleep", fake_sleep)
+
+        limiter = RateLimiter(requests_per_minute=rpm, daily_limit=1500)
+        for _ in range(pre_acquires):
+            await limiter.acquire()
+
+        limiter.report_rate_limit(retry_after=60.0)
+        assert limiter._tokens == pytest.approx(1.0)
+
+        await asyncio.gather(*(limiter.acquire() for _ in range(waiters)))
+
+        assert len(backoff_waits) == waiters
+        assert all(w == pytest.approx(60.0) for w in backoff_waits)
+
+        immediate_dispatches = waiters - len(token_waits)
+        assert immediate_dispatches == 1
+
+        expected_interval = 60.0 / rpm
+        assert sorted(token_waits) == pytest.approx(
+            [expected_interval * i for i in range(1, waiters)]
+        )
+        assert limiter._daily_count == pre_acquires + waiters
+
+    def test_report_rate_limit_clamps_empty_consecutive_and_negative_tokens(self):
+        """Empty buckets stay 0.0, consecutive 429s keep halving below 1.0, negatives clamp to 0.0."""
+        # Full bucket clamps to 1.0, then consecutive 429s halve further
+        limiter = RateLimiter(requests_per_minute=15, daily_limit=1500)
+        limiter.report_rate_limit(retry_after=10.0)
+        assert limiter._tokens == pytest.approx(1.0)
+        limiter.report_rate_limit(retry_after=10.0)
+        assert limiter._tokens == pytest.approx(0.5)
+        limiter.report_rate_limit(retry_after=10.0)
+        assert limiter._tokens == pytest.approx(0.25)
+
+        # Empty bucket stays at 0.0
+        empty_limiter = RateLimiter(requests_per_minute=15, daily_limit=1500)
+        empty_limiter._tokens = 0.0
+        empty_limiter.report_rate_limit(retry_after=60.0)
+        assert empty_limiter._tokens == pytest.approx(0.0)
+
+        # Negative balance clamps to 0.0
+        neg_limiter = RateLimiter(requests_per_minute=15, daily_limit=1500)
+        neg_limiter._tokens = -3.0
+        neg_limiter.report_rate_limit(retry_after=60.0)
+        assert neg_limiter._tokens == pytest.approx(0.0)
+
+    def test_load_config_and_state_clamps_tokens_during_active_backoff(self, monkeypatch, tmp_path):
+        """Restoring persisted state during an active backoff clamps tokens to [0.0, 1.0]."""
+        import json
+        import utils.storage as storage_mod
+
+        state_file = tmp_path / "rate_limiter_state_clamp.json"
+        monkeypatch.setattr(PerModelRateLimiter, "STATE_FILE", state_file)
+        monkeypatch.setattr(
+            storage_mod,
+            "load_global_config",
+            lambda: {
+                "rate_limits": {
+                    "active-high": {"rpm": 60, "rpd": 1500},
+                    "active-low": {"rpm": 15, "rpd": 1500},
+                    "active-zero": {"rpm": 15, "rpd": 1500},
+                    "active-neg": {"rpm": 15, "rpd": 1500},
+                    "expired-backoff": {"rpm": 15, "rpd": 1500},
+                }
+            },
+        )
+
+        now = time.time()
+        state_file.write_text(
+            json.dumps(
+                {
+                    "active-high": {
+                        "backoff_until": now + 60.0,
+                        "tokens": 30.0,
+                        "last_refill": now,
+                    },
+                    "active-low": {
+                        "backoff_until": now + 60.0,
+                        "tokens": 0.5,
+                        "last_refill": now,
+                    },
+                    "active-zero": {
+                        "backoff_until": now + 60.0,
+                        "tokens": 0.0,
+                        "last_refill": now,
+                    },
+                    "active-neg": {
+                        "backoff_until": now + 60.0,
+                        "tokens": -4.0,
+                        "last_refill": now,
+                    },
+                    "expired-backoff": {
+                        "backoff_until": now - 10.0,
+                        "tokens": 12.0,
+                        "last_refill": now - 10.0,
+                    },
+                }
+            )
+        )
+
+        pml = PerModelRateLimiter()
+        assert pml.get_limiter("active-high")._tokens == pytest.approx(1.0)
+        assert pml.get_limiter("active-low")._tokens == pytest.approx(0.5)
+        assert pml.get_limiter("active-zero")._tokens == pytest.approx(0.0)
+        assert pml.get_limiter("active-neg")._tokens == pytest.approx(0.0)
+        assert pml.get_limiter("expired-backoff")._tokens == pytest.approx(12.0)
 
 
 class TestPerModelAndProxyRateLimiter:
