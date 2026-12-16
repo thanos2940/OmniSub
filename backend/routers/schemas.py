@@ -248,6 +248,7 @@ class SettingsRequest(BaseModel):
     debug_save_llm_responses: Optional[bool] = False
     # D7 — glossary growth piggybacked on translation responses.
     new_terms_suggest_enabled: Optional[bool] = True
+    glossary_stage_batch_threshold: Optional[int] = 25
     # D8 — cost controls.
     daily_budget_usd: Optional[float] = 0.0  # 0 = no cap
     # D12 — local lane: sequential scene order (quality over latency).

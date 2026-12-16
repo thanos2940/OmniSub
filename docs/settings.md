@@ -234,6 +234,7 @@ No field in the app. Change them through `POST /api/settings` only when you know
 | `source_echo_enabled` | off | Ask the model to echo each English line's start, to catch misalignment (more tokens). |
 | `debug_save_llm_responses` | off | Keep every model answer in the episode's `debug/` folder. |
 | `new_terms_suggest_enabled` | on | Collect new glossary terms the model notices. |
+| `glossary_stage_batch_threshold` | `25` | Staged glossary terms accumulated before flushing into the project glossary and invalidating the context cache while more episodes remain queued. |
 
 ## Playback webhooks
 
