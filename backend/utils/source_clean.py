@@ -277,7 +277,10 @@ def import_and_clean_srt(
             except Exception:
                 pass
 
-    storage.save_episode(project_name, episode_name, cleaned_data, ep_meta, update_stats=update_stats)
+    if update_stats:
+        storage.save_episode(project_name, episode_name, cleaned_data, ep_meta)
+    else:
+        storage.save_episode(project_name, episode_name, cleaned_data, ep_meta, update_stats=False)
 
     
     for cp in storage.episode_dir(project_name, episode_name).glob("checkpoint*.json"):  # every language's resume file
