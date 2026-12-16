@@ -39,11 +39,15 @@ def _similarity(hit: Dict) -> float:
     return max(0.0, min(1.0, 1.0 - float(d) / 2.0))
 
 
+def _normalize_line(text: str) -> str:
+    """Canonical form for exact-match comparison and hashing: casefolded, alphanumeric tokens separated by single spaces."""
+    return " ".join("".join(ch if ch.isalnum() else " " for ch in (text or "").casefold()).split())
+
+
 def _same_line(a: str, b: str) -> bool:
     """The same subtitle line, give or take case, spacing and punctuation: what exact reuse may copy."""
-    def norm(text: str) -> str:
-        return " ".join("".join(ch if ch.isalnum() else " " for ch in (text or "").casefold()).split())
-    return bool(norm(a)) and norm(a) == norm(b)
+    norm_a = _normalize_line(a)
+    return bool(norm_a) and norm_a == _normalize_line(b)
 
 
 def _table_names(db) -> List[str]:
@@ -86,9 +90,10 @@ def _fetch_user_edited_hashes(table, hashes: List[str]) -> set:
     """
     if not hashes or not hasattr(table, "search"):
         return set()
+    unique_hashes = list(dict.fromkeys(hashes))
     protected: set = set()
-    for start in range(0, len(hashes), _HASH_FILTER_CHUNK_SIZE):
-        chunk = hashes[start : start + _HASH_FILTER_CHUNK_SIZE]
+    for start in range(0, len(unique_hashes), _HASH_FILTER_CHUNK_SIZE):
+        chunk = unique_hashes[start : start + _HASH_FILTER_CHUNK_SIZE]
         hash_list = ", ".join(f"'{h}'" for h in chunk)
         try:
             query = table.search().where(f"source_hash IN ({hash_list}) AND is_user_edited = true")
@@ -295,9 +300,20 @@ def encode_texts_cached(embedder, texts: List[str]) -> np.ndarray:
     return np.array(result_list)
 
 
+def _legacy_text_hash(text: str) -> str:
+    """Legacy content hash over raw stripped/lowercased text (pre-normalization format)."""
+    return hashlib.sha256((text or "").strip().lower().encode("utf-8")).hexdigest()[:16]
+
+
 def _text_hash(text: str) -> str:
-    """Stable content hash for deduplication."""
-    return hashlib.sha256(text.strip().lower().encode("utf-8")).hexdigest()[:16]
+    """Stable content hash for deduplication and normalized exact-match lookup.
+
+    Hashes the normalized form from ``_normalize_line`` when non-empty, falling back
+    to ``text.strip().lower()`` for punctuation-only lines so they do not collide.
+    """
+    norm = _normalize_line(text)
+    key = norm if norm else (text or "").strip().lower()
+    return hashlib.sha256(key.encode("utf-8")).hexdigest()[:16]
 
 
 # ---------------------------------------------------------------------------
@@ -398,6 +414,7 @@ class TranslationMemory:
         # Filter out empty pairs, sanitize target translations, and deduplicate by source hash
         # within the batch so frame-by-frame ASS signs/karaoke don't explode LanceDB size.
         dedup_pairs: Dict[str, Tuple[str, str]] = {}
+        legacy_hashes_by_norm: Dict[str, set] = {}
         for src, tgt in zip(source_lines, target_lines):
             s_clean = (src or "").strip()
             t_clean = sanitize_translation_text(
@@ -406,7 +423,9 @@ class TranslationMemory:
                 target_lang_code=self._lang_code
             )
             if s_clean and t_clean:
-                dedup_pairs[_text_hash(s_clean)] = (s_clean, t_clean)
+                norm_h = _text_hash(s_clean)
+                dedup_pairs[norm_h] = (s_clean, t_clean)
+                legacy_hashes_by_norm.setdefault(norm_h, set()).add(_legacy_text_hash(s_clean))
         pairs = list(dedup_pairs.values())
         if not pairs:
             return 0
@@ -464,8 +483,12 @@ class TranslationMemory:
         records_to_add = records
         if not created:
             if is_user_edited:
-                # User edits overwrite all existing entries for matching source hashes.
-                hashes = [r["source_hash"] for r in records]
+                # User edits overwrite all existing entries for matching normalized or legacy source hashes.
+                hashes = list(dict.fromkeys(
+                    h
+                    for r in records
+                    for h in (r["source_hash"], *sorted(legacy_hashes_by_norm.get(r["source_hash"], ())))
+                ))
                 for start in range(0, len(hashes), _HASH_FILTER_CHUNK_SIZE):
                     chunk = hashes[start : start + _HASH_FILTER_CHUNK_SIZE]
                     try:
@@ -475,13 +498,25 @@ class TranslationMemory:
                         pass  # Table may be empty or filter syntax may vary
                 table.add(records_to_add)
             else:
-                # Automatic writes deduplicate by source_hash without deleting or
-                # overwriting existing user-edited rows.
-                hashes = [r["source_hash"] for r in records]
-                protected_hashes = _fetch_user_edited_hashes(table, hashes)
-                records_to_add = [r for r in records if r["source_hash"] not in protected_hashes]
+                # Automatic writes deduplicate by normalized and legacy source_hash without
+                # deleting or overwriting existing user-edited rows.
+                all_hashes = list(dict.fromkeys(
+                    h
+                    for r in records
+                    for h in (r["source_hash"], *sorted(legacy_hashes_by_norm.get(r["source_hash"], ())))
+                ))
+                protected_hashes = _fetch_user_edited_hashes(table, all_hashes)
+                records_to_add = [
+                    r for r in records
+                    if r["source_hash"] not in protected_hashes
+                    and not (legacy_hashes_by_norm.get(r["source_hash"], set()) & protected_hashes)
+                ]
                 if records_to_add:
-                    replace_hashes = [r["source_hash"] for r in records_to_add]
+                    replace_hashes = list(dict.fromkeys(
+                        h
+                        for r in records_to_add
+                        for h in (r["source_hash"], *sorted(legacy_hashes_by_norm.get(r["source_hash"], ())))
+                    ))
                     for start in range(0, len(replace_hashes), _HASH_FILTER_CHUNK_SIZE):
                         chunk = replace_hashes[start : start + _HASH_FILTER_CHUNK_SIZE]
                         try:
@@ -707,8 +742,8 @@ class TranslationMemory:
             if table is None and global_table is None:
                 return {}
 
-            line_hashes = [_text_hash(line) for line in eligible_lines]
-            unique_hashes = list(dict.fromkeys(line_hashes))
+            line_hash_pairs = [(_text_hash(line), _legacy_text_hash(line)) for line in eligible_lines]
+            unique_hashes = list(dict.fromkeys(h for pair in line_hash_pairs for h in pair))
 
             candidates_by_hash: Dict[str, List[Dict]] = {}
             scalar_ok = True
@@ -738,18 +773,24 @@ class TranslationMemory:
                             candidates_by_hash.setdefault(h, []).append(row_copy)
 
             if scalar_ok:
+                rank_key = lambda r: (
+                    bool(r.get("is_user_edited", False)),
+                    not bool(r.get("_is_global", False)),
+                )
                 for h, rows in candidates_by_hash.items():
                     # Prefer user-edited rows, then local over global
-                    rows.sort(
-                        key=lambda r: (
-                            bool(r.get("is_user_edited", False)),
-                            not bool(r.get("_is_global", False)),
-                        ),
-                        reverse=True,
-                    )
+                    rows.sort(key=rank_key, reverse=True)
 
-                for idx, src_line, h in zip(eligible_indices, eligible_lines, line_hashes):
-                    rows = candidates_by_hash.get(h)
+                for idx, src_line, (norm_h, legacy_h) in zip(eligible_indices, eligible_lines, line_hash_pairs):
+                    if norm_h == legacy_h:
+                        rows = candidates_by_hash.get(norm_h) or []
+                    else:
+                        norm_rows = candidates_by_hash.get(norm_h) or []
+                        legacy_rows = candidates_by_hash.get(legacy_h) or []
+                        if norm_rows and legacy_rows:
+                            rows = sorted([*norm_rows, *legacy_rows], key=rank_key, reverse=True)
+                        else:
+                            rows = norm_rows or legacy_rows
                     if not rows:
                         continue
                     for cand in rows:
