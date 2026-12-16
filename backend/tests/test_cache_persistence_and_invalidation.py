@@ -572,3 +572,217 @@ async def test_worker_term_harvesting_invalidates_and_persists_cache(tmp_path, m
     assert reloaded["context_cache_fingerprint"] is None
     assert reloaded["context_cache_expiry"] is None
     assert any(t["term"] == "Excalibur" for t in reloaded["glossary"]["terms"])
+
+
+@pytest.mark.asyncio
+async def test_worker_skips_harvest_when_in_band_terms_collected_and_normalizes_japanese_terms(tmp_path, monkeypatch):
+    from services.worker.translation_item_worker import process_translation_item
+    from utils.jobs_manager import jobs, update_job
+
+    project_name = "AnimeInBandShow"
+    _create_project_with_cache(project_name, cache_name="cachedContents/anime_old")
+    meta = storage.load_project_metadata(project_name)
+    meta["target_language"] = "Greek"
+    meta["original_language"] = "ja"
+    storage.save_project_metadata(project_name, meta)
+
+    media_file = tmp_path / "Anime.S01E01.mkv"
+    media_file.touch()
+    storage.save_original_subtitle(
+        project_name,
+        "S01E01",
+        "1\n00:00:01,000 --> 00:00:02,000\nTanjiro is here!\n",
+        filename="Anime.S01E01.en.srt",
+    )
+    storage.save_episode(
+        project_name,
+        "S01E01",
+        [{"id": "1", "timecode": "00:00:01,000 --> 00:00:02,000", "original": "Tanjiro is here!", "translated": ""}],
+        {"arr_media_path": str(media_file), "arr_source": True, "has_source_sub": True, "line_count": 1},
+    )
+
+    async def fake_translate(*args, **kwargs):
+        job_id = kwargs["job_id"]
+        storage.save_episode(
+            project_name,
+            "S01E01",
+            [{"id": "1", "timecode": "00:00:01,000 --> 00:00:02,000", "original": "Tanjiro is here!", "translated": "Ο Ταντζίρο είναι εδώ!", "translations": {"el": "Ο Ταντζίρο είναι εδώ!"}}],
+            {"arr_media_path": str(media_file), "arr_source": True, "has_source_sub": True, "line_count": 1, "translated": True},
+        )
+        res = dict(jobs[job_id].result or {})
+        res["in_band_terms_collected"] = True
+        res["in_band_new_terms"] = [{"term": "Tanjiro", "translation": "Ταντζίρο", "type": "person"}]
+        update_job(job_id, result=res)
+        return True
+
+    mock_client = MagicMock()
+    mock_harvest = AsyncMock(return_value=[{"term": "ShouldNotRun", "translation": "Όχι"}])
+    monkeypatch.setattr("utils.cache_manager._get_client", lambda: mock_client)
+    monkeypatch.setattr("services.worker.translation_item_worker.translate_episode_atomic", fake_translate)
+    monkeypatch.setattr("services.project_bootstrap.ensure_project_context", AsyncMock(return_value=({}, "")))
+    monkeypatch.setattr("services.term_harvester.harvest_terms_for_episode", mock_harvest)
+    monkeypatch.setattr("adk_config.adk_session_manager.update_glossary", AsyncMock())
+
+    item = {
+        "id": 101,
+        "project_name": project_name,
+        "episode_name": "S01E01",
+        "attempts": 0,
+        "options": {"enhance_glossary": True},
+    }
+    await process_translation_item(queue=MagicMock(), item=item, global_config={"new_terms_suggest_enabled": True})
+
+    # Post-episode harvest LLM call must be skipped when in-band extraction ran
+    mock_harvest.assert_not_awaited()
+    # Single queued episode still flushes in-band terms immediately and invalidates cache once
+    mock_client.caches.delete.assert_called_once_with(name="cachedContents/anime_old")
+    reloaded = storage.load_project_metadata(project_name)
+    assert reloaded["context_cache_name"] is None
+    tanjiro = next((t for t in reloaded["glossary"]["terms"] if t["term"] == "Tanjiro"), None)
+    assert tanjiro is not None
+    # Greek Japanese-name accent normalization applied to staged in-band term
+    assert tanjiro["translation"] == "Τάντζιρο"
+
+
+@pytest.mark.asyncio
+async def test_worker_defers_cache_invalidation_across_multi_episode_queue(tmp_path, monkeypatch):
+    from services.worker.translation_item_worker import process_translation_item
+    from utils.translation_queue import TranslationQueue
+
+    project_name = "MultiEpQueueShow"
+    _create_project_with_cache(project_name, cache_name="cachedContents/season_cache")
+
+    queue = TranslationQueue(db_path=tmp_path / "queue.db")
+    for ep in ("S01E01", "S01E02"):
+        media_file = tmp_path / f"Show.{ep}.mkv"
+        media_file.touch()
+        storage.save_original_subtitle(
+            project_name,
+            ep,
+            "1\n00:00:01,000 --> 00:00:02,000\nHello\n",
+            filename=f"Show.{ep}.en.srt",
+        )
+        storage.save_episode(
+            project_name,
+            ep,
+            [{"id": "1", "timecode": "00:00:01,000 --> 00:00:02,000", "original": "Hello", "translated": ""}],
+            {"arr_media_path": str(media_file), "arr_source": True, "has_source_sub": True, "line_count": 1},
+        )
+        queue.enqueue(project_name, ep, options={"enhance_glossary": True})
+
+    async def fake_translate(*args, **kwargs):
+        ep_name = kwargs["episode_name"]
+        ep_meta = storage.load_episode_metadata(project_name, ep_name) or {}
+        ep_meta["translated"] = True
+        storage.save_episode(
+            project_name,
+            ep_name,
+            [{"id": "1", "timecode": "00:00:01,000 --> 00:00:02,000", "original": "Hello", "translated": "Γεια", "translations": {"el": "Γεια"}}],
+            ep_meta,
+        )
+        return True
+
+    harvest_calls = []
+
+    async def fake_harvest(proj, ep, model_name=None):
+        harvest_calls.append((proj, ep, model_name))
+        if ep == "S01E01":
+            return [{"term": "Gondor", "translation": "Γκόντορ", "type": "location"}]
+        return []  # Episode 2 finds 0 new terms, but must still flush Episode 1's staged term
+
+    mock_client = MagicMock()
+    monkeypatch.setattr("utils.cache_manager._get_client", lambda: mock_client)
+    monkeypatch.setattr("services.worker.translation_item_worker.translate_episode_atomic", fake_translate)
+    monkeypatch.setattr("services.project_bootstrap.ensure_project_context", AsyncMock(return_value=({}, "")))
+    monkeypatch.setattr("services.term_harvester.harvest_terms_for_episode", fake_harvest)
+    monkeypatch.setattr("adk_config.adk_session_manager.update_glossary", AsyncMock())
+
+    # Process Episode 1 while Episode 2 is still pending in the queue
+    item1 = queue.claim_next()
+    assert item1 is not None
+    await process_translation_item(queue=queue, item=item1, global_config={})
+
+    # Fallback harvest must NOT pass translation model_name override
+    assert harvest_calls == [(project_name, "S01E01", None)]
+    # Cache must remain intact after Episode 1
+    mock_client.caches.delete.assert_not_called()
+    mid_meta = storage.load_project_metadata(project_name)
+    assert mid_meta["context_cache_name"] == "cachedContents/season_cache"
+    assert not any(t["term"] == "Gondor" for t in mid_meta["glossary"]["terms"])
+
+    # Process Episode 2 -> drains the project queue -> flushes staged terms and invalidates cache once
+    item2 = queue.claim_next()
+    assert item2 is not None
+    await process_translation_item(queue=queue, item=item2, global_config={})
+
+    assert harvest_calls == [(project_name, "S01E01", None), (project_name, "S01E02", None)]
+    mock_client.caches.delete.assert_called_once_with(name="cachedContents/season_cache")
+    final_meta = storage.load_project_metadata(project_name)
+    assert final_meta["context_cache_name"] is None
+    assert any(t["term"] == "Gondor" for t in final_meta["glossary"]["terms"])
+
+
+@pytest.mark.asyncio
+async def test_worker_flushes_staged_terms_when_batch_threshold_reached(tmp_path, monkeypatch):
+    from services.worker.translation_item_worker import process_translation_item
+    from utils.translation_queue import TranslationQueue
+
+    project_name = "ThresholdFlushShow"
+    _create_project_with_cache(project_name, cache_name="cachedContents/threshold_cache")
+
+    queue = TranslationQueue(db_path=tmp_path / "threshold_queue.db")
+    for ep in ("S01E01", "S01E02"):
+        media_file = tmp_path / f"Show.{ep}.mkv"
+        media_file.touch()
+        storage.save_original_subtitle(
+            project_name,
+            ep,
+            "1\n00:00:01,000 --> 00:00:02,000\nHello\n",
+            filename=f"Show.{ep}.en.srt",
+        )
+        storage.save_episode(
+            project_name,
+            ep,
+            [{"id": "1", "timecode": "00:00:01,000 --> 00:00:02,000", "original": "Hello", "translated": ""}],
+            {"arr_media_path": str(media_file), "arr_source": True, "has_source_sub": True, "line_count": 1},
+        )
+        queue.enqueue(project_name, ep, options={"enhance_glossary": True})
+
+    async def fake_translate(*args, **kwargs):
+        ep_name = kwargs["episode_name"]
+        ep_meta = storage.load_episode_metadata(project_name, ep_name) or {}
+        ep_meta["translated"] = True
+        storage.save_episode(
+            project_name,
+            ep_name,
+            [{"id": "1", "timecode": "00:00:01,000 --> 00:00:02,000", "original": "Hello", "translated": "Γεια", "translations": {"el": "Γεια"}}],
+            ep_meta,
+        )
+        return True
+
+    mock_client = MagicMock()
+    monkeypatch.setattr("utils.cache_manager._get_client", lambda: mock_client)
+    monkeypatch.setattr("services.worker.translation_item_worker.translate_episode_atomic", fake_translate)
+    monkeypatch.setattr("services.project_bootstrap.ensure_project_context", AsyncMock(return_value=({}, "")))
+    monkeypatch.setattr(
+        "services.term_harvester.harvest_terms_for_episode",
+        AsyncMock(return_value=[
+            {"term": "Rohan", "translation": "Ρόχαν", "type": "location"},
+            {"term": "Isengard", "translation": "Άιζενγκαρντ", "type": "location"},
+        ]),
+    )
+    monkeypatch.setattr("adk_config.adk_session_manager.update_glossary", AsyncMock())
+
+    # Batch threshold = 2: Episode 1 stages 2 terms -> flushes immediately even while Episode 2 is pending
+    item1 = queue.claim_next()
+    await process_translation_item(
+        queue=queue,
+        item=item1,
+        global_config={"glossary_stage_batch_threshold": 2},
+    )
+
+    mock_client.caches.delete.assert_called_once_with(name="cachedContents/threshold_cache")
+    reloaded = storage.load_project_metadata(project_name)
+    assert reloaded["context_cache_name"] is None
+    terms = {t["term"] for t in reloaded["glossary"]["terms"]}
+    assert {"Rohan", "Isengard"}.issubset(terms)

@@ -610,6 +610,8 @@ async def _translate_episode_atomic(
             logger.debug(f"{episode_name}: Episode-level TM semantic search skipped: {e}")
 
     bible = None
+    in_band_terms_collected = False
+    in_band_new_terms: List[Dict[str, str]] = []
     if use_whole_episode:
         from services.prompt_assembler import compile_bible, assemble_episode_request
         from utils.structured_output import parse_new_terms
@@ -709,8 +711,10 @@ async def _translate_episode_atomic(
                 )
                 clean_resp = strip_reasoning_blocks(resp_text or "")
                 if collect_terms and _attempt == 0:
+                    in_band_terms_collected = True
                     new_terms = parse_new_terms(clean_resp)
                     if new_terms:
+                        in_band_new_terms = list(new_terms)
                         save_suggestions(project_name, new_terms)
 
                 parsed_whole = parse_structured(clean_resp, expected_count=len(remaining))
@@ -1702,5 +1706,11 @@ async def _translate_episode_atomic(
             checkpoint_path.unlink()
         except Exception:
             pass
+
+    if job_id and job_id in jobs:
+        job_res = dict(jobs[job_id].result or {})
+        job_res["in_band_terms_collected"] = in_band_terms_collected
+        job_res["in_band_new_terms"] = in_band_new_terms
+        update_job(job_id, result=job_res)
 
     return True

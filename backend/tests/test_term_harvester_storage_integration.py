@@ -213,3 +213,70 @@ class TestTermHarvesterIntegration:
             {"index": 1, "original": "Only english", "translation": ""}
         ])
         assert await term_harvester.harvest_terms_for_episode(project_name, "S01E01") == []
+
+    @pytest.mark.asyncio
+    async def test_harvest_uses_project_glossary_model_and_zero_thinking(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(storage, "PROJECTS_DIR", tmp_path)
+        monkeypatch.setattr(atomic_io, "PROJECTS_DIR", tmp_path)
+        monkeypatch.setattr(project_store, "PROJECTS_DIR", tmp_path)
+
+        project_name = "GlossaryRoleModelShow"
+        episode_name = "S01E01"
+        storage.create_project(project_name, {
+            "target_language": "Greek",
+            "settings": {
+                "translation_model": "gemini-2.5-pro",
+                "glossary_model": "gemini-2.5-flash-lite",
+            },
+        })
+        storage.save_episode(project_name, episode_name, [
+            {"index": 1, "original": "Welcome to Rivendell.", "translated": "Καλώς ήρθατε στο Ρίβεντελ."},
+        ])
+
+        mock_resp = json.dumps({
+            "discovered_terms": [
+                {"term": "Rivendell", "translation": "Ρίβεντελ", "type": "location"}
+            ]
+        })
+
+        with patch("services.cached_translator.generate_cached", new_callable=AsyncMock) as mock_cached:
+            mock_cached.return_value = mock_resp
+            terms = await term_harvester.harvest_terms_for_episode(project_name, episode_name)
+
+        assert len(terms) == 1
+        assert terms[0]["term"] == "Rivendell"
+        mock_cached.assert_awaited_once()
+        _, kwargs = mock_cached.call_args
+        assert kwargs["model"] == "gemini-2.5-flash-lite"
+        assert kwargs["role"] == "glossary"
+        assert kwargs["thinking_budget"] == 0
+
+    @pytest.mark.asyncio
+    async def test_harvest_explicit_model_override_preserved(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(storage, "PROJECTS_DIR", tmp_path)
+        monkeypatch.setattr(atomic_io, "PROJECTS_DIR", tmp_path)
+        monkeypatch.setattr(project_store, "PROJECTS_DIR", tmp_path)
+
+        project_name = "ManualOverrideShow"
+        episode_name = "S01E01"
+        storage.create_project(project_name, {
+            "target_language": "Greek",
+            "settings": {"glossary_model": "gemini-2.5-flash-lite"},
+        })
+        storage.save_episode(project_name, episode_name, [
+            {"index": 1, "original": "Enter Mordor.", "translated": "Μπες στη Μόρντορ."},
+        ])
+
+        with patch("services.cached_translator.generate_cached", new_callable=AsyncMock) as mock_cached:
+            mock_cached.return_value = json.dumps({
+                "discovered_terms": [{"term": "Mordor", "translation": "Μόρντορ", "type": "location"}]
+            })
+            terms = await term_harvester.harvest_terms_for_episode(
+                project_name, episode_name, model_name="gemini-2.5-pro"
+            )
+
+        assert len(terms) == 1
+        _, kwargs = mock_cached.call_args
+        assert kwargs["model"] == "gemini-2.5-pro"
+        assert kwargs["role"] == "glossary"
+        assert kwargs["thinking_budget"] == 0

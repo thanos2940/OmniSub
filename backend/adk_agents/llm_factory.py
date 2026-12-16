@@ -66,7 +66,7 @@ _DEFAULT_THINKING_BUDGETS: Dict[str, int] = {
     "summary": 0,
     "consistency": 0,
     "scan": 0,
-    "glossary": -1,
+    "glossary": 0,
     "context": -1,
     "review": -1,
     "research": -1,

@@ -31,14 +31,21 @@ async def test_generate_strips_reasoning():
         assert resp == "Final Output"
 
 
-def test_thinking_budget_defaults():
-    """Mechanical roles default to 0 (off); judgment roles keep the model default."""
+def test_thinking_budget_defaults(monkeypatch):
+    """Mechanical roles (including glossary) default to 0 (off); judgment roles keep the model default."""
     assert resolve_thinking_budget("translation") == 0
     assert resolve_thinking_budget("repair") == 0
     assert resolve_thinking_budget("summary") == 0
+    assert resolve_thinking_budget("glossary") == 0
     assert resolve_thinking_budget("review") is None
-    assert resolve_thinking_budget("glossary") is None
     assert resolve_thinking_budget(None) is None
+
+    # Global config override still applies to glossary role
+    monkeypatch.setattr(
+        "utils.storage.load_global_config",
+        lambda: {"thinking_budgets": {"glossary": 512}},
+    )
+    assert resolve_thinking_budget("glossary") == 512
 
 
 def test_telemetry_extract_usage_shapes():
