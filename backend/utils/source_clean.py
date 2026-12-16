@@ -579,7 +579,7 @@ def reconstruct_cleaned_srt(
                 "original": orig_txt,
             }
             if "_ass" in entry:
-                row["_ass"] = entry["_ass"]
+                row["_ass"] = dict(entry["_ass"]) if isinstance(entry["_ass"], dict) else entry["_ass"]
             rows.append(row)
         return rows
 
@@ -589,9 +589,19 @@ def reconstruct_cleaned_srt(
     # cue list directly instead, so the splits survive into the exported file.
     if metadata.get("structure_authoritative"):
         rows = _rows_from_cleaned()
+        if fmt in ("ass", "ssa"):
+            from utils.ass_parser import unify_layer_duplicates
+            unify_layer_duplicates(rows)
         _autobalance_for_export(rows, fmt)
         if fmt in ("ass", "ssa"):
-            return export_ass(rows, original_content=raw_content, font_scale=font_scale, target_lang=target_lang_code)
+            deleted_ass_events = {int(i) for i in (metadata.get("deleted_ass_event_indexes") or [])}
+            return export_ass(
+                rows,
+                original_content=raw_content,
+                font_scale=font_scale,
+                target_lang=target_lang_code,
+                deleted_event_indices=deleted_ass_events or None,
+            )
         return reconstruct_subtitle(rows, fmt=fmt, original_content=raw_content, font_scale=font_scale, target_lang_code=target_lang_code)
 
     if not raw_content:

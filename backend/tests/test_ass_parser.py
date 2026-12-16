@@ -537,5 +537,198 @@ def test_build_units_srt_cues_with_empty_meta_keep_non_latin_and_single_letter()
     units, stats = aw.build_units(srt_cues, target_code="en")
     assert [u.text for u in units] == ["こんにちは", "Привет", "안녕하세요", "I"]
     assert stats["passthrough_cues"] == 2
+def test_plain_fallback_sorts_unsorted_events_chronologically_and_preserves_ass_features():
+    """Out-of-order ASS files (e.g. a 10-minute Sign before 1-second Default dialogue)
+    must match plain rows in chronological start-time order while preserving headers,
+    styles, comments, karaoke, drawings, and sign-fitting."""
+    import pysubs2
+
+    unsorted_ass = (
+        "[Script Info]\n"
+        "Title: Unsorted Fansub\n"
+        "ScriptType: v4.00+\n"
+        "PlayResX: 1920\n"
+        "PlayResY: 1080\n\n"
+        "[V4+ Styles]\n"
+        "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, "
+        "Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, "
+        "Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n"
+        "Style: Default,Arial,48,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,2,10,10,10,1\n"
+        "Style: Sign,Arial,44,&H00FFFF00,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,8,10,10,10,1\n\n"
+        "[Events]\n"
+        "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+        "Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,,keep this comment\n"
+        "Dialogue: 0,0:10:00.00,0:10:05.00,Sign,,0,0,0,,{\\an8\\pos(960,80)}EPISODE TEN SIGN\n"
+        "Dialogue: 0,0:00:01.00,0:00:03.00,Default,Alice,0,0,0,,Hello at one second.\n"
+        "Dialogue: 0,0:00:04.00,0:00:06.00,Default,,0,0,0,,{\\k20}ka{\\k20}ra\n"
+        "Dialogue: 0,0:00:07.00,0:00:09.00,Default,,0,0,0,,{\\p1}m 0 0 l 100 0 100 100{\\p0}\n"
+    )
+
+    # parse_ass sorts chronologically: 1-second dialogue first, 10-minute sign second.
+    parsed = ass_parser.parse_ass(unsorted_ass, include_passthrough=False)
+    assert [e["original"] for e in parsed] == ["Hello at one second.", "EPISODE TEN SIGN"]
+
+    # Plain rows without _ass metadata, in chronological order matching parse_ass.
+    plain_rows = [
+        {
+            "id": "1",
+            "timecode": "00:00:01,000 --> 00:00:03,000",
+            "original": "Hello at one second.",
+            "translated": "Γεια στο πρώτο δευτερόλεπτο.",
+        },
+        {
+            "id": "2",
+            "timecode": "00:10:00,000 --> 00:10:05,000",
+            "original": "EPISODE TEN SIGN",
+            "translated": "ΠΙΝΑΚΙΔΑ ΔΕΚΑΤΟΥ ΛΕΠΤΟΥ",
+        },
+    ]
+
+    out = ass_parser.reconstruct_ass(plain_rows, original_content=unsorted_ass, target_lang_code="el")
+    subs = pysubs2.SSAFile.from_string(out)
+
+    assert "[Script Info]" in out
+    assert "Style: Sign" in out
+    assert any(ev.is_comment and "keep this comment" in ev.text for ev in subs.events)
+    assert any("{\\k20}ka{\\k20}ra" in ev.text for ev in subs.events)
+    assert any("{\\p1}m 0 0 l 100 0 100 100{\\p0}" in ev.text for ev in subs.events)
+
+    sign_ev = next(ev for ev in subs.events if not ev.is_comment and ev.style == "Sign")
+    assert (sign_ev.start, sign_ev.end) == (600_000, 605_000)
+    assert "ΠΙΝΑΚΙΔΑ ΔΕΚΑΤΟΥ ΛΕΠΤΟΥ" in sign_ev.text
+    assert "{\\an8\\pos(960,80)}" in sign_ev.text
+
+    dialogue_ev = next(
+        ev for ev in subs.events
+        if not ev.is_comment and ev.style == "Default" and ev.start == 1000
+    )
+    assert (dialogue_ev.start, dialogue_ev.end) == (1000, 3000)
+    assert dialogue_ev.text == "Γεια στο πρώτο δευτερόλεπτο."
+
+
+def test_plain_fallback_emits_excess_split_rows_with_authoritative_timecodes():
+    """Passing more plain rows than translatable source events must clone the nearest
+    template event and emit every split row with its parsed timecode (zero dropped rows)."""
+    import pysubs2
+
+    unsorted_ass = (
+        "[Script Info]\nScriptType: v4.00+\nPlayResX: 1920\nPlayResY: 1080\n\n"
+        "[V4+ Styles]\n"
+        "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, "
+        "Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, "
+        "Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n"
+        "Style: Default,Arial,48,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,2,10,10,10,1\n"
+        "Style: Sign,Arial,40,&H00FFFF00,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,8,10,10,10,1\n\n"
+        "[Events]\n"
+        "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+        "Dialogue: 0,0:10:00.00,0:10:05.00,Sign,,0,0,0,,{\\pos(960,80)}LATE SIGN\n"
+        "Dialogue: 0,0:00:01.00,0:00:05.00,Default,Alice,0,0,0,,Long dialogue split into two cues.\n"
+    )
+
+    # 3 plain rows for 2 translatable source events (dialogue split into 2 + late sign)
+    plain_rows = [
+        {
+            "id": "1",
+            "timecode": "00:00:01,000 --> 00:00:03,000",
+            "original": "Long dialogue",
+            "translated": "Πρώτο μέρος διαλόγου",
+        },
+        {
+            "id": "2",
+            "timecode": "00:00:03,000 --> 00:00:05,000",
+            "original": "split into two cues.",
+            "translated": "Δεύτερο μέρος διαλόγου",
+        },
+        {
+            "id": "3",
+            "timecode": "00:10:00,000 --> 00:10:05,000",
+            "original": "LATE SIGN",
+            "translated": "ΑΡΓΗ ΠΙΝΑΚΙΔΑ",
+        },
+    ]
+
+    out = ass_parser.reconstruct_ass(plain_rows, original_content=unsorted_ass, target_lang_code="el")
+    subs = pysubs2.SSAFile.from_string(out)
+
+    defaults = sorted(
+        [(ev.start, ev.end, ev.text) for ev in subs.events if ev.style == "Default"],
+        key=lambda x: x[0],
+    )
+    assert defaults == [
+        (1000, 3000, "Πρώτο μέρος διαλόγου"),
+        (3000, 5000, "Δεύτερο μέρος διαλόγου"),
+    ]
+    # Zero overlap between split dialogue parts.
+    assert defaults[0][1] <= defaults[1][0]
+
+    signs = [(ev.start, ev.end, ev.text) for ev in subs.events if ev.style == "Sign"]
+    assert len(signs) == 1
+    assert signs[0][0] == 600_000 and signs[0][1] == 605_000
+    assert "ΑΡΓΗ ΠΙΝΑΚΙΔΑ" in signs[0][2]
+    assert "{\\pos(960,80)}" in signs[0][2]
+
+
+def test_indexed_split_without_split_flag_retimes_non_overlapping_parts():
+    """Multiple indexed rows sharing _ass['index'] without _ass['split']=True, as well as
+    single indexed rows with modified authoritative timecodes, must apply updated start/end."""
+    import pysubs2
+
+    ass = (
+        "[Script Info]\nScriptType: v4.00+\nPlayResX: 1920\nPlayResY: 1080\n\n"
+        "[V4+ Styles]\n"
+        "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, "
+        "Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, "
+        "Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n"
+        "Style: Default,Arial,48,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,2,10,10,10,1\n\n"
+        "[Events]\n"
+        "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+        "Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,Split me into two parts.\n"
+        "Dialogue: 0,0:00:05.00,0:00:07.00,Default,,0,0,0,,Retime me.\n"
+    )
+
+    entries = ass_parser.parse_ass(ass)
+    assert len(entries) == 2
+
+    # Two rows share _ass["index"] == 0, WITHOUT _ass["split"] = True:
+    # Part 1 updates via timecode only (stale _ass start_ms/end_ms),
+    # Part 2 updates via _ass start_ms/end_ms and timecode.
+    part1 = {
+        **entries[0],
+        "id": "1",
+        "timecode": "00:00:01,000 --> 00:00:02,000",
+        "translated": "Μέρος 1",
+        "_ass": dict(entries[0]["_ass"]),  # intentionally no "split" key, stale 1000..3000
+    }
+    part2_meta = dict(entries[0]["_ass"])
+    part2_meta["start_ms"] = 2000
+    part2_meta["end_ms"] = 3000
+    part2 = {
+        **entries[0],
+        "id": "2",
+        "timecode": "00:00:02,000 --> 00:00:03,000",
+        "translated": "Μέρος 2",
+        "_ass": part2_meta,  # intentionally no "split" key
+    }
+
+    # Single indexed row with modified authoritative timecode.
+    retimed_single = {
+        **entries[1],
+        "id": "3",
+        "timecode": "00:00:05,500 --> 00:00:07,500",
+        "translated": "Μετατοπισμένη γραμμή",
+        "_ass": dict(entries[1]["_ass"]),
+    }
+
+    out = ass_parser.reconstruct_ass([part1, part2, retimed_single], original_content=ass)
+    subs = pysubs2.SSAFile.from_string(out)
+
+    exported = [(ev.start, ev.end, ev.text) for ev in subs.events]
+    assert exported == [
+        (1000, 2000, "Μέρος 1"),
+        (2000, 3000, "Μέρος 2"),
+        (5500, 7500, "Μετατοπισμένη γραμμή"),
+    ]
+    # Zero overlap between the two split parts.
+    assert exported[0][1] <= exported[1][0]
 
 
