@@ -318,6 +318,15 @@ class AutopilotStore:
                 (source, arr_file_id)).fetchone()
         return self._decode(row)
 
+    def list_lookup_keys(self) -> List[Dict[str, Any]]:
+        """Lightweight snapshot of item lookup keys for reconcile passes (skips JSON blobs)."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT id, source, arr_item_id, arr_file_id, state "
+                "FROM items ORDER BY detected_at DESC, rowid DESC"
+            ).fetchall()
+        return [dict(r) for r in rows]
+
     def recover(self) -> int:
         """Startup: items interrupted mid-check or stranded in legacy 'detected' go back to ``waiting``, due now."""
         with self._lock:
