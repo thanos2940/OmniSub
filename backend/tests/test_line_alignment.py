@@ -68,3 +68,62 @@ def test_sentence_ends():
     assert la.complete_sentence("He never came.")
     assert not la.complete_sentence("I was going to...")
     assert not la.complete_sentence("and then")
+
+
+def test_reply_with_blank_trailing_marker_is_repaired_identically():
+    order = list(range(1, len(LINES) + 1))
+    sources = {n: LINES[n - 1] for n in order}
+    reply_no_blank = {n: (GOOD[n - 1] if n < 6 else GOOD[n]) for n in order[:-1]}
+    reply_with_blank = {**reply_no_blank, order[-1]: ""}
+
+    fixed_no_blank, summary_no_blank = la.repair_reply(order, reply_no_blank, sources, 0, "el")
+    fixed_with_blank, summary_with_blank = la.repair_reply(order, reply_with_blank, sources, 0, "el")
+
+    assert summary_with_blank is not None
+    assert summary_with_blank == summary_no_blank
+    assert summary_with_blank["gap"] == 1
+    assert summary_with_blank["from"] == 6
+    assert summary_with_blank["moved"] == 18
+    assert summary_with_blank["dropped"] == 0
+    assert summary_with_blank["dropped_ids"] == []
+    assert fixed_with_blank == fixed_no_blank
+    assert set(order) - set(fixed_with_blank) == {6}
+
+
+def test_repair_reply_exposes_dropped_ids_for_intermediate_evidence(monkeypatch):
+    order = list(range(1, 8))
+    sources = {n: LINES[n - 1] for n in order}
+    reply = {n: GOOD[n - 1] for n in order[:-1]}
+    monkeypatch.setattr(
+        la,
+        "realign",
+        lambda *a, **k: {"slipped": {4: 5, 5: 6, 6: 7}, "unsure": [3], "evidence": 12.0},
+    )
+
+    fixed, summary = la.repair_reply(order, reply, sources, 0, "el")
+    assert summary is not None
+    assert summary["moved"] == 0
+    assert summary["dropped"] == 4
+    assert summary["dropped_ids"] == [3, 4, 5, 6]
+    assert set(fixed) == {1, 2}
+
+
+def test_repair_reply_exposes_dropped_ids_for_unsure_and_clashed_targets(monkeypatch):
+    order = list(range(1, 7))
+    sources = {n: LINES[n - 1] for n in order}
+    reply = {n: GOOD[n - 1] for n in order}
+    # gap=-1 (extra=1): line 4 wants to move onto 3 (clashes with out[3]), line 5 moves cleanly onto 4, line 2 is unsure
+    monkeypatch.setattr(
+        la,
+        "realign",
+        lambda *a, **k: {"slipped": {4: 3, 5: 4}, "unsure": [2], "evidence": 25.0},
+    )
+
+    fixed, summary = la.repair_reply(order, reply, sources, 1, "el")
+    assert summary is not None
+    assert summary["moved"] == 1
+    assert summary["dropped"] == 2
+    assert summary["dropped_ids"] == [2, 3]
+    assert fixed[4] == reply[5]
+    assert 2 not in fixed and 3 not in fixed
+
