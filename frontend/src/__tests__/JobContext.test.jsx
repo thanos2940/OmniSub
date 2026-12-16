@@ -403,4 +403,126 @@ describe('JobContext', () => {
         await tick(5000);
         expect(api.getActivity).toHaveBeenCalledTimes(1);
     });
+
+    it('doubles WebSocket reconnect delays from 3s up to 60s on visible disconnects and resets after onopen', async () => {
+        class MockWebSocket {
+            static CONNECTING = 0;
+            static OPEN = 1;
+            static CLOSED = 3;
+            static instances = [];
+            constructor(url) {
+                this.url = url;
+                this.readyState = MockWebSocket.CONNECTING;
+                MockWebSocket.instances.push(this);
+            }
+            open() {
+                this.readyState = MockWebSocket.OPEN;
+                this.onopen?.();
+            }
+            send() {}
+            close() {
+                this.readyState = MockWebSocket.CLOSED;
+                this.onclose?.();
+            }
+        }
+        vi.stubGlobal('WebSocket', MockWebSocket);
+        api.getWsTicket.mockClear();
+        serveSnapshots([emptySnapshot()]);
+
+        renderHook(() => useJobs(), { wrapper });
+        await tick(0);
+        expect(MockWebSocket.instances).toHaveLength(1);
+        expect(api.getWsTicket).toHaveBeenCalledTimes(1);
+
+        const expectedDelays = [3000, 6000, 12000, 24000, 48000, 60000, 60000];
+        for (let i = 0; i < expectedDelays.length; i += 1) {
+            const delay = expectedDelays[i];
+            const prevCount = MockWebSocket.instances.length;
+
+            act(() => { MockWebSocket.instances[prevCount - 1].close(); });
+            await tick(delay - 1);
+            expect(MockWebSocket.instances).toHaveLength(prevCount);
+
+            await tick(1);
+            expect(MockWebSocket.instances).toHaveLength(prevCount + 1);
+        }
+
+        // Opening a connection resets the backoff back to 3,000ms
+        const openIndex = MockWebSocket.instances.length - 1;
+        act(() => { MockWebSocket.instances[openIndex].open(); });
+        await tick(0);
+
+        act(() => { MockWebSocket.instances[openIndex].close(); });
+        await tick(2999);
+        expect(MockWebSocket.instances).toHaveLength(openIndex + 1);
+
+        await tick(1);
+        expect(MockWebSocket.instances).toHaveLength(openIndex + 2);
+    });
+
+    it('applies exponential backoff on synchronous WebSocket construction errors and aborts mid-ticket if tab hides', async () => {
+        let shouldThrow = true;
+        let resolveTicket;
+        class MockWebSocket {
+            static CONNECTING = 0;
+            static OPEN = 1;
+            static CLOSED = 3;
+            static attempts = 0;
+            static instances = [];
+            constructor(url) {
+                MockWebSocket.attempts += 1;
+                if (shouldThrow) throw new Error('boom');
+                this.url = url;
+                this.readyState = MockWebSocket.CONNECTING;
+                MockWebSocket.instances.push(this);
+            }
+            open() {
+                this.readyState = MockWebSocket.OPEN;
+                this.onopen?.();
+            }
+            send() {}
+            close() {
+                this.readyState = MockWebSocket.CLOSED;
+                this.onclose?.();
+            }
+        }
+        vi.stubGlobal('WebSocket', MockWebSocket);
+        api.getWsTicket.mockReset();
+        api.getWsTicket.mockResolvedValue({ data: { ticket: 't1' } });
+        serveSnapshots([emptySnapshot()]);
+
+        renderHook(() => useJobs(), { wrapper });
+        await tick(0);
+        expect(MockWebSocket.attempts).toBe(1);
+
+        // First retry at 3,000ms
+        await tick(2999);
+        expect(MockWebSocket.attempts).toBe(1);
+        await tick(1);
+        expect(MockWebSocket.attempts).toBe(2);
+
+        // Second retry at 6,000ms; tab hides while getWsTicket is in-flight
+        shouldThrow = false;
+        api.getWsTicket.mockImplementationOnce(() => new Promise((resolve) => {
+            resolveTicket = resolve;
+        }));
+        await tick(5999);
+        expect(MockWebSocket.attempts).toBe(2);
+        await tick(1);
+        expect(api.getWsTicket).toHaveBeenCalledTimes(3);
+
+        Object.defineProperty(document, 'hidden', { configurable: true, value: true });
+        document.dispatchEvent(new Event('visibilitychange'));
+        await act(async () => {
+            resolveTicket({ data: { ticket: 'late-ticket' } });
+            await Promise.resolve();
+        });
+        expect(MockWebSocket.instances).toHaveLength(0);
+
+        // Returning to visible reconnects immediately
+        Object.defineProperty(document, 'hidden', { configurable: true, value: false });
+        document.dispatchEvent(new Event('visibilitychange'));
+        await tick(0);
+        expect(MockWebSocket.instances).toHaveLength(1);
+    });
 });
