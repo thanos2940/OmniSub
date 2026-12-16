@@ -21,11 +21,14 @@ import re
 from typing import Dict, List, Optional, Tuple
 
 _POS = re.compile(r"\\pos\(\s*(-?[\d.]+)\s*,\s*(-?[\d.]+)\s*\)")
-_MOVE = re.compile(r"\\move\(\s*(-?[\d.]+)\s*,\s*(-?[\d.]+)")
+_MOVE = re.compile(
+    r"\\move\(\s*(-?[\d.]+)\s*,\s*(-?[\d.]+)\s*,\s*(-?[\d.]+)\s*,\s*(-?[\d.]+)"
+    r"(?:\s*,\s*-?[\d.]+\s*,\s*-?[\d.]+)?\s*\)"
+)
 _AN = re.compile(r"\\an([1-9])")
 _FS = re.compile(r"\\fs([\d.]+)")
 _FSCX = re.compile(r"\\fscx([\d.]+)")
-_BOLD = re.compile(r"\\b(\d)")
+_BOLD = re.compile(r"\\b(\d+)")
 
 SAFE_MARGIN = 0.04       # fraction of the frame width kept clear on each side
 LINE_HEIGHT = 1.2        # line pitch relative to font size
@@ -96,11 +99,12 @@ def wrap_words(text: str, fs: float, bold: bool, limit: float) -> Optional[List[
 
 
 class _Item:
-    __slots__ = ("ev", "prefix", "text", "suffix", "x", "y", "an", "fs", "fscx", "bold", "start", "end", "lines")
+    __slots__ = ("ev", "prefix", "text", "suffix", "x", "y", "x2", "y2", "an", "fs", "fscx", "bold", "start", "end", "lines")
 
-    def __init__(self, ev, prefix, text, suffix, x, y, an, fs, fscx, bold, start, end):
+    def __init__(self, ev, prefix, text, suffix, x, y, an, fs, fscx, bold, start, end, x2=None, y2=None):
         self.ev, self.prefix, self.text, self.suffix = ev, prefix, text, suffix
-        self.x, self.y, self.an, self.fs, self.fscx, self.bold = x, y, an, fs, fscx, bold
+        self.x, self.y, self.x2, self.y2 = x, y, x2, y2
+        self.an, self.fs, self.fscx, self.bold = an, fs, fscx, bold
         self.start, self.end = start, end
         self.lines = text.count("\n") + 1
 
@@ -128,14 +132,24 @@ def _hspan(it: _Item, width: float) -> Tuple[float, float]:
     return it.x - width / 2, it.x + width / 2
 
 
-def _room(it: _Item, frame_w: float) -> float:
+def _room_at(x: float, an: int, frame_w: float) -> float:
     m = frame_w * SAFE_MARGIN
-    a = _anchor(it.an)
+    a = _anchor(an)
     if a == "left":
-        return frame_w - m - it.x
+        return frame_w - m - x
     if a == "right":
-        return it.x - m
-    return 2 * min(it.x - m, frame_w - m - it.x)
+        return x - m
+    return 2 * min(x - m, frame_w - m - x)
+
+
+def _room(it: _Item, frame_w: float) -> float:
+    r1 = _room_at(it.x, it.an, frame_w)
+    if it.x2 is None:
+        return r1
+    r2 = _room_at(it.x2, it.an, frame_w)
+    if r1 > 0 and r2 > 0:
+        return min(r1, r2)
+    return max(r1, r2)
 
 
 def _widest(it: _Item) -> float:
@@ -154,13 +168,14 @@ def fit_translated_sign_group(
     if not group:
         return 0
 
-    first = group[0]
-    ratios = []
+    on_screen: List[Tuple[_Item, float]] = []
+    ratios: List[float] = []
     for it in group:
         room = _room(it, frame_w)
-        widest = _widest(it)
         if room <= 0:
-            return 0
+            continue
+        on_screen.append((it, room))
+        widest = _widest(it)
         if widest > 0:
             ratios.append(room / widest)
 
@@ -173,25 +188,36 @@ def fit_translated_sign_group(
     from utils.ass_parser import _plain_to_ass_text
 
     # 1. Wrap into extra lines if that stays clear of simultaneous signs.
-    min_room = min(_room(it, frame_w) for it in group)
-    limit = min_room / (first.fscx / 100.0) if first.fscx > 0 else min_room
-    lines = wrap_words(first.text, first.fs, first.bold, limit)
+    active = [(it, room) for it, room in on_screen if it.fs > 0 and it.fscx > 0]
+    if not active:
+        return 0
+    ref = active[0][0]
+    limit = min(
+        room / ((it.fscx / 100.0) * (it.fs / ref.fs))
+        for it, room in active
+    )
+    lines = wrap_words(ref.text, ref.fs, ref.bold, limit)
     collides = any(_collides(it, all_items, len(lines), lines, frame_w) for it in group) if lines else True
-    if lines and len(lines) <= MAX_LINES and len(lines) > first.lines and not collides:
+    if lines and len(lines) <= MAX_LINES and len(lines) > ref.lines and not collides:
         wrapped_text = _plain_to_ass_text("\n".join(lines))
         changed = 0
         for it in group:
+            if it.fscx <= 0:
+                continue
             it.ev.text = it.prefix + wrapped_text + it.suffix
             changed += 1
         return changed
 
     # 2. Scale each frame's fscx (and fs if needed) proportionally by min_ratio.
     changed = 0
-    plain_text = _plain_to_ass_text(first.text)
+    plain_text = _plain_to_ass_text(ref.text)
     for it in group:
-        new_fscx = max(MIN_CONDENSE, int(it.fscx * min_ratio))
+        if it.fscx <= 0:
+            continue
+        floor_fscx = min(MIN_CONDENSE, int(it.fscx))
+        new_fscx = max(floor_fscx, int(it.fscx * min_ratio))
         extra = f"\\fscx{new_fscx}"
-        actual_fscx_ratio = (new_fscx / it.fscx) if it.fscx > 0 else 1.0
+        actual_fscx_ratio = new_fscx / it.fscx
         if actual_fscx_ratio > min_ratio:
             fs_ratio = min_ratio / actual_fscx_ratio
             new_fs = max(int(it.fs * MIN_FONT_FRACTION), int(it.fs * fs_ratio))
@@ -243,19 +269,30 @@ def fit_sign_events(subs, raw_items: List[Tuple]) -> int:
     items: List[_Item] = []
     for ev, prefix, text, suffix, start, end in raw_items:
         static_prefix = _strip_transforms(prefix)
-        pm = _POS.search(static_prefix) or _MOVE.search(static_prefix)
-        if not pm or not text.strip():
+        pos_m = _POS.search(static_prefix)
+        move_m = None if pos_m else _MOVE.search(static_prefix)
+        if (not pos_m and not move_m) or not text.strip():
             continue  # un-pinned events are wrapped by the player inside the margins
+        if pos_m:
+            x, y = float(pos_m.group(1)), float(pos_m.group(2))
+            x2, y2 = None, None
+        else:
+            x, y = float(move_m.group(1)), float(move_m.group(2))
+            x2, y2 = float(move_m.group(3)), float(move_m.group(4))
         style = subs.styles.get(ev.style)
-        an_m = _AN.search(static_prefix)
-        an = int(an_m.group(1)) if an_m else int(getattr(style, "alignment", 2) or 2)
+        an_all = _AN.findall(static_prefix)
+        an = int(an_all[-1]) if an_all else int(getattr(style, "alignment", 2) or 2)
         fs_all = _FS.findall(static_prefix)
         fs = float(fs_all[-1]) if fs_all else float(getattr(style, "fontsize", 40) or 40)
         fx = _FSCX.findall(static_prefix)
         fscx = float(fx[-1]) if fx else float(getattr(style, "scalex", 100) or 100)
         b = _BOLD.findall(static_prefix)
-        bold = (b[-1] == "1") if b else bool(getattr(style, "bold", False))
-        items.append(_Item(ev, prefix, text, suffix, float(pm.group(1)), float(pm.group(2)), an, fs, fscx, bold, start, end))
+        if b:
+            b_val = int(b[-1])
+            bold = b_val == 1 or b_val >= 600
+        else:
+            bold = bool(getattr(style, "bold", False))
+        items.append(_Item(ev, prefix, text, suffix, x, y, an, fs, fscx, bold, start, end, x2=x2, y2=y2))
 
     sign_groups: Dict[Tuple[str, str], List[_Item]] = {}
     for it in items:
