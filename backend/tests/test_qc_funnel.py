@@ -595,3 +595,93 @@ async def test_repair_pass_preserves_unrelated_flags_and_normalizes_greek_questi
     assert "review_issues" not in rows[2]
 
 
+def test_validate_line_glossary_strips_ass_escapes_overrides_and_html_tags():
+    glossary = {
+        "terms": [
+            {"term": "Guild", "translation": "Συντεχνία"},
+            {"term": "red", "translation": "κόκκινο"},
+            {"term": "Arial", "translation": "Άριαλ"},
+        ]
+    }
+
+    # Valid ASS/HTML cues where \N, \n, \h, override blocks, or HTML tags touch a glossary term
+    assert validate_line(
+        r"Welcome to the\NGuild.",
+        r"Καλώς ήρθες στη\NΣυντεχνία.",
+        "el",
+        glossary=glossary,
+    ) == []
+    assert validate_line(
+        r"Welcome to the\nGuild.",
+        r"Καλώς ήρθες στη\nΣυντεχνία.",
+        "el",
+        glossary=glossary,
+    ) == []
+    assert validate_line(
+        r"Welcome to the\hGuild.",
+        r"Καλώς ήρθες στη\hΣυντεχνία.",
+        "el",
+        glossary=glossary,
+    ) == []
+    assert validate_line(
+        r"{\an8\fnArial}Welcome to the\NGuild.",
+        r"{\an8\fnArial}Καλώς ήρθες στη\NΣυντεχνία.",
+        "el",
+        glossary=glossary,
+    ) == []
+    assert validate_line(
+        '<font color="red">Welcome to the Guild.</font>',
+        '<font color="red">Καλώς ήρθες στη Συντεχνία.</font>',
+        "el",
+        glossary=glossary,
+    ) == []
+
+    # Tag attributes and ASS override parameters must NOT trigger false glossary matches
+    assert validate_line(
+        '<font color="red">Hello there.</font>',
+        '<font color="red">Γεια σου.</font>',
+        "el",
+        glossary=glossary,
+    ) == []
+    assert validate_line(
+        r"{\an8\fnArial}Hello there.",
+        r"{\an8\fnArial}Γεια σου.",
+        "el",
+        glossary=glossary,
+    ) == []
+
+    # Real glossary violations preceded by \N, \n, \h, ASS overrides, or HTML tags must still be caught
+    for orig, trans in (
+        (r"Welcome to the\NGuild.", r"Καλώς ήρθες στην\Nομάδα."),
+        (r"Welcome to the\nGuild.", r"Καλώς ήρθες στην\nομάδα."),
+        (r"Welcome to the\hGuild.", r"Καλώς ήρθες στην\hομάδα."),
+        (r"{\an8}Welcome to the\NGuild.", r"{\an8}Καλώς ήρθες στην\Nομάδα."),
+        ('<font color="red">Welcome to the Guild.</font>', '<font color="red">Καλώς ήρθες στην ομάδα.</font>'),
+    ):
+        issues = validate_line(orig, trans, "el", glossary=glossary)
+        assert any("missing glossary term 'Guild'" in issue for issue in issues), (orig, trans, issues)
+
+
+@pytest.mark.asyncio
+async def test_repair_pass_accepts_valid_ass_repair_with_glossary_after_newline():
+    glossary = {"terms": [{"term": "Guild", "translation": "Συντεχνία"}]}
+    rows = [_line(r"Welcome to the\NGuild.", r"Καλώς ήρθες στην\Nομάδα.")]
+    tickets = validate_lines(rows, "el", glossary=glossary)
+    assert len(tickets) == 1
+    assert any("missing glossary term 'Guild'" in issue for issue in tickets[0]["issues"])
+
+    async def good_generate(model_name, prompt, **kwargs):
+        return r"1| Καλώς ήρθες στη\NΣυντεχνία."
+
+    with patch("adk_agents.llm_factory.generate", good_generate):
+        fixed = await run_repair_pass(
+            rows, tickets, "el", "Greek", "el", "gemini-2.5-flash", _NoLimiter(), glossary=glossary
+        )
+
+    assert fixed == 1
+    assert rows[0]["translated"] == r"Καλώς ήρθες στη\NΣυντεχνία."
+    assert "needs_review" not in rows[0]
+    assert "review_issues" not in rows[0]
+
+
+
