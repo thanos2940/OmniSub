@@ -31,6 +31,7 @@ from utils.structured_output import parse_structured, parse_new_terms
 from utils.model_resolver import resolve_model
 from adk_agents.llm_factory import get_recommended_chunk_size, resolve_thinking_budget
 from services.prompt_assembler import compile_bible, assemble_scene_request, TranslationRequest
+from services.tm_policy import prefill_exact_matches, writeback_filtered_translations
 
 logger = logging.getLogger(__name__)
 
@@ -114,48 +115,24 @@ class BatchTranslator:
                 r["translated"] = r.get("original", "")
                 r.setdefault("translations", {})[target_code] = r.get("original", "")
 
-        # TranslationMemory exact-match pre-filling (parity with live lane).
-        tm_enabled = bool(config.get("tm_enabled", True)) and not bool(options.get("disable_tm", False))
-        tm = None
-        if tm_enabled:
-            try:
-                from utils.translation_memory import TranslationMemory
-                tm = TranslationMemory(project, lang_code=target_code)
-                tm_threshold = float(config.get("tm_exact_match_threshold", 0.95))
-                max_words = config.get("tm_exact_reuse_max_words", None)
-                require_same_speaker = bool(config.get("tm_exact_reuse_require_same_speaker", False))
-                speakers = [r.get("character", "") for r in rows] if require_same_speaker else None
-                exact_matches = tm.get_exact_matches(
-                    [r.get("original", "") for r in rows],
-                    threshold=tm_threshold,
-                    max_words=max_words,
-                    require_same_speaker=require_same_speaker,
-                    speakers=speakers,
-                )
-                tm_exact_count = 0
-                for idx, match_info in exact_matches.items():
-                    if not (0 <= idx < len(rows)):
-                        continue
-                    row = rows[idx]
-                    if row.get("_ass", {}).get("translatable") is False:
-                        continue
-                    if _has_translation(row, target_code, is_primary):
-                        continue
-                    trans_text = match_info.get("target") if isinstance(match_info, dict) else match_info
-                    if not trans_text:
-                        continue
-                    row.setdefault("translations", {})[target_code] = trans_text
-                    if is_primary:
-                        row["translated"] = trans_text
-                    row["from_tm"] = True
-                    tm_exact_count += 1
-                if tm_exact_count > 0:
-                    logger.info(
-                        f"Batch: {project}/{episode}: pre-filled {tm_exact_count} exact match(es) "
-                        "from Translation Memory."
-                    )
-            except Exception as e:
-                logger.warning(f"Batch: TM exact match check failed for {project}/{episode}: {e}")
+        # TranslationMemory exact-match pre-filling (shared lane policy).
+        prefill_res = prefill_exact_matches(
+            rows,
+            project_name=project,
+            target_code=target_code,
+            is_primary=is_primary,
+            config=config,
+            disable_tm=bool(options.get("disable_tm", False)),
+        )
+        tm_enabled = prefill_res.enabled
+        tm = prefill_res.tm
+        if prefill_res.error:
+            logger.warning(f"Batch: TM exact match check failed for {project}/{episode}: {prefill_res.error}")
+        elif prefill_res.count > 0:
+            logger.info(
+                f"Batch: {project}/{episode}: pre-filled {prefill_res.count} exact match(es) "
+                "from Translation Memory."
+            )
 
         # Scene chunking with the model-aware budget (same as the live worker).
         configured_max = config.get("max_lines_per_scene", 200)
@@ -338,46 +315,24 @@ class BatchTranslator:
         meta["bible_fp"] = plan.bible_fp  # D4: which bible this run used
         storage.save_episode(project, episode, plan.rows, meta)
 
-        # Write clean recurring/short completed lines back to Translation Memory.
+        # Write clean recurring/short completed lines back to Translation Memory (shared lane policy).
         if plan.tm_enabled:
-            try:
-                tm = plan.tm
-                if tm is None:
-                    from utils.translation_memory import TranslationMemory
-                    tm = TranslationMemory(project, lang_code=plan.target_code)
-                frequencies = storage.get_project_line_frequencies(project) or {}
-                duplicate_lines = {line for line, count in frequencies.items() if count >= 2}
-
-                filtered_sources: List[str] = []
-                filtered_targets: List[str] = []
-                for row in plan.rows:
-                    if row.get("_ass", {}).get("translatable") is False:
-                        continue
-                    if row.get("needs_review"):
-                        continue
-                    src = row.get("original") or ""
-                    tgt = (row.get("translations") or {}).get(plan.target_code)
-                    if not str(tgt or "").strip() and plan.is_primary:
-                        tgt = row.get("translated") or ""
-                    src_clean = str(src).strip()
-                    tgt_clean = str(tgt or "").strip()
-                    if not src_clean or not tgt_clean:
-                        continue
-
-                    normalized_src = src_clean.lower()
-                    word_count = len(src_clean.split())
-                    if normalized_src in duplicate_lines or word_count <= 3:
-                        filtered_sources.append(src)
-                        filtered_targets.append(str(tgt))
-
-                if filtered_sources:
-                    added = tm.add_translations(filtered_sources, filtered_targets, episode)
-                    logger.info(
-                        f"Batch: {project}/{episode}: stored {added} common/duplicate line(s) "
-                        f"in Translation Memory (filtered from {len(plan.rows)} total lines)."
-                    )
-            except Exception as e:
-                logger.warning(f"Batch: TM writeback failed for {project}/{episode} (non-critical): {e}")
+            wb_res = writeback_filtered_translations(
+                plan.rows,
+                project_name=project,
+                episode_name=episode,
+                target_code=plan.target_code,
+                is_primary=plan.is_primary,
+                config={"tm_enabled": plan.tm_enabled},
+                tm=plan.tm,
+            )
+            if wb_res.error:
+                logger.warning(f"Batch: TM writeback failed for {project}/{episode} (non-critical): {wb_res.error}")
+            elif wb_res.candidate_count > 0:
+                logger.info(
+                    f"Batch: {project}/{episode}: stored {wb_res.stored_count} common/duplicate line(s) "
+                    f"in Translation Memory (filtered from {wb_res.total_cues} total lines)."
+                )
 
         media_path = meta.get("arr_media_path")
         if media_path:

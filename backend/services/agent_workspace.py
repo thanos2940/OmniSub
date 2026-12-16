@@ -538,6 +538,7 @@ def apply_translations(
             cue.setdefault("translations", {})[target_code] = clean
             if is_primary:
                 cue["translated"] = clean
+            cue.pop("from_tm", None)
             written += 1
     return written
 

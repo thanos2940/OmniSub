@@ -17,6 +17,7 @@ from utils.translation_queue import TranslationQueue, KIND_TRANSLATION, PRIORITY
 from utils.language_codes import to_code
 from utils.episode_summaries import EpisodeSummaryManager
 from services import agent_workspace as aw
+from services.tm_policy import prefill_exact_matches
 from services.agent_tasks.common import logger, REPO_ROOT, _now, _options, _ignored_item, cli_command
 
 
@@ -206,11 +207,35 @@ class WorkspacesMixin:
 
         before = sum(1 for c in cues if isinstance(c.get("_ass"), dict) and c["_ass"].get("translatable") is False)
         before_tr = [(c.get("translated"), (c.get("translations") or {}).get(target_code)) for c in cues]
+        from utils.ass_parser import refresh_passthrough
+        refresh_passthrough(cues)
+
+        disable_tm = bool(opts.get("disable_tm", False))
+        tm_prefilled_count = 0
+        if mode != "full":
+            tm_res = prefill_exact_matches(
+                cues,
+                project_name=project_name,
+                target_code=target_code,
+                is_primary=is_primary,
+                config=storage.load_global_config() or {},
+                disable_tm=disable_tm,
+            )
+            tm_prefilled_count = tm_res.count
+            if tm_res.error:
+                logger.warning(f"Agent: TM exact match check failed for {project_name}/{episode_name}: {tm_res.error}")
+            elif tm_prefilled_count > 0:
+                logger.info(
+                    f"Agent: {project_name}/{episode_name}: pre-filled {tm_prefilled_count} exact match(es) "
+                    "from Translation Memory."
+                )
+
         units, stats = aw.build_workspace(cues, proj_meta, target_code=target_code, is_primary=is_primary, full=(mode == "full"))
+        stats["tm_prefilled_cues"] = tm_prefilled_count
         after = sum(1 for c in cues if isinstance(c.get("_ass"), dict) and c["_ass"].get("translatable") is False)
         after_tr = [(c.get("translated"), (c.get("translations") or {}).get(target_code)) for c in cues]
         if after != before or after_tr != before_tr:
-            # Newer karaoke rules reclassified cues or pre-filled song lyrics — persist so the editor and export agree.
+            # Newer karaoke rules reclassified cues or pre-filled TM/song lyrics — persist so the editor and export agree.
             storage.save_episode(project_name, episode_name, cues)
 
         if not units:
@@ -254,6 +279,8 @@ class WorkspacesMixin:
             "target_code": target_code,
             "is_primary": is_primary,
             "mode": mode,
+            "disable_tm": disable_tm,
+            "tm_prefilled_cues": tm_prefilled_count,
             "units": len(units),
             "total_cues": len(cues),
             "created_at": _now(),
@@ -271,6 +298,7 @@ class WorkspacesMixin:
             "episode_name": episode_name,
             "target_language": target_name,
             "mode": mode,
+            "tm_prefilled_cues": tm_prefilled_count,
             "units": len(units),
             "dialogue_units": stats["dialogue_units"],
             "sign_units": stats["sign_units"],

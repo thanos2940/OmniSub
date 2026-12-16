@@ -342,42 +342,28 @@ async def _translate_episode_atomic(
     profile_mgr = CharacterProfileManager(project_name)
     profiles_enabled = global_config.get("character_profiles_enabled", True)
 
-    tm_enabled = global_config.get("tm_enabled", True) and not disable_tm
-    tm = None
-    tm_exact_count = 0
+    from services.tm_policy import prefill_exact_matches, writeback_filtered_translations
 
-    if tm_enabled:
-        try:
-            tm = TranslationMemory(project_name, lang_code=target_lang_code)
-            tm_threshold = float(global_config.get("tm_exact_match_threshold", 0.95))
-            max_words = global_config.get("tm_exact_reuse_max_words", None)
-            require_same_speaker = bool(global_config.get("tm_exact_reuse_require_same_speaker", False))
-            speakers = [line.get("character", "") for line in parsed_srt] if require_same_speaker else None
-
-            # Offload CPU/LanceDB search to worker thread and pass proper parameters
-            exact_matches = await asyncio.to_thread(
-                tm.get_exact_matches,
-                [line.get("original", "") for line in parsed_srt],
-                threshold=tm_threshold,
-                max_words=max_words,
-                require_same_speaker=require_same_speaker,
-                speakers=speakers,
-            )
-            for idx, match_info in exact_matches.items():
-                trans_text = match_info.get("target") if isinstance(match_info, dict) else match_info
-                if idx not in translated_map and trans_text:
-                    translated_map[idx] = trans_text
-                    if "translations" not in parsed_srt[idx]:
-                        parsed_srt[idx]["translations"] = {}
-                    parsed_srt[idx]["translations"][target_lang_code] = trans_text
-                    if target_lang_code == primary_code:
-                        parsed_srt[idx]["translated"] = trans_text
-                    parsed_srt[idx]["from_tm"] = True
-                    tm_exact_count += 1
-            if tm_exact_count > 0:
-                update_job(job_id, log=f"{episode_name}: Pre-filled {tm_exact_count} exact matches from Translation Memory.")
-        except Exception as e:
-            update_job(job_id, log=f"{episode_name}: TM exact match check failed: {e}")
+    prefill_res = await asyncio.to_thread(
+        prefill_exact_matches,
+        parsed_srt,
+        project_name=project_name,
+        target_code=target_lang_code,
+        is_primary=(target_lang_code == primary_code),
+        config=global_config,
+        disable_tm=disable_tm,
+        tm_cls=TranslationMemory,
+        skip_indices=set(translated_map.keys()),
+    )
+    tm_enabled = prefill_res.enabled
+    tm = prefill_res.tm
+    tm_exact_count = prefill_res.count
+    for idx in prefill_res.prefilled_indices:
+        translated_map[idx] = parsed_srt[idx]["translations"][target_lang_code]
+    if prefill_res.error:
+        update_job(job_id, log=f"{episode_name}: TM exact match check failed: {prefill_res.error}")
+    elif tm_exact_count > 0:
+        update_job(job_id, log=f"{episode_name}: Pre-filled {tm_exact_count} exact matches from Translation Memory.")
 
     # Pre-fill song lyrics from song_lyrics_memory if translate_lyrics is enabled
     translate_lyrics = project_meta.get("settings", {}).get("translate_lyrics", project_meta.get("translate_lyrics", True))
@@ -1647,37 +1633,24 @@ async def _translate_episode_atomic(
     storage.save_episode(project_name, episode_name, parsed_srt, metadata)
 
     if tm is not None:
-        try:
-            source_lines = [line.get("original", "") for line in parsed_srt]
-            target_lines = [line.get("translations", {}).get(target_lang_code, "") for line in parsed_srt]
-            
-            frequencies = storage.get_project_line_frequencies(project_name)
-            duplicate_lines = {line for line, count in frequencies.items() if count >= 2}
-            
-            filtered_sources = []
-            filtered_targets = []
-            for line, src, tgt in zip(parsed_srt, source_lines, target_lines):
-                if line.get("from_tm"):
-                    continue
-                src_clean = src.strip()
-                tgt_clean = tgt.strip()
-                if not src_clean or not tgt_clean:
-                    continue
-                
-                normalized_src = src_clean.lower()
-                word_count = len(src_clean.split())
-                
-                if normalized_src in duplicate_lines or word_count <= 3:
-                    filtered_sources.append(src)
-                    filtered_targets.append(tgt)
-            
-            if filtered_sources:
-                added = await asyncio.to_thread(tm.add_translations, filtered_sources, filtered_targets, episode_name)
-                update_job(job_id, log=f"{episode_name}: Stored {added} common/duplicate lines in Translation Memory (filtered from {len(source_lines)} total lines)")
-            else:
-                update_job(job_id, log=f"{episode_name}: No common/duplicate lines to store in Translation Memory")
-        except Exception as e:
-            update_job(job_id, log=f"{episode_name}: TM storage failed (non-critical): {e}")
+        wb_res = await asyncio.to_thread(
+            writeback_filtered_translations,
+            parsed_srt,
+            project_name=project_name,
+            episode_name=episode_name,
+            target_code=target_lang_code,
+            is_primary=(target_lang_code == primary_code),
+            config=global_config,
+            disable_tm=disable_tm,
+            tm=tm,
+            tm_cls=TranslationMemory,
+        )
+        if wb_res.error:
+            update_job(job_id, log=f"{episode_name}: TM storage failed (non-critical): {wb_res.error}")
+        elif wb_res.candidate_count > 0:
+            update_job(job_id, log=f"{episode_name}: Stored {wb_res.stored_count} common/duplicate lines in Translation Memory (filtered from {wb_res.total_cues} total lines)")
+        else:
+            update_job(job_id, log=f"{episode_name}: No common/duplicate lines to store in Translation Memory")
 
     # Record translated song lyrics to project metadata for reuse across episodes
     try:
