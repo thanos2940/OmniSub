@@ -725,6 +725,119 @@ Dialogue: 0,0:00:04.00,0:00:06.00,Default,,0,0,0,,Αντίο φίλε
         assert parsed[0] == ""
         assert parsed[5] == ""
 
+    def test_parse_json_indexed_omitted_leaves_gap(self):
+        service = AgentTaskService()
+        raw = json.dumps([
+            {"i": 1, "t": "Πρώτη"},
+            {"Index": 3, "text": "Τρίτη"},
+            {"line": "4", "translation": "Τέταρτη"},
+            {"LINE_NUMBER": 5, "target": "Πέμπτη"},
+        ])
+        parsed = service.parse_agent_translation(raw, expected_count=5)
+        assert parsed == ["Πρώτη", "", "Τρίτη", "Τέταρτη", "Πέμπτη"]
+
+    def test_parse_json_indexed_out_of_order(self):
+        service = AgentTaskService()
+        raw = json.dumps({
+            "translations": [
+                {"index": 1, "t": "Γραμμή 1"},
+                {"index": 3, "t": "Γραμμή 3"},
+                {"index": 2, "t": "Γραμμή 2"},
+            ]
+        })
+        parsed = service.parse_agent_translation(raw, expected_count=3)
+        assert parsed == ["Γραμμή 1", "Γραμμή 2", "Γραμμή 3"]
+
+    def test_parse_json_indexed_duplicate_leaves_slot_unfilled(self):
+        service = AgentTaskService()
+        raw = json.dumps([
+            {"i": 1, "t": "Γραμμή 1"},
+            {"i": 2, "t": "Γραμμή 2α"},
+            {"i": 2, "t": "Γραμμή 2β"},
+            {"i": 3, "t": "Γραμμή 3"},
+        ])
+        parsed = service.parse_agent_translation(raw, expected_count=3)
+        assert parsed == ["Γραμμή 1", "", "Γραμμή 3"]
+
+    def test_parse_json_indexed_ignores_out_of_range_and_invalid_indices(self):
+        service = AgentTaskService()
+        raw = json.dumps([
+            {"i": 0, "t": "Μηδέν"},
+            {"i": -1, "t": "Αρνητικό"},
+            {"i": True, "t": "Μπουλ"},
+            {"i": "bad", "t": "Άκυρο"},
+            {"i": 1, "t": "Πρώτη"},
+            {"i": 2, "t": "Δεύτερη"},
+            {"i": 99, "t": "Εκτός"},
+        ])
+        parsed = service.parse_agent_translation(raw, expected_count=2)
+        assert parsed == ["Πρώτη", "Δεύτερη"]
+
+    def test_parse_json_unindexed_mismatched_length_rejected(self):
+        service = AgentTaskService()
+        assert service.parse_agent_translation(json.dumps(["Α", "Β", "Γ", "Δ"]), expected_count=5) == []
+        assert service.parse_agent_translation(json.dumps(["Α", "Β", "Γ", "Δ", "Ε", "Ζ"]), expected_count=5) == []
+        assert service.parse_agent_translation(
+            json.dumps([{"t": "Α"}, {"text": "Β"}]),
+            expected_count=3,
+        ) == []
+        assert service.parse_agent_translation(
+            json.dumps([{"t": "Α"}, {"target": "Β"}]),
+            expected_count=2,
+        ) == ["Α", "Β"]
+
+    def test_read_translations_json_slot_alignment_and_validation(self, tmp_path):
+        service = AgentTaskService(tasks_dir=tmp_path / "tasks")
+        folder = tmp_path / "workspace"
+        folder.mkdir()
+        units = [
+            aw.Unit(id=1, kind="dialogue", text="First line"),
+            aw.Unit(id=2, kind="dialogue", text="Second line"),
+            aw.Unit(id=3, kind="dialogue", text="Third line"),
+            aw.Unit(id=4, kind="dialogue", text="Fourth line"),
+            aw.Unit(id=5, kind="dialogue", text="Fifth line"),
+        ]
+
+        # Omitted index 2 keeps units 3, 4, 5 aligned and fails validation on unit 2
+        omitted_json = json.dumps([
+            {"i": 1, "t": "Πρώτη γραμμή"},
+            {"i": 3, "t": "Τρίτη γραμμή"},
+            {"i": 4, "t": "Τέταρτη γραμμή"},
+            {"i": 5, "t": "Πέμπτη γραμμή"},
+        ])
+        translations = service._read_translations(folder, units, omitted_json)
+        assert translations == {
+            1: "Πρώτη γραμμή",
+            2: "",
+            3: "Τρίτη γραμμή",
+            4: "Τέταρτη γραμμή",
+            5: "Πέμπτη γραμμή",
+        }
+        report = aw.validate(units, translations, "el")
+        assert report["ok"] is False
+        assert report["missing"] == [2]
+
+        # Duplicate index 2 leaves unit 2 unfilled without shifting units 3-5
+        duplicate_json = json.dumps([
+            {"i": 1, "t": "Πρώτη γραμμή"},
+            {"i": 2, "t": "Δεύτερη Α"},
+            {"i": 2, "t": "Δεύτερη Β"},
+            {"i": 3, "t": "Τρίτη γραμμή"},
+            {"i": 4, "t": "Τέταρτη γραμμή"},
+            {"i": 5, "t": "Πέμπτη γραμμή"},
+        ])
+        dup_translations = service._read_translations(folder, units, duplicate_json)
+        assert dup_translations == {
+            1: "Πρώτη γραμμή",
+            2: "",
+            3: "Τρίτη γραμμή",
+            4: "Τέταρτη γραμμή",
+            5: "Πέμπτη γραμμή",
+        }
+        dup_report = aw.validate(units, dup_translations, "el")
+        assert dup_report["ok"] is False
+        assert dup_report["missing"] == [2]
+
 
 # ===========================================================================
 # 5. Router REST API
