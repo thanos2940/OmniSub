@@ -89,8 +89,8 @@ class AutopilotPipeline:
         return _build_arr_engine(self._cfg(), extract_embedded_ass=True)
 
     @staticmethod
-    async def _blocking(fn, *args):
-        return await asyncio.get_running_loop().run_in_executor(None, fn, *args)
+    async def _blocking(fn, *args, **kwargs):
+        return await asyncio.to_thread(fn, *args, **kwargs)
 
     async def _emit(self, kind: str, item: Dict, **data) -> None:
         """Tell the integration layer (Plex, ownership, Discord); never lets it break the pipeline."""
@@ -117,7 +117,7 @@ class AutopilotPipeline:
     async def process_due(self, limit: int = 10) -> int:
         """Process the items whose time has come. Returns how many were handled."""
         handled = 0
-        for item in self.store.due_items(self.now(), limit):
+        for item in await self._blocking(self.store.due_items, self.now(), limit):
             if item["id"] in self._inflight:
                 continue
             try:
@@ -132,12 +132,12 @@ class AutopilotPipeline:
         item_id = item["id"]
         if item_id in self._inflight:
             return item
-        current = self.store.get(item_id)
-        if current is None or current["state"] not in ("waiting", "detected", "failed"):
-            return current or item
         self._inflight.add(item_id)
         try:
-            item = self.store.transition(item_id, "checking", message="checking")
+            current = await self._blocking(self.store.get, item_id)
+            if current is None or current["state"] not in ("waiting", "detected", "failed"):
+                return current or item
+            item = await self._blocking(self.store.transition, item_id, "checking", message="checking")
             try:
                 return await self._check(item)
             except Exception as e:
@@ -147,7 +147,7 @@ class AutopilotPipeline:
             self._inflight.discard(item_id)
 
     async def _check(self, item: Dict) -> Dict:
-        cfg = self._cfg()
+        cfg = await self._blocking(self._cfg)
         settings = AutopilotSettings.from_config(cfg)
         media_path = item["media_path"]
 
@@ -156,11 +156,13 @@ class AutopilotPipeline:
         # whose clients cache attributes for ~10 s.
         exists, unstable = await self._blocking(_stat_media_readiness, media_path)
         if not exists:
-            updated = self.store.schedule_retry(
+            updated = await self._blocking(
+                self.store.schedule_retry,
                 item["id"], f"media file not found: {media_path}", MEDIA_MISSING_DELAY, MEDIA_MISSING_ATTEMPTS)
             if updated["state"] == "failed":
-                updated = self.store.transition(updated["id"], "failed", reason="media_missing",
-                                                detail=updated["detail"], message="media file never appeared")
+                updated = await self._blocking(
+                    self.store.transition, updated["id"], "failed", reason="media_missing",
+                    detail=updated["detail"], message="media file never appeared")
                 await self._emit("failed", updated, error=updated["detail"], reason="media_missing")
             return updated
 
@@ -177,7 +179,8 @@ class AutopilotPipeline:
         # 2. Skip rules.
         reason = await self._skip_reason(item, settings)
         if reason:
-            updated = self.store.transition(item["id"], "skipped", reason=reason, message=f"skipped: {reason}")
+            updated = await self._blocking(
+                self.store.transition, item["id"], "skipped", reason=reason, message=f"skipped: {reason}")
             await self._emit("skipped", updated, reason=reason)
             return updated
 
@@ -193,12 +196,13 @@ class AutopilotPipeline:
         if foreign:
             return await self._greek_sidecar(item, foreign, settings, code, lang_name)
 
-        engine = self._engine_factory()
+        engine = await self._blocking(self._engine_factory)
         info = await self._blocking(media_inspect.probe_into, info, media_path, code, source_code, engine)
         if info["embedded_target_kind"] and settings.count_embedded_greek:
             kind = info["embedded_target_kind"]
-            updated = self.store.transition(item["id"], "has_greek", reason=f"embedded_greek_{kind}",
-                                            message=f"embedded {lang_name} {kind} track found")
+            updated = await self._blocking(
+                self.store.transition, item["id"], "has_greek", reason=f"embedded_greek_{kind}",
+                message=f"embedded {lang_name} {kind} track found")
             await self._emit("has_greek", updated, reason=updated["reason"])
             return updated
 
@@ -221,8 +225,9 @@ class AutopilotPipeline:
         # 4. Source choice.
         if not choice:
             no_source = _REASON_MAP.get(info.get("reason"), info.get("reason") or "no_source")
-            updated = self.store.transition(item["id"], "no_source", reason=no_source,
-                                            message=f"no usable source subtitle ({no_source})")
+            updated = await self._blocking(
+                self.store.transition, item["id"], "no_source", reason=no_source,
+                message=f"no usable source subtitle ({no_source})")
             await self._emit("no_source", updated, reason=no_source)
             return updated
 
@@ -231,10 +236,12 @@ class AutopilotPipeline:
 
     async def _retry_media(self, item: Dict, error: str, reason: str, gave_up: str) -> Dict:
         """Try again in a minute (as for a missing file); park as failed once attempts are spent."""
-        updated = self.store.schedule_retry(item["id"], error, MEDIA_MISSING_DELAY, MEDIA_MISSING_ATTEMPTS)
+        updated = await self._blocking(
+            self.store.schedule_retry, item["id"], error, MEDIA_MISSING_DELAY, MEDIA_MISSING_ATTEMPTS)
         if updated["state"] == "failed":
-            updated = self.store.transition(updated["id"], "failed", reason=reason,
-                                            detail=updated["detail"], message=gave_up)
+            updated = await self._blocking(
+                self.store.transition, updated["id"], "failed", reason=reason,
+                detail=updated["detail"], message=gave_up)
             await self._emit("failed", updated, error=updated["detail"], reason=reason)
         return updated
 
@@ -332,8 +339,9 @@ class AutopilotPipeline:
                     logger.warning(f"Could not repair the encoding of {path}: {e}")
         names = ", ".join(Path(p).name for p in target_paths)
         detail = names + (f" (repaired: {', '.join(Path(p).name for p in repaired)})" if repaired else "")
-        updated = self.store.transition(item["id"], "has_greek", reason="greek_sidecar", detail=detail,
-                                        message=f"{lang_name} subtitle present: {detail}")
+        updated = await self._blocking(
+            self.store.transition, item["id"], "has_greek", reason="greek_sidecar", detail=detail,
+            message=f"{lang_name} subtitle present: {detail}")
         if repaired:
             await self._emit("foreign_repaired", updated, paths=repaired)
         await self._emit("has_greek", updated, reason="greek_sidecar", paths=target_paths)
@@ -432,7 +440,7 @@ class AutopilotPipeline:
     async def _finish(self, item: Dict, outputs: List[str], message: str) -> Dict:
         for path in outputs:
             await self._blocking(self._register, path, item)
-        updated = self.store.transition(item["id"], "done", message=message, outputs=outputs)
+        updated = await self._blocking(self.store.transition, item["id"], "done", message=message, outputs=outputs)
         await self._emit("done", updated, outputs=outputs)
         return updated
 
@@ -451,7 +459,8 @@ class AutopilotPipeline:
 
         if kind.startswith("embedded"):
             if not cfg.get("embedded_extraction_enabled", True):
-                updated = self.store.transition(
+                updated = await self._blocking(
+                    self.store.transition,
                     item["id"], "failed", reason="extraction_disabled",
                     detail="embedded_extraction_enabled is off in the settings",
                     message="cannot extract the embedded subtitle: the extraction lane is disabled")
@@ -467,8 +476,9 @@ class AutopilotPipeline:
                 return await self._fail_attempt(item, error)
             state, message = "translating", f"queued translation from {Path(choice['path']).name}"
 
-        return self.store.transition(item["id"], state, message=message, source_kind=kind,
-                                     routed_at=self.now(), outputs=[])
+        return await self._blocking(
+            self.store.transition, item["id"], state, message=message, source_kind=kind,
+            routed_at=self.now(), outputs=[])
 
     @staticmethod
     def _translation_options(project: str) -> Dict:
@@ -581,7 +591,7 @@ class AutopilotPipeline:
     async def track_active(self) -> int:
         """Follow routed items through the queue. Returns how many items changed state."""
         changed = 0
-        for item in self.store.active_items():
+        for item in await self._blocking(self.store.active_items):
             if item["id"] in self._inflight:
                 continue
             self._inflight.add(item["id"])
@@ -594,20 +604,27 @@ class AutopilotPipeline:
                 self._inflight.discard(item["id"])
         return changed
 
-    async def _track(self, item: Dict) -> bool:
+    @staticmethod
+    def _find_queue_rows(project: str, episode: str):
         queue = TranslationQueue()
+        return (
+            queue.find_item(project, episode, "", KIND_EXTRACTION),
+            queue.find_item(project, episode, "", KIND_TRANSLATION),
+        )
+
+    async def _track(self, item: Dict) -> bool:
         project, episode = item["project_name"], item["episode_name"]
         routed = parse_iso(item.get("routed_at")) or self.now()
         age = (self.now() - routed).total_seconds()
 
-        extraction = await self._blocking(queue.find_item, project, episode, "", KIND_EXTRACTION)
-        translation = await self._blocking(queue.find_item, project, episode, "", KIND_TRANSLATION)
+        extraction, translation = await self._blocking(self._find_queue_rows, project, episode)
         if translation and translation["status"] == "completed" and self._finished_before(translation, routed):
             translation = None  # the record of an earlier file
 
         if item["state"] == "extracting":
             if translation is not None and (extraction is None or extraction["status"] == "completed"):
-                item = self.store.transition(item["id"], "translating", message="extracted, translating")
+                item = await self._blocking(
+                    self.store.transition, item["id"], "translating", message="extracted, translating")
             else:
                 return await self._track_extraction(item, extraction, age)
 
@@ -657,8 +674,9 @@ class AutopilotPipeline:
         """Someone cancelled the queue row (a person in Activity, the project set to Ignored): that is a decision,
         not a failure, so the item is parked as skipped instead of being queued again by the retries. Retry in
         the Autopilot list brings it back."""
-        updated = self.store.transition(item["id"], "skipped", reason="cancelled",
-                                        message=f"the {what} was cancelled in the queue")
+        updated = await self._blocking(
+            self.store.transition, item["id"], "skipped", reason="cancelled",
+            message=f"the {what} was cancelled in the queue")
         await self._emit("skipped", updated, reason="cancelled")
         return True
 
@@ -695,7 +713,8 @@ class AutopilotPipeline:
         if found and await self._blocking(self._has_foreign, found, meta):
             # The exporter refused to overwrite it (translation_warning on the episode): it wins.
             names = ", ".join(Path(p).name for p in found)
-            updated = self.store.transition(
+            updated = await self._blocking(
+                self.store.transition,
                 item["id"], "has_greek", reason="appeared_during_translation", detail=names,
                 message=f"another {lang_name} subtitle appeared while translating: {names}")
             await self._emit("has_greek", updated, reason="appeared_during_translation", paths=found)
@@ -720,7 +739,7 @@ class AutopilotPipeline:
         attempts = int(item.get("attempts") or 0)
         if delay is None:
             delay = RETRY_DELAYS[min(attempts, len(RETRY_DELAYS) - 1)]
-        updated = self.store.schedule_retry(item["id"], error, delay, MAX_ATTEMPTS)
+        updated = await self._blocking(self.store.schedule_retry, item["id"], error, delay, MAX_ATTEMPTS)
         if updated["state"] == "failed":
             await self._emit("failed", updated, error=error, reason=updated.get("reason"))
         return updated

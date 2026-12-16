@@ -297,7 +297,7 @@ class ArrWatcher:
 
     async def poll_once(self) -> Dict:
         """Poll both sources' history. One source failing never stops the other."""
-        cfg = self._cfg()
+        cfg = await asyncio.to_thread(self._cfg)
         settings = AutopilotSettings.from_config(cfg)
         summary: Dict[str, Dict] = {}
         for source in SOURCES:
@@ -319,9 +319,9 @@ class ArrWatcher:
         return summary
 
     async def _poll_source(self, source: str, arr, cfg: Dict, settings: AutopilotSettings) -> Dict:
-        cursor = self.store.get_cursor(source)
+        cursor = await asyncio.to_thread(self.store.get_cursor, source)
         if not cursor or not parse_iso(cursor.get("date")):
-            self.store.set_cursor(source, {"date": iso_utc(self.now()), "ids": []})
+            await asyncio.to_thread(self.store.set_cursor, source, {"date": iso_utc(self.now()), "ids": []})
             return {"ok": True, "initialized": True}
 
         fetch = sonarr_api.get_history_since if source == "sonarr" else radarr_api.get_history_since
@@ -366,7 +366,7 @@ class ArrWatcher:
             if when > last_date:
                 last_date, last_ids = when, set()
             last_ids.add(rid)
-        self.store.set_cursor(source, self._cursor_value(last_date, last_ids, retry))
+        await asyncio.to_thread(self.store.set_cursor, source, self._cursor_value(last_date, last_ids, retry))
         return summary
 
     @staticmethod
@@ -376,17 +376,22 @@ class ArrWatcher:
             value["retry"] = retry
         return value
 
+    def _record_import(self, detection: Dict, when: datetime, grace_seconds: int) -> str:
+        if self._is_project_ignored(detection.get("project_name")):
+            return "ignored"
+        _, created = self._upsert_detection_and_cancel(
+            **detection, detected_at=when, grace_seconds=grace_seconds)
+        return "created" if created else "duplicate"
+
     async def _handle_record(self, source: str, arr, rec: Dict, cfg: Dict, settings: AutopilotSettings,
                              when: datetime) -> str:
         kind = str(rec.get("eventType") or "")
         if kind == _IMPORTED:
             detection = await (self._sonarr_detection if source == "sonarr" else self._radarr_detection)(
                 arr, rec, cfg)
-            if detection is None or self._is_project_ignored(detection.get("project_name")):
+            if detection is None:
                 return "ignored"
-            _, created = self._upsert_detection_and_cancel(
-                **detection, detected_at=when, grace_seconds=settings.grace_seconds)
-            return "created" if created else "duplicate"
+            return await asyncio.to_thread(self._record_import, detection, when, settings.grace_seconds)
         if kind.lower() in _RENAMED:
             return await self._handle_rename(source, arr, rec, cfg)
         if kind.lower() in _DELETED:
@@ -520,7 +525,7 @@ class ArrWatcher:
             return "ignored"
         new_path = self._resolve_path(cfg, raw_path)
         renamed = 0
-        for item in self.store.find_for_media(source, item_id):
+        for item in await asyncio.to_thread(self.store.find_for_media, source, item_id):
             if item["arr_file_id"] == file_id and item["state"] not in ("superseded", "gone"):
                 renamed += await self._apply_rename(item, new_path)
         return "renamed" if renamed else "ignored"
@@ -623,15 +628,19 @@ class ArrWatcher:
                 logger.warning(f"Could not update episode metadata after rename for {project_name}/{episode_name}: {e}")
         return moved
 
-    async def _handle_delete(self, source: str, arr, rec: Dict) -> str:
-        item_id, file_id, _ = await self._current_file(source, arr, rec)
-        if not item_id:
-            return "ignored"
+    def _delete_media_items(self, source: str, item_id, file_id) -> int:
         gone = 0
         for item in self.store.find_for_media(source, item_id):
             if item["state"] in LIVE_STATES and item["arr_file_id"] != file_id:
                 self._mark_gone(item, "file deleted in the arr")
                 gone += 1
+        return gone
+
+    async def _handle_delete(self, source: str, arr, rec: Dict) -> str:
+        item_id, file_id, _ = await self._current_file(source, arr, rec)
+        if not item_id:
+            return "ignored"
+        gone = await asyncio.to_thread(self._delete_media_items, source, item_id, file_id)
         return "gone" if gone else "ignored"
 
     def _mark_gone(self, item: Dict, message: str) -> None:
@@ -1130,7 +1139,7 @@ class ArrMediaInfo:
 
     async def __call__(self, item: Dict) -> Dict:
         provider = self._config_provider or storage.load_global_config
-        cfg = provider() or {}
+        cfg = (await asyncio.to_thread(provider)) or {}
         source = item["source"]
         arr = ArrWatcher.arr_config(source, cfg)
         if arr is None:
