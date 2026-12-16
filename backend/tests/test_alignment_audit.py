@@ -341,3 +341,259 @@ def test_non_greek_semicolon_with_lowercase_continuation_still_merges():
     merged = _fix_line_count_mismatch(results, expected_count=2)
     assert [m["index"] for m in merged] == [1, 2]
     assert [m["text"] for m in merged] == ["He stayed; she left.", "The end."]
+
+
+# --- duplicate-index guard & whole-episode retry gating -----------------------
+
+def test_duplicate_index_overflow_skips_merge_and_renumber(caplog):
+    import logging
+    results = [
+        {"index": 1, "text": "Wait,"},
+        {"index": 2, "text": "let us go."},
+        {"index": 3, "text": "Stay here."},
+        {"index": 4, "text": "First four."},
+        {"index": 4, "text": "Duplicate four."},
+        {"index": 5, "text": "Done."},
+    ]
+    with caplog.at_level(logging.WARNING, logger="omnisub.structured_output"):
+        out = _fix_line_count_mismatch(results, expected_count=5)
+
+    assert len(out) == 6
+    assert [m["index"] for m in out] == [1, 2, 3, 4, 4, 5]
+    assert out[0]["text"] == "Wait,"
+    assert out[1]["text"] == "let us go."
+    assert any("Duplicate line indices detected" in rec.message and "4" in rec.message for rec in caplog.records)
+
+
+def test_duplicate_index_same_length_preserves_indices_and_warns(caplog):
+    import logging
+    results = [
+        {"index": 1, "text": "One."},
+        {"index": 2, "text": "Two A."},
+        {"index": 2, "text": "Two B."},
+        {"index": 4, "text": "Four."},
+        {"index": 5, "text": "Five."},
+    ]
+    with caplog.at_level(logging.WARNING, logger="omnisub.structured_output"):
+        out = _fix_line_count_mismatch(results, expected_count=5)
+
+    assert len(out) == 5
+    assert [m["index"] for m in out] == [1, 2, 2, 4, 5]
+    assert any("Duplicate line indices detected" in rec.message and "2" in rec.message for rec in caplog.records)
+
+
+def _setup_whole_episode_retry_env(tmp_path, monkeypatch, job_id: str):
+    import utils.storage as storage
+    import utils.metadata_index as metadata_index
+    from utils.jobs_manager import jobs, JobStatus
+
+    monkeypatch.setattr(storage, "PROJECTS_DIR", tmp_path / "projects")
+    monkeypatch.setattr(metadata_index, "upsert", lambda *a, **k: None)
+    monkeypatch.setattr(metadata_index, "count_translated", lambda *a, **k: None)
+    monkeypatch.setattr(metadata_index, "set_review_count", lambda *a, **k: None)
+    monkeypatch.setattr(
+        "utils.storage.load_global_config",
+        lambda: {"structured_output_enabled": True, "source_echo_enabled": False},
+    )
+
+    storage.create_project("TP_DUP", {
+        "target_language": "Greek",
+        "settings": {"translation_model": "gemini-2.5-flash"},
+    })
+    rows = [
+        {
+            "id": str(i + 1),
+            "timecode": f"00:00:{i:02d},000 --> 00:00:{i:02d},500",
+            "original": f"Source line {i + 1}",
+            "translated": "",
+            "translations": {},
+        }
+        for i in range(5)
+    ]
+    storage.save_episode("TP_DUP", "E01", rows, {"arr_media_path": None})
+    jobs[job_id] = JobStatus(id=job_id, status="running", progress=0.0, message="", logs=[])
+    return storage, jobs
+
+
+def _whole_episode_config():
+    return {
+        "tm_enabled": False,
+        "episode_summaries_enabled": False,
+        "intra_episode_reconcile_enabled": False,
+        "conformance_enabled": False,
+        "condense_enabled": False,
+        "enable_reviewer": False,
+        "character_profiles_enabled": False,
+        "glossary_enforce_enabled": False,
+        "repair_pass_enabled": False,
+        "new_terms_suggest_enabled": False,
+        "source_clean_enabled": False,
+        "context_cache_enabled": False,
+        "script_guard_enabled": False,
+        "structured_output_enabled": True,
+        "source_echo_enabled": False,
+        "episode_request_mode": "whole",
+        "whole_episode_max_cues": 1200,
+        "incremental_save_throttle_seconds": 0,
+        "translation_engine": "model",
+        "second_engine": "off",
+    }
+
+
+def _verified_echo_response():
+    import json
+    return json.dumps({
+        "lines": [
+            {"i": i + 1, "s": f"Source line {i + 1}", "t": f"Μετάφραση {i + 1}"}
+            for i in range(5)
+        ]
+    })
+
+
+import pytest
+
+
+@pytest.mark.asyncio
+async def test_whole_episode_lean_pass_retries_with_source_echo_on_duplicate_n_plus_1(tmp_path, monkeypatch):
+    import asyncio
+    import json
+    from services import translation_service
+    from utils.rate_limiter import no_op_rate_limiter
+    from utils.structured_output import SceneTranslationResponse, VerifiedEpisodeTranslationResponse
+
+    job_id = "itest_whole_dup_n_plus_1"
+    storage, jobs = _setup_whole_episode_retry_env(tmp_path, monkeypatch, job_id)
+    schemas = []
+
+    async def scripted_generate(model_name, prompt, **kwargs):
+        schemas.append(kwargs.get("response_schema"))
+        if len(schemas) == 1:
+            return json.dumps({
+                "lines": [
+                    {"i": 1, "t": "Περίμενε,"},
+                    {"i": 2, "t": "πάμε τώρα."},
+                    {"i": 3, "t": "Μείνε εδώ."},
+                    {"i": 4, "t": "Τέσσερα Α."},
+                    {"i": 4, "t": "Τέσσερα Β."},
+                    {"i": 5, "t": "Τέλος."},
+                ]
+            })
+        return _verified_echo_response()
+
+    monkeypatch.setattr("adk_agents.llm_factory.generate", scripted_generate)
+
+    ok = await translation_service._translate_episode_atomic(
+        job_id=job_id,
+        project_name="TP_DUP",
+        episode_name="E01",
+        target_lang="Greek",
+        shared_agent=None,
+        rate_limiter=no_op_rate_limiter,
+        semaphore=asyncio.Semaphore(2),
+        global_config=_whole_episode_config(),
+        total_episodes=1,
+        episode_idx=0,
+        start_progress=0.0,
+        model_name="gemini-2.5-flash",
+    )
+
+    assert ok is True
+    assert schemas == [SceneTranslationResponse, VerifiedEpisodeTranslationResponse]
+    assert any("retrying with source_echo verification" in log for log in jobs[job_id].logs)
+    data = storage.load_episode("TP_DUP", "E01")["data"]
+    assert [row["translations"]["el"] for row in data] == [f"Μετάφραση {i + 1}" for i in range(5)]
+
+
+@pytest.mark.asyncio
+async def test_whole_episode_lean_pass_retries_with_source_echo_on_duplicate_plus_omitted(tmp_path, monkeypatch):
+    import asyncio
+    import json
+    from services import translation_service
+    from utils.rate_limiter import no_op_rate_limiter
+    from utils.structured_output import SceneTranslationResponse, VerifiedEpisodeTranslationResponse
+
+    job_id = "itest_whole_dup_omitted"
+    storage, jobs = _setup_whole_episode_retry_env(tmp_path, monkeypatch, job_id)
+    schemas = []
+
+    async def scripted_generate(model_name, prompt, **kwargs):
+        schemas.append(kwargs.get("response_schema"))
+        if len(schemas) == 1:
+            return json.dumps({
+                "lines": [
+                    {"i": 1, "t": "Ένα."},
+                    {"i": 2, "t": "Δύο Α."},
+                    {"i": 2, "t": "Δύο Β."},
+                    {"i": 4, "t": "Τέσσερα."},
+                    {"i": 5, "t": "Πέντε."},
+                ]
+            })
+        return _verified_echo_response()
+
+    monkeypatch.setattr("adk_agents.llm_factory.generate", scripted_generate)
+
+    ok = await translation_service._translate_episode_atomic(
+        job_id=job_id,
+        project_name="TP_DUP",
+        episode_name="E01",
+        target_lang="Greek",
+        shared_agent=None,
+        rate_limiter=no_op_rate_limiter,
+        semaphore=asyncio.Semaphore(2),
+        global_config=_whole_episode_config(),
+        total_episodes=1,
+        episode_idx=0,
+        start_progress=0.0,
+        model_name="gemini-2.5-flash",
+    )
+
+    assert ok is True
+    assert schemas == [SceneTranslationResponse, VerifiedEpisodeTranslationResponse]
+    assert any("retrying with source_echo verification" in log for log in jobs[job_id].logs)
+    data = storage.load_episode("TP_DUP", "E01")["data"]
+    assert [row["translations"]["el"] for row in data] == [f"Μετάφραση {i + 1}" for i in range(5)]
+
+
+@pytest.mark.asyncio
+async def test_whole_episode_lean_pass_accepts_unique_consecutive_indices_without_retry(tmp_path, monkeypatch):
+    import asyncio
+    import json
+    from services import translation_service
+    from utils.rate_limiter import no_op_rate_limiter
+    from utils.structured_output import SceneTranslationResponse
+
+    job_id = "itest_whole_clean"
+    storage, jobs = _setup_whole_episode_retry_env(tmp_path, monkeypatch, job_id)
+    schemas = []
+
+    async def scripted_generate(model_name, prompt, **kwargs):
+        schemas.append(kwargs.get("response_schema"))
+        return json.dumps({
+            "lines": [
+                {"i": i + 1, "t": f"Καθαρή {i + 1}"}
+                for i in range(5)
+            ]
+        })
+
+    monkeypatch.setattr("adk_agents.llm_factory.generate", scripted_generate)
+
+    ok = await translation_service._translate_episode_atomic(
+        job_id=job_id,
+        project_name="TP_DUP",
+        episode_name="E01",
+        target_lang="Greek",
+        shared_agent=None,
+        rate_limiter=no_op_rate_limiter,
+        semaphore=asyncio.Semaphore(2),
+        global_config=_whole_episode_config(),
+        total_episodes=1,
+        episode_idx=0,
+        start_progress=0.0,
+        model_name="gemini-2.5-flash",
+    )
+
+    assert ok is True
+    assert schemas == [SceneTranslationResponse]
+    assert not any("retrying with source_echo verification" in log for log in jobs[job_id].logs)
+    data = storage.load_episode("TP_DUP", "E01")["data"]
+    assert [row["translations"]["el"] for row in data] == [f"Καθαρή {i + 1}" for i in range(5)]
