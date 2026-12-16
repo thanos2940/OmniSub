@@ -1,11 +1,16 @@
 import asyncio
+import hashlib
+import json as _json
+import os
+import threading
+from pathlib import Path
 
-from fastapi import APIRouter, BackgroundTasks, Request
+from fastapi import APIRouter, BackgroundTasks, Request, Response
 from pydantic import BaseModel
-from typing import List, Optional
+from typing import Dict, List, Optional, Tuple
 
-from utils.http_etag import conditional_json_response
-from utils.translation_queue import TranslationQueue
+from utils.http_etag import conditional_json_response, etag_matches, make_weak_etag
+from utils.translation_queue import TranslationQueue, get_queue_state_version
 from utils.rate_limiter import per_model_rate_limiter
 
 router = APIRouter()
@@ -20,6 +25,155 @@ class ClearQueueRequest(BaseModel):
 
 
 _last_queue_reconcile_at = 0.0
+
+# Track the completed (project_name, episode_name) pairs observed in the most recent
+# full queue response for each (db_path, normalized_project) scope so fast ETag checks
+# can validate out-of-band metadata.json disk edits via os.stat without opening files.
+_COMPLETED_KEYS_MAX_SCOPES = 128
+_completed_keys_lock = threading.Lock()
+_completed_keys_by_scope: Dict[Tuple[str, str], Tuple[Tuple[str, str], ...]] = {}
+
+
+def _stat_path(path: str) -> Optional[Tuple[int, int, int]]:
+    try:
+        st = os.stat(path)
+        return (st.st_mtime_ns, st.st_size, st.st_ino)
+    except OSError:
+        return None
+
+
+def _record_completed_keys(db_path: str, project: Optional[str], body: Dict) -> None:
+    project_key = (project or "").strip().lower()
+    completed_keys = tuple(
+        (it["project_name"], it["episode_name"])
+        for it in body.get("items", ())
+        if it.get("status") == "completed" and it.get("project_name") and it.get("episode_name")
+    )
+    scope = (db_path, project_key)
+    with _completed_keys_lock:
+        if len(_completed_keys_by_scope) >= _COMPLETED_KEYS_MAX_SCOPES and scope not in _completed_keys_by_scope:
+            _completed_keys_by_scope.pop(next(iter(_completed_keys_by_scope)))
+        _completed_keys_by_scope[scope] = completed_keys
+
+
+def _compute_fast_queue_etag(
+    project: Optional[str],
+    active_only: bool,
+) -> Tuple[Optional[str], bool, str]:
+    """Compute a lightweight weak ETag for GET /api/queue before enriching completed items.
+
+    Returns ``(etag, can_short_circuit, db_path)``:
+    - ``etag`` is a weak ETag string (``W/"..."``) or ``None`` when full payload hashing
+      should be used as a fallback (e.g. active external agent tasks or monkeypatched
+      ``storage.load_episode_metadata``).
+    - ``can_short_circuit`` is True when ``etag`` can safely short-circuit HTTP 304
+      before running ``_queue_status``.
+    """
+    from utils import storage
+    from utils.jobs_manager import jobs
+    from utils.storage_modules import episode_store
+
+    queue = TranslationQueue()
+    db_path = str(Path(queue.db_path).resolve())
+
+    if not active_only and storage.load_episode_metadata is not episode_store.load_episode_metadata:
+        return None, False, db_path
+
+    # Check running rows (O(1) via partial index idx_tq_running_started when idle).
+    try:
+        with queue._conn() as conn:
+            running_rows = conn.execute(
+                "SELECT id, options FROM translation_queue WHERE status = 'running'"
+            ).fetchall()
+    except Exception:
+        return None, False, db_path
+
+    running_state = []
+    for row in running_rows:
+        opts = row["options"]
+        if isinstance(opts, str) and "agent_task_id" in opts:
+            try:
+                parsed_opts = _json.loads(opts)
+            except Exception:
+                parsed_opts = {}
+            if isinstance(parsed_opts, dict) and parsed_opts.get("agent_task_id"):
+                # Active external agent tasks derive progress from workspace files; fall back
+                # to full payload hashing so work-file progress updates stay exact.
+                return None, False, db_path
+        row_id = row["id"]
+        job = jobs.get(f"bg_{row_id}")
+        if job is not None:
+            scenes = job.scene_status or {}
+            done = sum(1 for v in scenes.values() if v == "completed")
+            running_state.append((
+                row_id,
+                round(job.progress, 1),
+                done,
+                len(scenes),
+                job.cues_translated,
+                job.cues_total,
+                job.eta_seconds,
+            ))
+        else:
+            running_state.append((row_id, None))
+    running_state.sort(key=lambda item: item[0])
+
+    lane_state = []
+    try:
+        from services import agent_runner
+        runner = agent_runner.current_runner()
+        if runner is not None:
+            with runner.lock:
+                lane_state = sorted(
+                    (
+                        v["task"],
+                        v.get("units_total"),
+                        v.get("units_done") or 0,
+                        v.get("state"),
+                    )
+                    for v in runner.lanes.values()
+                    if v.get("task")
+                )
+    except Exception:
+        lane_state = []
+
+    project_key = (project or "").strip().lower()
+    scope = (db_path, project_key)
+    tracked_keys: Optional[Tuple[Tuple[str, str], ...]] = None
+    if not active_only:
+        with _completed_keys_lock:
+            tracked_keys = _completed_keys_by_scope.get(scope)
+        if tracked_keys is not None:
+            episode_store.check_metadata_files_unchanged(tracked_keys)
+
+    token_payload: Dict[str, object] = {
+        "project": project_key,
+        "active_only": bool(active_only),
+        "db_path": db_path,
+        "db_stat": _stat_path(db_path),
+        "wal_stat": _stat_path(db_path + "-wal"),
+        "queue_ver": get_queue_state_version(),
+        "running": running_state,
+        "lanes": lane_state,
+    }
+
+    if not active_only:
+        from utils.concurrency_controller import concurrency_manager
+        global_config = storage.load_global_config()
+        token_payload["meta_ver"] = episode_store.get_metadata_cache_version()
+        token_payload["config"] = (
+            global_config.get("queue_worker_paused", False),
+            global_config.get("translation_engine", "agent"),
+            global_config.get("second_engine", "refused"),
+        )
+        token_payload["rate_limits"] = per_model_rate_limiter.get_all_stats()
+        token_payload["concurrency"] = concurrency_manager.stats()
+
+    canonical = _json.dumps(token_payload, sort_keys=True, separators=(",", ":"), default=str)
+    digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:32]
+    can_short_circuit = bool(active_only) or (tracked_keys is not None)
+    return make_weak_etag(digest), can_short_circuit, db_path
+
 
 @router.get("/api/queue")
 @router.get("/queue")
@@ -45,10 +199,26 @@ async def get_queue_status(
                 await asyncio.to_thread(agent_task_service.reconcile_queue_with_storage)
         except Exception:
             pass
+
+    fast_etag: Optional[str] = None
+    db_path: Optional[str] = None
+    if request is not None:
+        fast_etag, can_short_circuit, db_path = await asyncio.to_thread(
+            _compute_fast_queue_etag, project, active_only
+        )
+        if (
+            fast_etag is not None
+            and can_short_circuit
+            and etag_matches(request.headers.get("if-none-match"), fast_etag)
+        ):
+            return Response(status_code=304, headers={"ETag": fast_etag})
+
     # SQLite and an episode metadata file per finished item: off the event loop, which the WebSocket, every
     # other request and the worker share.
     body = await asyncio.to_thread(_queue_status, project, active_only)
-    return conditional_json_response(request, body)
+    if not active_only and db_path is not None:
+        _record_completed_keys(db_path, project, body)
+    return conditional_json_response(request, body, etag=fast_etag)
 
 
 def _queue_status(project: Optional[str], active_only: bool = False):

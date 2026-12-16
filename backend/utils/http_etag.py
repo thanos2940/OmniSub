@@ -75,6 +75,8 @@ def conditional_json_response(
     """
     if request is None:
         return payload
+    if etag is not None and etag_matches(request.headers.get("if-none-match"), etag):
+        return Response(status_code=304, headers={"ETag": etag})
     # What FastAPI does for a route that returns a plain value: datetimes, paths, sets and models become JSON.
     payload = jsonable_encoder(payload)
     tag = etag if etag is not None else etag_from_payload(payload, exclude_keys=exclude_keys)
