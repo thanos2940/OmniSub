@@ -361,12 +361,11 @@ class TestDualLockAndRateLimiterHardening:
         assert limiter._daily_count == num_threads * calls_per_thread
 
     def test_rate_limiter_backoff_until_handling(self):
-        """Reporting a 429 sets backoff_until and halves token bucket."""
+        """Reporting a 429 sets backoff_until and clamps token bucket to at most 1.0."""
         limiter = RateLimiter(requests_per_minute=15, daily_limit=1500)
-        initial_tokens = limiter._tokens
 
         limiter.report_rate_limit(retry_after=0.1)
-        assert limiter._tokens == initial_tokens * 0.5
+        assert limiter._tokens == 1.0
         stats = limiter.get_stats()
         assert stats["is_backing_off"] is True
         assert stats["backoff_remaining"] > 0

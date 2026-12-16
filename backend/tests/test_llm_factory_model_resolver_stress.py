@@ -389,12 +389,12 @@ class TestRateLimiterStress:
 
     @pytest.mark.asyncio
     async def test_rpm_429_backoff_behavior(self):
-        """Verify report_rate_limit sets backoff and halves available tokens."""
+        """Verify report_rate_limit sets backoff and clamps available tokens to at most 1.0."""
         limiter = RateLimiter(requests_per_minute=10, daily_limit=1000)
         limiter._tokens = 8.0
         limiter.report_rate_limit(retry_after=0.2)
 
-        assert limiter._tokens == 4.0
+        assert limiter._tokens == 1.0
         assert limiter._backoff_until > time.time()
 
         start = time.time()

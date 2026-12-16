@@ -228,8 +228,9 @@ class RateLimiter:
         with self._lock:
             self._backoff_until = max(self._backoff_until, now + delay)
             self._last_refill = max(self._last_refill, self._backoff_until)
-            # Temporarily halve tokens to slow down proactively
-            self._tokens = self._tokens * 0.5
+            # Halve and clamp tokens to at most 1.0 so post-backoff wakes
+            # dispatch at most one immediate request before RPM pacing resumes
+            self._tokens = max(0.0, min(self._tokens * 0.5, 1.0))
             try:
                 from utils.concurrency_controller import concurrency_manager
                 concurrency_manager.on_rate_limited(self.model_name)
@@ -483,19 +484,22 @@ class PerModelRateLimiter:
 
                 if model in state:
                     m_state = state[model]
+                    now = time.time()
                     limiter._daily_count = m_state.get("daily_count", 0)
-                    limiter._daily_reset = m_state.get("daily_reset", time.time() + 86400)
+                    limiter._daily_reset = m_state.get("daily_reset", now + 86400)
                     limiter._daily_exhausted = m_state.get("daily_exhausted", False)
                     # Exhaustion is API-429-driven, not count-driven.
                     # Only the daily-reset boundary clears it on load, so a key that
                     # hit its real quota stays latched across restarts.
-                    if limiter._daily_exhausted and time.time() >= limiter._daily_reset:
+                    if limiter._daily_exhausted and now >= limiter._daily_reset:
                         limiter._daily_exhausted = False
                         limiter._daily_count = 0
-                        limiter._daily_reset = _calculate_next_daily_reset(time.time())
+                        limiter._daily_reset = _calculate_next_daily_reset(now)
                     limiter._backoff_until = m_state.get("backoff_until", 0.0)
                     limiter._tokens = m_state.get("tokens", float(rpm))
-                    limiter._last_refill = m_state.get("last_refill", time.time())
+                    if limiter._backoff_until > now:
+                        limiter._tokens = max(0.0, min(limiter._tokens, 1.0))
+                    limiter._last_refill = m_state.get("last_refill", now)
                     limiter._last_refill = max(limiter._last_refill, limiter._backoff_until)
                     limiter._next_daily_probe = 0.0 if not limiter._daily_exhausted else m_state.get("next_daily_probe", 0.0)
 
