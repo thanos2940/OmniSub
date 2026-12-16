@@ -334,7 +334,7 @@ async def test_auto_extract_embedded_subs_recomputes_stats_once_and_in_finally(t
 
     seen_update_stats = []
 
-    async def fake_extract(project_name, episode_name, force=False, migrate_srt=True, update_stats=True):
+    async def fake_extract(project_name, episode_name, force=False, migrate_srt=True, update_stats=True, **_kwargs):
         seen_update_stats.append(update_stats)
         import_and_clean_srt(
             project_name,
@@ -374,7 +374,7 @@ async def test_auto_extract_embedded_subs_recomputes_stats_once_and_in_finally(t
 
     call_num = 0
 
-    async def failing_on_second(project_name, episode_name, force=False, migrate_srt=True, update_stats=True):
+    async def failing_on_second(project_name, episode_name, force=False, migrate_srt=True, update_stats=True, **_kwargs):
         nonlocal call_num
         call_num += 1
         if call_num == 1:

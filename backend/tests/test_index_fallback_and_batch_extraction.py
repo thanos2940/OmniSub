@@ -271,6 +271,309 @@ async def test_auto_extract_caches_dir_index_and_offloads_import(isolated_env, m
     assert all(tid != main_thread_id for tid in import_threads)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("series_type,codec,ext,sample_content", [
+    ("anime", "ass", "ass", SAMPLE_ASS),
+    ("standard", "subrip", "srt", SAMPLE_SRT),
+])
+async def test_auto_extract_embedded_batch_reuses_dir_index_and_setup(
+    isolated_env, monkeypatch, series_type, codec, ext, sample_content
+):
+    tmp_path, _, _ = isolated_env
+    proj = f"BatchReuse_{series_type}"
+    storage.create_project(proj, {"show_name": proj, "target_language": "Greek", "series_type": series_type})
+
+    media_dir = tmp_path / "Season 01"
+    media_dir.mkdir()
+    ep_names = [f"S01E{i:02d}" for i in range(1, 5)]
+    for ep in ep_names:
+        mkv = media_dir / f"Show.{ep}.mkv"
+        mkv.write_bytes(b"video")
+        storage.save_episode(proj, ep, [], {"arr_media_path": str(mkv), "has_source_sub": False, "line_count": 0})
+
+    tracks = [SubtitleTrack(index=2, codec=codec, language="eng", title="Full", frames=10)]
+    monkeypatch.setattr(embedded_subs, "probe_subtitle_tracks", lambda *a, **k: tracks)
+
+    async def fake_extract(*a, **k):
+        return sample_content
+
+    monkeypatch.setattr(embedded_subs, "extract_track", fake_extract)
+
+    # Track setup / cache / scan calls
+    scan_dir_calls = []
+    unindexed_scan_calls = []
+    orig_scan_dir = SubtitleScannerService.scan_directory_index
+    orig_scan_file = SubtitleScannerService.scan_media_file
+
+    def tracked_scan_dir(self, dir_path, files=None):
+        scan_dir_calls.append(dir_path)
+        return orig_scan_dir(self, dir_path, files=files)
+
+    def tracked_scan_file(self, media_path, dir_index=None, dir_files=None):
+        if dir_index is None and dir_files is None:
+            unindexed_scan_calls.append(media_path)
+        return orig_scan_file(self, media_path, dir_index=dir_index, dir_files=dir_files)
+
+    monkeypatch.setattr(SubtitleScannerService, "scan_directory_index", tracked_scan_dir)
+    monkeypatch.setattr(SubtitleScannerService, "scan_media_file", tracked_scan_file)
+
+    global_config_calls = 0
+    orig_load_global = storage.load_global_config
+
+    def tracked_load_global():
+        nonlocal global_config_calls
+        global_config_calls += 1
+        return orig_load_global()
+
+    proj_meta_calls = 0
+    orig_load_proj = storage.load_project_metadata
+
+    def tracked_load_proj(name):
+        nonlocal proj_meta_calls
+        proj_meta_calls += 1
+        return orig_load_proj(name)
+
+    resolve_tools_calls = 0
+
+    def tracked_resolve_tools(*a, **k):
+        nonlocal resolve_tools_calls
+        resolve_tools_calls += 1
+        return embedded_subs.EmbeddedTools("ffmpeg", "ffprobe")
+
+    from integrations import path_resolver as pr_mod
+    resolver_inits = 0
+    orig_pr_init = pr_mod.PathResolver.__init__
+
+    def tracked_pr_init(self, *a, **k):
+        nonlocal resolver_inits
+        resolver_inits += 1
+        return orig_pr_init(self, *a, **k)
+
+    invalidate_calls = 0
+    orig_invalidate = storage._invalidate_episodes_list_cache
+
+    def tracked_invalidate(name):
+        nonlocal invalidate_calls
+        invalidate_calls += 1
+        return orig_invalidate(name)
+
+    monkeypatch.setattr(storage, "load_global_config", tracked_load_global)
+    monkeypatch.setattr(storage, "load_project_metadata", tracked_load_proj)
+    monkeypatch.setattr(embedded_subs, "resolve_tools", tracked_resolve_tools)
+    monkeypatch.setattr(pr_mod.PathResolver, "__init__", tracked_pr_init)
+    monkeypatch.setattr(storage, "_invalidate_episodes_list_cache", tracked_invalidate)
+
+    count = await embedded_extractor.auto_extract_embedded_subs_for_episodes(proj)
+    assert count == len(ep_names)
+    assert len(scan_dir_calls) == 1
+    assert unindexed_scan_calls == []
+    assert global_config_calls == 1
+    assert proj_meta_calls == 1
+    assert resolve_tools_calls == 1
+    assert resolver_inits == 1
+    assert invalidate_calls == 1
+    for ep in ep_names:
+        assert (media_dir / f"Show.{ep}.en.{ext}").exists()
+
+
+@pytest.mark.asyncio
+async def test_auto_extract_dual_format_migration_without_unindexed_scan(isolated_env, monkeypatch):
+    tmp_path, _, _ = isolated_env
+    proj = "DualFormatMigrate"
+    storage.create_project(proj, {"show_name": proj, "target_language": "Greek", "series_type": "anime"})
+
+    media_dir = tmp_path / "Season 01"
+    media_dir.mkdir()
+    mkv = media_dir / "Anime.S01E01.mkv"
+    mkv.write_bytes(b"video")
+    existing_srt = media_dir / "Anime.S01E01.en.srt"
+    existing_srt.write_text(SAMPLE_SRT, encoding="utf-8")
+
+    # Episode previously imported from .srt with existing translation
+    storage.save_episode(
+        proj,
+        "S01E01",
+        [{"id": "1", "timecode": "00:00:01,000 --> 00:00:02,000", "original": "Hello World", "translated": "Γεια σου Κόσμε"}],
+        {
+            "arr_media_path": str(mkv),
+            "arr_sub_path": str(existing_srt),
+            "original_extension": ".srt",
+            "original_format": "srt",
+            "has_source_sub": True,
+            "has_ass": False,
+            "translated": True,
+            "line_count": 1,
+        },
+    )
+
+    tracks = [SubtitleTrack(index=2, codec="ass", language="eng", title="Full", frames=10)]
+    monkeypatch.setattr(embedded_subs, "resolve_tools", lambda *a, **k: embedded_subs.EmbeddedTools("ffmpeg", "ffprobe"))
+    monkeypatch.setattr(embedded_subs, "probe_subtitle_tracks", lambda *a, **k: tracks)
+
+    async def fake_extract(*a, **k):
+        return SAMPLE_ASS
+
+    monkeypatch.setattr(embedded_subs, "extract_track", fake_extract)
+
+    unindexed_scan_calls = []
+    orig_scan_file = SubtitleScannerService.scan_media_file
+
+    def tracked_scan_file(self, media_path, dir_index=None, dir_files=None):
+        if dir_index is None and dir_files is None:
+            unindexed_scan_calls.append(media_path)
+        return orig_scan_file(self, media_path, dir_index=dir_index, dir_files=dir_files)
+
+    monkeypatch.setattr(SubtitleScannerService, "scan_media_file", tracked_scan_file)
+
+    count = await embedded_extractor.auto_extract_embedded_subs_for_episodes(proj)
+    assert count == 1
+    assert unindexed_scan_calls == []
+    # Existing .srt translation must be preserved under the dual-format sibling slot
+    sibling_meta = storage.load_episode_metadata(proj, "S01E01 [srt]")
+    assert sibling_meta is not None
+    assert sibling_meta.get("arr_secondary_of") == "S01E01"
+    assert sibling_meta.get("arr_source_format") == "srt"
+    # Primary slot now holds the extracted .ass
+    primary_meta = storage.load_episode_metadata(proj, "S01E01")
+    assert primary_meta is not None
+    assert primary_meta.get("arr_sub_path", "").endswith(".ass")
+
+
+@pytest.mark.asyncio
+async def test_auto_extract_missing_tools_resolves_once(isolated_env, monkeypatch):
+    tmp_path, _, _ = isolated_env
+    proj = "MissingToolsShow"
+    storage.create_project(proj, {"show_name": proj, "target_language": "Greek"})
+
+    media_dir = tmp_path / "Season 01"
+    media_dir.mkdir()
+    for ep in ("S01E01", "S01E02", "S01E03"):
+        mkv = media_dir / f"Show.{ep}.mkv"
+        mkv.write_bytes(b"video")
+        storage.save_episode(proj, ep, [], {"arr_media_path": str(mkv), "has_source_sub": False, "line_count": 0})
+
+    resolve_calls = 0
+
+    def fake_resolve(*a, **k):
+        nonlocal resolve_calls
+        resolve_calls += 1
+        return None
+
+    monkeypatch.setattr(embedded_subs, "resolve_tools", fake_resolve)
+
+    count = await embedded_extractor.auto_extract_embedded_subs_for_episodes(proj)
+    assert count == 0
+    assert resolve_calls == 1
+
+
+@pytest.mark.asyncio
+async def test_extract_embedded_ignores_mismatched_dir_cache_on_path_remap(isolated_env, monkeypatch):
+    tmp_path, _, _ = isolated_env
+    proj = "RemapShow"
+    storage.create_project(proj, {"show_name": proj, "target_language": "Greek"})
+
+    stale_dir = tmp_path / "remote_dir"
+    stale_dir.mkdir()
+    resolved_dir = tmp_path / "local_dir"
+    resolved_dir.mkdir()
+
+    stale_mkv = stale_dir / "Show.S01E01.mkv"
+    resolved_mkv = resolved_dir / "Show.S01E01.mkv"
+    resolved_mkv.write_bytes(b"video")
+    # Existing target sub lives ONLY in the resolved directory
+    target_srt = resolved_dir / "Show.S01E01.el.srt"
+    target_srt.write_text("1\n00:00:01,000 --> 00:00:02,000\nΓεια\n", encoding="utf-8")
+
+    storage.save_episode(proj, "S01E01", [], {"arr_media_path": str(stale_mkv), "has_source_sub": False, "line_count": 0})
+
+    class FakeRemapResolver:
+        def find_media_file(self, path, episode_name=None):
+            return str(resolved_mkv)
+
+        def resolve(self, path):
+            return str(resolved_mkv)
+
+    tracks = [SubtitleTrack(index=2, codec="subrip", language="eng", title="Full", frames=10)]
+    monkeypatch.setattr(embedded_subs, "probe_subtitle_tracks", lambda *a, **k: tracks)
+
+    async def fake_extract(*a, **k):
+        return SAMPLE_SRT
+
+    monkeypatch.setattr(embedded_subs, "extract_track", fake_extract)
+
+    scanner = SubtitleScannerService(source_lang_code="en", target_lang_code="el", include_ass=True)
+    stale_files = [stale_mkv]
+    stale_index = scanner.scan_directory_index(str(stale_dir), files=stale_files)
+
+    res = await embedded_extractor.extract_embedded_for_episode(
+        proj,
+        "S01E01",
+        path_resolver=FakeRemapResolver(),
+        tools=embedded_subs.EmbeddedTools("ffmpeg", "ffprobe"),
+        scanner=scanner,
+        dir_index=stale_index,
+        dir_files=stale_files,
+    )
+    assert res["status"] == "success"
+    ep_meta = storage.load_episode_metadata(proj, "S01E01")
+    # Must have fallen back to scanning resolved_dir and detected the .el.srt target sub
+    assert ep_meta["arr_has_target"] is True
+    assert ep_meta["arr_target_path"] == str(target_srt)
+
+
+@pytest.mark.asyncio
+async def test_standalone_extract_embedded_loads_global_config_once(isolated_env, monkeypatch):
+    tmp_path, _, _ = isolated_env
+    proj = "StandaloneConfigOnce"
+    storage.create_project(proj, {"show_name": proj, "target_language": "Greek"})
+
+    mkv = tmp_path / "Standalone.S01E01.mkv"
+    mkv.write_bytes(b"video")
+    storage.save_episode(proj, "S01E01", [], {"arr_media_path": str(mkv)})
+
+    tracks = [SubtitleTrack(index=2, codec="subrip", language="eng", title="Full", frames=10)]
+    monkeypatch.setattr(embedded_subs, "resolve_tools", lambda *a, **k: embedded_subs.EmbeddedTools("ffmpeg", "ffprobe"))
+    monkeypatch.setattr(embedded_subs, "probe_subtitle_tracks", lambda *a, **k: tracks)
+
+    async def fake_extract(*a, **k):
+        return SAMPLE_SRT
+
+    monkeypatch.setattr(embedded_subs, "extract_track", fake_extract)
+
+    global_config_calls = 0
+    orig_load_global = storage.load_global_config
+
+    def tracked_load_global():
+        nonlocal global_config_calls
+        global_config_calls += 1
+        return orig_load_global()
+
+    monkeypatch.setattr(storage, "load_global_config", tracked_load_global)
+
+    res = await embedded_extractor.extract_embedded_for_episode(proj, "S01E01")
+    assert res["status"] == "success"
+    assert global_config_calls == 1
+
+
+@pytest.mark.asyncio
+async def test_standalone_extract_embedded_respects_get_tools_and_config_patch(isolated_env, monkeypatch):
+    tmp_path, _, _ = isolated_env
+    proj = "ToolsSeamShow"
+    storage.create_project(proj, {"show_name": proj, "target_language": "Greek"})
+
+    mkv = tmp_path / "Seam.S01E01.mkv"
+    mkv.write_bytes(b"video")
+    storage.save_episode(proj, "S01E01", [], {"arr_media_path": str(mkv)})
+
+    # Simulate ffmpeg/ffprobe present on PATH (like ubuntu-latest CI)
+    monkeypatch.setattr(embedded_subs, "resolve_tools", lambda *a, **k: embedded_subs.EmbeddedTools("ffmpeg", "ffprobe"))
+    # Existing tests patch _get_tools_and_config to simulate missing tools
+    monkeypatch.setattr(embedded_extractor, "_get_tools_and_config", lambda *a, **k: (None, {}))
+
+    with pytest.raises(ValueError, match="ffmpeg / ffprobe not found"):
+        await embedded_extractor.extract_embedded_for_episode(proj, "S01E01")
+
+
 # ---------------------------------------------------------------------------
 # 5. routers/embedded.py _extract_batch: sidecar reuse, dir_index, no backfill
 # ---------------------------------------------------------------------------
