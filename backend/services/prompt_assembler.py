@@ -68,6 +68,9 @@ class TranslationRequest:
     # When True the response carries a per-line source echo ("s") to verify against
     # the source before mapping (source-echo guard); a mismatch drops to a gap.
     verify_echo: bool = False
+    # Per-request output rules (e.g. _SOURCE_ECHO_RULE, _NEW_TERMS_RULE) appended to
+    # system_instruction for uncached calls and injected into user_prompt when cached.
+    request_rules: str = ""
 
     def extract_prompt_prefix(self) -> str:
         """Extract the static prompt prefix before the dynamic numbered cues."""
@@ -208,20 +211,24 @@ def assemble_episode_request(
     system_instruction = bible.system_instruction
     schema = None
     verify_echo = False
+    rules_parts: List[str] = []
     if bible.structured:
         echo = force_echo or use_source_echo(bible.model_name)
         if echo:
             # The verified schema carries the source echo and an optional new_terms
             # array, so it covers both the collect and no-collect cases.
             schema = VerifiedEpisodeTranslationResponse
-            system_instruction = system_instruction + _SOURCE_ECHO_RULE
+            rules_parts.append(_SOURCE_ECHO_RULE)
             verify_echo = True
             if collect_new_terms:
-                system_instruction = system_instruction + _NEW_TERMS_RULE
+                rules_parts.append(_NEW_TERMS_RULE)
         else:
             schema = EpisodeTranslationResponse if collect_new_terms else SceneTranslationResponse
             if collect_new_terms:
-                system_instruction = system_instruction + _NEW_TERMS_RULE
+                rules_parts.append(_NEW_TERMS_RULE)
+    request_rules = "".join(rules_parts)
+    if request_rules:
+        system_instruction = system_instruction + request_rules
     return TranslationRequest(
         system_instruction=system_instruction,
         prompt=prompt,
@@ -230,6 +237,7 @@ def assemble_episode_request(
         structured=bible.structured,
         index_map=list(indices),
         verify_echo=verify_echo,
+        request_rules=request_rules,
     )
 
 

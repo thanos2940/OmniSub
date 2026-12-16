@@ -621,10 +621,7 @@ async def _translate_episode_atomic(
             target_language=target_lang,
             explicit_cache=bool(failover_state["context_cache_name"]),
         )
-        collect_terms = (
-            bool(global_config.get("new_terms_suggest_enabled", True))
-            and not context_cache_name
-        )
+        collect_terms = bool(global_config.get("new_terms_suggest_enabled", True))
 
         whole_char_block = ""
         if profiles_enabled:
@@ -705,6 +702,7 @@ async def _translate_episode_atomic(
                     temperature=global_config.get("temperature"),
                     response_schema=req.response_schema,
                     cache_name=failover_state["context_cache_name"],
+                    request_rules=req.request_rules,
                     role="translation",
                 )
                 clean_resp = strip_reasoning_blocks(resp_text or "")

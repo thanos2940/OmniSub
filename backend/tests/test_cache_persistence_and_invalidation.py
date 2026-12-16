@@ -121,25 +121,35 @@ def test_get_or_create_cache_fingerprint_separates_language_and_structured(monke
     assert c1_reuse == "cachedContents/c1"
     assert mock_client.caches.create.call_count == 1
 
-    # Change target_language -> distinct fingerprint + recreates cache
+    # Change target_language -> distinct slot & fingerprint; keeps c1 alive without deleting
     c2, meta = get_or_create_cache(
         meta, "gemini-2.5-flash", "sys", target_language="Spanish", structured=True
     )
     assert c2 == "cachedContents/c2"
     fp2 = meta["context_cache_fingerprint"]
     assert fp2 != fp1
-    assert "cachedContents/c1" in deleted_names
+    assert deleted_names == []
     assert mock_client.caches.create.call_count == 2
 
-    # Change structured mode -> distinct fingerprint + recreates cache
+    # Change structured mode -> distinct slot & fingerprint; keeps c1 and c2 alive
     c3, meta = get_or_create_cache(
         meta, "gemini-2.5-flash", "sys", target_language="Spanish", structured=False
     )
     assert c3 == "cachedContents/c3"
     fp3 = meta["context_cache_fingerprint"]
     assert fp3 not in {fp1, fp2}
-    assert "cachedContents/c2" in deleted_names
+    assert deleted_names == []
     assert mock_client.caches.create.call_count == 3
+    assert len(meta["context_cache_slots"]) == 3
+
+    # Returning to Greek + structured=True reuses c1 without recreating
+    c1_again, meta = get_or_create_cache(
+        meta, "gemini-2.5-flash", "sys", target_language="Greek", structured=True
+    )
+    assert c1_again == "cachedContents/c1"
+    assert meta["context_cache_name"] == "cachedContents/c1"
+    assert mock_client.caches.create.call_count == 3
+    assert deleted_names == []
 
 
 # ============================================================================
@@ -572,3 +582,486 @@ async def test_worker_term_harvesting_invalidates_and_persists_cache(tmp_path, m
     assert reloaded["context_cache_fingerprint"] is None
     assert reloaded["context_cache_expiry"] is None
     assert any(t["term"] == "Excalibur" for t in reloaded["glossary"]["terms"])
+
+
+# ============================================================================
+# 6. Negative caching, multi-slot isolation, LRU eviction, and rule injection
+# ============================================================================
+
+def test_negative_cache_skips_rate_limiter_and_clears_on_fingerprint_change(monkeypatch):
+    future_expiry = datetime.now(timezone.utc) + timedelta(hours=1)
+    mock_limiter = MagicMock()
+    mock_client = MagicMock()
+    mock_client.caches.create.side_effect = RuntimeError(
+        "400 INVALID_ARGUMENT: Cached content is too small (below minimum token count)"
+    )
+
+    monkeypatch.setattr("utils.cache_manager._get_client", lambda: mock_client)
+    monkeypatch.setattr("utils.rate_limiter.per_model_rate_limiter.get_limiter", lambda m: mock_limiter)
+
+    meta = {
+        "show_name": "NegCacheShow",
+        "target_language": "Greek",
+        "glossary": {"terms": [{"term": "Hero", "translation": "Ήρωας"}]},
+        "context_guide": "Short guide",
+    }
+
+    # First call fails and records non-retryable negative-cache metadata
+    c1, meta = get_or_create_cache(
+        meta, "gemini-flash-lite-latest", "sys", target_language="Greek", structured=True
+    )
+    assert c1 is None
+    assert mock_limiter.acquire_sync.call_count == 1
+    assert mock_client.caches.create.call_count == 1
+    slots = meta["context_cache_slots"]
+    assert len(slots) == 1
+    slot = next(iter(slots.values()))
+    assert slot["failed_fingerprint"] == meta["context_cache_fingerprint"]
+    assert slot["non_retryable"] is True
+    assert slot["retry_after"] is not None
+
+    # Second call with same fingerprint skips rate limiter and caches.create completely
+    c2, meta = get_or_create_cache(
+        meta, "gemini-flash-lite-latest", "sys", target_language="Greek", structured=True
+    )
+    assert c2 is None
+    assert mock_limiter.acquire_sync.call_count == 1
+    assert mock_client.caches.create.call_count == 1
+
+    # Even if retry_after is in the past, non_retryable stays blocked for the same fingerprint
+    slot["retry_after"] = (datetime.now(timezone.utc) - timedelta(seconds=10)).isoformat()
+    c3, meta = get_or_create_cache(
+        meta, "gemini-flash-lite-latest", "sys", target_language="Greek", structured=True
+    )
+    assert c3 is None
+    assert mock_limiter.acquire_sync.call_count == 1
+    assert mock_client.caches.create.call_count == 1
+
+    # Editing glossary/context changes fingerprint -> clears block and allows creation to succeed
+    mock_cache = MagicMock()
+    mock_cache.name = "cachedContents/eligible_now"
+    mock_cache.expire_time = future_expiry
+    mock_client.caches.create.side_effect = None
+    mock_client.caches.create.return_value = mock_cache
+
+    meta["context_guide"] = "Expanded context guide with many more tokens."
+    c4, meta = get_or_create_cache(
+        meta, "gemini-flash-lite-latest", "sys expanded", target_language="Greek", structured=True
+    )
+    assert c4 == "cachedContents/eligible_now"
+    assert mock_limiter.acquire_sync.call_count == 2
+    assert mock_client.caches.create.call_count == 2
+    updated_slot = next(iter(meta["context_cache_slots"].values()))
+    assert updated_slot["name"] == "cachedContents/eligible_now"
+    assert updated_slot["failed_fingerprint"] is None
+    assert updated_slot["non_retryable"] is False
+
+
+def test_negative_cache_transient_cooldown_blocks_then_retries_after_expiry(monkeypatch):
+    future_expiry = datetime.now(timezone.utc) + timedelta(hours=1)
+    mock_limiter = MagicMock()
+    mock_client = MagicMock()
+    mock_client.caches.create.side_effect = RuntimeError("503 UNAVAILABLE: temporary backend hiccup")
+
+    monkeypatch.setattr("utils.cache_manager._get_client", lambda: mock_client)
+    monkeypatch.setattr("utils.rate_limiter.per_model_rate_limiter.get_limiter", lambda m: mock_limiter)
+
+    meta = {
+        "show_name": "TransientShow",
+        "target_language": "Greek",
+        "glossary": {"terms": []},
+        "context_guide": "Guide",
+    }
+
+    c1, meta = get_or_create_cache(meta, "gemini-2.5-flash", "sys", target_language="Greek", structured=True)
+    assert c1 is None
+    assert mock_limiter.acquire_sync.call_count == 1
+    slot = next(iter(meta["context_cache_slots"].values()))
+    assert slot["non_retryable"] is False
+    assert slot["retry_after"] is not None
+
+    # During cooldown window -> skips rate limiter and RPC
+    c2, meta = get_or_create_cache(meta, "gemini-2.5-flash", "sys", target_language="Greek", structured=True)
+    assert c2 is None
+    assert mock_limiter.acquire_sync.call_count == 1
+    assert mock_client.caches.create.call_count == 1
+
+    # Once cooldown expires -> retries and succeeds
+    slot["retry_after"] = (datetime.now(timezone.utc) - timedelta(seconds=1)).isoformat()
+    mock_cache = MagicMock()
+    mock_cache.name = "cachedContents/recovered"
+    mock_cache.expire_time = future_expiry
+    mock_client.caches.create.side_effect = None
+    mock_client.caches.create.return_value = mock_cache
+
+    c3, meta = get_or_create_cache(meta, "gemini-2.5-flash", "sys", target_language="Greek", structured=True)
+    assert c3 == "cachedContents/recovered"
+    assert mock_limiter.acquire_sync.call_count == 2
+    assert mock_client.caches.create.call_count == 2
+
+
+def test_multi_slot_alternating_models_and_languages_and_full_invalidation(monkeypatch):
+    future_expiry = datetime.now(timezone.utc) + timedelta(hours=1)
+    created_names = [
+        "cachedContents/flash_el",
+        "cachedContents/lite_el",
+        "cachedContents/flash_es",
+    ]
+    deleted_names = []
+    mock_client = MagicMock()
+
+    def fake_create(**kwargs):
+        obj = MagicMock()
+        obj.name = created_names.pop(0)
+        obj.expire_time = future_expiry
+        return obj
+
+    mock_client.caches.create.side_effect = fake_create
+    mock_client.caches.delete.side_effect = lambda name: deleted_names.append(name)
+
+    monkeypatch.setattr("utils.cache_manager._get_client", lambda: mock_client)
+    monkeypatch.setattr("utils.rate_limiter.per_model_rate_limiter.get_limiter", lambda m: MagicMock())
+
+    project_name = "MultiSlotShow"
+    storage.create_project(
+        project_name,
+        {
+            "show_name": project_name,
+            "target_language": "Greek",
+            "glossary": {"terms": [{"term": "Hero", "translation": "Ήρωας"}]},
+            "context_guide": "Guide",
+        },
+    )
+    meta = storage.load_project_metadata(project_name)
+
+    c_flash_el, meta = get_or_create_cache(meta, "gemini-2.5-flash", "sys", target_language="Greek", structured=True)
+    c_lite_el, meta = get_or_create_cache(meta, "gemini-flash-lite-latest", "sys", target_language="Greek", structured=True)
+    c_flash_es, meta = get_or_create_cache(meta, "gemini-2.5-flash", "sys", target_language="Spanish", structured=True)
+
+    assert (c_flash_el, c_lite_el, c_flash_es) == (
+        "cachedContents/flash_el",
+        "cachedContents/lite_el",
+        "cachedContents/flash_es",
+    )
+    assert deleted_names == []
+    assert mock_client.caches.create.call_count == 3
+
+    # Alternating reuse hits every slot without creating or deleting anything
+    assert get_or_create_cache(meta, "gemini-2.5-flash", "sys", target_language="Greek", structured=True)[0] == "cachedContents/flash_el"
+    assert get_or_create_cache(meta, "gemini-flash-lite-latest", "sys", target_language="Greek", structured=True)[0] == "cachedContents/lite_el"
+    assert get_or_create_cache(meta, "gemini-2.5-flash", "sys", target_language="Spanish", structured=True)[0] == "cachedContents/flash_es"
+    assert mock_client.caches.create.call_count == 3
+    assert deleted_names == []
+
+    # Persist slots and verify invalidate_project_cache deletes all 3 remote caches and clears all keys
+    persist_cache_metadata(project_name, meta)
+    invalidate_project_cache(project_name)
+
+    assert set(deleted_names) == {
+        "cachedContents/flash_el",
+        "cachedContents/lite_el",
+        "cachedContents/flash_es",
+    }
+    reloaded = storage.load_project_metadata(project_name)
+    assert reloaded["context_cache_slots"] == {}
+    assert reloaded["context_cache_name"] is None
+    assert reloaded["context_cache_fingerprint"] is None
+    assert reloaded["context_cache_expiry"] is None
+
+
+def test_lru_eviction_bounds_slots_and_deletes_evicted_remote_cache(monkeypatch):
+    from utils.cache_manager import DEFAULT_MAX_CACHE_SLOTS
+
+    assert DEFAULT_MAX_CACHE_SLOTS == 8
+
+    future_expiry = datetime.now(timezone.utc) + timedelta(hours=1)
+    counter = {"n": 0}
+    deleted_names = []
+    mock_client = MagicMock()
+
+    def fake_create(**kwargs):
+        counter["n"] += 1
+        obj = MagicMock()
+        obj.name = f"cachedContents/slot_{counter['n']}"
+        obj.expire_time = future_expiry
+        return obj
+
+    mock_client.caches.create.side_effect = fake_create
+    mock_client.caches.delete.side_effect = lambda name: deleted_names.append(name)
+
+    monkeypatch.setattr("utils.cache_manager._get_client", lambda: mock_client)
+    monkeypatch.setattr("utils.rate_limiter.per_model_rate_limiter.get_limiter", lambda m: MagicMock())
+
+    meta = {"show_name": "LruShow", "target_language": "Greek", "glossary": {"terms": []}, "context_guide": "G"}
+
+    # Create 2 slots with max_slots=2
+    c1, meta = get_or_create_cache(meta, "m1", "sys", target_language="Greek", structured=True, max_slots=2)
+    c2, meta = get_or_create_cache(meta, "m2", "sys", target_language="Greek", structured=True, max_slots=2)
+    assert (c1, c2) == ("cachedContents/slot_1", "cachedContents/slot_2")
+    assert deleted_names == []
+
+    # Reuse m1 so m2 becomes the least-recently-used slot
+    assert get_or_create_cache(meta, "m1", "sys", target_language="Greek", structured=True, max_slots=2)[0] == c1
+
+    # Creating m3 evicts m2 (LRU) and deletes its remote cache, keeping m1 and m3
+    c3, meta = get_or_create_cache(meta, "m3", "sys", target_language="Greek", structured=True, max_slots=2)
+    assert c3 == "cachedContents/slot_3"
+    assert deleted_names == ["cachedContents/slot_2"]
+    assert len(meta["context_cache_slots"]) == 2
+    remaining_names = {slot["name"] for slot in meta["context_cache_slots"].values()}
+    assert remaining_names == {"cachedContents/slot_1", "cachedContents/slot_3"}
+
+
+@pytest.mark.asyncio
+async def test_generate_cached_injects_request_rules_before_cues_without_system_instruction(monkeypatch):
+    from services.cached_translator import generate_cached
+    from services.prompt_assembler import _NEW_TERMS_RULE, _SOURCE_ECHO_RULE
+
+    captured = {}
+
+    class FakeModels:
+        def generate_content(self, *, model, contents, config):
+            captured["model"] = model
+            captured["contents"] = contents
+            captured["config"] = config
+            resp = MagicMock()
+            resp.text = '{"lines": [{"i": 1, "s": "Hello world", "t": "Γεια κόσμε"}], "new_terms": []}'
+            resp.usage_metadata = None
+            resp.model_version = model
+            return resp
+
+    fake_client = SimpleNamespace(models=FakeModels())
+    monkeypatch.setattr("services.cached_translator._get_client", lambda api_key=None: fake_client)
+
+    async def fake_rate_limited_call(coro_factory, rate_limiter=None):
+        return await coro_factory()
+
+    monkeypatch.setattr("utils.api_call_wrapper.rate_limited_call", fake_rate_limited_call)
+    monkeypatch.setattr("utils.rate_limiter.per_model_rate_limiter.get_limiter", lambda m: MagicMock())
+
+    user_prompt = "Translate to Greek:\n\nEpisode Context\n\n1| Hello world\n2| Second line"
+    rules = _SOURCE_ECHO_RULE + _NEW_TERMS_RULE
+
+    out = await generate_cached(
+        model="gemini-2.5-flash",
+        user_prompt=user_prompt,
+        cache_name="cachedContents/active_1",
+        system_instruction="Should NOT be sent when cached",
+        request_rules=rules,
+        role="translation",
+    )
+    assert "Γεια κόσμε" in out
+    cfg = captured["config"]
+    assert cfg.cached_content == "cachedContents/active_1"
+    assert cfg.system_instruction is None
+    contents = captured["contents"]
+    assert _SOURCE_ECHO_RULE.strip() in contents
+    assert _NEW_TERMS_RULE.strip() in contents
+    assert contents.index(_SOURCE_ECHO_RULE.strip()) < contents.index("1| Hello world")
+    assert contents.index(_NEW_TERMS_RULE.strip()) < contents.index("1| Hello world")
+
+    # Uncached call leaves user_prompt byte-identical and sends system_instruction
+    captured.clear()
+    await generate_cached(
+        model="gemini-2.5-flash",
+        user_prompt=user_prompt,
+        cache_name=None,
+        system_instruction="Full system instruction",
+        request_rules=rules,
+        role="translation",
+    )
+    assert captured["contents"] == user_prompt
+    assert captured["config"].cached_content is None
+    assert captured["config"].system_instruction == "Full system instruction"
+
+
+@pytest.mark.asyncio
+async def test_atomic_runner_cached_collect_terms_and_force_echo_forward_request_rules(monkeypatch):
+    from services.prompt_assembler import _NEW_TERMS_RULE, _SOURCE_ECHO_RULE
+    from services.translation.atomic_runner import _translate_episode_atomic
+
+    project_name = "CachedRulesShow"
+    storage.create_project(
+        project_name,
+        {
+            "show_name": project_name,
+            "target_language": "Greek",
+            "glossary": {"terms": [{"term": "Hero", "translation": "Ήρωας"}]},
+            "context_guide": "Fantasy series.",
+        },
+    )
+    storage.save_episode(
+        project_name,
+        "S01E01",
+        [
+            {"index": 1, "original": "Hello Hero", "timecode": "00:00:01,000 --> 00:00:02,000"},
+            {"index": 2, "original": "Goodbye Hero", "timecode": "00:00:03,000 --> 00:00:04,000"},
+        ],
+        metadata={"translated": False},
+    )
+
+    future_expiry = datetime.now(timezone.utc) + timedelta(hours=1)
+    mock_client = MagicMock()
+    mock_cache = MagicMock()
+    mock_cache.name = "cachedContents/rules_cache_1"
+    mock_cache.expire_time = future_expiry
+    mock_client.caches.create.return_value = mock_cache
+
+    monkeypatch.setattr("utils.cache_manager._get_client", lambda: mock_client)
+    monkeypatch.setattr("utils.rate_limiter.per_model_rate_limiter.get_limiter", lambda m: MagicMock())
+    monkeypatch.setattr("services.translation.atomic_runner.get_ephemeral_session_service", lambda: MagicMock())
+
+    captured_calls = []
+
+    async def fake_generate(**kwargs):
+        captured_calls.append(kwargs)
+        if len(captured_calls) == 1:
+            # Return only 1 of 2 lines to trigger line-count mismatch -> force_echo=True retry
+            return '{"lines": [{"i": 1, "t": "Γεια Ήρωα"}], "new_terms": []}'
+        return (
+            '{"lines": ['
+            '{"i": 1, "s": "Hello Hero", "t": "Γεια Ήρωα"},'
+            '{"i": 2, "s": "Goodbye Hero", "t": "Αντίο Ήρωα"}'
+            ']}'
+        )
+
+    monkeypatch.setattr("adk_agents.llm_factory.generate", fake_generate)
+
+    shared_agent = MagicMock()
+    shared_agent.instruction = "Full translator system instruction"
+
+    ok = await _translate_episode_atomic(
+        job_id="job_cached_rules",
+        project_name=project_name,
+        episode_name="S01E01",
+        target_lang="Greek",
+        shared_agent=shared_agent,
+        rate_limiter=MagicMock(),
+        model_name="gemini-2.5-flash",
+        global_config={
+            "context_cache_enabled": True,
+            "new_terms_suggest_enabled": True,
+            "episode_request_mode": "whole",
+            "whole_episode_max_cues": 100,
+            "character_profiles_enabled": False,
+            "tm_enabled": False,
+            "episode_summaries_enabled": False,
+        },
+    )
+
+    assert ok is True
+    translation_calls = [c for c in captured_calls if c.get("role") == "translation"]
+    assert len(translation_calls) == 2
+    # Attempt 1: active cache + collect_terms enabled -> _NEW_TERMS_RULE forwarded
+    assert translation_calls[0]["cache_name"] == "cachedContents/rules_cache_1"
+    assert _NEW_TERMS_RULE.strip() in translation_calls[0]["request_rules"]
+    # Attempt 2: alignment/line-count retry -> active cache kept + _SOURCE_ECHO_RULE forwarded
+    assert translation_calls[1]["cache_name"] == "cachedContents/rules_cache_1"
+    assert _SOURCE_ECHO_RULE.strip() in translation_calls[1]["request_rules"]
+
+
+def test_fingerprint_mismatch_deletes_only_matching_slot_remote_cache(monkeypatch):
+    future_expiry = datetime.now(timezone.utc) + timedelta(hours=1)
+    created_names = [
+        "cachedContents/greek_v1",
+        "cachedContents/spanish_v1",
+        "cachedContents/greek_v2",
+    ]
+    deleted_names = []
+    mock_client = MagicMock()
+
+    def fake_create(**kwargs):
+        obj = MagicMock()
+        obj.name = created_names.pop(0)
+        obj.expire_time = future_expiry
+        return obj
+
+    mock_client.caches.create.side_effect = fake_create
+    mock_client.caches.delete.side_effect = lambda name: deleted_names.append(name)
+
+    monkeypatch.setattr("utils.cache_manager._get_client", lambda: mock_client)
+    monkeypatch.setattr("utils.rate_limiter.per_model_rate_limiter.get_limiter", lambda m: MagicMock())
+
+    meta = {
+        "show_name": "SlotScopedDeleteShow",
+        "target_language": "Greek",
+        "glossary": {"terms": [{"term": "Hero", "translation": "Ήρωας"}]},
+        "context_guide": "v1",
+    }
+
+    c_el_1, meta = get_or_create_cache(meta, "gemini-2.5-flash", "sys", target_language="Greek", structured=True)
+    c_es_1, meta = get_or_create_cache(meta, "gemini-2.5-flash", "sys", target_language="Spanish", structured=True)
+    assert (c_el_1, c_es_1) == ("cachedContents/greek_v1", "cachedContents/spanish_v1")
+    assert deleted_names == []
+
+    # Change context_guide and refresh ONLY the Greek slot -> deletes greek_v1, keeps spanish_v1 intact
+    meta["context_guide"] = "v2"
+    c_el_2, meta = get_or_create_cache(meta, "gemini-2.5-flash", "sys v2", target_language="Greek", structured=True)
+    assert c_el_2 == "cachedContents/greek_v2"
+    assert deleted_names == ["cachedContents/greek_v1"]
+    slot_names = {slot["name"] for slot in meta["context_cache_slots"].values()}
+    assert slot_names == {"cachedContents/greek_v2", "cachedContents/spanish_v1"}
+
+
+@pytest.mark.asyncio
+async def test_llm_factory_generate_forwards_request_rules_to_generate_cached():
+    from adk_agents.llm_factory import generate
+    from services.prompt_assembler import _SOURCE_ECHO_RULE
+
+    with patch("services.cached_translator.generate_cached", new_callable=AsyncMock) as mock_gen:
+        mock_gen.return_value = '{"lines": [{"i": 1, "s": "Hello", "t": "Γεια"}]}'
+        await generate(
+            model_name="gemini-2.5-flash",
+            prompt="1| Hello",
+            cache_name="cachedContents/c1",
+            request_rules=_SOURCE_ECHO_RULE,
+            role="translation",
+        )
+        mock_gen.assert_called_once()
+        assert mock_gen.call_args.kwargs["cache_name"] == "cachedContents/c1"
+        assert mock_gen.call_args.kwargs["request_rules"] == _SOURCE_ECHO_RULE
+
+
+def test_persist_cache_metadata_merges_context_cache_slots_and_preserves_glossary():
+    project_name = "SlotsPersistShow"
+    storage.create_project(
+        project_name,
+        {
+            "show_name": project_name,
+            "target_language": "Greek",
+            "glossary": {"terms": [{"term": "Old", "translation": "Παλιό"}]},
+            "context_guide": "Guide",
+        },
+    )
+    disk_meta = storage.load_project_metadata(project_name)
+    disk_meta["glossary"]["terms"].append({"term": "Concurrent", "translation": "Ταυτόχρονο"})
+    storage.save_project_metadata(project_name, disk_meta)
+
+    slots_payload = {
+        "gemini-2.5-flash::Greek::true": {
+            "name": "cachedContents/slot_persist_1",
+            "fingerprint": "fp_persist_1234",
+            "expiry": "2099-01-01T00:00:00+00:00",
+            "last_used": "2026-12-16T00:00:00+00:00",
+            "failed_fingerprint": None,
+            "retry_after": None,
+            "non_retryable": False,
+            "last_error": None,
+        }
+    }
+    persist_cache_metadata(
+        project_name,
+        {
+            "glossary": {"terms": [{"term": "Old", "translation": "Παλιό"}]},
+            "context_cache_name": "cachedContents/slot_persist_1",
+            "context_cache_fingerprint": "fp_persist_1234",
+            "context_cache_expiry": "2099-01-01T00:00:00+00:00",
+            "context_cache_slots": slots_payload,
+        },
+    )
+
+    reloaded = storage.load_project_metadata(project_name)
+    assert reloaded["context_cache_slots"] == slots_payload
+    assert reloaded["context_cache_name"] == "cachedContents/slot_persist_1"
+    terms = [t["term"] for t in reloaded["glossary"]["terms"]]
+    assert "Concurrent" in terms
