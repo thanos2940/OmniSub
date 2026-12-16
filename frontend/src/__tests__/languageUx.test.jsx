@@ -8,8 +8,9 @@ vi.mock('../context/ToastContext', () => ({ useToast: () => toast }));
 vi.mock('../api', () => ({
     api: {
         getSystemStatus: vi.fn(() => Promise.resolve({ data: { supervisor: 'none' } })),
-        getProjects: vi.fn(() => Promise.resolve({ data: [] })),
-        getLibrary: vi.fn(() => Promise.resolve({ data: { series: [], universes: [] } })),
+        getLibrary: vi.fn(() => Promise.resolve({
+            data: { universes: [], series: [], movies: [], other: [], ignored: [] },
+        })),
         getSettings: vi.fn(() => Promise.resolve({
             data: {
                 translation_engine: 'model',

@@ -13,7 +13,9 @@ vi.mock('../api', () => ({
         testSonarr: vi.fn(() => Promise.resolve({ data: { connected: true } })),
         getWebhookUrls: vi.fn(() => Promise.resolve({ data: { configured: true, sonarr: '/api/webhooks/sonarr?token=abc', radarr: '/api/webhooks/radarr?token=def' } })),
         testPath: vi.fn(() => Promise.resolve({ data: { exists: false } })),
-        getProjects: vi.fn(() => Promise.resolve({ data: [] })),
+        getLibrary: vi.fn(() => Promise.resolve({
+            data: { universes: [], series: [], movies: [], other: [], ignored: [] },
+        })),
         harvestEpisodeTerms: vi.fn(() => Promise.resolve({
             data: {
                 terms: [
