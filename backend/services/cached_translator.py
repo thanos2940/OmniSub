@@ -13,10 +13,11 @@ filter stopped is logged with the reason and reported to ``on_blocked``.
 
 import asyncio
 import hashlib
+import inspect
 import logging
 import os
 import threading
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Callable, Dict, Optional, Tuple
 
 logger = logging.getLogger("omnisub.cached_translator")
 
@@ -76,12 +77,13 @@ async def generate_cached(model: str, user_prompt: str, cache_name=None,
                           response_schema = None, response_mime_type: str = None,
                           thinking_budget: int = None, role: str = "other", on_blocked=None,
                           api_key: str = None, meta: dict = None,
-                          request_rules: Optional[str] = None) -> str:
+                          request_rules: Optional[str] = None,
+                          on_cache_invalidated: Optional[Callable[[str], Any]] = None) -> str:
     """``api_key``: use this key instead of the configured one. ``meta``: filled with ``model_version`` (the
     model that answered, which tells what an alias points to) and ``thinking`` (the budget sent, or None)."""
     from google.genai import types
     from utils.gemini_safety import describe_block, safety_settings
-    from utils.gemini_models import relax_rejected_config, safety_refused, thinking_config
+    from utils.gemini_models import is_stale_cache_error, relax_rejected_config, safety_refused, thinking_config
 
     client = _get_client(api_key)
 
@@ -125,12 +127,35 @@ async def generate_cached(model: str, user_prompt: str, cache_name=None,
     # A model that refuses a setting Omnisub adds (an alias that moved to a newer model, a model that only works
     # in thinking mode) is asked again without it: first without the thinking setting, then without the safety
     # thresholds. Each refusal is remembered for the model.
-    for attempt in range(3):
+    # If an explicit CachedContent handle expired or vanished remotely (404 NOT_FOUND or 400 INVALID_ARGUMENT),
+    # drop cached_content, restore system_instruction, notify the caller, and retry once uncached.
+    cache_fallback_used = False
+    for attempt in range(4):
         try:
             resp = await rate_limited_call(_do_call, rate_limiter=limiter)
             break
         except Exception as exc:
-            if attempt == 2 or not relax_rejected_config(model, cfg, exc):
+            stale_name = getattr(cfg, "cached_content", None)
+            if stale_name and not cache_fallback_used and is_stale_cache_error(exc):
+                cache_fallback_used = True
+                logger.warning(
+                    f"Gemini context cache '{stale_name}' expired or missing ({str(exc)[:160]}); "
+                    f"retrying once uncached."
+                )
+                cfg.cached_content = None
+                cfg.system_instruction = system_instruction or None
+                effective_prompt = user_prompt
+                if meta is not None:
+                    meta["cache_invalidated"] = stale_name
+                if on_cache_invalidated:
+                    try:
+                        cb_res = on_cache_invalidated(stale_name)
+                        if inspect.isawaitable(cb_res):
+                            await cb_res
+                    except Exception as cb_err:
+                        logger.debug(f"on_cache_invalidated callback error: {cb_err}")
+                continue
+            if attempt == 3 or not relax_rejected_config(model, cfg, exc):
                 raise
 
     # Telemetry (D8) — never let it break the call.

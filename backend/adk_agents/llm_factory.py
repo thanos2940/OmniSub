@@ -231,6 +231,7 @@ async def generate(
     role: Optional[str] = None,
     thinking_budget: Optional[int] = None,
     on_blocked: Optional[Callable[[str], None]] = None,
+    on_cache_invalidated: Optional[Callable[[str], Any]] = None,
     **kwargs: Any,
 ) -> str:
     """
@@ -252,6 +253,8 @@ async def generate(
     extra: Dict[str, Any] = {}
     if on_blocked:
         extra["on_blocked"] = on_blocked
+    if on_cache_invalidated:
+        extra["on_cache_invalidated"] = on_cache_invalidated
     if request_rules:
         extra["request_rules"] = request_rules
 

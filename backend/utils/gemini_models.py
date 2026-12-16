@@ -31,6 +31,30 @@ _prefer_minimal: Set[str] = set()  # gemini-3* models that prefer thinking_level
 _minimal_refused: Set[str] = set()  # models whose API also refused thinking_level="minimal"
 _safety_refused: Set[str] = set()  # models whose API refused the safety thresholds: Google's defaults apply
 _GENERIC_400 = "request contains an invalid argument"
+_CACHED_CONTENT_MARKERS = (
+    "cachedcontent",
+    "cached_content",
+    "cached content",
+    "cachedcontents/",
+)
+
+
+def is_stale_cache_error(exc: BaseException) -> bool:
+    """True when Gemini rejects a request because its CachedContent handle is expired or missing."""
+    text = str(exc).lower()
+    if not any(marker in text for marker in _CACHED_CONTENT_MARKERS):
+        return False
+    code = getattr(exc, "code", None) or getattr(exc, "status_code", None)
+    if code in (400, 404):
+        return True
+    return (
+        "404" in text
+        or "not_found" in text
+        or "not found" in text
+        or "400" in text
+        or "invalid_argument" in text
+        or "invalid argument" in text
+    )
 
 
 def _key(model: Optional[str]) -> str:
