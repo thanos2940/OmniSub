@@ -73,6 +73,22 @@ def _unique_index_columns(conn) -> set:
 
 _INITIAL_DB_FILE = DB_FILE
 
+_queue_state_version_lock = threading.Lock()
+_queue_state_version = 0
+
+
+def get_queue_state_version() -> int:
+    """Return the monotonic in-process queue mutation counter."""
+    with _queue_state_version_lock:
+        return _queue_state_version
+
+
+def _bump_queue_state_version() -> int:
+    global _queue_state_version
+    with _queue_state_version_lock:
+        _queue_state_version += 1
+        return _queue_state_version
+
 
 class TranslationQueue:
     # Run the one-time legacy-pollution cleanup once per process, not on every
@@ -690,6 +706,7 @@ class TranslationQueue:
 
     def _changed(self, reason: str) -> None:
         """Tell the UI the queue changed (coalesced; best effort)."""
+        _bump_queue_state_version()
         try:
             from utils.event_broadcaster import queue_changed
             queue_changed(reason)

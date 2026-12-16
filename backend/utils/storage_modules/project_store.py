@@ -347,9 +347,13 @@ def save_project_metadata(project_name: str, metadata: Dict) -> None:
 def delete_project(project_name: str) -> bool:
     """Delete a project and all its data. Safely unlinks any child projects pointing to it."""
     from utils.storage_modules.stats_and_index import invalidate_arr_library_cache
-    from utils.storage_modules.episode_store import _invalidate_episodes_list_cache
+    from utils.storage_modules.episode_store import (
+        _invalidate_episodes_list_cache,
+        _invalidate_episode_metadata_cache_for_project,
+    )
     invalidate_arr_library_cache()
     _invalidate_episodes_list_cache(project_name)
+    _invalidate_episode_metadata_cache_for_project(project_name)
     
     # Decouple any children referencing this project as their parent
     for p in list_projects():

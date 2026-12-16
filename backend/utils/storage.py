@@ -67,6 +67,11 @@ from utils.storage_modules.episode_store import (
     rename_episode,
     _episodes_list_cache,
     _invalidate_episodes_list_cache,
+    _episode_metadata_cache,
+    _invalidate_episode_metadata_cache,
+    _invalidate_episode_metadata_cache_for_project,
+    get_metadata_cache_version,
+    check_metadata_files_unchanged,
 )
 
 # 5. Original Subtitle File Operations

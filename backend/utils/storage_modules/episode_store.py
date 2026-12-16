@@ -2,13 +2,15 @@
 Episode Persistence, Loading, Metadata Caching, and Query Helpers.
 """
 
+from collections import OrderedDict
 import hashlib
 import json
 import logging
 import os
 import shutil
+import threading
 from pathlib import Path
-from typing import List, Dict, Optional, Tuple
+from typing import Iterable, List, Dict, NamedTuple, Optional, Tuple
 
 from utils.storage_modules.atomic_io import (
     _safe_project_dir,
@@ -28,6 +30,131 @@ _VIDEO_EXTS = frozenset({".mkv", ".mp4", ".avi", ".m4v", ".ts", ".mov"})
 
 # Per-project cache of the assembled episode-list-with-metadata (the project page).
 _episodes_list_cache: Dict[str, List[Dict]] = {}
+
+# Bounded, thread-safe, mtime/size-validated in-memory cache for episode metadata.json.
+_EPISODE_METADATA_CACHE_MAX = 4096
+
+
+class _EpisodeMetadataCacheEntry(NamedTuple):
+    path: str
+    stat: Tuple[int, int, int]
+    meta: Dict
+    has_orig: Optional[bool]
+
+
+_episode_metadata_cache: "OrderedDict[Tuple[str, str], _EpisodeMetadataCacheEntry]" = OrderedDict()
+_episode_metadata_cache_lock = threading.Lock()
+_metadata_version = 0
+
+
+def get_metadata_cache_version() -> int:
+    """Return the monotonic metadata mutation counter for lightweight ETag checks."""
+    with _episode_metadata_cache_lock:
+        return _metadata_version
+
+
+def _stat_metadata_file(path: Path) -> Optional[Tuple[int, int, int]]:
+    """Return (st_mtime_ns, st_size, st_ino) for metadata.json, or None if unavailable."""
+    try:
+        st = os.stat(path)
+        return (st.st_mtime_ns, st.st_size, st.st_ino)
+    except OSError:
+        return None
+
+
+def _normalize_loaded_metadata(ep_dir: Path, meta: Dict) -> Tuple[Dict, Optional[bool]]:
+    """Normalize loaded episode metadata without mutating the caller's dict."""
+    if not meta:
+        return dict(meta), None
+    normalized = dict(meta)
+    if normalized.get("line_count", 0) > 0:
+        normalized["has_source_sub"] = True
+        return normalized, None
+    if normalized.get("has_source_sub"):
+        return normalized, None
+    has_orig = _has_original_file(ep_dir, normalized)
+    if has_orig:
+        normalized["has_source_sub"] = True
+    return normalized, has_orig
+
+
+def _put_episode_metadata_cache(
+    project_name: str,
+    episode_name: str,
+    metadata_path: str,
+    stat_sig: Tuple[int, int, int],
+    meta: Dict,
+    has_orig: Optional[bool],
+    *,
+    bump_version: bool = False,
+) -> None:
+    """Insert or update a cached episode metadata entry, enforcing the LRU bound."""
+    global _metadata_version
+    key = (project_name, episode_name)
+    entry = _EpisodeMetadataCacheEntry(metadata_path, stat_sig, dict(meta), has_orig)
+    with _episode_metadata_cache_lock:
+        _episode_metadata_cache[key] = entry
+        _episode_metadata_cache.move_to_end(key)
+        while len(_episode_metadata_cache) > _EPISODE_METADATA_CACHE_MAX:
+            _episode_metadata_cache.popitem(last=False)
+        if bump_version:
+            _metadata_version += 1
+
+
+def _invalidate_episode_metadata_cache(
+    project_name: str,
+    episode_name: str,
+    *,
+    bump_version: bool = True,
+) -> bool:
+    """Evict a single episode metadata cache entry. Returns True if an entry was removed."""
+    global _metadata_version
+    key = (project_name, episode_name)
+    with _episode_metadata_cache_lock:
+        removed = _episode_metadata_cache.pop(key, None) is not None
+        if bump_version:
+            _metadata_version += 1
+        return removed
+
+
+def _invalidate_episode_metadata_cache_for_project(project_name: str) -> None:
+    """Evict all cached episode metadata entries belonging to ``project_name``."""
+    global _metadata_version
+    with _episode_metadata_cache_lock:
+        stale_keys = [k for k in _episode_metadata_cache if k[0] == project_name]
+        for k in stale_keys:
+            _episode_metadata_cache.pop(k, None)
+        _metadata_version += 1
+
+
+def check_metadata_files_unchanged(episode_keys: Iterable[Tuple[str, str]]) -> bool:
+    """Validate that cached metadata.json files for ``episode_keys`` are unchanged on disk.
+
+    Performs only ``os.stat`` checks (zero file opens). If any file was modified,
+    deleted, or newly created out-of-band, invalidates the stale entry, bumps the
+    metadata version counter, and returns False.
+    """
+    global _metadata_version
+    changed = False
+    for project_name, episode_name in episode_keys:
+        try:
+            metadata_file = _safe_episode_dir(project_name, episode_name) / "metadata.json"
+        except ValueError:
+            continue
+        metadata_path = str(metadata_file)
+        cur_stat = _stat_metadata_file(metadata_file)
+        key = (project_name, episode_name)
+        with _episode_metadata_cache_lock:
+            entry = _episode_metadata_cache.get(key)
+            if entry is None:
+                if cur_stat is not None:
+                    _metadata_version += 1
+                    changed = True
+            elif entry.path != metadata_path or entry.stat != cur_stat:
+                _episode_metadata_cache.pop(key, None)
+                _metadata_version += 1
+                changed = True
+    return not changed
 
 
 def _invalidate_episodes_list_cache(project_name: str) -> None:
@@ -229,7 +356,18 @@ def save_episode(
             metadata["needs_review_count"] = review_count
             if "auto_repaired_count" not in metadata or auto_repaired_count > 0:
                 metadata["auto_repaired_count"] = max(metadata.get("auto_repaired_count", 0), auto_repaired_count)
-            write_json_atomic(ep_dir / "metadata.json", metadata)
+            metadata_file = ep_dir / "metadata.json"
+            write_json_atomic(metadata_file, metadata)
+            stat_sig = _stat_metadata_file(metadata_file)
+            if stat_sig is not None:
+                normalized, has_orig = _normalize_loaded_metadata(ep_dir, metadata)
+                _put_episode_metadata_cache(
+                    project_name, episode_name, str(metadata_file), stat_sig, normalized, has_orig, bump_version=True
+                )
+            else:
+                _invalidate_episode_metadata_cache(project_name, episode_name, bump_version=True)
+        else:
+            _invalidate_episode_metadata_cache(project_name, episode_name, bump_version=True)
     invalidate_arr_library_cache()  # again after the write (see save_episode)
     _invalidate_episodes_list_cache(project_name)
     # Again after the write: a reader between the first invalidation and the write
@@ -270,7 +408,16 @@ def save_episode_metadata(
     with lock:
         ep_dir = _safe_episode_dir(project_name, episode_name)
         ep_dir.mkdir(parents=True, exist_ok=True)
-        write_json_atomic(ep_dir / "metadata.json", metadata)
+        metadata_file = ep_dir / "metadata.json"
+        write_json_atomic(metadata_file, metadata)
+        stat_sig = _stat_metadata_file(metadata_file)
+        if stat_sig is not None:
+            normalized, has_orig = _normalize_loaded_metadata(ep_dir, metadata)
+            _put_episode_metadata_cache(
+                project_name, episode_name, str(metadata_file), stat_sig, normalized, has_orig, bump_version=True
+            )
+        else:
+            _invalidate_episode_metadata_cache(project_name, episode_name, bump_version=True)
     invalidate_arr_library_cache()  # again after the write (see save_episode)
     _invalidate_episodes_list_cache(project_name)
 
@@ -304,32 +451,90 @@ def _load_episode_metadata_from_dir(
 ) -> Tuple[Optional[Dict], Optional[bool]]:
     """Load episode metadata from an already-validated episode directory.
 
+    Uses a thread-safe in-memory cache validated against ``metadata.json``'s
+    ``(st_mtime_ns, st_size, st_ino)`` and path so out-of-band disk edits never
+    serve stale data. Returns a shallow copy so callers cannot mutate cache state.
+
     Returns ``(meta, has_original_file)`` where ``has_original_file`` is a bool
     if ``_has_original_file`` was evaluated during loading, or ``None`` if it was
     not needed (missing/corrupt metadata, ``line_count > 0``, or ``has_source_sub``
     already truthy).
     """
+    global _metadata_version
     metadata_file = ep_dir / "metadata.json"
-    if not metadata_file.exists():
+    metadata_path = str(metadata_file)
+    stat_sig = _stat_metadata_file(metadata_file)
+    key = (project_name, episode_name)
+
+    if stat_sig is None:
+        with _episode_metadata_cache_lock:
+            if _episode_metadata_cache.pop(key, None) is not None:
+                _metadata_version += 1
         return None, None
+
+    with _episode_metadata_cache_lock:
+        cached = _episode_metadata_cache.get(key)
+        if cached is not None and cached.path == metadata_path and cached.stat == stat_sig:
+            _episode_metadata_cache.move_to_end(key)
+            meta_copy = cached.meta.copy()
+            has_orig = cached.has_orig
+        else:
+            cached = None
+
+    if cached is not None:
+        if has_orig is False and _has_original_file(ep_dir, meta_copy):
+            meta_copy["has_source_sub"] = True
+            has_orig = True
+            _put_episode_metadata_cache(
+                project_name,
+                episode_name,
+                metadata_path,
+                stat_sig,
+                meta_copy,
+                True,
+                bump_version=True,
+            )
+        return meta_copy, has_orig
 
     lock = get_episode_lock(project_name, episode_name)
     with lock:
+        stat_sig = _stat_metadata_file(metadata_file)
+        if stat_sig is None:
+            with _episode_metadata_cache_lock:
+                if _episode_metadata_cache.pop(key, None) is not None:
+                    _metadata_version += 1
+            return None, None
+
+        had_stale_entry = False
+        with _episode_metadata_cache_lock:
+            cached = _episode_metadata_cache.get(key)
+            if cached is not None:
+                if cached.path == metadata_path and cached.stat == stat_sig:
+                    _episode_metadata_cache.move_to_end(key)
+                    return cached.meta.copy(), cached.has_orig
+                had_stale_entry = True
+
         try:
             with open(metadata_file, 'r', encoding='utf-8') as f:
                 meta = json.load(f)
-            if not meta:
+            if not isinstance(meta, dict):
+                if had_stale_entry:
+                    _invalidate_episode_metadata_cache(project_name, episode_name, bump_version=True)
                 return meta, None
-            if meta.get("line_count", 0) > 0:
-                meta["has_source_sub"] = True
-                return meta, None
-            if meta.get("has_source_sub"):
-                return meta, None
-            has_orig = _has_original_file(ep_dir, meta)
-            if has_orig:
-                meta["has_source_sub"] = True
-            return meta, has_orig
+            normalized, has_orig = _normalize_loaded_metadata(ep_dir, meta)
+            _put_episode_metadata_cache(
+                project_name,
+                episode_name,
+                metadata_path,
+                stat_sig,
+                normalized,
+                has_orig,
+                bump_version=had_stale_entry,
+            )
+            return normalized.copy(), has_orig
         except Exception:
+            if had_stale_entry:
+                _invalidate_episode_metadata_cache(project_name, episode_name, bump_version=True)
             return None, None
 
 
@@ -425,6 +630,7 @@ def delete_episode(project_name: str, episode_name: str) -> bool:
         existed = ep_dir.exists()
         if existed:
             shutil.rmtree(ep_dir)
+        _invalidate_episode_metadata_cache(project_name, episode_name, bump_version=True)
     invalidate_arr_library_cache()
     _invalidate_episodes_list_cache(project_name)
     if existed:
@@ -462,6 +668,9 @@ def rename_episode(project_name: str, old_name: str, new_name: str) -> bool:
     except OSError as e:
         logger.warning(f"Could not rename episode {project_name}/{old_name} -> {new_name}: {e}")
         return False
+
+    _invalidate_episode_metadata_cache(project_name, old_name, bump_version=False)
+    _invalidate_episode_metadata_cache(project_name, new_name, bump_version=True)
 
     # Move the index entry with it, or the old name lingers as a phantom episode
     # until the next full backfill.
