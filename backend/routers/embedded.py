@@ -194,8 +194,14 @@ async def extract_episode_embedded(project_name: str, episode_name: str, request
 
 
 @router.get("/projects/{project_name}/embedded/status")
-async def get_project_embedded_status(project_name: str):
-    """Aggregate embedded subtitle status across all episodes in a project."""
+def get_project_embedded_status(project_name: str):
+    """Aggregate embedded subtitle status across all episodes in a project.
+
+    Declared as a synchronous ``def`` handler so FastAPI dispatches it to AnyIO's
+    default 40-thread worker pool instead of blocking the asyncio event loop.
+    Slow NAS ``stat()`` calls (``Path(media_path).exists()``) remain serial inside
+    that single worker thread per request.
+    """
     proj_meta = storage.load_project_metadata(project_name)
     if not proj_meta:
         raise HTTPException(status_code=404, detail="Project not found")

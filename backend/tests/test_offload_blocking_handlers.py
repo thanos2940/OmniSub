@@ -514,3 +514,324 @@ async def test_batch_translator_run_once_offloads_phases_and_write_target(monkey
         assert tid != main_tid, f"Phase {phase} ran on the event loop thread!"
 
     assert phase_threads["write_target"][1].startswith("omnisub-export")
+
+
+# ---------------------------------------------------------------------------
+# 5. AST ratchet guard for zero-await router handlers & 4-route heartbeat test
+# ---------------------------------------------------------------------------
+
+ROUTE_DECORATOR_METHODS = frozenset(
+    {"get", "post", "put", "delete", "patch", "options", "head", "api_route", "trace"}
+)
+
+SYNC_CONVERTED_ZERO_AWAIT_ROUTES = (
+    ("projects.py", "check_missing_translations"),
+    ("pipeline.py", "estimate_batch"),
+    ("embedded.py", "get_project_embedded_status"),
+    ("glossary_context.py", "get_sync_candidates"),
+)
+
+# Explicit ratchet allowlist of the 79 pre-existing zero-await `async def` route handlers
+# across backend/routers/*.py. Do NOT add new entries here; only remove entries as handlers
+# are converted to synchronous `def` or given real `await` boundaries.
+ZERO_AWAIT_ROUTE_ALLOWLIST = frozenset({
+    ("agent.py", "start_library_audit"),
+    ("auth.py", "auth_status"),
+    ("auth.py", "disable_auth"),
+    ("auth.py", "login"),
+    ("auth.py", "set_credentials"),
+    ("auth.py", "set_local_bypass"),
+    ("backup.py", "export_link"),
+    ("blacklist.py", "add_blacklist"),
+    ("blacklist.py", "clear_blacklist"),
+    ("blacklist.py", "get_blacklist"),
+    ("characters.py", "delete_character_profile"),
+    ("characters.py", "generate_character_profiles"),
+    ("characters.py", "get_character_profiles"),
+    ("characters.py", "update_character_profile"),
+    ("consistency.py", "fix_consistency"),
+    ("embedded.py", "batch_extract_embedded_endpoint"),
+    ("episodes.py", "batch_apply_fixes"),
+    ("episodes.py", "get_episode"),
+    ("episodes.py", "merge_episode_translation"),
+    ("episodes.py", "retranslate_episode"),
+    ("glossary_context.py", "create_context"),
+    ("glossary_context.py", "create_glossary"),
+    ("glossary_context.py", "enhance_context"),
+    ("glossary_context.py", "enhance_glossary"),
+    ("integrations.py", "arr_disable_entry"),
+    ("integrations.py", "arr_enable_entry"),
+    ("integrations.py", "arr_status"),
+    ("integrations.py", "arr_sync_all"),
+    ("integrations.py", "radarr_sync"),
+    ("integrations.py", "sonarr_sync"),
+    ("integrations.py", "webhook_urls"),
+    ("jobs.py", "cancel_job"),
+    ("jobs.py", "get_job"),
+    ("on_demand.py", "on_demand_status"),
+    ("pipeline.py", "continue_pipeline"),
+    ("pipeline.py", "scan_episode"),
+    ("pipeline.py", "start_full_ingest_pipeline"),
+    ("pipeline.py", "translate_episode"),
+    ("projects.py", "bulk_update_project_priority"),
+    ("projects.py", "create_project"),
+    ("projects.py", "delete_project"),
+    ("projects.py", "get_project_token_summary"),
+    ("projects.py", "import_project_data"),
+    ("projects.py", "revert_terms_batch"),
+    ("projects.py", "set_project_arr_disabled_endpoint"),
+    ("projects.py", "suppress_terms_batch"),
+    ("projects.py", "sync_project"),
+    ("projects.py", "translate_project_missing_endpoint"),
+    ("projects.py", "update_project_priority_endpoint"),
+    ("queue.py", "continue_queue_item"),
+    ("queue.py", "get_queue_item_logs"),
+    ("queue.py", "pause_queue"),
+    ("queue.py", "postpone_queue_item"),
+    ("queue.py", "prioritize_queue_item"),
+    ("queue.py", "resume_queue"),
+    ("queue.py", "retry_queue_item"),
+    ("review.py", "accept_feedback_suggestion"),
+    ("review.py", "get_feedback_suggestions"),
+    ("review.py", "measure_conformance"),
+    ("review.py", "save_review_line"),
+    ("review.py", "script_guard_repair"),
+    ("settings.py", "configure_rate_limit"),
+    ("settings.py", "delete_api_key"),
+    ("settings.py", "get_api_key_status"),
+    ("settings.py", "get_rate_limit_stats"),
+    ("settings.py", "get_settings"),
+    ("settings.py", "list_all_models"),
+    ("settings.py", "set_api_key"),
+    ("setup.py", "setup_status"),
+    ("source_subs.py", "search_source"),
+    ("summaries.py", "delete_episode_summary"),
+    ("summaries.py", "generate_summary_for_episode"),
+    ("summaries.py", "get_episode_summaries"),
+    ("summaries.py", "update_episode_summary"),
+    ("system.py", "cancel_pending_update"),
+    ("system.py", "get_auto_update_config"),
+    ("system.py", "list_log_files"),
+    ("system.py", "restart_server"),
+    ("system.py", "set_auto_update_config"),
+})
+
+
+def _is_route_decorator(dec: ast.expr) -> bool:
+    return (
+        isinstance(dec, ast.Call)
+        and isinstance(dec.func, ast.Attribute)
+        and dec.func.attr in ROUTE_DECORATOR_METHODS
+    )
+
+
+def _discover_zero_await_router_handlers() -> set[tuple[str, str]]:
+    routers_dir = BACKEND_ROOT / "routers"
+    discovered: set[tuple[str, str]] = set()
+    for py_file in sorted(routers_dir.glob("*.py")):
+        tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+        for node in tree.body:
+            if not isinstance(node, ast.AsyncFunctionDef):
+                continue
+            if not any(_is_route_decorator(dec) for dec in node.decorator_list):
+                continue
+            has_await = any(
+                isinstance(n, (ast.Await, ast.AsyncFor, ast.AsyncWith))
+                for n in ast.walk(node)
+            )
+            if not has_await:
+                discovered.add((py_file.name, node.name))
+    return discovered
+
+
+def test_ast_zero_await_router_handlers_ratchet():
+    """Fail if any fixed or newly added router handler uses `async def` without `await`."""
+    assert len(ZERO_AWAIT_ROUTE_ALLOWLIST) == 79
+
+    # Fixed routes must stay out of the allowlist and remain synchronous `def`.
+    for filename, fn_name in SYNC_CONVERTED_ZERO_AWAIT_ROUTES:
+        assert (filename, fn_name) not in ZERO_AWAIT_ROUTE_ALLOWLIST
+        tree = ast.parse(
+            (BACKEND_ROOT / "routers" / filename).read_text(encoding="utf-8"),
+            filename=filename,
+        )
+        node = _find_func_node(tree, fn_name)
+        assert isinstance(node, ast.FunctionDef), (
+            f"routers/{filename}:{fn_name} must be a synchronous `def` handler so FastAPI "
+            f"dispatches it to AnyIO's worker threadpool"
+        )
+
+    discovered = _discover_zero_await_router_handlers()
+    unexpected = sorted(discovered - ZERO_AWAIT_ROUTE_ALLOWLIST)
+    assert not unexpected, (
+        "Found zero-await `async def` FastAPI route handler(s) outside the ratchet allowlist. "
+        "Convert blocking handlers to synchronous `def` or add real `await` boundaries: "
+        f"{unexpected}"
+    )
+
+
+@pytest.mark.asyncio
+async def test_sync_converted_routes_heartbeat_under_25ms(tmp_path, monkeypatch):
+    """Concurrent calls to the four sync-converted routes keep event-loop stalls < 25ms.
+
+    Note: synchronous `def` handlers share AnyIO's default 40-thread worker pool, so slow
+    NAS `stat()` calls remain serial inside one worker thread per request while keeping the
+    main asyncio event loop responsive for concurrent health checks and WebSockets.
+    """
+    import httpx
+    from main import app
+    from utils.character_profiles import CharacterProfileManager
+
+    series_name = "SyncBenchSeries"
+    parent_name = "SyncBenchParent"
+    num_episodes = 150
+    nas_dir = tmp_path / "nas_media"
+    nas_dir.mkdir(parents=True, exist_ok=True)
+    nas_prefix = str(nas_dir)
+
+    storage.create_project(series_name, {"show_name": series_name, "target_language": "Greek"})
+    episode_names = []
+    for idx in range(num_episodes):
+        ep_name = f"S01E{idx + 1:03d}"
+        episode_names.append(ep_name)
+        media_file = nas_dir / f"{series_name}.{ep_name}.mkv"
+        media_file.write_bytes(b"v")
+        storage.save_episode(
+            series_name,
+            ep_name,
+            [
+                {
+                    "id": "1",
+                    "timecode": "00:00:01,000 --> 00:00:02,000",
+                    "original": f"Line one of episode {idx + 1}",
+                    "translated": "Μετάφραση",
+                    "translations": {"el": "Μετάφραση"},
+                },
+                {
+                    "id": "2",
+                    "timecode": "00:00:03,000 --> 00:00:04,000",
+                    "original": f"Missing line of episode {idx + 1}",
+                    "translated": "",
+                    "translations": {},
+                },
+            ],
+            {
+                "arr_media_path": str(media_file),
+                "original_format": "srt",
+                "translated": False,
+            },
+        )
+
+    # Parent + child universe fixture for get_sync_candidates
+    storage.create_project(
+        parent_name,
+        {"show_name": parent_name, "target_language": "Greek", "type": "parent", "glossary": {"terms": []}},
+    )
+    for c_idx in range(25):
+        child_name = f"SyncBenchChild_{c_idx:02d}"
+        storage.create_project(
+            child_name,
+            {
+                "show_name": child_name,
+                "target_language": "Greek",
+                "parent_project": parent_name,
+                "glossary": {
+                    "terms": [
+                        {
+                            "term": f"Relic_{c_idx}",
+                            "translation": f"Κειμήλιο_{c_idx}",
+                            "type": "item",
+                        }
+                    ]
+                },
+            },
+        )
+        CharacterProfileManager(child_name).update_profile(
+            f"Hero_{c_idx}",
+            {"gender": "masculine", "formality": "informal"},
+        )
+
+    main_tid = threading.current_thread().ident
+    route_threads: dict[str, set[int]] = {
+        "check_missing": set(),
+        "estimate_batch": set(),
+        "embedded_status": set(),
+        "sync_candidates": set(),
+    }
+
+    # Spy on each route's distinctive storage/filesystem call to verify off-loop execution
+    # and simulate 3ms NAS stat() latency on media files (150 * 3ms = 450ms serial I/O).
+    orig_list_episodes = storage.list_episodes
+    orig_load_ep_meta = storage.load_episode_metadata
+    orig_list_projects = storage.list_projects
+    orig_path_exists = Path.exists
+
+    def spy_list_episodes(proj_name, *args, **kwargs):
+        if proj_name == series_name:
+            route_threads["check_missing"].add(threading.current_thread().ident)
+        return orig_list_episodes(proj_name, *args, **kwargs)
+
+    def spy_load_ep_meta(proj_name, ep_name, *args, **kwargs):
+        if proj_name == series_name:
+            route_threads["estimate_batch"].add(threading.current_thread().ident)
+        return orig_load_ep_meta(proj_name, ep_name, *args, **kwargs)
+
+    def spy_list_projects(*args, **kwargs):
+        route_threads["sync_candidates"].add(threading.current_thread().ident)
+        return orig_list_projects(*args, **kwargs)
+
+    def slow_nas_exists(self: Path) -> bool:
+        if str(self).startswith(nas_prefix):
+            route_threads["embedded_status"].add(threading.current_thread().ident)
+            time.sleep(0.003)
+        return orig_path_exists(self)
+
+    monkeypatch.setattr(storage, "list_episodes", spy_list_episodes)
+    monkeypatch.setattr(storage, "load_episode_metadata", spy_load_ep_meta)
+    monkeypatch.setattr(storage, "list_projects", spy_list_projects)
+    monkeypatch.setattr(Path, "exists", slow_nas_exists)
+
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        # Warm up Starlette's one-time lazy middleware stack construction before timing.
+        warm = await client.get("/api/health")
+        assert warm.status_code == 200
+
+        async def _run_all_four():
+            return await asyncio.gather(
+                client.get(f"/projects/{series_name}/check-missing"),
+                client.post(
+                    f"/projects/{series_name}/batch-translate/estimate",
+                    json={"episode_names": episode_names},
+                ),
+                client.get(f"/projects/{series_name}/embedded/status"),
+                client.get(f"/projects/{parent_name}/sync-candidates"),
+            )
+
+        responses, gaps_ms = await _measure_heartbeat_gaps_ms(_run_all_four(), interval=0.01)
+    resp_missing, resp_estimate, resp_embedded, resp_sync = responses
+
+    assert resp_missing.status_code == 200
+    assert resp_missing.json()["total_missing"] == num_episodes
+
+    assert resp_estimate.status_code == 200
+    assert resp_estimate.json()["total_episodes"] == num_episodes
+
+    assert resp_embedded.status_code == 200
+    embedded_body = resp_embedded.json()
+    assert embedded_body["total_episodes"] == num_episodes
+    assert embedded_body["episodes_with_media"] == num_episodes
+
+    assert resp_sync.status_code == 200
+    sync_body = resp_sync.json()
+    assert len(sync_body["glossary"]) == 25
+    assert len(sync_body["characters"]) == 25
+
+    for route_key, tids in route_threads.items():
+        assert tids, f"Expected thread observation for {route_key}"
+        assert main_tid not in tids, f"{route_key} executed on the main event-loop thread!"
+
+    assert gaps_ms, "Expected heartbeat samples during concurrent route calls"
+    max_gap = max(gaps_ms)
+    assert max_gap < 25.0, f"Max event-loop heartbeat gap too high: {max_gap:.2f}ms"
+
