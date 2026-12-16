@@ -7,7 +7,7 @@ import random
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import List, Dict, Optional, Union, Any
+from typing import List, Dict, Optional, Sequence, Union, Any
 
 from utils.paths import DB_FILE
 
@@ -72,6 +72,13 @@ def _unique_index_columns(conn) -> set:
 
 
 _INITIAL_DB_FILE = DB_FILE
+
+_ALLOWED_ITEM_COLUMNS = frozenset({
+    "id", "project_name", "episode_name", "priority", "status",
+    "attempts", "last_error", "created_at", "started_at", "completed_at",
+    "next_retry_at", "options", "logs", "kind", "review_count", "lang",
+})
+_DEFAULT_BATCH_ITEM_COLUMNS = ("id", "status", "episode_name", "project_name")
 
 
 class TranslationQueue:
@@ -702,6 +709,54 @@ class TranslationQueue:
             cursor = conn.execute("SELECT * FROM translation_queue WHERE id = ?", (item_id,))
             row = cursor.fetchone()
             return dict(row) if row else None
+
+    def get_items_by_ids(
+        self,
+        item_ids: Sequence[str],
+        columns: Optional[Sequence[str]] = _DEFAULT_BATCH_ITEM_COLUMNS,
+        chunk_size: int = 500,
+    ) -> Dict[str, Dict]:
+        """Retrieve specific queue items by ID in chunked queries, keyed by item ID.
+
+        By default selects only the lightweight columns needed by progress monitors
+        (``id``, ``status``, ``episode_name``, ``project_name``). Pass ``columns=None``
+        to select all columns or an explicit sequence of valid column names.
+        """
+        if chunk_size <= 0:
+            raise ValueError("chunk_size must be a positive integer")
+        if not item_ids:
+            return {}
+
+        unique_ids = list(dict.fromkeys(item_ids))
+        if not unique_ids:
+            return {}
+
+        if columns is None:
+            select_sql = "*"
+        else:
+            selected = list(dict.fromkeys(columns))
+            for col in selected:
+                if col not in _ALLOWED_ITEM_COLUMNS:
+                    raise ValueError(f"Invalid translation_queue column: {col!r}")
+            if "id" not in selected:
+                selected.insert(0, "id")
+            select_sql = ", ".join(selected)
+
+        # Stay safely below SQLite's default SQLITE_MAX_VARIABLE_NUMBER (999).
+        effective_chunk = min(chunk_size, 900)
+        result: Dict[str, Dict] = {}
+        with self._conn() as conn:
+            for start in range(0, len(unique_ids), effective_chunk):
+                chunk = unique_ids[start:start + effective_chunk]
+                placeholders = ",".join("?" for _ in chunk)
+                cursor = conn.execute(
+                    f"SELECT {select_sql} FROM translation_queue WHERE id IN ({placeholders})",
+                    chunk,
+                )
+                for row in cursor.fetchall():
+                    row_dict = dict(row)
+                    result[row_dict["id"]] = row_dict
+        return result
 
     def find_item(self, project_name: str, episode_name: str, lang: str = "",
                   kind: str = KIND_TRANSLATION) -> Optional[Dict]:
