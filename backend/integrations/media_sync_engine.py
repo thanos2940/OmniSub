@@ -363,8 +363,25 @@ class MediaSyncEngine:
         if not existing_meta:
             return False
 
+        meta_has_translated_cues = existing_meta.get("has_translated_cues")
+        meta_marked_translated = bool(
+            existing_meta.get("translated")
+            or existing_meta.get("translation_status") == "completed"
+        )
+        if not meta_marked_translated:
+            if meta_has_translated_cues is False:
+                return False
+            if existing_meta.get("line_count") == 0 and meta_has_translated_cues is not True:
+                return False
+
         ep_data = storage.load_episode(project_name, episode_name)
         if not ep_data or not ep_data.get("data"):
+            if meta_has_translated_cues is None and not meta_marked_translated:
+                existing_meta["has_translated_cues"] = False
+                try:
+                    storage.save_episode_metadata(project_name, episode_name, existing_meta, update_stats=False)
+                except Exception:
+                    pass
             return False
 
         from utils.language_codes import to_code
@@ -376,6 +393,18 @@ class MediaSyncEngine:
             for line in ep_data["data"]
         )
         if not has_translated_cues and not existing_meta.get("translated"):
+            if meta_has_translated_cues is None:
+                any_translated_cue = any(
+                    isinstance(line.get("translations"), dict)
+                    and any(bool(v) for v in line["translations"].values())
+                    for line in ep_data["data"]
+                )
+                if not any_translated_cue:
+                    existing_meta["has_translated_cues"] = False
+                    try:
+                        storage.save_episode_metadata(project_name, episode_name, existing_meta, update_stats=False)
+                    except Exception:
+                        pass
             return False
 
         try:
@@ -398,6 +427,7 @@ class MediaSyncEngine:
             existing_meta["arr_target_path"] = exported_path
             existing_meta["translated"] = True
             existing_meta["translation_status"] = "completed"
+            existing_meta["has_translated_cues"] = True
             storage.save_episode_metadata(project_name, episode_name, existing_meta, update_stats=False)
 
             logger.info(

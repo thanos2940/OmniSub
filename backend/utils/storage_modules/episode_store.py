@@ -191,6 +191,21 @@ def _compact_ass_cues(data: List[Dict]) -> List[Dict]:
     return data
 
 
+def _has_translated_cues(data: Optional[List[Dict]]) -> bool:
+    """Return True if any cue has non-empty ``translated`` text or a non-empty entry in ``translations``."""
+    if not data:
+        return False
+    for line in data:
+        if not isinstance(line, dict):
+            continue
+        if line.get("translated"):
+            return True
+        translations = line.get("translations")
+        if isinstance(translations, dict) and any(bool(v) for v in translations.values()):
+            return True
+    return False
+
+
 def save_episode(
     project_name: str,
     episode_name: str,
@@ -222,6 +237,7 @@ def save_episode(
 
         review_count = sum(1 for l in data if l.get("needs_review")) if data else 0
         auto_repaired_count = sum(1 for l in data if l.get("auto_repaired") or l.get("repaired")) if data else 0
+        has_translated_cues = _has_translated_cues(data)
 
         write_json_atomic(ep_dir / "data.json", {"data": data})
 
@@ -229,7 +245,22 @@ def save_episode(
             metadata["needs_review_count"] = review_count
             if "auto_repaired_count" not in metadata or auto_repaired_count > 0:
                 metadata["auto_repaired_count"] = max(metadata.get("auto_repaired_count", 0), auto_repaired_count)
+            metadata["has_translated_cues"] = has_translated_cues
             write_json_atomic(ep_dir / "metadata.json", metadata)
+        else:
+            metadata_file = ep_dir / "metadata.json"
+            if metadata_file.exists():
+                try:
+                    with open(metadata_file, 'r', encoding='utf-8') as f:
+                        existing_meta = json.load(f)
+                    if (
+                        isinstance(existing_meta, dict)
+                        and existing_meta.get("has_translated_cues") is not has_translated_cues
+                    ):
+                        existing_meta["has_translated_cues"] = has_translated_cues
+                        write_json_atomic(metadata_file, existing_meta)
+                except Exception:
+                    pass
     invalidate_arr_library_cache()  # again after the write (see save_episode)
     _invalidate_episodes_list_cache(project_name)
     # Again after the write: a reader between the first invalidation and the write
@@ -240,7 +271,12 @@ def save_episode(
     # Index first, THEN recompute stats — so the indexed COUNT in
     # update_project_stats_on_change reflects this episode's new state.
     idx_meta = metadata if metadata is not None else (load_episode_metadata(project_name, episode_name) or {})
-    idx_meta = {**idx_meta, "needs_review_count": review_count, "auto_repaired_count": auto_repaired_count}
+    idx_meta = {
+        **idx_meta,
+        "needs_review_count": review_count,
+        "auto_repaired_count": auto_repaired_count,
+        "has_translated_cues": has_translated_cues,
+    }
     _index_episode(project_name, episode_name, idx_meta)
     try:
         from utils import metadata_index
