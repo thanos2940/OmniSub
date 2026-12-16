@@ -4,25 +4,37 @@ Project Stats Calculation, Arr Library Cache, and Index Synchronization.
 
 import json
 import logging
+import os
+import threading
 from collections import Counter
-from typing import Dict
+from typing import Dict, List, Optional, Tuple
 
-from utils.storage_modules.atomic_io import _safe_episode_dir
+from utils.storage_modules.atomic_io import (
+    _get_resolved_projects_dir,
+    _safe_episode_dir,
+)
 
 logger = logging.getLogger(__name__)
 
+_cache_lock = threading.RLock()
 _arr_library_cache = None
+_arr_library_cache_root: Optional[str] = None
 _library_cache = None
+_library_cache_root: Optional[str] = None
 
 # What a Library row shows of a project's metadata (get_library); the rest (glossary, guide, settings) stays out.
 LIBRARY_FIELDS = ("show_name", "type", "arr_source", "arr_media_type", "target_language", "parent_project",
                   "arr_last_sync")
+_LIBRARY_GROUPS = ("series", "movies", "universes", "other", "ignored")
 
 
 def invalidate_arr_library_cache() -> None:
-    global _arr_library_cache, _library_cache
-    _arr_library_cache = None
-    _library_cache = None
+    global _arr_library_cache, _arr_library_cache_root, _library_cache, _library_cache_root
+    with _cache_lock:
+        _arr_library_cache = None
+        _arr_library_cache_root = None
+        _library_cache = None
+        _library_cache_root = None
 
 
 def _index_episode(project_name: str, episode_name: str, ep_meta: Dict) -> None:
@@ -91,7 +103,7 @@ def update_project_stats_on_change(project_name: str) -> None:
                 current_total = len(non_siblings)
             else:
                 current_total = max(current_total, len(non_siblings))
-            
+
             total_count = current_total
             translated_count = translated
 
@@ -101,56 +113,92 @@ def update_project_stats_on_change(project_name: str) -> None:
         save_project_metadata(project_name, meta)
 
 
-def get_arr_library() -> Dict:
-    """Return structured library data for Sonarr/Radarr-synced projects.
+def _title_counts(
+    p_name: str,
+    meta: Dict,
+    indexed_counts: Optional[Tuple[int, int]] = None,
+) -> Tuple[int, int]:
+    """(episodes, translated episodes) of a project: the stats its metadata keeps
+    (update_project_stats_on_change), else queried from episodes_index, else counted
+    from its episodes on disk."""
+    meta_total = meta.get("arr_total_episodes")
+    meta_translated = meta.get("arr_translated_episodes")
+    if meta_total is not None and meta_translated is not None:
+        return meta_total, meta_translated
 
-    Groups projects by type (series / movie) and disabled status.
-    Reads from local project metadata — does NOT contact Sonarr/Radarr.
-    """
-    global _arr_library_cache
-    if _arr_library_cache is not None:
-        return _arr_library_cache
+    if indexed_counts is None:
+        try:
+            from utils import metadata_index
+            indexed_counts = metadata_index.count_project_episodes(p_name)
+        except Exception:
+            indexed_counts = None
+    if indexed_counts is not None:
+        idx_total, idx_translated = indexed_counts
+        return (
+            meta_total if meta_total is not None else idx_total,
+            meta_translated if meta_translated is not None else idx_translated,
+        )
 
-    from utils.storage_modules.project_store import list_projects, load_project_metadata, resolve_project_priority
+    from utils.storage_modules.episode_store import list_episodes, load_episode_metadata, load_episode
+    non_siblings = []
+    cached_ep_meta: Dict[str, Optional[Dict]] = {}
+    for ep_name in list_episodes(p_name):
+        if ' [' in ep_name:
+            ep_meta = load_episode_metadata(p_name, ep_name)
+            cached_ep_meta[ep_name] = ep_meta
+            if ep_meta and ep_meta.get("arr_secondary_of"):
+                continue
+        non_siblings.append(ep_name)
 
-    all_names = list_projects()
-    series = []
-    movies = []
-    disabled = []
+    translated = 0
+    for ep_name in non_siblings:
+        ep_meta = cached_ep_meta[ep_name] if ep_name in cached_ep_meta else load_episode_metadata(p_name, ep_name)
+        if ep_meta and ep_meta.get("arr_has_target"):
+            translated += 1
+            continue
+        ep = load_episode(p_name, ep_name)
+        if ep and any(entry.get("translated") for entry in ep.get("data", [])):
+            translated += 1
+    return (
+        meta_total if meta_total is not None else len(non_siblings),
+        meta_translated if meta_translated is not None else translated,
+    )
+
+
+def _build_arr_library_entry(
+    p_name: str,
+    meta: Dict,
+    indexed_counts: Optional[Tuple[int, int]] = None,
+) -> Tuple[str, Dict]:
+    from utils.storage_modules.project_store import resolve_project_priority
+    episode_count, translated = _title_counts(p_name, meta, indexed_counts=indexed_counts)
+    prio = resolve_project_priority(meta)
+    is_disabled = (prio == "ignored")
+    entry = {
+        **meta,
+        "name": p_name,
+        "translation_priority": prio,
+        "arr_disabled": is_disabled,
+        "episode_count": episode_count,
+        "translated_count": translated,
+    }
+    if is_disabled:
+        group = "disabled"
+    elif meta.get("arr_media_type") == "movie" or meta.get("type") == "movie":
+        group = "movies"
+    else:
+        group = "series"
+    return group, entry
+
+
+def _finalize_arr_library(series: list, movies: list, disabled: list) -> Dict:
     last_sync = None
-
-    for p_name in all_names:
-        meta = load_project_metadata(p_name)
-        if not meta:
-            continue
-        if not meta.get("arr_source"):
-            continue
-        ts = meta.get("arr_last_sync")
-        if ts and (last_sync is None or ts > last_sync):
-            last_sync = ts
-
-        episode_count, translated = _title_counts(p_name, meta)
-
-        prio = resolve_project_priority(meta)
-        is_disabled = (prio == "ignored")
-
-        entry = {
-            **meta,
-            "name": p_name,
-            "translation_priority": prio,
-            "arr_disabled": is_disabled,
-            "episode_count": episode_count,
-            "translated_count": translated,
-        }
-
-        if is_disabled:
-            disabled.append(entry)
-        elif meta.get("arr_media_type") == "movie" or meta.get("type") == "movie":
-            movies.append(entry)
-        else:
-            series.append(entry)
-
-    result_dict = {
+    for entries in (series, movies, disabled):
+        for e in entries:
+            ts = e.get("arr_last_sync")
+            if ts and (last_sync is None or ts > last_sync):
+                last_sync = ts
+    return {
         "series": sorted(series, key=lambda x: x.get("show_name", "")),
         "movies": sorted(movies, key=lambda x: x.get("show_name", "")),
         "disabled": sorted(disabled, key=lambda x: x.get("show_name", "")),
@@ -161,88 +209,307 @@ def get_arr_library() -> Dict:
             "disabled": len(disabled),
         },
     }
-    _arr_library_cache = result_dict
-    return result_dict
 
 
-def _title_counts(p_name: str, meta: Dict):
-    """(episodes, translated episodes) of a project: the stats its metadata keeps
-    (update_project_stats_on_change), else counted from its episodes."""
-    meta_total = meta.get("arr_total_episodes")
-    meta_translated = meta.get("arr_translated_episodes")
-    if meta_total is not None and meta_translated is not None:
-        return meta_total, meta_translated
+def _build_library_entry(
+    p_name: str,
+    meta: Dict,
+    indexed_counts: Optional[Tuple[int, int]] = None,
+) -> Tuple[str, Dict]:
+    from utils.storage_modules.project_store import resolve_project_priority
+    prio = resolve_project_priority(meta)
+    episode_count, translated = _title_counts(p_name, meta, indexed_counts=indexed_counts)
+    entry = {
+        "name": p_name,
+        **{k: meta[k] for k in LIBRARY_FIELDS if meta.get(k) is not None},
+        "translation_priority": prio,
+        "arr_disabled": prio == "ignored",
+        "episode_count": episode_count,
+        "translated_count": translated,
+    }
+    if prio == "ignored":
+        group = "ignored"
+    elif meta.get("type") == "parent":
+        group = "universes"
+    elif not meta.get("arr_source"):
+        group = "other"
+    elif meta.get("arr_media_type") == "movie" or meta.get("type") == "movie":
+        group = "movies"
+    else:
+        group = "series"
+    return group, entry
 
-    from utils.storage_modules.episode_store import list_episodes, load_episode_metadata, load_episode
-    non_siblings = []
-    for ep_name in list_episodes(p_name):
-        if ' [' in ep_name:
-            ep_meta = load_episode_metadata(p_name, ep_name)
-            if ep_meta and ep_meta.get("arr_secondary_of"):
-                continue
-        non_siblings.append(ep_name)
 
-    translated = 0
-    for ep_name in non_siblings:
-        ep_meta = load_episode_metadata(p_name, ep_name)
-        if ep_meta and ep_meta.get("arr_has_target"):
-            translated += 1
-            continue
-        ep = load_episode(p_name, ep_name)
-        if ep and any(entry.get("translated") for entry in ep.get("data", [])):
-            translated += 1
-    return len(non_siblings), translated
-
-
-def get_library() -> Dict:
-    """Every project as the Library page lists it: ``series`` and ``movies`` (synced from Sonarr/Radarr), ``other``
-    (projects of your own) and ``ignored``. An entry holds only what a row shows (``LIBRARY_FIELDS``, priority,
-    episode and translated counts), not the glossary, guide and settings of the full metadata, so the page
-    loads in one small answer however large the glossaries grow. One pass over the projects, cached until a
-    project or an episode changes (``invalidate_arr_library_cache``)."""
-    global _library_cache
-    if _library_cache is not None:
-        return _library_cache
-    from utils.storage_modules.project_store import list_projects, load_project_metadata, resolve_project_priority
-
-    groups: Dict[str, list] = {"series": [], "movies": [], "universes": [], "other": [], "ignored": []}
+def _finalize_library(groups: Dict[str, list]) -> Dict:
     last_sync = None
-    for p_name in list_projects():
-        meta = load_project_metadata(p_name)
-        if not meta:
-            continue
-        prio = resolve_project_priority(meta)
-        episode_count, translated = _title_counts(p_name, meta)
-        entry = {"name": p_name, **{k: meta[k] for k in LIBRARY_FIELDS if meta.get(k) is not None},
-                 "translation_priority": prio, "arr_disabled": prio == "ignored",
-                 "episode_count": episode_count, "translated_count": translated}
-        if meta.get("arr_source"):
-            ts = meta.get("arr_last_sync")
-            if ts and (last_sync is None or ts > last_sync):
-                last_sync = ts
-        if prio == "ignored":
-            groups["ignored"].append(entry)
-        elif meta.get("type") == "parent":
-            groups["universes"].append(entry)
-        elif not meta.get("arr_source"):
-            groups["other"].append(entry)
-        elif meta.get("arr_media_type") == "movie" or meta.get("type") == "movie":
-            groups["movies"].append(entry)
-        else:
-            groups["series"].append(entry)
     # A universe's row says how many titles share it (any project others link to counts as one).
     linked: Dict[str, int] = {}
     for entries in groups.values():
         for e in entries:
+            if e.get("arr_source"):
+                ts = e.get("arr_last_sync")
+                if ts and (last_sync is None or ts > last_sync):
+                    last_sync = ts
             if e.get("parent_project") and e["parent_project"] != e["name"]:
                 linked[e["parent_project"]] = linked.get(e["parent_project"], 0) + 1
     for entries in groups.values():
         for e in entries:
             if e["name"] in linked:
                 e["members_count"] = linked[e["name"]]
+            else:
+                e.pop("members_count", None)
         entries.sort(key=lambda e: (e.get("show_name") or e["name"]).lower())
-    result = {**groups, "last_sync": last_sync, "totals": {k: len(v) for k, v in groups.items()}}
-    _library_cache = result
+    return {**groups, "last_sync": last_sync, "totals": {k: len(v) for k, v in groups.items()}}
+
+
+def update_library_cache_for_project(
+    project_name: str,
+    meta: Dict,
+    projects_root: Optional[str] = None,
+) -> None:
+    """Patch a single project in _library_cache and _arr_library_cache without rescanning others."""
+    global _library_cache, _library_cache_root, _arr_library_cache, _arr_library_cache_root
+    with _cache_lock:
+        if _library_cache is None and _arr_library_cache is None:
+            return
+        current_root = projects_root if projects_root is not None else str(_get_resolved_projects_dir())
+
+        if _library_cache is not None:
+            if _library_cache_root != current_root:
+                _library_cache = None
+                _library_cache_root = None
+            else:
+                groups: Dict[str, list] = {
+                    g: [dict(e) for e in _library_cache[g] if e["name"] != project_name]
+                    for g in _LIBRARY_GROUPS
+                }
+                group, entry = _build_library_entry(project_name, meta)
+                groups[group].append(entry)
+                _library_cache = _finalize_library(groups)
+
+        if _arr_library_cache is not None:
+            if _arr_library_cache_root != current_root:
+                _arr_library_cache = None
+                _arr_library_cache_root = None
+            else:
+                arr_groups = {
+                    g: [dict(e) for e in _arr_library_cache[g] if e["name"] != project_name]
+                    for g in ("series", "movies", "disabled")
+                }
+                if meta.get("arr_source"):
+                    arr_group, arr_entry = _build_arr_library_entry(project_name, meta)
+                    arr_groups[arr_group].append(arr_entry)
+                _arr_library_cache = _finalize_arr_library(
+                    arr_groups["series"], arr_groups["movies"], arr_groups["disabled"]
+                )
+
+
+def remove_project_from_library_cache(
+    project_name: str,
+    projects_root: Optional[str] = None,
+) -> None:
+    """Remove a single project from _library_cache and _arr_library_cache without rescanning others."""
+    global _library_cache, _library_cache_root, _arr_library_cache, _arr_library_cache_root
+    with _cache_lock:
+        if _library_cache is None and _arr_library_cache is None:
+            return
+        current_root = projects_root if projects_root is not None else str(_get_resolved_projects_dir())
+
+        if _library_cache is not None:
+            if _library_cache_root != current_root:
+                _library_cache = None
+                _library_cache_root = None
+            else:
+                groups: Dict[str, list] = {
+                    g: [dict(e) for e in _library_cache[g] if e["name"] != project_name]
+                    for g in _LIBRARY_GROUPS
+                }
+                _library_cache = _finalize_library(groups)
+
+        if _arr_library_cache is not None:
+            if _arr_library_cache_root != current_root:
+                _arr_library_cache = None
+                _arr_library_cache_root = None
+            else:
+                arr_groups = {
+                    g: [dict(e) for e in _arr_library_cache[g] if e["name"] != project_name]
+                    for g in ("series", "movies", "disabled")
+                }
+                _arr_library_cache = _finalize_arr_library(
+                    arr_groups["series"], arr_groups["movies"], arr_groups["disabled"]
+                )
+
+
+def refresh_library_cache_for_project(project_name: str) -> None:
+    """Reload a single project's metadata and patch warm caches (used when update_stats=False)."""
+    with _cache_lock:
+        if _library_cache is None and _arr_library_cache is None:
+            return
+    from utils.storage_modules.project_store import load_project_metadata
+    meta = load_project_metadata(project_name)
+    if meta:
+        update_library_cache_for_project(project_name, meta)
+    else:
+        remove_project_from_library_cache(project_name)
+
+
+def get_arr_library() -> Dict:
+    """Return structured library data for Sonarr/Radarr-synced projects.
+
+    Groups projects by type (series / movie) and disabled status.
+    Reads from local project metadata — does NOT contact Sonarr/Radarr.
+    """
+    global _arr_library_cache, _arr_library_cache_root
+    root = _get_resolved_projects_dir()
+    projects_root = str(root)
+    with _cache_lock:
+        if _arr_library_cache is not None and _arr_library_cache_root == projects_root:
+            return _arr_library_cache
+
+    from utils.storage_modules.project_store import load_project_metadata
+    root.mkdir(parents=True, exist_ok=True)
+    disk_names = sorted(e.name for e in os.scandir(root) if e.is_dir())
+
+    loaded: List[Tuple[str, Dict]] = []
+    need_counts: List[str] = []
+    for p_name in disk_names:
+        meta = load_project_metadata(p_name)
+        if not meta or not meta.get("arr_source"):
+            continue
+        loaded.append((p_name, meta))
+        if meta.get("arr_total_episodes") is None or meta.get("arr_translated_episodes") is None:
+            need_counts.append(p_name)
+
+    batch_counts: Dict[str, Tuple[int, int]] = {}
+    if need_counts:
+        try:
+            from utils import metadata_index
+            batch_counts = metadata_index.count_episodes_by_projects(need_counts)
+        except Exception:
+            batch_counts = {}
+
+    arr_groups: Dict[str, list] = {"series": [], "movies": [], "disabled": []}
+    for p_name, meta in loaded:
+        group, entry = _build_arr_library_entry(p_name, meta, indexed_counts=batch_counts.get(p_name))
+        arr_groups[group].append(entry)
+
+    result_dict = _finalize_arr_library(arr_groups["series"], arr_groups["movies"], arr_groups["disabled"])
+    with _cache_lock:
+        _arr_library_cache = result_dict
+        _arr_library_cache_root = projects_root
+    return result_dict
+
+
+def get_library() -> Dict:
+    """Every project as the Library page lists it: ``series`` and ``movies`` (synced from Sonarr/Radarr), ``other``
+    (projects of your own) and ``ignored``. An entry holds only what a row shows (``LIBRARY_FIELDS``, priority,
+    episode and translated counts), not the glossary, guide and settings of the full metadata, so the page
+    loads in one small answer however large the glossaries grow. Reads from the SQLite ``projects_index``
+    table on cold cache misses and falls back to scanning ``project.json`` files if the index is empty,
+    mismatched, or unavailable."""
+    global _library_cache, _library_cache_root
+    root = _get_resolved_projects_dir()
+    projects_root = str(root)
+    with _cache_lock:
+        if _library_cache is not None and _library_cache_root == projects_root:
+            return _library_cache
+
+    root.mkdir(parents=True, exist_ok=True)
+    disk_dirs: Dict[str, str] = {}
+    with os.scandir(root) as it:
+        for entry in it:
+            if entry.is_dir():
+                disk_dirs[entry.name] = entry.path
+
+    indexed_rows: Optional[List[Dict]] = None
+    try:
+        from utils import metadata_index
+        indexed_rows = metadata_index.list_projects_index(projects_root)
+    except Exception:
+        indexed_rows = None
+
+    use_index = False
+    if indexed_rows is not None:
+        if not disk_dirs and not indexed_rows:
+            use_index = True
+        elif indexed_rows:
+            indexed_names = {r["name"] for r in indexed_rows}
+            missing_on_disk = indexed_names - disk_dirs.keys()
+            extra_on_disk = disk_dirs.keys() - indexed_names
+            missing_in_index = [
+                n for n in extra_on_disk
+                if os.path.exists(os.path.join(disk_dirs[n], "project.json"))
+            ]
+            use_index = not missing_on_disk and not missing_in_index
+        else:
+            # indexed_rows is empty while disk_dirs is non-empty: only treat as matching
+            # if none of the directories on disk actually contain a project.json.
+            use_index = not any(
+                os.path.exists(os.path.join(p, "project.json"))
+                for p in disk_dirs.values()
+            )
+
+    groups: Dict[str, list] = {g: [] for g in _LIBRARY_GROUPS}
+
+    if use_index and indexed_rows is not None:
+        need_counts = [
+            r["name"] for r in indexed_rows
+            if r.get("arr_total_episodes") is None or r.get("arr_translated_episodes") is None
+        ]
+        batch_counts: Dict[str, Tuple[int, int]] = {}
+        if need_counts:
+            try:
+                from utils import metadata_index
+                batch_counts = metadata_index.count_episodes_by_projects(need_counts)
+            except Exception:
+                batch_counts = {}
+        for row in indexed_rows:
+            group, entry = _build_library_entry(
+                row["name"], row, indexed_counts=batch_counts.get(row["name"])
+            )
+            groups[group].append(entry)
+    else:
+        from utils.storage_modules.project_store import load_project_metadata
+        loaded: List[Tuple[str, Dict]] = []
+        need_counts = []
+        for p_name in sorted(disk_dirs.keys()):
+            meta = load_project_metadata(p_name)
+            if not meta:
+                continue
+            loaded.append((p_name, meta))
+            if meta.get("arr_total_episodes") is None or meta.get("arr_translated_episodes") is None:
+                need_counts.append(p_name)
+
+        batch_counts = {}
+        if need_counts:
+            try:
+                from utils import metadata_index
+                batch_counts = metadata_index.count_episodes_by_projects(need_counts)
+            except Exception:
+                batch_counts = {}
+
+        project_rows = []
+        for p_name, meta in loaded:
+            group, entry = _build_library_entry(
+                p_name, meta, indexed_counts=batch_counts.get(p_name)
+            )
+            groups[group].append(entry)
+            try:
+                from utils import metadata_index
+                project_rows.append(metadata_index._project_summary_row(projects_root, p_name, meta))
+            except Exception:
+                pass
+
+        try:
+            from utils import metadata_index
+            metadata_index.replace_projects_for_root(projects_root, project_rows)
+        except Exception:
+            pass
+
+    result = _finalize_library(groups)
+    with _cache_lock:
+        _library_cache = result
+        _library_cache_root = projects_root
     return result
 
 

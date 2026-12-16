@@ -215,11 +215,10 @@ def save_episode(
 ) -> None:
     """Save episode data and optional metadata."""
     from utils.storage_modules.stats_and_index import (
-        invalidate_arr_library_cache,
+        refresh_library_cache_for_project,
         update_project_stats_on_change,
         _index_episode,
     )
-    invalidate_arr_library_cache()
     _invalidate_episodes_list_cache(project_name)
     lock = get_episode_lock(project_name, episode_name)
     with lock:
@@ -261,11 +260,6 @@ def save_episode(
                         write_json_atomic(metadata_file, existing_meta)
                 except Exception:
                     pass
-    invalidate_arr_library_cache()  # again after the write (see save_episode)
-    _invalidate_episodes_list_cache(project_name)
-    # Again after the write: a reader between the first invalidation and the write
-    # would otherwise have re-cached the old metadata.
-    invalidate_arr_library_cache()
     _invalidate_episodes_list_cache(project_name)
 
     # Index first, THEN recompute stats — so the indexed COUNT in
@@ -286,6 +280,8 @@ def save_episode(
 
     if update_stats:
         update_project_stats_on_change(project_name)
+    else:
+        refresh_library_cache_for_project(project_name)
 
 
 def save_episode_metadata(
@@ -296,23 +292,23 @@ def save_episode_metadata(
 ) -> None:
     """Save episode metadata only. See ``save_episode`` for ``update_stats``."""
     from utils.storage_modules.stats_and_index import (
-        invalidate_arr_library_cache,
+        refresh_library_cache_for_project,
         update_project_stats_on_change,
         _index_episode,
     )
-    invalidate_arr_library_cache()
     _invalidate_episodes_list_cache(project_name)
     lock = get_episode_lock(project_name, episode_name)
     with lock:
         ep_dir = _safe_episode_dir(project_name, episode_name)
         ep_dir.mkdir(parents=True, exist_ok=True)
         write_json_atomic(ep_dir / "metadata.json", metadata)
-    invalidate_arr_library_cache()  # again after the write (see save_episode)
     _invalidate_episodes_list_cache(project_name)
 
     _index_episode(project_name, episode_name, metadata)  # index first, then count
     if update_stats:
         update_project_stats_on_change(project_name)
+    else:
+        refresh_library_cache_for_project(project_name)
 
 
 _ORIGINAL_EXTENSIONS = ("srt", "ass", "ssa")
@@ -450,10 +446,7 @@ def load_episode_data(project_name: str, episode_name: str) -> Optional[List[Dic
 
 def delete_episode(project_name: str, episode_name: str) -> bool:
     """Delete an episode and its data."""
-    from utils.storage_modules.stats_and_index import (
-        invalidate_arr_library_cache,
-        update_project_stats_on_change,
-    )
+    from utils.storage_modules.stats_and_index import update_project_stats_on_change
     ep_dir = _safe_episode_dir(project_name, episode_name)
     # The episode lock (an RLock, so a caller already holding it does not deadlock) keeps
     # the removal from interleaving with a save/load of the same episode.
@@ -461,7 +454,6 @@ def delete_episode(project_name: str, episode_name: str) -> bool:
         existed = ep_dir.exists()
         if existed:
             shutil.rmtree(ep_dir)
-    invalidate_arr_library_cache()
     _invalidate_episodes_list_cache(project_name)
     if existed:
         try:
@@ -483,11 +475,9 @@ def rename_episode(project_name: str, old_name: str, new_name: str) -> bool:
     to clobber an existing target.
     """
     from utils.storage_modules.stats_and_index import (
-        invalidate_arr_library_cache,
         update_project_stats_on_change,
         _index_episode,
     )
-    invalidate_arr_library_cache()
     _invalidate_episodes_list_cache(project_name)
     old_dir = _safe_episode_dir(project_name, old_name)
     new_dir = _safe_episode_dir(project_name, new_name)

@@ -5,11 +5,12 @@ Atomic File I/O, Safe Path Resolution, and Episode Locking.
 import json
 import logging
 import os
+import sys
 import tempfile
 import threading
 import time
 from pathlib import Path
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Optional, Tuple
 
 import utils.paths as paths
 
@@ -27,20 +28,32 @@ _RESERVED_WINDOWS_NAMES = {
 
 
 PROJECTS_DIR = paths.PROJECTS_DIR
+_resolved_root_cache: Tuple[Optional[str], Optional[Path]] = (None, None)
 
 
 def _get_projects_dir() -> Path:
     """Dynamic resolution of PROJECTS_DIR supporting test monkeypatching."""
-    try:
-        import utils.storage as storage_mod
+    storage_mod = sys.modules.get("utils.storage")
+    if storage_mod is not None:
         p = getattr(storage_mod, "PROJECTS_DIR", None)
         if p is not None and p != paths.PROJECTS_DIR:
             return Path(p)
-    except Exception:
-        pass
     if PROJECTS_DIR != paths.PROJECTS_DIR:
         return Path(PROJECTS_DIR)
     return paths.PROJECTS_DIR
+
+
+def _get_resolved_projects_dir() -> Path:
+    """Return the resolved PROJECTS_DIR, caching the resolved Path until the raw dir changes."""
+    global _resolved_root_cache
+    raw = _get_projects_dir()
+    raw_str = str(raw)
+    cached_raw, cached_resolved = _resolved_root_cache
+    if cached_raw == raw_str and cached_resolved is not None:
+        return cached_resolved
+    resolved = raw.resolve()
+    _resolved_root_cache = (raw_str, resolved)
+    return resolved
 
 
 def safe_name(name: str) -> str:
@@ -57,14 +70,16 @@ def safe_name(name: str) -> str:
     return name
 
 
-def _safe_project_dir(project_name: str) -> Path:
+def _safe_project_dir(project_name: str, resolved_root: Optional[Path] = None) -> Path:
     """Resolve a project's directory, guaranteed to stay inside PROJECTS_DIR."""
-    root_dir = _get_projects_dir()
-    candidate = (root_dir / safe_name(project_name)).resolve()
-    root = root_dir.resolve()
-    if candidate != root and not candidate.is_relative_to(root):
-        raise ValueError(f"Path escapes projects directory: {project_name!r}")
-    return candidate
+    root = resolved_root if resolved_root is not None else _get_resolved_projects_dir()
+    candidate_path = root / safe_name(project_name)
+    if candidate_path.is_symlink():
+        candidate = candidate_path.resolve()
+        if candidate != root and not candidate.is_relative_to(root):
+            raise ValueError(f"Path escapes projects directory: {project_name!r}")
+        return candidate
+    return candidate_path
 
 
 def _safe_episode_dir(project_name: str, episode_name: str) -> Path:
