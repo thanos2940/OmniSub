@@ -111,6 +111,20 @@ def _clean_path(p: Path) -> Path:
     return Path(os.path.normpath(str(p)))
 
 
+def _split_parent_and_name(path_str: str) -> Tuple[str, str]:
+    """Split a POSIX or Windows/UNC file path into (parent, filename) without filesystem syscalls."""
+    if not path_str:
+        return "", ""
+    idx = max(path_str.rfind("/"), path_str.rfind("\\"))
+    if idx < 0:
+        return "", path_str
+    if idx == 0:
+        return path_str[:1], path_str[1:]
+    if idx == 2 and len(path_str) > 2 and path_str[1] == ":":
+        return path_str[:3], path_str[3:]
+    return path_str[:idx], path_str[idx + 1:]
+
+
 class DiskSyncService:
     """Synchronizes Omnisub project status with actual files on disk."""
 
@@ -120,21 +134,37 @@ class DiskSyncService:
         proj_meta: Dict[str, Any],
         episodes: List[str],
         episode_metadata: Optional[Dict[str, Dict[str, Any]]] = None,
+        resolver: Optional[Any] = None,
+        global_config: Optional[Dict[str, Any]] = None,
+        cross_share_cache: Optional[Dict[Tuple[str, str], Optional[Path]]] = None,
+        dir_listing_cache: Optional[Dict[str, Any]] = None,
+        resolved_parent_cache: Optional[Dict[str, str]] = None,
     ) -> List[Path]:
         """Find all candidate disk directories where media or subtitle files might reside."""
         seen_dirs: Set[str] = set()
         result_dirs: List[Path] = []
+        parent_exists_cache: Dict[str, bool] = {}
+        if resolved_parent_cache is None:
+            resolved_parent_cache = {}
+        if dir_listing_cache is None:
+            dir_listing_cache = {}
 
-        def add_dir(d_path: Path):
+        def add_dir(d_path: Path, *, known_exists: bool = False):
             normalized = str(d_path).lower()
             if normalized not in seen_dirs:
                 seen_dirs.add(normalized)
                 result_dirs.append(d_path)
+            if known_exists:
+                parent_exists_cache[normalized] = True
+                clean_norm = str(_clean_path(d_path)).lower()
+                if clean_norm != normalized:
+                    parent_exists_cache[clean_norm] = True
 
         from integrations.path_resolver import PathResolver
         from services.translation.export_formatter import resolve_cross_share_media
-        gc = storage.load_global_config()
-        resolver = PathResolver(gc.get("arr_path_mappings", []))
+        gc = global_config if global_config is not None else storage.load_global_config()
+        if resolver is None:
+            resolver = PathResolver(gc.get("arr_path_mappings", []))
 
         # 1. Project-level path metadata
         for key in ("path", "media_path", "root_folder_path", "arr_path", "series_path", "folder"):
@@ -143,8 +173,8 @@ class DiskSyncService:
                 try:
                     resolved_p_val = resolver.resolve(p_val)
                     p = Path(resolved_p_val) if resolved_p_val else Path(p_val)
-                    if p.exists() and p.is_dir():
-                        add_dir(p)
+                    if p.is_dir():
+                        add_dir(p, known_exists=True)
                         # Look for season and media subdirectories
                         with os.scandir(p) as it:
                             for sub_entry in it:
@@ -152,13 +182,13 @@ class DiskSyncService:
                                     continue
                                 sub = Path(sub_entry.path)
                                 if SEASON_DIR_PATTERN.search(sub_entry.name) or re.search(r"season\s*\d+|specials", sub_entry.name, re.IGNORECASE):
-                                    add_dir(sub)
+                                    add_dir(sub, known_exists=True)
                                     with os.scandir(sub) as it2:
                                         for sub2_entry in it2:
                                             if sub2_entry.is_dir() and not sub2_entry.name.startswith("."):
-                                                add_dir(Path(sub2_entry.path))
+                                                add_dir(Path(sub2_entry.path), known_exists=True)
                                 else:
-                                    add_dir(sub)
+                                    add_dir(sub, known_exists=True)
                 except Exception as e:
                     logger.debug(f"Error checking project path {p_val}: {e}")
 
@@ -172,19 +202,59 @@ class DiskSyncService:
                 val = ep_meta.get(path_key)
                 if val:
                     try:
-                        resolved_val = resolver.resolve(val)
-                        p = Path(resolved_val) if resolved_val else Path(val)
-                        if not p.parent.exists() and path_key == "arr_media_path":
-                            re_resolved = resolve_cross_share_media(
-                                val,
-                                episode_name=ep_name,
-                                metadata=ep_meta,
-                                global_config=gc,
-                                project_name=project_name,
-                            )
+                        raw_parent, _ = _split_parent_and_name(val)
+                        if raw_parent:
+                            raw_parent_key = raw_parent.lower()
+                            if parent_exists_cache.get(raw_parent_key) is True:
+                                add_dir(Path(raw_parent))
+                                continue
+                            if raw_parent_key in resolved_parent_cache:
+                                resolved_parent = resolved_parent_cache[raw_parent_key]
+                            else:
+                                resolved_parent = resolver.resolve(raw_parent) or raw_parent
+                                resolved_parent_cache[raw_parent_key] = resolved_parent
+                            p_parent = Path(resolved_parent)
+                        else:
+                            resolved_val = resolver.resolve(val)
+                            p_parent = (Path(resolved_val) if resolved_val else Path(val)).parent
+
+                        parent_key = str(p_parent).lower()
+                        clean_parent_key = str(_clean_path(p_parent)).lower()
+                        if parent_key in parent_exists_cache:
+                            parent_exists = parent_exists_cache[parent_key]
+                        elif clean_parent_key in parent_exists_cache:
+                            parent_exists = parent_exists_cache[clean_parent_key]
+                        else:
+                            parent_exists = p_parent.exists()
+                            parent_exists_cache[parent_key] = parent_exists
+                            if clean_parent_key != parent_key:
+                                parent_exists_cache[clean_parent_key] = parent_exists
+
+                        if not parent_exists and path_key == "arr_media_path":
+                            cache_key = (ep_name, val)
+                            if cross_share_cache is not None and cache_key in cross_share_cache:
+                                re_resolved = cross_share_cache[cache_key]
+                            else:
+                                # Pass a shallow copy when cross_share_cache is active so sync_project_disk
+                                # still observes the path change and persists metadata with meta_changed=True.
+                                meta_arg = dict(ep_meta) if cross_share_cache is not None else ep_meta
+                                re_resolved = resolve_cross_share_media(
+                                    val,
+                                    episode_name=ep_name,
+                                    metadata=meta_arg,
+                                    global_config=gc,
+                                    project_name=project_name,
+                                    resolver=resolver,
+                                    proj_meta=proj_meta,
+                                    dir_listing_cache=dir_listing_cache,
+                                )
+                                if cross_share_cache is not None:
+                                    cross_share_cache[cache_key] = re_resolved
                             if re_resolved:
-                                p = re_resolved
-                        add_dir(p.parent)
+                                p_parent = re_resolved.parent
+                                add_dir(p_parent, known_exists=True)
+                                continue
+                        add_dir(p_parent, known_exists=parent_exists)
                     except Exception:
                         pass
 
@@ -207,6 +277,8 @@ class DiskSyncService:
         p: Path,
         size_cache: Optional[Dict[str, int]] = None,
         scandir_entries: Optional[Dict[str, Any]] = None,
+        dir_files: Optional[Dict[str, List[Path]]] = None,
+        dir_reachable_cache: Optional[Dict[str, bool]] = None,
     ) -> bool:
         """Return True if ``p`` is an existing file with ``st_size > 0``, reusing per-sync caches."""
         key = str(_clean_path(p)).lower()
@@ -223,8 +295,27 @@ class DiskSyncService:
         try:
             if entry is not None:
                 size = entry.stat().st_size
-            elif p.is_file():
-                size = p.stat().st_size
+            else:
+                skip_stat = False
+                if scandir_entries is not None and dir_reachable_cache is not None:
+                    p_parent = p.parent
+                    pp_key = str(p_parent).lower()
+                    pp_clean_key = str(_clean_path(p_parent)).lower()
+                    if dir_files is not None and (pp_key in dir_files or pp_clean_key in dir_files):
+                        parent_ok = True
+                    elif pp_key in dir_reachable_cache:
+                        parent_ok = dir_reachable_cache[pp_key]
+                    elif pp_clean_key in dir_reachable_cache:
+                        parent_ok = dir_reachable_cache[pp_clean_key]
+                    else:
+                        parent_ok = DiskSyncService._dir_reachable(p_parent)
+                        dir_reachable_cache[pp_key] = parent_ok
+                        if pp_clean_key != pp_key:
+                            dir_reachable_cache[pp_clean_key] = parent_ok
+                    if not parent_ok:
+                        skip_stat = True
+                if not skip_stat and p.is_file():
+                    size = p.stat().st_size
         except Exception:
             size = -1
 
@@ -262,6 +353,8 @@ class DiskSyncService:
         target_code: str,
         size_cache: Optional[Dict[str, int]] = None,
         scandir_entries: Optional[Dict[str, Any]] = None,
+        dir_files: Optional[Dict[str, List[Path]]] = None,
+        dir_reachable_cache: Optional[Dict[str, bool]] = None,
     ) -> Optional[Path]:
         """Find a target language subtitle file matching this episode."""
         target_variants = variants_for(target_code)
@@ -316,7 +409,7 @@ class DiskSyncService:
             if score is None:
                 continue
 
-            if not self._is_nonempty_file(f, size_cache, scandir_entries):
+            if not self._is_nonempty_file(f, size_cache, scandir_entries, dir_files, dir_reachable_cache):
                 continue
 
             matched_files.append((score, f))
@@ -330,7 +423,7 @@ class DiskSyncService:
             if existing_tgt:
                 try:
                     p = Path(existing_tgt)
-                    if self._is_nonempty_file(p, size_cache, scandir_entries):
+                    if self._is_nonempty_file(p, size_cache, scandir_entries, dir_files, dir_reachable_cache):
                         p_resolved = _clean_path(p)
                         if p_resolved == best_candidate:
                             return best_candidate
@@ -355,7 +448,7 @@ class DiskSyncService:
                     f".{v}." in p_name_lower or f"_{v}." in p_name_lower or p_name_lower.endswith(f".{v}{p.suffix.lower()}")
                     for v in target_variants
                 )
-                if p_has_lang and self._is_nonempty_file(p, size_cache, scandir_entries):
+                if p_has_lang and self._is_nonempty_file(p, size_cache, scandir_entries, dir_files, dir_reachable_cache):
                     return _clean_path(p)
             except Exception:
                 pass
@@ -371,6 +464,8 @@ class DiskSyncService:
         source_code: str = "en",
         size_cache: Optional[Dict[str, int]] = None,
         scandir_entries: Optional[Dict[str, Any]] = None,
+        dir_files: Optional[Dict[str, List[Path]]] = None,
+        dir_reachable_cache: Optional[Dict[str, bool]] = None,
     ) -> Optional[Path]:
         """Find a source language subtitle file matching this episode."""
         source_variants = variants_for(source_code)
@@ -437,7 +532,7 @@ class DiskSyncService:
             if score is None:
                 continue
 
-            if not self._is_nonempty_file(f, size_cache, scandir_entries):
+            if not self._is_nonempty_file(f, size_cache, scandir_entries, dir_files, dir_reachable_cache):
                 continue
 
             matched_files.append((score, f))
@@ -450,7 +545,7 @@ class DiskSyncService:
             if existing_src:
                 try:
                     p = Path(existing_src)
-                    if self._is_nonempty_file(p, size_cache, scandir_entries):
+                    if self._is_nonempty_file(p, size_cache, scandir_entries, dir_files, dir_reachable_cache):
                         p_resolved = _clean_path(p)
                         if p_resolved == best_candidate:
                             return best_candidate
@@ -468,7 +563,7 @@ class DiskSyncService:
         if existing_src:
             try:
                 p = Path(existing_src)
-                if self._is_nonempty_file(p, size_cache, scandir_entries):
+                if self._is_nonempty_file(p, size_cache, scandir_entries, dir_files, dir_reachable_cache):
                     return _clean_path(p)
             except Exception:
                 pass
@@ -566,6 +661,8 @@ class DiskSyncService:
         import_cues: bool = True,
         auto_add_new_episodes: bool = True,
         auto_rename_matching_media: bool = True,
+        resolver: Optional[Any] = None,
+        global_config: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """Perform disk-level synchronization for a single project.
         Scans all files on disk, updates translation status, handles additions and removals,
@@ -582,8 +679,17 @@ class DiskSyncService:
         target_lang = proj_meta.get("target_language", "Greek")
         target_code = to_code(target_lang) or "el"
         source_code = "en"
-        gc = storage.load_global_config()
+        gc = global_config if global_config is not None else storage.load_global_config()
+        if resolver is None:
+            from integrations.path_resolver import PathResolver
+            resolver = PathResolver(gc.get("arr_path_mappings", []))
         from services.translation.export_formatter import resolve_cross_share_media
+
+        # Per-sync ephemeral caches (never persist across sync runs)
+        cross_share_cache: Dict[Tuple[str, str], Optional[Path]] = {}
+        dir_listing_cache: Dict[str, Any] = {}
+        resolved_parent_cache: Dict[str, str] = {}
+        dir_reachable_cache: Dict[str, bool] = {}
 
         # Pre-load episodes and metadata once, and discover candidate directories once
         episodes = storage.list_episodes(project_name)
@@ -592,7 +698,15 @@ class DiskSyncService:
             for ep_name in episodes
         }
         candidate_dirs = self._get_project_directories(
-            project_name, proj_meta, episodes, episode_metadata=episode_metadata
+            project_name,
+            proj_meta,
+            episodes,
+            episode_metadata=episode_metadata,
+            resolver=resolver,
+            global_config=gc,
+            cross_share_cache=cross_share_cache,
+            dir_listing_cache=dir_listing_cache,
+            resolved_parent_cache=resolved_parent_cache,
         )
 
         # Scan each candidate directory once with os.scandir
@@ -625,6 +739,9 @@ class DiskSyncService:
                         except OSError:
                             continue
                 dir_files[d_key] = files_in_dir
+                d_clean_key = str(_clean_path(d)).lower()
+                if d_clean_key != d_key:
+                    dir_files[d_clean_key] = files_in_dir
             except (FileNotFoundError, NotADirectoryError):
                 continue
             except OSError as e:
@@ -741,16 +858,66 @@ class DiskSyncService:
             meta_changed = False
 
             # Check if arr_media_path is stale or missing on disk, and re-resolve it
-            if ep_meta.get("arr_media_path"):
-                p_media = Path(ep_meta["arr_media_path"])
-                if not p_media.exists():
-                    resolved_media = resolve_cross_share_media(
-                        ep_meta["arr_media_path"],
-                        episode_name=ep_name,
-                        metadata=ep_meta,
-                        global_config=gc,
-                        project_name=project_name,
-                    )
+            raw_media_path = ep_meta.get("arr_media_path")
+            if raw_media_path:
+                p_media = Path(raw_media_path)
+                raw_key = str(p_media).lower()
+                clean_key = str(_clean_path(p_media)).lower()
+                media_in_snapshot = (
+                    raw_key in scandir_entries
+                    or clean_key in scandir_entries
+                    or raw_key in seen_paths
+                    or clean_key in seen_paths
+                )
+                if not media_in_snapshot:
+                    mapped_media_str: Optional[str] = None
+                    raw_parent, fname = _split_parent_and_name(raw_media_path)
+                    if raw_parent and raw_parent.lower() in resolved_parent_cache:
+                        mapped_parent = resolved_parent_cache[raw_parent.lower()]
+                        if mapped_parent and fname:
+                            mapped_media_str = str(Path(mapped_parent) / fname)
+                    if mapped_media_str is None:
+                        mapped_media_str = resolver.resolve(raw_media_path)
+                    if mapped_media_str and mapped_media_str != raw_media_path:
+                        p_mapped = Path(mapped_media_str)
+                        m_raw_key = str(p_mapped).lower()
+                        m_clean_key = str(_clean_path(p_mapped)).lower()
+                        if (
+                            m_raw_key in scandir_entries
+                            or m_clean_key in scandir_entries
+                            or m_raw_key in seen_paths
+                            or m_clean_key in seen_paths
+                        ):
+                            media_in_snapshot = True
+                            ep_meta["arr_media_path"] = str(p_mapped)
+                            meta_changed = True
+
+                if not media_in_snapshot:
+                    cache_key = (ep_name, raw_media_path)
+                    if cache_key in cross_share_cache:
+                        resolved_media = cross_share_cache[cache_key]
+                    else:
+                        p_media_parent_key = str(p_media.parent).lower()
+                        p_media_parent_clean_key = str(_clean_path(p_media.parent)).lower()
+                        parent_was_scanned = (
+                            p_media_parent_key in dir_files
+                            or p_media_parent_clean_key in dir_files
+                        )
+                        media_exists = False if parent_was_scanned else p_media.exists()
+                        if not media_exists:
+                            resolved_media = resolve_cross_share_media(
+                                raw_media_path,
+                                episode_name=ep_name,
+                                metadata=dict(ep_meta),
+                                global_config=gc,
+                                project_name=project_name,
+                                resolver=resolver,
+                                proj_meta=proj_meta,
+                                dir_listing_cache=dir_listing_cache,
+                            )
+                            cross_share_cache[cache_key] = resolved_media
+                        else:
+                            resolved_media = None
                     if resolved_media and str(resolved_media) != ep_meta.get("arr_media_path"):
                         ep_meta["arr_media_path"] = str(resolved_media)
                         meta_changed = True
@@ -767,16 +934,33 @@ class DiskSyncService:
                 ep_name, ep_meta, ep_local_files,
                 target_code=target_code, source_code=source_code,
                 size_cache=file_size_cache, scandir_entries=scandir_entries,
+                dir_files=dir_files, dir_reachable_cache=dir_reachable_cache,
             )
             target_sub = self._find_matching_target_sub(
                 ep_name, ep_meta, ep_local_files, target_code,
                 size_cache=file_size_cache, scandir_entries=scandir_entries,
+                dir_files=dir_files, dir_reachable_cache=dir_reachable_cache,
             )
 
             # Only a folder we can actually see and list without OSError can prove a
             # subtitle was deleted; an unreachable or failing share must never clear metadata.
             expected_dir = next((Path(p).parent for p in (ep_meta.get("arr_target_path"), ep_meta.get("arr_media_path")) if p), None)
-            folder_visible = bool(expected_dir) and self._dir_reachable(expected_dir)
+            if expected_dir:
+                exp_key = str(expected_dir).lower()
+                exp_clean_key = str(_clean_path(expected_dir)).lower()
+                if exp_key in dir_files or exp_clean_key in dir_files:
+                    folder_visible = True
+                elif exp_key in dir_reachable_cache:
+                    folder_visible = dir_reachable_cache[exp_key]
+                elif exp_clean_key in dir_reachable_cache:
+                    folder_visible = dir_reachable_cache[exp_clean_key]
+                else:
+                    folder_visible = self._dir_reachable(expected_dir)
+                    dir_reachable_cache[exp_key] = folder_visible
+                    if exp_clean_key != exp_key:
+                        dir_reachable_cache[exp_clean_key] = folder_visible
+            else:
+                folder_visible = False
             dir_healthy = folder_visible and (expected_dir not in failed_dirs)
 
             # 1. Source Subtitle Handling
@@ -982,6 +1166,10 @@ class DiskSyncService:
 
     def sync_all_projects_disk(self, re_queue_removed: bool = False) -> Dict[str, Any]:
         """Perform disk sync across all projects."""
+        from integrations.path_resolver import PathResolver
+
+        gc = storage.load_global_config()
+        resolver = PathResolver(gc.get("arr_path_mappings", []))
         projects = storage.list_projects()
         results: Dict[str, Any] = {}
         total_found = 0
@@ -989,7 +1177,12 @@ class DiskSyncService:
         total_requeued = 0
 
         for p_name in projects:
-            res = self.sync_project_disk(p_name, re_queue_removed=re_queue_removed)
+            res = self.sync_project_disk(
+                p_name,
+                re_queue_removed=re_queue_removed,
+                resolver=resolver,
+                global_config=gc,
+            )
             results[p_name] = res
             total_found += res.get("translations_found", 0)
             total_removed += res.get("translations_removed", 0)
