@@ -36,7 +36,9 @@ class SubtitleEditUnavailable(Exception):
 def _looks_like_dialogue(text: str) -> bool:
     """True for a multi-speaker cue (>=2 lines starting with a dash). Such cues must
     not be re-flattened/rebalanced or the speaker structure is destroyed."""
-    lines = [l.strip() for l in (text or "").split("\n") if l.strip()]
+    from utils.subtitle_conformance import split_visual_lines, _visible_text
+    lines = [_visible_text(l).strip() for l in split_visual_lines(text or "")]
+    lines = [l for l in lines if l]
     return sum(1 for l in lines if l[:1] in ("-", "—", "–")) >= 2
 
 
@@ -54,11 +56,22 @@ def _balance_block(text: str, max_chars: int, max_lines: int) -> str:
     if _looks_like_dialogue(text):
         return text
 
-    flat = " ".join(text.split())
-    if len(flat) <= max_chars or max_lines <= 1:
+    from utils.subtitle_conformance import (
+        _detect_line_break,
+        _visible_len,
+        split_visual_lines,
+        tokenize_tag_aware_words,
+        wrap_text,
+    )
+
+    line_break = _detect_line_break(text)
+    words = tokenize_tag_aware_words(" ".join(split_visual_lines(text)))
+    if not words:
+        return text.strip()
+    flat = " ".join(words)
+    if _visible_len(flat) <= max_chars or max_lines <= 1:
         return flat
 
-    words = flat.split(" ")
     if len(words) < 2:
         return flat
 
@@ -67,13 +80,14 @@ def _balance_block(text: str, max_chars: int, max_lines: int) -> str:
         for k in range(1, len(words)):
             l1 = " ".join(words[:k])
             l2 = " ".join(words[k:])
-            cost = (max(len(l1), len(l2)), abs(len(l1) - len(l2)))
+            len1 = _visible_len(l1)
+            len2 = _visible_len(l2)
+            cost = (max(len1, len2), abs(len1 - len2))
             if best is None or cost < best[0]:
-                best = (cost, f"{l1}\n{l2}")
+                best = (cost, f"{l1}{line_break}{l2}")
         return best[1]
 
-    from utils.subtitle_conformance import wrap_text
-    return wrap_text(flat, max_chars, max_lines)
+    return wrap_text(text, max_chars, max_lines)
 
 
 def _balance_srt(srt_content: str) -> str:
