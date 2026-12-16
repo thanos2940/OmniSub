@@ -206,6 +206,90 @@ def test_scan_directory_index_reduces_os_stat_on_large_dir(tmp_path, monkeypatch
     assert Path(sample.target_sub_path).name == "ShowName.S01E050.el.srt"
 
 
+def test_scan_directory_reduces_os_stat_on_large_dir(tmp_path, monkeypatch):
+    from integrations.subtitle_scanner import SubtitleScannerService
+
+    for i in range(100):
+        stem = f"ShowName.S01E{i:03d}"
+        (tmp_path / f"{stem}.mkv").touch()
+        (tmp_path / f"{stem}.en.srt").touch()
+        (tmp_path / f"{stem}.el.srt").touch()
+    # Unrelated files and a subdirectory that should be skipped before stat/is_file
+    for i in range(20):
+        (tmp_path / f"poster_{i}.jpg").touch()
+        (tmp_path / f"episode_{i}.nfo").touch()
+    (tmp_path / "extras").mkdir()
+
+    stat_calls = 0
+    real_stat = os.stat
+
+    def counting_stat(*args, **kwargs):
+        nonlocal stat_calls
+        stat_calls += 1
+        return real_stat(*args, **kwargs)
+
+    monkeypatch.setattr(os, "stat", counting_stat)
+
+    scanner = SubtitleScannerService(source_lang_code="en", target_lang_code="el")
+    dir_scan = scanner.scan_directory(str(tmp_path))
+
+    assert dir_scan.accessible is True
+    assert len(dir_scan.index) == 100
+    assert len(dir_scan.files) == 300
+    assert stat_calls == 0
+    sample = dir_scan.index["ShowName.S01E050"]
+    assert sample.has_source_sub is True
+    assert sample.has_target_sub is True
+    assert Path(sample.source_sub_path).name == "ShowName.S01E050.en.srt"
+    assert Path(sample.target_sub_path).name == "ShowName.S01E050.el.srt"
+
+
+def test_scan_directory_edge_cases(tmp_path, monkeypatch):
+    from integrations.subtitle_scanner import SubtitleScannerService
+
+    scanner = SubtitleScannerService(source_lang_code="en", target_lang_code="el")
+
+    # Passing a file path instead of a directory returns accessible=False
+    regular_file = tmp_path / "not_a_dir.mkv"
+    regular_file.touch()
+    file_scan = scanner.scan_directory(str(regular_file))
+    assert file_scan.accessible is False
+    assert file_scan.files == []
+    assert file_scan.index == {}
+
+    # Symlinked media/subtitles are discovered while broken symlinks are skipped
+    real_dir = tmp_path / "real"
+    real_dir.mkdir()
+    real_vid = real_dir / "Show.S01E01.mkv"
+    real_sub = real_dir / "Show.S01E01.en.srt"
+    real_vid.touch()
+    real_sub.touch()
+
+    link_dir = tmp_path / "links"
+    link_dir.mkdir()
+    os.symlink(real_vid, link_dir / "Show.S01E01.mkv")
+    os.symlink(real_sub, link_dir / "Show.S01E01.en.srt")
+    os.symlink(tmp_path / "missing_target.mkv", link_dir / "Broken.S01E02.mkv")
+    os.symlink(tmp_path / "missing_target.en.srt", link_dir / "Broken.S01E02.en.srt")
+
+    link_scan = scanner.scan_directory(str(link_dir))
+    assert link_scan.accessible is True
+    assert "Show.S01E01" in link_scan.index
+    assert link_scan.index["Show.S01E01"].has_source_sub is True
+    assert "Broken.S01E02" not in link_scan.index
+    assert len(link_scan.files) == 2
+
+    # PermissionError from os.scandir returns accessible=False
+    def deny_scandir(path="."):
+        raise PermissionError(f"Permission denied: {path}")
+
+    monkeypatch.setattr(os, "scandir", deny_scandir)
+    denied_scan = scanner.scan_directory(str(link_dir))
+    assert denied_scan.accessible is False
+    assert denied_scan.files == []
+    assert denied_scan.index == {}
+
+
 def test_scan_media_file_case_insensitive_dir_index_no_fallback(tmp_path, monkeypatch):
     from integrations.subtitle_scanner import SubtitleScannerService
 
