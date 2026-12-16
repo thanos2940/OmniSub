@@ -738,3 +738,208 @@ def test_delete_episode_removes_from_index_before_updating_project_stats(isolate
     assert call_order == ["remove", "update_stats"]
     pmeta = storage.load_project_metadata(proj)
     assert pmeta["arr_translated_episodes"] == 1
+
+
+# ---------------------------------------------------------------------------
+# 9. Cached project status, zero redundant metadata.json reads, thread-local
+#    SQLite reuse, and unified needs_review upserts
+# ---------------------------------------------------------------------------
+
+def test_index_episode_avoids_redundant_metadata_and_project_reads(isolated_env, monkeypatch):
+    from utils.storage_modules import episode_store, project_store, stats_and_index, subtitle_store
+
+    proj = "CachedStatusShow"
+    storage.create_project(proj, {"show_name": proj, "target_language": "Greek"})
+
+    proj_reads = 0
+    orig_load_proj = project_store.load_project_metadata
+
+    def tracked_load_proj(name):
+        nonlocal proj_reads
+        proj_reads += 1
+        return orig_load_proj(name)
+
+    meta_reads = 0
+    orig_load_meta = episode_store.load_episode_metadata
+
+    def tracked_load_meta(p, e):
+        nonlocal meta_reads
+        meta_reads += 1
+        return orig_load_meta(p, e)
+
+    orig_exists_mock = MagicMock(
+        side_effect=AssertionError("original_subtitle_exists must not be called by _index_episode")
+    )
+
+    monkeypatch.setattr(project_store, "load_project_metadata", tracked_load_proj)
+    monkeypatch.setattr(episode_store, "load_episode_metadata", tracked_load_meta)
+    monkeypatch.setattr(subtitle_store, "original_subtitle_exists", orig_exists_mock)
+
+    cues = [{"id": "1", "timecode": "00:00:01,000 --> 00:00:02,000", "original": "Hi", "translated": ""}]
+    for i in range(1, 6):
+        ep = f"S01E{i:02d}"
+        storage.save_episode(proj, ep, cues, {"episode_name": ep, "line_count": 1}, update_stats=False)
+        # Episode saves or library invalidations must NOT evict the project priority cache.
+        stats_and_index.invalidate_arr_library_cache()
+        storage.save_episode_metadata(
+            proj, ep, {"episode_name": ep, "line_count": 1, "arr_sub_fingerprint": f"fp{i}"}, update_stats=False
+        )
+
+    assert proj_reads == 1
+    assert meta_reads == 0
+    assert not orig_exists_mock.called
+
+    # Verify original.<ext> detection via _has_original_file still works for both .srt and .ass.
+    storage.save_original_subtitle(proj, "S01E01", SAMPLE_SRT, filename="S01E01.en.srt", update_stats=False)
+    storage.save_original_subtitle(proj, "S01E02", SAMPLE_ASS, filename="S01E02.en.ass", update_stats=False)
+    storage.save_episode_metadata(
+        proj, "S01E01", {"episode_name": "S01E01", "original_extension": "srt"}, update_stats=False
+    )
+    storage.save_episode_metadata(
+        proj, "S01E02", {"episode_name": "S01E02", "original_extension": "ass"}, update_stats=False
+    )
+    assert sorted(metadata_index.list_untranslated(proj)) == [(proj, "S01E01"), (proj, "S01E02")]
+
+
+def test_project_disabled_cache_invalidation_and_edge_cases(isolated_env, monkeypatch):
+    import json
+    from utils.storage_modules import project_store, stats_and_index
+
+    _, projects_dir, _ = isolated_env
+    proj = "PriorityToggleShow"
+    storage.create_project(proj, {"show_name": proj, "target_language": "Greek", "translation_priority": "normal"})
+
+    # Prime cache: normal -> disabled=0
+    storage.save_episode_metadata(proj, "S01E01", {"episode_name": "S01E01"}, update_stats=False)
+    with metadata_index._conn() as c:
+        row = c.execute(
+            "SELECT disabled FROM episodes_index WHERE project=? AND episode=?", (proj, "S01E01")
+        ).fetchone()
+    assert row["disabled"] == 0
+
+    # 1. Change priority via save_project_metadata -> evicts cache -> disabled=1
+    pmeta = storage.load_project_metadata(proj)
+    pmeta["translation_priority"] = "ignored"
+    storage.save_project_metadata(proj, pmeta)
+    storage.save_episode_metadata(proj, "S01E01", {"episode_name": "S01E01"}, update_stats=False)
+    with metadata_index._conn() as c:
+        row = c.execute(
+            "SELECT disabled FROM episodes_index WHERE project=? AND episode=?", (proj, "S01E01")
+        ).fetchone()
+    assert row["disabled"] == 1
+
+    # 2. Direct out-of-band edit to project.json on disk -> caught by (st_mtime_ns, st_size)
+    project_file = projects_dir / proj / "project.json"
+    disk_meta = json.loads(project_file.read_text(encoding="utf-8"))
+    disk_meta["translation_priority"] = "normal"
+    disk_meta["arr_disabled"] = False
+    disk_meta["_out_of_band_marker"] = "changed_size_and_mtime"
+    project_file.write_text(json.dumps(disk_meta), encoding="utf-8")
+
+    storage.save_episode_metadata(proj, "S01E01", {"episode_name": "S01E01"}, update_stats=False)
+    with metadata_index._conn() as c:
+        row = c.execute(
+            "SELECT disabled FROM episodes_index WHERE project=? AND episode=?", (proj, "S01E01")
+        ).fetchone()
+    assert row["disabled"] == 0
+
+    # 3. delete_project evicts the cache entry and missing project.json resolves to disabled=False
+    assert storage.delete_project(proj) is True
+    assert stats_and_index._is_project_disabled(proj) is False
+    assert stats_and_index._is_project_disabled("NonExistentProject") is False
+
+
+def test_metadata_index_thread_local_connection_reuse_and_db_switch(isolated_env, monkeypatch):
+    import sys
+
+    tmp_path, _, db_file_a = isolated_env
+
+    # Repeated _conn() calls on the same thread reuse the same Connection object.
+    with metadata_index._conn() as c1:
+        pass
+    with metadata_index._conn() as c2:
+        pass
+    assert c1 is c2
+
+    # Monkeypatching DB_FILE to a different path opens a fresh Connection.
+    db_file_b = tmp_path / "test_index_b.db"
+    monkeypatch.setattr(metadata_index, "DB_FILE", db_file_b)
+    metadata_index._init()
+    with metadata_index._conn() as c3:
+        assert c3.row_factory is sqlite3.Row
+        timeout_row = c3.execute("PRAGMA busy_timeout").fetchone()
+        assert timeout_row[0] == 30000
+    assert c3 is not c1
+
+    # Re-running _init() (including after unlinking the DB file on POSIX) opens a fresh Connection.
+    metadata_index.upsert("ProjB", "S01E01", {"translated": True}, True, False)
+    assert metadata_index.is_populated() is True
+    with metadata_index._conn() as c_before_reinit:
+        pass
+    if sys.platform != "win32":
+        db_file_b.unlink()
+        for suffix in ("-wal", "-shm"):
+            sidecar = Path(f"{db_file_b}{suffix}")
+            if sidecar.exists():
+                sidecar.unlink()
+        metadata_index._init()
+        assert metadata_index.is_populated() is False
+    else:
+        metadata_index._init()
+    with metadata_index._conn() as c_after_reinit:
+        pass
+    assert c_after_reinit is not c_before_reinit
+
+    # A sqlite3.Error inside _conn() closes and discards the cached connection.
+    with pytest.raises(sqlite3.Error):
+        with metadata_index._conn() as c_err:
+            c_err.execute("SELECT * FROM nonexistent_table_xyz")
+    with metadata_index._conn() as c_after_err:
+        pass
+    assert c_after_err is not c_after_reinit
+
+
+def test_save_episode_unifies_needs_review_and_save_episode_metadata_preserves_it(isolated_env, monkeypatch):
+    proj = "ReviewUnifyShow"
+    storage.create_project(proj, {"show_name": proj, "target_language": "Greek"})
+
+    set_review_mock = MagicMock(
+        side_effect=AssertionError("save_episode must not call metadata_index.set_review_count separately")
+    )
+    monkeypatch.setattr(metadata_index, "set_review_count", set_review_mock)
+
+    # 1. Initial save_episode with 2 needs_review lines updates needs_review in a single upsert.
+    cues_flagged = [
+        {"id": "1", "timecode": "00:00:01,000 --> 00:00:02,000", "original": "A", "translated": "Α", "needs_review": True},
+        {"id": "2", "timecode": "00:00:03,000 --> 00:00:04,000", "original": "B", "translated": "Β", "needs_review": True},
+        {"id": "3", "timecode": "00:00:05,000 --> 00:00:06,000", "original": "C", "translated": "Γ", "needs_review": False},
+    ]
+    storage.save_episode(proj, "S01E01", cues_flagged, {"episode_name": "S01E01", "translated": True}, update_stats=False)
+    assert not set_review_mock.called
+    assert metadata_index.count_review(proj) == 2
+    assert metadata_index.list_with_review(proj) == [(proj, "S01E01")]
+
+    # 2. Metadata-only save (without review_count) must NOT clobber needs_review.
+    storage.save_episode_metadata(
+        proj,
+        "S01E01",
+        {"episode_name": "S01E01", "translated": True, "arr_sub_fingerprint": "new_fp"},
+        update_stats=False,
+    )
+    assert metadata_index.count_review(proj) == 2
+
+    # 3. Direct 5-arg MetadataIndex.upsert (review_count omitted) also preserves needs_review.
+    metadata_index.get_metadata_index().upsert(
+        proj, "S01E01", {"translated": True, "arr_sub_fingerprint": "fp2"}, False, False
+    )
+    assert metadata_index.count_review(proj) == 2
+
+    # 4. Subsequent save_episode with 0 needs_review lines resets needs_review to 0 in a single upsert.
+    cues_clean = [
+        {"id": "1", "timecode": "00:00:01,000 --> 00:00:02,000", "original": "A", "translated": "Α", "needs_review": False},
+    ]
+    storage.save_episode(proj, "S01E01", cues_clean, {"episode_name": "S01E01", "translated": True}, update_stats=False)
+    assert not set_review_mock.called
+    assert metadata_index.count_review(proj) == 0
+    assert metadata_index.list_with_review(proj) == []
+

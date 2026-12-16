@@ -324,7 +324,10 @@ def get_descendant_projects(project_name: str) -> List[str]:
 
 def save_project_metadata(project_name: str, metadata: Dict) -> None:
     """Save project metadata to JSON file under project lock atomically."""
-    from utils.storage_modules.stats_and_index import update_library_cache_for_project
+    from utils.storage_modules.stats_and_index import (
+        invalidate_project_disabled_cache,
+        update_library_cache_for_project,
+    )
 
     resolved_root = _get_resolved_projects_dir()
     projects_root = str(resolved_root)
@@ -337,6 +340,7 @@ def save_project_metadata(project_name: str, metadata: Dict) -> None:
         was_disabled = bool((previous or {}).get("arr_disabled"))
         _sync_priority_fields(metadata, previous)
         _atomic_write_json(metadata_path, metadata)
+        invalidate_project_disabled_cache(metadata_path)
 
     try:
         from utils import metadata_index
@@ -351,7 +355,10 @@ def save_project_metadata(project_name: str, metadata: Dict) -> None:
 
 def delete_project(project_name: str) -> bool:
     """Delete a project and all its data. Safely unlinks any child projects pointing to it."""
-    from utils.storage_modules.stats_and_index import remove_project_from_library_cache
+    from utils.storage_modules.stats_and_index import (
+        invalidate_project_disabled_cache,
+        remove_project_from_library_cache,
+    )
     from utils.storage_modules.episode_store import (
         _invalidate_episodes_list_cache,
         _invalidate_episode_metadata_cache_for_project,
@@ -376,6 +383,7 @@ def delete_project(project_name: str) -> bool:
     project_dir = _safe_project_dir(project_name, resolved_root=resolved_root)
     if project_dir.exists():
         shutil.rmtree(project_dir)
+        invalidate_project_disabled_cache(project_dir / "project.json")
         try:
             from utils import metadata_index
             metadata_index.remove_project(project_name, projects_root=projects_root)

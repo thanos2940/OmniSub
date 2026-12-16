@@ -9,37 +9,99 @@ All operations are best-effort: any error is swallowed so indexing can never bre
 save, and callers fall back to a filesystem scan when the index is empty/unavailable.
 """
 
-import sqlite3
+import functools
 import logging
-from typing import List, Dict, Optional, Tuple
-
+import os
+import sqlite3
+import threading
 from contextlib import contextmanager
+from pathlib import Path
+from typing import List, Dict, Optional, Tuple, Union
+
 from utils.paths import DB_FILE
 
 logger = logging.getLogger(__name__)
 
+_thread_local = threading.local()
+_init_lock = threading.Lock()
+_init_gen = 0
 
-@contextmanager
-def _conn():
-    c = sqlite3.connect(DB_FILE, timeout=30.0)
-    c.row_factory = sqlite3.Row
+
+@functools.lru_cache(maxsize=64)
+def _resolve_db_path_str(raw: str) -> str:
     try:
-        # busy_timeout is per-connection and cheap. WAL/synchronous are DB-level and
-        # persistent — set once in _init, NOT here (PRAGMA journal_mode takes a write
-        # lock, so running it on every connection causes contention with the live server).
-        c.execute("PRAGMA busy_timeout=30000")
-    except Exception:
-        pass
-    try:
-        yield c
-    finally:
+        return str(Path(raw).resolve())
+    except OSError:
+        return os.path.abspath(raw)
+
+
+def _resolve_db_path(db_path: Union[Path, str]) -> str:
+    return _resolve_db_path_str(os.fspath(db_path))
+
+
+def _close_thread_connection() -> None:
+    conn = getattr(_thread_local, "conn", None)
+    _thread_local.conn = None
+    _thread_local.db_key = None
+    _thread_local.init_gen = None
+    if conn is not None:
         try:
-            c.close()
+            conn.close()
         except Exception:
             pass
 
 
+def _open_connection(db_path: Union[Path, str]) -> sqlite3.Connection:
+    conn = sqlite3.connect(db_path, timeout=30.0)
+    conn.row_factory = sqlite3.Row
+    try:
+        # busy_timeout is per-connection and cheap. WAL/synchronous are DB-level and
+        # persistent — set once in _init, NOT here (PRAGMA journal_mode takes a write
+        # lock, so running it on every connection causes contention with the live server).
+        conn.execute("PRAGMA busy_timeout=30000")
+    except Exception:
+        pass
+    return conn
+
+
+@contextmanager
+def _conn():
+    db_path = DB_FILE
+    db_key = _resolve_db_path(db_path)
+    init_gen = _init_gen
+    conn = getattr(_thread_local, "conn", None)
+    current_key = getattr(_thread_local, "db_key", None)
+    current_gen = getattr(_thread_local, "init_gen", None)
+
+    if conn is not None and (current_key != db_key or current_gen != init_gen):
+        _close_thread_connection()
+        conn = None
+
+    if conn is None:
+        conn = _open_connection(db_path)
+        _thread_local.conn = conn
+        _thread_local.db_key = db_key
+        _thread_local.init_gen = init_gen
+
+    try:
+        yield conn
+    except sqlite3.Error:
+        _close_thread_connection()
+        raise
+    except Exception:
+        try:
+            if conn.in_transaction:
+                conn.rollback()
+        except Exception:
+            _close_thread_connection()
+        raise
+
+
 def _init():
+    global _init_gen
+    with _init_lock:
+        _init_gen += 1
+    _close_thread_connection()
     try:
         with _conn() as c:
             try:
@@ -145,34 +207,66 @@ def count_review(project: Optional[str] = None) -> int:
         return 0
 
 
-def upsert(project: str, episode: str, meta: Dict, original_exists: bool, disabled: bool) -> None:
+def upsert(
+    project: str,
+    episode: str,
+    meta: Dict,
+    original_exists: bool,
+    disabled: bool,
+    *,
+    review_count: Optional[int] = None,
+) -> None:
     try:
         with _conn() as c:
-            # needs_review is managed separately by set_review_count() (it depends on line
-            # data, not metadata) so it is intentionally NOT in the UPDATE SET — otherwise a
-            # metadata-only save would clobber the real count back to 0.
-            c.execute(
-                """
-                INSERT INTO episodes_index (project, episode, has_target, translated, src_fp, translated_fp, original_exists, disabled, needs_review, arr_secondary_of)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, COALESCE(?, 0), ?)
-                ON CONFLICT(project, episode) DO UPDATE SET
-                    has_target=excluded.has_target, translated=excluded.translated,
-                    src_fp=excluded.src_fp, translated_fp=excluded.translated_fp,
-                    original_exists=excluded.original_exists, disabled=excluded.disabled,
-                    arr_secondary_of=excluded.arr_secondary_of
-                """,
-                (
-                    project, episode,
-                    1 if meta.get("arr_has_target") else 0,
-                    1 if meta.get("translated") else 0,
-                    meta.get("arr_sub_fingerprint"),
-                    meta.get("arr_translated_from_fingerprint"),
-                    1 if original_exists else 0,
-                    1 if disabled else 0,
-                    meta.get("needs_review_count"),
-                    meta.get("arr_secondary_of"),
-                ),
-            )
+            if review_count is not None:
+                c.execute(
+                    """
+                    INSERT INTO episodes_index (project, episode, has_target, translated, src_fp, translated_fp, original_exists, disabled, needs_review, arr_secondary_of)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(project, episode) DO UPDATE SET
+                        has_target=excluded.has_target, translated=excluded.translated,
+                        src_fp=excluded.src_fp, translated_fp=excluded.translated_fp,
+                        original_exists=excluded.original_exists, disabled=excluded.disabled,
+                        needs_review=excluded.needs_review,
+                        arr_secondary_of=excluded.arr_secondary_of
+                    """,
+                    (
+                        project, episode,
+                        1 if meta.get("arr_has_target") else 0,
+                        1 if meta.get("translated") else 0,
+                        meta.get("arr_sub_fingerprint"),
+                        meta.get("arr_translated_from_fingerprint"),
+                        1 if original_exists else 0,
+                        1 if disabled else 0,
+                        int(review_count),
+                        meta.get("arr_secondary_of"),
+                    ),
+                )
+            else:
+                # When review_count is not provided (e.g. metadata-only save), leave
+                # needs_review untouched on conflict so we never clobber the real count.
+                c.execute(
+                    """
+                    INSERT INTO episodes_index (project, episode, has_target, translated, src_fp, translated_fp, original_exists, disabled, needs_review, arr_secondary_of)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, COALESCE(?, 0), ?)
+                    ON CONFLICT(project, episode) DO UPDATE SET
+                        has_target=excluded.has_target, translated=excluded.translated,
+                        src_fp=excluded.src_fp, translated_fp=excluded.translated_fp,
+                        original_exists=excluded.original_exists, disabled=excluded.disabled,
+                        arr_secondary_of=excluded.arr_secondary_of
+                    """,
+                    (
+                        project, episode,
+                        1 if meta.get("arr_has_target") else 0,
+                        1 if meta.get("translated") else 0,
+                        meta.get("arr_sub_fingerprint"),
+                        meta.get("arr_translated_from_fingerprint"),
+                        1 if original_exists else 0,
+                        1 if disabled else 0,
+                        meta.get("needs_review_count"),
+                        meta.get("arr_secondary_of"),
+                    ),
+                )
             c.commit()
     except Exception as e:
         logger.debug(f"metadata_index upsert failed for {project}/{episode}: {e}")
@@ -379,8 +473,17 @@ class MetadataIndex:
     def count_review(self, project: Optional[str] = None) -> int:
         return count_review(project)
 
-    def upsert(self, project: str, episode: str, meta: Dict, original_exists: bool, disabled: bool) -> None:
-        upsert(project, episode, meta, original_exists, disabled)
+    def upsert(
+        self,
+        project: str,
+        episode: str,
+        meta: Dict,
+        original_exists: bool,
+        disabled: bool,
+        *,
+        review_count: Optional[int] = None,
+    ) -> None:
+        upsert(project, episode, meta, original_exists, disabled, review_count=review_count)
 
     def remove(self, project: str, episode: str) -> None:
         remove(project, episode)
