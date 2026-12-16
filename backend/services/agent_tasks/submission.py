@@ -283,6 +283,80 @@ class SubmissionMixin:
             return "not exported: no video file is linked to this episode"
         return "not exported (media folder unreachable)"
 
+    def persist_partial_progress(self, task_id: str) -> Dict[str, Any]:
+        """Persist verified translated units from an incomplete workspace to episode storage before release.
+
+        Validates ``aw.plan_matches(cues, plan)`` so stale workspaces never overwrite edited or re-imported
+        episodes. Only verified translations (non-empty, not untranslated/English, not misaligned/misplaced)
+        are written. Never marks the episode complete, exports subtitles, runs TM writeback, or writes
+        glossary, context guide, or summary artifacts.
+        """
+        folder, manifest, plan, err = self._load_task(task_id)
+        if err:
+            return {**err, "saved_units": 0, "saved_cues": 0}
+        status = manifest.get("status")
+        if status in ("completed", "cancelled", "expired", "released"):
+            return {"success": False, "status": status, "task_id": task_id, "saved_units": 0, "saved_cues": 0}
+        queue_id = manifest.get("queue_id")
+        if queue_id:
+            row = TranslationQueue().get_item(queue_id)
+            if row is None or row.get("status") == "cancelled":
+                return {"success": False, "status": "cancelled", "task_id": task_id, "saved_units": 0, "saved_cues": 0}
+
+        project_name, episode_name = manifest["project_name"], manifest["episode_name"]
+        target_name = manifest.get("target_language", "Greek")
+        target_code = manifest.get("target_code") or to_code(target_name)
+        is_primary = manifest.get("is_primary", True)
+        work_path = folder / aw.WORK_FILE
+        if not work_path.is_file():
+            return {"success": False, "status": "no_work_file", "task_id": task_id, "saved_units": 0, "saved_cues": 0}
+
+        units = aw.units_from_plan(plan)
+        translations, _ = aw.parse_work_file(work_path.read_text(encoding="utf-8"))
+        valid_translations: Dict[int, str] = {}
+        for u in units:
+            text = (translations.get(u.id) or "").strip()
+            if text and not aw.looks_untranslated(u.text, text, target_code):
+                valid_translations[u.id] = text
+        if valid_translations:
+            misplaced_ids = {m["id"] for m in aw.misplaced_lines(units, valid_translations, target_code)}
+            for mid in misplaced_ids:
+                valid_translations.pop(mid, None)
+        if not valid_translations:
+            return {"success": True, "status": "nothing_to_save", "task_id": task_id, "saved_units": 0, "saved_cues": 0}
+
+        cues = storage.load_episode_data(project_name, episode_name) or []
+        from utils.ass_parser import refresh_passthrough
+        refresh_passthrough(cues)
+        if not aw.plan_matches(cues, plan):
+            logger.warning(f"Skipping partial persistence for {project_name}/{episode_name}: episode cues changed since claim.")
+            return {"success": False, "status": "episode_changed", "task_id": task_id, "saved_units": 0, "saved_cues": 0}
+
+        for i, cue in enumerate(cues):
+            cue.setdefault("id", str(cue.get("index", i + 1)))
+            if "timecode" not in cue:
+                cue["timecode"] = f"{cue.get('start', '00:00:00,000')} --> {cue.get('end', '00:00:00,000')}"
+        written = aw.apply_translations(cues, units, valid_translations, target_code, is_primary)
+        if written <= 0:
+            return {"success": True, "status": "nothing_to_save", "task_id": task_id, "saved_units": 0, "saved_cues": 0}
+        storage.save_episode(project_name, episode_name, cues)
+
+        if queue_id:
+            self._set_item_options(queue_id, partial_progress=True, mode="gaps")
+        manifest.update(partial_saved_units=len(valid_translations), partial_saved_cues=written)
+        self._write_manifest(folder, manifest)
+        logger.info(
+            f"Persisted partial progress for {project_name}/{episode_name} ({task_id}): "
+            f"{len(valid_translations)} unit(s), {written} cue(s)."
+        )
+        return {
+            "success": True,
+            "status": "partial_saved",
+            "task_id": task_id,
+            "saved_units": len(valid_translations),
+            "saved_cues": written,
+        }
+
     def submit_task_result(
         self,
         task_id: str,
@@ -438,7 +512,7 @@ class SubmissionMixin:
         log.append(f"Exported to {exported_path}." if exported_path else "Not exported (no reachable media folder).")
         if queue_id:
             TranslationQueue().update_status(queue_id, status="completed", completed_at=_now(), logs=log)
-            self._set_item_options(queue_id, agent_task_id=None)
+            self._set_item_options(queue_id, agent_task_id=None, partial_progress=None)
         self._complete_jobs(project_name, episode_name, queue_id)
 
         manifest.update(status="completed", completed_at=_now(), translated_units=report["total"] - len(report["missing"]),
