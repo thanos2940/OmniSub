@@ -64,7 +64,27 @@ def _verbatim_terms(glossary: Optional[Dict]) -> List[str]:
     return out
 
 
-def _anchors(text: str, verbatim_terms: List[str]) -> set:
+def _compile_verbatim_pattern(
+    verbatim_terms: Optional[List[str]],
+) -> Optional[re.Pattern]:
+    """Compile a single alternation regex for verbatim glossary terms.
+
+    Terms shorter than ``_STRONG_ANCHOR_LEN`` are ignored. Unique lowercased terms
+    are sorted longest-first so shorter prefixes do not shadow longer phrases.
+    Returns ``None`` when no valid terms remain.
+    """
+    unique_terms = {
+        t.lower()
+        for t in (verbatim_terms or [])
+        if t and len(t) >= _STRONG_ANCHOR_LEN
+    }
+    if not unique_terms:
+        return None
+    ordered = sorted(unique_terms, key=lambda t: (-len(t), t))
+    return re.compile(rf"(?<!\w)(?:{'|'.join(re.escape(t) for t in ordered)})(?!\w)")
+
+
+def _anchors(text: str, verbatim_pattern: Optional[re.Pattern] = None) -> set:
     """Extract the script-invariant anchor set from a piece of text.
 
     Each anchor is a typed tuple so a digit run and a glossary term can never
@@ -74,12 +94,10 @@ def _anchors(text: str, verbatim_terms: List[str]) -> set:
     out = set()
     for d in _DIGIT_RE.findall(clean):
         out.add(("d", d))
-    if verbatim_terms:
+    if verbatim_pattern is not None:
         low = clean.lower()
-        for term in verbatim_terms:
-            t = term.lower()
-            if re.search(rf"(?<!\w){re.escape(t)}(?!\w)", low):
-                out.add(("g", t))
+        for match in verbatim_pattern.finditer(low):
+            out.add(("g", match.group(0)))
     return out
 
 
@@ -97,12 +115,13 @@ def audit_alignment(
     are the anchored lines that voted, and ``strength`` is the longest matched
     anchor (years/names score high → a single such line is conclusive).
     """
-    verbatim_terms = [t for t in (verbatim_terms or []) if len(t) >= _STRONG_ANCHOR_LEN]
     n = len(parsed_srt)
     if n < 2:
         return []
 
-    present = [_anchors(_translation_of(parsed_srt[i], target_lang_code), verbatim_terms)
+    verbatim_pattern = _compile_verbatim_pattern(verbatim_terms)
+
+    present = [_anchors(_translation_of(parsed_srt[i], target_lang_code), verbatim_pattern)
                for i in range(n)]
 
     # Per-line vote: 0 == aligned, non-zero == correct translation sits at i+delta.
@@ -112,7 +131,7 @@ def audit_alignment(
                     key=lambda d: (abs(d), d))  # prefer the smallest magnitude
 
     for i in range(n):
-        anchors = _anchors(parsed_srt[i].get("original") or "", verbatim_terms)
+        anchors = _anchors(parsed_srt[i].get("original") or "", verbatim_pattern)
         if not anchors:
             continue
         self_score = len(anchors & present[i]) / len(anchors)
