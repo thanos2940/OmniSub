@@ -45,11 +45,38 @@ def clear_client_cache() -> None:
         _client_cache.clear()
 
 
+def _inject_request_rules(user_prompt: str, request_rules: str) -> str:
+    """Inject per-request output rules into user_prompt immediately before the first numbered cue."""
+    rules_text = (request_rules or "").strip()
+    if not rules_text:
+        return user_prompt
+
+    lines = user_prompt.splitlines()
+    cue_idx = None
+    for idx, line in enumerate(lines):
+        stripped = line.strip()
+        if stripped.startswith("1| ") or (stripped.startswith("1|") and len(stripped) > 2 and stripped[2] != "|"):
+            cue_idx = idx
+            break
+
+    if cue_idx is not None:
+        prefix = "\n".join(lines[:cue_idx]).rstrip()
+        cues = "\n".join(lines[cue_idx:])
+        if prefix:
+            return f"{prefix}\n\n{rules_text}\n\n{cues}"
+        return f"{rules_text}\n\n{cues}"
+
+    if user_prompt:
+        return f"{rules_text}\n\n{user_prompt}"
+    return rules_text
+
+
 async def generate_cached(model: str, user_prompt: str, cache_name=None,
                           system_instruction: str = "", temperature: float = None,
                           response_schema = None, response_mime_type: str = None,
                           thinking_budget: int = None, role: str = "other", on_blocked=None,
-                          api_key: str = None, meta: dict = None) -> str:
+                          api_key: str = None, meta: dict = None,
+                          request_rules: Optional[str] = None) -> str:
     """``api_key``: use this key instead of the configured one. ``meta``: filled with ``model_version`` (the
     model that answered, which tells what an alias points to) and ``thinking`` (the budget sent, or None)."""
     from google.genai import types
@@ -61,8 +88,11 @@ async def generate_cached(model: str, user_prompt: str, cache_name=None,
     # Merge configs
     # Sampling the caller does not set is left to the model (Google's defaults).
     kwargs = {} if temperature is None else {"temperature": temperature}
+    effective_prompt = user_prompt
     if cache_name:
         kwargs["cached_content"] = cache_name
+        if request_rules and request_rules.strip():
+            effective_prompt = _inject_request_rules(user_prompt, request_rules)
     else:
         kwargs["system_instruction"] = system_instruction or None
 
@@ -89,7 +119,7 @@ async def generate_cached(model: str, user_prompt: str, cache_name=None,
 
     async def _do_call():
         return await asyncio.to_thread(
-            client.models.generate_content, model=model, contents=user_prompt, config=cfg
+            client.models.generate_content, model=model, contents=effective_prompt, config=cfg
         )
 
     # A model that refuses a setting Omnisub adds (an alias that moved to a newer model, a model that only works

@@ -17,12 +17,13 @@ How it works:
    `invalidate_cache()` to clear the stored cache name.
 """
 
+import copy
 import hashlib
 import json
 import logging
 import os
 import threading
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, Optional, Tuple
 
 from google import genai
@@ -34,10 +35,136 @@ _CACHE_METADATA_KEYS = (
     "context_cache_name",
     "context_cache_fingerprint",
     "context_cache_expiry",
+    "context_cache_slots",
+)
+
+DEFAULT_MAX_CACHE_SLOTS = 8
+TRANSIENT_FAILURE_COOLDOWN_SECONDS = 300
+NON_RETRYABLE_COOLDOWN_SECONDS = 86400
+
+_NON_RETRYABLE_ERROR_MARKERS = (
+    "too small",
+    "min_total_token_count",
+    "minimum token",
+    "minimum cacheable",
+    "below minimum",
+    "not supported",
+    "unsupported",
+    "does not support",
+    "not enabled for",
+    "caching is not enabled",
+    "invalid_argument",
+    "invalid argument",
+    "failed_precondition",
+    "unimplemented",
+)
+
+_TRANSIENT_ERROR_MARKERS = (
+    "429",
+    "resource_exhausted",
+    "rate limit",
+    "quota",
+    "503",
+    "unavailable",
+    "500",
+    "internal",
+    "deadline_exceeded",
+    "timeout",
+    "timed out",
+    "connection",
 )
 
 _client_lock = threading.Lock()
 _client_cache: Dict[Tuple[str, Any], Any] = {}
+
+
+def _make_slot_key(
+    model_name: str,
+    target_language: str,
+    structured: Optional[bool],
+) -> str:
+    """Return a deterministic JSON-safe slot key for (model_name, target_language, structured)."""
+    structured_tag = "none" if structured is None else ("true" if structured else "false")
+    return f"{model_name or ''}::{target_language or ''}::{structured_tag}"
+
+
+def _parse_utc_datetime(raw: Any) -> Optional[datetime]:
+    """Parse an ISO-8601 datetime string into a timezone-aware UTC datetime."""
+    if not raw or not isinstance(raw, str):
+        return None
+    try:
+        dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt
+    except (ValueError, TypeError):
+        return None
+
+
+def _is_non_retryable_cache_error(exc: Exception) -> bool:
+    """Classify whether a caches.create failure is non-retryable for the same fingerprint."""
+    msg = str(exc).lower()
+    if any(marker in msg for marker in _TRANSIENT_ERROR_MARKERS):
+        return False
+    if any(marker in msg for marker in _NON_RETRYABLE_ERROR_MARKERS):
+        return True
+    code = getattr(exc, "code", None) or getattr(exc, "status_code", None)
+    if code in (400, 404, 501):
+        return True
+    return False
+
+
+def _delete_remote_cache(cache_name: str) -> None:
+    """Best-effort delete of a single remote Gemini cached content handle."""
+    if not cache_name:
+        return
+    try:
+        client = _get_client()
+        client.caches.delete(name=cache_name)
+        logger.debug(f"Deleted old cache: {cache_name}")
+    except Exception as e:
+        # Cache may have already expired or been deleted — that's fine
+        logger.debug(f"Could not delete cache '{cache_name}': {e}")
+
+
+def _sync_legacy_cache_keys(
+    metadata: Dict,
+    name: Optional[str],
+    fingerprint: Optional[str],
+    expiry: Optional[str],
+) -> None:
+    """Keep legacy single-slot keys synchronized with the active slot."""
+    metadata["context_cache_name"] = name
+    metadata["context_cache_fingerprint"] = fingerprint
+    metadata["context_cache_expiry"] = expiry
+
+
+def _evict_lru_slots(
+    slots: Dict[str, Dict[str, Any]],
+    active_key: str,
+    max_slots: int,
+) -> None:
+    """Bound context_cache_slots to max_slots via LRU eviction and delete evicted remote caches."""
+    cap = max(1, int(max_slots))
+    if len(slots) <= cap:
+        return
+
+    candidates = [
+        (
+            slot.get("last_used") or "" if isinstance(slot, dict) else "",
+            idx,
+            key,
+        )
+        for idx, (key, slot) in enumerate(slots.items())
+        if key != active_key
+    ]
+    candidates.sort(key=lambda item: (item[0], item[1]))
+
+    to_evict = len(slots) - cap
+    for _, _, evict_key in candidates[:to_evict]:
+        evicted = slots.pop(evict_key, None)
+        if isinstance(evicted, dict) and evicted.get("name"):
+            _delete_remote_cache(evicted["name"])
 
 
 def _get_client(api_key: Optional[str] = None) -> genai.Client:
@@ -101,32 +228,41 @@ def compute_fingerprint(
 
 def invalidate_cache(metadata: Dict) -> Dict:
     """
-    Clear cached content references from project metadata.
+    Clear all cached content references from project metadata.
     
     Call this whenever glossary or context_guide is modified.
+    Deletes every remote cache tracked in context_cache_slots as well as any
+    legacy context_cache_name, then clears all cache metadata fields.
     Returns the updated metadata dict (caller must save it).
     """
-    old_cache_name = metadata.get("context_cache_name")
+    cache_names = []
+    seen = set()
 
-    # Try to delete the remote cache if it exists
-    if old_cache_name:
-        try:
-            client = _get_client()
-            client.caches.delete(name=old_cache_name)
-            logger.debug(f"Deleted old cache: {old_cache_name}")
-        except Exception as e:
-            # Cache may have already expired or been deleted — that's fine
-            logger.debug(f"Could not delete cache '{old_cache_name}': {e}")
+    slots = metadata.get("context_cache_slots")
+    if isinstance(slots, dict):
+        for slot in slots.values():
+            if isinstance(slot, dict):
+                name = slot.get("name")
+                if name and name not in seen:
+                    seen.add(name)
+                    cache_names.append(name)
 
-    metadata["context_cache_name"] = None
-    metadata["context_cache_expiry"] = None
-    metadata["context_cache_fingerprint"] = None
+    legacy_name = metadata.get("context_cache_name")
+    if legacy_name and legacy_name not in seen:
+        seen.add(legacy_name)
+        cache_names.append(legacy_name)
+
+    for cache_name in cache_names:
+        _delete_remote_cache(cache_name)
+
+    _sync_legacy_cache_keys(metadata, None, None, None)
+    metadata["context_cache_slots"] = {}
     return metadata
 
 
 def invalidate_project_cache(project_name: str) -> Optional[Dict]:
     """
-    Delete the remote cache, clear context_cache_* fields, and persist project.json
+    Delete all remote caches, clear context_cache_* fields, and persist project.json
     atomically under storage.get_project_lock(project_name).
     """
     from utils import storage
@@ -157,9 +293,11 @@ def persist_cache_metadata(project_name: str, cache_metadata: Dict) -> Optional[
         merged = dict(fresh)
         changed = False
         for key in _CACHE_METADATA_KEYS:
-            if key in cache_metadata and merged.get(key) != cache_metadata[key]:
-                merged[key] = cache_metadata[key]
-                changed = True
+            if key in cache_metadata:
+                incoming_val = copy.deepcopy(cache_metadata[key])
+                if merged.get(key) != incoming_val:
+                    merged[key] = incoming_val
+                    changed = True
         if changed:
             storage.save_project_metadata(project_name, merged)
         return merged
@@ -171,21 +309,25 @@ def get_or_create_cache(
     system_instruction: str,
     target_language: Optional[str] = None,
     structured: Optional[bool] = None,
+    max_slots: int = DEFAULT_MAX_CACHE_SLOTS,
 ) -> Tuple[Optional[str], Dict]:
     """
     Get an existing cache or create a new one for translation.
-    
-    Uses fingerprint comparison to detect stale caches. If the glossary
-    or context guide has changed since the cache was created, the old
-    cache is invalidated and a new one is created.
-    
+
+    Maintains a per-project multi-slot registry (`context_cache_slots`) keyed by
+    `(model_name, target_language, structured)` with LRU eviction and per-slot
+    negative-cache cooldowns on creation failure. Legacy single-slot keys
+    (`context_cache_name`, `context_cache_fingerprint`, `context_cache_expiry`)
+    are kept synchronized with the active slot for backward compatibility.
+
     Args:
         metadata: Project metadata dict (modified in-place with cache info)
         model_name: Gemini model name (caches are model-specific)
         system_instruction: Full system instruction for the translator agent
         target_language: Optional active target language (defaults to metadata["target_language"])
         structured: Optional structured output mode flag for fingerprinting
-        
+        max_slots: Maximum number of cache slots to retain per project (LRU eviction)
+
     Returns:
         Tuple of (cache_name or None, updated metadata)
     """
@@ -202,35 +344,93 @@ def get_or_create_cache(
         structured=structured,
     )
 
-    # Check if existing cache is still valid
-    stored_name = metadata.get("context_cache_name")
-    stored_fingerprint = metadata.get("context_cache_fingerprint")
-    stored_expiry = metadata.get("context_cache_expiry")
+    now = datetime.now(timezone.utc)
+    now_iso = now.isoformat()
+    slot_key = _make_slot_key(model_name, effective_target_language, structured)
+
+    slots = metadata.get("context_cache_slots")
+    if not isinstance(slots, dict):
+        slots = {}
+        metadata["context_cache_slots"] = slots
+
+    # Backward-compatible migration: adopt legacy single-slot metadata if fingerprint matches
+    if slot_key not in slots:
+        legacy_name = metadata.get("context_cache_name")
+        legacy_fp = metadata.get("context_cache_fingerprint")
+        legacy_expiry = metadata.get("context_cache_expiry")
+        if legacy_name and legacy_fp == current_fingerprint:
+            slots[slot_key] = {
+                "name": legacy_name,
+                "fingerprint": legacy_fp,
+                "expiry": legacy_expiry,
+                "last_used": now_iso,
+                "failed_fingerprint": None,
+                "retry_after": None,
+                "non_retryable": False,
+                "last_error": None,
+            }
+
+    slot = slots.get(slot_key)
+    if not isinstance(slot, dict):
+        slot = None
+
+    # 1. Check if existing cache in this slot is still valid
+    stored_name = slot.get("name") if slot else None
+    stored_fingerprint = slot.get("fingerprint") if slot else None
+    stored_expiry = slot.get("expiry") if slot else None
 
     if stored_name and stored_fingerprint == current_fingerprint:
-        # Check if cache hasn't expired
-        if stored_expiry:
+        expiry_dt = _parse_utc_datetime(stored_expiry)
+        if expiry_dt is not None:
+            if expiry_dt > now:
+                slot["last_used"] = now_iso
+                slots.pop(slot_key, None)
+                slots[slot_key] = slot
+                _sync_legacy_cache_keys(metadata, stored_name, stored_fingerprint, stored_expiry)
+                logger.debug(f"Reusing valid cache: {stored_name} (slot: {slot_key})")
+                return stored_name, metadata
+        else:
+            # No parseable expiry — verify the cache still exists remotely
             try:
-                expiry_dt = datetime.fromisoformat(stored_expiry)
-                if expiry_dt > datetime.now(timezone.utc):
-                    logger.debug(f"Reusing valid cache: {stored_name}")
-                    return stored_name, metadata
-            except (ValueError, TypeError):
-                pass
-        # If we can't parse the expiry, verify the cache still exists
-        try:
-            client = _get_client()
-            client.caches.get(name=stored_name)
-            logger.debug(f"Reusing valid cache (no expiry check): {stored_name}")
-            return stored_name, metadata
-        except Exception:
-            logger.debug(f"Stored cache '{stored_name}' no longer exists")
+                client = _get_client()
+                client.caches.get(name=stored_name)
+                slot["last_used"] = now_iso
+                slots.pop(slot_key, None)
+                slots[slot_key] = slot
+                _sync_legacy_cache_keys(metadata, stored_name, stored_fingerprint, stored_expiry)
+                logger.debug(f"Reusing valid cache (no expiry check): {stored_name} (slot: {slot_key})")
+                return stored_name, metadata
+            except Exception:
+                logger.debug(f"Stored cache '{stored_name}' no longer exists")
 
-    # Fingerprint mismatch or cache expired/missing — invalidate and recreate
+    # 2. Check negative-cache state BEFORE acquiring a rate-limiter slot
+    if slot and slot.get("failed_fingerprint") == current_fingerprint:
+        if slot.get("non_retryable"):
+            slot["last_used"] = now_iso
+            slots.pop(slot_key, None)
+            slots[slot_key] = slot
+            _sync_legacy_cache_keys(metadata, None, current_fingerprint, None)
+            logger.debug(f"Skipping cache creation for slot '{slot_key}': non-retryable failure cached")
+            return None, metadata
+        retry_after_dt = _parse_utc_datetime(slot.get("retry_after"))
+        if retry_after_dt is not None and retry_after_dt > now:
+            slot["last_used"] = now_iso
+            slots.pop(slot_key, None)
+            slots[slot_key] = slot
+            _sync_legacy_cache_keys(metadata, None, current_fingerprint, None)
+            logger.debug(
+                f"Skipping cache creation for slot '{slot_key}': cooldown active until {slot.get('retry_after')}"
+            )
+            return None, metadata
+
+    # 3. Fingerprint mismatch or cache expired/missing — delete ONLY this slot's remote cache
     if stored_name:
-        invalidate_cache(metadata)
+        _delete_remote_cache(stored_name)
+        if slot is not None:
+            slot["name"] = None
+            slot["expiry"] = None
 
-    # Create new cache with rate limiter pacing
+    # 4. Create new cache with rate limiter pacing
     try:
         from utils.rate_limiter import per_model_rate_limiter
 
@@ -252,17 +452,44 @@ def get_or_create_cache(
         if hasattr(cache, "expire_time") and cache.expire_time:
             cache_expiry = cache.expire_time.isoformat()
 
-        metadata["context_cache_name"] = cache.name
-        metadata["context_cache_fingerprint"] = current_fingerprint
-        metadata["context_cache_expiry"] = cache_expiry
-        logger.debug(f"Created new cache: {cache.name} (fingerprint: {current_fingerprint})")
+        slots.pop(slot_key, None)
+        slots[slot_key] = {
+            "name": cache.name,
+            "fingerprint": current_fingerprint,
+            "expiry": cache_expiry,
+            "last_used": datetime.now(timezone.utc).isoformat(),
+            "failed_fingerprint": None,
+            "retry_after": None,
+            "non_retryable": False,
+            "last_error": None,
+        }
+        _evict_lru_slots(slots, slot_key, max_slots)
+        _sync_legacy_cache_keys(metadata, cache.name, current_fingerprint, cache_expiry)
+        logger.debug(f"Created new cache: {cache.name} (slot: {slot_key}, fingerprint: {current_fingerprint})")
         return cache.name, metadata
 
     except Exception as e:
-        logger.debug(f"Failed to create cache (will proceed without): {e}")
-        metadata["context_cache_name"] = None
-        metadata["context_cache_fingerprint"] = current_fingerprint
-        metadata["context_cache_expiry"] = None
+        logger.debug(f"Failed to create cache for slot '{slot_key}' (will proceed without): {e}")
+        non_retryable = _is_non_retryable_cache_error(e)
+        cooldown_secs = (
+            NON_RETRYABLE_COOLDOWN_SECONDS if non_retryable else TRANSIENT_FAILURE_COOLDOWN_SECONDS
+        )
+        fail_now = datetime.now(timezone.utc)
+        retry_after_iso = (fail_now + timedelta(seconds=cooldown_secs)).isoformat()
+
+        slots.pop(slot_key, None)
+        slots[slot_key] = {
+            "name": None,
+            "fingerprint": current_fingerprint,
+            "expiry": None,
+            "last_used": fail_now.isoformat(),
+            "failed_fingerprint": current_fingerprint,
+            "retry_after": retry_after_iso,
+            "non_retryable": non_retryable,
+            "last_error": str(e)[:300],
+        }
+        _evict_lru_slots(slots, slot_key, max_slots)
+        _sync_legacy_cache_keys(metadata, None, current_fingerprint, None)
         return None, metadata
 
 

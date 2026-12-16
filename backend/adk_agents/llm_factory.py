@@ -227,6 +227,7 @@ async def generate(
     top_p: Optional[float] = None,
     response_schema: Optional[Type[BaseModel]] = None,
     cache_name: Optional[str] = None,
+    request_rules: Optional[str] = None,
     role: Optional[str] = None,
     thinking_budget: Optional[int] = None,
     on_blocked: Optional[Callable[[str], None]] = None,
@@ -248,7 +249,11 @@ async def generate(
 
     mime_type = "application/json" if response_schema and use_structured_output(model_name) else None
     budget = thinking_budget if thinking_budget is not None else resolve_thinking_budget(role)
-    extra = {"on_blocked": on_blocked} if on_blocked else {}
+    extra: Dict[str, Any] = {}
+    if on_blocked:
+        extra["on_blocked"] = on_blocked
+    if request_rules:
+        extra["request_rules"] = request_rules
 
     text = await generate_cached(
         model=model_name,
