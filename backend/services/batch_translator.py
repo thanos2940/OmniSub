@@ -26,11 +26,17 @@ from typing import Dict, List, Optional
 from utils.translation_queue import TranslationQueue
 from utils import storage
 from utils.language_codes import to_code
-from utils.srt_parser import build_scene_ast
+from utils.srt_parser import build_scene_ast, build_macro_chunks
 from utils.structured_output import parse_structured, parse_new_terms
 from utils.model_resolver import resolve_model
+from utils.translation_memory import TranslationMemory as _BaseTranslationMemory
 from adk_agents.llm_factory import get_recommended_chunk_size, resolve_thinking_budget
-from services.prompt_assembler import compile_bible, assemble_scene_request, TranslationRequest
+from services.prompt_assembler import (
+    compile_bible,
+    assemble_episode_request,
+    assemble_scene_request,
+    TranslationRequest,
+)
 from services.tm_policy import prefill_exact_matches, writeback_filtered_translations
 
 logger = logging.getLogger(__name__)
@@ -112,7 +118,8 @@ class BatchTranslator:
         # overwriting them, and reconstruct_ass emits their original markup regardless.
         for r in rows:
             if r.get("_ass", {}).get("translatable") is False:
-                r["translated"] = r.get("original", "")
+                if is_primary:
+                    r["translated"] = r.get("original", "")
                 r.setdefault("translations", {})[target_code] = r.get("original", "")
 
         # TranslationMemory exact-match pre-filling (shared lane policy).
@@ -134,64 +141,144 @@ class BatchTranslator:
                 "from Translation Memory."
             )
 
-        # Scene chunking with the model-aware budget (same as the live worker).
-        configured_max = config.get("max_lines_per_scene", 200)
-        max_lines = max(10, min(configured_max, get_recommended_chunk_size(model)))
-        scenes = build_scene_ast(rows, gap_threshold_ms=3000, max_lines_per_scene=max_lines)
-
         from utils.translation_memory import filter_glossary_for_chunk, build_priority_glossary_block
         tm_sim_threshold = float(config.get("tm_similarity_threshold", 0.80))
         tm_exact_threshold = float(config.get("tm_exact_match_threshold", 0.95))
 
-        reqs: List[TranslationRequest] = []
-        for scene in scenes:
-            lines = scene.get("lines", [])
-            start_idx = scene["start_index"]
-            source_texts: List[str] = []
-            indices: List[int] = []
-            for j, line in enumerate(lines):
-                global_idx = start_idx + j
-                row = rows[global_idx] if 0 <= global_idx < len(rows) else line
-                orig = row.get("original") or ""
-                if not orig.strip():
-                    continue
-                if row.get("_ass", {}).get("translatable") is False:
-                    continue
-                if _has_translation(row, target_code, is_primary):
-                    continue
-                source_texts.append(orig)
-                indices.append(global_idx)
-
-            if not source_texts:
+        untranslated_indices: List[int] = []
+        for idx, row in enumerate(rows):
+            orig = row.get("original") or ""
+            if not orig.strip():
                 continue
+            if row.get("_ass", {}).get("translatable") is False:
+                continue
+            if _has_translation(row, target_code, is_primary):
+                continue
+            untranslated_indices.append(idx)
 
-            few_shot_block = ""
-            if tm is not None:
-                try:
-                    few_shot_block = tm.build_few_shot_block(
-                        source_texts,
-                        target_language=target_name,
-                        max_examples=5,
-                        similarity_threshold=tm_sim_threshold,
-                        exact_threshold=tm_exact_threshold,
-                        reused_indices=set(),
-                    )
-                except Exception as e:
-                    logger.warning(f"Batch: TM few-shot lookup failed for {project}/{episode}: {e}")
+        # Episode-level TM semantic prefetch (one tm.search call per episode).
+        # Fall back to tm.build_few_shot_block only if a mock object lacks `search`.
+        episode_tm_search_results: Dict[int, List[Dict]] = {}
+        tm_has_search = tm is not None and callable(getattr(tm, "search", None))
+        if tm_has_search and untranslated_indices:
+            try:
+                untranslated_sources = [rows[i].get("original", "") for i in untranslated_indices]
+                raw_tm_hits = tm.search(
+                    untranslated_sources,
+                    top_k=2,
+                    similarity_threshold=tm_sim_threshold,
+                )
+                for local_i, matches in (raw_tm_hits or {}).items():
+                    if 0 <= local_i < len(untranslated_indices):
+                        episode_tm_search_results[untranslated_indices[local_i]] = matches
+            except Exception as e:
+                logger.warning(f"Batch: TM episode-level search failed for {project}/{episode}: {e}")
 
+        def _build_chunk_few_shot(chunk_indices: List[int], chunk_sources: List[str]) -> str:
+            if tm is None:
+                return ""
+            if tm_has_search:
+                chunk_hits = {
+                    g: episode_tm_search_results[g]
+                    for g in chunk_indices
+                    if g in episode_tm_search_results
+                }
+                if not chunk_hits:
+                    return ""
+                formatter = getattr(tm, "format_few_shot_block", _BaseTranslationMemory.format_few_shot_block)
+                return formatter(
+                    chunk_hits,
+                    target_language=target_name,
+                    max_examples=5,
+                    exact_threshold=tm_exact_threshold,
+                    reused_indices=set(),
+                )
+            try:
+                return tm.build_few_shot_block(
+                    chunk_sources,
+                    target_language=target_name,
+                    max_examples=5,
+                    similarity_threshold=tm_sim_threshold,
+                    exact_threshold=tm_exact_threshold,
+                    reused_indices=set(),
+                )
+            except Exception as e:
+                logger.warning(f"Batch: TM few-shot lookup failed for {project}/{episode}: {e}")
+                return ""
+
+        # Whole-episode single-call planning vs macro-chunk / scene planning (parity with live worker).
+        episode_mode = config.get("episode_request_mode", "auto")
+        raw_whole_cap = config.get("whole_episode_max_cues", 1200)
+        whole_cap = 1200 if raw_whole_cap is None else int(raw_whole_cap)
+        use_whole_episode = (
+            episode_mode != "scenes"
+            and len(untranslated_indices) > 0
+            and (episode_mode == "whole" or len(untranslated_indices) <= whole_cap)
+        )
+
+        reqs: List[TranslationRequest] = []
+        if use_whole_episode:
+            whole_lines = [rows[i] for i in untranslated_indices]
+            whole_sources = [rows[i].get("original", "") for i in untranslated_indices]
+            few_shot_block = _build_chunk_few_shot(untranslated_indices, whole_sources)
             priority_block = ""
             if not bible.glossary_in_system:
-                from utils.translation_memory import filter_glossary_for_chunk, build_priority_glossary_block
-                filtered = filter_glossary_for_chunk(bible.glossary, source_texts)
+                filtered = filter_glossary_for_chunk(bible.glossary, whole_sources)
                 if filtered.get("terms"):
                     priority_block = build_priority_glossary_block(filtered)
-            reqs.append(assemble_scene_request(
+            collect_terms = bool(config.get("new_terms_suggest_enabled", True))
+            reqs.append(assemble_episode_request(
                 bible,
-                source_texts,
-                indices,
-                few_shot_block=few_shot_block,
-                priority_block=priority_block,
+                whole_lines,
+                untranslated_indices,
+                priority_glossary=priority_block,
+                few_shot_context=few_shot_block,
+                collect_new_terms=collect_terms,
             ))
+        elif untranslated_indices:
+            configured_max = config.get("max_lines_per_scene", 450)
+            max_lines = max(10, min(configured_max, get_recommended_chunk_size(model)))
+            use_macro = config.get("macro_chunking", True)
+            if use_macro and max_lines >= 100:
+                scenes = build_macro_chunks(rows, max_lines_per_chunk=max_lines, gap_threshold_ms=3000)
+            else:
+                scenes = build_scene_ast(rows, gap_threshold_ms=3000, max_lines_per_scene=max_lines)
+
+            for scene in scenes:
+                lines = scene.get("lines", [])
+                start_idx = scene["start_index"]
+                source_texts: List[str] = []
+                indices: List[int] = []
+                for j, line in enumerate(lines):
+                    global_idx = start_idx + j
+                    row = rows[global_idx] if 0 <= global_idx < len(rows) else line
+                    orig = row.get("original") or ""
+                    if not orig.strip():
+                        continue
+                    if row.get("_ass", {}).get("translatable") is False:
+                        continue
+                    if _has_translation(row, target_code, is_primary):
+                        continue
+                    source_texts.append(orig)
+                    indices.append(global_idx)
+
+                if not source_texts:
+                    continue
+
+                few_shot_block = _build_chunk_few_shot(indices, source_texts)
+
+                priority_block = ""
+                if not bible.glossary_in_system:
+                    filtered = filter_glossary_for_chunk(bible.glossary, source_texts)
+                    if filtered.get("terms"):
+                        priority_block = build_priority_glossary_block(filtered)
+                reqs.append(assemble_scene_request(
+                    bible,
+                    source_texts,
+                    indices,
+                    few_shot_block=few_shot_block,
+                    priority_block=priority_block,
+                ))
 
         plan = _ItemPlan(
             item, rows, target_code, is_primary, len(reqs), bible.fingerprint,
@@ -232,6 +319,17 @@ class BatchTranslator:
                      project: Optional[str] = None) -> None:
         """Parse one scene response and write its lines into the episode rows."""
         parsed = parse_structured(text or "", expected_count=req.expected_count)
+        if getattr(req, "verify_echo", False) and parsed:
+            from utils.alignment_audit import filter_by_source_echo
+            source_texts = [
+                plan.rows[gi].get("original", "") if 0 <= gi < len(plan.rows) else ""
+                for gi in req.index_map
+            ]
+            parsed, dropped_echo = filter_by_source_echo(parsed, source_texts)
+            if dropped_echo:
+                logger.info(
+                    f"Batch: dropped {dropped_echo} shifted line(s) via source-echo check."
+                )
         for p in parsed:
             local_idx = p["index"] - 1
             if 0 <= local_idx < len(req.index_map):
@@ -241,7 +339,8 @@ class BatchTranslator:
                     # pre-seeded with their raw text and must not take a model translation.
                     if plan.rows[gi].get("_ass", {}).get("translatable") is False:
                         continue
-                    plan.rows[gi]["translated"] = p["text"]
+                    if plan.is_primary:
+                        plan.rows[gi]["translated"] = p["text"]
                     tr = plan.rows[gi].setdefault("translations", {})
                     tr[plan.target_code] = p["text"]
         # D7: harvest new-term suggestions if the model emitted any.
@@ -268,7 +367,7 @@ class BatchTranslator:
         for r in rows:
             if not (r.get("original") or "").strip():
                 continue
-            tgt = r.get("translations", {}).get(plan.target_code) or r.get("translated") or ""
+            tgt = (r.get("translations") or {}).get(plan.target_code) or (r.get("translated") if plan.is_primary else "") or ""
             if not str(tgt).strip():
                 gap += 1
                 r["needs_review"] = True
@@ -368,6 +467,30 @@ class BatchTranslator:
             from utils.telemetry import cost_today
             return cost_today() >= cap
         except Exception:
+            return False
+
+    @staticmethod
+    def _save_partial_translations(plan: "_ItemPlan") -> bool:
+        """Persist partially translated rows before re-pending so retries do not discard work.
+
+        Does NOT mark ``meta["translated"] = True``. Returns True if saved.
+        """
+        has_any = any(
+            r.get("_ass", {}).get("translatable") is not False
+            and (r.get("original") or "").strip()
+            and _has_translation(r, plan.target_code, plan.is_primary)
+            for r in plan.rows
+        )
+        if not has_any:
+            return False
+        item = plan.item
+        project, episode = item["project_name"], item["episode_name"]
+        try:
+            meta = storage.load_episode_metadata(project, episode) or {}
+            storage.save_episode(project, episode, plan.rows, meta)
+            return True
+        except Exception as e:
+            logger.warning(f"Batch: failed saving partial translations for {project}/{episode}: {e}")
             return False
 
     def _repend_items(self, item_ids: List[str]) -> None:
@@ -544,6 +667,7 @@ class BatchTranslator:
             stats = await asyncio.to_thread(self._finalize_item, plan)
             if not stats["ok"]:
                 logger.info(f"Batch: item {item_id} had {stats['gap_count']} gap line(s) (>20%); re-pending.")
+                await asyncio.to_thread(self._save_partial_translations, plan)
                 await asyncio.to_thread(self.queue.repend, item_id)
                 continue
             # Reuse the stats we just computed — avoids a second (non-idempotent)

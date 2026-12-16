@@ -10,7 +10,7 @@ from uuid import uuid4
 
 from utils import storage
 from utils.language_codes import to_code
-from utils.srt_parser import build_scene_ast, get_scene_context_hint
+from utils.srt_parser import build_scene_ast, build_macro_chunks, get_scene_context_hint
 from utils.llm_utils import strip_reasoning_blocks
 from utils.structured_output import parse_structured
 from utils.rate_limiter import translation_rate_limiter, active_model_var
@@ -30,6 +30,30 @@ from services.translation.atomic_runner import _translate_episode_atomic
 from services.translation.helpers import _pipeline_pause
 
 logger = logging.getLogger(__name__)
+
+
+def _merge_adjacent_scenes(scenes: List[Dict], max_lines: int) -> List[Dict]:
+    """Merge contiguous scenes into combined chunks up to max_lines."""
+    if not scenes:
+        return []
+    merged: List[Dict] = []
+    for sc in scenes:
+        lines = sc.get("lines", [])
+        if (
+            merged
+            and merged[-1]["end_index"] == sc["start_index"]
+            and len(merged[-1]["lines"]) + len(lines) <= max_lines
+        ):
+            merged[-1]["lines"] = list(merged[-1]["lines"]) + list(lines)
+            merged[-1]["end_index"] = sc["end_index"]
+        else:
+            merged.append({
+                "scene_id": len(merged) + 1,
+                "start_index": sc["start_index"],
+                "end_index": sc["end_index"],
+                "lines": list(lines),
+            })
+    return merged
 
 
 async def _process_batch_translation(
@@ -262,6 +286,10 @@ async def _process_targeted_retranslation(job_id: str, project_name: str, affect
         concurrent_limit = global_config.get("concurrent_scenes", 3)
         semaphore = asyncio.Semaphore(concurrent_limit)
 
+        from adk_agents.llm_factory import get_recommended_chunk_size
+        configured_max = global_config.get("max_lines_per_scene", 450)
+        max_lines = max(10, min(configured_max, get_recommended_chunk_size(model)))
+
         episodes_to_retranslate = []
         for ep_name in episode_names:
             ep_data = storage.load_episode(project_name, ep_name)
@@ -273,7 +301,6 @@ async def _process_targeted_retranslation(job_id: str, project_name: str, affect
                 continue
             
             has_affected_scene = False
-            max_lines = global_config.get("max_lines_per_scene", 200)
             scenes = build_scene_ast(parsed_srt, gap_threshold_ms=3000, max_lines_per_scene=max_lines)
             
             for scene in scenes:
@@ -306,9 +333,14 @@ async def _process_targeted_retranslation(job_id: str, project_name: str, affect
                 update_job(job_id, status="cancelled", message="Cancelled by user")
                 return
 
+            try:
+                from utils.telemetry import usage_ctx
+                usage_ctx.set({"project": project_name, "episode": ep_name, "lane": "targeted"})
+            except Exception:
+                pass
+
             ep_data = storage.load_episode(project_name, ep_name)
             parsed_srt = ep_data.get("data", [])
-            max_lines = global_config.get("max_lines_per_scene", 200)
             scenes = build_scene_ast(parsed_srt, gap_threshold_ms=3000, max_lines_per_scene=max_lines)
 
             affected_scenes = []
@@ -318,6 +350,8 @@ async def _process_targeted_retranslation(job_id: str, project_name: str, affect
                 scene_text = " ".join(line.get("original", "") for line in scene.get("lines", []))
                 if pattern.search(scene_text):
                     affected_scenes.append(scene)
+
+            affected_scenes = _merge_adjacent_scenes(affected_scenes, max_lines)
 
             update_job(job_id, log=f"Episode {ep_name}: Retranslating {len(affected_scenes)} affected scene(s)...")
 
@@ -434,6 +468,11 @@ async def _process_retranslation_for_comparison(
     update_job(job_id, status="running", progress=0.0, message="Starting comparison translation...", log="Comparison translation started")
     active_model_var.set(model_name)
     try:
+        from utils.telemetry import usage_ctx
+        usage_ctx.set({"project": project_name, "episode": episode_name, "lane": "comparison"})
+    except Exception:
+        pass
+    try:
         project_meta = storage.load_project_metadata(project_name)
         if not project_meta:
             update_job(job_id, status="failed", message="Project not found")
@@ -466,9 +505,13 @@ async def _process_retranslation_for_comparison(
         )
 
         from adk_agents.llm_factory import get_recommended_chunk_size
-        configured_max = global_config.get("max_lines_per_scene", 200)
+        configured_max = global_config.get("max_lines_per_scene", 450)
         max_lines = max(10, min(configured_max, get_recommended_chunk_size(model_name)))
-        scenes = build_scene_ast(parsed_srt, gap_threshold_ms=3000, max_lines_per_scene=max_lines)
+        use_macro = global_config.get("macro_chunking", True)
+        if use_macro and max_lines >= 100:
+            scenes = build_macro_chunks(parsed_srt, max_lines_per_chunk=max_lines, gap_threshold_ms=3000)
+        else:
+            scenes = build_scene_ast(parsed_srt, gap_threshold_ms=3000, max_lines_per_scene=max_lines)
         total_scenes = len(scenes)
 
         _eph_svc = get_ephemeral_session_service()

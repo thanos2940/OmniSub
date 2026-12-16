@@ -10,7 +10,7 @@ from uuid import uuid4
 
 from utils import storage
 from utils.language_codes import to_code
-from utils.srt_parser import build_scene_ast, get_scene_context_hint
+from utils.srt_parser import build_scene_ast, build_macro_chunks, get_scene_context_hint
 from utils.llm_utils import strip_reasoning_blocks
 from utils.structured_output import parse_structured
 from utils.rate_limiter import translation_rate_limiter, active_model_var
@@ -38,6 +38,11 @@ async def _process_retranslation_for_comparison(
     """Retranslates an episode in-place with 1-click revert capability, and exports."""
     update_job(job_id, status="running", progress=0.0, message="Starting retranslation...", log="Retranslation started")
     active_model_var.set(model_name)
+    try:
+        from utils.telemetry import usage_ctx
+        usage_ctx.set({"project": project_name, "episode": episode_name, "lane": "comparison"})
+    except Exception:
+        pass
     try:
         project_meta = storage.load_project_metadata(project_name)
         if not project_meta:
@@ -71,9 +76,13 @@ async def _process_retranslation_for_comparison(
         )
 
         from adk_agents.llm_factory import get_recommended_chunk_size
-        configured_max = global_config.get("max_lines_per_scene", 200)
+        configured_max = global_config.get("max_lines_per_scene", 450)
         max_lines = max(10, min(configured_max, get_recommended_chunk_size(model_name)))
-        scenes = build_scene_ast(parsed_srt, gap_threshold_ms=3000, max_lines_per_scene=max_lines)
+        use_macro = global_config.get("macro_chunking", True)
+        if use_macro and max_lines >= 100:
+            scenes = build_macro_chunks(parsed_srt, max_lines_per_chunk=max_lines, gap_threshold_ms=3000)
+        else:
+            scenes = build_scene_ast(parsed_srt, gap_threshold_ms=3000, max_lines_per_scene=max_lines)
 
         _eph_svc = get_ephemeral_session_service()
         profile_mgr = CharacterProfileManager(project_name)

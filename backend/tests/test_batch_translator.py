@@ -292,6 +292,7 @@ def test_plan_item_injects_few_shot_block_into_scene_request(monkeypatch):
         "tm_enabled": True,
         "tm_similarity_threshold": 0.82,
         "tm_exact_match_threshold": 0.96,
+        "episode_request_mode": "scenes",
     }
     plan, reqs = bt._plan_item(item, config)
 
@@ -548,7 +549,7 @@ def test_plan_item_glossary_boundaries_and_150_term_reduction(monkeypatch):
         monkeypatch.setattr(storage, "load_resolved_project_metadata", lambda p: proj_meta)
         bt = BatchTranslator()
         item = {"id": "item1", "project_name": "BigShow", "episode_name": "S01E01", "lang": "el"}
-        return glossary, bt._plan_item(item, {"max_lines_per_scene": 10})
+        return glossary, bt._plan_item(item, {"max_lines_per_scene": 10, "episode_request_mode": "scenes"})
 
     # 60 terms: full table embedded in system_instruction, no duplicate priority block
     _, (plan60, reqs60) = _run_plan(60)
@@ -580,4 +581,258 @@ def test_plan_item_glossary_boundaries_and_150_term_reduction(monkeypatch):
             )
             reduction = 1.0 - (capped_glossary_chars / uncapped_glossary_chars)
             assert reduction > 0.85
+
+
+def _episode_rows_with_pauses(n_cues: int = 500, pause_every: int = 22, pause_ms: int = 4000):
+    """Build n_cues SRT rows with a 4-second pause every pause_every lines."""
+    rows = []
+    t_ms = 0
+    for i in range(n_cues):
+        if i > 0 and i % pause_every == 0:
+            t_ms += pause_ms
+        start_ms = t_ms
+        end_ms = t_ms + 1500
+        t_ms = end_ms + 200
+        sh, rem = divmod(start_ms // 1000, 3600)
+        sm, ss = divmod(rem, 60)
+        eh, erem = divmod(end_ms // 1000, 3600)
+        em, es = divmod(erem, 60)
+        rows.append({
+            "index": i + 1,
+            "timecode": f"{sh:02d}:{sm:02d}:{ss:02d},{start_ms % 1000:03d} --> {eh:02d}:{em:02d}:{es:02d},{end_ms % 1000:03d}",
+            "original": f"Dialogue line {i + 1}.",
+            "translated": "",
+            "translations": {},
+        })
+    return rows
+
+
+def test_plan_item_500_cues_whole_episode_and_macro_chunks(monkeypatch):
+    """500-cue episode with 4s pauses every 22 lines yields 1 req in auto mode and <=2 in scenes+macro mode."""
+    rows_auto = _episode_rows_with_pauses(500, pause_every=22, pause_ms=4000)
+    _setup_plan_item_mocks(monkeypatch, rows_auto)
+    bt = BatchTranslator()
+    item = {"id": "ep500", "project_name": "ShowA", "episode_name": "S01E01"}
+
+    # Default auto mode: 500 <= 1200 -> 1 whole-episode request
+    plan_auto, reqs_auto = bt._plan_item(item, {"tm_enabled": False})
+    assert len(reqs_auto) == 1
+    assert plan_auto.n_scenes == 1
+    assert len(reqs_auto[0].index_map) == 500
+    assert reqs_auto[0].expected_count == 500
+
+    # Scenes mode with macro_chunking enabled: <= 2 macro-chunk requests
+    rows_macro = _episode_rows_with_pauses(500, pause_every=22, pause_ms=4000)
+    _setup_plan_item_mocks(monkeypatch, rows_macro)
+    plan_macro, reqs_macro = bt._plan_item(
+        item,
+        {"tm_enabled": False, "episode_request_mode": "scenes", "macro_chunking": True},
+    )
+    assert 1 <= len(reqs_macro) <= 2
+    assert plan_macro.n_scenes == len(reqs_macro)
+    covered = [idx for req in reqs_macro for idx in req.index_map]
+    assert covered == list(range(500))
+
+
+def test_plan_item_calls_tm_search_once_across_multi_chunk_episode(monkeypatch):
+    """BatchTranslator._plan_item calls tm.search once per episode and injects formatted few-shot examples per chunk."""
+    import utils.translation_memory as tm_mod
+
+    rows = _episode_rows_with_pauses(500, pause_every=22, pause_ms=4000)
+    _setup_plan_item_mocks(monkeypatch, rows)
+
+    search_calls = []
+
+    class FakeSearchTM:
+        def __init__(self, project, lang_code=None):
+            pass
+
+        def get_exact_matches(self, source_lines, **kwargs):
+            return {}
+
+        def search(self, source_lines, top_k=2, similarity_threshold=0.80):
+            search_calls.append((len(source_lines), top_k, similarity_threshold))
+            # Provide matches for lines in both halves of the 500-cue episode
+            return {
+                5: [{
+                    "source": "Early cue match",
+                    "target": "Πρώιμη αντιστοιχία",
+                    "score": 0.88,
+                    "episode": "E00",
+                    "is_user_edited": True,
+                }],
+                450: [{
+                    "source": "Late cue match",
+                    "target": "Όψιμη αντιστοιχία",
+                    "score": 0.87,
+                    "episode": "E00",
+                    "is_user_edited": False,
+                }],
+            }
+
+        def build_few_shot_block(self, *a, **kw):
+            raise AssertionError("build_few_shot_block must not be called when search is available")
+
+    monkeypatch.setattr(tm_mod, "TranslationMemory", FakeSearchTM)
+
+    bt = BatchTranslator()
+    item = {"id": "tm-ep", "project_name": "ShowA", "episode_name": "S01E02"}
+    plan, reqs = bt._plan_item(
+        item,
+        {
+            "tm_enabled": True,
+            "episode_request_mode": "scenes",
+            "macro_chunking": True,
+            "tm_similarity_threshold": 0.81,
+        },
+    )
+
+    assert len(reqs) == 2
+    assert len(search_calls) == 1
+    assert search_calls[0] == (500, 2, 0.81)
+    assert "Πρώιμη αντιστοιχία" in reqs[0].prompt
+    assert "Όψιμη αντιστοιχία" not in reqs[0].prompt
+    assert "Όψιμη αντιστοιχία" in reqs[1].prompt
+    assert "Πρώιμη αντιστοιχία" not in reqs[1].prompt
+
+
+def test_apply_scene_verify_echo_filters_shifted_lines_and_respects_is_primary():
+    """_apply_scene filters shifted lines when req.verify_echo=True and isolates secondary language."""
+    rows = [
+        {"original": "Good morning everyone here", "translated": "Existing EL 1", "translations": {"el": "Existing EL 1"}},
+        {"original": "Please open the red door", "translated": "Existing EL 2", "translations": {"el": "Existing EL 2"}},
+    ]
+    plan = _ItemPlan(
+        item={"id": "sec", "project_name": "TP", "episode_name": "E01"},
+        rows=rows,
+        target_code="fr",
+        is_primary=False,
+        n_scenes=1,
+    )
+    req = TranslationRequest(
+        system_instruction="SYS",
+        prompt="P",
+        response_schema=None,
+        expected_count=2,
+        structured=True,
+        index_map=[0, 1],
+        verify_echo=True,
+    )
+    # Line 1 matches its own source echo; line 2 echoes line 1 (shifted!) -> must be dropped
+    payload = (
+        '{"lines": ['
+        '{"i": 1, "s": "Good morning everyone", "t": "Bonjour tout le monde"},'
+        '{"i": 2, "s": "Good morning everyone", "t": "Shifted wrong text"}'
+        ']}'
+    )
+    BatchTranslator._apply_scene(plan, req, payload)
+    assert rows[0]["translations"]["fr"] == "Bonjour tout le monde"
+    assert rows[0]["translated"] == "Existing EL 1"  # primary untouched
+    assert "fr" not in rows[1]["translations"]  # dropped by source-echo check
+    assert rows[1]["translated"] == "Existing EL 2"  # primary untouched
+
+
+def test_run_once_saves_partial_translations_before_repend_when_gaps_exceed_20_pct(monkeypatch):
+    """When gaps exceed 20%, run_once persists partial translations without setting meta['translated']=True before repend."""
+    import asyncio
+    import sys
+    import types
+    from services import batch_translator as bt_mod
+
+    call_order = []
+
+    class FakeQueue:
+        def __init__(self):
+            self.repended = []
+            self.updated = []
+
+        def claim_backlog_window(self, n):
+            return [{"id": "partial-1", "project_name": "ShowA", "episode_name": "S01E05"}]
+
+        def repend(self, item_id):
+            call_order.append(("repend", item_id))
+            self.repended.append(item_id)
+
+        def update_status(self, item_id, **kwargs):
+            self.updated.append((item_id, kwargs))
+
+    bt = BatchTranslator()
+    bt.queue = FakeQueue()
+
+    rows = _rows(10)
+    plan = _ItemPlan(
+        item={"id": "partial-1", "project_name": "ShowA", "episode_name": "S01E05"},
+        rows=rows,
+        target_code="el",
+        is_primary=True,
+        n_scenes=1,
+        model="gemini-flash-lite-latest",
+    )
+    req = _req(start=0, count=10, structured=False)
+
+    saved_calls = []
+
+    def fake_load_meta(project, episode):
+        return {"line_count": 10}
+
+    def fake_save_episode(project, episode, saved_rows, meta):
+        call_order.append(("save_episode", project, episode))
+        saved_calls.append((project, episode, [dict(r) for r in saved_rows], dict(meta)))
+
+    monkeypatch.setattr(bt_mod.storage, "load_episode_metadata", fake_load_meta)
+    monkeypatch.setattr(bt_mod.storage, "save_episode", fake_save_episode)
+    monkeypatch.setattr(bt, "_over_budget", lambda cfg: False)
+    monkeypatch.setattr(bt, "_plan_item", lambda it, cfg: (plan, [req]))
+    monkeypatch.setattr("services.engine_policy.takes_queue", lambda engine, cfg: True)
+
+    async def fast_sleep(_):
+        return None
+
+    monkeypatch.setattr(asyncio, "sleep", fast_sleep)
+
+    # Return only 5/10 lines (50% gap > 20%)
+    partial_resp_text = "\n".join(f"{i}| Μετάφραση {i}" for i in range(1, 6))
+    fake_job = types.SimpleNamespace(
+        name="batches/job1",
+        state="JOB_STATE_SUCCEEDED",
+        dest=types.SimpleNamespace(
+            inlined_responses=[
+                types.SimpleNamespace(response=types.SimpleNamespace(text=partial_resp_text))
+            ]
+        ),
+    )
+
+    class FakeBatches:
+        def create(self, **kwargs):
+            return types.SimpleNamespace(name="batches/job1")
+
+        def get(self, name):
+            return fake_job
+
+    class FakeClient:
+        def __init__(self):
+            self.batches = FakeBatches()
+
+    from google.genai import types as real_genai_types
+    fake_genai = types.SimpleNamespace(Client=FakeClient, types=real_genai_types)
+    fake_google = sys.modules.get("google") or types.ModuleType("google")
+    monkeypatch.setattr(fake_google, "genai", fake_genai, raising=False)
+    monkeypatch.setitem(sys.modules, "google.genai", fake_genai)
+
+    applied = asyncio.run(bt.run_once({"batch_api_enabled": True, "queue_worker_paused": False}))
+
+    assert applied == 0
+    assert bt.queue.repended == ["partial-1"]
+    assert bt.queue.updated == []
+    assert len(saved_calls) == 1
+    assert call_order == [
+        ("save_episode", "ShowA", "S01E05"),
+        ("repend", "partial-1"),
+    ]
+    _, _, saved_rows, saved_meta = saved_calls[0]
+    assert saved_meta.get("translated") is not True
+    assert saved_rows[0]["translated"] == "Μετάφραση 1"
+    assert saved_rows[4]["translated"] == "Μετάφραση 5"
+    assert saved_rows[5]["translated"] == ""
+
 

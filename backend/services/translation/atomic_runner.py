@@ -17,7 +17,7 @@ from uuid import uuid4
 
 from utils import storage
 from utils.language_codes import to_code
-from utils.srt_parser import build_scene_ast, get_scene_context_hint, get_scene_lookahead_hint
+from utils.srt_parser import build_scene_ast, build_macro_chunks, get_scene_context_hint, get_scene_lookahead_hint
 from utils.llm_utils import strip_reasoning_blocks
 from utils.structured_output import parse_structured
 from utils.text_normalize import sanitize_translation_text
@@ -42,93 +42,6 @@ from services.translation.line_recovery import (
 )
 
 logger = logging.getLogger(__name__)
-
-
-def build_macro_chunks(
-    parsed_data: List[Dict],
-    max_lines_per_chunk: int = 450,
-    gap_threshold_ms: int = 3000,
-) -> List[Dict]:
-    """Group subtitle cues into macro-chunks optimized for API call efficiency and context.
-
-    Sizing:
-    - Standard TV episodes (300-800 cues) -> <= 2 macro-chunks (<= 2 API calls)
-    - Full-length movies (800-1800 cues) -> <= 5 macro-chunks (~350-450 cues per chunk)
-    - Small episodes (<= 450 cues) -> 1 macro-chunk (1 API call)
-
-    Splits are chosen at the largest natural scene/time gaps near the target boundaries.
-    """
-    total = len(parsed_data)
-    if total == 0:
-        return []
-
-    if total <= max_lines_per_chunk:
-        chunk_count = 1
-    elif total <= 850:
-        chunk_count = 2
-    elif total <= 1300:
-        chunk_count = 3
-    elif total <= 1750:
-        chunk_count = 4
-    elif total <= 2200:
-        chunk_count = 5
-    else:
-        import math
-        chunk_count = max(5, math.ceil(total / max_lines_per_chunk))
-
-    if chunk_count <= 1:
-        return [{
-            "scene_id": 1,
-            "start_index": 0,
-            "end_index": total,
-            "lines": parsed_data,
-        }]
-
-    from utils.srt_parser import timecode_to_ms
-    cues_meta = []
-    for entry in parsed_data:
-        tc = entry.get("timecode", "")
-        tc_parts = tc.split("-->")
-        start_ms = end_ms = 0
-        if len(tc_parts) == 2:
-            start_ms = timecode_to_ms(tc_parts[0].strip())
-            end_ms = timecode_to_ms(tc_parts[1].strip())
-        cues_meta.append((start_ms, end_ms))
-
-    split_indices = [0]
-    for k in range(1, chunk_count):
-        target_idx = round(k * total / chunk_count)
-        window_radius = min(75, max(10, total // (2 * chunk_count)))
-        w_start = max(split_indices[-1] + 10, target_idx - window_radius)
-        w_end = min(total - (chunk_count - k) * 10, target_idx + window_radius)
-
-        best_split = target_idx
-        best_gap = -1
-
-        for j in range(w_start, w_end):
-            prev_end = cues_meta[j - 1][1]
-            curr_start = cues_meta[j][0]
-            gap = curr_start - prev_end
-            if gap > best_gap:
-                best_gap = gap
-                best_split = j
-
-        split_indices.append(best_split)
-
-    split_indices.append(total)
-
-    chunks = []
-    for scene_id in range(1, len(split_indices)):
-        s_idx = split_indices[scene_id - 1]
-        e_idx = split_indices[scene_id]
-        chunks.append({
-            "scene_id": scene_id,
-            "start_index": s_idx,
-            "end_index": e_idx,
-            "lines": parsed_data[s_idx:e_idx],
-        })
-
-    return chunks
 
 
 def infer_speaker(text: str, chars: List[str] = None) -> str:
@@ -562,7 +475,7 @@ async def _translate_episode_atomic(
 
     # Whole-episode single-call mode
     episode_mode = global_config.get("episode_request_mode", "auto")
-    whole_cap = global_config.get("whole_episode_max_cues", 450)
+    whole_cap = global_config.get("whole_episode_max_cues", 1200)
     _untranslated = [i for i in range(len(parsed_srt))
                      if i not in translated_map and parsed_srt[i].get("original", "").strip()]
     use_whole_episode = (
