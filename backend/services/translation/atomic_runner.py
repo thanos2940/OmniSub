@@ -628,14 +628,17 @@ async def _translate_episode_atomic(
                 parsed_whole = parse_structured(clean_resp, expected_count=len(remaining))
                 if _attempt == 0 and not req.verify_echo:
                     _parsed_indices = [item["index"] for item in parsed_whole]
+                    _unique_indices = set(_parsed_indices)
                     _expected_indices = set(range(1, len(remaining) + 1))
-                    _line_mismatch = (
-                        len(_parsed_indices) != len(remaining)
-                        or len(set(_parsed_indices)) != len(_parsed_indices)
-                        or set(_parsed_indices) != _expected_indices
-                    )
+                    _in_range_unique = _unique_indices & _expected_indices
+                    _has_duplicates = len(_unique_indices) != len(_parsed_indices)
+                    _has_out_of_range = not _unique_indices.issubset(_expected_indices)
+                    _coverage = (len(_in_range_unique) / len(remaining)) if remaining else 0.0
+                    _low_coverage = _coverage < 0.90
+                    _structural_anomaly = _has_duplicates or _has_out_of_range or _low_coverage
+                    _omitted_count = len(_expected_indices - _in_range_unique)
                     _drift_findings = []
-                    if not _line_mismatch and parsed_whole:
+                    if not _structural_anomaly and parsed_whole:
                         try:
                             from utils.alignment_audit import audit_alignment, _verbatim_terms
                             _cand_by_idx = {item["index"] - 1: item["text"] for item in parsed_whole}
@@ -649,11 +652,39 @@ async def _translate_episode_atomic(
                             _drift_findings = audit_alignment(_cand_srt, target_lang_code, _verbatim_terms(glossary))
                         except Exception:
                             _drift_findings = []
-                    if _line_mismatch or _drift_findings:
+                    if _structural_anomaly or _drift_findings:
                         _force_echo_retry = True
-                        _reason = "line-count mismatch" if _line_mismatch else "alignment drift"
-                        update_job(job_id, log=f"{episode_name}: detected {_reason} on lean pass; retrying with source_echo verification.")
+                        _reasons = []
+                        if _has_duplicates:
+                            _reasons.append("duplicate indices")
+                        if _has_out_of_range:
+                            _reasons.append("out-of-range indices")
+                        if _low_coverage:
+                            _reasons.append(f"low coverage ({len(_in_range_unique)}/{len(remaining)})")
+                        if _drift_findings:
+                            _reasons.append("alignment drift")
+                        _reason = ", ".join(_reasons)
+                        update_job(
+                            job_id,
+                            log=(
+                                f"{episode_name}: detected {_reason} ({_omitted_count} omitted cue(s)) on lean pass; "
+                                "choosing full force_echo retry (retrying with source_echo verification)."
+                            ),
+                        )
                         continue
+                    if _omitted_count > 0:
+                        _repair_path = (
+                            "targeted repair"
+                            if global_config.get("repair_pass_enabled", True)
+                            else "scene fallback (repair pass disabled)"
+                        )
+                        update_job(
+                            job_id,
+                            log=(
+                                f"{episode_name}: lean pass retained {len(_in_range_unique)}/{len(remaining)} aligned cue(s) "
+                                f"with {_omitted_count} omitted cue(s); choosing {_repair_path}."
+                            ),
+                        )
 
                 from utils.alignment_audit import filter_by_source_echo
                 parsed_whole, _dropped_echo = filter_by_source_echo(
@@ -691,6 +722,7 @@ async def _translate_episode_atomic(
                                     primary_code=primary_code,
                                     model_name=_repair_model,
                                     rate_limiter=failover_state["rate_limiter"],
+                                    glossary=glossary,
                                 )
                                 for g in still_missing:
                                     repaired_val = (parsed_srt[g].get("translations") or {}).get(target_lang_code) or (
