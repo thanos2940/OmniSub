@@ -377,3 +377,222 @@ def test_load_state_aligns_last_refill_with_active_backoff(monkeypatch, tmp_path
     assert limiter._last_refill == pytest.approx(backoff_until)
 
 
+@pytest.mark.asyncio
+async def test_acquire_rechecks_backoff_after_token_sleep_and_repaces(monkeypatch):
+    """Queued async sleepers waking into an active backoff must wait out backoff and re-pace."""
+    import utils.rate_limiter as rl_mod
+
+    now = [1000.0]
+    monkeypatch.setattr(rl_mod.time, "time", lambda: now[0])
+
+    sleeps = []
+    triggered = False
+
+    async def fake_sleep(duration):
+        nonlocal triggered
+        sleeps.append(duration)
+        if not triggered:
+            # Mid-sleep 429 backoff fires 1.0s into the 4.0s token wait
+            triggered = True
+            now[0] += 1.0
+            limiter.report_rate_limit(retry_after=10.0)  # backoff_until = 1011.0
+            # Caller finishes original 4.0s sleep -> wakes at 1004.0 (7.0s left in backoff)
+            now[0] += duration - 1.0
+        else:
+            now[0] += duration
+
+    monkeypatch.setattr(rl_mod.asyncio, "sleep", fake_sleep)
+
+    limiter = RateLimiter(requests_per_minute=15, daily_limit=1500)
+    limiter._tokens = 0.0
+    limiter._last_refill = now[0]
+
+    await limiter.acquire()
+
+    # 1) 4.0s initial token wait -> wakes at 1004.0, sees backoff_until=1011.0
+    # 2) 7.0s backoff wait -> wakes at 1011.0, reservation cleared
+    # 3) 4.0s fresh token-refill pace after backoff -> commits at 1015.0
+    assert sleeps == [pytest.approx(4.0), pytest.approx(7.0), pytest.approx(4.0)]
+    assert now[0] == pytest.approx(1015.0)
+    assert limiter._daily_count == 1
+    assert limiter._tokens == pytest.approx(0.0)
+    assert limiter._last_refill == pytest.approx(1015.0)
+
+
+@pytest.mark.asyncio
+async def test_acquire_concurrent_sleepers_respect_mid_sleep_backoff():
+    """Multiple concurrent async sleepers must not fire into an active backoff window."""
+    limiter = RateLimiter(requests_per_minute=600, daily_limit=1500)  # 0.1s per token
+    limiter._tokens = 0.0
+    limiter._last_refill = time.time()
+
+    completion_times = []
+
+    async def worker():
+        await limiter.acquire()
+        completion_times.append(time.time())
+
+    tasks = [asyncio.create_task(worker()) for _ in range(4)]
+    # Let all 4 tasks enter token-refill sleep
+    await asyncio.sleep(0.02)
+
+    backoff_duration = 0.25
+    limiter.report_rate_limit(retry_after=backoff_duration)
+    backoff_until = limiter._backoff_until
+
+    await asyncio.gather(*tasks)
+
+    assert len(completion_times) == 4
+    assert all(t >= backoff_until - 0.005 for t in completion_times)
+    assert limiter._daily_count == 4
+
+
+def test_acquire_sync_rechecks_backoff_after_token_sleep_and_repaces(monkeypatch):
+    """Sync caller waking into an active backoff must wait out backoff and re-pace."""
+    import utils.rate_limiter as rl_mod
+
+    now = [2000.0]
+    monkeypatch.setattr(rl_mod.time, "time", lambda: now[0])
+
+    sleeps = []
+    triggered = False
+
+    def fake_sleep(duration):
+        nonlocal triggered
+        sleeps.append(duration)
+        if not triggered:
+            triggered = True
+            now[0] += 1.0
+            limiter.report_rate_limit(retry_after=10.0)  # backoff_until = 2011.0
+            now[0] += duration - 1.0
+        else:
+            now[0] += duration
+
+    monkeypatch.setattr(rl_mod.time, "sleep", fake_sleep)
+
+    limiter = RateLimiter(requests_per_minute=15, daily_limit=1500)
+    limiter._tokens = 0.0
+    limiter._last_refill = now[0]
+
+    limiter.acquire_sync()
+
+    assert sleeps == [pytest.approx(4.0), pytest.approx(7.0), pytest.approx(4.0)]
+    assert now[0] == pytest.approx(2015.0)
+    assert limiter._daily_count == 1
+    assert limiter._tokens == pytest.approx(0.0)
+    assert limiter._last_refill == pytest.approx(2015.0)
+
+
+@pytest.mark.asyncio
+async def test_acquire_rechecks_daily_exhaustion_after_token_sleep(monkeypatch):
+    """Async sleepers waking after trigger_daily_limit must raise DailyLimitExhausted without inflating counts."""
+    success_calls = []
+    monkeypatch.setattr(concurrency_manager, "on_success", lambda model: success_calls.append(model))
+
+    limiter = RateLimiter(requests_per_minute=600, daily_limit=1500, model_name="test-daily-async")
+    limiter._tokens = 0.0
+    limiter._last_refill = time.time()
+
+    async def worker():
+        await limiter.acquire()
+
+    tasks = [asyncio.create_task(worker()) for _ in range(3)]
+    await asyncio.sleep(0.02)
+
+    limiter.trigger_daily_limit()
+
+    results = await asyncio.gather(*tasks, return_exceptions=True)
+    assert len(results) == 3
+    assert all(isinstance(r, DailyLimitExhausted) for r in results)
+    assert limiter._daily_count == 0
+    assert success_calls == []
+
+
+def test_acquire_sync_rechecks_daily_exhaustion_after_token_sleep(monkeypatch):
+    """Sync caller waking after trigger_daily_limit must raise DailyLimitExhausted without inflating counts."""
+    import utils.rate_limiter as rl_mod
+
+    now = [3000.0]
+    monkeypatch.setattr(rl_mod.time, "time", lambda: now[0])
+
+    success_calls = []
+    monkeypatch.setattr(concurrency_manager, "on_success", lambda model: success_calls.append(model))
+
+    sleeps = []
+
+    def fake_sleep(duration):
+        sleeps.append(duration)
+        limiter.trigger_daily_limit()
+        now[0] += duration
+
+    monkeypatch.setattr(rl_mod.time, "sleep", fake_sleep)
+
+    limiter = RateLimiter(requests_per_minute=15, daily_limit=1500, model_name="test-daily-sync")
+    limiter._tokens = 0.0
+    limiter._last_refill = now[0]
+
+    with pytest.raises(DailyLimitExhausted):
+        limiter.acquire_sync()
+
+    assert sleeps == [pytest.approx(4.0)]
+    assert limiter._daily_count == 0
+    assert success_calls == []
+
+
+@pytest.mark.asyncio
+async def test_token_sleep_single_charge_and_cancellation_accounting(monkeypatch):
+    """Normal token-refill sleep charges exactly one token and one daily count; cancellation charges zero."""
+    import utils.rate_limiter as rl_mod
+
+    now = [4000.0]
+    monkeypatch.setattr(rl_mod.time, "time", lambda: now[0])
+
+    async_sleeps = []
+    sync_sleeps = []
+
+    async def fake_async_sleep(duration):
+        async_sleeps.append(duration)
+        now[0] += duration
+
+    def fake_sync_sleep(duration):
+        sync_sleeps.append(duration)
+        now[0] += duration
+
+    monkeypatch.setattr(rl_mod.asyncio, "sleep", fake_async_sleep)
+    monkeypatch.setattr(rl_mod.time, "sleep", fake_sync_sleep)
+
+    # 1. Async single-charge check
+    limiter = RateLimiter(requests_per_minute=15, daily_limit=1500)
+    limiter._tokens = 0.0
+    limiter._last_refill = now[0]
+
+    await limiter.acquire()
+    assert async_sleeps == [pytest.approx(4.0)]
+    assert limiter._daily_count == 1
+    assert limiter._tokens == pytest.approx(0.0)
+    assert limiter._last_refill == pytest.approx(4004.0)
+
+    # 2. Sync single-charge check
+    limiter.acquire_sync()
+    assert sync_sleeps == [pytest.approx(4.0)]
+    assert limiter._daily_count == 2
+    assert limiter._tokens == pytest.approx(0.0)
+    assert limiter._last_refill == pytest.approx(4008.0)
+
+    # 3. Cancelled async sleeper must not increment _daily_count or call on_success
+    success_calls = []
+    monkeypatch.setattr(concurrency_manager, "on_success", lambda model: success_calls.append(model))
+
+    async def cancelling_sleep(duration):
+        raise asyncio.CancelledError()
+
+    monkeypatch.setattr(rl_mod.asyncio, "sleep", cancelling_sleep)
+
+    with pytest.raises(asyncio.CancelledError):
+        await limiter.acquire()
+
+    assert limiter._daily_count == 2
+    assert success_calls == []
+
+
+
