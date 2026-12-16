@@ -672,7 +672,7 @@ def test_ast_zero_await_router_handlers_ratchet():
 
 @pytest.mark.asyncio
 async def test_sync_converted_routes_heartbeat_under_25ms(tmp_path, monkeypatch):
-    """Concurrent calls to the four sync-converted routes keep event-loop stalls < 25ms.
+    """Concurrent calls to the four sync-converted routes keep event-loop stalls far below the blocking cost.
 
     Note: synchronous `def` handlers share AnyIO's default 40-thread worker pool, so slow
     NAS `stat()` calls remain serial inside one worker thread per request while keeping the
@@ -833,5 +833,7 @@ async def test_sync_converted_routes_heartbeat_under_25ms(tmp_path, monkeypatch)
 
     assert gaps_ms, "Expected heartbeat samples during concurrent route calls"
     max_gap = max(gaps_ms)
-    assert max_gap < 25.0, f"Max event-loop heartbeat gap too high: {max_gap:.2f}ms"
+    # A blocked loop would stall for the serial NAS stats (150 x 3 ms = 450 ms). The bound stays far under that
+    # but above Windows' ~15.6 ms timer tick, which stretches each 10 ms heartbeat sleep (and the max of them) on its own.
+    assert max_gap < 50.0, f"Max event-loop heartbeat gap too high: {max_gap:.2f}ms"
 
