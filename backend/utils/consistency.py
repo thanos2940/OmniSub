@@ -24,23 +24,15 @@ def build_report(project_name: str) -> Dict:
     morphology_normalization = config.get("morphology_normalization", True)
     morphology_stemming = config.get("morphology_stemming", True)
 
-    from utils.text_normalize import tokenize_and_normalize, stem_greek, is_sublist
+    from utils.text_normalize import GlossaryTermIndex
 
-    # Pre-tokenize terms to avoid doing it repeatedly in the loop
-    compiled_terms = []
-    for t in terms:
-        src = t["term"]
-        tgt = t["translation"]
-        src_tokens = tokenize_and_normalize(src, lang="English", stem_tokens=False)
-        tgt_tokens = tokenize_and_normalize(tgt, lang=target_lang, stem_tokens=False)
-        tgt_stems = [stem_greek(tk) for tk in tgt_tokens] if (morphology_stemming and target_lang.lower() == "greek") else None
-        compiled_terms.append({
-            "term": src,
-            "translation": tgt,
-            "src_tokens": src_tokens,
-            "tgt_tokens": tgt_tokens,
-            "tgt_stems": tgt_stems
-        })
+    term_index = GlossaryTermIndex(
+        [(t["term"], t["translation"]) for t in terms],
+        source_lang="English",
+        target_lang=target_lang,
+        normalization=morphology_normalization,
+        stemming=morphology_stemming,
+    )
 
     agg = {t["term"]: {"canonical": t["translation"], "occurrences": 0, "with_canonical": 0, "drift": []} for t in terms}
 
@@ -53,33 +45,20 @@ def build_report(project_name: str) -> Dict:
             tr = line.get("translated", "") or ""
             if not tr.strip():
                 continue
-            
-            # Tokenize / normalize this line once
-            o_tokens = tokenize_and_normalize(o, lang="English", stem_tokens=False)
-            tr_tokens = tokenize_and_normalize(tr, lang=target_lang, stem_tokens=False)
-            tr_stems = [stem_greek(tk) for tk in tr_tokens] if (morphology_stemming and target_lang.lower() == "greek") else None
-            
-            for term_info in compiled_terms:
-                src = term_info["term"]
-                tgt = term_info["translation"]
-                
-                # Check if the source line contains the term
-                if is_sublist(term_info["src_tokens"], o_tokens):
-                    a = agg[src]
-                    a["occurrences"] += 1
-                    
-                    # Check if the translated line contains the canonical target (exact or stemmed)
-                    is_adherent = False
-                    if is_sublist(term_info["tgt_tokens"], tr_tokens):
-                        is_adherent = True
-                    elif tr_stems is not None and term_info["tgt_stems"] is not None:
-                        if is_sublist(term_info["tgt_stems"], tr_stems):
-                            is_adherent = True
-                            
-                    if is_adherent:
-                        a["with_canonical"] += 1
-                    else:
-                        a["drift"].append({"episode": ep, "line_index": i, "source": o, "target": tr})
+
+            matched_indices = term_index.match_source(o)
+            if not matched_indices:
+                continue
+
+            prepared_target = term_index.prepare_target(tr)
+            for idx in matched_indices:
+                src = terms[idx]["term"]
+                a = agg[src]
+                a["occurrences"] += 1
+                if term_index.target_contains(prepared_target, idx):
+                    a["with_canonical"] += 1
+                else:
+                    a["drift"].append({"episode": ep, "line_index": i, "source": o, "target": tr})
 
     report = [
         {
