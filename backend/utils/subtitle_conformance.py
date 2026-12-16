@@ -12,6 +12,48 @@ from utils.language_profiles import get_profile
 from utils.srt_parser import timecode_to_ms
 
 _TAG_RE = re.compile(r"(<[^>]+>|\{[^}]+\})")
+_VISUAL_LINE_BREAK_RE = re.compile(r"\r?\n|\\[Nn]")
+_CLOSING_HTML_TAG_RE = re.compile(r"^(?:</[^>]+>)+$")
+
+
+def split_visual_lines(text: str) -> List[str]:
+    """Split subtitle text into visual lines on literal newlines and ASS ``\\N``/``\\n``
+    breaks without splitting inside HTML or ASS override tags."""
+    if not text:
+        return [""]
+    lines: List[str] = []
+    cur: List[str] = []
+    for part in _TAG_RE.split(text):
+        if not part:
+            continue
+        if _TAG_RE.fullmatch(part):
+            cur.append(part)
+        else:
+            segs = _VISUAL_LINE_BREAK_RE.split(part)
+            cur.append(segs[0])
+            for seg in segs[1:]:
+                lines.append("".join(cur))
+                cur = [seg]
+    lines.append("".join(cur))
+    return lines
+
+
+def _detect_line_break(text: str) -> str:
+    """Return ``'\\N'`` when the cue uses ASS ``\\N`` line breaks outside tags, else ``'\\n'``."""
+    if not text or "\\N" not in text:
+        return "\n"
+    for part in _TAG_RE.split(text):
+        if part and not _TAG_RE.fullmatch(part) and "\\N" in part:
+            return "\\N"
+    return "\n"
+
+
+def _visible_text(s: str) -> str:
+    """Visible text as the viewer sees it (strip tags, map ASS ``\\h`` to space, drop breaks)."""
+    plain = _TAG_RE.sub("", s or "")
+    plain = plain.replace("\\h", " ")
+    plain = _VISUAL_LINE_BREAK_RE.sub("", plain)
+    return plain
 
 
 def _duration_seconds(timecode: str) -> float:
@@ -24,9 +66,8 @@ def _duration_seconds(timecode: str) -> float:
 
 
 def measure_line(text: str, timecode: str) -> Dict:
-    plain = _TAG_RE.sub("", text or "")
-    visual_lines = plain.split("\n")
-    char_count = len(plain.replace("\n", ""))
+    visual_lines = [_visible_text(l) for l in split_visual_lines(text or "")]
+    char_count = sum(len(l) for l in visual_lines)
     dur = _duration_seconds(timecode)
     cps = (char_count / dur) if dur > 0 else 0.0
     return {
@@ -111,7 +152,55 @@ _DASH_LINE_RE = re.compile(r"^\s*[-–—]")
 
 def _visible_len(s: str) -> int:
     """Length of a string as the viewer sees it (formatting tags don't count)."""
-    return len(_TAG_RE.sub("", s))
+    return len(_visible_text(s))
+
+
+def tokenize_tag_aware_words(text: str) -> List[str]:
+    """Split space-delimited text into word units while keeping HTML/ASS tags atomic.
+
+    Tags containing internal spaces (e.g. ``{\\fnArial Unicode MS\\fs24}`` or
+    ``<font color="#FFFF00">``) are never split, and standalone leading/trailing
+    tags are attached to their adjacent word unit so wrapping never strands them.
+    """
+    raw_tokens: List[str] = []
+    cur: List[str] = []
+    for part in _TAG_RE.split(text or ""):
+        if not part:
+            continue
+        if _TAG_RE.fullmatch(part):
+            cur.append(part)
+        else:
+            pieces = re.split(r"\s+", part)
+            for idx, piece in enumerate(pieces):
+                if idx > 0 and cur:
+                    raw_tokens.append("".join(cur))
+                    cur = []
+                if piece:
+                    cur.append(piece)
+    if cur:
+        raw_tokens.append("".join(cur))
+
+    units: List[str] = []
+    pending_prefix: List[str] = []
+    for tok in raw_tokens:
+        if _visible_len(tok) == 0:
+            if _CLOSING_HTML_TAG_RE.fullmatch(tok) and units and not pending_prefix:
+                units[-1] = f"{units[-1]} {tok}"
+            else:
+                pending_prefix.append(tok)
+        else:
+            if pending_prefix:
+                tok = f"{' '.join(pending_prefix)} {tok}"
+                pending_prefix = []
+            units.append(tok)
+
+    if pending_prefix:
+        trailing = " ".join(pending_prefix)
+        if units:
+            units[-1] = f"{units[-1]} {trailing}"
+        else:
+            units.append(trailing)
+    return units
 
 
 def _char_units(text: str) -> List[str]:
@@ -149,7 +238,8 @@ def _balanced_split(units: List[str], n: int, total: int, sep: str = " ") -> Lis
         # leave at least one unit per remaining line
         for i in range(start, len(units) - (n - k)):
             score = abs(cum[i] - target)
-            if units[i] and units[i][-1] in _BREAK_PUNCT:
+            vis_u = _visible_text(units[i])
+            if vis_u and vis_u[-1] in _BREAK_PUNCT:
                 score -= 3.0
             if sep == "" and i + 1 < len(units) and units[i + 1] in _NO_LEADING_PUNCT:
                 score += 5.0
@@ -171,11 +261,13 @@ def _balanced_split(units: List[str], n: int, total: int, sep: str = " ") -> Lis
 
 def _prepare_wrap_units(text: str, target_lang_code: Optional[str]) -> tuple:
     profile = get_profile(target_lang_code) if target_lang_code else None
+    visual_lines = split_visual_lines(text or "")
     if profile and not profile.space_delimited:
-        flat = "".join(l.strip() for l in (text or "").splitlines())
+        flat = "".join(l.strip() for l in visual_lines)
         return flat, _char_units(flat), ""
-    flat = " ".join((text or "").split())
-    return flat, flat.split(" "), " "
+    units = tokenize_tag_aware_words(" ".join(visual_lines))
+    flat = " ".join(units)
+    return flat, units, " "
 
 
 def wrap_text(
@@ -183,6 +275,7 @@ def wrap_text(
     max_chars: int,
     max_lines: int = 2,
     target_lang_code: Optional[str] = None,
+    line_break: Optional[str] = None,
 ) -> str:
     """Re-flow a block of text into the minimal number of balanced lines.
 
@@ -192,8 +285,9 @@ def wrap_text(
     cap — when the text simply cannot fit ``max_lines`` × ``max_chars``, more lines
     are used rather than emitting an over-long line (a 3rd line beats a marquee).
     """
+    break_sep = _detect_line_break(text) if line_break is None else line_break
     flat, units, sep = _prepare_wrap_units(text, target_lang_code)
-    if _visible_len(flat) <= max_chars:
+    if max_chars <= 0 or _visible_len(flat) <= max_chars:
         return flat
     if len(units) < 2:
         return flat
@@ -208,15 +302,15 @@ def wrap_text(
         lines = _balanced_split(units, n, total, sep=sep)
         overflow = max(0, max(_visible_len(l) for l in lines) - max_chars)
         if overflow == 0:
-            return "\n".join(lines)
+            return break_sep.join(lines)
         if best_overflow is None or overflow < best_overflow:
             best, best_overflow = lines, overflow
-    return "\n".join(best) if best else flat
+    return break_sep.join(best) if best else flat
 
 
 def is_dash_dialogue(text: str) -> bool:
     """True when a cue holds two speakers (>=2 lines opening with a dialogue dash)."""
-    return sum(1 for l in (text or "").split("\n") if _DASH_LINE_RE.match(l)) >= 2
+    return sum(1 for l in split_visual_lines(text or "") if _DASH_LINE_RE.match(_visible_text(l))) >= 2
 
 
 def split_text_parts(
@@ -233,9 +327,10 @@ def split_text_parts(
     with one element when no split is needed — callers turn multi-part results into
     extra cues sharing the original duration.
     """
+    break_sep = _detect_line_break(text)
     flat, units, sep = _prepare_wrap_units(text, target_lang_code)
-    wrapped = wrap_text(flat, max_chars, max_lines, target_lang_code=target_lang_code)
-    n_lines = len(wrapped.split("\n"))
+    wrapped = wrap_text(text, max_chars, max_lines, target_lang_code=target_lang_code, line_break=break_sep)
+    n_lines = len(split_visual_lines(wrapped))
     if n_lines <= max_lines:
         return [wrapped]
 
@@ -243,7 +338,10 @@ def split_text_parts(
     if parts_n >= len(units):
         return [wrapped]
     parts = _balanced_split(units, parts_n, _visible_len(flat), sep=sep)
-    return [wrap_text(p, max_chars, max_lines, target_lang_code=target_lang_code) for p in parts]
+    return [
+        wrap_text(p, max_chars, max_lines, target_lang_code=target_lang_code, line_break=break_sep)
+        for p in parts
+    ]
 
 
 def autobalance_rows(
@@ -267,12 +365,12 @@ def autobalance_rows(
         t = _get_row_text(row, target_lang_code)
         if not t.strip():
             continue
-        lines = t.split("\n")
+        lines = split_visual_lines(t)
         # Two speakers in one cue — their break is semantic, keep it.
-        if sum(1 for l in lines if _DASH_LINE_RE.match(l)) >= 2:
+        if is_dash_dialogue(t):
             continue
         too_long = any(_visible_len(l) > max_chars for l in lines)
-        too_many = len([l for l in lines if l.strip()]) > max_lines
+        too_many = len([l for l in lines if _visible_text(l).strip()]) > max_lines
         if not (too_long or too_many):
             continue
         new = wrap_text(t, max_chars, max_lines, target_lang_code=target_lang_code)
@@ -296,7 +394,7 @@ def apply_wrapping(
         t = _get_row_text(line, target_lang_code)
         if not t.strip():
             continue
-        if any(len(_TAG_RE.sub("", vl)) > max_chars for vl in t.split("\n")):
+        if any(_visible_len(vl) > max_chars for vl in split_visual_lines(t)):
             new = wrap_text(t, max_chars, max_lines, target_lang_code=target_lang_code)
             if new != t:
                 _set_row_text(line, new, target_lang_code, primary_code)

@@ -322,3 +322,118 @@ def test_autobalance_disabled_leaves_output_as_is(env, monkeypatch):
 
     out = reconstruct_cleaned_srt("TP", "E03", data, "el")
     assert LONG_GREEK in out  # still one unwrapped line
+
+
+# --------------------------------- spaced tags & ASS line break regressions
+
+def test_wrap_text_preserves_spaced_ass_override_tags():
+    tag = r"{\fnArial Unicode MS\fs24}"
+    text = f"{tag}This is a fairly long subtitle sentence that must wrap cleanly across lines"
+    out = wrap_text(text, 42)
+    assert tag in out
+    lines = out.split("\n")
+    assert len(lines) == 2
+    assert lines[0].startswith(tag)
+    assert all(_visible_len(l) <= 42 for l in lines)
+
+
+def test_wrap_text_preserves_spaced_html_attributes_and_no_orphan_tags():
+    open_tag = '<font color="#FFFF00">'
+    text = f"{open_tag}This is a fairly long colored subtitle line that must wrap cleanly</font>"
+    out = wrap_text(text, 42)
+    assert open_tag in out
+    assert "</font>" in out
+    lines = out.split("\n")
+    assert len(lines) == 2
+    assert lines[0].startswith(open_tag)
+    assert lines[1].endswith("</font>")
+    assert all(_visible_len(l) <= 42 for l in lines)
+
+    # Space between opening/closing tags and text must not strand tags alone on a line.
+    spaced = f"{open_tag} This is a fairly long colored subtitle line that must wrap cleanly </font>"
+    out_spaced = wrap_text(spaced, 42)
+    assert open_tag in out_spaced
+    assert "</font>" in out_spaced
+    for line in out_spaced.split("\n"):
+        assert _visible_len(line.strip()) > 0
+
+
+def test_wrap_text_consecutive_tags_before_word():
+    tags = r"{\an8}{\fnArial Unicode MS}"
+    text = f"{tags}Word followed by enough additional words to require wrapping onto two lines"
+    out = wrap_text(text, 42)
+    assert f"{tags}Word" in out
+    lines = out.split("\n")
+    assert len(lines) == 2
+    assert all(_visible_len(l) <= 42 for l in lines)
+
+
+def test_measure_line_and_conformance_recognize_ass_linebreaks_and_hard_spaces():
+    from utils.subtitle_conformance import measure_line, apply_wrapping
+
+    # Compliant 2-line ASS cue: each line <= 42 chars, total > 42.
+    cue = "First compliant line under the limit\\NSecond compliant line under the limit"
+    m = measure_line(cue, "00:00:01,000 --> 00:00:04,000")
+    assert m["line_count"] == 2
+    assert m["max_line_len"] == len("Second compliant line under the limit")
+    assert m["char_count"] == len("First compliant line under the limit") + len("Second compliant line under the limit")
+
+    # ASS soft break (\n) and hard space (\h)
+    soft_cue = "Hello\\hworld\\nSecond\\hline"
+    ms = measure_line(soft_cue, "00:00:01,000 --> 00:00:03,000")
+    assert ms["line_count"] == 2
+    assert ms["max_line_len"] == len("Hello world")
+    assert ms["char_count"] == len("Hello world") + len("Second line")
+
+    # Neither autobalance_rows nor apply_wrapping should touch a compliant ASS \N cue.
+    rows_ab = [_row(cue)]
+    assert autobalance_rows(rows_ab, LIMITS) == 0
+    assert rows_ab[0]["translated"] == cue
+
+    rows_aw = [_row(cue)]
+    assert apply_wrapping(rows_aw, LIMITS) == 0
+    assert rows_aw[0]["translated"] == cue
+
+
+def test_overlong_ass_cue_preserves_ass_linebreak_delimiter():
+    from utils.subtitle_conformance import apply_wrapping
+
+    cue = (
+        r"{\fnArial Unicode MS\fs24}This first ASS line is way too long to fit within the character limit"
+        r"\NAnd a second line"
+    )
+    rows = [_row(cue)]
+    assert apply_wrapping(rows, LIMITS) == 1
+    out = rows[0]["translated"]
+    assert r"{\fnArial Unicode MS\fs24}" in out
+    assert "\\N" in out
+    assert "\n" not in out
+    assert all(_visible_len(l) <= 42 for l in out.split("\\N"))
+
+
+def test_ass_two_speaker_dash_dialogue_preserved():
+    from utils.subtitle_conformance import is_dash_dialogue
+
+    ass_dialogue = r"- Are you coming with us tonight or staying home?\N- I am staying."
+    assert is_dash_dialogue(ass_dialogue) is True
+    rows = [_row(ass_dialogue)]
+    assert autobalance_rows(rows, LIMITS) == 0
+    assert rows[0]["translated"] == ass_dialogue
+
+    tagged_ass_dialogue = r"{\i1}- Are you coming with us tonight or staying home?\N- I am staying.{\i0}"
+    assert is_dash_dialogue(tagged_ass_dialogue) is True
+
+
+def test_empty_and_tag_only_visual_lines_handled_safely():
+    from utils.subtitle_conformance import measure_line
+
+    assert wrap_text("", 42) == ""
+    assert wrap_text("   ", 42) == ""
+    assert wrap_text(r"{\an8}", 42) == r"{\an8}"
+    assert wrap_text(r"{\an8}\N{\i1}", 42) == r"{\an8} {\i1}"
+
+    m = measure_line(r"{\an8}\N", "00:00:01,000 --> 00:00:02,000")
+    assert m["char_count"] == 0
+    assert m["line_count"] == 0
+    assert m["max_line_len"] == 0
+

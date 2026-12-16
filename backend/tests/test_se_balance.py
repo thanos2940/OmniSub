@@ -87,3 +87,36 @@ def test_run_se_cli_omits_gui_only_flags_and_balances(tmp_path):
     assert "/mergesametexts" not in cmd        # GUI-only, removed
     # SE output was auto-balanced on the way back out.
     assert "\n" in result.split("00:00:01,000 --> 00:00:03,000\n", 1)[1]
+
+
+def test_balance_block_ignores_tag_length_and_preserves_spaced_tags():
+    # Raw length > 42 due to HTML attribute, but visible length is 24 <= 42: must stay one line.
+    short_tagged = '<font color="#FFFF00">Short visible text here.</font>'
+    assert sf._balance_block(short_tagged, max_chars=42, max_lines=2) == short_tagged
+
+    # Long line with spaced ASS override tag: tag stays intact and lines balance by visible length.
+    tag = r"{\fnArial Unicode MS\fs24}"
+    long_tagged = f"{tag}The quick brown fox jumps over the lazy dog near the river bank"
+    out = sf._balance_block(long_tagged, max_chars=42, max_lines=2)
+    assert tag in out
+    parts = out.split("\n")
+    assert len(parts) == 2
+    assert parts[0].startswith(tag)
+    from utils.subtitle_conformance import _visible_len
+    assert all(_visible_len(p) <= 42 for p in parts)
+    assert abs(_visible_len(parts[0]) - _visible_len(parts[1])) <= 8
+
+
+def test_balance_block_preserves_ass_dialogue_and_ass_linebreaks():
+    ass_dialogue = r"- Where have you been all this time?\N- Out looking for you, obviously."
+    assert sf._looks_like_dialogue(ass_dialogue) is True
+    assert sf._balance_block(ass_dialogue, max_chars=42, max_lines=2) == ass_dialogue
+
+    long_ass = r"The quick brown fox jumps over the lazy dog\Nnear the river bank today"
+    out = sf._balance_block(long_ass, max_chars=42, max_lines=2)
+    assert "\\N" in out
+    assert "\n" not in out
+    parts = out.split("\\N")
+    assert len(parts) == 2
+    assert all(len(p) <= 42 for p in parts)
+
