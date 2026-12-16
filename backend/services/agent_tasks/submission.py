@@ -49,13 +49,72 @@ class SubmissionMixin:
             try:
                 data = json.loads(stripped)
                 lines_data = (data.get("lines") or data.get("translations") or []) if isinstance(data, dict) else data
+                if not isinstance(lines_data, list) or not lines_data:
+                    return []
+
+                index_keys = ("i", "index", "line", "line_number")
+                text_keys = ("t", "text", "translation", "target")
+
+                def _extract_text(lowered: Dict[str, Any]) -> str:
+                    for key in text_keys:
+                        val = lowered.get(key)
+                        if val is not None:
+                            s = str(val)
+                            if s:
+                                return s
+                    return ""
+
+                def _extract_index(lowered: Dict[str, Any]) -> Optional[int]:
+                    for key in index_keys:
+                        if key in lowered and lowered[key] is not None:
+                            raw = lowered[key]
+                            if isinstance(raw, bool):
+                                return None
+                            if isinstance(raw, int):
+                                return raw
+                            if isinstance(raw, str):
+                                try:
+                                    return int(raw.strip())
+                                except ValueError:
+                                    return None
+                            return None
+                    return None
+
+                has_index_key = any(
+                    isinstance(it, dict) and any(str(k).lower() in index_keys for k in it)
+                    for it in lines_data
+                )
+                if has_index_key:
+                    if expected_count <= 0:
+                        return []
+                    res = [""] * expected_count
+                    seen: set[int] = set()
+                    for it in lines_data:
+                        if not isinstance(it, dict):
+                            continue
+                        lowered = {str(k).lower(): v for k, v in it.items()}
+                        idx = _extract_index(lowered)
+                        if idx is None or not (1 <= idx <= expected_count):
+                            continue
+                        if idx in seen:
+                            res[idx - 1] = ""
+                            continue
+                        seen.add(idx)
+                        res[idx - 1] = _extract_text(lowered)
+                    return res if any(res) else []
+
+                if len(lines_data) != expected_count:
+                    return []
                 res = []
-                for it in lines_data if isinstance(lines_data, list) else []:
+                for it in lines_data:
                     if isinstance(it, str):
                         res.append(it)
                     elif isinstance(it, dict):
-                        res.append(str(it.get("t") or it.get("text") or it.get("translation") or ""))
-                return fit(res) if res else []
+                        lowered = {str(k).lower(): v for k, v in it.items()}
+                        res.append(_extract_text(lowered))
+                    else:
+                        return []
+                return res if len(res) == expected_count else []
             except Exception:
                 return []
 
