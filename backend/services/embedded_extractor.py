@@ -9,6 +9,7 @@ and the auto pipeline.
 import asyncio
 import functools
 import logging
+import os
 from pathlib import Path
 from typing import List, Dict, Optional, Any
 from datetime import datetime, timezone
@@ -22,9 +23,35 @@ from utils.source_clean import import_and_clean_srt
 
 logger = logging.getLogger(__name__)
 
+_UNSET = object()
 
-def _get_tools_and_config():
-    global_config = storage.load_global_config()
+
+def _norm_parent(path_value: Any) -> Path:
+    return Path(os.path.normpath(str(path_value))).parent
+
+
+def _cache_matches_media_dir(
+    media_path: str,
+    dir_files: Optional[List[Path]],
+    dir_index: Optional[dict],
+    initial_media_path: Optional[str],
+) -> bool:
+    """Return True when cached dir_files/dir_index belong to media_path's parent directory."""
+    resolved_dir = _norm_parent(media_path)
+    if initial_media_path and _norm_parent(initial_media_path) != resolved_dir:
+        return False
+    if dir_files:
+        return _norm_parent(dir_files[0]) == resolved_dir
+    if dir_index:
+        first = next(iter(dir_index.values()), None)
+        if first is not None and getattr(first, "media_path", None):
+            return _norm_parent(first.media_path) == resolved_dir
+    return initial_media_path is not None and _norm_parent(initial_media_path) == resolved_dir
+
+
+def _get_tools_and_config(global_config: Optional[Dict[str, Any]] = None):
+    if global_config is None:
+        global_config = storage.load_global_config()
     tools = embedded_subs.resolve_tools(global_config)
     return tools, global_config
 
@@ -45,24 +72,42 @@ async def extract_embedded_for_episode(
     episode_name: str,
     stream_index: Optional[int] = None,
     force: bool = False,
-    migrate_srt: bool = True
+    migrate_srt: bool = True,
+    *,
+    proj_meta: Optional[Dict[str, Any]] = None,
+    ep_meta: Optional[Dict[str, Any]] = None,
+    global_config: Optional[Dict[str, Any]] = None,
+    tools: Any = _UNSET,
+    path_resolver: Optional[Any] = None,
+    scanner: Optional[SubtitleScannerService] = None,
+    dir_index: Optional[dict] = None,
+    dir_files: Optional[List[Path]] = None,
+    invalidate_cache: bool = True,
 ) -> Dict[str, Any]:
     """Extract embedded subtitle track for a single episode."""
-    proj_meta = storage.load_project_metadata(project_name)
+    if proj_meta is None:
+        proj_meta = storage.load_project_metadata(project_name)
     if not proj_meta:
         raise ValueError(f"Project '{project_name}' not found.")
 
-    ep_meta = storage.load_episode_metadata(project_name, episode_name)
     if ep_meta is None:
-        if not storage.episode_dir(project_name, episode_name).exists():
-            raise ValueError(f"Episode '{episode_name}' not found.")
-        ep_meta = {}
+        ep_meta = storage.load_episode_metadata(project_name, episode_name)
+        if ep_meta is None:
+            if not storage.episode_dir(project_name, episode_name).exists():
+                raise ValueError(f"Episode '{episode_name}' not found.")
+            ep_meta = {}
+    else:
+        ep_meta = dict(ep_meta)
+
     media_path = ep_meta.get("arr_media_path") or ep_meta.get("media_path")
+    initial_media_path = media_path
     if media_path:
-        from integrations.path_resolver import PathResolver
-        from utils.storage import load_global_config
-        cfg = load_global_config()
-        resolver = PathResolver(cfg.get("arr_path_mappings", []))
+        resolver = path_resolver
+        if resolver is None:
+            from integrations.path_resolver import PathResolver
+            if global_config is None:
+                global_config = storage.load_global_config()
+            resolver = PathResolver(global_config.get("arr_path_mappings", []))
         found = resolver.find_media_file(media_path, episode_name=episode_name)
         if found:
             media_path = found
@@ -101,7 +146,10 @@ async def extract_embedded_for_episode(
     if not media_path or not Path(media_path).exists():
         raise ValueError(f"No reachable media file linked for episode '{episode_name}'.")
 
-    tools, global_config = _get_tools_and_config()
+    if global_config is None:
+        global_config = storage.load_global_config()
+    if tools is _UNSET:
+        tools = embedded_subs.resolve_tools(global_config)
     if not tools:
         raise ValueError("ffmpeg / ffprobe not found. Configure ffmpeg_path in Settings.")
 
@@ -143,21 +191,61 @@ async def extract_embedded_for_episode(
 
     # Extract or reuse existing sidecar
     content = ""
+    wrote_sidecar = False
     if sidecar.exists() and not force:
         content = await loop.run_in_executor(None, MediaSyncEngine._read_file, str(sidecar))
         if not content:
             content = await embedded_subs.extract_track(media_path, chosen_track, tools=tools, config=global_config)
             await loop.run_in_executor(None, embedded_subs.write_sidecar, sidecar, content)
+            wrote_sidecar = True
     else:
         content = await embedded_subs.extract_track(media_path, chosen_track, tools=tools, config=global_config)
         if not embedded_subs.looks_like_usable_sub(content, ext=chosen_track.output_format):
             raise ValueError(f"Extracted stream {chosen_track.index} [{chosen_track.output_format.upper()}] contains no dialogue events.")
         await loop.run_in_executor(None, embedded_subs.write_sidecar, sidecar, content)
+        wrote_sidecar = True
 
-    # Scan for target subs
-    tgt_code = to_code(proj_meta.get("target_language", "Greek"))
-    scanner = SubtitleScannerService(source_lang_code=source_lang, target_lang_code=tgt_code)
-    scan = await loop.run_in_executor(None, scanner.scan_media_file, media_path)
+    # Scan for target subs (and updated source subs for format-flip migration)
+    if scanner is None:
+        tgt_code = to_code(proj_meta.get("target_language", "Greek"))
+        scanner = SubtitleScannerService(source_lang_code=source_lang, target_lang_code=tgt_code)
+
+    cache_matches = (
+        (dir_index is not None or dir_files is not None)
+        and _cache_matches_media_dir(media_path, dir_files, dir_index, initial_media_path)
+    )
+    active_dir_index = dir_index if cache_matches else None
+    active_dir_files = dir_files if cache_matches else None
+
+    if wrote_sidecar:
+        if active_dir_files is not None:
+            sidecar_str = str(sidecar)
+            if not any(str(f) == sidecar_str for f in active_dir_files):
+                active_dir_files.append(sidecar)
+            scan = await loop.run_in_executor(
+                None,
+                functools.partial(scanner.scan_media_file, media_path, dir_files=active_dir_files),
+            )
+            if active_dir_index is not None:
+                stem = scanner._get_clean_stem(Path(media_path))
+                active_dir_index[stem] = scan
+        else:
+            scan = await loop.run_in_executor(None, scanner.scan_media_file, media_path)
+            if active_dir_index is not None:
+                stem = scanner._get_clean_stem(Path(media_path))
+                active_dir_index[stem] = scan
+    elif active_dir_index is not None or active_dir_files is not None:
+        scan = await loop.run_in_executor(
+            None,
+            functools.partial(
+                scanner.scan_media_file,
+                media_path,
+                dir_index=active_dir_index,
+                dir_files=active_dir_files,
+            ),
+        )
+    else:
+        scan = await loop.run_in_executor(None, scanner.scan_media_file, media_path)
 
     migrated_sibling = None
     if migrate_srt and ep_meta:
@@ -193,10 +281,12 @@ async def extract_embedded_for_episode(
             fingerprint=sidecar_fingerprint,
             target_srt_content=target_content,
             extra_metadata=extra_metadata,
+            global_config=global_config,
         )
 
     res = await loop.run_in_executor(None, _do_import)
-    storage._invalidate_episodes_list_cache(project_name)
+    if invalidate_cache:
+        storage._invalidate_episodes_list_cache(project_name)
 
     return {
         "status": "success",
@@ -244,6 +334,18 @@ async def auto_extract_embedded_subs_for_episodes(
     scanner = SubtitleScannerService(source_lang_code=source_lang, target_lang_code=target_code, include_ass=True)
     dir_files_cache: Dict[str, List[Path]] = {}
     dir_index_cache: Dict[str, dict] = {}
+    tools_resolved = False
+    tools: Optional[embedded_subs.EmbeddedTools] = None
+    path_resolver: Optional[Any] = None
+
+    def _ensure_batch_extraction_state() -> None:
+        nonlocal tools_resolved, tools, path_resolver
+        if path_resolver is None:
+            from integrations.path_resolver import PathResolver
+            path_resolver = PathResolver(global_cfg.get("arr_path_mappings", []))
+        if not tools_resolved:
+            tools = embedded_subs.resolve_tools(global_cfg)
+            tools_resolved = True
 
     def _get_or_build_dir_index(media_dir: str) -> dict:
         if media_dir not in dir_index_cache:
@@ -260,8 +362,9 @@ async def auto_extract_embedded_subs_for_episodes(
         if media_dir not in dir_index_cache:
             return
         files = dir_files_cache.setdefault(media_dir, [])
-        if not any(str(f) == sidecar_path_str for f in files):
-            files.append(Path(sidecar_path_str))
+        if any(str(f) == sidecar_path_str for f in files):
+            return
+        files.append(Path(sidecar_path_str))
         stem = scanner._get_clean_stem(Path(media_path_str))
         dir_index_cache[media_dir][stem] = scanner.scan_media_file(media_path_str, dir_files=files)
 
@@ -322,6 +425,7 @@ async def auto_extract_embedded_subs_for_episodes(
                             filename=Path(scan.source_sub_path).name,
                             fingerprint=fp,
                             extra_metadata={"has_source_sub": True, "arr_source": True, "arr_sub_path": scan.source_sub_path, "arr_media_path": media_path, "original_format": "ass"},
+                            global_config=global_cfg,
                         ),
                     )
                     extracted_count += 1
@@ -335,11 +439,21 @@ async def auto_extract_embedded_subs_for_episodes(
                 if progress_callback:
                     progress_callback(f"Checking video container for embedded ASS subtitle for {ep_name}...")
                 try:
+                    _ensure_batch_extraction_state()
                     res = await extract_embedded_for_episode(
                         project_name=project_name,
                         episode_name=ep_name,
                         force=force,
-                        migrate_srt=migrate_srt
+                        migrate_srt=migrate_srt,
+                        proj_meta=proj_meta,
+                        ep_meta=dict(meta),
+                        global_config=global_cfg,
+                        tools=tools,
+                        path_resolver=path_resolver,
+                        scanner=scanner,
+                        dir_index=dir_index,
+                        dir_files=dir_files_cache.get(media_dir),
+                        invalidate_cache=False,
                     )
                     if isinstance(res, dict):
                         _refresh_dir_index_entry(media_path, res.get("sidecar_path"))
@@ -368,6 +482,7 @@ async def auto_extract_embedded_subs_for_episodes(
                             filename=Path(scan.source_sub_path).name,
                             fingerprint=fp,
                             extra_metadata={"has_source_sub": True, "arr_source": True, "arr_sub_path": scan.source_sub_path, "arr_media_path": media_path, "original_format": "srt"},
+                            global_config=global_cfg,
                         ),
                     )
                     extracted_count += 1
@@ -397,6 +512,7 @@ async def auto_extract_embedded_subs_for_episodes(
                             filename=Path(scan.source_sub_path).name,
                             fingerprint=fp,
                             extra_metadata={"has_source_sub": True, "arr_source": True, "arr_sub_path": scan.source_sub_path, "arr_media_path": media_path, "original_format": ext.lstrip(".")},
+                            global_config=global_cfg,
                         ),
                     )
                     extracted_count += 1
@@ -410,11 +526,21 @@ async def auto_extract_embedded_subs_for_episodes(
                 if progress_callback:
                     progress_callback(f"Checking video container for embedded subtitles for {ep_name}...")
                 try:
+                    _ensure_batch_extraction_state()
                     res = await extract_embedded_for_episode(
                         project_name=project_name,
                         episode_name=ep_name,
                         force=force,
-                        migrate_srt=migrate_srt
+                        migrate_srt=migrate_srt,
+                        proj_meta=proj_meta,
+                        ep_meta=dict(meta),
+                        global_config=global_cfg,
+                        tools=tools,
+                        path_resolver=path_resolver,
+                        scanner=scanner,
+                        dir_index=dir_index,
+                        dir_files=dir_files_cache.get(media_dir),
+                        invalidate_cache=False,
                     )
                     if isinstance(res, dict):
                         _refresh_dir_index_entry(media_path, res.get("sidecar_path"))

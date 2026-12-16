@@ -150,6 +150,7 @@ def import_and_clean_srt(
     fingerprint: Optional[str] = None,
     target_srt_content: Optional[str] = None,
     extra_metadata: Optional[Dict] = None,
+    global_config: Optional[Dict] = None,
 ) -> Dict:
     """Save raw SRT, parse, clean it based on config, save cleaned data and map,
     and return the metadata and line count.
@@ -160,7 +161,8 @@ def import_and_clean_srt(
     writes leaves an episode that looks imported but has no media path, which no later
     sync heals and which prune skips because arr_source is absent too.
     """
-    global_config = storage.load_global_config()
+    if global_config is None:
+        global_config = storage.load_global_config()
     if options is None:
         options = {
             "strip_sdh": global_config.get("strip_sdh", True),
