@@ -482,7 +482,7 @@ async def _process_enhance_context(job_id: str, project_name: str, model: str, w
 
 
 @router.get("/projects/{project_name}/sync-candidates")
-async def get_sync_candidates(project_name: str):
+def get_sync_candidates(project_name: str):
     """Scan all child projects pointing to this parent.
     Aggregates and groups glossary terms and character profiles present in children but missing in parent,
     detecting translation or attribute conflicts across sibling shows.

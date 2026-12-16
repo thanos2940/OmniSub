@@ -194,8 +194,7 @@ def test_subtitle_conformance_tag_stripping_and_cps_cpl():
         assert len(line) <= 65  # reasonably bounded balanced split
 
 
-@pytest.mark.asyncio
-async def test_glossary_context_sync_candidates_handles_dict_or_string_projects(monkeypatch):
+def test_glossary_context_sync_candidates_handles_dict_or_string_projects(monkeypatch):
     """Verify get_sync_candidates safely handles storage.list_projects() returning strings or dicts."""
     from routers.glossary_context import get_sync_candidates
     from utils import storage
@@ -227,13 +226,13 @@ async def test_glossary_context_sync_candidates_handles_dict_or_string_projects(
 
     # Test 1: list_projects returns list of strings
     monkeypatch.setattr(storage, "list_projects", lambda: [parent_name, child_name])
-    res_str = await get_sync_candidates(parent_name)
+    res_str = get_sync_candidates(parent_name)
     assert len(res_str["glossary"]) == 1
     assert res_str["glossary"][0]["term"] == "Excalibur"
 
     # Test 2: list_projects returns list of dicts (e.g. from adapted/mocked store)
     monkeypatch.setattr(storage, "list_projects", lambda: [{"name": parent_name}, {"name": child_name}])
-    res_dict = await get_sync_candidates(parent_name)
+    res_dict = get_sync_candidates(parent_name)
     assert len(res_dict["glossary"]) == 1
     assert res_dict["glossary"][0]["term"] == "Excalibur"
 

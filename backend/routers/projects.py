@@ -857,7 +857,7 @@ async def rename_project_subtitles_endpoint(project_name: str, apply: bool = Tru
 
 
 @router.get("/projects/{project_name}/check-missing")
-async def check_missing_translations(project_name: str, episode: Optional[str] = None):
+def check_missing_translations(project_name: str, episode: Optional[str] = None):
     """Scan all episodes in a project for missing translations of non-empty source lines. With ``episode``, only that
     one, and it is reported even when nothing is missing, with ``total_lines`` (its non-empty source lines)."""
     proj_meta = storage.load_project_metadata(project_name)

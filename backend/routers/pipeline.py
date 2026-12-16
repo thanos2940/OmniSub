@@ -552,7 +552,7 @@ async def batch_translate(
 
 
 @router.post("/projects/{project_name}/batch-translate/estimate")
-async def estimate_batch(project_name: str, request: BatchTranslateRequest):
+def estimate_batch(project_name: str, request: BatchTranslateRequest):
     """Token-based cost & quota preflight before starting a batch (v2 D8).
 
     Counts real lines/characters per episode and models both request modes:
