@@ -72,9 +72,16 @@ def record_feedback(
     bad_target: str,
     corrected_target: str,
     reason: str = "",
-    lang_code: Optional[str] = None
+    lang_code: Optional[str] = None,
+    is_human_approved: bool = True,
 ) -> None:
-    """Record reviewer or human correction and route to blacklist/TM/suggestions."""
+    """Record reviewer or human correction and route to blacklist/TM/suggestions.
+
+    Only human-approved edits (``is_human_approved=True``) blacklist the prior
+    translation and promote the replacement to Translation Memory as a gold
+    ``is_user_edited=True`` entry. Automated LLM reviewer suggestions are logged
+    in ``reviewer_feedback`` without blacklisting or poisoning gold TM.
+    """
     source = (source or "").strip()
     bad_target = (bad_target or "").strip()
     corrected_target = (corrected_target or "").strip()
@@ -90,6 +97,9 @@ def record_feedback(
             (project, episode, line_index, source, bad_target, corrected_target, reason or "", datetime.now(timezone.utc).isoformat(), lang_code)
         )
         c.commit()
+
+    if not is_human_approved:
+        return
         
     # 2. Route negative -> Add to blacklist
     try:

@@ -1593,6 +1593,8 @@ async def _translate_episode_atomic(
                         episode=episode_name,
                         lang_code=target_lang_code,
                         primary_code=primary_code,
+                        glossary=glossary,
+                        requested_indices=review_indices,
                     )
                     update_job(
                         job_id,

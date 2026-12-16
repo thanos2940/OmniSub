@@ -15,10 +15,41 @@ gender mismatches, untranslated words, and overly long lines.
 import re
 import json
 import logging
-from typing import List, Dict, Optional
+from typing import Iterable, List, Dict, Optional
 from dataclasses import dataclass, field, asdict
 
+from utils.language_profiles import get_profile
+from utils.qc_funnel import (
+    _ASS_ESCAPE_RE,
+    _TAG_RE,
+    _build_glossary_index,
+    _is_greek_code,
+    normalize_post_repair_text,
+    reconcile_review_flags,
+    validate_line,
+)
+from utils.text_normalize import sanitize_translation_text
+
 logger = logging.getLogger(__name__)
+
+
+def _visible_text(text: str) -> str:
+    """Strip HTML tags, ASS override blocks, and ASS escapes to visible text."""
+    if not text:
+        return ""
+    no_tags = _TAG_RE.sub("", text)
+    no_escapes = _ASS_ESCAPE_RE.sub(" ", no_tags)
+    return re.sub(r"\s+", " ", no_escapes).strip()
+
+
+def _merge_review_note(row: Dict, note: str, scores: Optional[Dict] = None) -> None:
+    """Merge a review note into row['review_issues'] without clobbering prior QC flags."""
+    note_clean = (note or "").strip()
+    residual = [note_clean] if note_clean else []
+    reconcile_review_flags(row, resolved_issues=[], residual_issues=residual)
+    row["needs_review"] = True
+    if scores is not None:
+        row["review_scores"] = scores
 
 
 @dataclass
@@ -46,7 +77,7 @@ def select_lines_for_review(
 
     Scoring criteria (higher = more likely to have issues):
       +3  Proper noun (person) from glossary is present
-      +3  High Latin character ratio in target text (untranslated words)
+      +3  High Latin character ratio in target text (untranslated words, non-Latin targets only)
       +2  Target text >50% longer than source (CPS risk)
       +2  TM fuzzy match was used (0.80-0.94 similarity)
       +1  Dialogue marker (question/exclamation)
@@ -64,13 +95,18 @@ def select_lines_for_review(
     if not parsed_srt:
         return []
 
-    # Extract person names from glossary (lowercase for case-insensitive matching)
-    person_terms = []
-    for t in glossary.get("terms", []):
+    # Compile word-boundary patterns for person names from glossary
+    person_patterns = []
+    for t in (glossary or {}).get("terms", []):
         if t.get("type") == "person":
-            term = t.get("term", "").strip()
+            term = (t.get("term") or "").strip()
             if term:
-                person_terms.append(term.lower())
+                person_patterns.append(
+                    re.compile(rf"(?<!\w){re.escape(term)}(?!\w)", re.IGNORECASE)
+                )
+
+    profile = get_profile(target_lang_code)
+    check_latin = profile is not None and "LATIN" not in profile.scripts
 
     tm_fuzzy_set = set(tm_fuzzy_indices or [])
     total_lines = len(parsed_srt)
@@ -87,24 +123,29 @@ def select_lines_for_review(
         if not original or not translated:
             continue
 
+        visible_original = _visible_text(original)
+        visible_translated = _visible_text(translated)
+        if not visible_original or not visible_translated:
+            continue
+
         score = 0
 
-        # Proper noun present in source text
-        original_lower = original.lower()
-        if any(term in original_lower for term in person_terms):
+        # Proper noun present in visible source text (word-boundary match)
+        if any(pat.search(visible_original) for pat in person_patterns):
             score += 3
 
         # High Latin character ratio in target (potential untranslated words)
-        # Remove common Latin characters that are acceptable (numbers, punctuation)
-        cleaned_trans = re.sub(r'[0-9\s\W]', '', translated)
-        if cleaned_trans:
-            latin_chars = sum(1 for c in cleaned_trans if 'A' <= c <= 'Z' or 'a' <= c <= 'z')
-            latin_ratio = latin_chars / len(cleaned_trans)
-            if latin_ratio > 0.3:
-                score += 3
+        # Only applicable when the target language does not use the Latin script.
+        if check_latin:
+            cleaned_trans = re.sub(r'[0-9\s\W]', '', visible_translated)
+            if cleaned_trans:
+                latin_chars = sum(1 for c in cleaned_trans if 'A' <= c <= 'Z' or 'a' <= c <= 'z')
+                latin_ratio = latin_chars / len(cleaned_trans)
+                if latin_ratio > 0.3:
+                    score += 3
 
-        # Length ratio (Greek is typically 10-20% longer, >50% is suspicious)
-        if len(original) > 0 and len(translated) > len(original) * 1.5:
+        # Length ratio on visible text (Greek is typically 10-20% longer, >50% is suspicious)
+        if len(visible_original) > 0 and len(visible_translated) > len(visible_original) * 1.5:
             score += 2
 
         # TM fuzzy match was used for this line
@@ -112,7 +153,7 @@ def select_lines_for_review(
             score += 2
 
         # Dialogue markers (questions, exclamations — formality/tone risk)
-        stripped = original.rstrip()
+        stripped = visible_original.rstrip()
         if stripped.endswith("?") or stripped.endswith("!"):
             score += 1
 
@@ -179,8 +220,10 @@ async def run_review(
 
     # Build line pairs for the prompt
     line_pairs = []
+    requested_indices = []
     for idx in line_indices:
         if 0 <= idx < len(parsed_srt):
+            requested_indices.append(idx)
             tr_val = (
                 ((parsed_srt[idx].get("translations") or {}).get(target_lang_code) if target_lang_code else None)
                 or parsed_srt[idx].get("translated", "")
@@ -206,23 +249,30 @@ async def run_review(
     else:
         response = await _do_review()
 
-    # Parse the JSON response
-    results = _parse_review_response(response, retranslation_threshold)
+    # Parse the JSON response, restricting to requested indices
+    results = _parse_review_response(
+        response,
+        retranslation_threshold,
+        allowed_indices=requested_indices,
+    )
     return results
 
 
 def _parse_review_response(
     response: str,
     retranslation_threshold: float = 0.70,
+    allowed_indices: Optional[Iterable[int]] = None,
 ) -> List[ReviewResult]:
     """Parse the reviewer's JSON output into ReviewResult objects.
 
     The reviewer outputs a JSON array. Each item has:
-      - index (1-based)
+      - index (positive 1-based integer)
       - scores (dict of dimension -> 0.0-1.0)
       - issues (string)
       - suggestion (string — corrected translation)
 
+    Entries with missing, non-integer, non-positive, or unrequested indices are
+    dropped rather than mapped to cue 0.
     Lines with avg score < retranslation_threshold get needs_retranslation=True.
     """
     # Strip any markdown fencing the LLM might have added
@@ -245,29 +295,48 @@ def _parse_review_response(
     if not isinstance(items, list):
         return []
 
+    allowed_set = set(allowed_indices) if allowed_indices is not None else None
+
     results = []
     for item in items:
         if not isinstance(item, dict):
             continue
 
+        # Require a positive integer 1-based index (reject missing, bool, float, str, <= 0)
+        raw_index = item.get("index")
+        if isinstance(raw_index, bool) or not isinstance(raw_index, int) or raw_index <= 0:
+            logger.warning(f"Dropping reviewer entry with invalid index: {raw_index!r}")
+            continue
+
+        line_index = raw_index - 1
+        if allowed_set is not None and line_index not in allowed_set:
+            logger.warning(f"Dropping reviewer entry for unrequested line_index={line_index}")
+            continue
+
         scores = item.get("scores", {})
-        if not scores:
+        if not isinstance(scores, dict) or not scores:
             continue
 
         # Calculate average score
-        score_values = [v for v in scores.values() if isinstance(v, (int, float))]
-        avg = sum(score_values) / max(len(score_values), 1)
+        score_values = [
+            v for v in scores.values()
+            if isinstance(v, (int, float)) and not isinstance(v, bool)
+        ]
+        if not score_values:
+            continue
+        avg = sum(score_values) / len(score_values)
 
-        # Convert 1-based index to 0-based
-        raw_index = item.get("index", 0)
-        line_index = raw_index - 1 if raw_index > 0 else 0
+        raw_issues = item.get("issues", "")
+        issues_str = raw_issues if isinstance(raw_issues, str) else ""
+        raw_suggestion = item.get("suggestion", "")
+        suggestion_str = raw_suggestion if isinstance(raw_suggestion, str) else ""
 
         results.append(ReviewResult(
             line_index=line_index,
             scores=scores,
             avg_score=round(avg, 3),
-            issues=item.get("issues", ""),
-            suggestion=item.get("suggestion", ""),
+            issues=issues_str,
+            suggestion=suggestion_str,
             needs_retranslation=avg < retranslation_threshold,
         ))
 
@@ -282,13 +351,16 @@ def apply_review_results(
     episode: Optional[str] = None,
     lang_code: Optional[str] = None,
     primary_code: Optional[str] = None,
+    glossary: Optional[Dict] = None,
+    requested_indices: Optional[Iterable[int]] = None,
 ) -> Dict[str, int]:
     """Apply review results to the parsed subtitle data.
 
-    - Lines below retranslation threshold: apply the reviewer's suggestion
-      and set needs_review=True so the user can verify.
-    - Lines between retranslation and flag thresholds: set needs_review=True
-      (user should look at these).
+    - Lines below retranslation threshold: sanitize, normalize, and validate the
+      reviewer's suggestion through ``validate_line`` before applying; rejected
+      suggestions leave existing text intact and flag the line for human review.
+    - Lines between retranslation and flag thresholds: merge review notes via
+      ``reconcile_review_flags`` so prior QC flags are preserved.
     - Lines above flag threshold: no action.
 
     Args:
@@ -298,37 +370,80 @@ def apply_review_results(
         project: Project name.
         episode: Episode name.
         lang_code: Target language code.
+        primary_code: Primary target language code.
+        glossary: Optional episode/project glossary for ``validate_line``.
+        requested_indices: Optional iterable of 0-based indices requested for review.
 
     Returns:
         Stats dict with counts.
     """
     retranslated = 0
     flagged = 0
+    rejected = 0
+
+    requested_set = set(requested_indices) if requested_indices is not None else None
+    effective_lang_code = lang_code or primary_code or ""
+    target_lang_name = "Greek" if _is_greek_code(effective_lang_code) else effective_lang_code
+    glossary_entries, glossary_index = _build_glossary_index(glossary, target_lang_name)
 
     for result in results:
         idx = result.line_index
         if idx < 0 or idx >= len(parsed_srt):
             continue
+        if requested_set is not None and idx not in requested_set:
+            continue
 
         if result.needs_retranslation and result.suggestion:
+            original = parsed_srt[idx].get("original", "") or ""
             old_trans = (
                 ((parsed_srt[idx].get("translations") or {}).get(lang_code) if lang_code else None)
                 or parsed_srt[idx].get("translated")
                 or ""
             )
-            # Apply the reviewer's corrected translation
+
+            sanitized = sanitize_translation_text(
+                result.suggestion,
+                source_text=original,
+                target_lang_code=effective_lang_code or None,
+            ).strip()
+            normalized = (
+                normalize_post_repair_text(sanitized, effective_lang_code).strip()
+                if sanitized
+                else ""
+            )
+
+            validation_issues = (
+                validate_line(
+                    original,
+                    normalized,
+                    effective_lang_code,
+                    _glossary_entries=glossary_entries,
+                    _glossary_index=glossary_index,
+                )
+                if normalized
+                else ["empty after sanitization"]
+            )
+
+            if not normalized or validation_issues:
+                logger.warning(
+                    f"Rejecting reviewer suggestion for line {idx}: {validation_issues}"
+                )
+                _merge_review_note(parsed_srt[idx], result.issues, scores=result.scores)
+                rejected += 1
+                flagged += 1
+                continue
+
+            # Apply the validated reviewer correction
             if not lang_code or primary_code is None or lang_code == primary_code:
-                parsed_srt[idx]["translated"] = result.suggestion
-            
+                parsed_srt[idx]["translated"] = normalized
+
             if "translations" not in parsed_srt[idx]:
                 parsed_srt[idx]["translations"] = {}
             if lang_code:
-                parsed_srt[idx]["translations"][lang_code] = result.suggestion
-                
-            parsed_srt[idx]["needs_review"] = True
-            parsed_srt[idx]["review_issues"] = result.issues
-            parsed_srt[idx]["review_scores"] = result.scores
-            
+                parsed_srt[idx]["translations"][lang_code] = normalized
+
+            _merge_review_note(parsed_srt[idx], result.issues, scores=result.scores)
+
             if project and episode:
                 try:
                     from utils.review_feedback import record_feedback
@@ -336,26 +451,30 @@ def apply_review_results(
                         project=project,
                         episode=episode,
                         line_index=idx,
-                        source=parsed_srt[idx].get("original", ""),
+                        source=original,
                         bad_target=old_trans,
-                        corrected_target=result.suggestion,
+                        corrected_target=normalized,
                         reason=f"LLM Reviewer correction: {result.issues}",
-                        lang_code=lang_code
+                        lang_code=lang_code,
+                        is_human_approved=False,
                     )
-                except Exception as e:
+                except Exception:
                     pass
             retranslated += 1
         elif result.scores:
             # Check if any individual dimension is below the flag threshold
-            min_score = min(result.scores.values()) if result.scores else 1.0
+            numeric_scores = [
+                v for v in result.scores.values()
+                if isinstance(v, (int, float)) and not isinstance(v, bool)
+            ]
+            min_score = min(numeric_scores) if numeric_scores else 1.0
             if min_score < flag_threshold:
-                parsed_srt[idx]["needs_review"] = True
-                parsed_srt[idx]["review_issues"] = result.issues
-                parsed_srt[idx]["review_scores"] = result.scores
+                _merge_review_note(parsed_srt[idx], result.issues, scores=result.scores)
                 flagged += 1
 
     return {
         "retranslated": retranslated,
         "flagged": flagged,
+        "rejected": rejected,
         "total_issues": len(results),
     }

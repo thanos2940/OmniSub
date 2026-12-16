@@ -312,3 +312,296 @@ def test_reconstruct_ass_sequential_fallback_skips_deleted():
 def test_export_ass_alias():
     """Verify export_ass is an alias for reconstruct_ass in ass_parser."""
     assert export_ass is reconstruct_ass
+
+
+# ============================================================================
+# Review Pipeline Hardening: Selector, Index Parsing, Validation, TM Feedback
+# ============================================================================
+
+def test_select_lines_for_review_clean_french_and_ass_greek():
+    """Clean French lines and ASS-styled Greek lines must not be falsely selected."""
+    from utils.review_pipeline import select_lines_for_review
+
+    french_rows = [
+        {
+            "original": f"We arrived at the station on time number {i}.",
+            "translated": f"Nous sommes arrivés à la gare numéro {i}.",
+            "translations": {"fr": f"Nous sommes arrivés à la gare numéro {i}."},
+        }
+        for i in range(20)
+    ]
+    assert select_lines_for_review(french_rows, {"terms": []}, target_lang_code="fr") == []
+
+    ass_greek_rows = [
+        {
+            "original": "{\\an8}Good morning,\\Nmy friend.",
+            "translated": "{\\an8}{\\pos(320,100)}Καλημέρα,\\Nφίλε μου.",
+            "translations": {"el": "{\\an8}{\\pos(320,100)}Καλημέρα,\\Nφίλε μου."},
+        }
+    ]
+    assert select_lines_for_review(ass_greek_rows, {"terms": []}, target_lang_code="el") == []
+
+    # Person terms must use word boundaries on visible source text (not substrings or tags)
+    glossary = {"terms": [{"term": "Al", "translation": "Αλ", "type": "person"}]}
+    boundary_rows = [
+        {"original": "{\\fnArial}We also walked home.", "translated": "Περπατήσαμε επίσης σπίτι."},
+        {"original": "<i>Al</i> is waiting outside.", "translated": "Ο Αλ περιμένει έξω."},
+        {"original": "Nothing special happens here.", "translated": "Τίποτα ιδιαίτερο εδώ."},
+        {"original": "Another calm neutral sentence.", "translated": "Άλλη μία ήρεμη πρόταση."},
+    ]
+    selected = select_lines_for_review(boundary_rows, glossary, target_lang_code="el")
+    assert selected == [1]
+
+
+def test_parse_review_response_drops_invalid_and_unrequested_indices():
+    """Malformed or unrequested reviewer indices are dropped instead of targeting cue 0."""
+    import json
+    from utils.review_pipeline import _parse_review_response
+
+    payload = json.dumps([
+        {"scores": {"accuracy": 0.2}, "issues": "missing index", "suggestion": "Κακό"},
+        {"index": 0, "scores": {"accuracy": 0.2}, "issues": "zero index", "suggestion": "Κακό"},
+        {"index": -2, "scores": {"accuracy": 0.2}, "issues": "negative index", "suggestion": "Κακό"},
+        {"index": True, "scores": {"accuracy": 0.2}, "issues": "bool index", "suggestion": "Κακό"},
+        {"index": "2", "scores": {"accuracy": 0.2}, "issues": "string index", "suggestion": "Κακό"},
+        {"index": 2.5, "scores": {"accuracy": 0.2}, "issues": "float index", "suggestion": "Κακό"},
+        {"index": 5, "scores": {"accuracy": 0.2}, "issues": "unrequested index", "suggestion": "Κακό"},
+        {"index": 2, "scores": {"accuracy": 0.4}, "issues": "valid issue", "suggestion": "Σωστό"},
+    ])
+
+    results = _parse_review_response(payload, retranslation_threshold=0.70, allowed_indices=[1, 3])
+    assert len(results) == 1
+    assert results[0].line_index == 1
+    assert results[0].suggestion == "Σωστό"
+    assert results[0].needs_retranslation is True
+
+
+def test_apply_review_results_validates_suggestions_and_preserves_flags():
+    """Invalid suggestions are rejected, Greek '?' is normalized, and prior QC flags survive."""
+    from utils.review_pipeline import apply_review_results, ReviewResult
+
+    rows = [
+        {
+            "original": "<i>Hello world</i>",
+            "translated": "<i>Γεια σου κόσμε</i>",
+            "translations": {"el": "<i>Γεια σου κόσμε</i>"},
+            "needs_review": True,
+            "review_issues": "Conformance: CPS high",
+        },
+        {
+            "original": "Good morning",
+            "translated": "Καλημέρα",
+            "translations": {"el": "Καλημέρα"},
+            "needs_review": True,
+            "review_issues": "Glossary check",
+        },
+        {
+            "original": "How are you doing",
+            "translated": "Πώς τα πας;",
+            "translations": {"el": "Πώς τα πας;"},
+            "needs_review": True,
+            "review_issues": "Prior QC note",
+        },
+        {
+            "original": "How are you?",
+            "translated": "Πώς είσαι;",
+            "translations": {"el": "Πώς είσαι;"},
+        },
+        {
+            "original": "Meet Eren today.",
+            "translated": "Συνάντησε τον Έρεν σήμερα.",
+            "translations": {"el": "Συνάντησε τον Έρεν σήμερα."},
+        },
+        {
+            "original": "Untouched unrequested line.",
+            "translated": "Αμετάβλητη γραμμή.",
+            "translations": {"el": "Αμετάβλητη γραμμή."},
+        },
+        {
+            "original": "Watch out!",
+            "translated": "Πρόσεχε!",
+            "translations": {"el": "Πρόσεχε!"},
+            "needs_review": True,
+            "review_issues": "Conformance: line too long",
+        },
+    ]
+
+    glossary = {"terms": [{"term": "Eren", "translation": "Έρεν", "type": "person"}]}
+
+    results = [
+        # 0: drops <i> tags -> must be rejected
+        ReviewResult(
+            line_index=0,
+            scores={"accuracy": 0.4},
+            avg_score=0.4,
+            issues="Dropped italic tags test",
+            suggestion="Γεια σου κόσμε",
+            needs_retranslation=True,
+        ),
+        # 1: prompt leak -> must be rejected
+        ReviewResult(
+            line_index=1,
+            scores={"accuracy": 0.4},
+            avg_score=0.4,
+            issues="Prompt leak test",
+            suggestion="[prev] Previous line context",
+            needs_retranslation=True,
+        ),
+        # 2: untranslated Latin with '?' in Greek -> must be rejected
+        ReviewResult(
+            line_index=2,
+            scores={"accuracy": 0.4},
+            avg_score=0.4,
+            issues="Untranslated Latin question",
+            suggestion="How are you doing?",
+            needs_retranslation=True,
+        ),
+        # 3: Greek suggestion with Latin '?' -> normalized to ';' before writing
+        ReviewResult(
+            line_index=3,
+            scores={"accuracy": 0.5},
+            avg_score=0.5,
+            issues="More natural phrasing",
+            suggestion="Τι κάνεις?",
+            needs_retranslation=True,
+        ),
+        # 4: drops required glossary term -> must be rejected
+        ReviewResult(
+            line_index=4,
+            scores={"glossary": 0.3},
+            avg_score=0.3,
+            issues="Wrong name",
+            suggestion="Συνάντησε τον Άρμιν σήμερα.",
+            needs_retranslation=True,
+        ),
+        # 5: unrequested index -> must be ignored
+        ReviewResult(
+            line_index=5,
+            scores={"accuracy": 0.3},
+            avg_score=0.3,
+            issues="Should be ignored",
+            suggestion="Αλλαγμένη γραμμή.",
+            needs_retranslation=True,
+        ),
+        # 6: flagged only -> must preserve prior review_issues
+        ReviewResult(
+            line_index=6,
+            scores={"tone": 0.75},
+            avg_score=0.75,
+            issues="Tone slightly informal",
+            suggestion="",
+            needs_retranslation=False,
+        ),
+    ]
+
+    stats = apply_review_results(
+        rows,
+        results,
+        lang_code="el",
+        primary_code="el",
+        glossary=glossary,
+        requested_indices=[0, 1, 2, 3, 4, 6],
+    )
+
+    assert stats["retranslated"] == 1
+    assert stats["rejected"] == 4
+
+    # 0: tag-dropping suggestion rejected; prior QC flag preserved
+    assert rows[0]["translated"] == "<i>Γεια σου κόσμε</i>"
+    assert "Conformance: CPS high" in rows[0]["review_issues"]
+    assert "Dropped italic tags test" in rows[0]["review_issues"]
+
+    # 1: prompt leak rejected; prior QC flag preserved
+    assert rows[1]["translated"] == "Καλημέρα"
+    assert "Glossary check" in rows[1]["review_issues"]
+
+    # 2: untranslated Latin with '?' rejected; prior QC flag preserved
+    assert rows[2]["translated"] == "Πώς τα πας;"
+    assert "Prior QC note" in rows[2]["review_issues"]
+
+    # 3: Greek '?' normalized to ';'
+    assert rows[3]["translated"] == "Τι κάνεις;"
+    assert "?" not in rows[3]["translated"]
+    assert rows[3]["translations"]["el"] == "Τι κάνεις;"
+
+    # 4: glossary violation rejected
+    assert rows[4]["translated"] == "Συνάντησε τον Έρεν σήμερα."
+
+    # 5: unrequested cue untouched
+    assert rows[5]["translated"] == "Αμετάβλητη γραμμή."
+    assert "needs_review" not in rows[5]
+
+    # 6: flagged cue preserves prior review_issues
+    assert rows[6]["needs_review"] is True
+    assert "Conformance: line too long" in rows[6]["review_issues"]
+    assert "Tone slightly informal" in rows[6]["review_issues"]
+
+
+def test_automated_review_does_not_blacklist_or_write_gold_tm(monkeypatch, tmp_path):
+    """Automated reviewer suggestions must not blacklist prior text or write gold TM entries."""
+    from utils import review_feedback
+    from utils.review_pipeline import apply_review_results, ReviewResult
+
+    monkeypatch.setattr(review_feedback, "DB_FILE", str(tmp_path / "feedback.db"))
+    review_feedback._init()
+
+    mock_blacklist_add = MagicMock()
+    monkeypatch.setattr(review_feedback.blacklist, "add", mock_blacklist_add)
+
+    mock_tm_instance = MagicMock()
+    mock_tm_cls = MagicMock(return_value=mock_tm_instance)
+    monkeypatch.setattr(review_feedback, "TranslationMemory", mock_tm_cls)
+    monkeypatch.setattr(review_feedback.storage, "load_global_config", lambda: {"tm_enabled": True})
+
+    rows = [
+        {
+            "original": "Good evening",
+            "translated": "Καλημέρα",
+            "translations": {"el": "Καλημέρα"},
+        }
+    ]
+    results = [
+        ReviewResult(
+            line_index=0,
+            scores={"accuracy": 0.4},
+            avg_score=0.4,
+            issues="Wrong time of day",
+            suggestion="Καλησπέρα",
+            needs_retranslation=True,
+        )
+    ]
+
+    stats = apply_review_results(
+        rows,
+        results,
+        project="proj",
+        episode="S01E01",
+        lang_code="el",
+        primary_code="el",
+        requested_indices=[0],
+    )
+
+    assert stats["retranslated"] == 1
+    assert rows[0]["translated"] == "Καλησπέρα"
+    assert not mock_blacklist_add.called
+    assert not mock_tm_instance.add_translations.called
+
+    # Human-approved feedback still blacklists and records gold TM entry
+    review_feedback.record_feedback(
+        project="proj",
+        episode="S01E01",
+        line_index=0,
+        source="Good evening",
+        bad_target="Καλημέρα",
+        corrected_target="Καλησπέρα",
+        reason="User edit in editor",
+        lang_code="el",
+        is_human_approved=True,
+    )
+    assert mock_blacklist_add.called
+    mock_tm_instance.add_translations.assert_called_once_with(
+        source_lines=["Good evening"],
+        target_lines=["Καλησπέρα"],
+        episode_name="S01E01",
+        is_user_edited=True,
+    )
