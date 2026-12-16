@@ -7,7 +7,7 @@ import logging
 import os
 import tempfile
 from pathlib import Path
-from typing import List, Dict, Optional
+from typing import Any, List, Dict, Optional, Tuple
 
 from utils import storage
 from utils.language_codes import to_code, output_filename_from_original
@@ -38,12 +38,93 @@ def _apply_output_conformance(rows: List[Dict], target_lang_code: str, global_co
         logger.warning(f"Output conformance wrapping failed: {e}")
 
 
+def _scan_dir_1level_cached(
+    dir_path: Path,
+    dir_listing_cache: Dict[str, Any],
+    video_exts: set,
+) -> Optional[Tuple[List[Path], Dict[str, Path]]]:
+    """Return cached (video_files, all_files_by_lower_path) for a single directory, or None if unreadable."""
+    cache_key = f"dir1:{str(dir_path).lower()}"
+    if cache_key in dir_listing_cache:
+        return dir_listing_cache[cache_key]
+
+    videos: List[Path] = []
+    all_files: Dict[str, Path] = {}
+    try:
+        with os.scandir(dir_path) as it:
+            for entry in it:
+                try:
+                    if entry.is_file():
+                        p = Path(entry.path)
+                        all_files[str(p).lower()] = p
+                        if os.path.splitext(entry.name)[1].lower() in video_exts:
+                            videos.append(p)
+                except OSError:
+                    continue
+    except OSError:
+        dir_listing_cache[cache_key] = None
+        return None
+
+    result = (videos, all_files)
+    dir_listing_cache[cache_key] = result
+    return result
+
+
+def _scan_root_2level_cached(
+    root_path: Path,
+    dir_listing_cache: Dict[str, Any],
+    video_exts: set,
+) -> Optional[Tuple[List[Path], Dict[str, Path]]]:
+    """Return cached (video_files, all_files_by_lower_path) across root and its immediate subdirs, or None."""
+    cache_key = f"tree2:{str(root_path).lower()}"
+    if cache_key in dir_listing_cache:
+        return dir_listing_cache[cache_key]
+
+    videos: List[Path] = []
+    all_files: Dict[str, Path] = {}
+    try:
+        with os.scandir(root_path) as it:
+            for entry in it:
+                try:
+                    if entry.is_file():
+                        p = Path(entry.path)
+                        all_files[str(p).lower()] = p
+                        if os.path.splitext(entry.name)[1].lower() in video_exts:
+                            videos.append(p)
+                    elif entry.is_dir():
+                        try:
+                            with os.scandir(entry.path) as sub_it:
+                                for sub_entry in sub_it:
+                                    try:
+                                        if sub_entry.is_file():
+                                            ep = Path(sub_entry.path)
+                                            all_files[str(ep).lower()] = ep
+                                            if os.path.splitext(sub_entry.name)[1].lower() in video_exts:
+                                                videos.append(ep)
+                                    except OSError:
+                                        continue
+                        except OSError:
+                            continue
+                except OSError:
+                    continue
+    except OSError:
+        dir_listing_cache[cache_key] = None
+        return None
+
+    result = (videos, all_files)
+    dir_listing_cache[cache_key] = result
+    return result
+
+
 def resolve_cross_share_media(
     media_path: Optional[str],
     episode_name: Optional[str] = None,
     metadata: Optional[Dict] = None,
     global_config: Optional[Dict] = None,
     project_name: Optional[str] = None,
+    resolver: Optional[Any] = None,
+    proj_meta: Optional[Dict] = None,
+    dir_listing_cache: Optional[Dict[str, Any]] = None,
 ) -> Optional[Path]:
     """Re-resolve stale or cross-share media paths when direct path mapping fails.
 
@@ -56,74 +137,73 @@ def resolve_cross_share_media(
     if metadata is None:
         metadata = {}
     if global_config is None:
-        from utils import storage
         global_config = storage.load_global_config()
+    if dir_listing_cache is None:
+        dir_listing_cache = {}
 
-    from integrations.path_resolver import PathResolver
     mappings = global_config.get("arr_path_mappings", [])
-    resolver = PathResolver(mappings)
+    if resolver is None:
+        from integrations.path_resolver import PathResolver
+        resolver = PathResolver(mappings)
 
-    # 1. Direct check
+    # 1. Direct check (find_media_file already calls resolver.resolve and verifies existence)
     found = resolver.find_media_file(media_path, episode_name=episode_name)
     if found:
         p = Path(found)
-        if p.exists() and p.is_file():
+        if p.is_file():
             if str(p) != media_path:
                 metadata["arr_media_path"] = str(p)
             return p
 
-    resolved_direct = resolver.resolve(media_path)
-    if resolved_direct:
-        p_dir = Path(resolved_direct)
-        if p_dir.exists() and p_dir.is_file():
-            if str(p_dir) != media_path:
-                metadata["arr_media_path"] = str(p_dir)
-            return p_dir
-
     video_exts = {".mkv", ".mp4", ".avi", ".m4v", ".ts", ".mov"}
     target_filename = Path(media_path).name
+    target_filename_lower = target_filename.lower()
+    ep_lower = episode_name.lower() if episode_name else None
 
     # 2. Check project_meta["arr_path"] / "path" / "media_path"
-    proj_name = project_name or metadata.get("project_name")
-    from utils import storage
-    proj_meta = storage.load_project_metadata(proj_name) if proj_name else None
+    if proj_meta is None:
+        proj_name = project_name or metadata.get("project_name")
+        proj_meta = storage.load_project_metadata(proj_name) if proj_name else None
 
     if proj_meta:
+        parent_dir_name = Path(media_path).parent.name
         for pkey in ("arr_path", "path", "media_path", "root_folder_path"):
             cand_folder = proj_meta.get(pkey)
             if not cand_folder:
                 continue
-            resolved_folder = resolver.resolve(cand_folder)
-            rf_path = Path(resolved_folder)
-            if not rf_path.exists() or not rf_path.is_dir():
+            res_key = f"resolved:{str(cand_folder).lower()}"
+            if res_key in dir_listing_cache:
+                resolved_folder = dir_listing_cache[res_key]
+            else:
+                resolved_folder = resolver.resolve(cand_folder)
+                dir_listing_cache[res_key] = resolved_folder
+            if not resolved_folder:
                 continue
+            rf_path = Path(resolved_folder)
 
-            parent_dir_name = Path(media_path).parent.name
+            scanned = _scan_root_2level_cached(rf_path, dir_listing_cache, video_exts)
+            if scanned is None:
+                continue
+            videos, all_files = scanned
+
             if parent_dir_name:
                 cand_in_season = rf_path / parent_dir_name / target_filename
-                if cand_in_season.exists() and cand_in_season.is_file():
-                    metadata["arr_media_path"] = str(cand_in_season)
-                    return cand_in_season
+                matched = all_files.get(str(cand_in_season).lower())
+                if matched is not None:
+                    metadata["arr_media_path"] = str(matched)
+                    return matched
 
             cand_direct = rf_path / target_filename
-            if cand_direct.exists() and cand_direct.is_file():
-                metadata["arr_media_path"] = str(cand_direct)
-                return cand_direct
+            matched = all_files.get(str(cand_direct).lower())
+            if matched is not None:
+                metadata["arr_media_path"] = str(matched)
+                return matched
 
-            try:
-                for sub in rf_path.iterdir():
-                    if sub.is_file() and sub.suffix.lower() in video_exts:
-                        if sub.name.lower() == target_filename.lower() or (episode_name and episode_name.lower() in sub.name.lower()):
-                            metadata["arr_media_path"] = str(sub)
-                            return sub
-                    elif sub.is_dir():
-                        for ep_file in sub.iterdir():
-                            if ep_file.is_file() and ep_file.suffix.lower() in video_exts:
-                                if ep_file.name.lower() == target_filename.lower() or (episode_name and episode_name.lower() in ep_file.name.lower()):
-                                    metadata["arr_media_path"] = str(ep_file)
-                                    return ep_file
-            except OSError:
-                pass
+            for v in videos:
+                v_name_lower = v.name.lower()
+                if v_name_lower == target_filename_lower or (ep_lower and ep_lower in v_name_lower):
+                    metadata["arr_media_path"] = str(v)
+                    return v
 
     # 3. Probe alternative path_mappings roots preserving relative tail
     norm_media = media_path.replace("\\", "/")
@@ -143,29 +223,41 @@ def resolve_cross_share_media(
     if target_filename not in tails_to_try:
         tails_to_try.append(target_filename)
 
+    import re
+    ep_pattern = re.compile(rf"(?i)(?:\b|_){re.escape(episode_name)}(?:\b|_)") if episode_name else None
+
     for m in mappings:
         local_root_str = m.get("local")
         if not local_root_str:
             continue
         local_root = Path(local_root_str)
-        if not local_root.exists() or not local_root.is_dir():
+        root_ok_key = f"isdir:{str(local_root).lower()}"
+        if root_ok_key in dir_listing_cache:
+            root_ok = dir_listing_cache[root_ok_key]
+        else:
+            try:
+                root_ok = local_root.is_dir()
+            except OSError:
+                root_ok = False
+            dir_listing_cache[root_ok_key] = root_ok
+        if not root_ok:
             continue
 
         for tail in tails_to_try:
             cand = local_root / tail
-            try:
-                if cand.exists() and cand.is_file():
-                    metadata["arr_media_path"] = str(cand)
-                    return cand
-                if cand.parent.exists() and cand.parent.is_dir():
-                    import re
-                    for f in cand.parent.iterdir():
-                        if f.is_file() and f.suffix.lower() in video_exts:
-                            if episode_name and (re.search(rf"(?i)(?:\b|_){re.escape(episode_name)}(?:\b|_)", f.name) or episode_name.lower() in f.name.lower()):
-                                metadata["arr_media_path"] = str(f)
-                                return f
-            except OSError:
-                pass
+            dir_scanned = _scan_dir_1level_cached(cand.parent, dir_listing_cache, video_exts)
+            if dir_scanned is None:
+                continue
+            dir_videos, dir_all_files = dir_scanned
+            matched = dir_all_files.get(str(cand).lower())
+            if matched is not None:
+                metadata["arr_media_path"] = str(matched)
+                return matched
+            if ep_lower:
+                for f in dir_videos:
+                    if (ep_pattern and ep_pattern.search(f.name)) or ep_lower in f.name.lower():
+                        metadata["arr_media_path"] = str(f)
+                        return f
 
     return None
 
@@ -196,6 +288,7 @@ def _current_media_file(episode_name: str, metadata: Dict, global_config: Dict, 
         metadata=metadata,
         global_config=global_config,
         project_name=project_name or metadata.get("project_name"),
+        resolver=resolver,
     )
     if resolved_cross:
         return resolved_cross

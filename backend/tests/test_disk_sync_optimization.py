@@ -659,3 +659,219 @@ class TestSubtitleIndexEquivalenceAndScaling:
         assert gathered_total <= total_eps * 4, f"Expected linear candidate evaluations, got {gathered_total}"
         assert ml_calls <= total_eps * 2, f"Expected linear matches_language calls, got {ml_calls}"
 
+    def test_steady_state_100_episodes_constant_os_stat_calls(self, tmp_path, monkeypatch):
+        """Steady-state 100-episode sync should issue O(unique folders) os.stat calls on the media tree."""
+        project = "Steady100Show"
+        media_dir = _make_completed_project(tmp_path, project, num_episodes=100)
+        nas_prefix = str(tmp_path / "media")
+
+        orig_os_stat = os.stat
+        media_stat_calls = []
+
+        def counting_os_stat(path, *args, **kwargs):
+            if str(path).startswith(nas_prefix):
+                media_stat_calls.append(str(path))
+            return orig_os_stat(path, *args, **kwargs)
+
+        service = DiskSyncService()
+        monkeypatch.setattr(os, "stat", counting_os_stat)
+
+        with patch.object(DiskSyncService, "_dir_reachable", wraps=DiskSyncService._dir_reachable) as mock_reach:
+            res = service.sync_project_disk(project)
+
+        assert res["success"] is True
+        assert res["scanned_episodes"] == 100
+        # Folder was scanned without OSError so dir_files proves visibility without _dir_reachable
+        assert mock_reach.call_count == 0
+        # Constant per-folder probes (< 20) instead of 504-604 per-episode os.stat calls
+        assert len(media_stat_calls) < 20, f"Too many media os.stat calls ({len(media_stat_calls)}): {media_stat_calls[:10]}"
+
+    def test_remote_mapped_100_episodes_constant_os_stat_and_no_cross_share_storm(self, tmp_path, monkeypatch):
+        """Remote-mapped 100-episode sync should cache parent mappings and resolve media from scandir snapshot."""
+        from services.translation import export_formatter
+
+        project = "RemoteMapped100Show"
+        remote_root = "/remote_nas/tv"
+        local_root = tmp_path / "local_nas" / "tv"
+        season_dir = local_root / project / "Season 01"
+        season_dir.mkdir(parents=True, exist_ok=True)
+
+        storage.save_global_config({
+            "arr_path_mappings": [{"remote": remote_root, "local": str(local_root)}],
+        })
+        storage.create_project(project, {
+            "show_name": project,
+            "target_language": "Greek",
+            "path": f"{remote_root}/{project}",
+        })
+
+        for i in range(1, 101):
+            ep = f"S01E{i:02d}"
+            (season_dir / f"{project} - {ep}.mkv").write_bytes(b"video")
+            (season_dir / f"{project} - {ep}.en.srt").write_text(SAMPLE_EN_SRT, encoding="utf-8")
+            (season_dir / f"{project} - {ep}.el.srt").write_text(SAMPLE_EL_SRT, encoding="utf-8")
+            cues = [{
+                "id": "1",
+                "timecode": "00:00:01,000 --> 00:00:02,000",
+                "original": "Hello world",
+                "translated": "Γεια σου κόσμε",
+                "translations": {"el": "Γεια σου κόσμε"},
+            }]
+            storage.save_episode(project, ep, cues, {
+                "episode_name": ep,
+                "line_count": 1,
+                "arr_media_path": f"{remote_root}/{project}/Season 01/{project} - {ep}.mkv",
+                "arr_sub_path": f"{remote_root}/{project}/Season 01/{project} - {ep}.en.srt",
+                "arr_target_path": f"{remote_root}/{project}/Season 01/{project} - {ep}.el.srt",
+                "has_source_sub": True,
+                "arr_has_target": True,
+                "translated": True,
+                "translation_status": "completed",
+            }, update_stats=False)
+
+        orig_os_stat = os.stat
+        stat_calls = []
+        prefixes = (str(local_root), remote_root)
+
+        def counting_os_stat(path, *args, **kwargs):
+            s = str(path)
+            if s.startswith(prefixes):
+                stat_calls.append(s)
+            return orig_os_stat(path, *args, **kwargs)
+
+        monkeypatch.setattr(os, "stat", counting_os_stat)
+        service = DiskSyncService()
+
+        with patch(
+            "services.translation.export_formatter.resolve_cross_share_media",
+            wraps=export_formatter.resolve_cross_share_media,
+        ) as mock_cross:
+            res = service.sync_project_disk(project)
+
+        assert res["success"] is True
+        assert res["scanned_episodes"] == 100
+        assert mock_cross.call_count == 0
+        assert len(stat_calls) < 20, f"Too many remote/local os.stat calls ({len(stat_calls)}): {stat_calls[:10]}"
+        meta_ep1 = storage.load_episode_metadata(project, "S01E01")
+        assert Path(meta_ep1["arr_media_path"]) == season_dir / f"{project} - S01E01.mkv"
+
+    def test_stale_paths_single_pass_cross_share_and_cached_root_listing(self, tmp_path, monkeypatch):
+        """Stale episodes invoke resolve_cross_share_media at most once each and reuse one root scandir."""
+        from services.translation import export_formatter
+
+        project = "Stale10Show"
+        new_root = tmp_path / "new_share" / project
+        new_season = new_root / "Season 01"
+        new_season.mkdir(parents=True, exist_ok=True)
+        # First 5 episodes exist on the new share; episodes 6-10 are misses (None)
+        for i in range(1, 6):
+            (new_season / f"{project} - S01E{i:02d}.mkv").write_bytes(b"video")
+
+        storage.save_global_config({
+            "arr_path_mappings": [{"remote": "/old_share", "local": str(tmp_path / "new_share")}],
+        })
+        storage.create_project(project, {
+            "show_name": project,
+            "target_language": "Greek",
+            "arr_path": str(new_root),
+        })
+        for i in range(1, 11):
+            ep = f"S01E{i:02d}"
+            storage.save_episode_metadata(project, ep, {
+                "episode_name": ep,
+                "arr_media_path": f"/stale_mount/{project}/Season 01/{project} - {ep}.mkv",
+            }, update_stats=False)
+
+        orig_scandir = os.scandir
+        in_cross_share = False
+        cross_share_scandirs = []
+
+        def counting_scandir(path="."):
+            if in_cross_share:
+                cross_share_scandirs.append(str(path).lower())
+            return orig_scandir(path)
+
+        orig_resolve = export_formatter.resolve_cross_share_media
+        resolve_calls = 0
+
+        def wrapped_resolve(*args, **kwargs):
+            nonlocal in_cross_share, resolve_calls
+            resolve_calls += 1
+            in_cross_share = True
+            try:
+                return orig_resolve(*args, **kwargs)
+            finally:
+                in_cross_share = False
+
+        monkeypatch.setattr(os, "scandir", counting_scandir)
+        monkeypatch.setattr(export_formatter, "resolve_cross_share_media", wrapped_resolve)
+
+        service = DiskSyncService()
+        res = service.sync_project_disk(project, auto_add_new_episodes=False)
+
+        assert res["success"] is True
+        # At most once per unique stale episode (10 calls instead of 20)
+        assert resolve_calls == 10
+        # Root folder and its Season 01 subdir scanned once each inside resolve_cross_share_media
+        assert cross_share_scandirs.count(str(new_root).lower()) == 1
+        assert cross_share_scandirs.count(str(new_season).lower()) == 1
+        # Hits are persisted to metadata; misses remain unchanged without a second lookup
+        for i in range(1, 6):
+            m = storage.load_episode_metadata(project, f"S01E{i:02d}")
+            assert Path(m["arr_media_path"]) == new_season / f"{project} - S01E{i:02d}.mkv"
+        for i in range(6, 11):
+            m = storage.load_episode_metadata(project, f"S01E{i:02d}")
+            assert m["arr_media_path"].startswith("/stale_mount/")
+
+    def test_sync_all_projects_disk_shares_single_path_resolver(self, tmp_path, monkeypatch):
+        """sync_all_projects_disk across 5 projects instantiates PathResolver exactly once."""
+        from integrations.path_resolver import PathResolver
+
+        for idx in range(1, 6):
+            _make_completed_project(tmp_path, f"MultiProj{idx}", num_episodes=2)
+
+        init_count = 0
+        orig_init = PathResolver.__init__
+
+        def counting_init(self, *args, **kwargs):
+            nonlocal init_count
+            init_count += 1
+            return orig_init(self, *args, **kwargs)
+
+        monkeypatch.setattr(PathResolver, "__init__", counting_init)
+        service = DiskSyncService()
+        res = service.sync_all_projects_disk()
+
+        assert res["success"] is True
+        assert res["total_projects"] == 5
+        assert init_count == 1
+
+    def test_dir_reachable_memoized_and_offline_share_preserves_metadata(self, tmp_path, monkeypatch):
+        """When a NAS folder fails os.scandir with OSError, _dir_reachable is memoized and metadata is preserved."""
+        project = "OfflineShareShow"
+        media_dir = _make_completed_project(tmp_path, project, num_episodes=5)
+
+        orig_scandir = os.scandir
+        target_key = str(media_dir).lower()
+
+        def failing_scandir(path="."):
+            if str(Path(path)).lower() == target_key:
+                raise OSError("Simulated NAS disconnect")
+            return orig_scandir(path)
+
+        monkeypatch.setattr(os, "scandir", failing_scandir)
+        service = DiskSyncService()
+
+        with patch.object(DiskSyncService, "_dir_reachable", wraps=DiskSyncService._dir_reachable) as mock_reach:
+            res = service.sync_project_disk(project)
+
+        assert res["success"] is True
+        assert res["translations_removed"] == 0
+        # _dir_reachable memoized across all 5 episodes for the same failed directory
+        assert mock_reach.call_count <= 1
+        # Offline share safety: arr_has_target and arr_sub_path must remain intact
+        for i in range(1, 6):
+            meta = storage.load_episode_metadata(project, f"S01E{i:02d}")
+            assert meta["arr_has_target"] is True
+            assert meta["arr_target_path"] is not None
+            assert meta["arr_sub_path"] is not None
