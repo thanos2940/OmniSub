@@ -103,10 +103,12 @@ class RateLimiter:
 
     async def acquire(self):
         """Acquire a token, waiting if necessary."""
+        reserved = False
         while True:
             wait_time = 0.0
             backoff_wait = 0.0
             changed = False
+            committed = False
             async with self._lock:
                 # Check daily reset
                 now = time.time()
@@ -123,6 +125,12 @@ class RateLimiter:
                 # Calculate backoff wait if currently rate-limited by RPM
                 if now < self._backoff_until:
                     backoff_wait = self._backoff_until - now
+                    reserved = False
+                elif reserved:
+                    # Reserved token slot matured without backoff or exhaustion; commit now
+                    self._daily_count += 1
+                    changed = True
+                    committed = True
                 else:
                     # Refill tokens
                     elapsed = now - self._last_refill
@@ -131,32 +139,35 @@ class RateLimiter:
                     self._last_refill = now
 
                     # If no tokens, calculate token wait
-                    token_wait = 0.0
                     if self._tokens < 1.0:
                         token_wait = (1.0 - self._tokens) / (self.requests_per_minute / 60.0)
                         self._tokens = 0.0  # Reset tokens to 0 since we are waiting for the next one
                         self._last_refill = now + token_wait
+                        wait_time = token_wait
+                        reserved = True
                     else:
                         self._tokens -= 1.0
+                        # Increment daily count since we are committing to make a request
+                        self._daily_count += 1
+                        committed = True
 
-                    wait_time = token_wait
-
-                    # Increment daily count since we are committing to make a request
-                    self._daily_count += 1
                     changed = True
 
             if changed and self.on_change:
                 self.on_change()
+
+            if committed:
+                break
 
             # If backing off from an RPM limit, sleep outside the lock without claiming a token
             if backoff_wait > 0.0:
                 await asyncio.sleep(backoff_wait)
                 continue
 
-            # Sleep outside the lock for normal token refill pacing
+            # Sleep outside the lock for normal token refill pacing, then re-check state
             if wait_time > 0.0:
                 await asyncio.sleep(wait_time)
-            break
+                continue
 
         # Adaptive concurrency: a successful acquire (no 429) is an "increase" signal.
         try:
@@ -167,13 +178,15 @@ class RateLimiter:
 
     def acquire_sync(self):
         """Synchronous version of acquire for non-async callers."""
+        reserved = False
         while True:
-            now = time.time()
             wait_time = 0.0
             backoff_wait = 0.0
             changed = False
+            committed = False
 
             with self._lock:
+                now = time.time()
                 if now >= self._daily_reset:
                     self._daily_count = 0
                     self._daily_exhausted = False
@@ -185,26 +198,35 @@ class RateLimiter:
 
                 if now < self._backoff_until:
                     backoff_wait = self._backoff_until - now
+                    reserved = False
+                elif reserved:
+                    self._daily_count += 1
+                    changed = True
+                    committed = True
                 else:
                     elapsed = now - self._last_refill
                     refill_amount = elapsed * (self.requests_per_minute / 60.0)
                     self._tokens = min(float(self.requests_per_minute), self._tokens + refill_amount)
                     self._last_refill = now
 
-                    token_wait = 0.0
                     if self._tokens < 1.0:
                         token_wait = (1.0 - self._tokens) / (self.requests_per_minute / 60.0)
                         self._tokens = 0.0
                         self._last_refill = now + token_wait
+                        wait_time = token_wait
+                        reserved = True
                     else:
                         self._tokens -= 1.0
+                        self._daily_count += 1
+                        committed = True
 
-                    wait_time = token_wait
-                    self._daily_count += 1
                     changed = True
 
             if changed and self.on_change:
                 self.on_change()
+
+            if committed:
+                break
 
             if backoff_wait > 0.0:
                 time.sleep(backoff_wait)
@@ -212,7 +234,7 @@ class RateLimiter:
 
             if wait_time > 0.0:
                 time.sleep(wait_time)
-            break
+                continue
 
         try:
             from utils.concurrency_controller import concurrency_manager
