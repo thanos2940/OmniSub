@@ -29,7 +29,10 @@ from utils.language_codes import to_code
 from utils.srt_parser import build_scene_ast, build_macro_chunks
 from utils.structured_output import parse_structured, parse_new_terms
 from utils.model_resolver import resolve_model
-from utils.translation_memory import TranslationMemory as _BaseTranslationMemory
+from utils.translation_memory import (
+    TranslationMemory as _BaseTranslationMemory,
+    sample_lines_for_few_shot,
+)
 from adk_agents.llm_factory import get_recommended_chunk_size, resolve_thinking_budget
 from services.prompt_assembler import (
     compile_bible,
@@ -156,21 +159,38 @@ class BatchTranslator:
                 continue
             untranslated_indices.append(idx)
 
+        # Whole-episode single-call planning vs macro-chunk / scene planning (parity with live worker).
+        episode_mode = config.get("episode_request_mode", "auto")
+        raw_whole_cap = config.get("whole_episode_max_cues", 1200)
+        whole_cap = 1200 if raw_whole_cap is None else int(raw_whole_cap)
+        use_whole_episode = (
+            episode_mode != "scenes"
+            and len(untranslated_indices) > 0
+            and (episode_mode == "whole" or len(untranslated_indices) <= whole_cap)
+        )
+
         # Episode-level TM semantic prefetch (one tm.search call per episode).
+        # Whole-episode mode keeps at most 5 few-shot examples, so cap its query sample
+        # deterministically; scene mode keeps full coverage for per-chunk lookups.
         # Fall back to tm.build_few_shot_block only if a mock object lacks `search`.
         episode_tm_search_results: Dict[int, List[Dict]] = {}
         tm_has_search = tm is not None and callable(getattr(tm, "search", None))
         if tm_has_search and untranslated_indices:
             try:
-                untranslated_sources = [rows[i].get("original", "") for i in untranslated_indices]
+                tm_search_indices = (
+                    sample_lines_for_few_shot(untranslated_indices)
+                    if use_whole_episode
+                    else untranslated_indices
+                )
+                untranslated_sources = [rows[i].get("original", "") for i in tm_search_indices]
                 raw_tm_hits = tm.search(
                     untranslated_sources,
                     top_k=2,
                     similarity_threshold=tm_sim_threshold,
                 )
                 for local_i, matches in (raw_tm_hits or {}).items():
-                    if 0 <= local_i < len(untranslated_indices):
-                        episode_tm_search_results[untranslated_indices[local_i]] = matches
+                    if 0 <= local_i < len(tm_search_indices):
+                        episode_tm_search_results[tm_search_indices[local_i]] = matches
             except Exception as e:
                 logger.warning(f"Batch: TM episode-level search failed for {project}/{episode}: {e}")
 
@@ -205,16 +225,6 @@ class BatchTranslator:
             except Exception as e:
                 logger.warning(f"Batch: TM few-shot lookup failed for {project}/{episode}: {e}")
                 return ""
-
-        # Whole-episode single-call planning vs macro-chunk / scene planning (parity with live worker).
-        episode_mode = config.get("episode_request_mode", "auto")
-        raw_whole_cap = config.get("whole_episode_max_cues", 1200)
-        whole_cap = 1200 if raw_whole_cap is None else int(raw_whole_cap)
-        use_whole_episode = (
-            episode_mode != "scenes"
-            and len(untranslated_indices) > 0
-            and (episode_mode == "whole" or len(untranslated_indices) <= whole_cap)
-        )
 
         reqs: List[TranslationRequest] = []
         if use_whole_episode:

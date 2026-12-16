@@ -214,3 +214,84 @@ async def test_atomic_runner_scene_mode_prefetches_tm_once_per_episode(tmp_path,
     # Each scene received its relevant few-shot examples
     assert any("First cue." in p for p in captured_prompts)
     assert any("Middle cue." in p for p in captured_prompts)
+
+
+@pytest.mark.asyncio
+async def test_atomic_runner_whole_episode_caps_tm_search_and_keeps_five_examples(tmp_path, monkeypatch):
+    from utils.translation_memory import WHOLE_EPISODE_TM_SEARCH_CAP, sample_lines_for_few_shot
+
+    lines = [f"Cue number {i}." for i in range(200)]
+    job_id = _setup_episode(tmp_path, monkeypatch, lines)
+
+    sampled_indices = sample_lines_for_few_shot(list(range(200)))
+    semantic_hits = {
+        f"Cue number {idx}.": [{
+            "source": f"Prior source {k}.",
+            "target": f"Προηγούμενη {k}.",
+            "score": 0.88,
+            "episode": "E00",
+            "is_user_edited": False,
+            "character": "",
+        }]
+        for k, idx in enumerate(sampled_indices[:8])
+    }
+    fake_tm = _FakeTM(semantic_hits=semantic_hits)
+    fake_tm_cls = type("_FakeTMFactory", (), {
+        "__new__": lambda cls, *a, **k: fake_tm,
+        "format_few_shot_block": staticmethod(TranslationMemory.format_few_shot_block),
+    })
+    monkeypatch.setattr("services.translation.atomic_runner.TranslationMemory", fake_tm_cls)
+
+    captured_prompts = []
+
+    async def fake_generate(model_name, prompt, **kwargs):
+        captured_prompts.append(prompt)
+        nums = re.findall(r'^(\d+)\|', prompt, re.M)
+        return "\n".join(f"{n}| ΜΕΤ {n}" for n in nums)
+
+    monkeypatch.setattr("adk_agents.llm_factory.generate", fake_generate)
+
+    cfg = {**BASE_CONFIG, "episode_request_mode": "whole"}
+    ok = await translation_service._translate_episode_atomic(
+        job_id=job_id, project_name="TMBatchProj", episode_name="E01", target_lang="Greek",
+        shared_agent=None, rate_limiter=no_op_rate_limiter, semaphore=asyncio.Semaphore(2),
+        global_config=cfg, total_episodes=1, episode_idx=0, start_progress=0.0,
+        model_name="gemini-2.5-flash",
+    )
+    assert ok is True
+    assert len(fake_tm.search_calls) == 1
+    assert len(fake_tm.search_calls[0]) == WHOLE_EPISODE_TM_SEARCH_CAP
+    assert fake_tm.search_calls[0] == [lines[i] for i in sampled_indices]
+    assert len(captured_prompts) >= 1
+    assert captured_prompts[0].count("Προηγούμενη ") == 5
+
+
+@pytest.mark.asyncio
+async def test_atomic_runner_scene_mode_keeps_full_tm_search_coverage(tmp_path, monkeypatch):
+    lines = [f"Scene cue {i}." for i in range(100)]
+    job_id = _setup_episode(tmp_path, monkeypatch, lines)
+
+    fake_tm = _FakeTM()
+    fake_tm_cls = type("_FakeTMFactory", (), {
+        "__new__": lambda cls, *a, **k: fake_tm,
+        "format_few_shot_block": staticmethod(TranslationMemory.format_few_shot_block),
+    })
+    monkeypatch.setattr("services.translation.atomic_runner.TranslationMemory", fake_tm_cls)
+
+    async def fake_generate(model_name, prompt, **kwargs):
+        nums = re.findall(r'^(\d+)\|', prompt, re.M)
+        return "\n".join(f"{n}| ΜΕΤ {n}" for n in nums)
+
+    monkeypatch.setattr("adk_agents.llm_factory.generate", fake_generate)
+
+    cfg = {**BASE_CONFIG, "max_lines_per_scene": 25, "episode_request_mode": "scenes"}
+    ok = await translation_service._translate_episode_atomic(
+        job_id=job_id, project_name="TMBatchProj", episode_name="E01", target_lang="Greek",
+        shared_agent=None, rate_limiter=no_op_rate_limiter, semaphore=asyncio.Semaphore(2),
+        global_config=cfg, total_episodes=1, episode_idx=0, start_progress=0.0,
+        model_name="gemini-2.5-flash",
+    )
+    assert ok is True
+    assert len(fake_tm.search_calls) == 1
+    assert len(fake_tm.search_calls[0]) == 100
+

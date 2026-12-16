@@ -836,3 +836,53 @@ def test_run_once_saves_partial_translations_before_repend_when_gaps_exceed_20_p
     assert saved_rows[5]["translated"] == ""
 
 
+def test_plan_item_whole_episode_caps_tm_search_deterministically(monkeypatch):
+    """BatchTranslator._plan_item caps tm.search in whole-episode mode and still injects 5 few-shot examples."""
+    import utils.translation_memory as tm_mod
+    from utils.translation_memory import WHOLE_EPISODE_TM_SEARCH_CAP, sample_lines_for_few_shot
+
+    rows = _episode_rows_with_pauses(500, pause_every=22, pause_ms=4000)
+    _setup_plan_item_mocks(monkeypatch, rows)
+
+    search_calls = []
+
+    class FakeWholeSearchTM:
+        def __init__(self, project, lang_code=None):
+            pass
+
+        def get_exact_matches(self, source_lines, **kwargs):
+            return {}
+
+        def search(self, source_lines, top_k=2, similarity_threshold=0.80):
+            search_calls.append(list(source_lines))
+            return {
+                k: [{
+                    "source": f"Matched source {k}",
+                    "target": f"Αντιστοιχία {k}",
+                    "score": 0.88,
+                    "episode": "E00",
+                    "is_user_edited": False,
+                }]
+                for k in range(min(7, len(source_lines)))
+            }
+
+    monkeypatch.setattr(tm_mod, "TranslationMemory", FakeWholeSearchTM)
+
+    bt = BatchTranslator()
+    item = {"id": "tm-whole", "project_name": "ShowA", "episode_name": "S01E02"}
+    cfg = {"tm_enabled": True, "episode_request_mode": "auto"}
+
+    plan1, reqs1 = bt._plan_item(item, cfg)
+    _setup_plan_item_mocks(monkeypatch, _episode_rows_with_pauses(500, pause_every=22, pause_ms=4000))
+    plan2, reqs2 = bt._plan_item(item, cfg)
+
+    assert len(reqs1) == 1 and len(reqs2) == 1
+    assert len(search_calls) == 2
+    assert len(search_calls[0]) == WHOLE_EPISODE_TM_SEARCH_CAP
+    assert search_calls[0] == search_calls[1]
+    expected_indices = sample_lines_for_few_shot(list(range(500)))
+    assert search_calls[0] == [f"Dialogue line {i + 1}." for i in expected_indices]
+    assert reqs1[0].prompt.count("Αντιστοιχία ") == 5
+
+
+
