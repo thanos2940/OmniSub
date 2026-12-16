@@ -207,13 +207,14 @@ def compute_fingerprint(
     model_name: str = "",
     target_language: str = "",
     structured: Optional[bool] = None,
+    japanese_work: Optional[bool] = None,
 ) -> str:
     """
-    Compute a deterministic hash of glossary + context guide (+ optional model/language/structured).
+    Compute a deterministic hash of glossary + context guide (+ optional model/language/structured/japanese_work).
     
     Used to detect when cached content is stale and needs recreation.
-    Changes to glossary terms, context guide text, model, target language, or
-    structured mode will produce a different fingerprint.
+    Changes to glossary terms, context guide text, model, target language,
+    structured mode, or Japanese work origin will produce a different fingerprint.
     """
     # Sort terms by (term, sense, translation) for deterministic ordering matching rendered rows
     terms = sorted(
@@ -227,6 +228,8 @@ def compute_fingerprint(
         data["target_language"] = target_language
     if structured is not None:
         data["structured"] = bool(structured)
+    if japanese_work:
+        data["japanese_work"] = True
     payload = json.dumps(data, sort_keys=True)
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
 
@@ -340,11 +343,17 @@ def _cache_steps(
     target_language: Optional[str],
     structured: Optional[bool],
     max_slots: int,
+    japanese_work: Optional[bool] = None,
 ) -> Generator[_CacheRequest, Any, Tuple[Optional[str], Dict]]:
+    from utils.work_origin import is_japanese_work
+
     glossary = metadata.get("glossary", {"terms": []})
     context_guide = metadata.get("context_guide", "")
     effective_target_language = (
         target_language if target_language is not None else metadata.get("target_language", "")
+    )
+    effective_japanese_work = (
+        is_japanese_work(metadata) if japanese_work is None else japanese_work
     )
     current_fingerprint = compute_fingerprint(
         glossary,
@@ -352,6 +361,7 @@ def _cache_steps(
         model_name=model_name,
         target_language=effective_target_language,
         structured=structured,
+        japanese_work=effective_japanese_work,
     )
 
     now = datetime.now(timezone.utc)
@@ -507,6 +517,7 @@ def get_or_create_cache(
     target_language: Optional[str] = None,
     structured: Optional[bool] = None,
     max_slots: int = DEFAULT_MAX_CACHE_SLOTS,
+    japanese_work: Optional[bool] = None,
 ) -> Tuple[Optional[str], Dict]:
     """
     Get an existing cache or create a new one for translation.
@@ -526,11 +537,19 @@ def get_or_create_cache(
         target_language: Optional active target language (defaults to metadata["target_language"])
         structured: Optional structured output mode flag for fingerprinting
         max_slots: Maximum number of cache slots to retain per project (LRU eviction)
+        japanese_work: Optional Japanese work origin flag for fingerprinting
 
     Returns:
         Tuple of (cache_name or None, updated metadata)
     """
-    steps = _cache_steps(metadata, model_name, target_language, structured, max_slots)
+    steps = _cache_steps(
+        metadata,
+        model_name,
+        target_language,
+        structured,
+        max_slots,
+        japanese_work=japanese_work,
+    )
     reply: Any = None
     error: Optional[BaseException] = None
     while True:
@@ -568,6 +587,7 @@ async def get_or_create_cache_async(
     target_language: Optional[str] = None,
     structured: Optional[bool] = None,
     max_slots: int = DEFAULT_MAX_CACHE_SLOTS,
+    japanese_work: Optional[bool] = None,
 ) -> Tuple[Optional[str], Dict]:
     """
     Async version of get_or_create_cache for asyncio callers: the same slots, cooldowns and eviction.
@@ -577,18 +597,27 @@ async def get_or_create_cache_async(
     delete, create) run in worker threads.
     """
     if get_or_create_cache is not _DEFAULT_GET_OR_CREATE_CACHE:
+        forward_kwargs = dict(target_language=target_language, structured=structured)
+        if japanese_work is not None:
+            forward_kwargs["japanese_work"] = japanese_work
         result = get_or_create_cache(
             metadata,
             model_name,
             system_instruction,
-            target_language=target_language,
-            structured=structured,
+            **forward_kwargs,
         )
         if inspect.isawaitable(result):
             return await result
         return result
 
-    steps = _cache_steps(metadata, model_name, target_language, structured, max_slots)
+    steps = _cache_steps(
+        metadata,
+        model_name,
+        target_language,
+        structured,
+        max_slots,
+        japanese_work=japanese_work,
+    )
     reply: Any = None
     error: Optional[BaseException] = None
     while True:

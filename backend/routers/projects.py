@@ -242,6 +242,7 @@ async def test_project_translation(project_name: str, request: TestTranslationRe
     
     from adk_agents.translator_agent import create_translator_agent
     from google.adk.runners import Runner, types as adk_types
+    from utils.work_origin import is_japanese_work
     import re
     
     agent = create_translator_agent(
@@ -251,7 +252,8 @@ async def test_project_translation(project_name: str, request: TestTranslationRe
         context_guide=context_guide,
         temperature=temperature,
         top_k=top_k,
-        top_p=top_p
+        top_p=top_p,
+        japanese_work=is_japanese_work(metadata),
     )
     
     session_id = f"test_{uuid4().hex[:8]}"

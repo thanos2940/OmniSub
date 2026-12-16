@@ -17,6 +17,7 @@ from uuid import uuid4
 
 from utils import storage
 from utils.language_codes import to_code
+from utils.work_origin import is_japanese_work
 from utils.srt_parser import build_scene_ast, build_macro_chunks, get_scene_context_hint, get_scene_lookahead_hint
 from utils.llm_utils import strip_reasoning_blocks
 from utils.structured_output import parse_structured
@@ -114,6 +115,7 @@ def _resolve_translator_instruction(
     glossary: Optional[Dict],
     context_guide: str = "",
     model_name: str = "",
+    japanese_work: bool = True,
 ) -> str:
     """Resolve the translator system instruction from an Agent, SequentialAgent, or fallback builder."""
     if agent is not None:
@@ -140,6 +142,7 @@ def _resolve_translator_instruction(
         context_guide=context_guide,
         structured=structured,
         glossary_limit=SYSTEM_GLOSSARY_LIMIT,
+        japanese_work=japanese_work,
     )
 
 
@@ -310,6 +313,7 @@ async def _translate_episode_atomic(
 
     from utils.model_resolver import get_daily_limit_policy, resolve_model
     daily_limit_policy = get_daily_limit_policy(project_meta)
+    japanese_work = is_japanese_work(project_meta)
 
     cached_system_instruction = _resolve_translator_instruction(
         shared_agent,
@@ -317,6 +321,7 @@ async def _translate_episode_atomic(
         glossary=glossary,
         context_guide=context_guide,
         model_name=effective_model,
+        japanese_work=japanese_work,
     )
 
     failover_state = {
@@ -399,6 +404,7 @@ async def _translate_episode_atomic(
                     temperature=global_config.get("temperature"),
                     top_k=global_config.get("top_k"),
                     top_p=global_config.get("top_p"),
+                    japanese_work=japanese_work,
                 )
             except Exception as pipe_err:
                 logger.warning(f"Could not re-create shared_agent for fallback model {fallback_model}: {pipe_err}")
@@ -410,6 +416,7 @@ async def _translate_episode_atomic(
                 glossary=glossary,
                 context_guide=context_guide,
                 model_name=fallback_model,
+                japanese_work=japanese_work,
             )
 
             return True
@@ -435,6 +442,7 @@ async def _translate_episode_atomic(
                 glossary=glossary,
                 context_guide=context_guide,
                 structured=cache_structured,
+                japanese_work=japanese_work,
             )
             cache_meta_copy = dict(project_meta) if project_meta is not None else {}
             cache_info = await get_or_create_cache_async(
@@ -443,6 +451,7 @@ async def _translate_episode_atomic(
                 full_cache_instruction,
                 target_language=target_lang,
                 structured=cache_structured,
+                japanese_work=japanese_work,
             )
             updated_cache_meta = None
             if isinstance(cache_info, tuple):
@@ -1364,7 +1373,6 @@ async def _translate_episode_atomic(
 
     # Stage 1a3 — Japanese names Greek tonos enforcement (known names only, and only in a Japanese work:
     # elsewhere the same words are ordinary Greek, utils/work_origin.py)
-    from utils.work_origin import is_japanese_work
     is_greek = (target_lang or "").strip().lower() in ("greek", "el", "ελληνικά") or target_lang_code in ("el", "ell", "gre", "grk")
     if is_greek and is_japanese_work(project_meta):
         try:
