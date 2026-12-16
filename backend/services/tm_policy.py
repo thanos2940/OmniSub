@@ -12,9 +12,10 @@ Centralizes two canonical rules so all lanes stay in lockstep:
 
 from __future__ import annotations
 
+import inspect
 import logging
 from dataclasses import dataclass, field
-from typing import Any, Dict, Iterable, List, Optional, Set, Tuple, Type
+from typing import Any, Dict, Iterable, List, Optional, Set, Tuple, Type, Union
 
 from utils import storage
 from services import agent_workspace as aw
@@ -66,6 +67,26 @@ def _has_translation(cue: Dict[str, Any], target_code: str, is_primary: bool) ->
     return bool(_cue_target_text(cue, target_code, is_primary).strip())
 
 
+def _cue_speaker(cue: Dict[str, Any]) -> str:
+    return str(cue.get("character") or aw.speaker_of(cue.get("_ass")) or "")
+
+
+def _accepts_characters_kwarg(fn: Any) -> bool:
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return True
+    for param in sig.parameters.values():
+        if param.kind == inspect.Parameter.VAR_KEYWORD:
+            return True
+        if param.name == "characters" and param.kind in (
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY,
+        ):
+            return True
+    return False
+
+
 def _resolve_tm_cls(tm_cls: Optional[Type[Any]] = None) -> Type[Any]:
     if tm_cls is not None:
         return tm_cls
@@ -108,7 +129,7 @@ def prefill_exact_matches(
         max_words = cfg.get("tm_exact_reuse_max_words", None)
         require_same_speaker = bool(cfg.get("tm_exact_reuse_require_same_speaker", False))
         speakers = (
-            [str(r.get("character") or aw.speaker_of(r.get("_ass")) or "") for r in cues]
+            [_cue_speaker(r) for r in cues]
             if require_same_speaker
             else None
         )
@@ -165,22 +186,36 @@ def filter_writeback_pairs(
     target_code: str,
     is_primary: bool = True,
     frequencies: Optional[Dict[str, int]] = None,
-) -> Tuple[List[str], List[str]]:
-    """Return ``(filtered_sources, filtered_targets)`` eligible for TM writeback.
+    include_speakers: bool = False,
+) -> Union[Tuple[List[str], List[str]], Tuple[List[str], List[str], List[str]]]:
+    """Return eligible pairs for TM writeback (with optional per-cue speakers).
 
     Retains only translated pairs where ``normalized_src in duplicate_lines``
-    (project frequency >= 2) or ``word_count <= 3``. Excludes cues marked
-    ``from_tm``, ASS passthrough, ``needs_review``, or untranslated.
+    (project frequency >= 2, normalized via ``_normalize_line``) or
+    ``word_count <= 3``. Excludes cues marked ``from_tm``, ASS passthrough,
+    ``needs_review``, or untranslated.
     """
+    from utils.translation_memory import _normalize_line
+
     freq_map = (
         frequencies
         if frequencies is not None
         else (storage.get_project_line_frequencies(project_name) or {})
     )
-    duplicate_lines = {line for line, count in freq_map.items() if count >= 2}
+    duplicate_lines: Set[str] = set()
+    norm_counts: Dict[str, int] = {}
+    for line, count in freq_map.items():
+        norm_key = _normalize_line(str(line))
+        if not norm_key:
+            continue
+        new_count = norm_counts.get(norm_key, 0) + int(count or 0)
+        norm_counts[norm_key] = new_count
+        if new_count >= 2:
+            duplicate_lines.add(norm_key)
 
     filtered_sources: List[str] = []
     filtered_targets: List[str] = []
+    filtered_speakers: List[str] = []
     for cue in cues:
         if cue.get("from_tm"):
             continue
@@ -198,12 +233,15 @@ def filter_writeback_pairs(
         if aw.looks_untranslated(src_clean, tgt_clean, target_code):
             continue
 
-        normalized_src = src_clean.lower()
+        normalized_src = _normalize_line(src_clean)
         word_count = len(src_clean.split())
-        if normalized_src in duplicate_lines or word_count <= 3:
+        if (normalized_src and normalized_src in duplicate_lines) or word_count <= 3:
             filtered_sources.append(str(src))
             filtered_targets.append(str(tgt))
+            filtered_speakers.append(_cue_speaker(cue))
 
+    if include_speakers:
+        return filtered_sources, filtered_targets, filtered_speakers
     return filtered_sources, filtered_targets
 
 
@@ -230,11 +268,12 @@ def writeback_filtered_translations(
         return TMWritebackResult(enabled=False, total_cues=total_cues)
 
     try:
-        filtered_sources, filtered_targets = filter_writeback_pairs(
+        filtered_sources, filtered_targets, filtered_speakers = filter_writeback_pairs(
             cues,
             project_name=project_name,
             target_code=target_code,
             is_primary=is_primary,
+            include_speakers=True,
         )
         if not filtered_sources:
             return TMWritebackResult(
@@ -249,7 +288,15 @@ def writeback_filtered_translations(
             cls = _resolve_tm_cls(tm_cls)
             tm_instance = cls(project_name, lang_code=target_code)
 
-        added = tm_instance.add_translations(filtered_sources, filtered_targets, episode_name)
+        if _accepts_characters_kwarg(tm_instance.add_translations):
+            added = tm_instance.add_translations(
+                filtered_sources,
+                filtered_targets,
+                episode_name,
+                characters=filtered_speakers,
+            )
+        else:
+            added = tm_instance.add_translations(filtered_sources, filtered_targets, episode_name)
         stored_count = int(added) if added is not None else len(filtered_sources)
         return TMWritebackResult(
             enabled=True,

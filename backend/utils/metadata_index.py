@@ -11,7 +11,7 @@ save, and callers fall back to a filesystem scan when the index is empty/unavail
 
 import sqlite3
 import logging
-from typing import List, Dict, Optional, Tuple
+from typing import List, Dict, Optional, Set, Tuple
 
 from contextlib import contextmanager
 from utils.paths import DB_FILE
@@ -90,6 +90,32 @@ def _init():
                     arr_total_episodes INTEGER,
                     arr_translated_episodes INTEGER,
                     PRIMARY KEY (projects_root, name)
+                )
+                """
+            )
+            c.execute(
+                """
+                CREATE TABLE IF NOT EXISTS episode_line_counts (
+                    projects_root TEXT NOT NULL,
+                    project TEXT NOT NULL,
+                    episode TEXT NOT NULL,
+                    norm_line TEXT NOT NULL,
+                    cnt INTEGER NOT NULL,
+                    PRIMARY KEY (projects_root, project, episode, norm_line)
+                )
+                """
+            )
+            c.execute(
+                "CREATE INDEX IF NOT EXISTS idx_elc_project_line "
+                "ON episode_line_counts(projects_root, project, norm_line, cnt)"
+            )
+            c.execute(
+                """
+                CREATE TABLE IF NOT EXISTS episode_line_index_state (
+                    projects_root TEXT NOT NULL,
+                    project TEXT NOT NULL,
+                    episode TEXT NOT NULL,
+                    PRIMARY KEY (projects_root, project, episode)
                 )
                 """
             )
@@ -196,11 +222,197 @@ def remove_project(project: str, projects_root: Optional[str] = None) -> None:
                     "DELETE FROM projects_index WHERE projects_root=? AND name=?",
                     (projects_root, project),
                 )
+                c.execute(
+                    "DELETE FROM episode_line_counts WHERE projects_root=? AND project=?",
+                    (projects_root, project),
+                )
+                c.execute(
+                    "DELETE FROM episode_line_index_state WHERE projects_root=? AND project=?",
+                    (projects_root, project),
+                )
             else:
                 c.execute("DELETE FROM projects_index WHERE name=?", (project,))
+                c.execute("DELETE FROM episode_line_counts WHERE project=?", (project,))
+                c.execute("DELETE FROM episode_line_index_state WHERE project=?", (project,))
             c.commit()
     except Exception:
         pass
+
+
+def upsert_episode_line_counts(
+    projects_root: str,
+    project: str,
+    episode: str,
+    line_counts: Dict[str, int],
+) -> bool:
+    """Replace normalized line counts for one episode and mark it indexed (best-effort)."""
+    try:
+        rows = [
+            (projects_root, project, episode, norm_line, int(cnt))
+            for norm_line, cnt in (line_counts or {}).items()
+            if norm_line and int(cnt or 0) > 0
+        ]
+        with _conn() as c:
+            c.execute(
+                "DELETE FROM episode_line_counts WHERE projects_root=? AND project=? AND episode=?",
+                (projects_root, project, episode),
+            )
+            if rows:
+                c.executemany(
+                    """
+                    INSERT INTO episode_line_counts (projects_root, project, episode, norm_line, cnt)
+                    VALUES (?, ?, ?, ?, ?)
+                    """,
+                    rows,
+                )
+            c.execute(
+                """
+                INSERT OR REPLACE INTO episode_line_index_state (projects_root, project, episode)
+                VALUES (?, ?, ?)
+                """,
+                (projects_root, project, episode),
+            )
+            c.commit()
+        return True
+    except Exception as e:
+        logger.debug(f"metadata_index upsert_episode_line_counts failed for {project}/{episode}: {e}")
+        return False
+
+
+def upsert_many_episode_line_counts(
+    projects_root: str,
+    project: str,
+    per_episode_counts: Dict[str, Dict[str, int]],
+) -> bool:
+    """Batch-replace normalized line counts for multiple episodes in one transaction (best-effort)."""
+    if not per_episode_counts:
+        return True
+    try:
+        episodes = list(per_episode_counts.keys())
+        rows = [
+            (projects_root, project, episode, norm_line, int(cnt))
+            for episode, counts in per_episode_counts.items()
+            for norm_line, cnt in (counts or {}).items()
+            if norm_line and int(cnt or 0) > 0
+        ]
+        state_rows = [(projects_root, project, episode) for episode in episodes]
+        with _conn() as c:
+            for start in range(0, len(episodes), 500):
+                chunk = episodes[start : start + 500]
+                placeholders = ",".join("?" for _ in chunk)
+                c.execute(
+                    f"DELETE FROM episode_line_counts "
+                    f"WHERE projects_root=? AND project=? AND episode IN ({placeholders})",
+                    [projects_root, project, *chunk],
+                )
+            if rows:
+                c.executemany(
+                    """
+                    INSERT INTO episode_line_counts (projects_root, project, episode, norm_line, cnt)
+                    VALUES (?, ?, ?, ?, ?)
+                    """,
+                    rows,
+                )
+            c.executemany(
+                """
+                INSERT OR REPLACE INTO episode_line_index_state (projects_root, project, episode)
+                VALUES (?, ?, ?)
+                """,
+                state_rows,
+            )
+            c.commit()
+        return True
+    except Exception as e:
+        logger.debug(f"metadata_index upsert_many_episode_line_counts failed for {project}: {e}")
+        return False
+
+
+def remove_episode_line_counts(projects_root: str, project: str, episode: str) -> None:
+    """Remove normalized line counts and indexed state for one episode (best-effort)."""
+    try:
+        with _conn() as c:
+            c.execute(
+                "DELETE FROM episode_line_counts WHERE projects_root=? AND project=? AND episode=?",
+                (projects_root, project, episode),
+            )
+            c.execute(
+                "DELETE FROM episode_line_index_state WHERE projects_root=? AND project=? AND episode=?",
+                (projects_root, project, episode),
+            )
+            c.commit()
+    except Exception as e:
+        logger.debug(f"metadata_index remove_episode_line_counts failed for {project}/{episode}: {e}")
+
+
+def rename_episode_line_counts(
+    projects_root: str,
+    project: str,
+    old_episode: str,
+    new_episode: str,
+) -> None:
+    """Move normalized line counts and indexed state when an episode is renamed (best-effort)."""
+    try:
+        with _conn() as c:
+            c.execute(
+                "DELETE FROM episode_line_counts WHERE projects_root=? AND project=? AND episode=?",
+                (projects_root, project, new_episode),
+            )
+            c.execute(
+                "DELETE FROM episode_line_index_state WHERE projects_root=? AND project=? AND episode=?",
+                (projects_root, project, new_episode),
+            )
+            c.execute(
+                "UPDATE episode_line_counts SET episode=? WHERE projects_root=? AND project=? AND episode=?",
+                (new_episode, projects_root, project, old_episode),
+            )
+            c.execute(
+                "UPDATE episode_line_index_state SET episode=? WHERE projects_root=? AND project=? AND episode=?",
+                (new_episode, projects_root, project, old_episode),
+            )
+            c.commit()
+    except Exception as e:
+        logger.debug(
+            f"metadata_index rename_episode_line_counts failed for {project}/{old_episode}->{new_episode}: {e}"
+        )
+
+
+def list_indexed_line_episodes(projects_root: str, project: str) -> Optional[Set[str]]:
+    """Return the set of episodes whose line counts are indexed for (projects_root, project).
+
+    Returns None on SQLite error so callers can fall back to an on-disk scan.
+    """
+    try:
+        with _conn() as c:
+            rows = c.execute(
+                "SELECT episode FROM episode_line_index_state WHERE projects_root=? AND project=?",
+                (projects_root, project),
+            ).fetchall()
+            return {r["episode"] for r in rows}
+    except Exception as e:
+        logger.warning(f"metadata_index list_indexed_line_episodes failed for {project}: {e}")
+        return None
+
+
+def get_project_line_frequencies(projects_root: str, project: str) -> Optional[Dict[str, int]]:
+    """Aggregate normalized line frequencies across all indexed episodes of a project.
+
+    Returns None on SQLite error so callers can fall back to an on-disk scan.
+    """
+    try:
+        with _conn() as c:
+            rows = c.execute(
+                """
+                SELECT norm_line, SUM(cnt) AS total
+                FROM episode_line_counts
+                WHERE projects_root=? AND project=?
+                GROUP BY norm_line
+                """,
+                (projects_root, project),
+            ).fetchall()
+            return {r["norm_line"]: int(r["total"]) for r in rows}
+    except Exception as e:
+        logger.warning(f"metadata_index get_project_line_frequencies failed for {project}: {e}")
+        return None
 
 
 def _project_summary_row(projects_root: str, name: str, meta: Dict) -> Tuple:
@@ -405,6 +617,30 @@ class MetadataIndex:
 
     def count_episodes_by_projects(self, projects: List[str]) -> Dict[str, Tuple[int, int]]:
         return count_episodes_by_projects(projects)
+
+    def upsert_episode_line_counts(
+        self, projects_root: str, project: str, episode: str, line_counts: Dict[str, int]
+    ) -> bool:
+        return upsert_episode_line_counts(projects_root, project, episode, line_counts)
+
+    def upsert_many_episode_line_counts(
+        self, projects_root: str, project: str, per_episode_counts: Dict[str, Dict[str, int]]
+    ) -> bool:
+        return upsert_many_episode_line_counts(projects_root, project, per_episode_counts)
+
+    def remove_episode_line_counts(self, projects_root: str, project: str, episode: str) -> None:
+        remove_episode_line_counts(projects_root, project, episode)
+
+    def rename_episode_line_counts(
+        self, projects_root: str, project: str, old_episode: str, new_episode: str
+    ) -> None:
+        rename_episode_line_counts(projects_root, project, old_episode, new_episode)
+
+    def list_indexed_line_episodes(self, projects_root: str, project: str) -> Optional[Set[str]]:
+        return list_indexed_line_episodes(projects_root, project)
+
+    def get_project_line_frequencies(self, projects_root: str, project: str) -> Optional[Dict[str, int]]:
+        return get_project_line_frequencies(projects_root, project)
 
     def backfill(self) -> int:
         return backfill()

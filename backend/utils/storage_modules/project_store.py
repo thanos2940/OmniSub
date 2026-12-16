@@ -351,7 +351,10 @@ def save_project_metadata(project_name: str, metadata: Dict) -> None:
 
 def delete_project(project_name: str) -> bool:
     """Delete a project and all its data. Safely unlinks any child projects pointing to it."""
-    from utils.storage_modules.stats_and_index import remove_project_from_library_cache
+    from utils.storage_modules.stats_and_index import (
+        remove_project_from_library_cache,
+        invalidate_project_line_frequencies_cache,
+    )
     from utils.storage_modules.episode_store import (
         _invalidate_episodes_list_cache,
         _invalidate_episode_metadata_cache_for_project,
@@ -381,6 +384,7 @@ def delete_project(project_name: str) -> bool:
             metadata_index.remove_project(project_name, projects_root=projects_root)
         except Exception:
             pass
+        invalidate_project_line_frequencies_cache(project_name, projects_root=projects_root)
         remove_project_from_library_cache(project_name, projects_root=projects_root)
         return True
     return False
