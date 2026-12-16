@@ -29,6 +29,51 @@ _GOVERNING_PREPOSITIONS = {
     "απο", "για", "με", "σε", "προσ", "χωρισ", "διπλα", "κατα", "μετα", "αντι", "περι"
 }
 
+# Immutable subtitle markup tokens: HTML tags (<i>, <font color="red">, </font>),
+# ASS override blocks ({\i1}, {\move(10,20,30,40)}), and ASS escapes (\N, \n, \h).
+_MARKUP_TOKEN_RE = re.compile(r"</?[a-zA-Z][^>]*>|\{\\[^}]*\}|\\[Nnh]")
+_ASS_ESCAPE_TOKENS = frozenset(("\\N", "\\n", "\\h"))
+
+
+def _segment_subtitle_line(text: str) -> List[Tuple[str, bool]]:
+    """Split a subtitle line into ordered ``(segment_text, is_markup)`` tuples.
+
+    HTML tags, ASS override blocks, and ASS line/space escapes (``\\N``, ``\\n``,
+    ``\\h``) are marked ``is_markup=True`` so glossary enforcement treats them as
+    immutable and only matches/replaces within visible dialogue segments.
+    """
+    if not text:
+        return []
+    segments: List[Tuple[str, bool]] = []
+    pos = 0
+    for match in _MARKUP_TOKEN_RE.finditer(text):
+        start, end = match.span()
+        if start > pos:
+            segments.append((text[pos:start], False))
+        segments.append((match.group(0), True))
+        pos = end
+    if pos < len(text):
+        segments.append((text[pos:], False))
+    return segments
+
+
+def _visible_text(text: str) -> str:
+    """Return only the visible dialogue text from a subtitle string.
+
+    HTML tags and ASS override blocks are omitted; ASS line/space escapes
+    (``\\N``, ``\\n``, ``\\h``) become spaces so adjacent words remain separated.
+    """
+    if not text:
+        return ""
+    parts: List[str] = []
+    for seg_text, is_markup in _segment_subtitle_line(text):
+        if is_markup:
+            if seg_text in _ASS_ESCAPE_TOKENS:
+                parts.append(" ")
+        else:
+            parts.append(seg_text)
+    return "".join(parts)
+
 
 def _is_declinable_greek_term(lemma: str) -> bool:
     """Check if a Greek lemma inflects across grammatical cases."""
@@ -49,7 +94,7 @@ def _is_destructive_in_greek(trans_line: str, match_start: int, lemma: str) -> b
     if not _is_declinable_greek_term(lemma):
         return False
 
-    prefix = trans_line[:match_start].strip()
+    prefix = _visible_text(trans_line[:match_start]).strip()
     if not prefix:
         return False
 
@@ -151,6 +196,7 @@ def enforce_glossary(
         if not matched_indices:
             continue
 
+        segments = _segment_subtitle_line(trans_line)
         prepared_target = None
         for term_idx in matched_indices:
             if prepared_target is None:
@@ -162,22 +208,34 @@ def enforce_glossary(
 
             _, translation, pattern = active_terms[term_idx]
 
-            # Violation detected — check if safe non-destructive correction is possible
-            match = pattern.search(trans_line)
-            if not match:
-                continue
+            # Violation detected — search and replace only within visible dialogue segments
+            visible_prefix_parts: List[str] = []
+            for seg_idx, (seg_text, is_markup) in enumerate(segments):
+                if is_markup:
+                    if seg_text in _ASS_ESCAPE_TOKENS:
+                        visible_prefix_parts.append(" ")
+                    continue
 
-            # In Greek, avoid destructive raw nominative replacement in oblique inflected clauses
-            if is_greek_target and _is_destructive_in_greek(trans_line, match.start(), translation):
-                continue
+                match = pattern.search(seg_text)
+                if not match:
+                    visible_prefix_parts.append(seg_text)
+                    continue
 
-            corrected, n = pattern.subn(translation, trans_line, count=1)
-            if n > 0:
-                trans_line = corrected
-                lines[i] = corrected
-                correction_count += 1
-                # Invalidate cached target tokens/stems so later terms see updated text
-                prepared_target = None
+                # In Greek, avoid destructive raw nominative replacement in oblique inflected clauses
+                if is_greek_target:
+                    visible_prefix = "".join(visible_prefix_parts) + seg_text[:match.start()]
+                    if _is_destructive_in_greek(visible_prefix, len(visible_prefix), translation):
+                        break
+
+                new_seg_text, n = pattern.subn(lambda _: translation, seg_text, count=1)
+                if n > 0:
+                    segments[seg_idx] = (new_seg_text, False)
+                    trans_line = "".join(text for text, _ in segments)
+                    lines[i] = trans_line
+                    correction_count += 1
+                    # Invalidate cached target tokens/stems so later terms see updated text
+                    prepared_target = None
+                break
 
     return lines, correction_count
 
