@@ -14,6 +14,7 @@ from utils.translation_queue import TranslationQueue, KIND_TRANSLATION
 from utils.language_codes import to_code
 from utils.episode_summaries import EpisodeSummaryManager
 from services import agent_workspace as aw
+from services.tm_policy import writeback_filtered_translations
 from services.agent_tasks.common import logger, _LEGACY_OUTPUTS, _ACTIVE, _now, _options, cli_command
 
 
@@ -254,9 +255,12 @@ class SubmissionMixin:
             return {"success": False, "status": manifest["status"], "task_id": task_id,
                     "message": f"Task '{task_id}' was {manifest['status']}; claim the episode again with `{cli_command('next')}`."}
         overwrite = False
+        disable_tm = bool(manifest.get("disable_tm", False))
         if queue_id:
             row = TranslationQueue().get_item(queue_id)
-            overwrite = bool(row and _options(row).get("overwrite"))
+            row_opts = _options(row) if row else {}
+            overwrite = bool(row_opts.get("overwrite"))
+            disable_tm = disable_tm or bool(row_opts.get("disable_tm", False))
             if row is None or row.get("status") == "cancelled":
                 # Cancelled (or removed with "Clear the queue") while it was being translated: nothing is saved,
                 # and the row is not brought back as completed.
@@ -296,21 +300,19 @@ class SubmissionMixin:
         reviewed = aw.apply_review(cues, units, folder)
         storage.save_episode(project_name, episode_name, cues)
 
-        # Translation Memory: one pair per unit that really is translated.
-        tm_pairs = 0
-        try:
-            if storage.load_global_config().get("tm_enabled", True):
-                from utils.translation_memory import TranslationMemory
-                good = [u for u in units if not aw.looks_untranslated(u.text, translations.get(u.id, ""), target_code)]
-                if good:
-                    TranslationMemory(project_name, lang_code=target_code).add_translations(
-                        source_lines=[u.text for u in good],
-                        target_lines=[translations[u.id].strip() for u in good],
-                        episode_name=episode_name,
-                    )
-                    tm_pairs = len(good)
-        except Exception as e:
-            logger.warning(f"Failed to harvest Translation Memory: {e}")
+        # Translation Memory: filtered writeback (duplicate or short lines only).
+        tm_wb = writeback_filtered_translations(
+            cues,
+            project_name=project_name,
+            episode_name=episode_name,
+            target_code=target_code,
+            is_primary=is_primary,
+            config=storage.load_global_config() or {},
+            disable_tm=disable_tm,
+        )
+        tm_pairs = tm_wb.stored_count
+        if tm_wb.error:
+            logger.warning(f"Failed to harvest Translation Memory: {tm_wb.error}")
 
         # Song lyrics memory: store translated lyrics for reuse across episodes
         try:

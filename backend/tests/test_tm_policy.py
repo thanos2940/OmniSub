@@ -1,0 +1,205 @@
+"""Unit tests for the shared Translation Memory lane policy (services/tm_policy.py)."""
+
+from services.tm_policy import (
+    filter_writeback_pairs,
+    is_tm_enabled,
+    prefill_exact_matches,
+    writeback_filtered_translations,
+)
+
+
+def test_is_tm_enabled_honors_global_and_disable_flag():
+    assert is_tm_enabled({"tm_enabled": True}, disable_tm=False) is True
+    assert is_tm_enabled({}, disable_tm=False) is True
+    assert is_tm_enabled({"tm_enabled": False}, disable_tm=False) is False
+    assert is_tm_enabled({"tm_enabled": True}, disable_tm=True) is False
+
+
+def test_prefill_exact_matches_honors_config_keys_and_skips_protected_cues(monkeypatch):
+    import utils.translation_memory as tm_mod
+
+    captured = {}
+
+    class FakeTM:
+        def __init__(self, project, lang_code=None):
+            captured["init"] = (project, lang_code)
+
+        def get_exact_matches(
+            self,
+            source_lines,
+            threshold=0.95,
+            max_words=None,
+            require_same_speaker=False,
+            speakers=None,
+        ):
+            captured["kwargs"] = {
+                "source_lines": source_lines,
+                "threshold": threshold,
+                "max_words": max_words,
+                "require_same_speaker": require_same_speaker,
+                "speakers": speakers,
+            }
+            return {
+                0: {"target": "Γεια σου"},
+                1: {"target": "SHOULD NOT OVERWRITE PASSTHROUGH"},
+                2: {"target": "SHOULD NOT OVERWRITE EXISTING"},
+                3: {"target": "SHOULD NOT OVERWRITE SKIPPED"},
+                4: {"target": "Καλώς ήρθες"},
+            }
+
+    monkeypatch.setattr(tm_mod, "TranslationMemory", FakeTM)
+
+    cues = [
+        {"original": "Hello there", "character": "Alice"},
+        {"original": "{\\k10}Song", "_ass": {"translatable": False, "name": "OP"}},
+        {"original": "Already done", "translated": "Ήδη έτοιμο", "translations": {"el": "Ήδη έτοιμο"}},
+        {"original": "Checkpointed", "character": "Bob"},
+        {"original": "Welcome", "_ass": {"name": "Eren", "translatable": True}},
+    ]
+    cfg = {
+        "tm_enabled": True,
+        "tm_exact_match_threshold": 0.98,
+        "tm_exact_reuse_max_words": 6,
+        "tm_exact_reuse_require_same_speaker": True,
+    }
+
+    res = prefill_exact_matches(
+        cues,
+        project_name="ShowX",
+        target_code="el",
+        is_primary=True,
+        config=cfg,
+        skip_indices={3},
+    )
+
+    assert res.enabled is True
+    assert res.error is None
+    assert res.count == 2
+    assert res.prefilled_indices == [0, 4]
+    assert captured["init"] == ("ShowX", "el")
+    assert captured["kwargs"]["threshold"] == 0.98
+    assert captured["kwargs"]["max_words"] == 6
+    assert captured["kwargs"]["require_same_speaker"] is True
+    assert captured["kwargs"]["speakers"] == ["Alice", "", "", "Bob", "Eren"]
+
+    assert cues[0]["translated"] == "Γεια σου"
+    assert cues[0]["translations"]["el"] == "Γεια σου"
+    assert cues[0]["from_tm"] is True
+
+    assert not cues[1].get("from_tm")
+    assert cues[2]["translated"] == "Ήδη έτοιμο"
+    assert not cues[2].get("from_tm")
+    assert not cues[3].get("from_tm")
+
+    assert cues[4]["translated"] == "Καλώς ήρθες"
+    assert cues[4]["translations"]["el"] == "Καλώς ήρθες"
+    assert cues[4]["from_tm"] is True
+
+
+def test_prefill_exact_matches_disabled_never_instantiates_tm(monkeypatch):
+    import utils.translation_memory as tm_mod
+
+    class FailTM:
+        def __init__(self, *a, **kw):
+            raise AssertionError("TranslationMemory must not be instantiated when disabled")
+
+    monkeypatch.setattr(tm_mod, "TranslationMemory", FailTM)
+
+    cues = [{"original": "Hello"}]
+    r1 = prefill_exact_matches(cues, project_name="ShowX", target_code="el", config={"tm_enabled": False})
+    r2 = prefill_exact_matches(cues, project_name="ShowX", target_code="el", config={"tm_enabled": True}, disable_tm=True)
+    assert r1.enabled is False and r1.count == 0 and r1.tm is None
+    assert r2.enabled is False and r2.count == 0 and r2.tm is None
+
+
+def test_prefill_exact_matches_is_non_fatal_on_error(monkeypatch):
+    import utils.translation_memory as tm_mod
+
+    class BrokenTM:
+        def __init__(self, project, lang_code=None):
+            pass
+
+        def get_exact_matches(self, *a, **kw):
+            raise RuntimeError("LanceDB unavailable")
+
+    monkeypatch.setattr(tm_mod, "TranslationMemory", BrokenTM)
+
+    cues = [{"original": "Hello"}]
+    res = prefill_exact_matches(cues, project_name="ShowX", target_code="el", config={"tm_enabled": True})
+    assert res.enabled is True
+    assert res.count == 0
+    assert res.error and "LanceDB unavailable" in res.error
+
+
+def test_filter_writeback_pairs_enforces_duplicate_or_short_and_exclusions(monkeypatch):
+    from utils import storage
+
+    monkeypatch.setattr(
+        storage,
+        "get_project_line_frequencies",
+        lambda project: {
+            "previously on our favorite show": 2,
+            "this is a long unique dialogue sentence": 1,
+        },
+    )
+
+    cues = [
+        # Short (<= 3 words) -> INCLUDE
+        {"original": "Yes, sir.", "translated": "Μάλιστα, κύριε.", "translations": {"el": "Μάλιστα, κύριε."}},
+        # Recurring (>= 2 in project) -> INCLUDE
+        {"original": "Previously on our favorite show", "translated": "Προηγουμένως στη σειρά", "translations": {"el": "Προηγουμένως στη σειρά"}},
+        # Long unique (> 3 words, count == 1) -> EXCLUDE
+        {"original": "This is a long unique dialogue sentence", "translated": "Μοναδική μεγάλη πρόταση", "translations": {"el": "Μοναδική μεγάλη πρόταση"}},
+        # Pre-filled from TM -> EXCLUDE
+        {"original": "Hold on.", "translated": "Περίμενε.", "translations": {"el": "Περίμενε."}, "from_tm": True},
+        # ASS passthrough -> EXCLUDE
+        {"original": "La", "translated": "Λα", "translations": {"el": "Λα"}, "_ass": {"translatable": False}},
+        # Flagged needs_review -> EXCLUDE
+        {"original": "Wait!", "translated": "Περίμενε!", "translations": {"el": "Περίμενε!"}, "needs_review": True},
+        # Untranslated (empty) -> EXCLUDE
+        {"original": "Stop!", "translated": "", "translations": {}},
+        # Untranslated (still English for Greek target) -> EXCLUDE
+        {"original": "No way!", "translated": "No way!", "translations": {"el": "No way!"}},
+    ]
+
+    sources, targets = filter_writeback_pairs(cues, project_name="ShowX", target_code="el", is_primary=True)
+    assert sources == ["Yes, sir.", "Previously on our favorite show"]
+    assert targets == ["Μάλιστα, κύριε.", "Προηγουμένως στη σειρά"]
+
+
+def test_writeback_filtered_translations_respects_disable_and_handles_errors(monkeypatch):
+    from utils import storage
+    import utils.translation_memory as tm_mod
+
+    monkeypatch.setattr(storage, "get_project_line_frequencies", lambda project: {})
+
+    class FailIfCalledTM:
+        def __init__(self, *a, **kw):
+            raise AssertionError("Should not instantiate TM when disabled")
+
+    monkeypatch.setattr(tm_mod, "TranslationMemory", FailIfCalledTM)
+    cues = [{"original": "Yes.", "translated": "Ναι.", "translations": {"el": "Ναι."}}]
+
+    r1 = writeback_filtered_translations(
+        cues, project_name="ShowX", episode_name="E01", target_code="el", config={"tm_enabled": False}
+    )
+    r2 = writeback_filtered_translations(
+        cues, project_name="ShowX", episode_name="E01", target_code="el", config={"tm_enabled": True}, disable_tm=True
+    )
+    assert r1.enabled is False and r1.stored_count == 0
+    assert r2.enabled is False and r2.stored_count == 0
+
+    class BrokenTM:
+        def __init__(self, project, lang_code=None):
+            pass
+
+        def add_translations(self, *a, **kw):
+            raise RuntimeError("embedder crash")
+
+    monkeypatch.setattr(tm_mod, "TranslationMemory", BrokenTM)
+    r3 = writeback_filtered_translations(
+        cues, project_name="ShowX", episode_name="E01", target_code="el", config={"tm_enabled": True}
+    )
+    assert r3.enabled is True
+    assert r3.stored_count == 0
+    assert r3.error and "embedder crash" in r3.error

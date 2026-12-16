@@ -1012,3 +1012,240 @@ class TestEpisodeShrank:
         _project("AgentSame", [dict(c) for c in SRT_CUES])
         prep = service.prepare_task_workspace(queue_item_id=_enqueue("AgentSame"))
         assert service.workspace_current(Path(prep["workspace_dir"])) is True
+
+
+# ===========================================================================
+# Agent Translation Memory policy parity (pre-fill + filtered writeback)
+# ===========================================================================
+
+class TestAgentTMPolicy:
+
+    def test_gaps_mode_prefills_tm_persists_cues_and_omits_from_work_file(self, service, monkeypatch):
+        import utils.translation_memory as tm_mod
+
+        cues = [
+            {"index": 1, "start": "00:00:01,000", "end": "00:00:02,000", "original": "Yes, sir."},
+            {"index": 2, "start": "00:00:03,000", "end": "00:00:05,000", "original": "We must leave before sunrise tonight."},
+        ]
+        _project("AgentTMPrefill", cues)
+
+        class FakeTM:
+            def __init__(self, project, lang_code=None):
+                self.project = project
+                self.lang_code = lang_code
+
+            def get_exact_matches(self, source_lines, **kwargs):
+                return {0: {"target": "Μάλιστα, κύριε.", "is_user_edited": False, "episode": "S01E00"}}
+
+        monkeypatch.setattr(tm_mod, "TranslationMemory", FakeTM)
+        monkeypatch.setattr(storage, "load_global_config", lambda: {"tm_enabled": True})
+
+        prep = service.prepare_task_workspace(queue_item_id=_enqueue("AgentTMPrefill"))
+        assert prep["success"] is True and prep["status"] == "claimed"
+        assert prep["units"] == 1
+        assert prep["tm_prefilled_cues"] == 1
+
+        ws = Path(prep["workspace_dir"])
+        work_text = (ws / aw.WORK_FILE).read_text(encoding="utf-8")
+        assert "Yes, sir." not in work_text
+        assert "We must leave before sunrise tonight." in work_text
+
+        plan = json.loads((ws / aw.PLAN_FILE).read_text(encoding="utf-8"))
+        assert plan["stats"]["tm_prefilled_cues"] == 1
+        manifest = json.loads((ws / "manifest.json").read_text(encoding="utf-8"))
+        assert manifest["tm_prefilled_cues"] == 1
+
+        # Pre-filled cue persisted to episode storage with from_tm=True
+        saved = storage.load_episode_data("AgentTMPrefill", "S01E01")
+        assert saved[0]["translated"] == "Μάλιστα, κύριε."
+        assert saved[0]["translations"]["el"] == "Μάλιστα, κύριε."
+        assert saved[0]["from_tm"] is True
+        assert not saved[1].get("translated")
+
+    def test_all_lines_matched_by_tm_finalizes_without_work(self, service, monkeypatch):
+        import utils.translation_memory as tm_mod
+
+        cues = [
+            {"index": 1, "start": "00:00:01,000", "end": "00:00:02,000", "original": "Yes, sir."},
+            {"index": 2, "start": "00:00:03,000", "end": "00:00:04,000", "original": "Good morning."},
+        ]
+        _project("AgentTMAllHit", cues)
+
+        class FakeTM:
+            def __init__(self, project, lang_code=None):
+                pass
+
+            def get_exact_matches(self, source_lines, **kwargs):
+                return {
+                    0: {"target": "Μάλιστα, κύριε."},
+                    1: {"target": "Καλημέρα."},
+                }
+
+        monkeypatch.setattr(tm_mod, "TranslationMemory", FakeTM)
+        monkeypatch.setattr(storage, "load_global_config", lambda: {"tm_enabled": True})
+
+        qid = _enqueue("AgentTMAllHit")
+        res = service.prepare_task_workspace(queue_item_id=qid)
+        assert res["success"] is True and res["status"] == "nothing_to_translate"
+        assert _row(qid)["status"] == "completed"
+
+        saved = storage.load_episode_data("AgentTMAllHit", "S01E01")
+        assert saved[0]["translated"] == "Μάλιστα, κύριε."
+        assert saved[1]["translated"] == "Καλημέρα."
+
+    @pytest.mark.parametrize("case", ["full_mode", "tm_disabled_global", "disable_tm_option"])
+    def test_prefill_skipped_in_full_mode_or_when_tm_disabled(self, service, monkeypatch, case):
+        import utils.translation_memory as tm_mod
+
+        called = []
+
+        class SpyTM:
+            def __init__(self, project, lang_code=None):
+                called.append((project, lang_code))
+
+            def get_exact_matches(self, source_lines, **kwargs):
+                return {0: {"target": "Τι κάνεις εδώ;"}}
+
+        monkeypatch.setattr(tm_mod, "TranslationMemory", SpyTM)
+
+        proj = f"AgentTMSkip_{case}"
+        _project(proj, [dict(c) for c in SRT_CUES])
+
+        if case == "tm_disabled_global":
+            monkeypatch.setattr(storage, "load_global_config", lambda: {"tm_enabled": False})
+            qid = _enqueue(proj)
+        elif case == "disable_tm_option":
+            monkeypatch.setattr(storage, "load_global_config", lambda: {"tm_enabled": True})
+            qid = _enqueue(proj, disable_tm=True)
+        else:
+            monkeypatch.setattr(storage, "load_global_config", lambda: {"tm_enabled": True})
+            qid = _enqueue(proj, mode="full")
+
+        prep = service.prepare_task_workspace(queue_item_id=qid)
+        assert prep["success"] is True and prep["status"] == "claimed"
+        assert prep["units"] == 2
+        assert prep["tm_prefilled_cues"] == 0
+        assert called == []
+
+        ws = Path(prep["workspace_dir"])
+        work_text = (ws / aw.WORK_FILE).read_text(encoding="utf-8")
+        assert "What are you doing here?" in work_text
+        assert "I am waiting for you." in work_text
+
+    def test_submission_filters_tm_writeback_and_skips_from_tm_review_and_untranslated(self, service, monkeypatch):
+        import utils.translation_memory as tm_mod
+
+        cues = [
+            # 0: Pre-filled from TM -> must be skipped on writeback
+            {"index": 1, "start": "00:00:01,000", "end": "00:00:02,000", "original": "Thank you."},
+            # 1: Short (<= 3 words) -> INCLUDE
+            {"index": 2, "start": "00:00:03,000", "end": "00:00:04,000", "original": "Yes, sir."},
+            # 2: Long recurring (count >= 2 across project) -> INCLUDE
+            {"index": 3, "start": "00:00:05,000", "end": "00:00:07,000", "original": "Previously on our favorite television series"},
+            # 3: Long unique (count == 1, > 3 words) -> EXCLUDE
+            {"index": 4, "start": "00:00:08,000", "end": "00:00:10,000", "original": "This is a completely unique long dialogue line"},
+            # 4: Short line flagged needs_review via review.json -> EXCLUDE
+            {"index": 5, "start": "00:00:11,000", "end": "00:00:12,000", "original": "Stop right now!"},
+            # 5: Untranslated line submitted with --force -> EXCLUDE
+            {"index": 6, "start": "00:00:13,000", "end": "00:00:14,000", "original": "Run away!"},
+        ]
+        _project("AgentTMWriteback", cues)
+
+        recorded_writes = []
+
+        class FakeTM:
+            def __init__(self, project, lang_code=None):
+                self.project = project
+                self.lang_code = lang_code
+
+            def get_exact_matches(self, source_lines, **kwargs):
+                return {0: {"target": "Ευχαριστώ."}}
+
+            def add_translations(self, sources, targets, episode_name):
+                recorded_writes.append((list(sources), list(targets), episode_name))
+                return len(sources)
+
+        monkeypatch.setattr(tm_mod, "TranslationMemory", FakeTM)
+        monkeypatch.setattr(storage, "load_global_config", lambda: {"tm_enabled": True})
+        monkeypatch.setattr(
+            storage,
+            "get_project_line_frequencies",
+            lambda p: {
+                "previously on our favorite television series": 3,
+                "this is a completely unique long dialogue line": 1,
+            },
+        )
+
+        prep = service.prepare_task_workspace(queue_item_id=_enqueue("AgentTMWriteback"))
+        assert prep["units"] == 5
+        ws = Path(prep["workspace_dir"])
+
+        # Units 1..5 correspond to cues 1..5 (cue 0 was pre-filled by TM)
+        _fill(ws, {
+            1: "Μάλιστα, κύριε.",
+            2: "Προηγουμένως στη σειρά",
+            3: "Αυτή είναι μια μοναδική μεγάλη ατάκα",
+            4: "Σταμάτα αμέσως!",
+            5: "Run away!",  # left untranslated, accepted via force=True
+        })
+        (ws / aw.REVIEW_FILE).write_text(
+            json.dumps({"fixes": [], "flags": [{"id": 4, "reason": "awkward phrasing", "suggestion": "Σταμάτα τώρα!"}]}),
+            encoding="utf-8",
+        )
+
+        res = service.submit_task_result(prep["task_id"], force=True)
+        assert res["success"] is True and res["status"] == "completed"
+        assert res["tm_pairs_saved"] == 2
+        assert len(recorded_writes) == 1
+        sources, targets, ep = recorded_writes[0]
+        assert ep == "S01E01"
+        assert sources == ["Yes, sir.", "Previously on our favorite television series"]
+        assert targets == ["Μάλιστα, κύριε.", "Προηγουμένως στη σειρά"]
+
+    def test_submission_respects_disable_tm_and_non_fatal_errors(self, service, monkeypatch):
+        import utils.translation_memory as tm_mod
+
+        # 1. disable_tm=True on queue item skips TM writeback completely
+        write_calls = []
+
+        class SpyTM:
+            def __init__(self, *a, **kw):
+                write_calls.append("init")
+
+            def get_exact_matches(self, *a, **kw):
+                return {}
+
+            def add_translations(self, *a, **kw):
+                write_calls.append("write")
+                return 0
+
+        monkeypatch.setattr(tm_mod, "TranslationMemory", SpyTM)
+        monkeypatch.setattr(storage, "load_global_config", lambda: {"tm_enabled": True})
+
+        _project("AgentTMDisabledSubmit", [dict(c) for c in SRT_CUES])
+        prep = service.prepare_task_workspace(queue_item_id=_enqueue("AgentTMDisabledSubmit", disable_tm=True))
+        ws = Path(prep["workspace_dir"])
+        _fill(ws, {1: "Τι κάνεις εδώ;", 2: "Σε περιμένω."})
+        res = service.submit_task_result(prep["task_id"])
+        assert res["success"] is True and res["tm_pairs_saved"] == 0
+        assert write_calls == []
+
+        # 2. Non-fatal TM read/write errors never block prepare or submit
+        class BrokenTM:
+            def __init__(self, *a, **kw):
+                pass
+
+            def get_exact_matches(self, *a, **kw):
+                raise RuntimeError("LanceDB read boom")
+
+            def add_translations(self, *a, **kw):
+                raise RuntimeError("LanceDB write boom")
+
+        monkeypatch.setattr(tm_mod, "TranslationMemory", BrokenTM)
+        _project("AgentTMBroken", [{"index": 1, "start": "00:00:01,000", "end": "00:00:02,000", "original": "Yes, sir."}])
+        prep2 = service.prepare_task_workspace(queue_item_id=_enqueue("AgentTMBroken"))
+        assert prep2["success"] is True and prep2["status"] == "claimed" and prep2["units"] == 1
+        _fill(Path(prep2["workspace_dir"]), {1: "Μάλιστα, κύριε."})
+        res2 = service.submit_task_result(prep2["task_id"])
+        assert res2["success"] is True and res2["status"] == "completed" and res2["tm_pairs_saved"] == 0
+
