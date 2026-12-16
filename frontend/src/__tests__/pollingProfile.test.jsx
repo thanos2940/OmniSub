@@ -203,6 +203,37 @@ describe('Visibility pause and adaptive idle polling profile', () => {
         expect(totalRequests(countPeriodicRequests())).toBe(0);
     });
 
+    it('sends 0 getWsTicket calls and 0 WebSocket attempts over 60s when disconnected while hidden, then reconnects immediately on visible', async () => {
+        renderApp('/', <div data-testid="library-view" />);
+        await tick(0);
+        expect(MockWebSocket.instances).toHaveLength(1);
+        expect(api.getWsTicket).toHaveBeenCalledTimes(1);
+
+        // Open, then hide the tab and drop the WebSocket while hidden
+        act(() => { MockWebSocket.instances[0].open(); });
+        await tick(0);
+        act(() => { setHidden(true); });
+        act(() => { MockWebSocket.instances[0].close(); });
+        await tick(0);
+
+        api.getWsTicket.mockClear();
+        clearApiCounts();
+        const socketsBeforeHideWindow = MockWebSocket.instances.length;
+
+        await tick(60000);
+
+        expect(api.getWsTicket).toHaveBeenCalledTimes(0);
+        expect(MockWebSocket.instances).toHaveLength(socketsBeforeHideWindow);
+        expect(totalRequests(countPeriodicRequests())).toBe(0);
+
+        // Returning to visible reconnects immediately without waiting for backoff
+        act(() => { setHidden(false); });
+        await tick(0);
+
+        expect(api.getWsTicket).toHaveBeenCalledTimes(1);
+        expect(MockWebSocket.instances).toHaveLength(socketsBeforeHideWindow + 1);
+    });
+
     it('cuts idle visible ActivityPage (agent engine, queue tab) from 40 req/min to 9 req/min and gates runner log polling', async () => {
         renderApp('/activity', <ActivityPage />);
         await tick(0);

@@ -29,6 +29,8 @@ const FINAL_TTL_MS = 10 * 60 * 1000;     // a fetched final state stays this lon
 const STARTING_WINDOW_MS = 30 * 1000;    // "Starting..." card before we ask the server what happened
 const GRACE_MS = 10 * 1000;              // a vanished snapshot entry stays this long with its last state
 const HOUSEKEEPING_MS = 30 * 1000;
+const WS_RECONNECT_BASE_MS = 3000;
+const WS_RECONNECT_MAX_MS = 60000;
 const FINAL_FETCH_ATTEMPTS = 3;          // a non-terminal answer is re-checked this many times
 const TERMINAL_STATUSES = ['completed', 'failed', 'cancelled'];
 const REFRESH_EVENTS = [
@@ -527,6 +529,35 @@ export const JobProvider = ({ children }) => {
         let pollInterval = null;
         let lastEventId = null;
         let isUnmounted = false;
+        let reconnectAttempt = 0;
+        let isConnecting = false;
+
+        const isDocumentHidden = () => typeof document !== 'undefined' && document.hidden;
+
+        const clearReconnectTimeout = () => {
+            if (reconnectTimeout) {
+                clearTimeout(reconnectTimeout);
+                reconnectTimeout = null;
+            }
+        };
+
+        const hasActiveSocket = () => {
+            if (!ws || typeof WebSocket === 'undefined') return false;
+            const connecting = WebSocket.CONNECTING ?? 0;
+            const open = WebSocket.OPEN ?? 1;
+            return ws.readyState === connecting || ws.readyState === open;
+        };
+
+        const scheduleReconnect = () => {
+            clearReconnectTimeout();
+            if (isUnmounted || isDocumentHidden()) return;
+            const delay = Math.min(WS_RECONNECT_BASE_MS * (2 ** reconnectAttempt), WS_RECONNECT_MAX_MS);
+            reconnectAttempt += 1;
+            reconnectTimeout = setTimeout(() => {
+                reconnectTimeout = null;
+                connectWs();
+            }, delay);
+        };
 
         const handleIncomingEvent = (payload) => {
             if (!payload || !payload.type) return;
@@ -553,68 +584,94 @@ export const JobProvider = ({ children }) => {
         };
 
         const connectWs = async () => {
-            if (isUnmounted) return;
-            // A one-time ticket from an authenticated call, so the API key itself never travels in a URL (a
-            // reverse proxy would log it). Without one (no login needed on this network) the socket opens bare.
-            let ticket = '';
-            try { ticket = (await api.getWsTicket()).data?.ticket || ''; } catch { /* polling covers it */ }
-            if (isUnmounted) return;
+            if (typeof WebSocket === 'undefined') return;
+            if (isUnmounted || isDocumentHidden() || isConnecting || hasActiveSocket()) return;
+            clearReconnectTimeout();
+            isConnecting = true;
             try {
-                const apiBase = import.meta.env.VITE_API_URL ?? (import.meta.env.DEV ? 'http://localhost:2945' : '');
-                const base = apiBase || window.location.origin;
-                const proto = base.startsWith('https') ? 'wss:' : 'ws:';
-                const host = base.replace(/^https?:\/\//, '');
-                // Behind a reverse-proxy path the socket lives under it too (window.__OMNISUB_BASE__).
-                const wsUrl = `${proto}//${host}${apiBase ? '' : (window.__OMNISUB_BASE__ || '')}/api/ws`;
-                ws = new WebSocket(ticket ? `${wsUrl}?ticket=${encodeURIComponent(ticket)}` : wsUrl);
+                // A one-time ticket from an authenticated call, so the API key itself never travels in a URL (a
+                // reverse proxy would log it). Without one (no login needed on this network) the socket opens bare.
+                let ticket = '';
+                try { ticket = (await api.getWsTicket()).data?.ticket || ''; } catch { /* polling covers it */ }
+                if (isUnmounted || isDocumentHidden() || hasActiveSocket()) return;
+                try {
+                    const apiBase = import.meta.env.VITE_API_URL ?? (import.meta.env.DEV ? 'http://localhost:2945' : '');
+                    const base = apiBase || window.location.origin;
+                    const proto = base.startsWith('https') ? 'wss:' : 'ws:';
+                    const host = base.replace(/^https?:\/\//, '');
+                    // Behind a reverse-proxy path the socket lives under it too (window.__OMNISUB_BASE__).
+                    const wsUrl = `${proto}//${host}${apiBase ? '' : (window.__OMNISUB_BASE__ || '')}/api/ws`;
+                    const socket = new WebSocket(ticket ? `${wsUrl}?ticket=${encodeURIComponent(ticket)}` : wsUrl);
+                    ws = socket;
 
-                ws.onopen = () => {
-                    wsConnectedRef.current = true;
-                    setWsConnected(true);
-                    ws._pingInterval = setInterval(() => {
-                        if (ws && ws.readyState === WebSocket.OPEN) {
-                            ws.send('ping');
+                    socket.onopen = () => {
+                        if (isUnmounted || ws !== socket) {
+                            socket.close();
+                            return;
                         }
-                    }, 30000);
-                };
+                        reconnectAttempt = 0;
+                        wsConnectedRef.current = true;
+                        setWsConnected(true);
+                        socket._pingInterval = setInterval(() => {
+                            if (ws === socket && socket.readyState === (WebSocket.OPEN ?? 1)) {
+                                socket.send('ping');
+                            }
+                        }, 30000);
+                    };
 
-                ws.onmessage = (event) => {
-                    if (event.data === 'pong') return;
-                    try {
-                        const payload = JSON.parse(event.data);
-                        handleIncomingEvent(payload);
-                    } catch (e) {
-                        console.debug('Failed to parse WS event:', e);
-                    }
-                };
+                    socket.onmessage = (event) => {
+                        if (ws !== socket) return;
+                        if (event.data === 'pong') return;
+                        try {
+                            const payload = JSON.parse(event.data);
+                            handleIncomingEvent(payload);
+                        } catch (e) {
+                            console.debug('Failed to parse WS event:', e);
+                        }
+                    };
 
-                ws.onclose = () => {
+                    socket.onclose = () => {
+                        if (socket._pingInterval) clearInterval(socket._pingInterval);
+                        if (ws !== socket) return;
+                        ws = null;
+                        wsConnectedRef.current = false;
+                        setWsConnected(false);
+                        scheduleReconnect();
+                    };
+
+                    socket.onerror = () => {
+                        if (ws !== socket) return;
+                        wsConnectedRef.current = false;
+                        setWsConnected(false);
+                        socket.close();
+                    };
+                } catch {
                     wsConnectedRef.current = false;
                     setWsConnected(false);
-                    if (ws && ws._pingInterval) clearInterval(ws._pingInterval);
-                    if (!isUnmounted) {
-                        reconnectTimeout = setTimeout(connectWs, 3000);
-                    }
-                };
-
-                ws.onerror = () => {
-                    wsConnectedRef.current = false;
-                    setWsConnected(false);
-                    if (ws) ws.close();
-                };
-            } catch {
-                wsConnectedRef.current = false;
-                setWsConnected(false);
-                if (!isUnmounted) {
-                    reconnectTimeout = setTimeout(connectWs, 5000);
+                    scheduleReconnect();
                 }
+            } finally {
+                isConnecting = false;
+            }
+        };
+
+        const onVisibilityChange = () => {
+            if (isUnmounted) return;
+            if (isDocumentHidden()) {
+                clearReconnectTimeout();
+                return;
+            }
+            if (!hasActiveSocket()) {
+                reconnectAttempt = 0;
+                clearReconnectTimeout();
+                connectWs();
             }
         };
 
         const pollEventFallback = async () => {
-            if (document.hidden) return;
+            if (isDocumentHidden()) return;
             // Skip HTTP polling when WebSocket is connected and pushing events
-            if (wsConnectedRef.current || (ws && ws.readyState === WebSocket.OPEN)) return;
+            if (wsConnectedRef.current || (ws && ws.readyState === (WebSocket.OPEN ?? 1))) return;
             try {
                 const res = await api.getEvents(lastEventId ?? 0);
                 const latestId = res.data?.latest_id ?? 0;
@@ -637,13 +694,19 @@ export const JobProvider = ({ children }) => {
             }
         };
 
+        if (typeof document !== 'undefined') {
+            document.addEventListener('visibilitychange', onVisibilityChange);
+        }
         if (typeof WebSocket !== 'undefined') connectWs();
         pollInterval = setInterval(pollEventFallback, 6000);
 
         return () => {
             isUnmounted = true;
             wsConnectedRef.current = false;
-            if (reconnectTimeout) clearTimeout(reconnectTimeout);
+            if (typeof document !== 'undefined') {
+                document.removeEventListener('visibilitychange', onVisibilityChange);
+            }
+            clearReconnectTimeout();
             if (pollInterval) clearInterval(pollInterval);
             if (ws) {
                 if (ws._pingInterval) clearInterval(ws._pingInterval);
