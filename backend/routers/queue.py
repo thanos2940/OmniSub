@@ -1,6 +1,7 @@
 import asyncio
 import hashlib
 import json as _json
+import math
 import os
 import threading
 from pathlib import Path
@@ -54,6 +55,29 @@ def _record_completed_keys(db_path: str, project: Optional[str], body: Dict) -> 
         if len(_completed_keys_by_scope) >= _COMPLETED_KEYS_MAX_SCOPES and scope not in _completed_keys_by_scope:
             _completed_keys_by_scope.pop(next(iter(_completed_keys_by_scope)))
         _completed_keys_by_scope[scope] = completed_keys
+
+
+def _rate_limit_etag_state(all_stats: Dict) -> List[Tuple]:
+    """Rate-limiter stats at the precision the queue page shows them.
+
+    ``tokens_available`` refills and the backoff/probe countdowns tick continuously, so hashing them raw
+    gives every poll a new ETag while a bucket refills. Whole tokens, whole seconds of backoff and
+    whole minutes until the next probe keep the ETag stable between real changes.
+    """
+    state: List[Tuple] = []
+    for model, st in sorted((all_stats or {}).items()):
+        if not isinstance(st, dict):
+            state.append((model, str(st)))
+            continue
+        st = dict(st)
+        if isinstance(st.get("tokens_available"), (int, float)):
+            st["tokens_available"] = math.floor(st["tokens_available"])
+        if isinstance(st.get("backoff_remaining"), (int, float)):
+            st["backoff_remaining"] = math.ceil(st["backoff_remaining"])
+        if isinstance(st.get("next_probe_in"), (int, float)):
+            st["next_probe_in"] = math.ceil(st["next_probe_in"] / 60)
+        state.append((model, sorted(st.items(), key=lambda kv: kv[0])))
+    return state
 
 
 def _compute_fast_queue_etag(
@@ -166,7 +190,7 @@ def _compute_fast_queue_etag(
             global_config.get("translation_engine", "agent"),
             global_config.get("second_engine", "refused"),
         )
-        token_payload["rate_limits"] = per_model_rate_limiter.get_all_stats()
+        token_payload["rate_limits"] = _rate_limit_etag_state(per_model_rate_limiter.get_all_stats())
         token_payload["concurrency"] = concurrency_manager.stats()
 
     canonical = _json.dumps(token_payload, sort_keys=True, separators=(",", ":"), default=str)

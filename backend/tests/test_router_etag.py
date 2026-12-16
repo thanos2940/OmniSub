@@ -135,6 +135,26 @@ class TestQueueEtag:
         assert second.status_code == 304
         assert not second.content
 
+    def test_refilling_rate_limiter_keeps_etag_stable(self, client, monkeypatch):
+        """Token refill and backoff countdowns between two polls must not change the ETag."""
+        from routers import queue as queue_router
+
+        ticks = iter(range(1000))
+
+        def refilling_stats():
+            n = next(ticks)
+            return {"gemini-2.5-flash": {
+                "daily_count": 3, "daily_limit": 1500, "daily_exhausted": False, "next_probe_in": None,
+                "tokens_available": 12.1 + n * 0.01, "is_backing_off": True, "backoff_remaining": 4.9 - n * 0.1,
+            }}
+
+        monkeypatch.setattr(queue_router.per_model_rate_limiter, "get_all_stats", refilling_stats)
+        first = client.get("/api/queue")
+        etag = first.headers["etag"]
+        second = client.get("/api/queue", headers={"If-None-Match": etag})
+        third = client.get("/api/queue", headers={"If-None-Match": etag})
+        assert 304 in (second.status_code, third.status_code)
+
     def test_stale_etag_returns_200(self, client):
         resp = client.get("/api/queue", headers={"If-None-Match": 'W/"stale-queue"'})
         assert resp.status_code == 200
