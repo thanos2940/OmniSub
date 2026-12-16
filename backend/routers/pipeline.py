@@ -2,7 +2,7 @@ import asyncio
 import logging
 from datetime import datetime
 from uuid import uuid4
-from typing import List, Dict, Optional
+from typing import AbstractSet, Any, List, Dict, Optional, Sequence, Tuple
 
 logger = logging.getLogger(__name__)
 
@@ -88,6 +88,47 @@ async def scan_episode(
     return {"job_id": job_id}
 
 
+def _fetch_stage3_poll_snapshot(
+    queue: Any,
+    item_ids: Sequence[str],
+    cached_cue_ids: AbstractSet[str],
+    default_project_name: Optional[str],
+) -> Tuple[Dict[str, Dict[str, Any]], Dict[str, int]]:
+    """Run per-tick SQLite queue lookup and uncached episode metadata reads on a worker thread."""
+    items_by_id: Dict[str, Dict[str, Any]] = {}
+    get_items_by_ids = getattr(queue, "get_items_by_ids", None)
+    if callable(get_items_by_ids):
+        try:
+            items_by_id = get_items_by_ids(item_ids)
+        except Exception as exc:
+            logger.warning("Stage 3 monitor batch queue lookup failed: %s", exc)
+            items_by_id = {}
+    else:
+        for item_id in item_ids:
+            try:
+                item = queue.get_item(item_id)
+            except Exception:
+                item = None
+            if item:
+                items_by_id[item_id] = item
+
+    new_cues: Dict[str, int] = {}
+    for item_id in item_ids:
+        item = items_by_id.get(item_id)
+        if not item or item_id in cached_cue_ids or item_id in new_cues:
+            continue
+        ep_name = item.get("episode_name", "")
+        proj = item.get("project_name") or default_project_name
+        if proj:
+            try:
+                ep_meta = storage.load_episode_metadata(proj, ep_name) or {}
+                new_cues[item_id] = ep_meta.get("line_count", 0)
+            except Exception:
+                new_cues[item_id] = 0
+
+    return items_by_id, new_cues
+
+
 async def _monitor_stage3_queue_progress(
     job_id: str,
     item_ids: List[str],
@@ -103,7 +144,6 @@ async def _monitor_stage3_queue_progress(
     cues translated, and dynamic ETA, and cascades cancellations.
     """
     import time
-    import sqlite3
     from utils.translation_queue import TranslationQueue
 
     queue = TranslationQueue()
@@ -165,9 +205,20 @@ async def _monitor_stage3_queue_progress(
             )
             return
 
-        # 2. Inspect child queue items
-        all_items = queue.get_all(limit=1000)
-        items_by_id = {item["id"]: item for item in all_items}
+        # 2. Inspect child queue items (offloaded to worker thread)
+        items_by_id, new_cues = await asyncio.to_thread(
+            _fetch_stage3_poll_snapshot,
+            queue,
+            item_ids,
+            frozenset(cues_per_item.keys()),
+            project_name,
+        )
+
+        if job_id not in jobs:
+            break
+
+        if new_cues:
+            cues_per_item.update(new_cues)
 
         completed_count = 0
         failed_count = 0
@@ -187,25 +238,6 @@ async def _monitor_stage3_queue_progress(
 
         for item_id in item_ids:
             item = items_by_id.get(item_id)
-            if not item:
-                try:
-                    item = queue.get_item(item_id)
-                except Exception:
-                    pass
-            if not item:
-                try:
-                    conn = sqlite3.connect(queue.db_path)
-                    conn.row_factory = sqlite3.Row
-                    cursor = conn.execute(
-                        "SELECT status, episode_name, project_name FROM translation_queue WHERE id = ?",
-                        (item_id,)
-                    )
-                    db_row = cursor.fetchone()
-                    if db_row:
-                        item = dict(db_row)
-                    conn.close()
-                except Exception:
-                    pass
 
             # Missing or unreadable child item handling
             if not item:
@@ -224,14 +256,6 @@ async def _monitor_stage3_queue_progress(
 
             status = item.get("status", "pending")
             ep_name = item.get("episode_name", "")
-            proj = item.get("project_name") or project_name
-
-            if item_id not in cues_per_item and proj:
-                try:
-                    ep_meta = storage.load_episode_metadata(proj, ep_name) or {}
-                    cues_per_item[item_id] = ep_meta.get("line_count", 0)
-                except Exception:
-                    cues_per_item[item_id] = 0
 
             ep_cues = cues_per_item.get(item_id, 0)
             total_cues_acc += ep_cues
