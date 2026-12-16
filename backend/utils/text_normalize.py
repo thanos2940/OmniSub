@@ -66,10 +66,25 @@ def stem_greek(word: str) -> str:
     return word
 
 
+# Inline HTML tags, ASS override blocks ({\an8...}), and case-sensitive ASS escapes (\N, \n, \h).
+_SUBTITLE_MARKUP_RE = re.compile(r"</?[a-zA-Z][^>]*>|\{\\[^}]*\}|\\[Nnh]")
+
+
+def strip_subtitle_markup(text: str) -> str:
+    """Remove HTML tags, ASS override blocks, and case-sensitive ASS escapes (\\N, \\n, \\h).
+
+    Replaces each removed construct with a space so adjacent words never glue together.
+    """
+    if not text:
+        return ""
+    return _SUBTITLE_MARKUP_RE.sub(" ", text)
+
+
 def tokenize_and_normalize(text: str, lang: str = "Greek", stem_tokens: bool = False) -> List[str]:
     """Tokenize and normalize text."""
     if not text:
         return []
+    text = strip_subtitle_markup(text)
     text = text.lower()
     text = strip_accents_and_normalize(text)
     if lang.lower() == "greek":
@@ -414,7 +429,7 @@ def contains_term(
         return False
         
     if not normalization:
-        return term.lower() in haystack.lower()
+        return term.lower() in strip_subtitle_markup(haystack).lower()
         
     haystack_tokens = tokenize_and_normalize(haystack, lang, stem_tokens=False)
     term_tokens = tokenize_and_normalize(term, lang, stem_tokens=False)
@@ -524,7 +539,7 @@ class GlossaryTermIndex:
             return []
 
         if not self.normalization:
-            text_lower = text.lower()
+            text_lower = strip_subtitle_markup(text).lower()
             return [idx for idx, src_lower in self._src_lower if src_lower in text_lower]
 
         if not self._src_ngram_index:
@@ -554,7 +569,7 @@ class GlossaryTermIndex:
         if not text:
             return PreparedTarget()
         if not self.normalization:
-            return PreparedTarget(lower=text.lower())
+            return PreparedTarget(lower=strip_subtitle_markup(text).lower())
         tokens = tokenize_and_normalize(text, self.target_lang, stem_tokens=False)
         return PreparedTarget(tokens=tokens, token_set=set(tokens))
 

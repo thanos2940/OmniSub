@@ -117,3 +117,111 @@ def test_atomic_runner_has_no_blanket_tonos_loop():
     text = src.read_text(encoding="utf-8")
     assert "is_japanese_work(project_meta)" in text
     assert text.count("auto_export_translated_subtitle(") == 0
+
+
+def test_tokenize_and_normalize_strips_ass_escapes_overrides_and_html_markup():
+    from utils.text_normalize import GlossaryTermIndex, strip_subtitle_markup, tokenize_and_normalize
+
+    # ASS \N, \n, \h split cleanly without gluing escape letters onto adjacent words
+    assert tokenize_and_normalize(r"Καλώς ήρθες στη\NΣυντεχνία.", lang="Greek") == [
+        "καλωσ", "ηρθεσ", "στη", "συντεχνια",
+    ]
+    assert tokenize_and_normalize(r"Welcome to the\NGuild.", lang="English") == [
+        "welcome", "to", "the", "guild",
+    ]
+    assert tokenize_and_normalize(r"One\ntwo\hthree", lang="English") == ["one", "two", "three"]
+
+    # ASS escapes are case-sensitive: \H and \B are NOT ASS escapes and must not drop their letter
+    assert tokenize_and_normalize(r"foo\Hbar\Bbaz", lang="English") == ["foo", "hbar", "bbaz"]
+
+    # HTML tags/attributes and ASS override blocks are stripped as word separators
+    assert tokenize_and_normalize('<font color="red">Hello</font><i>Guild</i>', lang="English") == [
+        "hello", "guild",
+    ]
+    assert tokenize_and_normalize(r"{\an8\pos(320,240)\fnArial}Συντεχνία", lang="Greek") == [
+        "συντεχνια",
+    ]
+    assert strip_subtitle_markup("") == ""
+
+    # GlossaryTermIndex normalization=False branch also strips markup before substring matching
+    index = GlossaryTermIndex(
+        [("Guild", "Συντεχνία"), ("red", "κόκκινο")],
+        source_lang="English",
+        target_lang="Greek",
+        normalization=False,
+    )
+    assert index.match_source(r"Welcome to the\NGuild.") == [0]
+    assert index.match_source('<font color="red">Hello</font>') == []
+    prepared = index.prepare_target(r"{\an8}Καλώς ήρθες στη\NΣυντεχνία.")
+    assert index.target_contains(prepared, 0) is True
+
+
+def test_glossary_enforcer_and_consistency_report_inherit_clean_ass_tokenization(monkeypatch):
+    from utils import consistency, storage
+    from utils.glossary_enforcer import detect_glossary_violations, enforce_glossary
+
+    glossary = {
+        "terms": [
+            {"term": "Guild", "translation": "Συντεχνία"},
+            {"term": "red", "translation": "κόκκινο"},
+        ]
+    }
+    monkeypatch.setattr(
+        storage,
+        "load_global_config",
+        lambda: {"morphology_normalization": True, "morphology_stemming": True},
+    )
+
+    src_lines = [
+        r"Welcome to the\NGuild.",
+        r"Welcome to the\NGuild.",
+        '<font color="red">Hello there.</font>',
+    ]
+    trans_lines = [
+        r"Καλώς ήρθες στη\NΣυντεχνία.",
+        r"Καλώς ήρθες στην\Nομάδα.",
+        '<font color="red">Γεια σου.</font>',
+    ]
+
+    violations = detect_glossary_violations(src_lines, trans_lines, glossary, target_lang="Greek")
+    assert len(violations) == 1
+    assert violations[0]["index"] == 1
+    assert violations[0]["term"] == "Guild"
+
+    # Valid ASS line is untouched by enforce_glossary
+    corrected, count = enforce_glossary(
+        [r"Καλώς ήρθες στη\NΣυντεχνία."],
+        glossary,
+        [r"Welcome to the\NGuild."],
+        target_lang="Greek",
+    )
+    assert count == 0
+    assert corrected == [r"Καλώς ήρθες στη\NΣυντεχνία."]
+
+    # consistency.build_report inherits clean tokenization
+    monkeypatch.setattr(
+        storage,
+        "load_project_metadata",
+        lambda project_name: {"target_language": "Greek", "glossary": glossary},
+    )
+    monkeypatch.setattr(storage, "list_episodes", lambda project_name: ["S01E01"])
+    monkeypatch.setattr(
+        storage,
+        "load_episode",
+        lambda project_name, ep: {
+            "data": [
+                {"original": src_lines[0], "translated": trans_lines[0]},
+                {"original": src_lines[1], "translated": trans_lines[1]},
+                {"original": src_lines[2], "translated": trans_lines[2]},
+            ]
+        },
+    )
+
+    report = consistency.build_report("TestShow")
+    assert report["count"] == 1
+    assert report["terms"][0]["term"] == "Guild"
+    assert report["terms"][0]["occurrences"] == 2
+    assert report["terms"][0]["with_canonical"] == 1
+    assert report["terms"][0]["drift_count"] == 1
+    assert report["terms"][0]["drift"][0]["line_index"] == 1
+
