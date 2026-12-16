@@ -16,7 +16,7 @@ from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 from integrations import radarr as radarr_api
 from integrations import sonarr as sonarr_api
-from services.autopilot import language
+from services.autopilot import language, media_inspect
 from services.autopilot.config import AutopilotSettings
 from services.autopilot.store import AutopilotStore, iso_utc, parse_iso
 from utils import storage
@@ -80,6 +80,7 @@ class _ReconcileContext:
         self._lock = threading.Lock()
         self._dir_files: Dict[str, Optional[List[Path]]] = {}
         self._dir_file_names: Dict[str, Set[str]] = {}
+        self._dir_sidecars: Dict[str, Optional[media_inspect.SortedSidecars]] = {}
         self._dir_indexes: Dict[str, Dict] = {}
         self._scanner = None
 
@@ -145,16 +146,36 @@ class _ReconcileContext:
             if key in self._dir_files:
                 return self._dir_files[key]
         try:
-            files = sorted((f for f in parent.iterdir() if f.is_file()), key=lambda p: p.name.lower())
+            files = media_inspect._list_dir_files(parent)
             names = {os.path.normcase(f.name) for f in files}
+            sidecars = media_inspect.build_sorted_sidecars(files)
         except OSError as e:
             logger.debug(f"Could not list {parent}: {e}")
             files = None
             names = set()
+            sidecars = None
         with self._lock:
             self._dir_files[key] = files
             self._dir_file_names[key] = names
+            self._dir_sidecars[key] = sidecars
         return files
+
+    def get_cached_dir_sidecars(self, media_path: str) -> Tuple[bool, Optional[media_inspect.SortedSidecars]]:
+        """Return ``(hit, sidecars)`` from the per-pass cache without performing filesystem I/O."""
+        key = self._dir_key(Path(media_path).parent)
+        with self._lock:
+            if key in self._dir_sidecars:
+                return True, self._dir_sidecars[key]
+        return False, None
+
+    def get_dir_sidecars(self, media_path: str) -> Optional[media_inspect.SortedSidecars]:
+        """Return the pre-filtered, pre-sorted sidecar snapshot for ``Path(media_path).parent``."""
+        hit, sidecars = self.get_cached_dir_sidecars(media_path)
+        if hit:
+            return sidecars
+        self.get_dir_files(media_path)
+        _, sidecars = self.get_cached_dir_sidecars(media_path)
+        return sidecars
 
     def media_exists(self, media_path: str) -> bool:
         """Check whether ``media_path`` exists using the per-pass parent directory cache."""
@@ -893,21 +914,25 @@ class ArrWatcher:
         ctx: Optional[_ReconcileContext] = None,
     ) -> bool:
         """A subtitle in the title's target language is already beside the video (the name is historical)."""
-        from services.autopilot.media_inspect import find_language_sidecars
         if ctx is not None:
             code = ctx.target_code(project_name)
+            hit, sidecars = ctx.get_cached_dir_sidecars(media_path)
+            if hit:
+                if sidecars is None:
+                    return False
+                return bool(media_inspect.find_language_sidecars(media_path, code, dir_entries=sidecars))
 
             def _check_cached() -> bool:
-                dir_entries = ctx.get_dir_files(media_path)
-                if dir_entries is None:
+                loaded_sidecars = ctx.get_dir_sidecars(media_path)
+                if loaded_sidecars is None:
                     return False
-                return bool(find_language_sidecars(media_path, code, dir_entries=dir_entries))
+                return bool(media_inspect.find_language_sidecars(media_path, code, dir_entries=loaded_sidecars))
 
             return await asyncio.to_thread(_check_cached)
 
         def _check() -> bool:
             code = language.target(project_name)[0]
-            return bool(find_language_sidecars(media_path, code))
+            return bool(media_inspect.find_language_sidecars(media_path, code))
 
         return await asyncio.to_thread(_check)
 

@@ -730,8 +730,18 @@ async def test_reconcile_lists_each_season_directory_once_per_pass_and_resets_be
     make_file(env, "Season 01/S01E04.mkv")
     env.arr.add_episode(104, 4, 204, f"{SONARR_ROOT}/Season 01/S01E04.mkv", "2026-01-01T00:00:00Z")
 
+    import os
+
+    season_scandir_calls = 0
     season_iterdir_calls = 0
+    orig_scandir = os.scandir
     orig_iterdir = Path.iterdir
+
+    def spy_scandir(path="."):
+        nonlocal season_scandir_calls
+        if Path(path) == season_dir:
+            season_scandir_calls += 1
+        return orig_scandir(path)
 
     def spy_iterdir(self):
         nonlocal season_iterdir_calls
@@ -739,13 +749,15 @@ async def test_reconcile_lists_each_season_directory_once_per_pass_and_resets_be
             season_iterdir_calls += 1
         return orig_iterdir(self)
 
+    monkeypatch.setattr(os, "scandir", spy_scandir)
     monkeypatch.setattr(Path, "iterdir", spy_iterdir)
 
     summary1 = await env.watcher.reconcile_once()
     assert summary1["requeued"] == 1
     assert summary1["created"] == 1
     assert summary1["backlog"] == 1
-    assert season_iterdir_calls == 1
+    assert season_scandir_calls == 1
+    assert season_iterdir_calls == 0
     assert env.store.get(it1["id"])["state"] == "waiting"
 
     # A second pass starts with a fresh cache and sees newly arrived files on disk.
@@ -753,7 +765,8 @@ async def test_reconcile_lists_each_season_directory_once_per_pass_and_resets_be
     env.arr.add_episode(105, 5, 205, f"{SONARR_ROOT}/Season 01/S01E05.mkv", "2026-10-14T11:00:00Z")
     summary2 = await env.watcher.reconcile_once()
     assert summary2["created"] == 1
-    assert season_iterdir_calls == 2
+    assert season_scandir_calls == 2
+    assert season_iterdir_calls == 0
 
 
 @pytest.mark.asyncio
@@ -793,4 +806,163 @@ async def test_apply_rename_resolves_target_language_and_transitions_off_event_l
     assert seen_threads["store_transition"] != loop_thread
     assert (env.media / "Severance.S01E01.new.el.srt").exists()
     assert env.store.get(item["id"])["media_path"] == new_path
+
+
+@pytest.mark.asyncio
+async def test_reconcile_context_scandir_zero_stat_and_cached_greek_present_avoids_thread_and_resort(env, monkeypatch):
+    import asyncio
+    import os
+    from services.autopilot import media_inspect
+    from services.autopilot.watcher import _ReconcileContext
+
+    shared = env.media / "SharedMovies"
+    shared.mkdir(parents=True, exist_ok=True)
+    v1 = make_file(env, "SharedMovies/Alpha.2024.mkv")
+    make_file(env, "SharedMovies/Alpha.2024.el.srt", b"el")
+    v2 = make_file(env, "SharedMovies/Beta.2024.mkv")
+    make_file(env, "SharedMovies/Beta.2024.el.forced.srt", b"forced")
+    make_file(env, "SharedMovies/Beta.2024.en.srt", b"en")
+    v3 = make_file(env, "SharedMovies/Gamma.2024.mkv")
+    make_file(env, "SharedMovies/poster.jpg", b"img")
+
+    ctx = _ReconcileContext.build(storage.load_global_config(), load_projects=False)
+
+    stat_calls = 0
+    scandir_calls = 0
+    orig_stat = os.stat
+    orig_scandir = os.scandir
+
+    def spy_stat(*args, **kwargs):
+        nonlocal stat_calls
+        stat_calls += 1
+        return orig_stat(*args, **kwargs)
+
+    def spy_scandir(path="."):
+        nonlocal scandir_calls
+        if Path(path) == shared:
+            scandir_calls += 1
+        return orig_scandir(path)
+
+    monkeypatch.setattr(os, "stat", spy_stat)
+    monkeypatch.setattr(os, "scandir", spy_scandir)
+
+    files = ctx.get_dir_files(str(v1))
+    assert files is not None
+    assert len(files) == 7
+    assert scandir_calls == 1
+    assert stat_calls == 0
+
+    to_thread_calls = 0
+    build_calls = 0
+    orig_to_thread = asyncio.to_thread
+    orig_build = media_inspect.build_sorted_sidecars
+
+    async def spy_to_thread(*args, **kwargs):
+        nonlocal to_thread_calls
+        to_thread_calls += 1
+        return await orig_to_thread(*args, **kwargs)
+
+    def spy_build(*args, **kwargs):
+        nonlocal build_calls
+        build_calls += 1
+        return orig_build(*args, **kwargs)
+
+    monkeypatch.setattr(asyncio, "to_thread", spy_to_thread)
+    monkeypatch.setattr(media_inspect, "build_sorted_sidecars", spy_build)
+
+    assert await env.watcher._greek_present(str(v1), ctx=ctx) is True
+    assert await env.watcher._greek_present(str(v2), ctx=ctx) is False
+    assert await env.watcher._greek_present(str(v3), ctx=ctx) is False
+    assert to_thread_calls == 0
+    assert build_calls == 0
+
+    # Cache miss and ctx=None still offload filesystem I/O via asyncio.to_thread.
+    fresh_ctx = _ReconcileContext.build(storage.load_global_config(), load_projects=False)
+    assert await env.watcher._greek_present(str(v1), ctx=fresh_ctx) is True
+    assert to_thread_calls == 1
+    assert await env.watcher._greek_present(str(v1), ctx=None) is True
+    assert to_thread_calls == 2
+
+
+def test_sorted_sidecars_bisect_matches_uncached_find_language_sidecars_parity(env):
+    from services.autopilot import media_inspect
+
+    shared = env.media / "ParityFolder"
+    shared.mkdir(parents=True, exist_ok=True)
+
+    # Multi-dot stem with all supported SIDECAR_EXTENSIONS, gr alias, mixed case, and non-dialogue tags.
+    v_multi = make_file(env, "ParityFolder/Show.2024.S01E01.1080p.WEB-DL.mkv")
+    for suffix in (
+        ".el.srt",
+        ".ell.ass",
+        ".gre.ssa",
+        ".gr.vtt",
+        ".Greek.SUB",
+        ".el.smi",
+        ".el.forced.srt",
+        ".el.signs.ass",
+        ".el.songs.srt",
+        ".el.s&s.ass",
+        ".en.srt",
+        ".el.txt",
+    ):
+        make_file(env, f"ParityFolder/Show.2024.S01E01.1080p.WEB-DL{suffix}", b"sub")
+
+    # Language-suffixed video stem (.en.mkv) where sidecars match raw stem, clean stem, or both.
+    v_lang_stem = make_file(env, "ParityFolder/Show.S01E02.en.mkv")
+    for suffix in (
+        "Show.S01E02.el.srt",
+        "Show.S01E02.en.el.srt",
+        "Show.S01E02.en.gr.ass",
+        "Show.S01E02.en.el.forced.srt",
+        "Show.S01E02.en.srt",
+        "Show.S01E020.el.srt",
+        "Show.S01E02_extra.el.srt",
+    ):
+        make_file(env, f"ParityFolder/{suffix}", b"sub")
+
+    # Video with no matching sidecars.
+    v_none = make_file(env, "ParityFolder/Unmatched.Movie.2025.mkv")
+
+    dir_files = media_inspect._list_dir_files(shared)
+    sorted_sidecars = media_inspect.build_sorted_sidecars(dir_files)
+
+    # Only files with SIDECAR_EXTENSIONS are retained in the sorted sidecar snapshot.
+    assert all(Path(p).suffix.lower() in media_inspect.SIDECAR_EXTENSIONS for p in sorted_sidecars.paths)
+    assert list(sorted_sidecars.names) == sorted(sorted_sidecars.names)
+
+    for video in (v_multi, v_lang_stem, v_none):
+        for lang in ("el", "en"):
+            for include_non_dialogue in (False, True):
+                uncached = media_inspect.find_language_sidecars(
+                    str(video), lang, include_non_dialogue=include_non_dialogue
+                )
+                cached = media_inspect.find_language_sidecars(
+                    str(video), lang, include_non_dialogue=include_non_dialogue, dir_entries=sorted_sidecars
+                )
+                assert cached == uncached
+                # No duplicates even when both raw and clean stems match.
+                assert len(cached) == len(set(cached))
+                # Output order matches lowercase filename order.
+                assert [Path(p).name.lower() for p in cached] == sorted(Path(p).name.lower() for p in cached)
+
+    # Spot-check expected counts for multi-dot and language-suffixed stems.
+    multi_dialogue = media_inspect.find_language_sidecars(
+        str(v_multi), "el", include_non_dialogue=False, dir_entries=sorted_sidecars
+    )
+    assert len(multi_dialogue) == 6  # all 6 SIDECAR_EXTENSIONS, excluding 4 non-dialogue and .txt
+    multi_all = media_inspect.find_language_sidecars(
+        str(v_multi), "el", include_non_dialogue=True, dir_entries=sorted_sidecars
+    )
+    assert len(multi_all) == 10
+
+    lang_stem_dialogue = media_inspect.find_language_sidecars(
+        str(v_lang_stem), "el", include_non_dialogue=False, dir_entries=sorted_sidecars
+    )
+    assert [Path(p).name for p in lang_stem_dialogue] == [
+        "Show.S01E02.el.srt",
+        "Show.S01E02.en.el.srt",
+        "Show.S01E02.en.gr.ass",
+    ]
+
 
