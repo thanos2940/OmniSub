@@ -15,7 +15,7 @@ import threading
 import logging
 import os
 import warnings
-from typing import List, Dict, Optional, Tuple
+from typing import List, Dict, Optional, Set, Tuple
 from datetime import datetime, timedelta
 
 import numpy as np
@@ -972,6 +972,7 @@ _ORIGINAL_TM_SEARCH = TranslationMemory.search
 def filter_glossary_for_chunk(
     glossary: Dict,
     source_lines: List[str],
+    vocab: Optional[Set[str]] = None,
 ) -> Dict:
     """Return only glossary terms that appear in the given source lines.
 
@@ -983,6 +984,9 @@ def filter_glossary_for_chunk(
     Args:
         glossary: Full project glossary ``{"terms": [...]}``.
         source_lines: The source text lines for the current chunk/scene.
+        vocab: Optional everyday-word vocabulary for single-word disambiguation.
+            Defaults to ``COMMON_WORDS`` when omitted (``None``). Pass an
+            explicit empty set ``set()`` to disable disambiguation.
 
     Returns:
         Filtered glossary dict with the same structure, containing only
@@ -992,8 +996,9 @@ def filter_glossary_for_chunk(
         return {"terms": []}
 
     # Whole words only ("Ren" is not the inside of "current"), plurals and possessives included.
-    from utils.glossary_judgment import Matcher
-    found = {h["term"].lower() for h in Matcher(glossary["terms"]).find_all(source_lines)}
+    from utils.glossary_judgment import COMMON_WORDS, Matcher
+    effective_vocab = COMMON_WORDS if vocab is None else vocab
+    found = {h["term"].lower() for h in Matcher(glossary["terms"], effective_vocab).find_all(source_lines)}
     relevant = [t for t in glossary["terms"] if (t.get("term") or "").lower() in found]
 
     return {"terms": relevant}

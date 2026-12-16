@@ -216,6 +216,14 @@ class BatchTranslator:
             and (episode_mode == "whole" or len(untranslated_indices) <= whole_cap)
         )
 
+        glossary_vocab = None
+        if not bible.glossary_in_system and (bible.glossary or {}).get("terms"):
+            try:
+                from utils.glossary_judgment import project_vocabulary
+                glossary_vocab = project_vocabulary(bible.project_name)
+            except Exception:
+                glossary_vocab = None
+
         reqs: List[TranslationRequest] = []
         if use_whole_episode:
             whole_lines = [rows[i] for i in untranslated_indices]
@@ -223,7 +231,7 @@ class BatchTranslator:
             few_shot_block = _build_chunk_few_shot(untranslated_indices, whole_sources)
             priority_block = ""
             if not bible.glossary_in_system:
-                filtered = filter_glossary_for_chunk(bible.glossary, whole_sources)
+                filtered = filter_glossary_for_chunk(bible.glossary, whole_sources, vocab=glossary_vocab)
                 if filtered.get("terms"):
                     priority_block = build_priority_glossary_block(filtered)
             collect_terms = bool(config.get("new_terms_suggest_enabled", True))
@@ -269,7 +277,7 @@ class BatchTranslator:
 
                 priority_block = ""
                 if not bible.glossary_in_system:
-                    filtered = filter_glossary_for_chunk(bible.glossary, source_texts)
+                    filtered = filter_glossary_for_chunk(bible.glossary, source_texts, vocab=glossary_vocab)
                     if filtered.get("terms"):
                         priority_block = build_priority_glossary_block(filtered)
                 reqs.append(assemble_scene_request(

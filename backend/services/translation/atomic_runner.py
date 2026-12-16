@@ -519,6 +519,14 @@ async def _translate_episode_atomic(
         except Exception as e:
             logger.debug(f"{episode_name}: Episode-level TM semantic search skipped: {e}")
 
+    _glossary_vocab = None
+    if len((glossary or {}).get("terms") or []) > SYSTEM_GLOSSARY_LIMIT:
+        try:
+            from utils.glossary_judgment import project_vocabulary
+            _glossary_vocab = project_vocabulary(project_name)
+        except Exception:
+            _glossary_vocab = None
+
     bible = None
     in_band_terms_collected = False
     in_band_new_terms: List[Dict[str, str]] = []
@@ -558,7 +566,7 @@ async def _translate_episode_atomic(
                 # own terms must come with the request.
                 if len((glossary or {}).get("terms") or []) > SYSTEM_GLOSSARY_LIMIT:
                     _whole_sources = [parsed_srt[i].get("original", "") for i in remaining]
-                    _whole_filtered = filter_glossary_for_chunk(glossary, _whole_sources)
+                    _whole_filtered = filter_glossary_for_chunk(glossary, _whole_sources, vocab=_glossary_vocab)
                     if _whole_filtered.get("terms"):
                         if use_context_cache and failover_state["context_cache_name"]:
                             from utils.translation_memory import build_priority_glossary_reminder_block
@@ -775,7 +783,7 @@ async def _translate_episode_atomic(
 
             priority_block = ""
             if len((glossary or {}).get("terms") or []) > SYSTEM_GLOSSARY_LIMIT:
-                filtered = filter_glossary_for_chunk(glossary, source_texts)
+                filtered = filter_glossary_for_chunk(glossary, source_texts, vocab=_glossary_vocab)
                 if filtered.get("terms"):
                     if use_context_cache and failover_state["context_cache_name"]:
                         from utils.translation_memory import build_priority_glossary_reminder_block
