@@ -11,7 +11,14 @@ from fastapi.testclient import TestClient
 
 from utils import storage
 from utils import translation_memory as tm_module
-from utils.translation_memory import TranslationMemory, _same_line, _similarity, _table_names
+from utils.translation_memory import (
+    TranslationMemory,
+    _legacy_text_hash,
+    _same_line,
+    _similarity,
+    _table_names,
+    _text_hash,
+)
 
 
 class _Embedder:
@@ -215,4 +222,182 @@ def test_get_exact_matches_uses_batched_scalar_lookup_and_respects_gates(tm_dir,
     assert 1 not in exact
     assert 2 not in exact
     assert 3 not in exact
+
+
+def test_scalar_exact_matches_reuses_punctuation_spacing_and_speaker_dash_variants(tm_dir, monkeypatch):
+    tm = TranslationMemory("VariantShow", lang_code="el")
+    stored_sources = [
+        "I'm going home.",
+        "Wait!",
+        "Thank you.",
+        "What?",
+        "Hello, there!",
+        "Good morning.",
+        "Stop!",
+    ]
+    stored_targets = [
+        "Πάω σπίτι.",
+        "Περίμενε!",
+        "Ευχαριστώ.",
+        "Τι;",
+        "Γεια σου!",
+        "Καλημέρα.",
+        "Σταμάτα!",
+    ]
+    tm.add_translations(stored_sources, stored_targets, episode_name="S01E01")
+
+    table = tm._get_table()
+    search_args = []
+    real_search = table.search
+
+    def recording_search(*args, **kwargs):
+        search_args.append(args)
+        return real_search(*args, **kwargs)
+
+    monkeypatch.setattr(table, "search", recording_search)
+    monkeypatch.setattr(
+        tm,
+        "_get_embedder",
+        lambda: (_ for _ in ()).throw(AssertionError("embedder should not be called")),
+    )
+
+    query_variants = [
+        "I'm going home",
+        "Wait...",
+        "Thank you!",
+        "- What?",
+        "hello   there",
+        "  Good morning!  ",
+        "- Stop...",
+        "I'm not going home.",
+    ]
+    exact = tm.get_exact_matches(query_variants)
+
+    assert len(search_args) == 1
+    assert search_args[0] == ()
+    for idx, expected_target in enumerate(stored_targets):
+        assert idx in exact, f"Expected variant {query_variants[idx]!r} to match"
+        assert exact[idx]["target"] == expected_target
+    assert 7 not in exact
+
+
+def test_add_translations_deduplicates_punctuation_variants_to_one_row(tm_dir):
+    tm = TranslationMemory("VariantDedupShow", lang_code="el")
+
+    # Within a single batch
+    added_first = tm.add_translations(
+        ["Wait!", "Wait...", "- Wait?"],
+        ["Περίμενε!", "Περίμενε...", "Περίμενε;"],
+        episode_name="S01E01",
+    )
+    assert added_first == 1
+    assert tm.get_stats()["total_records"] == 1
+
+    # Across subsequent writes with different punctuation
+    added_second = tm.add_translations(
+        ["WAIT!!!"],
+        ["Στάσου!"],
+        episode_name="S01E02",
+    )
+    assert added_second == 1
+    assert tm.get_stats()["total_records"] == 1
+
+    exact = tm.get_exact_matches(["- Wait?"])
+    assert exact[0]["target"] == "Στάσου!"
+
+
+def test_legacy_raw_hash_rows_remain_readable_protected_and_replaceable(tm_dir, monkeypatch):
+    tm = TranslationMemory("LegacyShow", lang_code="el")
+    embedder = tm._get_embedder()
+    vectors = embedder.encode(["Hold on.", "Good morning."])
+
+    # Pre-populate LanceDB with legacy raw-hashed rows
+    db = tm._get_db()
+    legacy_records = [
+        {
+            "source_hash": _legacy_text_hash("Hold on."),
+            "source": "Hold on.",
+            "target": "Κρατήσου.",
+            "vector": vectors[0].tolist(),
+            "episode": "S01E01",
+            "character": "",
+            "is_user_edited": True,
+            "timestamp": "2026-01-01T00:00:00",
+        },
+        {
+            "source_hash": _legacy_text_hash("Good morning."),
+            "source": "Good morning.",
+            "target": "Καλημέρα (παλιό).",
+            "vector": vectors[1].tolist(),
+            "episode": "S01E01",
+            "character": "",
+            "is_user_edited": False,
+            "timestamp": "2026-01-01T00:00:00",
+        },
+    ]
+    assert legacy_records[0]["source_hash"] != _text_hash("Hold on.")
+    assert legacy_records[1]["source_hash"] != _text_hash("Good morning.")
+    db.create_table(tm.TABLE_NAME, data=legacy_records)
+
+    # Scalar fast path reads both legacy rows without calling _get_embedder
+    with monkeypatch.context() as m:
+        m.setattr(
+            tm,
+            "_get_embedder",
+            lambda: (_ for _ in ()).throw(AssertionError("embedder should not be called")),
+        )
+        exact = tm.get_exact_matches(["Hold on.", "Good morning."])
+        assert exact[0]["target"] == "Κρατήσου."
+        assert exact[0]["is_user_edited"] is True
+        assert exact[1]["target"] == "Καλημέρα (παλιό)."
+        assert exact[1]["is_user_edited"] is False
+
+    # Automatic write preserves legacy is_user_edited=True row and converges legacy auto row
+    added = tm.add_translations(
+        ["Hold on.", "Good morning."],
+        ["Περίμενε.", "Καλημέρα (νέο)."],
+        episode_name="S01E02",
+        is_user_edited=False,
+    )
+    assert added == 1
+    stats = tm.get_stats()
+    assert stats["total_records"] == 2
+    assert stats["user_edited_count"] == 1
+
+    exact_after_auto = tm.get_exact_matches(["Hold on.", "Good morning!"])
+    assert exact_after_auto[0]["target"] == "Κρατήσου."
+    assert exact_after_auto[0]["is_user_edited"] is True
+    assert exact_after_auto[1]["target"] == "Καλημέρα (νέο)."
+    assert exact_after_auto[1]["is_user_edited"] is False
+
+    # User edit replaces legacy user-edited row cleanly with a single normalized-hash row
+    tm.add_translations(["Hold on."], ["Στάσου."], episode_name="S01E03", is_user_edited=True)
+    stats_after_edit = tm.get_stats()
+    assert stats_after_edit["total_records"] == 2
+    assert stats_after_edit["user_edited_count"] == 1
+
+    exact_after_edit = tm.get_exact_matches(["Hold on!", "Hold on."])
+    assert exact_after_edit[0]["target"] == "Στάσου."
+    assert exact_after_edit[0]["is_user_edited"] is True
+    assert exact_after_edit[1]["target"] == "Στάσου."
+    assert exact_after_edit[1]["is_user_edited"] is True
+
+
+def test_punctuation_only_lines_have_distinct_hashes_and_are_rejected_for_exact_reuse(tm_dir, monkeypatch):
+    assert _text_hash("...") != _text_hash("?!")
+    assert not _same_line("...", "...")
+    assert not _same_line("?!", "?!")
+
+    tm = TranslationMemory("PunctOnlyShow", lang_code="el")
+    added = tm.add_translations(["...", "?!"], ["...", "?!"], episode_name="S01E01")
+    assert added == 2
+    assert tm.get_stats()["total_records"] == 2
+
+    monkeypatch.setattr(
+        tm,
+        "_get_embedder",
+        lambda: (_ for _ in ()).throw(AssertionError("embedder should not be called")),
+    )
+    assert tm.get_exact_matches(["...", "?!"]) == {}
+
 
