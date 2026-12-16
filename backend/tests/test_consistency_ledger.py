@@ -1,0 +1,346 @@
+"""Unit and simulation tests for hardened intra-episode consistency ledger."""
+
+import ast
+import json
+from pathlib import Path
+from unittest.mock import AsyncMock, patch
+
+import pytest
+
+from routers.schemas import SettingsRequest
+from utils import consistency
+from utils.token_helper import estimate_tokens
+
+
+class TestExtractNgramsAndStopwords:
+    def test_contractions_return_no_fragments_and_no_stopwords(self):
+        assert consistency._extract_ngrams("don't can't didn't") == []
+        assert consistency._extract_ngrams("I don't know why we can't, she didn't say!") == []
+        # Curly apostrophes must behave identically
+        assert consistency._extract_ngrams("don\u2019t can\u2019t didn\u2019t won\u2019t isn\u2019t") == []
+
+    def test_strips_html_and_ass_subtitle_markup(self):
+        line = r'<i>{\an8}We need the</i> <font color="#ffffff">Nichirin\NBlade</font>{\i0}\hnow!'
+        ngrams = consistency._extract_ngrams(line)
+        assert "nichirin" in ngrams
+        assert "blade" in ngrams
+        assert "nichirin blade" in ngrams
+        for forbidden in ("an8", "font", "color", "ffffff", "nichirinblade", "i0"):
+            assert forbidden not in ngrams
+
+    def test_stopwords_source_literal_has_no_duplicates(self):
+        src = Path(consistency.__file__).read_text(encoding="utf-8")
+        tree = ast.parse(src)
+        for node in tree.body:
+            if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.target.id == "STOPWORDS":
+                assert isinstance(node.value, ast.Set)
+                elements = [elt.value for elt in node.value.elts if isinstance(elt, ast.Constant)]
+                assert len(elements) == len(set(elements)), "Duplicate entries found in STOPWORDS literal"
+                break
+        else:
+            pytest.fail("STOPWORDS assignment not found")
+
+    def test_common_tv_dialogue_words_filtered(self):
+        dialogue = "Yeah, I really think you know what I'm gonna say, okay? Just wait right here."
+        assert consistency._extract_ngrams(dialogue) == []
+
+
+class TestCandidateSelectionAndRanking:
+    def test_frequency_ceiling_excludes_hyper_frequent_terms(self):
+        # 100 lines: "station" appears in 25 lines (25% > 15% ceiling), "citadel" in 5 lines (5%)
+        citadel_lines = [
+            "Protect the Citadel today.",
+            "Defend the Citadel walls.",
+            "Reach the Citadel quickly.",
+            "Guard the Citadel entrance.",
+            "Enter the Citadel quietly.",
+        ]
+        lines = []
+        for i in range(100):
+            if i < 25:
+                lines.append({"original": f"We went to the station near sector {i}.", "translated": "Πήγαμε στον σταθμό."})
+            elif i < 30:
+                lines.append({"original": citadel_lines[i - 25], "translated": "Προστάτεψε την Ακρόπολη."})
+            else:
+                lines.append({"original": "I don't know what we're gonna do.", "translated": "Δεν ξέρω τι θα κάνουμε."})
+
+        selected = consistency._select_ledger_candidates(lines, reconcile_min_freq=2)
+        terms = [t for t, _ in selected]
+        assert "citadel" in terms
+        assert "station" not in terms
+
+    def test_specificity_ranking_and_sub_ngram_deduplication(self):
+        lines = [
+            {"original": "We joined the Demon Slayer Corps yesterday.", "translated": "Μπήκαμε στο Σώμα Κυνηγών Δαιμόνων."},
+            {"original": "The Demon Slayer Corps protects the valley.", "translated": "Το Σώμα Κυνηγών Δαιμόνων προστατεύει."},
+            {"original": "Every member of the Demon Slayer Corps trains hard.", "translated": "Κάθε μέλος του Σώματος προπονείται."},
+            {"original": "They traveled north to Winterfell quickly.", "translated": "Ταξίδεψαν βόρεια στο Γουίντερφελ."},
+            {"original": "Nobody leaves Winterfell alive.", "translated": "Κανείς δεν φεύγει από το Γουίντερφελ."},
+            {"original": "He carried a wooden bucket outside.", "translated": "Κουβαλούσε έναν ξύλινο κουβά."},
+            {"original": "She dropped the wooden bucket again.", "translated": "Έριξε τον ξύλινο κουβά."},
+        ]
+        # Pad with neutral dialogue so frequency ceiling doesn't interfere
+        for _ in range(30):
+            lines.append({"original": "I don't think we should stay here.", "translated": "Δεν νομίζω ότι πρέπει να μείνουμε."})
+
+        selected = consistency._select_ledger_candidates(lines, reconcile_min_freq=2, reconcile_max_terms=10)
+        terms = [t for t, _ in selected]
+
+        # Multi-word capitalized phrase ranks first
+        assert terms[0] == "demon slayer corps"
+        # Shorter sub-n-grams covered by "demon slayer corps" must be dropped
+        for sub in ("demon slayer", "slayer corps", "demon", "slayer", "corps"):
+            assert sub not in terms
+        # Mid-sentence capitalized proper noun "winterfell" is present
+        assert "winterfell" in terms
+
+    def test_mid_sentence_capitalized_outranks_lowercase_at_same_frequency(self):
+        lines = [
+            {"original": "They reached Winterfell before midnight.", "translated": "Έφτασαν στο Γουίντερφελ."},
+            {"original": "Guard Winterfell at all costs.", "translated": "Φύλαξε το Γουίντερφελ."},
+            {"original": "News from Winterfell arrived late.", "translated": "Νέα από το Γουίντερφελ."},
+            {"original": "Check the lantern before leaving.", "translated": "Έλεγξε το φανάρι."},
+            {"original": "Bring the lantern inside.", "translated": "Φέρε το φανάρι μέσα."},
+            {"original": "Light the lantern quietly.", "translated": "Άναψε το φανάρι."},
+        ]
+        for _ in range(30):
+            lines.append({"original": "Wait a second, I didn't see that.", "translated": "Περίμενε, δεν το είδα."})
+
+        selected = consistency._select_ledger_candidates(lines, reconcile_min_freq=2)
+        terms = [t for t, _ in selected]
+        assert terms.index("winterfell") < terms.index("lantern")
+
+
+class TestStratifiedSamplingAndTokenBudget:
+    def test_stratified_sampling_caps_occurrences_evenly(self):
+        indices = list(range(0, 200, 5))  # 40 occurrences
+        sampled = consistency._stratified_sample_indices(indices, 12)
+        assert len(sampled) == 12
+        assert sampled[0] == indices[0]
+        assert sampled[-1] == indices[-1]
+        assert sampled == sorted(set(sampled))
+
+    @pytest.mark.parametrize("num_lines", [500, 800, 1500])
+    def test_prompt_builder_stays_within_budget_across_episode_sizes(self, num_lines):
+        # Build a realistic dialogue episode with contractions, markup, stopwords, and recurring domain terms
+        dialogue_templates = [
+            "<i>I don't know what we're gonna do about this, man.</i>",
+            "Wait, you can't just leave without telling anybody!",
+            r"{\an8}He didn't think they would really come back tonight.",
+            "Yeah, okay, I guess that's probably right after all.",
+            "Seriously? I can't believe you didn't remember that!",
+        ]
+        domain_terms = [
+            "Demon Slayer Corps",
+            "Nichirin Blade",
+            "Hashira Council",
+            "Winterfell",
+            "Muzan",
+            "Tanjiro",
+            "Nezuko",
+            "Wisteria House",
+            "Blood Art",
+            "Water Breathing",
+            "Final Selection",
+            "Corps Headquarters",
+            "Urokodaki",
+            "Sakura Valley",
+            "Shadow Guild",
+            "Arcane Forge",
+            "Crimson Order",
+            "Silver Citadel",
+        ]
+
+        parsed_srt = []
+        for i in range(num_lines):
+            if i % 4 == 0:
+                term = domain_terms[(i // 4) % len(domain_terms)]
+                orig = f"<i>We must report to {term} before the battle begins!</i>"
+                trans = f"Πρέπει να αναφέρουμε στο {term} πριν αρχίσει η μάχη!"
+            else:
+                orig = dialogue_templates[i % len(dialogue_templates)]
+                trans = "Δεν ξέρω τι θα κάνουμε απόψε, πραγματικά δεν μπορώ να το πιστέψω."
+            parsed_srt.append({"original": orig, "translated": trans})
+
+        candidates = consistency._select_ledger_candidates(
+            parsed_srt,
+            reconcile_min_freq=2,
+            reconcile_max_terms=15,
+        )
+        assert candidates
+        candidate_terms = {t for t, _ in candidates}
+        # Zero contraction fragments or stopwords
+        for bad in ("don", "can", "didn", "don't", "can't", "didn't", "know", "think", "gonna", "an8"):
+            assert bad not in candidate_terms
+
+        prompt, included = consistency._build_ledger_prompt(
+            parsed_srt=parsed_srt,
+            candidates=candidates,
+            target_lang_code="el",
+            target_lang_name="Greek",
+            reconcile_min_freq=2,
+            reconcile_max_occurrences_per_term=12,
+            reconcile_prompt_token_budget=4000,
+        )
+        assert prompt
+        assert included
+        assert estimate_tokens(prompt) <= 4000
+        for _term, occ_indices in included:
+            assert len(occ_indices) <= 12
+
+    def test_hard_token_budget_truncates_prompt(self):
+        parsed_srt = [
+            {
+                "original": f"We talked about Winterfell and Dragonstone on patrol number {i} with long extra details here.",
+                "translated": f"Μιλήσαμε για το Γουίντερφελ και το Ντράγκονστοουν στην περιπολία {i} με πολλές λεπτομέρειες.",
+            }
+            for i in range(40)
+        ]
+        candidates = [
+            ("winterfell", list(range(0, 40, 2))),
+            ("dragonstone", list(range(1, 40, 2))),
+        ]
+        tight_budget = 450
+        prompt, included = consistency._build_ledger_prompt(
+            parsed_srt=parsed_srt,
+            candidates=candidates,
+            target_lang_code="el",
+            target_lang_name="Greek",
+            reconcile_min_freq=2,
+            reconcile_max_occurrences_per_term=12,
+            reconcile_prompt_token_budget=tight_budget,
+        )
+        assert prompt
+        assert estimate_tokens(prompt) <= tight_budget
+        # Should have truncated compared to the unconstrained 24 lines
+        total_included_lines = sum(len(idxs) for _, idxs in included)
+        assert total_included_lines < 24
+
+
+class TestDominantStemGatingAndLedger:
+    @pytest.mark.asyncio
+    async def test_suppresses_non_dominant_drift_and_emits_dominant_or_glossed(self, tmp_path):
+        parsed_srt = [
+            # Term 1: "citadel" -> 3x Ακρόπολη, 1x Κάστρο (75% dominant -> EMIT)
+            {"original": "Reach the Citadel now.", "translated": "Φτάσε στην Ακρόπολη τώρα."},
+            {"original": "Defend the Citadel walls.", "translated": "Υπερασπίσου την Ακρόπολη."},
+            {"original": "Leave the Citadel soon.", "translated": "Φύγε από την Ακρόπολη."},
+            {"original": "Enter the Citadel quietly.", "translated": "Μπες στο Κάστρο ήσυχα."},
+            # Term 2: "spirit" -> 2x Πνεύμα, 2x Ψυχή (50% split, unglossed -> SUPPRESS)
+            {"original": "A restless spirit appeared.", "translated": "Ένα ανήσυχο Πνεύμα εμφανίστηκε."},
+            {"original": "The spirit spoke softly.", "translated": "Το Πνεύμα μίλησε απαλά."},
+            {"original": "Calm the spirit down.", "translated": "Ηρέμησε την Ψυχή."},
+            {"original": "Every spirit remembers.", "translated": "Κάθε Ψυχή θυμάται."},
+            # Term 3: "hashira" -> 1x Χασίρα, 1x Στύλος (50% split, BUT in glossary -> EMIT)
+            {"original": "Call the Hashira immediately.", "translated": "Κάλεσε τον Χασίρα αμέσως."},
+            {"original": "The Hashira arrived.", "translated": "Ο Στύλος έφτασε."},
+        ]
+        # Pad with neutral lines so doc-freq ceiling doesn't drop test terms
+        for _ in range(30):
+            parsed_srt.append({"original": "I don't think we can't wait.", "translated": "Δεν νομίζω ότι πρέπει να περιμένουμε."})
+
+        llm_payload = {
+            "terms": [
+                {
+                    "term": "citadel",
+                    "occurrences": [
+                        {"line_index": 0, "rendering": "Ακρόπολη"},
+                        {"line_index": 1, "rendering": "Ακρόπολη"},
+                        {"line_index": 2, "rendering": "Ακρόπολη"},
+                        {"line_index": 3, "rendering": "Κάστρο"},
+                    ],
+                },
+                {
+                    "term": "spirit",
+                    "occurrences": [
+                        {"line_index": 4, "rendering": "Πνεύμα"},
+                        {"line_index": 5, "rendering": "Πνεύμα"},
+                        {"line_index": 6, "rendering": "Ψυχή"},
+                        {"line_index": 7, "rendering": "Ψυχή"},
+                    ],
+                },
+                {
+                    "term": "hashira",
+                    "occurrences": [
+                        {"line_index": 8, "rendering": "Χασίρα"},
+                        {"line_index": 9, "rendering": "Στύλος"},
+                        # Out-of-bounds index should be safely ignored
+                        {"line_index": 9999, "rendering": "Άκυρο"},
+                    ],
+                },
+            ]
+        }
+
+        meta = {
+            "glossary": {
+                "terms": [
+                    {"term": "Hashira", "translation": "Χασίρα"},
+                ]
+            }
+        }
+
+        with (
+            patch("utils.storage.load_project_metadata", return_value=meta),
+            patch("utils.storage.project_dir", return_value=tmp_path),
+            patch("utils.model_resolver.resolve_model", return_value="gemini-flash-lite-latest"),
+            patch("adk_agents.llm_factory.generate", new=AsyncMock(return_value=json.dumps(llm_payload))),
+        ):
+            findings = await consistency.build_intra_episode_ledger(
+                project_name="demo",
+                parsed_srt=parsed_srt,
+                target_lang_code="el",
+                target_lang_name="Greek",
+                reconcile_min_freq=2,
+            )
+
+        by_term = {f["term"]: f for f in findings}
+        assert "citadel" in by_term
+        assert by_term["citadel"]["canonical"] == "Ακρόπολη"
+        assert [m["index"] for m in by_term["citadel"]["minority_lines"]] == [3]
+
+        assert "hashira" in by_term
+        assert by_term["hashira"]["canonical"] == "Χασίρα"
+        assert [m["index"] for m in by_term["hashira"]["minority_lines"]] == [9]
+
+        # Non-dominant unglossed term must be suppressed from both findings and suggestions.json
+        assert "spirit" not in by_term
+
+        suggestions_file = tmp_path / "suggestions.json"
+        assert suggestions_file.exists()
+        saved = json.loads(suggestions_file.read_text(encoding="utf-8"))
+        saved_terms = {s["term"] for s in saved}
+        assert "citadel" in saved_terms
+        assert "hashira" in saved_terms
+        assert "spirit" not in saved_terms
+        for entry in saved:
+            assert set(entry.keys()) == {"term", "suggested_translation", "occurrences", "accepted"}
+
+    @pytest.mark.asyncio
+    async def test_llm_error_returns_empty_list_without_raising(self):
+        parsed_srt = [
+            {"original": "Protect Winterfell today.", "translated": "Προστάτεψε το Γουίντερφελ."},
+            {"original": "Return to Winterfell.", "translated": "Επίστρεψε στο Γουίντερφελ."},
+        ]
+        with (
+            patch("utils.storage.load_project_metadata", return_value={}),
+            patch("utils.model_resolver.resolve_model", return_value="gemini-flash-lite-latest"),
+            patch("adk_agents.llm_factory.generate", new=AsyncMock(side_effect=RuntimeError("API down"))),
+        ):
+            findings = await consistency.build_intra_episode_ledger(
+                project_name="demo",
+                parsed_srt=parsed_srt,
+                target_lang_code="el",
+                target_lang_name="Greek",
+            )
+        assert findings == []
+
+
+class TestReconcileSchemaDefaults:
+    def test_settings_request_reconcile_defaults(self):
+        req = SettingsRequest()
+        assert req.intra_episode_reconcile_enabled is True
+        assert req.reconcile_min_freq == 2
+        assert req.reconcile_max_lines == 30
+        assert req.reconcile_max_terms == 15
+        assert req.reconcile_max_occurrences_per_term == 12
+        assert req.reconcile_prompt_token_budget == 4000

@@ -1441,7 +1441,10 @@ async def _translate_episode_atomic(
                 parsed_srt=parsed_srt,
                 target_lang_code=target_lang_code,
                 target_lang_name=target_lang,
-                reconcile_min_freq=global_config.get("reconcile_min_freq", 2)
+                reconcile_min_freq=global_config.get("reconcile_min_freq", 2),
+                reconcile_max_terms=global_config.get("reconcile_max_terms", 15),
+                reconcile_max_occurrences_per_term=global_config.get("reconcile_max_occurrences_per_term", 12),
+                reconcile_prompt_token_budget=global_config.get("reconcile_prompt_token_budget", 4000),
             )
             if drift_findings:
                 total_minority = sum(len(d["minority_lines"]) for d in drift_findings)

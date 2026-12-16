@@ -7,10 +7,13 @@ contain the canonical rendering — i.e. drift candidates. Fixing re-translates 
 affected scenes (the glossary already carries the canonical target).
 """
 
+import math
 import re
-from typing import Dict, List
+from typing import Dict, List, Optional, Set, Tuple
 
 from utils import storage
+from utils.text_normalize import strip_subtitle_markup
+from utils.token_helper import estimate_tokens
 
 
 def build_report(project_name: str) -> Dict:
@@ -75,35 +78,452 @@ def build_report(project_name: str) -> Dict:
     return {"terms": report, "count": len(report)}
 
 
-STOPWORDS = {
-    "the", "and", "but", "for", "with", "this", "that", "these", "those",
-    "you", "him", "her", "them", "his", "their", "your", "our", "its",
-    "was", "were", "are", "have", "has", "had", "been", "will", "would",
-    "should", "could", "about", "there", "their", "here", "then", "than",
-    "from", "into", "some", "more", "most", "just", "very", "what", "when",
-    "where", "who", "why", "how", "other", "another", "some", "any", "all",
-    "both", "each", "every"
+DEFAULT_RECONCILE_MAX_TERMS = 15
+DEFAULT_RECONCILE_MAX_OCCURRENCES_PER_TERM = 12
+DEFAULT_RECONCILE_PROMPT_TOKEN_BUDGET = 4000
+DEFAULT_RECONCILE_MAX_DOC_FREQ_RATIO = 0.15
+DEFAULT_MIN_DOMINANT_RATIO = 0.60
+
+# Deduplicated conversational English stopword list covering articles, pronouns,
+# prepositions, conjunctions, auxiliaries/modals, contractions, common TV dialogue
+# verbs, discourse markers, fillers, and everyday dialogue words.
+STOPWORDS: Set[str] = {
+    # Articles, determiners, pronouns, quantifiers
+    "a", "an", "the", "this", "that", "these", "those",
+    "i", "me", "my", "mine", "myself",
+    "you", "your", "yours", "yourself", "yourselves",
+    "he", "him", "his", "himself",
+    "she", "her", "hers", "herself",
+    "it", "its", "itself",
+    "we", "us", "our", "ours", "ourselves",
+    "they", "them", "their", "theirs", "themselves",
+    "who", "whom", "whose", "which", "what", "whatever", "whoever", "whichever",
+    "someone", "somebody", "something", "anyone", "anybody", "anything",
+    "everyone", "everybody", "everything", "nobody", "nothing", "none",
+    "some", "any", "all", "both", "each", "every", "either", "neither",
+    "other", "another", "others", "such", "same", "own",
+    "many", "much", "few", "little", "more", "most", "less", "least",
+    "enough", "several", "plenty", "lot", "lots",
+    # Prepositions & conjunctions
+    "in", "on", "at", "to", "for", "of", "with", "by", "from",
+    "up", "down", "out", "off", "over", "under", "into", "onto", "upon",
+    "about", "above", "across", "after", "against", "along", "among", "around",
+    "before", "behind", "below", "beneath", "beside", "between", "beyond",
+    "during", "except", "inside", "near", "outside", "past", "since",
+    "through", "throughout", "till", "toward", "towards", "until", "via",
+    "within", "without",
+    "and", "or", "but", "nor", "so", "yet", "if", "unless", "though",
+    "although", "even", "because", "while", "whereas", "whether", "than", "as",
+    # Auxiliaries & modals
+    "be", "am", "is", "are", "was", "were", "been", "being",
+    "do", "does", "did", "done", "doing",
+    "have", "has", "had", "having",
+    "will", "would", "shall", "should", "can", "could", "may", "might",
+    "must", "ought", "need", "needs", "needed",
+    # English contractions & informal spoken contractions
+    "i'm", "i've", "i'll", "i'd",
+    "you're", "you've", "you'll", "you'd",
+    "he's", "he'll", "he'd",
+    "she's", "she'll", "she'd",
+    "it's", "it'll", "it'd",
+    "we're", "we've", "we'll", "we'd",
+    "they're", "they've", "they'll", "they'd",
+    "that's", "that'll", "that'd",
+    "there's", "there'll", "there'd", "here's",
+    "what's", "what'll", "what'd",
+    "who's", "who'll", "who'd",
+    "where's", "when's", "why's", "how's", "let's",
+    "don't", "doesn't", "didn't", "won't", "wouldn't",
+    "can't", "cannot", "couldn't", "shouldn't", "shan't",
+    "isn't", "aren't", "wasn't", "weren't",
+    "haven't", "hasn't", "hadn't",
+    "mustn't", "needn't", "mightn't", "ain't",
+    "should've", "could've", "would've", "might've", "must've",
+    "y'all", "c'mon", "ma'am", "o'clock",
+    "gonna", "wanna", "gotta", "kinda", "sorta", "outta",
+    "lemme", "gimme", "dunno", "cause",
+    # Common TV dialogue verbs & inflections
+    "know", "knows", "knew", "known", "knowing",
+    "think", "thinks", "thought", "thinking",
+    "want", "wants", "wanted", "wanting",
+    "get", "gets", "got", "gotten", "getting",
+    "go", "goes", "went", "gone", "going",
+    "come", "comes", "came", "coming",
+    "say", "says", "said", "saying",
+    "tell", "tells", "told", "telling",
+    "talk", "talks", "talked", "talking",
+    "speak", "speaks", "spoke", "spoken", "speaking",
+    "ask", "asks", "asked", "asking",
+    "see", "sees", "saw", "seen", "seeing",
+    "look", "looks", "looked", "looking",
+    "watch", "watches", "watched", "watching",
+    "hear", "hears", "heard", "hearing",
+    "listen", "listens", "listened", "listening",
+    "feel", "feels", "felt", "feeling",
+    "make", "makes", "made", "making",
+    "take", "takes", "took", "taken", "taking",
+    "give", "gives", "gave", "given", "giving",
+    "find", "finds", "found", "finding",
+    "keep", "keeps", "kept", "keeping",
+    "let", "lets", "letting",
+    "put", "puts", "putting",
+    "mean", "means", "meant", "meaning",
+    "try", "tries", "tried", "trying",
+    "leave", "leaves", "left", "leaving",
+    "call", "calls", "called", "calling",
+    "use", "uses", "used", "using",
+    "work", "works", "worked", "working",
+    "seem", "seems", "seemed",
+    "help", "helps", "helped", "helping",
+    "show", "shows", "showed", "shown", "showing",
+    "turn", "turns", "turned", "turning",
+    "start", "starts", "started", "starting",
+    "stop", "stops", "stopped", "stopping",
+    "wait", "waits", "waited", "waiting",
+    "stay", "stays", "stayed", "staying",
+    "move", "moves", "moved", "moving",
+    "live", "lives", "lived", "living",
+    "believe", "believes", "believed",
+    "hold", "holds", "held", "holding",
+    "bring", "brings", "brought", "bringing",
+    "happen", "happens", "happened", "happening",
+    "understand", "understands", "understood",
+    "remember", "remembers", "remembered",
+    "forget", "forgets", "forgot", "forgotten",
+    "guess", "guesses", "guessed",
+    "hope", "hopes", "hoped",
+    "wish", "wishes", "wished",
+    "like", "likes", "liked",
+    "love", "loves", "loved",
+    "hate", "hates", "hated",
+    "care", "cares", "cared",
+    "worry", "worries", "worried",
+    "thank", "thanks", "thanked",
+    "please", "excuse", "sorry",
+    "check", "checked",
+    "run", "runs", "ran", "running",
+    "walk", "walks", "walked", "walking",
+    "sit", "sits", "sat", "sitting",
+    "stand", "stands", "stood", "standing",
+    "open", "opens", "opened",
+    "close", "closes", "closed",
+    "play", "plays", "played", "playing",
+    "read", "reads", "reading",
+    "write", "writes", "wrote", "written",
+    "meet", "meets", "met", "meeting",
+    "pay", "pays", "paid",
+    "send", "sends", "sent",
+    "follow", "follows", "followed",
+    "change", "changes", "changed",
+    "lose", "loses", "lost",
+    "win", "wins", "won",
+    "eat", "ate", "drink", "drank", "sleep", "slept", "wake", "woke",
+    "buy", "bought", "catch", "caught", "break", "broke", "broken",
+    "fall", "fell", "fallen", "hurt", "hurts", "miss", "missed",
+    "pick", "picked", "pull", "pulled", "push", "pushed", "set", "sets",
+    "wear", "wore", "worn", "hang", "hung", "throw", "threw", "thrown",
+    "deal", "dealt", "handle", "handled", "figure", "figured",
+    "suppose", "supposed", "sound", "sounds", "sounded",
+    "matter", "matters", "mattered", "mind", "minds", "minded",
+    # Discourse markers, interjections, adverbs, time/place & everyday dialogue words
+    "not", "no", "yes", "yeah", "yep", "yup", "nope", "nah",
+    "okay", "ok", "alright", "well", "hey", "hi", "hello", "bye", "goodbye",
+    "oh", "ah", "uh", "um", "hmm", "huh", "wow", "whoa", "ouch", "ugh", "oops", "shh",
+    "man", "dude", "guy", "guys", "bro", "buddy", "pal", "sir", "folks",
+    "people", "person", "thing", "things", "stuff", "way", "ways",
+    "time", "times", "day", "days", "night", "nights", "year", "years",
+    "week", "weeks", "month", "months", "hour", "hours", "minute", "minutes",
+    "second", "seconds", "moment", "today", "tonight", "tomorrow", "yesterday",
+    "now", "then", "here", "there", "where", "when", "why", "how",
+    "just", "only", "very", "really", "actually", "basically", "literally",
+    "seriously", "honestly", "probably", "maybe", "perhaps", "definitely",
+    "certainly", "obviously", "clearly", "totally", "completely", "absolutely",
+    "exactly", "simply", "pretty", "quite", "rather", "almost", "nearly",
+    "already", "still", "always", "never", "ever", "often", "sometimes",
+    "usually", "soon", "later", "early", "late", "again", "back", "away",
+    "together", "alone", "else", "too", "also", "instead", "however",
+    "anyway", "anyways", "right",
+    "good", "great", "nice", "fine", "bad", "wrong", "true", "false",
+    "real", "sure", "ready", "able", "happy", "glad", "sad", "mad", "angry",
+    "afraid", "scared", "tired", "busy", "free", "full", "empty",
+    "new", "old", "young", "big", "small", "long", "short", "high", "low",
+    "hard", "easy", "fast", "slow", "hot", "cold", "last", "next", "first",
+    "whole", "best", "better", "worst", "worse", "dead", "alive", "safe",
+    "crazy", "stupid", "weird", "funny", "cool", "awesome", "amazing",
+    "terrible", "horrible", "huge", "half",
+    "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten",
+    "hundred", "thousand", "million", "third", "once", "twice",
+    "damn", "shit", "fuck", "fucking", "bitch", "ass", "crap", "heck", "jeez", "gosh",
 }
+
+# Short connectors permitted in the middle of a 3-gram phrase (e.g. "king of hell").
+_CONNECTOR_STOPWORDS: Set[str] = {
+    "of", "the", "and", "in", "on", "at", "to", "for", "by", "de", "la", "van", "von",
+}
+
+# Whole-word tokenizer that keeps English contractions (e.g. don't, can't, didn't) intact.
+_TOKEN_RE = re.compile(r"\b[a-zA-Z]+(?:'[a-zA-Z]+)*\b")
+_SENTENCE_BOUNDARY_RE = re.compile(r"(?:^|[.!?\u2026:\n]|--|—|\s-)\s*[\"'(\[]*$")
+
+
+def _extract_ngrams_with_caps(text: str) -> Tuple[List[str], Set[str]]:
+    """Strip subtitle markup, tokenize without splitting contractions, and extract
+    filtered 1-to-3-grams along with the subset seen capitalized mid-sentence.
+    """
+    if not text:
+        return [], set()
+
+    cleaned = strip_subtitle_markup(text).replace("\u2019", "'")
+    if not cleaned.strip():
+        return [], set()
+
+    is_all_caps = any(c.isalpha() for c in cleaned) and cleaned == cleaned.upper()
+
+    tokens: List[Tuple[str, bool]] = []
+    for m in _TOKEN_RE.finditer(cleaned):
+        raw = m.group(0)
+        lower = raw.lower()
+        prefix = cleaned[:m.start()]
+        is_sentence_start = (m.start() == 0) or bool(_SENTENCE_BOUNDARY_RE.search(prefix))
+        is_mid_cap = (not is_all_caps) and (not is_sentence_start) and raw[0].isupper()
+        tokens.append((lower, is_mid_cap))
+
+    ngrams: Set[str] = set()
+    mid_cap_ngrams: Set[str] = set()
+
+    # 1-grams
+    for w, cap in tokens:
+        if 3 <= len(w) <= 20 and w not in STOPWORDS:
+            ngrams.add(w)
+            if cap:
+                mid_cap_ngrams.add(w)
+
+    # 2-grams (both tokens must be non-stopwords)
+    for i in range(len(tokens) - 1):
+        (w1, cap1), (w2, cap2) = tokens[i], tokens[i + 1]
+        if (
+            2 <= len(w1) <= 20
+            and 2 <= len(w2) <= 20
+            and w1 not in STOPWORDS
+            and w2 not in STOPWORDS
+        ):
+            ng = f"{w1} {w2}"
+            ngrams.add(ng)
+            if cap1 or cap2:
+                mid_cap_ngrams.add(ng)
+
+    # 3-grams (boundary tokens must be non-stopwords; middle may be content or connector)
+    for i in range(len(tokens) - 2):
+        (w1, cap1), (w2, cap2), (w3, cap3) = tokens[i], tokens[i + 1], tokens[i + 2]
+        if (
+            2 <= len(w1) <= 20
+            and 1 <= len(w2) <= 20
+            and 2 <= len(w3) <= 20
+            and w1 not in STOPWORDS
+            and w3 not in STOPWORDS
+            and (w2 not in STOPWORDS or w2 in _CONNECTOR_STOPWORDS)
+        ):
+            ng = f"{w1} {w2} {w3}"
+            ngrams.add(ng)
+            if cap1 or cap2 or cap3:
+                mid_cap_ngrams.add(ng)
+
+    return list(ngrams), mid_cap_ngrams
 
 
 def _extract_ngrams(text: str) -> List[str]:
-    words = re.findall(r"\b[a-zA-Z]{3,20}\b", text)
-    ngrams = []
-    # 1-grams
-    for w in words:
-        if w.lower() not in STOPWORDS:
-            ngrams.append(w.lower())
-    # 2-grams
-    for i in range(len(words) - 1):
-        w1, w2 = words[i].lower(), words[i+1].lower()
-        if w1 not in STOPWORDS or w2 not in STOPWORDS:
-            ngrams.append(f"{w1} {w2}")
-    # 3-grams
-    for i in range(len(words) - 2):
-        w1, w2, w3 = words[i].lower(), words[i+1].lower(), words[i+2].lower()
-        if w1 not in STOPWORDS or w3 not in STOPWORDS:
-            ngrams.append(f"{w1} {w2} {w3}")
-    return list(set(ngrams))
+    ngrams, _ = _extract_ngrams_with_caps(text)
+    return ngrams
+
+
+def _stratified_sample_indices(indices: List[int], max_samples: int) -> List[int]:
+    """Return up to `max_samples` indices evenly stratified across `indices`."""
+    if max_samples <= 0 or not indices:
+        return []
+    if len(indices) <= max_samples:
+        return list(indices)
+    if max_samples == 1:
+        return [indices[0]]
+    step = (len(indices) - 1) / (max_samples - 1)
+    return [indices[round(i * step)] for i in range(max_samples)]
+
+
+def _is_sub_ngram(shorter: str, longer: str) -> bool:
+    """Return True if `shorter` is a strict contiguous token sub-phrase of `longer`."""
+    if len(shorter) >= len(longer):
+        return False
+    return f" {shorter} " in f" {longer} "
+
+
+def _select_ledger_candidates(
+    parsed_srt: List[Dict],
+    reconcile_min_freq: int = 2,
+    reconcile_max_terms: int = DEFAULT_RECONCILE_MAX_TERMS,
+    reconcile_max_doc_freq_ratio: float = DEFAULT_RECONCILE_MAX_DOC_FREQ_RATIO,
+) -> List[Tuple[str, List[int]]]:
+    """Select and rank candidate terms by specificity while enforcing frequency bounds
+    and dropping shorter sub-n-grams covered by a selected longer phrase.
+    """
+    if reconcile_max_terms <= 0 or not parsed_srt:
+        return []
+
+    ngram_to_lines: Dict[str, List[int]] = {}
+    ngram_mid_cap_counts: Dict[str, int] = {}
+    total_lines = 0
+
+    for idx, line in enumerate(parsed_srt):
+        orig = line.get("original", "") or ""
+        if not orig.strip():
+            continue
+        total_lines += 1
+        ngrams, mid_caps = _extract_ngrams_with_caps(orig)
+        for ng in ngrams:
+            bucket = ngram_to_lines.get(ng)
+            if bucket is None:
+                ngram_to_lines[ng] = [idx]
+            else:
+                bucket.append(idx)
+            if ng in mid_caps:
+                ngram_mid_cap_counts[ng] = ngram_mid_cap_counts.get(ng, 0) + 1
+
+    if total_lines == 0:
+        return []
+
+    max_allowed_lines: Optional[int] = None
+    if reconcile_max_doc_freq_ratio > 0:
+        ceiling = int(total_lines * reconcile_max_doc_freq_ratio)
+        if ceiling >= reconcile_min_freq:
+            max_allowed_lines = ceiling
+
+    scored: List[Tuple[float, int, int, str, List[int]]] = []
+    denom_ratio = max(reconcile_max_doc_freq_ratio, 0.01)
+
+    for ng, line_indices in ngram_to_lines.items():
+        freq = len(line_indices)
+        if freq < reconcile_min_freq:
+            continue
+        if max_allowed_lines is not None and freq > max_allowed_lines:
+            continue
+
+        word_count = ng.count(" ") + 1
+        ngram_weight = 1.0 + 1.0 * (word_count - 1)  # 1.0, 2.0, 3.0
+        mid_cap_ratio = ngram_mid_cap_counts.get(ng, 0) / freq
+        cap_weight = 1.0 + 1.5 * mid_cap_ratio
+        tf_weight = math.log1p(min(freq, DEFAULT_RECONCILE_MAX_OCCURRENCES_PER_TERM))
+        doc_ratio = freq / total_lines
+        idf_penalty = max(0.25, 1.0 - (doc_ratio / denom_ratio) * 0.75)
+
+        score = ngram_weight * cap_weight * tf_weight * idf_penalty
+        scored.append((score, word_count, -freq, ng, line_indices))
+
+    if not scored:
+        return []
+
+    scored.sort(key=lambda item: (item[0], item[1], item[2], item[3]), reverse=True)
+
+    selected: List[Tuple[str, List[int]]] = []
+    selected_terms: List[str] = []
+
+    for _score, _wc, _neg_freq, ng, line_indices in scored:
+        if any(_is_sub_ngram(ng, existing) for existing in selected_terms):
+            continue
+        selected.append((ng, line_indices))
+        selected_terms.append(ng)
+        if len(selected) >= reconcile_max_terms:
+            break
+
+    return selected
+
+
+def _format_ledger_prompt(target_lang_name: str, prompt_lines: List[str]) -> str:
+    return (
+        f"You are a translation alignment auditor. Given a list of English terms and the translated subtitle lines "
+        f"they appear in, identify the exact target language ({target_lang_name}) translation (rendering) used for "
+        f"each term in each line.\n"
+        f"Do not translate the term yourself; extract the translation that was actually written in the translated text.\n\n"
+        f"Subtitles:\n"
+        f"{chr(10).join(prompt_lines)}\n\n"
+        f"Output JSON format:\n"
+        f"{{\n"
+        f"  \"terms\": [\n"
+        f"    {{\n"
+        f"      \"term\": \"english term\",\n"
+        f"      \"occurrences\": [\n"
+        f"        {{ \"line_index\": 0, \"rendering\": \"Greek/Target translation of the term\" }}\n"
+        f"      ]\n"
+        f"    }}\n"
+        f"  ]\n"
+        f"}}\n"
+    )
+
+
+def _build_ledger_prompt(
+    parsed_srt: List[Dict],
+    candidates: List[Tuple[str, List[int]]],
+    target_lang_code: str,
+    target_lang_name: str,
+    reconcile_min_freq: int = 2,
+    reconcile_max_occurrences_per_term: int = DEFAULT_RECONCILE_MAX_OCCURRENCES_PER_TERM,
+    reconcile_prompt_token_budget: int = DEFAULT_RECONCILE_PROMPT_TOKEN_BUDGET,
+) -> Tuple[str, List[Tuple[str, List[int]]]]:
+    """Build a bounded consistency alignment prompt using stratified occurrence sampling
+    and enforcing a hard `estimate_tokens(prompt) <= reconcile_prompt_token_budget` cap.
+    """
+    if (
+        not candidates
+        or reconcile_max_occurrences_per_term <= 0
+        or reconcile_prompt_token_budget <= 0
+    ):
+        return "", []
+
+    def _format_term_block(term: str, line_indices: List[int]) -> List[str]:
+        block = [f'Term: "{term}"']
+        for line_idx in line_indices:
+            line = parsed_srt[line_idx]
+            orig = (line.get("original", "") or "").replace("\n", " ")
+            trans = line.get("translations", {}).get(target_lang_code, "") or line.get("translated", "")
+            trans = (trans or "").replace("\n", " ")
+            block.append(f'  Line {line_idx}: "{orig}" -> "{trans}"')
+        return block
+
+    prompt_lines: List[str] = []
+    included: List[Tuple[str, List[int]]] = []
+    min_occ = max(1, reconcile_min_freq)
+
+    for term, all_indices in candidates:
+        sampled = _stratified_sample_indices(all_indices, reconcile_max_occurrences_per_term)
+        if len(sampled) < min_occ:
+            continue
+
+        block = _format_term_block(term, sampled)
+        trial_prompt = _format_ledger_prompt(target_lang_name, prompt_lines + block)
+        if estimate_tokens(trial_prompt) <= reconcile_prompt_token_budget:
+            prompt_lines.extend(block)
+            included.append((term, sampled))
+            continue
+
+        # Try fitting a smaller stratified subset for this term down to min_occ.
+        fitted_block: Optional[List[str]] = None
+        fitted_indices: Optional[List[int]] = None
+        for k in range(len(sampled) - 1, min_occ - 1, -1):
+            sub_indices = _stratified_sample_indices(all_indices, k)
+            sub_block = _format_term_block(term, sub_indices)
+            sub_prompt = _format_ledger_prompt(target_lang_name, prompt_lines + sub_block)
+            if estimate_tokens(sub_prompt) <= reconcile_prompt_token_budget:
+                fitted_block = sub_block
+                fitted_indices = sub_indices
+                break
+
+        if fitted_block is not None and fitted_indices is not None:
+            prompt_lines.extend(fitted_block)
+            included.append((term, fitted_indices))
+        else:
+            break
+
+    if not included:
+        return "", []
+
+    return _format_ledger_prompt(target_lang_name, prompt_lines), included
 
 
 def save_suggestions(project_name: str, new_suggestions: List[Dict]):
@@ -131,80 +551,68 @@ async def build_intra_episode_ledger(
     parsed_srt: List[Dict],
     target_lang_code: str,
     target_lang_name: str,
-    reconcile_min_freq: int = 2
+    reconcile_min_freq: int = 2,
+    reconcile_max_terms: Optional[int] = DEFAULT_RECONCILE_MAX_TERMS,
+    reconcile_max_occurrences_per_term: Optional[int] = DEFAULT_RECONCILE_MAX_OCCURRENCES_PER_TERM,
+    reconcile_prompt_token_budget: Optional[int] = DEFAULT_RECONCILE_PROMPT_TOKEN_BUDGET,
+    reconcile_max_doc_freq_ratio: float = DEFAULT_RECONCILE_MAX_DOC_FREQ_RATIO,
+    min_dominant_ratio: float = DEFAULT_MIN_DOMINANT_RATIO,
 ) -> List[Dict]:
     """Scan parsed_srt, build occurrences, call GenAI to align renderings,
     and find terms with target drift (different stems).
     """
-    ngram_to_lines = {}
-    for idx, line in enumerate(parsed_srt):
-        orig = line.get("original", "")
-        if not orig:
-            continue
-        ngrams = _extract_ngrams(orig)
-        for ng in ngrams:
-            if ng not in ngram_to_lines:
-                ngram_to_lines[ng] = []
-            ngram_to_lines[ng].append(idx)
-            
-    candidates = []
-    for ng, line_indices in ngram_to_lines.items():
-        if len(line_indices) >= reconcile_min_freq:
-            candidates.append((ng, line_indices))
-            
+    max_terms = DEFAULT_RECONCILE_MAX_TERMS if reconcile_max_terms is None else reconcile_max_terms
+    max_occ = (
+        DEFAULT_RECONCILE_MAX_OCCURRENCES_PER_TERM
+        if reconcile_max_occurrences_per_term is None
+        else reconcile_max_occurrences_per_term
+    )
+    token_budget = (
+        DEFAULT_RECONCILE_PROMPT_TOKEN_BUDGET
+        if reconcile_prompt_token_budget is None
+        else reconcile_prompt_token_budget
+    )
+
+    candidates = _select_ledger_candidates(
+        parsed_srt=parsed_srt,
+        reconcile_min_freq=reconcile_min_freq,
+        reconcile_max_terms=max_terms,
+        reconcile_max_doc_freq_ratio=reconcile_max_doc_freq_ratio,
+    )
     if not candidates:
         return []
-        
-    candidates.sort(key=lambda x: len(x[1]), reverse=True)
-    candidates = candidates[:15]
-    
-    prompt_lines = []
-    for term, line_indices in candidates:
-        prompt_lines.append(f"Term: \"{term}\"")
-        for line_idx in line_indices:
-            line = parsed_srt[line_idx]
-            orig = line.get("original", "").replace("\n", " ")
-            trans = line.get("translations", {}).get(target_lang_code, "") or line.get("translated", "")
-            trans = (trans or "").replace("\n", " ")
-            prompt_lines.append(f"  Line {line_idx}: \"{orig}\" -> \"{trans}\"")
-            
-    prompt = f"""You are a translation alignment auditor. Given a list of English terms and the translated subtitle lines they appear in, identify the exact target language ({target_lang_name}) translation (rendering) used for each term in each line.
-Do not translate the term yourself; extract the translation that was actually written in the translated text.
 
-Subtitles:
-{chr(10).join(prompt_lines)}
+    prompt, included_candidates = _build_ledger_prompt(
+        parsed_srt=parsed_srt,
+        candidates=candidates,
+        target_lang_code=target_lang_code,
+        target_lang_name=target_lang_name,
+        reconcile_min_freq=reconcile_min_freq,
+        reconcile_max_occurrences_per_term=max_occ,
+        reconcile_prompt_token_budget=token_budget,
+    )
+    if not prompt or not included_candidates:
+        return []
 
-Output JSON format:
-{{
-  "terms": [
-    {{
-      "term": "english term",
-      "occurrences": [
-        {{ "line_index": 0, "rendering": "Greek/Target translation of the term" }}
-      ]
-    }}
-  ]
-}}
-"""
     try:
         from pydantic import BaseModel, Field
-        from typing import List
-        
+        from typing import List as TypingList
+
         class Occurrence(BaseModel):
             line_index: int = Field(description="0-based line index matching the input")
             rendering: str = Field(description="The exact translation of the term used in this line")
-            
+
         class TermRenderings(BaseModel):
             term: str = Field(description="The English term")
-            occurrences: List[Occurrence]
-            
+            occurrences: TypingList[Occurrence]
+
         class LedgerResponse(BaseModel):
-            terms: List[TermRenderings]
-            
+            terms: TypingList[TermRenderings]
+
         from utils.model_resolver import resolve_model
         metadata = storage.load_project_metadata(project_name) or {}
         model_name = resolve_model("consistency", metadata)
-        
+
         from adk_agents.llm_factory import generate
         response_text = await generate(
             model_name=model_name,
@@ -214,11 +622,11 @@ Output JSON format:
             response_schema=LedgerResponse,
             role="consistency",
         )
-        
+
         import json
         from utils.structured_output import strip_reasoning_blocks
         clean_text = strip_reasoning_blocks(response_text)
-        
+
         clean_candidate = clean_text.strip()
         if clean_candidate.startswith("```json"):
             clean_candidate = clean_candidate[7:]
@@ -227,47 +635,52 @@ Output JSON format:
         if clean_candidate.endswith("```"):
             clean_candidate = clean_candidate[:-3]
         clean_candidate = clean_candidate.strip()
-        
+
         match = re.search(r'(\{.*\})|(\[.*\])', clean_candidate, re.DOTALL)
         if match:
             clean_candidate = match.group(0)
-            
+
         parsed = json.loads(clean_candidate)
         terms_data = parsed.get("terms", [])
-        
+
         from utils.text_normalize import stem_greek, strip_accents_and_normalize
-        
+
         drift_findings = []
         new_suggestions = []
-        
+
         proj_meta = storage.load_project_metadata(project_name) or {}
-        glossary_terms = {t.get("term", "").lower(): t.get("translation", "") for t in proj_meta.get("glossary", {}).get("terms", []) if t.get("term")}
-        
+        glossary_terms = {
+            t.get("term", "").lower(): t.get("translation", "")
+            for t in proj_meta.get("glossary", {}).get("terms", [])
+            if t.get("term")
+        }
+
         for t_entry in terms_data:
             term = t_entry.get("term", "").strip()
             occurrences = t_entry.get("occurrences", [])
             if not term or not occurrences:
                 continue
-                
-            stemmed_groups = {}
+
+            stemmed_groups: Dict[str, List[Tuple[int, str]]] = {}
             for occ in occurrences:
                 idx = occ.get("line_index")
                 rendering = occ.get("rendering", "").strip()
-                if not rendering or idx is None:
+                if not rendering or not isinstance(idx, int) or idx < 0 or idx >= len(parsed_srt):
                     continue
-                    
+
                 if target_lang_name.lower() == "greek":
                     stem = stem_greek(rendering)
                 else:
                     stem = strip_accents_and_normalize(rendering).lower()
-                    
+
                 if stem not in stemmed_groups:
                     stemmed_groups[stem] = []
                 stemmed_groups[stem].append((idx, rendering))
-                
-            if len(stemmed_groups) > 1:
+
+            total_valid = sum(len(v) for v in stemmed_groups.values())
+            if len(stemmed_groups) > 1 and total_valid > 0:
                 glossary_translation = glossary_terms.get(term.lower())
-                
+
                 if glossary_translation:
                     canonical_rendering = glossary_translation
                     if target_lang_name.lower() == "greek":
@@ -276,10 +689,13 @@ Output JSON format:
                         canonical_stem = strip_accents_and_normalize(glossary_translation).lower()
                 else:
                     sorted_stems = sorted(stemmed_groups.items(), key=lambda x: len(x[1]), reverse=True)
+                    majority_count = len(sorted_stems[0][1])
+                    if (majority_count / total_valid) < min_dominant_ratio:
+                        continue
                     canonical_stem = sorted_stems[0][0]
                     raw_renderings = [r for _, r in sorted_stems[0][1]]
                     canonical_rendering = max(set(raw_renderings), key=raw_renderings.count)
-                    
+
                 minority_lines = []
                 for stem, occ_list in stemmed_groups.items():
                     if stem != canonical_stem:
@@ -289,26 +705,26 @@ Output JSON format:
                                 "original": parsed_srt[idx].get("original", ""),
                                 "current_translation": parsed_srt[idx].get("translations", {}).get(target_lang_code, "") or parsed_srt[idx].get("translated", "")
                             })
-                            
+
                 if minority_lines:
                     drift_findings.append({
                         "term": term,
                         "canonical": canonical_rendering,
                         "minority_lines": minority_lines
                     })
-                    
+
                     new_suggestions.append({
                         "term": term,
                         "suggested_translation": canonical_rendering,
                         "occurrences": len(occurrences),
                         "accepted": False
                     })
-                    
+
         if new_suggestions:
             save_suggestions(project_name, new_suggestions)
-            
+
         return drift_findings
-        
+
     except Exception as e:
         import logging
         logger = logging.getLogger(__name__)
