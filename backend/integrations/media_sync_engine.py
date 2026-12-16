@@ -804,6 +804,7 @@ class MediaSyncEngine:
         imported_count = 0
         total_with_file = 0
         translated_count = 0
+        episodes_changed = False
         # Episodes found WITH a source subtitle on disk this sync — anything arr-sourced
         # and NOT in here is pruned below so the dashboard mirrors the directory.
         seen_episode_names: set = set()
@@ -945,8 +946,9 @@ class MediaSyncEngine:
                     def _init_empty_ep():
                         ep_dir = storage.episode_dir(project_name, episode_name)
                         ep_dir.mkdir(parents=True, exist_ok=True)
-                        storage.save_episode(project_name, episode_name, [], new_meta)
+                        storage.save_episode(project_name, episode_name, [], new_meta, update_stats=False)
                     await loop.run_in_executor(None, _init_empty_ep)
+                    episodes_changed = True
                     if scan.has_target_sub:
                         await loop.run_in_executor(None, self._mark_queue_item_completed, project_name, episode_name)
                     imported_count += 1
@@ -980,6 +982,7 @@ class MediaSyncEngine:
                             meta_changed = True
                     if meta_changed:
                         await loop.run_in_executor(None, storage.save_episode_metadata, project_name, episode_name, existing_meta, False)
+                        episodes_changed = True
                     imported_count += 1
 
                 result.skipped_no_subs += 1
@@ -1065,8 +1068,10 @@ class MediaSyncEngine:
                             "arr_target_path": scan.target_sub_path if scan.has_target_sub else None,
                             "arr_translated_from_fingerprint": existing_meta.get("arr_translated_from_fingerprint") if existing_meta else None,
                         },
+                        update_stats=False,
                     )
                 await loop.run_in_executor(None, _do_import)
+                episodes_changed = True
                 if scan.has_target_sub:
                     await loop.run_in_executor(None, self._mark_queue_item_completed, project_name, episode_name)
                 imported_count += 1
@@ -1121,6 +1126,7 @@ class MediaSyncEngine:
 
                 if meta_changed:
                     await loop.run_in_executor(None, storage.save_episode_metadata, project_name, episode_name, existing_meta, False)
+                    episodes_changed = True
                 imported_count += 1
 
         # Episodes with no sidecar: look inside the container for an embedded ASS track.
@@ -1191,6 +1197,8 @@ class MediaSyncEngine:
             meta["arr_total_episodes"] = total_with_file
             meta["arr_translated_episodes"] = translated_count
             await loop.run_in_executor(None, storage.save_project_metadata, project_name, meta)
+        elif meta and episodes_changed:
+            await loop.run_in_executor(None, storage.update_project_stats_on_change, project_name)
 
         return {
             "title": series_title,
@@ -1384,6 +1392,7 @@ class MediaSyncEngine:
                         "arr_translated_from_fingerprint": existing_meta.get("arr_translated_from_fingerprint") if existing_meta else None,
                         **extra,
                     },
+                    update_stats=False,
                 )
                 result.new_episodes += 1
             else:

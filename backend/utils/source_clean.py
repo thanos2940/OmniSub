@@ -150,6 +150,7 @@ def import_and_clean_srt(
     fingerprint: Optional[str] = None,
     target_srt_content: Optional[str] = None,
     extra_metadata: Optional[Dict] = None,
+    update_stats: bool = True,
 ) -> Dict:
     """Save raw SRT, parse, clean it based on config, save cleaned data and map,
     and return the metadata and line count.
@@ -169,7 +170,13 @@ def import_and_clean_srt(
         }
 
     fmt = detect_format(filename=filename, content=raw_srt_content)
-    storage.save_original_subtitle(project_name, episode_name, raw_srt_content, filename=filename)
+    ext = storage.save_original_subtitle(
+        project_name,
+        episode_name,
+        raw_srt_content,
+        filename=filename,
+        write_metadata=False,
+    ) or fmt
     parsed_raw = parse_subtitle(raw_srt_content, filename=filename or "")
 
     # ASS/SSA bypasses source cleaning + cue-merging (design decision D1): the SRT merge
@@ -207,6 +214,8 @@ def import_and_clean_srt(
         fingerprint = "clean_" + hashlib.sha1(raw_srt_content.encode("utf-8")).hexdigest()[:16]
     
     ep_meta = storage.load_episode_metadata(project_name, episode_name) or {}
+    ep_meta["original_extension"] = ext
+    ep_meta["original_format"] = "ass" if ext in ("ass", "ssa") else "srt"
     # Base name only ("/" and "\" both split): the name comes from an upload and is later joined to
     # export folders, so "..\..\x.srt" or an absolute name must not survive.
     from pathlib import PureWindowsPath
@@ -268,7 +277,10 @@ def import_and_clean_srt(
             except Exception:
                 pass
 
-    storage.save_episode(project_name, episode_name, cleaned_data, ep_meta)
+    if update_stats:
+        storage.save_episode(project_name, episode_name, cleaned_data, ep_meta)
+    else:
+        storage.save_episode(project_name, episode_name, cleaned_data, ep_meta, update_stats=False)
 
     
     for cp in storage.episode_dir(project_name, episode_name).glob("checkpoint*.json"):  # every language's resume file
