@@ -1,6 +1,10 @@
 """Alignment audit — deterministic, zero-token detection of translation/source drift."""
 
+import time
+
 from utils.alignment_audit import (
+    _anchors,
+    _compile_verbatim_pattern,
     _expanded_finding_indices,
     audit_alignment,
     alignment_tickets,
@@ -265,6 +269,111 @@ def test_verbatim_glossary_matching_uses_word_boundaries():
     assert len(findings) == 1
     assert findings[0]["delta"] == 1
     assert findings[0]["lines"] == [0]
+
+
+def test_compile_verbatim_pattern_handles_empty_and_short_glossaries():
+    assert _compile_verbatim_pattern(None) is None
+    assert _compile_verbatim_pattern([]) is None
+    assert _compile_verbatim_pattern(["", "a", "ab"]) is None
+    assert _anchors("Year 1985 arrived", None) == {("d", "1985")}
+
+    rows = [
+        _line("Go to ab now", "Πήγαινε τώρα"),
+        _line("Stay here", "Πήγαινε στο ab"),
+    ]
+    assert audit_alignment(rows, "el", verbatim_terms=[]) == []
+    assert audit_alignment(rows, "el", verbatim_terms=["", "ab"]) == []
+
+
+def test_verbatim_glossary_case_insensitive_and_deduplicated():
+    terms = ["Sephiroth", "sephiroth", "SEPHIROTH", "Midgar", "midgar"]
+    pattern = _compile_verbatim_pattern(terms)
+    assert pattern is not None
+    assert pattern.pattern.count("sephiroth") == 1
+    assert pattern.pattern.count("midgar") == 1
+
+    assert _anchors("SEPHIROTH enters midgar!", pattern) == {
+        ("g", "sephiroth"),
+        ("g", "midgar"),
+    }
+
+    rows = [
+        _line("SEPHIROTH arrives now", "Φτάνει τώρα"),
+        _line("Then silence", "Ο sephiroth φτάνει τώρα"),
+    ]
+    findings = audit_alignment(rows, "el", verbatim_terms=terms)
+    assert findings == [{"start": 0, "end": 0, "delta": 1, "lines": [0], "strength": 9}]
+
+
+def test_verbatim_glossary_escapes_regex_metacharacters():
+    terms = ["C++", "Mr. Smith", "A.I. (v2)", "Unit[7]"]
+    pattern = _compile_verbatim_pattern(terms)
+    assert pattern is not None
+
+    # Literal punctuation matches, while unescaped regex wildcard behaviour does not.
+    assert _anchors("Hello Mr. Smith, we use C++ and A.I. (v2).", pattern) == {
+        ("d", "2"),
+        ("g", "mr. smith"),
+        ("g", "c++"),
+        ("g", "a.i. (v2)"),
+    }
+    assert ("g", "mr. smith") not in _anchors("Hello MrX Smith today", pattern)
+    assert _anchors("Deploy Unit[7] immediately", pattern) == {
+        ("d", "7"),
+        ("g", "unit[7]"),
+    }
+
+    rows = [
+        _line("Ask Mr. Smith about C++", "Κάτι άσχετο"),
+        _line("Plain follow-up line", "Ρώτα τον Mr. Smith για τη C++"),
+    ]
+    findings = audit_alignment(rows, "el", verbatim_terms=terms)
+    assert findings == [{"start": 0, "end": 0, "delta": 1, "lines": [0], "strength": 9}]
+
+
+def test_verbatim_glossary_prefers_longest_prefix_first():
+    terms = ["New York", "New York City"]
+    pattern = _compile_verbatim_pattern(terms)
+    assert pattern is not None
+
+    # Longest-first alternation matches the longer phrase instead of its prefix.
+    assert _anchors("Welcome to New York City!", pattern) == {("g", "new york city")}
+    # Both terms still match when they appear in separate spans.
+    assert _anchors("From New York to New York City", pattern) == {
+        ("g", "new york"),
+        ("g", "new york city"),
+    }
+
+
+def test_large_glossary_over_512_terms_is_fast_and_matches_baseline():
+    # 550 terms exceeds Python's 512-entry re._cache; 1,500 cues mirrors a full episode.
+    terms = [f"GlossaryTerm{i:03d}" for i in range(550)]
+    rows = [
+        _line(
+            f"Dialogue line speaking about nothing special here",
+            f"Γραμμή διαλόγου χωρίς ιδιαίτερο περιεχόμενο",
+        )
+        for _ in range(1500)
+    ]
+
+    # Inject a +1 shift using a term near the start of the glossary (index 001).
+    rows[100] = _line("GlossaryTerm001 enters the room", "Κάτι εντελώς άσχετο")
+    rows[101] = _line("Plain neighbour cue", "Ο GlossaryTerm001 μπαίνει στο δωμάτιο")
+
+    # Inject a -1 shift using a term beyond the 512th glossary entry (index 549).
+    rows[1200] = _line("Plain intro cue", "Ο GlossaryTerm549 φεύγει τώρα")
+    rows[1201] = _line("GlossaryTerm549 leaves now", "Άλλη άσχετη μετάφραση")
+
+    start = time.perf_counter()
+    findings = audit_alignment(rows, "el", verbatim_terms=terms)
+    elapsed = time.perf_counter() - start
+
+    assert findings == [
+        {"start": 100, "end": 100, "delta": 1, "lines": [100], "strength": len("glossaryterm001")},
+        {"start": 1201, "end": 1201, "delta": -1, "lines": [1201], "strength": len("glossaryterm549")},
+    ]
+    # Pre-compiled alternation completes in ~0.02-0.04s vs >10s with per-term re.search.
+    assert elapsed < 1.0, f"audit_alignment with 1500 cues x 550 terms took {elapsed:.3f}s"
 
 
 # --- renumber-guard regression (the other silent-shift source) ----------------
