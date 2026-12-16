@@ -40,6 +40,9 @@ logger = logging.getLogger(__name__)
 # Letters only (no digits/underscore), Unicode-aware.
 _WORD_RE = re.compile(r"[^\W\d_]+", re.UNICODE)
 
+# Contiguous Latin letter runs (Basic Latin, Latin-1 Supplement letters, Latin Extended-A/B/Additional).
+_LATIN_RUN_RE = re.compile(r"[A-Za-z\u00C0-\u00D6\u00D8-\u00F6\u00F8-\u024F\u1E00-\u1EFF]+")
+
 # Subtitle presentation markup that must never be rewritten or counted as visible
 # language text: ASS override blocks ({\an8…}), inline HTML tags (<i>…), and
 # case-sensitive ASS escape sequences (\N, \n, \h).
@@ -237,6 +240,11 @@ def foreign_issues(original: str, translated: str, target_lang_code: str) -> Lis
         )
 
     if non_latin_scripts:
+        # In non-space-delimited scripts (ja, zh, th, …) and agglutinative Korean,
+        # native text attaches directly to valid source Latin acronyms/terms without spaces.
+        allow_attached_source_latin = (not profile.space_delimited) or profile.iso639_1 == "ko"
+        src_latin_tokens = set(_LATIN_RUN_RE.findall(src)) if allow_attached_source_latin else set()
+
         # Latin spliced into a target-script word (ακούsheτε) — only where the word is
         # mostly target-script, so real Latin names and acronyms are not flagged.
         for token in _WORD_RE.findall(visible_translated):
@@ -245,6 +253,14 @@ def foreign_issues(original: str, translated: str, target_lang_code: str) -> Lis
             native = [c for c in token if script_of(c) in non_latin_scripts]
             latin = [c for c in token if script_of(c) == "LATIN"]
             if latin and len(native) > len(latin):
+                if allow_attached_source_latin:
+                    latin_runs = _LATIN_RUN_RE.findall(token)
+                    if (
+                        latin_runs
+                        and sum(len(run) for run in latin_runs) == len(latin)
+                        and all(run in src_latin_tokens for run in latin_runs)
+                    ):
+                        continue
                 issues.append(
                     f"the word '{token}' mixes alphabets (Latin letters inside a "
                     f"target-language word); write it entirely in the target alphabet"
