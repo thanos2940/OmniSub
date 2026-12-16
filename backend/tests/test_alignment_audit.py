@@ -1,9 +1,12 @@
 """Alignment audit — deterministic, zero-token detection of translation/source drift."""
 
 from utils.alignment_audit import (
+    _echo_consistent,
+    _echo_tokens,
     _expanded_finding_indices,
     audit_alignment,
     alignment_tickets,
+    filter_by_source_echo,
     flag_drift,
 )
 from utils.structured_output import _fix_line_count_mismatch
@@ -341,3 +344,84 @@ def test_non_greek_semicolon_with_lowercase_continuation_still_merges():
     merged = _fix_line_count_mismatch(results, expected_count=2)
     assert [m["index"] for m in merged] == [1, 2]
     assert [m["text"] for m in merged] == ["He stayed; she left.", "The end."]
+
+
+# --- source-echo markup stripping ---------------------------------------------
+
+def test_echo_tokens_strips_ass_html_and_line_breaks():
+    assert _echo_tokens(
+        r"{\an8\pos(320,240)\fs28\fnArial\c&HFFFFFF&}Hello\Nworld\nagain\hnow",
+        8,
+    ) == ["hello", "world", "again", "now"]
+    assert _echo_tokens(
+        '<font face="Arial" size="24" color="#FFFF00"><i>Alpha</i> <b>beta</b></font>',
+        8,
+    ) == ["alpha", "beta"]
+    assert _echo_tokens(r"{\an8\pos(100,200)}<i></i>\N\n\h", 8) == []
+
+
+def test_source_echo_keeps_aligned_ass_override_cue():
+    src = [
+        r"{\an8\pos(640,120)\fnArial\fs48\b1\c&HFFFFFF&\3c&H000000&}Welcome\Nto Tokyo",
+        "Welcome to the lobby",
+    ]
+    items = [
+        {"index": 1, "text": "Καλώς ήρθατε στο Τόκιο", "src_head": "Welcome to Tokyo"},
+    ]
+    kept, dropped = filter_by_source_echo(items, src)
+    assert dropped == 0
+    assert kept == items
+
+
+def test_source_echo_keeps_aligned_html_font_cue():
+    src = [
+        '<font face="Arial" size="24" color="#FFFF00"><i>The train departs now</i></font>',
+        "The train arrives later",
+    ]
+    items = [
+        {"index": 1, "text": "Το τρένο αναχωρεί τώρα", "src_head": "The train departs"},
+    ]
+    kept, dropped = filter_by_source_echo(items, src)
+    assert dropped == 0
+    assert kept == items
+
+
+def test_source_echo_drops_shifted_cue_with_shared_ass_prefix():
+    prefix = r"{\an8\pos(320,240)\fs28\fnNotoSans\b1\c&HFFFFFF&}"
+    src = [
+        prefix + "Opening credits begin",
+        prefix + "Directed by Akira",
+    ]
+    # Shift detected when echo carries the shared ASS prefix.
+    kept_prefixed, dropped_prefixed = filter_by_source_echo(
+        [{"index": 1, "text": "Σκηνοθεσία Ακίρα", "src_head": prefix + "Directed by Akira"}],
+        src,
+    )
+    assert dropped_prefixed == 1
+    assert kept_prefixed == []
+
+    # Shift also detected when echo contains only the neighbour's visible words.
+    kept_plain, dropped_plain = filter_by_source_echo(
+        [{"index": 1, "text": "Σκηνοθεσία Ακίρα", "src_head": "Directed by Akira"}],
+        src,
+    )
+    assert dropped_plain == 1
+    assert kept_plain == []
+
+
+def test_source_echo_tag_only_cues_are_safe_noops():
+    # Empty token sets after stripping markup must always return True in _echo_consistent.
+    assert _echo_consistent(r"{\pos(100,200)}", "Some visible dialogue") is True
+    assert _echo_consistent("Some visible dialogue", r"{\an8\fs24}") is True
+    assert _echo_consistent("<i></i>", '<font color="#fff"></font>') is True
+    assert _echo_consistent(r"\N\n\h", "Visible line") is True
+
+    src = [r"{\an8\pos(320,240)}", '<font color="#fff"></font>', "Visible line"]
+    items = [
+        {"index": 1, "text": "", "src_head": r"{\an8}"},
+        {"index": 2, "text": "", "src_head": "<i></i>"},
+        {"index": 3, "text": "Ορατή γραμμή", "src_head": "Visible line"},
+    ]
+    kept, dropped = filter_by_source_echo(items, src)
+    assert dropped == 0
+    assert kept == items
