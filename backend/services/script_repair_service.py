@@ -25,7 +25,7 @@ from utils.qc_funnel import (
     reconcile_review_flags,
     validate_line,
 )
-from utils.rate_limiter import DailyLimitExhausted, active_model_var, translation_rate_limiter
+from utils.rate_limiter import DailyLimitExhausted, active_model_var
 from utils.script_guard import foreign_issues, scrub_rows
 
 logger = logging.getLogger(__name__)
@@ -84,7 +84,6 @@ async def _repair_chunk(
 ) -> Dict[int, str]:
     """One model call for a whole chunk. Returns ``{item_number: corrected_text}``."""
     from adk_agents.llm_factory import generate
-    from utils.api_call_wrapper import rate_limited_call
     from utils.llm_utils import parse_translations_from_text, strip_reasoning_blocks
     from utils.qc_funnel import build_repair_prompt_items
 
@@ -98,15 +97,12 @@ async def _repair_chunk(
         parsed = parse_translations_from_text(strip_reasoning_blocks(response or ""))
         return {p["index"]: (p["text"] or "").strip() for p in parsed}
 
-    async def _call():
-        return await generate(
-            model_name=model_name,
-            prompt=prompt,
-            system_instruction=f"You are a meticulous {target_lang_name} subtitle corrector.",
-            role="repair",
-        )
-
-    response = await rate_limited_call(_call, rate_limiter=translation_rate_limiter)
+    response = await generate(
+        model_name=model_name,
+        prompt=prompt,
+        system_instruction=f"You are a meticulous {target_lang_name} subtitle corrector.",
+        role="repair",
+    )
     parsed = parse_translations_from_text(strip_reasoning_blocks(response or ""))
     return {p["index"]: (p["text"] or "").strip() for p in parsed}
 
