@@ -626,13 +626,14 @@ def reconstruct_ass(
 
         if not by_index and has_any_translation:
             # Fallback for plain rows (e.g. structure-authoritative or index-less rebuilds):
-            # map translatable non-comment events sequentially to parsed_data entries.
-            plain_idx = 0
+            # match translatable non-comment events in chronological (start_ms, index) order
+            # to align with parse_ass() output, and clone the nearest template event for any
+            # excess split rows instead of dropping them.
+            translatable_slots: List[Tuple[int, pysubs2.SSAEvent, str, str, str, str]] = []
             for idx, ev in enumerate(subs.events):
                 if deleted_event_indices and idx in deleted_event_indices:
                     continue
                 if ev.is_comment:
-                    kept_events.append(ev)
                     continue
                 kind = _classify(ev.style or "", ev.text or "", getattr(ev, "effect", "") or "")
                 prefix, suffix, visible, _ = _split_tags(ev.text or "")
@@ -641,21 +642,104 @@ def reconstruct_ass(
                     and bool(visible.strip())
                     and (ev.style or "") not in fragmented_styles
                 )
-                if translatable and plain_idx < len(parsed_data):
-                    entry = parsed_data[plain_idx]
-                    plain_idx += 1
+                if translatable:
+                    translatable_slots.append((idx, ev, kind, prefix, suffix, visible))
+
+            translatable_slots.sort(key=lambda item: (int(item[1].start), item[0]))
+
+            slot_entries: Dict[int, List[Dict]] = {}
+            dropped_slots: set[int] = set()
+            orphan_entries: List[Dict] = []
+
+            if not translatable_slots:
+                orphan_entries = [e for e in parsed_data if e.get("deleted") is not True]
+            elif len(parsed_data) <= len(translatable_slots):
+                for slot_pos, entry in enumerate(parsed_data):
+                    slot_idx = translatable_slots[slot_pos][0]
+                    if entry.get("deleted") is True:
+                        dropped_slots.add(slot_idx)
+                    else:
+                        slot_entries.setdefault(slot_idx, []).append(entry)
+            else:
+                used_slots: set[int] = set()
+                for row_pos, entry in enumerate(parsed_data):
                     if entry.get("deleted") is True:
                         continue
+                    tc_pair = _parse_srt_timecode_ms(entry.get("timecode", ""))
+                    if tc_pair is not None:
+                        tc_start, tc_end = tc_pair
+                        best_slot_idx = min(
+                            range(len(translatable_slots)),
+                            key=lambda s_pos: (
+                                -max(0, min(tc_end, int(translatable_slots[s_pos][1].end)) - max(tc_start, int(translatable_slots[s_pos][1].start))),
+                                abs(tc_start - int(translatable_slots[s_pos][1].start)),
+                                1 if translatable_slots[s_pos][0] in used_slots else 0,
+                                s_pos,
+                            ),
+                        )
+                        slot_idx = translatable_slots[best_slot_idx][0]
+                    else:
+                        slot_idx = translatable_slots[min(row_pos, len(translatable_slots) - 1)][0]
+                    used_slots.add(slot_idx)
+                    slot_entries.setdefault(slot_idx, []).append(entry)
+
+            slot_meta_by_idx = {
+                idx: (kind, prefix, suffix, visible)
+                for idx, _ev, kind, prefix, suffix, visible in translatable_slots
+            }
+
+            for idx, ev in enumerate(subs.events):
+                if deleted_event_indices and idx in deleted_event_indices:
+                    continue
+                if idx in dropped_slots:
+                    continue
+                mapped = slot_entries.get(idx)
+                if not mapped:
+                    kept_events.append(ev)
+                    continue
+                kind, raw_prefix, raw_suffix, visible = slot_meta_by_idx[idx]
+                for part_no, entry in enumerate(mapped):
+                    target = ev if part_no == 0 else _copy.copy(ev)
+                    tc_pair = _parse_srt_timecode_ms(entry.get("timecode", ""))
+                    if tc_pair is not None:
+                        target.start, target.end = tc_pair
                     text = entry.get("translated") or ""
                     if target_lang_code:
                         text = (entry.get("translations", {}) or {}).get(target_lang_code) or text
-                    if text:
-                        prefix = _sanitize_tag_blocks(prefix)
-                        suffix = _sanitize_tag_blocks(suffix)
+                    if text and not is_untranslatable_text(visible):
+                        prefix = _sanitize_tag_blocks(raw_prefix)
+                        suffix = _sanitize_tag_blocks(raw_suffix)
                         if chosen_font and "\\fn" in prefix:
                             prefix = re.sub(r"\\fn[^\}\\]+", lambda m: f"\\fn{chosen_font}", prefix)
-                        ev.text = prefix + _plain_to_ass_text(text) + suffix
-                kept_events.append(ev)
+                        target.text = prefix + _plain_to_ass_text(text) + suffix
+                        if kind == "sign" and text.strip() != visible.strip() and text.strip() != (entry.get("original") or "").strip():
+                            sign_items.append((target, prefix, text, suffix,
+                                               int(target.start), int(target.end)))
+                    kept_events.append(target)
+
+            if orphan_entries:
+                fallback_style = "Default" if "Default" in subs.styles else (next(iter(subs.styles), "Default"))
+                for entry in orphan_entries:
+                    text = entry.get("translated") or ""
+                    if target_lang_code:
+                        text = (entry.get("translations", {}) or {}).get(target_lang_code) or text
+                    if not text:
+                        text = entry.get("original") or ""
+                    tc_pair = _parse_srt_timecode_ms(entry.get("timecode", ""))
+                    start_ms, end_ms = tc_pair if tc_pair is not None else (0, 0)
+                    kept_events.append(pysubs2.SSAEvent(
+                        start=start_ms,
+                        end=end_ms,
+                        text=_plain_to_ass_text(text),
+                        style=fallback_style,
+                    ))
+
+            if sign_items:
+                from utils.ass_sign_fit import fit_sign_events
+                try:
+                    fit_sign_events(subs, sign_items)
+                except Exception:
+                    pass
             subs.events = kept_events
             return subs.to_string("ass")
 
@@ -686,11 +770,20 @@ def reconstruct_ass(
                     continue
 
                 continue  # translatable dialogue/sign/lyrics deleted in editor — drop
+            orig_start, orig_end = int(ev.start), int(ev.end)
             for part_no, entry in enumerate(entries):
                 if entry.get("deleted") is True:
                     continue
                 meta = entry["_ass"]
                 target = ev if part_no == 0 else _copy.copy(ev)
+                resolved_start, resolved_end = _resolve_event_timing(entry, meta, orig_start, orig_end)
+                if (
+                    len(entries) > 1
+                    or meta.get("split")
+                    or (resolved_start, resolved_end) != (orig_start, orig_end)
+                ):
+                    target.start = resolved_start
+                    target.end = resolved_end
                 if meta.get("translatable"):
                     text = ""
                     if has_any_translation:
@@ -713,13 +806,10 @@ def reconstruct_ass(
                         # translations need to be fitted to the frame.
                         if meta.get("kind") == "sign" and text.strip() != (entry.get("original") or "").strip():
                             sign_items.append((target, prefix, text, suffix,
-                                               int(meta.get("start_ms", target.start)),
-                                               int(meta.get("end_ms", target.end))))
+                                               int(target.start),
+                                               int(target.end)))
                     # else: pure round trip without translation — target.text remains untouched (ev.text)
                 # else karaoke / drawing — leave raw
-                if meta.get("split"):
-                    target.start = int(meta.get("start_ms", target.start))
-                    target.end = int(meta.get("end_ms", target.end))
                 kept_events.append(target)
         if sign_items:
             # Greek is longer than the English the signs were sized for: keep it inside the frame.
@@ -782,6 +872,58 @@ def reconstruct_ass(
             effect=meta.get("effect", "") or "",
         ))
     return subs.to_string("ass")
+
+
+def _parse_srt_timecode_ms(timecode: str) -> Optional[Tuple[int, int]]:
+    """Parse an ``HH:MM:SS,mmm --> HH:MM:SS,mmm`` string into (start_ms, end_ms), or None if invalid."""
+    if not timecode or "-->" not in timecode:
+        return None
+    parts = timecode.split("-->")
+    if len(parts) != 2:
+        return None
+
+    def one(tc: str) -> Optional[int]:
+        tc = tc.strip().replace(".", ",")
+        m = re.match(r"^(\d{1,2}):(\d{2}):(\d{2}),(\d{3})$", tc)
+        if not m:
+            return None
+        h, mn, s, ms = (int(x) for x in m.groups())
+        return ((h * 60 + mn) * 60 + s) * 1000 + ms
+
+    start_ms = one(parts[0])
+    end_ms = one(parts[1])
+    if start_ms is None or end_ms is None or end_ms < start_ms:
+        return None
+    if start_ms == 0 and end_ms == 0:
+        return None
+    return start_ms, end_ms
+
+
+def _resolve_event_timing(
+    entry: Dict,
+    meta: Dict,
+    orig_start: int,
+    orig_end: int,
+) -> Tuple[int, int]:
+    """Resolve authoritative (start_ms, end_ms) for an indexed ASS entry.
+
+    Prefers a modified ``entry["timecode"]`` over ``orig_start``/``orig_end``,
+    otherwise falls back to modified ``meta["start_ms"]``/``meta["end_ms"]``.
+    """
+    tc_pair = _parse_srt_timecode_ms(entry.get("timecode", ""))
+    meta_start = meta.get("start_ms")
+    meta_end = meta.get("end_ms")
+    meta_pair = (
+        (int(meta_start), int(meta_end))
+        if meta_start is not None and meta_end is not None
+        else None
+    )
+    orig_pair = (orig_start, orig_end)
+    if tc_pair is not None and tc_pair != orig_pair:
+        return tc_pair
+    if meta_pair is not None and meta_pair != orig_pair:
+        return meta_pair
+    return orig_pair
 
 
 def _srt_timecode_to_ms(timecode: str) -> Tuple[int, int]:

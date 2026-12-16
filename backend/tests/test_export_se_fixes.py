@@ -91,3 +91,119 @@ def test_se_skipped_when_disabled(tmp_path):
     se.assert_not_called()
     written = (media.parent / "Show.S01E10.el.srt").read_text(encoding="utf-8-sig")
     assert written == "RAW_SRT"
+
+
+def test_structure_authoritative_ass_export_preserves_order_splits_and_does_not_mutate_editor_data():
+    """structure_authoritative ASS export handles out-of-order plain splits and indexed splits
+    without _ass['split'] while preserving styles/karaoke and leaving editor rows untouched."""
+    import copy
+    import pysubs2
+    from utils import source_clean
+
+    raw_ass = (
+        "[Script Info]\nTitle: Auth ASS\nScriptType: v4.00+\nPlayResX: 1920\nPlayResY: 1080\n\n"
+        "[V4+ Styles]\n"
+        "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, "
+        "Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, "
+        "Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n"
+        "Style: Default,Arial,48,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,2,10,10,10,1\n"
+        "Style: Sign,Arial,40,&H00FFFF00,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,8,10,10,10,1\n\n"
+        "[Events]\n"
+        "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+        "Dialogue: 0,0:10:00.00,0:10:04.00,Sign,,0,0,0,,{\\pos(960,80)}LATE SIGN\n"
+        "Dialogue: 0,0:00:01.00,0:00:05.00,Default,,0,0,0,,Dialogue line to split\n"
+        "Dialogue: 0,0:00:06.00,0:00:08.00,Default,,0,0,0,,{\\k30}la{\\k30}la\n"
+    )
+
+    # 1. Plain-row authoritative export with 3 rows (2 split dialogue parts + 1 late sign).
+    plain_cleaned = [
+        {
+            "id": "1",
+            "timecode": "00:00:01,000 --> 00:00:03,000",
+            "original": "Dialogue line",
+            "translated": "Πρώτο μέρος",
+            "translations": {"el": "Πρώτο μέρος"},
+        },
+        {
+            "id": "2",
+            "timecode": "00:00:03,000 --> 00:00:05,000",
+            "original": "to split",
+            "translated": "Δεύτερο μέρος",
+            "translations": {"el": "Δεύτερο μέρος"},
+        },
+        {
+            "id": "3",
+            "timecode": "00:10:00,000 --> 00:10:04,000",
+            "original": "LATE SIGN",
+            "translated": "ΑΡΓΗ ΠΙΝΑΚΙΔΑ",
+            "translations": {"el": "ΑΡΓΗ ΠΙΝΑΚΙΔΑ"},
+        },
+    ]
+    plain_snapshot = copy.deepcopy(plain_cleaned)
+
+    with patch("utils.storage.load_episode_metadata", return_value={"structure_authoritative": True}), \
+         patch("utils.storage.load_original_subtitle", return_value=(raw_ass, ".ass")), \
+         patch("utils.storage.load_global_config", return_value={"autobalance_export_lines": False}):
+        out_plain = source_clean.reconstruct_cleaned_srt("proj", "E01", plain_cleaned, "el")
+
+    assert plain_cleaned == plain_snapshot
+    subs_plain = pysubs2.SSAFile.from_string(out_plain)
+    defaults = sorted(
+        [(ev.start, ev.end, ev.text) for ev in subs_plain.events if ev.style == "Default" and "\\k" not in ev.text],
+        key=lambda x: x[0],
+    )
+    assert defaults == [(1000, 3000, "Πρώτο μέρος"), (3000, 5000, "Δεύτερο μέρος")]
+    assert any(ev.style == "Sign" and ev.start == 600_000 and "ΑΡΓΗ ΠΙΝΑΚΙΔΑ" in ev.text for ev in subs_plain.events)
+    assert any("{\\k30}la{\\k30}la" in ev.text for ev in subs_plain.events)
+
+    # 2. Indexed authoritative export sharing _ass["index"] without _ass["split"].
+    indexed_cleaned = [
+        {
+            "id": "1",
+            "timecode": "00:00:01,000 --> 00:00:02,500",
+            "original": "Dialogue line",
+            "translated": "Μέρος Α",
+            "translations": {"el": "Μέρος Α"},
+            "_ass": {"index": 1, "kind": "dialogue", "translatable": True, "start_ms": 1000, "end_ms": 5000},
+        },
+        {
+            "id": "2",
+            "timecode": "00:00:02,500 --> 00:00:05,000",
+            "original": "to split",
+            "translated": "Μέρος Β",
+            "translations": {"el": "Μέρος Β"},
+            "_ass": {"index": 1, "kind": "dialogue", "translatable": True, "start_ms": 1000, "end_ms": 5000},
+        },
+        {
+            "id": "3",
+            "timecode": "00:10:00,000 --> 00:10:04,000",
+            "original": "LATE SIGN",
+            "translated": "ΑΡΓΗ ΠΙΝΑΚΙΔΑ",
+            "translations": {"el": "ΑΡΓΗ ΠΙΝΑΚΙΔΑ"},
+            "_ass": {
+                "index": 0,
+                "kind": "sign",
+                "translatable": True,
+                "prefix_tags": "{\\pos(960,80)}",
+                "suffix_tags": "",
+                "start_ms": 600_000,
+                "end_ms": 604_000,
+            },
+        },
+    ]
+    indexed_snapshot = copy.deepcopy(indexed_cleaned)
+
+    with patch("utils.storage.load_episode_metadata", return_value={"structure_authoritative": True}), \
+         patch("utils.storage.load_original_subtitle", return_value=(raw_ass, ".ass")), \
+         patch("utils.storage.load_global_config", return_value={"autobalance_export_lines": False}):
+        out_indexed = source_clean.reconstruct_cleaned_srt("proj", "E01", indexed_cleaned, "el")
+
+    assert indexed_cleaned == indexed_snapshot
+    subs_indexed = pysubs2.SSAFile.from_string(out_indexed)
+    indexed_defaults = sorted(
+        [(ev.start, ev.end, ev.text) for ev in subs_indexed.events if ev.style == "Default" and "\\k" not in ev.text],
+        key=lambda x: x[0],
+    )
+    assert indexed_defaults == [(1000, 2500, "Μέρος Α"), (2500, 5000, "Μέρος Β")]
+    assert indexed_defaults[0][1] <= indexed_defaults[1][0]
+
