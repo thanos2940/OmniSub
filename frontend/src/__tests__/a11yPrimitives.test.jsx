@@ -8,10 +8,16 @@ vi.mock('../context/DialogContext', () => ({ useDialogs: () => ({ confirm: vi.fn
 
 vi.mock('../api', () => ({
     api: {
-        getProjects: vi.fn(() => Promise.resolve({
-            data: [
-                { name: 'my-show', show_name: 'My Show', type: 'series', target_language: 'Spanish', episode_count: 12 },
-            ],
+        getLibrary: vi.fn(() => Promise.resolve({
+            data: {
+                universes: [],
+                series: [
+                    { name: 'my-show', show_name: 'My Show', type: 'series', target_language: 'Spanish', episode_count: 12 },
+                ],
+                movies: [],
+                other: [],
+                ignored: [],
+            },
         })),
         measureConformance: vi.fn(() => Promise.resolve({
             data: {

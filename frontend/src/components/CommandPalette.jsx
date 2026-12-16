@@ -9,15 +9,17 @@ import { api } from '../api';
 import { useToast } from '../context/ToastContext';
 import { setTheme } from '../utils/theme';
 import { isMotionReduced, setMotion, subscribeMotion } from '../utils/motion';
+import { getCachedLibraryProjects, fetchLibraryProjects } from '../utils/libraryCache';
 
 export default function CommandPalette() {
     const [isOpen, setIsOpen] = useState(false);
     const [query, setQuery] = useState('');
     const [selectedIndex, setSelectedIndex] = useState(0);
-    const [projects, setProjects] = useState([]);
+    const [projects, setProjects] = useState(() => getCachedLibraryProjects().projects || []);
     const [titlesError, setTitlesError] = useState(false);
     const [motionReduced, setMotionReduced] = useState(() => isMotionReduced());
     const inputRef = useRef(null);
+    const fetchIdRef = useRef(0);
     const navigate = useNavigate();
     const toast = useToast();
 
@@ -45,24 +47,40 @@ export default function CommandPalette() {
         };
     }, [isOpen]);
 
-    // Focus input on open & load project list
+    // Focus input on open & load project list with short SWR cache reuse
     useEffect(() => {
-        if (isOpen) {
-            setQuery('');
-            setSelectedIndex(0);
-            setTitlesError(false);
-            setTimeout(() => inputRef.current?.focus(), 50);
+        if (!isOpen) return;
 
-            api.getProjects()
-                .then((res) => {
-                    setProjects(res.data || []);
+        let cancelled = false;
+        setQuery('');
+        setSelectedIndex(0);
+        setTitlesError(false);
+        const focusTimer = setTimeout(() => inputRef.current?.focus(), 50);
+
+        const cached = getCachedLibraryProjects();
+        if (cached.projects !== null) {
+            setProjects(cached.projects);
+        }
+
+        if (!cached.isFresh) {
+            const fetchId = ++fetchIdRef.current;
+            fetchLibraryProjects()
+                .then((list) => {
+                    if (cancelled || fetchIdRef.current !== fetchId) return;
+                    setProjects(list);
                     setTitlesError(false);
                 })
                 .catch((err) => {
+                    if (cancelled || fetchIdRef.current !== fetchId) return;
                     console.error('Failed to load projects for command palette', err);
                     setTitlesError(true);
                 });
         }
+
+        return () => {
+            cancelled = true;
+            clearTimeout(focusTimer);
+        };
     }, [isOpen]);
 
     // Build Searchable Items
