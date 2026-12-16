@@ -715,7 +715,13 @@ async def _translate_episode_atomic(
 
                 parsed_whole = parse_structured(clean_resp, expected_count=len(remaining))
                 if _attempt == 0 and not req.verify_echo:
-                    _line_mismatch = len(parsed_whole) != len(remaining)
+                    _parsed_indices = [item["index"] for item in parsed_whole]
+                    _expected_indices = set(range(1, len(remaining) + 1))
+                    _line_mismatch = (
+                        len(_parsed_indices) != len(remaining)
+                        or len(set(_parsed_indices)) != len(_parsed_indices)
+                        or set(_parsed_indices) != _expected_indices
+                    )
                     _drift_findings = []
                     if not _line_mismatch and parsed_whole:
                         try:

@@ -2,6 +2,7 @@
 Structured JSON output schema and parsing logic for translator agent (Plan 18).
 """
 
+from collections import Counter
 import json
 import re
 import logging
@@ -109,6 +110,18 @@ def _fix_line_count_mismatch(results: List[Dict[str, Any]], expected_count: int)
     pairs where the first line ends with an incomplete clause (comma, conjunction)
     and merge them. This prevents the "shift-down" alignment bug.
     """
+    if not results:
+        return results
+
+    index_counts = Counter(item["index"] for item in results)
+    dup_indices = sorted(idx for idx, count in index_counts.items() if count > 1)
+    if dup_indices:
+        logger.warning(
+            f"Duplicate line indices detected ({dup_indices}); "
+            "skipping heuristic line-count merging and renumbering."
+        )
+        return results
+
     if expected_count <= 0 or len(results) <= expected_count:
         return results
 

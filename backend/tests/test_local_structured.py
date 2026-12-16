@@ -1,3 +1,5 @@
+import json
+import logging
 import pytest
 from unittest.mock import patch
 from utils.structured_output import use_structured_output, use_source_echo, parse_structured, SceneTranslationResponse
@@ -38,3 +40,44 @@ def test_parse_structured_json():
     assert res[0]["text"] == "Γεια σας"
     assert res[1]["index"] == 2
     assert res[1]["text"] == "Κόσμε"
+
+
+def test_parse_structured_duplicate_n_plus_1_skips_merge_and_renumber(caplog):
+    """Duplicate indices in an N+1 JSON batch must skip heuristic merging and 1..N renumbering."""
+    payload = json.dumps({
+        "lines": [
+            {"i": 1, "t": "Wait,"},
+            {"i": 2, "t": "let us go."},
+            {"i": 3, "t": "Stay here."},
+            {"i": 4, "t": "First four."},
+            {"i": 4, "t": "Duplicate four."},
+            {"i": 5, "t": "Done."},
+        ]
+    })
+    with caplog.at_level(logging.WARNING, logger="omnisub.structured_output"):
+        res = parse_structured(payload, expected_count=5)
+
+    assert len(res) == 6
+    assert [r["index"] for r in res] == [1, 2, 3, 4, 4, 5]
+    assert res[0]["text"] == "Wait,"
+    assert res[1]["text"] == "let us go."
+    assert any("Duplicate line indices detected" in rec.message and "4" in rec.message for rec in caplog.records)
+
+
+def test_parse_structured_duplicate_plus_omitted_preserves_duplicate_index(caplog):
+    """Duplicate plus omitted index in an N-length JSON batch must preserve the duplicate index."""
+    payload = json.dumps({
+        "lines": [
+            {"i": 1, "t": "One."},
+            {"i": 2, "t": "Two A."},
+            {"i": 2, "t": "Two B."},
+            {"i": 4, "t": "Four."},
+            {"i": 5, "t": "Five."},
+        ]
+    })
+    with caplog.at_level(logging.WARNING, logger="omnisub.structured_output"):
+        res = parse_structured(payload, expected_count=5)
+
+    assert len(res) == 5
+    assert [r["index"] for r in res] == [1, 2, 2, 4, 5]
+    assert any("Duplicate line indices detected" in rec.message and "2" in rec.message for rec in caplog.records)
