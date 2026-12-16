@@ -555,6 +555,25 @@ async def test_standalone_extract_embedded_loads_global_config_once(isolated_env
     assert global_config_calls == 1
 
 
+@pytest.mark.asyncio
+async def test_standalone_extract_embedded_respects_get_tools_and_config_patch(isolated_env, monkeypatch):
+    tmp_path, _, _ = isolated_env
+    proj = "ToolsSeamShow"
+    storage.create_project(proj, {"show_name": proj, "target_language": "Greek"})
+
+    mkv = tmp_path / "Seam.S01E01.mkv"
+    mkv.write_bytes(b"video")
+    storage.save_episode(proj, "S01E01", [], {"arr_media_path": str(mkv)})
+
+    # Simulate ffmpeg/ffprobe present on PATH (like ubuntu-latest CI)
+    monkeypatch.setattr(embedded_subs, "resolve_tools", lambda *a, **k: embedded_subs.EmbeddedTools("ffmpeg", "ffprobe"))
+    # Existing tests patch _get_tools_and_config to simulate missing tools
+    monkeypatch.setattr(embedded_extractor, "_get_tools_and_config", lambda *a, **k: (None, {}))
+
+    with pytest.raises(ValueError, match="ffmpeg / ffprobe not found"):
+        await embedded_extractor.extract_embedded_for_episode(proj, "S01E01")
+
+
 # ---------------------------------------------------------------------------
 # 5. routers/embedded.py _extract_batch: sidecar reuse, dir_index, no backfill
 # ---------------------------------------------------------------------------

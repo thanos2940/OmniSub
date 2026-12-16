@@ -146,10 +146,13 @@ async def extract_embedded_for_episode(
     if not media_path or not Path(media_path).exists():
         raise ValueError(f"No reachable media file linked for episode '{episode_name}'.")
 
-    if global_config is None:
-        global_config = storage.load_global_config()
     if tools is _UNSET:
-        tools = embedded_subs.resolve_tools(global_config)
+        if global_config is None:
+            tools, global_config = _get_tools_and_config()
+        else:
+            tools, global_config = _get_tools_and_config(global_config)
+    elif global_config is None:
+        global_config = storage.load_global_config()
     if not tools:
         raise ValueError("ffmpeg / ffprobe not found. Configure ffmpeg_path in Settings.")
 
