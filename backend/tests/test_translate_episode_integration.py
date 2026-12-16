@@ -162,6 +162,10 @@ async def test_whole_episode_harvests_new_terms(tmp_path, monkeypatch):
     assert sf.exists()
     suggestions = json.loads(sf.read_text(encoding="utf-8"))
     assert any(s["term"] == "Hollow" for s in suggestions)
+    # In-band term collection status and terms are exposed to the worker on job.result
+    from utils.jobs_manager import jobs
+    assert jobs[job_id].result["in_band_terms_collected"] is True
+    assert any(t["term"] == "Hollow" for t in jobs[job_id].result["in_band_new_terms"])
 
 
 # ---------------------------------------------------------------------------
@@ -180,6 +184,8 @@ async def test_scene_mode_happy_path(tmp_path, monkeypatch):
     assert ok is True
     data = storage.load_episode("TP", "E01")["data"]
     assert all(l["translated"].startswith("ΜΕΤ") for l in data)
+    from utils.jobs_manager import jobs
+    assert jobs[job_id].result["in_band_terms_collected"] is False
 
 
 @pytest.mark.asyncio

@@ -746,6 +746,35 @@ class TranslationQueue:
             ).fetchone()
             return row is not None
 
+    def has_other_active_project_items(
+        self,
+        project_name: str,
+        exclude_item_id: Optional[str] = None,
+        kind: str = KIND_TRANSLATION,
+    ) -> bool:
+        """True when another pending, queued, or running item exists for this project."""
+        with self._conn() as conn:
+            if exclude_item_id is not None:
+                row = conn.execute(
+                    "SELECT 1 FROM translation_queue "
+                    "WHERE project_name = ? COLLATE NOCASE "
+                    "AND kind = ? "
+                    "AND status IN ('pending', 'queued', 'running') "
+                    "AND id != ? "
+                    "LIMIT 1",
+                    (project_name, kind, str(exclude_item_id)),
+                ).fetchone()
+            else:
+                row = conn.execute(
+                    "SELECT 1 FROM translation_queue "
+                    "WHERE project_name = ? COLLATE NOCASE "
+                    "AND kind = ? "
+                    "AND status IN ('pending', 'queued', 'running') "
+                    "LIMIT 1",
+                    (project_name, kind),
+                ).fetchone()
+            return row is not None
+
     def peek(self, max_priority: Optional[int] = None) -> Optional[Dict]:
         """Inspect the next claimable pending item without claiming it (status remains pending)."""
         now_str = datetime.now(timezone.utc).isoformat()

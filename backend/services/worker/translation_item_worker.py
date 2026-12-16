@@ -9,11 +9,14 @@ import threading
 import traceback
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Dict
+from typing import Any, Dict, List, Optional, Tuple
 
 from utils import storage
 from utils.language_codes import to_code as get_lang_code
 from utils.rate_limiter import per_model_rate_limiter, active_model_var
+from utils.storage_modules.atomic_io import write_json_atomic
+from utils.text_normalize import normalize_japanese_term
+from utils.work_origin import is_japanese_work
 from integrations.subtitle_scanner import SubtitleScannerService
 from services.worker.notification_handler import WorkerNotifier
 from services.translation_service import _translate_episode_atomic, create_translation_pipeline
@@ -22,6 +25,9 @@ from services.translation_service import _translate_episode_atomic, create_trans
 translate_episode_atomic = _translate_episode_atomic
 
 logger = logging.getLogger(__name__)
+
+DEFAULT_GLOSSARY_STAGE_BATCH_THRESHOLD = 25
+_STAGED_GLOSSARY_FILENAME = "staged_glossary_terms.json"
 
 
 class UnrecoverableTranslationError(ValueError):
@@ -61,10 +67,163 @@ def _worker_stopping() -> bool:
 
 
 def _get_project_glossary_lock(project_name: str) -> threading.RLock:
-    with _glossary_registry_lock:
-        if project_name not in _glossary_save_locks:
-            _glossary_save_locks[project_name] = threading.RLock()
-        return _glossary_save_locks[project_name]
+    return storage.get_project_lock(project_name)
+
+
+def _staged_glossary_path(project_name: str) -> Path:
+    return storage.project_dir(project_name) / _STAGED_GLOSSARY_FILENAME
+
+
+def _load_staged_glossary_terms(project_name: str) -> List[Dict[str, Any]]:
+    path = _staged_glossary_path(project_name)
+    if not path.exists():
+        return []
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return [t for t in data if isinstance(t, dict)] if isinstance(data, list) else []
+    except Exception:
+        return []
+
+
+def _save_staged_glossary_terms(project_name: str, terms: List[Dict[str, Any]]) -> None:
+    path = _staged_glossary_path(project_name)
+    if not terms:
+        try:
+            if path.exists():
+                path.unlink()
+        except Exception:
+            pass
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    write_json_atomic(path, terms)
+
+
+def _normalize_staged_term(
+    term_obj: Dict[str, Any],
+    *,
+    is_greek: bool,
+    japanese_work: bool,
+) -> Optional[Dict[str, Any]]:
+    if not isinstance(term_obj, dict):
+        return None
+    term_name = str(term_obj.get("term") or term_obj.get("source") or "").strip()
+    translation = str(term_obj.get("translation") or "").strip()
+    if not term_name or not translation:
+        return None
+    if is_greek:
+        translation = normalize_japanese_term(term_name, translation, japanese_work)
+    normalized = dict(term_obj)
+    normalized["term"] = term_name
+    normalized["translation"] = translation
+    normalized.setdefault("type", "other")
+    normalized.setdefault("case_sensitive", True)
+    normalized.setdefault("keep_original", False)
+    return normalized
+
+
+def _has_other_active_project_items(queue: Any, project_name: str, item_id: Any) -> bool:
+    if queue is None:
+        return False
+    checker = getattr(queue, "has_other_active_project_items", None)
+    if callable(checker):
+        try:
+            res = checker(project_name, exclude_item_id=item_id)
+            if isinstance(res, bool):
+                return res
+        except Exception as exc:
+            logger.debug(f"Could not check active queue items for {project_name}: {exc}")
+    return False
+
+
+def _resolve_glossary_stage_batch_threshold(global_config: Optional[Dict[str, Any]]) -> int:
+    if not isinstance(global_config, dict):
+        return DEFAULT_GLOSSARY_STAGE_BATCH_THRESHOLD
+    raw = global_config.get("glossary_stage_batch_threshold", DEFAULT_GLOSSARY_STAGE_BATCH_THRESHOLD)
+    if raw is None:
+        return DEFAULT_GLOSSARY_STAGE_BATCH_THRESHOLD
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        return DEFAULT_GLOSSARY_STAGE_BATCH_THRESHOLD
+
+
+def _stage_and_maybe_flush_glossary_terms(
+    *,
+    project_name: str,
+    project_meta: Optional[Dict[str, Any]],
+    new_terms: List[Dict[str, Any]],
+    queue: Any,
+    item_id: Any,
+    batch_threshold: int = DEFAULT_GLOSSARY_STAGE_BATCH_THRESHOLD,
+) -> Tuple[int, int, Optional[Dict[str, Any]]]:
+    """Stage newly discovered terms and flush into project.json + invalidate cache
+    once no other active project items remain in the queue or batch_threshold is reached.
+
+    Returns ``(newly_staged_count, added_to_project_count, updated_glossary_or_none)``.
+    """
+    with _get_project_glossary_lock(project_name):
+        cur_proj_meta = storage.load_project_metadata(project_name) or project_meta or {}
+        resolved_meta = storage.load_resolved_project_metadata(project_name) or cur_proj_meta
+        target_lang = resolved_meta.get("target_language") or cur_proj_meta.get("target_language") or "Greek"
+        is_greek = str(target_lang).strip().lower() in ("greek", "el", "ελληνικά")
+        japanese_work = is_japanese_work(resolved_meta)
+
+        existing_terms = list(cur_proj_meta.get("glossary", {}).get("terms", []))
+        existing_terms_map = {
+            (t.get("term") or t.get("source") or "").strip().lower(): t
+            for t in existing_terms
+            if isinstance(t, dict) and (t.get("term") or t.get("source"))
+        }
+
+        staged_terms = _load_staged_glossary_terms(project_name)
+        staged_terms_map = {
+            (t.get("term") or t.get("source") or "").strip().lower(): t
+            for t in staged_terms
+            if isinstance(t, dict) and (t.get("term") or t.get("source"))
+        }
+
+        newly_staged = 0
+        for term_obj in new_terms or []:
+            norm = _normalize_staged_term(term_obj, is_greek=is_greek, japanese_work=japanese_work)
+            if not norm:
+                continue
+            k = norm["term"].lower()
+            if k not in existing_terms_map and k not in staged_terms_map:
+                staged_terms.append(norm)
+                staged_terms_map[k] = norm
+                newly_staged += 1
+
+        other_active = _has_other_active_project_items(queue, project_name, item_id)
+        reached_threshold = batch_threshold > 0 and len(staged_terms) >= batch_threshold
+        should_flush = bool(staged_terms) and (not other_active or reached_threshold)
+
+        if should_flush:
+            added_count = 0
+            for term_obj in staged_terms:
+                norm = _normalize_staged_term(term_obj, is_greek=is_greek, japanese_work=japanese_work)
+                if not norm:
+                    continue
+                k = norm["term"].lower()
+                if k not in existing_terms_map:
+                    existing_terms.append(norm)
+                    existing_terms_map[k] = norm
+                    added_count += 1
+            _save_staged_glossary_terms(project_name, [])
+            if added_count > 0:
+                cur_proj_meta.setdefault("glossary", {})["terms"] = existing_terms
+                storage.save_project_metadata(project_name, cur_proj_meta)
+                try:
+                    from utils.cache_manager import invalidate_project_cache as _inv_trans_cache
+                    _inv_trans_cache(project_name)
+                except Exception:
+                    pass
+                return newly_staged, added_count, cur_proj_meta["glossary"]
+            return newly_staged, 0, None
+
+        if newly_staged > 0:
+            _save_staged_glossary_terms(project_name, staged_terms)
+        return newly_staged, 0, None
 
 
 def _record_target(ep_meta: dict, is_primary: bool, code: str, target_path, src_fp) -> None:
@@ -585,44 +744,55 @@ async def process_translation_item(*args, **kwargs) -> None:
                 storage.save_episode_metadata(project_name, episode_name, ep_meta)
 
                 # Enhance project glossary with newly discovered terms from this episode
+                new_terms = []
                 if options.get("enhance_glossary", True):
                     try:
-                        from services.term_harvester import harvest_terms_for_episode
-                        update_job(job_id, log=f"Harvesting newly discovered terms from {episode_name} to enhance project glossary...")
-                        new_terms = await harvest_terms_for_episode(project_name, episode_name, model_name=model_name)
-                        if new_terms:
-                            with _get_project_glossary_lock(project_name):
-                                cur_proj_meta = storage.load_project_metadata(project_name) or project_meta
-                                existing_terms = cur_proj_meta.get("glossary", {}).get("terms", [])
-                                existing_terms_map = {
-                                    (t.get("term") or t.get("source") or "").strip().lower(): t
-                                    for t in existing_terms
-                                    if isinstance(t, dict) and (t.get("term") or t.get("source"))
-                                }
-                                added_count = 0
-                                for term_obj in new_terms:
-                                    k = (term_obj.get("term") or term_obj.get("source") or "").strip().lower()
-                                    if k and k not in existing_terms_map:
-                                        existing_terms.append(term_obj)
-                                        existing_terms_map[k] = term_obj
-                                        added_count += 1
-                                if added_count > 0:
-                                    cur_proj_meta.setdefault("glossary", {})["terms"] = existing_terms
-                                    storage.save_project_metadata(project_name, cur_proj_meta)
-                                    try:
-                                        from utils.cache_manager import invalidate_project_cache as _inv_trans_cache
-                                        _inv_trans_cache(project_name)
-                                    except Exception:
-                                        pass
-                                    try:
-                                        from adk_config import adk_session_manager
-                                        await adk_session_manager.update_glossary(project_name, cur_proj_meta["glossary"])
-                                    except Exception:
-                                        pass
-                                    update_job(job_id, log=f"Glossary enhanced: added {added_count} new term(s) from {episode_name}.")
-                                    logger.info(f"Enhanced glossary for {project_name} with {added_count} terms from {episode_name}.")
+                        job_obj = jobs.get(job_id)
+                        job_result = (job_obj.result or {}) if job_obj else {}
+                        if job_result.get("in_band_terms_collected"):
+                            new_terms = list(job_result.get("in_band_new_terms") or [])
+                            update_job(
+                                job_id,
+                                log=f"Using {len(new_terms)} in-band term(s) from {episode_name}; skipping post-episode harvest call.",
+                            )
+                        else:
+                            from services.term_harvester import harvest_terms_for_episode
+                            update_job(job_id, log=f"Harvesting newly discovered terms from {episode_name} to enhance project glossary...")
+                            new_terms = await harvest_terms_for_episode(project_name, episode_name)
                     except Exception as harvest_err:
                         logger.warning(f"Glossary auto-enhancement after {episode_name} failed (non-fatal): {harvest_err}")
+
+                if new_terms or _staged_glossary_path(project_name).exists():
+                    try:
+                        batch_threshold = _resolve_glossary_stage_batch_threshold(global_config)
+                        newly_staged, added_count, updated_glossary = await asyncio.to_thread(
+                            _stage_and_maybe_flush_glossary_terms,
+                            project_name=project_name,
+                            project_meta=project_meta,
+                            new_terms=new_terms,
+                            queue=queue,
+                            item_id=item_id,
+                            batch_threshold=batch_threshold,
+                        )
+                        if added_count > 0:
+                            if updated_glossary is not None:
+                                try:
+                                    from adk_config import adk_session_manager
+                                    await adk_session_manager.update_glossary(project_name, updated_glossary)
+                                except Exception:
+                                    pass
+                            update_job(job_id, log=f"Glossary enhanced: added {added_count} new term(s) from {episode_name}.")
+                            logger.info(f"Enhanced glossary for {project_name} with {added_count} terms from {episode_name}.")
+                        elif newly_staged > 0:
+                            update_job(
+                                job_id,
+                                log=f"Staged {newly_staged} new term(s) from {episode_name}; deferring glossary merge and cache invalidation until queue drains.",
+                            )
+                            logger.info(
+                                f"Staged {newly_staged} glossary term(s) for {project_name} from {episode_name} (deferred cache invalidation)."
+                            )
+                    except Exception as stage_err:
+                        logger.warning(f"Glossary staging/flush after {episode_name} failed (non-fatal): {stage_err}")
 
                 review_count = sum(1 for l in translated_data["data"] if l.get("needs_review"))
 

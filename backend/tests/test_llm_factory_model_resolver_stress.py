@@ -269,7 +269,7 @@ class TestLLMFactory:
         assert resolve_thinking_budget("summary") == 0
         assert resolve_thinking_budget("consistency") == 0
         assert resolve_thinking_budget("scan") == 0
-        assert resolve_thinking_budget("glossary") is None
+        assert resolve_thinking_budget("glossary") == 0
         assert resolve_thinking_budget("context") is None
         assert resolve_thinking_budget("review") is None
         assert resolve_thinking_budget("research") is None
@@ -278,11 +278,12 @@ class TestLLMFactory:
 
         # Global config override
         monkeypatch.setattr(storage, "load_global_config", lambda: {
-            "thinking_budgets": {"translation": 2048, "review": 1024, "summary": -1}
+            "thinking_budgets": {"translation": 2048, "review": 1024, "summary": -1, "glossary": 512}
         })
         assert resolve_thinking_budget("translation") == 2048
         assert resolve_thinking_budget("review") == 1024
         assert resolve_thinking_budget("summary") is None  # -1 becomes None
+        assert resolve_thinking_budget("glossary") == 512
 
     def test_create_model_thinking_config_attachment(self):
         """Verify create_model configures thinking_config for 2.5 Flash but avoids 0 for 2.5 Pro."""

@@ -64,6 +64,7 @@ async def harvest_terms_from_lines(
     existing_glossary: Optional[Dict] = None,
     model_name: Optional[str] = None,
     japanese_work: bool = False,
+    project_metadata: Optional[Dict] = None,
 ) -> List[Dict]:
     """Extract key terms from paired source and translated dialogue lines. ``japanese_work``: the project
     is an anime or Japanese work, so romaji names get the Greek accent on their first syllable."""
@@ -119,8 +120,8 @@ Analyze the dialogue above and extract all new named entities and key terms. Ret
             from adk_agents.llm_factory import generate
             from utils.model_resolver import resolve_model
 
-            dummy_meta = {"settings": {}}
-            chosen_model = model_name or resolve_model("glossary", dummy_meta)
+            meta = project_metadata if isinstance(project_metadata, dict) else {"settings": {}}
+            chosen_model = model_name or resolve_model("glossary", meta)
 
             # Call via LLM seam (handles Gemini, LiteLLM local models, etc.)
             response_text = await generate(
@@ -212,4 +213,5 @@ async def harvest_terms_for_episode(
         existing_glossary=existing_glossary,
         model_name=model_name,
         japanese_work=is_japanese_work(meta),
+        project_metadata=meta,
     )
