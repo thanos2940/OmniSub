@@ -479,6 +479,7 @@ class DiskSyncService:
         self, project_name: str, episode_name: str, sub_file: Path, target_code: str,
         report: Optional[Dict[str, Any]] = None,
         existing_cues: Optional[List[Dict[str, Any]]] = None,
+        update_stats: bool = True,
     ) -> int:
         """Parse subtitle file and merge translations into episode data.
 
@@ -509,7 +510,7 @@ class DiskSyncService:
                     trans_text = cues[i].get("translated") or cues[i].get("original", "").strip()
                     c["translated"] = trans_text
                     c.setdefault("translations", {})[target_code] = trans_text
-                storage.save_episode(project_name, episode_name, existing_cues)
+                storage.save_episode(project_name, episode_name, existing_cues, update_stats=update_stats)
                 return len(existing_cues)
             elif existing_cues:
                 # Different cue counts (another release, another tool, an ASS file whose
@@ -530,7 +531,7 @@ class DiskSyncService:
                         trans_text = cues[cue_idx].get("translated") or cues[cue_idx].get("original", "").strip()
                         c["translated"] = trans_text
                         c.setdefault("translations", {})[target_code] = trans_text
-                    storage.save_episode(project_name, episode_name, existing_cues)
+                    storage.save_episode(project_name, episode_name, existing_cues, update_stats=update_stats)
                     reason = (
                         f"cue counts differ ({len(existing_cues)} rows, {len(cues)} in file); "
                         f"imported {matched} rows aligned by timing, {len(existing_cues) - matched} left as they were"
@@ -553,7 +554,7 @@ class DiskSyncService:
                     t = c.get("translated") or c.get("original", "").strip()
                     c["translated"] = t
                     c.setdefault("translations", {})[target_code] = t
-                storage.save_episode(project_name, episode_name, cues)
+                storage.save_episode(project_name, episode_name, cues, update_stats=update_stats)
                 return len(cues)
         except Exception as e:
             logger.warning(f"Could not import cues from {sub_file}: {e}")
@@ -804,7 +805,8 @@ class DiskSyncService:
                                 extra_metadata={
                                     "arr_sub_path": str(source_sub),
                                     "has_source_sub": True,
-                                }
+                                },
+                                update_stats=False,
                             )
                             existing_cues = storage.load_episode_data(project_name, episode_name=ep_name) or []
                             has_data_file = bool(existing_cues) or data_file.is_file()
@@ -852,6 +854,7 @@ class DiskSyncService:
                             target_code,
                             report=cue_report,
                             existing_cues=_ensure_existing_cues(),
+                            update_stats=False,
                         )
                         cues_imported_total += c_count
                         if cue_report:

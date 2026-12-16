@@ -10,11 +10,19 @@ from utils.storage_modules.atomic_io import _safe_episode_dir
 logger = logging.getLogger(__name__)
 
 
-def save_original_subtitle(project_name: str, episode_name: str, content: str, filename: Optional[str] = None) -> None:
+def save_original_subtitle(
+    project_name: str,
+    episode_name: str,
+    content: str,
+    filename: Optional[str] = None,
+    update_stats: bool = True,
+    write_metadata: bool = True,
+) -> str:
     """Save the original subtitle using its true original file extension (e.g. original.ass).
     
     Check for its presence under any valid extension (.srt, .ass, .ssa),
-    and save the format mapping in metadata (using original_extension and original_format keys).
+    and optionally save the format mapping in metadata (using original_extension and original_format keys).
+    Returns the detected extension (``srt``, ``ass``, or ``ssa``).
     """
     from utils.storage_modules.episode_store import load_episode_metadata, save_episode_metadata
 
@@ -51,16 +59,33 @@ def save_original_subtitle(project_name: str, episode_name: str, content: str, f
             except Exception:
                 pass
 
-    # Save the format mapping in metadata
-    meta = load_episode_metadata(project_name, episode_name) or {}
-    meta["original_extension"] = ext
-    meta["original_format"] = "ass" if ext in ["ass", "ssa"] else "srt"
-    save_episode_metadata(project_name, episode_name, meta, update_stats=True)
+    if write_metadata:
+        # Save the format mapping in metadata
+        meta = load_episode_metadata(project_name, episode_name) or {}
+        meta["original_extension"] = ext
+        meta["original_format"] = "ass" if ext in ["ass", "ssa"] else "srt"
+        save_episode_metadata(project_name, episode_name, meta, update_stats=update_stats)
+
+    return ext
 
 
-def save_original_srt(project_name: str, episode_name: str, content: str, filename: Optional[str] = None) -> None:
+def save_original_srt(
+    project_name: str,
+    episode_name: str,
+    content: str,
+    filename: Optional[str] = None,
+    update_stats: bool = True,
+    write_metadata: bool = True,
+) -> str:
     """Save original SRT file content (delegates to generalized helper)."""
-    save_original_subtitle(project_name, episode_name, content, filename=filename)
+    return save_original_subtitle(
+        project_name,
+        episode_name,
+        content,
+        filename=filename,
+        update_stats=update_stats,
+        write_metadata=write_metadata,
+    )
 
 
 def load_original_subtitle(project_name: str, episode_name: str) -> Tuple[Optional[str], Optional[str]]:
