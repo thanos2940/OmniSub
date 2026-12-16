@@ -355,7 +355,7 @@ async def _run_arr_sync(job_id: str, source: str = "both", sync_req: Optional[Ar
         try:
             import asyncio
             from utils import metadata_index
-            await asyncio.to_thread(metadata_index.backfill)
+            await asyncio.to_thread(metadata_index.ensure_populated)
         except Exception:
             pass
     except Exception as e:

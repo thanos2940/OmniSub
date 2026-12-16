@@ -146,7 +146,7 @@ def test_the_endpoint_needs_the_token_and_reads_plex_multipart(library):
 
 # ------------------------------------------------------------------ skip marker and "Translate all missing"
 
-def test_the_skip_marker_applies_to_the_season_and_show_folders(library):
+def test_the_skip_marker_applies_to_the_season_and_show_folders(library, monkeypatch):
     episode = library / "Season 01" / "Harbour Lights - S01E01.mkv"
     assert skip_marker.marked_folder(str(episode)) is None
     (library / "Season 01" / skip_marker.MARKER).write_text("")
@@ -155,7 +155,7 @@ def test_the_skip_marker_applies_to_the_season_and_show_folders(library):
 
     from services.queue_service import enqueue_missing_for_project
     from utils import metadata_index
-    metadata_index.is_populated = lambda: False
+    monkeypatch.setattr(metadata_index, "is_populated", lambda: False)
     enqueue_missing_for_project("Harbour Lights")
     assert set(queued()) == {"S02E01"}   # S01E01/S01E03 are under the marked season, S01E02 is translated
 

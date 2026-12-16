@@ -215,10 +215,11 @@ async def _scheduled_arr_sync_loop():
                 f"{result.new_projects} new, {result.new_episodes} episodes"
             )
 
-            # Refresh the metadata index after a sync (Plan 03) — off the event loop.
+            # Ensure the metadata index is populated after a sync (Plan 03) — off the event loop.
+            # Storage helpers already maintain episodes_index incrementally on every write.
             try:
                 from utils import metadata_index
-                await asyncio.to_thread(metadata_index.backfill)
+                await asyncio.to_thread(metadata_index.ensure_populated)
             except Exception:
                 pass
 
@@ -358,13 +359,12 @@ async def lifespan(app: FastAPI):
         logger.warning(f"Stale job sweep skipped (non-critical): {e}")
 
     # Backfill the metadata index from files if empty (Plan 03).
-    # Runs in a thread — backfill is filesystem-heavy and must never block the event loop.
+    # Runs in a thread — both the check and any backfill must never block the event loop.
     try:
         from utils import metadata_index
-        if not metadata_index.is_populated():
-            n = await asyncio.to_thread(metadata_index.backfill)
-            if n:
-                logger.info(f"metadata_index: backfilled {n} episode(s)")
+        n = await asyncio.to_thread(metadata_index.ensure_populated)
+        if n:
+            logger.info(f"metadata_index: backfilled {n} episode(s)")
     except Exception as e:
         logger.warning(f"metadata_index backfill skipped (non-critical): {e}")
 
