@@ -198,18 +198,64 @@ class SubtitleScannerService:
 
         return result
 
+    def _build_directory_index(
+        self,
+        video_entries: List[Tuple[str, str]],
+        subs_by_stem: Dict[str, List[str]],
+    ) -> _DirectoryIndex:
+        results = _DirectoryIndex(subs_by_stem=subs_by_stem, reachable=True)
+        for vpath, vname in video_entries:
+            raw_stem = os.path.splitext(vname)[0]
+            stem = _TRAILING_LANG_RE.sub("", raw_stem)
+            res = ScanResult(media_path=vpath, has_source_sub=False, has_target_sub=False)
+
+            candidates = subs_by_stem.get(stem.lower(), ())
+            if candidates:
+                src_path, _src_ext, tgt_path, src_all = self._match_source_target(candidates, stem)
+                if src_path:
+                    res.has_source_sub = True
+                    res.source_sub_path = src_path
+                    res.source_subs = src_all
+                if tgt_path:
+                    res.has_target_sub = True
+                    res.target_sub_path = tgt_path
+            results[stem] = res
+        return results
+
     def scan_directory(self, dir_path: str) -> DirectoryScanResult:
-        """Scan a directory once, returning accessibility, regular files, and stem index."""
+        """Scan a directory once, returning accessibility, media/subtitle files, and stem index."""
+        supported_exts = self.supported_extensions
+        files: List[Path] = []
+        subs_by_stem: Dict[str, List[str]] = {}
+        video_entries: List[Tuple[str, str]] = []  # (full_path, filename)
+
         try:
-            directory = Path(dir_path)
-            if not directory.exists():
-                return DirectoryScanResult(accessible=False)
-            files = [f for f in directory.iterdir() if f.is_file()]
+            with os.scandir(dir_path) as it:
+                for entry in it:
+                    name = entry.name
+                    ext = os.path.splitext(name)[1].lower()
+                    is_video = ext in _VIDEO_EXTENSIONS
+                    is_sub = ext in supported_exts
+                    if not is_video and not is_sub:
+                        continue
+                    try:
+                        if not entry.is_file(follow_symlinks=True):
+                            continue
+                    except OSError:
+                        continue
+                    files.append(Path(entry.path))
+                    if is_video:
+                        video_entries.append((entry.path, name))
+                    elif is_sub:
+                        self._index_subtitle(subs_by_stem, entry.path, name, ext)
+        except OSError as e:
+            logger.debug(f"Directory scan inaccessible for {dir_path}: {e}")
+            return DirectoryScanResult(accessible=False)
         except Exception as e:
             logger.debug(f"Directory scan inaccessible for {dir_path}: {e}")
             return DirectoryScanResult(accessible=False)
 
-        index = self.scan_directory_index(dir_path, files=files)
+        index = self._build_directory_index(video_entries, subs_by_stem)
         return DirectoryScanResult(accessible=True, files=files, index=index)
 
     def scan_directory_index(self, dir_path: str, files: Optional[List[Path]] = None) -> dict:
@@ -250,24 +296,7 @@ class SubtitleScannerService:
                     elif ext in supported_exts:
                         self._index_subtitle(subs_by_stem, path_str, name, ext)
 
-            results = _DirectoryIndex(subs_by_stem=subs_by_stem, reachable=True)
-            for vpath, vname in video_entries:
-                raw_stem = os.path.splitext(vname)[0]
-                stem = _TRAILING_LANG_RE.sub("", raw_stem)
-                res = ScanResult(media_path=vpath, has_source_sub=False, has_target_sub=False)
-
-                candidates = subs_by_stem.get(stem.lower(), ())
-                if candidates:
-                    src_path, _src_ext, tgt_path, src_all = self._match_source_target(candidates, stem)
-                    if src_path:
-                        res.has_source_sub = True
-                        res.source_sub_path = src_path
-                        res.source_subs = src_all
-                    if tgt_path:
-                        res.has_target_sub = True
-                        res.target_sub_path = tgt_path
-                results[stem] = res
-            return results
+            return self._build_directory_index(video_entries, subs_by_stem)
         except Exception as e:
             logger.error(f"Directory index scan failed for {dir_path}: {e}")
             return _DirectoryIndex(reachable=False)
