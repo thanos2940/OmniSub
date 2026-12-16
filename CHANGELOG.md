@@ -1,5 +1,51 @@
 # Changelog
 
+## 1.5.0 — 2026-12-16
+
+**Translation quality**
+- With Gemini's context cache on, each request carries its own output rules again (line echoes, new-term
+  suggestions), which a cached prompt had left out. A project keeps a cache per model, language and output mode,
+  so switching between them no longer throws the other caches away, and a model that refuses to cache is not
+  asked again until the prompt changes.
+- The batch lane translates a whole episode in one request (or a few large chunks for long ones), like the live
+  lane, instead of many small scenes, and keeps the lines it finished when a retry is needed. Translating a second
+  language no longer overwrites the primary language's text.
+- Translation memory follows one policy in every lane: the agent lane now fills in exact matches and stores clean
+  results too. Exact matches ignore differences in case, punctuation and spacing.
+- Agent answers with numbered lines go to the line they name: a missing, repeated or out-of-range number leaves
+  that line empty for review instead of shifting the lines after it. Whole-episode answers are checked for
+  duplicate or missing line numbers.
+- ASS: files whose events are not in time order no longer get translations in the wrong place, extra split rows
+  keep their own timing, sign fitting handles scaling and geometry correctly, and wrapping keeps spaced tags and
+  `\N` line breaks.
+- Lines in non-Latin scripts and one-letter dialogue lines are translated and exported; only filler (`...`, `♪`,
+  repeated characters) and one-letter signs are passed through.
+- The glossary, source-echo and script checks ignore subtitle markup, and Latin terms that also appear in the
+  source are no longer flagged in Korean or CJK text.
+- The optional LLM review picks lines more carefully (aware of the target's script and of markup), and its
+  suggestions are validated before they are applied or saved to translation memory.
+
+**Glossary**
+- New terms suggested while translating are collected and added to the glossary in batches: when a show's queue
+  empties, or once 25 have built up (`glossary_stage_batch_threshold`; 1 adds them after every episode as before).
+  When the translation already suggested terms, the separate after-episode term pass is skipped, and that pass
+  uses the glossary model with thinking off.
+
+**Faster**
+- Library, dashboard and command palette read from a project summary table and update one project at a time
+  instead of rebuilding everything after each save. Episode metadata is cached in memory and reread only when its
+  file changes.
+- Disk sync, Sonarr reconcile, on-demand inspection and embedded-subtitle extraction scan each folder once and
+  reuse the result; project statistics are recomputed once per sync, not once per episode.
+- The autopilot, the watcher and several pages do their file, queue and settings work off the server's event
+  loop, so the interface stays responsive during big syncs.
+- The rate limiter re-checks back-offs after waiting for a token, and allows a single request right after a 429.
+- The queue page answers "not modified" when nothing changed, and the web interface backs off reconnecting its
+  live connection during an outage (not at all while the tab is hidden).
+
+**Fixes**
+- Slip-gap timing is computed from the lines that were actually answered.
+
 ## 1.4.0 — 2026-12-15
 
 **Translation quality**
