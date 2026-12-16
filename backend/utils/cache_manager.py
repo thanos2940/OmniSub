@@ -17,14 +17,16 @@ How it works:
    `invalidate_cache()` to clear the stored cache name.
 """
 
+import asyncio
 import copy
 import hashlib
+import inspect
 import json
 import logging
 import os
 import threading
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, Generator, List, Optional, Tuple
 
 from google import genai
 from google.genai import types as genai_types
@@ -143,11 +145,12 @@ def _evict_lru_slots(
     slots: Dict[str, Dict[str, Any]],
     active_key: str,
     max_slots: int,
-) -> None:
-    """Bound context_cache_slots to max_slots via LRU eviction and delete evicted remote caches."""
+) -> List[str]:
+    """Bound context_cache_slots to max_slots via LRU eviction; return the evicted remote cache names (the
+    caller deletes them, in a worker thread on the async path)."""
     cap = max(1, int(max_slots))
     if len(slots) <= cap:
-        return
+        return []
 
     candidates = [
         (
@@ -161,10 +164,12 @@ def _evict_lru_slots(
     candidates.sort(key=lambda item: (item[0], item[1]))
 
     to_evict = len(slots) - cap
+    evicted_names: List[str] = []
     for _, _, evict_key in candidates[:to_evict]:
         evicted = slots.pop(evict_key, None)
         if isinstance(evicted, dict) and evicted.get("name"):
-            _delete_remote_cache(evicted["name"])
+            evicted_names.append(evicted["name"])
+    return evicted_names
 
 
 def _get_client(api_key: Optional[str] = None) -> genai.Client:
@@ -303,34 +308,39 @@ def persist_cache_metadata(project_name: str, cache_metadata: Dict) -> Optional[
         return merged
 
 
-def get_or_create_cache(
+async def persist_cache_metadata_async(project_name: str, cache_metadata: Dict) -> Optional[Dict]:
+    """
+    Async wrapper around persist_cache_metadata that offloads the project lock
+    and disk I/O to a worker thread so the asyncio event loop is never blocked.
+    """
+    cache_snapshot = copy.deepcopy(cache_metadata) if isinstance(cache_metadata, dict) else cache_metadata
+    return await asyncio.to_thread(persist_cache_metadata, project_name, cache_snapshot)
+
+
+def _touch_slot(slots: Dict[str, Dict[str, Any]], slot_key: str, slot: Dict[str, Any], now_iso: str) -> None:
+    """Mark a slot as just used and move it to the most-recently-used end."""
+    slot["last_used"] = now_iso
+    slots.pop(slot_key, None)
+    slots[slot_key] = slot
+
+
+# The steps get_or_create_cache and get_or_create_cache_async share. The generator holds every rule (slots,
+# legacy migration, negative-cache cooldowns, LRU eviction); what talks to Gemini or waits on the rate limiter
+# is yielded as a request, which the sync driver runs in place and the async driver runs off the event loop:
+#   ("get", name)     -> client.caches.get(name=name); a failure is thrown back into the generator
+#   ("delete", name)  -> best-effort remote delete; nothing is sent back
+#   ("acquire", None) -> one rate-limiter token for model_name
+#   ("create", None)  -> client.caches.create(...); the cache is sent back, a failure is thrown back
+_CacheRequest = Tuple[str, Optional[str]]
+
+
+def _cache_steps(
     metadata: Dict,
     model_name: str,
-    system_instruction: str,
-    target_language: Optional[str] = None,
-    structured: Optional[bool] = None,
-    max_slots: int = DEFAULT_MAX_CACHE_SLOTS,
-) -> Tuple[Optional[str], Dict]:
-    """
-    Get an existing cache or create a new one for translation.
-
-    Maintains a per-project multi-slot registry (`context_cache_slots`) keyed by
-    `(model_name, target_language, structured)` with LRU eviction and per-slot
-    negative-cache cooldowns on creation failure. Legacy single-slot keys
-    (`context_cache_name`, `context_cache_fingerprint`, `context_cache_expiry`)
-    are kept synchronized with the active slot for backward compatibility.
-
-    Args:
-        metadata: Project metadata dict (modified in-place with cache info)
-        model_name: Gemini model name (caches are model-specific)
-        system_instruction: Full system instruction for the translator agent
-        target_language: Optional active target language (defaults to metadata["target_language"])
-        structured: Optional structured output mode flag for fingerprinting
-        max_slots: Maximum number of cache slots to retain per project (LRU eviction)
-
-    Returns:
-        Tuple of (cache_name or None, updated metadata)
-    """
+    target_language: Optional[str],
+    structured: Optional[bool],
+    max_slots: int,
+) -> Generator[_CacheRequest, Any, Tuple[Optional[str], Dict]]:
     glossary = metadata.get("glossary", {"terms": []})
     context_guide = metadata.get("context_guide", "")
     effective_target_language = (
@@ -383,20 +393,15 @@ def get_or_create_cache(
         expiry_dt = _parse_utc_datetime(stored_expiry)
         if expiry_dt is not None:
             if expiry_dt > now:
-                slot["last_used"] = now_iso
-                slots.pop(slot_key, None)
-                slots[slot_key] = slot
+                _touch_slot(slots, slot_key, slot, now_iso)
                 _sync_legacy_cache_keys(metadata, stored_name, stored_fingerprint, stored_expiry)
                 logger.debug(f"Reusing valid cache: {stored_name} (slot: {slot_key})")
                 return stored_name, metadata
         else:
             # No parseable expiry — verify the cache still exists remotely
             try:
-                client = _get_client()
-                client.caches.get(name=stored_name)
-                slot["last_used"] = now_iso
-                slots.pop(slot_key, None)
-                slots[slot_key] = slot
+                yield ("get", stored_name)
+                _touch_slot(slots, slot_key, slot, now_iso)
                 _sync_legacy_cache_keys(metadata, stored_name, stored_fingerprint, stored_expiry)
                 logger.debug(f"Reusing valid cache (no expiry check): {stored_name} (slot: {slot_key})")
                 return stored_name, metadata
@@ -406,17 +411,13 @@ def get_or_create_cache(
     # 2. Check negative-cache state BEFORE acquiring a rate-limiter slot
     if slot and slot.get("failed_fingerprint") == current_fingerprint:
         if slot.get("non_retryable"):
-            slot["last_used"] = now_iso
-            slots.pop(slot_key, None)
-            slots[slot_key] = slot
+            _touch_slot(slots, slot_key, slot, now_iso)
             _sync_legacy_cache_keys(metadata, None, current_fingerprint, None)
             logger.debug(f"Skipping cache creation for slot '{slot_key}': non-retryable failure cached")
             return None, metadata
         retry_after_dt = _parse_utc_datetime(slot.get("retry_after"))
         if retry_after_dt is not None and retry_after_dt > now:
-            slot["last_used"] = now_iso
-            slots.pop(slot_key, None)
-            slots[slot_key] = slot
+            _touch_slot(slots, slot_key, slot, now_iso)
             _sync_legacy_cache_keys(metadata, None, current_fingerprint, None)
             logger.debug(
                 f"Skipping cache creation for slot '{slot_key}': cooldown active until {slot.get('retry_after')}"
@@ -425,27 +426,15 @@ def get_or_create_cache(
 
     # 3. Fingerprint mismatch or cache expired/missing — delete ONLY this slot's remote cache
     if stored_name:
-        _delete_remote_cache(stored_name)
+        yield ("delete", stored_name)
         if slot is not None:
             slot["name"] = None
             slot["expiry"] = None
 
     # 4. Create new cache with rate limiter pacing
     try:
-        from utils.rate_limiter import per_model_rate_limiter
-
-        limiter = per_model_rate_limiter.get_limiter(model_name)
-        limiter.acquire_sync()
-        client = _get_client()
-
-        cache = client.caches.create(
-            model=model_name,
-            config=genai_types.CreateCachedContentConfig(
-                display_name=f"omnisub_{metadata.get('show_name', 'project')}",
-                system_instruction=system_instruction,
-                ttl="3600s",  # 1 hour
-            ),
-        )
+        yield ("acquire", None)
+        cache = yield ("create", None)
 
         # Parse expiry from cache response
         cache_expiry = None
@@ -463,7 +452,8 @@ def get_or_create_cache(
             "non_retryable": False,
             "last_error": None,
         }
-        _evict_lru_slots(slots, slot_key, max_slots)
+        for evicted_name in _evict_lru_slots(slots, slot_key, max_slots):
+            yield ("delete", evicted_name)
         _sync_legacy_cache_keys(metadata, cache.name, current_fingerprint, cache_expiry)
         logger.debug(f"Created new cache: {cache.name} (slot: {slot_key}, fingerprint: {current_fingerprint})")
         return cache.name, metadata
@@ -488,11 +478,136 @@ def get_or_create_cache(
             "non_retryable": non_retryable,
             "last_error": str(e)[:300],
         }
-        _evict_lru_slots(slots, slot_key, max_slots)
+        for evicted_name in _evict_lru_slots(slots, slot_key, max_slots):
+            yield ("delete", evicted_name)
         _sync_legacy_cache_keys(metadata, None, current_fingerprint, None)
         return None, metadata
+
+
+def _create_remote_cache(metadata: Dict, model_name: str, system_instruction: str) -> Any:
+    client = _get_client()
+    return client.caches.create(
+        model=model_name,
+        config=genai_types.CreateCachedContentConfig(
+            display_name=f"omnisub_{metadata.get('show_name', 'project')}",
+            system_instruction=system_instruction,
+            ttl="3600s",  # 1 hour
+        ),
+    )
+
+
+def _get_remote_cache(name: str) -> Any:
+    return _get_client().caches.get(name=name)
+
+
+def get_or_create_cache(
+    metadata: Dict,
+    model_name: str,
+    system_instruction: str,
+    target_language: Optional[str] = None,
+    structured: Optional[bool] = None,
+    max_slots: int = DEFAULT_MAX_CACHE_SLOTS,
+) -> Tuple[Optional[str], Dict]:
+    """
+    Get an existing cache or create a new one for translation.
+
+    Maintains a per-project multi-slot registry (`context_cache_slots`) keyed by
+    `(model_name, target_language, structured)` with LRU eviction and per-slot
+    negative-cache cooldowns on creation failure. Legacy single-slot keys
+    (`context_cache_name`, `context_cache_fingerprint`, `context_cache_expiry`)
+    are kept synchronized with the active slot for backward compatibility.
+
+    Blocking (Gemini SDK calls, ``acquire_sync``): from async code use ``get_or_create_cache_async``.
+
+    Args:
+        metadata: Project metadata dict (modified in-place with cache info)
+        model_name: Gemini model name (caches are model-specific)
+        system_instruction: Full system instruction for the translator agent
+        target_language: Optional active target language (defaults to metadata["target_language"])
+        structured: Optional structured output mode flag for fingerprinting
+        max_slots: Maximum number of cache slots to retain per project (LRU eviction)
+
+    Returns:
+        Tuple of (cache_name or None, updated metadata)
+    """
+    steps = _cache_steps(metadata, model_name, target_language, structured, max_slots)
+    reply: Any = None
+    error: Optional[BaseException] = None
+    while True:
+        try:
+            op, arg = steps.throw(error) if error is not None else steps.send(reply)
+        except StopIteration as done:
+            return done.value
+        reply, error = None, None
+        try:
+            if op == "get":
+                reply = _get_remote_cache(arg)
+            elif op == "delete":
+                _delete_remote_cache(arg)
+            elif op == "acquire":
+                from utils.rate_limiter import per_model_rate_limiter
+                per_model_rate_limiter.get_limiter(model_name).acquire_sync()
+            elif op == "create":
+                reply = _create_remote_cache(metadata, model_name, system_instruction)
+        except Exception as e:
+            error = e
 
 
 # Backward-compatibility alias
 get_or_create_context_cache = get_or_create_cache
 
+# Reference to the unpatched synchronous implementation so get_or_create_cache_async
+# can honor monkeypatches applied to utils.cache_manager.get_or_create_cache in tests.
+_DEFAULT_GET_OR_CREATE_CACHE = get_or_create_cache
+
+
+async def get_or_create_cache_async(
+    metadata: Dict,
+    model_name: str,
+    system_instruction: str,
+    target_language: Optional[str] = None,
+    structured: Optional[bool] = None,
+    max_slots: int = DEFAULT_MAX_CACHE_SLOTS,
+) -> Tuple[Optional[str], Dict]:
+    """
+    Async version of get_or_create_cache for asyncio callers: the same slots, cooldowns and eviction.
+
+    A valid cache in the slot is returned without leaving the event loop. Otherwise the rate limiter is
+    awaited (``acquire()``, so a 429 back-off does not block the loop) and the Gemini SDK calls (get,
+    delete, create) run in worker threads.
+    """
+    if get_or_create_cache is not _DEFAULT_GET_OR_CREATE_CACHE:
+        result = get_or_create_cache(
+            metadata,
+            model_name,
+            system_instruction,
+            target_language=target_language,
+            structured=structured,
+        )
+        if inspect.isawaitable(result):
+            return await result
+        return result
+
+    steps = _cache_steps(metadata, model_name, target_language, structured, max_slots)
+    reply: Any = None
+    error: Optional[BaseException] = None
+    while True:
+        try:
+            op, arg = steps.throw(error) if error is not None else steps.send(reply)
+        except StopIteration as done:
+            return done.value
+        reply, error = None, None
+        try:
+            if op == "get":
+                reply = await asyncio.to_thread(_get_remote_cache, arg)
+            elif op == "delete":
+                await asyncio.to_thread(_delete_remote_cache, arg)
+            elif op == "acquire":
+                from utils.rate_limiter import per_model_rate_limiter
+                acquired = per_model_rate_limiter.get_limiter(model_name).acquire()
+                if inspect.isawaitable(acquired):
+                    await acquired
+            elif op == "create":
+                reply = await asyncio.to_thread(_create_remote_cache, metadata, model_name, system_instruction)
+        except Exception as e:
+            error = e

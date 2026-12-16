@@ -3,6 +3,9 @@ Tests for project metadata cache persistence, invalidation, singleton client,
 extended fingerprinting, and translator instruction resolution.
 """
 
+import asyncio
+import threading
+import time
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -15,9 +18,11 @@ from utils.cache_manager import (
     clear_client_cache,
     compute_fingerprint,
     get_or_create_cache,
+    get_or_create_cache_async,
     invalidate_cache,
     invalidate_project_cache,
     persist_cache_metadata,
+    persist_cache_metadata_async,
 )
 
 
@@ -1065,3 +1070,280 @@ def test_persist_cache_metadata_merges_context_cache_slots_and_preserves_glossar
     assert reloaded["context_cache_name"] == "cachedContents/slot_persist_1"
     terms = [t["term"] for t in reloaded["glossary"]["terms"]]
     assert "Concurrent" in terms
+
+
+# ============================================================================
+# 7. Async cache setup: non-blocking rate limiting, heartbeat, cancellation, offload
+# ============================================================================
+
+@pytest.mark.asyncio
+async def test_atomic_runner_cache_429_backoff_keeps_event_loop_heartbeat_responsive(monkeypatch):
+    """During a 0.3s 429 backoff in cache creation, a 0.02s event-loop heartbeat keeps ticking."""
+    from services.translation.atomic_runner import _translate_episode_atomic
+    from utils.rate_limiter import RateLimiter
+
+    project_name = "HeartbeatBackoffShow"
+    storage.create_project(
+        project_name,
+        {
+            "show_name": project_name,
+            "target_language": "Greek",
+            "glossary": {"terms": [{"term": "Hero", "translation": "Ήρωας"}]},
+            "context_guide": "Sci-fi drama.",
+        },
+    )
+    storage.save_episode(
+        project_name,
+        "S01E01",
+        [{"index": 1, "original": "Hello world", "timecode": "00:00:01,000 --> 00:00:02,000"}],
+        metadata={"translated": False},
+    )
+
+    real_limiter = RateLimiter(requests_per_minute=60, daily_limit=1500, model_name="gemini-2.5-flash")
+    real_limiter.report_rate_limit(retry_after=0.3)
+
+    acquire_calls = 0
+    orig_acquire = real_limiter.acquire
+
+    async def tracked_acquire():
+        nonlocal acquire_calls
+        acquire_calls += 1
+        return await orig_acquire()
+
+    def forbid_acquire_sync():
+        raise AssertionError("acquire_sync must not be called on the async translation path")
+
+    real_limiter.acquire = tracked_acquire
+    real_limiter.acquire_sync = forbid_acquire_sync
+
+    future_expiry = datetime.now(timezone.utc) + timedelta(hours=1)
+    mock_client = MagicMock()
+    mock_cache = MagicMock()
+    mock_cache.name = "cachedContents/heartbeat_cache"
+    mock_cache.expire_time = future_expiry
+    mock_client.caches.create.return_value = mock_cache
+
+    monkeypatch.setattr("utils.cache_manager._get_client", lambda: mock_client)
+    monkeypatch.setattr("utils.rate_limiter.per_model_rate_limiter.get_limiter", lambda m: real_limiter)
+    monkeypatch.setattr("adk_agents.llm_factory.generate", AsyncMock(return_value='{"lines": [{"i": 1, "t": "Γεια"}]}'))
+    monkeypatch.setattr("services.translation.atomic_runner.get_ephemeral_session_service", lambda: MagicMock())
+
+    shared_agent = MagicMock()
+    shared_agent.instruction = "Full translator system instruction"
+
+    ticks = []
+    stop_heartbeat = asyncio.Event()
+
+    async def heartbeat():
+        while not stop_heartbeat.is_set():
+            ticks.append(time.monotonic())
+            await asyncio.sleep(0.02)
+
+    hb_task = asyncio.create_task(heartbeat())
+    try:
+        ok = await _translate_episode_atomic(
+            job_id="job_heartbeat",
+            project_name=project_name,
+            episode_name="S01E01",
+            target_lang="Greek",
+            shared_agent=shared_agent,
+            rate_limiter=MagicMock(acquire=AsyncMock()),
+            model_name="gemini-2.5-flash",
+            global_config={
+                "context_cache_enabled": True,
+                "episode_request_mode": "whole",
+                "whole_episode_max_cues": 100,
+                "character_profiles_enabled": False,
+                "tm_enabled": False,
+                "episode_summaries_enabled": False,
+            },
+        )
+    finally:
+        stop_heartbeat.set()
+        await hb_task
+
+    assert ok is True
+    assert acquire_calls == 1
+    assert mock_client.caches.create.call_count == 1
+    # 0.3s backoff at 0.02s cadence yields ~15 ticks (vs 0 ticks when blocked in time.sleep)
+    assert len(ticks) >= 8, f"Expected responsive heartbeat ticks during backoff, got {len(ticks)}"
+    max_gap = max((b - a for a, b in zip(ticks, ticks[1:])), default=0.0)
+    assert max_gap < 0.15, f"Event loop stalled for {max_gap:.3f}s during cache 429 backoff"
+
+
+@pytest.mark.asyncio
+async def test_get_or_create_cache_async_valid_hit_avoids_thread_pool_hop(monkeypatch):
+    """Valid in-memory cache hits return immediately without calling asyncio.to_thread."""
+    meta = {
+        "show_name": "FastHitShow",
+        "target_language": "Greek",
+        "glossary": {"terms": [{"term": "Hero", "translation": "Ήρωας"}]},
+        "context_guide": "Guide",
+    }
+    fp = compute_fingerprint(
+        meta["glossary"],
+        meta["context_guide"],
+        model_name="gemini-2.5-flash",
+        target_language="Greek",
+        structured=True,
+    )
+    meta["context_cache_name"] = "cachedContents/fast_hit"
+    meta["context_cache_fingerprint"] = fp
+    meta["context_cache_expiry"] = (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat()
+
+    async def forbid_to_thread(*args, **kwargs):
+        raise AssertionError("Valid in-memory cache hit must not hop to a worker thread")
+
+    monkeypatch.setattr("utils.cache_manager.asyncio.to_thread", forbid_to_thread)
+
+    cache_name, updated = await get_or_create_cache_async(
+        meta, "gemini-2.5-flash", "sys", target_language="Greek", structured=True
+    )
+    assert cache_name == "cachedContents/fast_hit"
+    assert updated["context_cache_name"] == "cachedContents/fast_hit"
+
+
+@pytest.mark.asyncio
+async def test_get_or_create_cache_async_cancellation_during_429_backoff_is_prompt(monkeypatch):
+    """Cancelling during a 429 backoff raises CancelledError immediately without blocking a thread."""
+    from utils.rate_limiter import RateLimiter
+
+    real_limiter = RateLimiter(requests_per_minute=60, daily_limit=1500, model_name="gemini-2.5-flash")
+    real_limiter.report_rate_limit(retry_after=10.0)
+
+    mock_client = MagicMock()
+    monkeypatch.setattr("utils.cache_manager._get_client", lambda: mock_client)
+    monkeypatch.setattr("utils.rate_limiter.per_model_rate_limiter.get_limiter", lambda m: real_limiter)
+
+    meta = {
+        "show_name": "CancelShow",
+        "target_language": "Greek",
+        "glossary": {"terms": []},
+        "context_guide": "Guide",
+    }
+
+    start = time.monotonic()
+    task = asyncio.create_task(
+        get_or_create_cache_async(meta, "gemini-2.5-flash", "sys", target_language="Greek", structured=True)
+    )
+    await asyncio.sleep(0.03)
+    task.cancel()
+
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    elapsed = time.monotonic() - start
+    assert elapsed < 0.5, f"Cancellation took too long ({elapsed:.3f}s); likely blocked in sleep"
+    assert mock_client.caches.create.call_count == 0
+
+
+@pytest.mark.asyncio
+async def test_get_or_create_cache_async_offloads_sdk_and_persist_to_worker_threads(monkeypatch):
+    """SDK get/delete/create and persist_cache_metadata_async all execute off the event loop thread."""
+    from utils.rate_limiter import RateLimiter
+
+    loop_thread_id = threading.get_ident()
+    observed_threads = {}
+
+    future_expiry = datetime.now(timezone.utc) + timedelta(hours=1)
+    mock_client = MagicMock()
+
+    def fake_get(name):
+        observed_threads["get"] = threading.get_ident()
+        return MagicMock(name=name)
+
+    def fake_delete(name):
+        observed_threads["delete"] = threading.get_ident()
+
+    def fake_create(**kwargs):
+        observed_threads["create"] = threading.get_ident()
+        obj = MagicMock()
+        obj.name = "cachedContents/recreated_async"
+        obj.expire_time = future_expiry
+        return obj
+
+    mock_client.caches.get.side_effect = fake_get
+    mock_client.caches.delete.side_effect = fake_delete
+    mock_client.caches.create.side_effect = fake_create
+
+    real_limiter = RateLimiter(requests_per_minute=60, daily_limit=1500, model_name="gemini-2.5-flash")
+    real_limiter.acquire_sync = lambda: (_ for _ in ()).throw(AssertionError("acquire_sync called"))
+
+    monkeypatch.setattr("utils.cache_manager._get_client", lambda: mock_client)
+    monkeypatch.setattr("utils.rate_limiter.per_model_rate_limiter.get_limiter", lambda m: real_limiter)
+
+    # 1. Missing expiry -> offloads client.caches.get
+    meta = {
+        "show_name": "ThreadOffloadShow",
+        "target_language": "Greek",
+        "glossary": {"terms": [{"term": "Hero", "translation": "Ήρωας"}]},
+        "context_guide": "Guide",
+    }
+    fp = compute_fingerprint(
+        meta["glossary"], meta["context_guide"], model_name="gemini-2.5-flash", target_language="Greek", structured=True
+    )
+    meta["context_cache_name"] = "cachedContents/existing_no_expiry"
+    meta["context_cache_fingerprint"] = fp
+    meta["context_cache_expiry"] = None
+
+    c_name, meta = await get_or_create_cache_async(
+        meta, "gemini-2.5-flash", "sys", target_language="Greek", structured=True
+    )
+    assert c_name == "cachedContents/existing_no_expiry"
+    assert observed_threads["get"] != loop_thread_id
+
+    # 2. Fingerprint mismatch -> offloads client.caches.delete and client.caches.create
+    meta["context_guide"] = "Updated guide"
+    c_new, meta = await get_or_create_cache_async(
+        meta, "gemini-2.5-flash", "sys2", target_language="Greek", structured=True
+    )
+    assert c_new == "cachedContents/recreated_async"
+    assert observed_threads["delete"] != loop_thread_id
+    assert observed_threads["create"] != loop_thread_id
+
+    # 3. persist_cache_metadata_async offloads locked disk write to worker thread
+    project_name = "AsyncPersistShow"
+    storage.create_project(
+        project_name,
+        {
+            "show_name": project_name,
+            "target_language": "Greek",
+            "glossary": {"terms": [{"term": "KeepMe", "translation": "Κράτα"}]},
+            "context_guide": "Guide",
+        },
+    )
+    orig_save = storage.save_project_metadata
+
+    def tracked_save(proj, data):
+        observed_threads["persist"] = threading.get_ident()
+        return orig_save(proj, data)
+
+    monkeypatch.setattr(storage, "save_project_metadata", tracked_save)
+    await persist_cache_metadata_async(project_name, meta)
+    assert observed_threads["persist"] != loop_thread_id
+    reloaded = storage.load_project_metadata(project_name)
+    assert reloaded["context_cache_name"] == "cachedContents/recreated_async"
+    assert reloaded["glossary"]["terms"][0]["term"] == "KeepMe"
+
+
+@pytest.mark.asyncio
+async def test_get_or_create_cache_async_error_fallback_returns_none(monkeypatch):
+    """Cache creation errors fall back to (None, metadata) identically to sync get_or_create_cache."""
+    mock_client = MagicMock()
+    mock_client.caches.create.side_effect = RuntimeError("network error")
+    monkeypatch.setattr("utils.cache_manager._get_client", lambda: mock_client)
+    monkeypatch.setattr("utils.rate_limiter.per_model_rate_limiter.get_limiter", lambda m: MagicMock(acquire=AsyncMock()))
+
+    meta = {
+        "show_name": "ErrorFallbackShow",
+        "target_language": "Greek",
+        "glossary": {"terms": []},
+        "context_guide": "Guide",
+    }
+    cache_name, updated = await get_or_create_cache_async(
+        meta, "gemini-2.5-flash", "sys", target_language="Greek", structured=True
+    )
+    assert cache_name is None
+    assert updated["context_cache_name"] is None
+    assert updated["context_cache_expiry"] is None
+    assert updated["context_cache_fingerprint"] is not None
