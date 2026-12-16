@@ -2,6 +2,7 @@
 Source Subtitle Cleaning Preprocess (Plan 25).
 """
 
+import bisect
 import os
 import re
 import hashlib
@@ -292,6 +293,32 @@ def align_target_subtitles(cleaned_source_data: List[Dict], parsed_target_data: 
     if not cleaned_source_data or not parsed_target_data:
         return aligned
 
+    source_intervals: List[Tuple[int, int, int]] = []
+    for orig_idx, src_cue in enumerate(cleaned_source_data):
+        src_tc = src_cue.get("timecode", "")
+        if not src_tc:
+            continue
+        try:
+            src_start = _get_start_ms(src_tc)
+            src_end = _get_end_ms(src_tc)
+        except Exception:
+            continue
+        if src_end <= src_start:
+            continue
+        source_intervals.append((src_start, src_end, orig_idx))
+
+    if not source_intervals:
+        return aligned
+
+    source_intervals.sort(key=lambda item: (item[0], item[2]))
+    starts = [item[0] for item in source_intervals]
+    prefix_max_end: List[int] = []
+    running_max = source_intervals[0][1]
+    for _, src_end, _ in source_intervals:
+        if src_end > running_max:
+            running_max = src_end
+        prefix_max_end.append(running_max)
+
     for tgt_cue in parsed_target_data:
         tc = tgt_cue.get("timecode", "")
         if not tc:
@@ -301,28 +328,26 @@ def align_target_subtitles(cleaned_source_data: List[Dict], parsed_target_data: 
             tgt_end = _get_end_ms(tc)
         except Exception:
             continue
-            
+        if tgt_end <= tgt_start:
+            continue
+
         best_match_idx = -1
         max_overlap = 0
-        
-        for idx, src_cue in enumerate(cleaned_source_data):
-            src_tc = src_cue.get("timecode", "")
-            if not src_tc:
-                continue
-            try:
-                src_start = _get_start_ms(src_tc)
-                src_end = _get_end_ms(src_tc)
-            except Exception:
-                continue
-                
-            overlap_start = max(tgt_start, src_start)
-            overlap_end = min(tgt_end, src_end)
+
+        i = bisect.bisect_left(starts, tgt_end) - 1
+        while i >= 0 and prefix_max_end[i] > tgt_start:
+            src_start, src_end, orig_idx = source_intervals[i]
+            overlap_start = tgt_start if tgt_start > src_start else src_start
+            overlap_end = tgt_end if tgt_end < src_end else src_end
             overlap = overlap_end - overlap_start
-            
-            if overlap > max_overlap:
+
+            if overlap > max_overlap or (
+                overlap > 0 and overlap == max_overlap and orig_idx < best_match_idx
+            ):
                 max_overlap = overlap
-                best_match_idx = idx
-                
+                best_match_idx = orig_idx
+            i -= 1
+
         if best_match_idx != -1 and max_overlap > 0:
             existing = cleaned_source_data[best_match_idx].get("translated", "")
             new_text = tgt_cue.get("original", "").strip()
