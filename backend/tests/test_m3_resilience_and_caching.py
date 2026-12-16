@@ -715,3 +715,106 @@ class TestApiCallWrapperAndModelResolverFallback:
         assert limiter._backoff_until == pytest.approx(6010.0)
         assert sleeps == []
 
+    @pytest.mark.asyncio
+    async def test_rate_limited_call_does_not_ramp_on_503_or_400_failures(self, monkeypatch):
+        """Retried 503/504 errors and non-retryable 400 errors must not increment _success_streak or ramp concurrency."""
+        import utils.api_call_wrapper as wrapper_mod
+        from utils.concurrency_controller import concurrency_manager
+
+        async def fast_sleep(_duration):
+            return None
+
+        monkeypatch.setattr(wrapper_mod.asyncio, "sleep", fast_sleep)
+
+        model = "test-m3-failure-storm"
+        prev_state = (concurrency_manager.enabled, concurrency_manager.base, concurrency_manager.c_max)
+        prev_ctrl = concurrency_manager._controllers.pop(model, None)
+        try:
+            concurrency_manager.set_defaults(enabled=True, base=2, c_max=6)
+            limiter = RateLimiter(requests_per_minute=10000, daily_limit=1500, model_name=model)
+
+            # 1. Repeated 503 ServiceUnavailable retries (3 calls x 4 attempts = 12 acquires)
+            async def always_503():
+                raise google.api_core.exceptions.ServiceUnavailable("503 overloaded")
+
+            for _ in range(3):
+                with pytest.raises(google.api_core.exceptions.ServiceUnavailable):
+                    await rate_limited_call(always_503, rate_limiter=limiter, max_retries=3, base_delay=0.01)
+
+            # 2. Repeated non-retryable 400 BadRequest errors (10 acquires)
+            async def always_400():
+                raise google.api_core.exceptions.InvalidArgument("400 bad request")
+
+            for _ in range(10):
+                with pytest.raises(google.api_core.exceptions.InvalidArgument):
+                    await rate_limited_call(always_400, rate_limiter=limiter, max_retries=2, base_delay=0.01)
+
+            assert concurrency_manager.current(model) == 2
+            assert concurrency_manager._get(model)._success_streak == 0
+        finally:
+            concurrency_manager.set_defaults(*prev_state)
+            concurrency_manager._controllers.pop(model, None)
+            if prev_ctrl is not None:
+                concurrency_manager._controllers[model] = prev_ctrl
+
+    @pytest.mark.asyncio
+    async def test_rate_limited_call_ramps_after_five_completions_and_halves_on_429(self, monkeypatch):
+        """Five completed rate_limited_call invocations raise concurrency by 1 up to c_max; 429 halves it."""
+        import utils.rate_limiter as rl_mod
+        import utils.api_call_wrapper as wrapper_mod
+        from utils.concurrency_controller import concurrency_manager
+
+        now = [7000.0]
+
+        async def fast_sleep(duration):
+            now[0] += duration
+
+        monkeypatch.setattr(rl_mod.time, "time", lambda: now[0])
+        monkeypatch.setattr(rl_mod.asyncio, "sleep", fast_sleep)
+        monkeypatch.setattr(wrapper_mod.asyncio, "sleep", fast_sleep)
+
+        model = "test-m3-post-response-ramp"
+        prev_state = (concurrency_manager.enabled, concurrency_manager.base, concurrency_manager.c_max)
+        prev_ctrl = concurrency_manager._controllers.pop(model, None)
+        try:
+            concurrency_manager.set_defaults(enabled=True, base=2, c_max=4)
+            limiter = RateLimiter(requests_per_minute=10000, daily_limit=1500, model_name=model)
+
+            async def ok_call():
+                return "OK"
+
+            # 4 completed calls -> still at base
+            for _ in range(4):
+                assert await rate_limited_call(ok_call, rate_limiter=limiter) == "OK"
+            assert concurrency_manager.current(model) == 2
+            assert concurrency_manager._get(model)._success_streak == 4
+
+            # 5th completed call -> ramps 2 -> 3
+            assert await rate_limited_call(ok_call, rate_limiter=limiter) == "OK"
+            assert concurrency_manager.current(model) == 3
+            assert concurrency_manager._get(model)._success_streak == 0
+
+            # 10 more completed calls -> ramps 3 -> 4 and stays capped at c_max=4
+            for _ in range(10):
+                assert await rate_limited_call(ok_call, rate_limiter=limiter) == "OK"
+            assert concurrency_manager.current(model) == 4
+
+            # A 429 retry halves concurrency (4 -> 2), resets streak, then the successful retry counts as 1
+            attempts = {"n": 0}
+
+            async def one_429_then_ok():
+                attempts["n"] += 1
+                if attempts["n"] == 1:
+                    raise google.api_core.exceptions.TooManyRequests("429 rpm exceeded, retry in 1s")
+                return "RECOVERED"
+
+            res = await rate_limited_call(one_429_then_ok, rate_limiter=limiter, max_retries=2, base_delay=1.0)
+            assert res == "RECOVERED"
+            assert concurrency_manager.current(model) == 2
+            assert concurrency_manager._get(model)._success_streak == 1
+        finally:
+            concurrency_manager.set_defaults(*prev_state)
+            concurrency_manager._controllers.pop(model, None)
+            if prev_ctrl is not None:
+                concurrency_manager._controllers[model] = prev_ctrl
+

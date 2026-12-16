@@ -155,6 +155,9 @@ async def rate_limited_call(
                 rate_limiter.clear_daily_exhausted_latch()
             elif hasattr(rate_limiter, "clear_daily_limit"):
                 rate_limiter.clear_daily_limit()
+            report_success = getattr(rate_limiter, "report_success", None)
+            if callable(report_success):
+                report_success()
             return res
 
         except (google.api_core.exceptions.ResourceExhausted,

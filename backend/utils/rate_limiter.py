@@ -169,13 +169,6 @@ class RateLimiter:
                 await asyncio.sleep(wait_time)
                 continue
 
-        # Adaptive concurrency: a successful acquire (no 429) is an "increase" signal.
-        try:
-            from utils.concurrency_controller import concurrency_manager
-            concurrency_manager.on_success(self.model_name)
-        except Exception:
-            pass
-
     def acquire_sync(self):
         """Synchronous version of acquire for non-async callers."""
         reserved = False
@@ -236,6 +229,8 @@ class RateLimiter:
                 time.sleep(wait_time)
                 continue
 
+    def report_success(self) -> None:
+        """Called when an API request completes successfully."""
         try:
             from utils.concurrency_controller import concurrency_manager
             concurrency_manager.on_success(self.model_name)
@@ -412,6 +407,9 @@ class NoOpRateLimiter:
         return
 
     def acquire_sync(self):
+        return
+
+    def report_success(self) -> None:
         return
 
     def report_rate_limit(self, retry_after: float = None):
@@ -662,6 +660,9 @@ class ProxyRateLimiter:
 
     def acquire_sync(self):
         self.current_limiter.acquire_sync()
+
+    def report_success(self) -> None:
+        self.current_limiter.report_success()
 
     def report_rate_limit(self, retry_after: float = None):
         self.current_limiter.report_rate_limit(retry_after)
