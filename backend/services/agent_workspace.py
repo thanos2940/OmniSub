@@ -192,12 +192,22 @@ def build_units(
         )
 
         if is_song and translate_lyrics:
-            if meta.get("kind") in ("karaoke", "drawing") or not text or not _has_letters(text) or is_untranslatable_text(text):
+            if (
+                meta.get("kind") in ("karaoke", "drawing")
+                or not text
+                or not _has_letters(text)
+                or is_untranslatable_text(text, kind=meta.get("kind"))
+            ):
                 passthrough += 1
                 continue
         else:
-            if (meta.get("translatable") is False or not text or not _has_letters(text) or is_untranslatable_text(text)
-                    or is_song):
+            if (
+                meta.get("translatable") is False
+                or not text
+                or not _has_letters(text)
+                or is_untranslatable_text(text, kind=meta.get("kind"))
+                or is_song
+            ):
                 passthrough += 1
                 continue
 

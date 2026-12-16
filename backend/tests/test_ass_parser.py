@@ -406,3 +406,136 @@ def test_whitespace_adjacent_edge_tags_parse_and_reconstruct():
     assert "{\\an8}{\\i1}Ακολουθιακή εξαγωγή{\\i0}{\\r}" in out_sequential
     assert "{\\an8}Δεύτερη γραμμή{\\r}" in out_sequential
 
+
+@pytest.mark.parametrize(
+    "text,kind,expected",
+    [
+        # Non-Latin scripts stay translatable across dialogue, sign, lyrics, and SRT (kind=None)
+        ("こんにちは世界", "dialogue", False),
+        ("Привет, мир!", "dialogue", False),
+        ("안녕하세요", "dialogue", False),
+        ("こんにちは", None, False),
+        ("Привет", "lyrics", False),
+        ("館", "sign", False),  # single-kanji Japanese sign stays translatable
+        # Single-letter English dialogue / SRT utterances stay translatable
+        ("I", "dialogue", False),
+        ("A", "dialogue", False),
+        ("I...", None, False),
+        # Single-letter ASCII signs remain passthrough (title-card letter animations)
+        ("A", "sign", True),
+        ("X!", "sign", True),
+        # Repeated-glyph typesetting filler and zero-letter cues remain passthrough
+        ("bbbbbbbb", "sign", True),
+        ("bbbbbbbb", "dialogue", True),
+        ("bbbbbbbb", None, True),
+        ("...", "dialogue", True),
+        ("♪", "dialogue", True),
+        ("123", "sign", True),
+        ("", "dialogue", True),
+    ],
+)
+def test_is_untranslatable_text_scoping(text, kind, expected):
+    assert ass_parser.is_untranslatable_text(text, kind=kind) is expected
+
+
+def test_non_latin_and_single_letter_dialogue_translate_export_and_delete():
+    """Japanese, Russian, Korean, single-letter English dialogue, and single-kanji signs
+    must parse, build translation units, inject translations on export, and delete cleanly,
+    while repeated-glyph filler and single-letter ASCII signs stay passthrough."""
+    from services import agent_workspace as aw
+
+    ass = (
+        "[Script Info]\nScriptType: v4.00+\nPlayResX: 1920\nPlayResY: 1080\n\n"
+        "[V4+ Styles]\n"
+        "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n"
+        "Style: Default,Arial,48,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,2,10,10,10,1\n"
+        "Style: Sign,Arial,36,&H00FFFF00,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,8,10,10,10,1\n\n"
+        "[Events]\n"
+        "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+        "Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,こんにちは世界\n"
+        "Dialogue: 0,0:00:03.00,0:00:04.00,Default,,0,0,0,,Привет, мир!\n"
+        "Dialogue: 0,0:00:05.00,0:00:06.00,Default,,0,0,0,,안녕하세요\n"
+        "Dialogue: 0,0:00:07.00,0:00:08.00,Default,,0,0,0,,I\n"
+        "Dialogue: 0,0:00:09.00,0:00:10.00,Sign,,0,0,0,,{\\pos(960,80)}館\n"
+        "Dialogue: 0,0:00:11.00,0:00:12.00,Sign,,0,0,0,,{\\pos(100,80)}A\n"
+        "Dialogue: 0,0:00:13.00,0:00:14.00,Sign,,0,0,0,,{\\pos(200,80)}bbbbbbbb\n"
+        "Dialogue: 0,0:00:15.00,0:00:16.00,Default,,0,0,0,,...\n"
+    )
+
+    entries = ass_parser.parse_ass(ass)
+    assert len(entries) == 8
+
+    # 1. build_units includes all non-Latin cues, single-letter English dialogue, and
+    #    single-kanji sign, while skipping single-letter ASCII sign, filler, and punctuation.
+    units, stats = aw.build_units(entries, target_code="en")
+    assert [u.text for u in units] == [
+        "こんにちは世界",
+        "Привет, мир!",
+        "안녕하세요",
+        "I",
+        "館",
+    ]
+    assert stats["passthrough_cues"] == 3
+
+    # 2. Export injects translations for translatable cues and keeps filler / ASCII sign authored.
+    translations = {
+        "こんにちは世界": "Hello world",
+        "Привет, мир!": "Hello, world!",
+        "안녕하세요": "Hello",
+        "I": "Me",
+        "館": "Mansion",
+        "A": "SHOULD_NOT_INJECT_SIGN",
+        "bbbbbbbb": "SHOULD_NOT_INJECT_FILLER",
+    }
+    for e in entries:
+        if e["original"] in translations:
+            e["translated"] = translations[e["original"]]
+
+    exported = ass_parser.reconstruct_ass(entries, original_content=ass)
+    assert "Hello world" in exported
+    assert "Hello, world!" in exported
+    assert ",Hello\n" in exported or ",Hello\r\n" in exported
+    assert ",Me\n" in exported or ",Me\r\n" in exported
+    assert "{\\pos(960,80)}Mansion" in exported
+    assert "{\\pos(100,80)}A" in exported
+    assert "SHOULD_NOT_INJECT_SIGN" not in exported
+    assert "{\\pos(200,80)}bbbbbbbb" in exported
+    assert "SHOULD_NOT_INJECT_FILLER" not in exported
+
+    # 3. Deleting non-Latin and single-letter dialogue cues removes them cleanly (no resurrection).
+    kept = [
+        e for e in entries
+        if e["original"] not in {"こんにちは世界", "Привет, мир!", "안녕하세요", "I"}
+    ]
+    deleted_export = ass_parser.reconstruct_ass(kept, original_content=ass)
+    assert "こんにちは世界" not in deleted_export
+    assert "Hello world" not in deleted_export
+    assert "Привет, мир!" not in deleted_export
+    assert "Hello, world!" not in deleted_export
+    assert "안녕하세요" not in deleted_export
+    assert ",Me\n" not in deleted_export and ",I\n" not in deleted_export
+    # Surviving cues and passthrough items remain intact.
+    assert "{\\pos(960,80)}Mansion" in deleted_export
+    assert "{\\pos(100,80)}A" in deleted_export
+    assert "{\\pos(200,80)}bbbbbbbb" in deleted_export
+
+
+def test_build_units_srt_cues_with_empty_meta_keep_non_latin_and_single_letter():
+    """SRT cues have no _ass metadata (kind=None) and must stay translatable for all
+    Unicode scripts and single-letter utterances while still filtering filler/punctuation."""
+    from services import agent_workspace as aw
+
+    srt_cues = [
+        {"id": "1", "timecode": "00:00:01,000 --> 00:00:02,000", "original": "こんにちは", "translated": ""},
+        {"id": "2", "timecode": "00:00:03,000 --> 00:00:04,000", "original": "Привет", "translated": ""},
+        {"id": "3", "timecode": "00:00:05,000 --> 00:00:06,000", "original": "안녕하세요", "translated": ""},
+        {"id": "4", "timecode": "00:00:07,000 --> 00:00:08,000", "original": "I", "translated": ""},
+        {"id": "5", "timecode": "00:00:09,000 --> 00:00:10,000", "original": "bbbbbbbb", "translated": ""},
+        {"id": "6", "timecode": "00:00:11,000 --> 00:00:12,000", "original": "♪", "translated": ""},
+    ]
+
+    units, stats = aw.build_units(srt_cues, target_code="en")
+    assert [u.text for u in units] == ["こんにちは", "Привет", "안녕하세요", "I"]
+    assert stats["passthrough_cues"] == 2
+
+

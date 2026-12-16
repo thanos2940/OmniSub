@@ -115,17 +115,20 @@ _POSITIONED_RE = re.compile(r"\\(?:pos|move|clip)\b")
 _FILLER_RE = re.compile(r"(\w)\1{3,}")
 
 
-def is_untranslatable_text(text: str) -> bool:
-    """Text that is typesetting rather than words: placeholder filler ("bbbbbbbb"), single
-    letters (title-card letter animations) and CJK-only logos. Such events keep their
-    authored text on export, whatever translation may be stored for them."""
+def is_untranslatable_text(text: str, kind: Optional[str] = None) -> bool:
+    """Text that is typesetting rather than words: placeholder filler ("bbbbbbbb"),
+    punctuation-only cues without letters, or single-letter ASCII sign animations
+    (``kind == "sign"``). Such events keep their authored text on export, whatever
+    translation may be stored for them."""
     text = (text or "").strip()
     if _FILLER_RE.fullmatch(text):
         return True
     letters = [ch for ch in text if ch.isalpha()]
-    if len(letters) < 2:
+    if not letters:
         return True
-    return not any(ch.isascii() for ch in letters)
+    if kind == "sign" and len(letters) == 1 and letters[0].isascii():
+        return True
+    return False
 
 
 def _ms_to_srt_timecode(start_ms: int, end_ms: int) -> str:
@@ -676,7 +679,7 @@ def reconstruct_ass(
                 is_passthrough = (
                     kind in ("karaoke", "drawing")
                     or not visible.strip()
-                    or is_untranslatable_text(visible)
+                    or is_untranslatable_text(visible, kind=kind)
                     or (kind == "lyrics" and not has_lyrics_in_parsed)
                     or (ev.style or "") in fragmented_styles
                 )
@@ -699,7 +702,7 @@ def reconstruct_ass(
                             text = (entry.get("translations", {}) or {}).get(target_lang_code) or text
                     # An event nobody translated keeps its authored text — blanking it
                     # would silently delete signs and info cards from the output.
-                    if text and not is_untranslatable_text(entry.get("original", "")):
+                    if text and not is_untranslatable_text(entry.get("original", ""), kind=meta.get("kind")):
                         prefix = _sanitize_tag_blocks(meta.get("prefix_tags", ""))
                         suffix = _sanitize_tag_blocks(meta.get("suffix_tags", ""))
                         if chosen_font and "\\fn" in prefix:
