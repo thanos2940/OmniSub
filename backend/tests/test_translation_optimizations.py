@@ -131,6 +131,57 @@ def test_echo_filter_keeps_when_echo_matches_nowhere():
     assert len(kept) == 1
 
 
+def test_echo_filter_keeps_aligned_ass_override_cue():
+    # Long ASS override blocks must not crowd visible dialogue out of the 8-token window.
+    src = [
+        r"{\an8\pos(640,120)\fnArial\fs48\b1\c&HFFFFFF&\3c&H000000&}Welcome to Tokyo Station",
+        "Welcome to the lobby",
+    ]
+    items = [{"index": 1, "text": "Καλώς ήρθατε στον σταθμό του Τόκιο", "src_head": "Welcome to Tokyo"}]
+    kept, dropped = filter_by_source_echo(items, src)
+    assert dropped == 0
+    assert len(kept) == 1
+
+
+def test_echo_filter_keeps_aligned_html_font_cue():
+    # HTML <font> attributes must not crowd visible dialogue out of the 8-token window.
+    src = [
+        '<font face="Arial" size="24" color="#FFFF00"><i>The train departs now</i></font>',
+        "The train arrives later",
+    ]
+    items = [{"index": 1, "text": "Το τρένο αναχωρεί τώρα", "src_head": "The train departs"}]
+    kept, dropped = filter_by_source_echo(items, src)
+    assert dropped == 0
+    assert len(kept) == 1
+
+
+def test_echo_filter_drops_shifted_cue_with_shared_ass_prefix():
+    # Identical ASS override prefixes must not mask a shift between neighbouring cues.
+    prefix = r"{\an8\pos(320,240)\fs28\fnNotoSans\b1\c&HFFFFFF&}"
+    src = [
+        prefix + "Opening credits begin",
+        prefix + "Directed by Akira",
+    ]
+    items = [
+        {"index": 1, "text": "Σκηνοθεσία Ακίρα", "src_head": prefix + "Directed by Akira"},
+    ]
+    kept, dropped = filter_by_source_echo(items, src)
+    assert dropped == 1
+    assert kept == []
+
+
+def test_echo_filter_keeps_tag_only_cue_as_noop():
+    # Tag-only cues (no visible tokens after stripping) must remain safe no-ops.
+    src = [r"{\an8\pos(320,240)\fs24}", "Hello there friend"]
+    items = [
+        {"index": 1, "text": "", "src_head": r"{\an8\pos(320,240)}"},
+        {"index": 2, "text": "Γεια σου φίλε", "src_head": "Hello there"},
+    ]
+    kept, dropped = filter_by_source_echo(items, src)
+    assert dropped == 0
+    assert len(kept) == 2
+
+
 # --- #4 source-echo guard: request assembly wiring ----------------------------
 
 def _bible():

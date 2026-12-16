@@ -225,11 +225,13 @@ def alignment_tickets(
     ]
 
 
+_ECHO_MARKUP_RE = re.compile(r"\{[^}]*\}|<[^>]+>|\\[Nn]|\\h")
 _ECHO_TOKEN_RE = re.compile(r"[^\W\d_]+|\d+", re.UNICODE)
 
 
 def _echo_tokens(text: str, n: int) -> List[str]:
-    return _ECHO_TOKEN_RE.findall((text or "").lower())[:n]
+    clean = _ECHO_MARKUP_RE.sub(" ", text or "")
+    return _ECHO_TOKEN_RE.findall(clean.lower())[:n]
 
 
 def _echo_consistent(echo: str, source_text: str) -> bool:
