@@ -1066,3 +1066,295 @@ async def test_cancel_request_cancels_queue_and_extraction_items(od_env):
     assert _states(fetched)["S01E03"][0] == "available"
 
     assert client.post("/api/on-demand/subtitles/does-not-exist/cancel").status_code == 404
+
+
+# ---------------------------------------------------------------------------
+# Single-pass directory scan reuse and pre-probed track enqueueing
+# ---------------------------------------------------------------------------
+
+ENG_SRT_TRACK = {"index": 4, "codec": "subrip", "language": "eng", "title": "English SRT", "frames": 350}
+
+
+def test_media_inspect_reuses_dir_index_and_dir_files_without_scanning(tmp_path, monkeypatch):
+    import os
+    from integrations.subtitle_scanner import SubtitleScannerService
+    from services.autopilot import media_inspect
+
+    season = tmp_path / "Show" / "Season 01"
+    season.mkdir(parents=True)
+
+    # Dual-format .ass + .srt source with matching .ass target + extra .gr.vtt + forced sidecar
+    ep1 = season / "Show.S01E01.mkv"
+    ep1.write_bytes(b"\x1aE\xdf\xa3")
+    (season / "Show.S01E01.en.ass").write_text("[Script Info]\n", encoding="utf-8")
+    (season / "Show.S01E01.en.srt").write_text(SAMPLE_SRT, encoding="utf-8")
+    (season / "Show.S01E01.el.ass").write_text("[Script Info]\n", encoding="utf-8")
+    (season / "Show.S01E01.gr.vtt").write_text("WEBVTT\n", encoding="utf-8")
+    (season / "Show.S01E01.el.forced.srt").write_text(SAMPLE_SRT, encoding="utf-8")
+
+    # Source-only episode
+    ep2 = season / "Show.S01E02.mkv"
+    ep2.write_bytes(b"\x1aE\xdf\xa3")
+    (season / "Show.S01E02.en.srt").write_text(SAMPLE_SRT, encoding="utf-8")
+
+    # Target-only episode
+    ep3 = season / "Show.S01E03.mkv"
+    ep3.write_bytes(b"\x1aE\xdf\xa3")
+    (season / "Show.S01E03.el.srt").write_text(SAMPLE_SRT, encoding="utf-8")
+
+    scanner = SubtitleScannerService("en", "el", include_ass=True)
+    dir_scan = scanner.scan_directory(str(season))
+    assert dir_scan.accessible is True
+
+    compared_keys = ("has_target", "target_file", "target_paths", "has_source", "source_paths", "source_choice")
+    baseline = {
+        ep: {k: media_inspect.inspect(str(ep), "el", "en", probe=False)[k] for k in compared_keys}
+        for ep in (ep1, ep2, ep3)
+    }
+
+    scandir_calls = []
+    list_dir_calls = []
+    real_scandir = os.scandir
+
+    def guarded_scandir(path="."):
+        scandir_calls.append(str(path))
+        return real_scandir(path)
+
+    def guarded_list_dir(directory):
+        list_dir_calls.append(str(directory))
+        return []
+
+    monkeypatch.setattr(os, "scandir", guarded_scandir)
+    monkeypatch.setattr(media_inspect, "_list_dir_files", guarded_list_dir)
+
+    for ep in (ep1, ep2, ep3):
+        reused = media_inspect.inspect(
+            str(ep), "el", "en", probe=False,
+            dir_index=dir_scan.index, dir_files=dir_scan.files,
+        )
+        assert {k: reused[k] for k in compared_keys} == baseline[ep]
+
+    # Explicit empty dir_files list also skips _list_dir_files
+    empty_res = media_inspect.inspect(str(ep1), "el", "en", probe=False, dir_files=[])
+    assert empty_res["has_target"] is False
+    assert empty_res["target_paths"] == []
+
+    assert scandir_calls == []
+    assert list_dir_calls == []
+
+
+@pytest.mark.asyncio
+async def test_on_demand_operations_scan_each_season_directory_once(od_env, monkeypatch):
+    import os
+    from integrations.subtitle_scanner import SubtitleScannerService
+    from services import on_demand
+    from services.autopilot import media_inspect
+
+    season = od_env["season_dir"]
+    # Add more episodes including target-only episodes (which trigger probe_into in season lookup)
+    for num in range(7, 17):
+        if num % 3 == 0:
+            od_env["add_episode"](num, "el", tracks=[ENG_ASS_TRACK])   # target-only + embedded source
+        elif num % 3 == 1:
+            od_env["add_episode"](num, "en")                           # source sidecar
+        else:
+            od_env["add_episode"](num, tracks=[ENG_ASS_TRACK])         # embedded only
+
+    scan_dir_calls = []
+    list_dir_calls = []
+    iterdir_calls = []
+    scandir_calls = []
+    inspect_calls = []
+    probe_into_calls = []
+
+    real_scan_directory = SubtitleScannerService.scan_directory
+    real_list_dir_files = media_inspect._list_dir_files
+    real_iterdir = Path.iterdir
+    real_scandir = os.scandir
+    real_inspect_media = on_demand._inspect_media
+    real_probe_into = media_inspect.probe_into
+
+    def tracked_scan_directory(self, dir_path):
+        if Path(dir_path) == season:
+            scan_dir_calls.append(dir_path)
+        return real_scan_directory(self, dir_path)
+
+    def tracked_list_dir_files(directory):
+        if Path(directory) == season:
+            list_dir_calls.append(str(directory))
+        return real_list_dir_files(directory)
+
+    def tracked_iterdir(self):
+        if self == season:
+            iterdir_calls.append(str(self))
+        return real_iterdir(self)
+
+    def tracked_scandir(path="."):
+        if Path(path) == season:
+            scandir_calls.append(str(path))
+        return real_scandir(path)
+
+    def tracked_inspect_media(*args, **kwargs):
+        inspect_calls.append(args[1])
+        return real_inspect_media(*args, **kwargs)
+
+    def tracked_probe_into(*args, **kwargs):
+        probe_into_calls.append(args[1])
+        return real_probe_into(*args, **kwargs)
+
+    monkeypatch.setattr(SubtitleScannerService, "scan_directory", tracked_scan_directory)
+    monkeypatch.setattr(media_inspect, "_list_dir_files", tracked_list_dir_files)
+    monkeypatch.setattr(Path, "iterdir", tracked_iterdir)
+    monkeypatch.setattr(os, "scandir", tracked_scandir)
+    monkeypatch.setattr(on_demand, "_inspect_media", tracked_inspect_media)
+    monkeypatch.setattr(media_inspect, "probe_into", tracked_probe_into)
+
+    def reset_counters():
+        scan_dir_calls.clear()
+        list_dir_calls.clear()
+        iterdir_calls.clear()
+        scandir_calls.clear()
+        inspect_calls.clear()
+        probe_into_calls.clear()
+
+    # 1. Whole-series lookup: 1 scan_directory / 1 directory walk across all downloaded episodes
+    reset_counters()
+    whole = await on_demand.lookup(on_demand.MediaQuery(media_type="series", tvdb_id=371980))
+    assert whole["seasons"][0]["downloaded"] == 15
+    assert len(scan_dir_calls) == 1
+    assert len(iterdir_calls) + len(scandir_calls) == 1
+    assert list_dir_calls == []
+
+    # 2. Season lookup: 1 scan_directory / 1 directory walk even with target-only episodes triggering probe_into
+    reset_counters()
+    season_res = await on_demand.lookup(on_demand.MediaQuery(media_type="series", tvdb_id=371980, season=1))
+    assert len(season_res["episodes"]) == 15
+    assert len(scan_dir_calls) == 1
+    assert len(iterdir_calls) + len(scandir_calls) == 1
+    assert list_dir_calls == []
+    # Each downloaded episode was inspected at most once (target-only episodes used probe_into, not a 2nd inspect)
+    assert len(inspect_calls) == len(set(inspect_calls)) == 15
+    # Target-only episodes (E03, E09, E12, E15) triggered probe_into in place
+    ep_map = {e["episode_name"]: e for e in season_res["episodes"]}
+    assert ep_map["S01E09"]["state"] == "available"
+    assert ep_map["S01E09"]["retranslatable"] is True
+    assert ep_map["S01E03"]["retranslatable"] is False
+
+    # Verify per-operation cache scope: a newly added target subtitle is visible on the next lookup
+    (season / "Severance.S01E01.el.srt").write_text(SAMPLE_SRT, encoding="utf-8")
+    after_add = await on_demand.lookup(
+        on_demand.MediaQuery(media_type="series", tvdb_id=371980, season=1, episodes=[1])
+    )
+    assert after_add["episodes"][0]["state"] == "available"
+    (season / "Severance.S01E01.el.srt").unlink()
+
+    # 3. create_request: 1 scan in _sync_series + 1 scan in _DirScanCache across all N episodes, 0 _list_dir_files
+    reset_counters()
+    req = await on_demand.create_request(
+        on_demand.MediaQuery(media_type="series", tvdb_id=371980, season=1, episodes=[1, 2, 3, 7, 8, 9, 10])
+    )
+    assert len(req["episodes"]) == 7
+    assert len(scan_dir_calls) == 2  # 1 in _sync_series + 1 in _DirScanCache
+    assert len(iterdir_calls) + len(scandir_calls) == 2
+    assert list_dir_calls == []
+
+    # 4. translate_missing: 1 scan in _sync_series + 1 scan in _DirScanCache across pending episodes, 0 _list_dir_files
+    monkeypatch.setattr(
+        "integrations.sonarr.get_series",
+        AsyncMock(return_value={
+            "id": 7, "title": "Severance", "year": 2022, "tvdbId": 371980,
+            "path": "/remote/Severance", "seriesType": "standard",
+        }),
+    )
+    reset_counters()
+    report = await on_demand.translate_missing("Severance", include_imported=False)
+    assert report["status"] == "success"
+    assert len(scan_dir_calls) == 2  # 1 in _sync_series + 1 in _DirScanCache
+    assert len(iterdir_calls) + len(scandir_calls) == 2
+    assert list_dir_calls == []
+
+
+@pytest.mark.asyncio
+async def test_route_to_pipeline_enqueues_pre_probed_tracks_without_reprobing(od_env, monkeypatch):
+    from integrations.media_sync_engine import MediaSyncEngine, SyncResult
+    from services import on_demand
+    from utils import media_probe_cache
+
+    # Add an episode with an embedded .srt track alongside existing S01E02 (embedded .ass track)
+    od_env["add_episode"](7, tracks=[ENG_SRT_TRACK])
+
+    probe_calls = []
+    enqueue_track_calls = []
+    probe_and_enqueue_calls = []
+
+    real_get_or_probe = media_probe_cache.get_or_probe_tracks
+    real_enqueue_track = MediaSyncEngine._enqueue_extraction_track
+    real_probe_and_enqueue = MediaSyncEngine._probe_and_enqueue_extraction
+
+    def tracked_get_or_probe(*args, **kwargs):
+        probe_calls.append(Path(args[0]).name)
+        return real_get_or_probe(*args, **kwargs)
+
+    def tracked_enqueue_track(self, *args, **kwargs):
+        enqueue_track_calls.append(args[1] if len(args) > 1 else kwargs.get("episode_name"))
+        return real_enqueue_track(self, *args, **kwargs)
+
+    def tracked_probe_and_enqueue(self, *args, **kwargs):
+        probe_and_enqueue_calls.append(args[1] if len(args) > 1 else kwargs.get("episode_name"))
+        return real_probe_and_enqueue(self, *args, **kwargs)
+
+    monkeypatch.setattr(media_probe_cache, "get_or_probe_tracks", tracked_get_or_probe)
+    monkeypatch.setattr(MediaSyncEngine, "_enqueue_extraction_track", tracked_enqueue_track)
+    monkeypatch.setattr(MediaSyncEngine, "_probe_and_enqueue_extraction", tracked_probe_and_enqueue)
+
+    response = await on_demand.create_request(
+        on_demand.MediaQuery(media_type="series", tvdb_id=371980, season=1, episodes=[2, 7])
+    )
+    assert _states(response) == {"S01E02": ("extracting", None), "S01E07": ("extracting", None)}
+
+    # Each episode was probed exactly once (during inspect), never a second time in _route_to_pipeline
+    assert Counter(probe_calls) == Counter({"Severance.S01E02.mkv": 1, "Severance.S01E07.mkv": 1})
+    assert set(enqueue_track_calls) == {"S01E02", "S01E07"}
+    assert probe_and_enqueue_calls == []
+
+    # Verify queued extraction jobs for both .ass and .srt tracks match _probe_and_enqueue_extraction output
+    queue = od_env["queue"]
+    ass_job = _options(queue.find_item("Severance", "S01E02", "", KIND_EXTRACTION))
+    srt_job = _options(queue.find_item("Severance", "S01E07", "", KIND_EXTRACTION))
+
+    assert ass_job["stream_index"] == 2
+    assert ass_job["output_format"] == "ass"
+    assert ass_job["track"]["codec"] == "ass"
+    assert len(ass_job["candidates"]) == 1
+    assert ass_job["translate_after"]["lang"] == ""
+
+    assert srt_job["stream_index"] == 4
+    assert srt_job["output_format"] == "srt"
+    assert srt_job["track"]["codec"] == "subrip"
+    assert len(srt_job["candidates"]) == 1
+    assert srt_job["translate_after"]["lang"] == ""
+
+    # Compare against fallback _probe_and_enqueue_extraction when pre-probed track metadata is missing
+    config = storage.load_global_config()
+    engine = on_demand._engine(config)
+    unit = on_demand._Unit(
+        episode_name="S01E07", season=1, episode=7, title="Episode 7",
+        has_file=True,
+        import_metadata={"arr_sonarr_episode_id": 107, "episode_title": "Episode 7", "season": 1, "episode": 7},
+        raw_media_path="/remote/Severance/Season 01/Severance.S01E07.mkv",
+    )
+    fallback_entry = {"episode_name": "S01E07", "season": 1, "episode": 7, "title": "Episode 7"}
+    fallback_info = {"embedded_source": True, "source_choice": None, "candidates": None, "reason": None}
+    translation_opts = dict(srt_job["translate_after"]["options"])
+
+    routed = await on_demand._route_to_pipeline(
+        engine, config, "Severance", unit,
+        str(od_env["season_dir"] / "Severance.S01E07.mkv"),
+        fallback_info, "", translation_opts, SyncResult(), PRIORITY_MANUAL, fallback_entry,
+    )
+    assert routed["initial_state"] == "extracting"
+    assert probe_and_enqueue_calls == ["S01E07"]
+
+    fallback_job = _options(queue.find_item("Severance", "S01E07", "", KIND_EXTRACTION))
+    assert fallback_job == srt_job
+

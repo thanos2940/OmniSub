@@ -287,7 +287,8 @@ def probe_into(
 
 
 def inspect(media_path: str, target_code: str = "el", source_code: str = "en", probe: bool = True,
-            engine=None, dir_index: Optional[dict] = None, force_probe: bool = False) -> Dict:
+            engine=None, dir_index: Optional[dict] = None, force_probe: bool = False,
+            dir_files: Optional[Sequence] = None) -> Dict:
     """Filesystem (+ optional container probe) facts for one media file. Blocking.
 
     Keys: ``reachable``, ``has_target`` (the scanner's same-format test), ``target_file``,
@@ -298,6 +299,8 @@ def inspect(media_path: str, target_code: str = "el", source_code: str = "en", p
     ``probe_failed`` / ``probe_error``: the container probe did not answer (try again later;
     nothing was cached). ``force_probe`` probes the container even when the scanner already sees a target sidecar
     (the autopilot does so when that sidecar is Omnisub's own and a new source is needed).
+    ``dir_files`` reuses a pre-listed sequence of regular files in ``media.parent`` without
+    re-walking the directory.
     ``scan``, ``tracks``, and ``candidates`` retain the computed scan and probe results for
     downstream callers.
     """
@@ -320,11 +323,12 @@ def inspect(media_path: str, target_code: str = "el", source_code: str = "en", p
         scanner = SubtitleScannerService(source_code, target_code, include_ass=True)
 
     media = Path(media_path)
-    try:
-        dir_files = _list_dir_files(media.parent)
-    except OSError as e:
-        logger.warning(f"Could not list {media.parent}: {e}")
-        dir_files = []
+    if dir_files is None:
+        try:
+            dir_files = _list_dir_files(media.parent)
+        except OSError as e:
+            logger.warning(f"Could not list {media.parent}: {e}")
+            dir_files = []
 
     scan = scanner.scan_media_file(media_path, dir_index, dir_files=dir_files)
     info["scan"] = scan

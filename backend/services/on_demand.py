@@ -30,7 +30,7 @@ import uuid
 from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
 
 from services.autopilot import media_inspect
 from utils import on_demand_store, paths, storage
@@ -288,7 +288,8 @@ def _scanner_for(engine, lang_code: str):
 
 
 def _inspect_media(engine, media_path: str, lang_code: str, probe: bool,
-                   dir_index: Optional[dict] = None, force_probe: bool = False) -> Dict:
+                   dir_index: Optional[dict] = None, force_probe: bool = False,
+                   dir_files: Optional[Sequence] = None) -> Dict:
     """Filesystem (+ optional container probe) facts for one media file. Blocking.
 
     ``force_probe`` also probes when a target sidecar exists — needed to know whether a
@@ -297,7 +298,57 @@ def _inspect_media(engine, media_path: str, lang_code: str, probe: bool,
     return media_inspect.inspect(
         media_path, target_code=lang_code, source_code=engine.source_lang_code,
         probe=probe, engine=engine, dir_index=dir_index, force_probe=force_probe,
+        dir_files=dir_files,
     )
+
+
+class _DirScanCache:
+    """Per-operation cache of parent-directory scans (stem index + regular files).
+
+    Scoped to a single lookup, request, or translate-missing call so subsequent
+    operations always observe newly added or removed subtitle files on disk.
+    """
+
+    def __init__(self, engine, lang_code: str):
+        self._scanner = _scanner_for(engine, lang_code)
+        self._cache: Dict[str, Tuple[Optional[dict], Optional[List[Path]]]] = {}
+        self._locks: Dict[str, asyncio.Lock] = {}
+
+    def get_sync(self, media_path: str) -> Tuple[Optional[dict], Optional[List[Path]]]:
+        if not media_path:
+            return None, None
+        parent = str(Path(media_path).parent)
+        cached = self._cache.get(parent)
+        if cached is not None:
+            return cached
+        scan = self._scanner.scan_directory(parent)
+        value: Tuple[Optional[dict], Optional[List[Path]]] = (
+            (scan.index, scan.files) if scan.accessible else (None, [])
+        )
+        self._cache[parent] = value
+        return value
+
+    async def get(
+        self, media_path: str, loop: Optional[asyncio.AbstractEventLoop] = None
+    ) -> Tuple[Optional[dict], Optional[List[Path]]]:
+        if not media_path:
+            return None, None
+        parent = str(Path(media_path).parent)
+        cached = self._cache.get(parent)
+        if cached is not None:
+            return cached
+        lock = self._locks.setdefault(parent, asyncio.Lock())
+        async with lock:
+            cached = self._cache.get(parent)
+            if cached is not None:
+                return cached
+            active_loop = loop or asyncio.get_running_loop()
+            scan = await active_loop.run_in_executor(None, self._scanner.scan_directory, parent)
+            value: Tuple[Optional[dict], Optional[List[Path]]] = (
+                (scan.index, scan.files) if scan.accessible else (None, [])
+            )
+            self._cache[parent] = value
+            return value
 
 
 def _origin(info: Dict, ep_meta: Optional[Dict]) -> Optional[str]:
@@ -822,15 +873,16 @@ async def lookup(q: MediaQuery) -> Dict:
                 continue
             seasons.setdefault(number, {"season": number, "episodes": 0, "downloaded": 0, "with_subtitle": 0})
             seasons[number]["episodes"] += 1
-        indexes: Dict[str, dict] = {}
+        dir_cache = _DirScanCache(engine, lang_code)
 
         def _count():
             for unit in units:
                 media_path = engine.resolver.resolve(unit.raw_media_path)
-                parent = str(Path(media_path).parent)
-                if parent not in indexes:
-                    indexes[parent] = _scanner_for(engine, lang_code).scan_directory_index(parent)
-                info = _inspect_media(engine, media_path, lang_code, probe=False, dir_index=indexes[parent])
+                dir_index, dir_files = dir_cache.get_sync(media_path)
+                info = _inspect_media(
+                    engine, media_path, lang_code, probe=False,
+                    dir_index=dir_index, dir_files=dir_files,
+                )
                 row = seasons.get(unit.season)
                 if row is None:
                     continue
@@ -844,6 +896,7 @@ async def lookup(q: MediaQuery) -> Dict:
     probe = len([u for u in units if u.has_file]) <= _LOOKUP_PROBE_LIMIT
     queue = TranslationQueue(paths.DB_FILE)
     sem = asyncio.Semaphore(_PROBE_CONCURRENCY)
+    dir_cache = _DirScanCache(engine, lang_code)
 
     async def describe(unit: _Unit) -> Dict:
         row = {
@@ -860,11 +913,15 @@ async def lookup(q: MediaQuery) -> Dict:
 
         media_path = engine.resolver.resolve(unit.raw_media_path)
         async with sem:
-            info = await loop.run_in_executor(None, _inspect_media, engine, media_path, lang_code, probe)
+            dir_index, dir_files = await dir_cache.get(media_path, loop)
+            info = await loop.run_in_executor(
+                None, _inspect_media, engine, media_path, lang_code, probe, dir_index, False, dir_files,
+            )
             if info["has_target"] and probe and not info["has_source"]:
                 # Whether a retranslation has anything to work from needs the container too.
                 info = await loop.run_in_executor(
-                    None, _inspect_media, engine, media_path, lang_code, probe, None, True)
+                    None, media_inspect.probe_into, info, media_path, lang_code, engine.source_lang_code, engine, True,
+                )
         if info["has_target"] or info["embedded_target"]:
             try:
                 ep_meta = storage.load_episode_metadata(project_name, unit.episode_name) if project_meta else None
@@ -950,9 +1007,10 @@ async def create_request(q: MediaQuery, requested_by: Optional[str] = None,
     }
 
     sem = asyncio.Semaphore(_PROBE_CONCURRENCY)
+    dir_cache = _DirScanCache(engine, lang_code)
     entries = await asyncio.gather(*[
         _route_unit(engine, config, project_name, unit, lang_code, lang_key, translation_options, result, sem,
-                    retranslate=q.retranslate)
+                    retranslate=q.retranslate, dir_cache=dir_cache)
         for unit in units
     ])
 
@@ -992,7 +1050,8 @@ def _reenable_project(project_name: str) -> Optional[Dict]:
 
 async def _route_unit(engine, config: Dict, project_name: str, unit: _Unit, lang_code: str,
                       lang_key: str, translation_options: Dict, result, sem: asyncio.Semaphore,
-                      priority: int = PRIORITY_MANUAL, retranslate: bool = False) -> Dict:
+                      priority: int = PRIORITY_MANUAL, retranslate: bool = False,
+                      dir_cache: Optional[_DirScanCache] = None) -> Dict:
     """Send one episode down the right entry point; return its stored disposition.
 
     Shared by on-demand requests and "Translate missing" (``translate_missing``): the
@@ -1017,8 +1076,13 @@ async def _route_unit(engine, config: Dict, project_name: str, unit: _Unit, lang
         return {**entry, "initial_state": "unavailable", "detail": "media_unreachable"}
 
     async with sem:
+        if dir_cache is not None:
+            dir_index, dir_files = await dir_cache.get(media_path, loop)
+        else:
+            dir_index, dir_files = None, None
         info = await loop.run_in_executor(
-            None, _inspect_media, engine, media_path, lang_code, True, None, retranslate)
+            None, _inspect_media, engine, media_path, lang_code, True, dir_index, retranslate, dir_files,
+        )
 
     existing = info["has_target"] or info["embedded_target"]
     if existing and not retranslate:
@@ -1061,15 +1125,25 @@ async def _route_to_pipeline(engine, config: Dict, project_name: str, unit: _Uni
         return {**entry, "initial_state": "unavailable", "detail": info["reason"] or "no_subtitles"}
 
     if config.get("embedded_extraction_enabled", False):
-        queued = await loop.run_in_executor(
-            None, engine._probe_and_enqueue_extraction,
-            project_name, unit.episode_name, media_path, unit.import_metadata,
-            priority, result, None,
-            {
-                "on_demand_request_id": translation_options.get("on_demand_request_id"),
-                "translate_after": {"options": dict(translation_options), "lang": lang_key},
-            },
-        )
+        extra_options = {
+            "on_demand_request_id": translation_options.get("on_demand_request_id"),
+            "translate_after": {"options": dict(translation_options), "lang": lang_key},
+        }
+        source_choice = info.get("source_choice")
+        pre_probed_track = source_choice.get("track") if isinstance(source_choice, dict) else None
+        if pre_probed_track is not None:
+            queued = await loop.run_in_executor(
+                None, engine._enqueue_extraction_track,
+                project_name, unit.episode_name, media_path,
+                pre_probed_track, info.get("candidates"), unit.import_metadata,
+                priority, None, extra_options,
+            )
+        else:
+            queued = await loop.run_in_executor(
+                None, engine._probe_and_enqueue_extraction,
+                project_name, unit.episode_name, media_path, unit.import_metadata,
+                priority, result, None, extra_options,
+            )
         if queued:
             return {**entry, "initial_state": "extracting", "detail": None}
         return {**entry, "initial_state": "unavailable", "detail": info["reason"] or "no_subtitles"}
@@ -1256,9 +1330,10 @@ async def translate_missing(project_name: str, priority: int = PRIORITY_BACKLOG,
             options = {**{k: v for k, v in translation_options_for(project_name).items() if v is not None},
                        "target_language_name": lang_name, "ensure_context": True}
             sem = asyncio.Semaphore(_PROBE_CONCURRENCY)
+            dir_cache = _DirScanCache(engine, lang_code)
             entries = await asyncio.gather(*[
                 _route_unit(engine, config, project_name, unit, lang_code, lang_key, options, sync_result, sem,
-                            priority)
+                            priority, dir_cache=dir_cache)
                 for unit in pending
             ])
     except OnDemandError as e:
