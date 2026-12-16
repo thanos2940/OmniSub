@@ -1,9 +1,18 @@
 """Regression tests for ASS sign fitting transforms and bidirectional collision checks."""
 
+import re
+
 import pysubs2
 import pytest
 
-from utils.ass_sign_fit import _strip_transforms, fit_sign_events
+from utils.ass_sign_fit import (
+    MIN_CONDENSE,
+    MIN_FONT_FRACTION,
+    SAFE_MARGIN,
+    _strip_transforms,
+    fit_sign_events,
+    text_width,
+)
 
 
 def _make_subs(play_res_x: int = 1920, fontsize: float = 60.0, alignment: int = 5) -> pysubs2.SSAFile:
@@ -194,3 +203,222 @@ class TestMiddleAlignedBidirectionalCollisions:
         main_body = ev_main.text[len(main_prefix):]
         assert r"\N" in main_body
         assert r"\fscx" not in main_body
+
+
+class TestCondensingFloorBelowMinCondense:
+    def test_fscx50_does_not_widen_and_falls_back_to_bounded_fs(self):
+        """A sign authored below MIN_CONDENSE (\\fscx50) must never widen to \\fscx62
+        and should fall back to \\fs bounded by MIN_FONT_FRACTION."""
+        subs = _make_subs(play_res_x=640, fontsize=60.0, alignment=5)
+        # Single long token cannot wrap at word boundaries, forcing the condense path.
+        text = "ΑΔΙΑΣΠΑΣΤΗΠΟΛΥΜΕΓΑΛΗΕΠΙΓΡΑΦΗΠΟΥΔΕΝΧΩΡΑΕΙΣΕΜΙΑΓΡΑΜΜΗ"
+        prefix = r"{\pos(320,200)\an5\fs60\fscx50}"
+        ev = pysubs2.SSAEvent(start=0, end=3000, style="Sign", text=prefix + text)
+        subs.events = [ev]
+
+        changed = fit_sign_events(subs, [(ev, prefix, text, "", 0, 3000)])
+
+        assert changed == 1
+        assert ev.text.startswith(prefix)
+        body = ev.text[len(prefix):]
+        fscx_m = re.search(r"\\fscx(\d+)", body)
+        fs_m = re.search(r"\\fs(\d+)", body)
+        assert fscx_m is not None
+        assert int(fscx_m.group(1)) <= 50
+        assert int(fscx_m.group(1)) < MIN_CONDENSE
+        assert fs_m is not None
+        assert int(fs_m.group(1)) >= int(60 * MIN_FONT_FRACTION)
+        assert int(fs_m.group(1)) < 60
+
+    def test_zero_fscx_frame_in_group_preserves_authored_text(self):
+        """A frame with \\fscx0 in an overflowing group keeps its exact authored text."""
+        subs = _make_subs(play_res_x=640, fontsize=60.0, alignment=5)
+        text = "ΑΔΙΑΣΠΑΣΤΗΠΟΛΥΜΕΓΑΛΗΕΠΙΓΡΑΦΗΠΟΥΔΕΝΧΩΡΑΕΙ"
+        p0 = r"{\pos(320,200)\an5\fs60\fscx0}"
+        p1 = r"{\pos(320,200)\an5\fs60\fscx100}"
+        ev0 = pysubs2.SSAEvent(start=0, end=100, style="Sign", text=p0 + text)
+        ev1 = pysubs2.SSAEvent(start=100, end=200, style="Sign", text=p1 + text)
+        subs.events = [ev0, ev1]
+
+        changed = fit_sign_events(
+            subs,
+            [
+                (ev0, p0, text, "", 0, 100),
+                (ev1, p1, text, "", 100, 200),
+            ],
+        )
+
+        assert changed == 1
+        assert ev0.text == p0 + text
+        assert r"\fscx" in ev1.text[len(p1):]
+
+
+class TestPanningAndZoomingGroups:
+    def test_panning_group_with_offscreen_edge_frames_still_fits(self):
+        """An off-screen frame (room <= 0) must not abort fitting for on-screen frames."""
+        subs = _make_subs(play_res_x=1920, fontsize=60.0, alignment=5)
+        text = "Πολύ Μεγάλη Μεταφρασμένη Επιγραφή Που Ξεπερνάει Το Πλάτος Της Οθόνης Κατά Πολύ"
+        # x=20 and x=1900 are outside SAFE_MARGIN (76.8px on each side), so room <= 0.
+        # x=960 is centered on-screen and overflows horizontally.
+        xs = [20, 960, 1900]
+        raw_items = []
+        events = []
+        for idx, x in enumerate(xs):
+            prefix = rf"{{\pos({x},540)\an5\fs60}}"
+            ev = pysubs2.SSAEvent(start=idx * 100, end=(idx + 1) * 100, style="Sign", text=prefix + text)
+            events.append(ev)
+            raw_items.append((ev, prefix, text, "", ev.start, ev.end))
+        subs.events = events
+
+        changed = fit_sign_events(subs, raw_items)
+
+        assert changed == 3
+        bodies = [ev.text[ev.text.find("}") + 1:] for ev in events]
+        assert len(set(bodies)) == 1
+        assert (r"\N" in bodies[0]) or (r"\fscx" in bodies[0])
+
+    def test_panning_group_all_offscreen_remains_untouched(self):
+        """If every frame in a panning group lies off-screen (room <= 0), preserve authored text."""
+        subs = _make_subs(play_res_x=1920, fontsize=60.0, alignment=5)
+        text = "Πολύ Μεγάλη Μεταφρασμένη Επιγραφή Που Ξεπερνάει Το Πλάτος Της Οθόνης Κατά Πολύ"
+        xs = [-50, 20, 1900, 2000]
+        raw_items = []
+        originals = []
+        events = []
+        for idx, x in enumerate(xs):
+            prefix = rf"{{\pos({x},540)\an5\fs60}}"
+            ev = pysubs2.SSAEvent(start=idx * 100, end=(idx + 1) * 100, style="Sign", text=prefix + text)
+            events.append(ev)
+            originals.append(ev.text)
+            raw_items.append((ev, prefix, text, "", ev.start, ev.end))
+        subs.events = events
+
+        changed = fit_sign_events(subs, raw_items)
+
+        assert changed == 0
+        assert [ev.text for ev in events] == originals
+
+    def test_zooming_group_wraps_for_largest_scale(self):
+        """A zooming group (\\fscx50 -> \\fscx150) must compute wrap limit from the worst-case
+        (\\fscx150) frame rather than only the first (\\fscx50) frame."""
+        subs = _make_subs(play_res_x=1920, fontsize=60.0, alignment=5)
+        # Room at x=960 is 1920 * (1 - 2 * SAFE_MARGIN) = 1766.4px.
+        # Choose text that fits comfortably at fscx=50 and fscx=100, but overflows at fscx=150.
+        text = "Κεντρική Επιγραφή Σταθμού Τρένων Βόρειας Πόλης"
+        room = 1920.0 * (1.0 - 2.0 * SAFE_MARGIN)
+        w100 = text_width(text, 60.0, False)
+        while w100 * 1.5 <= room:
+            text += " Επιπλέον"
+            w100 = text_width(text, 60.0, False)
+        assert w100 * 0.5 < room < w100 * 1.5
+
+        p1 = r"{\pos(960,540)\an5\fs60\fscx50}"
+        p2 = r"{\pos(960,540)\an5\fs60\fscx150}"
+        ev1 = pysubs2.SSAEvent(start=0, end=100, style="Sign", text=p1 + text)
+        ev2 = pysubs2.SSAEvent(start=100, end=200, style="Sign", text=p2 + text)
+        subs.events = [ev1, ev2]
+
+        changed = fit_sign_events(
+            subs,
+            [
+                (ev1, p1, text, "", 0, 100),
+                (ev2, p2, text, "", 100, 200),
+            ],
+        )
+
+        assert changed == 2
+        body1 = ev1.text[len(p1):]
+        body2 = ev2.text[len(p2):]
+        assert body1 == body2
+        assert r"\N" in body1
+        assert r"\fscx" not in body1
+        # Every wrapped line must fit inside room even at the fscx=150 frame.
+        for line in body1.split(r"\N"):
+            assert text_width(line, 60.0, False) * 1.5 <= room
+
+
+class TestMoveAndOverrideTagParsing:
+    @pytest.mark.parametrize(
+        "move_tag",
+        [
+            r"\move(960,540,1750,540)",
+            r"\move(960,540,1750,540,0,2000)",
+        ],
+    )
+    def test_move_destination_overflow_fits_and_preserves_prefix(self, move_tag):
+        """\\move must evaluate horizontal room at both start and destination positions."""
+        subs = _make_subs(play_res_x=1920, fontsize=60.0, alignment=5)
+        # At x1=960 room is 1766.4px (fits easily); at x2=1750 room is 2*(1843.2-1750)=186.4px (overflows).
+        text = "Επιγραφή Που Μετακινείται"
+        prefix = rf"{{{move_tag}\an5\fs60}}"
+        ev = pysubs2.SSAEvent(start=0, end=2000, style="Sign", text=prefix + text)
+        subs.events = [ev]
+
+        changed = fit_sign_events(subs, [(ev, prefix, text, "", 0, 2000)])
+
+        assert changed == 1
+        assert ev.text.startswith(prefix)
+        body = ev.text[len(prefix):]
+        assert (r"\N" in body) or (r"\fscx" in body)
+
+    def test_multiple_an_tags_use_last_alignment(self):
+        """With multiple \\an tags (e.g. {\\an7\\an9}), the last tag governs alignment."""
+        subs = _make_subs(play_res_x=1920, fontsize=60.0, alignment=5)
+        text = "Πινακίδα Δεξιάς Στοίχισης"
+        # At x=1750:
+        #   \an7 (left)  -> room = 1843.2 - 1750 = 93.2px (overflows!)
+        #   \an9 (right) -> room = 1750 - 76.8 = 1673.2px (fits easily!)
+        prefix_fits = r"{\pos(1750,100)\an7\an9\fs60}"
+        ev_fits = pysubs2.SSAEvent(start=0, end=2000, style="Sign", text=prefix_fits + text)
+        subs.events = [ev_fits]
+
+        changed_fits = fit_sign_events(subs, [(ev_fits, prefix_fits, text, "", 0, 2000)])
+        assert changed_fits == 0
+        assert ev_fits.text == prefix_fits + text
+
+        # Reversed order {\an9\an7} at x=1750 -> last tag is \an7 (room 93.2px -> must fit).
+        prefix_overflow = r"{\pos(1750,100)\an9\an7\fs60}"
+        ev_overflow = pysubs2.SSAEvent(start=0, end=2000, style="Sign", text=prefix_overflow + text)
+        subs.events = [ev_overflow]
+
+        changed_overflow = fit_sign_events(subs, [(ev_overflow, prefix_overflow, text, "", 0, 2000)])
+        assert changed_overflow == 1
+        assert ev_overflow.text.startswith(prefix_overflow)
+
+    @pytest.mark.parametrize(
+        "bold_tag,expected_bold",
+        [
+            (r"\b0", False),
+            (r"\b1", True),
+            (r"\b400", False),
+            (r"\b600", True),
+            (r"\b700", True),
+            (r"\b700\b400", False),
+            (r"\b400\b700", True),
+        ],
+    )
+    def test_numeric_bold_weights_evaluated_correctly(self, monkeypatch, bold_tag, expected_bold):
+        """\\b1 and numeric weights >= 600 (e.g. \\b700) evaluate as bold; \\b0 and \\b400 as regular."""
+        import utils.ass_sign_fit as mod
+
+        seen_bold = []
+
+        def fake_text_width(text: str, fs: float, bold: bool = False) -> float:
+            seen_bold.append(bold)
+            # Make bold measurably wider than regular so overflow depends on bold flag.
+            return len(text) * fs * (0.75 if bold else 0.50)
+
+        monkeypatch.setattr(mod, "text_width", fake_text_width)
+
+        subs = _make_subs(play_res_x=1920, fontsize=60.0, alignment=7)
+        text = "ΑΒΓΔΕΖΗΘΙΚΛΜΝΞΟΠΡΣΤΥ"  # 20 chars -> reg=600px, bold=900px
+        # Room for left-aligned x=1100 is 1920*0.96 - 1100 = 743.2px (between 600 and 900).
+        prefix = rf"{{\pos(1100,100)\an7\fs60{bold_tag}}}"
+        ev = pysubs2.SSAEvent(start=0, end=2000, style="Sign", text=prefix + text)
+        subs.events = [ev]
+
+        changed = fit_sign_events(subs, [(ev, prefix, text, "", 0, 2000)])
+
+        assert seen_bold and all(b is expected_bold for b in seen_bold)
+        assert changed == (1 if expected_bold else 0)
+
