@@ -73,6 +73,26 @@ def _init():
             c.execute("CREATE INDEX IF NOT EXISTS idx_ei_review ON episodes_index(disabled, needs_review, project, episode)")
             c.execute("CREATE INDEX IF NOT EXISTS idx_ei_translated ON episodes_index(disabled, translated, project, episode)")
             c.execute("CREATE INDEX IF NOT EXISTS idx_ei_project_untranslated ON episodes_index(project, disabled, original_exists, has_target, episode)")
+            c.execute(
+                """
+                CREATE TABLE IF NOT EXISTS projects_index (
+                    projects_root TEXT NOT NULL,
+                    name TEXT NOT NULL,
+                    show_name TEXT,
+                    type TEXT,
+                    arr_source,
+                    arr_media_type TEXT,
+                    target_language TEXT,
+                    parent_project TEXT,
+                    arr_last_sync TEXT,
+                    translation_priority TEXT,
+                    arr_disabled INTEGER DEFAULT 0,
+                    arr_total_episodes INTEGER,
+                    arr_translated_episodes INTEGER,
+                    PRIMARY KEY (projects_root, name)
+                )
+                """
+            )
             c.commit()
     except Exception as e:
         logger.warning(f"metadata_index init failed: {e}")
@@ -167,13 +187,158 @@ def remove(project: str, episode: str) -> None:
         pass
 
 
-def remove_project(project: str) -> None:
+def remove_project(project: str, projects_root: Optional[str] = None) -> None:
     try:
         with _conn() as c:
             c.execute("DELETE FROM episodes_index WHERE project=?", (project,))
+            if projects_root is not None:
+                c.execute(
+                    "DELETE FROM projects_index WHERE projects_root=? AND name=?",
+                    (projects_root, project),
+                )
+            else:
+                c.execute("DELETE FROM projects_index WHERE name=?", (project,))
             c.commit()
     except Exception:
         pass
+
+
+def _project_summary_row(projects_root: str, name: str, meta: Dict) -> Tuple:
+    """Build a projects_index parameter tuple from project metadata."""
+    from utils.storage_modules.project_store import resolve_project_priority
+    prio = resolve_project_priority(meta)
+    arr_disabled = 1 if prio == "ignored" else 0
+    arr_source = meta.get("arr_source")
+    if isinstance(arr_source, bool):
+        arr_source = 1 if arr_source else 0
+    total_eps = meta.get("arr_total_episodes")
+    translated_eps = meta.get("arr_translated_episodes")
+    return (
+        projects_root,
+        name,
+        meta.get("show_name"),
+        meta.get("type"),
+        arr_source,
+        meta.get("arr_media_type"),
+        meta.get("target_language"),
+        meta.get("parent_project"),
+        meta.get("arr_last_sync"),
+        prio,
+        arr_disabled,
+        int(total_eps) if total_eps is not None else None,
+        int(translated_eps) if translated_eps is not None else None,
+    )
+
+
+def upsert_project(projects_root: str, name: str, meta: Dict) -> None:
+    """Best-effort upsert of a single project summary row into projects_index."""
+    try:
+        row = _project_summary_row(projects_root, name, meta or {})
+        with _conn() as c:
+            c.execute(
+                """
+                INSERT INTO projects_index (
+                    projects_root, name, show_name, type, arr_source, arr_media_type,
+                    target_language, parent_project, arr_last_sync, translation_priority,
+                    arr_disabled, arr_total_episodes, arr_translated_episodes
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(projects_root, name) DO UPDATE SET
+                    show_name=excluded.show_name,
+                    type=excluded.type,
+                    arr_source=excluded.arr_source,
+                    arr_media_type=excluded.arr_media_type,
+                    target_language=excluded.target_language,
+                    parent_project=excluded.parent_project,
+                    arr_last_sync=excluded.arr_last_sync,
+                    translation_priority=excluded.translation_priority,
+                    arr_disabled=excluded.arr_disabled,
+                    arr_total_episodes=excluded.arr_total_episodes,
+                    arr_translated_episodes=excluded.arr_translated_episodes
+                """,
+                row,
+            )
+            c.commit()
+    except Exception as e:
+        logger.debug(f"metadata_index upsert_project failed for {name}: {e}")
+
+
+def remove_project_summary(projects_root: str, name: str) -> None:
+    """Best-effort removal of a single project summary row from projects_index."""
+    try:
+        with _conn() as c:
+            c.execute(
+                "DELETE FROM projects_index WHERE projects_root=? AND name=?",
+                (projects_root, name),
+            )
+            c.commit()
+    except Exception as e:
+        logger.debug(f"metadata_index remove_project_summary failed for {name}: {e}")
+
+
+def replace_projects_for_root(projects_root: str, rows: List[Tuple]) -> None:
+    """Atomically replace all projects_index rows for a given projects_root (best-effort)."""
+    try:
+        with _conn() as c:
+            c.execute("DELETE FROM projects_index WHERE projects_root=?", (projects_root,))
+            if rows:
+                c.executemany(
+                    """
+                    INSERT OR REPLACE INTO projects_index (
+                        projects_root, name, show_name, type, arr_source, arr_media_type,
+                        target_language, parent_project, arr_last_sync, translation_priority,
+                        arr_disabled, arr_total_episodes, arr_translated_episodes
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    rows,
+                )
+            c.commit()
+    except Exception as e:
+        logger.debug(f"metadata_index replace_projects_for_root failed: {e}")
+
+
+def list_projects_index(projects_root: str) -> Optional[List[Dict]]:
+    """Return all project summary rows for projects_root in one query.
+
+    Returns None on SQLite error so callers can fall back to the filesystem scan.
+    """
+    try:
+        with _conn() as c:
+            rows = c.execute(
+                """
+                SELECT name, show_name, type, arr_source, arr_media_type,
+                       target_language, parent_project, arr_last_sync,
+                       translation_priority, arr_disabled,
+                       arr_total_episodes, arr_translated_episodes
+                FROM projects_index
+                WHERE projects_root = ?
+                """,
+                (projects_root,),
+            ).fetchall()
+        out: List[Dict] = []
+        for r in rows:
+            arr_source = r["arr_source"]
+            if isinstance(arr_source, int):
+                arr_source = bool(arr_source)
+            out.append({
+                "name": r["name"],
+                "show_name": r["show_name"],
+                "type": r["type"],
+                "arr_source": arr_source,
+                "arr_media_type": r["arr_media_type"],
+                "target_language": r["target_language"],
+                "parent_project": r["parent_project"],
+                "arr_last_sync": r["arr_last_sync"],
+                "translation_priority": r["translation_priority"],
+                "arr_disabled": bool(r["arr_disabled"]),
+                "arr_total_episodes": r["arr_total_episodes"],
+                "arr_translated_episodes": r["arr_translated_episodes"],
+            })
+        return out
+    except Exception as e:
+        logger.warning(f"metadata_index list_projects_index failed: {e}")
+        return None
 
 
 def set_project_disabled(project: str, disabled: bool) -> int:
@@ -220,8 +385,26 @@ class MetadataIndex:
     def remove(self, project: str, episode: str) -> None:
         remove(project, episode)
 
-    def remove_project(self, project: str) -> None:
-        remove_project(project)
+    def remove_project(self, project: str, projects_root: Optional[str] = None) -> None:
+        remove_project(project, projects_root=projects_root)
+
+    def upsert_project(self, projects_root: str, name: str, meta: Dict) -> None:
+        upsert_project(projects_root, name, meta)
+
+    def remove_project_summary(self, projects_root: str, name: str) -> None:
+        remove_project_summary(projects_root, name)
+
+    def replace_projects_for_root(self, projects_root: str, rows: List[Tuple]) -> None:
+        replace_projects_for_root(projects_root, rows)
+
+    def list_projects_index(self, projects_root: str) -> Optional[List[Dict]]:
+        return list_projects_index(projects_root)
+
+    def count_project_episodes(self, project: str) -> Optional[Tuple[int, int]]:
+        return count_project_episodes(project)
+
+    def count_episodes_by_projects(self, projects: List[str]) -> Dict[str, Tuple[int, int]]:
+        return count_episodes_by_projects(projects)
 
     def backfill(self) -> int:
         return backfill()
@@ -282,6 +465,62 @@ def count_translated(project: str) -> Optional[int]:
         return None
 
 
+def count_project_episodes(project: str) -> Optional[Tuple[int, int]]:
+    """Return (non_sibling_total, translated_count) for a project in ONE query.
+
+    Returns None if episodes_index has no rows for the project or on SQLite error,
+    so callers can fall back to the filesystem.
+    """
+    try:
+        with _conn() as c:
+            row = c.execute(
+                """
+                SELECT
+                    COUNT(*) AS all_rows,
+                    SUM(CASE WHEN arr_secondary_of IS NULL THEN 1 ELSE 0 END) AS non_siblings,
+                    SUM(CASE WHEN arr_secondary_of IS NULL AND (has_target = 1 OR translated = 1) THEN 1 ELSE 0 END) AS translated
+                FROM episodes_index
+                WHERE project = ?
+                """,
+                (project,),
+            ).fetchone()
+            if not row or not row["all_rows"]:
+                return None
+            return int(row["non_siblings"] or 0), int(row["translated"] or 0)
+    except Exception as e:
+        logger.warning(f"metadata_index count_project_episodes failed: {e}")
+        return None
+
+
+def count_episodes_by_projects(projects: List[str]) -> Dict[str, Tuple[int, int]]:
+    """Batch-fetch (non_sibling_total, translated_count) for multiple projects from episodes_index."""
+    if not projects:
+        return {}
+    result: Dict[str, Tuple[int, int]] = {}
+    try:
+        with _conn() as c:
+            for i in range(0, len(projects), 500):
+                chunk = projects[i:i + 500]
+                placeholders = ",".join("?" for _ in chunk)
+                rows = c.execute(
+                    f"""
+                    SELECT
+                        project,
+                        SUM(CASE WHEN arr_secondary_of IS NULL THEN 1 ELSE 0 END) AS non_siblings,
+                        SUM(CASE WHEN arr_secondary_of IS NULL AND (has_target = 1 OR translated = 1) THEN 1 ELSE 0 END) AS translated
+                    FROM episodes_index
+                    WHERE project IN ({placeholders})
+                    GROUP BY project
+                    """,
+                    chunk,
+                ).fetchall()
+                for r in rows:
+                    result[r["project"]] = (int(r["non_siblings"] or 0), int(r["translated"] or 0))
+    except Exception as e:
+        logger.warning(f"metadata_index count_episodes_by_projects failed: {e}")
+    return result
+
+
 def list_translated(project: Optional[str] = None) -> List[Tuple[str, str]]:
     """Episodes marked translated and not disabled — used to scope the review-queue scan
     so it only opens data.json for episodes that could possibly have flags."""
@@ -303,12 +542,18 @@ def backfill() -> int:
     run it off the event loop via ``asyncio.to_thread``. Collects rows in memory first
     to avoid holding any SQLite write lock during filesystem I/O, then commits in fast batches."""
     from utils import storage
+    from utils.storage_modules.atomic_io import _get_resolved_projects_dir
     from utils.storage_modules.episode_store import _has_original_file
     count = 0
     batch = []
+    project_rows = []
     try:
+        projects_root = str(_get_resolved_projects_dir())
         for p in storage.list_projects():
-            pmeta = storage.load_project_metadata(p) or {}
+            pmeta = storage.load_project_metadata(p)
+            if pmeta:
+                project_rows.append(_project_summary_row(projects_root, p, pmeta))
+            pmeta = pmeta or {}
             disabled = bool(pmeta.get("arr_disabled"))
             for ep in storage.list_episodes(p):
                 meta = storage.load_episode_metadata(p, ep) or {}
@@ -357,6 +602,8 @@ def backfill() -> int:
                 )
                 c.commit()
             count += len(batch)
+
+        replace_projects_for_root(projects_root, project_rows)
     except Exception as e:
         logger.warning(f"metadata_index backfill failed: {e}")
     return count

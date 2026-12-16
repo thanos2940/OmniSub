@@ -52,9 +52,20 @@ async def get_dashboard():
 
 
 def _build_dashboard():
-    library = storage.get_arr_library()
-    series = library.get("series", [])
-    movies = library.get("movies", [])
+    library = storage.get_library()
+    series = []
+    movies = []
+    disabled_count = 0
+    for group in ("series", "movies", "universes", "other", "ignored"):
+        for e in library.get(group, ()):
+            if not e.get("arr_source"):
+                continue
+            if e.get("arr_disabled"):
+                disabled_count += 1
+            elif e.get("arr_media_type") == "movie" or e.get("type") == "movie":
+                movies.append(e)
+            else:
+                series.append(e)
     entries = series + movies
 
     total_eps = sum(e.get("episode_count", 0) for e in entries)
@@ -83,7 +94,7 @@ def _build_dashboard():
         "library": {
             "shows": len(series),
             "movies": len(movies),
-            "disabled": library.get("totals", {}).get("disabled", 0),
+            "disabled": disabled_count,
             "total_episodes": total_eps,
             "translated_episodes": translated_eps,
             "missing_episodes": missing,
