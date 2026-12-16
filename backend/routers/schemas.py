@@ -264,6 +264,8 @@ class SettingsRequest(BaseModel):
     autopilot_backlog_mode: Optional[str] = "off"         # "off" | "newest" | "oldest"
     autopilot_backlog_daily_limit: Optional[int] = 20
     autopilot_count_embedded_greek: Optional[bool] = True
+    autopilot_extract_embedded_target: Optional[bool] = True
+    autopilot_archive_resync_enabled: Optional[bool] = True
     autopilot_skip_original_greek: Optional[bool] = True
     autopilot_skip_tags: Optional[str] = "omnisub-skip"
     autopilot_monitored_only: Optional[bool] = True
