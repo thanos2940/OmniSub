@@ -32,6 +32,7 @@ from services.translation.helpers import (
 from services.translation.line_recovery import (
     _retranslate_minority_lines,
     _translate_missing_line_with_context,
+    _translate_missing_lines_with_context,
     translate_project_missing_lines,
 )
 
@@ -74,6 +75,7 @@ __all__ = [
     "_pipeline_resume_events",
     "_retranslate_minority_lines",
     "_translate_missing_line_with_context",
+    "_translate_missing_lines_with_context",
     "translate_project_missing_lines",
     "infer_speaker",
     "_translate_episode_atomic",

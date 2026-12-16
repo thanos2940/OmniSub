@@ -1,0 +1,466 @@
+"""Tests for batched missing-line recovery with structured JSON and merged context windows."""
+
+import json
+import re
+from unittest.mock import MagicMock
+
+import pytest
+
+from services import agy_llm
+from services.translation import atomic_runner, line_recovery
+from services.translation.line_recovery import (
+    MISSING_LINE_BATCH_SIZE,
+    _build_merged_context_windows,
+    _translate_missing_lines_with_context,
+    translate_project_missing_lines,
+)
+from utils import storage
+from utils.jobs_manager import create_job, jobs
+from utils.rate_limiter import DailyLimitExhausted
+from utils.structured_output import SceneTranslationResponse
+
+
+def _make_episode(total_lines: int, missing_indices: set, lang_code: str = "el"):
+    cues = []
+    for i in range(total_lines):
+        cue = {
+            "index": i + 1,
+            "start": f"00:00:{i // 60:02d},{i % 60:02d}0",
+            "end": f"00:00:{i // 60:02d},{i % 60:02d}9",
+            "original": f"English line {i + 1}",
+            "translations": {},
+        }
+        if i not in missing_indices:
+            text = f"Existing {lang_code} {i + 1}"
+            cue["translations"][lang_code] = text
+            if lang_code == "el":
+                cue["translated"] = text
+        cues.append(cue)
+    return cues
+
+
+def test_build_merged_context_windows_deduplicates_overlapping_neighbors():
+    parsed_srt = [{"original": f"Line {i}"} for i in range(30)]
+    # Missing at 2, 4, 6 (overlapping +/-2 windows -> [0, 8]) and 20 (separate -> [18, 22])
+    windows = _build_merged_context_windows(parsed_srt, [6, 2, 4, 20, 4], radius=2)
+    assert windows == [(0, 8), (18, 22)]
+
+    # Verify zero overlap across all windows
+    seen = []
+    for start, end in windows:
+        seen.extend(range(start, end + 1))
+    assert len(seen) == len(set(seen))
+
+
+@pytest.mark.asyncio
+async def test_50_missing_lines_trigger_two_repair_calls_without_duplicate_neighbors(tmp_path, monkeypatch):
+    """50 missing lines in one episode trigger 2 generate() calls with role='repair'
+    and no duplicated neighbor context lines within a batch."""
+    projects_dir = tmp_path / "projects"
+    projects_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(storage, "PROJECTS_DIR", projects_dir)
+    monkeypatch.setattr(line_recovery, "auto_export_translated_subtitle", lambda *a, **k: None)
+
+    project_name = "Batch50Proj"
+    storage.create_project(project_name, {"show_name": project_name, "target_language": "Greek"})
+    # 70 total lines; 50 missing lines (indices 5..54) so neighbors overlap heavily
+    missing_indices = set(range(5, 55))
+    cues = _make_episode(70, missing_indices, lang_code="el")
+    storage.save_episode(project_name, "S01E01", cues, {"translated": True})
+
+    generate_calls = []
+
+    async def fake_generate(model_name, prompt, **kwargs):
+        generate_calls.append({"model_name": model_name, "prompt": prompt, "kwargs": kwargs})
+        # Extract every [N] cue marker in prompt and verify uniqueness (no duplicated neighbors)
+        cue_nums = [int(m) for m in re.findall(r"^\[(\d+)\]\s+EN:", prompt, re.MULTILINE)]
+        assert len(cue_nums) == len(set(cue_nums)), f"Duplicated context lines in prompt: {cue_nums}"
+
+        missing_nums = [
+            int(m) for m in re.findall(r"^\[(\d+)\]\s+EN:.*\|\s+Greek:\s+\[MISSING\]$", prompt, re.MULTILINE)
+        ]
+        assert len(missing_nums) == MISSING_LINE_BATCH_SIZE
+        # Verify +/-2 neighbors of first and last missing cues in batch are present
+        assert (missing_nums[0] - 2) in cue_nums
+        assert (missing_nums[0] - 1) in cue_nums
+        assert (missing_nums[-1] + 1) in cue_nums
+        assert (missing_nums[-1] + 2) in cue_nums
+
+        return json.dumps({
+            "lines": [{"i": n, "t": f"Μετάφραση {n}"} for n in missing_nums]
+        })
+
+    monkeypatch.setattr("adk_agents.llm_factory.generate", fake_generate)
+
+    job_id = create_job("translate_missing", project_name=project_name)
+    await translate_project_missing_lines(job_id, project_name)
+
+    assert jobs[job_id].status == "completed"
+    assert len(generate_calls) == 2
+    for call in generate_calls:
+        assert call["kwargs"]["role"] == "repair"
+        assert call["kwargs"]["response_schema"] is SceneTranslationResponse
+
+    saved = storage.load_episode(project_name, "S01E01")["data"]
+    for idx in missing_indices:
+        assert saved[idx]["translations"]["el"] == f"Μετάφραση {idx + 1}"
+        assert saved[idx]["translated"] == f"Μετάφραση {idx + 1}"
+        assert saved[idx]["needs_review"] is True
+        assert "context-aware fallback" in saved[idx]["review_issues"]
+
+
+@pytest.mark.asyncio
+async def test_metadata_loaded_once_and_translated_map_built_once_for_greek_job(tmp_path, monkeypatch):
+    """storage.load_project_metadata is called once during a multi-line Greek recovery job,
+    translated_map is built once per episode/language and updated in place across batches,
+    and Japanese-origin Greek tonos normalization is applied."""
+    projects_dir = tmp_path / "projects"
+    projects_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(storage, "PROJECTS_DIR", projects_dir)
+    monkeypatch.setattr(line_recovery, "auto_export_translated_subtitle", lambda *a, **k: None)
+
+    project_name = "AnimeGreekProj"
+    storage.create_project(
+        project_name,
+        {"show_name": project_name, "target_language": "Greek", "is_anime": True},
+    )
+    # 30 contiguous missing lines (indices 2..31) -> 2 batches (25 + 5).
+    # Line 27 (index 26, cue 27) is the last line of batch 1; batch 2 starts at cue 28
+    # and should see cue 27's recovered translation in its +/-2 context window!
+    missing_indices = set(range(2, 32))
+    cues = _make_episode(35, missing_indices, lang_code="el")
+    storage.save_episode(project_name, "S01E01", cues, {"translated": True})
+
+    real_load_meta = storage.load_project_metadata
+    meta_calls = 0
+
+    def counting_load_meta(proj):
+        nonlocal meta_calls
+        meta_calls += 1
+        return real_load_meta(proj)
+
+    monkeypatch.setattr(storage, "load_project_metadata", counting_load_meta)
+
+    real_build_map = line_recovery._build_translated_map
+    map_build_calls = 0
+
+    def counting_build_map(*args, **kwargs):
+        nonlocal map_build_calls
+        map_build_calls += 1
+        return real_build_map(*args, **kwargs)
+
+    monkeypatch.setattr(line_recovery, "_build_translated_map", counting_build_map)
+
+    tonos_calls = []
+
+    def spy_tonos(text):
+        tonos_calls.append(text)
+        return text.replace("Σακουρα", "Σάκουρα")
+
+    monkeypatch.setattr("utils.text_normalize.fix_japanese_name_greek_tonos", spy_tonos)
+
+    prompts_seen = []
+
+    async def fake_generate(model_name, prompt, **kwargs):
+        prompts_seen.append(prompt)
+        missing_nums = [
+            int(m) for m in re.findall(r"^\[(\d+)\]\s+EN:.*\|\s+Greek:\s+\[MISSING\]$", prompt, re.MULTILINE)
+        ]
+        return json.dumps({
+            "lines": [{"i": n, "t": f"Σακουρα γραμμή {n}"} for n in missing_nums]
+        })
+
+    monkeypatch.setattr("adk_agents.llm_factory.generate", fake_generate)
+
+    job_id = create_job("translate_missing", project_name=project_name)
+    await translate_project_missing_lines(job_id, project_name)
+
+    assert jobs[job_id].status == "completed"
+    assert meta_calls == 1
+    assert map_build_calls == 1
+    assert len(prompts_seen) == 2
+    assert len(tonos_calls) == 30
+
+    # Batch 2 must see Batch 1's recovered translation for cue 27 in its earlier context!
+    assert "[27] EN: English line 27 | Greek: Σάκουρα γραμμή 27" in prompts_seen[1]
+
+    saved = storage.load_episode(project_name, "S01E01")["data"]
+    assert saved[2]["translations"]["el"] == "Σάκουρα γραμμή 3"
+    assert saved[31]["translations"]["el"] == "Σάκουρα γραμμή 32"
+
+
+@pytest.mark.asyncio
+async def test_partial_structured_json_response_applies_returned_and_leaves_omitted_unmodified(monkeypatch):
+    """Partial structured JSON responses apply all returned indices and leave omitted indices unmapped."""
+    parsed_srt = _make_episode(10, {2, 5, 8}, lang_code="el")
+    translated_map = {i: parsed_srt[i]["translations"]["el"] for i in range(10) if i not in {2, 5, 8}}
+
+    async def partial_generate(model_name, prompt, **kwargs):
+        assert kwargs["role"] == "repair"
+        assert kwargs["response_schema"] is SceneTranslationResponse
+        # Omit index 5 (1-based cue 6)
+        return json.dumps({
+            "lines": [
+                {"i": 3, "t": "Κείμενο 3"},
+                {"i": 9, "t": "Κείμενο 9"},
+            ]
+        })
+
+    monkeypatch.setattr("adk_agents.llm_factory.generate", partial_generate)
+
+    recovered = await _translate_missing_lines_with_context(
+        project_name="PartialProj",
+        episode_name="S01E01",
+        line_indices=[2, 5, 8],
+        parsed_srt=parsed_srt,
+        translated_map=translated_map,
+        target_lang_name="Greek",
+        target_lang_code="el",
+        model_name="gemini-2.5-flash",
+        rate_limiter=MagicMock(),
+        is_japanese=False,
+    )
+
+    assert recovered == {2: "Κείμενο 3", 8: "Κείμενο 9"}
+    assert 5 not in recovered
+    # Original parsed_srt entries untouched by helper itself
+    assert parsed_srt[5]["translations"] == {}
+
+
+@pytest.mark.asyncio
+async def test_structured_output_disabled_falls_back_to_numbered_text_parsing(monkeypatch):
+    """When structured output is disabled for the model, response_schema is None and
+    parse_translations_from_text parses numbered output."""
+    parsed_srt = _make_episode(8, {1, 4}, lang_code="es")
+    translated_map = {i: parsed_srt[i]["translations"]["es"] for i in range(8) if i not in {1, 4}}
+
+    monkeypatch.setattr("utils.structured_output.use_structured_output", lambda _m: False)
+
+    captured_kwargs = {}
+
+    async def text_generate(model_name, prompt, **kwargs):
+        captured_kwargs.update(kwargs)
+        return "2| Hola línea 2\n5| Hola línea 5"
+
+    monkeypatch.setattr("adk_agents.llm_factory.generate", text_generate)
+
+    recovered = await _translate_missing_lines_with_context(
+        project_name="TextFallbackProj",
+        episode_name="S01E01",
+        line_indices=[1, 4],
+        parsed_srt=parsed_srt,
+        translated_map=translated_map,
+        target_lang_name="Spanish",
+        target_lang_code="es",
+        model_name="gemini-2.5-flash",
+        rate_limiter=MagicMock(),
+        is_japanese=False,
+    )
+
+    assert captured_kwargs["role"] == "repair"
+    assert captured_kwargs["response_schema"] is None
+    assert recovered == {1: "Hola línea 2", 4: "Hola línea 5"}
+
+
+@pytest.mark.asyncio
+async def test_daily_limit_exhausted_propagates_without_swallowing(monkeypatch):
+    """DailyLimitExhausted must propagate from _translate_missing_lines_with_context."""
+    parsed_srt = _make_episode(6, {2, 3}, lang_code="el")
+
+    async def quota_generate(*args, **kwargs):
+        raise DailyLimitExhausted("gemini-2.5-flash", "quota exceeded")
+
+    monkeypatch.setattr("adk_agents.llm_factory.generate", quota_generate)
+
+    with pytest.raises(DailyLimitExhausted):
+        await _translate_missing_lines_with_context(
+            project_name="QuotaProj",
+            episode_name="S01E01",
+            line_indices=[2, 3],
+            parsed_srt=parsed_srt,
+            translated_map={},
+            target_lang_name="Greek",
+            target_lang_code="el",
+            model_name="gemini-2.5-flash",
+            rate_limiter=MagicMock(),
+            is_japanese=False,
+        )
+
+
+@pytest.mark.asyncio
+async def test_translate_project_missing_lines_checks_cancellation_before_each_batch(tmp_path, monkeypatch):
+    """Cancelling the job during batch 1 prevents batch 2 from running."""
+    projects_dir = tmp_path / "projects"
+    projects_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(storage, "PROJECTS_DIR", projects_dir)
+    monkeypatch.setattr(line_recovery, "auto_export_translated_subtitle", lambda *a, **k: None)
+
+    project_name = "CancelProj"
+    storage.create_project(project_name, {"show_name": project_name, "target_language": "Greek"})
+    cues = _make_episode(60, set(range(5, 55)), lang_code="el")
+    storage.save_episode(project_name, "S01E01", cues, {"translated": True})
+
+    job_id = create_job("translate_missing", project_name=project_name)
+    calls = 0
+
+    async def cancelling_generate(model_name, prompt, **kwargs):
+        nonlocal calls
+        calls += 1
+        # User cancels while batch 1 is executing
+        jobs[job_id].cancelled = True
+        missing_nums = [
+            int(m) for m in re.findall(r"^\[(\d+)\]\s+EN:.*\|\s+Greek:\s+\[MISSING\]$", prompt, re.MULTILINE)
+        ]
+        return json.dumps({"lines": [{"i": n, "t": f"Γραμμή {n}"} for n in missing_nums]})
+
+    monkeypatch.setattr("adk_agents.llm_factory.generate", cancelling_generate)
+
+    await translate_project_missing_lines(job_id, project_name)
+
+    assert calls == 1
+    assert jobs[job_id].status == "cancelled"
+
+
+@pytest.mark.asyncio
+async def test_atomic_runner_issues_at_most_one_batched_fallback_for_25_still_missing_lines(tmp_path, monkeypatch):
+    """atomic_runner issues 1 batched context fallback call for up to 25 still_missing lines
+    and forwards only unrecovered lines to the agent CLI fallback."""
+    import asyncio
+    import utils.metadata_index as metadata_index
+    from utils.rate_limiter import no_op_rate_limiter
+
+    projects_dir = tmp_path / "projects"
+    projects_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(storage, "PROJECTS_DIR", projects_dir)
+    monkeypatch.setattr(metadata_index, "upsert", lambda *a, **k: None)
+    monkeypatch.setattr(metadata_index, "count_translated", lambda *a, **k: None)
+    monkeypatch.setattr(metadata_index, "set_review_count", lambda *a, **k: None)
+    monkeypatch.setattr(
+        "services.translation.export_formatter.auto_export_translated_subtitle",
+        lambda *a, **k: None,
+    )
+
+    project_name = "AtomicBatchProj"
+    storage.create_project(
+        project_name,
+        {
+            "show_name": project_name,
+            "target_language": "Greek",
+            "settings": {"translation_model": "gemini-flash-lite-latest"},
+        },
+    )
+    # 150 lines; initial translation drops 25 lines (indices 10..34, <20% atomic threshold).
+    total_lines = 150
+    dropped_indices = set(range(10, 35))
+    cues = [
+        {
+            "id": str(i + 1),
+            "timecode": f"00:{i // 60:02d}:{i % 60:02d},000 --> 00:{i // 60:02d}:{i % 60:02d},500",
+            "original": f"Line {i + 1}",
+            "translated": "",
+            "translations": {},
+        }
+        for i in range(total_lines)
+    ]
+    storage.save_episode(project_name, "E01", cues, {"arr_media_path": None})
+
+    repair_context_calls = []
+
+    async def scripted_generate(model_name, prompt, **kwargs):
+        role = kwargs.get("role")
+        if role == "repair" and "[MISSING]" in prompt:
+            repair_context_calls.append({"prompt": prompt, "kwargs": kwargs})
+            missing_nums = [
+                int(m) for m in re.findall(r"^\[(\d+)\]\s+EN:.*\|\s+Greek:\s+\[MISSING\]$", prompt, re.MULTILINE)
+            ]
+            # Return 23 of the 25 lines, intentionally omitting cues 11 and 12 (indices 10 and 11)
+            return json.dumps({
+                "lines": [
+                    {"i": n, "t": f"Επισκευή {n}"}
+                    for n in missing_nums
+                    if n not in (11, 12)
+                ]
+            })
+        if role == "repair":
+            # Localized sub-chunk repair fails to recover dropped lines
+            return ""
+        # Initial translation returns all lines except dropped_indices
+        return "\n".join(
+            f"{i + 1}| Αρχική {i + 1}"
+            for i in range(total_lines)
+            if i not in dropped_indices
+        )
+
+    async def noop_repair_pass(**kwargs):
+        return 0
+
+    cli_calls = []
+
+    async def fake_cli_translate(proj, ep, parsed_srt, indices, lang_code, is_primary):
+        cli_calls.append(list(indices))
+        return {idx: f"CLI {idx + 1}" for idx in indices}
+
+    monkeypatch.setattr("adk_agents.llm_factory.generate", scripted_generate)
+    monkeypatch.setattr("utils.qc_funnel.run_repair_pass", noop_repair_pass)
+    monkeypatch.setattr(agy_llm, "cli_ready", lambda: True)
+    monkeypatch.setattr(agy_llm, "atranslate_lines", fake_cli_translate)
+
+    job_id = create_job("batch_translate", project_name=project_name)
+    cfg = {
+        "tm_enabled": False,
+        "episode_summaries_enabled": False,
+        "intra_episode_reconcile_enabled": False,
+        "conformance_enabled": False,
+        "condense_enabled": False,
+        "enable_reviewer": False,
+        "character_profiles_enabled": False,
+        "glossary_enforce_enabled": False,
+        "repair_pass_enabled": True,
+        "new_terms_suggest_enabled": False,
+        "source_clean_enabled": False,
+        "context_cache_enabled": False,
+        "script_guard_enabled": False,
+        "episode_request_mode": "scenes",
+        "max_lines_per_scene": 200,
+        "whole_episode_max_cues": 1200,
+        "scene_lookahead_lines": 0,
+        "incremental_save_throttle_seconds": 0,
+        "sequential_scenes": False,
+        "translation_engine": "model",
+        "second_engine": "refused",
+        "structured_output_enabled": True,
+    }
+    monkeypatch.setattr(storage, "load_global_config", lambda: cfg)
+
+    ok = await atomic_runner._translate_episode_atomic(
+        job_id=job_id,
+        project_name=project_name,
+        episode_name="E01",
+        target_lang="Greek",
+        shared_agent=None,
+        rate_limiter=no_op_rate_limiter,
+        semaphore=asyncio.Semaphore(2),
+        global_config=cfg,
+        total_episodes=1,
+        episode_idx=0,
+        start_progress=0.0,
+        model_name="gemini-flash-lite-latest",
+    )
+
+    assert ok is True
+    # Exactly 1 batched context fallback call for all 25 still_missing lines!
+    assert len(repair_context_calls) == 1
+    assert repair_context_calls[0]["kwargs"]["role"] == "repair"
+    assert repair_context_calls[0]["kwargs"]["response_schema"] is SceneTranslationResponse
+
+    # Only the 2 unrecovered lines (indices 10, 11) were forwarded to agent CLI fallback!
+    assert cli_calls == [[10, 11]]
+
+    saved = storage.load_episode(project_name, "E01")["data"]
+    assert saved[10]["translations"]["el"] == "CLI 11"
+    assert saved[11]["translations"]["el"] == "CLI 12"
+    for idx in range(12, 35):
+        assert saved[idx]["translations"]["el"] == f"Επισκευή {idx + 1}"
+        assert saved[idx]["translated"] == f"Επισκευή {idx + 1}"
+        assert saved[idx]["needs_review"] is True
+        assert "context fallback" in saved[idx]["review_issues"]

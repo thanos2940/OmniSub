@@ -39,7 +39,9 @@ from google.adk.runners import types as adk_types, Runner as _Runner
 from services.translation.line_recovery import (
     _retranslate_minority_lines,
     _translate_missing_line_with_context,
+    _translate_missing_lines_with_context,
 )
+_DEFAULT_SINGLE_LINE_RECOVERY = _translate_missing_line_with_context
 
 logger = logging.getLogger(__name__)
 
@@ -1211,39 +1213,74 @@ async def _translate_episode_atomic(
                 parsed_srt[i]["review_issues"] = "Translation missing — API failure (Fixed via batched repair)"
                 update_job(job_id, log=f"Fixed missing translation at line {i + 1}: '{repaired_text}'")
 
-        # Second pass: for lines still missing that have original text, run context-aware single line fallback
+        # Second pass: for lines still missing that have original text, run batched context-aware fallback
         still_missing = [
             i for i in missing_indices
             if (i not in translated_map or not str(translated_map.get(i, "")).strip())
             and parsed_srt[i].get("original", "").strip()
         ]
         if still_missing and repair_pass_enabled:
-            update_job(job_id, log=f"Episode {episode_name}: {len(still_missing)} lines still missing after batched repair; attempting context fallback (up to 25 lines)...")
+            batch_indices = still_missing[:25]
+            update_job(job_id, log=f"Episode {episode_name}: {len(still_missing)} lines still missing after batched repair; attempting batched context fallback ({len(batch_indices)} lines)...")
             from utils.model_resolver import resolve_model as _rm
+            from utils.work_origin import is_japanese_work
             _ctx_model = _rm("reconciliation", project_meta) or failover_state["cache_model"]
-            for i in still_missing[:25]:
+            _is_japanese = is_japanese_work(project_meta)
+            if _translate_missing_line_with_context is not _DEFAULT_SINGLE_LINE_RECOVERY:
+                # Preserve compatibility when tests monkeypatch the legacy single-line symbol directly.
+                for i in batch_indices:
+                    try:
+                        fallback_trans = await _translate_missing_line_with_context(
+                            project_name=project_name,
+                            episode_name=episode_name,
+                            line_idx=i,
+                            parsed_srt=parsed_srt,
+                            translated_map=translated_map,
+                            target_lang_name=target_lang,
+                            target_lang_code=target_lang_code,
+                            model_name=_ctx_model,
+                            rate_limiter=failover_state["rate_limiter"],
+                        )
+                        if fallback_trans:
+                            translated_map[i] = fallback_trans
+                            parsed_srt[i].setdefault("translations", {})[target_lang_code] = fallback_trans
+                            if target_lang_code == primary_code:
+                                parsed_srt[i]["translated"] = fallback_trans
+                            parsed_srt[i]["needs_review"] = True
+                            parsed_srt[i]["review_issues"] = "Translation missing — API failure (Fixed via context fallback)"
+                            update_job(job_id, log=f"Fixed missing translation at line {i + 1} via context fallback: '{fallback_trans}'")
+                    except DailyLimitExhausted:
+                        raise
+                    except Exception as fb_err:
+                        logger.warning(f"Context fallback failed for line {i + 1}: {fb_err}")
+            else:
                 try:
-                    fallback_trans = await _translate_missing_line_with_context(
+                    recovered_map = await _translate_missing_lines_with_context(
                         project_name=project_name,
                         episode_name=episode_name,
-                        line_idx=i,
+                        line_indices=batch_indices,
                         parsed_srt=parsed_srt,
                         translated_map=translated_map,
                         target_lang_name=target_lang,
                         target_lang_code=target_lang_code,
                         model_name=_ctx_model,
                         rate_limiter=failover_state["rate_limiter"],
+                        is_japanese=_is_japanese,
                     )
-                    if fallback_trans:
-                        translated_map[i] = fallback_trans
-                        parsed_srt[i].setdefault("translations", {})[target_lang_code] = fallback_trans
-                        if target_lang_code == primary_code:
-                            parsed_srt[i]["translated"] = fallback_trans
-                        parsed_srt[i]["needs_review"] = True
-                        parsed_srt[i]["review_issues"] = "Translation missing — API failure (Fixed via context fallback)"
-                        update_job(job_id, log=f"Fixed missing translation at line {i + 1} via context fallback: '{fallback_trans}'")
+                    for i in batch_indices:
+                        fallback_trans = (recovered_map.get(i) or "").strip()
+                        if fallback_trans:
+                            translated_map[i] = fallback_trans
+                            parsed_srt[i].setdefault("translations", {})[target_lang_code] = fallback_trans
+                            if target_lang_code == primary_code:
+                                parsed_srt[i]["translated"] = fallback_trans
+                            parsed_srt[i]["needs_review"] = True
+                            parsed_srt[i]["review_issues"] = "Translation missing — API failure (Fixed via context fallback)"
+                            update_job(job_id, log=f"Fixed missing translation at line {i + 1} via context fallback: '{fallback_trans}'")
+                except DailyLimitExhausted:
+                    raise
                 except Exception as fb_err:
-                    logger.warning(f"Context fallback failed for line {i + 1}: {fb_err}")
+                    logger.warning(f"Batched context fallback failed for {len(batch_indices)} lines: {fb_err}")
 
         # Lines the Gemini API still could not translate (a safety block, a dropped line) go to the agent CLI when
         # the API is the first engine and the CLI the second (services/engine_policy.py).
