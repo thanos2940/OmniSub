@@ -5,10 +5,11 @@ language, any format and naming variant), the container's subtitle tracks (probe
 cache first) and, from those, which source the autopilot would translate from.
 """
 
+from bisect import bisect_left
 import logging
 import os
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence
+from typing import Dict, List, Optional, Sequence, Set, Tuple
 
 from utils import storage
 from utils.language_codes import variants_for
@@ -17,6 +18,7 @@ logger = logging.getLogger(__name__)
 
 # Formats a player may load as a Greek subtitle; the scanner only knows srt/ass/ssa.
 SIDECAR_EXTENSIONS = (".srt", ".ass", ".ssa", ".vtt", ".sub", ".smi")
+_SIDECAR_EXTENSIONS_SET = frozenset(SIDECAR_EXTENSIONS)
 
 # Tags (besides the language) a sidecar name may carry between stem and extension.
 _EXTRA_LANGUAGE_TOKENS = {"el": {"gr"}}
@@ -74,6 +76,102 @@ def probe_tracks(media_path: str, tools):
 _NON_DIALOGUE_TOKENS = {"forced", "signs", "songs", "s&s"}
 
 
+class SortedSidecars:
+    """Pre-filtered, pre-sorted sidecar snapshot for a single directory.
+
+    ``names`` holds lowercase filenames sorted ascending, parallel to ``paths``
+    (full string paths) and ``suffix_lens`` (``len(suffix)``), enabling
+    ``bisect_left`` prefix-range lookups without copying or re-sorting.
+    """
+
+    __slots__ = ("names", "paths", "suffix_lens")
+
+    def __init__(
+        self,
+        names: Tuple[str, ...],
+        paths: Tuple[str, ...],
+        suffix_lens: Tuple[int, ...],
+    ) -> None:
+        self.names = names
+        self.paths = paths
+        self.suffix_lens = suffix_lens
+
+
+def build_sorted_sidecars(dir_files: Sequence) -> SortedSidecars:
+    """Filter ``dir_files`` to ``SIDECAR_EXTENSIONS`` and sort once by lowercase filename."""
+    filtered: List[Tuple[str, str, int]] = []
+    for entry in dir_files:
+        p = entry if isinstance(entry, Path) else Path(entry.path if hasattr(entry, "path") else entry)
+        suffix = p.suffix
+        if suffix.lower() not in _SIDECAR_EXTENSIONS_SET:
+            continue
+        filtered.append((p.name.lower(), str(p), len(suffix)))
+    if not filtered:
+        return SortedSidecars((), (), ())
+    filtered.sort(key=lambda item: item[0])
+    names, paths, suffix_lens = zip(*filtered)
+    return SortedSidecars(names, paths, suffix_lens)
+
+
+def _find_language_sidecars_sorted(
+    media_path: str,
+    lang_code: str,
+    sidecars: SortedSidecars,
+    include_non_dialogue: bool = False,
+) -> List[str]:
+    """Match target-language sidecars using ``bisect_left`` prefix lookup on ``SortedSidecars``."""
+    names = sidecars.names
+    if not names:
+        return []
+    media = Path(media_path)
+    tags = {v.lower() for v in variants_for(lang_code)} | _EXTRA_LANGUAGE_TOKENS.get(lang_code, set())
+    from integrations.subtitle_scanner import SubtitleScannerService
+    raw_stem = media.stem.lower()
+    clean_stem = SubtitleScannerService._get_clean_stem(media).lower()
+    paths = sidecars.paths
+    suffix_lens = sidecars.suffix_lens
+    n = len(names)
+
+    if raw_stem == clean_stem:
+        prefix = raw_stem + "."
+        prefix_len = len(prefix)
+        found: List[str] = []
+        idx = bisect_left(names, prefix)
+        while idx < n:
+            name = names[idx]
+            if not name.startswith(prefix):
+                break
+            middle = name[prefix_len:-suffix_lens[idx]]
+            tokens = middle.split(".")
+            if not include_non_dialogue and any(tok in _NON_DIALOGUE_TOKENS for tok in tokens):
+                idx += 1
+                continue
+            if any(tok in tags for tok in tokens):
+                found.append(paths[idx])
+            idx += 1
+        return found
+
+    matched_indices: Set[int] = set()
+    for stem in (raw_stem, clean_stem):
+        prefix = stem + "."
+        prefix_len = len(prefix)
+        idx = bisect_left(names, prefix)
+        while idx < n:
+            name = names[idx]
+            if not name.startswith(prefix):
+                break
+            if idx not in matched_indices:
+                middle = name[prefix_len:-suffix_lens[idx]]
+                tokens = middle.split(".")
+                if (
+                    (include_non_dialogue or not any(tok in _NON_DIALOGUE_TOKENS for tok in tokens))
+                    and any(tok in tags for tok in tokens)
+                ):
+                    matched_indices.add(idx)
+            idx += 1
+    return [paths[i] for i in sorted(matched_indices)]
+
+
 def find_language_sidecars(
     media_path: str,
     lang_code: str,
@@ -86,43 +184,29 @@ def find_language_sidecars(
     Matches ``<stem>.<tag>[.<more tags>].<ext>`` for any variant of the language (``el``,
     ``ell``, ``gre``, ``greek``, ``gr``). When ``include_non_dialogue`` is False (default),
     non-dialogue flavours (``forced``, ``signs``, ``songs``, ``s&s``) are excluded.
-    When ``dir_files`` is supplied, those pre-listed file entries are reused without
-    re-walking ``media.parent``. ``dir_entries`` is an alias of ``dir_files``.
+    When ``dir_files`` is supplied, those pre-listed file entries (or a pre-sorted
+    ``SortedSidecars`` snapshot) are reused without re-walking ``media.parent``.
+    ``dir_entries`` is an alias of ``dir_files``.
     """
-    media = Path(media_path)
-    tags = {v.lower() for v in variants_for(lang_code)} | _EXTRA_LANGUAGE_TOKENS.get(lang_code, set())
-    from integrations.subtitle_scanner import SubtitleScannerService
-    stems = {media.stem.lower(), SubtitleScannerService._get_clean_stem(media).lower()}
-    found: List[str] = []
     if dir_files is None:
         dir_files = dir_entries
+    if isinstance(dir_files, SortedSidecars):
+        return _find_language_sidecars_sorted(
+            media_path, lang_code, dir_files, include_non_dialogue=include_non_dialogue
+        )
     if dir_files is None:
+        media = Path(media_path)
         try:
-            files = _list_dir_files(media.parent)
+            raw_files: Sequence = _list_dir_files(media.parent)
         except OSError as e:
             logger.warning(f"Could not list {media.parent}: {e}")
-            return found
+            return []
     else:
-        files = [
-            entry if isinstance(entry, Path) else Path(entry.path if hasattr(entry, "path") else entry)
-            for entry in dir_files
-        ]
-
-    for f in sorted(files, key=lambda p: p.name.lower()):
-        name = f.name.lower()
-        if f.suffix.lower() not in SIDECAR_EXTENSIONS:
-            continue
-        for stem in stems:
-            if not name.startswith(stem + "."):
-                continue
-            middle = name[len(stem) + 1:-len(f.suffix)]
-            tokens = middle.split(".")
-            if not include_non_dialogue and any(tok in _NON_DIALOGUE_TOKENS for tok in tokens):
-                continue
-            if any(tok in tags for tok in tokens):
-                found.append(str(f))
-                break
-    return found
+        raw_files = dir_files
+    sidecars = build_sorted_sidecars(raw_files)
+    return _find_language_sidecars_sorted(
+        media_path, lang_code, sidecars, include_non_dialogue=include_non_dialogue
+    )
 
 
 def _external_choice_from_paths(source_paths: Sequence[str]) -> Optional[Dict]:
