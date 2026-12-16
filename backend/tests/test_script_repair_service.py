@@ -321,3 +321,173 @@ async def test_verified_repair_selectively_clears_flags_and_normalizes_greek_que
     assert "needs_review" not in ep[2]
     assert "review_issues" not in ep[2]
 
+
+@pytest.mark.asyncio
+async def test_repair_chunk_calls_generate_directly_without_outer_rate_limited_call(monkeypatch):
+    """_repair_chunk() must delegate directly to generate() without an outer rate_limited_call."""
+    captured = {}
+
+    async def fake_generate(**kwargs):
+        captured.update(kwargs)
+        return "1| Ταγματάρχη!"
+
+    rate_limit_called = False
+
+    async def fake_rate_limited_call(func, *args, **kwargs):
+        nonlocal rate_limit_called
+        rate_limit_called = True
+        return await func()
+
+    monkeypatch.setattr("adk_agents.llm_factory.generate", fake_generate)
+    monkeypatch.setattr("utils.api_call_wrapper.rate_limited_call", fake_rate_limited_call)
+
+    chunk = [{
+        "source": "Major!",
+        "current": "Ταγματάρχה!",
+        "issues": ["Wrong-script characters in translation"],
+    }]
+    result = await srs._repair_chunk(chunk, "Greek", "gemini-2.5-flash")
+
+    assert rate_limit_called is False
+    assert result == {1: "Ταγματάρχη!"}
+    assert captured["model_name"] == "gemini-2.5-flash"
+    assert captured["system_instruction"] == "You are a meticulous Greek subtitle corrector."
+    assert captured["role"] == "repair"
+    assert "1| EN: Major!" in captured["prompt"]
+
+
+@pytest.mark.asyncio
+async def test_repair_chunk_debits_single_token_through_generate_cached(monkeypatch):
+    """One successful _repair_chunk() call debits exactly 1 token on the per-model limiter."""
+    from types import SimpleNamespace
+    from utils.rate_limiter import RateLimiter, per_model_rate_limiter
+
+    limiter = RateLimiter(requests_per_minute=60, daily_limit=100, model_name="gemini-2.5-flash")
+    orig_acquire = limiter.acquire
+    acquire_count = 0
+
+    async def counting_acquire():
+        nonlocal acquire_count
+        acquire_count += 1
+        return await orig_acquire()
+
+    monkeypatch.setattr(limiter, "acquire", counting_acquire)
+    monkeypatch.setattr(per_model_rate_limiter, "get_limiter", lambda _model: limiter)
+
+    api_calls = 0
+
+    def fake_generate_content(**_kwargs):
+        nonlocal api_calls
+        api_calls += 1
+        return SimpleNamespace(text="1| Ταγματάρχη!", model_version="gemini-2.5-flash", usage_metadata=None)
+
+    fake_client = SimpleNamespace(models=SimpleNamespace(generate_content=fake_generate_content))
+    monkeypatch.setattr("services.cached_translator._get_client", lambda _api_key=None: fake_client)
+
+    chunk = [{
+        "source": "Major!",
+        "current": "Ταγματάρχה!",
+        "issues": ["Wrong-script characters in translation"],
+    }]
+    result = await srs._repair_chunk(chunk, "Greek", "gemini-2.5-flash")
+
+    assert result == {1: "Ταγματάρχη!"}
+    assert api_calls == 1
+    assert acquire_count == 1
+    assert limiter._daily_count == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "exc_factory",
+    [
+        lambda: __import__("google.api_core.exceptions", fromlist=["ServiceUnavailable"]).ServiceUnavailable("503 unavailable"),
+        lambda: __import__("google.api_core.exceptions", fromlist=["DeadlineExceeded"]).DeadlineExceeded("504 timeout"),
+    ],
+    ids=["503_service_unavailable", "504_deadline_exceeded"],
+)
+async def test_repair_chunk_transient_errors_trigger_at_most_four_attempts(monkeypatch, exc_factory):
+    """Single-layer retries must cap 503/timeout failures at 4 attempts and 4 token debits."""
+    from types import SimpleNamespace
+    from utils.rate_limiter import RateLimiter, per_model_rate_limiter
+
+    limiter = RateLimiter(requests_per_minute=60, daily_limit=100, model_name="gemini-2.5-flash")
+    orig_acquire = limiter.acquire
+    acquire_count = 0
+
+    async def counting_acquire():
+        nonlocal acquire_count
+        acquire_count += 1
+        return await orig_acquire()
+
+    monkeypatch.setattr(limiter, "acquire", counting_acquire)
+    monkeypatch.setattr(per_model_rate_limiter, "get_limiter", lambda _model: limiter)
+
+    async def noop_sleep(_delay):
+        return None
+
+    monkeypatch.setattr("utils.api_call_wrapper.asyncio.sleep", noop_sleep)
+
+    exc = exc_factory()
+    api_calls = 0
+
+    def failing_generate_content(**_kwargs):
+        nonlocal api_calls
+        api_calls += 1
+        raise exc
+
+    fake_client = SimpleNamespace(models=SimpleNamespace(generate_content=failing_generate_content))
+    monkeypatch.setattr("services.cached_translator._get_client", lambda _api_key=None: fake_client)
+
+    chunk = [{
+        "source": "Major!",
+        "current": "Ταγματάρχה!",
+        "issues": ["Wrong-script characters in translation"],
+    }]
+    with pytest.raises(type(exc)):
+        await srs._repair_chunk(chunk, "Greek", "gemini-2.5-flash")
+
+    assert api_calls == 4
+    assert acquire_count == 4
+    assert limiter._daily_count == 4
+
+
+@pytest.mark.asyncio
+async def test_daily_limit_exhausted_stops_repair_loop_and_flags_remaining_lines(project):
+    """DailyLimitExhausted from generate() must halt remaining chunks and flag unfinished lines."""
+    from utils.rate_limiter import DailyLimitExhausted
+
+    _seed(project, {
+        "S01E01": [(f"Major {i}!", "Ταγματάρχה!") for i in range(6)],
+    })
+
+    calls = 0
+
+    async def fake_generate(model_name, prompt, **kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return "1| Ταγματάρχη 0!\n2| Ταγματάρχη 1!"
+        raise DailyLimitExhausted(100, 100)
+
+    with patch("adk_agents.llm_factory.generate", fake_generate):
+        from utils.jobs_manager import create_job
+        job_id = create_job("script_repair", project_name=project)
+        await srs.repair_project_scripts(job_id, project, model="fake-model", chunk_size=2, export=False)
+
+    assert calls == 2  # Chunk 1 succeeded, chunk 2 hit DailyLimitExhausted, chunk 3 never attempted.
+    result = jobs[job_id].result
+    assert jobs[job_id].status == "completed"
+    assert result["requests"] == 1
+    assert result["lines_repaired"] == 2
+    assert result["lines_flagged"] == 4
+
+    ep = storage.load_episode(project, "S01E01")["data"]
+    assert ep[0]["translated"] == "Ταγματάρχη 0!"
+    assert ep[1]["translated"] == "Ταγματάρχη 1!"
+    for idx in range(2, 6):
+        assert ep[idx]["translated"] == "Ταγματάρχה!"
+        assert ep[idx]["needs_review"] is True
+        assert "Wrong-script" in ep[idx]["review_issues"]
+
+
