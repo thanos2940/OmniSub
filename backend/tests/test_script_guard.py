@@ -7,6 +7,7 @@ between "fix for free" and "send to the repair pass" is anchored to what models
 
 import pytest
 
+from utils.qc_funnel import validate_line
 from utils.script_guard import (
     detect_latin_leakage,
     flag_rows,
@@ -280,5 +281,56 @@ def test_cjk_marks_and_mixed_cyrillic_latin_still_fail_negative_cases(lang, bad,
     assert flag_rows(rows, lang) == 1
     assert rows[0]["needs_review"] is True
     assert "Wrong-script" in rows[0]["review_issues"]
+
+
+# --------------------------------------------------------------------------
+# Source-present Latin terms attached to non-space-delimited / Korean text
+# --------------------------------------------------------------------------
+
+@pytest.mark.parametrize("lang, original, translated", [
+    ("ja", "Call the FBI!", "FBIに連絡して。"),
+    ("ja", "Open the (PDF) file now.", "今すぐPDFファイルを開いて。"),
+    ("ja", "The AI system is ready.", "AIシステムは準備完了です。"),
+    ("ja", "The FBI sent a (PDF) about AI!", "FBIがAIに関するPDFを送った。"),
+    ("zh", "Call the FBI!", "快给FBI打电话！"),
+    ("zh-Hans", "Open the (PDF) file now.", "现在打开这个PDF文件。"),
+    ("zh-Hant", "The AI system is ready.", "這個AI系統已經準備好了。"),
+    ("zh", "The FBI sent a (PDF) about AI!", "FBI发送了一份关于AI的PDF文件。"),
+    ("th", "Call the FBI!", "โทรหาFBIเดี๋ยวนี้เลย"),
+    ("th", "Open the (PDF) file now.", "เปิดไฟล์PDFนี้เดี๋ยวนี้"),
+    ("th", "The AI system is ready.", "ระบบAIพร้อมใช้งานแล้ว"),
+    ("ko", "Call the FBI!", "FBI로부터는 이미 조사 중입니다."),
+    ("ko", "Open the (PDF) file now.", "지금 PDF파일부터 열어주세요."),
+    ("ko", "The AI system is ready.", "AI로부터는 아직 응답이 없습니다."),
+])
+def test_attached_source_latin_terms_are_accepted_in_non_space_and_korean(lang, original, translated):
+    assert foreign_issues(original, translated, lang) == []
+    assert validate_line(original, translated, lang) == []
+
+
+@pytest.mark.parametrize("lang, original, translated", [
+    # Invented / hallucinated Latin span not present in source
+    ("ja", "Call the police!", "XYZに連絡して。"),
+    ("zh", "Open the file now.", "现在打开这个XYZ文件。"),
+    ("th", "Call the police!", "โทรหาXYZเดี๋ยวนี้เลย"),
+    ("ko", "Open the file now.", "지금 XYZ파일부터 열어주세요."),
+    # Mixed clause: one source-present Latin term + one hallucinated Latin term
+    ("ja", "The FBI arrived.", "FBIとXYZが今日ここに来た。"),
+    ("zh", "The FBI arrived.", "FBI和XYZ今天都已经到达了。"),
+    # Case-sensitive: lowercase 'fbi' is not exempted when source only has 'FBI'
+    ("ja", "Call the FBI!", "fbiに連絡して。"),
+    # Substring of a longer source word is not a standalone source token
+    ("ja", "The artificial system is ready.", "artシステムは準備完了です。"),
+    # Space-delimited Greek must still flag mid-word Latin splices even if 'she' is in source
+    ("el", "Can she hear us?", "Με ακούsheτε;"),
+])
+def test_unallowed_or_spliced_latin_spans_are_still_flagged(lang, original, translated):
+    issues = foreign_issues(original, translated, lang)
+    assert issues
+    assert "mixes alphabets" in issues[0]
+    qc_issues = validate_line(original, translated, lang)
+    assert qc_issues
+    assert any("mixes alphabets" in issue for issue in qc_issues)
+
 
 
