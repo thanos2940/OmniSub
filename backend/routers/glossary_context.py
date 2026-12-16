@@ -6,15 +6,15 @@ from utils import storage
 from utils.cache_manager import invalidate_cache as _invalidate_translation_cache
 from utils.jobs_manager import create_job, update_job
 from utils.llm_utils import parse_glossary_from_text
-from adk_config import adk_session_manager, get_ephemeral_session_service
+from adk_config import adk_session_manager
 from adk_agents import (
     create_research_agent,
     create_cartographer_agent,
     generate_glossary_adk,
     research_project_adk,
-    enhance_context_guide_adk
+    enhance_context_guide_adk,
+    run_adk_agent_rate_limited,
 )
-from google.adk.runners import Runner, types as adk_types
 from routers.schemas import EnhanceGlossaryRequest, SyncImportRequest
 from utils.character_profiles import CharacterProfileManager, CharacterProfile
 from routers.settings import validate_llm_access
@@ -239,28 +239,13 @@ async def _process_enhance_glossary(
             update_job(job_id, progress=20.0, message="Performing Research...", log=f"Researching '{show_name}'")
             
             research_agent = create_research_agent(model_name=model)
-            research_session_id = f"research_{datetime.now().strftime('%Y%m%d_%H%M%S')}_{uuid4().hex[:8]}"
-            eph_service = get_ephemeral_session_service()
-            research_runner = Runner(
-                agent=research_agent,
-                app_name=f"Omnisub_{research_session_id}",
-                session_service=eph_service
-            )
-            
-            await eph_service.create_session(
-                session_id=research_session_id, user_id="default_user", app_name=f"Omnisub_{research_session_id}"
-            )
-
             research_prompt = f"Research the show '{show_name}'. Focus on official character names, locations, and specific terminology. Target Language for translation is: {target_language}."
-            
-            async for event in research_runner.run_async(
-                user_id="default_user", session_id=research_session_id,
-                new_message=adk_types.Content(role="user", parts=[adk_types.Part(text=research_prompt)])
-            ):
-                if event.content and event.content.parts:
-                    for part in event.content.parts:
-                        if part.text:
-                            research_context += part.text
+            research_context = await run_adk_agent_rate_limited(
+                research_agent,
+                research_prompt,
+                model_name=model,
+                prefix="research",
+            )
             
             update_job(job_id, progress=40.0, message="Research complete", log="Research data acquired")
 
@@ -269,18 +254,6 @@ async def _process_enhance_glossary(
         cartographer = create_cartographer_agent(
             model_name=model, 
             target_language=target_language
-        )
-        
-        session_id_unique = f"enhance_glossary_{datetime.now().strftime('%Y%m%d_%H%M%S')}_{uuid4().hex[:8]}"
-        eph_service = get_ephemeral_session_service()
-        runner = Runner(
-            agent=cartographer,
-            app_name=f"Omnisub_{session_id_unique}",
-            session_service=eph_service
-        )
-        
-        await eph_service.create_session(
-            session_id=session_id_unique, user_id="default_user", app_name=f"Omnisub_{session_id_unique}"
         )
         
         existing_names_str = ", ".join(t.get("term", "") for t in existing_terms) if existing_terms else "None"
@@ -320,16 +293,12 @@ INSTRUCTIONS:
 4. Aim for 40-80+ NEW terms. Cover: all named characters (main + recurring + notable minor), all locations, organizations/factions, special items/weapons, unique concepts/techniques, titles, and invented terminology.
 """
         
-        response_text = ""
-        async for event in runner.run_async(
-            user_id="default_user",
-            session_id=session_id_unique,
-            new_message=adk_types.Content(role="user", parts=[adk_types.Part(text=prompt)])
-        ):
-            if event.content and event.content.parts:
-                for part in event.content.parts:
-                    if part.text:
-                        response_text += part.text
+        response_text = await run_adk_agent_rate_limited(
+            cartographer,
+            prompt,
+            model_name=model,
+            prefix="enhance_glossary",
+        )
         
         new_glossary = parse_glossary_from_text(response_text)
         

@@ -11,7 +11,7 @@ from utils.structured_output import use_structured_output
 from utils.cache_manager import invalidate_cache as _invalidate_translation_cache
 from utils.jobs_manager import create_job
 from services.translation_service import _process_targeted_retranslation
-from adk_config import adk_session_manager, get_ephemeral_session_service
+from adk_config import adk_session_manager
 from routers.schemas import (
     CreateProjectRequest, ImportRequest, TestTranslationRequest, PromoteTermRequest,
     ArrSyncRequest, BatchPromoteTermsRequest, BatchSuppressTermsRequest,
@@ -241,7 +241,7 @@ async def test_project_translation(project_name: str, request: TestTranslationRe
     top_p = request.top_p if request.top_p is not None else storage.get_project_setting(metadata, "top_p")
     
     from adk_agents.translator_agent import create_translator_agent
-    from google.adk.runners import Runner, types as adk_types
+    from adk_agents import run_adk_agent_rate_limited
     import re
     
     agent = create_translator_agent(
@@ -254,32 +254,16 @@ async def test_project_translation(project_name: str, request: TestTranslationRe
         top_p=top_p
     )
     
-    session_id = f"test_{uuid4().hex[:8]}"
-    eph_svc = get_ephemeral_session_service()
-    runner = Runner(
-        agent=agent,
-        app_name=f"Omnisub_{session_id}",
-        session_service=eph_svc,
-    )
-    
-    app_name = f"Omnisub_{session_id}"
-    await eph_svc.create_session(
-        session_id=session_id, user_id="test_user", app_name=app_name
-    )
-    
     chunk_input = "\n".join([f"{j+1}: {line}" for j, line in enumerate(request.lines)])
     prompt = f"Translate these subtitles to {target_lang}:\n\n{chunk_input}"
     
-    response_text = ""
-    async for event in runner.run_async(
+    response_text = await run_adk_agent_rate_limited(
+        agent,
+        prompt,
+        model_name=model_name,
+        prefix="test",
         user_id="test_user",
-        session_id=session_id,
-        new_message=adk_types.Content(role="user", parts=[adk_types.Part(text=prompt)])
-    ):
-        if event.content and event.content.parts:
-            for part in event.content.parts:
-                if part.text:
-                    response_text += part.text
+    )
 
     reasoning = ""
     reasoning_match = re.search(

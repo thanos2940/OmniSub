@@ -44,10 +44,10 @@ from adk_agents import (
     create_cartographer_agent,
     generate_glossary_adk,
     research_project_adk,
-    enhance_context_guide_adk
+    enhance_context_guide_adk,
+    run_adk_agent_rate_limited,
 )
-from adk_config import adk_session_manager, get_ephemeral_session_service
-from google.adk.runners import Runner, types as adk_types
+from adk_config import adk_session_manager
 from utils.cache_manager import invalidate_cache as _invalidate_translation_cache
 from utils.llm_utils import parse_glossary_from_text
 
@@ -854,20 +854,6 @@ async def _process_scan_episode(job_id: str, project_name: str, episode_name: st
         text_lines = extract_text_only(episode_data["data"])
         
         agent = create_cartographer_agent(model_name=model, target_language=target_language)
-        session_id_unique = f"scan_episode_{datetime.now().strftime('%Y%m%d_%H%M%S')}_{uuid4().hex[:8]}"
-        eph_svc = get_ephemeral_session_service()
-        runner = Runner(
-            agent=agent,
-            app_name=f"Omnisub_{session_id_unique}",
-            session_service=eph_svc,
-        )
-        
-        # Create session explicitly
-        await eph_svc.create_session(
-            session_id=session_id_unique,
-            user_id="default_user",
-            app_name=f"Omnisub_{session_id_unique}"
-        )
         
         update_job(job_id, progress=30.0, message="Analyzing...", log="Running extraction")
         
@@ -879,16 +865,12 @@ Existing terms (DO NOT duplicate): {existing_names}
 
 {chr(10).join(text_lines[:5000])}"""
         
-        response_text = ""
-        async for event in runner.run_async(
-            user_id="default_user",
-            session_id=session_id_unique,
-            new_message=adk_types.Content(role="user", parts=[adk_types.Part(text=prompt)])
-        ):
-            if event.content and event.content.parts:
-                for part in event.content.parts:
-                    if part.text:
-                        response_text += part.text
+        response_text = await run_adk_agent_rate_limited(
+            agent,
+            prompt,
+            model_name=model,
+            prefix="scan_episode",
+        )
         
         new_glossary = parse_glossary_from_text(response_text)
         
