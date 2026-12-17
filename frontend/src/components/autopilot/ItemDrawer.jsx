@@ -1,12 +1,15 @@
-import { useState, useEffect, useCallback } from 'react';
+import { useState, useEffect, useCallback, useRef } from 'react';
 import { X, Play, RotateCcw, SkipForward } from 'lucide-react';
 import { api } from '../../api';
+import { usePoll } from '../../hooks/usePoll';
 import { Button, IconButton, Spinner } from '../ui';
 import {
-    SOURCE_KIND_LABEL, asList, canCheckNow, canRetry, canSkip, errorText, fmtCountdown, fmtDateTime,
+    ACTIVE_STATES, SOURCE_KIND_LABEL, asList, canCheckNow, canRetry, canSkip, errorText, fmtCountdown, fmtDateTime,
     isMissingEndpoint, itemTitle, reasonText,
 } from './autopilotMeta';
 import StateChip from './StateChip';
+
+const ACTIVE_INTERVAL_MS = 5000;
 
 const Row = ({ label, children }) => (
     <div className="grid grid-cols-[110px_1fr] gap-2 py-1.5 border-b border-gray-100 dark:border-gray-800 last:border-0 text-xs">
@@ -18,24 +21,70 @@ const Row = ({ label, children }) => (
 const ItemDrawer = ({ itemId, toast, onClose, onChanged }) => {
     const [item, setItem] = useState(null);
     const [error, setError] = useState('');
+    const [notFound, setNotFound] = useState(false);
     const [busy, setBusy] = useState(false);
     const [now, setNow] = useState(Date.now());
+    const etagRef = useRef(null);
+    const prevItemIdRef = useRef(itemId);
+    const hasErrorRef = useRef(false);
 
-    const load = useCallback(async () => {
+    const isActive = Boolean(item && ACTIVE_STATES.includes(item.state));
+    const pollIntervalMs = isActive ? ACTIVE_INTERVAL_MS : null;
+
+    const load = useCallback(async ({ signal } = {}) => {
         try {
-            const res = await api.getAutopilotItem(itemId);
-            setItem(res.data);
-            setError('');
+            const res = await api.getAutopilotItem(itemId, signal, etagRef.current);
+            if (signal?.aborted) return;
+            if (res?.headers?.etag) etagRef.current = res.headers.etag;
+            if (res?.status === 304) {
+                if (hasErrorRef.current) {
+                    hasErrorRef.current = false;
+                    setError('');
+                }
+                return;
+            }
+            setItem(res?.data ?? null);
+            if (hasErrorRef.current) {
+                hasErrorRef.current = false;
+                setError('');
+            }
         } catch (e) {
-            setError(isMissingEndpoint(e) ? 'This item no longer exists.' : errorText(e));
+            if (signal?.aborted || e?.code === 'ERR_CANCELED' || e?.name === 'CanceledError' || e?.name === 'AbortError') {
+                return;
+            }
+            if (isMissingEndpoint(e)) {
+                setNotFound(true);
+                hasErrorRef.current = true;
+                setError('This item no longer exists.');
+                return;
+            }
+            hasErrorRef.current = true;
+            setError(errorText(e));
+            throw e;
         }
     }, [itemId]);
 
+    const { refresh } = usePoll(load, {
+        intervalMs: pollIntervalMs,
+        enabled: Boolean(itemId) && !notFound,
+    });
+
     useEffect(() => {
-        load();
-        const t = setInterval(() => { if (!document.hidden) { load(); setNow(Date.now()); } }, 5000);
+        if (prevItemIdRef.current === itemId) return;
+        prevItemIdRef.current = itemId;
+        etagRef.current = null;
+        setItem(null);
+        setError('');
+        setNotFound(false);
+        refresh();
+    }, [itemId, refresh]);
+
+    const isWaiting = item?.state === 'waiting';
+    useEffect(() => {
+        if (!isWaiting) return undefined;
+        const t = setInterval(() => { if (!document.hidden) setNow(Date.now()); }, 1000);
         return () => clearInterval(t);
-    }, [load]);
+    }, [isWaiting]);
 
     useEffect(() => {
         const onKey = (e) => { if (e.key === 'Escape') onClose(); };
@@ -47,7 +96,9 @@ const ItemDrawer = ({ itemId, toast, onClose, onChanged }) => {
         setBusy(true);
         try {
             const res = await fn(itemId);
-            if (res.data && res.data.id) setItem(res.data);
+            etagRef.current = null;
+            if (res?.data && res.data.id) setItem(res.data);
+            else await refresh();
             toast.success(okMsg);
             onChanged();
         } catch (e) {

@@ -1,17 +1,40 @@
 import { useState, useEffect, useCallback, useRef } from 'react';
 import { Search, Play, RotateCcw, SkipForward, ChevronLeft, ChevronRight, Film, Tv, Clock } from 'lucide-react';
 import { api } from '../../api';
+import { usePoll } from '../../hooks/usePoll';
 import { Button, Card, EmptyState, INPUT, Spinner } from '../ui';
 import {
-    STATE_ORDER, STATE_LABEL, SOURCE_KIND_LABEL, baseName, canCheckNow, canRetry,
+    ACTIVE_STATES, STATE_ORDER, STATE_LABEL, SOURCE_KIND_LABEL, baseName, canCheckNow, canRetry,
     canSkip, errorText, fmtAgo, fmtCountdown, isMissingEndpoint, itemTitle, lastEvent, reasonText,
 } from './autopilotMeta';
 import ItemDrawer from './ItemDrawer';
 import StateChip from './StateChip';
 
 const PAGE = 25;
+const ACTIVE_INTERVAL_MS = 5000;
+const IDLE_INTERVAL_MS = 30000;
 
-const ItemsTable = ({ state, onStateChange, toast, onChanged, refreshKey }) => {
+const raceWithAbort = (promise, signal) => {
+    if (!signal) return promise;
+    if (signal.aborted) {
+        promise.catch(() => {});
+        return Promise.resolve({ __aborted: true });
+    }
+    return new Promise((resolve, reject) => {
+        const onAbort = () => resolve({ __aborted: true });
+        signal.addEventListener('abort', onAbort, { once: true });
+        promise.then(
+            (val) => { signal.removeEventListener('abort', onAbort); resolve(val); },
+            (err) => {
+                signal.removeEventListener('abort', onAbort);
+                if (signal.aborted) resolve({ __aborted: true });
+                else reject(err);
+            },
+        );
+    });
+};
+
+const ItemsTable = ({ state, onStateChange, toast, onChanged, refreshKey, activeCount = 0, hasActive }) => {
     const [items, setItems] = useState([]);
     const [total, setTotal] = useState(0);
     const [offset, setOffset] = useState(0);
@@ -19,10 +42,15 @@ const ItemsTable = ({ state, onStateChange, toast, onChanged, refreshKey }) => {
     const [debounced, setDebounced] = useState('');
     const [loading, setLoading] = useState(true);
     const [error, setError] = useState('');
+    const [unsupported, setUnsupported] = useState(false);
     const [busyId, setBusyId] = useState('');
     const [openId, setOpenId] = useState(null);
     const [now, setNow] = useState(Date.now());
-    const alive = useRef(true);
+    const etagRef = useRef(null);
+    const inFlightCtrlRef = useRef(null);
+    const mountedRef = useRef(false);
+    const hasErrorRef = useRef(false);
+    const loadingRef = useRef(true);
 
     useEffect(() => {
         const t = setTimeout(() => { setDebounced(query.trim()); setOffset(0); }, 300);
@@ -31,35 +59,86 @@ const ItemsTable = ({ state, onStateChange, toast, onChanged, refreshKey }) => {
 
     useEffect(() => { setOffset(0); }, [state]);
 
-    const load = useCallback(async () => {
+    const isActive = hasActive ?? (activeCount > 0 || items.some(i => ACTIVE_STATES.includes(i.state)));
+    const pollIntervalMs = isActive ? ACTIVE_INTERVAL_MS : IDLE_INTERVAL_MS;
+
+    const load = useCallback(async ({ signal } = {}) => {
+        const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
+        inFlightCtrlRef.current = ctrl;
+        const onOuterAbort = () => ctrl?.abort();
+        if (signal && ctrl) {
+            if (signal.aborted) ctrl.abort();
+            else signal.addEventListener('abort', onOuterAbort, { once: true });
+        }
+        const effectiveSignal = ctrl?.signal || signal;
+        let aborted = false;
         try {
-            const res = await api.getAutopilotItems({ state, q: debounced, limit: PAGE, offset });
-            if (!alive.current) return;
-            const d = res.data || {};
+            const res = await raceWithAbort(
+                api.getAutopilotItems({ state, q: debounced, limit: PAGE, offset }, effectiveSignal, etagRef.current),
+                effectiveSignal,
+            );
+            if (res?.__aborted || effectiveSignal?.aborted) {
+                aborted = true;
+                return;
+            }
+            if (res?.headers?.etag) etagRef.current = res.headers.etag;
+            if (res?.status === 304) {
+                if (hasErrorRef.current) {
+                    hasErrorRef.current = false;
+                    setError('');
+                }
+                return;
+            }
+            const d = res?.data || {};
             setItems(Array.isArray(d.items) ? d.items : []);
             setTotal(d.total ?? (d.items || []).length);
-            setError('');
+            if (hasErrorRef.current) {
+                hasErrorRef.current = false;
+                setError('');
+            }
         } catch (e) {
-            if (!alive.current) return;
-            setError(isMissingEndpoint(e) ? 'This server does not have Autopilot yet. Update Omnisub.' : errorText(e));
+            if (effectiveSignal?.aborted || e?.code === 'ERR_CANCELED' || e?.name === 'CanceledError' || e?.name === 'AbortError') {
+                aborted = true;
+                return;
+            }
+            if (isMissingEndpoint(e)) {
+                setUnsupported(true);
+                hasErrorRef.current = true;
+                setError('This server does not have Autopilot yet. Update Omnisub.');
+                return;
+            }
+            hasErrorRef.current = true;
+            setError(errorText(e));
+            throw e;
         } finally {
-            if (alive.current) setLoading(false);
+            if (signal && ctrl) signal.removeEventListener('abort', onOuterAbort);
+            if (inFlightCtrlRef.current === ctrl) inFlightCtrlRef.current = null;
+            if (!aborted && !effectiveSignal?.aborted && loadingRef.current) {
+                loadingRef.current = false;
+                setLoading(false);
+            }
         }
     }, [state, debounced, offset]);
 
+    const { refresh } = usePoll(load, {
+        intervalMs: pollIntervalMs,
+        enabled: !unsupported,
+    });
+
     useEffect(() => {
-        alive.current = true;
+        if (!mountedRef.current) {
+            mountedRef.current = true;
+            return;
+        }
+        etagRef.current = null;
+        loadingRef.current = true;
         setLoading(true);
-        load();
-        const t = setInterval(() => { if (!document.hidden) load(); }, 5000);
-        const onVis = () => { if (!document.hidden) load(); };
-        document.addEventListener('visibilitychange', onVis);
-        return () => {
-            alive.current = false;
-            clearInterval(t);
-            document.removeEventListener('visibilitychange', onVis);
-        };
-    }, [load, refreshKey]);
+        if (inFlightCtrlRef.current) {
+            inFlightCtrlRef.current.abort();
+            inFlightCtrlRef.current = null;
+        }
+        refresh();
+    }, [state, debounced, offset, refreshKey, refresh]);
 
     const hasWaiting = items.some(i => i.state === 'waiting');
     useEffect(() => {
@@ -74,7 +153,7 @@ const ItemsTable = ({ state, onStateChange, toast, onChanged, refreshKey }) => {
         try {
             await fn(item.id);
             toast.success(okMsg);
-            await load();
+            await refresh();
             if (onChanged) onChanged();
         } catch (err) {
             toast.error(`${itemTitle(item)}: ${errorText(err)}`);
@@ -184,7 +263,7 @@ const ItemsTable = ({ state, onStateChange, toast, onChanged, refreshKey }) => {
             {openId && (
                 <ItemDrawer
                     itemId={openId} toast={toast} onClose={() => setOpenId(null)}
-                    onChanged={() => { load(); if (onChanged) onChanged(); }}
+                    onChanged={() => { refresh(); if (onChanged) onChanged(); }}
                 />
             )}
         </Card>

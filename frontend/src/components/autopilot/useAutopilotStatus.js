@@ -1,45 +1,72 @@
-import { useState, useEffect, useCallback, useRef } from 'react';
+import { useState, useCallback, useRef } from 'react';
 import { api } from '../../api';
-import { isMissingEndpoint, errorText, setTargetLanguage } from './autopilotMeta';
+import { usePoll } from '../../hooks/usePoll';
+import { ACTIVE_STATES, isMissingEndpoint, errorText, setTargetLanguage } from './autopilotMeta';
 
-// Polls GET /api/autopilot/status while the tab is visible and stops on unmount.
-// `unsupported` = the backend has no autopilot routes (404): older Omnisub.
-export default function useAutopilotStatus(intervalMs = 5000) {
+const IDLE_INTERVAL_MS = 30000;
+
+// Polls GET /api/autopilot/status through usePoll: fast while active or starting, slow when idle,
+// and stopped immediately on HTTP 404 (`unsupported`: older backend without autopilot routes).
+export default function useAutopilotStatus(intervalMs = 5000, idleIntervalMs = IDLE_INTERVAL_MS) {
     const [status, setStatus] = useState(null);
     const [unsupported, setUnsupported] = useState(false);
     const [error, setError] = useState('');
     const [loading, setLoading] = useState(true);
-    const alive = useRef(true);
+    const etagRef = useRef(null);
+    const hasErrorRef = useRef(false);
+    const loadingRef = useRef(true);
 
-    const refresh = useCallback(async () => {
+    const activeCount = ACTIVE_STATES.reduce((sum, s) => sum + (status?.counts?.[s] || 0), 0);
+    const starting = Boolean(status?.enabled === true && status?.running === false);
+    const pollIntervalMs = (!status || activeCount > 0 || starting) ? intervalMs : idleIntervalMs;
+
+    const fetchStatus = useCallback(async ({ signal } = {}) => {
         try {
-            const res = await api.getAutopilotStatus();
-            if (!alive.current) return;
-            setTargetLanguage(res.data?.language?.name);
-            setStatus(res.data || {});
+            const res = await api.getAutopilotStatus(signal, etagRef.current);
+            if (signal?.aborted) return;
+            if (res?.headers?.etag) etagRef.current = res.headers.etag;
+            if (res?.status === 304) {
+                if (hasErrorRef.current) {
+                    hasErrorRef.current = false;
+                    setError('');
+                }
+                return;
+            }
+            const data = res?.data || {};
+            setTargetLanguage(data?.language?.name);
+            setStatus(data);
             setUnsupported(false);
-            setError('');
+            if (hasErrorRef.current) {
+                hasErrorRef.current = false;
+                setError('');
+            }
         } catch (e) {
-            if (!alive.current) return;
-            if (isMissingEndpoint(e)) setUnsupported(true);
-            else setError(errorText(e));
+            if (signal?.aborted || e?.code === 'ERR_CANCELED' || e?.name === 'CanceledError' || e?.name === 'AbortError') {
+                return;
+            }
+            if (isMissingEndpoint(e)) {
+                setUnsupported(true);
+                if (hasErrorRef.current) {
+                    hasErrorRef.current = false;
+                    setError('');
+                }
+                return;
+            }
+            hasErrorRef.current = true;
+            setError(errorText(e));
+            throw e;
         } finally {
-            if (alive.current) setLoading(false);
+            if (!signal?.aborted && loadingRef.current) {
+                loadingRef.current = false;
+                setLoading(false);
+            }
         }
     }, []);
 
-    useEffect(() => {
-        alive.current = true;
-        refresh();
-        const t = setInterval(() => { if (!document.hidden) refresh(); }, intervalMs);
-        const onVis = () => { if (!document.hidden) refresh(); };
-        document.addEventListener('visibilitychange', onVis);
-        return () => {
-            alive.current = false;
-            clearInterval(t);
-            document.removeEventListener('visibilitychange', onVis);
-        };
-    }, [refresh, intervalMs]);
+    const { refresh } = usePoll(fetchStatus, {
+        intervalMs: pollIntervalMs,
+        enabled: !unsupported,
+    });
 
     return { status, unsupported, error, loading, refresh, setStatus };
 }

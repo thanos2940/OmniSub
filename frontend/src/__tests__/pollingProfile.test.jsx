@@ -304,7 +304,7 @@ describe('Visibility pause and adaptive idle polling profile', () => {
         expect(totalRequests(idleCounts)).toBe(9);
     });
 
-    it('pauses periodic queue polling on autopilot tab (cutting 64 req/min to 27 req/min) and refreshes on return', async () => {
+    it('pauses periodic queue polling and throttles idle autopilot polling on autopilot tab (cutting 27 req/min to 7 req/min) and refreshes on return', async () => {
         renderApp('/activity?tab=autopilot', <ActivityPage />);
         await tick(0);
         act(() => { MockWebSocket.instances[0]?.open(); });
@@ -324,10 +324,10 @@ describe('Visibility pause and adaptive idle polling profile', () => {
             reviewCount: 1,     // 60s TopBar
             updateStatus: 1,    // 60s TopBar
             events: 0,
-            autopilotStatus: 12, // 5s visible AutopilotPanel
-            autopilotItems: 12,  // 5s visible ItemsTable
+            autopilotStatus: 2, // 30s idle AutopilotPanel (down from 12)
+            autopilotItems: 2,  // 30s idle ItemsTable (down from 12)
         });
-        expect(totalRequests(autopilotCounts)).toBe(27);
+        expect(totalRequests(autopilotCounts)).toBe(7);
 
         // QUEUE_EVENTS still refreshes queue data for badge counts while on autopilot tab
         api.getQueue.mockResolvedValueOnce({

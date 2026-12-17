@@ -508,9 +508,9 @@ export const api = {
     stopAgentRunner: (now = false) => axios.post(`${API_URL}/api/agent/runner/stop`, null, { params: { now } }),
     resumeAgentRunnerNow: () => axios.post(`${API_URL}/api/agent/runner/resume-now`),
     // Autopilot (docs/PLAN_autopilot.md 4.10)
-    getAutopilotStatus: () => axios.get(`${API_URL}/api/autopilot/status`),
-    getAutopilotItems: ({ state, q, limit = 50, offset = 0 } = {}) => axios.get(`${API_URL}/api/autopilot/items`, { params: { state: state || undefined, q: q || undefined, limit, offset } }),
-    getAutopilotItem: (id) => axios.get(`${API_URL}/api/autopilot/items/${encodeURIComponent(id)}`),
+    getAutopilotStatus: (signal = undefined, etag = null) => conditionalGet(`${API_URL}/api/autopilot/status`, { signal, etag }),
+    getAutopilotItems: ({ state, q, limit = 50, offset = 0 } = {}, signal = undefined, etag = null) => conditionalGet(`${API_URL}/api/autopilot/items`, { params: { state: state || undefined, q: q || undefined, limit, offset }, signal, etag }),
+    getAutopilotItem: (id, signal = undefined, etag = null) => conditionalGet(`${API_URL}/api/autopilot/items/${encodeURIComponent(id)}`, { signal, etag }),
     retryAutopilotItem: (id) => axios.post(`${API_URL}/api/autopilot/items/${encodeURIComponent(id)}/retry`),
     skipAutopilotItem: (id) => axios.post(`${API_URL}/api/autopilot/items/${encodeURIComponent(id)}/skip`),
     autopilotItemNow: (id) => axios.post(`${API_URL}/api/autopilot/items/${encodeURIComponent(id)}/now`),
