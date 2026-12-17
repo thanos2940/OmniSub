@@ -64,6 +64,140 @@ def _init():
 _init()
 
 
+def record_feedback_batch(items: List[Dict]) -> None:
+    """Record a batch of reviewer or human corrections in one SQLite transaction and batched TM writes.
+
+    Only human-approved edits (``is_human_approved=True``, default ``True``)
+    blacklist the prior translation and promote the replacement to Translation
+    Memory as a gold ``is_user_edited=True`` entry. Automated LLM reviewer
+    suggestions (``is_human_approved=False``) are logged in ``reviewer_feedback``
+    without blacklisting or poisoning gold TM.
+    """
+    if not items:
+        return
+
+    normalized_items: List[Dict] = []
+    for item in items:
+        source = (item.get("source") or "").strip()
+        bad_target = (item.get("bad_target") or "").strip()
+        corrected_target = (item.get("corrected_target") or "").strip()
+        if not source or not corrected_target or bad_target == corrected_target:
+            continue
+        normalized_items.append({
+            "project": item["project"],
+            "episode": item["episode"],
+            "line_index": item["line_index"],
+            "source": source,
+            "bad_target": bad_target,
+            "corrected_target": corrected_target,
+            "reason": item.get("reason") or "",
+            "lang_code": item.get("lang_code"),
+            "is_human_approved": bool(item.get("is_human_approved", True)),
+        })
+
+    if not normalized_items:
+        return
+
+    now = datetime.now(timezone.utc).isoformat()
+    feedback_rows = []
+    human_items: List[Dict] = []
+    for item in normalized_items:
+        feedback_rows.append((
+            item["project"],
+            item["episode"],
+            item["line_index"],
+            item["source"],
+            item["bad_target"],
+            item["corrected_target"],
+            item["reason"],
+            now,
+            item["lang_code"],
+        ))
+        if item["is_human_approved"]:
+            human_items.append(item)
+
+    blacklist_items = [
+        {
+            "project": item["project"],
+            "episode": item["episode"],
+            "line_index": item["line_index"],
+            "source_text": item["source"],
+            "bad_target": item["bad_target"],
+            "reason": f"Feedback: {item['reason']}",
+        }
+        for item in human_items
+        if item["bad_target"]
+    ]
+
+    use_legacy_blacklist_add = blacklist.add is not getattr(blacklist, "_ORIG_ADD", blacklist.add)
+
+    # 1 & 2. Insert reviewer_feedback and (via SAVEPOINT) translation_blacklist in one commit
+    with _conn() as c:
+        c.executemany(
+            "INSERT INTO reviewer_feedback "
+            "(project, episode, line_index, source, bad_target, corrected_target, reason, created_at, lang_code) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            feedback_rows,
+        )
+        if blacklist_items and not use_legacy_blacklist_add:
+            c.execute("SAVEPOINT sp_blacklist")
+            try:
+                blacklist.add_batch(blacklist_items, conn=c)
+            except Exception as e:
+                try:
+                    c.execute("ROLLBACK TO SAVEPOINT sp_blacklist")
+                    c.execute("RELEASE SAVEPOINT sp_blacklist")
+                except Exception:
+                    pass
+                logger.error(f"Failed to blacklist bad target: {e}")
+            else:
+                c.execute("RELEASE SAVEPOINT sp_blacklist")
+        c.commit()
+
+    if blacklist_items and use_legacy_blacklist_add:
+        for item in blacklist_items:
+            try:
+                blacklist.add(
+                    item["project"],
+                    item["episode"],
+                    item["line_index"],
+                    item["source_text"],
+                    item["bad_target"],
+                    reason=item["reason"],
+                )
+            except Exception as e:
+                logger.error(f"Failed to blacklist bad target: {e}")
+
+    if not human_items:
+        return
+
+    # 3. Route positive -> Add to Translation Memory as gold examples (is_user_edited=True)
+    try:
+        global_config = storage.load_global_config()
+        if global_config.get("tm_enabled", True):
+            tm_groups: Dict[tuple, tuple] = {}
+            for item in human_items:
+                key = (item["project"], item["episode"], item["lang_code"])
+                if key not in tm_groups:
+                    tm_groups[key] = ([], [])
+                tm_groups[key][0].append(item["source"])
+                tm_groups[key][1].append(item["corrected_target"])
+
+            for (proj, ep, lc), (sources, targets) in tm_groups.items():
+                try:
+                    tm = TranslationMemory(proj, lang_code=lc)
+                    tm.add_translations(
+                        source_lines=sources,
+                        target_lines=targets,
+                        episode_name=ep,
+                        is_user_edited=True,
+                    )
+                except Exception as e:
+                    logger.error(f"Failed to add corrected target to TM: {e}")
+    except Exception as e:
+        logger.error(f"Failed to add corrected target to TM: {e}")
+
+
 def record_feedback(
     project: str,
     episode: str,
@@ -82,44 +216,17 @@ def record_feedback(
     ``is_user_edited=True`` entry. Automated LLM reviewer suggestions are logged
     in ``reviewer_feedback`` without blacklisting or poisoning gold TM.
     """
-    source = (source or "").strip()
-    bad_target = (bad_target or "").strip()
-    corrected_target = (corrected_target or "").strip()
-    
-    if not source or not corrected_target or bad_target == corrected_target:
-        return
-        
-    # 1. Insert into reviewer_feedback
-    with _conn() as c:
-        c.execute(
-            "INSERT INTO reviewer_feedback (project, episode, line_index, source, bad_target, corrected_target, reason, created_at, lang_code) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (project, episode, line_index, source, bad_target, corrected_target, reason or "", datetime.now(timezone.utc).isoformat(), lang_code)
-        )
-        c.commit()
-
-    if not is_human_approved:
-        return
-        
-    # 2. Route negative -> Add to blacklist
-    try:
-        blacklist.add(project, episode, line_index, source, bad_target, reason=f"Feedback: {reason}")
-    except Exception as e:
-        logger.error(f"Failed to blacklist bad target: {e}")
-        
-    # 3. Route positive -> Add to Translation Memory as gold example (is_user_edited=True)
-    try:
-        global_config = storage.load_global_config()
-        if global_config.get("tm_enabled", True):
-            tm = TranslationMemory(project, lang_code=lang_code)
-            tm.add_translations(
-                source_lines=[source],
-                target_lines=[corrected_target],
-                episode_name=episode,
-                is_user_edited=True
-            )
-    except Exception as e:
-        logger.error(f"Failed to add corrected target to TM: {e}")
+    record_feedback_batch([{
+        "project": project,
+        "episode": episode,
+        "line_index": line_index,
+        "source": source,
+        "bad_target": bad_target,
+        "corrected_target": corrected_target,
+        "reason": reason,
+        "lang_code": lang_code,
+        "is_human_approved": is_human_approved,
+    }])
 
 
 def get_glossary_suggestions(project: str, min_freq: int = 3) -> List[Dict]:
