@@ -254,7 +254,7 @@ class TestCascadingCancellationStress:
 
         with patch("utils.translation_queue.DB_FILE", db_file), \
              patch("utils.translation_queue.TranslationQueue._get_connection", queue._get_connection):
-            res = await cancel_job(parent_id)
+            res = cancel_job(parent_id)
 
             assert res["status"] == "cancelled"
             assert jobs[parent_id].status == "cancelled"

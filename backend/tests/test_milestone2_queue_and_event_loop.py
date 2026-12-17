@@ -350,7 +350,7 @@ class TestWizardLifecycleMilestone2:
 
         cancelled_queue_items = []
         with patch("utils.translation_queue.TranslationQueue.cancel", side_effect=lambda cid: cancelled_queue_items.append(cid)):
-            res = await cancel_job(parent_id)
+            res = cancel_job(parent_id)
 
             assert res["status"] == "cancelled"
             assert jobs[parent_id].status == "cancelled"

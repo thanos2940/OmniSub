@@ -109,12 +109,12 @@ async def test_queue_endpoints_continue_postpone_stop(test_db):
     assert q.get_item(item_id)["status"] == "pending"
 
     # 1. Postpone
-    res_post = await postpone_queue_item(item_id)
+    res_post = postpone_queue_item(item_id)
     assert res_post["status"] == "success"
     assert q.get_item(item_id)["status"] == QUEUE_STATUS_POSTPONED
 
     # 2. Continue with boost_priority=True (should set queued and priority=10)
-    res_cont = await continue_queue_item(item_id, ContinueRequest(boost_priority=True))
+    res_cont = continue_queue_item(item_id, ContinueRequest(boost_priority=True))
     assert res_cont["status"] == "success"
     assert res_cont["boost_priority"] is True
     item_boosted = q.get_item(item_id)
@@ -127,7 +127,7 @@ async def test_queue_endpoints_continue_postpone_stop(test_db):
     assert q.get_item(item_id)["status"] == QUEUE_STATUS_CANCELLED
 
     # 4. Continue with query parameter boost_priority=False
-    res_cont2 = await continue_queue_item(item_id, request=None, boost_priority=False)
+    res_cont2 = continue_queue_item(item_id, request=None, boost_priority=False)
     assert res_cont2["status"] == "success"
     assert res_cont2["boost_priority"] is False
     item_unboosted = q.get_item(item_id)

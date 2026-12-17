@@ -570,7 +570,7 @@ class TestConcurrentCancellationCompletionRaceStress:
             await asyncio.sleep(0.003 * ((hash(item_id) >> 2) % 6 + 1))
             jid = f"bg_{item_id}"
             with patch("services.background_worker.worker", worker):
-                await cancel_job(jid)
+                cancel_job(jid)
 
         cancel_tasks = [asyncio.create_task(cancel_worker(item["id"])) for item in claimed_items]
 

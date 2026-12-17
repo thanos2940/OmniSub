@@ -137,12 +137,12 @@ async def test_queue_router_endpoints(test_db):
     item_id = q.enqueue("ProjC", "Ep01", priority=2)
 
     # Test postpone
-    res_post = await postpone_queue_item(item_id)
+    res_post = postpone_queue_item(item_id)
     assert res_post["status"] == "success"
     assert q.get_item(item_id)["status"] == "postponed"
 
     # Test continue
-    res_cont = await continue_queue_item(item_id, ContinueRequest(boost_priority=True))
+    res_cont = continue_queue_item(item_id, ContinueRequest(boost_priority=True))
     assert res_cont["status"] == "success"
     assert q.get_item(item_id)["status"] == "queued"
     assert q.get_item(item_id)["priority"] == 10

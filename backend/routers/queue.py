@@ -492,7 +492,7 @@ async def check_daily_limit():
 
 
 @router.post("/api/queue/{item_id}/retry")
-async def retry_queue_item(item_id: str):
+def retry_queue_item(item_id: str):
     queue = TranslationQueue()
     queue.retry_now(item_id)
     try:
@@ -522,7 +522,7 @@ async def release_queue_item(item_id: str):
 
 
 @router.post("/api/queue/{item_id}/prioritize")
-async def prioritize_queue_item(item_id: str):
+def prioritize_queue_item(item_id: str):
     queue = TranslationQueue()
     queue.prioritize(item_id)
     return {"status": "success"}
@@ -530,7 +530,7 @@ async def prioritize_queue_item(item_id: str):
 
 @router.get("/api/queue/{item_id}/logs")
 @router.get("/queue/{item_id}/logs")
-async def get_queue_item_logs(item_id: str):
+def get_queue_item_logs(item_id: str):
     queue = TranslationQueue()
     logs = queue.get_logs(item_id)
     return {"logs": logs}
@@ -542,7 +542,7 @@ class ContinueRequest(BaseModel):
 
 @router.post("/api/queue/{item_id}/postpone")
 @router.post("/queue/{item_id}/postpone")
-async def postpone_queue_item(item_id: str):
+def postpone_queue_item(item_id: str):
     from services.queue_service import postpone_item
     success = postpone_item(item_id)
     return {"status": "success" if success else "not_found", "item_id": item_id}
@@ -550,7 +550,7 @@ async def postpone_queue_item(item_id: str):
 
 @router.post("/api/queue/{item_id}/continue")
 @router.post("/queue/{item_id}/continue")
-async def continue_queue_item(item_id: str, request: Optional[ContinueRequest] = None, boost_priority: Optional[bool] = None):
+def continue_queue_item(item_id: str, request: Optional[ContinueRequest] = None, boost_priority: Optional[bool] = None):
     boost = True
     if request is not None and request.boost_priority is not None:
         boost = request.boost_priority
