@@ -154,10 +154,13 @@ class TestJobLookup:
 class TestEvents:
 
     def test_queue_changes_are_broadcast_once_per_burst(self, monkeypatch):
+        with event_broadcaster._queue_lock:
+            if event_broadcaster._queue_timer is not None:
+                event_broadcaster._queue_timer.cancel()
+                event_broadcaster._queue_timer = None
+            event_broadcaster._queue_last = 0.0
         events = []
         monkeypatch.setattr(event_broadcaster, "broadcast_event", lambda kind, data=None: events.append((kind, data)))
-        monkeypatch.setattr(event_broadcaster, "_queue_last", 0.0)
-        monkeypatch.setattr(event_broadcaster, "_queue_timer", None)
         q = TranslationQueue()
         item = q.enqueue(project_name="Snap Show", episode_name="S01E01", priority=PRIORITY_MANUAL, kind=KIND_TRANSLATION)
         q.update_status(item, status="running")   # first change: at once
