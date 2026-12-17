@@ -158,6 +158,8 @@ Gemini API request, and an episode with a subtitle already on disk (from Bazarr,
 | Backlog | `autopilot_backlog_mode` | `off` | Also translate older titles: `newest` or `oldest` first. |
 | Backlog per day | `autopilot_backlog_daily_limit` | `20` | |
 | An embedded track counts | `autopilot_count_embedded_greek` | on | A target-language track inside the video counts as a subtitle. |
+| Extract embedded target track | `autopilot_extract_embedded_target` | on | Extracts an embedded target-language text track to a sidecar subtitle without AI translation. |
+| Restore & resync archived subtitles | `autopilot_archive_resync_enabled` | on | Reuses and resyncs archived translations when a media file is upgraded or redownloaded. |
 | Skip media already in the target language | `autopilot_skip_original_greek` | on | A show whose original language is the target is left alone (also for playback). |
 | Only monitored | `autopilot_monitored_only` | on | |
 | Never overwrite other subtitles | `autopilot_protect_foreign_subs` | on | A target-language file Omnisub did not write is never replaced. |
