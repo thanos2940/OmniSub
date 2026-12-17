@@ -190,6 +190,35 @@ def test_audit_library_of_an_empty_library(service):
     assert res["projects"] == [] and res["totals"]["projects"] == 0
 
 
+def test_repeated_audit_library_skips_writes_and_cache_rebuilds(service, library, exports, monkeypatch):
+    first = service.audit_library()
+    assert first["success"] is True
+
+    saves = []
+    refreshes = []
+    real_save = storage.save_episode_metadata
+    real_refresh = storage.refresh_library_cache_for_project
+
+    monkeypatch.setattr(
+        storage, "save_episode_metadata",
+        lambda *a, **kw: (saves.append((a, kw)), real_save(*a, **kw))[1],
+    )
+    monkeypatch.setattr(
+        storage, "refresh_library_cache_for_project",
+        lambda name: (refreshes.append(name), real_refresh(name))[1],
+    )
+
+    second = service.audit_library()
+    assert second["success"] is True
+    assert saves == []
+    assert refreshes == []
+    assert second["totals"] == first["totals"]
+    assert [p["project_name"] for p in second["projects"]] == [p["project_name"] for p in first["projects"]]
+    for proj in second["projects"]:
+        for ep in proj["episodes"]:
+            assert ep["checked_at"]
+
+
 # --------------------------------------------------------------------------- the background job
 
 def _wait_finished(client, timeout=30):

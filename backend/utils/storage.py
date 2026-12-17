@@ -87,6 +87,7 @@ from utils.storage_modules.subtitle_store import (
 # 6. Stats, Library Aggregation, and Index Sync
 from utils.storage_modules.stats_and_index import (
     invalidate_arr_library_cache,
+    refresh_library_cache_for_project,
     _index_episode,
     update_project_stats_on_change,
     get_arr_library,
@@ -137,6 +138,7 @@ __all__ = [
     "original_subtitle_exists",
     "target_subtitle_exists",
     "invalidate_arr_library_cache",
+    "refresh_library_cache_for_project",
     "update_project_stats_on_change",
     "get_arr_library",
     "get_library",

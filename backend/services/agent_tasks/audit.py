@@ -16,6 +16,15 @@ from utils.translation_queue import PRIORITY_BACKLOG, PRIORITY_MANUAL
 from services import agent_workspace as aw
 from services.agent_tasks.common import logger, _now
 
+_GAP_FIELDS = ("dialogue", "signs", "total_lines", "misplaced", "broken")
+
+
+def _gaps_changed(existing: Any, updated: Dict[str, Any]) -> bool:
+    """Whether any semantic gap field differs from stored metadata (ignoring checked_at)."""
+    if not isinstance(existing, dict):
+        return True
+    return any(field not in existing or existing[field] != updated[field] for field in _GAP_FIELDS)
+
 
 class AuditMixin:
     def audit_project(self, project_name: str, requeue: bool = False, full: bool = False,
@@ -47,45 +56,53 @@ class AuditMixin:
         cleared_eps: List[str] = []
         fixes: Dict[str, Any] = {"repaired_lines": 0, "broken_cleared": 0, "disk_repaired": [], "disk_failed": [],
                                  "reexported": [], "reexport_failed": []}
-        for ep in storage.list_episodes(matched):
-            cues = storage.load_episode_data(matched, ep) or []
-            if not cues:
-                continue
-            broken = self._broken_cues(cues, code, known_mojibake=self._had_mojibake_repair(matched, ep))
-            applied = {"applied": 0, "cleared": 0}
-            if repair:
-                # Before the gaps are counted: lines cleared here are gaps for the requeue below.
-                applied = self._repair_episode(matched, ep, cues, broken, code, requeue, fixes)
-                if applied["cleared"]:
-                    cleared_eps.append(ep)
-            units, stats = aw.build_units(cues, code, True, full=False, project_meta=proj_meta)
-            has_any = stats["already_translated_units"] > 0
-            found = self._misplaced_cues(cues, code) if misplaced and has_any else []
-            gaps = {"dialogue": stats["dialogue_units"], "signs": stats["sign_units"],
-                    "total_lines": stats["distinct_units"], "misplaced": len(found),
-                    "broken": len(broken) - applied["applied"], "checked_at": _now()}
-            meta = storage.load_episode_metadata(matched, ep) or {}
-            if meta.get("translation_gaps") != gaps:
-                meta["translation_gaps"] = gaps
-                storage.save_episode_metadata(matched, ep, meta, update_stats=False)
-            row = {"episode_name": ep, "translated_lines": stats["already_translated_units"],
-                   **{k: v for k, v in gaps.items() if k != "broken"}}
-            rows.append(row)
-            if units and (has_any or meta.get("translated")):
-                incomplete.append(ep)
-            if broken or found:
-                row["imported"] = not self._translated_here(meta)
-            if broken:
-                counts = Counter(b["kind"] for b in broken)
-                row["broken"] = {k: counts[k] for k in text_repair.KINDS if counts[k]}
-                row["broken_lines"] = [{"line": b["cue"] + 1, "kind": b["kind"]} for b in broken[:40]]
-                damaged.append(ep)
-            if found:
-                row["misplaced_lines"] = [{"line": m["cue"] + 1, "fits_line": m["belongs_to"] + 1} for m in found[:40]]
-                if row["imported"]:
-                    imported.append(ep)
-                else:
-                    wrong[ep] = found
+        metadata_changed = False
+        try:
+            for ep in storage.list_episodes(matched):
+                cues = storage.load_episode_data(matched, ep) or []
+                if not cues:
+                    continue
+                broken = self._broken_cues(cues, code, known_mojibake=self._had_mojibake_repair(matched, ep))
+                applied = {"applied": 0, "cleared": 0}
+                if repair:
+                    # Before the gaps are counted: lines cleared here are gaps for the requeue below.
+                    applied = self._repair_episode(matched, ep, cues, broken, code, requeue, fixes)
+                    if applied["cleared"]:
+                        cleared_eps.append(ep)
+                units, stats = aw.build_units(cues, code, True, full=False, project_meta=proj_meta)
+                has_any = stats["already_translated_units"] > 0
+                found = self._misplaced_cues(cues, code) if misplaced and has_any else []
+                gaps = {"dialogue": stats["dialogue_units"], "signs": stats["sign_units"],
+                        "total_lines": stats["distinct_units"], "misplaced": len(found),
+                        "broken": len(broken) - applied["applied"], "checked_at": _now()}
+                meta = storage.load_episode_metadata(matched, ep) or {}
+                if _gaps_changed(meta.get("translation_gaps"), gaps):
+                    meta["translation_gaps"] = gaps
+                    storage.save_episode_metadata(
+                        matched, ep, meta, update_stats=False, refresh_cache=False
+                    )
+                    metadata_changed = True
+                row = {"episode_name": ep, "translated_lines": stats["already_translated_units"],
+                       **{k: v for k, v in gaps.items() if k != "broken"}}
+                rows.append(row)
+                if units and (has_any or meta.get("translated")):
+                    incomplete.append(ep)
+                if broken or found:
+                    row["imported"] = not self._translated_here(meta)
+                if broken:
+                    counts = Counter(b["kind"] for b in broken)
+                    row["broken"] = {k: counts[k] for k in text_repair.KINDS if counts[k]}
+                    row["broken_lines"] = [{"line": b["cue"] + 1, "kind": b["kind"]} for b in broken[:40]]
+                    damaged.append(ep)
+                if found:
+                    row["misplaced_lines"] = [{"line": m["cue"] + 1, "fits_line": m["belongs_to"] + 1} for m in found[:40]]
+                    if row["imported"]:
+                        imported.append(ep)
+                    else:
+                        wrong[ep] = found
+        finally:
+            if metadata_changed:
+                storage.refresh_library_cache_for_project(matched)
         result = {"success": True, "project_name": matched, "episodes": rows,
                   "incomplete": incomplete, "incomplete_count": len(incomplete),
                   "misplaced": sorted(wrong), "misplaced_count": len(wrong), "misplaced_imported": imported,
