@@ -119,10 +119,10 @@ def fix_subtitles_with_se(parsed_data: List[Dict], target_lang_code: Optional[st
     see it as empty and blank the line.
     """
     config = load_global_config()
-    se_path = config.get("subtitle_edit_path")
+    se_path = _se_executable(config)
 
-    if not se_path or not os.path.exists(se_path):
-        return parsed_data # Skip if SE not configured or not found
+    if not se_path:
+        return parsed_data  # Skip if SE not configured, missing, or invalid
 
     from utils.subtitle_conformance import default_limits
     limits = default_limits(config)
@@ -229,9 +229,19 @@ def fix_subtitles_with_se(parsed_data: List[Dict], target_lang_code: Optional[st
 # Manual per-track "Apply common fixes"
 # ---------------------------------------------------------------------------
 
-def _se_executable() -> Optional[str]:
-    se_path = load_global_config().get("subtitle_edit_path")
-    return se_path if (se_path and os.path.exists(se_path)) else None
+def _se_executable(config: Optional[Dict] = None) -> Optional[str]:
+    from utils.executable_validation import validate_subtitle_edit_path
+
+    cfg = config if config is not None else load_global_config()
+    se_path = cfg.get("subtitle_edit_path")
+    if not se_path:
+        return None
+    try:
+        resolved = validate_subtitle_edit_path(se_path)
+    except ValueError as exc:
+        logger.warning("Ignoring invalid configured subtitle_edit_path %r: %s", se_path, exc)
+        return None
+    return str(resolved) if resolved is not None else None
 
 
 def _run_se_cli(srt_content: str) -> str:

@@ -9,6 +9,11 @@ from pydantic import BaseModel
 from fastapi import APIRouter, HTTPException, Request
 
 from utils import storage
+from utils.executable_validation import (
+    validate_alass_path,
+    validate_ffmpeg_path,
+    validate_subtitle_edit_path,
+)
 from utils.rate_limiter import translation_rate_limiter, per_model_rate_limiter
 from routers.schemas import SettingsRequest, ApiKeyRequest
 
@@ -20,21 +25,12 @@ def _validate_subtitle_edit_path(path: str) -> None:
     """Guard against subtitle_edit_path being turned into an arbitrary-executable
     launcher: it's later passed straight to subprocess.run() (utils/subtitle_fixer.py)
     whenever a user clicks "Fix Common Errors". Require an absolute path to an
-    existing SubtitleEdit*.exe rather than trusting whatever the client sends."""
-    if not path:
-        return
-    p = Path(path)
-    if not p.is_absolute():
-        raise HTTPException(status_code=422, detail="subtitle_edit_path must be an absolute path.")
-    if p.suffix.lower() != ".exe":
-        raise HTTPException(status_code=422, detail="subtitle_edit_path must point to an .exe file.")
-    if not p.name.lower().startswith("subtitleedit"):
-        raise HTTPException(
-            status_code=422,
-            detail="subtitle_edit_path must point to a SubtitleEdit*.exe executable.",
-        )
-    if not p.is_file():
-        raise HTTPException(status_code=422, detail=f"subtitle_edit_path does not exist: {path}")
+    existing SubtitleEdit*.exe outside DATA_DIR rather than trusting whatever the
+    client sends."""
+    try:
+        validate_subtitle_edit_path(path)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
 def _validate_ffmpeg_path(path: str) -> None:
@@ -42,29 +38,13 @@ def _validate_ffmpeg_path(path: str) -> None:
     straight to subprocess when extracting embedded subtitles.
 
     Accepts either the ffmpeg executable itself or the directory holding it (ffprobe
-    is resolved as a sibling), so the user can point at a release folder. Empty means
-    "look on PATH", which is how the Docker image finds it.
+    is resolved and validated as a sibling), so the user can point at a release
+    folder. Empty means "look on PATH", which is how the Docker image finds it.
     """
-    if not path:
-        return
-    p = Path(path)
-    if not p.is_absolute():
-        raise HTTPException(status_code=422, detail="ffmpeg_path must be an absolute path.")
-    if p.is_dir():
-        names = ("ffmpeg.exe", "ffmpeg")
-        if not any((p / n).is_file() for n in names):
-            raise HTTPException(
-                status_code=422,
-                detail=f"ffmpeg_path directory does not contain an ffmpeg executable: {path}",
-            )
-        return
-    if not p.is_file():
-        raise HTTPException(status_code=422, detail=f"ffmpeg_path does not exist: {path}")
-    if not p.stem.lower().startswith("ffmpeg"):
-        raise HTTPException(
-            status_code=422,
-            detail="ffmpeg_path must point to an ffmpeg executable (or the folder containing it).",
-        )
+    try:
+        validate_ffmpeg_path(path)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
 def _validate_alass_path(path: str) -> None:
@@ -72,27 +52,10 @@ def _validate_alass_path(path: str) -> None:
     this value is passed to subprocess.run() during pre-translation audio sync
     (services/subtitle_timing.py). Empty means fall back to env/PATH.
     """
-    if not path:
-        return
-    p = Path(path)
-    if not p.is_absolute():
-        raise HTTPException(status_code=422, detail="alass_path must be an absolute path.")
-    if not p.is_file():
-        raise HTTPException(status_code=422, detail=f"alass_path does not exist: {path}")
-    if not p.stem.lower().startswith("alass"):
-        raise HTTPException(
-            status_code=422,
-            detail="alass_path must point to an alass executable.",
-        )
     try:
-        resolved = p.resolve()
-    except OSError:
-        raise HTTPException(status_code=422, detail=f"alass_path could not be resolved: {path}")
-    if not resolved.is_file() or not resolved.stem.lower().startswith("alass"):
-        raise HTTPException(
-            status_code=422,
-            detail="alass_path must point to an alass executable.",
-        )
+        validate_alass_path(path)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
 def obfuscate_api_key(api_key: str) -> str:
