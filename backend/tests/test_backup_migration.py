@@ -25,6 +25,7 @@ from services.backup_service import (
     get_backup_estimate,
     import_migration_bundle,
     inspect_migration_bundle,
+    keep_target_server_settings,
     normalize_path_for_local_server,
 )
 
@@ -907,4 +908,69 @@ def test_import_blanks_invalid_alass_path_and_preserves_valid(
     import_migration_bundle(good_bundle, remap_unc_to_local=False, target_data_dir=good_target)
     good_cfg = json.loads((good_target / "config.json").read_text(encoding="utf-8"))
     assert good_cfg["alass_path"] == str(valid_alass)
+
+
+def test_keep_target_server_settings_preserves_or_strips_cors_allow_origins():
+    """keep_target_server_settings keeps target cors_allow_origins and strips it when target has none."""
+    # 1. Target has cors_allow_origins configured -> preserved over bundle value (even without login)
+    bundle_cfg = {
+        "cors_allow_origins": ["https://untrusted.example"],
+        "url_base": "/bundle",
+        "trusted_proxies": "10.0.0.1",
+        "gemini_api_key": "bundle_key",
+    }
+    live_cfg = {
+        "cors_allow_origins": ["https://trusted-target.example"],
+        "url_base": "/target",
+        "trusted_proxies": "127.0.0.1",
+    }
+    keep_target_server_settings(bundle_cfg, live_cfg)
+    assert bundle_cfg["cors_allow_origins"] == ["https://trusted-target.example"]
+    assert bundle_cfg["url_base"] == "/target"
+    assert bundle_cfg["trusted_proxies"] == "127.0.0.1"
+    assert bundle_cfg["gemini_api_key"] == "bundle_key"
+
+    # 2. Target has no cors_allow_origins configured -> bundle's value is stripped
+    bundle_cfg_no_target = {
+        "cors_allow_origins": ["https://untrusted.example"],
+        "gemini_api_key": "bundle_key",
+    }
+    keep_target_server_settings(bundle_cfg_no_target, {"auth_enabled": False})
+    assert "cors_allow_origins" not in bundle_cfg_no_target
+    assert bundle_cfg_no_target["gemini_api_key"] == "bundle_key"
+
+
+def test_import_migration_bundle_preserves_and_strips_cors_allow_origins(
+    sample_data_dir: Path, tmp_path: Path
+):
+    """import_migration_bundle must preserve target cors_allow_origins or strip imported origins."""
+    src_cfg = json.loads((sample_data_dir / "config.json").read_text(encoding="utf-8"))
+    src_cfg["cors_allow_origins"] = ["https://untrusted.example"]
+    (sample_data_dir / "config.json").write_text(json.dumps(src_cfg, indent=2), encoding="utf-8")
+
+    bundle_zip = tmp_path / "cors_bundle.zip"
+    create_migration_bundle(output_path=bundle_zip, mode="compact", data_dir=sample_data_dir)
+
+    # 1. Target with existing cors_allow_origins keeps its own allowlist
+    target_with_cors = tmp_path / "target_with_cors"
+    target_with_cors.mkdir()
+    (target_with_cors / "config.json").write_text(
+        json.dumps({"cors_allow_origins": ["https://trusted-target.example"]}),
+        encoding="utf-8",
+    )
+    import_migration_bundle(bundle_zip, remap_unc_to_local=False, target_data_dir=target_with_cors)
+    installed_with_cors = json.loads((target_with_cors / "config.json").read_text(encoding="utf-8"))
+    assert installed_with_cors.get("cors_allow_origins") == ["https://trusted-target.example"]
+
+    # 2. Target without cors_allow_origins strips the bundle's allowlist
+    target_without_cors = tmp_path / "target_without_cors"
+    target_without_cors.mkdir()
+    (target_without_cors / "config.json").write_text(
+        json.dumps({"queue_worker_paused": False}),
+        encoding="utf-8",
+    )
+    import_migration_bundle(bundle_zip, remap_unc_to_local=False, target_data_dir=target_without_cors)
+    installed_without_cors = json.loads((target_without_cors / "config.json").read_text(encoding="utf-8"))
+    assert "cors_allow_origins" not in installed_without_cors
+
 
