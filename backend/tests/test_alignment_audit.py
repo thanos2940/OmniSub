@@ -788,3 +788,154 @@ async def test_whole_episode_lean_pass_accepts_unique_consecutive_indices_withou
     assert not any("retrying with source_echo verification" in log for log in jobs[job_id].logs)
     data = storage.load_episode("TP_DUP", "E01")["data"]
     assert [row["translations"]["el"] for row in data] == [f"Καθαρή {i + 1}" for i in range(5)]
+
+
+# --- neighbor-owned shared anchor regression tests ----------------------------
+
+def test_aligned_spelled_out_number_next_to_neighbor_owning_same_digit_produces_no_findings():
+    forward_rows = [
+        _line("We need 100 soldiers", "Χρειαζόμαστε εκατό στρατιώτες"),
+        _line("Send 100 soldiers now", "Στείλε 100 στρατιώτες τώρα"),
+    ]
+    assert audit_alignment(forward_rows, "el") == []
+    assert alignment_tickets(forward_rows, "el") == []
+
+    backward_rows = [
+        _line("Send 100 soldiers now", "Στείλε 100 στρατιώτες τώρα"),
+        _line("We need 100 soldiers", "Χρειαζόμαστε εκατό στρατιώτες"),
+    ]
+    assert audit_alignment(backward_rows, "el") == []
+    assert alignment_tickets(backward_rows, "el") == []
+
+
+def test_aligned_pronominalized_glossary_term_next_to_neighbor_owning_same_term_produces_no_findings():
+    forward_rows = [
+        _line("Naruto ran ahead", "Έτρεξε μπροστά"),
+        _line("Naruto will protect us", "Ο Naruto θα μας προστατεύσει"),
+    ]
+    assert audit_alignment(forward_rows, "el", verbatim_terms=["Naruto"]) == []
+    assert alignment_tickets(forward_rows, "el", verbatim_terms=["Naruto"]) == []
+
+    backward_rows = [
+        _line("Naruto will protect us", "Ο Naruto θα μας προστατεύσει"),
+        _line("Naruto ran ahead", "Έτρεξε μπροστά"),
+    ]
+    assert audit_alignment(backward_rows, "el", verbatim_terms=["Naruto"]) == []
+    assert alignment_tickets(backward_rows, "el", verbatim_terms=["Naruto"]) == []
+
+
+def test_partially_aligned_neighbor_owning_shared_anchor_produces_no_false_drift():
+    # Neighbor cue owns "100" in its own source, even though it only keeps 1 of 3
+    # source anchors (self_score = 1/3 < 0.5). Subtracting neighbor source anchors
+    # must still prevent cue 0 from voting a false shift onto cue 1.
+    rows = [
+        _line("Take 100 steps", "Κάνε εκατό βήματα"),
+        _line(
+            "100 steps, 200 meters, and 300 seconds",
+            "100 βήματα, διακόσια μέτρα και τριακόσια δευτερόλεπτα",
+        ),
+    ]
+    assert audit_alignment(rows, "el") == []
+    assert alignment_tickets(rows, "el") == []
+
+
+def test_genuine_shift_with_shared_and_unowned_anchor_reports_unowned_strength():
+    # Cue 1 legitimately owns "Sephiroth" (len 9), but cue 0's translation leaked
+    # into slot 1 bringing unowned anchor "1985" (len 4). The shift must still be
+    # detected, and its strength must reflect only the unowned anchor (4, not 9).
+    rows = [
+        _line("Sephiroth arrived in 1985", "Κάτι εντελώς άσχετο"),
+        _line("Sephiroth waited patiently", "Ο Sephiroth έφτασε το 1985"),
+    ]
+    findings = audit_alignment(rows, "el", verbatim_terms=["Sephiroth"])
+    assert findings == [{"start": 0, "end": 0, "delta": 1, "lines": [0], "strength": 4}]
+
+
+@pytest.mark.asyncio
+async def test_whole_episode_lean_pass_with_neighbor_owned_shared_anchors_completes_without_retry(
+    tmp_path, monkeypatch
+):
+    import asyncio
+    import json
+    import utils.storage as storage
+    import utils.metadata_index as metadata_index
+    from services import translation_service
+    from utils.jobs_manager import jobs, JobStatus
+    from utils.rate_limiter import no_op_rate_limiter
+    from utils.structured_output import SceneTranslationResponse
+
+    job_id = "itest_whole_neighbor_anchors"
+    monkeypatch.setattr(storage, "PROJECTS_DIR", tmp_path / "projects")
+    monkeypatch.setattr(metadata_index, "upsert", lambda *a, **k: None)
+    monkeypatch.setattr(metadata_index, "count_translated", lambda *a, **k: None)
+    monkeypatch.setattr(metadata_index, "set_review_count", lambda *a, **k: None)
+    monkeypatch.setattr(
+        "utils.storage.load_global_config",
+        lambda: {"structured_output_enabled": True, "source_echo_enabled": False},
+    )
+
+    storage.create_project("TP_ANCHOR", {
+        "target_language": "Greek",
+        "settings": {"translation_model": "gemini-2.5-flash"},
+        "glossary": {"terms": [{"term": "Naruto", "keep_original": True}]},
+    })
+    source_lines = [
+        "We need 100 soldiers",
+        "Send 100 soldiers now",
+        "Naruto ran ahead",
+        "Naruto will protect us",
+        "Stay calm",
+    ]
+    expected_translations = [
+        "Χρειαζόμαστε εκατό στρατιώτες",
+        "Στείλε 100 στρατιώτες τώρα",
+        "Έτρεξε μπροστά",
+        "Ο Naruto θα μας προστατεύσει",
+        "Μείνε ψύχραιμος",
+    ]
+    rows = [
+        {
+            "id": str(i + 1),
+            "timecode": f"00:00:{i:02d},000 --> 00:00:{i:02d},500",
+            "original": text,
+            "translated": "",
+            "translations": {},
+        }
+        for i, text in enumerate(source_lines)
+    ]
+    storage.save_episode("TP_ANCHOR", "E01", rows, {"arr_media_path": None})
+    jobs[job_id] = JobStatus(id=job_id, status="running", progress=0.0, message="", logs=[])
+
+    schemas = []
+
+    async def scripted_generate(model_name, prompt, **kwargs):
+        schemas.append(kwargs.get("response_schema"))
+        return json.dumps({
+            "lines": [
+                {"i": i + 1, "t": text}
+                for i, text in enumerate(expected_translations)
+            ]
+        })
+
+    monkeypatch.setattr("adk_agents.llm_factory.generate", scripted_generate)
+
+    ok = await translation_service._translate_episode_atomic(
+        job_id=job_id,
+        project_name="TP_ANCHOR",
+        episode_name="E01",
+        target_lang="Greek",
+        shared_agent=None,
+        rate_limiter=no_op_rate_limiter,
+        semaphore=asyncio.Semaphore(2),
+        global_config=_whole_episode_config(),
+        total_episodes=1,
+        episode_idx=0,
+        start_progress=0.0,
+        model_name="gemini-2.5-flash",
+    )
+
+    assert ok is True
+    assert schemas == [SceneTranslationResponse]
+    assert not any("retrying with source_echo verification" in log for log in jobs[job_id].logs)
+    data = storage.load_episode("TP_ANCHOR", "E01")["data"]
+    assert [row["translations"]["el"] for row in data] == expected_translations
