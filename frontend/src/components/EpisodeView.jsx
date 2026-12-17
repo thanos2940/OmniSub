@@ -20,10 +20,178 @@ const getLangCode = (langName) => LANG_MAP[langName] || "en";
 
 const isTranslatableLine = (item) => item.translatable !== false && item._ass?.translatable !== false;
 
+const EpisodeJobMonitor = ({
+    projectName,
+    episodeName,
+    addJobRef,
+    onCompletedJob,
+    onActiveJobRunningChange,
+    pollLive,
+}) => {
+    const { addJob, activeJobs, isLive } = useJobs();
+    addJobRef.current = addJob;
+
+    // Watch for completed translation jobs (model engine) of this project: one of this episode, or one
+    // that names no episode (a project-wide run).
+    const completedJob = useMemo(() => {
+        const jobs = Object.values(activeJobs);
+        return jobs.find(job =>
+            job.status === 'completed' &&
+            ['translate_episode', 'batch_translate', 'auto_translate', 'pipeline', 'retranslate_compare', 'retranslate_invalidated'].includes(job.type) &&
+            (job.metadata?.projectId ?? job.project_name) === projectName &&
+            (!job.metadata?.episodeName || job.metadata.episodeName === episodeName)
+        );
+    }, [activeJobs, episodeName, projectName]);
+
+    useEffect(() => {
+        if (completedJob) {
+            onCompletedJob(completedJob);
+        }
+    }, [completedJob, onCompletedJob]);
+
+    // Live View Polling: reload progressively while the server lists work on THIS episode (a job or a
+    // running queue row whose project and episode both match).
+    const isTranslating = isLive(projectName, episodeName);
+    usePoll(pollLive, { intervalMs: 3000, enabled: isTranslating });
+
+    const hasActiveJob = Object.values(activeJobs).some(job =>
+        job.status === 'running' &&
+        job.type === 'translate_episode' &&
+        job.metadata?.episodeName === episodeName
+    );
+
+    useEffect(() => {
+        onActiveJobRunningChange(hasActiveJob);
+        return () => onActiveJobRunningChange(false);
+    }, [hasActiveJob, onActiveJobRunningChange]);
+
+    return null;
+};
+
+const EpisodeJobHeader = ({
+    projectName,
+    episodeName,
+    project,
+    subtitle,
+    queueEntry,
+    complete,
+    hasTranslation,
+    isAssFormat,
+    processing,
+    queueing,
+    notice,
+    clearNotice,
+    targetLanguages,
+    selectedLang,
+    onSelectLang,
+    onSwitchEpisode,
+    onStartTranslate,
+    onSetConfirm,
+    onApplyFixes,
+    onOpenHarvestModal,
+}) => {
+    const { activeJobs } = useJobs();
+
+    const activeJob = Object.values(activeJobs).find(job =>
+        job.status === 'running' &&
+        job.type === 'translate_episode' &&
+        job.metadata?.episodeName === episodeName
+    );
+    const running = !!activeJob || queueEntry?.phase === 'running';
+    const runProgress = activeJob ? activeJob.progress : queueEntry?.progress;
+    const busy = processing || running || queueing;
+
+    return (
+        <div className="shrink-0 border-b border-gray-200 bg-white px-4 pb-1 pt-4 dark:border-gray-750 dark:bg-gray-850 sm:px-6 [&>header]:mb-3">
+            <PageHeader
+                breadcrumb={[
+                    { label: 'Library', to: '/' },
+                    { label: project?.name || projectName, to: `/project/${encodeURIComponent(projectName)}` },
+                    { label: episodeName },
+                ]}
+                title={episodeName}
+                subtitle={subtitle}
+                actions={(
+                    <>
+                        {queueEntry && !activeJob ? (
+                            <StatusChip tone={queueEntry.phase === 'queued' ? 'info' : 'accent'} icon={queueEntry.phase === 'queued' ? Clock : Loader2}
+                                spinning={queueEntry.phase !== 'queued'}
+                                className="px-3 py-1.5 text-sm">
+                                {queueEntry.phase === 'running' ? 'Translating…' : queueEntry.phase === 'extracting' ? 'Extracting the subtitle…' : 'Queued'}
+                            </StatusChip>
+                        ) : complete ? (
+                            <Button icon={RotateCcw} disabled={busy} onClick={() => onSetConfirm('retranslate')}>Retranslate</Button>
+                        ) : (
+                            <Button variant="primary" icon={Languages} disabled={busy} loading={queueing} onClick={() => onStartTranslate(false)}
+                                title={hasTranslation ? 'Translate the lines that are still missing' : undefined}>
+                                Translate
+                            </Button>
+                        )}
+                        <OverflowMenu items={[
+                            { label: 'Fix source with SubtitleEdit', icon: Wand2, disabled: busy, hidden: isAssFormat, onClick: () => onApplyFixes('source') },
+                            { label: 'Fix translation with SubtitleEdit', icon: Wand2, hidden: !hasTranslation || isAssFormat, disabled: busy, onClick: () => onApplyFixes('target') },
+                            { label: 'Find terms in this episode', icon: Sparkles, disabled: busy, onClick: onOpenHarvestModal },
+                            { label: 'Delete translation', icon: Trash2, danger: true, hidden: !hasTranslation, disabled: busy, onClick: () => onSetConfirm('clear') },
+                        ]} />
+                    </>
+                )}
+            >
+                {(project?.episodes?.length > 1 || targetLanguages.length > 1) && (
+                    <div className="flex flex-wrap items-center gap-3 text-sm text-gray-600 dark:text-gray-300">
+                        {project?.episodes?.length > 1 && (
+                            <label className="flex items-center gap-2">
+                                Episode
+                                <select value={episodeName} onChange={(e) => onSwitchEpisode(e.target.value)}
+                                    className="rounded-lg border border-gray-250 bg-white px-2 py-1 text-sm dark:border-gray-700 dark:bg-gray-900">
+                                    {project.episodes.map(ep => {
+                                        const epN = typeof ep === 'string' ? ep : ep.name;
+                                        return <option key={epN} value={epN}>{epN}</option>;
+                                    })}
+                                </select>
+                            </label>
+                        )}
+                        {targetLanguages.length > 1 && (
+                            <label className="flex items-center gap-2">
+                                Language
+                                <select value={selectedLang} onChange={(e) => onSelectLang(e.target.value)}
+                                    className="rounded-lg border border-gray-250 bg-white px-2 py-1 text-sm dark:border-gray-700 dark:bg-gray-900">
+                                    {targetLanguages.map(lang => <option key={lang} value={lang}>{lang}</option>)}
+                                </select>
+                            </label>
+                        )}
+                    </div>
+                )}
+            </PageHeader>
+
+            {(running || notice) && (
+                <div className="mb-3 space-y-2">
+                    {running && (
+                        <div className="space-y-1" role="status">
+                            <div className="flex justify-between text-xs text-gray-600 dark:text-gray-300">
+                                <span>{activeJob?.message || 'Translating this episode…'}</span>
+                                {runProgress != null && <span className="tabular-nums">{Math.round(runProgress)}%</span>}
+                            </div>
+                            <ProgressBar value={runProgress ?? 0} />
+                        </div>
+                    )}
+                    {notice && (
+                        <Notice tone={notice.tone} title={notice.text}
+                            actions={(
+                                <>
+                                    {notice.activity && <Link to="/activity" className="text-sm font-medium underline">Open Activity</Link>}
+                                    <button type="button" onClick={clearNotice} className="text-sm underline opacity-80 hover:opacity-100">Dismiss</button>
+                                </>
+                            )} />
+                    )}
+                </div>
+            )}
+        </div>
+    );
+};
+
 const EpisodeView = () => {
     const { projectName, episodeName } = useParams();
     const navigate = useNavigate();
-    const { addJob, activeJobs, isLive } = useJobs();
     const toast = useToast();
     const { confirm: ask } = useDialogs();   // `confirm` is this page's own dialog state
     const [data, setData] = useState([]);
@@ -31,13 +199,18 @@ const EpisodeView = () => {
     const [glossary, setGlossary] = useState({ terms: [] });
     const [loading, setLoading] = useState(true);
     const [processing, setProcessing] = useState(false);
+    const [activeJobRunning, setActiveJobRunning] = useState(false);
     const [episodeMetadata, setEpisodeMetadata] = useState(null);
     const [dirty, setDirty] = useState(false);
     const [harvestModalOpen, setHarvestModalOpen] = useState(false);
     const [confirm, setConfirm] = useState(null); // 'retranslate' | 'clear'
     const dirtyRef = React.useRef(false);
     useEffect(() => { dirtyRef.current = dirty; }, [dirty]);
+    const loadingRef = React.useRef(true);
+    loadingRef.current = loading;
     const handledJobsRef = React.useRef(new Set());
+    const addJobRef = React.useRef(null);
+    const addJobStable = useCallback((...args) => addJobRef.current?.(...args), []);
     // ETag from the last successful GET (docs/PLAN_structural_polish.md, Part A)
     // — the 3s live-view poll below sends it back as If-None-Match so an
     // unchanged episode short-circuits to a 304 instead of re-transferring the
@@ -240,19 +413,7 @@ const EpisodeView = () => {
         return () => controller?.abort();
     }, [loadData]);
 
-    // Watch for completed translation jobs (model engine) of this project: one of this episode, or one
-    // that names no episode (a project-wide run).
-    const completedJob = useMemo(() => {
-        const jobs = Object.values(activeJobs);
-        return jobs.find(job =>
-            job.status === 'completed' &&
-            ['translate_episode', 'batch_translate', 'auto_translate', 'pipeline', 'retranslate_compare', 'retranslate_invalidated'].includes(job.type) &&
-            (job.metadata?.projectId ?? job.project_name) === projectName &&
-            (!job.metadata?.episodeName || job.metadata.episodeName === episodeName)
-        );
-    }, [activeJobs, episodeName, projectName]);
-
-    useEffect(() => {
+    const handleCompletedJob = useCallback((completedJob) => {
         if (completedJob && !handledJobsRef.current.has(completedJob.id)) {
             if (!dirtyRef.current) {
                 etagRef.current = null;
@@ -262,20 +423,15 @@ const EpisodeView = () => {
             }
             handledJobsRef.current.add(completedJob.id);
         }
-    }, [completedJob, loadData, toast]);
-
-    // Live View Polling: reload progressively while the server lists work on THIS episode (a job or a
-    // running queue row whose project and episode both match).
-    const isTranslating = isLive(projectName, episodeName);
+    }, [loadData, toast]);
 
     const pollLive = useCallback(async ({ signal }) => {
-        // Silent reload; nothing while the tab is hidden or the user has unsaved edits.
+        // Silent reload; nothing while initial load is pending, the tab is hidden, or the user has unsaved edits.
+        if (loadingRef.current) return;
         if (typeof document !== 'undefined' && document.hidden) return;
         if (dirtyRef.current) return;
         await loadData(true, { signal, rethrow: true });
     }, [loadData]);
-
-    usePoll(pollLive, { intervalMs: 3000, enabled: isTranslating });
 
     // Live update on agent task submission or disk sync completion
     useEffect(() => {
@@ -298,7 +454,7 @@ const EpisodeView = () => {
 
     // The runner / worker state of this episode, and the one translate action shared with the project page.
     const engine = useTranslationEngine();
-    const { translate, busy: queueing, notice, clearNotice } = useTranslate({ projectName, engine, toast, addJob });
+    const { translate, busy: queueing, notice, clearNotice } = useTranslate({ projectName, engine, toast, addJob: addJobStable });
     const { active: queue, refresh: refreshQueue } = useEpisodeQueue(projectName, () => {
         if (!dirtyRef.current) {
             etagRef.current = null;
@@ -307,11 +463,11 @@ const EpisodeView = () => {
     });
     const queueEntry = queue.get(episodeName);
 
-    const handleUpdateTermsInScenes = async (selectedTermsArray) => {
+    const handleUpdateTermsInScenes = useCallback(async (selectedTermsArray) => {
         try {
             const res = await api.fixConsistency(projectName, selectedTermsArray);
             if (res.data?.job_id) {
-                addJob(res.data.job_id, 'retranslate_invalidated', `Updating scenes with specific glossary terms...`, {
+                addJobStable(res.data.job_id, 'retranslate_invalidated', `Updating scenes with specific glossary terms...`, {
                     projectId: projectName,
                     episodeName: episodeName,
                     link: `/project/${encodeURIComponent(projectName)}`
@@ -322,7 +478,7 @@ const EpisodeView = () => {
             console.error('Failed to update scenes', err);
             toast.error(errorText(err, 'Could not update the scenes.'));
         }
-    };
+    }, [projectName, episodeName, addJobStable, toast]);
 
     const startTranslate = async (retranslate) => {
         const result = await translate([episodeName], { retranslate });
@@ -497,13 +653,7 @@ const EpisodeView = () => {
         }
     }, [projectName, episodeName, toast]);
 
-    const activeJob = Object.values(activeJobs).find(job =>
-        job.status === 'running' &&
-        job.type === 'translate_episode' &&
-        job.metadata?.episodeName === episodeName
-    );
-    const running = !!activeJob || queueEntry?.phase === 'running';
-    const runProgress = activeJob ? activeJob.progress : queueEntry?.progress;
+    const running = activeJobRunning || queueEntry?.phase === 'running';
 
     const { hasTranslation, missingLines } = useMemo(() => {
         let has = false;
@@ -519,13 +669,30 @@ const EpisodeView = () => {
         return { hasTranslation: has, missingLines: missing };
     }, [editorData]);
 
-    if (loading) return <div className="flex h-[60vh] items-center justify-center gap-2 text-sm text-muted"><Loader2 size={18} className="animate-spin text-indigo-600" /> Loading {episodeName}…</div>;
+    const jobMonitor = (
+        <EpisodeJobMonitor
+            projectName={projectName}
+            episodeName={episodeName}
+            addJobRef={addJobRef}
+            onCompletedJob={handleCompletedJob}
+            onActiveJobRunningChange={setActiveJobRunning}
+            pollLive={pollLive}
+        />
+    );
+
+    if (loading) {
+        return (
+            <>
+                {jobMonitor}
+                <div className="flex h-[60vh] items-center justify-center gap-2 text-sm text-muted"><Loader2 size={18} className="animate-spin text-indigo-600" /> Loading {episodeName}…</div>
+            </>
+        );
+    }
 
     // SubtitleEdit fixes are SRT-only: not offered for ASS/SSA episodes (the backend
     // also refuses them, but hide the affordance so the intent is clear).
     const isAssFormat = ['ass', 'ssa'].includes((episodeMetadata?.original_format || episodeMetadata?.original_extension || '').toLowerCase());
     const complete = hasTranslation && missingLines === 0;
-    const busy = processing || running || queueing;
     const subtitle = [
         episodeMetadata?.episode_title,
         `${data.length} lines`,
@@ -534,91 +701,31 @@ const EpisodeView = () => {
 
     // Fills the viewport under the TopBar (h-14 plus its 1px border); dvh keeps mobile browser bars out.
     return (
-        <div className="flex h-[calc(100dvh-3.5rem-1px)] min-h-[32rem] flex-col bg-slate-50 dark:bg-gray-900">
-            <div className="shrink-0 border-b border-gray-200 bg-white px-4 pb-1 pt-4 dark:border-gray-750 dark:bg-gray-850 sm:px-6 [&>header]:mb-3">
-                <PageHeader
-                    breadcrumb={[
-                        { label: 'Library', to: '/' },
-                        { label: project?.name || projectName, to: `/project/${encodeURIComponent(projectName)}` },
-                        { label: episodeName },
-                    ]}
-                    title={episodeName}
+        <>
+            {jobMonitor}
+            <div className="flex h-[calc(100dvh-3.5rem-1px)] min-h-[32rem] flex-col bg-slate-50 dark:bg-gray-900">
+                <EpisodeJobHeader
+                    projectName={projectName}
+                    episodeName={episodeName}
+                    project={project}
                     subtitle={subtitle}
-                    actions={(
-                        <>
-                            {queueEntry && !activeJob ? (
-                                <StatusChip tone={queueEntry.phase === 'queued' ? 'info' : 'accent'} icon={queueEntry.phase === 'queued' ? Clock : Loader2}
-                                    spinning={queueEntry.phase !== 'queued'}
-                                    className="px-3 py-1.5 text-sm">
-                                    {queueEntry.phase === 'running' ? 'Translating…' : queueEntry.phase === 'extracting' ? 'Extracting the subtitle…' : 'Queued'}
-                                </StatusChip>
-                            ) : complete ? (
-                                <Button icon={RotateCcw} disabled={busy} onClick={() => setConfirm('retranslate')}>Retranslate</Button>
-                            ) : (
-                                <Button variant="primary" icon={Languages} disabled={busy} loading={queueing} onClick={() => startTranslate(false)}
-                                    title={hasTranslation ? 'Translate the lines that are still missing' : undefined}>
-                                    Translate
-                                </Button>
-                            )}
-                            <OverflowMenu items={[
-                                { label: 'Fix source with SubtitleEdit', icon: Wand2, disabled: busy, hidden: isAssFormat, onClick: () => handleApplyFixes('source') },
-                                { label: 'Fix translation with SubtitleEdit', icon: Wand2, hidden: !hasTranslation || isAssFormat, disabled: busy, onClick: () => handleApplyFixes('target') },
-                                { label: 'Find terms in this episode', icon: Sparkles, disabled: busy, onClick: () => setHarvestModalOpen(true) },
-                                { label: 'Delete translation', icon: Trash2, danger: true, hidden: !hasTranslation, disabled: busy, onClick: () => setConfirm('clear') },
-                            ]} />
-                        </>
-                    )}
-                >
-                    {(project?.episodes?.length > 1 || targetLanguages.length > 1) && (
-                        <div className="flex flex-wrap items-center gap-3 text-sm text-gray-600 dark:text-gray-300">
-                            {project?.episodes?.length > 1 && (
-                                <label className="flex items-center gap-2">
-                                    Episode
-                                    <select value={episodeName} onChange={(e) => handleSwitchEpisode(e.target.value)}
-                                        className="rounded-lg border border-gray-250 bg-white px-2 py-1 text-sm dark:border-gray-700 dark:bg-gray-900">
-                                        {project.episodes.map(ep => {
-                                            const epN = typeof ep === 'string' ? ep : ep.name;
-                                            return <option key={epN} value={epN}>{epN}</option>;
-                                        })}
-                                    </select>
-                                </label>
-                            )}
-                            {targetLanguages.length > 1 && (
-                                <label className="flex items-center gap-2">
-                                    Language
-                                    <select value={selectedLang} onChange={(e) => setSelectedLang(e.target.value)}
-                                        className="rounded-lg border border-gray-250 bg-white px-2 py-1 text-sm dark:border-gray-700 dark:bg-gray-900">
-                                        {targetLanguages.map(lang => <option key={lang} value={lang}>{lang}</option>)}
-                                    </select>
-                                </label>
-                            )}
-                        </div>
-                    )}
-                </PageHeader>
-
-                {(running || notice) && (
-                    <div className="mb-3 space-y-2">
-                        {running && (
-                            <div className="space-y-1" role="status">
-                                <div className="flex justify-between text-xs text-gray-600 dark:text-gray-300">
-                                    <span>{activeJob?.message || 'Translating this episode…'}</span>
-                                    {runProgress != null && <span className="tabular-nums">{Math.round(runProgress)}%</span>}
-                                </div>
-                                <ProgressBar value={runProgress ?? 0} />
-                            </div>
-                        )}
-                        {notice && (
-                            <Notice tone={notice.tone} title={notice.text}
-                                actions={(
-                                    <>
-                                        {notice.activity && <Link to="/activity" className="text-sm font-medium underline">Open Activity</Link>}
-                                        <button type="button" onClick={clearNotice} className="text-sm underline opacity-80 hover:opacity-100">Dismiss</button>
-                                    </>
-                                )} />
-                        )}
-                    </div>
-                )}
-            </div>
+                    queueEntry={queueEntry}
+                    complete={complete}
+                    hasTranslation={hasTranslation}
+                    isAssFormat={isAssFormat}
+                    processing={processing}
+                    queueing={queueing}
+                    notice={notice}
+                    clearNotice={clearNotice}
+                    targetLanguages={targetLanguages}
+                    selectedLang={selectedLang}
+                    onSelectLang={setSelectedLang}
+                    onSwitchEpisode={handleSwitchEpisode}
+                    onStartTranslate={startTranslate}
+                    onSetConfirm={setConfirm}
+                    onApplyFixes={handleApplyFixes}
+                    onOpenHarvestModal={() => setHarvestModalOpen(true)}
+                />
 
             {/* Editor */}
             <div className="min-h-0 flex-1 overflow-hidden">
@@ -676,7 +783,8 @@ const EpisodeView = () => {
                 episodeName={episodeName}
                 onSaved={() => loadData()}
             />
-        </div>
+            </div>
+        </>
     );
 };
 
