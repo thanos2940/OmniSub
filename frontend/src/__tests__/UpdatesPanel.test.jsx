@@ -1,4 +1,4 @@
-import { render, screen, fireEvent, waitFor, within } from '@testing-library/react';
+import { render, screen, fireEvent, waitFor, within, act } from '@testing-library/react';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 
 // The Updates panel with an update that waits for the work in progress: the panel says what it waits for
@@ -89,6 +89,63 @@ describe('UpdatesPanel and a waiting update', () => {
         render(<UpdatesPanel />);
         expect(await screen.findByText(/was not installed/)).toBeInTheDocument();
         expect(screen.getByText(/uncommitted changes/)).toBeInTheDocument();
+    });
+
+    it('followPending forwards ETag, skips state update on 304, refreshes on 200, and resets ETag on cancelPending', async () => {
+        vi.useFakeTimers();
+        try {
+            const p1 = pendingUpdate({ message: 'Waiting on episode 1.' });
+            const p2 = pendingUpdate({ message: 'Waiting on episode 2.' });
+            api.getUpdateStatus
+                // Initial load(false)
+                .mockResolvedValueOnce({ status: 200, headers: { etag: 'W/"up-1"' }, data: status({ pending_update: p1 }) })
+                // First followPending immediate poll -> sends W/"up-1", gets 304
+                .mockResolvedValueOnce({ status: 304, headers: { etag: 'W/"up-1"' }, data: '' })
+                // Next followPending poll at +10s -> sends W/"up-1", gets 200 with W/"up-2"
+                .mockResolvedValueOnce({ status: 200, headers: { etag: 'W/"up-2"' }, data: status({ pending_update: p2 }) })
+                // Next followPending poll at +10s -> sends W/"up-2", gets 304
+                .mockResolvedValueOnce({ status: 304, headers: { etag: 'W/"up-2"' }, data: '' })
+                // load(false) triggered by cancelPending -> called without ETag
+                .mockResolvedValueOnce({ status: 200, headers: { etag: 'W/"up-3"' }, data: status({ pending_update: null }) });
+            api.cancelPendingUpdate.mockResolvedValueOnce({
+                data: { cancelled: true, message: 'Cancelled.' },
+            });
+
+            render(<UpdatesPanel />);
+
+            // Initial load resolves and starts followPending poll
+            await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+            expect(screen.getByText('Waiting on episode 1.')).toBeInTheDocument();
+            expect(api.getUpdateStatus).toHaveBeenCalledTimes(2);
+            // Call 1 was load(false) with no ETag; Call 2 was followPending with W/"up-1" -> 304 preserved state
+            expect(api.getUpdateStatus.mock.calls[0][1]).toBeUndefined();
+            expect(api.getUpdateStatus.mock.calls[1][1]).toBe('W/"up-1"');
+            expect(screen.getByText('Waiting on episode 1.')).toBeInTheDocument();
+
+            // +10s poll receives 200 with W/"up-2" -> updates state to episode 2
+            await act(async () => { await vi.advanceTimersByTimeAsync(10000); });
+            expect(api.getUpdateStatus).toHaveBeenCalledTimes(3);
+            expect(api.getUpdateStatus.mock.calls[2][1]).toBe('W/"up-1"');
+            expect(screen.getByText('Waiting on episode 2.')).toBeInTheDocument();
+
+            // +10s poll forwards updated ETag W/"up-2", gets 304 -> state preserved
+            await act(async () => { await vi.advanceTimersByTimeAsync(10000); });
+            expect(api.getUpdateStatus).toHaveBeenCalledTimes(4);
+            expect(api.getUpdateStatus.mock.calls[3][1]).toBe('W/"up-2"');
+            expect(screen.getByText('Waiting on episode 2.')).toBeInTheDocument();
+
+            // Cancel resets ETag and reloads unconditionally
+            await act(async () => {
+                fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+                await Promise.resolve();
+            });
+            expect(api.cancelPendingUpdate).toHaveBeenCalledTimes(1);
+            expect(api.getUpdateStatus).toHaveBeenCalledTimes(5);
+            expect(api.getUpdateStatus.mock.calls[4][1]).toBeUndefined();
+            expect(screen.queryByText(/Update waiting/)).not.toBeInTheDocument();
+        } finally {
+            vi.useRealTimers();
+        }
     });
 });
 

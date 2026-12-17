@@ -271,3 +271,249 @@ class TestReviewCountEtag:
         assert mutated.status_code == 200
         assert mutated.json() == {"count": 5}
         assert mutated.headers.get("etag") == 'W/"count-5"'
+
+
+# ---------------------------------------------------------------------------
+# GET /api/system/updates/status and GET /api/system/version
+# ---------------------------------------------------------------------------
+
+class TestSystemUpdateStatusEtag:
+
+    @pytest.mark.parametrize("path", ["/api/system/updates/status", "/api/system/version"])
+    def test_emits_weak_etag_304_and_updates_on_status_and_config_mutations(self, client, monkeypatch, path):
+        import routers.system as system_router
+        from services import update_service as us
+        from utils import storage
+
+        svc = us.UpdateService()
+        cfg = {"auto_update_enabled": False, "auto_update_interval_hours": 6, "update_channel": "main"}
+        status_state = {
+            "checked": True,
+            "checked_at": 9_999_999_999.0,
+            "channel": "main",
+            "update_available": False,
+            "release_mode": "commits",
+            "release_status": "up_to_date",
+            "latest_release": None,
+            "installed_release": {"tag_name": "v1.0.0", "commit_sha": "a" * 40, "installed_at": ""},
+            "commits_behind": 0,
+            "behind": 0,
+            "ahead": 0,
+            "commits": [],
+            "changelog": [],
+            "current_commit": "aaaaaaa",
+            "current_commit_full": "a" * 40,
+            "current_message": "init",
+            "current_date": "2026-10-01",
+            "latest_commit": "aaaaaaa",
+            "latest_commit_full": "a" * 40,
+            "latest_message": "",
+            "latest_author": "",
+            "latest_date": "",
+            "branch": "main",
+            "last_checked": "2026-10-01 00:00:00",
+        }
+        monkeypatch.setattr(system_router, "update_service", svc)
+        monkeypatch.setattr(storage, "load_global_config", lambda: dict(cfg))
+        monkeypatch.setattr(svc, "cached_status", lambda: dict(status_state))
+        monkeypatch.setattr(svc, "get_installed_release", lambda: dict(status_state["installed_release"]))
+        monkeypatch.setattr(svc, "schedule_refresh", lambda status=None: False)
+
+        # 1. Initial GET returns 200 with weak ETag and full payload
+        first = client.get(path)
+        assert first.status_code == 200
+        etag1 = first.headers.get("etag")
+        assert etag1 and etag1.startswith('W/"')
+        body = first.json()
+        assert body["update_available"] is False
+        assert body["auto_update_enabled"] is False
+        assert body["tag_name"] == "v1.0.0"
+
+        # 2. Matching If-None-Match returns 304 with empty body
+        second = client.get(path, headers={"If-None-Match": etag1})
+        assert second.status_code == 304
+        assert not second.content
+        assert second.headers.get("etag") == etag1
+
+        # 3. Status mutation produces HTTP 200 with a new ETag
+        status_state["update_available"] = True
+        status_state["behind"] = 2
+        status_state["commits_behind"] = 2
+        third = client.get(path, headers={"If-None-Match": etag1})
+        assert third.status_code == 200
+        etag2 = third.headers.get("etag")
+        assert etag2 and etag2 != etag1
+        assert third.json()["update_available"] is True
+
+        # 4. Config mutation produces HTTP 200 with a new ETag
+        cfg["auto_update_enabled"] = True
+        fourth = client.get(path, headers={"If-None-Match": etag2})
+        assert fourth.status_code == 200
+        etag3 = fourth.headers.get("etag")
+        assert etag3 and etag3 != etag2
+        assert fourth.json()["auto_update_enabled"] is True
+
+    @pytest.mark.asyncio
+    async def test_direct_python_call_without_request_returns_dict(self, monkeypatch):
+        import routers.system as system_router
+        from services import update_service as us
+
+        svc = us.UpdateService()
+        monkeypatch.setattr(system_router, "update_service", svc)
+        monkeypatch.setattr(svc, "schedule_refresh", lambda status=None: False)
+        result = await system_router.get_version_and_update_status()
+        assert isinstance(result, dict)
+        assert "update_available" in result
+        assert "stale" in result
+
+
+class TestSystemUpdateStatusSubprocessAndEventLoop:
+
+    @pytest.mark.asyncio
+    async def test_steady_state_spawns_zero_git_subprocesses_and_zero_on_event_loop(self, tmp_path, monkeypatch):
+        import asyncio
+        import subprocess
+        import threading
+        import routers.system as system_router
+        from services import update_service as us
+        from utils import storage
+
+        fake_root = tmp_path / "repo"
+        git_dir = fake_root / ".git"
+        (git_dir / "refs" / "tags").mkdir(parents=True)
+        (git_dir / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+        (git_dir / "packed-refs").write_text("", encoding="utf-8")
+
+        svc = us.UpdateService()
+        svc.RELEASE_VERSION_FILE = tmp_path / "release_version.json"
+        svc.CHECK_CACHE_FILE = tmp_path / "update_check.json"
+
+        monkeypatch.setattr(us, "ROOT_DIR", fake_root)
+        monkeypatch.setattr(system_router, "update_service", svc)
+        monkeypatch.setattr(storage, "load_global_config", lambda: {"update_channel": "auto"})
+
+        loop_thread_id = threading.get_ident()
+        git_calls = []
+
+        def fake_run_git(args, timeout=15.0):
+            git_calls.append((list(args), threading.get_ident() == loop_thread_id))
+            cmd = " ".join(args)
+            if cmd == "rev-parse HEAD":
+                out = "a" * 40 + "\n"
+            elif cmd == "rev-parse --abbrev-ref HEAD":
+                out = "main\n"
+            elif args[0] == "log":
+                out = "Initial commit|Author|2026-10-01\n"
+            elif cmd == "tag --list":
+                out = ""
+            else:
+                return subprocess.CompletedProcess(["git"] + args, 1, "", "no tags")
+            return subprocess.CompletedProcess(["git"] + args, 0, out, "")
+
+        monkeypatch.setattr(svc, "_run_git", fake_run_git)
+
+        async def noop_check(force=False, release_only=None):
+            return svc.cached_status()
+
+        monkeypatch.setattr(svc, "check_for_updates", noop_check)
+
+        # Warmup call (uncached): git runs strictly off the event loop thread.
+        first = await system_router.get_version_and_update_status()
+        assert first["current_commit_full"] == "a" * 40
+        assert len(git_calls) > 0
+        assert all(not on_loop for _, on_loop in git_calls)
+
+        if svc._refresh_task is not None:
+            await svc._refresh_task
+            svc._refresh_task = None
+
+        # Reset _last_attempt so schedule_refresh evaluates is_stale(status) on the event loop.
+        svc._last_attempt = 0.0
+        git_calls.clear()
+
+        # Steady-state call: 0 git subprocesses total, 0 on event loop.
+        second = await system_router.get_version_and_update_status()
+        assert second["current_commit_full"] == "a" * 40
+        assert git_calls == []
+
+        if svc._refresh_task is not None:
+            await svc._refresh_task
+            svc._refresh_task = None
+
+    def test_local_metadata_cache_invalidates_on_git_head_and_release_version_changes(self, tmp_path, monkeypatch):
+        import os
+        import subprocess
+        from services import update_service as us
+        from utils import storage
+
+        fake_root = tmp_path / "repo"
+        git_dir = fake_root / ".git"
+        (git_dir / "refs" / "tags").mkdir(parents=True)
+        head_file = git_dir / "HEAD"
+        head_file.write_text("ref: refs/heads/main\n", encoding="utf-8")
+        (git_dir / "packed-refs").write_text("", encoding="utf-8")
+
+        rel_file = tmp_path / "release_version.json"
+        svc = us.UpdateService()
+        svc.RELEASE_VERSION_FILE = rel_file
+        svc.CHECK_CACHE_FILE = tmp_path / "update_check.json"
+
+        monkeypatch.setattr(us, "ROOT_DIR", fake_root)
+        monkeypatch.setattr(storage, "load_global_config", lambda: {"update_channel": "auto"})
+
+        current_sha = {"val": "1" * 40}
+        calls = []
+
+        def fake_run_git(args, timeout=15.0):
+            calls.append(list(args))
+            cmd = " ".join(args)
+            if cmd == "rev-parse HEAD":
+                return subprocess.CompletedProcess(["git"] + args, 0, current_sha["val"] + "\n", "")
+            if cmd == "rev-parse --abbrev-ref HEAD":
+                return subprocess.CompletedProcess(["git"] + args, 0, "main\n", "")
+            if args[0] == "log":
+                return subprocess.CompletedProcess(["git"] + args, 0, "msg|auth|2026-10-01\n", "")
+            if cmd == "tag --list":
+                return subprocess.CompletedProcess(["git"] + args, 0, "", "")
+            return subprocess.CompletedProcess(["git"] + args, 1, "", "")
+
+        monkeypatch.setattr(svc, "_run_git", fake_run_git)
+
+        # Initial reads populate cache
+        assert svc.get_current_version_info()["commit_hash"] == "1" * 40
+        assert svc.get_installed_release()["tag_name"] == "untagged"
+        assert svc.resolve_channel() == "main"
+        calls.clear()
+
+        # Repeated reads hit cache -> 0 git calls
+        assert svc.get_current_version_info()["commit_hash"] == "1" * 40
+        assert svc.get_installed_release()["tag_name"] == "untagged"
+        assert svc.resolve_channel() == "main"
+        assert calls == []
+
+        # Mutating .git/HEAD invalidates cache
+        current_sha["val"] = "2" * 40
+        head_file.write_text("ref: refs/heads/release\n", encoding="utf-8")
+        st = head_file.stat()
+        os.utime(head_file, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000))
+        assert svc.get_current_version_info()["commit_hash"] == "2" * 40
+        assert len(calls) > 0
+        calls.clear()
+
+        # Writing release_version.json invalidates installed_release cache
+        rel_file.write_text('{"tag_name": "v2.5.0", "commit_sha": "' + "2" * 40 + '"}', encoding="utf-8")
+        assert svc.get_installed_release()["tag_name"] == "v2.5.0"
+        assert calls == []  # read from release_version.json without spawning git
+
+        # Modifying release_version.json invalidates cache again
+        rel_file.write_text('{"tag_name": "v2.6.0", "commit_sha": "' + "2" * 40 + '"}', encoding="utf-8")
+        st_rel = rel_file.stat()
+        os.utime(rel_file, ns=(st_rel.st_atime_ns, st_rel.st_mtime_ns + 1_000_000))
+        assert svc.get_installed_release()["tag_name"] == "v2.6.0"
+
+        # Explicit clear_local_metadata_cache() forces re-read
+        current_sha["val"] = "3" * 40
+        svc.clear_local_metadata_cache()
+        assert svc.get_current_version_info()["commit_hash"] == "3" * 40
+        assert len(calls) > 0
+

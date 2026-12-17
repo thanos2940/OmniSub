@@ -137,6 +137,8 @@ class UpdateService:
         self._cached_status: Optional[Dict[str, Any]] = None
         self._last_attempt: float = 0.0
         self._refresh_task: Optional["asyncio.Task"] = None
+        self._local_meta_lock = threading.Lock()
+        self._local_meta_cache: Dict[str, tuple] = {}
         self._updating: bool = False
         self._pending: Optional[Dict[str, Any]] = None        # the deferred update, while one waits
         self._waiter: Optional["asyncio.Task"] = None          # the one task that installs it
@@ -163,6 +165,43 @@ class UpdateService:
             creationflags=CREATE_NO_WINDOW,
         )
 
+    @staticmethod
+    def _path_mtime(path: Path) -> Optional[tuple]:
+        try:
+            st = path.stat()
+            return (st.st_mtime_ns, st.st_size)
+        except OSError:
+            return None
+
+    def _local_metadata_key(self) -> tuple:
+        git_dir = ROOT_DIR / ".git"
+        run_git_override = self.__dict__.get("_run_git")
+        return (
+            str(ROOT_DIR),
+            self._path_mtime(git_dir / "HEAD"),
+            self._path_mtime(git_dir / "packed-refs"),
+            self._path_mtime(git_dir / "refs" / "tags"),
+            str(self.RELEASE_VERSION_FILE),
+            self._path_mtime(self.RELEASE_VERSION_FILE),
+            id(run_git_override) if run_git_override is not None else None,
+        )
+
+    def clear_local_metadata_cache(self) -> None:
+        """Clear cached local git and release metadata so the next call re-reads disk/git."""
+        with self._local_meta_lock:
+            self._local_meta_cache.clear()
+
+    def _get_cached_local_meta(self, name: str, key: tuple) -> tuple:
+        with self._local_meta_lock:
+            entry = self._local_meta_cache.get(name)
+            if entry is not None and entry[0] == key:
+                return True, entry[1]
+        return False, None
+
+    def _set_cached_local_meta(self, name: str, key: tuple, value: Any) -> None:
+        with self._local_meta_lock:
+            self._local_meta_cache[name] = (key, value)
+
     def resolve_channel(self, release_only: Optional[bool] = None) -> str:
         """The channel in force: ``release_only`` (True = releases, False = main) wins, then the
         ``update_channel`` setting; ``auto`` means releases once the repository has release tags."""
@@ -177,8 +216,13 @@ class UpdateService:
         if configured in (CHANNEL_MAIN, CHANNEL_RELEASES):
             return configured
         if self.is_git_repo():
-            tags = self._run_git(["tag", "--list"], timeout=5.0)
-            if tags.returncode == 0 and str(tags.stdout).strip():
+            key = self._local_metadata_key()
+            hit, has_tags = self._get_cached_local_meta("has_tags", key)
+            if not hit:
+                tags = self._run_git(["tag", "--list"], timeout=5.0)
+                has_tags = tags.returncode == 0 and bool(str(tags.stdout).strip())
+                self._set_cached_local_meta("has_tags", key, has_tags)
+            if has_tags:
                 return CHANNEL_RELEASES
         return CHANNEL_MAIN
 
@@ -206,6 +250,11 @@ class UpdateService:
                 "date": "",
             }
 
+        key = self._local_metadata_key()
+        hit, cached = self._get_cached_local_meta("current_version_info", key)
+        if hit:
+            return dict(cached)
+
         try:
             # Current commit hash
             p_hash = self._run_git(["rev-parse", "HEAD"], timeout=5.0)
@@ -228,7 +277,7 @@ class UpdateService:
                 if len(parts) >= 3:
                     date = parts[2]
 
-            return {
+            result = {
                 "is_git": True,
                 "commit_hash": full_hash,
                 "commit_short": short_hash,
@@ -237,6 +286,8 @@ class UpdateService:
                 "author": author,
                 "date": date,
             }
+            self._set_cached_local_meta("current_version_info", key, result)
+            return dict(result)
         except Exception as e:
             logger.warning(f"Error reading local Git info: {e}")
             return {
@@ -253,15 +304,23 @@ class UpdateService:
         """Get installed release metadata from release_version.json or git tags fallback."""
         if install_kind() in ("docker", "folder"):   # no git history: the code says which release it is
             return {"tag_name": f"v{__version__}", "commit_sha": docker_image()["commit"], "installed_at": ""}
+
+        key = self._local_metadata_key()
+        hit, cached = self._get_cached_local_meta("installed_release", key)
+        if hit:
+            return dict(cached)
+
         if self.RELEASE_VERSION_FILE.is_file():
             try:
                 data = json.loads(self.RELEASE_VERSION_FILE.read_text(encoding="utf-8"))
                 if isinstance(data, dict) and "tag_name" in data:
-                    return {
+                    result = {
                         "tag_name": data.get("tag_name") or "untagged",
                         "commit_sha": data.get("commit_sha") or "",
                         "installed_at": data.get("installed_at") or "",
                     }
+                    self._set_cached_local_meta("installed_release", key, result)
+                    return dict(result)
             except Exception as e:
                 logger.warning(f"Failed parsing release_version.json: {e}")
 
@@ -280,11 +339,13 @@ class UpdateService:
             local_info = self.get_current_version_info()
             commit_sha = local_info.get("commit_hash", "")
 
-        return {
+        result = {
             "tag_name": tag_name,
             "commit_sha": commit_sha,
             "installed_at": "",
         }
+        self._set_cached_local_meta("installed_release", key, result)
+        return dict(result)
 
     def fetch_latest_github_release(self) -> Optional[Dict[str, Any]]:
         """Query official GitHub release via API with git ls-remote tag fallback."""
@@ -349,7 +410,9 @@ class UpdateService:
         """Check for updates using Official GitHub Releases or Git commit fallback."""
         now = time.time()
         self._last_attempt = now
-        if not force:
+        if force:
+            self.clear_local_metadata_cache()
+        else:
             cached = self.cached_status()
             if cached.get("checked") and now - cached.get("checked_at", 0) < CHECK_MAX_AGE_SECONDS:
                 return cached
@@ -698,13 +761,13 @@ class UpdateService:
         status = status if status is not None else self.cached_status()
         return time.time() - float(status.get("checked_at") or 0) >= CHECK_MAX_AGE_SECONDS
 
-    def schedule_refresh(self) -> bool:
+    def schedule_refresh(self, status: Optional[Dict[str, Any]] = None) -> bool:
         """Start one background check when the cached result is old (or missing). Single flight, and at
         most one attempt per CHECK_RETRY_SECONDS even when it fails. Never blocks the caller."""
         now = time.time()
         if self._refresh_task is not None and not self._refresh_task.done():
             return False
-        if now - self._last_attempt < CHECK_RETRY_SECONDS or not self.is_stale():
+        if now - self._last_attempt < CHECK_RETRY_SECONDS or not self.is_stale(status):
             return False
         try:
             self._refresh_task = asyncio.get_running_loop().create_task(self.check_for_updates(force=True))
@@ -1205,6 +1268,7 @@ class UpdateService:
                     await asyncio.to_thread(self._build_frontend)
 
             # Write release_version.json
+            self.clear_local_metadata_cache()
             new_version = self.get_current_version_info()
             version_data = {
                 "tag_name": tag_name or new_version.get("commit_short", "latest"),
@@ -1219,7 +1283,8 @@ class UpdateService:
             except Exception as e:
                 logger.warning(f"Failed writing release_version.json: {e}")
 
-            # Invalidate cached status
+            # Invalidate cached status and local git/release metadata
+            self.clear_local_metadata_cache()
             self._forget_check()
 
             # Trigger graceful restart

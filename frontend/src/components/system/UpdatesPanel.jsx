@@ -46,12 +46,19 @@ export default function UpdatesPanel() {
     const [cancelling, setCancelling] = useState(false);
     const alive = useRef(true);
     const commitBeforeUpdate = useRef(null);   // the installed commit while an update waits (to tell when it went in)
+    const updateStatusEtagRef = useRef(null);
 
     const load = useCallback(async (force = false) => {
-        if (force) setChecking(true);
+        if (force) {
+            setChecking(true);
+            updateStatusEtagRef.current = null;
+        }
         try {
             const res = force ? await api.checkForUpdates() : await api.getUpdateStatus();
             if (!alive.current) return;
+            if (!force) {
+                updateStatusEtagRef.current = res.headers?.etag || null;
+            }
             const data = res.data;
             setUpdate(data);
             if (force) {
@@ -87,8 +94,9 @@ export default function UpdatesPanel() {
         if (pending && !commitBeforeUpdate.current) commitBeforeUpdate.current = update.current_commit_full || null;
     }, [pending, update]);
     const followPending = useCallback(async ({ signal } = {}) => {
-        const res = await api.getUpdateStatus(signal);
-        if (!alive.current) return;
+        const res = await api.getUpdateStatus(signal, updateStatusEtagRef.current);
+        if (!alive.current || res.status === 304) return;
+        if (res.headers?.etag) updateStatusEtagRef.current = res.headers.etag;
         const data = res.data;
         setUpdate(data);
         const before = commitBeforeUpdate.current;
@@ -104,6 +112,7 @@ export default function UpdatesPanel() {
         try {
             const res = await api.cancelPendingUpdate();
             commitBeforeUpdate.current = null;
+            updateStatusEtagRef.current = null;
             toast.info(res.data?.message || 'The waiting update was cancelled.');
             await load(false);
         } catch (err) {
@@ -143,6 +152,7 @@ export default function UpdatesPanel() {
             if (res.data?.status === 'deferred') {
                 // Work is in progress: the update waits for it (new work is held meanwhile) and goes in after.
                 commitBeforeUpdate.current = update?.current_commit_full || null;
+                updateStatusEtagRef.current = null;
                 setUpdate(prev => ({ ...prev, pending_update: res.data.pending_update }));
                 toast.info(res.data.message);
                 setApplying(false);

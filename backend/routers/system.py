@@ -7,6 +7,7 @@ Backup & migration lives in routers/backup.py.
 """
 
 import asyncio
+import inspect
 import logging
 from typing import Optional
 
@@ -18,6 +19,7 @@ from services import system_info
 from services.update_service import (DOCKER_UPDATE_COMMANDS, UPDATE_CHANNELS, docker_image, install_kind,
                                      update_service)
 from utils import storage
+from utils.http_etag import conditional_json_response
 from version import __version__
 
 logger = logging.getLogger("omnisub.routers.system")
@@ -76,14 +78,31 @@ def _update_payload(status: dict) -> dict:
 # System Version & Updates Endpoints
 # ---------------------------------------------------------------------------
 
+def _build_status_and_payload() -> tuple[dict, dict]:
+    status = update_service.cached_status()
+    payload = {**_update_payload(status), "stale": update_service.is_stale(status)}
+    return status, payload
+
+
+def _schedule_refresh(status: dict) -> None:
+    fn = update_service.schedule_refresh
+    try:
+        fn(status)
+    except TypeError:
+        if len(inspect.signature(fn).parameters) == 0:
+            fn()
+        else:
+            raise
+
+
 @router.get("/api/system/version")
 @router.get("/api/system/updates/status")
-async def get_version_and_update_status():
+async def get_version_and_update_status(request: Request = None):
     """The last update check, served from the cache: this is called on every page load, so it never waits
     for the network (an old or missing result is refreshed in the background, at most every few minutes)."""
-    status = await asyncio.to_thread(update_service.cached_status)
-    update_service.schedule_refresh()
-    return {**_update_payload(status), "stale": update_service.is_stale(status)}
+    status, payload = await asyncio.to_thread(_build_status_and_payload)
+    _schedule_refresh(status)
+    return conditional_json_response(request, payload)
 
 
 @router.post("/api/system/updates/check")
