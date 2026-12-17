@@ -3,11 +3,18 @@
 from pathlib import Path
 import os
 import sqlite3
+import sys
 import pysubs2
 import pytest
 
 from services import subtitle_archive
 from utils import paths
+
+
+@pytest.fixture(autouse=True)
+def _close_archive_conn():
+    yield
+    subtitle_archive._close_thread_connection()
 
 
 def _make_srt(path: Path, lines: list[tuple[int, int, str]]) -> Path:
@@ -458,8 +465,13 @@ def test_deleted_db_and_sqlite_error_recovery(
         proj_meta={"media_type": "movie", "tmdb_id": "777"},
     ) is not None
 
-    # Delete index.db while the thread holds a cached handle
+    # Delete index.db (on POSIX while the thread holds a cached handle; on Windows
+    # open files cannot be unlinked, so close the handle first while keeping the
+    # path in _initialized_paths to verify stale-init eviction and re-creation).
     db_path = archive_dir / "index.db"
+    db_key = subtitle_archive._resolve_db_path(db_path)
+    if sys.platform == "win32":
+        subtitle_archive._close_thread_connection()
     for suffix in ("", "-wal", "-shm"):
         p = Path(f"{db_path}{suffix}")
         if p.exists():
@@ -472,6 +484,7 @@ def test_deleted_db_and_sqlite_error_recovery(
         proj_meta={"media_type": "movie", "tmdb_id": "777"},
     ) is None
     assert getattr(subtitle_archive._thread_local, "conn", None) is None
+    assert db_key not in subtitle_archive._initialized_paths
 
     # Re-archiving at the same path re-initializes schema cleanly
     subtitle_archive.archive_subtitle(
