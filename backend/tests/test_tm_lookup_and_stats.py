@@ -401,3 +401,37 @@ def test_punctuation_only_lines_have_distinct_hashes_and_are_rejected_for_exact_
     assert tm.get_exact_matches(["...", "?!"]) == {}
 
 
+def test_build_few_shot_block_ranks_verified_and_deduplicates_normalized_variants(tm_dir, monkeypatch):
+    tm = TranslationMemory("FewShotRankShow", lang_code="el")
+    monkeypatch.setattr(
+        tm,
+        "search",
+        lambda lines, top_k=2, similarity_threshold=0.80: {
+            0: [
+                {"source": "Hold on!", "target": "Περίμενε!", "score": 0.82, "is_user_edited": False},
+                {"source": "hold on...", "target": "περίμενε...", "score": 0.83, "is_user_edited": False},
+            ],
+            1: [
+                {"source": "Where are you?", "target": "Πού είσαι;", "score": 0.91, "is_user_edited": True},
+            ],
+            2: [
+                {"source": "- Hold on", "target": "Κρατήσου.", "score": 0.81, "is_user_edited": True},
+            ],
+        },
+    )
+
+    block = tm.build_few_shot_block(
+        ["Wait a second.", "Where are you going?", "Hold tight."],
+        target_language="Greek",
+        max_examples=2,
+    )
+    assert block == (
+        "Previous translations for reference:\n"
+        "  EN: Where are you?\n"
+        "  GR: Πού είσαι; [verified]\n"
+        "  EN: - Hold on\n"
+        "  GR: Κρατήσου. [verified]"
+    )
+
+
+
