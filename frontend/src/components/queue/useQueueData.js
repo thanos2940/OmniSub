@@ -129,12 +129,17 @@ export const useQueueData = ({ toast, activeJobs, isVisibleTab = true }) => {
         }
     }, [fetchQueue, toast]);
 
+    const activeJobsRef = useRef(activeJobs);
+    useEffect(() => {
+        activeJobsRef.current = activeJobs;
+    }, [activeJobs]);
+
     const handleViewLogs = useCallback(async (itemId, title) => {
         try {
             let logs = [];
             // A running queue row's card carries no logs of its own (the activity snapshot lists work,
             // not log lines); ask the queue for them unless a live job already has some.
-            const runningJob = Object.values(activeJobs || {}).find(j => j.id === `bg_${itemId}`);
+            const runningJob = Object.values(activeJobsRef.current || {}).find(j => j.id === `bg_${itemId}`);
             if (runningJob && Array.isArray(runningJob.logs) && runningJob.logs.length > 0) {
                 logs = runningJob.logs;
             } else {
@@ -148,7 +153,7 @@ export const useQueueData = ({ toast, activeJobs, isVisibleTab = true }) => {
             console.error("Failed to fetch logs:", e);
             if (toast?.error) toast.error('Failed to load task logs');
         }
-    }, [activeJobs, toast]);
+    }, [toast]);
 
     const [syncingTasks, setSyncingTasks] = useState(false);
 
