@@ -8,7 +8,6 @@ import { useGlossaryState, stripUids, NO_SUPPRESSED_TERMS } from './glossary/use
 import GlossaryFacetFilter from './glossary/GlossaryFacetFilter';
 import GlossaryImportExport from './glossary/GlossaryImportExport';
 import GlossaryTable from './glossary/GlossaryTable';
-import { TERM_TYPES, normalizeType, typeLabel } from './glossary/termKinds';
 
 const GlossaryEditor = ({
     glossary,
@@ -42,6 +41,10 @@ const GlossaryEditor = ({
         typeFilter,
         setTypeFilter,
         filteredTerms,
+        allTypes,
+        upstreamModifiedCount,
+        inheritedCount,
+        overrideCount,
         toggleSelectTerm,
         toggleSelectAllFiltered,
         handleTermChange,
@@ -70,13 +73,6 @@ const GlossaryEditor = ({
         parentProject,
         toast,
     });
-
-    // The server's types first, then any other a term of this glossary uses (shown, never dropped).
-    const allTypes = [...new Set([...TERM_TYPES, ...terms.map(t => normalizeType(t.type))])].map(typeLabel);
-
-    const upstreamModifiedCount = terms.filter(t => t.upstream_modified).length;
-    const inheritedCount = terms.filter(t => t.inherited).length;
-    const overrideCount = terms.filter(t => t.is_override).length;
 
     // The edits count as saved only once onSave resolves to anything but false, so a failed save
     // followed by a refetch does not lose them.
