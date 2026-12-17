@@ -252,6 +252,8 @@ def archive_subtitle(
     episode_name: str,
     lang: str,
     target_path: Path | str,
+    target_content: Optional[str] = None,
+    cue_count: Optional[int] = None,
     source_content: Optional[str] = None,
     source_ext: Optional[str] = None,
     source_path: Optional[Path | str] = None,
@@ -260,7 +262,7 @@ def archive_subtitle(
 ) -> Optional[str]:
     """Copy a translated subtitle (and its source reference) into the durable archive."""
     target_p = Path(target_path)
-    if not target_p.is_file():
+    if target_content is None and not target_p.is_file():
         return None
     ext = target_p.suffix.lower()
     if ext not in _TEXT_EXTS:
@@ -271,11 +273,20 @@ def archive_subtitle(
     norm_project = _norm_title(project_name)
     norm_episode = _norm_episode(episode_name, ids["season"], ids["episode"])
 
-    try:
-        subs = pysubs2.load(str(target_p))
-        cue_count = len(subs.events)
-    except Exception:
-        cue_count = 0
+    if cue_count is not None:
+        resolved_cue_count = int(cue_count)
+    elif target_content is not None:
+        try:
+            subs = pysubs2.SSAFile.from_string(target_content)
+            resolved_cue_count = len(subs.events)
+        except Exception:
+            resolved_cue_count = 0
+    else:
+        try:
+            subs = pysubs2.load(str(target_p))
+            resolved_cue_count = len(subs.events)
+        except Exception:
+            resolved_cue_count = 0
 
     now = _utcnow_iso()
     with _connect() as con:
@@ -287,7 +298,10 @@ def archive_subtitle(
         entry_dir.mkdir(parents=True, exist_ok=True)
 
         archived_target = entry_dir / f"target{ext}"
-        shutil.copy2(target_p, archived_target)
+        if target_content is not None:
+            archived_target.write_bytes(target_content.encode("utf-8-sig"))
+        else:
+            shutil.copy2(target_p, archived_target)
 
         archived_source: Optional[Path] = None
         if source_content:
@@ -320,7 +334,7 @@ def archive_subtitle(
                     ids["kind"], ids["tmdb_id"], ids["tvdb_id"], ids["imdb_id"],
                     ids["radarr_id"], ids["sonarr_series_id"], ids["season"], ids["episode"],
                     norm_project, norm_episode, project_name, episode_name,
-                    ext.lstrip("."), cue_count, str(archived_target),
+                    ext.lstrip("."), resolved_cue_count, str(archived_target),
                     str(archived_source) if archived_source else None, now, entry_id,
                 ),
             )
@@ -337,7 +351,7 @@ def archive_subtitle(
                     entry_id, ids["kind"], lang_code, ids["tmdb_id"], ids["tvdb_id"], ids["imdb_id"],
                     ids["radarr_id"], ids["sonarr_series_id"], ids["season"], ids["episode"],
                     norm_project, norm_episode, project_name, episode_name,
-                    ext.lstrip("."), cue_count, str(archived_target),
+                    ext.lstrip("."), resolved_cue_count, str(archived_target),
                     str(archived_source) if archived_source else None, now, now,
                 ),
             )
