@@ -157,14 +157,16 @@ def enforce_glossary(
 
     active_terms = []
     index_entries = []
+    case_sensitive_flags = []
     for term_def in terms:
         term = term_def.get("term", "")
         translation = term_def.get("translation", "")
         keep_original = term_def.get("keep_original", False)
-        case_sensitive = term_def.get("case_sensitive", True)
+        case_sensitive = bool(term_def.get("case_sensitive", True))
+        sense = (term_def.get("sense") or "").strip()
 
-        # Skip terms that shouldn't be translated or have no translation
-        if keep_original or not term or not translation:
+        # Skip terms that shouldn't be translated, are sense-scoped, or have no translation
+        if keep_original or sense or not term or not translation:
             continue
 
         # Build word-boundary regex for safe replacement
@@ -172,6 +174,7 @@ def enforce_glossary(
         pattern = re.compile(rf"(?<!\w){re.escape(term)}(?!\w)", flags=flags)
         active_terms.append((term, translation, pattern))
         index_entries.append((term, translation))
+        case_sensitive_flags.append(case_sensitive)
 
     if not active_terms:
         return translated_lines, 0
@@ -182,6 +185,7 @@ def enforce_glossary(
         target_lang=target_lang,
         normalization=morphology_normalization,
         stemming=morphology_stemming,
+        case_sensitive=case_sensitive_flags,
     )
 
     lines = list(translated_lines)
@@ -264,14 +268,17 @@ def detect_glossary_violations(
     morphology_stemming = config.get("morphology_stemming", True)
 
     active_entries = []
+    case_sensitive_flags = []
     for term_def in terms:
         src_term = term_def.get("term", "")
         tgt_term = term_def.get("translation", "")
         keep_original = term_def.get("keep_original", False)
+        sense = (term_def.get("sense") or "").strip()
 
-        if keep_original or not src_term or not tgt_term:
+        if keep_original or sense or not src_term or not tgt_term:
             continue
         active_entries.append((src_term, tgt_term))
+        case_sensitive_flags.append(bool(term_def.get("case_sensitive", False)))
 
     if not active_entries:
         return violations
@@ -282,6 +289,7 @@ def detect_glossary_violations(
         target_lang=target_lang,
         normalization=morphology_normalization,
         stemming=morphology_stemming,
+        case_sensitive=case_sensitive_flags,
     )
 
     # Bucket violations by term index to preserve exact (term_idx, line_idx) ordering

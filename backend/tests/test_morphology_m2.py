@@ -698,3 +698,90 @@ class TestGlossaryTermIndex:
         assert len(truncated) == 1
         assert truncated[0]["index"] == 0
 
+    def test_case_sensitive_source_matching_normalized_and_unnormalized(self):
+        """GlossaryTermIndex respects case_sensitive for both normalization=True and normalization=False."""
+        entries = [
+            ("Will", "Γουίλ"),
+            ("Guild", "Συντεχνία"),
+            ("Holy Grail", "Άγιο Δισκοπότηρο"),
+        ]
+        cs_flags = [True, False, True]
+
+        norm_idx = GlossaryTermIndex(
+            entries,
+            source_lang="English",
+            target_lang="Greek",
+            normalization=True,
+            stemming=True,
+            case_sensitive=cs_flags,
+        )
+        assert norm_idx.match_source("I will help you.") == []
+        assert norm_idx.match_source("Ask Will now.") == [0]
+        assert norm_idx.match_source("I will tell Will.") == [0]
+        assert norm_idx.match_source("WILL!") == [0]
+        assert norm_idx.match_source("Join the guild.") == [1]
+        assert norm_idx.match_source("Find the holy grail.") == []
+        assert norm_idx.match_source("Find the Holy Grail.") == [2]
+
+        raw_idx = GlossaryTermIndex(
+            entries,
+            source_lang="English",
+            target_lang="Greek",
+            normalization=False,
+            stemming=True,
+            case_sensitive=cs_flags,
+        )
+        assert raw_idx.match_source("I will help you.") == []
+        assert raw_idx.match_source("Ask <i>Will</i> now.") == [0]
+        assert raw_idx.match_source("Join the guild.") == [1]
+        assert raw_idx.match_source("Find the holy grail.") == []
+        assert raw_idx.match_source("Find the Holy Grail.") == [2]
+
+    @pytest.mark.parametrize("normalization", [True, False])
+    def test_enforcer_and_violations_respect_case_sensitive_and_sense(self, normalization):
+        """enforce_glossary and detect_glossary_violations honor case_sensitive and skip sense-scoped terms."""
+        glossary = {
+            "terms": [
+                {"term": "Will", "translation": "Γουίλ", "case_sensitive": True},
+                {"term": "Load", "translation": "Φόρτωση", "sense": "the menu command"},
+                {"term": "Guild", "translation": "Συντεχνία", "case_sensitive": False},
+            ]
+        }
+        src = [
+            "I will help you.",
+            "Ask Will now.",
+            "I will tell Will.",
+            "That is a heavy load.",
+            "Load the file.",
+            "Join the guild.",
+        ]
+        trans = [
+            "Θα σε βοηθήσω.",
+            "Ο Will είναι εδώ.",
+            "Ο Will θα βοηθήσει.",
+            "Αυτό είναι βαρύ φορτίο.",
+            "Load το αρχείο.",
+            "Μπες στο guild.",
+        ]
+
+        with patch("utils.storage.load_global_config", return_value={
+            "morphology_normalization": normalization,
+            "morphology_stemming": True,
+        }):
+            violations = detect_glossary_violations(src, trans, glossary, target_lang="Greek")
+            assert [(v["term"], v["index"]) for v in violations] == [
+                ("Will", 1),
+                ("Will", 2),
+                ("Guild", 5),
+            ]
+
+            corrected, count = enforce_glossary(trans, glossary, src, target_lang="Greek")
+            assert count == 3
+            assert corrected[0] == "Θα σε βοηθήσω."
+            assert corrected[1] == "Ο Γουίλ είναι εδώ."
+            assert corrected[2] == "Ο Γουίλ θα βοηθήσει."
+            assert corrected[3] == "Αυτό είναι βαρύ φορτίο."
+            assert corrected[4] == "Load το αρχείο."
+            assert corrected[5] == "Μπες στο Συντεχνία."
+
+
