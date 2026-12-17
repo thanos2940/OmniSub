@@ -187,7 +187,13 @@ def _fix_line_count_mismatch(results: List[Dict[str, Any]], expected_count: int)
     return merged
 
 
-def parse_structured(text: str, expected_count: int = 0) -> List[Dict[str, Any]]:
+def parse_structured(
+    text: str,
+    expected_count: int = 0,
+    source_lines: Optional[Any] = None,
+    target_lang: Optional[str] = None,
+    target_lang_code: Optional[str] = None,
+) -> List[Dict[str, Any]]:
     """Parse JSON translation response with tolerant fallback.
 
     If parsing fails, falls back to parse_translations_from_text.
@@ -281,12 +287,17 @@ def parse_structured(text: str, expected_count: int = 0) -> List[Dict[str, Any]]
                 src_head = lower_keys.get("s") or lower_keys.get("src") or lower_keys.get("source") or lower_keys.get("source_text") or ""
                 if idx is not None and translated_text is not None:
                     try:
+                        from utils.llm_utils import _lookup_source_line
+                        item_idx = int(idx)
+                        src_for_item = _lookup_source_line(source_lines, item_idx) or (str(src_head) if src_head else "")
                         clean_text = sanitize_translation_text(
                             str(translated_text).replace("<br>", "\n"),
-                            source_text=str(src_head)
+                            source_text=src_for_item or None,
+                            target_lang=target_lang,
+                            target_lang_code=target_lang_code,
                         )
                         results.append({
-                            "index": int(idx),
+                            "index": item_idx,
                             "text": clean_text,
                             "src_head": str(src_head),
                             "source_text": str(src_head),
@@ -300,7 +311,13 @@ def parse_structured(text: str, expected_count: int = 0) -> List[Dict[str, Any]]
         logger.warning(f"Failed to parse structured JSON, falling back to text parsing: {e}")
 
     # Fallback to standard text parser
-    fallback = parse_translations_from_text(text)
+    fallback = parse_translations_from_text(
+        text,
+        expected_count=expected_count,
+        source_lines=source_lines,
+        target_lang=target_lang,
+        target_lang_code=target_lang_code,
+    )
     return _fix_line_count_mismatch(fallback, expected_count) if expected_count > 0 else fallback
 
 
@@ -309,6 +326,8 @@ def parse_translation_response(
     expected_indices: Optional[Any] = None,
     verify_echo: bool = False,
     source_lines: Optional[List[Any]] = None,
+    target_lang: Optional[str] = None,
+    target_lang_code: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
     """Parse raw translation response text with optional echo verification.
 
@@ -317,6 +336,8 @@ def parse_translation_response(
         expected_indices: List of expected indices, or expected count integer.
         verify_echo: If True and source_lines provided, drops or flags mismatched items.
         source_lines: Source line texts for echo verification.
+        target_lang: Optional target language name for sanitizer context.
+        target_lang_code: Optional target language code for sanitizer context.
     """
     expected_count = 0
     if isinstance(expected_indices, int):
@@ -327,7 +348,13 @@ def parse_translation_response(
         except Exception:
             expected_count = 0
 
-    parsed = parse_structured(raw_text, expected_count=expected_count)
+    parsed = parse_structured(
+        raw_text,
+        expected_count=expected_count,
+        source_lines=source_lines,
+        target_lang=target_lang,
+        target_lang_code=target_lang_code,
+    )
 
     if verify_echo and source_lines:
         from utils.alignment_audit import filter_by_source_echo

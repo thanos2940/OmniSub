@@ -78,7 +78,13 @@ async def _retranslate_minority_lines(
         update_job(job_id, log=f"Reconciliation batch call failed (non-critical): {e}")
         return 0
 
-    parsed = parse_translations_from_text(strip_reasoning_blocks(response_text or ""))
+    reconcile_source_lines = [parsed_srt[idx].get("original", "") for idx, _ in items]
+    parsed = parse_translations_from_text(
+        strip_reasoning_blocks(response_text or ""),
+        source_lines=reconcile_source_lines,
+        target_lang=target_lang_name,
+        target_lang_code=target_lang_code,
+    )
     by_item = {p["index"]: p["text"] for p in parsed}
 
     retranslated_count = 0

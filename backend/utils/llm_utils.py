@@ -170,7 +170,33 @@ def parse_glossary_from_text(text: str) -> dict:
     return {"terms": []}
 
 
-def parse_translations_from_text(text: str, expected_count: int = 0) -> List[Dict]:
+def _lookup_source_line(source_lines: Optional[Any], idx: int) -> Optional[str]:
+    """Resolve a 1-based line index against an optional sequence or mapping of source lines."""
+    if not source_lines:
+        return None
+    entry = None
+    if isinstance(source_lines, dict):
+        entry = source_lines.get(idx)
+        if entry is None:
+            entry = source_lines.get(str(idx))
+    elif isinstance(source_lines, (list, tuple)):
+        if 1 <= idx <= len(source_lines):
+            entry = source_lines[idx - 1]
+    if entry is None:
+        return None
+    if isinstance(entry, dict):
+        entry = entry.get("original", "")
+    text_val = str(entry)
+    return text_val if text_val else None
+
+
+def parse_translations_from_text(
+    text: str,
+    expected_count: int = 0,
+    source_lines: Optional[Any] = None,
+    target_lang: Optional[str] = None,
+    target_lang_code: Optional[str] = None,
+) -> List[Dict]:
     """Parse translated lines from AI response.
 
     Supports (in priority order):
@@ -207,7 +233,12 @@ def parse_translations_from_text(text: str, expected_count: int = 0) -> List[Dic
 
         for k in idx_map:
             val_clean = idx_map[k].replace("<br>", "\n")
-            idx_map[k] = sanitize_translation_text(val_clean)
+            idx_map[k] = sanitize_translation_text(
+                val_clean,
+                source_text=_lookup_source_line(source_lines, k),
+                target_lang=target_lang,
+                target_lang_code=target_lang_code,
+            )
         return [{"index": k, "text": v} for k, v in sorted(idx_map.items())]
 
     from utils.text_normalize import sanitize_translation_text
@@ -219,9 +250,15 @@ def parse_translations_from_text(text: str, expected_count: int = 0) -> List[Dic
     ))
     if line_matches:
         for match in line_matches:
+            item_idx = int(match.group(1))
             results.append({
-                "index": int(match.group(1)),
-                "text": sanitize_translation_text(match.group(2).strip().replace("<br>", "\n")),
+                "index": item_idx,
+                "text": sanitize_translation_text(
+                    match.group(2).strip().replace("<br>", "\n"),
+                    source_text=_lookup_source_line(source_lines, item_idx),
+                    target_lang=target_lang,
+                    target_lang_code=target_lang_code,
+                ),
             })
         return results
 
@@ -242,6 +279,11 @@ def parse_translations_from_text(text: str, expected_count: int = 0) -> List[Dic
             results[-1]["text"] += "\n" + line
 
     for r in results:
-        r["text"] = sanitize_translation_text(r["text"])
+        r["text"] = sanitize_translation_text(
+            r["text"],
+            source_text=_lookup_source_line(source_lines, r["index"]),
+            target_lang=target_lang,
+            target_lang_code=target_lang_code,
+        )
 
     return results

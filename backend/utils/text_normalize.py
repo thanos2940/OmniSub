@@ -7,7 +7,7 @@ import re
 from typing import Dict, List, Optional, Sequence, Set, Tuple
 
 from utils.language_codes import to_code
-from utils.text_repair import salvage_leak
+from utils.text_repair import _target_script, _visible, salvage_leak
 
 # Standard Modern Greek suffixes list, ordered from longest to shortest
 GREEK_SUFFIXES = [
@@ -607,6 +607,36 @@ class GlossaryTermIndex:
         return False
  
  
+_SHORT_CODE_LABEL_RE = re.compile(r"^[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,4})?$")
+
+
+def _has_latin_letter(text: str) -> bool:
+    for ch in text:
+        if ch.isalpha():
+            name = unicodedata.name(ch, "")
+            if "LATIN" in name:
+                return True
+    return False
+
+
+def _has_non_latin_letter(text: str) -> bool:
+    for ch in text:
+        if ch.isalpha():
+            name = unicodedata.name(ch, "")
+            if name and "LATIN" not in name:
+                return True
+    return False
+
+
+def _norm_segment_for_compare(text: str) -> str:
+    """Normalize a line or arrow segment for source/duplicate comparison."""
+    vis = _visible(text or "").strip()
+    for q_open, q_close in (('"', '"'), ("'", "'"), ('“', '”')):
+        if len(vis) >= 2 and vis.startswith(q_open) and vis.endswith(q_close):
+            vis = vis[1:-1].strip()
+    return re.sub(r"\s+", " ", vis).casefold()
+
+
 def sanitize_translation_text(
     text: str,
     source_text: Optional[str] = None,
@@ -643,20 +673,50 @@ def sanitize_translation_text(
         return val
 
     # Leaked prompt text is no translation. Without a source line the checks that need it are skipped.
-    leak_code = (target_lang_code or "").strip() or (to_code(target_lang) if (target_lang or "").strip() else "")
+    clean_target_lang = (target_lang or "").strip()
+    clean_target_code = (target_lang_code or "").strip()
+    has_target_lang = bool(clean_target_lang or clean_target_code)
+    leak_code = clean_target_code or (to_code(clean_target_lang) if clean_target_lang else "")
     leak = salvage_leak(val, source_text, leak_code)
     if leak:
         val = leak[1].strip()
         if not val:
             return ""
 
-    # Build language labels pattern
-    lang_labels = ["EL", "Greek", "Target", "Translation", "TGT"]
-    if target_lang:
-        lang_labels.append(re.escape(target_lang.strip()))
-    if target_lang_code:
-        lang_labels.append(re.escape(target_lang_code.strip()))
-    lang_labels_pattern = "|".join(dict.fromkeys(lang_labels))
+    # Build language labels scoped to the active target language (Greek fallback only when unspecified)
+    if has_target_lang:
+        raw_labels: List[str] = ["Target", "Translation", "TGT"]
+        if clean_target_lang:
+            raw_labels.append(clean_target_lang)
+        if clean_target_code:
+            raw_labels.append(clean_target_code)
+        elif leak_code:
+            raw_labels.append(leak_code)
+    else:
+        raw_labels = ["EL", "Greek", "Target", "Translation", "TGT"]
+
+    lang_labels = [re.escape(lbl) for lbl in dict.fromkeys(raw_labels) if lbl]
+    lang_labels_pattern = "|".join(lang_labels)
+
+    # Partition labels for Step G: short codes require exact uppercase unless bracketed
+    short_code_labels: List[str] = []
+    prose_labels: List[str] = []
+    for lbl in dict.fromkeys(raw_labels):
+        if not lbl:
+            continue
+        if _SHORT_CODE_LABEL_RE.fullmatch(lbl):
+            short_code_labels.append(lbl.upper())
+        else:
+            prose_labels.append(lbl)
+    short_code_labels = list(dict.fromkeys(short_code_labels))
+    prose_labels = list(dict.fromkeys(prose_labels))
+
+    short_code_pattern = "|".join(re.escape(lbl) for lbl in short_code_labels)
+    prose_pattern = "|".join(re.escape(lbl) for lbl in prose_labels)
+
+    # Expected non-Latin target script (None for Latin-script targets like Spanish/German/Italian)
+    active_target_script = _target_script(leak_code) if has_target_lang else None
+    step_g_expected_script = active_target_script if has_target_lang else _target_script("el")
 
     # 1. Block-level labeled pairs (e.g. EN: ... \n EL: ...)
     labeled_block_pattern = re.compile(
@@ -721,18 +781,56 @@ def sanitize_translation_text(
                 s = cand
 
         # E. Arrow delimiters: '->', '=>', '→'
+        # Split only when positive leak evidence exists.
         s_line_clean = s_line.strip() if s_line else ""
         s_has_arrow = any(arrow in s_line_clean for arrow in ("->", "=>", "→")) if s_line_clean else False
 
         arrow_pattern = re.compile(r'(?<!\d{2}:\d{2}:\d{2})\s*(?:->|=>|→)\s*(?!\d{2}:\d{2}:\d{2})')
         if arrow_pattern.search(s):
-            parts = arrow_pattern.split(s)
-            if len(parts) >= 2:
-                should_split = True
-                if s_has_arrow:
-                    should_split = (parts[0].strip().lower() == s_line_clean.lower())
-                if should_split:
-                    s = parts[-1].strip()
+            if s_has_arrow:
+                # Source itself contains an arrow: split only if the line literally starts with
+                # the echoed source followed by an arrow delimiter.
+                echo_m = re.match(
+                    rf'^{re.escape(s_line_clean)}\s*(?:->|=>|→)\s*(.+)$',
+                    s,
+                    re.IGNORECASE,
+                )
+                if echo_m and echo_m.group(1).strip():
+                    s = echo_m.group(1).strip()
+            else:
+                parts = arrow_pattern.split(s)
+                if len(parts) >= 2:
+                    left_part = parts[0].strip()
+                    right_part = parts[-1].strip()
+                    if right_part:
+                        left_norm = _norm_segment_for_compare(left_part)
+                        right_norm = _norm_segment_for_compare(right_part)
+                        src_norm = _norm_segment_for_compare(s_line_clean) if s_line_clean else ""
+
+                        left_matches_source = bool(src_norm and left_norm and left_norm == src_norm)
+                        identical_segments = bool(left_norm and left_norm == right_norm)
+
+                        # Cross-script transition (Latin -> non-Latin target script)
+                        left_vis = _visible(left_part)
+                        right_vis = _visible(right_part)
+                        if has_target_lang and active_target_script is None:
+                            # Explicitly Latin-script target (es/de/it/fr/en): no cross-script transition expected
+                            cross_script = False
+                        elif active_target_script is not None:
+                            cross_script = (
+                                _has_latin_letter(left_vis)
+                                and not _has_non_latin_letter(left_vis)
+                                and bool(active_target_script.search(right_vis))
+                            )
+                        else:
+                            cross_script = (
+                                _has_latin_letter(left_vis)
+                                and not _has_non_latin_letter(left_vis)
+                                and _has_non_latin_letter(right_vis)
+                            )
+
+                        if left_matches_source or identical_segments or cross_script:
+                            s = right_part
 
         # F. If s_line_clean is provided and matches the start of s
         if s_line_clean and len(s_line_clean) >= 3 and not s_has_arrow:
@@ -743,14 +841,58 @@ def sanitize_translation_text(
                 if sep_m and sep_m.group(1).strip():
                     s = sep_m.group(1).strip()
 
-        # G. Strip leading single target labels (must have explicit delimiter: [EL], EL:, Target:, Greek:)
-        # Notice: [EL] does not consume trailing '-' so dialogue dashes are preserved!
-        s = re.sub(
-            rf'^(?:\[(?:{lang_labels_pattern})\]\s*[:=]?\s*|(?:{lang_labels_pattern})\s*[:=\-]\s*)',
-            '',
+        # G. Strip leading single target labels:
+        #   - Bracketed labels ([EL], [es], [Target]) match case-insensitively and preserve trailing '-' dialogue dashes.
+        #   - Unbracketed short codes (EL, ES, DE, IT, TGT) require exact UPPERCASE matching.
+        #   - Hyphen delimiters require whitespace on BOTH sides so hyphenated words/stutters never match.
+        #   - Unbracketed prose labels (Target:, Greek:, Translation:) are guarded against valid dialogue prefixes.
+        bracket_m = re.match(
+            rf'^(\[(?:{lang_labels_pattern})\]\s*[:=]?\s*)(.+)$',
             s,
-            flags=re.IGNORECASE
-        ).strip()
+            flags=re.IGNORECASE,
+        )
+        if bracket_m:
+            prefix_txt, rem_txt = bracket_m.group(1), bracket_m.group(2).strip()
+            if rem_txt and not (s_line_clean and s_line_clean.lower().startswith(prefix_txt.strip().lower())):
+                s = rem_txt
+        else:
+            stripped_short = False
+            if short_code_pattern:
+                short_m = re.match(
+                    rf'^((?:{short_code_pattern})(?:\s*[:=]\s*|\s+-\s+))(.+)$',
+                    s,
+                )
+                if short_m:
+                    prefix_txt, rem_txt = short_m.group(1), short_m.group(2).strip()
+                    if rem_txt and not (s_line_clean and s_line_clean.lower().startswith(prefix_txt.strip().lower())):
+                        s = rem_txt
+                        stripped_short = True
+
+            if not stripped_short and prose_pattern:
+                prose_m = re.match(
+                    rf'^((?:{prose_pattern}))(?:\s*[:=]\s*|\s+-\s+)(.+)$',
+                    s,
+                    flags=re.IGNORECASE,
+                )
+                if prose_m:
+                    label_txt = prose_m.group(1)
+                    rem_txt = prose_m.group(2).strip()
+                    source_has_same_prefix = bool(
+                        s_line_clean and (
+                            s_line_clean.casefold() == s.casefold()
+                            or re.match(
+                                rf'^{re.escape(label_txt)}(?:\s*[:=]|\s+-\s+)',
+                                s_line_clean,
+                                flags=re.IGNORECASE,
+                            )
+                        )
+                    )
+                    if rem_txt and not source_has_same_prefix:
+                        if step_g_expected_script is not None:
+                            if step_g_expected_script.search(_visible(rem_txt)):
+                                s = rem_txt
+                        elif s_line_clean:
+                            s = rem_txt
 
         # H. Strip stray leading colons or equals (PRESERVING leading '-' for dialogue dashes!)
         s = re.sub(r'^[:=]+\s*', '', s).strip()
