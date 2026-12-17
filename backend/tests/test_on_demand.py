@@ -1358,3 +1358,391 @@ async def test_route_to_pipeline_enqueues_pre_probed_tracks_without_reprobing(od
     fallback_job = _options(queue.find_item("Severance", "S01E07", "", KIND_EXTRACTION))
     assert fallback_job == srt_job
 
+
+# ---------------------------------------------------------------------------
+# Batched status / lookup queries and equivalence
+# ---------------------------------------------------------------------------
+
+def _capture_sql(monkeypatch):
+    """Capture every SQL statement executed via TranslationQueue._conn and on_demand_store._connect."""
+    import contextlib
+    from utils import on_demand_store
+
+    statements = []
+    real_tq_conn = TranslationQueue._conn
+    real_store_connect = on_demand_store._connect
+
+    def _record(sql):
+        normalized = " ".join(str(sql).split())
+        if normalized.upper().startswith(("BEGIN", "COMMIT", "ROLLBACK", "PRAGMA")):
+            return
+        statements.append(normalized)
+
+    @contextlib.contextmanager
+    def traced_tq_conn(self):
+        with real_tq_conn(self) as conn:
+            conn.set_trace_callback(_record)
+            try:
+                yield conn
+            finally:
+                conn.set_trace_callback(None)
+
+    def traced_store_connect():
+        conn = real_store_connect()
+        conn.set_trace_callback(_record)
+        return conn
+
+    monkeypatch.setattr(TranslationQueue, "_conn", traced_tq_conn)
+    monkeypatch.setattr(on_demand_store, "_connect", traced_store_connect)
+    return statements
+
+
+def _unbatched_render(record):
+    """Reference render using direct per-episode _live_state(..., snapshot=None)."""
+    from services import on_demand
+
+    queue = TranslationQueue(paths.DB_FILE)
+    request_cancelled = bool(record.get("cancelled_at"))
+    raw_episodes = record.get("episodes") or []
+    episodes = []
+    aggregated_logs = []
+    multi = len(raw_episodes) > 1
+    for entry in raw_episodes:
+        live = on_demand._live_state(
+            queue,
+            record["project_name"],
+            entry,
+            record.get("lang_key") or "",
+            request_cancelled=request_cancelled,
+            snapshot=None,
+        )
+        ep_row = {
+            "episode_name": entry["episode_name"],
+            "season": entry.get("season"),
+            "episode": entry.get("episode"),
+            "title": entry.get("title"),
+            "retranslate": bool(entry.get("retranslate")),
+            **live,
+        }
+        episodes.append(ep_row)
+        for line in ep_row.get("logs") or []:
+            aggregated_logs.append(f"[{entry['episode_name']}] {line}" if multi else line)
+    states = [e["state"] for e in episodes]
+    if request_cancelled and not any(s in on_demand.ACTIVE_STATES for s in states):
+        status = "cancelled"
+    else:
+        status = on_demand._rollup(states)
+    stage = on_demand._detailed_stage(status, states)
+    last_error = next(
+        (
+            e.get("last_error") or (e.get("detail") if e.get("state") == "failed" else None)
+            for e in episodes
+            if e.get("last_error") or e.get("state") == "failed"
+        ),
+        None,
+    )
+    return {
+        "id": record["id"],
+        "created_at": record["created_at"],
+        "cancelled_at": record.get("cancelled_at"),
+        "requested_by": record.get("requested_by"),
+        "client": record.get("client"),
+        "client_ref": record.get("client_ref"),
+        "media_type": record["media_type"],
+        "title": record["title"],
+        "year": record.get("year"),
+        "project_name": record["project_name"],
+        "language": record["language"],
+        "retranslate": any(e.get("retranslate") for e in raw_episodes),
+        "status": status,
+        "stage": stage,
+        "progress": on_demand._overall_progress(status, episodes),
+        "last_error": last_error,
+        "error": last_error,
+        "logs": aggregated_logs[-50:],
+        "summary": dict(Counter(states)),
+        "throughput": on_demand.throughput() if status == "in_progress" else {"reason": None, "paused_until": None},
+        "episodes": episodes,
+    }
+
+
+def test_batched_list_and_get_request_equivalence_and_constant_queries(od_env, monkeypatch):
+    from datetime import datetime, timezone
+    from services import on_demand
+    from utils import on_demand_store
+    from utils.jobs_manager import JobStatus, jobs
+    from utils.translation_queue import PRIORITY_BACKLOG, PRIORITY_HIGH, PRIORITY_RUN_NOW
+
+    queue = od_env["queue"]
+
+    # Seed background pending items across priorities and equal timestamps to exercise ahead ordering & rowid tie-break
+    with queue._conn() as conn:
+        bg_rows = [
+            ("bg-rn-1", "OtherShow", "S01E01", PRIORITY_RUN_NOW, "queued", "2026-01-01T00:00:00+00:00"),
+            ("bg-m-1", "OtherShow", "S01E02", PRIORITY_MANUAL, "pending", "2026-01-01T00:00:05+00:00"),
+            ("bg-m-2", "OtherShow", "S01E03", PRIORITY_MANUAL, "pending", "2026-01-01T00:00:05+00:00"),
+            ("bg-h-1", "OtherShow", "S01E04", PRIORITY_HIGH, "pending", "2026-01-01T00:00:01+00:00"),
+        ]
+        for rid, proj, ep, prio, st, created in bg_rows:
+            conn.execute(
+                "INSERT INTO translation_queue "
+                "(id, project_name, episode_name, priority, status, created_at, kind, lang) "
+                "VALUES (?, ?, ?, ?, ?, ?, 'translation', '')",
+                (rid, proj, ep, prio, st, created),
+            )
+
+        # Project "Alpha" (mixed casing in request vs queue to test COLLATE NOCASE)
+        # S01E01: queued (same timestamp as bg-m-1/bg-m-2 -> rowid tie-break) + job_history fallback logs
+        # S01E02: postponed + inline logs
+        # S01E03: extracting (running) + live jobs_manager logs
+        # S01E04: translating (running) + live jobs_manager progress & logs
+        # S01E05: completed with target on disk + job_history fallback logs
+        # S01E06: failed with error
+        # S01E07: cancelled
+        # S01E08: retranslate with old completed row before requested_at -> treated as still queued (no tr)
+        # S01E09: retranslate unavailable -> short-circuited
+        alpha_rows = [
+            ("a-e1", "Alpha", "S01E01", PRIORITY_MANUAL, "pending", "2026-01-01T00:00:05+00:00", None, None, None, "translation", ""),
+            ("a-e2", "Alpha", "S01E02", PRIORITY_BACKLOG, "postponed", "2026-01-01T00:00:06+00:00", None, "rate limited", json.dumps(["inline-1", "inline-2"]), "translation", ""),
+            ("a-e3-ex", "Alpha", "S01E03", PRIORITY_MANUAL, "running", "2026-01-01T00:00:07+00:00", None, None, None, "extraction", ""),
+            ("a-e4", "Alpha", "S01E04", PRIORITY_MANUAL, "running", "2026-01-01T00:00:08+00:00", None, None, None, "translation", ""),
+            ("a-e5", "Alpha", "S01E05", PRIORITY_MANUAL, "completed", "2026-01-01T00:00:09+00:00", "2026-01-01T00:05:00+00:00", None, None, "translation", ""),
+            ("a-e6", "Alpha", "S01E06", PRIORITY_MANUAL, "failed", "2026-01-01T00:00:10+00:00", None, "Model failed\ntraceback", None, "translation", ""),
+            ("a-e7", "Alpha", "S01E07", PRIORITY_MANUAL, "cancelled", "2026-01-01T00:00:11+00:00", None, None, None, "translation", ""),
+            ("a-e8", "Alpha", "S01E08", PRIORITY_MANUAL, "completed", "2026-01-01T00:00:01+00:00", "2026-01-01T00:01:00+00:00", None, None, "translation", ""),
+        ]
+        for rid, proj, ep, prio, st, created, completed, err, logs_json, kind, lang in alpha_rows:
+            opts = json.dumps({"translate_after": {"lang": ""}}) if kind == "extraction" else "{}"
+            conn.execute(
+                "INSERT INTO translation_queue "
+                "(id, project_name, episode_name, priority, status, created_at, completed_at, last_error, logs, options, kind, lang) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (rid, proj, ep, prio, st, created, completed, err, logs_json, opts, kind, lang),
+            )
+
+        # Fallback job_history logs for a-e1 and a-e5
+        now_iso = datetime.now(timezone.utc).isoformat()
+        for jid, log_lines in (
+            ("bg_a-e1", [f"hist-e1-{i}" for i in range(25)]),
+            ("bg_a-e5", ["hist-e5-done"]),
+        ):
+            conn.execute(
+                "INSERT INTO job_history (id, job_type, project_name, episode_name, status, created_at, logs) "
+                "VALUES (?, 'translation', 'Alpha', 'S01E01', 'completed', ?, ?)",
+                (jid, now_iso, json.dumps(log_lines)),
+            )
+        conn.commit()
+
+    # Episode metadata for completed S01E05 and retranslate S01E08
+    storage.create_project("Alpha", {"show_name": "Alpha", "target_language": "Greek"})
+    storage.episode_dir("Alpha", "S01E05").mkdir(parents=True, exist_ok=True)
+    storage.save_episode("Alpha", "S01E05", [], {"arr_has_target": True, "arr_target_path": "/media/Alpha.S01E05.el.srt"})
+    storage.episode_dir("Alpha", "S01E08").mkdir(parents=True, exist_ok=True)
+    storage.save_episode("Alpha", "S01E08", [], {"arr_has_target": True, "arr_target_path": "/media/Alpha.S01E08.el.srt"})
+
+    # Live jobs_manager entries for a-e3-ex and a-e4
+    for jid, prog, log_msg in (("bg_a-e3-ex", 42.0, "extracting track 2"), ("bg_a-e4", 67.0, "translating chunk 3")):
+        jobs[jid] = JobStatus(id=jid, status="running", progress=prog, logs=[log_msg])
+
+    try:
+        rec1 = on_demand_store.create({
+            "id": "req-alpha-mixed",
+            "media_type": "series",
+            "title": "Alpha",
+            "project_name": "alpha",  # lowercase to verify COLLATE NOCASE
+            "language": "el",
+            "lang_key": "",
+            "episodes": [
+                {"episode_name": "s01e01", "season": 1, "episode": 1, "initial_state": "queued"},
+                {"episode_name": "S01E02", "season": 1, "episode": 2, "initial_state": "queued"},
+                {"episode_name": "S01E03", "season": 1, "episode": 3, "initial_state": "extracting"},
+                {"episode_name": "S01E04", "season": 1, "episode": 4, "initial_state": "queued"},
+                {"episode_name": "S01E05", "season": 1, "episode": 5, "initial_state": "queued"},
+                {"episode_name": "S01E06", "season": 1, "episode": 6, "initial_state": "queued"},
+                {"episode_name": "S01E07", "season": 1, "episode": 7, "initial_state": "queued"},
+                {
+                    "episode_name": "S01E08", "season": 1, "episode": 8,
+                    "initial_state": "queued", "retranslate": True, "requested_at": "2026-01-01T00:10:00+00:00",
+                },
+                {
+                    "episode_name": "S01E09", "season": 1, "episode": 9,
+                    "initial_state": "unavailable", "detail": "no_source_language", "retranslate": True,
+                },
+            ],
+        })
+
+        # Create 10 more active requests with 10 queued episodes each so query count scales O(1) not O(N)
+        extra_records = []
+        for r_idx in range(10):
+            proj = f"Show{r_idx}"
+            eps = []
+            for e_idx in range(1, 11):
+                ep_name = f"S01E{e_idx:02d}"
+                queue.enqueue(proj, ep_name, PRIORITY_MANUAL)
+                eps.append({"episode_name": ep_name, "season": 1, "episode": e_idx, "initial_state": "queued"})
+            extra_records.append(on_demand_store.create({
+                "id": f"req-show-{r_idx}",
+                "media_type": "series",
+                "title": proj,
+                "project_name": proj,
+                "language": "el",
+                "lang_key": "",
+                "episodes": eps,
+            }))
+
+        # Track throughput() calls
+        throughput_calls = []
+        real_throughput = on_demand.throughput
+
+        def spy_throughput():
+            val = real_throughput()
+            throughput_calls.append(val)
+            return val
+
+        monkeypatch.setattr(on_demand, "throughput", spy_throughput)
+
+        # 1. list_requests(): constant SQLite query count and throughput() called at most once
+        sql_log = _capture_sql(monkeypatch)
+        batched_list = on_demand.list_requests(limit=50)
+        list_queries = list(sql_log)
+
+        assert len(batched_list) == 11
+        # 1 on_demand_requests + 1 translation_queue + 1 ahead + 1 job_history = 4 queries for 109 episodes!
+        assert len(list_queries) == 4, f"Expected 4 queries, got {len(list_queries)}: {list_queries}"
+        assert len(throughput_calls) == 1, f"Expected throughput() once, got {len(throughput_calls)}"
+
+        # Verify exact payload equivalence against unbatched per-episode rendering
+        all_records = on_demand_store.list_recent(50)
+        expected_list = [_unbatched_render(r) for r in all_records]
+        assert batched_list == expected_list
+
+        # Spot-check key fields on the mixed-state request
+        alpha_out = next(r for r in batched_list if r["id"] == rec1["id"])
+        ep_by_name = {e["episode_name"]: e for e in alpha_out["episodes"]}
+        assert ep_by_name["s01e01"]["state"] == "queued"
+        assert ep_by_name["s01e01"]["ahead"] == 3  # bg-rn-1, bg-m-1, bg-m-2
+        assert ep_by_name["s01e01"]["queue_position"] == 4
+        assert len(ep_by_name["s01e01"]["logs"]) == 20
+        assert ep_by_name["s01e01"]["logs"][-1] == "hist-e1-24"
+        assert ep_by_name["S01E02"]["state"] == "queued"
+        assert ep_by_name["S01E02"]["detail"] == "postponed"
+        assert ep_by_name["S01E02"]["logs"] == ["inline-1", "inline-2"]
+        assert ep_by_name["S01E03"]["state"] == "extracting"
+        assert ep_by_name["S01E03"]["progress"] == 42
+        assert ep_by_name["S01E04"]["state"] == "translating"
+        assert ep_by_name["S01E04"]["progress"] == 67
+        assert ep_by_name["S01E05"]["state"] == "completed"
+        assert ep_by_name["S01E05"]["logs"] == ["hist-e5-done"]
+        assert ep_by_name["S01E06"]["state"] == "failed"
+        assert ep_by_name["S01E07"]["state"] == "cancelled"
+        assert ep_by_name["S01E08"]["state"] == "queued"  # old completed row ignored for retranslate
+        assert ep_by_name["S01E09"]["state"] == "unavailable"
+
+        # 2. get_request(): constant SQLite query count and exact equivalence
+        sql_log.clear()
+        batched_one = on_demand.get_request(rec1["id"])
+        get_queries = list(sql_log)
+        assert len(get_queries) == 4, f"Expected 4 queries for get_request, got {len(get_queries)}: {get_queries}"
+        assert batched_one == _unbatched_render(rec1)
+    finally:
+        for jid in ("bg_a-e3-ex", "bg_a-e4"):
+            jobs.pop(jid, None)
+
+
+@pytest.mark.asyncio
+async def test_lookup_uses_single_project_snapshot_without_ahead_or_job_history(od_env, monkeypatch):
+    from services import on_demand
+
+    # Add episodes 7..16 so lookup inspects 15 downloaded episodes
+    for n in range(7, 17):
+        od_env["add_episode"](n, "en")
+
+    # Queue several episodes so _live_state hits pending/running/completed paths
+    queue = od_env["queue"]
+    for ep in ("S01E01", "S01E07", "S01E08", "S01E09", "S01E10"):
+        queue.enqueue("Severance", ep, PRIORITY_MANUAL)
+    running_row = queue.find_item("Severance", "S01E07", "", KIND_TRANSLATION)
+    queue.update_status(running_row["id"], status="running")
+
+    # Reference lookup without snapshot (unbatched _live_state)
+    real_live_state = on_demand._live_state
+    monkeypatch.setattr(
+        on_demand,
+        "_live_state",
+        lambda q, p, e, lk, **kw: real_live_state(q, p, e, lk, request_cancelled=kw.get("request_cancelled", False), snapshot=None),
+    )
+    expected = await on_demand.lookup(on_demand.MediaQuery(media_type="series", tvdb_id=371980, season=1))
+    monkeypatch.setattr(on_demand, "_live_state", real_live_state)
+
+    sql_log = _capture_sql(monkeypatch)
+    actual = await on_demand.lookup(on_demand.MediaQuery(media_type="series", tvdb_id=371980, season=1))
+
+    assert actual == expected
+    assert len(sql_log) == 1, f"Expected 1 SQLite query in lookup(), got {len(sql_log)}: {sql_log}"
+    assert "job_history" not in sql_log[0].lower()
+    assert "ORDER BY" not in sql_log[0].upper()
+
+
+def test_batched_snapshot_chunks_over_500_ids_and_handles_missing_history_and_ahead_failure(od_env, monkeypatch):
+    from services import on_demand
+    from utils import on_demand_store
+
+    queue = od_env["queue"]
+
+    # Insert 520 queued items for one project to exercise >500 chunking on job_history IN clause
+    with queue._conn() as conn:
+        for i in range(520):
+            conn.execute(
+                "INSERT INTO translation_queue "
+                "(id, project_name, episode_name, priority, status, created_at, kind, lang) "
+                "VALUES (?, 'BigShow', ?, ?, 'pending', ?, 'translation', '')",
+                (f"big-{i:04d}", f"S01E{i:04d}", PRIORITY_MANUAL, f"2026-01-01T00:00:{i // 60:02d}.{i % 60:02d}+00:00"),
+            )
+        conn.commit()
+
+    rec = on_demand_store.create({
+        "id": "req-big",
+        "media_type": "series",
+        "title": "BigShow",
+        "project_name": "BigShow",
+        "language": "el",
+        "lang_key": "",
+        "episodes": [{"episode_name": f"S01E{i:04d}", "season": 1, "episode": i, "initial_state": "queued"} for i in range(520)],
+    })
+
+    sql_log = _capture_sql(monkeypatch)
+    rendered = on_demand.get_request(rec["id"])
+    assert len(rendered["episodes"]) == 520
+    assert rendered["episodes"][0]["ahead"] == 0
+    assert rendered["episodes"][519]["ahead"] == 519
+    # 1 on_demand_requests + 1 translation_queue + 1 ahead + 2 chunked job_history (500 + 20) = 5 queries
+    assert len(sql_log) == 5, f"Expected 5 queries (with 2 job_history chunks), got {len(sql_log)}"
+
+    # Graceful fallback when job_history table is missing
+    with queue._conn() as conn:
+        conn.execute("DROP TABLE job_history")
+        conn.commit()
+    snap = on_demand._build_render_snapshot(queue, ["BigShow"])
+    assert snap.job_history_logs == {}
+    assert snap.ahead({"id": "big-0000"}) == 0
+
+    # Graceful None propagation when ahead_by_id is None (simulating ahead query error)
+    failed_snap = on_demand._RenderSnapshot(
+        items=snap.items,
+        ahead_by_id=None,
+        job_history_logs={},
+        include_ahead=True,
+        include_logs=True,
+    )
+    live = on_demand._live_state(
+        queue,
+        "BigShow",
+        {"episode_name": "S01E0000", "initial_state": "queued"},
+        "",
+        snapshot=failed_snap,
+    )
+    assert live["state"] == "queued"
+    assert live["ahead"] is None
+    assert live["queue_position"] is None
+
+
