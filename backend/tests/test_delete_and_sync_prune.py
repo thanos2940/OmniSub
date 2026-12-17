@@ -17,6 +17,8 @@ from integrations.media_sync_engine import MediaSyncEngine, SyncResult
 
 @pytest.fixture
 def proj(tmp_path, monkeypatch):
+    from utils import paths
+    monkeypatch.setattr(paths, "DATA_DIR", tmp_path)
     monkeypatch.setattr(storage, "PROJECTS_DIR", tmp_path / "projects")
     storage.PROJECTS_DIR.mkdir(parents=True, exist_ok=True)
     name = "Show"

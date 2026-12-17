@@ -347,6 +347,7 @@ class TestSafeDeleteTranslation:
 
         target_srt = test_env["tmp_path"] / "Show.S01E03.el.srt"
         target_srt.write_text("1\n00:00:01,000 --> 00:00:02,000\nΓεια\n", encoding="utf-8")
+        ownership.register_file(target_srt, project_name=project_name, episode_name=episode_name)
 
         cues = [{"index": 1, "original": "Hi", "translated": "Γεια", "translations": {"el": "Γεια"}}]
         storage.save_episode(project_name, episode_name, cues, {
@@ -378,3 +379,157 @@ class TestSafeDeleteTranslation:
         body2 = resp2.json()
         assert str(target_srt) in body2["deleted_disk_files"]
         assert not target_srt.exists()  # Disk file deleted!
+
+    def test_delete_rejects_non_subtitle_files_even_inside_data_dir(self, test_env):
+        """Non-subtitle files in arr_target_path / arr_targets must never be deleted."""
+        project_name = test_env["project_name"]
+        episode_name = "S01E04"
+        data_dir = test_env["tmp_path"] / "data"
+
+        secret_txt = data_dir / "secret.txt"
+        video_mkv = data_dir / "Show.S01E04.mkv"
+        secret_txt.write_text("do not delete", encoding="utf-8")
+        video_mkv.write_bytes(b"video")
+
+        cues = [{"index": 1, "original": "Hi", "translated": "Γεια", "translations": {"el": "Γεια"}}]
+        storage.save_episode(project_name, episode_name, cues, {
+            "arr_source": True,
+            "translated": True,
+            "translation_source": "gemini",
+            "arr_has_target": True,
+            "arr_target_path": str(secret_txt),
+            "arr_targets": {"el": {"target_path": str(video_mkv)}},
+        })
+
+        res = _delete_episode_translation(project_name, episode_name, delete_disk_file=True)
+        assert res["detected_disk_files"] == []
+        assert res["deleted_disk_files"] == []
+        assert secret_txt.exists()
+        assert video_mkv.exists()
+
+    def test_delete_rejects_symlinks_and_symlinked_parent_dirs(self, test_env):
+        """Symlinked subtitle files and symlinked parent directories escaping roots must never be deleted."""
+        project_name = test_env["project_name"]
+        episode_name = "S01E05"
+        data_dir = test_env["tmp_path"] / "data"
+        outside_dir = test_env["tmp_path"] / "outside"
+        outside_dir.mkdir()
+
+        outside_sub = outside_dir / "victim.el.srt"
+        outside_sub.write_text("1\n00:00:01,000 --> 00:00:02,000\nKeep\n", encoding="utf-8")
+
+        symlink_file = data_dir / "Show.S01E05.el.srt"
+        symlink_dir = data_dir / "linked_dir"
+        try:
+            symlink_file.symlink_to(outside_sub)
+            symlink_dir.symlink_to(outside_dir, target_is_directory=True)
+        except OSError:
+            pytest.skip("Symlinks not supported in this environment")
+
+        via_symlink_parent = symlink_dir / "victim.el.srt"
+
+        cues = [{"index": 1, "original": "Hi", "translated": "Γεια", "translations": {"el": "Γεια"}}]
+        storage.save_episode(project_name, episode_name, cues, {
+            "arr_source": True,
+            "translated": True,
+            "translation_source": "gemini",
+            "arr_has_target": True,
+            "arr_target_path": str(symlink_file),
+            "arr_targets": {"el": {"target_path": str(via_symlink_parent)}},
+        })
+
+        res = _delete_episode_translation(project_name, episode_name, delete_disk_file=True)
+        assert res["detected_disk_files"] == []
+        assert res["deleted_disk_files"] == []
+        assert symlink_file.is_symlink()
+        assert outside_sub.exists()
+
+    def test_delete_rejects_out_of_root_unowned_or_modified_subtitles(self, test_env):
+        """Out-of-root .srt files without a matching ownership content hash must never be deleted."""
+        project_name = test_env["project_name"]
+        episode_name = "S01E06"
+        outside_dir = test_env["tmp_path"] / "outside_unowned"
+        outside_dir.mkdir()
+
+        unowned_srt = outside_dir / "Foreign.S01E06.el.srt"
+        unowned_srt.write_text("1\n00:00:01,000 --> 00:00:02,000\nForeign\n", encoding="utf-8")
+
+        tampered_srt = outside_dir / "Tampered.S01E06.el.srt"
+        tampered_srt.write_text("1\n00:00:01,000 --> 00:00:02,000\nOriginal\n", encoding="utf-8")
+        ownership.register_file(tampered_srt, project_name=project_name, episode_name=episode_name)
+        # Modify after registration so content hash no longer matches
+        tampered_srt.write_text("1\n00:00:01,000 --> 00:00:02,000\nEdited by user\n", encoding="utf-8")
+
+        cues = [{"index": 1, "original": "Hi", "translated": "Γεια", "translations": {"el": "Γεια"}}]
+        storage.save_episode(project_name, episode_name, cues, {
+            "arr_source": True,
+            "translated": True,
+            "translation_source": "gemini",
+            "arr_has_target": True,
+            "arr_target_path": str(unowned_srt),
+            "arr_targets": {"fr": {"target_path": str(tampered_srt)}},
+        })
+
+        res = _delete_episode_translation(project_name, episode_name, delete_disk_file=True)
+        assert res["detected_disk_files"] == []
+        assert res["deleted_disk_files"] == []
+        assert unowned_srt.exists()
+        assert tampered_srt.exists()
+
+    def test_delete_allows_legitimate_subtitles_in_configured_media_root_and_data_dir(self, test_env, monkeypatch):
+        """Legitimate .srt/.ass/.ssa/.vtt (case-insensitive) inside DATA_DIR or configured media roots delete normally."""
+        project_name = test_env["project_name"]
+        episode_name = "S01E07"
+        data_dir = test_env["tmp_path"] / "data"
+        media_root = test_env["tmp_path"] / "media_library"
+        media_root.mkdir()
+
+        monkeypatch.setattr(
+            storage,
+            "load_global_config",
+            lambda: {"arr_path_mappings": [{"remote": "/remote/shows", "local": str(media_root)}]},
+        )
+
+        media_ass = media_root / "Show.S01E07.el.ASS"
+        media_srt = media_root / "Show.S01E07.el.srt"
+        data_vtt = data_dir / "Show.S01E07.fr.VTT"
+        media_ass.write_text("[Script Info]\n", encoding="utf-8")
+        media_srt.write_text("1\n00:00:01,000 --> 00:00:02,000\nΓεια\n", encoding="utf-8")
+        data_vtt.write_text("WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nBonjour\n", encoding="utf-8")
+
+        cues = [{"index": 1, "original": "Hi", "translated": "Γεια", "translations": {"el": "Γεια"}}]
+        storage.save_episode(project_name, episode_name, cues, {
+            "arr_source": True,
+            "translated": True,
+            "arr_has_target": True,
+            "arr_target_path": str(media_ass),
+            "arr_targets": {"fr": {"target_path": str(data_vtt)}},
+        })
+
+        res = _delete_episode_translation(project_name, episode_name, delete_disk_file=True)
+        assert not media_ass.exists()
+        assert not media_srt.exists()
+        assert not data_vtt.exists()
+        assert str(media_ass) in res["deleted_disk_files"]
+        assert str(media_srt) in res["deleted_disk_files"]
+        assert str(data_vtt) in res["deleted_disk_files"]
+
+    def test_legacy_ownership_rejects_non_subtitle_and_symlink(self, test_env):
+        """ownership.is_ours legacy fallback must reject non-subtitle files and symlinks."""
+        data_dir = test_env["tmp_path"] / "data"
+
+        non_sub = data_dir / "config.json"
+        non_sub.write_text("{}", encoding="utf-8")
+        meta_non_sub = {"arr_target_path": str(non_sub), "translation_source": "gemini"}
+        assert ownership.is_ours(non_sub, meta_non_sub) is False
+
+        real_sub = data_dir / "real.el.srt"
+        real_sub.write_text("1\n00:00:01,000 --> 00:00:02,000\nHi\n", encoding="utf-8")
+        sym_sub = data_dir / "sym.el.srt"
+        try:
+            sym_sub.symlink_to(real_sub)
+        except OSError:
+            pytest.skip("Symlinks not supported in this environment")
+        meta_sym = {"arr_target_path": str(sym_sub), "translation_source": "gemini"}
+        assert ownership.is_ours(sym_sub, meta_sym) is False
+

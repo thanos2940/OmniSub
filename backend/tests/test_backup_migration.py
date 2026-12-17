@@ -908,3 +908,80 @@ def test_import_blanks_invalid_alass_path_and_preserves_valid(
     good_cfg = json.loads((good_target / "config.json").read_text(encoding="utf-8"))
     assert good_cfg["alass_path"] == str(valid_alass)
 
+
+def test_import_sanitizes_invalid_episode_metadata_target_paths(
+    sample_data_dir: Path, tmp_path: Path, caplog
+):
+    """Backup import must strip unsafe arr_target_path and arr_targets[*].target_path values and log warnings."""
+    import logging
+
+    ep_meta_path = sample_data_dir / "projects" / "Attack on Titan" / "episodes" / "S01E01" / "metadata.json"
+
+    # Local symlink pointing to a real subtitle file
+    real_sub = tmp_path / "real.el.srt"
+    real_sub.write_text("1\n00:00:01,000 --> 00:00:02,000\nHi\n", encoding="utf-8")
+    sym_sub = tmp_path / "sym.el.srt"
+    try:
+        sym_sub.symlink_to(real_sub)
+    except OSError:
+        sym_sub = None
+
+    # 1. Dict-shaped arr_targets with mixed unsafe and valid paths
+    malicious_meta = {
+        "arr_media_path": "/media/Shows/Attack on Titan/S01E01.mkv",
+        "arr_target_path": "/etc/passwd",
+        "arr_targets": {
+            "el": {"target_path": "/media/Shows/Attack on Titan/S01E01.el.ASS"},
+            "bad_ext": {"target_path": r"C:\Windows\win.ini"},
+            "relative": {"target_path": "relative/S01E01.el.srt"},
+            "traversal": {"target_path": "/media/Shows/../../etc/secret.srt"},
+            "valid_vtt": {"target_path": r"\\nas\shows\S01E01.fr.vtt"},
+        },
+    }
+    if sym_sub is not None:
+        malicious_meta["arr_targets"]["symlink"] = {"target_path": str(sym_sub)}
+
+    ep_meta_path.write_text(json.dumps(malicious_meta, indent=2), encoding="utf-8")
+    bundle_zip = tmp_path / "malicious_meta_dict.zip"
+    create_migration_bundle(output_path=bundle_zip, mode="compact", data_dir=sample_data_dir)
+
+    target_dir = tmp_path / "sanitized_target_dict"
+    with caplog.at_level(logging.WARNING, logger="services.backup_service"):
+        import_migration_bundle(bundle_zip, remap_unc_to_local=False, target_data_dir=target_dir)
+
+    installed_meta = json.loads(
+        (target_dir / "projects/Attack on Titan/episodes/S01E01/metadata.json").read_text(encoding="utf-8")
+    )
+    assert "arr_target_path" not in installed_meta
+    assert installed_meta["arr_targets"]["el"]["target_path"] == "/media/Shows/Attack on Titan/S01E01.el.ASS"
+    assert installed_meta["arr_targets"]["valid_vtt"]["target_path"] == r"\\nas\shows\S01E01.fr.vtt"
+    assert "target_path" not in installed_meta["arr_targets"]["bad_ext"]
+    assert "target_path" not in installed_meta["arr_targets"]["relative"]
+    assert "target_path" not in installed_meta["arr_targets"]["traversal"]
+    if sym_sub is not None:
+        assert "target_path" not in installed_meta["arr_targets"]["symlink"]
+    assert any("stripped arr_target_path='/etc/passwd'" in rec.message for rec in caplog.records)
+
+    # 2. List-shaped arr_targets with invalid entry stripped and valid entry preserved
+    list_meta = {
+        "arr_target_path": "/media/Shows/Attack on Titan/S01E01.el.srt",
+        "arr_targets": [
+            {"target_path": "/etc/shadow"},
+            {"target_path": "/media/Shows/Attack on Titan/S01E01.en.ssa"},
+        ],
+    }
+    ep_meta_path.write_text(json.dumps(list_meta, indent=2), encoding="utf-8")
+    bundle_list = tmp_path / "malicious_meta_list.zip"
+    create_migration_bundle(output_path=bundle_list, mode="compact", data_dir=sample_data_dir)
+
+    target_list = tmp_path / "sanitized_target_list"
+    import_migration_bundle(bundle_list, remap_unc_to_local=False, target_data_dir=target_list)
+
+    installed_list_meta = json.loads(
+        (target_list / "projects/Attack on Titan/episodes/S01E01/metadata.json").read_text(encoding="utf-8")
+    )
+    assert installed_list_meta["arr_target_path"] == "/media/Shows/Attack on Titan/S01E01.el.srt"
+    assert "target_path" not in installed_list_meta["arr_targets"][0]
+    assert installed_list_meta["arr_targets"][1]["target_path"] == "/media/Shows/Attack on Titan/S01E01.en.ssa"
+
+

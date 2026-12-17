@@ -495,6 +495,113 @@ async def batch_apply_fixes(project_name: str, background_tasks: BackgroundTasks
     return {"job_id": job_id}
 
 
+def _configured_media_roots() -> List["Path"]:
+    """Return resolved allowed root directories for episode subtitle disk deletion."""
+    from pathlib import Path
+    from utils import paths
+
+    raw_roots: List[Any] = [paths.DATA_DIR, storage.PROJECTS_DIR]
+    try:
+        global_config = storage.load_global_config() or {}
+    except Exception:
+        global_config = {}
+
+    for key in ("arr_path_mappings", "plex_path_mappings", "path_mappings"):
+        mappings = global_config.get(key)
+        if isinstance(mappings, list):
+            for mapping in mappings:
+                if isinstance(mapping, dict):
+                    for lk in ("local", "local_path"):
+                        val = mapping.get(lk)
+                        if isinstance(val, str) and val.strip():
+                            raw_roots.append(val)
+
+    resolved_roots: List[Path] = []
+    seen = set()
+    for root in raw_roots:
+        if not root:
+            continue
+        try:
+            r = Path(root).resolve()
+        except OSError:
+            continue
+        key = str(r)
+        if key not in seen:
+            seen.add(key)
+            resolved_roots.append(r)
+    return resolved_roots
+
+
+def _is_path_within_roots(resolved_path: "Path", allowed_roots: List["Path"]) -> bool:
+    for root in allowed_roots:
+        try:
+            if resolved_path.is_relative_to(root):
+                return True
+        except (ValueError, OSError):
+            continue
+    return False
+
+
+def _validate_deletable_subtitle_path(
+    path_str: Any,
+    allowed_roots: List["Path"],
+    ownership_mod: Any = None,
+    ledger_inst: Any = None,
+) -> tuple:
+    """Validate that *path_str* is a safe, regular subtitle file eligible for disk deletion.
+
+    Rejects symlinks, non-regular files, files without an allowed subtitle extension
+    (``.srt``, ``.ass``, ``.ssa``, ``.vtt``), and paths resolving outside ``DATA_DIR`` and
+    configured media roots unless verified by ``ownership.is_ours`` with a matching content hash.
+    """
+    import os
+    from pathlib import Path
+    from utils.paths import ALLOWED_SUBTITLE_EXTENSIONS
+
+    if not isinstance(path_str, str) or not path_str or "\x00" in path_str:
+        return False, "empty or invalid path"
+
+    try:
+        if os.path.islink(path_str):
+            return False, "path is a symlink"
+        if not os.path.isfile(path_str):
+            return False, "path is not an existing regular file"
+
+        candidate = Path(path_str)
+        if candidate.suffix.lower() not in ALLOWED_SUBTITLE_EXTENSIONS:
+            return False, f"disallowed extension {candidate.suffix!r}"
+
+        # Resolve symlinks on parent directories before checking root containment.
+        resolved = candidate.resolve()
+        if os.path.islink(resolved) or not resolved.is_file():
+            return False, "resolved path is not a regular file"
+        if resolved.suffix.lower() not in ALLOWED_SUBTITLE_EXTENSIONS:
+            return False, f"resolved path has disallowed extension {resolved.suffix!r}"
+
+        if _is_path_within_roots(resolved, allowed_roots):
+            return True, "within allowed root"
+
+        # Outside allowed roots: require hash-verified ownership (never legacy metadata fallback).
+        hash_verified_ours = False
+        if ledger_inst and hasattr(ledger_inst, "is_ours"):
+            try:
+                hash_verified_ours = bool(ledger_inst.is_ours(path_str))
+            except Exception:
+                hash_verified_ours = False
+        elif ownership_mod and hasattr(ownership_mod, "is_ours"):
+            try:
+                hash_verified_ours = bool(ownership_mod.is_ours(path_str, None))
+            except Exception:
+                hash_verified_ours = False
+
+        if hash_verified_ours:
+            return True, "verified by ownership content hash"
+
+        return False, "resolves outside allowed roots without verified ownership hash"
+    except OSError as e:
+        return False, f"os error: {e}"
+
+
 def _delete_episode_translation(project_name: str, episode_name: str, delete_disk_file: Optional[bool] = None) -> Any:
     """Delete an episode's translation — clears in-app translated text and optionally deletes
     the exported target subtitles on disk. Returns False/None if episode not found.
@@ -529,10 +636,17 @@ def _delete_episode_translation(project_name: str, episode_name: str, delete_dis
     tgt_code = _lang_code(target_lang_name) or "el"
 
     candidate_paths = []
-    if metadata.get("arr_target_path"):
+    if isinstance(metadata.get("arr_target_path"), str) and metadata.get("arr_target_path"):
         candidate_paths.append(metadata.get("arr_target_path"))
-    for t in (metadata.get("arr_targets") or {}).values():
-        if isinstance(t, dict) and t.get("target_path"):
+    raw_targets = metadata.get("arr_targets")
+    if isinstance(raw_targets, dict):
+        target_entries = raw_targets.values()
+    elif isinstance(raw_targets, list):
+        target_entries = raw_targets
+    else:
+        target_entries = ()
+    for t in target_entries:
+        if isinstance(t, dict) and isinstance(t.get("target_path"), str) and t.get("target_path"):
             candidate_paths.append(t["target_path"])
 
     media_path = metadata.get("arr_media_path")
@@ -549,10 +663,20 @@ def _delete_episode_translation(project_name: str, episode_name: str, delete_dis
             pass
 
     for cp in list(candidate_paths):
-        if str(cp).endswith(".ass"):
+        if isinstance(cp, str) and cp.lower().endswith(".ass"):
             candidate_paths.append(str(Path(cp).with_suffix(".srt")))
 
     candidate_paths.append(str(storage.episode_dir(project_name, episode_name) / f"{episode_name}.{tgt_code}.srt"))
+
+    try:
+        from services.autopilot import ownership
+        ledger = getattr(ownership, "OwnershipLedger", None)
+        ledger_inst = ledger() if ledger else None
+    except Exception:
+        ownership = None
+        ledger_inst = None
+
+    allowed_roots = _configured_media_roots()
 
     detected_disk_files = []
     seen = set()
@@ -564,20 +688,18 @@ def _delete_episode_translation(project_name: str, episode_name: str, delete_dis
             if norm in seen:
                 continue
             seen.add(norm)
-            if os.path.exists(str(cp)):
-                detected_disk_files.append(str(cp))
+            if os.path.lexists(str(cp)):
+                is_valid, reason = _validate_deletable_subtitle_path(
+                    str(cp), allowed_roots, ownership_mod=ownership, ledger_inst=ledger_inst
+                )
+                if is_valid:
+                    detected_disk_files.append(str(cp))
+                else:
+                    logger.warning(f"Skipping unsafe disk deletion candidate {cp!r}: {reason}")
         except Exception:
             pass
 
     disk_file_ownership = {}
-    try:
-        from services.autopilot import ownership
-        ledger = getattr(ownership, "OwnershipLedger", None)
-        ledger_inst = ledger() if ledger else None
-    except Exception:
-        ownership = None
-        ledger_inst = None
-
     for path_str in detected_disk_files:
         is_ours = False
         if ledger_inst and hasattr(ledger_inst, "is_ours"):
@@ -597,6 +719,12 @@ def _delete_episode_translation(project_name: str, episode_name: str, delete_dis
     if should_delete:
         for path_str in detected_disk_files:
             try:
+                is_valid, reason = _validate_deletable_subtitle_path(
+                    path_str, allowed_roots, ownership_mod=ownership, ledger_inst=ledger_inst
+                )
+                if not is_valid:
+                    logger.warning(f"Refusing to delete unsafe path {path_str!r}: {reason}")
+                    continue
                 if os.path.exists(path_str):
                     os.remove(path_str)
                     deleted_disk_files.append(path_str)

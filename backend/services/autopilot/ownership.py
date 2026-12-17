@@ -89,11 +89,28 @@ def register_file(path, project_name: Optional[str] = None, episode_name: Option
         logger.warning("Ownership: could not register '%s': %s", path, e)
 
 
+def _is_valid_subtitle_file(path) -> bool:
+    """True when *path* is an existing non-symlink regular file with an allowed subtitle extension."""
+    try:
+        path_str = os.fspath(path)
+        if not path_str or "\x00" in path_str:
+            return False
+        if os.path.islink(path_str) or not os.path.isfile(path_str):
+            return False
+        return Path(path_str).suffix.lower() in paths.ALLOWED_SUBTITLE_EXTENSIONS
+    except (OSError, TypeError, ValueError):
+        return False
+
+
 def _legacy_owned(path, ep_meta: Optional[Dict]) -> bool:
-    if not ep_meta:
+    if not ep_meta or not isinstance(ep_meta, dict):
         return False
     target = ep_meta.get("arr_target_path")
-    if not target:
+    if not isinstance(target, str) or not target:
+        return False
+    if Path(target).suffix.lower() not in paths.ALLOWED_SUBTITLE_EXTENSIONS:
+        return False
+    if not _is_valid_subtitle_file(path):
         return False
     translated_by_us = bool(
         ep_meta.get("translation_source")
@@ -109,7 +126,7 @@ def _legacy_owned(path, ep_meta: Optional[Dict]) -> bool:
 def is_ours(path, ep_meta: Optional[Dict] = None) -> bool:
     """True when Omnisub wrote this file (and it is unchanged), or the legacy rule matches."""
     try:
-        if not os.path.isfile(path):
+        if os.path.islink(path) or not os.path.isfile(path):
             return False
         with _lock:
             conn = _connect()
