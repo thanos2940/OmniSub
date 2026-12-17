@@ -280,19 +280,23 @@ def parse_structured(text: str, expected_count: int = 0) -> List[Dict[str, Any]]
 
                 src_head = lower_keys.get("s") or lower_keys.get("src") or lower_keys.get("source") or lower_keys.get("source_text") or ""
                 if idx is not None and translated_text is not None:
-                    try:
-                        clean_text = sanitize_translation_text(
-                            str(translated_text).replace("<br>", "\n"),
-                            source_text=str(src_head)
-                        )
-                        results.append({
-                            "index": int(idx),
-                            "text": clean_text,
-                            "src_head": str(src_head),
-                            "source_text": str(src_head),
-                        })
-                    except ValueError:
+                    if isinstance(idx, bool):
                         continue
+                    try:
+                        parsed_idx = int(idx)
+                    except (ValueError, TypeError):
+                        continue
+                    src_head_str = str(src_head)
+                    clean_text = sanitize_translation_text(
+                        str(translated_text).replace("<br>", "\n"),
+                        source_text=src_head_str if src_head_str.strip() else None,
+                    )
+                    results.append({
+                        "index": parsed_idx,
+                        "text": clean_text,
+                        "src_head": src_head_str,
+                        "source_text": src_head_str,
+                    })
                         
         if results:
             return _fix_line_count_mismatch(results, expected_count) if expected_count > 0 else results

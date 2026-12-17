@@ -232,13 +232,13 @@ def _leak_step(text: str, source: Optional[str], code: Optional[str]) -> Optiona
     if _SUMMARY_TAG.match(text) and not (source and _SUMMARY_TAG.match(source)):
         return "summary_echo", ""
     # A recap line ("Previously on ...") legitimately says it; without the source it cannot be told.
-    if (source is not None and _SUMMARY_PHRASE.search(text)
+    if (source and source.strip() and _SUMMARY_PHRASE.search(text)
             and not (_SUMMARY_PHRASE.search(source) or _RECAP_SOURCE.search(source))):
         return "summary_echo", ""
     return None
 
 
-def salvage_leak(text: str, source: Optional[str] = "", target_code: Optional[str] = "el") -> Optional[Tuple[str, str]]:
+def salvage_leak(text: str, source: Optional[str] = None, target_code: Optional[str] = "el") -> Optional[Tuple[str, str]]:
     """Find prompt text that leaked into a translation: ``(kind, salvaged_text)`` or ``None``.
 
     * ``numbered`` - a work-file prefix (``12| ...``). The prefix is stripped; what remains is
