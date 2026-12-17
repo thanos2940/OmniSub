@@ -466,9 +466,10 @@ def _reads_as_greek(decoded: str) -> bool:
     texts = [u.text for u in _units(lines)] or [l for l in lines if l.strip()]
     greek = letters = 0
     for text in texts:
-        if not _HIGH.search(text):
+        visible = _visible(text)
+        if visible.isascii():
             continue
-        for ch in _visible(text):
+        for ch in visible:
             if ch.isalpha():
                 letters += 1
                 greek += bool(_GREEK_RE.match(ch))

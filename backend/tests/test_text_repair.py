@@ -300,6 +300,81 @@ class TestDecodeSubtitleBytes:
     def test_empty_file(self):
         assert tr.decode_subtitle_bytes(b"") == ""
 
+    def test_reads_as_greek_detects_cp1253_greek_inputs(self):
+        short_srt = "1\n00:00:01,000 --> 00:00:02,000\nΤι;\n\n2\n00:00:03,000 --> 00:00:04,000\nΝαι.\n"
+        mixed_srt = (
+            "1\n00:00:01,000 --> 00:00:02,000\nHello there.\n\n"
+            "2\n00:00:03,000 --> 00:00:04,000\nΟ Patrick είναι εδώ.\n"
+        )
+        plain_greek = "Καλημέρα.\nΤι κάνεις;\n"
+        for sample in (SRT_TEXT, short_srt, mixed_srt, plain_greek):
+            decoded = sample.encode("cp1253").decode("cp1253", errors="replace")
+            assert tr._reads_as_greek(decoded) is True
+
+    @pytest.mark.parametrize("text", [
+        "1\n00:00:01,000 --> 00:00:03,000\nOù es-tu allé, mon cœur ? Très élégant !\n",
+        "1\n00:00:01,000 --> 00:00:03,000\nFür den nächsten Kampf! Schön, größer.\n",
+        "1\n00:00:01,000 --> 00:00:03,000\n¿Qué quieres? ¡Está allí, señor!\n",
+        "1\n00:00:01,000 --> 00:00:03,000\n“Quoted” — and… done.\n",
+        "1\n00:00:01,000 --> 00:00:03,000\nJust plain English.\n",
+    ])
+    def test_reads_as_greek_rejects_cp1252_western_and_ascii(self, text):
+        decoded = text.encode("cp1252").decode("cp1253", errors="replace")
+        assert tr._reads_as_greek(decoded) is False
+
+    def test_decode_single_byte_returns_greek_directly_for_cp1253(self):
+        short_srt = "1\n00:00:01,000 --> 00:00:02,000\nΤι;\n"
+        mixed_srt = (
+            "1\n00:00:01,000 --> 00:00:02,000\nFBI. Open up!\n\n"
+            "2\n00:00:03,000 --> 00:00:04,000\nΠάμε τώρα.\n"
+        )
+        plain_greek = "Καλημέρα κόσμε!\n"
+        for sample in (SRT_TEXT, short_srt, mixed_srt, plain_greek):
+            assert tr._decode_single_byte(sample.encode("cp1253")) == sample
+
+    def test_decode_single_byte_keeps_cp1252_western_intact(self):
+        western = "1\n00:00:01,000 --> 00:00:03,000\nCafé — “très bien”!\n"
+        assert tr._decode_single_byte(western.encode("cp1252")) == western
+
+    def test_cp1253_short_cue_srt(self):
+        short_srt = "1\n00:00:01,000 --> 00:00:02,000\nΤι;\n\n2\n00:00:03,000 --> 00:00:04,000\nΌχι.\n"
+        assert tr.decode_subtitle_bytes(short_srt.encode("cp1253")) == short_srt
+
+    def test_cp1253_mixed_greek_and_english_srt(self):
+        mixed_srt = (
+            "1\n00:00:01,000 --> 00:00:02,000\nPreviously on the show.\n\n"
+            "2\n00:00:03,000 --> 00:00:04,000\nHello, John.\n\n"
+            "3\n00:00:05,000 --> 00:00:06,000\nΤι κάνεις;\n"
+        )
+        assert tr.decode_subtitle_bytes(mixed_srt.encode("cp1253")) == mixed_srt
+
+    def test_cp1253_plain_text_greek(self):
+        plain = "Το ανθρώπινο μυαλό είναι ένα σύμπαν.\nΝαι.\n"
+        assert tr.decode_subtitle_bytes(plain.encode("cp1253")) == plain
+
+    def test_ass_markup_with_non_ascii_font_names(self):
+        ass_cp1252 = (
+            ASS_HEAD
+            + "Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,{\\fnCafé}Hello there\r\n"
+            + "Dialogue: 0,0:00:04.00,0:00:06.00,Default,,0,0,0,,{\\fnCafé}Café au lait\r\n"
+        )
+        assert tr._reads_as_greek(ass_cp1252.encode("cp1252").decode("cp1253", errors="replace")) is False
+        assert tr.decode_subtitle_bytes(ass_cp1252.encode("cp1252")) == ass_cp1252
+
+        ass_cp1253 = (
+            ASS_HEAD
+            + "Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,{\\fnΕλληνικά}Τι;\r\n"
+        )
+        assert tr._reads_as_greek(ass_cp1253.encode("cp1253").decode("cp1253", errors="replace")) is True
+        assert tr.decode_subtitle_bytes(ass_cp1253.encode("cp1253")) == ass_cp1253
+
+    def test_cp1252_punctuation_heavy_english_stays_cp1252(self):
+        english = (
+            "1\n00:00:01,000 --> 00:00:03,000\n“Wait…” — he said, ‘don’t go!’\n\n"
+            "2\n00:00:04,000 --> 00:00:06,000\n• First item – second item…\n"
+        )
+        assert tr.decode_subtitle_bytes(english.encode("cp1252")) == english
+
 
 ASS_HEAD = ("[Script Info]\r\nTitle: Test\r\nScriptType: v4.00+\r\n\r\n"
             "[V4+ Styles]\r\nFormat: Name, Fontname, Fontsize\r\nStyle: Default,Arial,48\r\n\r\n"
