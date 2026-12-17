@@ -1362,3 +1362,137 @@ class TestAgentTMPolicy:
         res2 = service.submit_task_result(prep2["task_id"])
         assert res2["success"] is True and res2["status"] == "completed" and res2["tm_pairs_saved"] == 0
 
+
+# ===========================================================================
+# 8. Agent task lookup containment (CWE-22 regression)
+# ===========================================================================
+
+class TestAgentTaskLookupContainment:
+    """_find_task_folder and /api/agent/tasks/{task_id}/* must only resolve safe
+    single-segment task IDs strictly contained inside a candidate tasks directory."""
+
+    def test_find_task_folder_rejects_traversal_absolute_and_unsafe_names(self, tmp_path, monkeypatch):
+        data_dir = tmp_path / "data"
+        tasks_dir = data_dir / "agent_tasks"
+        tasks_dir.mkdir(parents=True)
+
+        # Parent directory manifest (target of "..")
+        parent_manifest = data_dir / "manifest.json"
+        parent_manifest.write_text(json.dumps({"status": "original"}), encoding="utf-8")
+
+        # Arbitrary external directory with manifest (target of absolute path / symlink)
+        outside_dir = tmp_path / "outside"
+        outside_dir.mkdir()
+        (outside_dir / "manifest.json").write_text(json.dumps({"status": "original"}), encoding="utf-8")
+
+        # Legitimate single-segment task workspace
+        valid_id = "task_demo_20260101_deadbeef"
+        valid_dir = tasks_dir / valid_id
+        valid_dir.mkdir()
+        (valid_dir / "manifest.json").write_text(json.dumps({"status": "prepared"}), encoding="utf-8")
+
+        svc = AgentTaskService(tasks_dir=tasks_dir)
+        monkeypatch.setattr(svc, "_candidate_dirs", lambda: [tasks_dir])
+
+        # Legitimate task resolves cleanly
+        assert svc._find_task_folder(valid_id) == valid_dir.resolve()
+
+        # Unsafe / traversal / absolute inputs are all rejected
+        bad_ids = [
+            "",
+            None,
+            ".",
+            "..",
+            "../outside",
+            "..\\outside",
+            "sub\\task",
+            "sub/task",
+            str(outside_dir),
+            str(valid_dir),
+            "CON",
+            "NUL",
+            f"{valid_id}\x00",
+            f" {valid_id}",
+            f"{valid_id} ",
+        ]
+        for bad_id in bad_ids:
+            assert svc._find_task_folder(bad_id) is None, f"Expected None for {bad_id!r}"
+
+    def test_find_task_folder_rejects_symlink_escape(self, tmp_path, monkeypatch):
+        tasks_dir = tmp_path / "data" / "agent_tasks"
+        tasks_dir.mkdir(parents=True)
+        outside_dir = tmp_path / "outside"
+        outside_dir.mkdir()
+        (outside_dir / "manifest.json").write_text(json.dumps({"status": "original"}), encoding="utf-8")
+
+        escape_link = tasks_dir / "task_symlink_escape"
+        try:
+            escape_link.symlink_to(outside_dir, target_is_directory=True)
+        except OSError as exc:
+            pytest.skip(f"Symlinks not supported in this environment: {exc}")
+
+        # Also test a real folder whose manifest.json is a symlink pointing outside
+        manifest_link_dir = tasks_dir / "task_manifest_symlink"
+        manifest_link_dir.mkdir()
+        (manifest_link_dir / "manifest.json").symlink_to(outside_dir / "manifest.json")
+
+        svc = AgentTaskService(tasks_dir=tasks_dir)
+        monkeypatch.setattr(svc, "_candidate_dirs", lambda: [tasks_dir])
+
+        assert svc._find_task_folder("task_symlink_escape") is None
+        assert svc._find_task_folder("task_manifest_symlink") is None
+
+    def test_http_endpoints_reject_traversal_and_preserve_external_manifest(self, client, tmp_path, monkeypatch):
+        from urllib.parse import quote
+
+        data_dir = tmp_path / "data"
+        tasks_dir = data_dir / "agent_tasks"
+        tasks_dir.mkdir(parents=True)
+
+        original_payload = {"status": "original", "queue_id": "q_external"}
+        parent_manifest = data_dir / "manifest.json"
+        parent_manifest.write_text(json.dumps(original_payload), encoding="utf-8")
+
+        outside_dir = tmp_path / "outside"
+        outside_dir.mkdir()
+        outside_manifest = outside_dir / "manifest.json"
+        outside_manifest.write_text(json.dumps(original_payload), encoding="utf-8")
+
+        symlink_id = "task_symlink_escape"
+        has_symlink = True
+        try:
+            (tasks_dir / symlink_id).symlink_to(outside_dir, target_is_directory=True)
+        except OSError:
+            has_symlink = False
+
+        monkeypatch.setattr(agent_task_service, "tasks_dir", tasks_dir)
+        monkeypatch.setattr(agent_task_service, "_candidate_dirs", lambda: [tasks_dir])
+
+        encoded_ids = [
+            ("%2e%2e", ".."),
+            ("..%5Coutside", "..\\outside"),
+            ("foo%5Cbar", "foo\\bar"),
+            (quote(str(outside_dir), safe=""), str(outside_dir)),
+        ]
+        if has_symlink:
+            encoded_ids.append((symlink_id, symlink_id))
+
+        for encoded_id, decoded_id in encoded_ids:
+            for action in ("cancel", "release", "check", "submit"):
+                body = {} if action in ("check", "submit") else None
+                resp = client.post(f"/api/agent/tasks/{encoded_id}/{action}", json=body)
+                assert resp.status_code in (400, 404), (
+                    f"POST /api/agent/tasks/{encoded_id}/{action} returned {resp.status_code}: {resp.text}"
+                )
+                # Confirm the encoded traversal segment reached our route handler (not collapsed away by client)
+                if encoded_id == "%2e%2e":
+                    data = resp.json()
+                    if action in ("cancel", "release"):
+                        assert data.get("detail") == f"Task '{decoded_id}' not found."
+                    else:
+                        assert data.get("status") == "not_found"
+
+                assert json.loads(parent_manifest.read_text(encoding="utf-8")) == original_payload
+                assert json.loads(outside_manifest.read_text(encoding="utf-8")) == original_payload
+
+

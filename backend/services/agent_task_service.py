@@ -29,6 +29,7 @@ from typing import Any, Dict, List, Optional
 
 from utils import storage
 from utils.paths import DATA_DIR
+from utils.storage_modules.atomic_io import safe_name
 from utils.translation_queue import TranslationQueue, KIND_TRANSLATION
 from utils.language_codes import to_code
 from services import agent_workspace as aw
@@ -69,14 +70,25 @@ class AgentTaskService(WorkspacesMixin, SubmissionMixin, KnowledgeMixin, AuditMi
         return dirs
 
     def _find_task_folder(self, task_id: str) -> Optional[Path]:
-        if not task_id:
+        if not isinstance(task_id, str):
             return None
-        direct = Path(task_id)
-        if direct.is_dir() and (direct / "manifest.json").is_file():
-            return direct
+        try:
+            name = safe_name(task_id)
+        except ValueError:
+            return None
         for d in self._candidate_dirs():
-            cand = d / task_id
-            if (cand / "manifest.json").is_file():
+            try:
+                root = d.resolve()
+                cand = (root / name).resolve()
+            except OSError:
+                continue
+            if cand == root or not cand.is_relative_to(root):
+                continue
+            try:
+                manifest = (cand / "manifest.json").resolve()
+            except OSError:
+                continue
+            if manifest.is_file() and manifest.is_relative_to(cand):
                 return cand
         return None
 
