@@ -56,7 +56,7 @@ function isTranslatable(item) {
 // stable callbacks below, editing one line no longer re-renders the whole episode — big win
 // for long episodes where the old inline data.map() rebuilt every row on each keystroke.
 const SubtitleRow = React.memo(function SubtitleRow({
-    item, idx, isLoading, projectName, episodeName, selected, retranslating, retranslateBlocked,
+    item, idx, isLoading, projectName, episodeName, selected, retranslating,
     onChangeTranslation, onResolved, onUpdateTm, onToggleSelect, onDeleteLine, onSave, onRetranslate
 }) {
     const selectCell = (
@@ -227,8 +227,9 @@ const SubtitleRow = React.memo(function SubtitleRow({
                             {!isPassthrough && onRetranslate && (
                                 <button
                                     type="button"
+                                    data-retranslate-btn=""
                                     onClick={() => onRetranslate(idx)}
-                                    disabled={retranslateBlocked || isLoading}
+                                    disabled={retranslating || isLoading}
                                     className="pointer-events-auto flex items-center gap-1 rounded px-2 py-0.5 text-[10px] font-bold text-indigo-700 transition-opacity hover:bg-indigo-100 disabled:opacity-40 dark:text-indigo-300 dark:hover:bg-indigo-900/40 sm:opacity-0 sm:group-hover:opacity-100 sm:focus-visible:opacity-100"
                                     title="Translate this line again with the context of its neighbours"
                                 >
@@ -274,6 +275,7 @@ const EditorView = ({ data, glossary, onRetranslateLine, onUpdateGlossary, onDat
     const [filterStatus, setFilterStatus] = useState('all'); // all, untranslated, review, edited
     const [searchQuery, setSearchQuery] = useState('');
     const [retranslatingIdx, setRetranslatingIdx] = useState(null);
+    const retranslatingIdxRef = useRef(null);
     const selectAllRef = useRef(null);
 
     // Always-fresh ref to data so the callbacks below can stay stable (no `data` dep),
@@ -301,10 +303,15 @@ const EditorView = ({ data, glossary, onRetranslateLine, onUpdateGlossary, onDat
 
     // One line at a time: the server rewrites the episode file on each, so they must not overlap.
     const handleRetranslate = useCallback(async (idx) => {
+        if (retranslatingIdxRef.current !== null) return;
+        retranslatingIdxRef.current = idx;
         setRetranslatingIdx(idx);
         try {
             await onRetranslateLine(idx);
+        } catch {
+            // Caller handles error reporting; prevent unhandled rejection from button click.
         } finally {
+            retranslatingIdxRef.current = null;
             setRetranslatingIdx(null);
         }
     }, [onRetranslateLine]);
@@ -405,21 +412,32 @@ const EditorView = ({ data, glossary, onRetranslateLine, onUpdateGlossary, onDat
         }
     };
 
-    // Search + status filtering. Each visible row keeps its true index into `data`
-    // so deletions and the review resolver still target the right line.
+    // Search + status filtering and status counts in a single pass. Each visible row keeps
+    // its true index into `data` so deletions and the review resolver still target the right line.
     const query = searchQuery.trim().toLowerCase();
-    const visibleRows = useMemo(() => {
-        const matchesStatus = (item) => {
-            if (filterStatus === 'untranslated') return isTranslatable(item) && !item.translated && !item.needs_review;
-            if (filterStatus === 'review') return !!item.needs_review;
-            if (filterStatus === 'edited') return !!(item.is_edited || item.tm_user_edited);
-            return true;
-        };
+    const { visibleRows, counts } = useMemo(() => {
         const rows = [];
+        let untranslated = 0;
+        let review = 0;
+        let edited = 0;
         for (let idx = 0; idx < data.length; idx++) {
             const item = data[idx];
+            const isUntranslated = isTranslatable(item) && !item.translated && !item.needs_review;
+            const isReview = !!item.needs_review;
+            const isEdited = !!(item.is_edited || item.tm_user_edited);
+
+            if (isUntranslated) untranslated++;
+            if (isReview) review++;
+            if (isEdited) edited++;
+
+            const matchesStatus =
+                filterStatus === 'untranslated' ? isUntranslated
+                : filterStatus === 'review' ? isReview
+                : filterStatus === 'edited' ? isEdited
+                : true;
+
             if (
-                matchesStatus(item) &&
+                matchesStatus &&
                 (!query ||
                     (item.original || '').toLowerCase().includes(query) ||
                     (item.translated || '').toLowerCase().includes(query) ||
@@ -428,26 +446,16 @@ const EditorView = ({ data, glossary, onRetranslateLine, onUpdateGlossary, onDat
                 rows.push({ item, idx });
             }
         }
-        return rows;
-    }, [data, filterStatus, query]);
-
-    const counts = useMemo(() => {
-        let untranslated = 0;
-        let review = 0;
-        let edited = 0;
-        for (let i = 0; i < data.length; i++) {
-            const it = data[i];
-            if (isTranslatable(it) && !it.translated && !it.needs_review) untranslated++;
-            if (it.needs_review) review++;
-            if (it.is_edited || it.tm_user_edited) edited++;
-        }
         return {
-            all: data.length,
-            untranslated,
-            review,
-            edited,
+            visibleRows: rows,
+            counts: {
+                all: data.length,
+                untranslated,
+                review,
+                edited,
+            },
         };
-    }, [data]);
+    }, [data, filterStatus, query]);
 
     const [visibleLimit, setVisibleLimit] = useState(300);
 
@@ -668,7 +676,10 @@ const EditorView = ({ data, glossary, onRetranslateLine, onUpdateGlossary, onDat
                     </div>
 
                     {/* Table Body */}
-                    <div className="divide-y divide-gray-100 dark:divide-gray-700">
+                    <div
+                        className="divide-y divide-gray-100 dark:divide-gray-700"
+                        data-retranslating={retranslatingIdx !== null ? 'true' : undefined}
+                    >
                         {visibleRows.length === 0 ? (
                             <div className="p-10 text-center text-sm text-muted">
                                 No lines match the current search/filter.
@@ -690,7 +701,6 @@ const EditorView = ({ data, glossary, onRetranslateLine, onUpdateGlossary, onDat
                                     onDeleteLine={handleDeleteLine}
                                     onSave={onSave}
                                     retranslating={retranslatingIdx === idx}
-                                    retranslateBlocked={retranslatingIdx !== null}
                                     onRetranslate={onRetranslateLine ? handleRetranslate : undefined}
                                 />
                             ))

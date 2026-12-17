@@ -72,7 +72,7 @@ const EpisodeView = () => {
         map: new WeakMap(),
     });
 
-    const editorData = useMemo(() => {
+    const { editorData, hasTranslation, missingLines } = useMemo(() => {
         if (
             projectionCacheRef.current.activeLangCode !== activeLangCode ||
             projectionCacheRef.current.primaryLangCode !== primaryLangCode
@@ -84,22 +84,36 @@ const EpisodeView = () => {
             };
         }
         const cache = projectionCacheRef.current.map;
-        return (data || []).map(item => {
+        const source = data || [];
+        const projectedList = new Array(source.length);
+        let has = false;
+        let missing = 0;
+        for (let i = 0; i < source.length; i++) {
+            const item = source[i];
             const resolvedText = item.translations?.[activeLangCode] || (activeLangCode === primaryLangCode ? item.translated : '') || '';
+            let projectedItem;
             if (item.translated === resolvedText) {
-                return item;
+                projectedItem = item;
+            } else {
+                const cached = cache.get(item);
+                if (cached && cached.translated === resolvedText) {
+                    projectedItem = cached;
+                } else {
+                    projectedItem = {
+                        ...item,
+                        translated: resolvedText
+                    };
+                    cache.set(item, projectedItem);
+                }
             }
-            const cached = cache.get(item);
-            if (cached && cached.translated === resolvedText) {
-                return cached;
+            projectedList[i] = projectedItem;
+            if (projectedItem.translated) {
+                has = true;
+            } else if (isTranslatableLine(projectedItem)) {
+                missing++;
             }
-            const projected = {
-                ...item,
-                translated: resolvedText
-            };
-            cache.set(item, projected);
-            return projected;
-        });
+        }
+        return { editorData: projectedList, hasTranslation: has, missingLines: missing };
     }, [data, activeLangCode, primaryLangCode]);
 
     // The latest values the stable handlers below read (they must not change identity on every render,
@@ -504,20 +518,6 @@ const EpisodeView = () => {
     );
     const running = !!activeJob || queueEntry?.phase === 'running';
     const runProgress = activeJob ? activeJob.progress : queueEntry?.progress;
-
-    const { hasTranslation, missingLines } = useMemo(() => {
-        let has = false;
-        let missing = 0;
-        for (let i = 0; i < editorData.length; i++) {
-            const d = editorData[i];
-            if (d.translated) {
-                has = true;
-            } else if (isTranslatableLine(d)) {
-                missing++;
-            }
-        }
-        return { hasTranslation: has, missingLines: missing };
-    }, [editorData]);
 
     if (loading) return <div className="flex h-[60vh] items-center justify-center gap-2 text-sm text-muted"><Loader2 size={18} className="animate-spin text-indigo-600" /> Loading {episodeName}…</div>;
 
