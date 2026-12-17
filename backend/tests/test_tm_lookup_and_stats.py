@@ -171,9 +171,10 @@ def test_search_deduplicates_identical_lines_and_caches_global_shared(tm_dir, mo
     monkeypatch.setattr(TranslationMemory, "__init__", tracking_init)
     tm_module._GLOBAL_TM_CACHE.clear()
 
-    # Pass duplicates and empties: only 2 unique non-empty source lines
+    # Pass duplicates and empties: only 2 unique non-empty source lines in 1 batched search call
     res1 = tm.search(["Good morning.", "", "Good morning.", "See you.", "Good morning."], top_k=1, similarity_threshold=0.9)
-    assert len(search_calls) == 2
+    assert len(search_calls) == 1
+    assert len(search_calls[0][0]) == 2
     assert set(res1.keys()) == {0, 2, 3, 4}
     assert res1[0][0]["target"] == "Καλημέρα."
     assert res1[2][0]["target"] == "Καλημέρα."
@@ -399,5 +400,211 @@ def test_punctuation_only_lines_have_distinct_hashes_and_are_rejected_for_exact_
         lambda: (_ for _ in ()).throw(AssertionError("embedder should not be called")),
     )
     assert tm.get_exact_matches(["...", "?!"]) == {}
+
+
+def test_search_threshold_top_k_user_edited_boost_and_local_global_tiebreak(tm_dir, monkeypatch):
+    """Verify similarity_threshold, top_k capping, is_user_edited 1.1x boost, and local-over-global tie-breaking."""
+    # Custom embedder with controlled cosine similarities to query "Q"
+    vec_q = np.zeros(32, dtype=np.float32)
+    vec_q[0] = 1.0
+
+    def vec_with_cos(cos_sim: float, axis: int) -> np.ndarray:
+        v = np.zeros(32, dtype=np.float32)
+        v[0] = cos_sim
+        v[axis] = float(np.sqrt(max(0.0, 1.0 - cos_sim * cos_sim)))
+        return v
+
+    vectors = {
+        "Q": vec_q,
+        "exact_tie": vec_with_cos(0.95, 1),
+        "auto_high": vec_with_cos(0.92, 2),
+        "edited_mid": vec_with_cos(0.86, 3),  # 0.86 * 1.1 = 0.946 > 0.92
+        "below_thresh": vec_with_cos(0.75, 4),
+        "global_only": vec_with_cos(0.91, 5),
+    }
+
+    class ControlledEmbedder:
+        def encode(self, texts, **kwargs):
+            return np.stack([vectors[t] for t in texts]).astype(np.float32)
+
+    monkeypatch.setattr(TranslationMemory, "_get_embedder", lambda self: ControlledEmbedder())
+    monkeypatch.setattr(tm_module, "_EMBEDDING_VECTOR_CACHE", OrderedDict())
+    tm_module._GLOBAL_TM_CACHE.clear()
+
+    tm = TranslationMemory("ScoreShow", lang_code="el")
+    tm.add_translations(
+        ["exact_tie", "auto_high", "below_thresh"],
+        ["local_tie_tgt", "auto_high_tgt", "below_thresh_tgt"],
+        episode_name="S01E01",
+        is_user_edited=False,
+    )
+    tm.add_translations(
+        ["edited_mid"],
+        ["edited_mid_tgt"],
+        episode_name="S01E01",
+        is_user_edited=True,
+    )
+
+    # Also populate global_shared with a same-source tie ("exact_tie") and a distinct global match
+    global_tm = tm_module._get_global_shared_tm(tm._embedder_model, "el")
+    global_tm.add_translations(
+        ["exact_tie", "global_only"],
+        ["global_tie_tgt", "global_only_tgt"],
+        episode_name="Other:S01E01",
+        is_user_edited=False,
+    )
+
+    # top_k=3, threshold=0.80: below_thresh (0.75) excluded; top 3 after boost are exact_tie (0.95 local),
+    # edited_mid (0.86 * 1.1 = 0.946), auto_high (0.92); global_only (0.91) capped out by top_k=3.
+    res = tm.search(["Q"], top_k=3, similarity_threshold=0.80)
+    assert 0 in res
+    hits = res[0]
+    assert len(hits) == 3
+    assert [h["source"] for h in hits] == ["exact_tie", "edited_mid", "auto_high"]
+    # Local wins equal-score tie on "exact_tie"
+    assert hits[0]["target"] == "local_tie_tgt"
+    assert hits[0]["is_global"] is False
+    # Boosted user-edited match outranks higher raw-score automatic match
+    assert hits[1]["is_user_edited"] is True
+    assert hits[1]["score"] == pytest.approx(round(0.86, 4) * 1.1, abs=1e-3)
+    # top_k <= 0 returns empty without error
+    assert tm.search(["Q"], top_k=0, similarity_threshold=0.80) == {}
+
+
+def test_search_single_line_and_multi_chunk_batches(tm_dir, monkeypatch):
+    """Verify U=1 (missing query_index) and U=257 (multi-chunk with 1-element tail chunk)."""
+    tm = TranslationMemory("ChunkShow", lang_code="el")
+    total_lines = tm_module._VECTOR_SEARCH_BATCH_SIZE + 1  # 257 -> 2 chunks (256 + 1)
+    sources = [f"Line number {i}" for i in range(total_lines)]
+    targets = [f"Γραμμή {i}" for i in range(total_lines)]
+    tm.add_translations(sources, targets, episode_name="S01E01")
+
+    table = tm._get_table()
+    batch_sizes = []
+    real_search = table.search
+
+    def recording_search(query=None, *args, **kwargs):
+        if query is not None:
+            batch_sizes.append(len(query))
+        return real_search(query, *args, **kwargs)
+
+    monkeypatch.setattr(table, "search", recording_search)
+
+    # 1. Single-line query (U = 1, LanceDB omits query_index)
+    single_res = tm.search([sources[42]], top_k=1, similarity_threshold=0.95)
+    assert batch_sizes == [1]
+    assert single_res[0][0]["target"] == targets[42]
+
+    # 2. Multi-chunk query (U = 257 -> chunks of 256 and 1)
+    batch_sizes.clear()
+    multi_res = tm.search(sources, top_k=1, similarity_threshold=0.95)
+    assert batch_sizes == [tm_module._VECTOR_SEARCH_BATCH_SIZE, 1]
+    assert len(multi_res) == total_lines
+    assert multi_res[0][0]["target"] == targets[0]
+    assert multi_res[255][0]["target"] == targets[255]
+    assert multi_res[256][0]["target"] == targets[256]
+
+
+def test_search_batches_queries_and_projects_columns_regression(tm_dir, monkeypatch):
+    """Regression test: fail if table.search runs once per unique line or omits .select(_VECTOR_SEARCH_COLS)."""
+    tm = TranslationMemory("RegressionBatchShow", lang_code="el")
+    sources = [f"Subtitle line {i}" for i in range(10)]
+    targets = [f"Υπότιτλος {i}" for i in range(10)]
+    tm.add_translations(sources, targets, episode_name="S01E01")
+
+    table = tm._get_table()
+    search_call_count = 0
+    selected_columns = []
+    returned_hit_keys = []
+    real_search = table.search
+
+    class SpyQuery:
+        def __init__(self, inner):
+            self._inner = inner
+
+        def select(self, cols):
+            selected_columns.append(list(cols))
+            self._inner = self._inner.select(cols)
+            return self
+
+        def limit(self, k):
+            self._inner = self._inner.limit(k)
+            return self
+
+        def to_list(self):
+            rows = self._inner.to_list()
+            for r in rows:
+                returned_hit_keys.append(set(r.keys()))
+            return rows
+
+    def spy_search(*args, **kwargs):
+        nonlocal search_call_count
+        search_call_count += 1
+        return SpyQuery(real_search(*args, **kwargs))
+
+    monkeypatch.setattr(table, "search", spy_search)
+
+    res = tm.search(sources, top_k=2, similarity_threshold=0.9)
+    assert len(res) == 10
+    # Must NOT execute 10 per-line queries; must execute 1 batched query
+    assert search_call_count == 1
+    # Must project only _VECTOR_SEARCH_COLS and drop heavy vector/metadata columns
+    assert selected_columns == [tm_module._VECTOR_SEARCH_COLS]
+    assert returned_hit_keys
+    for keys in returned_hit_keys:
+        assert "vector" not in keys
+        assert "source_hash" not in keys
+        assert "timestamp" not in keys
+
+
+def test_batch_vector_search_1d_test_double_fallback_and_error_resilience():
+    """Verify fallback for 1D-only test doubles and graceful continuation on chunk errors."""
+    class OneDOnlyQuery:
+        def __init__(self, vec):
+            self._vec = vec
+            self.selected = None
+
+        def select(self, cols):
+            self.selected = list(cols)
+            return self
+
+        def limit(self, k):
+            return self
+
+        def to_list(self):
+            return [{"source": f"s{int(self._vec[0])}", "target": "t", "_distance": 0.0}]
+
+    class OneDOnlyTable:
+        def __init__(self):
+            self.queries = []
+
+        def search(self, query):
+            arr = np.asarray(query)
+            if arr.ndim > 1:
+                raise TypeError("1D vectors only")
+            q = OneDOnlyQuery(arr)
+            self.queries.append(q)
+            return q
+
+    vecs = np.array([[1.0, 0.0], [2.0, 0.0]], dtype=np.float32)
+    tbl = OneDOnlyTable()
+    grouped = tm_module._batch_vector_search(tbl, vecs, top_k=1)
+    assert set(grouped.keys()) == {0, 1}
+    assert grouped[0][0]["source"] == "s1"
+    assert grouped[1][0]["source"] == "s2"
+    assert all(q.selected == tm_module._VECTOR_SEARCH_COLS for q in tbl.queries)
+
+    # Broken table: should not raise and should not retry every vector in the chunk
+    calls = 0
+
+    class BrokenTable:
+        def search(self, query):
+            nonlocal calls
+            calls += 1
+            raise RuntimeError("disk error")
+
+    assert tm_module._batch_vector_search(BrokenTable(), vecs, top_k=1) == {}
+    assert calls == 2  # 1 batch attempt + 1 first-vector probe, then abort chunk
+
 
 

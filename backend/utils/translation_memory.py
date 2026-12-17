@@ -66,6 +66,8 @@ _EMBEDDING_CACHE_LOCK = threading.Lock()
 _GLOBAL_TM_CACHE: Dict[Tuple[str, Optional[str]], "TranslationMemory"] = {}
 _GLOBAL_TM_CACHE_LOCK = threading.Lock()
 _HASH_FILTER_CHUNK_SIZE = 200
+_VECTOR_SEARCH_COLS = ["source", "target", "episode", "is_user_edited", "character"]
+_VECTOR_SEARCH_BATCH_SIZE = 256
 
 
 def _get_global_shared_tm(embedder_model: str, lang_code: Optional[str]) -> "TranslationMemory":
@@ -132,6 +134,53 @@ def _query_rows_by_hashes(table, hashes: List[str]) -> Optional[List[Dict]]:
         except Exception:
             return None
     return collected
+
+
+def _batch_vector_search(table, embeddings, top_k: int) -> Dict[int, List[Dict]]:
+    """Run chunked multi-vector LanceDB searches with column projection.
+
+    Returns ``{embedding_index: [hit_dict, ...]}``. Falls back to per-vector
+    projected queries within a chunk only if a lightweight test double rejects
+    a 2D query batch.
+    """
+    if top_k <= 0 or embeddings is None or len(embeddings) == 0:
+        return {}
+
+    grouped: Dict[int, List[Dict]] = {}
+    total = len(embeddings)
+    for start in range(0, total, _VECTOR_SEARCH_BATCH_SIZE):
+        chunk = embeddings[start : start + _VECTOR_SEARCH_BATCH_SIZE]
+        try:
+            query = table.search(chunk)
+            if hasattr(query, "select"):
+                query = query.select(_VECTOR_SEARCH_COLS)
+            hits = query.limit(top_k).to_list()
+            for hit in hits:
+                raw_qidx = hit.get("query_index")
+                local_idx = 0 if raw_qidx is None else int(raw_qidx)
+                grouped.setdefault(start + local_idx, []).append(hit)
+        except Exception as batch_err:
+            # Lightweight test doubles may only accept a 1D vector per call;
+            # try per-vector projected queries, but abort the chunk if the first
+            # vector also fails so a broken table doesn't trigger 256 retries.
+            for offset, emb in enumerate(chunk):
+                try:
+                    vec = emb.tolist() if hasattr(emb, "tolist") else emb
+                    query = table.search(vec)
+                    if hasattr(query, "select"):
+                        query = query.select(_VECTOR_SEARCH_COLS)
+                    hits = query.limit(top_k).to_list()
+                    if hits:
+                        grouped[start + offset] = hits
+                except Exception as fallback_err:
+                    if offset == 0:
+                        logger.debug(
+                            f"Batched TM vector search error for chunk starting at {start}: "
+                            f"{batch_err} (fallback also failed: {fallback_err})"
+                        )
+                        break
+                    logger.debug(f"TM vector search error for unique line {start + offset}: {fallback_err}")
+    return grouped
 
 
 def _download_hub_file(repo_id: str, filename: str) -> str:
@@ -576,6 +625,9 @@ class TranslationMemory:
             ``{line_index: [{source, target, score, episode, is_user_edited}]}``
             Only includes lines with at least one match above threshold.
         """
+        if top_k <= 0:
+            return {}
+
         table = self._get_table()
         embedder = self._get_embedder()
         if embedder is None:
@@ -610,66 +662,52 @@ class TranslationMemory:
 
         # 1. Search local project table if it exists
         if table is not None:
-            for u_idx, emb in enumerate(embeddings):
-                try:
-                    hits = (
-                        table.search(emb.tolist())
-                        .limit(top_k)
-                        .to_list()
-                    )
-                    matches = []
-                    for hit in hits:
-                        score = _similarity(hit)
+            local_hits_by_idx = _batch_vector_search(table, embeddings, top_k)
+            for u_idx, hits in local_hits_by_idx.items():
+                matches = []
+                for hit in hits:
+                    score = _similarity(hit)
 
-                        if score >= similarity_threshold:
-                            matches.append({
-                                "source": hit.get("source", ""),
-                                "target": hit.get("target", ""),
-                                "score": round(score, 4),
-                                "episode": hit.get("episode", ""),
-                                "is_user_edited": hit.get("is_user_edited", False),
-                                "character": hit.get("character", ""),
-                                "is_global": False,
-                            })
-                    if matches:
-                        unique_results[u_idx] = matches
-                except Exception as e:
-                    logger.debug(f"Local TM search error for unique line {u_idx}: {e}")
+                    if score >= similarity_threshold:
+                        matches.append({
+                            "source": hit.get("source", ""),
+                            "target": hit.get("target", ""),
+                            "score": round(score, 4),
+                            "episode": hit.get("episode", ""),
+                            "is_user_edited": hit.get("is_user_edited", False),
+                            "character": hit.get("character", ""),
+                            "is_global": False,
+                        })
+                if matches:
+                    unique_results[u_idx] = matches
 
         # 2. Search cached global shared TM if not self
         if global_table is not None:
-            for u_idx, emb in enumerate(embeddings):
-                try:
-                    hits = (
-                        global_table.search(emb.tolist())
-                        .limit(top_k)
-                        .to_list()
-                    )
-                    global_matches = []
-                    for hit in hits:
-                        score = _similarity(hit)
+            global_hits_by_idx = _batch_vector_search(global_table, embeddings, top_k)
+            for u_idx, hits in global_hits_by_idx.items():
+                global_matches = []
+                for hit in hits:
+                    score = _similarity(hit)
 
-                        if score >= similarity_threshold:
-                            global_matches.append({
-                                "source": hit.get("source", ""),
-                                "target": hit.get("target", ""),
-                                "score": round(score, 4),
-                                "episode": hit.get("episode", ""),
-                                "is_user_edited": hit.get("is_user_edited", False),
-                                "character": hit.get("character", ""),
-                                "is_global": True,
-                            })
-                    if global_matches:
-                        # Merge local and global
-                        local_matches = unique_results.get(u_idx, [])
-                        merged = {m["source"]: m for m in local_matches}
-                        for gm in global_matches:
-                            src = gm["source"]
-                            if src not in merged or gm["score"] > merged[src]["score"]:
-                                merged[src] = gm
-                        unique_results[u_idx] = list(merged.values())
-                except Exception as e:
-                    logger.debug(f"Global TM search error for unique line {u_idx}: {e}")
+                    if score >= similarity_threshold:
+                        global_matches.append({
+                            "source": hit.get("source", ""),
+                            "target": hit.get("target", ""),
+                            "score": round(score, 4),
+                            "episode": hit.get("episode", ""),
+                            "is_user_edited": hit.get("is_user_edited", False),
+                            "character": hit.get("character", ""),
+                            "is_global": True,
+                        })
+                if global_matches:
+                    # Merge local and global
+                    local_matches = unique_results.get(u_idx, [])
+                    merged = {m["source"]: m for m in local_matches}
+                    for gm in global_matches:
+                        src = gm["source"]
+                        if src not in merged or gm["score"] > merged[src]["score"]:
+                            merged[src] = gm
+                    unique_results[u_idx] = list(merged.values())
 
         # Post-process: score boosting for user-edited, sort, cap, and map back to all original indices
         results: Dict[int, List[Dict]] = {}
