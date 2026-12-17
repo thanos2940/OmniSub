@@ -108,6 +108,7 @@ def enqueue_translation(project_name: str, episode_name: str, priority: int = PR
                                     best_target.to_dict(),
                                     tgt_code,
                                     gc.get("subtitle_lang_style"),
+                                    tools=tools,
                                 )
                                 if extracted:
                                     ep_meta["arr_has_target"] = True
