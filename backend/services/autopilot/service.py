@@ -268,8 +268,17 @@ class AutopilotService:
         return await self.poll_now()
 
     async def _pipeline_tick(self) -> None:
-        await self.pipeline.process_due()
-        await self.pipeline.track_active()
+        results = await asyncio.gather(
+            self.pipeline.process_due(),
+            self.pipeline.track_active(),
+            return_exceptions=True,
+        )
+        for result in results:
+            if isinstance(result, asyncio.CancelledError):
+                raise result
+        for result in results:
+            if isinstance(result, BaseException):
+                raise result
 
     async def _reconcile_tick(self) -> Dict:
         return await self.reconcile_now()
