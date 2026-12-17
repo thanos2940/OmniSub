@@ -15,6 +15,7 @@ logger = logging.getLogger(__name__)
 
 ACTIVE_STATES = ("waiting", "checking", "extracting", "translating")
 TERMINAL_STATES = ("done", "has_greek", "skipped", "no_source", "failed", "superseded", "gone")
+_TERMINAL_STATE_SET = frozenset(TERMINAL_STATES)
 ALL_STATES = ACTIVE_STATES + TERMINAL_STATES
 TRACKED_STATES = ("extracting", "translating")
 
@@ -53,6 +54,9 @@ CREATE TABLE IF NOT EXISTS items (
 CREATE INDEX IF NOT EXISTS items_state_due ON items(state, due_at);
 CREATE INDEX IF NOT EXISTS items_project ON items(project_name, episode_name);
 CREATE INDEX IF NOT EXISTS items_source_item ON items(source, arr_item_id);
+CREATE INDEX IF NOT EXISTS items_updated_detected ON items(updated_at DESC, detected_at DESC);
+CREATE INDEX IF NOT EXISTS items_state_updated_detected ON items(state, updated_at DESC, detected_at DESC);
+CREATE INDEX IF NOT EXISTS items_state_next_attempt ON items(state, next_attempt_at);
 CREATE TABLE IF NOT EXISTS cursors (source TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL);
 """
 
@@ -217,7 +221,7 @@ class AutopilotStore:
     def active_items(self) -> List[Dict]:
         with self._lock:
             rows = self._conn.execute(
-                "SELECT * FROM items WHERE state IN ('extracting', 'translating') ORDER BY updated_at").fetchall()
+                "SELECT * FROM items WHERE state IN ('extracting', 'translating') ORDER BY +updated_at").fetchall()
         return [self._decode(r) for r in rows]
 
     def transition(self, item_id: str, state: str, *, reason: Optional[str] = None, detail: Optional[str] = None,
@@ -277,20 +281,28 @@ class AutopilotStore:
     def list(self, state: Optional[str] = None, q: Optional[str] = None, limit: int = 100,
              offset: int = 0) -> Tuple[List[Dict], int]:
         """Items newest-updated first, optionally filtered by state (comma list allowed) and text."""
-        where, params = [], []
+        count_where, rows_where, params = [], [], []
         if state:
             states = [s.strip() for s in str(state).split(",") if s.strip()]
-            where.append(f"state IN ({','.join('?' * len(states))})")
+            marks = ",".join("?" * len(states))
+            count_where.append(f"state IN ({marks})")
+            if not q and set(states) == _TERMINAL_STATE_SET:
+                rows_where.append(f"+state IN ({marks})")
+            else:
+                rows_where.append(f"state IN ({marks})")
             params += states
         if q:
             like = f"%{q.strip()}%"
-            where.append("(title LIKE ? OR project_name LIKE ? OR episode_name LIKE ? OR media_path LIKE ?)")
+            search_expr = "(title LIKE ? OR project_name LIKE ? OR episode_name LIKE ? OR media_path LIKE ?)"
+            count_where.append(search_expr)
+            rows_where.append(search_expr)
             params += [like] * 4
-        clause = f" WHERE {' AND '.join(where)}" if where else ""
+        count_clause = f" WHERE {' AND '.join(count_where)}" if count_where else ""
+        rows_clause = f" WHERE {' AND '.join(rows_where)}" if rows_where else ""
         with self._lock:
-            total = self._conn.execute(f"SELECT COUNT(*) FROM items{clause}", params).fetchone()[0]
+            total = self._conn.execute(f"SELECT COUNT(*) FROM items{count_clause}", params).fetchone()[0]
             rows = self._conn.execute(
-                f"SELECT * FROM items{clause} ORDER BY updated_at DESC, detected_at DESC LIMIT ? OFFSET ?",
+                f"SELECT * FROM items{rows_clause} ORDER BY updated_at DESC, detected_at DESC LIMIT ? OFFSET ?",
                 (*params, int(limit), int(offset))).fetchall()
         return [self._decode(r) for r in rows], int(total)
 
