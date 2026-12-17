@@ -178,6 +178,45 @@ class WorkspacesMixin:
         target_name, target_code, is_primary = self._target(item, proj_meta)
         mode = "full" if (opts.get("mode") == "full" or opts.get("force") or opts.get("translation_type") == "original") else "gaps"
 
+        from services.autopilot import media_inspect
+        if not media_inspect.should_bypass_embedded_target(opts):
+            extracted_target = media_inspect.try_extract_embedded_target_for_episode(
+                project_name,
+                episode_name,
+                options=opts,
+                lang=target_code,
+                proj_meta=proj_meta,
+                is_primary=is_primary,
+            )
+            if extracted_target:
+                q.update_status(
+                    item["id"],
+                    status="completed",
+                    completed_at=_now(),
+                    logs=[
+                        f"Agent claim: extracted embedded {target_code} subtitle (0 AI tokens) -> {Path(extracted_target).name}",
+                    ],
+                )
+                self._set_item_options(item["id"], agent_task_id=None)
+                self._broadcast(
+                    "queue_updated",
+                    {
+                        "reason": "agent_embedded_target_extracted",
+                        "queue_id": item["id"],
+                        "project_name": project_name,
+                        "episode_name": episode_name,
+                    },
+                )
+                return {
+                    "success": True,
+                    "status": "nothing_to_translate",
+                    "queue_id": item["id"],
+                    "project_name": project_name,
+                    "episode_name": episode_name,
+                    "exported_path": extracted_target,
+                    "message": f"{project_name} {episode_name} extracted embedded {target_code} subtitle (0 AI tokens).",
+                }
+
         cues = storage.load_episode_data(project_name, episode_name) or []
         if not cues:
             raw_text, ext = storage.load_original_subtitle(project_name, episode_name)
