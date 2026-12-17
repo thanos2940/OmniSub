@@ -911,13 +911,26 @@ class TranslationMemory:
             }
 
         try:
-            arrow_table = table.to_arrow()
-            episodes = arrow_table["episode"].to_pylist()
-            is_user_edited = arrow_table["is_user_edited"].to_pylist()
+            import pyarrow.compute as pc
+
+            if hasattr(table, "search"):
+                arrow_table = table.search().select(["episode", "is_user_edited"]).limit(None).to_arrow()
+            else:
+                arrow_table = table.to_arrow()
+
+            total_records = len(arrow_table)
+            if total_records == 0:
+                return {
+                    "total_records": 0,
+                    "unique_episodes": 0,
+                    "user_edited_count": 0,
+                    "project": self._project,
+                }
+
             return {
-                "total_records": len(arrow_table),
-                "unique_episodes": len(set(episodes)),
-                "user_edited_count": sum(1 for x in is_user_edited if x),
+                "total_records": total_records,
+                "unique_episodes": int(pc.count_distinct(arrow_table["episode"], mode="all").as_py() or 0),
+                "user_edited_count": int(pc.sum(arrow_table["is_user_edited"]).as_py() or 0),
                 "project": self._project,
             }
         except Exception as e:
