@@ -235,6 +235,8 @@ No field in the app. Change them through `POST /api/settings` only when you know
 | `debug_save_llm_responses` | off | Keep every model answer in the episode's `debug/` folder. |
 | `new_terms_suggest_enabled` | on | Collect new glossary terms the model notices. |
 | `glossary_stage_batch_threshold` | `25` | Staged glossary terms accumulated before flushing into the project glossary and invalidating the context cache while more episodes remain queued. |
+| `autopilot_extract_embedded_target` | on | Extract an embedded text subtitle track already in the target language directly instead of translating. |
+| `autopilot_archive_resync_enabled` | on | Restore and resync a previously archived target-language translation when an episode is upgraded or redownloaded. |
 
 ## Playback webhooks
 
