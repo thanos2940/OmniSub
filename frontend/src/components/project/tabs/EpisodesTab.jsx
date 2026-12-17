@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState, useEffect } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { AlertTriangle, BookPlus, ChevronDown, ChevronRight, Download, Film, FileText, FolderOutput, Languages, Layers, Loader2, MoreHorizontal, RotateCcw, Search, ShieldAlert, Trash2, Upload, Wrench, Clock, ListChecks } from 'lucide-react';
 import { Button, Card, EmptyState, INPUT, OverflowMenu, ProgressBar, StatusChip } from '../../ui';
@@ -43,12 +43,12 @@ function StatusCell({ ep, projectName }) {
     return <StatusChip tone="success">Translated</StatusChip>;
 }
 
-function ProgressCell({ ep, entry }) {
-    if (entry?.phase === 'running' && entry.progress != null) {
+function ProgressCell({ ep, entryPhase, entryProgress }) {
+    if (entryPhase === 'running' && entryProgress != null) {
         return (
             <div className="min-w-[6rem] space-y-1">
-                <ProgressBar value={entry.progress} />
-                <div className="text-xs tabular-nums text-gray-500 dark:text-gray-400">{Math.round(entry.progress)}%</div>
+                <ProgressBar value={entryProgress} />
+                <div className="text-xs tabular-nums text-gray-500 dark:text-gray-400">{Math.round(entryProgress)}%</div>
             </div>
         );
     }
@@ -64,11 +64,11 @@ function ProgressCell({ ep, entry }) {
     return <div className="text-xs tabular-nums text-gray-500 dark:text-gray-400">{ep.line_count > 0 ? `${ep.line_count} lines` : '—'}</div>;
 }
 
-function ActionCell({ ep, entry, busy, onTranslate, onRetranslate }) {
-    if (entry) {
-        const label = entry.phase === 'running' ? 'Translating…' : entry.phase === 'extracting' ? 'Extracting…' : 'Queued';
+function ActionCell({ ep, entryPhase, busy, onTranslate, onRetranslate }) {
+    if (entryPhase) {
+        const label = entryPhase === 'running' ? 'Translating…' : entryPhase === 'extracting' ? 'Extracting…' : 'Queued';
         return (
-            <StatusChip tone={entry.phase === 'queued' ? 'info' : 'accent'} icon={entry.phase === 'queued' ? Clock : Loader2} spinning={entry.phase !== 'queued'}>
+            <StatusChip tone={entryPhase === 'queued' ? 'info' : 'accent'} icon={entryPhase === 'queued' ? Clock : Loader2} spinning={entryPhase !== 'queued'}>
                 {label}
             </StatusChip>
         );
@@ -77,21 +77,33 @@ function ActionCell({ ep, entry, busy, onTranslate, onRetranslate }) {
     const complete = ep.translated && gaps.missing === 0;
     const allowed = canTranslate(ep);
     if (complete) {
-        return <Button size="sm" icon={RotateCcw} onClick={onRetranslate} disabled={busy} aria-label={`Retranslate ${ep.name}`}>Retranslate</Button>;
+        return <Button size="sm" icon={RotateCcw} onClick={() => onRetranslate(ep)} disabled={busy} aria-label={`Retranslate ${ep.name}`}>Retranslate</Button>;
     }
     return (
-        <Button size="sm" variant="primary" icon={Languages} onClick={onTranslate} disabled={busy || !allowed} aria-label={`Translate ${ep.name}`}
+        <Button size="sm" variant="primary" icon={Languages} onClick={() => onTranslate(ep.name)} disabled={busy || !allowed} aria-label={`Translate ${ep.name}`}
             title={allowed ? (ep.translated ? 'Translate the lines that are still missing' : undefined) : 'No subtitle and no video file linked to this episode'}>
             Translate
         </Button>
     );
 }
 
-function Row({ ep, projectName, selected, entry, busy, onToggle, onTranslate, onRetranslate, onAction }) {
+// Memoized: queue ticks and selection changes re-render EpisodesTab, a row only when its own episode,
+// selection, busy state, or queue phase/progress changes (the handlers passed in are stable).
+const Row = memo(function Row({ ep, projectName, selected, entryPhase, entryProgress, busy, onToggle, onTranslate, onRetranslate, onAction }) {
     const hasSource = hasSourceSubtitle(ep);
     const hasMedia = !!(ep.has_media || ep.metadata?.arr_media_path);
     const title = episodeTitle(ep);
     const date = lastTranslated(ep);
+    const menuItems = useMemo(() => [
+        { label: 'Extract subtitle from video…', icon: Layers, hidden: !hasMedia, onClick: () => onAction('tracks', ep) },
+        { label: 'Write subtitle file next to the video', icon: FolderOutput, hidden: !ep.translated || !hasMedia, onClick: () => onAction('export', ep) },
+        { label: 'Download subtitle', icon: Download, hidden: !ep.translated, onClick: () => onAction('download', ep) },
+        { label: 'Find glossary terms', icon: BookPlus, hidden: !ep.translated, onClick: () => onAction('terms', ep) },
+        { label: 'Apply SubtitleEdit fixes', icon: Wrench, hidden: !hasSource, onClick: () => onAction('fixes', ep) },
+        { label: 'Check missing lines', icon: Search, hidden: !hasSource || !ep.translated, onClick: () => onAction('missing', ep) },
+        { label: 'ScriptGuard check', icon: ShieldAlert, hidden: !ep.translated, onClick: () => onAction('script', ep) },
+        { label: 'Delete translation', icon: Trash2, danger: true, hidden: !ep.translated, onClick: () => onAction('delete', ep) },
+    ], [ep, hasMedia, hasSource, onAction]);
     return (
         <div className={`${GRID} px-4 py-2.5 ${selected ? 'bg-indigo-50/60 dark:bg-indigo-950/20' : ''}`}>
             <input type="checkbox" checked={selected} onChange={(e) => onToggle(ep.name, e.nativeEvent.shiftKey)}
@@ -105,11 +117,11 @@ function Row({ ep, projectName, selected, entry, busy, onToggle, onTranslate, on
             </div>
             <div className="col-span-2 col-start-2 flex flex-wrap items-center gap-x-4 gap-y-1 md:contents">
                 <div><StatusCell ep={ep} projectName={projectName} /></div>
-                <ProgressCell ep={ep} entry={entry} />
+                <ProgressCell ep={ep} entryPhase={entryPhase} entryProgress={entryProgress} />
                 <div className="text-xs text-gray-500 dark:text-gray-400">{date ? formatDate(date) : ''}</div>
             </div>
             <div className="col-start-3 row-start-1 flex items-center justify-end gap-1 md:col-start-auto md:row-start-auto">
-                <ActionCell ep={ep} entry={entry} busy={busy} onTranslate={onTranslate} onRetranslate={onRetranslate} />
+                <ActionCell ep={ep} entryPhase={entryPhase} busy={busy} onTranslate={onTranslate} onRetranslate={onRetranslate} />
                 {hasSource ? (
                     <Link to={`/project/${encodeURIComponent(projectName)}/episode/${encodeURIComponent(ep.name)}`} aria-label={`Open ${ep.name} in the editor`} title="Open in editor"
                         className="inline-flex h-8 w-8 items-center justify-center rounded-lg text-gray-500 hover:bg-gray-100 hover:text-gray-900 dark:text-gray-400 dark:hover:bg-gray-800 dark:hover:text-white">
@@ -118,20 +130,11 @@ function Row({ ep, projectName, selected, entry, busy, onToggle, onTranslate, on
                 ) : (
                     <span className="hidden h-8 w-8 md:inline-block" aria-hidden="true" />   /* keeps the buttons of every row in one column */
                 )}
-                <OverflowMenu label={`More actions for ${ep.name}`} items={[
-                    { label: 'Extract subtitle from video…', icon: Layers, hidden: !hasMedia, onClick: () => onAction('tracks', ep) },
-                    { label: 'Write subtitle file next to the video', icon: FolderOutput, hidden: !ep.translated || !hasMedia, onClick: () => onAction('export', ep) },
-                    { label: 'Download subtitle', icon: Download, hidden: !ep.translated, onClick: () => onAction('download', ep) },
-                    { label: 'Find glossary terms', icon: BookPlus, hidden: !ep.translated, onClick: () => onAction('terms', ep) },
-                    { label: 'Apply SubtitleEdit fixes', icon: Wrench, hidden: !hasSource, onClick: () => onAction('fixes', ep) },
-                    { label: 'Check missing lines', icon: Search, hidden: !hasSource || !ep.translated, onClick: () => onAction('missing', ep) },
-                    { label: 'ScriptGuard check', icon: ShieldAlert, hidden: !ep.translated, onClick: () => onAction('script', ep) },
-                    { label: 'Delete translation', icon: Trash2, danger: true, hidden: !ep.translated, onClick: () => onAction('delete', ep) },
-                ]} />
+                <OverflowMenu label={`More actions for ${ep.name}`} items={menuItems} />
             </div>
         </div>
     );
-}
+});
 
 function SeasonCheckbox({ names, selected, onToggle, label = 'Select the whole season' }) {
     const ref = useRef(null);
@@ -153,9 +156,24 @@ const EpisodesTab = ({
     const { selected, toggleEpisode, toggleMultiple, clearSelection } = selection;
 
     const counts = useMemo(() => {
-        const c = {};
-        FILTERS.forEach(f => { c[f.id] = episodes.filter(ep => matchesFilter(ep, f.id, queue.get(ep.name))).length; });
-        return c;
+        let translated = 0;
+        let missing = 0;
+        let progress = 0;
+        let nosub = 0;
+        for (let i = 0; i < episodes.length; i += 1) {
+            const ep = episodes[i];
+            if (ep.translated) translated += 1;
+            if (!ep.translated || gapInfo(ep).missing > 0) missing += 1;
+            if (queue.get(ep.name)) progress += 1;
+            if (!hasSourceSubtitle(ep)) nosub += 1;
+        }
+        return {
+            all: episodes.length,
+            translated,
+            missing,
+            progress,
+            nosub,
+        };
     }, [episodes, queue]);
 
     const visible = useMemo(() => {
@@ -164,6 +182,11 @@ const EpisodesTab = ({
             && (!q || ep.name.toLowerCase().includes(q) || episodeTitle(ep).toLowerCase().includes(q)));
     }, [episodes, search, filter, queue]);
 
+    const visibleRef = useRef(visible);
+    visibleRef.current = visible;
+
+    const visibleNames = useMemo(() => visible.map(e => e.name), [visible]);
+
     const seasons = useMemo(() => {
         const bySeason = new Map();
         visible.forEach(ep => {
@@ -171,8 +194,22 @@ const EpisodesTab = ({
             if (!bySeason.has(n)) bySeason.set(n, []);
             bySeason.get(n).push(ep);
         });
-        return [...bySeason.entries()].sort((a, b) => a[0] - b[0]);
+        return [...bySeason.entries()]
+            .sort((a, b) => a[0] - b[0])
+            .map(([n, eps]) => [n, eps, eps.map(e => e.name)]);
     }, [visible]);
+
+    const handleToggle = useCallback((name, shift) => {
+        toggleEpisode(name, shift, visibleRef.current);
+    }, [toggleEpisode]);
+
+    const handleTranslateRow = useCallback((epName) => {
+        onTranslate([epName]);
+    }, [onTranslate]);
+
+    const handleRetranslateRow = useCallback((ep) => {
+        onAction('retranslate', ep);
+    }, [onAction]);
 
     const totalsBySeason = useMemo(() => {
         const t = new Map();
@@ -223,11 +260,10 @@ const EpisodesTab = ({
                 ) : (
                     <div role="table" aria-label="Episodes">
                         <div role="row" className={`${GRID} hidden border-b border-gray-100 px-4 py-2 text-xs font-medium uppercase tracking-wide text-gray-500 dark:border-gray-750 dark:text-gray-400 md:grid`}>
-                            <SeasonCheckbox names={visible.map(e => e.name)} selected={selected} onToggle={() => toggleMultiple(visible.map(e => e.name))} label="Select every episode shown" />
+                            <SeasonCheckbox names={visibleNames} selected={selected} onToggle={() => toggleMultiple(visibleNames)} label="Select every episode shown" />
                             <span>Episode</span><span>Status</span><span>Lines</span><span>Last translated</span><span className="text-right">Actions</span>
                         </div>
-                        {seasons.map(([n, eps]) => {
-                            const names = eps.map(e => e.name);
+                        {seasons.map(([n, eps, names]) => {
                             const total = totalsBySeason.get(n) || { done: 0, total: eps.length };
                             const isCollapsed = !!collapsed[n] && showSeasonHeaders;
                             return (
@@ -245,14 +281,19 @@ const EpisodesTab = ({
                                     )}
                                     {!isCollapsed && (
                                         <div className="divide-y divide-gray-100 dark:divide-gray-750">
-                                            {eps.map(ep => (
-                                                <Row key={ep.name} ep={ep} projectName={projectName} busy={busy}
-                                                    selected={selected.has(ep.name)} entry={queue.get(ep.name)}
-                                                    onToggle={(name, shift) => toggleEpisode(name, shift, visible)}
-                                                    onTranslate={() => onTranslate([ep.name])}
-                                                    onRetranslate={() => onAction('retranslate', ep)}
-                                                    onAction={onAction} />
-                                            ))}
+                                            {eps.map(ep => {
+                                                const entry = queue.get(ep.name);
+                                                return (
+                                                    <Row key={ep.name} ep={ep} projectName={projectName} busy={busy}
+                                                        selected={selected.has(ep.name)}
+                                                        entryPhase={entry?.phase ?? null}
+                                                        entryProgress={entry?.progress ?? null}
+                                                        onToggle={handleToggle}
+                                                        onTranslate={handleTranslateRow}
+                                                        onRetranslate={handleRetranslateRow}
+                                                        onAction={onAction} />
+                                                );
+                                            })}
                                         </div>
                                     )}
                                 </div>
@@ -287,4 +328,4 @@ const EpisodesTab = ({
     );
 };
 
-export default EpisodesTab;
+export default memo(EpisodesTab);
