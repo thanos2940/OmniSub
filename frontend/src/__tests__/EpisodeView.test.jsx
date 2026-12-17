@@ -15,10 +15,14 @@ vi.mock('../context/JobContext', () => ({ useJobs: () => jobs }));
 const toast = { success: vi.fn(), error: vi.fn(), info: vi.fn(), warning: vi.fn() };
 vi.mock('../context/ToastContext', () => ({ useToast: () => toast }));
 const queue = { active: new Map(), refresh: vi.fn() };
+let onQueueSettled = null;
 const translateHook = { translate: vi.fn(), busy: false, notice: null, clearNotice: vi.fn() };
 vi.mock('../hooks/useTranslate', () => ({
     errorText: (err, fallback) => fallback,
-    useEpisodeQueue: () => queue,
+    useEpisodeQueue: (_projectName, onSettled) => {
+        onQueueSettled = onSettled;
+        return queue;
+    },
     useTranslate: () => translateHook,
     useTranslationEngine: () => 'agent',
 }));
@@ -63,6 +67,7 @@ const flush = () => act(async () => { await Promise.resolve(); await Promise.res
 describe('EpisodeView loads', () => {
     beforeEach(() => {
         live = false;
+        onQueueSettled = null;
         api.getEpisode.mockReset();
         api.getProject.mockReset();
         api.saveEpisode.mockReset();
@@ -338,6 +343,89 @@ describe('EpisodeView loads', () => {
         unmount();
         await flush();
         expect(signals[2].aborted).toBe(true);
+        expect(errSpy).not.toHaveBeenCalled();
+    });
+
+    it('coalesces omnisub:agent-submitted and onSettled into 1 ETag-bearing getEpisode call and ignores other episodes', async () => {
+        const subFetch = deferred();
+        api.getEpisode
+            .mockImplementationOnce(() => Promise.resolve(episode('v1', 'e1')))
+            .mockImplementationOnce(() => subFetch.promise);
+
+        renderAt('/project/Show/episode/E1');
+        await flush();
+        expect(api.getEpisode).toHaveBeenCalledTimes(1);
+
+        // Settling a different episode in the same project triggers 0 getEpisode calls.
+        await act(async () => { onQueueSettled?.(['E2']); });
+        await flush();
+        expect(api.getEpisode).toHaveBeenCalledTimes(1);
+
+        // Overlapping agent-submitted + onSettled for E1 runs 1 silent fetch with stored ETag 'e1'.
+        act(() => {
+            window.dispatchEvent(new CustomEvent('omnisub:agent-submitted', {
+                detail: { project_name: 'Show', episode_name: 'E1' },
+            }));
+            onQueueSettled?.(['E1']);
+        });
+        expect(api.getEpisode).toHaveBeenCalledTimes(2);
+        expect(api.getEpisode.mock.calls[1][2]).toBe('e1');
+        expect(api.getEpisode.mock.calls[1][3]).toBeInstanceOf(AbortSignal);
+
+        await act(async () => { subFetch.resolve(episode('v2', 'e2')); });
+        await flush();
+        expect(screen.getByLabelText('line 0')).toHaveValue('v2');
+
+        // A follow-up onSettled right after the 200 response is also coalesced.
+        await act(async () => { onQueueSettled?.(['E1']); });
+        await flush();
+        expect(api.getEpisode).toHaveBeenCalledTimes(2);
+    });
+
+    it('aborts internal silent reload from omnisub:agent-submitted on episode switch and preserves dirty edits on onSettled', async () => {
+        const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+        const signals = [];
+        api.getEpisode
+            .mockImplementationOnce((_p, _ep, _etag, signal) => {
+                signals.push(signal);
+                return Promise.resolve(episode('v1', 'e1'));
+            })
+            .mockImplementationOnce((_p, _ep, _etag, signal) => {
+                signals.push(signal);
+                return new Promise((_resolve, reject) => {
+                    signal?.addEventListener('abort', () => reject(Object.assign(new Error('canceled'), { code: 'ERR_CANCELED' })));
+                });
+            })
+            .mockImplementationOnce((_p, _ep, _etag, signal) => {
+                signals.push(signal);
+                return Promise.resolve(episode('ep2', 'e2'));
+            });
+
+        renderAt('/project/Show/episode/E1');
+        await flush();
+
+        // Dirty edits are never overwritten or reloaded by onSettled.
+        fireEvent.change(screen.getByLabelText('line 0'), { target: { value: 'unsaved' } });
+        await act(async () => { onQueueSettled?.(['E1']); });
+        expect(api.getEpisode).toHaveBeenCalledTimes(1);
+        expect(screen.getByLabelText('line 0')).toHaveValue('unsaved');
+
+        // Clear dirty via save or switch directly to test abort on silent fetch: start on clean episode.
+        api.saveEpisode.mockResolvedValueOnce({ data: { etag: 'e1-saved' }, headers: {} });
+        await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Save' })); });
+        await flush();
+
+        act(() => {
+            window.dispatchEvent(new CustomEvent('omnisub:agent-submitted', {
+                detail: { project_name: 'Show', episode_name: 'E1' },
+            }));
+        });
+        expect(signals[1]).toBeInstanceOf(AbortSignal);
+        expect(signals[1].aborted).toBe(false);
+
+        await act(async () => { navigateTo('/project/Show/episode/E2'); });
+        await flush();
+        expect(signals[1].aborted).toBe(true);
         expect(errSpy).not.toHaveBeenCalled();
     });
 });
