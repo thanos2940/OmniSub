@@ -10,7 +10,7 @@ import asyncio
 import logging
 from typing import Optional
 
-from fastapi import APIRouter, BackgroundTasks, HTTPException, Request
+from fastapi import APIRouter, BackgroundTasks, HTTPException, Request, Response
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
@@ -18,6 +18,7 @@ from services import system_info
 from services.update_service import (DOCKER_UPDATE_COMMANDS, UPDATE_CHANNELS, docker_image, install_kind,
                                      update_service)
 from utils import storage
+from utils.http_etag import conditional_json_response, etag_matches
 from version import __version__
 
 logger = logging.getLogger("omnisub.routers.system")
@@ -189,11 +190,17 @@ async def list_log_files():
 
 
 @router.get("/api/system/logs")
-async def get_log(name: str = "omnisub", lines: int = system_info.DEFAULT_LINES):
+async def get_log(name: str = "omnisub", lines: int = system_info.DEFAULT_LINES, request: Request = None):
     """The last ``lines`` (1..5000) of a whitelisted log file."""
     if name not in system_info.LOG_FILES:
         raise HTTPException(status_code=404, detail=f"Unknown log '{name}'. Available: {', '.join(system_info.LOG_FILES)}")
     try:
-        return await asyncio.to_thread(system_info.read_log, name, lines)
+        etag: Optional[str] = None
+        if request is not None:
+            etag = await asyncio.to_thread(system_info.log_etag, name, lines)
+            if etag_matches(request.headers.get("if-none-match"), etag):
+                return Response(status_code=304, headers={"ETag": etag})
+        body = await asyncio.to_thread(system_info.read_log, name, lines)
+        return conditional_json_response(request, body, etag=etag)
     except FileNotFoundError:
         raise HTTPException(status_code=404, detail=f"The log '{name}' has not been written yet.")

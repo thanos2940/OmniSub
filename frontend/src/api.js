@@ -529,7 +529,8 @@ export const api = {
     getWsTicket: () => axios.post(`${API_URL}/api/ws-ticket`),
     testNotification: (body) => axios.post(`${API_URL}/api/settings/test-notification`, body),
     getSystemLogList: () => axios.get(`${API_URL}/api/system/logs/list`),
-    getSystemLog: (name, lines = 500) => axios.get(`${API_URL}/api/system/logs`, { params: { name, lines } }),
+    getSystemLog: (name, lines = 500, signal = undefined, etag = null) =>
+        conditionalGet(`${API_URL}/api/system/logs`, { params: { name, lines }, signal, etag }),
     getAutoUpdateConfig: () => axios.get(`${API_URL}/api/system/auto-update`),
     setAutoUpdateConfig: ({ enabled, channel, intervalHours }) =>
         axios.post(`${API_URL}/api/system/auto-update`, { enabled, channel, interval_hours: intervalHours }),

@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from utils import storage
+from utils.http_etag import make_weak_etag
 from utils.paths import DATA_DIR
 from utils.url_base import safe_url_base
 from utils.env_names import env
@@ -64,12 +65,25 @@ def list_logs() -> List[Dict[str, Any]]:
     return out
 
 
+def _clamp_lines(lines: int) -> int:
+    return max(1, min(int(lines), MAX_LINES))
+
+
+def log_etag(name: str, lines: int = DEFAULT_LINES) -> str:
+    """Compute a stat-based weak ETag for a whitelisted log without reading its contents."""
+    filename = LOG_FILES[name]
+    path = logs_dir() / filename
+    st = path.stat()  # FileNotFoundError when the file does not exist
+    wanted = _clamp_lines(lines)
+    return make_weak_etag(f"log-{name}-{wanted}-{st.st_ino}-{st.st_mtime_ns}-{st.st_size}")
+
+
 def read_log(name: str, lines: int = DEFAULT_LINES) -> Dict[str, Any]:
     """{name, path, lines, size, modified} for a whitelisted log. KeyError: unknown name. FileNotFoundError: not written yet."""
     filename = LOG_FILES[name]
     path = logs_dir() / filename
     st = path.stat()  # FileNotFoundError when the file does not exist
-    wanted = max(1, min(int(lines), MAX_LINES))
+    wanted = _clamp_lines(lines)
     return {"name": name, "path": str(path), "lines": tail_lines(path, wanted), "size": st.st_size,
             "modified": _iso(st.st_mtime)}
 
