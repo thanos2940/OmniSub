@@ -28,7 +28,7 @@ async def recover_daily_limits(queue) -> None:
     def _is_exhausted(m: str) -> bool:
         return per_model_rate_limiter.get_limiter(m).maybe_reset_daily()
 
-    queue.unpause_daily_limit_items(_is_exhausted)
+    await asyncio.to_thread(queue.unpause_daily_limit_items, _is_exhausted)
     await asyncio.to_thread(hand_paused_to_runner, queue)
 
 

@@ -9,6 +9,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable
 
+from services import work_hold
 from services.autopilot.language import target as _autopilot_target
 from utils import storage
 from utils.executors import run_in_export_executor
@@ -19,7 +20,7 @@ logger = logging.getLogger(__name__)
 EXPORT_BACKOFF_DELAYS = [30, 120, 600, 1800, 7200]  # Exponential backoff up to 2 hours
 
 
-def dispatch_export_retries(
+async def dispatch_export_retries(
     queue,
     export_tasks: set,
     global_config: dict,
@@ -28,8 +29,15 @@ def dispatch_export_retries(
     """Claim pending export retry items and process them up to concurrency cap."""
     cap = max(1, int(global_config.get("export_retry_concurrency", 2) or 2))
     while len(export_tasks) < cap:
-        item = queue.claim_next_export_retry()
+        if work_hold.reason():
+            return
+        item = await asyncio.to_thread(queue.claim_next_export_retry)
         if not item:
+            return
+        if work_hold.reason():
+            await asyncio.to_thread(
+                queue.update_status, item["id"], status="pending", started_at=None
+            )
             return
         logger.info(f"Claiming export retry for {item['project_name']} - {item['episode_name']}")
         task = asyncio.create_task(process_export_retry_item(queue, item, global_config), name=f"export_{item['id']}")

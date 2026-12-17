@@ -179,19 +179,19 @@ async def test_background_worker_housekeeping_decoupling(test_db):
     extraction_dispatched = []
     export_dispatched = []
 
-    def fake_dispatch_ext(tasks, config, max_prio):
+    async def fake_dispatch_ext(tasks, config, max_prio):
         extraction_dispatched.append(True)
 
-    def fake_dispatch_exp(queue, tasks, config, trigger):
+    async def fake_dispatch_exp(queue, tasks, config, trigger):
         export_dispatched.append(True)
 
     with patch.object(worker, "_dispatch_extractions", side_effect=fake_dispatch_ext), \
          patch("services.worker.export_retry_worker.dispatch_export_retries", side_effect=fake_dispatch_exp):
 
         # One iteration of loop checks
-        worker._dispatch_extractions(set(), gc, 100)
+        await worker._dispatch_extractions(set(), gc, 100)
         from services.worker.export_retry_worker import dispatch_export_retries
-        dispatch_export_retries(q, set(), gc, worker.trigger)
+        await dispatch_export_retries(q, set(), gc, worker.trigger)
 
     assert len(extraction_dispatched) == 1
     assert len(export_dispatched) == 1
