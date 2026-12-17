@@ -12,6 +12,8 @@ from typing import Any, List, Dict, Tuple, Optional
 from utils.srt_parser import timecode_to_ms
 from utils.subtitle_io import detect_format, parse_subtitle, reconstruct_subtitle
 from utils.text_normalize import sanitize_translation_text
+from utils.translation_lookup import get_entry_translation
+from utils.language_codes import to_code
 from utils import storage
 
 logger = logging.getLogger(__name__)
@@ -555,10 +557,13 @@ def reconstruct_cleaned_srt(
         cleaned_data = cleaned_data_arg
         project_name = "direct"
         episode_name = "direct"
+        primary_lang_code: Optional[str] = None
     else:
         metadata = storage.load_episode_metadata(project_name, episode_name) or {}
         raw_content, ext = storage.load_original_subtitle(project_name, episode_name)
         fmt = ext.lstrip('.') if ext else "srt"
+        proj_meta = storage.load_project_metadata(project_name) or {}
+        primary_lang_code = to_code(proj_meta.get("target_language", "Greek"))
 
     # Font-size scaling for ASS targets whose glyphs are wider than Latin.
     font_scale = _ass_font_scale(target_lang_code) if fmt in ("ass", "ssa") else 1.0
@@ -566,10 +571,11 @@ def reconstruct_cleaned_srt(
     def _rows_from_cleaned():
         rows = []
         for i, entry in enumerate(cleaned_data):
-            if target_lang_code:
-                txt = (entry.get("translations", {}) or {}).get(target_lang_code) or entry.get("translated") or ""
-            else:
-                txt = entry.get("translated") or ""
+            txt = get_entry_translation(
+                entry,
+                target_lang_code=target_lang_code,
+                primary_lang_code=primary_lang_code,
+            )
             orig_txt = entry.get("original", "")
             txt = sanitize_translation_text(txt, source_text=orig_txt, target_lang_code=target_lang_code)
             row = {
@@ -602,7 +608,14 @@ def reconstruct_cleaned_srt(
                 target_lang=target_lang_code,
                 deleted_event_indices=deleted_ass_events or None,
             )
-        return reconstruct_subtitle(rows, fmt=fmt, original_content=raw_content, font_scale=font_scale, target_lang_code=target_lang_code)
+        return reconstruct_subtitle(
+            rows,
+            fmt=fmt,
+            original_content=raw_content,
+            font_scale=font_scale,
+            target_lang_code=target_lang_code,
+            primary_lang_code=target_lang_code,
+        )
 
     if not raw_content:
         # New rows (cleaned_data is the caller's live row list, often the editor data, and export-only balancing
@@ -620,7 +633,13 @@ def reconstruct_cleaned_srt(
                 target_lang=target_lang_code,
                 deleted_event_indices=deleted_ass_events or None,
             )
-        return reconstruct_subtitle(rows, fmt=fmt, font_scale=font_scale, target_lang_code=target_lang_code)
+        return reconstruct_subtitle(
+            rows,
+            fmt=fmt,
+            font_scale=font_scale,
+            target_lang_code=target_lang_code,
+            primary_lang_code=target_lang_code,
+        )
 
     parsed_raw = parse_subtitle(raw_content, fmt=fmt)
     clean_to_orig_str = metadata.get("clean_to_orig_map", {})
@@ -651,7 +670,14 @@ def reconstruct_cleaned_srt(
                 target_lang=target_lang_code,
                 deleted_event_indices=deleted_ass_events or None,
             )
-        return reconstruct_subtitle(rows, fmt=fmt, original_content=raw_content, font_scale=font_scale, target_lang_code=target_lang_code)
+        return reconstruct_subtitle(
+            rows,
+            fmt=fmt,
+            original_content=raw_content,
+            font_scale=font_scale,
+            target_lang_code=target_lang_code,
+            primary_lang_code=target_lang_code,
+        )
 
     clean_to_orig = {int(k): normalize_orig_indexes(v) for k, v in clean_to_orig_str.items()}
 
@@ -697,14 +723,11 @@ def reconstruct_cleaned_srt(
         if "timecode" in clean_entry:
             orig_entry["timecode"] = clean_entry["timecode"]
 
-        translation = ""
-        if target_lang_code:
-            translation = clean_entry.get("translations", {}).get(target_lang_code, "")
-            if not translation and clean_entry.get("translated"):
-                # Fallback to translated if language matches or translations dict is missing it
-                translation = clean_entry.get("translated")
-        else:
-            translation = clean_entry.get("translated") or ""
+        translation = get_entry_translation(
+            clean_entry,
+            target_lang_code=target_lang_code,
+            primary_lang_code=primary_lang_code,
+        )
         translation = sanitize_translation_text(
             translation,
             source_text=orig_entry.get("original", "") or clean_entry.get("original", ""),
@@ -746,7 +769,14 @@ def reconstruct_cleaned_srt(
             deleted_event_indices=deleted_ass_events or None,
         )
 
-    return reconstruct_subtitle(kept_entries, fmt=fmt, original_content=raw_content, font_scale=font_scale, target_lang_code=target_lang_code)
+    return reconstruct_subtitle(
+        kept_entries,
+        fmt=fmt,
+        original_content=raw_content,
+        font_scale=font_scale,
+        target_lang_code=target_lang_code,
+        primary_lang_code=target_lang_code,
+    )
 
 
 def align_and_carry_translations(

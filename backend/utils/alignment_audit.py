@@ -34,6 +34,8 @@ there it just marks the lines ``needs_review`` so the drift is visible.
 import re
 from typing import Dict, List, Optional
 
+from utils.translation_lookup import get_entry_translation
+
 _DIGIT_RE = re.compile(r"\d+")
 _ASS_TAG_BLOCK_RE = re.compile(r"\{[^}]*\}")
 
@@ -46,9 +48,12 @@ _STRONG_ANCHOR_LEN = 3
 _VOTE_THRESHOLD = 0.5
 
 
-def _translation_of(line: Dict, target_lang_code: str) -> str:
-    return (line.get("translations", {}).get(target_lang_code)
-            or line.get("translated") or "")
+def _translation_of(
+    line: Dict,
+    target_lang_code: str,
+    primary_lang_code: Optional[str] = None,
+) -> str:
+    return get_entry_translation(line, target_lang_code, primary_lang_code=primary_lang_code)
 
 
 def _verbatim_terms(glossary: Optional[Dict]) -> List[str]:
@@ -106,6 +111,7 @@ def audit_alignment(
     target_lang_code: str,
     verbatim_terms: Optional[List[str]] = None,
     max_delta: int = 2,
+    primary_lang_code: Optional[str] = None,
 ) -> List[Dict]:
     """Return detected shift spans.
 
@@ -121,7 +127,7 @@ def audit_alignment(
 
     verbatim_pattern = _compile_verbatim_pattern(verbatim_terms)
 
-    present = [_anchors(_translation_of(parsed_srt[i], target_lang_code), verbatim_pattern)
+    present = [_anchors(_translation_of(parsed_srt[i], target_lang_code, primary_lang_code=primary_lang_code), verbatim_pattern)
                for i in range(n)]
 
     # Per-line vote: 0 == aligned, non-zero == correct translation sits at i+delta.
@@ -212,13 +218,19 @@ def alignment_tickets(
     parsed_srt: List[Dict],
     target_lang_code: str,
     verbatim_terms: Optional[List[str]] = None,
+    primary_lang_code: Optional[str] = None,
 ) -> List[Dict]:
     """Repair tickets (``{"index", "issues"}``) for every line in a detected shift
     span (including leaked boundary cues). Fed into the existing QC repair pass,
     which re-translates each line from its own source — fixing the shift no matter
     what wrong text is currently there.
     """
-    findings = audit_alignment(parsed_srt, target_lang_code, verbatim_terms)
+    findings = audit_alignment(
+        parsed_srt,
+        target_lang_code,
+        verbatim_terms,
+        primary_lang_code=primary_lang_code,
+    )
     return [
         {"index": idx, "issues": [_DRIFT_ISSUE]}
         for idx in _expanded_finding_indices(findings, len(parsed_srt))
@@ -289,6 +301,7 @@ def flag_drift(
     parsed_srt: List[Dict],
     target_lang_code: str,
     verbatim_terms: Optional[List[str]] = None,
+    primary_lang_code: Optional[str] = None,
 ) -> int:
     """Flag detected shift spans ``needs_review`` (no repair). For lanes without a
     repair pass (e.g. the Batch API drainer) so drift is at least visible. Returns
@@ -296,7 +309,12 @@ def flag_drift(
     """
     flagged = 0
     note = "possible alignment shift — verify this line against its source"
-    findings = audit_alignment(parsed_srt, target_lang_code, verbatim_terms)
+    findings = audit_alignment(
+        parsed_srt,
+        target_lang_code,
+        verbatim_terms,
+        primary_lang_code=primary_lang_code,
+    )
     for idx in _expanded_finding_indices(findings, len(parsed_srt)):
         line = parsed_srt[idx]
         line["needs_review"] = True

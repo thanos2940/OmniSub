@@ -6,7 +6,9 @@ Converts between raw SRT format and structured data for AI processing.
 """
 
 import re
-from typing import List, Dict
+from typing import List, Dict, Optional
+
+from utils.translation_lookup import get_entry_translation
 
 # Regex to validate SRT timecode format: HH:MM:SS,MMM --> HH:MM:SS,MMM
 TIMECODE_RE = re.compile(
@@ -75,7 +77,12 @@ def extract_text_only(parsed_data: List[Dict]) -> List[str]:
     return [entry.get("original", "") for entry in parsed_data]
 
 
-def reconstruct_srt(parsed_data: List[Dict], allow_source_fallback: bool = False) -> str:
+def reconstruct_srt(
+    parsed_data: List[Dict],
+    allow_source_fallback: bool = False,
+    target_lang_code: Optional[str] = None,
+    primary_lang_code: Optional[str] = None,
+) -> str:
     """
     Reconstruct SRT content from parsed data.
     
@@ -85,26 +92,42 @@ def reconstruct_srt(parsed_data: List[Dict], allow_source_fallback: bool = False
     Args:
         parsed_data: List of subtitle entries
         allow_source_fallback: If True, falls back to original text when translated is empty.
+        target_lang_code: Optional ISO language code to select from ``entry["translations"]``.
+        primary_lang_code: Optional project primary language code for legacy fallback scoping.
     
     Returns:
         Complete SRT file content (with trailing newline for compatibility)
     """
-    has_any_translation = any(bool(entry.get("translated") or (entry.get("translations") and any(entry["translations"].values()))) for entry in parsed_data)
+    has_translations_dict = any(isinstance(entry.get("translations"), dict) for entry in parsed_data)
+    has_any_translation = any(
+        bool(entry.get("translated") or (isinstance(entry.get("translations"), dict) and any(entry["translations"].values())))
+        for entry in parsed_data
+    )
     has_review_flags = any(bool(entry.get("needs_review") or entry.get("review_issues")) for entry in parsed_data)
-    is_pure_source = not has_any_translation and not has_review_flags and not any("translations" in entry for entry in parsed_data)
+    is_pure_source = (
+        not has_any_translation
+        and not has_review_flags
+        and not has_translations_dict
+        and not target_lang_code
+    )
 
     output = []
     for entry in parsed_data:
+        translated_text = get_entry_translation(
+            entry,
+            target_lang_code=target_lang_code,
+            primary_lang_code=primary_lang_code,
+        )
         if allow_source_fallback:
-            text = entry.get("translated") or entry.get("original", "")
-        elif has_any_translation or any("translations" in e for e in parsed_data) or has_review_flags:
+            text = translated_text or entry.get("original", "")
+        elif has_any_translation or has_translations_dict or has_review_flags or target_lang_code:
             # Translated subtitle dataset: never silently export English source text for untranslated cues
-            text = entry.get("translated") or ""
+            text = translated_text
         elif is_pure_source:
             # Pure source subtitle dataset (e.g. saving reconstructed original srt)
             text = entry.get("original", "")
         else:
-            text = entry.get("translated") or ""
+            text = translated_text
         output.append(f"{entry['id']}\n{entry['timecode']}\n{text}")
     
     # SRT files should end with a blank line for compatibility

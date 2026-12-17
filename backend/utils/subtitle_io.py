@@ -54,6 +54,7 @@ def reconstruct_subtitle(
     font_scale: float = 1.0,
     target_font: Optional[str] = None,
     target_lang_code: Optional[str] = None,
+    primary_lang_code: Optional[str] = None,
 ) -> str:
     """Reconstruct a subtitle file from pipeline entries.
 
@@ -74,4 +75,8 @@ def reconstruct_subtitle(
             target_font=target_font,
             target_lang_code=target_lang_code,
         )
-    return srt_parser.reconstruct_srt(parsed_data)
+    return srt_parser.reconstruct_srt(
+        parsed_data,
+        target_lang_code=target_lang_code,
+        primary_lang_code=primary_lang_code,
+    )

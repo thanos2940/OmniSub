@@ -6,9 +6,11 @@ import logging
 from typing import List, Dict, Optional
 
 from utils import storage
+from utils.language_codes import to_code
 from utils.rate_limiter import RateLimiter, DailyLimitExhausted, translation_rate_limiter, active_model_var
 from utils.llm_utils import strip_reasoning_blocks, parse_translations_from_text
 from utils.jobs_manager import update_job, jobs
+from utils.translation_lookup import get_entry_translation
 from services.translation.export_formatter import auto_export_translated_subtitle
 
 logger = logging.getLogger(__name__)
@@ -48,8 +50,11 @@ async def _retranslate_minority_lines(
     for n, (idx, constraints) in enumerate(items, start=1):
         line = parsed_srt[idx]
         orig = (line.get("original", "") or "").replace("\n", " ")
-        curr = (line.get("translations", {}).get(target_lang_code, "")
-                or line.get("translated", "") or "").replace("\n", " ")
+        curr = get_entry_translation(
+            line,
+            target_lang_code,
+            primary_lang_code=primary_code,
+        ).replace("\n", " ")
         required = "; ".join(f"\"{term}\" -> \"{canonical}\"" for term, canonical in constraints)
         blocks.append(f"{n}| EN: {orig}\n   CURRENT: {curr}\n   REQUIRED TERMS: {required}")
     listing = "\n".join(blocks)
@@ -93,8 +98,11 @@ async def _retranslate_minority_lines(
             target_lang=target_lang_name,
             target_lang_code=target_lang_code
         )
-        curr = (parsed_srt[idx].get("translations", {}).get(target_lang_code, "")
-                or parsed_srt[idx].get("translated", ""))
+        curr = get_entry_translation(
+            parsed_srt[idx],
+            target_lang_code,
+            primary_lang_code=primary_code,
+        )
         parsed_srt[idx].setdefault("translations", {})[target_lang_code] = new_trans
         if target_lang_code == primary_code:
             parsed_srt[idx]["translated"] = new_trans
@@ -114,15 +122,22 @@ async def _translate_missing_line_with_context(
     target_lang_code: str,
     model_name: str,
     rate_limiter: RateLimiter,
+    primary_lang_code: Optional[str] = None,
 ) -> Optional[str]:
     context_lines = []
-    
+
+    if primary_lang_code is None:
+        proj_meta = storage.load_project_metadata(project_name) or {}
+        primary_lang_code = to_code(proj_meta.get("target_language", "Greek"))
+
     def get_trans(idx):
         if idx in translated_map:
             return translated_map[idx]
-        line = parsed_srt[idx]
-        return (line.get("translations", {}).get(target_lang_code)
-                or line.get("translated") or "")
+        return get_entry_translation(
+            parsed_srt[idx],
+            target_lang_code,
+            primary_lang_code=primary_lang_code,
+        )
 
     for offset in [-2, -1]:
         idx = line_idx + offset
@@ -218,9 +233,11 @@ async def translate_project_missing_lines(job_id: str, project_name: str) -> Non
                 if not original:
                     continue
                 for code in lang_codes:
-                    translated = (line.get("translations", {}).get(code)
-                                  or (line.get("translated") if code == primary_code else None)
-                                  or "").strip()
+                    translated = get_entry_translation(
+                        line,
+                        code,
+                        primary_lang_code=primary_code,
+                    ).strip()
                     if not translated:
                         lang_name = primary_lang
                         for name in target_names:
@@ -279,11 +296,13 @@ async def translate_project_missing_lines(job_id: str, project_name: str) -> Non
                     elif not entry.get("original", "").strip():
                         translated_map[i] = ""
                     else:
-                        trans_dict = entry.get("translations", {})
-                        if lang_code in trans_dict and trans_dict[lang_code]:
-                            translated_map[i] = trans_dict[lang_code]
-                        elif lang_code == primary_code and entry.get("translated"):
-                            translated_map[i] = entry.get("translated")
+                        resolved_trans = get_entry_translation(
+                            entry,
+                            lang_code,
+                            primary_lang_code=primary_code,
+                        )
+                        if resolved_trans:
+                            translated_map[i] = resolved_trans
 
                 fallback_trans = await _translate_missing_line_with_context(
                     project_name=project_name,
@@ -295,6 +314,7 @@ async def translate_project_missing_lines(job_id: str, project_name: str) -> Non
                     target_lang_code=lang_code,
                     model_name=model_name,
                     rate_limiter=translation_rate_limiter,
+                    primary_lang_code=primary_code,
                 )
 
                 if fallback_trans:
