@@ -9,6 +9,7 @@ from typing import Any, Dict, List, Optional
 import httpx
 
 from services.autopilot.plex import _norm, apply_local_to_remote, media_folder
+from utils.url_validation import validate_outbound_url
 
 logger = logging.getLogger(__name__)
 
@@ -41,7 +42,17 @@ class MediaServerClient:
     ) -> Optional[httpx.Response]:
         headers = {"Accept": "application/json", "X-Emby-Token": self.api_key}
         try:
-            with httpx.Client(base_url=self.url, timeout=self.timeout, transport=self._transport) as client:
+            base_url = validate_outbound_url(
+                self.url,
+                allow_private_lan=True,
+                resolve_dns=(self._transport is None),
+            )
+            with httpx.Client(
+                base_url=base_url,
+                timeout=self.timeout,
+                transport=self._transport,
+                follow_redirects=False,
+            ) as client:
                 resp = client.request(method, path, json=json_body, headers=headers)
             if resp.status_code >= 400:
                 self.last_error = f"{self.server_name} answered HTTP {resp.status_code}"

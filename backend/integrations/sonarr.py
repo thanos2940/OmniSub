@@ -18,6 +18,8 @@ from typing import List, Dict, Optional
 
 import httpx
 
+from utils.url_validation import validate_outbound_url
+
 logger = logging.getLogger(__name__)
 
 _client: Optional[httpx.AsyncClient] = None
@@ -34,7 +36,7 @@ RETRYABLE_EXCEPTIONS = (httpx.TransportError, ConnectionResetError)
 def get_client() -> httpx.AsyncClient:
     global _client
     if _client is None or _client.is_closed:
-        _client = httpx.AsyncClient(limits=HTTPX_LIMITS, timeout=30.0)
+        _client = httpx.AsyncClient(limits=HTTPX_LIMITS, timeout=30.0, follow_redirects=False)
     return _client
 
 
@@ -58,6 +60,7 @@ async def _get_with_retry(
     max_retries: int = 2,
 ) -> httpx.Response:
     """Execute GET request with automatic reconnect and retry upon stale socket drop."""
+    url = await asyncio.to_thread(validate_outbound_url, url, allow_private_lan=True)
     for attempt in range(max_retries + 1):
         client = get_client()
         try:

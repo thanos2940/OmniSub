@@ -167,28 +167,67 @@ class FakeResponse:
 
 
 def test_json_and_text_notifications(monkeypatch):
+    import ipaddress
+    from utils import url_validation
+
     sent = []
+    monkeypatch.setattr(url_validation, "_resolve_host", lambda host, port: [ipaddress.IPv4Address("93.184.216.34")])
     monkeypatch.setattr(notify_webhook.httpx, "post", lambda url, **kw: sent.append((url, kw)) or FakeResponse())
     cfg = {"notify_webhook_url": "https://hooks.example/omnisub", "notify_webhook_format": "json"}
     assert notify_webhook.send_sync("translation_completed", "Done", "S01E01 is translated", {"show": "X"}, config=cfg)
     body = sent[-1][1]["json"]
     assert body["event"] == "translation_completed" and body["title"] == "Done" and body["details"] == {"show": "X"}
+    assert sent[-1][1]["follow_redirects"] is False
 
     cfg["notify_webhook_format"] = "text"
     assert notify_webhook.send_sync("translation_failed", "Failed", "S01E02 failed", config=cfg)
     kw = sent[-1][1]
     assert kw["content"] == "S01E02 failed".encode() and kw["headers"]["Title"] == "Failed"
+    assert kw["follow_redirects"] is False
 
     assert notify_webhook.send_sync("x", "t", "m", config={}) is False   # none set: nothing sent
 
 
 def test_the_test_endpoint_sends_to_a_typed_url(monkeypatch, library):
+    import ipaddress
+    from utils import url_validation
+
     sent = []
+    monkeypatch.setattr(url_validation, "_resolve_host", lambda host, port: [ipaddress.IPv4Address("144.126.249.138")])
     monkeypatch.setattr(notify_webhook.httpx, "post", lambda url, **kw: sent.append(url) or FakeResponse())
     client = TestClient(app)
     assert client.post("/api/settings/test-notification", json={}).status_code == 400
     assert client.post("/api/settings/test-notification", json={"url": "https://ntfy.sh/t", "format": "text"}).status_code == 200
     assert sent == ["https://ntfy.sh/t"]
+
+
+@pytest.mark.parametrize(
+    "bad_url",
+    [
+        "ftp://127.0.0.1:9999/canary",
+        "file:///etc/passwd",
+        "http://169.254.169.254/latest/meta-data/",
+        "http://[::ffff:169.254.169.254]/latest/meta-data/",
+        "http://0.0.0.0:8080/hook",
+        "http://user:pass@localhost:8080/hook",
+    ],
+)
+def test_test_notification_rejects_disallowed_urls_without_opening_sockets(monkeypatch, library, bad_url):
+    called = []
+    monkeypatch.setattr(notify_webhook.httpx, "post", lambda *a, **kw: called.append((a, kw)) or FakeResponse())
+    resp = TestClient(app).post("/api/settings/test-notification", json={"url": bad_url, "format": "json"})
+    assert resp.status_code == 400
+    assert called == []
+
+
+def test_test_notification_allows_local_and_lan_webhooks(monkeypatch, library):
+    sent = []
+    monkeypatch.setattr(notify_webhook.httpx, "post", lambda url, **kw: sent.append(url) or FakeResponse())
+    client = TestClient(app)
+    for ok_url in ("http://localhost:8080/notify", "http://192.168.1.50:8080/message"):
+        resp = client.post("/api/settings/test-notification", json={"url": ok_url, "format": "json"})
+        assert resp.status_code == 200
+    assert sent == ["http://localhost:8080/notify", "http://192.168.1.50:8080/message"]
 
 
 def test_the_notification_url_is_a_masked_secret(library):

@@ -11,6 +11,8 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import httpx
 
+from utils.url_validation import validate_outbound_url
+
 logger = logging.getLogger(__name__)
 
 
@@ -92,7 +94,17 @@ class PlexClient:
     def _get(self, path: str, params: Optional[Dict[str, Any]] = None) -> Optional[httpx.Response]:
         headers = {"Accept": "application/json", "X-Plex-Token": self.token}
         try:
-            with httpx.Client(base_url=self.url, timeout=self.timeout, transport=self._transport) as client:
+            base_url = validate_outbound_url(
+                self.url,
+                allow_private_lan=True,
+                resolve_dns=(self._transport is None),
+            )
+            with httpx.Client(
+                base_url=base_url,
+                timeout=self.timeout,
+                transport=self._transport,
+                follow_redirects=False,
+            ) as client:
                 resp = client.get(path, params=params, headers=headers)
             if resp.status_code >= 400:
                 self.last_error = f"Plex answered HTTP {resp.status_code}"

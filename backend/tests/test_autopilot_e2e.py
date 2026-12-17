@@ -102,7 +102,11 @@ class FakeSonarr:
 
 @pytest.fixture
 def env(tmp_path, monkeypatch):
+    import ipaddress
     import services.queue_service as queue_service
+    from utils import url_validation
+
+    monkeypatch.setattr(url_validation, "_resolve_host", lambda host, port: [ipaddress.IPv4Address("192.168.1.40")])
     monkeypatch.setattr(queue_service, "_wake_worker", lambda: None)
     service_module.reset_service()
 

@@ -136,6 +136,10 @@ class TestRefresherMultiServer:
 
 @pytest.fixture
 def media_server_http(monkeypatch):
+    import ipaddress
+    from utils import url_validation
+
+    monkeypatch.setattr(url_validation, "_resolve_host", lambda host, port: [ipaddress.IPv4Address("192.168.1.60")])
     state = type("State", (), {"requests": [], "status": 200})()
     real = jf_module.MediaServerClient
     monkeypatch.setattr(
