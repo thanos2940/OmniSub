@@ -271,6 +271,75 @@ async def _run_batch_extract(job_id: str, project_name: str, episode_names: Opti
         return await _extract_batch(job_id, project_name, episode_names, force, migrate_srt, prefer, True)
 
 
+def _load_batch_setup_sync(
+    project_name: str,
+    episode_names: Optional[List[str]],
+    translate_after: bool,
+):
+    proj_meta = storage.load_project_metadata(project_name)
+    if not proj_meta:
+        return None, None, None, None, None, None
+
+    tools, global_config = _get_tools_and_config()
+    if not tools:
+        return proj_meta, None, global_config, None, None, None
+
+    translate_options = None
+    if translate_after:
+        from services.queue_service import translation_options_for
+        translate_options = {k: v for k, v in translation_options_for(project_name).items() if v is not None}
+
+    all_episodes = storage.list_episodes_with_metadata(project_name)
+    if episode_names is not None:
+        target_list = [ep for ep in episode_names if ep]
+    else:
+        target_list = [e["name"] for e in all_episodes]
+
+    path_resolver = PathResolver(global_config.get("arr_path_mappings", []))
+    return proj_meta, tools, global_config, target_list, path_resolver, translate_options
+
+
+def _preflight_batch_episode_sync(
+    project_name: str,
+    ep_name: str,
+    path_resolver: PathResolver,
+    force: bool,
+    prefer: Optional[str],
+    prefer_ass: bool,
+):
+    ep_meta = storage.load_episode_metadata(project_name, ep_name)
+    if not ep_meta:
+        return "skip_no_meta", None, None, None
+
+    media_path = ep_meta.get("arr_media_path")
+    if media_path:
+        found = path_resolver.find_media_file(media_path, episode_name=ep_name)
+        if found:
+            media_path = found
+            if ep_meta.get("arr_media_path") != media_path:
+                ep_meta["arr_media_path"] = media_path
+                storage.save_episode_metadata(project_name, ep_name, ep_meta, update_stats=False)
+        else:
+            resolved = path_resolver.resolve(media_path)
+            if Path(resolved).exists():
+                media_path = resolved
+                ep_meta["arr_media_path"] = media_path
+                storage.save_episode_metadata(project_name, ep_name, ep_meta, update_stats=False)
+
+    if not media_path or not Path(media_path).exists():
+        return "skip_no_media", ep_meta, None, None
+
+    has_actual_sub = (
+        ep_meta.get("has_source_sub", True) and ep_meta.get("line_count", 0) > 0
+    ) or storage.original_subtitle_exists(project_name, ep_name)
+    orig_fmt = (ep_meta.get("original_format") or ep_meta.get("original_extension") or "srt").lstrip(".").lower()
+    is_ass = orig_fmt in ("ass", "ssa")
+    if has_actual_sub and not force and _keeps_source(is_ass, prefer, prefer_ass):
+        return "skip_has_sub", ep_meta, media_path, orig_fmt
+
+    return "extract", ep_meta, media_path, orig_fmt
+
+
 async def _extract_batch(job_id: str, project_name: str, episode_names: Optional[List[str]], force: bool,
                          migrate_srt: bool, prefer: Optional[str], translate_after: bool):
     try:
@@ -284,18 +353,18 @@ async def _extract_batch(job_id: str, project_name: str, episode_names: Optional
             return
 
         update_job(job_id, status="running", progress=0.0, message="Starting the subtitle extraction...")
-        proj_meta = storage.load_project_metadata(project_name)
+        proj_meta, tools, global_config, target_list, path_resolver, translate_options = await asyncio.to_thread(
+            _load_batch_setup_sync, project_name, episode_names, translate_after
+        )
         if not proj_meta:
             if not (job_id in jobs and getattr(jobs[job_id], "cancelled", False)):
                 update_job(job_id, status="failed", message="Project not found")
             return
 
-        tools, global_config = _get_tools_and_config()
         if not tools:
             if not (job_id in jobs and getattr(jobs[job_id], "cancelled", False)):
                 update_job(job_id, status="failed", message="ffmpeg / ffprobe not found. Configure in Settings.")
             return
-
 
         source_lang, keywords, prefer_ass = _get_project_embedded_settings(proj_meta, global_config)
         prefer = (prefer or "").strip().lower()
@@ -307,14 +376,8 @@ async def _extract_batch(job_id: str, project_name: str, episode_names: Optional
         engine_is_agent = engine_policy.first(global_config) == "agent"
         if translate_after:
             from services import agent_runner
-            from services.queue_service import PRIORITY_MANUAL, enqueue_translation, translation_options_for
-            translate_options = {k: v for k, v in translation_options_for(project_name).items() if v is not None}
+            from services.queue_service import PRIORITY_MANUAL, enqueue_translation
 
-        all_episodes = storage.list_episodes_with_metadata(project_name)
-        if episode_names is not None:
-            target_list = [ep for ep in episode_names if ep]
-        else:
-            target_list = [e["name"] for e in all_episodes]
         total = len(target_list)
 
         update_job(job_id, log=f"Scanning {total} episode(s) for embedded subtitle tracks "
@@ -327,9 +390,6 @@ async def _extract_batch(job_id: str, project_name: str, episode_names: Optional
 
         loop = asyncio.get_running_loop()
 
-        from integrations.path_resolver import PathResolver
-        cfg = storage.load_global_config()
-        path_resolver = PathResolver(cfg.get("arr_path_mappings", []))
         tgt_code = to_code(proj_meta.get("target_language", "Greek"))
         scanner = SubtitleScannerService(source_lang_code=source_lang, target_lang_code=tgt_code)
         dir_files_cache: Dict[str, List[Path]] = {}
@@ -364,35 +424,23 @@ async def _extract_batch(job_id: str, project_name: str, episode_names: Optional
                 )
                 break
 
-            ep_meta = storage.load_episode_metadata(project_name, ep_name)
-            if not ep_meta:
+            preflight_status, ep_meta, media_path, orig_fmt = await asyncio.to_thread(
+                _preflight_batch_episode_sync,
+                project_name,
+                ep_name,
+                path_resolver,
+                force,
+                prefer,
+                prefer_ass,
+            )
+            if preflight_status == "skip_no_meta":
                 skipped += 1
                 continue
-
-            media_path = ep_meta.get("arr_media_path")
-            if media_path:
-                found = path_resolver.find_media_file(media_path, episode_name=ep_name)
-                if found:
-                    media_path = found
-                    if ep_meta.get("arr_media_path") != media_path:
-                        ep_meta["arr_media_path"] = media_path
-                        storage.save_episode_metadata(project_name, ep_name, ep_meta, update_stats=False)
-                else:
-                    resolved = path_resolver.resolve(media_path)
-                    if Path(resolved).exists():
-                        media_path = resolved
-                        ep_meta["arr_media_path"] = media_path
-                        storage.save_episode_metadata(project_name, ep_name, ep_meta, update_stats=False)
-
-            if not media_path or not Path(media_path).exists():
+            if preflight_status == "skip_no_media":
                 update_job(job_id, log=f"[{ep_name}] Skipped: no reachable media file.")
                 skipped += 1
                 continue
-
-            has_actual_sub = (ep_meta.get("has_source_sub", True) and ep_meta.get("line_count", 0) > 0) or storage.original_subtitle_exists(project_name, ep_name)
-            orig_fmt = (ep_meta.get("original_format") or ep_meta.get("original_extension") or "srt").lstrip(".").lower()
-            is_ass = orig_fmt in ("ass", "ssa")
-            if has_actual_sub and not force and _keeps_source(is_ass, prefer, prefer_ass):
+            if preflight_status == "skip_has_sub":
                 update_job(job_id, log=f"[{ep_name}] Skipped: already has a .{orig_fmt} source (extract again to replace it).")
                 skipped += 1
                 continue
@@ -421,7 +469,7 @@ async def _extract_batch(job_id: str, project_name: str, episode_names: Optional
                 sidecar = embedded_subs.sidecar_path_for(media_path, source_lang, ext=chosen_track.output_format)
                 content = ""
                 wrote_sidecar = False
-                if sidecar.exists() and not force:
+                if not force and await asyncio.to_thread(sidecar.exists):
                     existing = await loop.run_in_executor(None, MediaSyncEngine._read_file, str(sidecar))
                     if existing and embedded_subs.looks_like_usable_sub(existing, ext=chosen_track.output_format):
                         content = existing
@@ -446,7 +494,7 @@ async def _extract_batch(job_id: str, project_name: str, episode_names: Optional
 
                 media_dir = str(Path(media_path).parent)
                 if wrote_sidecar and media_dir in dir_index_cache:
-                    _refresh_dir_index_entry(media_path, sidecar)
+                    await asyncio.to_thread(_refresh_dir_index_entry, media_path, sidecar)
                 dir_index = await loop.run_in_executor(None, _get_or_build_dir_index, media_dir)
                 scan = await loop.run_in_executor(
                     None, functools.partial(scanner.scan_media_file, media_path, dir_index=dir_index)
@@ -465,7 +513,7 @@ async def _extract_batch(job_id: str, project_name: str, episode_names: Optional
                 if scan.has_target_sub and scan.target_sub_path and not ep_meta.get("translated"):
                     target_content = await loop.run_in_executor(None, MediaSyncEngine._read_file, scan.target_sub_path)
 
-                sidecar_fingerprint = MediaSyncEngine._fingerprint(str(sidecar))
+                sidecar_fingerprint = await asyncio.to_thread(MediaSyncEngine._fingerprint, str(sidecar))
                 extra_metadata = {
                     "arr_source": True,
                     "arr_sub_path": str(sidecar),
