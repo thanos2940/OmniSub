@@ -104,6 +104,234 @@ async def _retranslate_minority_lines(
     return retranslated_count
 
 
+MISSING_LINE_BATCH_SIZE = 25
+
+
+def _is_greek_target(target_lang_name: str, target_lang_code: str) -> bool:
+    """Return True if the target language is Greek."""
+    return (
+        (target_lang_name or "").strip().lower() in ("greek", "el", "ελληνικά")
+        or (target_lang_code or "").strip().lower() in ("el", "ell", "gre", "grk")
+    )
+
+
+def _postprocess_recovered_translation(
+    raw_text: str,
+    source_text: str,
+    target_lang_name: str,
+    target_lang_code: str,
+    apply_greek_tonos: bool,
+) -> str:
+    """Strip reasoning blocks, sanitize recovered text, and optionally fix Greek tonos."""
+    from utils.text_normalize import sanitize_translation_text
+
+    cleaned = strip_reasoning_blocks((raw_text or "").strip()).strip()
+    if not cleaned:
+        return ""
+    cleaned = sanitize_translation_text(
+        cleaned,
+        source_text=source_text,
+        target_lang=target_lang_name,
+        target_lang_code=target_lang_code,
+    )
+    if apply_greek_tonos and cleaned:
+        from utils.text_normalize import fix_japanese_name_greek_tonos
+        cleaned = fix_japanese_name_greek_tonos(cleaned)
+    return cleaned
+
+
+def _build_merged_context_windows(
+    parsed_srt: List[Dict],
+    target_indices: List[int],
+    radius: int = 2,
+) -> List[tuple]:
+    """Build sorted, non-overlapping inclusive index windows covering each target +/- radius."""
+    total = len(parsed_srt)
+    if total == 0 or not target_indices:
+        return []
+    windows: List[tuple] = []
+    for idx in sorted(set(target_indices)):
+        if not (0 <= idx < total):
+            continue
+        start = max(0, idx - radius)
+        end = min(total - 1, idx + radius)
+        if windows and start <= windows[-1][1] + 1:
+            windows[-1] = (windows[-1][0], max(windows[-1][1], end))
+        else:
+            windows.append((start, end))
+    return windows
+
+
+def _build_translated_map(
+    parsed_srt: List[Dict],
+    lang_code: str,
+    primary_code: str,
+) -> Dict[int, str]:
+    """Build a map of cue index -> existing translation for a single episode and language."""
+    translated_map: Dict[int, str] = {}
+    for i, entry in enumerate(parsed_srt):
+        if entry.get("_ass", {}).get("translatable") is False:
+            translated_map[i] = entry.get("original", "")
+        elif not entry.get("original", "").strip():
+            translated_map[i] = ""
+        else:
+            trans_dict = entry.get("translations", {})
+            if lang_code in trans_dict and trans_dict[lang_code]:
+                translated_map[i] = trans_dict[lang_code]
+            elif lang_code == primary_code and entry.get("translated"):
+                translated_map[i] = entry.get("translated")
+    return translated_map
+
+
+async def _translate_missing_lines_with_context(
+    project_name: str,
+    episode_name: str,
+    line_indices: List[int],
+    parsed_srt: List[Dict],
+    translated_map: Dict[int, str],
+    target_lang_name: str,
+    target_lang_code: str,
+    model_name: str,
+    rate_limiter: RateLimiter,
+    is_japanese: Optional[bool] = None,
+    batch_size: int = MISSING_LINE_BATCH_SIZE,
+) -> Dict[int, str]:
+    """Translate missing subtitle lines in batches using merged context windows and structured JSON.
+
+    Modeled on ``_retranslate_minority_lines``: groups up to ``batch_size`` cues per
+    ``generate(..., role="repair")`` call with merged +/-2 neighbor context windows
+    (no duplicated neighbors), structured JSON output via ``SceneTranslationResponse``
+    when enabled, and ``parse_translations_from_text`` fallback when disabled.
+    """
+    valid_indices = [i for i in sorted(set(line_indices)) if 0 <= i < len(parsed_srt)]
+    if not valid_indices:
+        return {}
+
+    apply_greek_tonos = False
+    if _is_greek_target(target_lang_name, target_lang_code):
+        if is_japanese is None:
+            from utils.work_origin import is_japanese_work
+            is_japanese = is_japanese_work(storage.load_project_metadata(project_name) or {})
+        apply_greek_tonos = bool(is_japanese)
+
+    from adk_agents.llm_factory import generate
+    from utils.structured_output import (
+        SceneTranslationResponse,
+        parse_structured,
+        use_structured_output,
+    )
+
+    structured = use_structured_output(model_name)
+    effective_batch_size = max(1, int(batch_size or MISSING_LINE_BATCH_SIZE))
+
+    def get_trans(idx: int) -> str:
+        if idx in translated_map:
+            return translated_map[idx]
+        line = parsed_srt[idx]
+        trans_dict = line.get("translations") or {}
+        if target_lang_code in trans_dict and trans_dict[target_lang_code]:
+            return trans_dict[target_lang_code]
+        if not trans_dict:
+            return line.get("translated") or ""
+        return ""
+
+    recovered: Dict[int, str] = {}
+
+    for start in range(0, len(valid_indices), effective_batch_size):
+        chunk_indices = valid_indices[start:start + effective_batch_size]
+        target_set = set(chunk_indices)
+        windows = _build_merged_context_windows(parsed_srt, chunk_indices, radius=2)
+
+        window_blocks: List[str] = []
+        for win_start, win_end in windows:
+            lines_in_window: List[str] = []
+            for idx in range(win_start, win_end + 1):
+                orig = (parsed_srt[idx].get("original", "") or "").replace("\n", " ")
+                if idx in target_set:
+                    lines_in_window.append(f"[{idx + 1}] EN: {orig} | {target_lang_name}: [MISSING]")
+                else:
+                    existing = (get_trans(idx) or "").replace("\n", " ")
+                    lines_in_window.append(f"[{idx + 1}] EN: {orig} | {target_lang_name}: {existing}")
+            window_blocks.append("\n".join(lines_in_window))
+
+        context_section = "\n---\n".join(window_blocks)
+        missing_nums = ", ".join(str(idx + 1) for idx in chunk_indices)
+
+        if structured:
+            format_instruction = (
+                f'Return ONLY a JSON object with the shape {{"lines": [{{"i": <line_number>, "t": "<translation>"}}]}} '
+                f"containing one entry for each [MISSING] line number ({missing_nums}), "
+                f"using the exact 1-based line numbers shown in brackets. Do not include context lines."
+            )
+        else:
+            example_first = chunk_indices[0] + 1
+            example_second = chunk_indices[1] + 1 if len(chunk_indices) > 1 else example_first + 1
+            format_instruction = (
+                f"Output ONLY numbered translations for each [MISSING] line ({missing_nums}) "
+                f"using its exact 1-based line number, one per line:\n"
+                f"{example_first}| translated line one\n"
+                f"{example_second}| translated line two"
+            )
+
+        prompt = (
+            f"Translate each [MISSING] subtitle line below from English to {target_lang_name} "
+            f"using the surrounding context lines for continuity, tone, and terminology. "
+            f"Do not re-translate context lines.\n\n"
+            f"{context_section}\n\n"
+            f"{format_instruction}"
+        )
+
+        try:
+            response_text = await generate(
+                model_name=model_name,
+                prompt=prompt,
+                system_instruction=(
+                    f"You are a {target_lang_name} subtitle translator repairing missing lines "
+                    f"using surrounding dialogue context."
+                ),
+                response_schema=SceneTranslationResponse if structured else None,
+                role="repair",
+            )
+        except DailyLimitExhausted:
+            raise
+        except Exception as e:
+            logger.warning(
+                f"Failed to translate missing lines batch ({len(chunk_indices)} lines) "
+                f"for {project_name}/{episode_name}: {e}"
+            )
+            continue
+
+        if not response_text:
+            continue
+
+        if structured:
+            parsed = parse_structured(response_text, expected_count=0)
+        else:
+            parsed = parse_translations_from_text(strip_reasoning_blocks(response_text))
+
+        by_cue_num: Dict[int, str] = {}
+        for item in parsed:
+            cue_num = item.get("index")
+            if isinstance(cue_num, int) and cue_num not in by_cue_num:
+                by_cue_num[cue_num] = item.get("text") or ""
+
+        for idx in chunk_indices:
+            raw_trans = (by_cue_num.get(idx + 1) or "").strip()
+            if not raw_trans:
+                continue
+            cleaned = _postprocess_recovered_translation(
+                raw_text=raw_trans,
+                source_text=parsed_srt[idx].get("original", ""),
+                target_lang_name=target_lang_name,
+                target_lang_code=target_lang_code,
+                apply_greek_tonos=apply_greek_tonos,
+            )
+            if cleaned:
+                recovered[idx] = cleaned
+
+    return recovered
+
+
 async def _translate_missing_line_with_context(
     project_name: str,
     episode_name: str,
@@ -114,9 +342,10 @@ async def _translate_missing_line_with_context(
     target_lang_code: str,
     model_name: str,
     rate_limiter: RateLimiter,
+    is_japanese: Optional[bool] = None,
 ) -> Optional[str]:
     context_lines = []
-    
+
     def get_trans(idx):
         if idx in translated_map:
             return translated_map[idx]
@@ -132,13 +361,13 @@ async def _translate_missing_line_with_context(
                 f"Source (English): {parsed_srt[idx].get('original', '')}\n"
                 f"Translation ({target_lang_name}): {get_trans(idx)}"
             )
-            
+
     context_lines.append(
         f"Line to Translate:\n"
         f"Source (English): {parsed_srt[line_idx].get('original', '')}\n"
         f"Translation ({target_lang_name}): [TO BE TRANSLATED]"
     )
-    
+
     for offset in [1, 2]:
         idx = line_idx + offset
         if 0 <= idx < len(parsed_srt):
@@ -147,38 +376,37 @@ async def _translate_missing_line_with_context(
                 f"Source (English): {parsed_srt[idx].get('original', '')}\n"
                 f"Translation ({target_lang_name}): {get_trans(idx)}"
             )
-            
+
     prompt = (
         f"You are translating a subtitle from English to {target_lang_name}.\n"
         f"We have a missing translation for a specific line. Here is the context of surrounding lines (2 earlier and 2 later lines if available):\n\n"
         + "\n\n".join(context_lines) +
         f"\n\nProduce ONLY the translated text in {target_lang_name} for the 'Line to Translate'. Do not include any tags, notes, markdown formatting, or extra text. Just provide the raw translation."
     )
-    
+
     try:
         from adk_agents.llm_factory import generate
         res = await generate(
             model_name=model_name,
             prompt=prompt,
-            role="translation",
+            role="repair",
         )
         if res:
-            res_stripped = res.strip()
-            res_stripped = strip_reasoning_blocks(res_stripped)
-            res_stripped = res_stripped.strip()
-            from utils.text_normalize import sanitize_translation_text
-            res_stripped = sanitize_translation_text(
-                res_stripped,
+            apply_greek_tonos = False
+            if _is_greek_target(target_lang_name, target_lang_code):
+                if is_japanese is None:
+                    from utils.work_origin import is_japanese_work
+                    is_japanese = is_japanese_work(storage.load_project_metadata(project_name) or {})
+                apply_greek_tonos = bool(is_japanese)
+            return _postprocess_recovered_translation(
+                raw_text=res,
                 source_text=parsed_srt[line_idx].get("original", ""),
-                target_lang=target_lang_name,
-                target_lang_code=target_lang_code
+                target_lang_name=target_lang_name,
+                target_lang_code=target_lang_code,
+                apply_greek_tonos=apply_greek_tonos,
             )
-            if (target_lang_name or "").strip().lower() in ("greek", "el", "ελληνικά") or target_lang_code in ("el", "ell", "gre", "grk"):
-                from utils.text_normalize import fix_japanese_name_greek_tonos
-                from utils.work_origin import is_japanese_work
-                if is_japanese_work(storage.load_project_metadata(project_name) or {}):
-                    res_stripped = fix_japanese_name_greek_tonos(res_stripped)
-            return res_stripped
+    except DailyLimitExhausted:
+        raise
     except Exception as e:
         logger.warning(f"Failed to translate missing line {line_idx} with context: {e}")
     return None
@@ -188,6 +416,7 @@ async def translate_project_missing_lines(job_id: str, project_name: str) -> Non
     """Background task to scan all episodes in the project, find missing lines, and translate them with context."""
     from utils.language_codes import to_code
     from utils.model_resolver import resolve_model
+    from utils.work_origin import is_japanese_work
 
     try:
         update_job(job_id, status="running", progress=5.0, message="Scanning for missing lines...")
@@ -196,6 +425,7 @@ async def translate_project_missing_lines(job_id: str, project_name: str) -> Non
             update_job(job_id, status="failed", message="Project not found")
             return
 
+        is_japanese = is_japanese_work(proj_meta)
         target_names = storage.project_target_languages(proj_meta)
         primary_lang = proj_meta.get("target_language", "Greek")
         primary_code = to_code(primary_lang)
@@ -241,7 +471,7 @@ async def translate_project_missing_lines(job_id: str, project_name: str) -> Non
 
         update_job(job_id, progress=10.0, message=f"Found {total_missing} missing lines. Starting context-aware translation...")
 
-        tasks_by_episode = {}
+        tasks_by_episode: Dict[str, List[Dict]] = {}
         for task in missing_tasks:
             tasks_by_episode.setdefault(task["episode_name"], []).append(task)
 
@@ -258,59 +488,58 @@ async def translate_project_missing_lines(job_id: str, project_name: str) -> Non
                 continue
             parsed_srt = ep_data["data"]
 
-            ep_dirty = False
+            tasks_by_lang: Dict[str, List[Dict]] = {}
             for task in ep_tasks:
-                if jobs[job_id].cancelled:
-                    update_job(job_id, status="cancelled", message="Cancelled by user")
-                    return
+                tasks_by_lang.setdefault(task["lang_code"], []).append(task)
 
-                line_idx = task["line_idx"]
-                lang_code = task["lang_code"]
-                lang_name = task["lang_name"]
-                processed += 1
+            ep_dirty = False
+            for lang_code, lang_tasks in tasks_by_lang.items():
+                lang_name = lang_tasks[0]["lang_name"]
+                translated_map = _build_translated_map(parsed_srt, lang_code, primary_code)
 
-                if line_idx >= len(parsed_srt):
-                    continue
+                for batch_start in range(0, len(lang_tasks), MISSING_LINE_BATCH_SIZE):
+                    if jobs[job_id].cancelled:
+                        update_job(job_id, status="cancelled", message="Cancelled by user")
+                        return
 
-                translated_map = {}
-                for i, entry in enumerate(parsed_srt):
-                    if entry.get("_ass", {}).get("translatable") is False:
-                        translated_map[i] = entry.get("original", "")
-                    elif not entry.get("original", "").strip():
-                        translated_map[i] = ""
-                    else:
-                        trans_dict = entry.get("translations", {})
-                        if lang_code in trans_dict and trans_dict[lang_code]:
-                            translated_map[i] = trans_dict[lang_code]
-                        elif lang_code == primary_code and entry.get("translated"):
-                            translated_map[i] = entry.get("translated")
+                    batch = lang_tasks[batch_start:batch_start + MISSING_LINE_BATCH_SIZE]
+                    batch_indices = [
+                        t["line_idx"] for t in batch
+                        if 0 <= t["line_idx"] < len(parsed_srt)
+                    ]
 
-                fallback_trans = await _translate_missing_line_with_context(
-                    project_name=project_name,
-                    episode_name=ep_name,
-                    line_idx=line_idx,
-                    parsed_srt=parsed_srt,
-                    translated_map=translated_map,
-                    target_lang_name=lang_name,
-                    target_lang_code=lang_code,
-                    model_name=model_name,
-                    rate_limiter=translation_rate_limiter,
-                )
+                    if batch_indices:
+                        recovered = await _translate_missing_lines_with_context(
+                            project_name=project_name,
+                            episode_name=ep_name,
+                            line_indices=batch_indices,
+                            parsed_srt=parsed_srt,
+                            translated_map=translated_map,
+                            target_lang_name=lang_name,
+                            target_lang_code=lang_code,
+                            model_name=model_name,
+                            rate_limiter=translation_rate_limiter,
+                            is_japanese=is_japanese,
+                        )
 
-                if fallback_trans:
-                    if "translations" not in parsed_srt[line_idx]:
-                        parsed_srt[line_idx]["translations"] = {}
-                    parsed_srt[line_idx]["translations"][lang_code] = fallback_trans
-                    if lang_code == primary_code:
-                        parsed_srt[line_idx]["translated"] = fallback_trans
-                    parsed_srt[line_idx]["needs_review"] = True
-                    parsed_srt[line_idx]["review_issues"] = "Translation missing — API failure (Fixed via context-aware fallback)"
-                    ep_dirty = True
-                    fixed_count += 1
-                    update_job(job_id, log=f"{ep_name}: Translated line {line_idx + 1} with context -> '{fallback_trans}'")
+                        for line_idx, fallback_trans in recovered.items():
+                            if not fallback_trans:
+                                continue
+                            if "translations" not in parsed_srt[line_idx]:
+                                parsed_srt[line_idx]["translations"] = {}
+                            parsed_srt[line_idx]["translations"][lang_code] = fallback_trans
+                            if lang_code == primary_code:
+                                parsed_srt[line_idx]["translated"] = fallback_trans
+                            parsed_srt[line_idx]["needs_review"] = True
+                            parsed_srt[line_idx]["review_issues"] = "Translation missing — API failure (Fixed via context-aware fallback)"
+                            translated_map[line_idx] = fallback_trans
+                            ep_dirty = True
+                            fixed_count += 1
+                            update_job(job_id, log=f"{ep_name}: Translated line {line_idx + 1} with context -> '{fallback_trans}'")
 
-                progress = 10.0 + (90.0 * processed / total_missing)
-                update_job(job_id, progress=progress, message=f"Translated {processed}/{total_missing} lines...")
+                    processed += len(batch)
+                    progress = 10.0 + (90.0 * processed / total_missing)
+                    update_job(job_id, progress=progress, message=f"Translated {processed}/{total_missing} lines...")
 
             if ep_dirty:
                 metadata = storage.load_episode_metadata(project_name, ep_name) or {}
