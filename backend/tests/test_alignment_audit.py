@@ -897,7 +897,11 @@ async def test_whole_episode_lean_pass_retains_599_of_600_and_repairs_omission_w
     assert translation_schemas == [SceneTranslationResponse]
     assert len(repair_calls) == 1
     assert [t["index"] for t in repair_calls[0]["tickets"]] == [299]
-    assert repair_calls[0]["glossary"] == glossary
+    # The repair pass gets the resolved project glossary, whose terms carry an "inherited" flag.
+    repair_terms = [
+        {k: v for k, v in t.items() if k != "inherited"} for t in repair_calls[0]["glossary"]["terms"]
+    ]
+    assert repair_terms == glossary["terms"]
     assert not any("retrying with source_echo verification" in log for log in jobs[job_id].logs)
     assert any("1 omitted cue(s)" in log and "targeted repair" in log for log in jobs[job_id].logs)
 
