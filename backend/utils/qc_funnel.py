@@ -63,15 +63,18 @@ def normalize_post_repair_text(text: str, target_lang_code: str) -> str:
 def _build_glossary_index(glossary: Optional[Dict], target_lang_name: str):
     """Build (glossary_entries, GlossaryTermIndex) once for a glossary dict."""
     glossary_entries: List[Tuple[str, str]] = []
+    case_sensitive_flags: List[bool] = []
     glossary_index = None
     if glossary and glossary.get("terms"):
         for term_def in glossary.get("terms", []):
             src_term = (term_def.get("term") or "").strip()
             tgt_term = (term_def.get("translation") or "").strip()
             keep_orig = term_def.get("keep_original", False)
-            if keep_orig or not src_term or not tgt_term:
+            sense = (term_def.get("sense") or "").strip()
+            if keep_orig or sense or not src_term or not tgt_term:
                 continue
             glossary_entries.append((src_term, tgt_term))
+            case_sensitive_flags.append(bool(term_def.get("case_sensitive", False)))
         if glossary_entries:
             from utils.text_normalize import GlossaryTermIndex
             glossary_index = GlossaryTermIndex(
@@ -80,6 +83,7 @@ def _build_glossary_index(glossary: Optional[Dict], target_lang_name: str):
                 target_lang=target_lang_name,
                 normalization=True,
                 stemming=True,
+                case_sensitive=case_sensitive_flags,
             )
     return glossary_entries, glossary_index
 

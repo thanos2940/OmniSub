@@ -761,6 +761,51 @@ def test_greek_locale_profiles_enable_normalization_and_glossary_stemming():
     ]
     assert validate_lines(rows, "el-GR", glossary=glossary) == []
 
+def test_validate_line_and_lines_respect_case_sensitive_and_sense_glossary_rules():
+    glossary = {
+        "terms": [
+            {"term": "Will", "translation": "Γουίλ", "case_sensitive": True},
+            {"term": "Load", "translation": "Φόρτωση", "sense": "the menu command"},
+            {"term": "Guild", "translation": "Συντεχνία", "case_sensitive": False, "sense": "   "},
+        ]
+    }
+
+    # Case-sensitive false positive: lowercase "will" must not match "Will"
+    assert validate_line("I will help you.", "Θα σε βοηθήσω.", "el", glossary=glossary) == []
+
+    # Case-sensitive true positive: capitalized "Will" must match
+    issues_true = validate_line("Ask Will now.", "Ρώτα τον τώρα.", "el", glossary=glossary)
+    assert any("missing glossary term 'Will'" in issue for issue in issues_true)
+
+    # Mixed occurrence: lowercase "will" followed by capitalized "Will" must still match
+    issues_mixed = validate_line("I will tell Will.", "Θα του το πω.", "el", glossary=glossary)
+    assert any("missing glossary term 'Will'" in issue for issue in issues_mixed)
+
+    # All-caps shouting line matches initial-letter casing check
+    issues_caps = validate_line("WILL!", "Έλα!", "el", glossary=glossary)
+    assert any("missing glossary term 'Will'" in issue for issue in issues_caps)
+
+    # Sense-scoped term ("Load" with non-empty sense) is skipped even if capitalized
+    assert validate_line("That is a heavy load.", "Αυτό είναι βαρύ φορτίο.", "el", glossary=glossary) == []
+    assert validate_line("Load the cargo.", "Φόρτωσε το φορτίο.", "el", glossary=glossary) == []
+
+    # case_sensitive=False with whitespace-only sense still matches lowercase source
+    issues_ci = validate_line("Welcome to the guild.", "Καλώς ήρθες στην ομάδα.", "el", glossary=glossary)
+    assert any("missing glossary term 'Guild'" in issue for issue in issues_ci)
+
+    # validate_lines end-to-end check
+    rows = [
+        _line("I will help you.", "Θα σε βοηθήσω."),
+        _line("That is a heavy load.", "Αυτό είναι βαρύ φορτίο."),
+        _line("Ask Will now.", "Ρώτα τον τώρα."),
+        _line("I will tell Will.", "Θα του το πω."),
+        _line("Welcome to the guild.", "Καλώς ήρθες στην ομάδα."),
+    ]
+    tickets = validate_lines(rows, "el", glossary=glossary)
+    assert [t["index"] for t in tickets] == [2, 3, 4]
+    assert any("'Will'" in issue for issue in tickets[0]["issues"])
+    assert any("'Will'" in issue for issue in tickets[1]["issues"])
+    assert any("'Guild'" in issue for issue in tickets[2]["issues"])
 
 
 

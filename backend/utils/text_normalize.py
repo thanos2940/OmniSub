@@ -467,6 +467,15 @@ class PreparedTarget:
         self.stem_set: Optional[Set[str]] = None
 
 
+def _tokenize_preserving_case(text: str) -> List[str]:
+    """Strip subtitle markup and combining accents, then extract word tokens preserving letter case."""
+    if not text:
+        return []
+    text = strip_subtitle_markup(text)
+    text = strip_accents_and_normalize(text)
+    return re.findall(r'\w+', text)
+
+
 class GlossaryTermIndex:
     """Pre-indexed glossary matcher with exact `contains_term` semantics.
 
@@ -482,17 +491,31 @@ class GlossaryTermIndex:
         target_lang: str = "Greek",
         normalization: bool = True,
         stemming: bool = True,
+        case_sensitive: Optional[Sequence[bool]] = None,
     ) -> None:
+        if case_sensitive is not None and len(case_sensitive) != len(entries):
+            raise ValueError(
+                f"case_sensitive length ({len(case_sensitive)}) must match entries length ({len(entries)})"
+            )
+
         self.source_lang = source_lang
         self.target_lang = target_lang
         self.normalization = normalization
         self.stemming = stemming
         self._use_target_stemming = stemming and target_lang.lower() == "greek"
+        self._is_greek_source = source_lang.lower() == "greek"
         self._size = len(entries)
+        self._case_sensitive: Tuple[bool, ...] = (
+            tuple(bool(flag) for flag in case_sensitive)
+            if case_sensitive is not None
+            else (False,) * self._size
+        )
+        self._has_case_sensitive = any(self._case_sensitive)
 
         self._src_ngram_index: Dict[Tuple[str, ...], List[int]] = {}
+        self._src_case_initials: Dict[int, Tuple[str, ...]] = {}
         self._src_lengths: Tuple[int, ...] = ()
-        self._src_lower: List[Tuple[int, str]] = []
+        self._src_substrings: List[Tuple[int, str, bool]] = []
 
         self._tgt_tokens: List[List[str]] = []
         self._tgt_stems: List[List[str]] = []
@@ -501,20 +524,27 @@ class GlossaryTermIndex:
         if not normalization:
             for idx, (src_term, tgt_term) in enumerate(entries):
                 if src_term:
-                    self._src_lower.append((idx, src_term.lower()))
+                    is_cs = self._case_sensitive[idx]
+                    self._src_substrings.append((idx, src_term if is_cs else src_term.lower(), is_cs))
                 self._tgt_lower.append(tgt_term.lower() if tgt_term else "")
             return
 
         src_lengths: Set[int] = set()
         for idx, (src_term, tgt_term) in enumerate(entries):
             if src_term:
-                src_toks = tuple(tokenize_and_normalize(src_term, source_lang, stem_tokens=False))
+                raw_src_toks = _tokenize_preserving_case(src_term)
+                if self._is_greek_source:
+                    src_toks = tuple(t.lower().replace('ς', 'σ') for t in raw_src_toks)
+                else:
+                    src_toks = tuple(t.lower() for t in raw_src_toks)
                 if src_toks:
                     bucket = self._src_ngram_index.get(src_toks)
                     if bucket is None:
                         self._src_ngram_index[src_toks] = [idx]
                     else:
                         bucket.append(idx)
+                    if self._case_sensitive[idx]:
+                        self._src_case_initials[idx] = tuple(t[:1] for t in raw_src_toks)
                     src_lengths.add(len(src_toks))
 
             if tgt_term:
@@ -539,26 +569,54 @@ class GlossaryTermIndex:
             return []
 
         if not self.normalization:
-            text_lower = strip_subtitle_markup(text).lower()
-            return [idx for idx, src_lower in self._src_lower if src_lower in text_lower]
+            text_plain = strip_subtitle_markup(text)
+            text_lower = text_plain.lower()
+            return [
+                idx
+                for idx, src_needle, is_cs in self._src_substrings
+                if (src_needle in text_plain if is_cs else src_needle in text_lower)
+            ]
 
         if not self._src_ngram_index:
             return []
 
-        tokens = tuple(tokenize_and_normalize(text, self.source_lang, stem_tokens=False))
+        if self._has_case_sensitive:
+            raw_tokens = _tokenize_preserving_case(text)
+            if self._is_greek_source:
+                tokens = tuple(t.lower().replace('ς', 'σ') for t in raw_tokens)
+            else:
+                tokens = tuple(t.lower() for t in raw_tokens)
+        else:
+            raw_tokens = []
+            tokens = tuple(tokenize_and_normalize(text, self.source_lang, stem_tokens=False))
+
         num_tokens = len(tokens)
         if num_tokens == 0:
             return []
 
         matched: Set[int] = set()
         ngram_index = self._src_ngram_index
+        case_sensitive = self._case_sensitive
+        case_initials = self._src_case_initials
         for n in self._src_lengths:
             if n > num_tokens:
                 break
             for i in range(num_tokens - n + 1):
                 hits = ngram_index.get(tokens[i:i + n])
-                if hits is not None:
+                if hits is None:
+                    continue
+                if not self._has_case_sensitive:
                     matched.update(hits)
+                    continue
+                raw_span = raw_tokens[i:i + n]
+                for idx in hits:
+                    if idx in matched:
+                        continue
+                    if case_sensitive[idx]:
+                        expected = case_initials[idx]
+                        if any(a != b[:1] for a, b in zip(expected, raw_span)):
+                            continue
+                    matched.add(idx)
 
         if not matched:
             return []
