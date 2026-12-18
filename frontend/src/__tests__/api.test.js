@@ -257,4 +257,20 @@ describe('api', () => {
         expect(body2).toEqual({ text: 'Hello world', timecode: '00:00:01,000 --> 00:00:03,000' });
         expect(config2).toEqual({ signal: controller.signal });
     });
+
+    it('getUpdateStatus uses conditionalGet with optional signal and etag', async () => {
+        const controller = new AbortController();
+        await api.getUpdateStatus(controller.signal, 'W/"upd-42"');
+        const [url, config] = axios.get.mock.calls[0];
+        expect(url).toMatch(/\/api\/system\/updates\/status$/);
+        expect(config.signal).toBe(controller.signal);
+        expect(config.headers).toEqual({ 'If-None-Match': 'W/"upd-42"' });
+        expect(config.validateStatus(304)).toBe(true);
+
+        await api.getUpdateStatus();
+        const [url2, config2] = axios.get.mock.calls[1];
+        expect(url2).toMatch(/\/api\/system\/updates\/status$/);
+        expect(config2.headers).toEqual({});
+        expect(config2.validateStatus(304)).toBe(true);
+    });
 });

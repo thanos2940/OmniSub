@@ -467,7 +467,8 @@ export const api = {
         axios.post(`${API_URL}/api/settings/test-media-probe`, { media_path: mediaPath }, { timeout: 120000 }),
 
     // System & Updates
-    getUpdateStatus: (signal = undefined) => axios.get(`${API_URL}/api/system/updates/status`, { signal }),
+    getUpdateStatus: (signal = undefined, etag = null) =>
+        conditionalGet(`${API_URL}/api/system/updates/status`, { signal, etag }),
     checkForUpdates: () => axios.post(`${API_URL}/api/system/updates/check`, null, JOB_START),
     applyUpdate: (force = false) => axios.post(`${API_URL}/api/system/updates/apply`, { force }, VERY_LONG_CALL),
     // The update that waits for the work in progress (202 from applyUpdate, or a push / scheduled check).

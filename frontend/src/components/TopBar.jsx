@@ -34,8 +34,12 @@ const TopBar = () => {
     }, []);
     usePoll(fetchCount, { intervalMs: 60000, refreshOn: REVIEW_EVENTS });
 
+    const updateStatusEtagRef = useRef(null);
+
     const checkUpdates = useCallback(async ({ signal } = {}) => {
-        const res = await api.getUpdateStatus(signal);
+        const res = await api.getUpdateStatus(signal, updateStatusEtagRef.current);
+        if (res.status === 304) return;
+        if (res.headers?.etag) updateStatusEtagRef.current = res.headers.etag;
         setUpdateAvailable(!!res.data?.update_available);
     }, []);
     usePoll(checkUpdates, { intervalMs: 60000 });

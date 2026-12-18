@@ -52,6 +52,8 @@ describe('conditional polling hooks (ETag + HTTP 304)', () => {
         api.getQueue.mockReset();
         api.getAgentRunner.mockReset();
         api.getGlobalReviewCount.mockReset();
+        api.getUpdateStatus.mockReset();
+        api.getUpdateStatus.mockResolvedValue({ status: 200, data: { update_available: false } });
     });
 
     afterEach(() => {
@@ -218,5 +220,36 @@ describe('conditional polling hooks (ETag + HTTP 304)', () => {
         expect(api.getGlobalReviewCount).toHaveBeenCalledTimes(3);
         expect(api.getGlobalReviewCount.mock.calls[2][1]).toBe('W/"count-3"');
         expect(screen.getAllByText('7').length).toBeGreaterThan(0);
+    });
+
+    it('TopBar stores ETag for update status, forwards it, and skips state update on 304', async () => {
+        api.getGlobalReviewCount.mockResolvedValue({ status: 200, data: { count: 0 } });
+        api.getUpdateStatus
+            .mockResolvedValueOnce({ status: 200, headers: { etag: 'W/"upd-1"' }, data: { update_available: true } })
+            .mockResolvedValueOnce({ status: 304, headers: { etag: 'W/"upd-1"' }, data: '' })
+            .mockResolvedValueOnce({ status: 200, headers: { etag: 'W/"upd-2"' }, data: { update_available: false } });
+
+        render(
+            <MemoryRouter>
+                <TopBar />
+            </MemoryRouter>
+        );
+
+        await tick(0);
+        expect(api.getUpdateStatus).toHaveBeenCalledTimes(1);
+        expect(api.getUpdateStatus.mock.calls[0][1]).toBeNull();
+        expect(screen.getAllByLabelText('An update is available').length).toBeGreaterThan(0);
+
+        // Next poll at 60s sends W/"upd-1", receives 304 -> indicator stays visible (not cleared!)
+        await tick(60000);
+        expect(api.getUpdateStatus).toHaveBeenCalledTimes(2);
+        expect(api.getUpdateStatus.mock.calls[1][1]).toBe('W/"upd-1"');
+        expect(screen.getAllByLabelText('An update is available').length).toBeGreaterThan(0);
+
+        // Next poll returns 200 with update_available: false -> indicator clears
+        await tick(60000);
+        expect(api.getUpdateStatus).toHaveBeenCalledTimes(3);
+        expect(api.getUpdateStatus.mock.calls[2][1]).toBe('W/"upd-1"');
+        expect(screen.queryByLabelText('An update is available')).not.toBeInTheDocument();
     });
 });
