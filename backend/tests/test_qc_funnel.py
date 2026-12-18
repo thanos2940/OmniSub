@@ -6,10 +6,12 @@ from unittest.mock import AsyncMock, patch
 from utils.qc_funnel import (
     FOREIGN_SCRIPT_NOTE_PATTERNS,
     _ends_terminal,
+    _is_greek_code,
     _latin_ratio,
     _looks_truncated,
     _strip_tags,
     build_repair_prompt,
+    normalize_post_repair_text,
     reconcile_review_flags,
     run_repair_pass,
     validate_line,
@@ -682,6 +684,83 @@ async def test_repair_pass_accepts_valid_ass_repair_with_glossary_after_newline(
     assert rows[0]["translated"] == r"Καλώς ήρθες στη\NΣυντεχνία."
     assert "needs_review" not in rows[0]
     assert "review_issues" not in rows[0]
+
+
+def test_strip_tags_replaces_case_sensitive_ass_escapes_and_trims():
+    assert _strip_tags(r"Good\Nmorning") == "Good morning"
+    assert _strip_tags(r"We\Nhave\Nto\Ngo") == "We have to go"
+    assert _strip_tags(r"Line\none\htwo") == "Line one two"
+
+    # Escape-only strings trim to empty and stay safe across downstream helpers.
+    for escape_only in (r"\N", r"\n", r"\h", r"<i>\N</i>", r"{\an8}\h"):
+        assert _strip_tags(escape_only) == ""
+        assert _latin_ratio(escape_only) == 0.0
+        assert _ends_terminal(escape_only) is False
+        assert _looks_truncated(escape_only, escape_only, "el") is False
+
+    # Case sensitivity: literal \H and \B sequences stay intact.
+    assert _strip_tags(r"Path\Hvalue\Bend") == r"Path\Hvalue\Bend"
+
+
+def test_validator_flags_untranslated_ass_escape_cues():
+    el_issues = validate_line(r"Good\Nmorning", r"Good\Nmorning", "el")
+    assert any("untranslated" in issue for issue in el_issues)
+
+    es_issues = validate_line(r"We\Nhave\Nto\Ngo", r"We\Nhave\Nto\Ngo", "es")
+    assert any("untranslated" in issue for issue in es_issues)
+
+
+def test_looks_truncated_handles_trailing_ass_newline_escape():
+    long_src = (
+        "Even if my Archer-class ability to sustain my life reaches its limits, "
+        "given the vast difference in our fighting abilities, it won't even prove "
+        "to be a handicap."
+    )
+    short_complete_el = "Εντάξει, δεν θα είναι καν μειονέκτημα."
+    truncated_el = "Ακόμη κι αν η ικανότητα του Τοξότη να με συντηρεί φτάσει στα όριά της,"
+
+    assert _ends_terminal(short_complete_el + r"\N") is True
+    assert _looks_truncated(long_src, short_complete_el + r"\N", "el") is False
+    assert _looks_truncated(long_src + r"\N", truncated_el, "el") is True
+    assert _looks_truncated(long_src + r"\N", truncated_el + r"\N", "el") is True
+
+
+def test_validate_line_skips_english_check_for_english_locale_profiles():
+    english_line = "We have to go before it gets dark."
+    for code in ("en", "en-US", "en_GB", "eng"):
+        assert validate_line(english_line, english_line, code) == []
+
+    # Unknown non-English codes retain the Latin-target fallback.
+    unknown_issues = validate_line(english_line, english_line, "xx")
+    assert any("untranslated" in issue for issue in unknown_issues)
+
+
+def test_greek_locale_profiles_enable_normalization_and_glossary_stemming():
+    for code in ("el", "el-GR", "el_GR", "ell", "gre", "grk", "Greek"):
+        assert _is_greek_code(code) is True
+    for code in ("en", "en-US", "es", "fr", "", None):
+        assert _is_greek_code(code) is False
+
+    assert normalize_post_repair_text("Πώς είσαι σήμερα?", "el-GR") == "Πώς είσαι σήμερα;"
+    assert normalize_post_repair_text("Πώς είσαι σήμερα?", "grk") == "Πώς είσαι σήμερα;"
+
+    # Inflected Greek glossary term ("Ιππότη" for base "Ιππότης") requires Greek stemming.
+    glossary = {"terms": [{"term": "Knight", "translation": "Ιππότης"}]}
+    assert validate_line(
+        "The sword of the Knight shone.",
+        "Το σπαθί του Ιππότη έλαμψε.",
+        "el-GR",
+        glossary=glossary,
+    ) == []
+    rows = [
+        {
+            "original": "The sword of the Knight shone.",
+            "translated": "Το σπαθί του Ιππότη έλαμψε.",
+            "translations": {"el-GR": "Το σπαθί του Ιππότη έλαμψε."},
+        }
+    ]
+    assert validate_lines(rows, "el-GR", glossary=glossary) == []
+
 
 
 

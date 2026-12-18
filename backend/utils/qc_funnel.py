@@ -42,7 +42,13 @@ FOREIGN_SCRIPT_NOTE_PATTERNS: Tuple[str, ...] = (
 
 
 def _is_greek_code(target_lang_code: Optional[str]) -> bool:
-    return (target_lang_code or "").strip().lower() in ("el", "ell", "gre", "grk", "greek")
+    raw = (target_lang_code or "").strip().lower()
+    if not raw:
+        return False
+    profile = get_profile(raw)
+    if profile is not None:
+        return profile.iso639_1 == "el"
+    return raw == "grk"
 
 
 def normalize_post_repair_text(text: str, target_lang_code: str) -> str:
@@ -79,14 +85,15 @@ def _build_glossary_index(glossary: Optional[Dict], target_lang_name: str):
 
 
 def _strip_tags(text: str) -> str:
-    """Remove inline HTML and ASS override tags and trim outer whitespace."""
+    """Remove inline HTML/ASS override tags, replace ASS escapes with spaces, and trim."""
     if not text:
         return ""
-    return _TAG_RE.sub("", text).strip()
+    cleaned = _TAG_RE.sub("", text)
+    return _ASS_ESCAPE_RE.sub(" ", cleaned).strip()
 
 
 def _latin_ratio(text: str) -> float:
-    visible = _ASS_ESCAPE_RE.sub(" ", _strip_tags(text))
+    visible = _strip_tags(text)
     cleaned = re.sub(r"[0-9\s\W]", "", visible, flags=re.UNICODE)
     if not cleaned:
         return 0.0
@@ -159,7 +166,8 @@ def validate_line(
 
     profile = get_profile(target_lang_code)
     check_latin = profile is not None and "LATIN" not in profile.scripts
-    is_latin_target = not check_latin and (target_lang_code or "").lower() != "en"
+    is_english_target = profile is not None and profile.iso639_1 == "en"
+    is_latin_target = not check_latin and not is_english_target
     target_lang_name = "Greek" if _is_greek_code(target_lang_code) else target_lang_code
 
     glossary_entries = _glossary_entries
