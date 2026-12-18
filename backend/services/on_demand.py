@@ -403,11 +403,151 @@ def _runner_progress(project_name: str, episode_name: str) -> Optional[int]:
     return None
 
 
+_AHEAD_RANK_SQL = "CASE WHEN priority = 10 THEN -3 WHEN priority = 1 THEN -2 ELSE priority END"
+_SQLITE_IN_CHUNK = 500
+
+
+@dataclass
+class _RenderSnapshot:
+    """Batched read of queue rows, pending ranks, and fallback job_history logs."""
+
+    items: Dict[Tuple[str, str, str, str], Dict] = field(default_factory=dict)
+    ahead_by_id: Optional[Dict[str, int]] = field(default_factory=dict)
+    job_history_logs: Dict[str, List[str]] = field(default_factory=dict)
+    include_ahead: bool = True
+    include_logs: bool = True
+
+    def find_item(
+        self,
+        project_name: str,
+        episode_name: str,
+        lang: str = "",
+        kind: str = KIND_TRANSLATION,
+    ) -> Optional[Dict]:
+        return self.items.get((project_name.lower(), episode_name.lower(), lang or "", kind))
+
+    def ahead(self, row: Dict) -> Optional[int]:
+        if not self.include_ahead or self.ahead_by_id is None:
+            return None
+        return self.ahead_by_id.get(row["id"])
+
+
+def _needs_live_lookup(entry: Dict) -> bool:
+    initial = entry.get("initial_state")
+    return not (initial == "available" or (initial == "unavailable" and entry.get("retranslate")))
+
+
+def _build_render_snapshot(
+    queue: TranslationQueue,
+    project_names: Sequence[str],
+    *,
+    include_ahead: bool = True,
+    include_logs: bool = True,
+) -> _RenderSnapshot:
+    """Load queue rows, pending translation ranks, and fallback logs in batched SQLite queries."""
+    seen_projects: Dict[str, str] = {}
+    for name in project_names:
+        if name:
+            seen_projects.setdefault(name.lower(), name)
+    unique_projects = list(seen_projects.values())
+    if not unique_projects:
+        return _RenderSnapshot(include_ahead=include_ahead, include_logs=include_logs)
+
+    items: Dict[Tuple[str, str, str, str], Dict] = {}
+    ahead_by_id: Optional[Dict[str, int]] = {} if include_ahead else None
+    job_history_logs: Dict[str, List[str]] = {}
+
+    with queue._conn() as conn:
+        for start in range(0, len(unique_projects), _SQLITE_IN_CHUNK):
+            chunk = unique_projects[start:start + _SQLITE_IN_CHUNK]
+            placeholders = ",".join("?" for _ in chunk)
+            cursor = conn.execute(
+                f"SELECT * FROM translation_queue WHERE project_name COLLATE NOCASE IN ({placeholders})",
+                chunk,
+            )
+            for row in cursor.fetchall():
+                row_dict = dict(row)
+                key = (
+                    (row_dict.get("project_name") or "").lower(),
+                    (row_dict.get("episode_name") or "").lower(),
+                    row_dict.get("lang") or "",
+                    row_dict.get("kind") or KIND_TRANSLATION,
+                )
+                items[key] = row_dict
+
+        if include_ahead and any(
+            item.get("kind") == KIND_TRANSLATION and item.get("status") in ("pending", "queued")
+            for item in items.values()
+        ):
+            try:
+                cursor = conn.execute(
+                    f"SELECT id FROM translation_queue "
+                    f"WHERE kind = ? AND status IN ('pending', 'queued') "
+                    f"ORDER BY {_AHEAD_RANK_SQL} ASC, created_at ASC, rowid ASC",
+                    (KIND_TRANSLATION,),
+                )
+                ahead_by_id = {row["id"]: idx for idx, row in enumerate(cursor.fetchall())}
+            except Exception:
+                ahead_by_id = None
+
+        if include_logs and items:
+            live_jobs = None
+            try:
+                from utils.jobs_manager import jobs as _jobs_manager
+                live_jobs = _jobs_manager
+            except Exception:
+                live_jobs = None
+
+            history_ids: List[str] = []
+            seen_hist: set = set()
+            for item in items.values():
+                item_id = item.get("id")
+                if not item_id:
+                    continue
+                job_id = f"bg_{item_id}"
+                if job_id in seen_hist:
+                    continue
+                if live_jobs is not None:
+                    try:
+                        job = live_jobs.get(job_id)
+                        if job is not None and job.logs:
+                            continue
+                    except Exception:
+                        pass
+                if _parse_log_lines(item.get("logs")):
+                    continue
+                seen_hist.add(job_id)
+                history_ids.append(job_id)
+
+            if history_ids:
+                try:
+                    for start in range(0, len(history_ids), _SQLITE_IN_CHUNK):
+                        chunk = history_ids[start:start + _SQLITE_IN_CHUNK]
+                        placeholders = ",".join("?" for _ in chunk)
+                        cursor = conn.execute(
+                            f"SELECT id, logs FROM job_history WHERE id IN ({placeholders})",
+                            chunk,
+                        )
+                        for row in cursor.fetchall():
+                            if row["logs"]:
+                                job_history_logs[row["id"]] = _parse_log_lines(row["logs"])
+                except Exception:
+                    pass
+
+    return _RenderSnapshot(
+        items=items,
+        ahead_by_id=ahead_by_id,
+        job_history_logs=job_history_logs,
+        include_ahead=include_ahead,
+        include_logs=include_logs,
+    )
+
+
 def _ahead(queue: TranslationQueue, row: Dict) -> Optional[int]:
     """How many waiting translations come before this one in claim order (priority, then age, then insertion
     order for equal timestamps). Approximate: an item waiting for its retry time, or held back by a per-show limit,
     still counts."""
-    rank = "CASE WHEN priority = 10 THEN -3 WHEN priority = 1 THEN -2 ELSE priority END"
+    rank = _AHEAD_RANK_SQL
     prio = row.get("priority")
     mine = -3 if prio == 10 else (-2 if prio == 1 else prio)
     created = row.get("created_at") or ""
@@ -437,9 +577,17 @@ def _parse_log_lines(raw) -> List[str]:
     return []
 
 
-def _collect_item_logs(queue: TranslationQueue, item: Optional[Dict], limit: int = 20) -> List[str]:
+def _collect_item_logs(
+    queue: TranslationQueue,
+    item: Optional[Dict],
+    limit: int = 20,
+    *,
+    snapshot: Optional[_RenderSnapshot] = None,
+) -> List[str]:
     """Collect recent log lines for a queue item from jobs_manager, translation_queue, or job_history."""
     if not item or not item.get("id"):
+        return []
+    if snapshot is not None and not snapshot.include_logs:
         return []
     item_id = item["id"]
     try:
@@ -453,6 +601,10 @@ def _collect_item_logs(queue: TranslationQueue, item: Optional[Dict], limit: int
     lines = _parse_log_lines(item.get("logs"))
     if lines:
         return lines[-limit:]
+
+    if snapshot is not None:
+        cached = snapshot.job_history_logs.get(f"bg_{item_id}")
+        return cached[-limit:] if cached else []
 
     try:
         with queue._conn() as conn:
@@ -474,11 +626,12 @@ def _live_state(
     lang_key: str,
     *,
     request_cancelled: bool = False,
+    snapshot: Optional[_RenderSnapshot] = None,
 ) -> Dict:
     """Current state of one requested episode, derived from queue + metadata."""
     initial = entry.get("initial_state")
     state, detail, progress = initial, entry.get("detail"), None
-    if initial == "available" or (initial == "unavailable" and entry.get("retranslate")):
+    if not _needs_live_lookup(entry):
         # A retranslation that could not start: the target on disk is the old one, not a result.
         return {"state": state, "detail": detail, "progress": None, "last_error": None, "logs": []}
 
@@ -491,8 +644,12 @@ def _live_state(
     has_target = bool(ep_meta) and storage.episode_has_target(ep_meta, meta_lang) \
         and not storage.episode_translation_is_stale(ep_meta, meta_lang)
 
-    tr = queue.find_item(project_name, ep_name, lang_key, KIND_TRANSLATION)
-    ex = queue.find_item(project_name, ep_name, "", KIND_EXTRACTION)
+    if snapshot is not None:
+        tr = snapshot.find_item(project_name, ep_name, lang_key, KIND_TRANSLATION)
+        ex = snapshot.find_item(project_name, ep_name, "", KIND_EXTRACTION)
+    else:
+        tr = queue.find_item(project_name, ep_name, lang_key, KIND_TRANSLATION)
+        ex = queue.find_item(project_name, ep_name, "", KIND_EXTRACTION)
     if ex and not _chains_to(ex, lang_key):
         ex = None   # extracted for another language's translation (or none): not this language's progress
 
@@ -512,7 +669,7 @@ def _live_state(
             "detail": Path(target_path).name if target_path else None,
             "progress": 100,
             "last_error": None,
-            "logs": _collect_item_logs(queue, tr or ex),
+            "logs": _collect_item_logs(queue, tr or ex, snapshot=snapshot),
         }
 
     if ex and ex["status"] in ("pending", "running"):
@@ -532,18 +689,18 @@ def _live_state(
             "detail": detail,
             "progress": ex_progress,
             "last_error": err,
-            "logs": _collect_item_logs(queue, ex),
+            "logs": _collect_item_logs(queue, ex, snapshot=snapshot),
         }
 
     if tr:
         status = tr["status"]
         err = _short_error(tr.get("last_error"))
-        logs = _collect_item_logs(queue, tr) or _collect_item_logs(queue, ex)
+        logs = _collect_item_logs(queue, tr, snapshot=snapshot) or _collect_item_logs(queue, ex, snapshot=snapshot)
         if status in ("pending", "queued", "postponed"):
             state = "queued"
             detail = "postponed" if status == "postponed" else (err if tr.get("next_retry_at") else None)
             if status != "postponed":
-                ahead = _ahead(queue, tr)
+                ahead = snapshot.ahead(tr) if snapshot is not None else _ahead(queue, tr)
                 return {
                     "state": state,
                     "detail": detail,
@@ -587,7 +744,7 @@ def _live_state(
             "detail": err,
             "progress": None,
             "last_error": err,
-            "logs": _collect_item_logs(queue, ex),
+            "logs": _collect_item_logs(queue, ex, snapshot=snapshot),
         }
     if ex and ex["status"] == "cancelled":
         return {
@@ -595,7 +752,7 @@ def _live_state(
             "detail": None,
             "progress": None,
             "last_error": None,
-            "logs": _collect_item_logs(queue, ex),
+            "logs": _collect_item_logs(queue, ex, snapshot=snapshot),
         }
     if ex and ex["status"] == "completed":
         if request_cancelled:
@@ -604,7 +761,7 @@ def _live_state(
                 "detail": "cancelled",
                 "progress": None,
                 "last_error": None,
-                "logs": _collect_item_logs(queue, ex),
+                "logs": _collect_item_logs(queue, ex, snapshot=snapshot),
             }
         # Extracted for this language; its chained translation is being enqueued.
         return {
@@ -612,7 +769,7 @@ def _live_state(
             "detail": None,
             "progress": None,
             "last_error": None,
-            "logs": _collect_item_logs(queue, ex),
+            "logs": _collect_item_logs(queue, ex, snapshot=snapshot),
         }
     if request_cancelled and state in ACTIVE_STATES:
         state = "cancelled"
@@ -720,20 +877,32 @@ def _overall_progress(status: str, episodes: List[Dict]) -> Optional[int]:
     return round(sum(weights) / len(weights))
 
 
-def render(record: Dict) -> Dict:
+def render(
+    record: Dict,
+    *,
+    queue: Optional[TranslationQueue] = None,
+    snapshot: Optional[_RenderSnapshot] = None,
+    throughput_cache: Optional[Dict[str, Dict]] = None,
+) -> Dict:
     """A stored request with every episode's live state."""
-    queue = TranslationQueue(paths.DB_FILE)
+    if queue is None:
+        queue = TranslationQueue(paths.DB_FILE)
+    raw_episodes = record.get("episodes") or []
+    if snapshot is None:
+        project_names = [record["project_name"]] if any(_needs_live_lookup(e) for e in raw_episodes) else []
+        snapshot = _build_render_snapshot(queue, project_names, include_ahead=True, include_logs=True)
     request_cancelled = bool(record.get("cancelled_at"))
     episodes = []
     aggregated_logs: List[str] = []
-    multi = len(record.get("episodes") or []) > 1
-    for entry in record.get("episodes") or []:
+    multi = len(raw_episodes) > 1
+    for entry in raw_episodes:
         live = _live_state(
             queue,
             record["project_name"],
             entry,
             record.get("lang_key") or "",
             request_cancelled=request_cancelled,
+            snapshot=snapshot,
         )
         ep_row = {
             "episode_name": entry["episode_name"],
@@ -760,6 +929,15 @@ def render(record: Dict) -> Dict:
         ),
         None,
     )
+    if status == "in_progress":
+        if throughput_cache is not None:
+            if "value" not in throughput_cache:
+                throughput_cache["value"] = throughput()
+            throughput_info = dict(throughput_cache["value"])
+        else:
+            throughput_info = throughput()
+    else:
+        throughput_info = {"reason": None, "paused_until": None}
     return {
         "id": record["id"],
         "created_at": record["created_at"],
@@ -773,7 +951,7 @@ def render(record: Dict) -> Dict:
         "project_name": record["project_name"],
         "language": record["language"],
         # Stored per episode (the table has no column for it): any retranslated episode.
-        "retranslate": any(e.get("retranslate") for e in record.get("episodes") or []),
+        "retranslate": any(e.get("retranslate") for e in raw_episodes),
         "status": status,
         "stage": stage,
         "progress": _overall_progress(status, episodes),
@@ -781,7 +959,7 @@ def render(record: Dict) -> Dict:
         "error": last_error,
         "logs": aggregated_logs[-50:],
         "summary": dict(Counter(states)),
-        "throughput": throughput() if status == "in_progress" else {"reason": None, "paused_until": None},
+        "throughput": throughput_info,
         "episodes": episodes,
     }
 
@@ -825,7 +1003,21 @@ def cancel_request(request_id: str) -> Optional[Dict]:
 
 
 def list_requests(limit: int = 50) -> List[Dict]:
-    return [render(r) for r in on_demand_store.list_recent(limit)]
+    records = on_demand_store.list_recent(limit)
+    if not records:
+        return []
+    queue = TranslationQueue(paths.DB_FILE)
+    project_names = [
+        r["project_name"]
+        for r in records
+        if any(_needs_live_lookup(e) for e in (r.get("episodes") or []))
+    ]
+    snapshot = _build_render_snapshot(queue, project_names, include_ahead=True, include_logs=True)
+    throughput_cache: Dict[str, Dict] = {}
+    return [
+        render(r, queue=queue, snapshot=snapshot, throughput_cache=throughput_cache)
+        for r in records
+    ]
 
 
 # ---------------------------------------------------------------------------
@@ -895,6 +1087,12 @@ async def lookup(q: MediaQuery) -> Dict:
 
     probe = len([u for u in units if u.has_file]) <= _LOOKUP_PROBE_LIMIT
     queue = TranslationQueue(paths.DB_FILE)
+    snapshot = _build_render_snapshot(
+        queue,
+        [project_name] if any(u.has_file for u in units) else [],
+        include_ahead=False,
+        include_logs=False,
+    )
     sem = asyncio.Semaphore(_PROBE_CONCURRENCY)
     dir_cache = _DirScanCache(engine, lang_code)
 
@@ -907,7 +1105,13 @@ async def lookup(q: MediaQuery) -> Dict:
             return {**row, "state": "not_downloaded", "detail": None, "source": None}
 
         # Something already on its way wins over what the disk shows.
-        live = _live_state(queue, project_name, {"episode_name": unit.episode_name, "initial_state": None}, lang_key)
+        live = _live_state(
+            queue,
+            project_name,
+            {"episode_name": unit.episode_name, "initial_state": None},
+            lang_key,
+            snapshot=snapshot,
+        )
         if live["state"] in ACTIVE_STATES:
             return {**row, "state": "in_progress", "detail": live["state"], "progress": live["progress"], "source": None}
 
