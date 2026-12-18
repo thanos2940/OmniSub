@@ -5,7 +5,7 @@ from datetime import datetime, timedelta, timezone
 import pytest
 
 from services.autopilot.config import AutopilotSettings
-from services.autopilot.store import AutopilotStore, iso_utc, parse_iso
+from services.autopilot.store import ACTIVE_STATES, TERMINAL_STATES, AutopilotStore, iso_utc, parse_iso
 
 T0 = datetime(2026, 10, 14, 12, 0, 0, tzinfo=timezone.utc)
 
@@ -331,6 +331,151 @@ def test_items_source_item_index_is_created_and_used_by_query_plans(tmp_path, cl
         assert not any("SCAN items" in d for d in by_file_plan), by_file_plan
     finally:
         s.close()
+
+
+def _capture_query_plans(store, fn):
+    sqls = []
+    store._conn.set_trace_callback(sqls.append)
+    try:
+        fn()
+    finally:
+        store._conn.set_trace_callback(None)
+    plans = []
+    for sql in sqls:
+        if sql.strip().upper().startswith("PRAGMA"):
+            continue
+        detail = [row["detail"] for row in store._conn.execute(f"EXPLAIN QUERY PLAN {sql}")]
+        plans.append((sql, detail))
+    return plans
+
+
+def test_composite_indexes_created_and_idempotent_on_reopen(tmp_path, clock):
+    db = tmp_path / "composite_idx.db"
+    s = AutopilotStore(db, clock=clock)
+    detect(s, file_id=10, item_id=100)
+    s.close()
+
+    # Reopening an existing database is idempotent and keeps all composite indexes without running ANALYZE.
+    s = AutopilotStore(db, clock=clock)
+    try:
+        indexes = {
+            row["name"]
+            for row in s._conn.execute("SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'items'")
+        }
+        assert {
+            "items_updated_detected",
+            "items_state_updated_detected",
+            "items_state_next_attempt",
+        }.issubset(indexes)
+        stat1 = s._conn.execute("SELECT name FROM sqlite_master WHERE name = 'sqlite_stat1'").fetchone()
+        assert stat1 is None
+    finally:
+        s.close()
+
+
+def test_query_plans_use_composite_indexes_and_guards(tmp_path, clock):
+    db = tmp_path / "plans.db"
+    s = AutopilotStore(db, clock=clock)
+    try:
+        for i in range(50):
+            clock.advance(seconds=10)
+            item, _ = detect(s, file_id=i + 1, item_id=i + 1, detected_at=clock())
+            if i < 48:
+                s.transition(item["id"], TERMINAL_STATES[i % len(TERMINAL_STATES)])
+            elif i == 48:
+                s.transition(item["id"], "extracting")
+
+        # 1. list() unfiltered: walks items_updated_detected without a temporary B-tree sort.
+        plans = _capture_query_plans(s, lambda: s.list(limit=20, offset=0))
+        assert len(plans) == 2
+        rows_plan = plans[1][1]
+        assert any("USING INDEX items_updated_detected" in d for d in rows_plan), rows_plan
+        assert not any("USE TEMP B-TREE" in d for d in rows_plan), rows_plan
+
+        # 2. list() single-state: uses covering index for COUNT(*) and items_state_updated_detected for rows.
+        plans = _capture_query_plans(s, lambda: s.list(state="done", limit=20, offset=0))
+        assert len(plans) == 2
+        count_plan, rows_plan = plans[0][1], plans[1][1]
+        assert any("USING COVERING INDEX" in d for d in count_plan), count_plan
+        assert any("USING INDEX items_state_updated_detected" in d for d in rows_plan), rows_plan
+        assert not any("USE TEMP B-TREE" in d for d in rows_plan), rows_plan
+
+        # 3. list() ACTIVE_STATES: seeks by state index instead of scanning items_updated_detected.
+        plans = _capture_query_plans(s, lambda: s.list(state=",".join(ACTIVE_STATES), limit=20, offset=0))
+        assert len(plans) == 2
+        rows_plan = plans[1][1]
+        assert any("SEARCH items USING INDEX" in d and "state=?" in d for d in rows_plan), rows_plan
+        assert not any("items_updated_detected" in d for d in rows_plan), rows_plan
+
+        # 4. list() TERMINAL_STATES: covering index for COUNT(*), +state walks items_updated_detected without sort.
+        plans = _capture_query_plans(s, lambda: s.list(state=",".join(TERMINAL_STATES), limit=20, offset=0))
+        assert len(plans) == 2
+        count_plan, rows_plan = plans[0][1], plans[1][1]
+        assert any("USING COVERING INDEX" in d for d in count_plan), count_plan
+        assert any("USING INDEX items_updated_detected" in d for d in rows_plan), rows_plan
+        assert not any("USE TEMP B-TREE" in d for d in rows_plan), rows_plan
+
+        # 5. due_items(): multi-index OR using items_state_due and items_state_next_attempt.
+        plans = _capture_query_plans(s, lambda: s.due_items(clock() + timedelta(hours=1)))
+        assert len(plans) == 1
+        due_plan = plans[0][1]
+        assert any("USING INDEX items_state_due" in d for d in due_plan), due_plan
+        assert any("USING INDEX items_state_next_attempt" in d for d in due_plan), due_plan
+        assert not any("SCAN items" in d for d in due_plan), due_plan
+
+        # 6. active_items() without ANALYZE: seeks by state index.
+        plans = _capture_query_plans(s, s.active_items)
+        assert len(plans) == 1
+        active_plan = plans[0][1]
+        assert any("SEARCH items USING INDEX" in d and "state=?" in d for d in active_plan), active_plan
+        assert not any("items_updated_detected" in d for d in active_plan), active_plan
+
+        # 7. prune(): seeks items_state_updated_detected without a table scan.
+        plans = _capture_query_plans(s, lambda: s.prune(older_than_days=90))
+        assert len(plans) == 1
+        prune_plan = plans[0][1]
+        assert any("SEARCH items USING INDEX items_state_updated_detected" in d for d in prune_plan), prune_plan
+        assert not any("SCAN items" in d for d in prune_plan), prune_plan
+
+        # 8. active_items() after ANALYZE: +updated_at guard keeps state-index seek on terminal-heavy tables.
+        s._conn.execute("ANALYZE")
+        plans = _capture_query_plans(s, s.active_items)
+        assert len(plans) == 1
+        active_analyzed_plan = plans[0][1]
+        assert any(
+            "SEARCH items USING INDEX" in d and "state=?" in d for d in active_analyzed_plan
+        ), active_analyzed_plan
+        assert not any("items_updated_detected" in d for d in active_analyzed_plan), active_analyzed_plan
+    finally:
+        s.close()
+
+
+def test_list_terminal_states_and_active_items_preserve_ordering_and_pagination(store, clock):
+    done_old, _ = detect(store, file_id=1, item_id=1, detected_at=clock())
+    store.transition(done_old["id"], "done")
+    clock.advance(minutes=1)
+    active_first, _ = detect(store, file_id=2, item_id=2, detected_at=clock())
+    store.transition(active_first["id"], "translating")
+    clock.advance(minutes=1)
+    failed_mid, _ = detect(store, file_id=3, item_id=3, detected_at=clock())
+    store.transition(failed_mid["id"], "failed")
+    clock.advance(minutes=1)
+    active_second, _ = detect(store, file_id=4, item_id=4, detected_at=clock())
+    store.transition(active_second["id"], "extracting")
+    clock.advance(minutes=1)
+    skipped_new, _ = detect(store, file_id=5, item_id=5, detected_at=clock())
+    store.transition(skipped_new["id"], "skipped")
+
+    items, total = store.list(state=",".join(TERMINAL_STATES), limit=2, offset=0)
+    assert total == 3
+    assert [i["id"] for i in items] == [skipped_new["id"], failed_mid["id"]]
+
+    page2, total2 = store.list(state=",".join(reversed(TERMINAL_STATES)), limit=2, offset=2)
+    assert total2 == 3
+    assert [i["id"] for i in page2] == [done_old["id"]]
+
+    # active_items() preserves ascending updated_at ordering with the +updated_at guard.
+    assert [i["id"] for i in store.active_items()] == [active_first["id"], active_second["id"]]
 
 
 def test_find_by_file_returns_matching_item_or_none(store):
