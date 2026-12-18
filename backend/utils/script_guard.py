@@ -40,8 +40,10 @@ logger = logging.getLogger(__name__)
 # Letters only (no digits/underscore), Unicode-aware.
 _WORD_RE = re.compile(r"[^\W\d_]+", re.UNICODE)
 
-# Contiguous Latin letter runs (Basic Latin, Latin-1 Supplement letters, Latin Extended-A/B/Additional).
-_LATIN_RUN_RE = re.compile(r"[A-Za-z\u00C0-\u00D6\u00D8-\u00F6\u00F8-\u024F\u1E00-\u1EFF]+")
+# Contiguous Latin letter runs (Basic Latin, Latin-1 Supplement letters, Latin Extended-A/B/Additional, Fullwidth ASCII Latin).
+_LATIN_RUN_RE = re.compile(
+    r"[A-Za-z\u00C0-\u00D6\u00D8-\u00F6\u00F8-\u024F\u1E00-\u1EFF\uFF21-\uFF3A\uFF41-\uFF5A]+"
+)
 
 # Subtitle presentation markup that must never be rewritten or counted as visible
 # language text: ASS override blocks ({\an8…}), inline HTML tags (<i>…), and
@@ -114,7 +116,8 @@ def script_of(ch: str) -> str:
     """Unicode script family of a character ("GREEK", "LATIN", "CJK", …).
 
     Empty string for anything script-neutral (punctuation, digits, whitespace,
-    symbols) — those are never a contamination signal.
+    symbols, spacing modifier letters, unit signs) — those are never a
+    contamination signal.
     """
     if not ch.isalpha():
         return ""
@@ -122,11 +125,18 @@ def script_of(ch: str) -> str:
         name = unicodedata.name(ch)
     except ValueError:
         return "UNKNOWN"
-    head = name.split()[0]
+    parts = name.split()
+    if parts and parts[0] in ("FULLWIDTH", "HALFWIDTH"):
+        parts = parts[1:]
+    head = parts[0] if parts else "UNKNOWN"
     if head in ("CJK", "IDEOGRAPHIC"):
         return "CJK"
     if head == "KATAKANA-HIRAGANA":
         return "KATAKANA"
+    if head in ("MASCULINE", "FEMININE"):
+        return "LATIN"
+    if head in ("MICRO", "MODIFIER"):
+        return ""
     return head
 
 
@@ -146,11 +156,15 @@ def _is_foreign(ch: str, allowed: Set[str], allow_extended_latin: bool = False) 
         return True
     if allow_extended_latin:
         return False
-    return script == "LATIN" and ord(ch) >= _PLAIN_LATIN_MAX
+    if script != "LATIN":
+        return False
+    folded = unicodedata.normalize("NFKC", ch)
+    codepoint = ord(folded) if len(folded) == 1 else ord(ch)
+    return codepoint >= _PLAIN_LATIN_MAX
 
 
 def normalize_confusables(text: str, target_lang_code: str) -> Tuple[str, int]:
-    """Rewrite visual-twin characters back into the target script.
+    """Rewrite visual-twin characters back into the target script and clean invisible/NFD artifacts.
 
     Returns ``(text, n_chars_fixed)``. A token is only touched when it is majority
     target-script and every non-target letter in it has a curated twin — otherwise
@@ -160,21 +174,26 @@ def normalize_confusables(text: str, target_lang_code: str) -> Tuple[str, int]:
         return text, 0
 
     profile = get_profile(target_lang_code)
+    fixed = 0
+
     # 1. Normalize Unicode to standard precomposed NFC (merges decomposed combining accents)
     clean_text = unicodedata.normalize("NFC", text)
+    if clean_text != text:
+        fixed += max(abs(len(text) - len(clean_text)), 1)
+
     # Strip invisible zero-width characters; preserve BiDi marks (\u200E, \u200F, \u202A-\u202E) for RTL targets
     if profile and profile.rtl:
-        clean_text = re.sub(r'[\u200B-\u200D\uFEFF]', '', clean_text)
+        clean_text, n_stripped = re.subn(r'[\u200B-\u200D\uFEFF]', '', clean_text)
     else:
-        clean_text = re.sub(r'[\u200B-\u200F\uFEFF\u202A-\u202E]', '', clean_text)
+        clean_text, n_stripped = re.subn(r'[\u200B-\u200F\uFEFF\u202A-\u202E]', '', clean_text)
+    fixed += n_stripped
 
     code_key = (profile.iso639_1 if profile else (target_lang_code or "").lower())
     table = _CONFUSABLES.get(code_key)
     if not table:
-        return clean_text, 0
+        return clean_text, fixed
 
     target_scripts = set(profile.scripts) if profile else set()
-    fixed = 0
 
     def _fix_token(m: re.Match) -> str:
         nonlocal fixed
@@ -243,7 +262,11 @@ def foreign_issues(original: str, translated: str, target_lang_code: str) -> Lis
         # In non-space-delimited scripts (ja, zh, th, …) and agglutinative Korean,
         # native text attaches directly to valid source Latin acronyms/terms without spaces.
         allow_attached_source_latin = (not profile.space_delimited) or profile.iso639_1 == "ko"
-        src_latin_tokens = set(_LATIN_RUN_RE.findall(src)) if allow_attached_source_latin else set()
+        src_latin_tokens = (
+            {unicodedata.normalize("NFKC", run) for run in _LATIN_RUN_RE.findall(src)}
+            if allow_attached_source_latin
+            else set()
+        )
 
         # Latin spliced into a target-script word (ακούsheτε) — only where the word is
         # mostly target-script, so real Latin names and acronyms are not flagged.
@@ -258,7 +281,10 @@ def foreign_issues(original: str, translated: str, target_lang_code: str) -> Lis
                     if (
                         latin_runs
                         and sum(len(run) for run in latin_runs) == len(latin)
-                        and all(run in src_latin_tokens for run in latin_runs)
+                        and all(
+                            unicodedata.normalize("NFKC", run) in src_latin_tokens
+                            for run in latin_runs
+                        )
                     ):
                         continue
                 issues.append(
@@ -288,11 +314,11 @@ def scrub_rows(
         if not current:
             continue
         fixed_text, n = normalize_confusables(current, target_lang_code)
-        if n:
+        if fixed_text != current:
             row.setdefault("translations", {})[target_lang_code] = fixed_text
             if primary_code and target_lang_code == primary_code:
                 row["translated"] = fixed_text
-            total += n
+            total += max(n, 1)
     return total
 
 

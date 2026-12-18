@@ -333,4 +333,119 @@ def test_unallowed_or_spliced_latin_spans_are_still_flagged(lang, original, tran
     assert any("mixes alphabets" in issue for issue in qc_issues)
 
 
+# --------------------------------------------------------------------------
+# Unicode prefix/neutral script classification & fullwidth Latin handling
+# --------------------------------------------------------------------------
+
+def test_script_of_handles_width_ordinal_modifier_and_micro_characters():
+    assert script_of("º") == "LATIN"
+    assert script_of("ª") == "LATIN"
+    assert script_of("ʼ") == ""
+    assert script_of("\u00b5") == ""         # MICRO SIGN (µ)
+    assert script_of("\u03bc") == "GREEK"    # GREEK SMALL LETTER MU (μ)
+    assert script_of("Ａ") == "LATIN"
+    assert script_of("ｚ") == "LATIN"
+    assert script_of("ﾃ") == "KATAKANA"
+    assert script_of("ｰ") == "KATAKANA"
+    assert script_of("ー") == "KATAKANA"
+    assert script_of("々") == "CJK"
+
+
+@pytest.mark.parametrize("lang, original, translated", [
+    ("es", "First floor, second door.", "1º piso, 2ª puerta."),
+    ("uk", "This meat is for the family.", "Це мʼясо для сімʼї."),
+    ("ja", "Rank A", "ランクＡ"),
+    ("ja", "Test mode", "ﾃｽﾄﾓｰﾄﾞ"),
+    ("de", "The dose is 50 micrograms.", "Die Dosis beträgt 50 \u00b5g."),
+])
+def test_valid_unicode_ordinals_modifiers_width_forms_and_micro_pass(lang, original, translated):
+    assert foreign_issues(original, translated, lang) == []
+    assert validate_line(original, translated, lang) == []
+
+
+@pytest.mark.parametrize("lang, original, bad, expected_fragment", [
+    # Real foreign script contamination still fails
+    ("es", "Hello friend", "Hola мир", "writing system"),
+    ("ja", "Hello friend", "こんにちはשלום", "writing system"),
+    # Exotic Latin still fails in non-Latin targets
+    ("el", "An English line", "Καλημέρα łódź", "writing system"),
+    ("ja", "An English line", "こんにちは čovek", "writing system"),
+    ("ru", "An English line", "Привет ậ", "writing system"),
+    # Greek small letter mu (U+03BC) in German is still caught (unlike MICRO SIGN U+00B5)
+    ("de", "The dose is 50 micrograms.", "Die Dosis beträgt 50 \u03bcg.", "writing system"),
+    # Invented fullwidth Latin token not present in source still fails
+    ("ja", "Rank A", "ランクＢ", "mixes alphabets"),
+    ("ja", "Call the police!", "ＸＹＺに連絡して。", "mixes alphabets"),
+])
+def test_negative_unicode_script_and_invented_fullwidth_cases_still_fail(
+    lang, original, bad, expected_fragment
+):
+    issues = foreign_issues(original, bad, lang)
+    assert issues
+    assert expected_fragment in issues[0]
+
+
+# --------------------------------------------------------------------------
+# Cleanup counting and persistence in normalize_confusables & scrub_rows
+# --------------------------------------------------------------------------
+
+def test_normalize_confusables_counts_nfc_and_zero_width_cleanups():
+    # Non-Greek (no homoglyph table): NFD accent + zero-width space
+    nfd_es = "No lo se\u0301\u200b."
+    fixed_es, n_es = normalize_confusables(nfd_es, "es")
+    assert fixed_es == "No lo sé."
+    assert n_es == 2
+    assert normalize_confusables(fixed_es, "es") == ("No lo sé.", 0)
+
+    # Greek without homoglyphs: NFD accent + zero-width space + non-RTL BiDi mark
+    nfd_el = "Καλημε\u0301ρα\u200b\u200f"
+    fixed_el, n_el = normalize_confusables(nfd_el, "el")
+    assert fixed_el == "Καλημέρα"
+    assert n_el == 3
+    assert normalize_confusables(fixed_el, "el") == ("Καλημέρα", 0)
+
+    # RTL preserves BiDi marks with 0 fixes on clean text, but still strips zero-width spaces
+    clean_rtl = "\u200Fمرحبا \u202Aworld\u202C\u200E"
+    assert normalize_confusables(clean_rtl, "ar") == (clean_rtl, 0)
+    dirty_rtl = "\u200Fمرح\u200bبا \u202Aworld\u202C\u200E"
+    fixed_rtl, n_rtl = normalize_confusables(dirty_rtl, "ar")
+    assert fixed_rtl == clean_rtl
+    assert n_rtl == 1
+
+
+def test_scrub_rows_persists_nfc_and_zero_width_cleanups_and_is_idempotent():
+    # Greek primary row with zero-width space and NFD accent (no homoglyphs)
+    greek_rows = [
+        {"original": "Good morning", "translated": "Καλημε\u0301ρα\u200b", "translations": {"el": "Καλημε\u0301ρα\u200b"}},
+    ]
+    assert scrub_rows(greek_rows, "el", "el") == 2
+    assert greek_rows[0]["translated"] == "Καλημέρα"
+    assert greek_rows[0]["translations"]["el"] == "Καλημέρα"
+    assert scrub_rows(greek_rows, "el", "el") == 0
+
+    # Non-Greek primary row (Spanish) with zero-width space and NFD accent
+    spanish_rows = [
+        {"original": "I don't know.", "translated": "No lo se\u0301\u200b.", "translations": {"es": "No lo se\u0301\u200b."}},
+    ]
+    assert scrub_rows(spanish_rows, "es", "es") == 2
+    assert spanish_rows[0]["translated"] == "No lo sé."
+    assert spanish_rows[0]["translations"]["es"] == "No lo sé."
+    assert scrub_rows(spanish_rows, "es", "es") == 0
+
+
+def test_scrub_rows_secondary_cleanup_persists_without_touching_primary_translated():
+    rows = [
+        {
+            "original": "I don't know.",
+            "translated": "Δεν ξέρω.",
+            "translations": {"el": "Δεν ξέρω.", "es": "No lo se\u0301\u200b."},
+        }
+    ]
+    assert scrub_rows(rows, "es", "el") == 2
+    assert rows[0]["translations"]["es"] == "No lo sé."
+    assert rows[0]["translated"] == "Δεν ξέρω."
+    assert scrub_rows(rows, "es", "el") == 0
+
+
+
 
