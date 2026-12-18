@@ -7,9 +7,41 @@ import { useDialogs } from '../context/DialogContext';
 import ReviewLineResolver from './ReviewLineResolver';
 import { Spinner } from './ui';
 
+export const getRowKey = (item, effectiveProject) =>
+    `${item.project_name || effectiveProject || ''}-${item.episode}-${item.index}`;
+
+const getNextActiveKeyAfterRemoval = (displayedItems, effectiveProject, prevActiveKey, removedKey) => {
+    const hasPrev = prevActiveKey != null && displayedItems.some(
+        item => getRowKey(item, effectiveProject) === prevActiveKey
+    );
+    const effectivePrev = hasPrev
+        ? prevActiveKey
+        : (displayedItems.length > 0 ? getRowKey(displayedItems[0], effectiveProject) : null);
+
+    if (effectivePrev !== removedKey) {
+        return effectivePrev;
+    }
+
+    if (displayedItems.length <= 1) {
+        return null;
+    }
+
+    const removedIdx = displayedItems.findIndex(
+        item => getRowKey(item, effectiveProject) === removedKey
+    );
+    if (removedIdx === -1) {
+        return getRowKey(displayedItems[0], effectiveProject);
+    }
+
+    const nextItem = removedIdx + 1 < displayedItems.length
+        ? displayedItems[removedIdx + 1]
+        : displayedItems[removedIdx - 1];
+    return getRowKey(nextItem, effectiveProject);
+};
+
 export const ReviewQueueRow = memo(function ReviewQueueRow({
     item,
-    index,
+    rowKey,
     isActive,
     isResolving,
     resolvedProject,
@@ -22,8 +54,8 @@ export const ReviewQueueRow = memo(function ReviewQueueRow({
 }) {
     return (
         <div
-            id={`queue-item-${index}`}
-            onClick={() => onSelect(index)}
+            id={`queue-item-${rowKey}`}
+            onClick={() => onSelect(rowKey)}
             className={`p-4 transition-colors cursor-pointer ${
                 isActive
                     ? 'bg-indigo-50/20 dark:bg-indigo-950/10 border-l-4 border-indigo-500'
@@ -94,7 +126,7 @@ const ReviewQueuePanel = ({ projectName }) => {
     const [loading, setLoading] = useState(true);
     const [resolvingId, setResolvingId] = useState(null);
     const [resolvingAll, setResolvingAll] = useState(false);
-    const [activeIndex, setActiveIndex] = useState(0);
+    const [activeKey, setActiveKey] = useState(null);
     const [suggestions, setSuggestions] = useState([]);
     const toast = useToast();
     const { confirm } = useDialogs();
@@ -116,8 +148,12 @@ const ReviewQueuePanel = ({ projectName }) => {
             const res = effectiveProject 
                 ? await api.getReviewQueue(effectiveProject, activeEpisodeFilter)
                 : await api.getGlobalReviewQueue(activeEpisodeFilter ? { episode: activeEpisodeFilter } : {});
-            setQueue(res.data?.items || []);
-            setActiveIndex(0);
+            const items = res.data?.items || [];
+            setQueue(items);
+            const initialDisplayed = activeEpisodeFilter
+                ? items.filter(item => item.episode === activeEpisodeFilter)
+                : items;
+            setActiveKey(initialDisplayed.length > 0 ? getRowKey(initialDisplayed[0], effectiveProject) : null);
         } catch (err) {
             console.error("Failed to load review queue", err);
         } finally {
@@ -145,6 +181,14 @@ const ReviewQueuePanel = ({ projectName }) => {
         return queue.filter(item => item.episode === activeEpisodeFilter);
     }, [queue, activeEpisodeFilter]);
 
+    const effectiveActiveKey = useMemo(() => {
+        if (displayedQueue.length === 0) return null;
+        if (activeKey != null && displayedQueue.some(item => getRowKey(item, effectiveProject) === activeKey)) {
+            return activeKey;
+        }
+        return getRowKey(displayedQueue[0], effectiveProject);
+    }, [displayedQueue, activeKey, effectiveProject]);
+
     const queueRef = useRef(queue);
     queueRef.current = queue;
 
@@ -153,21 +197,22 @@ const ReviewQueuePanel = ({ projectName }) => {
 
     const latestRef = useRef({
         displayedQueue,
-        activeIndex,
+        activeKey: effectiveActiveKey,
         effectiveProject,
         handleResolve: null,
         toast,
         confirm,
     });
 
-    const handleSelect = useCallback((idx) => {
-        setActiveIndex(idx);
+    const handleSelect = useCallback((rowKey) => {
+        setActiveKey(rowKey);
     }, []);
 
     const handleResolve = useCallback(async (itemProjectName, episode, index) => {
         const { effectiveProject: curProject, toast: curToast } = latestRef.current;
         const targetProj = itemProjectName || curProject;
-        setResolvingId(`${targetProj}-${episode}-${index}`);
+        const removedKey = getRowKey({ project_name: itemProjectName, episode, index }, curProject);
+        setResolvingId(removedKey);
         try {
             const activeItem = queueRef.current.find(item =>
                 (item.project_name || curProject) === targetProj &&
@@ -179,12 +224,14 @@ const ReviewQueuePanel = ({ projectName }) => {
             curToast.success("Item resolved");
 
             // Remove from queue
+            const currentDisplayed = displayedQueueRef.current;
+            const nextProject = latestRef.current.effectiveProject;
             setQueue(prev => prev.filter(item => !(
                 (item.project_name || curProject) === targetProj &&
                 item.episode === episode &&
                 item.index === index
             )));
-            setActiveIndex(prev => Math.max(0, Math.min(displayedQueueRef.current.length - 2, prev)));
+            setActiveKey(prev => getNextActiveKeyAfterRemoval(currentDisplayed, nextProject, prev, removedKey));
         } catch (err) {
             console.error("Failed to resolve item", err);
             curToast.error("Failed to resolve item.");
@@ -195,21 +242,31 @@ const ReviewQueuePanel = ({ projectName }) => {
 
     const handleItemResolved = useCallback((resolvedProject, episode, index) => {
         const { effectiveProject: curProject } = latestRef.current;
+        const removedKey = getRowKey({ project_name: resolvedProject, episode, index }, curProject);
+        const currentDisplayed = displayedQueueRef.current;
         setQueue(prev => prev.filter(it => !(
             (it.project_name || curProject) === resolvedProject &&
             it.episode === episode &&
             it.index === index
         )));
-        setActiveIndex(prev => Math.max(0, Math.min(displayedQueueRef.current.length - 2, prev)));
+        setActiveKey(prev => getNextActiveKeyAfterRemoval(currentDisplayed, curProject, prev, removedKey));
     }, []);
 
     const handleSkip = useCallback(() => {
-        setActiveIndex(prev => Math.min(Math.max(0, displayedQueueRef.current.length - 1), prev + 1));
+        const items = displayedQueueRef.current;
+        const curEffectiveProject = latestRef.current.effectiveProject;
+        if (items.length === 0) return;
+        setActiveKey(prev => {
+            const currentIdx = items.findIndex(item => getRowKey(item, curEffectiveProject) === prev);
+            const baseIdx = currentIdx === -1 ? 0 : currentIdx;
+            const nextIdx = Math.min(items.length - 1, baseIdx + 1);
+            return getRowKey(items[nextIdx], curEffectiveProject);
+        });
     }, []);
 
     latestRef.current = {
         displayedQueue,
-        activeIndex,
+        activeKey: effectiveActiveKey,
         effectiveProject,
         handleResolve,
         toast,
@@ -221,7 +278,7 @@ const ReviewQueuePanel = ({ projectName }) => {
         const handleKeyDown = (e) => {
             const {
                 displayedQueue: curDisplayedQueue,
-                activeIndex: curActiveIndex,
+                activeKey: curActiveKey,
                 effectiveProject: curEffectiveProject,
                 handleResolve: curHandleResolve,
                 toast: curToast,
@@ -238,19 +295,37 @@ const ReviewQueuePanel = ({ projectName }) => {
 
             if (e.key === 'j') {
                 e.preventDefault();
-                setActiveIndex(prev => Math.min(curDisplayedQueue.length - 1, prev + 1));
+                setActiveKey(prev => {
+                    const currentIdx = curDisplayedQueue.findIndex(
+                        item => getRowKey(item, curEffectiveProject) === prev
+                    );
+                    const baseIdx = currentIdx === -1 ? 0 : currentIdx;
+                    const nextIdx = Math.min(curDisplayedQueue.length - 1, baseIdx + 1);
+                    return getRowKey(curDisplayedQueue[nextIdx], curEffectiveProject);
+                });
             } else if (e.key === 'k') {
                 e.preventDefault();
-                setActiveIndex(prev => Math.max(0, prev - 1));
+                setActiveKey(prev => {
+                    const currentIdx = curDisplayedQueue.findIndex(
+                        item => getRowKey(item, curEffectiveProject) === prev
+                    );
+                    const baseIdx = currentIdx === -1 ? 0 : currentIdx;
+                    const nextIdx = Math.max(0, baseIdx - 1);
+                    return getRowKey(curDisplayedQueue[nextIdx], curEffectiveProject);
+                });
             } else if (e.key === 'Enter' && e.ctrlKey) {
                 e.preventDefault();
-                const activeItem = curDisplayedQueue[curActiveIndex];
+                const activeItem = curDisplayedQueue.find(
+                    item => getRowKey(item, curEffectiveProject) === curActiveKey
+                );
                 if (activeItem) {
                     curHandleResolve(activeItem.project_name, activeItem.episode, activeItem.index);
                 }
             } else if (e.key === 'b') {
                 e.preventDefault();
-                const activeItem = curDisplayedQueue[curActiveIndex];
+                const activeItem = curDisplayedQueue.find(
+                    item => getRowKey(item, curEffectiveProject) === curActiveKey
+                );
                 if (activeItem) {
                     curConfirm({
                         title: `Reject the translation of line ${activeItem.index + 1}?`,
@@ -259,6 +334,7 @@ const ReviewQueuePanel = ({ projectName }) => {
                     }).then((ok) => {
                         if (ok) {
                             const targetProj = activeItem.project_name || curEffectiveProject;
+                            const removedKey = getRowKey(activeItem, curEffectiveProject);
                             api.blacklistAndRetry(targetProj, activeItem.episode, {
                                 line_index: activeItem.index,
                                 bad_target: activeItem.translated,
@@ -266,12 +342,14 @@ const ReviewQueuePanel = ({ projectName }) => {
                                 reason: "Keyboard shortcut blacklist"
                             }).then(() => {
                                 curToast.success("Rejected: the line is translated again.");
+                                const currentDisplayed = displayedQueueRef.current;
+                                const nextProject = latestRef.current.effectiveProject;
                                 setQueue(prev => prev.filter(it => !(
                                     (it.project_name || curEffectiveProject) === targetProj &&
                                     it.episode === activeItem.episode &&
                                     it.index === activeItem.index
                                 )));
-                                setActiveIndex(prev => Math.max(0, Math.min(displayedQueueRef.current.length - 2, prev)));
+                                setActiveKey(prev => getNextActiveKeyAfterRemoval(currentDisplayed, nextProject, prev, removedKey));
                             }).catch(err => {
                                 console.error("Failed to blacklist and retry", err);
                                 curToast.error("Could not reject the translation.");
@@ -287,11 +365,12 @@ const ReviewQueuePanel = ({ projectName }) => {
     }, []);
 
     useEffect(() => {
-        const activeElement = document.getElementById(`queue-item-${activeIndex}`);
+        if (effectiveActiveKey == null) return;
+        const activeElement = document.getElementById(`queue-item-${effectiveActiveKey}`);
         if (activeElement) {
             activeElement.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
         }
-    }, [activeIndex]);
+    }, [effectiveActiveKey]);
 
     const handleResolveAll = async () => {
         if (!effectiveProject) return;
@@ -304,6 +383,7 @@ const ReviewQueuePanel = ({ projectName }) => {
             await api.resolveAllReviewItems(effectiveProject);
             toast.success("All items resolved");
             setQueue([]);
+            setActiveKey(null);
         } catch (err) {
             console.error("Failed to resolve all", err);
             toast.error("Failed to resolve all items.");
@@ -432,16 +512,16 @@ const ReviewQueuePanel = ({ projectName }) => {
                         </div>
                     ) : (
                         <div className="divide-y divide-gray-100 dark:divide-gray-700 max-h-[600px] overflow-y-auto">
-                            {displayedQueue.map((item, i) => {
+                            {displayedQueue.map((item) => {
                                 const resolvedProject = item.project_name || effectiveProject;
-                                const rowKey = `${resolvedProject || ''}-${item.episode}-${item.index}`;
+                                const rowKey = getRowKey(item, effectiveProject);
                                 return (
                                     <ReviewQueueRow
                                         key={rowKey}
                                         item={item}
-                                        index={i}
-                                        isActive={i === activeIndex}
-                                        isResolving={resolvingId === `${resolvedProject}-${item.episode}-${item.index}`}
+                                        rowKey={rowKey}
+                                        isActive={rowKey === effectiveActiveKey}
+                                        isResolving={resolvingId === rowKey}
                                         resolvedProject={resolvedProject}
                                         showProjectBadge={!projectName && Boolean(item.project_name)}
                                         onSelect={handleSelect}
