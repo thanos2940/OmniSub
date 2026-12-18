@@ -234,12 +234,15 @@ class RequestsMixin:
         self.log(f"Lane {lane + 1}: sending the {len(todo)} refused line(s) of {title} to {where}.")
         need_summary = ctx["whole"] and not self._summary(folder)  # the refused part was the one asked for it
         parts = self._chunks(todo, int(self.config["chunk_lines"] or 250))
+        from services.runner.episode import CHUNK_ZERO_PROGRESS
         for k, chunk in enumerate(parts):
             part = "refused lines" + (f", part {k + 1} of {len(parts)}" if len(parts) > 1 else "")
             ok = self._chunk(lane, target, folder, title, ctx, units, by_id, chunk, code, needs, current, part=part,
                              first_part=False, last=k == len(parts) - 1, tokens=tokens, project=project,
                              episode=episode, start={"after_rescue": True, "tried": (model,)}, extras=need_summary,
                              around_done=True)
+            if ok == CHUNK_ZERO_PROGRESS:
+                break
             if not ok:
                 return False
         return True

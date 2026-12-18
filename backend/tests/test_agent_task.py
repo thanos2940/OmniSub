@@ -1362,3 +1362,81 @@ class TestAgentTMPolicy:
         res2 = service.submit_task_result(prep2["task_id"])
         assert res2["success"] is True and res2["status"] == "completed" and res2["tm_pairs_saved"] == 0
 
+
+class TestPartialPersistence:
+    """Partial progress persistence before task release and gaps-mode retry."""
+
+    def test_persist_partial_progress_saves_only_valid_lines_and_switches_retry_to_gaps(self, service):
+        cues = [
+            {"index": 1, "start": "00:00:01,000", "end": "00:00:02,000", "original": "What are you doing here?"},
+            {"index": 2, "start": "00:00:02,500", "end": "00:00:04,000", "original": "I am waiting for you."},
+            {"index": 3, "start": "00:00:04,500", "end": "00:00:06,000", "original": "Let us go home now."},
+            {"index": 4, "start": "00:00:06,500", "end": "00:00:08,000", "original": "Sure."},
+        ]
+        _project("PartialSaveShow", cues)
+        queue_id = _enqueue("PartialSaveShow", mode="full", force=True)
+        prep = service.prepare_task_workspace(queue_item_id=queue_id)
+        assert prep["status"] == "claimed" and prep["mode"] == "full" and prep["units"] == 4
+
+        ws = Path(prep["workspace_dir"])
+        # Line 1: valid Greek; Line 2: English fallback; Line 3: cleared blank; Line 4: misaligned multi-line overflow
+        _fill(ws, {
+            1: "Τι κάνεις εδώ;",
+            2: "I am waiting for you.",
+            3: "",
+            4: "Μια εξαιρετικά μεγάλη και άσχετη μετάφραση που ξεχειλίζει\nσε πολλές γραμμές\nχωρίς λόγο.",
+        })
+        (ws / aw.SUMMARY_FILE).write_text("Episode summary should not be written.", encoding="utf-8")
+        (ws / aw.TERMS_FILE).write_text(json.dumps([{"term": "Hero", "translation": "Ήρωας"}]), encoding="utf-8")
+
+        res = service.persist_partial_progress(prep["task_id"])
+        assert res["success"] is True and res["status"] == "partial_saved"
+        assert res["saved_units"] == 1 and res["saved_cues"] == 1
+
+        saved = storage.load_episode_data("PartialSaveShow", "S01E01")
+        assert saved[0]["translated"] == "Τι κάνεις εδώ;"
+        assert saved[0]["translations"]["el"] == "Τι κάνεις εδώ;"
+        assert not saved[1].get("translated")
+        assert not saved[2].get("translated")
+        assert not saved[3].get("translated")
+
+        # Episode metadata must NOT be marked complete, glossary/summary untouched
+        ep_meta = storage.load_episode_metadata("PartialSaveShow", "S01E01") or {}
+        assert not ep_meta.get("translated")
+        assert ep_meta.get("translation_status") != "completed"
+        proj_meta = storage.load_project_metadata("PartialSaveShow") or {}
+        assert not (proj_meta.get("glossary") or {}).get("terms")
+
+        # Release and re-claim: build_claimed_workspace must use gaps mode even though queue had mode="full" & force=True
+        assert service.release_agent_task(prep["task_id"]) is True
+        retry = service.prepare_task_workspace(queue_item_id=queue_id)
+        assert retry["success"] is True and retry["status"] == "claimed"
+        assert retry["mode"] == "gaps"
+        assert retry["units"] == 3
+
+    def test_persist_partial_progress_skips_when_episode_cues_changed(self, service):
+        _project("PartialStaleShow", [dict(c) for c in SRT_CUES])
+        queue_id = _enqueue("PartialStaleShow")
+        prep = service.prepare_task_workspace(queue_item_id=queue_id)
+        ws = Path(prep["workspace_dir"])
+        _fill(ws, {1: "Τι κάνεις εδώ;"})
+
+        # Simulate episode edited / re-imported while claimed
+        edited = [
+            {"index": 1, "start": "00:00:01,000", "end": "00:00:03,000", "original": "Completely different source line."},
+            {"index": 2, "start": "00:00:03,500", "end": "00:00:05,000", "original": "Another edited line."},
+        ]
+        storage.save_episode("PartialStaleShow", "S01E01", edited)
+
+        res = service.persist_partial_progress(prep["task_id"])
+        assert res["success"] is False and res["status"] == "episode_changed"
+        assert res["saved_units"] == 0 and res["saved_cues"] == 0
+
+        # Storage must remain untouched and workspace releases cleanly
+        after = storage.load_episode_data("PartialStaleShow", "S01E01")
+        assert after[0]["original"] == "Completely different source line."
+        assert not after[0].get("translated")
+        assert service.release_agent_task(prep["task_id"]) is True
+        assert _row(queue_id)["status"] == "pending"
+
+

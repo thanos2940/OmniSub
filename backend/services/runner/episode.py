@@ -27,7 +27,56 @@ from services.runner.common import (
 )
 
 
+CHUNK_ZERO_PROGRESS = "zero_progress"
+
+
 class EpisodeMixin:
+    @staticmethod
+    def _max_left(total_units: int) -> float:
+        return min(total_units * 0.5, max(5, math.ceil(total_units * 0.03)))
+
+    def _put_back_incomplete(
+        self,
+        lane: int,
+        task: Dict,
+        folder: Optional[Path],
+        units: List[aw.Unit],
+        current,
+        needs,
+        *,
+        left: Optional[List[aw.Unit]] = None,
+    ) -> None:
+        """Persist any verified partial translations (when present), then release the task via ``_put_back``."""
+        task_id = task["task_id"]
+        title = f"{task['project_name']} {task['episode_name']}"
+        if left is None:
+            cur = current()
+            left = [u for u in units if needs(u, cur)]
+        done = len(units) - len(left)
+        if done > 0 and folder is not None and hasattr(self.service, "persist_partial_progress"):
+            lock = getattr(self, "submit_lock", None)
+            try:
+                if lock is not None:
+                    with lock:
+                        saved = self.service.persist_partial_progress(task_id)
+                else:
+                    saved = self.service.persist_partial_progress(task_id)
+            except Exception as exc:
+                logger.warning(f"Could not persist partial progress for {task_id}: {exc}")
+                saved = None
+            if isinstance(saved, dict):
+                if saved.get("status") == "partial_saved":
+                    self.log(
+                        f"Lane {lane + 1}: {title} — saved {saved.get('saved_units', 0)} translated line(s) "
+                        f"({saved.get('saved_cues', 0)} cue(s)) before releasing."
+                    )
+                elif saved.get("status") == "episode_changed":
+                    self.log(
+                        f"Lane {lane + 1}: {title} changed while claimed; skipped saving partial progress.",
+                        "warn",
+                    )
+        outcome = self._put_back(task, f"{len(left)} of {len(units)} lines never came back")
+        self.log(f"Lane {lane + 1}: {title} — {len(left)} of {len(units)} lines never came back; {outcome}.", "error")
     def _episode(self, lane: int, task: Dict, model: str) -> None:
         folder = Path(task["workspace_dir"])
         manifest = self.service._read_manifest(folder)
@@ -83,6 +132,7 @@ class EpisodeMixin:
         # Lines the filter refuses are set aside here and sent on their own at the end, when there is
         # somewhere to send them (else a refusal is narrowed down on the spot, as before).
         refused: Optional[set] = set() if self._rescue_target(project, model) else None
+        aborted = False
         for k, chunk in enumerate(chunks):
             if self.stop_event.is_set():
                 return
@@ -90,10 +140,16 @@ class EpisodeMixin:
             ok = self._chunk(lane, model, folder, title, ctx, units, by_id, chunk, code, needs, current,
                              part=part, first_part=k == 0, last=k == len(chunks) - 1, tokens=tokens,
                              project=project, episode=episode, refused=refused)
+            if ok == CHUNK_ZERO_PROGRESS:
+                aborted = True
+                break
             if not ok:
                 return  # stopped, cancelled, or the model is paused: the episode stays claimed and resumes later
             progress(current())
         if self.stop_event.is_set():
+            return
+        if aborted:
+            self._put_back_incomplete(lane, task, folder, units, current, needs)
             return
         if refused:
             if not self._rescue(lane, model, folder, title, ctx, units, by_id, refused, code, needs, current,
@@ -102,6 +158,11 @@ class EpisodeMixin:
             progress(current())
             if self.stop_event.is_set():
                 return
+        cur = current()
+        left = [u for u in units if needs(u, cur)]
+        if len(left) > self._max_left(len(units)):
+            self._put_back_incomplete(lane, task, folder, units, current, needs, left=left)
+            return
         if not self._review(lane, model, folder, title, ctx, units, code, needs, current, tokens=tokens,
                             project=project, episode=episode):
             return  # stopped or cancelled during the review: the episode stays claimed and resumes later
@@ -179,7 +240,7 @@ class EpisodeMixin:
                by_id: Dict[int, aw.Unit], chunk: List[aw.Unit], code: str, needs, current, *, part: str,
                first_part: bool, last: bool, tokens: List[int], project: str, episode: str,
                refused: Optional[set] = None, start: Optional[Dict] = None, extras: bool = True,
-               around_done: bool = False) -> bool:
+               around_done: bool = False):
         """Translate one chunk, then fix rounds for what came back missing or wrong. ``refused``: the
         episode's set-aside lines (left out here); ``start``: flags for the first request (see ``_ask``);
         ``extras``: ask for the summary/guide; ``around_done``: show the translated lines around each."""
@@ -229,6 +290,8 @@ class EpisodeMixin:
                         around={i: v for i, v in around.items() if i in ids})
             doing = "translating" if round_no == 0 else "fixing"
             self._lane_set(lane, state=f"{doing} {len(todo)} line(s){f' ({part})' if part else ''}")
+            prev_cur = cur
+            refused_before = len(aside)
             result = self._ask(lane, model, build, todo, folder, title, project, episode, tokens,
                                refused=refused, start=start)
             if result is None:
@@ -257,6 +320,17 @@ class EpisodeMixin:
             if not answers and result.get("text"):
                 self.log(f"Lane {lane + 1}: the reply had no usable lines: {result['text'][:200]!r}", "warn")
             cur = current()
+            progressed = any(
+                not needs(u, cur) and (cur.get(u.id) or "").strip() != (prev_cur.get(u.id) or "").strip()
+                for u in todo
+            )
+            if round_no == 0 and not progressed and len(aside) == refused_before:
+                self.log(
+                    f"Lane {lane + 1}: {title}{f' ({part})' if part else ''} returned zero usable lines; "
+                    f"aborting remaining rounds and parts.",
+                    "warn",
+                )
+                return CHUNK_ZERO_PROGRESS
             problems = {}
             for u in chunk:
                 if u.id in aside:
@@ -274,6 +348,13 @@ class EpisodeMixin:
             flagged_before = {i: cur.get(i, "") for i in problems}
             if not problems:
                 return True
+            if round_no > 0 and not progressed:
+                self.log(
+                    f"Lane {lane + 1}: fix round {round_no}{f' ({part})' if part else ''} made no progress on "
+                    f"{len(problems)} remaining line(s); stopping fix rounds.",
+                    "warn",
+                )
+                break
         if problems:
             self.log(f"Lane {lane + 1}: {len(problems)} line(s) still need work after {fix_rounds + 1} round(s) — "
                      f"they stay untranslated for now (the audit finds them later).", "warn")
@@ -326,10 +407,9 @@ class EpisodeMixin:
         title = f"{task['project_name']} {task['episode_name']}"
         cur = current()
         left = [u for u in units if needs(u, cur)]
-        max_left = min(len(units) * 0.5, max(5, math.ceil(len(units) * 0.03)))
+        max_left = self._max_left(len(units))
         if len(left) > max_left:
-            outcome = self._put_back(task, f"{len(left)} of {len(units)} lines never came back")
-            self.log(f"Lane {lane + 1}: {title} — {len(left)} of {len(units)} lines never came back; {outcome}.", "error")
+            self._put_back_incomplete(lane, task, folder, units, current, needs, left=left)
             return
         if left:  # clear what is still English, so it stays a gap instead of being saved as a translation
             work = folder / aw.WORK_FILE

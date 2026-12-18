@@ -176,7 +176,10 @@ class WorkspacesMixin:
         q = TranslationQueue()
         proj_meta = storage.load_resolved_project_metadata(project_name) or {}
         target_name, target_code, is_primary = self._target(item, proj_meta)
-        mode = "full" if (opts.get("mode") == "full" or opts.get("force") or opts.get("translation_type") == "original") else "gaps"
+        if opts.get("partial_progress"):
+            mode = "gaps"
+        else:
+            mode = "full" if (opts.get("mode") == "full" or opts.get("force") or opts.get("translation_type") == "original") else "gaps"
 
         cues = storage.load_episode_data(project_name, episode_name) or []
         if not cues:
@@ -325,7 +328,7 @@ class WorkspacesMixin:
             "Agent claim: every translatable line already has a translation — nothing to do.",
             f"Re-exported to {exported}." if exported else "No export performed.",
         ])
-        self._set_item_options(item["id"], agent_task_id=None)
+        self._set_item_options(item["id"], agent_task_id=None, partial_progress=None)
         self._broadcast("queue_updated", {"reason": "agent_nothing_to_translate", "queue_id": item["id"],
                                           "project_name": project_name, "episode_name": episode_name})
         return {"success": True, "status": "nothing_to_translate", "queue_id": item["id"],

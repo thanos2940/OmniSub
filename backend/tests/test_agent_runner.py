@@ -1261,3 +1261,230 @@ class TestSlipFixRounds:
         assert len(prompts) == 2
         assert all(t == f"Ελ: {s}" for s, t in _greek())
 
+
+class TestZeroProgressAndPartialPersistence:
+    """Zero-progress early abort, fix-round early exit, pre-review coverage gating, and partial persistence."""
+
+    def test_zero_progress_432_line_episode_uses_one_call_per_attempt(self, tmp_path, monkeypatch):
+        lines = [f"Dialogue line number {i} in this episode." for i in range(1, 433)]
+        _show(lines=lines)
+        prompts = []
+
+        def empty_reply(engine, exe, model, prompt, *a, **k):
+            prompts.append(prompt)
+            return agent_cli.Reply(text="Sorry, I cannot output translations right now.", seconds=0.01)
+
+        monkeypatch.setattr(agent_cli, "call_model", empty_reply)
+        runner = _run(tmp_path, chunk_lines=250, fix_rounds=2, review="fix")
+
+        # MAX_FAILURES == 2 attempts; each attempt must execute exactly 1 LLM call (chunk 1 round 0 only),
+        # skipping fix rounds, chunk 2, and _review.
+        assert len(prompts) == agent_runner.MAX_FAILURES
+        assert all("## Lines to translate" in p for p in prompts)
+        assert not any("## Lines to fix" in p for p in prompts)
+        assert not any("## The translation to check" in p for p in prompts)
+        assert runner.gave_up == 1
+        assert all(t is None for _, t in _greek())
+
+    def test_fix_round_stops_early_when_zero_lines_progress(self, tmp_path, monkeypatch):
+        lines = [f"Sentence {i} for fix round check." for i in range(1, 13)]
+        _show(lines=lines)
+        prompts = []
+
+        def partial_then_empty(engine, exe, model, prompt, *a, **k):
+            prompts.append(prompt)
+            if len(prompts) == 1:
+                # Translate 10 of 12 lines (leaving 2 missing, within max_left=5 so episode still submits)
+                out = [f"{i}| Ελ: {lines[i - 1]}" for i in range(1, 11)]
+                return agent_cli.Reply(text="\n".join(out), seconds=0.01)
+            if "## Lines to fix" in prompt:
+                # Return zero usable answers for lines 11 and 12
+                return agent_cli.Reply(text="", seconds=0.01)
+            return agent_cli.Reply(text="OK", seconds=0.01)
+
+        monkeypatch.setattr(agent_cli, "call_model", partial_then_empty)
+        runner = _run(tmp_path, fix_rounds=3, review="off")
+
+        # Round 0 + 1 fix round only (fix rounds 2 and 3 must be skipped after zero progress)
+        fix_prompts = [p for p in prompts if "## Lines to fix" in p]
+        assert len(fix_prompts) == 1
+        assert "made no progress" in _log(runner)
+        saved = _greek()
+        assert sum(1 for _, t in saved if t) == 10
+
+    def test_safety_refusal_routes_to_rescue_instead_of_zero_progress_abort(self, tmp_path, monkeypatch, gemini_api):
+        gemini_api["answer"] = True
+        monkeypatch.setattr(AgentRunner, "_has_gemini_api_key", lambda self: True)
+        monkeypatch.setattr(storage, "load_global_config", lambda: {"tm_enabled": False, "second_engine": "on"})
+        _show(lines=LINES[:4])
+        cli_prompts = []
+
+        def refuse_all(engine, exe, model, prompt, *a, **k):
+            cli_prompts.append(prompt)
+            if "## The translation to check" in prompt:
+                return agent_cli.Reply(text="OK", seconds=0.01)
+            return agent_cli.Reply(failure="blocked", message="blocked by safety filter", seconds=0.01)
+
+        monkeypatch.setattr(agent_cli, "call_model", refuse_all)
+        runner = _run(tmp_path, review="off")
+
+        # Refused lines were set aside and rescued via Gemini API rather than aborted as zero progress
+        assert len(gemini_api["calls"]) == 1
+        assert runner.session["episodes"] == 1
+        assert all(t == f"Ελ: {s}" for s, t in _greek())
+
+    def test_675_line_partial_episode_skips_review_persists_373_and_retries_302_in_gaps_mode(self, tmp_path, monkeypatch):
+        lines = [f"Blue Period line {i} dialogue text." for i in range(1, 676)]
+        storage.create_project("Blue Period", {"show_name": "Blue Period", "target_language": "Greek"})
+        storage.save_episode("Blue Period", "S01E05", _cues(lines))
+        # Explicitly enqueue with mode="full" to verify retry switches to gaps mode after partial persistence
+        queue_id = TranslationQueue().enqueue(
+            project_name="Blue Period",
+            episode_name="S01E05",
+            priority=PRIORITY_MANUAL,
+            kind=KIND_TRANSLATION,
+            options={"engine": "agent", "mode": "full"},
+        )
+
+        prompts = []
+        review_prompts = []
+        attempt_calls = {"n": 0}
+
+        def partial_model(engine, exe, model, prompt, *a, **k):
+            prompts.append(prompt)
+            if "## The translation to check" in prompt:
+                review_prompts.append(prompt)
+                return agent_cli.Reply(text="OK", seconds=0.01)
+            attempt_calls["n"] += 1
+            # Extract requested unit IDs from prompt
+            req = []
+            inside = False
+            for ln in prompt.splitlines():
+                if ln.startswith("## "):
+                    inside = ln.startswith("## Lines to translate") or ln.startswith("## Lines to fix")
+                    continue
+                if inside:
+                    m = re.match(r"^(\d+)\| (.*)$", ln)
+                    if m:
+                        req.append((int(m.group(1)), m.group(2)))
+            if "## Lines to fix" in prompt:
+                return agent_cli.Reply(text="", seconds=0.01)
+            # Chunk 1 (1..250): translate all 250; Chunk 2 (251..500): translate first 123 (total 373);
+            # Chunk 3 (501..675): return empty (zero progress on chunk 3).
+            out = []
+            for uid, txt in req:
+                if uid <= 373:
+                    out.append(f"{uid}| Ελ: {txt}")
+            if out:
+                out.append("S| Summary that must not be saved on partial release.")
+                out.append("+ Yatora | Γιατόρα | character | masculine")
+            return agent_cli.Reply(text="\n".join(out), seconds=0.01)
+
+        monkeypatch.setattr(agent_cli, "call_model", partial_model)
+        # Run a single attempt (MAX_FAILURES = 2, stop after first put_back so we inspect released state)
+        service = AgentTaskService(tasks_dir=tmp_path / "agent_tasks")
+        runner = AgentRunner(service=service, exe_override={"antigravity": FAKE}, state_dir=tmp_path / "state")
+        orig_put_back = runner._put_back
+
+        def stop_after_first_put_back(task, why, crash=False):
+            res = orig_put_back(task, why, crash=crash)
+            runner.stop_event.set()
+            return res
+
+        monkeypatch.setattr(runner, "_put_back", stop_after_first_put_back)
+        runner.start({"lanes": 1, "chunk_lines": 250, "fix_rounds": 2, "review": "fix"})
+        _join(runner, timeout=60)
+
+        # Zero review calls executed before returning to queue
+        assert review_prompts == []
+
+        # Exactly 373 valid translated lines persisted; 302 untranslated lines stay empty
+        cues = storage.load_episode_data("Blue Period", "S01E05")
+        translated_count = sum(1 for c in cues if (c.get("translations") or {}).get("el"))
+        assert translated_count == 373
+        for idx in range(373):
+            assert cues[idx]["translations"]["el"] == f"Ελ: {lines[idx]}"
+        for idx in range(373, 675):
+            assert not (cues[idx].get("translations") or {}).get("el")
+
+        # Episode NOT marked completed, no glossary or summary written
+        ep_meta = storage.load_episode_metadata("Blue Period", "S01E05") or {}
+        assert not ep_meta.get("translated")
+        assert ep_meta.get("translation_status") != "completed"
+        proj_meta = storage.load_project_metadata("Blue Period") or {}
+        assert not (proj_meta.get("glossary") or {}).get("terms")
+
+        # Queue item released as pending with partial_progress=True and mode="gaps"
+        row = TranslationQueue().get_item(queue_id)
+        assert row["status"] == "pending"
+        opts = json.loads(row["options"])
+        assert opts.get("partial_progress") is True
+        assert opts.get("mode") == "gaps"
+
+        # Claiming the released queue item again builds a workspace with ONLY the 302 untranslated lines
+        reclaimed = service.prepare_task_workspace(queue_item_id=queue_id)
+        assert reclaimed["success"] is True and reclaimed["status"] == "claimed"
+        assert reclaimed["mode"] == "gaps"
+        assert reclaimed["units"] == 302
+
+    def test_review_gate_skips_review_when_all_chunks_progress_but_exceed_max_left(self, tmp_path, monkeypatch):
+        lines = [f"Dialogue line {i} for review gate." for i in range(1, 676)]
+        storage.create_project("ReviewGateShow", {"show_name": "ReviewGateShow", "target_language": "Greek"})
+        storage.save_episode("ReviewGateShow", "S01E01", _cues(lines))
+        queue_id = TranslationQueue().enqueue(
+            project_name="ReviewGateShow",
+            episode_name="S01E01",
+            priority=PRIORITY_MANUAL,
+            kind=KIND_TRANSLATION,
+            options={"engine": "agent", "mode": "gaps"},
+        )
+
+        review_prompts = []
+        export_calls = []
+
+        def partial_each_chunk(engine, exe, model, prompt, *a, **k):
+            if "## The translation to check" in prompt:
+                review_prompts.append(prompt)
+                return agent_cli.Reply(text="OK", seconds=0.01)
+            if "## Lines to fix" in prompt:
+                return agent_cli.Reply(text="", seconds=0.01)
+            req = []
+            inside = False
+            for ln in prompt.splitlines():
+                if ln.startswith("## "):
+                    inside = ln.startswith("## Lines to translate")
+                    continue
+                if inside:
+                    m = re.match(r"^(\d+)\| (.*)$", ln)
+                    if m:
+                        req.append((int(m.group(1)), m.group(2)))
+            # Translate 200 of chunk 1 (1..200), 100 of chunk 2 (251..350), 73 of chunk 3 (501..573) = 373 total
+            out = []
+            for uid, txt in req:
+                if (1 <= uid <= 200) or (251 <= uid <= 350) or (501 <= uid <= 573):
+                    out.append(f"{uid}| Ελ: {txt}")
+            return agent_cli.Reply(text="\n".join(out), seconds=0.01)
+
+        monkeypatch.setattr(agent_cli, "call_model", partial_each_chunk)
+        service = AgentTaskService(tasks_dir=tmp_path / "agent_tasks")
+        monkeypatch.setattr(service, "_export", lambda *a, **k: export_calls.append(a) or None)
+        runner = AgentRunner(service=service, exe_override={"antigravity": FAKE}, state_dir=tmp_path / "state")
+        orig_put_back = runner._put_back
+
+        def stop_after_first(task, why, crash=False):
+            res = orig_put_back(task, why, crash=crash)
+            runner.stop_event.set()
+            return res
+
+        monkeypatch.setattr(runner, "_put_back", stop_after_first)
+        runner.start({"lanes": 1, "chunk_lines": 250, "fix_rounds": 1, "review": "fix"})
+        _join(runner, timeout=60)
+
+        assert review_prompts == []
+        assert export_calls == []
+        cues = storage.load_episode_data("ReviewGateShow", "S01E01")
+        assert sum(1 for c in cues if (c.get("translations") or {}).get("el")) == 373
+        reclaimed = service.prepare_task_workspace(queue_item_id=queue_id)
+        assert reclaimed["status"] == "claimed" and reclaimed["mode"] == "gaps" and reclaimed["units"] == 302
+
+
