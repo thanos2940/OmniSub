@@ -592,6 +592,169 @@ def test_sample_lines_for_few_shot_is_deterministic_and_bounded():
     assert sampled_a[0] == 0
     assert sampled_a[-1] == 1199
     assert sampled_a == sorted(set(sampled_a))
+def test_get_stats_projects_columns_and_never_calls_full_to_arrow(tm_dir, monkeypatch):
+    tm = TranslationMemory("ProjectedStatsShow", lang_code="el")
+    # Insert >10 rows across multiple episodes with a mix of auto and user-edited rows
+    tm.add_translations(
+        [f"Episode 1 line {i}" for i in range(6)],
+        [f"Επεισόδιο 1 γραμμή {i}" for i in range(6)],
+        episode_name="S01E01",
+        is_user_edited=False,
+    )
+    tm.add_translations(
+        [f"Episode 2 line {i}" for i in range(5)],
+        [f"Επεισόδιο 2 γραμμή {i}" for i in range(5)],
+        episode_name="S01E02",
+        is_user_edited=False,
+    )
+    tm.add_translations(
+        [f"Episode 3 edited {i}" for i in range(4)],
+        [f"Επεισόδιο 3 διορθωμένο {i}" for i in range(4)],
+        episode_name="S01E03",
+        is_user_edited=True,
+    )
+
+    table = tm._get_table()
+    real_search = table.search
+    observed = {"search_calls": 0, "selected": None, "limit": "unset"}
+
+    class _QuerySpy:
+        def __init__(self, inner):
+            self._inner = inner
+
+        def select(self, columns):
+            observed["selected"] = list(columns)
+            self._inner = self._inner.select(columns)
+            return self
+
+        def limit(self, value):
+            observed["limit"] = value
+            self._inner = self._inner.limit(value)
+            return self
+
+        def to_arrow(self):
+            return self._inner.to_arrow()
+
+    def spy_search(*args, **kwargs):
+        observed["search_calls"] += 1
+        return _QuerySpy(real_search(*args, **kwargs))
+
+    monkeypatch.setattr(table, "search", spy_search)
+    monkeypatch.setattr(
+        table,
+        "to_arrow",
+        lambda *a, **kw: (_ for _ in ()).throw(AssertionError("table.to_arrow() must not be called")),
+    )
+
+    stats = tm.get_stats()
+    assert observed["search_calls"] == 1
+    assert observed["selected"] == ["episode", "is_user_edited"]
+    assert observed["limit"] is None
+    assert stats == {
+        "total_records": 15,
+        "unique_episodes": 3,
+        "user_edited_count": 4,
+        "project": "ProjectedStatsShow",
+    }
+
+
+def test_get_stats_handles_empty_table_nulls_and_test_double_fallback(tm_dir, monkeypatch):
+    import pyarrow as pa
+
+    # 1. Real LanceDB table with 0 rows (all rows deleted)
+    tm = TranslationMemory("EmptyTableShow", lang_code="el")
+    tm.add_translations(["Hello."], ["Γεια."], episode_name="S01E01")
+    table = tm._get_table()
+    table.delete("episode = 'S01E01'")
+    assert tm.get_stats() == {
+        "total_records": 0,
+        "unique_episodes": 0,
+        "user_edited_count": 0,
+        "project": "EmptyTableShow",
+    }
+
+    # 2. Table with null episode and null is_user_edited values (matches prior len(set(episodes)) / truthy sum)
+    embedder = tm._get_embedder()
+    vecs = embedder.encode(["Line A", "Line B", "Line C"])
+    null_tm = TranslationMemory("NullValuesShow", lang_code="el")
+    db = null_tm._get_db()
+    arrow_tbl = pa.table(
+        {
+            "source_hash": pa.array(["h1", "h2", "h3"], type=pa.string()),
+            "source": pa.array(["Line A", "Line B", "Line C"], type=pa.string()),
+            "target": pa.array(["Α", "Β", "Γ"], type=pa.string()),
+            "vector": pa.FixedSizeListArray.from_arrays(
+                pa.array(vecs.ravel(), type=pa.float32()), vecs.shape[1]
+            ),
+            "episode": pa.array(["S01E01", None, None], type=pa.string()),
+            "character": pa.array(["", "", ""], type=pa.string()),
+            "is_user_edited": pa.array([True, False, None], type=pa.bool_()),
+            "timestamp": pa.array(["2026-01-01T00:00:00"] * 3, type=pa.string()),
+        }
+    )
+    db.create_table(null_tm.TABLE_NAME, data=arrow_tbl)
+    assert null_tm.get_stats() == {
+        "total_records": 3,
+        "unique_episodes": 2,
+        "user_edited_count": 1,
+        "project": "NullValuesShow",
+    }
+
+    # 3. Minimal test double without search() falls back to to_arrow()
+    class _MinimalTable:
+        def to_arrow(self):
+            return pa.table(
+                {
+                    "episode": pa.array(["E1", "E1", "E2"], type=pa.string()),
+                    "is_user_edited": pa.array([True, False, True], type=pa.bool_()),
+                }
+            )
+
+    monkeypatch.setattr(null_tm, "_get_table", lambda: _MinimalTable())
+    assert null_tm.get_stats() == {
+        "total_records": 3,
+        "unique_episodes": 2,
+        "user_edited_count": 2,
+        "project": "NullValuesShow",
+    }
+
+
+def test_tm_stats_and_edit_stats_endpoints_contract(tm_dir):
+    from main import app
+
+    storage.create_project("StatsEndpointShow", {"show_name": "StatsEndpointShow", "target_language": "Greek"})
+    tm = TranslationMemory("StatsEndpointShow", lang_code="el")
+    tm.add_translations(
+        [f"Auto line {i}" for i in range(9)],
+        [f"Αυτόματη γραμμή {i}" for i in range(9)],
+        episode_name="S01E01",
+        is_user_edited=False,
+    )
+    tm.add_translations(
+        [f"Edited line {i}" for i in range(3)],
+        [f"Διορθωμένη γραμμή {i}" for i in range(3)],
+        episode_name="S01E02",
+        is_user_edited=True,
+    )
+
+    client = TestClient(app)
+
+    tm_resp = client.get("/projects/StatsEndpointShow/tm/stats")
+    assert tm_resp.status_code == 200
+    assert tm_resp.json() == {
+        "total_records": 12,
+        "unique_episodes": 2,
+        "user_edited_count": 3,
+        "project": "StatsEndpointShow",
+    }
+
+    edit_resp = client.get("/projects/StatsEndpointShow/edit-stats")
+    assert edit_resp.status_code == 200
+    edit_payload = edit_resp.json()
+    assert set(edit_payload.keys()) == {"total_records", "user_edited_records", "edit_ratio"}
+    assert edit_payload["total_records"] == 12
+    assert edit_payload["user_edited_records"] == 3
+    assert edit_payload["edit_ratio"] == pytest.approx(0.25)
 
 
 
