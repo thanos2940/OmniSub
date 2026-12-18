@@ -18,14 +18,20 @@ import time
 import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from services.autopilot import language, media_inspect
 from services.autopilot.config import AutopilotSettings
 from services.autopilot.store import AutopilotStore, parse_iso
 from utils import paths, storage
 from utils.language_codes import output_filename_from_original
-from utils.translation_queue import KIND_EXTRACTION, KIND_TRANSLATION, PRIORITY_WEBHOOK, TranslationQueue
+from utils.translation_queue import (
+    KIND_EXTRACTION,
+    KIND_TRANSLATION,
+    PRIORITY_WEBHOOK,
+    TranslationQueue,
+    episode_lookup_key,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -685,13 +691,23 @@ class AutopilotPipeline:
 
     async def track_active(self) -> int:
         """Follow routed items through the queue. Returns how many items changed state."""
+        active = await self._blocking(self.store.active_items)
+        eligible = [item for item in active if item["id"] not in self._inflight]
+        if not eligible:
+            return 0
+
+        episodes = [(item["project_name"], item["episode_name"]) for item in eligible]
+        prefetched = await self._blocking(self._find_queue_rows_batch, episodes)
+
         changed = 0
-        for item in await self._blocking(self.store.active_items):
+        for item in eligible:
             if item["id"] in self._inflight:
                 continue
             self._inflight.add(item["id"])
             try:
-                if await self._track(item):
+                key = episode_lookup_key(item["project_name"], item["episode_name"])
+                queue_rows = prefetched.get(key, (None, None))
+                if await self._track(item, queue_rows=queue_rows):
                     changed += 1
             except Exception as e:
                 logger.error(f"Autopilot tracking of {item['id']} crashed: {e}", exc_info=True)
@@ -707,12 +723,35 @@ class AutopilotPipeline:
             queue.find_item(project, episode, "", KIND_TRANSLATION),
         )
 
-    async def _track(self, item: Dict) -> bool:
+    @staticmethod
+    def _find_queue_rows_batch(
+        episodes: Sequence[Tuple[str, str]],
+    ) -> Dict[Tuple[str, str], Tuple[Optional[Dict], Optional[Dict]]]:
+        if not episodes:
+            return {}
+        rows_by_episode = TranslationQueue().find_items_by_episodes(
+            episodes,
+            lang="",
+            kinds=(KIND_EXTRACTION, KIND_TRANSLATION),
+        )
+        return {
+            key: (by_kind.get(KIND_EXTRACTION), by_kind.get(KIND_TRANSLATION))
+            for key, by_kind in rows_by_episode.items()
+        }
+
+    async def _track(
+        self,
+        item: Dict,
+        queue_rows: Optional[Tuple[Optional[Dict], Optional[Dict]]] = None,
+    ) -> bool:
         project, episode = item["project_name"], item["episode_name"]
         routed = parse_iso(item.get("routed_at")) or self.now()
         age = (self.now() - routed).total_seconds()
 
-        extraction, translation = await self._blocking(self._find_queue_rows, project, episode)
+        if queue_rows is None:
+            extraction, translation = await self._blocking(self._find_queue_rows, project, episode)
+        else:
+            extraction, translation = queue_rows
         if translation and translation["status"] == "completed" and self._finished_before(translation, routed):
             translation = None  # the record of an earlier file
 

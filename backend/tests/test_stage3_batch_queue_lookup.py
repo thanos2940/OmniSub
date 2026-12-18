@@ -28,9 +28,12 @@ from routers.pipeline import _monitor_stage3_queue_progress
 from utils import storage
 from utils.jobs_manager import JobStatus, create_job, jobs
 from utils.translation_queue import (
+    KIND_EXPORT_RETRY,
+    KIND_EXTRACTION,
     KIND_TRANSLATION,
     PRIORITY_MANUAL,
     TranslationQueue,
+    episode_lookup_key,
 )
 
 
@@ -301,3 +304,129 @@ class TestStage3MonitorOffloading:
         assert jobs[parent_id].status == "completed"
         assert get_item_threads
         assert all(tid != loop_thread_id for tid in get_item_threads)
+
+
+class TestFindItemsByEpisodes:
+    def test_empty_inputs_return_empty_dict_without_querying(self, temp_db):
+        queue = TranslationQueue(db_path=temp_db)
+        with patch.object(queue, "_conn", side_effect=AssertionError("Should not open connection for empty input")):
+            assert queue.find_items_by_episodes([]) == {}
+            assert queue.find_items_by_episodes([("Show", "S01E01")], kinds=()) == {}
+
+    def test_duplicates_missing_mixed_case_kinds_and_lang_filtering(self, temp_db):
+        queue = TranslationQueue(db_path=temp_db)
+        ext_id = queue.enqueue("MyShow", "S01E01", priority=PRIORITY_MANUAL, options={"a": 1}, lang="", kind=KIND_EXTRACTION)
+        trn_id = queue.enqueue("MyShow", "S01E01", priority=PRIORITY_MANUAL, options={"b": 2}, lang="", kind=KIND_TRANSLATION)
+        queue.enqueue("MyShow", "S01E01", priority=PRIORITY_MANUAL, options={"c": 3}, lang="", kind=KIND_EXPORT_RETRY)
+        fr_id = queue.enqueue("MyShow", "S01E01", priority=PRIORITY_MANUAL, options={"d": 4}, lang="fr", kind=KIND_TRANSLATION)
+        greek_upper = queue.enqueue("Άλφα", "S01E01", priority=PRIORITY_MANUAL, lang="", kind=KIND_TRANSLATION)
+        greek_lower = queue.enqueue("άλφα", "S01E01", priority=PRIORITY_MANUAL, lang="", kind=KIND_TRANSLATION)
+
+        queue.update_status(ext_id, status="completed", completed_at="2026-10-14T12:00:00+00:00")
+        queue.update_status(trn_id, status="failed", error="boom")
+
+        # Mixed-case duplicates + missing episode + non-ASCII case distinction
+        requested = [
+            ("MYSHOW", "s01e01"),
+            ("myshow", "S01E01"),
+            ("MissingShow", "S99E99"),
+            ("Άλφα", "s01e01"),
+            ("άλφα", "S01E01"),
+        ]
+        result = queue.find_items_by_episodes(requested)
+
+        key_show = episode_lookup_key("MyShow", "S01E01")
+        key_greek_upper = episode_lookup_key("Άλφα", "S01E01")
+        key_greek_lower = episode_lookup_key("άλφα", "S01E01")
+        assert set(result.keys()) == {key_show, key_greek_upper, key_greek_lower}
+
+        # Extraction and translation are separated; export_retry is excluded by default kinds
+        assert set(result[key_show].keys()) == {KIND_EXTRACTION, KIND_TRANSLATION}
+        assert result[key_show][KIND_EXTRACTION]["id"] == ext_id
+        assert result[key_show][KIND_EXTRACTION]["status"] == "completed"
+        assert result[key_show][KIND_EXTRACTION]["completed_at"] == "2026-10-14T12:00:00+00:00"
+        assert result[key_show][KIND_TRANSLATION]["id"] == trn_id
+        assert result[key_show][KIND_TRANSLATION]["status"] == "failed"
+        assert result[key_show][KIND_TRANSLATION]["last_error"] == "boom"
+
+        # Default projection skips heavy JSON columns
+        expected_cols = {"id", "project_name", "episode_name", "status", "completed_at", "last_error", "kind"}
+        assert set(result[key_show][KIND_TRANSLATION].keys()) == expected_cols
+        assert "options" not in result[key_show][KIND_TRANSLATION]
+        assert "logs" not in result[key_show][KIND_TRANSLATION]
+
+        # Non-ASCII characters follow SQLite ASCII-only COLLATE NOCASE parity
+        assert result[key_greek_upper][KIND_TRANSLATION]["id"] == greek_upper
+        assert result[key_greek_lower][KIND_TRANSLATION]["id"] == greek_lower
+
+        # lang filtering isolates non-primary language rows
+        fr_result = queue.find_items_by_episodes([("myshow", "s01e01")], lang="fr")
+        assert set(fr_result.keys()) == {key_show}
+        assert set(fr_result[key_show].keys()) == {KIND_TRANSLATION}
+        assert fr_result[key_show][KIND_TRANSLATION]["id"] == fr_id
+
+    def test_columns_and_validation(self, temp_db):
+        queue = TranslationQueue(db_path=temp_db)
+        queue.enqueue("Show", "S01E01", priority=PRIORITY_MANUAL, options={"k": "v"}, lang="", kind=KIND_TRANSLATION)
+        key = episode_lookup_key("Show", "S01E01")
+
+        # Explicit subset automatically includes project_name, episode_name, kind
+        partial = queue.find_items_by_episodes([("Show", "S01E01")], columns=("status",))
+        assert set(partial[key][KIND_TRANSLATION].keys()) == {"status", "project_name", "episode_name", "kind"}
+
+        # columns=None selects all columns including options and logs
+        full = queue.find_items_by_episodes([("Show", "S01E01")], columns=None)
+        assert "options" in full[key][KIND_TRANSLATION]
+        assert "logs" in full[key][KIND_TRANSLATION]
+
+        # Invalid column raises ValueError
+        with pytest.raises(ValueError, match="Invalid translation_queue column"):
+            queue.find_items_by_episodes([("Show", "S01E01")], columns=("status; DROP TABLE translation_queue",))
+
+        # Non-positive chunk_size raises ValueError
+        with pytest.raises(ValueError, match="chunk_size"):
+            queue.find_items_by_episodes([("Show", "S01E01")], chunk_size=0)
+
+    def test_chunks_above_sqlite_variable_limit(self, temp_db):
+        queue = TranslationQueue(db_path=temp_db)
+        _seed_rows(queue, 600, prefix="ep")
+        episodes = [(f"Proj{i % 5}", f"s01e{i:04d}") for i in range(600)]
+
+        # 600 pairs = 1200 pair bind vars (>999 SQLite limit); even with chunk_size=1000
+        # effective_chunk caps bind params under 900 across 2 queries.
+        executed_queries = []
+        with queue._conn() as real_conn:
+            class CountingConn:
+                def execute(self, sql, params=()):
+                    executed_queries.append((sql, list(params)))
+                    return real_conn.execute(sql, params)
+
+            with patch.object(queue, "_conn") as mock_conn_cm:
+                mock_conn_cm.return_value.__enter__.return_value = CountingConn()
+                mock_conn_cm.return_value.__exit__.return_value = False
+                result = queue.find_items_by_episodes(episodes, chunk_size=1000)
+
+        assert len(result) == 600
+        assert len(executed_queries) == 2
+        assert all(len(params) <= 900 for _, params in executed_queries)
+        assert result[episode_lookup_key("Proj0", "S01E0000")][KIND_TRANSLATION]["id"] == "ep-0"
+        assert result[episode_lookup_key("Proj4", "S01E0599")][KIND_TRANSLATION]["id"] == "ep-599"
+
+        # Custom small chunk_size executes the expected number of queries
+        small_queries = []
+        with queue._conn() as real_conn:
+            class SmallCountingConn:
+                def execute(self, sql, params=()):
+                    small_queries.append((sql, list(params)))
+                    return real_conn.execute(sql, params)
+
+            with patch.object(queue, "_conn") as mock_conn_cm:
+                mock_conn_cm.return_value.__enter__.return_value = SmallCountingConn()
+                mock_conn_cm.return_value.__exit__.return_value = False
+                subset = queue.find_items_by_episodes(episodes[:25], chunk_size=10)
+
+        assert len(subset) == 25
+        assert len(small_queries) == 3
+        # Each query binds 1 (lang) + 2 (kinds) + 2 * chunk_len parameters
+        assert [len(params) for _, params in small_queries] == [23, 23, 13]
+

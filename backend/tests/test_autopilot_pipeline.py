@@ -1256,3 +1256,84 @@ async def test_process_due_propagates_cancellation(env, monkeypatch):
     with pytest.raises(asyncio.CancelledError):
         await env.pipeline.process_due()
 
+
+
+@pytest.mark.asyncio
+async def test_track_active_batches_mixed_case_queue_lookups_into_one_select(env, monkeypatch):
+    # Create 4 active items spanning extracting + translating with mixed-case names
+    items = []
+    for idx in range(1, 5):
+        name = f"Show.S01E{idx:02d}.mkv"
+        if idx % 2 == 1:
+            item = env.make(name=name, project="Show", episode=idx, tracks=[track(2, "ass")])
+        else:
+            item = env.make(name=name, project="Show", episode=idx, sidecars=[(".en.srt", SRT)])
+        await env.run(item)
+        items.append(item)
+
+    # Complete extraction on item 1 and enqueue its translation so it transitions extracting -> translating
+    ext_row = env.queue.find_item("Show", "S01E01", "", KIND_EXTRACTION)
+    env.queue.update_status(ext_row["id"], status="completed", completed_at=env.clock().isoformat())
+    env.queue.enqueue("Show", "S01E01", 0, {}, "", KIND_TRANSLATION)
+
+    # Cancel translation on item 2 so it transitions translating -> skipped
+    trn_row = env.queue.find_item("Show", "S01E02", "", KIND_TRANSLATION)
+    env.queue.cancel(trn_row["id"])
+
+    # Store mixed-case project/episode names in translation_queue to verify COLLATE NOCASE parity
+    with env.queue._conn() as conn:
+        conn.execute("UPDATE translation_queue SET project_name = 'SHOW', episode_name = lower(episode_name)")
+        conn.commit()
+
+    # Count SELECT statements touching translation_queue across worker threads
+    queue_selects = []
+    counting = True
+    orig_get_conn = TranslationQueue._get_connection
+
+    def traced_get_conn(self):
+        conn = orig_get_conn(self)
+        def _trace(sql):
+            if not counting:
+                return
+            upper = sql.strip().upper()
+            if upper.startswith("SELECT") and "TRANSLATION_QUEUE" in upper:
+                queue_selects.append(sql)
+        conn.set_trace_callback(_trace)
+        return conn
+
+    monkeypatch.setattr(TranslationQueue, "_get_connection", traced_get_conn)
+
+    try:
+        changed = await env.pipeline.track_active()
+    finally:
+        counting = False
+
+    # Item 1 moved extracting -> translating (returns False from _track_translation while pending),
+    # Item 2 moved translating -> skipped (returns True).
+    assert changed == 1
+    assert env.store.get(items[0]["id"])["state"] == "translating"
+    assert env.store.get(items[1]["id"])["state"] == "skipped"
+    assert env.store.get(items[2]["id"])["state"] == "extracting"
+    assert env.store.get(items[3]["id"])["state"] == "translating"
+    assert len(queue_selects) == 1, f"Expected 1 batched translation_queue SELECT, got {len(queue_selects)}: {queue_selects}"
+
+
+@pytest.mark.asyncio
+async def test_track_active_empty_returns_zero_without_touching_queue(env, monkeypatch):
+    def forbidden_queue(*args, **kwargs):
+        raise AssertionError("TranslationQueue must not be instantiated when there are no active items")
+
+    monkeypatch.setattr("services.autopilot.pipeline.TranslationQueue", forbidden_queue)
+    assert await env.pipeline.track_active() == 0
+
+
+@pytest.mark.asyncio
+async def test_track_without_prefetched_rows_falls_back_to_find_queue_rows(env):
+    item = env.make(sidecars=[(".en.srt", SRT)])
+    item = await env.run(item)
+    row = env.queue.find_item("Show", "S01E01", "", KIND_TRANSLATION)
+    env.queue.cancel(row["id"])
+
+    assert await env.pipeline._track(item) is True
+    assert env.store.get(item["id"])["state"] == "skipped"
+

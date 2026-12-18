@@ -7,7 +7,7 @@ import random
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import List, Dict, Optional, Sequence, Union, Any
+from typing import List, Dict, Optional, Sequence, Tuple, Union, Any
 
 from utils.paths import DB_FILE
 
@@ -79,6 +79,24 @@ _ALLOWED_ITEM_COLUMNS = frozenset({
     "next_retry_at", "options", "logs", "kind", "review_count", "lang",
 })
 _DEFAULT_BATCH_ITEM_COLUMNS = ("id", "status", "episode_name", "project_name")
+_DEFAULT_EPISODE_LOOKUP_COLUMNS = (
+    "id", "project_name", "episode_name", "status", "completed_at", "last_error", "kind",
+)
+
+# SQLite's built-in NOCASE collation folds only ASCII A-Z to a-z.
+_ASCII_UPPER_TO_LOWER = str.maketrans(
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZ",
+    "abcdefghijklmnopqrstuvwxyz",
+)
+
+
+def _ascii_lower(value: str) -> str:
+    return value.translate(_ASCII_UPPER_TO_LOWER)
+
+
+def episode_lookup_key(project_name: str, episode_name: str) -> Tuple[str, str]:
+    """Normalize (project_name, episode_name) to match SQLite COLLATE NOCASE semantics."""
+    return (_ascii_lower(project_name), _ascii_lower(episode_name))
 
 _queue_state_version_lock = threading.Lock()
 _queue_state_version = 0
@@ -791,6 +809,82 @@ class TranslationQueue:
             )
             row = cursor.fetchone()
             return dict(row) if row else None
+
+    def find_items_by_episodes(
+        self,
+        episodes: Sequence[Tuple[str, str]],
+        lang: str = "",
+        kinds: Sequence[str] = (KIND_EXTRACTION, KIND_TRANSLATION),
+        columns: Optional[Sequence[str]] = _DEFAULT_EPISODE_LOOKUP_COLUMNS,
+        chunk_size: int = 400,
+    ) -> Dict[Tuple[str, str], Dict[str, Dict]]:
+        """Retrieve queue rows for multiple ``(project_name, episode_name)`` pairs in chunked queries.
+
+        Returns a mapping of ``episode_lookup_key(project_name, episode_name)`` -> ``{kind: row_dict}``.
+        Keys are normalized with ASCII case-folding to match SQLite's ``COLLATE NOCASE`` semantics on
+        ``idx_translation_queue_nocase``. By default projects only lightweight tracking columns
+        (omitting ``options`` and ``logs`` JSON); pass ``columns=None`` for ``SELECT *``.
+        """
+        if chunk_size <= 0:
+            raise ValueError("chunk_size must be a positive integer")
+        if not episodes or not kinds:
+            return {}
+
+        unique_kinds = list(dict.fromkeys(kinds))
+        if not unique_kinds:
+            return {}
+
+        unique_episodes: List[Tuple[str, str]] = []
+        seen_keys = set()
+        for project_name, episode_name in episodes:
+            key = episode_lookup_key(project_name, episode_name)
+            if key not in seen_keys:
+                seen_keys.add(key)
+                unique_episodes.append((project_name, episode_name))
+        if not unique_episodes:
+            return {}
+
+        if columns is None:
+            select_sql = "*"
+        else:
+            selected = list(dict.fromkeys(columns))
+            for col in selected:
+                if col not in _ALLOWED_ITEM_COLUMNS:
+                    raise ValueError(f"Invalid translation_queue column: {col!r}")
+            for required in ("project_name", "episode_name", "kind"):
+                if required not in selected:
+                    selected.append(required)
+            select_sql = ", ".join(selected)
+
+        # Stay safely below SQLite's default SQLITE_MAX_VARIABLE_NUMBER (999).
+        # Each query binds 1 (lang) + len(unique_kinds) + 2 * len(chunk) parameters.
+        max_pairs_per_chunk = max(1, (900 - 1 - len(unique_kinds)) // 2)
+        effective_chunk = min(chunk_size, max_pairs_per_chunk)
+        kind_placeholders = ",".join("?" for _ in unique_kinds)
+        lang_val = lang or ""
+
+        result: Dict[Tuple[str, str], Dict[str, Dict]] = {}
+        with self._conn() as conn:
+            for start in range(0, len(unique_episodes), effective_chunk):
+                chunk = unique_episodes[start:start + effective_chunk]
+                pair_clauses = " OR ".join(
+                    "(project_name = ? COLLATE NOCASE AND episode_name = ? COLLATE NOCASE)"
+                    for _ in chunk
+                )
+                params: List[Any] = [lang_val, *unique_kinds]
+                for project_name, episode_name in chunk:
+                    params.append(project_name)
+                    params.append(episode_name)
+                cursor = conn.execute(
+                    f"SELECT {select_sql} FROM translation_queue "
+                    f"WHERE lang = ? AND kind IN ({kind_placeholders}) AND ({pair_clauses})",
+                    params,
+                )
+                for row in cursor.fetchall():
+                    row_dict = dict(row)
+                    key = episode_lookup_key(row_dict["project_name"], row_dict["episode_name"])
+                    result.setdefault(key, {})[row_dict["kind"]] = row_dict
+        return result
 
     def has_active_row(self, project_name: str, episode_name: str) -> bool:
         """True when any row (any kind, any lang) for this episode is waiting to run or
