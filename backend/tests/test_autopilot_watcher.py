@@ -1258,7 +1258,10 @@ async def test_reconcile_zero_backlog_quota_runs_zero_backlog_scandirs(env, monk
     real_scandir = os.scandir
 
     def counting_scandir(path="."):
-        scanned_dirs.append(Path(path))
+        # Only media folders count: on Python 3.12+ Path.iterdir() (used by storage.list_projects)
+        # also goes through os.scandir.
+        if "omnisub_test_data" not in Path(path).parts:
+            scanned_dirs.append(Path(path))
         return real_scandir(path)
 
     monkeypatch.setattr(os, "scandir", counting_scandir)
@@ -1308,7 +1311,10 @@ async def test_reconcile_small_backlog_quota_scans_only_top_ranked_folders_and_s
     real_scandir = os.scandir
 
     def counting_scandir(path="."):
-        scanned_dirs.append(Path(path))
+        # Only media folders count: on Python 3.12+ Path.iterdir() (used by storage.list_projects)
+        # also goes through os.scandir.
+        if "omnisub_test_data" not in Path(path).parts:
+            scanned_dirs.append(Path(path))
         return real_scandir(path)
 
     monkeypatch.setattr(os, "scandir", counting_scandir)
@@ -1344,7 +1350,10 @@ async def test_reconcile_backlog_multiple_episodes_same_folder_scans_once(env, m
     real_scandir = os.scandir
 
     def counting_scandir(path="."):
-        scanned_dirs.append(Path(path))
+        # Only media folders count: on Python 3.12+ Path.iterdir() (used by storage.list_projects)
+        # also goes through os.scandir.
+        if "omnisub_test_data" not in Path(path).parts:
+            scanned_dirs.append(Path(path))
         return real_scandir(path)
 
     monkeypatch.setattr(os, "scandir", counting_scandir)
