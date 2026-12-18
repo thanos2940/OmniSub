@@ -43,32 +43,39 @@ class ConcurrencyManager:
         self.c_max = 6
 
     def set_defaults(self, enabled: bool, base: int, c_max: int) -> None:
-        self.enabled = bool(enabled)
-        self.base = max(1, int(base))
-        self.c_max = max(1, int(c_max))
+        with self._lock:
+            self.enabled = bool(enabled)
+            self.base = max(1, int(base))
+            self.c_max = max(1, int(c_max))
+
+    def _get_locked(self, model: str) -> ConcurrencyController:
+        c = self._controllers.get(model)
+        if c is None:
+            c = ConcurrencyController(model, self.base, self.c_max)
+            self._controllers[model] = c
+        else:
+            c.c_max = self.c_max
+        return c
 
     def _get(self, model: str) -> ConcurrencyController:
         with self._lock:
-            c = self._controllers.get(model)
-            if c is None:
-                c = ConcurrencyController(model, self.base, self.c_max)
-                self._controllers[model] = c
-            else:
-                c.c_max = self.c_max
-            return c
+            return self._get_locked(model)
 
     def current(self, model: str) -> int:
-        if not self.enabled:
-            return self.base
-        return self._get(model).current()
+        with self._lock:
+            if not self.enabled:
+                return self.base
+            return self._get_locked(model).current()
 
     def on_success(self, model: str) -> None:
-        if self.enabled:
-            self._get(model).on_success()
+        with self._lock:
+            if self.enabled:
+                self._get_locked(model).on_success()
 
     def on_rate_limited(self, model: str) -> None:
-        if self.enabled:
-            self._get(model).on_rate_limited()
+        with self._lock:
+            if self.enabled:
+                self._get_locked(model).on_rate_limited()
 
     def stats(self) -> Dict[str, int]:
         with self._lock:

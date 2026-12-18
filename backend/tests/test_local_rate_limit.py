@@ -595,4 +595,203 @@ async def test_token_sleep_single_charge_and_cancellation_accounting(monkeypatch
     assert success_calls == []
 
 
+@pytest.mark.asyncio
+async def test_acquire_and_acquire_sync_do_not_ramp_concurrency():
+    """Local token acquisition without report_success must leave adaptive concurrency at base."""
+    model = "test-no-premature-ramp"
+    prev_state = (concurrency_manager.enabled, concurrency_manager.base, concurrency_manager.c_max)
+    prev_ctrl = concurrency_manager._controllers.pop(model, None)
+    try:
+        concurrency_manager.set_defaults(enabled=True, base=2, c_max=6)
+        limiter = RateLimiter(requests_per_minute=10000, daily_limit=1500, model_name=model)
+
+        for _ in range(15):
+            await limiter.acquire()
+        for _ in range(15):
+            limiter.acquire_sync()
+
+        assert concurrency_manager.current(model) == 2
+        assert concurrency_manager._get(model)._success_streak == 0
+    finally:
+        concurrency_manager.set_defaults(*prev_state)
+        concurrency_manager._controllers.pop(model, None)
+        if prev_ctrl is not None:
+            concurrency_manager._controllers[model] = prev_ctrl
+
+
+def test_report_success_ramps_rate_limiter_and_proxy_while_noop_is_inert():
+    """RateLimiter and ProxyRateLimiter ramp after 5 report_success calls; NoOpRateLimiter is inert."""
+    from utils.rate_limiter import NoOpRateLimiter
+
+    model = "test-report-success-ramp"
+    prev_state = (concurrency_manager.enabled, concurrency_manager.base, concurrency_manager.c_max)
+    prev_ctrl = concurrency_manager._controllers.pop(model, None)
+    prev_local = concurrency_manager._controllers.pop("local", None)
+    try:
+        concurrency_manager.set_defaults(enabled=True, base=2, c_max=4)
+        limiter = RateLimiter(requests_per_minute=1000, daily_limit=1500, model_name=model)
+
+        # 4 successes are not enough to ramp yet
+        for _ in range(4):
+            limiter.report_success()
+        assert concurrency_manager.current(model) == 2
+        assert concurrency_manager._get(model)._success_streak == 4
+
+        # 5th success ramps 2 -> 3 and resets streak
+        limiter.report_success()
+        assert concurrency_manager.current(model) == 3
+        assert concurrency_manager._get(model)._success_streak == 0
+
+        # ProxyRateLimiter delegates report_success to active model limiter (ramps 3 -> 4, capped at c_max=4)
+        pml = PerModelRateLimiter()
+        pml._limiters[model] = limiter
+        proxy = ProxyRateLimiter(pml)
+        token = active_model_var.set(model)
+        try:
+            for _ in range(10):
+                proxy.report_success()
+        finally:
+            active_model_var.reset(token)
+
+        assert concurrency_manager.current(model) == 4
+        assert concurrency_manager._get(model)._success_streak == 5
+
+        # 429 via report_rate_limit halves _c (4 -> 2) and resets _success_streak
+        limiter.report_rate_limit(retry_after=1.0)
+        assert concurrency_manager.current(model) == 2
+        assert concurrency_manager._get(model)._success_streak == 0
+
+        # Repeated 429s clamp _c at 1
+        limiter.report_rate_limit(retry_after=1.0)
+        limiter.report_rate_limit(retry_after=1.0)
+        assert concurrency_manager.current(model) == 1
+        assert concurrency_manager._get(model)._success_streak == 0
+
+        # NoOpRateLimiter.report_success is completely inert
+        noop = NoOpRateLimiter()
+        for _ in range(10):
+            noop.report_success()
+        assert "local" not in concurrency_manager._controllers
+    finally:
+        concurrency_manager.set_defaults(*prev_state)
+        concurrency_manager._controllers.pop(model, None)
+        concurrency_manager._controllers.pop("local", None)
+        if prev_ctrl is not None:
+            concurrency_manager._controllers[model] = prev_ctrl
+        if prev_local is not None:
+            concurrency_manager._controllers["local"] = prev_local
+
+
+def test_report_success_does_not_hold_rate_limiter_lock(monkeypatch):
+    """RateLimiter.report_success must invoke concurrency_manager.on_success without holding RateLimiter._lock."""
+    import threading
+
+    limiter = RateLimiter(requests_per_minute=1000, daily_limit=1500, model_name="test-no-lock-nesting")
+    lock_free_from_other_thread = []
+
+    def check_lock(_model):
+        acquired = []
+
+        def probe():
+            got = limiter._lock.acquire(blocking=False)
+            acquired.append(got)
+            if got:
+                limiter._lock.release()
+
+        t = threading.Thread(target=probe)
+        t.start()
+        t.join()
+        lock_free_from_other_thread.append(acquired[0])
+
+    monkeypatch.setattr(concurrency_manager, "on_success", check_lock)
+    limiter.report_success()
+    assert lock_free_from_other_thread == [True]
+
+
+def test_concurrency_manager_thread_safe_mutations():
+    """Concurrent threads calling set_defaults, on_success, on_rate_limited, current, and stats stay consistent."""
+    import threading
+    from utils.concurrency_controller import ConcurrencyManager
+
+    mgr = ConcurrencyManager()
+    mgr.set_defaults(enabled=True, base=1, c_max=100)
+    model = "thread-safe-model"
+
+    num_threads = 10
+    calls_per_thread = 50  # 500 total on_success calls -> exactly +100, capped at c_max=100
+
+    barrier = threading.Barrier(num_threads)
+    errors = []
+
+    def worker():
+        try:
+            barrier.wait()
+            for _ in range(calls_per_thread):
+                mgr.on_success(model)
+                val = mgr.current(model)
+                assert 1 <= val <= 100
+        except Exception as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=worker) for _ in range(num_threads)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    assert errors == []
+    # Base=1 + floor(500 / 5) = 101, capped at c_max=100.
+    # Reaching c_max=100 after 495 calls leaves 5 calls where _c == c_max (streak increments without lost updates).
+    assert mgr.current(model) == 100
+    assert mgr.stats() == {model: 100}
+
+    # Mixed concurrent on_success, on_rate_limited, set_defaults, and reads must not raise or corrupt bounds
+    stop_event = threading.Event()
+    mixed_errors = []
+
+    def mutator_success():
+        try:
+            while not stop_event.is_set():
+                mgr.on_success(model)
+        except Exception as exc:
+            mixed_errors.append(exc)
+
+    def mutator_limit():
+        try:
+            while not stop_event.is_set():
+                mgr.on_rate_limited(model)
+        except Exception as exc:
+            mixed_errors.append(exc)
+
+    def mutator_defaults():
+        try:
+            toggle = False
+            while not stop_event.is_set():
+                toggle = not toggle
+                mgr.set_defaults(enabled=True, base=2, c_max=8 if toggle else 6)
+                val = mgr.current(model)
+                assert 1 <= val <= 8
+                mgr.stats()
+        except Exception as exc:
+            mixed_errors.append(exc)
+
+    mixed_threads = [
+        threading.Thread(target=mutator_success),
+        threading.Thread(target=mutator_success),
+        threading.Thread(target=mutator_limit),
+        threading.Thread(target=mutator_defaults),
+    ]
+    for t in mixed_threads:
+        t.start()
+    time.sleep(0.1)
+    stop_event.set()
+    for t in mixed_threads:
+        t.join()
+
+    assert mixed_errors == []
+    final_val = mgr.current(model)
+    assert 1 <= final_val <= mgr.c_max
+
+
+
 
