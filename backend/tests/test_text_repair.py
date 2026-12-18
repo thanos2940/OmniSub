@@ -175,7 +175,16 @@ class TestLeaks:
         assert tr.salvage_leak("[S01E04] Επεισόδιο", "[S01E04] Episode", "el") is None
         # without the source the phrase cannot be judged; the episode tag still can
         assert tr.salvage_leak(line, None, "el") is None
+        assert tr.salvage_leak(line) is None
+        assert tr.salvage_leak(line, "", "el") is None
+        assert tr.salvage_leak(line, "   ", "el") is None
+        assert tr.salvage_leak("Previously on Spy x Family") is None
+        assert tr.salvage_leak("Previously on Spy x Family", "", "el") is None
+        assert tr.salvage_leak("Previously on Spy x Family", "   ", "el") is None
+        assert tr.salvage_leak(line, "Where is Anya?", "el") == ("summary_echo", "")
         assert tr.salvage_leak("[S01E04] Οι Φόρτζερ", None, "el") == ("summary_echo", "")
+        assert tr.salvage_leak("[S01E04] Οι Φόρτζερ") == ("summary_echo", "")
+        assert tr.salvage_leak("[S01E04] Οι Φόρτζερ", "", "el") == ("summary_echo", "")
 
     def test_echo_of_an_echo(self):
         assert tr.salvage_leak("3| [prev] Γειά σου", "Hello", "el") == ("numbered", "")
@@ -477,6 +486,9 @@ class TestSanitizerStripsLeaks:
         assert sanitize_translation_text(line, source_text="Previously on Spy x Family",
                                          target_lang_code="el") == line
         assert sanitize_translation_text(line, target_lang_code="el") == line
+        assert sanitize_translation_text(line, source_text="", target_lang_code="el") == line
+        assert sanitize_translation_text(line, source_text="   ", target_lang_code="el") == line
+        assert sanitize_translation_text(line, source_text="Where is Anya?", target_lang_code="el") == ""
 
     def test_existing_dual_format_handling_still_applies_after_a_salvage(self):
         assert sanitize_translation_text("3| How are you -> Πως είσαι", source_text="How are you",

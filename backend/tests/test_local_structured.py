@@ -81,3 +81,75 @@ def test_parse_structured_duplicate_plus_omitted_preserves_duplicate_index(caplo
     assert len(res) == 5
     assert [r["index"] for r in res] == [1, 2, 2, 4, 5]
     assert any("Duplicate line indices detected" in rec.message and "2" in rec.message for rec in caplog.records)
+
+
+def test_parse_structured_preserves_recap_without_source_echo():
+    """Recap subtitles must not be wiped when source echo is omitted or blank."""
+    payload = json.dumps({
+        "lines": [
+            {"i": 1, "t": "Προηγουμένως στη σειρά Spy x Family"},
+            {"i": 2, "t": "Previously on Spy x Family", "s": ""},
+            {"i": 3, "t": "Προηγουμένως στη σειρά...", "s": "   "},
+        ]
+    })
+    res = parse_structured(payload)
+
+    assert len(res) == 3
+    assert res[0]["text"] == "Προηγουμένως στη σειρά Spy x Family"
+    assert res[0]["src_head"] == ""
+    assert res[0]["source_text"] == ""
+    assert res[1]["text"] == "Previously on Spy x Family"
+    assert res[1]["src_head"] == ""
+    assert res[1]["source_text"] == ""
+    assert res[2]["text"] == "Προηγουμένως στη σειρά..."
+    assert res[2]["src_head"] == "   "
+    assert res[2]["source_text"] == "   "
+
+
+def test_parse_structured_wipes_summary_tag_and_non_recap_summary_echo():
+    """Summary tags still wipe without source echo, and recap phrases wipe with non-recap source."""
+    payload = json.dumps({
+        "lines": [
+            {"i": 1, "t": "[S01E04] Οι Φόρτζερ φτάνουν στην Ακαδημία"},
+            {"i": 2, "s": "Where is Anya?", "t": "Προηγουμένως στη σειρά, η Άνια πέρασε."},
+        ]
+    })
+    res = parse_structured(payload)
+
+    assert len(res) == 2
+    assert res[0]["text"] == ""
+    assert res[1]["text"] == ""
+
+
+def test_parse_structured_skips_non_scalar_and_boolean_indices():
+    """Malformed list, dict, boolean, or non-numeric indices are skipped without dropping valid items."""
+    payload = json.dumps({
+        "lines": [
+            {"i": 1, "t": "Πρώτη γραμμή"},
+            {"i": [2], "t": "Bad list index"},
+            {"i": {"n": 3}, "t": "Bad dict index"},
+            {"i": True, "t": "Bad bool true"},
+            {"i": False, "t": "Bad bool false"},
+            {"i": "bad", "t": "Bad string index"},
+            {"i": "3", "t": "Τρίτη γραμμή"},
+        ]
+    })
+    res = parse_structured(payload)
+
+    assert [(r["index"], r["text"]) for r in res] == [
+        (1, "Πρώτη γραμμή"),
+        (3, "Τρίτη γραμμή"),
+    ]
+
+
+def test_parse_structured_all_invalid_indices_falls_back():
+    """When every JSON item has an invalid index, parse_structured keeps its empty fallback."""
+    payload = json.dumps({
+        "lines": [
+            {"i": [1], "t": "List index"},
+            {"i": True, "t": "Bool index"},
+            {"i": {"k": 2}, "t": "Dict index"},
+        ]
+    })
+    assert parse_structured(payload) == []
+
