@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef, useMemo } from 'react';
+import { useState, useEffect, useRef, useMemo, useCallback, memo } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { motion, AnimatePresence } from 'framer-motion';
 import {
@@ -10,6 +10,72 @@ import { useToast } from '../context/ToastContext';
 import { setTheme } from '../utils/theme';
 import { isMotionReduced, setMotion, subscribeMotion } from '../utils/motion';
 import { getCachedLibraryProjects, fetchLibraryProjects } from '../utils/libraryCache';
+
+const EMPTY_QUERY_PROJECT_LIMIT = 8;
+const MAX_SEARCH_RESULTS = 50;
+
+function withSearchFields(item) {
+    return {
+        ...item,
+        titleLower: (item.title ?? '').toLowerCase(),
+        subtitleLower: item.subtitle ? item.subtitle.toLowerCase() : '',
+        categoryLower: (item.category ?? '').toLowerCase(),
+    };
+}
+
+const CommandPaletteRow = memo(function CommandPaletteRow({
+    item,
+    index,
+    isSelected,
+    onSelect,
+    onHover,
+}) {
+    const Icon = item.icon;
+    return (
+        <div
+            onClick={() => onSelect(item)}
+            onMouseEnter={() => onHover(index)}
+            className={`flex items-center justify-between px-3 py-2.5 rounded-xl cursor-pointer transition-all ${
+                isSelected
+                    ? 'bg-indigo-600 text-white shadow-sm'
+                    : 'hover:bg-gray-100 dark:hover:bg-gray-800 text-gray-700 dark:text-gray-200'
+            }`}
+        >
+            <div className="flex items-center gap-3 min-w-0">
+                <div className={`p-1.5 rounded-lg ${
+                    isSelected
+                        ? 'bg-white/20 text-white'
+                        : 'bg-gray-100 dark:bg-gray-750 text-icon-muted dark:text-gray-200'
+                }`}>
+                    <Icon size={16} aria-hidden="true" />
+                </div>
+                <div className="min-w-0">
+                    <div className="font-semibold text-sm truncate">
+                        {item.title}
+                    </div>
+                    {item.subtitle && (
+                        <div className={`text-xs truncate ${isSelected ? 'text-indigo-100' : 'text-muted'}`}>
+                            {item.subtitle}
+                        </div>
+                    )}
+                </div>
+            </div>
+
+            <div className="flex items-center gap-2 flex-shrink-0">
+                <span className={`text-[10px] font-bold uppercase tracking-wider px-2 py-0.5 rounded-md ${
+                    isSelected
+                        ? 'bg-badge-selected text-white'
+                        : 'bg-gray-100 dark:bg-gray-750 text-gray-700 dark:text-gray-200'
+                }`}>
+                    {item.category}
+                </span>
+                {isSelected && (
+                    <CornerDownLeft size={14} className="text-white" aria-hidden="true" />
+                )}
+            </div>
+        </div>
+    );
+});
 
 export default function CommandPalette() {
     const [isOpen, setIsOpen] = useState(false);
@@ -92,7 +158,7 @@ export default function CommandPalette() {
         { id: 'page-settings', title: 'Settings', category: 'Navigation', icon: Settings, action: () => navigate('/settings') },
         { id: 'page-system', title: 'System: status and health', category: 'Navigation', icon: Server, action: () => navigate('/system') },
         { id: 'page-logs', title: 'System: logs', category: 'Navigation', icon: ScrollText, action: () => navigate('/system?tab=logs') },
-    ], [navigate]);
+    ].map(withSearchFields), [navigate]);
 
     const quickActions = useMemo(() => [
         {
@@ -149,19 +215,19 @@ export default function CommandPalette() {
                 toast.info(`Following system motion setting (${reduced ? 'reduced' : 'full'} now)`);
             }
         }
-    ], [toast, motionReduced]);
+    ].map(withSearchFields), [toast, motionReduced]);
 
     const projectItems = useMemo(() => {
         return projects.map((p) => {
             const isMovie = p.type === 'movie' || p.arr_media_type === 'movie';
-            return {
+            return withSearchFields({
                 id: `project-${p.name}`,
                 title: p.show_name || p.name,
                 subtitle: `${p.target_language ? `→ ${p.target_language}` : ''} (${p.episode_count ?? 0} eps)`,
                 category: isMovie ? 'Movies' : 'Series',
                 icon: isMovie ? Film : Tv,
                 action: () => navigate(`/project/${encodeURIComponent(p.name)}`)
-            };
+            });
         });
     }, [projects, navigate]);
 
@@ -169,41 +235,60 @@ export default function CommandPalette() {
     const filteredItems = useMemo(() => {
         const q = query.trim().toLowerCase();
         if (!q) {
-            return [...defaultPages, ...quickActions, ...projectItems.slice(0, 8)];
+            return [...defaultPages, ...quickActions, ...projectItems.slice(0, EMPTY_QUERY_PROJECT_LIMIT)];
         }
-        const all = [...defaultPages, ...quickActions, ...projectItems];
-        return all.filter((item) => {
-            const matchTitle = item.title.toLowerCase().includes(q);
-            const matchSub = item.subtitle ? item.subtitle.toLowerCase().includes(q) : false;
-            const matchCat = item.category.toLowerCase().includes(q);
-            return matchTitle || matchSub || matchCat;
-        });
+        const matches = [];
+        const groups = [defaultPages, quickActions, projectItems];
+        for (const group of groups) {
+            for (let i = 0; i < group.length; i += 1) {
+                const item = group[i];
+                if (
+                    item.titleLower.includes(q) ||
+                    item.subtitleLower.includes(q) ||
+                    item.categoryLower.includes(q)
+                ) {
+                    matches.push(item);
+                    if (matches.length >= MAX_SEARCH_RESULTS) {
+                        return matches;
+                    }
+                }
+            }
+        }
+        return matches;
     }, [query, defaultPages, quickActions, projectItems]);
 
-    // Reset selected index when query changes
-    useEffect(() => {
-        setSelectedIndex(0);
-    }, [query]);
+    const activeSelectedIndex = filteredItems.length === 0
+        ? 0
+        : Math.min(selectedIndex, filteredItems.length - 1);
 
     // Handle Item Selection
-    const handleSelect = (item) => {
+    const handleSelect = useCallback((item) => {
         if (!item) return;
         setIsOpen(false);
         item.action();
-    };
+    }, []);
 
     // Keyboard navigation within list
     const handleInputKeyDown = (e) => {
         if (e.key === 'ArrowDown') {
             e.preventDefault();
-            setSelectedIndex((prev) => (prev + 1) % Math.max(filteredItems.length, 1));
+            if (filteredItems.length === 0) return;
+            setSelectedIndex((prev) => {
+                const current = Math.min(prev, filteredItems.length - 1);
+                return (current + 1) % filteredItems.length;
+            });
         } else if (e.key === 'ArrowUp') {
             e.preventDefault();
-            setSelectedIndex((prev) => (prev - 1 + filteredItems.length) % Math.max(filteredItems.length, 1));
+            if (filteredItems.length === 0) return;
+            setSelectedIndex((prev) => {
+                const current = Math.min(prev, filteredItems.length - 1);
+                return (current - 1 + filteredItems.length) % filteredItems.length;
+            });
         } else if (e.key === 'Enter') {
             e.preventDefault();
-            if (filteredItems[selectedIndex]) {
-                handleSelect(filteredItems[selectedIndex]);
+            const selectedItem = filteredItems[activeSelectedIndex];
+            if (selectedItem) {
+                handleSelect(selectedItem);
             }
         }
     };
@@ -236,7 +321,10 @@ export default function CommandPalette() {
                                 ref={inputRef}
                                 type="text"
                                 value={query}
-                                onChange={(e) => setQuery(e.target.value)}
+                                onChange={(e) => {
+                                    setQuery(e.target.value);
+                                    setSelectedIndex(0);
+                                }}
                                 onKeyDown={handleInputKeyDown}
                                 placeholder="Search titles, pages and actions..."
                                 aria-label="Search titles, pages and actions"
@@ -264,55 +352,16 @@ export default function CommandPalette() {
                                     No results found for &ldquo;{query}&rdquo;
                                 </div>
                             ) : (
-                                filteredItems.map((item, idx) => {
-                                    const isSelected = idx === selectedIndex;
-                                    const Icon = item.icon;
-                                    return (
-                                        <div
-                                            key={item.id}
-                                            onClick={() => handleSelect(item)}
-                                            onMouseEnter={() => setSelectedIndex(idx)}
-                                            className={`flex items-center justify-between px-3 py-2.5 rounded-xl cursor-pointer transition-all ${
-                                                isSelected
-                                                    ? 'bg-indigo-600 text-white shadow-sm'
-                                                    : 'hover:bg-gray-100 dark:hover:bg-gray-800 text-gray-700 dark:text-gray-200'
-                                            }`}
-                                        >
-                                            <div className="flex items-center gap-3 min-w-0">
-                                                <div className={`p-1.5 rounded-lg ${
-                                                    isSelected
-                                                        ? 'bg-white/20 text-white'
-                                                        : 'bg-gray-100 dark:bg-gray-750 text-icon-muted dark:text-gray-200'
-                                                }`}>
-                                                    <Icon size={16} aria-hidden="true" />
-                                                </div>
-                                                <div className="min-w-0">
-                                                    <div className="font-semibold text-sm truncate">
-                                                        {item.title}
-                                                    </div>
-                                                    {item.subtitle && (
-                                                        <div className={`text-xs truncate ${isSelected ? 'text-indigo-100' : 'text-muted'}`}>
-                                                            {item.subtitle}
-                                                        </div>
-                                                    )}
-                                                </div>
-                                            </div>
-
-                                            <div className="flex items-center gap-2 flex-shrink-0">
-                                                <span className={`text-[10px] font-bold uppercase tracking-wider px-2 py-0.5 rounded-md ${
-                                                    isSelected
-                                                        ? 'bg-badge-selected text-white'
-                                                        : 'bg-gray-100 dark:bg-gray-750 text-gray-700 dark:text-gray-200'
-                                                }`}>
-                                                    {item.category}
-                                                </span>
-                                                {isSelected && (
-                                                    <CornerDownLeft size={14} className="text-white" aria-hidden="true" />
-                                                )}
-                                            </div>
-                                        </div>
-                                    );
-                                })
+                                filteredItems.map((item, idx) => (
+                                    <CommandPaletteRow
+                                        key={item.id}
+                                        item={item}
+                                        index={idx}
+                                        isSelected={idx === activeSelectedIndex}
+                                        onSelect={handleSelect}
+                                        onHover={setSelectedIndex}
+                                    />
+                                ))
                             )}
                         </div>
 

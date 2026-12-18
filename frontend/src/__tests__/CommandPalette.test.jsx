@@ -1,6 +1,31 @@
+import { Profiler } from 'react';
 import { render, screen, fireEvent, waitFor, act } from '@testing-library/react';
 import { MemoryRouter, useLocation } from 'react-router-dom';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+
+const { rowRenderStats, ROW_ICON_NAMES } = vi.hoisted(() => ({
+    rowRenderStats: { count: 0 },
+    ROW_ICON_NAMES: new Set([
+        'Film', 'Tv', 'Settings', 'Library', 'ShieldAlert',
+        'Activity', 'Server', 'Plane', 'ScrollText', 'RefreshCw',
+        'Moon', 'Monitor', 'Pause', 'Play',
+    ]),
+}));
+
+vi.mock('lucide-react', async (importOriginal) => {
+    const actual = await importOriginal();
+    const wrapped = { ...actual };
+    for (const name of ROW_ICON_NAMES) {
+        const OriginalIcon = actual[name];
+        if (OriginalIcon) {
+            wrapped[name] = function TrackedIcon(props) {
+                rowRenderStats.count += 1;
+                return <OriginalIcon {...props} />;
+            };
+        }
+    }
+    return wrapped;
+});
 
 const toast = { success: vi.fn(), error: vi.fn(), info: vi.fn(), warning: vi.fn() };
 vi.mock('../context/ToastContext', () => ({ useToast: () => toast }));
@@ -64,6 +89,7 @@ function deferred() {
 
 beforeEach(() => {
     vi.clearAllMocks();
+    rowRenderStats.count = 0;
     invalidateLibraryCache();
     api.getLibrary.mockResolvedValue({ data: SAMPLE_LIBRARY });
 });
@@ -233,5 +259,166 @@ describe('CommandPalette cached library loading', () => {
         expect(screen.getByText('Settings')).toBeInTheDocument();
         fireEvent.click(screen.getByText('Settings'));
         expect(screen.getByTestId('location')).toHaveTextContent('/settings');
+    });
+});
+
+function buildLargeLibrary(count = 500) {
+    return {
+        universes: [],
+        series: Array.from({ length: count }, (_, idx) => {
+            const num = idx + 1;
+            return {
+                name: `show-${num}`,
+                show_name: `Show ${num}`,
+                type: 'series',
+                arr_media_type: 'series',
+                target_language: 'Spanish',
+                episode_count: 12,
+            };
+        }),
+        movies: [],
+        other: [],
+        ignored: [],
+    };
+}
+
+describe('CommandPalette search capping, row memoization, and batched selection reset', () => {
+    it('caps broad non-empty search results at 50 rows on a 500-project library while still finding exact matches past index 50', async () => {
+        api.getLibrary.mockResolvedValue({ data: buildLargeLibrary(500) });
+
+        renderPalette();
+        fireEvent.keyDown(window, { key: 'k', ctrlKey: true });
+
+        // Empty query keeps 8-project cap (7 pages + 5 actions + 8 projects = 20 rows)
+        expect(await screen.findByText('Show 1')).toBeInTheDocument();
+        expect(screen.getByText('Show 8')).toBeInTheDocument();
+        expect(screen.queryByText('Show 9')).not.toBeInTheDocument();
+
+        const input = screen.getByPlaceholderText('Search titles, pages and actions...');
+
+        // Broad query 'e' matches every project subtitle ('eps)'), but must cap mounted rows at 50
+        rowRenderStats.count = 0;
+        fireEvent.change(input, { target: { value: 'e' } });
+        const mountedRowCount = rowRenderStats.count;
+        expect(mountedRowCount).toBeLessThanOrEqual(50);
+        expect(mountedRowCount).toBe(50);
+
+        // Exact title query finds a project well past index 50
+        fireEvent.change(input, { target: { value: 'Show 450' } });
+        expect(screen.getByText('Show 450')).toBeInTheDocument();
+        expect(screen.queryByText('Show 1')).not.toBeInTheDocument();
+
+        fireEvent.keyDown(input, { key: 'Enter' });
+        expect(screen.getByTestId('location')).toHaveTextContent('/project/show-450');
+    });
+
+    it('re-renders only the two changed rows on ArrowDown, ArrowUp, and hover, and batches typing from a non-zero selection into a single commit', async () => {
+        api.getLibrary.mockResolvedValue({ data: buildLargeLibrary(500) });
+
+        const commits = [];
+        const onRender = (_id, phase) => {
+            commits.push(phase);
+        };
+
+        render(
+            <MemoryRouter initialEntries={['/']}>
+                <Profiler id="command-palette" onRender={onRender}>
+                    <CommandPalette />
+                </Profiler>
+                <LocationDisplay />
+            </MemoryRouter>,
+        );
+
+        fireEvent.keyDown(window, { key: 'k', ctrlKey: true });
+        expect(await screen.findByText('Show 1')).toBeInTheDocument();
+
+        const input = screen.getByPlaceholderText('Search titles, pages and actions...');
+        fireEvent.change(input, { target: { value: 'e' } });
+        expect(screen.getByText('Show 1')).toBeInTheDocument();
+
+        // ArrowDown from 0 -> 1 should only re-render the 2 affected rows
+        rowRenderStats.count = 0;
+        fireEvent.keyDown(input, { key: 'ArrowDown' });
+        expect(rowRenderStats.count).toBe(2);
+
+        // ArrowUp from 1 -> 0 should only re-render the 2 affected rows
+        rowRenderStats.count = 0;
+        fireEvent.keyDown(input, { key: 'ArrowUp' });
+        expect(rowRenderStats.count).toBe(2);
+
+        // Hovering a non-selected row should only re-render the 2 affected rows
+        rowRenderStats.count = 0;
+        const targetRowTitle = screen.getByText('Show 1');
+        fireEvent.mouseEnter(targetRowTitle);
+        expect(rowRenderStats.count).toBe(2);
+
+        // Now selectedIndex is non-zero; typing a new query must batch setQuery + setSelectedIndex(0) into 1 commit
+        commits.length = 0;
+        fireEvent.change(input, { target: { value: 'Show 450' } });
+        expect(commits.length).toBe(1);
+
+        // Pressing Enter selects the reset row 0 ('Show 450')
+        fireEvent.keyDown(input, { key: 'Enter' });
+        expect(screen.getByTestId('location')).toHaveTextContent('/project/show-450');
+    });
+
+    it('handles empty search results and shrinking lists after background refresh safely', async () => {
+        const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(3_000_000);
+        api.getLibrary.mockResolvedValueOnce({ data: buildLargeLibrary(10) });
+
+        renderPalette();
+        fireEvent.keyDown(window, { key: 'k', ctrlKey: true });
+        expect(await screen.findByText('Show 8')).toBeInTheDocument();
+
+        const input = screen.getByPlaceholderText('Search titles, pages and actions...');
+
+        // Empty result set: ArrowDown, ArrowUp, Enter should not throw or navigate
+        fireEvent.change(input, { target: { value: 'zzz-no-such-item' } });
+        expect(screen.getByText(/No results found for/i)).toBeInTheDocument();
+        fireEvent.keyDown(input, { key: 'ArrowDown' });
+        fireEvent.keyDown(input, { key: 'ArrowUp' });
+        fireEvent.keyDown(input, { key: 'Enter' });
+        expect(screen.getByTestId('location')).toHaveTextContent('/');
+
+        // Close and reopen past TTL with a deferred background refresh that shrinks the list
+        fireEvent.keyDown(window, { key: 'Escape' });
+        await waitFor(() => {
+            expect(screen.queryByPlaceholderText('Search titles, pages and actions...')).not.toBeInTheDocument();
+        });
+
+        const refreshDeferred = deferred();
+        api.getLibrary.mockReturnValueOnce(refreshDeferred.promise);
+        nowSpy.mockReturnValue(3_000_000 + DEFAULT_LIBRARY_CACHE_TTL_MS + 1_000);
+        fireEvent.keyDown(window, { key: 'k', ctrlKey: true });
+
+        const reopenedInput = screen.getByPlaceholderText('Search titles, pages and actions...');
+        // Reopening resets query to '' and selection to 0
+        expect(reopenedInput).toHaveValue('');
+
+        // Filter to Show 1..Show 10 (10 items) and move selection to index 9 ('Show 10')
+        fireEvent.change(reopenedInput, { target: { value: 'Show ' } });
+        for (let i = 0; i < 9; i++) {
+            fireEvent.keyDown(reopenedInput, { key: 'ArrowDown' });
+        }
+
+        // Background refresh shrinks matching projects to only 2 items
+        await act(async () => {
+            refreshDeferred.resolve({
+                data: {
+                    universes: [],
+                    series: [
+                        { name: 'show-1', show_name: 'Show 1', type: 'series', target_language: 'Spanish', episode_count: 12 },
+                        { name: 'show-2', show_name: 'Show 2', type: 'series', target_language: 'Spanish', episode_count: 12 },
+                    ],
+                    movies: [],
+                    other: [],
+                    ignored: [],
+                },
+            });
+        });
+
+        // Pressing Enter with clamped selection selects the last remaining item ('Show 2')
+        fireEvent.keyDown(reopenedInput, { key: 'Enter' });
+        expect(screen.getByTestId('location')).toHaveTextContent('/project/show-2');
     });
 });
