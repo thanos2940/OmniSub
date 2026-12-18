@@ -528,6 +528,8 @@ def _cross_site(headers, url=None) -> bool:
     - When ``Origin`` is present, it must either be in ``_allowed_origins`` or match the request's
       own normalized origin (scheme, host, port). ``Origin: null`` and malformed origins are refused.
     - ``Sec-Fetch-Site: cross-site`` is refused unless ``Origin`` is in ``_allowed_origins``.
+    - ``Sec-Fetch-Site: same-origin`` with a well-formed Origin is allowed even when Host differs
+      (a reverse proxy that rewrites Host).
     """
     fetch_site = (headers.get("sec-fetch-site") or "").strip().lower()
     raw_origin = headers.get("origin")
@@ -543,6 +545,13 @@ def _cross_site(headers, url=None) -> bool:
 
     if fetch_site == "cross-site" or parsed_origin is None:
         return True
+
+    # A page cannot forge Fetch Metadata, so a browser's own "same-origin" is trusted as is. This keeps
+    # the UI working behind a reverse proxy that rewrites Host (nginx's default proxy_set_header Host
+    # $proxy_host), where Origin is the public address and Host the upstream one. The Origin/Host
+    # comparison below covers browsers that send no Sec-Fetch-Site.
+    if fetch_site == "same-origin":
+        return False
 
     raw_scheme = (getattr(url, "scheme", None) or "http").lower()
     scheme = _ORIGIN_SCHEME_MAP.get(raw_scheme, "http")

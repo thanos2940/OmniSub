@@ -200,3 +200,24 @@ def test_websocket_allows_same_origin_dev_origin_and_headerless():
             ws.send_text("ping")
             assert ws.receive_text() == "pong"
 
+
+
+def test_same_origin_fetch_metadata_is_trusted_behind_host_rewriting_proxy():
+    """nginx's default proxy_set_header Host $proxy_host: Origin is the public address, Host the upstream."""
+    from starlette.datastructures import Headers, URL
+    from main import _cross_site
+
+    assert not _cross_site(
+        Headers({"origin": "https://subs.example.com", "host": "omnisub:2945", "sec-fetch-site": "same-origin"}),
+        URL("http://omnisub:2945/api/settings"),
+    )
+    # Without Fetch Metadata the Origin/Host comparison still applies.
+    assert _cross_site(
+        Headers({"origin": "https://subs.example.com", "host": "omnisub:2945"}),
+        URL("http://omnisub:2945/api/settings"),
+    )
+    # same-site is not same-origin: a sibling subdomain is still refused.
+    assert _cross_site(
+        Headers({"origin": "https://other.example.com", "host": "omnisub:2945", "sec-fetch-site": "same-site"}),
+        URL("http://omnisub:2945/api/settings"),
+    )
