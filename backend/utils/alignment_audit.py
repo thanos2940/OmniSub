@@ -121,8 +121,13 @@ def audit_alignment(
 
     verbatim_pattern = _compile_verbatim_pattern(verbatim_terms)
 
+    source_anchors = [
+        _anchors(parsed_srt[i].get("original") or "", verbatim_pattern)
+        for i in range(n)
+    ]
     present = [_anchors(_translation_of(parsed_srt[i], target_lang_code), verbatim_pattern)
                for i in range(n)]
+    unowned_present = [present[i] - source_anchors[i] for i in range(n)]
 
     # Per-line vote: 0 == aligned, non-zero == correct translation sits at i+delta.
     votes: Dict[int, int] = {}
@@ -131,7 +136,7 @@ def audit_alignment(
                     key=lambda d: (abs(d), d))  # prefer the smallest magnitude
 
     for i in range(n):
-        anchors = _anchors(parsed_srt[i].get("original") or "", verbatim_pattern)
+        anchors = source_anchors[i]
         if not anchors:
             continue
         self_score = len(anchors & present[i]) / len(anchors)
@@ -142,12 +147,12 @@ def audit_alignment(
         for delta in deltas:
             j = i + delta
             if 0 <= j < n:
-                score = len(anchors & present[j]) / len(anchors)
+                score = len(anchors & unowned_present[j]) / len(anchors)
                 if score >= _VOTE_THRESHOLD and score > best_score:
                     best_delta, best_score = delta, score
         if best_delta is not None:
             votes[i] = best_delta
-            matched = anchors & present[i + best_delta]
+            matched = anchors & unowned_present[i + best_delta]
             strengths[i] = max((len(tok) for (_kind, tok) in matched), default=1)
 
     # Group consecutive voting lines that agree on the same non-zero delta. An
