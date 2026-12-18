@@ -352,3 +352,204 @@ def test_misplaced_clearing_still_runs_after_a_repair(service, library, exports)
     res = service.audit_project(PROJECT, requeue=True, repair=True)
     assert res["cleared_lines"] == 10 and res["broken_count"] == 0
     assert [p["episode_name"] for p in service.list_pending_tasks()] == ["S01E01"]
+
+
+def test_repeated_audit_project_skips_writes_for_unchanged_episodes(service, library, monkeypatch):
+    first = service.audit_project(PROJECT)
+    assert first["success"] is True
+
+    before = {}
+    for ep in ("S01E01", "S01E02", "S01E03"):
+        meta_path = storage.episode_dir(PROJECT, ep) / "metadata.json"
+        before[ep] = (meta_path.read_text(encoding="utf-8"), meta_path.stat().st_mtime_ns)
+
+    saves = []
+    refreshes = []
+    real_save = storage.save_episode_metadata
+    real_refresh = storage.refresh_library_cache_for_project
+
+    def spy_save(*args, **kwargs):
+        saves.append((args, kwargs))
+        return real_save(*args, **kwargs)
+
+    def spy_refresh(project_name):
+        refreshes.append(project_name)
+        return real_refresh(project_name)
+
+    monkeypatch.setattr(storage, "save_episode_metadata", spy_save)
+    monkeypatch.setattr(storage, "refresh_library_cache_for_project", spy_refresh)
+
+    second = service.audit_project(PROJECT)
+    assert second["success"] is True
+    assert saves == []
+    assert refreshes == []
+    assert second["misplaced"] == first["misplaced"]
+    assert second["misplaced_imported"] == first["misplaced_imported"]
+    assert len(second["episodes"]) == len(first["episodes"]) == 3
+    for row in second["episodes"]:
+        assert row["checked_at"]
+    for ep in ("S01E01", "S01E02", "S01E03"):
+        meta_path = storage.episode_dir(PROJECT, ep) / "metadata.json"
+        assert (meta_path.read_text(encoding="utf-8"), meta_path.stat().st_mtime_ns) == before[ep]
+
+
+def test_audit_project_persists_when_semantic_gap_field_changes_or_is_invalid(service, library, monkeypatch):
+    service.audit_project(PROJECT)
+    orig_checked_at = storage.load_episode_metadata(PROJECT, "S01E02")["translation_gaps"]["checked_at"]
+
+    # 1. Change dialogue / total_lines on S01E02 by clearing one cue's translation
+    cues = storage.load_episode_data(PROJECT, "S01E02")
+    cues[0]["translated"] = ""
+    cues[0]["translations"] = {}
+    storage.save_episode(PROJECT, "S01E02", cues)
+
+    saved_eps = []
+    real_save = storage.save_episode_metadata
+
+    def spy_save(project_name, episode_name, *args, **kwargs):
+        saved_eps.append(episode_name)
+        return real_save(project_name, episode_name, *args, **kwargs)
+
+    monkeypatch.setattr(storage, "save_episode_metadata", spy_save)
+    service.audit_project(PROJECT)
+    assert saved_eps == ["S01E02"]
+    updated_gaps = storage.load_episode_metadata(PROJECT, "S01E02")["translation_gaps"]
+    assert updated_gaps["dialogue"] == 1 and updated_gaps["total_lines"] == len(LINES)
+    assert updated_gaps["checked_at"] != orig_checked_at
+
+    # 2. Change signs and total_lines on S01E02
+    saved_eps.clear()
+    cues = storage.load_episode_data(PROJECT, "S01E02")
+    cues.append({
+        "index": len(cues) + 1, "start": "00:01:00,000", "end": "00:01:02,000",
+        "original": "POLICE STATION", "translated": "", "translations": {},
+        "_ass": {"kind": "sign"},
+    })
+    storage.save_episode(PROJECT, "S01E02", cues)
+    service.audit_project(PROJECT)
+    assert saved_eps == ["S01E02"]
+    updated_gaps = storage.load_episode_metadata(PROJECT, "S01E02")["translation_gaps"]
+    assert updated_gaps["signs"] == 1 and updated_gaps["total_lines"] == len(LINES) + 1
+
+    # 3. Change broken on S01E02
+    saved_eps.clear()
+    cues = storage.load_episode_data(PROJECT, "S01E02")
+    cues[1]["translated"] = "[prev] leaked text"
+    cues[1]["translations"] = {"el": "[prev] leaked text"}
+    storage.save_episode(PROJECT, "S01E02", cues)
+    service.audit_project(PROJECT)
+    assert saved_eps == ["S01E02"]
+    assert storage.load_episode_metadata(PROJECT, "S01E02")["translation_gaps"]["broken"] == 1
+
+    # 4. Change misplaced on S01E01 & S01E03 via misplaced=False
+    saved_eps.clear()
+    service.audit_project(PROJECT, misplaced=False)
+    assert saved_eps == ["S01E01", "S01E03"]
+    assert storage.load_episode_metadata(PROJECT, "S01E01")["translation_gaps"]["misplaced"] == 0
+
+    # 5. Non-dict or incomplete stored translation_gaps triggers a write
+    meta = storage.load_episode_metadata(PROJECT, "S01E02")
+    meta["translation_gaps"] = "corrupt"
+    real_save(PROJECT, "S01E02", meta)
+    saved_eps.clear()
+    service.audit_project(PROJECT, misplaced=False)
+    assert saved_eps == ["S01E02"]
+    assert isinstance(storage.load_episode_metadata(PROJECT, "S01E02")["translation_gaps"], dict)
+
+
+def test_audit_project_batches_cache_refresh_for_many_episodes(service, monkeypatch):
+    bulk_project = "Bulk Audit Show"
+    storage.create_project(bulk_project, {"show_name": bulk_project, "target_language": "Greek"})
+    for i in range(1, 51):
+        ep = f"S01E{i:02d}"
+        cues = [{"index": 1, "start": "00:00:01,000", "end": "00:00:02,000",
+                 "original": "Hello there.", "translated": "Γεια σου.", "translations": {"el": "Γεια σου."}}]
+        storage.save_episode(bulk_project, ep, cues, update_stats=False)
+        meta = storage.load_episode_metadata(bulk_project, ep) or {}
+        meta.update(translated=True, translation_status="completed")
+        storage.save_episode_metadata(bulk_project, ep, meta, update_stats=False, refresh_cache=False)
+
+    # Warm library caches before auditing
+    storage.get_library()
+    storage.get_arr_library()
+
+    from utils.storage_modules import stats_and_index
+    refresh_calls = []
+    real_refresh = stats_and_index.refresh_library_cache_for_project
+
+    def spy_refresh(project_name):
+        refresh_calls.append(project_name)
+        return real_refresh(project_name)
+
+    monkeypatch.setattr(stats_and_index, "refresh_library_cache_for_project", spy_refresh)
+    monkeypatch.setattr(storage, "refresh_library_cache_for_project", spy_refresh)
+
+    res = service.audit_project(bulk_project)
+    assert res["success"] is True
+    assert len(res["episodes"]) == 50
+    assert refresh_calls == [bulk_project]
+    # Warm library cache remains consistent
+    lib = storage.get_library()
+    entry = next((p for p in lib.get("other", []) if p["name"] == bulk_project), None)
+    assert entry is not None and entry["episode_count"] == 50 and entry["translated_count"] == 50
+
+    # Second run performs zero cache refreshes
+    refresh_calls.clear()
+    res2 = service.audit_project(bulk_project)
+    assert res2["success"] is True
+    assert refresh_calls == []
+
+
+def test_audit_project_refreshes_cache_in_finally_on_mid_loop_error(service, library, monkeypatch):
+    refreshes = []
+    real_refresh = storage.refresh_library_cache_for_project
+    monkeypatch.setattr(
+        storage, "refresh_library_cache_for_project",
+        lambda name: (refreshes.append(name), real_refresh(name))[1],
+    )
+
+    real_load = storage.load_episode_data
+
+    def fail_on_second(project_name, episode_name):
+        if episode_name == "S01E02":
+            raise RuntimeError("disk error")
+        return real_load(project_name, episode_name)
+
+    monkeypatch.setattr(storage, "load_episode_data", fail_on_second)
+    with pytest.raises(RuntimeError, match="disk error"):
+        service.audit_project(PROJECT)
+    # S01E01 was saved before S01E02 failed, so the finally block still refreshed the cache once
+    assert refreshes == [PROJECT]
+
+    # If the very first episode fails before any metadata is saved, cache refresh is not called
+    refreshes.clear()
+
+    def fail_on_first(project_name, episode_name):
+        if episode_name == "S01E01":
+            raise RuntimeError("early disk error")
+        return real_load(project_name, episode_name)
+
+    monkeypatch.setattr(storage, "load_episode_data", fail_on_first)
+    with pytest.raises(RuntimeError, match="early disk error"):
+        service.audit_project(PROJECT)
+    assert refreshes == []
+
+
+def test_save_episode_metadata_refresh_cache_flag(library, monkeypatch):
+    from utils.storage_modules import stats_and_index
+    calls = []
+    real_refresh = stats_and_index.refresh_library_cache_for_project
+
+    def spy_refresh(project_name):
+        calls.append(project_name)
+        return real_refresh(project_name)
+
+    monkeypatch.setattr(stats_and_index, "refresh_library_cache_for_project", spy_refresh)
+    meta = storage.load_episode_metadata(PROJECT, "S01E02") or {}
+
+    storage.save_episode_metadata(PROJECT, "S01E02", meta, update_stats=False, refresh_cache=False)
+    assert calls == []
+
+    storage.save_episode_metadata(PROJECT, "S01E02", meta, update_stats=False)
+    assert calls == [PROJECT]
+

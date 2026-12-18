@@ -434,9 +434,14 @@ def save_episode_metadata(
     project_name: str,
     episode_name: str,
     metadata: Dict,
-    update_stats: bool = True
+    update_stats: bool = True,
+    refresh_cache: bool = True,
 ) -> None:
-    """Save episode metadata only. See ``save_episode`` for ``update_stats``."""
+    """Save episode metadata only. See ``save_episode`` for ``update_stats``.
+
+    When ``update_stats`` is False, pass ``refresh_cache=False`` to defer
+    ``refresh_library_cache_for_project`` across a batch of saves.
+    """
     from utils.storage_modules.stats_and_index import (
         refresh_library_cache_for_project,
         update_project_stats_on_change,
@@ -462,7 +467,7 @@ def save_episode_metadata(
     _index_episode(project_name, episode_name, metadata, ep_dir=ep_dir)  # index first, then count
     if update_stats:
         update_project_stats_on_change(project_name)
-    else:
+    elif refresh_cache:
         refresh_library_cache_for_project(project_name)
 
 
