@@ -788,3 +788,370 @@ async def test_whole_episode_lean_pass_accepts_unique_consecutive_indices_withou
     assert not any("retrying with source_echo verification" in log for log in jobs[job_id].logs)
     data = storage.load_episode("TP_DUP", "E01")["data"]
     assert [row["translations"]["el"] for row in data] == [f"Καθαρή {i + 1}" for i in range(5)]
+
+
+def _setup_custom_whole_episode_env(
+    tmp_path,
+    monkeypatch,
+    job_id: str,
+    rows,
+    glossary=None,
+):
+    import utils.storage as storage
+    import utils.metadata_index as metadata_index
+    from utils.jobs_manager import jobs, JobStatus
+
+    monkeypatch.setattr(storage, "PROJECTS_DIR", tmp_path / "projects")
+    monkeypatch.setattr(metadata_index, "upsert", lambda *a, **k: None)
+    monkeypatch.setattr(metadata_index, "count_translated", lambda *a, **k: None)
+    monkeypatch.setattr(metadata_index, "set_review_count", lambda *a, **k: None)
+    monkeypatch.setattr(
+        "utils.storage.load_global_config",
+        lambda: {"structured_output_enabled": True, "source_echo_enabled": False},
+    )
+
+    project_meta = {
+        "target_language": "Greek",
+        "settings": {"translation_model": "gemini-2.5-flash"},
+    }
+    if glossary is not None:
+        project_meta["glossary"] = glossary
+    storage.create_project("TP_LEAN", project_meta)
+    storage.save_episode("TP_LEAN", "E01", rows, {"arr_media_path": None})
+    jobs[job_id] = JobStatus(id=job_id, status="running", progress=0.0, message="", logs=[])
+    return storage, jobs
+
+
+def _make_rows(count: int, originals=None):
+    return [
+        {
+            "id": str(i + 1),
+            "timecode": f"00:{i // 60:02d}:{i % 60:02d},000 --> 00:{i // 60:02d}:{i % 60:02d},500",
+            "original": originals[i] if originals is not None else f"Source line {i + 1}",
+            "translated": "",
+            "translations": {},
+        }
+        for i in range(count)
+    ]
+
+
+@pytest.mark.asyncio
+async def test_whole_episode_lean_pass_retains_599_of_600_and_repairs_omission_with_glossary(tmp_path, monkeypatch):
+    import asyncio
+    import json
+    from services import translation_service
+    from utils.rate_limiter import no_op_rate_limiter
+    from utils.structured_output import SceneTranslationResponse
+
+    job_id = "itest_whole_clean_omission_599_600"
+    glossary = {"terms": [{"term": "Sephiroth", "translation": "Sephiroth", "keep_original": True}]}
+    rows = _make_rows(600)
+    storage, jobs = _setup_custom_whole_episode_env(tmp_path, monkeypatch, job_id, rows, glossary=glossary)
+
+    translation_schemas = []
+    repair_calls = []
+
+    async def scripted_generate(model_name, prompt, **kwargs):
+        role = kwargs.get("role")
+        if role == "translation":
+            translation_schemas.append(kwargs.get("response_schema"))
+            # Omit cue 300 (1-based index 300 -> global index 299)
+            return json.dumps({
+                "lines": [
+                    {"i": i + 1, "t": f"Καθαρή {i + 1}"}
+                    for i in range(600)
+                    if i != 299
+                ]
+            })
+        raise AssertionError(f"Unexpected generate call with role={role}")
+
+    async def spy_repair_pass(parsed_srt, tickets, target_lang_code, target_lang_name, primary_code, model_name, rate_limiter, glossary=None):
+        repair_calls.append({"tickets": list(tickets), "glossary": glossary})
+        for t in tickets:
+            idx = t["index"]
+            parsed_srt[idx].setdefault("translations", {})[target_lang_code] = f"Επισκευή {idx + 1}"
+            if target_lang_code == primary_code:
+                parsed_srt[idx]["translated"] = f"Επισκευή {idx + 1}"
+        return len(tickets)
+
+    monkeypatch.setattr("adk_agents.llm_factory.generate", scripted_generate)
+    monkeypatch.setattr("utils.qc_funnel.run_repair_pass", spy_repair_pass)
+
+    cfg = {**_whole_episode_config(), "repair_pass_enabled": True}
+    ok = await translation_service._translate_episode_atomic(
+        job_id=job_id,
+        project_name="TP_LEAN",
+        episode_name="E01",
+        target_lang="Greek",
+        shared_agent=None,
+        rate_limiter=no_op_rate_limiter,
+        semaphore=asyncio.Semaphore(2),
+        global_config=cfg,
+        total_episodes=1,
+        episode_idx=0,
+        start_progress=0.0,
+        model_name="gemini-2.5-flash",
+    )
+
+    assert ok is True
+    assert translation_schemas == [SceneTranslationResponse]
+    assert len(repair_calls) == 1
+    assert [t["index"] for t in repair_calls[0]["tickets"]] == [299]
+    assert repair_calls[0]["glossary"] == glossary
+    assert not any("retrying with source_echo verification" in log for log in jobs[job_id].logs)
+    assert any("1 omitted cue(s)" in log and "targeted repair" in log for log in jobs[job_id].logs)
+
+    data = storage.load_episode("TP_LEAN", "E01")["data"]
+    assert data[0]["translations"]["el"] == "Καθαρή 1"
+    assert data[298]["translations"]["el"] == "Καθαρή 299"
+    assert data[299]["translations"]["el"] == "Επισκευή 300"
+    assert data[599]["translations"]["el"] == "Καθαρή 600"
+
+
+@pytest.mark.asyncio
+async def test_whole_episode_lean_pass_retries_with_source_echo_on_out_of_range_index(tmp_path, monkeypatch):
+    import asyncio
+    import json
+    from services import translation_service
+    from utils.rate_limiter import no_op_rate_limiter
+    from utils.structured_output import SceneTranslationResponse, VerifiedEpisodeTranslationResponse
+
+    job_id = "itest_whole_out_of_range"
+    rows = _make_rows(10)
+    storage, jobs = _setup_custom_whole_episode_env(tmp_path, monkeypatch, job_id, rows)
+    schemas = []
+
+    async def scripted_generate(model_name, prompt, **kwargs):
+        schemas.append(kwargs.get("response_schema"))
+        if len(schemas) == 1:
+            # 9 valid in-range indices (90% coverage) + 1 out-of-range index 11
+            lines = [{"i": i + 1, "t": f"Καθαρή {i + 1}"} for i in range(9)]
+            lines.append({"i": 11, "t": "Εκτός ορίων 11"})
+            return json.dumps({"lines": lines})
+        return json.dumps({
+            "lines": [
+                {"i": i + 1, "s": f"Source line {i + 1}", "t": f"Μετάφραση {i + 1}"}
+                for i in range(10)
+            ]
+        })
+
+    monkeypatch.setattr("adk_agents.llm_factory.generate", scripted_generate)
+
+    cfg = {**_whole_episode_config(), "repair_pass_enabled": True}
+    ok = await translation_service._translate_episode_atomic(
+        job_id=job_id,
+        project_name="TP_LEAN",
+        episode_name="E01",
+        target_lang="Greek",
+        shared_agent=None,
+        rate_limiter=no_op_rate_limiter,
+        semaphore=asyncio.Semaphore(2),
+        global_config=cfg,
+        total_episodes=1,
+        episode_idx=0,
+        start_progress=0.0,
+        model_name="gemini-2.5-flash",
+    )
+
+    assert ok is True
+    assert schemas == [SceneTranslationResponse, VerifiedEpisodeTranslationResponse]
+    assert any(
+        "out-of-range indices" in log
+        and "1 omitted cue(s)" in log
+        and "retrying with source_echo verification" in log
+        for log in jobs[job_id].logs
+    )
+    data = storage.load_episode("TP_LEAN", "E01")["data"]
+    assert [row["translations"]["el"] for row in data] == [f"Μετάφραση {i + 1}" for i in range(10)]
+
+
+@pytest.mark.asyncio
+async def test_whole_episode_lean_pass_retries_with_source_echo_on_low_coverage(tmp_path, monkeypatch):
+    import asyncio
+    import json
+    from services import translation_service
+    from utils.rate_limiter import no_op_rate_limiter
+    from utils.structured_output import SceneTranslationResponse, VerifiedEpisodeTranslationResponse
+
+    job_id = "itest_whole_low_coverage"
+    rows = _make_rows(10)
+    storage, jobs = _setup_custom_whole_episode_env(tmp_path, monkeypatch, job_id, rows)
+    schemas = []
+
+    async def scripted_generate(model_name, prompt, **kwargs):
+        schemas.append(kwargs.get("response_schema"))
+        if len(schemas) == 1:
+            # Only 8 of 10 unique in-range lines (80% < 90%)
+            return json.dumps({
+                "lines": [{"i": i + 1, "t": f"Καθαρή {i + 1}"} for i in range(8)]
+            })
+        return json.dumps({
+            "lines": [
+                {"i": i + 1, "s": f"Source line {i + 1}", "t": f"Μετάφραση {i + 1}"}
+                for i in range(10)
+            ]
+        })
+
+    monkeypatch.setattr("adk_agents.llm_factory.generate", scripted_generate)
+
+    cfg = {**_whole_episode_config(), "repair_pass_enabled": True}
+    ok = await translation_service._translate_episode_atomic(
+        job_id=job_id,
+        project_name="TP_LEAN",
+        episode_name="E01",
+        target_lang="Greek",
+        shared_agent=None,
+        rate_limiter=no_op_rate_limiter,
+        semaphore=asyncio.Semaphore(2),
+        global_config=cfg,
+        total_episodes=1,
+        episode_idx=0,
+        start_progress=0.0,
+        model_name="gemini-2.5-flash",
+    )
+
+    assert ok is True
+    assert schemas == [SceneTranslationResponse, VerifiedEpisodeTranslationResponse]
+    assert any(
+        "low coverage (8/10)" in log
+        and "2 omitted cue(s)" in log
+        and "retrying with source_echo verification" in log
+        for log in jobs[job_id].logs
+    )
+    data = storage.load_episode("TP_LEAN", "E01")["data"]
+    assert [row["translations"]["el"] for row in data] == [f"Μετάφραση {i + 1}" for i in range(10)]
+
+
+@pytest.mark.asyncio
+async def test_whole_episode_lean_pass_retries_with_source_echo_on_omission_with_drift(tmp_path, monkeypatch):
+    import asyncio
+    import json
+    from services import translation_service
+    from utils.rate_limiter import no_op_rate_limiter
+    from utils.structured_output import SceneTranslationResponse, VerifiedEpisodeTranslationResponse
+
+    job_id = "itest_whole_omission_with_drift"
+    originals = [
+        "Year 1985 starts now.",
+        "Chapter 200 begins.",
+        "Room 300 is locked.",
+        "Code 400 failed.",
+        "Sector 500 clear.",
+        "Line six.",
+        "Line seven.",
+        "Line eight.",
+        "Line nine.",
+        "Line ten.",
+    ]
+    rows = _make_rows(10, originals=originals)
+    storage, jobs = _setup_custom_whole_episode_env(tmp_path, monkeypatch, job_id, rows)
+    schemas = []
+
+    async def scripted_generate(model_name, prompt, **kwargs):
+        schemas.append(kwargs.get("response_schema"))
+        if len(schemas) == 1:
+            # 9 of 10 unique in-range lines (index 10 omitted), but indices 2..4 are shifted up by 1
+            return json.dumps({
+                "lines": [
+                    {"i": 1, "t": "Το έτος 1985 ξεκινά τώρα."},
+                    {"i": 2, "t": "Το δωμάτιο 300 είναι κλειδωμένο."},
+                    {"i": 3, "t": "Ο κωδικός 400 απέτυχε."},
+                    {"i": 4, "t": "Ο τομέας 500 καθαρός."},
+                    {"i": 5, "t": "Γραμμή έξι."},
+                    {"i": 6, "t": "Γραμμή επτά."},
+                    {"i": 7, "t": "Γραμμή οκτώ."},
+                    {"i": 8, "t": "Γραμμή εννέα."},
+                    {"i": 9, "t": "Γραμμή δέκα."},
+                ]
+            })
+        return json.dumps({
+            "lines": [
+                {"i": i + 1, "s": originals[i], "t": f"Σωστή {i + 1}"}
+                for i in range(10)
+            ]
+        })
+
+    monkeypatch.setattr("adk_agents.llm_factory.generate", scripted_generate)
+
+    cfg = {**_whole_episode_config(), "repair_pass_enabled": True}
+    ok = await translation_service._translate_episode_atomic(
+        job_id=job_id,
+        project_name="TP_LEAN",
+        episode_name="E01",
+        target_lang="Greek",
+        shared_agent=None,
+        rate_limiter=no_op_rate_limiter,
+        semaphore=asyncio.Semaphore(2),
+        global_config=cfg,
+        total_episodes=1,
+        episode_idx=0,
+        start_progress=0.0,
+        model_name="gemini-2.5-flash",
+    )
+
+    assert ok is True
+    assert schemas == [SceneTranslationResponse, VerifiedEpisodeTranslationResponse]
+    assert any(
+        "alignment drift" in log
+        and "1 omitted cue(s)" in log
+        and "retrying with source_echo verification" in log
+        for log in jobs[job_id].logs
+    )
+    data = storage.load_episode("TP_LEAN", "E01")["data"]
+    assert [row["translations"]["el"] for row in data] == [f"Σωστή {i + 1}" for i in range(10)]
+
+
+@pytest.mark.asyncio
+async def test_whole_episode_lean_pass_falls_back_to_scene_when_repair_disabled_or_incomplete(tmp_path, monkeypatch):
+    import asyncio
+    import json
+    from services import translation_service
+    from utils.rate_limiter import no_op_rate_limiter
+    from utils.structured_output import SceneTranslationResponse
+
+    for case_name, repair_enabled in [("disabled", False), ("incomplete", True)]:
+        job_id = f"itest_whole_scene_fallback_{case_name}"
+        rows = _make_rows(10)
+        storage, jobs = _setup_custom_whole_episode_env(tmp_path / case_name, monkeypatch, job_id, rows)
+        calls = []
+
+        async def scripted_generate(model_name, prompt, **kwargs):
+            calls.append({"role": kwargs.get("role"), "schema": kwargs.get("response_schema"), "prompt": prompt})
+            if len(calls) == 1:
+                # Whole-episode lean pass drops cue 10 (index 10 -> global index 9)
+                return json.dumps({
+                    "lines": [{"i": i + 1, "t": f"Καθαρή {i + 1}"} for i in range(9)]
+                })
+            # Scene fallback translates only the 1 missing cue
+            return json.dumps({"lines": [{"i": 1, "t": "Σκηνή 10"}]})
+
+        async def failing_repair_pass(**kwargs):
+            return 0
+
+        monkeypatch.setattr("adk_agents.llm_factory.generate", scripted_generate)
+        if repair_enabled:
+            monkeypatch.setattr("utils.qc_funnel.run_repair_pass", failing_repair_pass)
+
+        cfg = {**_whole_episode_config(), "repair_pass_enabled": repair_enabled}
+        ok = await translation_service._translate_episode_atomic(
+            job_id=job_id,
+            project_name="TP_LEAN",
+            episode_name="E01",
+            target_lang="Greek",
+            shared_agent=None,
+            rate_limiter=no_op_rate_limiter,
+            semaphore=asyncio.Semaphore(2),
+            global_config=cfg,
+            total_episodes=1,
+            episode_idx=0,
+            start_progress=0.0,
+            model_name="gemini-2.5-flash",
+        )
+
+        assert ok is True
+        assert [c["schema"] for c in calls] == [SceneTranslationResponse, SceneTranslationResponse]
+        assert not any("retrying with source_echo verification" in log for log in jobs[job_id].logs)
+        assert any("1 omitted cue(s)" in log for log in jobs[job_id].logs)
+        data = storage.load_episode("TP_LEAN", "E01")["data"]
+        assert [row["translations"]["el"] for row in data[:9]] == [f"Καθαρή {i + 1}" for i in range(9)]
+        assert data[9]["translations"]["el"] == "Σκηνή 10"
