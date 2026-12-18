@@ -1,5 +1,73 @@
 # Changelog
 
+## 1.6.0 — 2026-12-18
+
+**New**
+- Subtitle archive: every translated subtitle is also kept in Omnisub's data folder, keyed by the show or movie
+  and episode. When Sonarr or Radarr upgrades a video, or a deleted title is downloaded again, the archived
+  translation is restored and its timing resynced to the new release (alass, a built-in alignment, or ffsubsync),
+  without new model requests (`autopilot_archive_resync_enabled`, on).
+- A video that already carries a text subtitle track in the target language gets that track extracted as the
+  sidecar instead of being translated (`autopilot_extract_embedded_target`, on). The check runs in the background
+  worker, not when an episode is queued; a track that turns out empty or garbled falls back to translation, and a
+  forced or full retranslation skips the check.
+
+**Translation quality**
+- A whole-episode answer that drops a few lines (up to 10%) keeps the lines it got right and repairs only the
+  missing ones, instead of redoing the whole episode.
+- Missing-line recovery asks for the missing lines in batches with their surrounding context, instead of one
+  request per line, and never takes another language's text as context.
+- A second language no longer picks up the primary language's text in exports, checks, audits or recovery.
+- The episode consistency check ignores common words and markup, sends at most 15 terms within a token budget
+  (`reconcile_max_terms`, `reconcile_max_occurrences_per_term`, `reconcile_prompt_token_budget`), and flags far
+  fewer false drifts. The alignment audit no longer reports drift when a neighbouring line owns the same name or
+  number.
+- Translation-memory examples are ranked by verification and similarity across the whole episode, without
+  duplicates, and single-word glossary terms that are also everyday words are matched only in their glossary sense.
+- QC and the glossary enforcer respect a term's case-sensitive and sense settings, ignore ASS line breaks, and
+  resolve locale profiles; script checks no longer flag full-width or half-width characters.
+- The answer cleaner no longer cuts proper nouns, stutters, dialogue dashes or arrows, and skips malformed line
+  numbers in a structured answer instead of misplacing them.
+- Japanese-specific and second-person prompt rules are sent only where they apply (shorter prompts for other
+  works and English targets).
+- Greek: cp1253-encoded files are detected correctly; extracted Greek tracks with mojibake are repaired.
+- SRT files with odd blank lines, empty cues or loose timecodes are read correctly; wrapping keeps two-speaker dash
+  lines apart; stacked ASS sign layers are fitted together.
+
+**Context cache and rate limits**
+- A cached prompt is renewed a few minutes before it expires, two episodes no longer create the same cache at once,
+  a child project's cache includes its parent's glossary, and an expired cache falls back to an uncached request.
+- Glossary, research, scan and test requests made by the app go through the same per-model rate limiter as
+  translations, and adaptive parallelism grows only after a request succeeds.
+- The agent runner stops a chunk that makes no progress, and keeps the lines it finished when an attempt ends early.
+
+**Security**
+- Writes and the live connection from another site are refused by Origin as well as Fetch Metadata. Same-origin
+  browser requests still pass behind a reverse proxy that rewrites the Host header.
+- URLs for Sonarr, Radarr, Plex, Jellyfin, Emby and notifications must be http(s) and cannot point at cloud
+  metadata or link-local addresses; Discord webhooks must be Discord addresses.
+- Paths to ffmpeg, alass and SubtitleEdit must name the real program (symlinks resolved) and may not lie inside
+  Omnisub's data folder.
+- Backup import: program files in project folders refuse the bundle, other unknown files are skipped, imported
+  subtitle paths are checked, and the receiving server keeps its own CORS setting.
+- Deleting an episode's translation removes only subtitle files inside the library or that Omnisub verifiably
+  wrote; agent task IDs cannot point outside the task folder.
+
+**Faster**
+- Translation-memory search runs as one batched query that skips the stored vectors, and a long episode samples
+  at most 64 lines for examples. Memory statistics, feedback and blacklist writes are batched too.
+- Episode saves read and write the index once; recurring-line counts come from an incremental index instead of
+  rereading every episode; full sync reuses loaded metadata and saves each project once.
+- Autopilot handles up to four items at a time, looks up the queue once per tick, checks backlog folders only up
+  to the day's quota, and its tables, the subtitle archive, blacklist and feedback have indexes.
+- More server work (exports, workers, embedded extraction, status pages) runs off the event loop.
+- The web interface re-renders only the rows that changed in the episode editor, library, glossary, queue, review
+  and command palette; the queue and history lists show 200 rows per page. Autopilot, logs, update status and episode queue
+  polls answer "not modified" when nothing changed, and poll less often while the live connection is up.
+
+**Fixes**
+- The agent audit no longer rewrites unchanged episodes because of a timestamp.
+
 ## 1.5.0 — 2026-12-16
 
 **Translation quality**
