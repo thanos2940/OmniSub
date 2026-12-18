@@ -380,6 +380,7 @@ def apply_review_results(
     retranslated = 0
     flagged = 0
     rejected = 0
+    feedback_items: List[Dict] = []
 
     requested_set = set(requested_indices) if requested_indices is not None else None
     effective_lang_code = lang_code or primary_code or ""
@@ -445,21 +446,17 @@ def apply_review_results(
             _merge_review_note(parsed_srt[idx], result.issues, scores=result.scores)
 
             if project and episode:
-                try:
-                    from utils.review_feedback import record_feedback
-                    record_feedback(
-                        project=project,
-                        episode=episode,
-                        line_index=idx,
-                        source=original,
-                        bad_target=old_trans,
-                        corrected_target=normalized,
-                        reason=f"LLM Reviewer correction: {result.issues}",
-                        lang_code=lang_code,
-                        is_human_approved=False,
-                    )
-                except Exception:
-                    pass
+                feedback_items.append({
+                    "project": project,
+                    "episode": episode,
+                    "line_index": idx,
+                    "source": original,
+                    "bad_target": old_trans,
+                    "corrected_target": normalized,
+                    "reason": f"LLM Reviewer correction: {result.issues}",
+                    "lang_code": lang_code,
+                    "is_human_approved": False,
+                })
             retranslated += 1
         elif result.scores:
             # Check if any individual dimension is below the flag threshold
@@ -471,6 +468,13 @@ def apply_review_results(
             if min_score < flag_threshold:
                 _merge_review_note(parsed_srt[idx], result.issues, scores=result.scores)
                 flagged += 1
+
+    if feedback_items:
+        try:
+            from utils.review_feedback import record_feedback_batch
+            record_feedback_batch(feedback_items)
+        except Exception:
+            pass
 
     return {
         "retranslated": retranslated,

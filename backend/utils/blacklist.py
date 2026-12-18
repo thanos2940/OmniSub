@@ -63,6 +63,54 @@ def add(project: str, episode: str, line_index: int, source_text: str, bad_targe
         c.commit()
 
 
+_ORIG_ADD = add
+
+
+def add_batch(
+    items: List[Dict],
+    conn: Optional[sqlite3.Connection] = None,
+) -> int:
+    """Insert multiple rejected translations in a single batch.
+
+    When ``conn`` is provided, inserts are executed on that connection without
+    committing so the caller controls the enclosing transaction/savepoint.
+    Returns the number of non-empty rows inserted.
+    """
+    if not items:
+        return 0
+    now = datetime.now(timezone.utc).isoformat()
+    rows = []
+    for item in items:
+        bad_target = item.get("bad_target") or ""
+        if not bad_target.strip():
+            continue
+        rows.append((
+            item["project"],
+            item["episode"],
+            item["line_index"],
+            item.get("source_text") or "",
+            bad_target,
+            item.get("reason") or "",
+            now,
+        ))
+    if not rows:
+        return 0
+
+    sql = (
+        "INSERT INTO translation_blacklist "
+        "(project, episode, line_index, source_text, bad_target, reason, created_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?)"
+    )
+    if conn is not None:
+        conn.executemany(sql, rows)
+        return len(rows)
+
+    with _conn() as c:
+        c.executemany(sql, rows)
+        c.commit()
+    return len(rows)
+
+
 def for_lines(project: str, episode: str, indices: List[int]) -> Dict[int, List[str]]:
     """Map line_index -> [blacklisted targets] for the given indices."""
     if not indices:
