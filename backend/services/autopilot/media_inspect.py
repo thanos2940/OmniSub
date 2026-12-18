@@ -504,3 +504,132 @@ def extract_embedded_target(
                 tmp_srt.unlink(missing_ok=True)
     logger.info(f"Extracted embedded {target_code} subtitle (0 AI tokens) -> {out_main.name}")
     return outputs
+
+
+def should_bypass_embedded_target(options: Optional[Dict]) -> bool:
+    """True when request options explicitly require AI translation instead of embedded target reuse."""
+    opts = options or {}
+    translation_type = str(opts.get("translation_type") or "").strip().lower()
+    mode = str(opts.get("mode") or "").strip().lower()
+    return bool(
+        opts.get("force")
+        or opts.get("comparison_mode")
+        or mode == "full"
+        or translation_type in ("full", "original", "comparison")
+    )
+
+
+def try_extract_embedded_target_for_episode(
+    project_name: str,
+    episode_name: str,
+    *,
+    options: Optional[Dict] = None,
+    lang: str = "",
+    proj_meta: Optional[Dict] = None,
+    ep_meta: Optional[Dict] = None,
+    media_path: Optional[str] = None,
+    global_config: Optional[Dict] = None,
+    is_primary: Optional[bool] = None,
+) -> Optional[str]:
+    """Extract an embedded text target-language subtitle for an episode if eligible (0 AI tokens).
+
+    Checks bypass rules, autopilot config flags, existing target metadata/sidecars, probes the
+    container tracks, extracts the best matching text track, and persists updated episode metadata.
+    Any probe or extraction error is logged and swallowed so callers fall through to normal
+    translation without failing the job.
+    """
+    if should_bypass_embedded_target(options):
+        return None
+
+    try:
+        gc = global_config if global_config is not None else (storage.load_global_config() or {})
+        if not gc.get("autopilot_count_embedded_greek", True) or not gc.get("autopilot_extract_embedded_target", True):
+            return None
+
+        resolved_proj_meta = proj_meta if proj_meta is not None else (storage.load_project_metadata(project_name) or {})
+        resolved_ep_meta = ep_meta if ep_meta is not None else (storage.load_episode_metadata(project_name, episode_name) or {})
+
+        from integrations import embedded_subs
+        from utils.language_codes import to_code
+
+        primary_code = to_code(
+            resolved_proj_meta.get("target_language")
+            or gc.get("default_target_language")
+            or "Greek"
+        )
+        tgt_code = to_code(lang) if lang else primary_code
+        is_primary_lang = is_primary if is_primary is not None else (not lang or tgt_code == primary_code)
+        lang_meta_key = None if is_primary_lang else tgt_code
+
+        if storage.episode_has_target(resolved_ep_meta, lang_meta_key):
+            return None
+
+        resolved_media_path = media_path or resolved_ep_meta.get("arr_media_path")
+        if not resolved_media_path:
+            return None
+        if not Path(resolved_media_path).is_file():
+            try:
+                from integrations.path_resolver import PathResolver
+                found = PathResolver(gc.get("arr_path_mappings", [])).find_media_file(
+                    resolved_media_path, episode_name=episode_name
+                )
+                if found:
+                    resolved_media_path = found
+            except Exception:
+                pass
+        if not resolved_media_path or not Path(resolved_media_path).is_file():
+            return None
+
+        tools = embedded_subs.resolve_tools(gc)
+        tracks = probe_tracks(resolved_media_path, tools)
+        if not tracks:
+            return None
+
+        wanted = {v.lower() for v in variants_for(tgt_code)}
+        has_target_text = any(
+            t.is_supported_text and (t.language or "").strip().lower() in wanted
+            for t in tracks
+        )
+        if not has_target_text:
+            return None
+
+        keywords = embedded_subs.parse_keywords(gc.get("embedded_deprioritize_keywords"))
+        best_target = embedded_subs.select_track(tracks, tgt_code, keywords)
+        if best_target is None or find_language_sidecars(resolved_media_path, tgt_code):
+            return None
+
+        extracted = extract_embedded_target(
+            resolved_media_path,
+            best_target.to_dict(),
+            tgt_code,
+            gc.get("subtitle_lang_style"),
+            tools=tools,
+            config=gc,
+        )
+        if not extracted:
+            return None
+
+        target_path = str(extracted[0])
+        src_fp = resolved_ep_meta.get("arr_sub_fingerprint")
+        if is_primary_lang:
+            resolved_ep_meta["arr_has_target"] = True
+            resolved_ep_meta["arr_target_path"] = target_path
+            if src_fp is not None:
+                resolved_ep_meta["arr_translated_from_fingerprint"] = src_fp
+        else:
+            targets = resolved_ep_meta.setdefault("arr_targets", {})
+            targets[tgt_code] = {
+                "has_target": True,
+                "target_path": target_path,
+                "translated_from_fingerprint": src_fp,
+            }
+        storage.save_episode_metadata(project_name, episode_name, resolved_ep_meta)
+        logger.info(
+            f"Skipped AI translation for {project_name}/{episode_name}: "
+            f"extracted embedded {tgt_code} track -> {Path(target_path).name}"
+        )
+        return target_path
+    except Exception as emb_err:
+        logger.debug(f"Embedded target extraction skipped for {project_name}/{episode_name}: {emb_err}")
+        return None
+

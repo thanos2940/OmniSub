@@ -338,6 +338,7 @@ async def process_translation_item(*args, **kwargs) -> None:
         translation_type = options.get("translation_type", "saved")
         # "mode": "full" is how a request for the agent runner asks for a fresh translation (handed over here).
         force_new = (translation_type == "original" or options.get("force", False) or options.get("mode") == "full")
+        is_comparison = bool(options.get("comparison_mode") or translation_type == "comparison")
 
         ep_meta = storage.load_episode_metadata(project_name, episode_name)
         if not ep_meta:
@@ -374,13 +375,13 @@ async def process_translation_item(*args, **kwargs) -> None:
             update_job(job_id, log=f"Source subtitle changed since last translation ({tgt_lang}) — re-translating instead of reusing the stale target.")
 
         # Zero-token check: If Bazarr or an external source already supplied the target subtitle on disk, skip translation
-        if not force_new:
+        if not force_new and not is_comparison:
             target_already_present = False
             found_target_path = None
             if media_path:
                 src_lang = global_config.get("arr_source_language", "en")
                 scanner = SubtitleScannerService(source_lang_code=src_lang, target_lang_code=tgt_lang)
-                scan_res = scanner.scan_media_file(media_path)
+                scan_res = await asyncio.to_thread(scanner.scan_media_file, media_path)
                 if scan_res.has_target_sub and not is_stale:
                     target_already_present = True
                     found_target_path = scan_res.target_sub_path
@@ -401,6 +402,38 @@ async def process_translation_item(*args, **kwargs) -> None:
                 if found_target_path:
                     _record_target(ep_meta, is_primary_lang, tgt_lang, found_target_path, current_src_fp)
                 storage.save_episode_metadata(project_name, episode_name, ep_meta)
+                return
+
+        # Zero-token embedded target check: extract an embedded target-language text track off the event loop
+        from services.autopilot import media_inspect
+        if not media_inspect.should_bypass_embedded_target(options):
+            extracted_target_path = await asyncio.to_thread(
+                media_inspect.try_extract_embedded_target_for_episode,
+                project_name,
+                episode_name,
+                options=options,
+                lang=tgt_lang,
+                proj_meta=project_meta,
+                ep_meta=ep_meta,
+                media_path=media_path,
+                global_config=global_config,
+                is_primary=is_primary_lang,
+            )
+            if extracted_target_path:
+                logger.info(
+                    f"Extracted embedded target subtitle for {episode_name} at {extracted_target_path}. "
+                    f"Skipping AI translation (0 tokens used)."
+                )
+                update_job(job_id, log=f"Extracted embedded {tgt_lang} subtitle to: {extracted_target_path} (0 AI tokens).")
+                update_job(job_id, status="completed", progress=100.0, message="Translation completed (extracted embedded target).")
+                _record_target(ep_meta, is_primary_lang, tgt_lang, extracted_target_path, current_src_fp)
+                storage.save_episode_metadata(project_name, episode_name, ep_meta)
+                queue.update_status(
+                    item_id,
+                    status="completed",
+                    completed_at=datetime.now(timezone.utc).isoformat(),
+                    logs=jobs[job_id].logs if job_id in jobs else []
+                )
                 return
 
         # Auto-extract embedded track if episode has no source subtitle yet
@@ -437,7 +470,6 @@ async def process_translation_item(*args, **kwargs) -> None:
 
 
         # Comparison mode handling: side-by-side comparison without overwriting primary translation or exporting to disk
-        is_comparison = bool(options.get("comparison_mode") or translation_type == "comparison")
         if is_comparison:
             from utils.model_resolver import resolve_model
             comparison_key = options.get("comparison_key") or f"compare_{int(datetime.now(timezone.utc).timestamp())}"
