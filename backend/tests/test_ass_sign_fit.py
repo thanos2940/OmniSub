@@ -422,3 +422,232 @@ class TestMoveAndOverrideTagParsing:
         assert seen_bold and all(b is expected_bold for b in seen_bold)
         assert changed == (1 if expected_bold else 0)
 
+
+class TestStackedSignLayers:
+    def test_offset_multi_style_stacked_pair_wraps_identically(self):
+        """A 3px-offset Sign-Border and Sign-Fill pair must merge into one group,
+        ignore each other in collision checks, and wrap identically."""
+        subs = _make_subs(play_res_x=1920, fontsize=60.0, alignment=7)
+        subs.styles["Sign-Border"] = pysubs2.SSAStyle(fontname="Arial", fontsize=60.0, alignment=7)
+        subs.styles["Sign-Fill"] = pysubs2.SSAStyle(fontname="Arial", fontsize=60.0, alignment=7)
+
+        text = "Department of Strategic Operations"
+        # Left-aligned at x=1300 -> room = 1920*0.96 - 1300 = 543.2px, forcing a 2-3 line wrap (<= MAX_LINES).
+        # 3px vertical/horizontal offset previously caused Sign-Border to collide with Sign-Fill.
+        p_border = r"{\pos(1300,200)\an7\fs60}"
+        p_fill = r"{\pos(1303,203)\an7\fs60}"
+        ev_border = pysubs2.SSAEvent(start=0, end=3000, style="Sign-Border", text=p_border + text)
+        ev_fill = pysubs2.SSAEvent(start=0, end=3000, style="Sign-Fill", text=p_fill + text)
+        subs.events = [ev_border, ev_fill]
+
+        changed = fit_sign_events(
+            subs,
+            [
+                (ev_border, p_border, text, "", 0, 3000),
+                (ev_fill, p_fill, text, "", 0, 3000),
+            ],
+        )
+
+        assert changed == 2
+        body_border = ev_border.text[len(p_border):]
+        body_fill = ev_fill.text[len(p_fill):]
+        assert body_border == body_fill
+        assert r"\N" in body_border
+        assert r"\fscx" not in body_border
+
+    def test_three_layer_stacked_sign_wraps_identically(self):
+        """A 3-layer sign (border, shadow, fill) with distinct styles and offsets
+        must merge into a single group and wrap identically."""
+        subs = _make_subs(play_res_x=1920, fontsize=60.0, alignment=7)
+        for name in ("Sign-Border", "Sign-Shadow", "Sign-Fill"):
+            subs.styles[name] = pysubs2.SSAStyle(fontname="Arial", fontsize=60.0, alignment=7)
+
+        text = "Κεντρική Διεύθυνση Στρατηγικών Επιχειρήσεων"
+        p_border = r"{\pos(1000,200)\an7\fs60}"
+        p_fill = r"{\pos(1002,202)\an7\fs60}"
+        p_shadow = r"{\pos(1006,206)\an7\fs60}"
+        ev_border = pysubs2.SSAEvent(start=0, end=3000, style="Sign-Border", text=p_border + text)
+        ev_fill = pysubs2.SSAEvent(start=0, end=3000, style="Sign-Fill", text=p_fill + text)
+        ev_shadow = pysubs2.SSAEvent(start=0, end=3000, style="Sign-Shadow", text=p_shadow + text)
+        subs.events = [ev_border, ev_fill, ev_shadow]
+
+        changed = fit_sign_events(
+            subs,
+            [
+                (ev_border, p_border, text, "", 0, 3000),
+                (ev_fill, p_fill, text, "", 0, 3000),
+                (ev_shadow, p_shadow, text, "", 0, 3000),
+            ],
+        )
+
+        assert changed == 3
+        bodies = [
+            ev_border.text[len(p_border):],
+            ev_fill.text[len(p_fill):],
+            ev_shadow.text[len(p_shadow):],
+        ]
+        assert len(set(bodies)) == 1
+        assert r"\N" in bodies[0]
+        assert r"\fscx" not in bodies[0]
+
+    def test_stacked_sign_condenses_together_when_blocked_by_third_sign(self):
+        """When an unrelated third simultaneous sign occupies the wrap growth strip,
+        all stacked layers must condense together consistently."""
+        subs = _make_subs(play_res_x=1920, fontsize=60.0, alignment=7)
+        subs.styles["Sign-Border"] = pysubs2.SSAStyle(fontname="Arial", fontsize=60.0, alignment=7)
+        subs.styles["Sign-Fill"] = pysubs2.SSAStyle(fontname="Arial", fontsize=60.0, alignment=7)
+        subs.styles["Sign-Other"] = pysubs2.SSAStyle(fontname="Arial", fontsize=60.0, alignment=7)
+
+        text = "Department of Strategic Operations"
+        # 1-line height = 72px -> band [200, 272]; wrapping grows into [272, 344+].
+        # Unrelated sign at y=280 occupies [280, 352] directly in the growth strip.
+        p_border = r"{\pos(1300,200)\an7\fs60}"
+        p_fill = r"{\pos(1303,203)\an7\fs60}"
+        p_other = r"{\pos(1300,280)\an7\fs60}"
+        ev_border = pysubs2.SSAEvent(start=0, end=3000, style="Sign-Border", text=p_border + text)
+        ev_fill = pysubs2.SSAEvent(start=0, end=3000, style="Sign-Fill", text=p_fill + text)
+        ev_other = pysubs2.SSAEvent(start=0, end=3000, style="Sign-Other", text=p_other + "Άλλη Γραμμή")
+        subs.events = [ev_border, ev_fill, ev_other]
+
+        changed = fit_sign_events(
+            subs,
+            [
+                (ev_border, p_border, text, "", 0, 3000),
+                (ev_fill, p_fill, text, "", 0, 3000),
+                (ev_other, p_other, "Άλλη Γραμμή", "", 0, 3000),
+            ],
+        )
+
+        assert changed == 2
+        body_border = ev_border.text[len(p_border):]
+        body_fill = ev_fill.text[len(p_fill):]
+        assert body_border == body_fill
+        assert r"\N" not in body_border
+        assert r"\fscx" in body_border
+
+    def test_stacked_multi_layer_panning_runs_merge_and_match(self):
+        """Multi-frame panning runs across border and fill styles must merge into one
+        group so every frame of every layer gets the exact same layout."""
+        subs = _make_subs(play_res_x=1920, fontsize=60.0, alignment=7)
+        subs.styles["Sign-Border"] = pysubs2.SSAStyle(fontname="Arial", fontsize=60.0, alignment=7)
+        subs.styles["Sign-Fill"] = pysubs2.SSAStyle(fontname="Arial", fontsize=60.0, alignment=7)
+
+        text = "Department of Strategic Operations"
+        xs = [900, 1050, 1200, 1300]
+        raw_items = []
+        events = []
+        for idx, x in enumerate(xs):
+            start, end = idx * 100, (idx + 1) * 100
+            p_b = rf"{{\pos({x},200)\an7\fs60}}"
+            p_f = rf"{{\pos({x + 3},203)\an7\fs60}}"
+            ev_b = pysubs2.SSAEvent(start=start, end=end, style="Sign-Border", text=p_b + text)
+            ev_f = pysubs2.SSAEvent(start=start, end=end, style="Sign-Fill", text=p_f + text)
+            events.extend([ev_b, ev_f])
+            raw_items.append((ev_b, p_b, text, "", start, end))
+            raw_items.append((ev_f, p_f, text, "", start, end))
+        subs.events = events
+
+        changed = fit_sign_events(subs, raw_items)
+
+        assert changed == len(events)
+        bodies = [ev.text[ev.text.find("}") + 1:] for ev in events]
+        assert len(set(bodies)) == 1
+        assert r"\N" in bodies[0]
+        assert r"\fscx" not in bodies[0]
+
+    def test_distant_identical_text_signs_remain_independent(self):
+        """Two distinct simultaneous signs with identical text at separate screen
+        positions (or adjacent table rows) must not merge into one fitting group."""
+        subs = _make_subs(play_res_x=1920, fontsize=60.0, alignment=7)
+        subs.styles["Sign-Left"] = pysubs2.SSAStyle(fontname="Arial", fontsize=60.0, alignment=7)
+        subs.styles["Sign-Right"] = pysubs2.SSAStyle(fontname="Arial", fontsize=60.0, alignment=7)
+
+        # Text fits comfortably at x=100 (room ~1743px) but overflows at x=1300 (room ~543px).
+        text = "Department of Strategic Operations"
+        p_left = r"{\pos(100,100)\an7\fs60}"
+        p_right = r"{\pos(1300,600)\an7\fs60}"
+        ev_left = pysubs2.SSAEvent(start=0, end=3000, style="Sign-Left", text=p_left + text)
+        ev_right = pysubs2.SSAEvent(start=0, end=3000, style="Sign-Right", text=p_right + text)
+        subs.events = [ev_left, ev_right]
+
+        changed = fit_sign_events(
+            subs,
+            [
+                (ev_left, p_left, text, "", 0, 3000),
+                (ev_right, p_right, text, "", 0, 3000),
+            ],
+        )
+
+        assert changed == 1
+        assert ev_left.text == p_left + text
+        right_body = ev_right.text[len(p_right):]
+        assert r"\N" in right_body
+
+    def test_adjacent_table_rows_with_identical_text_do_not_merge(self):
+        """Two stacked table rows with identical text and vertical overlap < 50%
+        must stay separate so the upper row detects the lower row as a collision."""
+        subs = _make_subs(play_res_x=1920, fontsize=60.0, alignment=7)
+        subs.styles["Row-1"] = pysubs2.SSAStyle(fontname="Arial", fontsize=60.0, alignment=7)
+        subs.styles["Row-2"] = pysubs2.SSAStyle(fontname="Arial", fontsize=60.0, alignment=7)
+
+        text = "Department of Strategic Operations"
+        # 1-line height = 72px: Row-1 at y=200 -> [200, 272], Row-2 at y=280 -> [280, 352] (0% overlap).
+        # Row-1 cannot wrap without colliding into Row-2, while Row-2 has open space below and can wrap.
+        p_row1 = r"{\pos(1300,200)\an7\fs60}"
+        p_row2 = r"{\pos(1300,280)\an7\fs60}"
+        ev_row1 = pysubs2.SSAEvent(start=0, end=3000, style="Row-1", text=p_row1 + text)
+        ev_row2 = pysubs2.SSAEvent(start=0, end=3000, style="Row-2", text=p_row2 + text)
+        subs.events = [ev_row1, ev_row2]
+
+        changed = fit_sign_events(
+            subs,
+            [
+                (ev_row1, p_row1, text, "", 0, 3000),
+                (ev_row2, p_row2, text, "", 0, 3000),
+            ],
+        )
+
+        assert changed == 2
+        row1_body = ev_row1.text[len(p_row1):]
+        row2_body = ev_row2.text[len(p_row2):]
+        assert r"\N" not in row1_body
+        assert r"\fscx" in row1_body
+        assert r"\N" in row2_body
+        assert r"\fscx" not in row2_body
+
+    @pytest.mark.parametrize(
+        "zero_prefix",
+        [
+            r"{\pos(1300,200)\an7\fs60\fscx0}",
+            r"{\pos(1303,203)\an7\fs60\fscx0}",
+            r"{\pos(1300,200)\an7\fs0}",
+        ],
+    )
+    def test_zero_width_stacked_layer_untouched_and_does_not_block_sibling(self, zero_prefix):
+        """A stacked layer with \\fscx0 or \\fs0 must remain untouched while being
+        excluded from blocking its visible sibling layer from wrapping."""
+        subs = _make_subs(play_res_x=1920, fontsize=60.0, alignment=7)
+        subs.styles["Sign-Hidden"] = pysubs2.SSAStyle(fontname="Arial", fontsize=60.0, alignment=7)
+        subs.styles["Sign-Fill"] = pysubs2.SSAStyle(fontname="Arial", fontsize=60.0, alignment=7)
+
+        text = "Department of Strategic Operations"
+        p_fill = r"{\pos(1300,200)\an7\fs60}"
+        ev_hidden = pysubs2.SSAEvent(start=0, end=3000, style="Sign-Hidden", text=zero_prefix + text)
+        ev_fill = pysubs2.SSAEvent(start=0, end=3000, style="Sign-Fill", text=p_fill + text)
+        subs.events = [ev_hidden, ev_fill]
+
+        changed = fit_sign_events(
+            subs,
+            [
+                (ev_hidden, zero_prefix, text, "", 0, 3000),
+                (ev_fill, p_fill, text, "", 0, 3000),
+            ],
+        )
+
+        assert changed == 1
+        assert ev_hidden.text == zero_prefix + text
+        fill_body = ev_fill.text[len(p_fill):]
+        assert r"\N" in fill_body
+        assert r"\fscx" not in fill_body
+
+

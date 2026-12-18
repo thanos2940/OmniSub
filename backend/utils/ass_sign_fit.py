@@ -18,7 +18,7 @@ runs on the export copy only (the editor's data is never touched):
 from __future__ import annotations
 
 import re
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Set, Tuple
 
 _POS = re.compile(r"\\pos\(\s*(-?[\d.]+)\s*,\s*(-?[\d.]+)\s*\)")
 _MOVE = re.compile(
@@ -197,12 +197,21 @@ def fit_translated_sign_group(
         for it, room in active
     )
     lines = wrap_words(ref.text, ref.fs, ref.bold, limit)
-    collides = any(_collides(it, all_items, len(lines), lines, frame_w) for it in group) if lines else True
+    group_set = set(group)
+    collides = (
+        any(
+            _collides(it, all_items, len(lines), lines, frame_w, exclude=group_set)
+            for it in group
+            if it.fscx > 0 and it.fs > 0
+        )
+        if lines
+        else True
+    )
     if lines and len(lines) <= MAX_LINES and len(lines) > ref.lines and not collides:
         wrapped_text = _plain_to_ass_text("\n".join(lines))
         changed = 0
         for it in group:
-            if it.fscx <= 0:
+            if it.fscx <= 0 or it.fs <= 0:
                 continue
             it.ev.text = it.prefix + wrapped_text + it.suffix
             changed += 1
@@ -212,7 +221,7 @@ def fit_translated_sign_group(
     changed = 0
     plain_text = _plain_to_ass_text(ref.text)
     for it in group:
-        if it.fscx <= 0:
+        if it.fscx <= 0 or it.fs <= 0:
             continue
         floor_fscx = min(MIN_CONDENSE, int(it.fscx))
         new_fscx = max(floor_fscx, int(it.fscx * min_ratio))
@@ -298,25 +307,89 @@ def fit_sign_events(subs, raw_items: List[Tuple]) -> int:
     for it in items:
         sign_groups.setdefault((it.ev.style or "", it.text.strip()), []).append(it)
 
-    changed = 0
-    for group in sign_groups.values():
+    runs_by_text: Dict[str, List[List[_Item]]] = {}
+    for (_style, text_key), group in sign_groups.items():
         group.sort(key=lambda it: (it.start, it.end))
         run: List[_Item] = []
         run_end = 0
         for it in group:
             if run and it.start - run_end > 150:
-                changed += fit_translated_sign_group(run, frame_w, items)
+                runs_by_text.setdefault(text_key, []).append(run)
                 run = [it]
                 run_end = it.end
             else:
                 run.append(it)
                 run_end = max(run_end, it.end)
         if run:
-            changed += fit_translated_sign_group(run, frame_w, items)
+            runs_by_text.setdefault(text_key, []).append(run)
+
+    changed = 0
+    for runs in runs_by_text.values():
+        for merged_group in _merge_colocated_runs(runs):
+            changed += fit_translated_sign_group(merged_group, frame_w, items)
     return changed
 
 
-def _collides(it: _Item, items: List[_Item], n_lines: int, lines: List[str], frame_w: float) -> bool:
+def _items_colocated(a: _Item, b: _Item) -> bool:
+    """Return True if two sign items overlap in time and share co-located initial geometry."""
+    if a.start >= b.end or b.start >= a.end:
+        return False
+    wa = _widest(a)
+    wb = _widest(b)
+    if (wa <= 0 or wb <= 0) and a.x == b.x and a.y == b.y:
+        return True
+    ax0, ax1 = _hspan(a, wa)
+    bx0, bx1 = _hspan(b, wb)
+    if not (ax1 > bx0 and bx1 > ax0):
+        return False
+    a_top, a_bot = _vband(a, a.lines)
+    b_top, b_bot = _vband(b, b.lines)
+    min_h = min(a_bot - a_top, b_bot - b_top)
+    if min_h <= 0:
+        return False
+    v_overlap = min(a_bot, b_bot) - max(a_top, b_top)
+    return v_overlap >= 0.5 * min_h
+
+
+def _merge_colocated_runs(runs: List[List[_Item]]) -> List[List[_Item]]:
+    """Merge runs with identical text when any item pair overlaps in time and geometry."""
+    n = len(runs)
+    if n <= 1:
+        return runs
+
+    spans = [(run[0].start, max(it.end for it in run)) for run in runs]
+    parent = list(range(n))
+
+    def find(i: int) -> int:
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    for i in range(n):
+        start_i, end_i = spans[i]
+        for j in range(i + 1, n):
+            start_j, end_j = spans[j]
+            if start_i >= end_j or start_j >= end_i:
+                continue
+            ri, rj = find(i), find(j)
+            if ri != rj and any(_items_colocated(a, b) for a in runs[i] for b in runs[j]):
+                parent[rj] = ri
+
+    components: Dict[int, List[_Item]] = {}
+    for i, run in enumerate(runs):
+        components.setdefault(find(i), []).extend(run)
+    return list(components.values())
+
+
+def _collides(
+    it: _Item,
+    items: List[_Item],
+    n_lines: int,
+    lines: List[str],
+    frame_w: float,
+    exclude: Optional[Set[_Item]] = None,
+) -> bool:
     """Would ``n_lines`` lines of ``it`` land on another sign visible at the same time?"""
     if n_lines <= it.lines:
         return False
@@ -332,7 +405,7 @@ def _collides(it: _Item, items: List[_Item], n_lines: int, lines: List[str], fra
     width = max(text_width(l, it.fs, it.bold) for l in lines) * it.fscx / 100.0
     x0, x1 = _hspan(it, width)
     for other in items:
-        if other is it or other.start >= it.end or other.end <= it.start:
+        if other is it or (exclude and other in exclude) or other.start >= it.end or other.end <= it.start:
             continue
         o_top, o_bot = _vband(other, other.lines)
         # only the newly occupied strip(s) matter
