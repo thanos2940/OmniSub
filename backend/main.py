@@ -9,8 +9,9 @@ import os
 import asyncio
 import logging
 from contextlib import asynccontextmanager
-from typing import Dict, Optional
+from typing import Dict, Optional, Tuple
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
@@ -490,19 +491,84 @@ app.add_middleware(
 )
 
 _UNSAFE_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
+_ORIGIN_SCHEME_MAP = {"http": "http", "https": "https", "ws": "http", "wss": "https"}
+_DEFAULT_PORTS = {"http": 80, "https": 443}
 
 
-def _cross_site(headers) -> bool:
-    """A browser request made by a page of another site (Fetch Metadata), from an origin not allowed above.
-    Server-to-server callers (Sonarr, Radarr, MorpiceHub, curl) send no Sec-Fetch-Site and are never refused."""
-    return headers.get("sec-fetch-site") == "cross-site" and headers.get("origin", "") not in _allowed_origins
+def _parse_origin(origin: str) -> Optional[Tuple[str, str, int]]:
+    """Normalize an HTTP(S)/WS(S) origin string to ``(scheme, hostname, port)``.
+
+    Returns ``None`` for ``null``, empty, or malformed origins (including any
+    path, query, fragment, userinfo, non-HTTP(S) scheme, or invalid port).
+    """
+    if not origin or not isinstance(origin, str):
+        return None
+    raw = origin.strip()
+    if not raw or raw.lower() == "null":
+        return None
+    try:
+        parsed = urlsplit(raw)
+        scheme = _ORIGIN_SCHEME_MAP.get(parsed.scheme.lower())
+        if not scheme or not parsed.hostname:
+            return None
+        if parsed.path or parsed.query or parsed.fragment or parsed.username is not None or parsed.password is not None:
+            return None
+        port = parsed.port if parsed.port is not None else _DEFAULT_PORTS[scheme]
+    except ValueError:
+        return None
+    return (scheme, parsed.hostname.lower(), port)
+
+
+def _cross_site(headers, url=None) -> bool:
+    """True when a browser request comes from an untrusted origin or cross-site context.
+
+    Checks both Fetch Metadata (``Sec-Fetch-Site``) and the ``Origin`` header:
+    - Requests omitting both ``Origin`` and ``Sec-Fetch-Site`` (server-to-server callers such as
+      Sonarr, Radarr, MorpiceHub, curl) are never refused.
+    - When ``Origin`` is present, it must either be in ``_allowed_origins`` or match the request's
+      own normalized origin (scheme, host, port). ``Origin: null`` and malformed origins are refused.
+    - ``Sec-Fetch-Site: cross-site`` is refused unless ``Origin`` is in ``_allowed_origins``.
+    """
+    fetch_site = (headers.get("sec-fetch-site") or "").strip().lower()
+    raw_origin = headers.get("origin")
+    if raw_origin is None:
+        return fetch_site == "cross-site"
+
+    raw_origin = raw_origin.strip()
+    parsed_origin = _parse_origin(raw_origin)
+    if raw_origin in _allowed_origins or (
+        parsed_origin is not None and any(_parse_origin(allowed) == parsed_origin for allowed in _allowed_origins)
+    ):
+        return False
+
+    if fetch_site == "cross-site" or parsed_origin is None:
+        return True
+
+    raw_scheme = (getattr(url, "scheme", None) or "http").lower()
+    scheme = _ORIGIN_SCHEME_MAP.get(raw_scheme, "http")
+    host = (headers.get("host") or getattr(url, "netloc", None) or "").strip()
+    if not host:
+        return True
+
+    target = _parse_origin(f"{scheme}://{host}")
+    if target is not None and parsed_origin == target:
+        return False
+
+    # Reverse proxies terminating TLS may forward plain HTTP to Uvicorn while preserving Host.
+    # Allow an HTTPS Origin matching the same Host (never allow HTTP -> HTTPS downgrade).
+    if scheme == "http" and parsed_origin[0] == "https":
+        https_target = _parse_origin(f"https://{host}")
+        if https_target is not None and parsed_origin == https_target:
+            return False
+
+    return True
 
 
 @app.middleware("http")
 async def refuse_cross_site_writes(request: Request, call_next):
     """CSRF guard: a page on another site must not change anything here, even without auth (a request
     without custom headers or a JSON body gets no CORS preflight, so CORS alone cannot stop it)."""
-    if request.method in _UNSAFE_METHODS and _cross_site(request.headers):
+    if request.method in _UNSAFE_METHODS and _cross_site(request.headers, request.url):
         return JSONResponse({"detail": "Cross-site request refused."}, status_code=403)
     return await call_next(request)
 
@@ -638,7 +704,7 @@ async def websocket_endpoint(websocket: WebSocket):
     """Real-time event feed for browser UI (agent submissions, queue updates, disk sync)."""
     from utils.event_broadcaster import broadcaster
     from utils import auth as auth_utils
-    if _cross_site(websocket.headers):   # another site's page must not read the event feed
+    if _cross_site(websocket.headers, websocket.url):   # another site's page must not read the event feed
         await websocket.close(code=1008)
         return
     client_host = websocket.client.host if websocket.client else ""
