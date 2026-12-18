@@ -234,7 +234,7 @@ describe('Visibility pause and adaptive idle polling profile', () => {
         expect(MockWebSocket.instances).toHaveLength(socketsBeforeHideWindow + 1);
     });
 
-    it('cuts idle visible ActivityPage (agent engine, queue tab) from 40 req/min to 9 req/min and gates runner log polling', async () => {
+    it('cuts idle visible ActivityPage (agent engine, queue tab) from 40 req/min to 4 req/min and gates runner log polling', async () => {
         renderApp('/activity', <ActivityPage />);
         await tick(0);
         act(() => { MockWebSocket.instances[0]?.open(); });
@@ -250,14 +250,14 @@ describe('Visibility pause and adaptive idle polling profile', () => {
         expect(idleCounts).toEqual({
             activity: 1,       // 60s WS-idle safety net (down from 12)
             runner: 0,         // stopped & log drawer closed (down from 20)
-            queue: 6,          // 10s visible queue tab
+            queue: 1,          // 60s WS-idle safety net (down from 6)
             reviewCount: 1,    // 60s TopBar
             updateStatus: 1,   // 60s TopBar
             events: 0,         // WS open
             autopilotStatus: 0,
             autopilotItems: 0,
         });
-        expect(totalRequests(idleCounts)).toBe(9);
+        expect(totalRequests(idleCounts)).toBe(4);
 
         // LOG_EVENTS still triggers a runner refresh even while stopped and log drawer closed
         act(() => {
@@ -280,6 +280,13 @@ describe('Visibility pause and adaptive idle polling profile', () => {
         fireEvent.click(screen.getByRole('button', { name: /hide log/i }));
         await tick(15000);
         expect(api.getAgentRunner).toHaveBeenCalledTimes(0);
+
+        // Closing the WebSocket reverts idle ActivityPage queue polling to 10s (6 req/min)
+        act(() => { MockWebSocket.instances[0]?.close(); });
+        await tick(0);
+        clearApiCounts();
+        await tick(60000);
+        expect(countPeriodicRequests().queue).toBe(6);
     });
 
     it('skips GET /api/agent/runner entirely on idle visible ActivityPage under model-only engine', async () => {
@@ -301,7 +308,38 @@ describe('Visibility pause and adaptive idle polling profile', () => {
 
         const idleCounts = countPeriodicRequests();
         expect(idleCounts.runner).toBe(0);
-        expect(totalRequests(idleCounts)).toBe(9);
+        expect(idleCounts.queue).toBe(1);
+        expect(totalRequests(idleCounts)).toBe(4);
+    });
+
+    it('cuts idle visible Editor view (useEpisodeQueue) from 4 queue polls/min to 1/min when WS is open and reverts to 15s on close', async () => {
+        renderApp('/project/Show/episode/S01E01', <EditorPollerStub projectName="Show" />);
+        await tick(0);
+        act(() => { MockWebSocket.instances[0]?.open(); });
+        await tick(0);
+
+        clearApiCounts();
+        await tick(60000);
+
+        const idleCounts = countPeriodicRequests();
+        expect(idleCounts).toEqual({
+            activity: 1,       // 60s WS-idle safety net
+            runner: 0,
+            queue: 1,          // 60s WS-idle safety net (down from 4)
+            reviewCount: 1,    // 60s TopBar
+            updateStatus: 1,   // 60s TopBar
+            events: 0,         // WS open
+            autopilotStatus: 0,
+            autopilotItems: 0,
+        });
+        expect(totalRequests(idleCounts)).toBe(4);
+
+        // Closing the WebSocket immediately reverts idle useEpisodeQueue polling to 15s (4 req/min)
+        act(() => { MockWebSocket.instances[0]?.close(); });
+        await tick(0);
+        clearApiCounts();
+        await tick(60000);
+        expect(countPeriodicRequests().queue).toBe(4);
     });
 
     it('pauses periodic queue polling on autopilot tab (cutting 64 req/min to 27 req/min) and refreshes on return', async () => {
@@ -330,7 +368,7 @@ describe('Visibility pause and adaptive idle polling profile', () => {
         expect(totalRequests(autopilotCounts)).toBe(27);
 
         // QUEUE_EVENTS still refreshes queue data for badge counts while on autopilot tab
-        api.getQueue.mockResolvedValueOnce({
+        api.getQueue.mockResolvedValue({
             data: {
                 items: [{ id: 1, status: 'pending', project_name: 'Show', episode_name: 'S01E01' }],
                 summary: { pending: 1 },
@@ -344,7 +382,7 @@ describe('Visibility pause and adaptive idle polling profile', () => {
         await tick(0);
         expect(api.getQueue).toHaveBeenCalledTimes(1);
 
-        // Switching from autopilot back to queue runs one immediate refresh and resumes 10s polling
+        // Switching from autopilot back to queue runs one immediate refresh and resumes 10s polling while active
         api.getQueue.mockClear();
         fireEvent.click(screen.getByRole('tab', { name: /queue/i }));
         await tick(0);

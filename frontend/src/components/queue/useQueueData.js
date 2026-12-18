@@ -1,11 +1,15 @@
 import { useState, useEffect, useCallback, useRef } from 'react';
 import { api } from '../../api';
+import { useWsConnected } from '../../context/JobContext';
 import { usePoll } from '../../hooks/usePoll';
+import { isQueueStatus } from './queueStatus';
 
 // A runner claiming an episode (agent_task_claimed) turns its row from Waiting to Translating: show that at once.
 const QUEUE_EVENTS = ['queue_updated', 'agent_submission', 'sync_completed', 'agent_runner_submitted', 'agent_task_claimed'];
+const TERMINAL_JOB_STATUSES = ['completed', 'failed', 'cancelled'];
 
 export const useQueueData = ({ toast, activeJobs, isVisibleTab = true }) => {
+    const wsConnected = useWsConnected();
     const [queueData, setQueueData] = useState({ items: [], summary: {}, rate_limits: {}, paused: false });
     const [loading, setLoading] = useState(true);
     const [error, setError] = useState(null);
@@ -36,10 +40,14 @@ export const useQueueData = ({ toast, activeJobs, isVisibleTab = true }) => {
         }
     }, []);
 
-    // The queue list: every 10 s while the queue or history tab is visible, paused while hidden or on autopilot,
-    // and refreshed at once when the server says it changed.
+    const hasActiveQueueItems = (queueData.items || []).some(item => isQueueStatus(item?.status));
+    const hasActiveJobs = Object.values(activeJobs || {}).some(job => job && !TERMINAL_JOB_STATUSES.includes(job.status));
+    const isIdle = !hasActiveQueueItems && !hasActiveJobs;
+
+    // The queue list: every 10 s while active or without WebSocket, slowed to a 60 s safety net when idle on a
+    // live WebSocket, paused while hidden or on autopilot, and refreshed at once when the server says it changed.
     const { refresh } = usePoll(loadQueue, {
-        intervalMs: isVisibleTab ? 10000 : null,
+        intervalMs: !isVisibleTab ? null : (wsConnected && isIdle ? 60000 : 10000),
         refreshOn: QUEUE_EVENTS,
     });
     const fetchQueue = useCallback(() => refresh().catch(() => {}), [refresh]);

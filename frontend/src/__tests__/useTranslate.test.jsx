@@ -102,4 +102,80 @@ describe('useEpisodeQueue', () => {
         expect(result.current.active).toBe(emptyMap);
         expect(onSettled).toHaveBeenCalledTimes(1);
     });
+
+    it('forwards ETag on repeat polls, skips state updates and onSettled on HTTP 304, and resets ETag on projectName change or error', async () => {
+        const onSettled = vi.fn();
+        api.getQueue
+            .mockResolvedValueOnce({
+                status: 200,
+                headers: { etag: 'W/"eq-1"' },
+                data: {
+                    items: [{ project_name: 'ShowA', episode_name: 'S01E01', status: 'running', progress: 30 }],
+                    extractions: [],
+                },
+            })
+            .mockResolvedValueOnce({
+                status: 304,
+                headers: { etag: 'W/"eq-1"' },
+                data: '',
+            })
+            .mockResolvedValueOnce({
+                status: 200,
+                headers: { etag: 'W/"eq-2"' },
+                data: {
+                    items: [{ project_name: 'ShowB', episode_name: 'S01E02', status: 'queued', progress: null }],
+                    extractions: [],
+                },
+            })
+            .mockRejectedValueOnce(new Error('network error'))
+            .mockResolvedValueOnce({
+                status: 200,
+                headers: { etag: 'W/"eq-3"' },
+                data: {
+                    items: [],
+                    extractions: [],
+                },
+            });
+
+        let renderCount = 0;
+        const { result, rerender } = renderHook(
+            ({ project }) => {
+                renderCount += 1;
+                return useEpisodeQueue(project, onSettled);
+            },
+            { initialProps: { project: 'ShowA' } },
+        );
+        await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+
+        expect(api.getQueue).toHaveBeenCalledTimes(1);
+        expect(api.getQueue.mock.calls[0]).toEqual([false, 'ShowA', expect.any(Object), null, true]);
+        const activeAfter200 = result.current.active;
+        expect(activeAfter200.get('S01E01')).toEqual({ phase: 'running', progress: 30 });
+
+        // Repeat poll sends stored ETag; HTTP 304 returns early without re-render, state update, or onSettled
+        const rendersBefore304 = renderCount;
+        await act(async () => { await result.current.refresh(); });
+        expect(api.getQueue).toHaveBeenCalledTimes(2);
+        expect(api.getQueue.mock.calls[1]).toEqual([false, 'ShowA', expect.any(Object), 'W/"eq-1"', true]);
+        expect(renderCount).toBe(rendersBefore304);
+        expect(result.current.active).toBe(activeAfter200);
+        expect(onSettled).not.toHaveBeenCalled();
+
+        // Changing projectName resets ETag to null on the next poll
+        rerender({ project: 'ShowB' });
+        await act(async () => { await result.current.refresh(); });
+        expect(api.getQueue).toHaveBeenCalledTimes(3);
+        expect(api.getQueue.mock.calls[2]).toEqual([false, 'ShowB', expect.any(Object), null, true]);
+        expect(result.current.active.get('S01E02')).toEqual({ phase: 'queued', progress: null });
+
+        // Request error clears ETag to null for the subsequent poll
+        await act(async () => { await result.current.refresh(); });
+        expect(api.getQueue).toHaveBeenCalledTimes(4);
+        expect(api.getQueue.mock.calls[3]).toEqual([false, 'ShowB', expect.any(Object), 'W/"eq-2"', true]);
+
+        await act(async () => { await result.current.refresh(); });
+        expect(api.getQueue).toHaveBeenCalledTimes(5);
+        expect(api.getQueue.mock.calls[4]).toEqual([false, 'ShowB', expect.any(Object), null, true]);
+        expect(result.current.active.size).toBe(0);
+    });
 });

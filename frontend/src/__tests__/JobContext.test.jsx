@@ -1,4 +1,4 @@
-import { renderHook, act } from '@testing-library/react';
+import { render, renderHook, act } from '@testing-library/react';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 
 vi.mock('../api', () => ({
@@ -12,7 +12,7 @@ vi.mock('../api', () => ({
 }));
 
 import { api } from '../api';
-import { JobProvider, useJobs, STARTED_KEY } from '../context/JobContext';
+import { JobProvider, useJobs, useWsConnected, STARTED_KEY } from '../context/JobContext';
 
 const emptySnapshot = (over = {}) => ({
     ts: 1,
@@ -524,5 +524,114 @@ describe('JobContext', () => {
         document.dispatchEvent(new Event('visibilitychange'));
         await tick(0);
         expect(MockWebSocket.instances).toHaveLength(1);
+    });
+
+    it('exposes wsConnected via useWsConnected and useJobs on open/close/error without re-rendering useWsConnected consumers on snapshot updates', async () => {
+        // Standalone useWsConnected outside JobProvider defaults safely to false
+        const standalone = renderHook(() => useWsConnected());
+        expect(standalone.result.current).toBe(false);
+        standalone.unmount();
+
+        class MockWebSocket {
+            static CONNECTING = 0;
+            static OPEN = 1;
+            static CLOSED = 3;
+            static instances = [];
+            constructor(url) {
+                this.url = url;
+                this.readyState = MockWebSocket.CONNECTING;
+                MockWebSocket.instances.push(this);
+            }
+            open() {
+                this.readyState = MockWebSocket.OPEN;
+                this.onopen?.();
+            }
+            send() {}
+            error() {
+                this.onerror?.(new Event('error'));
+            }
+            close() {
+                this.readyState = MockWebSocket.CLOSED;
+                this.onclose?.();
+            }
+        }
+        vi.stubGlobal('WebSocket', MockWebSocket);
+        serveSnapshots([
+            emptySnapshot({ ts: 1, summary: { pending: 0, running: 0, completed: 0, failed: 0 } }),
+            emptySnapshot({ ts: 2, summary: { pending: 0, running: 0, completed: 1, failed: 0 } }),
+        ]);
+
+        let wsHookRenders = 0;
+        const wsConsumer = renderHook(() => {
+            wsHookRenders += 1;
+            return useWsConnected();
+        }, { wrapper });
+
+        let latestJobs = null;
+        let latestWs = null;
+        const JobsConsumer = () => {
+            latestJobs = useJobs();
+            return null;
+        };
+        const WsOnlyChild = () => {
+            latestWs = useWsConnected();
+            return null;
+        };
+
+        render(
+            <JobProvider>
+                <JobsConsumer />
+                <WsOnlyChild />
+            </JobProvider>,
+        );
+        await tick(0);
+
+        expect(wsConsumer.result.current).toBe(false);
+        expect(latestWs).toBe(false);
+        expect(latestJobs.wsConnected).toBe(false);
+
+        // Open sockets -> transitions to true
+        act(() => {
+            MockWebSocket.instances.forEach(s => s.open());
+        });
+        await tick(0);
+        expect(wsConsumer.result.current).toBe(true);
+        expect(latestWs).toBe(true);
+        expect(latestJobs.wsConnected).toBe(true);
+
+        // Unrelated snapshot update must NOT re-render a useWsConnected-only consumer
+        const rendersBeforeSnapshot = wsHookRenders;
+        await tick(60000);
+        expect(wsHookRenders).toBe(rendersBeforeSnapshot);
+        expect(latestJobs.snapshot.summary.completed).toBe(1);
+
+        // Close socket -> transitions to false
+        act(() => {
+            MockWebSocket.instances.forEach(s => s.close());
+        });
+        await tick(0);
+        expect(wsConsumer.result.current).toBe(false);
+        expect(latestWs).toBe(false);
+        expect(latestJobs.wsConnected).toBe(false);
+
+        // Reconnect after 3s, open, then error -> transitions true -> false
+        const prevCount = MockWebSocket.instances.length;
+        await tick(3000);
+        expect(MockWebSocket.instances.length).toBeGreaterThan(prevCount);
+        act(() => {
+            MockWebSocket.instances.slice(prevCount).forEach(s => s.open());
+        });
+        await tick(0);
+        expect(wsConsumer.result.current).toBe(true);
+        expect(latestWs).toBe(true);
+        expect(latestJobs.wsConnected).toBe(true);
+
+        act(() => {
+            MockWebSocket.instances.slice(prevCount).forEach(s => s.error());
+        });
+        await tick(0);
+        expect(wsConsumer.result.current).toBe(false);
+        expect(latestWs).toBe(false);
+        expect(latestJobs.wsConnected).toBe(false);
     });
 });

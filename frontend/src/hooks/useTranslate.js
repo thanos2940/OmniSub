@@ -3,6 +3,7 @@
 // Gemini worker path. Also: the engine setting, and the live queue state of a project's episodes.
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { api } from '../api';
+import { useWsConnected } from '../context/JobContext';
 import { formatErrorMessage } from '../context/ToastContext';
 import { usePoll } from './usePoll';
 
@@ -174,38 +175,52 @@ function sameActiveMap(prev, next) {
 // Live queue state of one project's episodes: Map(episodeName -> {phase: 'running'|'queued'|'extracting', progress}).
 // `onSettled` fires when an episode that was in the queue is no longer there (so the page can reload it).
 export function useEpisodeQueue(projectName, onSettled) {
+    const wsConnected = useWsConnected();
     const [active, setActive] = useState(() => new Map());
     const previous = useRef(new Set());
     const settledRef = useRef(onSettled);
     settledRef.current = onSettled;
+    const etagRef = useRef(null);
+
+    useEffect(() => {
+        etagRef.current = null;
+    }, [projectName]);
 
     const poll = useCallback(async ({ signal } = {}) => {
         if (!projectName) return '';
-        const res = await api.getQueue(false, projectName, signal, null, true);
-        const mine = String(projectName).toLowerCase();
-        const next = new Map();
-        const consider = (item, kind) => {
-            if (!item?.episode_name || String(item.project_name || '').toLowerCase() !== mine) return;
-            const status = item.status;
-            if (!['running', 'pending', 'queued'].includes(status)) return;
-            const phase = kind === 'extraction' ? 'extracting' : (status === 'running' ? 'running' : 'queued');
-            if (next.has(item.episode_name) && phase !== 'running') return;
-            next.set(item.episode_name, { phase, progress: Number.isFinite(item.progress) ? item.progress : null });
-        };
-        (res.data?.items || []).forEach(i => consider(i, i.kind === 'extraction' ? 'extraction' : 'translation'));
-        (res.data?.extractions || []).forEach(i => consider(i, 'extraction'));
-        const gone = [...previous.current].some(name => !next.has(name));
-        previous.current = new Set(next.keys());
-        setActive(prev => (sameActiveMap(prev, next) ? prev : next));
-        if (gone) settledRef.current?.();
-        return JSON.stringify([...next.entries()]);
+        try {
+            const res = await api.getQueue(false, projectName, signal, etagRef.current, true);
+            if (res.status === 304) return '';
+            if (res.headers?.etag) etagRef.current = res.headers.etag;
+            const mine = String(projectName).toLowerCase();
+            const next = new Map();
+            const consider = (item, kind) => {
+                if (!item?.episode_name || String(item.project_name || '').toLowerCase() !== mine) return;
+                const status = item.status;
+                if (!['running', 'pending', 'queued'].includes(status)) return;
+                const phase = kind === 'extraction' ? 'extracting' : (status === 'running' ? 'running' : 'queued');
+                if (next.has(item.episode_name) && phase !== 'running') return;
+                next.set(item.episode_name, { phase, progress: Number.isFinite(item.progress) ? item.progress : null });
+            };
+            (res.data?.items || []).forEach(i => consider(i, i.kind === 'extraction' ? 'extraction' : 'translation'));
+            (res.data?.extractions || []).forEach(i => consider(i, 'extraction'));
+            const gone = [...previous.current].some(name => !next.has(name));
+            previous.current = new Set(next.keys());
+            setActive(prev => (sameActiveMap(prev, next) ? prev : next));
+            if (gone) settledRef.current?.();
+            return JSON.stringify([...next.entries()]);
+        } catch (err) {
+            if (!signal?.aborted) etagRef.current = null;
+            throw err;
+        }
     }, [projectName]);
 
-    // A page about one show: its queue rows change on events, so a slow timer is enough while nothing runs. While
-    // something of this show is queued or running, every few seconds, so the row follows the runner's progress; a
-    // runner claiming an episode (agent_task_claimed) or changing state shows at once.
+    // A page about one show: its queue rows change on events, so a 60 s safety net is enough while idle on a live
+    // WebSocket (15 s fallback when disconnected). While something of this show is queued or running, poll every 4 s
+    // so the row follows the runner's progress; a runner claiming an episode (agent_task_claimed) shows at once.
     const { refresh } = usePoll(poll, {
-        intervalMs: active.size ? 4000 : 15000, enabled: !!projectName,
+        intervalMs: active.size > 0 ? 4000 : (wsConnected ? 60000 : 15000),
+        enabled: !!projectName,
         refreshOn: ['queue_updated', 'job_updated', 'agent_submission', 'agent_runner_submitted', 'agent_task_claimed',
             'agent_runner', 'sync_completed'],
     });

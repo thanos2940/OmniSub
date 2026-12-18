@@ -14,6 +14,7 @@ import { usePoll } from '../hooks/usePoll';
 // localStorage keeps only the ids started here (`omnisub_started_jobs`), 10 minutes at most.
 
 const JobContext = createContext(null);
+const WsStatusContext = createContext(false);
 
 export const useJobs = () => {
     const context = useContext(JobContext);
@@ -22,6 +23,8 @@ export const useJobs = () => {
     }
     return context;
 };
+
+export const useWsConnected = () => useContext(WsStatusContext);
 
 export const STARTED_KEY = 'omnisub_started_jobs';
 const STARTED_TTL_MS = 10 * 60 * 1000;   // ids started here live this long in localStorage
@@ -762,18 +765,21 @@ export const JobProvider = ({ children }) => {
         activeJobs,
         snapshot,
         connected,
+        wsConnected,
         addJob,
         removeJob,
         clearAll,
         cancelJob,
         refresh,
         isLive,
-    }), [activeJobs, snapshot, connected, addJob, removeJob, clearAll, cancelJob, refresh, isLive]);
+    }), [activeJobs, snapshot, connected, wsConnected, addJob, removeJob, clearAll, cancelJob, refresh, isLive]);
 
     return (
-        <JobContext.Provider value={contextValue}>
-            {children}
-        </JobContext.Provider>
+        <WsStatusContext.Provider value={wsConnected}>
+            <JobContext.Provider value={contextValue}>
+                {children}
+            </JobContext.Provider>
+        </WsStatusContext.Provider>
     );
 };
 
