@@ -183,7 +183,7 @@ async def _translate_episode_atomic(
         rate_limiter = get_rate_limiter(model_name or "default")
 
     from utils.model_resolver import resolve_model
-    project_meta = storage.load_project_metadata(project_name)
+    project_meta = storage.load_resolved_project_metadata(project_name) or storage.load_project_metadata(project_name)
     if model_name:
         active_model_var.set(model_name)
     elif active_model_var.get() in (None, "default"):
@@ -428,6 +428,36 @@ async def _translate_episode_atomic(
 
             return True
 
+    async def _handle_stale_cache(stale_name: Optional[str] = None) -> None:
+        """Clear stale context cache handle from episode state and persisted metadata without cooldown."""
+        nonlocal project_meta
+        current_cache = failover_state["context_cache_name"]
+        target_name = stale_name or current_cache
+        if not current_cache and not target_name:
+            return
+        if stale_name and current_cache and current_cache != stale_name:
+            return
+        failover_state["context_cache_name"] = None
+        update_job(
+            job_id,
+            log=f"{episode_name}: context cache '{target_name}' expired or missing; falling back to uncached requests.",
+        )
+        try:
+            from utils.cache_manager import invalidate_cache_slot, persist_cache_metadata_async
+            from utils.structured_output import use_structured_output
+
+            if isinstance(project_meta, dict):
+                invalidate_cache_slot(
+                    project_meta,
+                    failover_state["cache_model"],
+                    target_language=target_lang,
+                    structured=use_structured_output(failover_state["cache_model"]),
+                    stale_cache_name=target_name,
+                )
+                await persist_cache_metadata_async(project_name, project_meta)
+        except Exception as inv_err:
+            logger.warning(f"{episode_name}: Failed to persist invalidated cache slot: {inv_err}")
+
     use_context_cache = global_config.get("context_cache_enabled", False)
     context_cache_name = None
     cache_model = effective_model
@@ -459,6 +489,8 @@ async def _translate_episode_atomic(
                 target_language=target_lang,
                 structured=cache_structured,
                 japanese_work=japanese_work,
+                ttl_seconds=global_config.get("context_cache_ttl_seconds"),
+                project_name=project_name,
             )
             updated_cache_meta = None
             if isinstance(cache_info, tuple):
@@ -647,6 +679,7 @@ async def _translate_episode_atomic(
                     cache_name=failover_state["context_cache_name"],
                     request_rules=req.request_rules,
                     role="translation",
+                    on_cache_invalidated=_handle_stale_cache,
                 )
                 clean_resp = strip_reasoning_blocks(resp_text or "")
                 if collect_terms and _attempt == 0:
@@ -776,6 +809,9 @@ async def _translate_episode_atomic(
                     continue
                 raise
             except Exception as e:
+                from utils.gemini_models import is_stale_cache_error
+                if failover_state["context_cache_name"] and is_stale_cache_error(e):
+                    await _handle_stale_cache(failover_state["context_cache_name"])
                 logger.warning(f"Whole episode attempt {_attempt+1} failed: {e}")
                 model_errors.append(str(e))
                 update_job(job_id, log=f"{episode_name}: whole-episode request failed ({e}); falling back to scenes.")
@@ -899,10 +935,11 @@ async def _translate_episode_atomic(
                         model_name=failover_state["cache_model"],
                         prompt=prompt,
                         cache_name=failover_state["context_cache_name"],
-                        system_instruction=failover_state["cached_system_instruction"] if not failover_state["context_cache_name"] else "",
+                        system_instruction=failover_state["cached_system_instruction"],
                         temperature=global_config.get("temperature"),
                         response_schema=SceneTranslationResponse if structured else None,
                         role="translation",
+                        on_cache_invalidated=_handle_stale_cache,
                     )
 
                 session_id = f"scene_{uuid4().hex[:8]}"
@@ -949,6 +986,10 @@ async def _translate_episode_atomic(
                     update_job(job_id, scene_status={scene_label: "failed"})
                     raise
                 except Exception as e:
+                    from utils.gemini_models import is_stale_cache_error
+                    if attempt_idx == 0 and failover_state["context_cache_name"] and is_stale_cache_error(e):
+                        await _handle_stale_cache(failover_state["context_cache_name"])
+                        continue
                     model_errors.append(str(e))
                     log_msg = f"Scene {scene['scene_id']} failed: {str(e)}"
                     if response_text:
@@ -1032,10 +1073,11 @@ async def _translate_episode_atomic(
                                     model_name=failover_state["cache_model"],
                                     prompt=sub_prompt,
                                     cache_name=failover_state["context_cache_name"],
-                                    system_instruction=failover_state["cached_system_instruction"] if not failover_state["context_cache_name"] else "",
+                                    system_instruction=failover_state["cached_system_instruction"],
                                     temperature=global_config.get("temperature"),
                                     response_schema=SceneTranslationResponse if structured else None,
                                     role="repair",
+                                    on_cache_invalidated=_handle_stale_cache,
                                 )
 
                             sub_session_id = f"repair_{uuid4().hex[:8]}"
@@ -1059,7 +1101,15 @@ async def _translate_episode_atomic(
 
                         try:
                             if not failover_state["shared_agent"] or use_context_cache:
-                                sub_resp_text = await _perform_sub_repair()
+                                try:
+                                    sub_resp_text = await _perform_sub_repair()
+                                except Exception as sub_call_err:
+                                    from utils.gemini_models import is_stale_cache_error
+                                    if failover_state["context_cache_name"] and is_stale_cache_error(sub_call_err):
+                                        await _handle_stale_cache(failover_state["context_cache_name"])
+                                        sub_resp_text = await _perform_sub_repair()
+                                    else:
+                                        raise
                             else:
                                 sub_resp_text = await rate_limited_call(
                                     _perform_sub_repair,
@@ -1284,7 +1334,6 @@ async def _translate_episode_atomic(
             batch_indices = still_missing[:25]
             update_job(job_id, log=f"Episode {episode_name}: {len(still_missing)} lines still missing after batched repair; attempting batched context fallback ({len(batch_indices)} lines)...")
             from utils.model_resolver import resolve_model as _rm
-            from utils.work_origin import is_japanese_work
             _ctx_model = _rm("reconciliation", project_meta) or failover_state["cache_model"]
             _is_japanese = is_japanese_work(project_meta)
             if _translate_missing_line_with_context is not _DEFAULT_SINGLE_LINE_RECOVERY:

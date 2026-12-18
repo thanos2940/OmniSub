@@ -25,6 +25,7 @@ import json
 import logging
 import os
 import threading
+import weakref
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, Generator, List, Optional, Tuple
 
@@ -41,6 +42,10 @@ _CACHE_METADATA_KEYS = (
 )
 
 DEFAULT_MAX_CACHE_SLOTS = 8
+DEFAULT_CACHE_TTL_SECONDS = 3600
+MIN_CACHE_TTL_SECONDS = 60
+MAX_CACHE_TTL_SECONDS = 86400
+DEFAULT_EXPIRY_MARGIN_SECONDS = 300
 TRANSIENT_FAILURE_COOLDOWN_SECONDS = 300
 NON_RETRYABLE_COOLDOWN_SECONDS = 86400
 
@@ -78,6 +83,61 @@ _TRANSIENT_ERROR_MARKERS = (
 
 _client_lock = threading.Lock()
 _client_cache: Dict[Tuple[str, Any], Any] = {}
+_slot_locks_by_loop: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, Dict[Tuple[str, str], asyncio.Lock]]" = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def _get_slot_lock(project_key: str, slot_key: str) -> asyncio.Lock:
+    """Return an asyncio.Lock scoped to (running_loop, project_key, slot_key)."""
+    loop = asyncio.get_running_loop()
+    loop_locks = _slot_locks_by_loop.get(loop)
+    if loop_locks is None:
+        loop_locks = {}
+        _slot_locks_by_loop[loop] = loop_locks
+    lock_key = (project_key or "", slot_key)
+    lock = loop_locks.get(lock_key)
+    if lock is None:
+        lock = asyncio.Lock()
+        loop_locks[lock_key] = lock
+    return lock
+
+
+def _resolve_cache_ttl_seconds(ttl_seconds: Optional[int] = None) -> int:
+    """Resolve and clamp context cache TTL to a safe positive integer range."""
+    raw_ttl = ttl_seconds
+    if raw_ttl is None:
+        try:
+            from utils import storage
+            cfg = storage.load_global_config() or {}
+            raw_ttl = cfg.get("context_cache_ttl_seconds")
+        except Exception:
+            raw_ttl = None
+    if raw_ttl is None or isinstance(raw_ttl, bool):
+        parsed = DEFAULT_CACHE_TTL_SECONDS
+    else:
+        try:
+            parsed = int(raw_ttl)
+        except (TypeError, ValueError):
+            parsed = DEFAULT_CACHE_TTL_SECONDS
+    return max(MIN_CACHE_TTL_SECONDS, min(MAX_CACHE_TTL_SECONDS, parsed))
+
+
+def _resolve_expiry_margin_seconds(
+    ttl_seconds: int,
+    expiry_margin_seconds: Optional[int] = None,
+) -> int:
+    """Compute expiry safety margin (default 300s), clamped to at most half of TTL."""
+    raw_margin = DEFAULT_EXPIRY_MARGIN_SECONDS if expiry_margin_seconds is None else expiry_margin_seconds
+    if isinstance(raw_margin, bool):
+        margin = DEFAULT_EXPIRY_MARGIN_SECONDS
+    else:
+        try:
+            margin = int(raw_margin)
+        except (TypeError, ValueError):
+            margin = DEFAULT_EXPIRY_MARGIN_SECONDS
+    max_margin = max(0, int(ttl_seconds) // 2)
+    return max(0, min(margin, max_margin))
 
 
 def _make_slot_key(
@@ -268,6 +328,44 @@ def invalidate_cache(metadata: Dict) -> Dict:
     return metadata
 
 
+def invalidate_cache_slot(
+    metadata: Dict,
+    model_name: str,
+    target_language: Optional[str] = None,
+    structured: Optional[bool] = None,
+    stale_cache_name: Optional[str] = None,
+) -> Dict:
+    """
+    Clear a single expired or missing cache handle from metadata without recording
+    a negative-cache cooldown (expiry is normal lifecycle churn, not model refusal).
+    """
+    if not isinstance(metadata, dict):
+        return metadata
+
+    effective_target_language = (
+        target_language if target_language is not None else metadata.get("target_language", "")
+    )
+    slot_key = _make_slot_key(model_name, effective_target_language, structured)
+
+    slots = metadata.get("context_cache_slots")
+    if isinstance(slots, dict):
+        slot = slots.get(slot_key)
+        if isinstance(slot, dict) and (stale_cache_name is None or slot.get("name") == stale_cache_name):
+            slot["name"] = None
+            slot["expiry"] = None
+        if stale_cache_name:
+            for other_slot in slots.values():
+                if isinstance(other_slot, dict) and other_slot.get("name") == stale_cache_name:
+                    other_slot["name"] = None
+                    other_slot["expiry"] = None
+
+    if stale_cache_name is None or metadata.get("context_cache_name") == stale_cache_name:
+        metadata["context_cache_name"] = None
+        metadata["context_cache_expiry"] = None
+
+    return metadata
+
+
 def invalidate_project_cache(project_name: str) -> Optional[Dict]:
     """
     Delete all remote caches, clear context_cache_* fields, and persist project.json
@@ -337,6 +435,54 @@ def _touch_slot(slots: Dict[str, Dict[str, Any]], slot_key: str, slot: Dict[str,
 _CacheRequest = Tuple[str, Optional[str]]
 
 
+def _has_valid_in_memory_cache(
+    metadata: Dict,
+    model_name: str,
+    target_language: Optional[str],
+    structured: Optional[bool],
+    ttl_seconds: int,
+    expiry_margin_seconds: Optional[int] = None,
+    japanese_work: Optional[bool] = None,
+) -> bool:
+    """True when metadata already holds a matching, non-expiring handle for this slot."""
+    if not isinstance(metadata, dict):
+        return False
+    from utils.work_origin import is_japanese_work
+    glossary = metadata.get("glossary", {"terms": []})
+    context_guide = metadata.get("context_guide", "")
+    effective_target_language = (
+        target_language if target_language is not None else metadata.get("target_language", "")
+    )
+    current_fingerprint = compute_fingerprint(
+        glossary,
+        context_guide,
+        model_name=model_name,
+        target_language=effective_target_language,
+        structured=structured,
+        japanese_work=is_japanese_work(metadata) if japanese_work is None else japanese_work,
+    )
+    slot_key = _make_slot_key(model_name, effective_target_language, structured)
+    slots = metadata.get("context_cache_slots")
+    slot = slots.get(slot_key) if isinstance(slots, dict) else None
+
+    if isinstance(slot, dict):
+        stored_name = slot.get("name")
+        stored_fingerprint = slot.get("fingerprint")
+        stored_expiry = slot.get("expiry")
+    else:
+        stored_name = metadata.get("context_cache_name")
+        stored_fingerprint = metadata.get("context_cache_fingerprint")
+        stored_expiry = metadata.get("context_cache_expiry")
+
+    if not stored_name or stored_fingerprint != current_fingerprint:
+        return False
+    expiry_dt = _parse_utc_datetime(stored_expiry)
+    if expiry_dt is None:
+        return False
+    margin = timedelta(seconds=_resolve_expiry_margin_seconds(ttl_seconds, expiry_margin_seconds))
+    return expiry_dt > datetime.now(timezone.utc) + margin
+
+
 def _cache_steps(
     metadata: Dict,
     model_name: str,
@@ -344,6 +490,8 @@ def _cache_steps(
     structured: Optional[bool],
     max_slots: int,
     japanese_work: Optional[bool] = None,
+    ttl_seconds: Optional[int] = None,
+    expiry_margin_seconds: Optional[int] = None,
 ) -> Generator[_CacheRequest, Any, Tuple[Optional[str], Dict]]:
     from utils.work_origin import is_japanese_work
 
@@ -364,6 +512,8 @@ def _cache_steps(
         japanese_work=effective_japanese_work,
     )
 
+    effective_ttl = _resolve_cache_ttl_seconds(ttl_seconds)
+    margin = timedelta(seconds=_resolve_expiry_margin_seconds(effective_ttl, expiry_margin_seconds))
     now = datetime.now(timezone.utc)
     now_iso = now.isoformat()
     slot_key = _make_slot_key(model_name, effective_target_language, structured)
@@ -394,7 +544,7 @@ def _cache_steps(
     if not isinstance(slot, dict):
         slot = None
 
-    # 1. Check if existing cache in this slot is still valid
+    # 1. Check if existing cache in this slot is still valid (outside expiry safety margin)
     stored_name = slot.get("name") if slot else None
     stored_fingerprint = slot.get("fingerprint") if slot else None
     stored_expiry = slot.get("expiry") if slot else None
@@ -402,7 +552,7 @@ def _cache_steps(
     if stored_name and stored_fingerprint == current_fingerprint:
         expiry_dt = _parse_utc_datetime(stored_expiry)
         if expiry_dt is not None:
-            if expiry_dt > now:
+            if expiry_dt > now + margin:
                 _touch_slot(slots, slot_key, slot, now_iso)
                 _sync_legacy_cache_keys(metadata, stored_name, stored_fingerprint, stored_expiry)
                 logger.debug(f"Reusing valid cache: {stored_name} (slot: {slot_key})")
@@ -494,14 +644,20 @@ def _cache_steps(
         return None, metadata
 
 
-def _create_remote_cache(metadata: Dict, model_name: str, system_instruction: str) -> Any:
+def _create_remote_cache(
+    metadata: Dict,
+    model_name: str,
+    system_instruction: str,
+    ttl_seconds: Optional[int] = None,
+) -> Any:
+    effective_ttl = _resolve_cache_ttl_seconds(ttl_seconds)
     client = _get_client()
     return client.caches.create(
         model=model_name,
         config=genai_types.CreateCachedContentConfig(
             display_name=f"omnisub_{metadata.get('show_name', 'project')}",
             system_instruction=system_instruction,
-            ttl="3600s",  # 1 hour
+            ttl=f"{effective_ttl}s",
         ),
     )
 
@@ -518,6 +674,8 @@ def get_or_create_cache(
     structured: Optional[bool] = None,
     max_slots: int = DEFAULT_MAX_CACHE_SLOTS,
     japanese_work: Optional[bool] = None,
+    ttl_seconds: Optional[int] = None,
+    expiry_margin_seconds: Optional[int] = None,
 ) -> Tuple[Optional[str], Dict]:
     """
     Get an existing cache or create a new one for translation.
@@ -538,10 +696,13 @@ def get_or_create_cache(
         structured: Optional structured output mode flag for fingerprinting
         max_slots: Maximum number of cache slots to retain per project (LRU eviction)
         japanese_work: Optional Japanese work origin flag for fingerprinting
+        ttl_seconds: Optional explicit TTL in seconds (defaults to global context_cache_ttl_seconds)
+        expiry_margin_seconds: Optional safety margin before expiry (defaults to 300s, max TTL // 2)
 
     Returns:
         Tuple of (cache_name or None, updated metadata)
     """
+    effective_ttl = _resolve_cache_ttl_seconds(ttl_seconds)
     steps = _cache_steps(
         metadata,
         model_name,
@@ -549,6 +710,8 @@ def get_or_create_cache(
         structured,
         max_slots,
         japanese_work=japanese_work,
+        ttl_seconds=effective_ttl,
+        expiry_margin_seconds=expiry_margin_seconds,
     )
     reply: Any = None
     error: Optional[BaseException] = None
@@ -567,7 +730,7 @@ def get_or_create_cache(
                 from utils.rate_limiter import per_model_rate_limiter
                 per_model_rate_limiter.get_limiter(model_name).acquire_sync()
             elif op == "create":
-                reply = _create_remote_cache(metadata, model_name, system_instruction)
+                reply = _create_remote_cache(metadata, model_name, system_instruction, ttl_seconds=effective_ttl)
         except Exception as e:
             error = e
 
@@ -588,13 +751,17 @@ async def get_or_create_cache_async(
     structured: Optional[bool] = None,
     max_slots: int = DEFAULT_MAX_CACHE_SLOTS,
     japanese_work: Optional[bool] = None,
+    ttl_seconds: Optional[int] = None,
+    expiry_margin_seconds: Optional[int] = None,
+    project_name: Optional[str] = None,
 ) -> Tuple[Optional[str], Dict]:
     """
     Async version of get_or_create_cache for asyncio callers: the same slots, cooldowns and eviction.
 
-    A valid cache in the slot is returned without leaving the event loop. Otherwise the rate limiter is
-    awaited (``acquire()``, so a 429 back-off does not block the loop) and the Gemini SDK calls (get,
-    delete, create) run in worker threads.
+    A valid cache in the slot is returned without leaving the event loop. Otherwise a per-project-and-slot
+    asyncio.Lock serializes creation, reloads persisted cache metadata after acquiring the lock so waiting
+    coroutines reuse a handle created by the first caller, awaits the rate limiter (``acquire()``), and runs
+    Gemini SDK calls (get, delete, create) in worker threads.
     """
     if get_or_create_cache is not _DEFAULT_GET_OR_CREATE_CACHE:
         forward_kwargs = dict(target_language=target_language, structured=structured)
@@ -610,33 +777,84 @@ async def get_or_create_cache_async(
             return await result
         return result
 
-    steps = _cache_steps(
-        metadata,
-        model_name,
-        target_language,
-        structured,
-        max_slots,
-        japanese_work=japanese_work,
+    effective_ttl = _resolve_cache_ttl_seconds(ttl_seconds)
+    effective_target_language = (
+        target_language
+        if target_language is not None
+        else (metadata.get("target_language", "") if isinstance(metadata, dict) else "")
     )
-    reply: Any = None
-    error: Optional[BaseException] = None
-    while True:
-        try:
-            op, arg = steps.throw(error) if error is not None else steps.send(reply)
-        except StopIteration as done:
-            return done.value
-        reply, error = None, None
-        try:
-            if op == "get":
-                reply = await asyncio.to_thread(_get_remote_cache, arg)
-            elif op == "delete":
-                await asyncio.to_thread(_delete_remote_cache, arg)
-            elif op == "acquire":
-                from utils.rate_limiter import per_model_rate_limiter
-                acquired = per_model_rate_limiter.get_limiter(model_name).acquire()
-                if inspect.isawaitable(acquired):
-                    await acquired
-            elif op == "create":
-                reply = await asyncio.to_thread(_create_remote_cache, metadata, model_name, system_instruction)
-        except Exception as e:
-            error = e
+    slot_key = _make_slot_key(model_name, effective_target_language, structured)
+    effective_project = (
+        project_name
+        or (metadata.get("project_name") if isinstance(metadata, dict) else None)
+        or (metadata.get("show_name") if isinstance(metadata, dict) else None)
+        or ""
+    )
+
+    slot_lock = _get_slot_lock(effective_project, slot_key)
+    async with slot_lock:
+        # Fast path: avoid worker-thread hop when metadata already holds a valid handle.
+        if effective_project and not _has_valid_in_memory_cache(
+            metadata,
+            model_name,
+            target_language,
+            structured,
+            ttl_seconds=effective_ttl,
+            expiry_margin_seconds=expiry_margin_seconds,
+            japanese_work=japanese_work,
+        ):
+            try:
+                from utils import storage
+                disk_meta = await asyncio.to_thread(storage.load_project_metadata, effective_project)
+                if isinstance(disk_meta, dict) and isinstance(metadata, dict):
+                    for key in _CACHE_METADATA_KEYS:
+                        if key in disk_meta:
+                            metadata[key] = copy.deepcopy(disk_meta[key])
+            except Exception as reload_err:
+                logger.debug(f"Could not reload cache metadata for '{effective_project}': {reload_err}")
+
+        steps = _cache_steps(
+            metadata,
+            model_name,
+            target_language,
+            structured,
+            max_slots,
+            japanese_work=japanese_work,
+            ttl_seconds=effective_ttl,
+            expiry_margin_seconds=expiry_margin_seconds,
+        )
+        reply: Any = None
+        error: Optional[BaseException] = None
+        mutated_remote = False
+        while True:
+            try:
+                op, arg = steps.throw(error) if error is not None else steps.send(reply)
+            except StopIteration as done:
+                cache_name, updated_meta = done.value
+                if mutated_remote and effective_project and isinstance(updated_meta, dict):
+                    try:
+                        await persist_cache_metadata_async(effective_project, updated_meta)
+                    except Exception as persist_err:
+                        logger.debug(
+                            f"Could not persist cache metadata for '{effective_project}': {persist_err}"
+                        )
+                return cache_name, updated_meta
+            reply, error = None, None
+            try:
+                if op == "get":
+                    reply = await asyncio.to_thread(_get_remote_cache, arg)
+                elif op == "delete":
+                    mutated_remote = True
+                    await asyncio.to_thread(_delete_remote_cache, arg)
+                elif op == "acquire":
+                    from utils.rate_limiter import per_model_rate_limiter
+                    acquired = per_model_rate_limiter.get_limiter(model_name).acquire()
+                    if inspect.isawaitable(acquired):
+                        await acquired
+                elif op == "create":
+                    mutated_remote = True
+                    reply = await asyncio.to_thread(
+                        _create_remote_cache, metadata, model_name, system_instruction, effective_ttl
+                    )
+            except Exception as e:
+                error = e
