@@ -21,6 +21,7 @@ vi.mock('../api', () => ({
         getEpisode: vi.fn(),
         getProject: vi.fn(),
         saveEpisode: vi.fn(),
+        retranslateLine: vi.fn(),
     },
 }));
 
@@ -67,12 +68,23 @@ const renderEpisode = () =>
 
 const flush = () => act(async () => { await Promise.resolve(); await Promise.resolve(); await Promise.resolve(); });
 
+const deferred = () => {
+    let resolve;
+    let reject;
+    const promise = new Promise((res, rej) => {
+        resolve = res;
+        reject = rej;
+    });
+    return { promise, resolve, reject };
+};
+
 describe('EpisodeView and EditorView reference preservation and edit isolation', () => {
     beforeEach(() => {
         rowRenderCount = 0;
         api.getEpisode.mockReset();
         api.getProject.mockReset();
         api.saveEpisode.mockReset();
+        api.retranslateLine.mockReset();
         dialogs.confirm.mockReset();
         dialogs.confirm.mockResolvedValue(true);
 
@@ -252,5 +264,168 @@ describe('EpisodeView and EditorView reference preservation and edit isolation',
         const savedPayload = api.saveEpisode.mock.calls[0][2];
         expect(savedPayload[0]).toBe(initialCues[0]);
         expect(savedPayload[1]).not.toBe(initialCues[1]);
+    });
+
+    it('re-renders only the active SubtitleRow on retranslate start and completion and blocks concurrent clicks', async () => {
+        const firstRequest = deferred();
+        const secondRequest = deferred();
+        const onRetranslateLine = vi.fn()
+            .mockImplementationOnce(() => firstRequest.promise)
+            .mockImplementationOnce(() => secondRequest.promise);
+        const cues = makeCues(5);
+
+        const { container } = render(
+            <EditorView
+                data={cues}
+                glossary={{ terms: [] }}
+                project={{ name: 'Show', target_language: 'Greek' }}
+                projectName="Show"
+                episodeName="E1"
+                activeLanguage="Greek"
+                onDataUpdate={vi.fn()}
+                onSave={vi.fn()}
+                onRetranslateLine={onRetranslateLine}
+                isLoading={false}
+                dirty={false}
+            />
+        );
+
+        const retranslateButtons = screen.getAllByRole('button', { name: /Retranslate line/i });
+        const textareas = screen.getAllByRole('textbox').filter((el) => el.tagName === 'TEXTAREA');
+        expect(retranslateButtons).toHaveLength(5);
+        expect(rowRenderCount).toBe(5);
+        expect(container.querySelector('[data-retranslating="true"]')).toBeNull();
+
+        // Start retranslate on cue 2 (index 1): only that single row should re-render.
+        rowRenderCount = 0;
+        fireEvent.click(retranslateButtons[1]);
+
+        expect(onRetranslateLine).toHaveBeenCalledTimes(1);
+        expect(onRetranslateLine).toHaveBeenCalledWith(1);
+        expect(rowRenderCount).toBe(1);
+        expect(screen.getByRole('status')).toHaveTextContent(/Translating this line again/i);
+        expect(textareas[1]).toBeDisabled();
+        expect(textareas[0]).not.toBeDisabled();
+        expect(textareas[2]).not.toBeDisabled();
+        expect(retranslateButtons[1]).toBeDisabled();
+        expect(retranslateButtons[2]).not.toBeDisabled();
+        expect(container.querySelector('[data-retranslating="true"]')).not.toBeNull();
+
+        // Clicking another cue's retranslate button while active must be ignored without extra renders.
+        fireEvent.click(retranslateButtons[2]);
+        expect(onRetranslateLine).toHaveBeenCalledTimes(1);
+        expect(rowRenderCount).toBe(1);
+
+        // Completing the request should re-render only the active row and clear the container attribute.
+        rowRenderCount = 0;
+        await act(async () => {
+            firstRequest.resolve();
+            await firstRequest.promise;
+        });
+
+        expect(rowRenderCount).toBe(1);
+        expect(screen.queryByRole('status')).toBeNull();
+        expect(textareas[1]).not.toBeDisabled();
+        expect(container.querySelector('[data-retranslating="true"]')).toBeNull();
+
+        // Once finished, retranslating another cue works again.
+        rowRenderCount = 0;
+        fireEvent.click(retranslateButtons[2]);
+        expect(onRetranslateLine).toHaveBeenCalledTimes(2);
+        expect(onRetranslateLine).toHaveBeenLastCalledWith(2);
+        expect(rowRenderCount).toBe(1);
+
+        await act(async () => {
+            secondRequest.resolve();
+            await secondRequest.promise;
+        });
+    });
+
+    it('clears retranslate lock when onRetranslateLine rejects so subsequent requests succeed', async () => {
+        const failedRequest = deferred();
+        const nextRequest = deferred();
+        const onRetranslateLine = vi.fn()
+            .mockImplementationOnce(() => failedRequest.promise)
+            .mockImplementationOnce(() => nextRequest.promise);
+
+        const { container } = render(
+            <EditorView
+                data={makeCues(3)}
+                glossary={{ terms: [] }}
+                project={{ name: 'Show', target_language: 'Greek' }}
+                projectName="Show"
+                episodeName="E1"
+                activeLanguage="Greek"
+                onDataUpdate={vi.fn()}
+                onSave={vi.fn()}
+                onRetranslateLine={onRetranslateLine}
+                isLoading={false}
+                dirty={false}
+            />
+        );
+
+        const retranslateButtons = screen.getAllByRole('button', { name: /Retranslate line/i });
+        fireEvent.click(retranslateButtons[0]);
+        expect(container.querySelector('[data-retranslating="true"]')).not.toBeNull();
+
+        await act(async () => {
+            failedRequest.reject(new Error('network error'));
+            await failedRequest.promise.catch(() => {});
+        });
+
+        expect(container.querySelector('[data-retranslating="true"]')).toBeNull();
+        fireEvent.click(retranslateButtons[1]);
+        expect(onRetranslateLine).toHaveBeenCalledTimes(2);
+        expect(onRetranslateLine).toHaveBeenLastCalledWith(1);
+
+        await act(async () => {
+            nextRequest.resolve();
+            await nextRequest.promise;
+        });
+    });
+
+    it('isolates EpisodeView single-line retranslate renders and updates single-pass counts and stats', async () => {
+        const cues = makeCues(5);
+        cues[4] = {
+            ...cues[4],
+            translated: '',
+            translations: { el: '', es: 'Spanish 5' },
+        };
+        api.getEpisode.mockResolvedValue({
+            status: 200,
+            headers: { etag: 'e1' },
+            data: { data: cues, metadata: {} },
+        });
+        const pending = deferred();
+        api.retranslateLine.mockImplementationOnce(() => pending.promise);
+
+        renderEpisode();
+        await flush();
+
+        expect(screen.getByText(/1 not translated yet/i)).toBeInTheDocument();
+        expect(screen.getByRole('button', { name: 'All (5)' })).toBeInTheDocument();
+        expect(screen.getByRole('button', { name: 'Untranslated (1)' })).toBeInTheDocument();
+
+        const retranslateButtons = screen.getAllByRole('button', { name: /Retranslate line/i });
+        rowRenderCount = 0;
+        fireEvent.click(retranslateButtons[4]);
+
+        expect(api.retranslateLine).toHaveBeenCalledTimes(1);
+        expect(rowRenderCount).toBe(1);
+
+        rowRenderCount = 0;
+        await act(async () => {
+            pending.resolve({
+                data: { translated: 'Greek 5', previous_translated: '', etag: 'e2' },
+            });
+            await pending.promise;
+        });
+        await flush();
+
+        expect(rowRenderCount).toBe(1);
+        const textareas = screen.getAllByRole('textbox').filter((el) => el.tagName === 'TEXTAREA');
+        expect(textareas[4]).toHaveValue('Greek 5');
+        expect(screen.getByText(/fully translated/i)).toBeInTheDocument();
+        expect(screen.getByRole('button', { name: 'Untranslated (0)' })).toBeInTheDocument();
     });
 });

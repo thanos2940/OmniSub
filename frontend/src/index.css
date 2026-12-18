@@ -116,3 +116,19 @@ dialog::backdrop {
 select:not([multiple]) {
   padding-right: 2rem;
 }
+
+/* Dim and disable pointer clicks on retranslate buttons at the container level while a single-line
+   retranslation is active so non-active SubtitleRow props stay stable and skip re-renders. */
+[data-retranslating="true"] [data-retranslate-btn] {
+  pointer-events: none;
+  opacity: 0.4;
+}
+@media (min-width: 640px) {
+  [data-retranslating="true"] [data-retranslate-btn] {
+    opacity: 0;
+  }
+  [data-retranslating="true"] .group:hover [data-retranslate-btn],
+  [data-retranslating="true"] [data-retranslate-btn]:focus-visible {
+    opacity: 0.4;
+  }
+}
