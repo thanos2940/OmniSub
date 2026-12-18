@@ -49,6 +49,7 @@ from utils.storage_modules.project_store import (
     strip_inherited_context,
     get_descendant_projects,
     save_project_metadata,
+    update_project_metadata,
     delete_project,
 )
 
@@ -118,6 +119,7 @@ __all__ = [
     "strip_inherited_context",
     "get_descendant_projects",
     "save_project_metadata",
+    "update_project_metadata",
     "delete_project",
     "episode_has_target",
     "episode_translation_is_stale",

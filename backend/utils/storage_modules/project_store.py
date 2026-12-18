@@ -353,6 +353,48 @@ def save_project_metadata(project_name: str, metadata: Dict) -> None:
     update_library_cache_for_project(project_name, metadata, projects_root=projects_root)
 
 
+def update_project_metadata(project_name: str, updates: Dict) -> Optional[Dict]:
+    """Atomically merge updates into existing project metadata under project lock.
+
+    Reads the current ``project.json`` once under the per-project lock, merges
+    ``updates`` on top so concurrent edits to unrelated fields (glossary,
+    settings, priority, etc.) are preserved, syncs priority fields, and writes
+    atomically. Returns the updated metadata dict, or ``None`` if ``project.json``
+    does not exist on disk.
+    """
+    from utils.storage_modules.stats_and_index import update_library_cache_for_project
+
+    resolved_root = _get_resolved_projects_dir()
+    projects_root = str(resolved_root)
+    metadata_path = _safe_project_dir(project_name, resolved_root=resolved_root) / "project.json"
+    with _get_project_lock(project_name):
+        if not metadata_path.exists():
+            return None
+        try:
+            previous = json.loads(metadata_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        if not isinstance(previous, dict):
+            return None
+        was_disabled = bool(previous.get("arr_disabled"))
+        metadata = dict(previous)
+        if updates:
+            metadata.update(updates)
+        _sync_priority_fields(metadata, previous)
+        _atomic_write_json(metadata_path, metadata)
+
+    try:
+        from utils import metadata_index
+        metadata_index.upsert_project(projects_root, project_name, metadata)
+        if bool(metadata.get("arr_disabled")) != was_disabled:
+            metadata_index.set_project_disabled(project_name, bool(metadata.get("arr_disabled")))
+    except Exception:
+        pass
+
+    update_library_cache_for_project(project_name, metadata, projects_root=projects_root)
+    return metadata
+
+
 def delete_project(project_name: str) -> bool:
     """Delete a project and all its data. Safely unlinks any child projects pointing to it."""
     from utils.storage_modules.stats_and_index import (

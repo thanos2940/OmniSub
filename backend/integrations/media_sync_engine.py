@@ -465,6 +465,7 @@ class MediaSyncEngine:
         
         existing_arr_projects: set = set()
         existing_project_meta: Dict[str, Dict] = {}
+        all_project_meta: Dict[str, Dict] = {}
         # Maps a Radarr movie id to the existing project already linked to it, so a
         # movie whose project predates the "Title (year)" disambiguation naming
         # scheme is adopted (reused) instead of spawning a duplicate suffixed
@@ -476,14 +477,32 @@ class MediaSyncEngine:
             except Exception as e:
                 logger.warning(f"Failed to load metadata for project '{p_name}': {e}")
                 meta = None
-            if meta and meta.get("arr_source"):
-                existing_arr_projects.add(p_name)
-                existing_project_meta[p_name] = meta
             if meta:
+                all_project_meta[p_name] = meta
+                if meta.get("arr_source"):
+                    existing_arr_projects.add(p_name)
+                    existing_project_meta[p_name] = meta
                 rid = meta.get("arr_radarr_id")
                 if rid is not None:
                     radarr_id_to_project[str(rid)] = p_name
         await asyncio.gather(*[load_meta(p) for p in existing_projects])
+
+        # O(1) sibling glossary/context inheritance index built in sorted project order
+        inheritance_index: Dict[str, tuple] = {}
+        for p_name in sorted(existing_projects):
+            meta = all_project_meta.get(p_name)
+            if not meta:
+                continue
+            show_name_lower = (meta.get("show_name") or "").lower()
+            if not show_name_lower or show_name_lower in inheritance_index:
+                continue
+            glossary = meta.get("glossary") or {}
+            if glossary.get("terms"):
+                inheritance_index[show_name_lower] = (
+                    p_name,
+                    glossary,
+                    meta.get("context_guide", ""),
+                )
 
         # --- Sonarr sync ---
         sonarr_queried = False
@@ -515,7 +534,16 @@ class MediaSyncEngine:
 
                     async with sem:
                         try:
-                            sync_info = await self._sync_series(series, project_name, result, storage, parse_srt, existing_projects_set)
+                            sync_info = await self._sync_series(
+                                series,
+                                project_name,
+                                result,
+                                storage,
+                                parse_srt,
+                                existing_projects_set,
+                                preloaded_meta=all_project_meta.get(project_name),
+                                inheritance_index=inheritance_index,
+                            )
                             if sync_info:
                                 result.synced_series.append(sync_info)
                         except Exception as e:
@@ -561,7 +589,15 @@ class MediaSyncEngine:
 
                     async with sem:
                         try:
-                            sync_info = await self._sync_movie(movie, project_name, result, storage, parse_srt, existing_projects_set)
+                            sync_info = await self._sync_movie(
+                                movie,
+                                project_name,
+                                result,
+                                storage,
+                                parse_srt,
+                                existing_projects_set,
+                                preloaded_meta=all_project_meta.get(project_name),
+                            )
                             if sync_info:
                                 result.synced_movies.append(sync_info)
                         except Exception as e:
@@ -672,7 +708,13 @@ class MediaSyncEngine:
                 await loop.run_in_executor(None, storage.save_project_metadata, p_name, meta)
                 result.re_enabled_projects += 1
 
-        await asyncio.gather(*[re_enable_project(p) for p in seen_project_names if p in existing_arr_projects])
+        re_enable_candidates = [
+            p for p in seen_project_names
+            if p in existing_arr_projects
+            and existing_project_meta.get(p, {}).get("arr_disabled")
+            and not existing_project_meta.get(p, {}).get("ignored_by_user")
+        ]
+        await asyncio.gather(*[re_enable_project(p) for p in re_enable_candidates])
 
         _progress(98.0, "Finalizing sync...")
         logger.info(
@@ -683,6 +725,23 @@ class MediaSyncEngine:
         return result
 
     # ------------------------------------------------------------------
+    # Metadata update helper
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _update_project_metadata(storage, project_name: str, updates: Dict) -> Optional[Dict]:
+        """Merge updates into project.json atomically, with fallback for mock storage."""
+        update_fn = getattr(storage, "update_project_metadata", None)
+        if callable(update_fn):
+            return update_fn(project_name, updates)
+        meta = storage.load_project_metadata(project_name)
+        if not meta:
+            return None
+        meta.update(updates)
+        storage.save_project_metadata(project_name, meta)
+        return meta
+
+    # ------------------------------------------------------------------
     # Series sync
     # ------------------------------------------------------------------
 
@@ -690,6 +749,8 @@ class MediaSyncEngine:
         self, series_data: Dict, project_name: str,
         result: SyncResult, storage, parse_srt, existing_projects_set: set,
         episode_filter: Optional[set] = None,
+        preloaded_meta: Optional[Dict] = None,
+        inheritance_index: Optional[Dict[str, tuple]] = None,
     ) -> Optional[Dict]:
         """Create/update project and import episodes for one series.
 
@@ -706,6 +767,18 @@ class MediaSyncEngine:
 
         loop = asyncio.get_running_loop()
 
+        header_updates: Dict = {
+            "arr_last_sync": datetime.now().isoformat(),
+            "arr_sonarr_id": series_id,
+            "arr_media_type": "series",
+            "type": "show",
+            # Keep series_type current: the "auto" prefer_ass_format default reads it,
+            # so a project created before this field existed (or one Sonarr has since
+            # retyped as anime) would otherwise never pick up the anime behaviour.
+            "series_type": series_type,
+            **work_facts(series_data),
+        }
+
         is_new = project_name not in existing_projects_set
         if is_new:
             # Snapshot before handing the names to a worker thread: full_sync runs
@@ -719,28 +792,38 @@ class MediaSyncEngine:
             existing_snapshot = list(existing_projects_set)
             existing_projects_set.add(project_name)
 
-            # Sibling project inheritance check (run in executor to avoid blocking)
-            def get_inherited_data(existing_names):
+            if inheritance_index is not None:
                 inherited_glossary = {"terms": []}
                 inherited_context = ""
-                show_name_lower = series_title.lower()
-                for existing in existing_names:
-                    try:
-                        meta = storage.load_project_metadata(existing)
-                    except Exception as e:
-                        logger.warning(f"Failed to load metadata for {existing} during inheritance check: {e}")
-                        meta = None
-                    if meta and meta.get("show_name", "").lower() == show_name_lower:
-                        if meta.get("glossary", {}).get("terms"):
-                            inherited_glossary = meta["glossary"]
-                            inherited_context = meta.get("context_guide", "")
-                            logger.info(f"Inherited glossary and context from sibling project: {existing}")
-                            break
-                return inherited_glossary, inherited_context
+                match = inheritance_index.get(series_title.lower())
+                if match:
+                    sibling_name, sibling_glossary, sibling_context = match
+                    inherited_glossary = dict(sibling_glossary)
+                    inherited_context = sibling_context
+                    logger.info(f"Inherited glossary and context from sibling project: {sibling_name}")
+            else:
+                # Sibling project inheritance check (run in executor to avoid blocking)
+                def get_inherited_data(existing_names):
+                    inherited_glossary = {"terms": []}
+                    inherited_context = ""
+                    show_name_lower = series_title.lower()
+                    for existing in existing_names:
+                        try:
+                            meta = storage.load_project_metadata(existing)
+                        except Exception as e:
+                            logger.warning(f"Failed to load metadata for {existing} during inheritance check: {e}")
+                            meta = None
+                        if meta and meta.get("show_name", "").lower() == show_name_lower:
+                            if meta.get("glossary", {}).get("terms"):
+                                inherited_glossary = meta["glossary"]
+                                inherited_context = meta.get("context_guide", "")
+                                logger.info(f"Inherited glossary and context from sibling project: {existing}")
+                                break
+                    return inherited_glossary, inherited_context
 
-            inherited_glossary, inherited_context = await loop.run_in_executor(None, get_inherited_data, existing_snapshot)
+                inherited_glossary, inherited_context = await loop.run_in_executor(None, get_inherited_data, existing_snapshot)
 
-            await loop.run_in_executor(None, storage.create_project, project_name, {
+            project_meta = await loop.run_in_executor(None, storage.create_project, project_name, {
                 "show_name": series_title,
                 "target_language": self.target_language,
                 "type": "show",
@@ -748,35 +831,34 @@ class MediaSyncEngine:
                 "arr_media_type": "series",
                 "arr_sonarr_id": series_id,
                 "arr_disabled": False,
-                "arr_last_sync": datetime.now().isoformat(),
+                "arr_last_sync": header_updates["arr_last_sync"],
                 "series_type": series_type,
                 "glossary": inherited_glossary,
                 "context_guide": inherited_context,
                 **work_facts(series_data),
             })
+            if project_meta is None:
+                project_meta = await loop.run_in_executor(None, storage.load_project_metadata, project_name)
             result.new_projects += 1
             logger.info(f"Created project from Sonarr: {project_name}")
         else:
-            try:
-                meta = await loop.run_in_executor(None, storage.load_project_metadata, project_name)
-            except Exception as e:
-                logger.warning(f"Failed to load metadata for existing project '{project_name}': {e}")
-                meta = None
-            if meta:
-                meta["arr_last_sync"] = datetime.now().isoformat()
-                meta["arr_sonarr_id"] = series_id
-                meta["arr_media_type"] = "series"
-                meta["type"] = "show"
-                # Keep series_type current: the "auto" prefer_ass_format default reads it,
-                # so a project created before this field existed (or one Sonarr has since
-                # retyped as anime) would otherwise never pick up the anime behaviour.
-                meta["series_type"] = series_type
-                meta.update(work_facts(series_data))
-                await loop.run_in_executor(None, storage.save_project_metadata, project_name, meta)
+            if preloaded_meta is not None:
+                project_meta = dict(preloaded_meta)
+                project_meta.update(header_updates)
+            else:
+                try:
+                    loaded_meta = await loop.run_in_executor(None, storage.load_project_metadata, project_name)
+                except Exception as e:
+                    logger.warning(f"Failed to load metadata for existing project '{project_name}': {e}")
+                    loaded_meta = None
+                if loaded_meta:
+                    project_meta = dict(loaded_meta)
+                    project_meta.update(header_updates)
+                else:
+                    project_meta = None
 
         # Resolved once per series: gates embedded probing for .srt-only episodes and
         # the default for dual-format sibling creation below.
-        project_meta = await loop.run_in_executor(None, storage.load_project_metadata, project_name)
         prefer_ass = prefer_ass_for_project(project_meta)
 
         episodes = await get_episodes(self.sonarr, series_id)
@@ -1142,7 +1224,6 @@ class MediaSyncEngine:
             seen_episode_names.update(queued)
 
         # Sync secondary formats
-        project_meta = await loop.run_in_executor(None, storage.load_project_metadata, project_name)
         create_alt = self._create_alt_formats(project_meta, prefer_ass)
 
         for item in resolved_episodes:
@@ -1191,13 +1272,29 @@ class MediaSyncEngine:
             )
             result.removed_episodes += removed
 
-        # Persist stats
-        meta = await loop.run_in_executor(None, storage.load_project_metadata, project_name)
-        if meta and episode_filter is None:
-            meta["arr_total_episodes"] = total_with_file
-            meta["arr_translated_episodes"] = translated_count
-            await loop.run_in_executor(None, storage.save_project_metadata, project_name, meta)
-        elif meta and episodes_changed:
+        # Persist stats (and deferred header updates for existing projects)
+        if not is_new:
+            final_updates = dict(header_updates)
+            if episode_filter is None:
+                final_updates["arr_total_episodes"] = total_with_file
+                final_updates["arr_translated_episodes"] = translated_count
+            updated_meta = await loop.run_in_executor(
+                None, self._update_project_metadata, storage, project_name, final_updates
+            )
+            if updated_meta and episode_filter is not None and episodes_changed:
+                await loop.run_in_executor(None, storage.update_project_stats_on_change, project_name)
+        elif episode_filter is None:
+            await loop.run_in_executor(
+                None,
+                self._update_project_metadata,
+                storage,
+                project_name,
+                {
+                    "arr_total_episodes": total_with_file,
+                    "arr_translated_episodes": translated_count,
+                },
+            )
+        elif episodes_changed:
             await loop.run_in_executor(None, storage.update_project_stats_on_change, project_name)
 
         return {
@@ -1443,7 +1540,8 @@ class MediaSyncEngine:
 
     async def _sync_movie(
         self, movie_data: Dict, project_name: str,
-        result: SyncResult, storage, parse_srt, existing_projects_set: set
+        result: SyncResult, storage, parse_srt, existing_projects_set: set,
+        preloaded_meta: Optional[Dict] = None,
     ) -> Optional[Dict]:
         """Create/update project and import subtitle for one movie."""
         loop = asyncio.get_running_loop()
@@ -1454,12 +1552,20 @@ class MediaSyncEngine:
         movie_file = movie_data.get("movieFile")
         raw_media_path = movie_file.get("path", "") if movie_file else ""
 
+        header_updates: Dict = {
+            "arr_last_sync": datetime.now().isoformat(),
+            "arr_radarr_id": radarr_id,
+            "arr_media_type": "movie",
+            "type": "movie",
+            **work_facts(movie_data),
+        }
+
         is_new = project_name not in existing_projects_set
         if is_new:
             # Reserve before the first await so two movies resolving to the same
             # project_name can't both create it (see _sync_series).
             existing_projects_set.add(project_name)
-            await loop.run_in_executor(None, storage.create_project, project_name, {
+            project_meta = await loop.run_in_executor(None, storage.create_project, project_name, {
                 "show_name": movie_title,
                 "target_language": self.target_language,
                 "type": "movie",
@@ -1467,25 +1573,33 @@ class MediaSyncEngine:
                 "arr_media_type": "movie",
                 "arr_radarr_id": radarr_id,
                 "arr_disabled": False,
-                "arr_last_sync": datetime.now().isoformat(),
+                "arr_last_sync": header_updates["arr_last_sync"],
                 **work_facts(movie_data),
             })
+            if project_meta is None:
+                project_meta = await loop.run_in_executor(None, storage.load_project_metadata, project_name)
             result.new_projects += 1
         else:
-            try:
-                meta = await loop.run_in_executor(None, storage.load_project_metadata, project_name)
-            except Exception as e:
-                logger.warning(f"Failed to load metadata for existing project '{project_name}': {e}")
-                meta = None
-            if meta:
-                meta["arr_last_sync"] = datetime.now().isoformat()
-                meta["arr_radarr_id"] = radarr_id
-                meta["arr_media_type"] = "movie"
-                meta["type"] = "movie"
-                meta.update(work_facts(movie_data))
-                await loop.run_in_executor(None, storage.save_project_metadata, project_name, meta)
+            if preloaded_meta is not None:
+                project_meta = dict(preloaded_meta)
+                project_meta.update(header_updates)
+            else:
+                try:
+                    loaded_meta = await loop.run_in_executor(None, storage.load_project_metadata, project_name)
+                except Exception as e:
+                    logger.warning(f"Failed to load metadata for existing project '{project_name}': {e}")
+                    loaded_meta = None
+                if loaded_meta:
+                    project_meta = dict(loaded_meta)
+                    project_meta.update(header_updates)
+                else:
+                    project_meta = None
 
         if not raw_media_path:
+            if not is_new:
+                await loop.run_in_executor(
+                    None, self._update_project_metadata, storage, project_name, header_updates
+                )
             result.skipped_no_subs += 1
             return {
                 "title": movie_title,
@@ -1508,7 +1622,6 @@ class MediaSyncEngine:
                 None, self.scanner.scan_media_file, media_path, dir_scan.index, dir_scan.files
             )
 
-        project_meta = await loop.run_in_executor(None, storage.load_project_metadata, project_name)
         prefer_ass = prefer_ass_for_project(project_meta)
 
         has_target = scan.has_target_sub
@@ -1698,7 +1811,6 @@ class MediaSyncEngine:
                 result,
             ))
         if scan.has_source_sub:
-            project_meta = await loop.run_in_executor(None, storage.load_project_metadata, project_name)
             create_alt = self._create_alt_formats(project_meta, prefer_ass)
 
             base_extra_meta = {
@@ -1723,12 +1835,16 @@ class MediaSyncEngine:
             None, self._prune_removed_episodes, project_name, _seen, result
         )
 
-        # Persist stats
-        meta = await loop.run_in_executor(None, storage.load_project_metadata, project_name)
-        if meta:
-            meta["arr_total_episodes"] = 1 if raw_media_path else 0
-            meta["arr_translated_episodes"] = 1 if has_target else 0
-            await loop.run_in_executor(None, storage.save_project_metadata, project_name, meta)
+        # Persist stats (and deferred header updates for existing projects)
+        final_updates: Dict = {
+            "arr_total_episodes": 1 if raw_media_path else 0,
+            "arr_translated_episodes": 1 if has_target else 0,
+        }
+        if not is_new:
+            final_updates = {**header_updates, **final_updates}
+        await loop.run_in_executor(
+            None, self._update_project_metadata, storage, project_name, final_updates
+        )
 
         return {
             "title": movie_title,
