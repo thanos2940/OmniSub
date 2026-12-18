@@ -1,5 +1,5 @@
 import { useState, useRef, useEffect, useCallback, useMemo } from 'react';
-import { normalizeType } from './termKinds';
+import { TERM_TYPES, normalizeType, typeLabel } from './termKinds';
 import { api } from '../../api';
 import { useDialogs } from '../../context/DialogContext';
 
@@ -16,7 +16,49 @@ export const stripUids = (arr) => (arr || []).map(t => {
 export const NO_SUPPRESSED_TERMS = Object.freeze([]);
 
 const sameList = (a, b) => a === b || (a.length === b.length && a.every((v, i) => v === b[i]));
-const termsKey = (arr) => JSON.stringify(stripUids(arr || []));
+
+const deepEqualIgnoreUid = (a, b) => {
+    if (Object.is(a, b)) return true;
+    if (a == null || b == null || typeof a !== 'object' || typeof b !== 'object') return false;
+    if (Array.isArray(a)) {
+        if (!Array.isArray(b) || a.length !== b.length) return false;
+        for (let i = 0; i < a.length; i++) {
+            if (!deepEqualIgnoreUid(a[i], b[i])) return false;
+        }
+        return true;
+    }
+    if (Array.isArray(b)) return false;
+    const keysA = Object.keys(a);
+    const keysB = Object.keys(b);
+    let countA = 0;
+    for (let i = 0; i < keysA.length; i++) {
+        const k = keysA[i];
+        if (k === '_uid') continue;
+        const valA = a[k];
+        if (valA === undefined) continue;
+        countA += 1;
+        if (!deepEqualIgnoreUid(valA, b[k])) return false;
+    }
+    let countB = 0;
+    for (let i = 0; i < keysB.length; i++) {
+        const k = keysB[i];
+        if (k === '_uid') continue;
+        if (b[k] === undefined) continue;
+        countB += 1;
+    }
+    return countA === countB;
+};
+
+export const areTermsEqual = (a, b) => {
+    const listA = a || [];
+    const listB = b || [];
+    if (listA === listB) return true;
+    if (listA.length !== listB.length) return false;
+    for (let i = 0; i < listA.length; i++) {
+        if (!deepEqualIgnoreUid(listA[i], listB[i])) return false;
+    }
+    return true;
+};
 
 export const SOURCE_FILTERS = {
     ALL: 'all',
@@ -72,20 +114,27 @@ export const useGlossaryState = ({
     const serverChangedRef = useRef(false);
     const setServerChanged = useCallback((v) => { serverChangedRef.current = v; setServerChangedState(v); }, []);
     const serverTermsRef = useRef(glossary?.terms);
-    const serverTermsKeyRef = useRef(termsKey(glossary?.terms));
+    const lastEmittedTermsRef = useRef(null);
     const serverSuppressedRef = useRef(initialSuppressed || NO_SUPPRESSED_TERMS);
 
     useEffect(() => {
-        if (glossary?.terms === serverTermsRef.current) return;
-        serverTermsRef.current = glossary?.terms;
-        const key = termsKey(glossary?.terms);
-        if (key === serverTermsKeyRef.current) return;
-        serverTermsKeyRef.current = key;
+        const incoming = glossary?.terms;
+        if (incoming === serverTermsRef.current) return;
+        if (dirtyRef.current && incoming === lastEmittedTermsRef.current) {
+            serverTermsRef.current = incoming;
+            return;
+        }
+        if (areTermsEqual(incoming, serverTermsRef.current)) {
+            serverTermsRef.current = incoming;
+            return;
+        }
+        serverTermsRef.current = incoming;
         if (dirtyRef.current) {
             // The parent echoing our own edits back (onChange) is not a change on the server.
-            if (key !== termsKey(termsRef.current)) setServerChanged(true);
+            if (lastEmittedTermsRef.current && areTermsEqual(incoming, lastEmittedTermsRef.current)) return;
+            if (!areTermsEqual(incoming, termsRef.current)) setServerChanged(true);
         } else {
-            setTerms(ensureUids(glossary?.terms || []));
+            setTerms(ensureUids(incoming || []));
         }
     }, [glossary?.terms, setServerChanged]);
 
@@ -104,6 +153,7 @@ export const useGlossaryState = ({
     const reloadFromServer = useCallback(() => {
         dirtyRef.current = false;
         isInternalUpdateRef.current = false;
+        lastEmittedTermsRef.current = null;
         setTerms(ensureUids(serverTermsRef.current || []));
         setSuppressedTerms(serverSuppressedRef.current);
         setSelectedTerms(new Set());
@@ -113,6 +163,7 @@ export const useGlossaryState = ({
     // After a successful save: nothing is unsaved any more; if the server copy moved meanwhile, show it.
     const markSaved = useCallback(() => {
         dirtyRef.current = false;
+        lastEmittedTermsRef.current = null;
         if (serverChangedRef.current) reloadFromServer();
     }, [reloadFromServer]);
 
@@ -124,7 +175,9 @@ export const useGlossaryState = ({
             }
 
             debounceTimerRef.current = setTimeout(() => {
-                onChange({ ...glossary, terms: stripUids(terms) }, suppressedTerms);
+                const emittedTerms = stripUids(terms);
+                lastEmittedTermsRef.current = emittedTerms;
+                onChange({ ...glossary, terms: emittedTerms }, suppressedTerms);
                 isInternalUpdateRef.current = false;
             }, 300);
         }
@@ -136,21 +189,23 @@ export const useGlossaryState = ({
         };
     }, [terms, suppressedTerms, onChange, glossary]);
 
-    const handleTermChange = useCallback((index, field, value) => {
+    const handleTermChange = useCallback((uid, field, value) => {
         if (readOnly) return;
-        isInternalUpdateRef.current = true;
-        dirtyRef.current = true;
         setTerms(prev => {
+            const idx = prev.findIndex(t => t._uid === uid);
+            if (idx === -1) return prev;
+            isInternalUpdateRef.current = true;
+            dirtyRef.current = true;
             const next = [...prev];
-            next[index] = { ...next[index], [field]: value };
+            next[idx] = { ...next[idx], [field]: value };
             return next;
         });
     }, [readOnly]);
 
-    // Asked first, then removed by identity (the index may have moved while the question was open).
-    const handleRemoveTerm = useCallback(async (index) => {
+    // Asked first, then removed by _uid (the position may have moved while the question was open).
+    const handleRemoveTerm = useCallback(async (uid) => {
         if (readOnly) return;
-        const targetTerm = termsRef.current[index];
+        const targetTerm = termsRef.current.find(t => t._uid === uid);
         if (!targetTerm) return;
         const name = targetTerm.term || 'this term';
         if (targetTerm.inherited) {
@@ -173,7 +228,7 @@ export const useGlossaryState = ({
         }
         isInternalUpdateRef.current = true;
         dirtyRef.current = true;
-        setTerms(prev => prev.filter(t => t !== targetTerm));
+        setTerms(prev => prev.filter(t => t._uid !== uid));
     }, [readOnly, toast, confirm]);
 
     const handleUnsuppressTerm = useCallback((termName) => {
@@ -183,9 +238,11 @@ export const useGlossaryState = ({
         if (toast?.success) toast.success(`"${termName}" restored. Click Save to apply.`);
     }, [toast]);
 
-    const handleRevertToUniverse = useCallback((index) => {
+    const handleRevertToUniverse = useCallback((uid) => {
         setTerms(prev => {
-            const targetTerm = prev[index];
+            const idx = prev.findIndex(t => t._uid === uid);
+            if (idx === -1) return prev;
+            const targetTerm = prev[idx];
             if (!targetTerm || !targetTerm.term) return prev;
             const parentDef = targetTerm.parent_term || originalTermsMapRef.current.get(targetTerm.term.toLowerCase());
             if (!parentDef) return prev;
@@ -193,8 +250,8 @@ export const useGlossaryState = ({
             isInternalUpdateRef.current = true;
             dirtyRef.current = true;
             const next = [...prev];
-            next[index] = {
-                ...next[index],
+            next[idx] = {
+                ...next[idx],
                 translation: parentDef.translation || '',
                 type: parentDef.type || 'other',
                 gender: parentDef.gender || 'neuter',
@@ -209,17 +266,19 @@ export const useGlossaryState = ({
         });
     }, [toast]);
 
-    const handleAdoptUpstream = useCallback((index) => {
+    const handleAdoptUpstream = useCallback((uid) => {
         setTerms(prev => {
-            const targetTerm = prev[index];
+            const idx = prev.findIndex(t => t._uid === uid);
+            if (idx === -1) return prev;
+            const targetTerm = prev[idx];
             if (!targetTerm || !targetTerm.parent_term) return prev;
             const parentDef = targetTerm.parent_term;
 
             isInternalUpdateRef.current = true;
             dirtyRef.current = true;
             const next = [...prev];
-            next[index] = {
-                ...next[index],
+            next[idx] = {
+                ...next[idx],
                 translation: parentDef.translation || targetTerm.translation,
                 type: parentDef.type || targetTerm.type,
                 gender: parentDef.gender || targetTerm.gender,
@@ -233,10 +292,12 @@ export const useGlossaryState = ({
         });
     }, [toast]);
 
-    const handleSilenceUpstreamDiff = useCallback((index) => {
+    const handleSilenceUpstreamDiff = useCallback((uid) => {
         setTerms(prev => {
+            const idx = prev.findIndex(t => t._uid === uid);
+            if (idx === -1) return prev;
             const next = [...prev];
-            next[index] = { ...next[index], upstream_modified: false };
+            next[idx] = { ...next[idx], upstream_modified: false };
             return next;
         });
     }, []);
@@ -304,27 +365,55 @@ export const useGlossaryState = ({
         });
     }, []);
 
+    // Derived types & counts in a single memoized pass, keeping allTypes referentially stable when types don't change.
+    const prevAllTypesRef = useRef(null);
+    const { allTypes, upstreamModifiedCount, inheritedCount, overrideCount } = useMemo(() => {
+        const typeSet = new Set(TERM_TYPES);
+        let upstreamModified = 0;
+        let inherited = 0;
+        let override = 0;
+        for (let i = 0; i < terms.length; i++) {
+            const t = terms[i];
+            typeSet.add(normalizeType(t.type));
+            if (t.upstream_modified) upstreamModified += 1;
+            if (t.inherited) inherited += 1;
+            if (t.is_override) override += 1;
+        }
+        const nextTypes = Array.from(typeSet, typeLabel);
+        const prevTypes = prevAllTypesRef.current;
+        const stableAllTypes = (prevTypes && sameList(prevTypes, nextTypes)) ? prevTypes : nextTypes;
+        prevAllTypesRef.current = stableAllTypes;
+        return {
+            allTypes: stableAllTypes,
+            upstreamModifiedCount: upstreamModified,
+            inheritedCount: inherited,
+            overrideCount: override,
+        };
+    }, [terms]);
+
     // Filter computation
     const filteredTerms = useMemo(() => {
-        return terms
-            .map((term, index) => ({ term, index }))
-            .filter(({ term }) => {
-                const q = searchFilter.toLowerCase();
-                const matchesSearch = !q ||
-                    (term.term && term.term.toLowerCase().includes(q)) ||
-                    (term.translation && term.translation.toLowerCase().includes(q)) ||
-                    (term.description && term.description.toLowerCase().includes(q));
+        const q = searchFilter.toLowerCase();
+        const normalizedTypeFilter = typeFilter === 'All' ? null : normalizeType(typeFilter);
+        const result = [];
+        for (let index = 0; index < terms.length; index++) {
+            const term = terms[index];
+            const matchesSearch = !q ||
+                (term.term && term.term.toLowerCase().includes(q)) ||
+                (term.translation && term.translation.toLowerCase().includes(q)) ||
+                (term.description && term.description.toLowerCase().includes(q));
+            if (!matchesSearch) continue;
 
-                let matchesSource = true;
-                if (sourceFilter === SOURCE_FILTERS.INHERITED) matchesSource = !!term.inherited;
-                else if (sourceFilter === SOURCE_FILTERS.OVERRIDE) matchesSource = !!term.is_override;
-                else if (sourceFilter === SOURCE_FILTERS.PROJECT_ONLY) matchesSource = !term.inherited && !term.is_override;
-                else if (sourceFilter === SOURCE_FILTERS.UPSTREAM_MODIFIED) matchesSource = !!term.upstream_modified;
+            if (sourceFilter === SOURCE_FILTERS.INHERITED && !term.inherited) continue;
+            if (sourceFilter === SOURCE_FILTERS.OVERRIDE && !term.is_override) continue;
+            if (sourceFilter === SOURCE_FILTERS.PROJECT_ONLY && (term.inherited || term.is_override)) continue;
+            if (sourceFilter === SOURCE_FILTERS.UPSTREAM_MODIFIED && !term.upstream_modified) continue;
 
-                const matchesType = typeFilter === 'All' || normalizeType(term.type) === normalizeType(typeFilter);
+            if (normalizedTypeFilter !== null && normalizeType(term.type) !== normalizedTypeFilter) continue;
 
-                return matchesSearch && matchesSource && matchesType;
-            });
+            result.push({ term, index });
+        }
+        return result;
     }, [terms, searchFilter, sourceFilter, typeFilter]);
 
     const toggleSelectAllFiltered = useCallback(() => {
@@ -458,6 +547,10 @@ export const useGlossaryState = ({
         typeFilter,
         setTypeFilter,
         filteredTerms,
+        allTypes,
+        upstreamModifiedCount,
+        inheritedCount,
+        overrideCount,
         toggleSelectTerm,
         toggleSelectAllFiltered,
         handleTermChange,
