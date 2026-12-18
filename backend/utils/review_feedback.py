@@ -49,6 +49,10 @@ def _init():
             )
             """
         )
+        c.execute(
+            "CREATE INDEX IF NOT EXISTS idx_rf_proj_src_corr "
+            "ON reviewer_feedback(project, source, corrected_target)"
+        )
         c.commit()
         # Migration to add lang_code column
         try:

@@ -45,6 +45,14 @@ def _init():
             )
             """
         )
+        c.execute(
+            "CREATE INDEX IF NOT EXISTS idx_tb_proj_ep_line "
+            "ON translation_blacklist(project, episode, line_index)"
+        )
+        c.execute(
+            "CREATE INDEX IF NOT EXISTS idx_tb_proj_created "
+            "ON translation_blacklist(project, created_at DESC)"
+        )
         c.commit()
 
 
