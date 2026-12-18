@@ -545,6 +545,7 @@ def import_migration_bundle(
         if remap_unc_to_local or path_replacements:
             remapped_count = _remap_staged_paths(staging, remap_unc_to_local, path_replacements)
         _sanitize_staged_config(staging, target_dir)
+        _sanitize_staged_episode_metadata(staging)
         _install_staged(staging, target_dir, db_rels)
     finally:
         shutil.rmtree(staging, ignore_errors=True)
@@ -668,6 +669,133 @@ def _sanitize_staged_config(staging: Path, target_dir: Path) -> None:
     keep_target_server_settings(cfg, live_cfg)
     with open(staged, "w", encoding="utf-8") as f:
         json.dump(cfg, f, indent=2)
+
+
+_UNC_ABSOLUTE_RE = re.compile(r"^(?:\\\\|//)[^\\/]+[\\/][^\\/]+")
+_DRIVE_ABSOLUTE_RE = re.compile(r"^[a-zA-Z]:[\\/]")
+
+
+def _is_safe_subtitle_target_path(value: Any) -> Tuple[bool, str]:
+    """Check whether an imported episode metadata target path is a safe absolute subtitle path."""
+    if not isinstance(value, str):
+        return False, "not a string"
+    if not value or not value.strip():
+        return False, "empty path"
+    if "\x00" in value or "\r" in value or "\n" in value:
+        return False, "contains control or NUL characters"
+    if value.endswith(("/", "\\")):
+        return False, "ends with path separator"
+
+    is_posix_abs = value.startswith("/") and not value.startswith("//")
+    is_unc_abs = bool(_UNC_ABSOLUTE_RE.match(value))
+    is_drive_abs = bool(_DRIVE_ABSOLUTE_RE.match(value))
+    if not (is_posix_abs or is_unc_abs or is_drive_abs):
+        return False, "path is not absolute"
+
+    parts = [p for p in re.split(r"[\\/]+", value) if p]
+    if any(part == ".." for part in parts):
+        return False, "contains path traversal segment"
+
+    filename = parts[-1] if parts else ""
+    if not filename or filename in (".", ".."):
+        return False, "invalid filename"
+    dot_idx = filename.rfind(".")
+    ext = filename[dot_idx:].lower() if dot_idx > 0 else ""
+    if ext not in paths.ALLOWED_SUBTITLE_EXTENSIONS:
+        return False, f"disallowed subtitle extension {ext!r}"
+
+    try:
+        if os.path.islink(value):
+            return False, "points to a local symlink"
+        if os.path.isdir(value):
+            return False, "points to a local directory"
+    except OSError:
+        pass
+
+    return True, ""
+
+
+def _sanitize_staged_episode_metadata(staging: Path) -> None:
+    """Strip unsafe arr_target_path and arr_targets[*].target_path values from staged episode metadata."""
+    projects_dir = staging / "projects"
+    if not projects_dir.is_dir():
+        return
+
+    for proj_dir in projects_dir.iterdir():
+        if not proj_dir.is_dir():
+            continue
+        episodes_dir = proj_dir / "episodes"
+        if not episodes_dir.is_dir():
+            continue
+        for ep_dir in episodes_dir.iterdir():
+            if not ep_dir.is_dir():
+                continue
+            meta_path = ep_dir / "metadata.json"
+            if not meta_path.is_file():
+                continue
+            try:
+                with open(meta_path, "r", encoding="utf-8") as f:
+                    meta = json.load(f)
+            except Exception as e:
+                logger.warning("Migration import: could not parse %s (%s)", meta_path, e)
+                continue
+            if not isinstance(meta, dict):
+                continue
+
+            modified = False
+            rel_label = meta_path.relative_to(staging).as_posix()
+
+            if "arr_target_path" in meta:
+                val = meta["arr_target_path"]
+                if val is not None and val != "":
+                    ok, reason = _is_safe_subtitle_target_path(val)
+                    if not ok:
+                        logger.warning(
+                            "Migration import: stripped arr_target_path=%r from %s (%s)",
+                            val,
+                            rel_label,
+                            reason,
+                        )
+                        meta.pop("arr_target_path", None)
+                        modified = True
+
+            raw_targets = meta.get("arr_targets")
+            if isinstance(raw_targets, dict):
+                for lang_key, entry in raw_targets.items():
+                    if isinstance(entry, dict) and "target_path" in entry:
+                        val = entry["target_path"]
+                        if val is not None and val != "":
+                            ok, reason = _is_safe_subtitle_target_path(val)
+                            if not ok:
+                                logger.warning(
+                                    "Migration import: stripped arr_targets[%r].target_path=%r from %s (%s)",
+                                    lang_key,
+                                    val,
+                                    rel_label,
+                                    reason,
+                                )
+                                entry.pop("target_path", None)
+                                modified = True
+            elif isinstance(raw_targets, list):
+                for idx, entry in enumerate(raw_targets):
+                    if isinstance(entry, dict) and "target_path" in entry:
+                        val = entry["target_path"]
+                        if val is not None and val != "":
+                            ok, reason = _is_safe_subtitle_target_path(val)
+                            if not ok:
+                                logger.warning(
+                                    "Migration import: stripped arr_targets[%d].target_path=%r from %s (%s)",
+                                    idx,
+                                    val,
+                                    rel_label,
+                                    reason,
+                                )
+                                entry.pop("target_path", None)
+                                modified = True
+
+            if modified:
+                with open(meta_path, "w", encoding="utf-8") as f:
+                    json.dump(meta, f, indent=2)
 
 
 def _extract_bundle(zip_path: Path, manifest: dict, staging: Path) -> List[str]:
