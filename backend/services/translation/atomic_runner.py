@@ -23,7 +23,12 @@ from utils.structured_output import parse_structured
 from utils.text_normalize import sanitize_translation_text
 from utils.rate_limiter import RateLimiter, DailyLimitExhausted, active_model_var, per_model_rate_limiter
 from utils.api_call_wrapper import rate_limited_call
-from utils.translation_memory import TranslationMemory, filter_glossary_for_chunk, build_priority_glossary_block
+from utils.translation_memory import (
+    TranslationMemory,
+    filter_glossary_for_chunk,
+    build_priority_glossary_block,
+    sample_lines_for_few_shot,
+)
 from utils.character_profiles import CharacterProfileManager
 from utils.jobs_manager import update_job, jobs
 from utils.storage_modules.atomic_io import write_json_atomic
@@ -503,12 +508,19 @@ async def _translate_episode_atomic(
                 pass
         return False
 
-    # Prefetch TM semantic matches once per episode for both whole-episode and scene modes
+    # Prefetch TM semantic matches once per episode for both whole-episode and scene modes.
+    # Whole-episode mode injects at most 5 few-shot examples, so cap its query sample
+    # deterministically; scene mode keeps full coverage for per-scene lookups.
     episode_tm_search_results: Dict[int, List[Dict]] = {}
     if tm is not None and _untranslated:
         try:
             tm_sim_threshold = float(global_config.get("tm_similarity_threshold", 0.80))
-            untranslated_sources = [parsed_srt[i].get("original", "") for i in _untranslated]
+            tm_search_indices = (
+                sample_lines_for_few_shot(_untranslated)
+                if use_whole_episode
+                else _untranslated
+            )
+            untranslated_sources = [parsed_srt[i].get("original", "") for i in tm_search_indices]
             raw_tm_hits = await asyncio.to_thread(
                 tm.search,
                 untranslated_sources,
@@ -516,8 +528,8 @@ async def _translate_episode_atomic(
                 tm_sim_threshold,
             )
             for local_i, matches in raw_tm_hits.items():
-                if 0 <= local_i < len(_untranslated):
-                    episode_tm_search_results[_untranslated[local_i]] = matches
+                if 0 <= local_i < len(tm_search_indices):
+                    episode_tm_search_results[tm_search_indices[local_i]] = matches
         except Exception as e:
             logger.debug(f"{episode_name}: Episode-level TM semantic search skipped: {e}")
 

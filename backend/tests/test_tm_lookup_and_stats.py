@@ -171,9 +171,10 @@ def test_search_deduplicates_identical_lines_and_caches_global_shared(tm_dir, mo
     monkeypatch.setattr(TranslationMemory, "__init__", tracking_init)
     tm_module._GLOBAL_TM_CACHE.clear()
 
-    # Pass duplicates and empties: only 2 unique non-empty source lines
+    # Pass duplicates and empties: only 2 unique non-empty source lines -> 1 batched vector query of size 2
     res1 = tm.search(["Good morning.", "", "Good morning.", "See you.", "Good morning."], top_k=1, similarity_threshold=0.9)
-    assert len(search_calls) == 2
+    assert len(search_calls) == 1
+    assert len(search_calls[0][0]) == 2
     assert set(res1.keys()) == {0, 2, 3, 4}
     assert res1[0][0]["target"] == "Καλημέρα."
     assert res1[2][0]["target"] == "Καλημέρα."
@@ -399,5 +400,198 @@ def test_punctuation_only_lines_have_distinct_hashes_and_are_rejected_for_exact_
         lambda: (_ for _ in ()).throw(AssertionError("embedder should not be called")),
     )
     assert tm.get_exact_matches(["...", "?!"]) == {}
+
+
+def test_search_batches_with_projection_and_matches_sequential_parity(tm_dir, monkeypatch):
+    """Multi-line search issues 1 batched query per table, omits vector, and matches sequential ranking."""
+    tm = TranslationMemory("BatchParityShow", lang_code="el")
+    tm.add_translations(
+        ["Good morning.", "Hold on.", "See you soon."],
+        ["Καλημέρα (local).", "Περίμενε (local).", "Τα λέμε σύντομα."],
+        episode_name="S01E01",
+        is_user_edited=False,
+    )
+
+    global_tm = tm_module._get_global_shared_tm(tm._embedder_model, tm._lang_code)
+    # Overlapping source ("Good morning.") with same score -> local must win.
+    # Distinct source ("Run away!") with user edit -> 1.1x boost applies.
+    global_tm.add_translations(
+        ["Good morning.", "Run away!"],
+        ["Καλημέρα (global).", "Τρέχα μακριά!"],
+        episode_name="OtherShow:S01E01",
+        is_user_edited=True,
+    )
+
+    local_table = tm._get_table()
+    global_table = global_tm._get_table()
+    observed = {"local": [], "global": []}
+
+    def _wrap_table(table, bucket):
+        real_search = table.search
+
+        def wrapped_search(*args, **kwargs):
+            q = real_search(*args, **kwargs)
+            record = {"args": args, "selected": None, "rows": None}
+            bucket.append(record)
+            real_select = q.select
+
+            def wrapped_select(cols, *sa, **skw):
+                record["selected"] = list(cols)
+                q2 = real_select(cols, *sa, **skw)
+                real_limit = q2.limit
+
+                def wrapped_limit(*la, **lkw):
+                    q3 = real_limit(*la, **lkw)
+                    real_to_list = q3.to_list
+
+                    def wrapped_to_list(*ta, **tkw):
+                        rows = real_to_list(*ta, **tkw)
+                        record["rows"] = rows
+                        return rows
+
+                    q3.to_list = wrapped_to_list
+                    return q3
+
+                q2.limit = wrapped_limit
+                return q2
+
+            q.select = wrapped_select
+            return q
+
+        monkeypatch.setattr(table, "search", wrapped_search)
+
+    _wrap_table(local_table, observed["local"])
+    _wrap_table(global_table, observed["global"])
+
+    queries = ["Good morning.", "Run away!", "Hold on."]
+    results = tm.search(queries, top_k=2, similarity_threshold=0.80)
+
+    # Exactly 1 batched search call per table
+    assert len(observed["local"]) == 1
+    assert len(observed["global"]) == 1
+
+    for bucket_name in ("local", "global"):
+        rec = observed[bucket_name][0]
+        assert rec["selected"] is not None
+        assert "vector" not in rec["selected"]
+        assert set(rec["selected"]) == {
+            "source", "target", "episode", "is_user_edited", "character", "_distance", "query_index",
+        }
+        assert rec["rows"]
+        for row in rec["rows"]:
+            assert "vector" not in row
+
+    # Local-over-global precedence for identical source with equal similarity score
+    assert results[0][0]["source"] == "Good morning."
+    assert results[0][0]["target"] == "Καλημέρα (local)."
+    assert results[0][0]["is_global"] is False
+
+    # Global user-edited match is returned with boosted score capped at 1.0
+    assert results[1][0]["source"] == "Run away!"
+    assert results[1][0]["target"] == "Τρέχα μακριά!"
+    assert results[1][0]["is_global"] is True
+    assert results[1][0]["is_user_edited"] is True
+    assert results[1][0]["score"] == 1.0
+
+    # Local-only match
+    assert results[2][0]["source"] == "Hold on."
+    assert results[2][0]["target"] == "Περίμενε (local)."
+    assert results[2][0]["is_global"] is False
+
+
+def test_search_chunks_large_batches_and_preserves_index_mapping(tm_dir, monkeypatch):
+    tm = TranslationMemory("ChunkedBatchShow", lang_code="el")
+    sources = [f"Unique cue {i}." for i in range(5)]
+    targets = [f"Ατάκα {i}." for i in range(5)]
+    tm.add_translations(sources, targets, episode_name="S01E01")
+
+    monkeypatch.setattr(tm_module, "_VECTOR_SEARCH_BATCH_SIZE", 2)
+    table = tm._get_table()
+    batch_sizes = []
+    real_search = table.search
+
+    def tracking_search(query_vec, *args, **kwargs):
+        arr = np.asarray(query_vec)
+        batch_sizes.append(1 if arr.ndim == 1 else len(arr))
+        return real_search(query_vec, *args, **kwargs)
+
+    monkeypatch.setattr(table, "search", tracking_search)
+
+    res = tm.search(sources, top_k=1, similarity_threshold=0.90)
+    assert batch_sizes == [2, 2, 1]
+    assert set(res.keys()) == {0, 1, 2, 3, 4}
+    for i, expected_target in enumerate(targets):
+        assert res[i][0]["target"] == expected_target
+
+
+def test_search_falls_back_when_table_double_lacks_batch_or_select(tm_dir, monkeypatch):
+    class _SingleVectorQuery:
+        def __init__(self, rows, fail_select=False):
+            self._rows = rows
+            self._fail_select = fail_select
+
+        def select(self, cols):
+            if self._fail_select:
+                raise RuntimeError("select not supported")
+            return self
+
+        def limit(self, n):
+            self._rows = self._rows[:n]
+            return self
+
+        def to_list(self):
+            return list(self._rows)
+
+    class _LegacyMockTable:
+        def __init__(self, fail_select=False):
+            self.calls = []
+            self.fail_select = fail_select
+
+        def search(self, vec):
+            self.calls.append(vec)
+            if isinstance(vec, np.ndarray) and vec.ndim > 1:
+                raise TypeError("batch search not supported")
+            return _SingleVectorQuery(
+                [{
+                    "source": "Hello.",
+                    "target": "Γεια.",
+                    "episode": "S01E01",
+                    "is_user_edited": False,
+                    "character": "",
+                    "_distance": 0.1,
+                }],
+                fail_select=self.fail_select,
+            )
+
+    tm = TranslationMemory("FallbackShow", lang_code="el")
+    mock_table = _LegacyMockTable(fail_select=True)
+    monkeypatch.setattr(tm, "_get_table", lambda: mock_table)
+    monkeypatch.setattr(tm_module, "_get_global_shared_tm", lambda *a, **k: type("_Empty", (), {"_get_table": lambda self: None})())
+
+    res = tm.search(["Hello.", "World."], top_k=1, similarity_threshold=0.80)
+    assert set(res.keys()) == {0, 1}
+    assert res[0][0]["target"] == "Γεια."
+    assert res[1][0]["target"] == "Γεια."
+    # First call attempted batch (failed), followed by 2 per-line fallback calls
+    assert len(mock_table.calls) == 3
+
+
+def test_sample_lines_for_few_shot_is_deterministic_and_bounded():
+    from utils.translation_memory import sample_lines_for_few_shot, WHOLE_EPISODE_TM_SEARCH_CAP
+
+    small = list(range(10))
+    assert sample_lines_for_few_shot(small, max_lines=64) == small
+    assert sample_lines_for_few_shot([], max_lines=64) == []
+    assert sample_lines_for_few_shot([5, 10, 15], max_lines=1) == [5]
+
+    large = list(range(1200))
+    sampled_a = sample_lines_for_few_shot(large)
+    sampled_b = sample_lines_for_few_shot(large)
+    assert sampled_a == sampled_b
+    assert len(sampled_a) == WHOLE_EPISODE_TM_SEARCH_CAP
+    assert sampled_a[0] == 0
+    assert sampled_a[-1] == 1199
+    assert sampled_a == sorted(set(sampled_a))
+
 
 
