@@ -12,13 +12,19 @@ from typing import Any, List, Dict, Optional, Tuple
 from utils import storage
 from utils.language_codes import to_code, output_filename_from_original
 from utils.subtitle_fixer import _run_se_cli, SubtitleEditUnavailable  # noqa: F401 — _run_se_cli: re-exported by translation_service
+from utils.translation_lookup import get_entry_translation
 import utils.source_clean as source_clean
 import utils.subtitle_fixer as subtitle_fixer
 
 logger = logging.getLogger(__name__)
 
 
-def _apply_output_conformance(rows: List[Dict], target_lang_code: str, global_config: Dict) -> None:
+def _apply_output_conformance(
+    rows: List[Dict],
+    target_lang_code: str,
+    global_config: Dict,
+    primary_lang_code: Optional[str] = None,
+) -> None:
     """Re-wrap over-long lines for OUTPUT only — mutates the given (copied) rows.
 
     Conformance wrapping is a formatting fix, so like SubtitleEdit fixes it belongs at
@@ -28,12 +34,27 @@ def _apply_output_conformance(rows: List[Dict], target_lang_code: str, global_co
         from utils.subtitle_conformance import default_limits, apply_wrapping
         from utils.text_normalize import sanitize_translation_text
         limits = default_limits(global_config)
+        had_text: List[bool] = []
         for line in rows:
-            raw_trans = (line.get("translations", {}) or {}).get(target_lang_code, "") or line.get("translated", "")
-            line["translated"] = sanitize_translation_text(raw_trans, source_text=line.get("original", ""), target_lang_code=target_lang_code)
+            raw_trans = get_entry_translation(
+                line,
+                target_lang_code,
+                primary_lang_code=primary_lang_code,
+            )
+            had_text.append(bool(raw_trans))
+            line["translated"] = (
+                sanitize_translation_text(
+                    raw_trans,
+                    source_text=line.get("original", ""),
+                    target_lang_code=target_lang_code,
+                )
+                if raw_trans
+                else ""
+            )
         apply_wrapping(rows, limits)
-        for line in rows:
-            line.setdefault("translations", {})[target_lang_code] = line.get("translated", "")
+        for line, has_text in zip(rows, had_text):
+            if has_text:
+                line.setdefault("translations", {})[target_lang_code] = line.get("translated", "")
     except Exception as e:
         logger.warning(f"Output conformance wrapping failed: {e}")
 
@@ -424,7 +445,11 @@ def _remove_replaced_siblings(media_file: Path, tgt_lang: str, keep: set) -> Non
             logger.warning(f"Could not remove replaced subtitle '{p}': {e}")
 
 
-def _ass_rows_to_srt(rows: List[Dict], tgt_lang: str) -> str:
+def _ass_rows_to_srt(
+    rows: List[Dict],
+    tgt_lang: str,
+    primary_lang_code: Optional[str] = None,
+) -> str:
     """Plain SRT of the spoken dialogue of an ASS episode, for players without ASS support.
 
     Only translated dialogue events are included (signs, karaoke and drawings are
@@ -439,7 +464,7 @@ def _ass_rows_to_srt(rows: List[Dict], tgt_lang: str) -> str:
         meta = r.get("_ass") or {}
         if meta.get("kind") != "dialogue" or meta.get("translatable") is False:
             continue
-        text = (r.get("translations", {}) or {}).get(tgt_lang) or r.get("translated") or ""
+        text = get_entry_translation(r, tgt_lang, primary_lang_code=primary_lang_code)
         text = re.sub(r"\{[^}]*\}", "", text)
         text = re.sub(r"\\[Nn]", "\n", text).replace("\\h", " ").strip()
         if not text:
@@ -457,7 +482,8 @@ def _ass_rows_to_srt(rows: List[Dict], tgt_lang: str) -> str:
 def _write_plain_srt_companion(rows: List[Dict], media_file: Path, tgt_lang: str,
                                metadata: Optional[Dict] = None, project_name: Optional[str] = None,
                                episode_name: Optional[str] = None, protect: bool = True,
-                               force: bool = False, global_config: Optional[Dict] = None) -> Optional[str]:
+                               force: bool = False, global_config: Optional[Dict] = None,
+                               primary_lang_code: Optional[str] = None) -> Optional[str]:
     """Write ``<video stem>.<lang>.srt`` beside the styled ``.ass`` export.
 
     Applies output conformance (sanitization & line wrapping) on a copy of the
@@ -469,6 +495,9 @@ def _write_plain_srt_companion(rows: List[Dict], media_file: Path, tgt_lang: str
 
     from utils.language_codes import file_lang_tag
     gc = global_config if global_config is not None else (storage.load_global_config() or {})
+    if primary_lang_code is None and project_name:
+        proj_meta = storage.load_project_metadata(project_name) or {}
+        primary_lang_code = to_code(proj_meta.get("target_language", "Greek"))
     path = media_file.parent / f"{media_file.stem}.{file_lang_tag(tgt_lang, gc.get('subtitle_lang_style'))}.srt"
     try:
         dialogue_rows: List[Dict] = []
@@ -479,15 +508,18 @@ def _write_plain_srt_companion(rows: List[Dict], media_file: Path, tgt_lang: str
             if meta.get("kind") != "dialogue" or meta.get("translatable") is False:
                 continue
             cleaned_row = copy.deepcopy(r)
-            raw_text = (cleaned_row.get("translations", {}) or {}).get(tgt_lang) or cleaned_row.get("translated") or ""
+            raw_text = get_entry_translation(cleaned_row, tgt_lang, primary_lang_code=primary_lang_code)
             plain_text = re.sub(r"\{[^}]*\}", "", raw_text)
             plain_text = re.sub(r"\\[Nn]", "\n", plain_text).replace("\\h", " ").strip()
             cleaned_row["translated"] = plain_text
-            cleaned_row.setdefault("translations", {})[tgt_lang] = plain_text
+            if plain_text:
+                cleaned_row.setdefault("translations", {})[tgt_lang] = plain_text
+            elif isinstance(cleaned_row.get("translations"), dict):
+                cleaned_row["translations"][tgt_lang] = ""
             dialogue_rows.append(cleaned_row)
         if dialogue_rows:
-            _apply_output_conformance(dialogue_rows, tgt_lang, gc)
-        content = _ass_rows_to_srt(dialogue_rows, tgt_lang)
+            _apply_output_conformance(dialogue_rows, tgt_lang, gc, primary_lang_code=primary_lang_code)
+        content = _ass_rows_to_srt(dialogue_rows, tgt_lang, primary_lang_code=primary_lang_code)
         if not content.strip():
             return None
         from services.subtitle_timing import apply_export_offset
@@ -514,8 +546,10 @@ def _has_translated_srt_sibling(project_name: str, episode_name: str, tgt_lang: 
         from integrations.media_sync_engine import secondary_episode_name
         sibling = secondary_episode_name(episode_name, "srt")
         data = (storage.load_episode(project_name, sibling) or {}).get("data") or []
+        proj_meta = storage.load_project_metadata(project_name) or {}
+        primary_lang_code = to_code(proj_meta.get("target_language", "Greek"))
         return any(
-            bool((row.get("translations", {}) or {}).get(tgt_lang) or row.get("translated"))
+            bool(get_entry_translation(row, tgt_lang, primary_lang_code=primary_lang_code))
             for row in data
         )
     except Exception as e:
@@ -583,12 +617,12 @@ def auto_export_translated_subtitle(project_name: str, episode_name: str, parsed
         export_rows = parsed_srt
         if not is_primary_lang:
             export_rows = [
-                {**c, "translated": (c.get("translations") or {}).get(tgt_lang, "")} if isinstance(c, dict) else c
+                {**c, "translated": get_entry_translation(c, tgt_lang, primary_lang_code=primary_lang)} if isinstance(c, dict) else c
                 for c in parsed_srt
             ]
         if gc.get("conformance_enabled", False) and ext not in ("ass", "ssa"):
             export_rows = copy.deepcopy(export_rows)
-            _apply_output_conformance(export_rows, tgt_lang, gc)
+            _apply_output_conformance(export_rows, tgt_lang, gc, primary_lang_code=primary_lang)
 
         translated_srt_content = source_clean.reconstruct_cleaned_srt(project_name, episode_name, export_rows, tgt_lang)
 
@@ -633,7 +667,8 @@ def auto_export_translated_subtitle(project_name: str, episode_name: str, parsed
 
                 if ext in ("ass", "ssa") and not _has_translated_srt_sibling(project_name, episode_name, tgt_lang):
                     _write_plain_srt_companion(
-                        export_rows, media_file, tgt_lang, metadata, project_name, episode_name, protect, force, global_config=gc)
+                        export_rows, media_file, tgt_lang, metadata, project_name, episode_name, protect, force,
+                        global_config=gc, primary_lang_code=primary_lang)
 
                 if main_written and replace:
                     _remove_replaced_siblings(media_file, tgt_lang, keep={target_srt_path.name.lower(),
