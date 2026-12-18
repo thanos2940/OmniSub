@@ -135,6 +135,7 @@ TARGET_ONLY_CONFIG_KEYS = (
     "api_key",
     "url_base",
     "trusted_proxies",
+    "cors_allow_origins",
     "queue_worker_paused",
 )
 
@@ -625,11 +626,12 @@ AUTH_CONFIG_KEYS = ("auth_enabled", "auth_username", "auth_password_hash", "api_
 def keep_target_server_settings(cfg: dict, live_cfg: dict) -> None:
     """Settings of the receiving server that a bundle must not change.
 
-    How the server is reached (url_base, trusted_proxies), its local-bypass switch, and its
-    translation pause switch are always its own. Its login is its own once it has one: an import
-    can neither switch login off on a server that has it on, nor replace its password or API key.
-    A server with no login yet (a new install receiving a migration) takes the bundle's login, so
-    the move keeps the username, the password and the API key other tools already use."""
+    How the server is reached (url_base, trusted_proxies, cors_allow_origins), its local-bypass
+    switch, and its translation pause switch are always its own. Its login is its own once it has
+    one: an import can neither switch login off on a server that has it on, nor replace its
+    password or API key. A server with no login yet (a new install receiving a migration) takes
+    the bundle's login, so the move keeps the username, the password and the API key other tools
+    already use."""
     has_login = bool(live_cfg.get("auth_enabled"))
     for key in TARGET_ONLY_CONFIG_KEYS:
         if key in AUTH_CONFIG_KEYS and not has_login:
