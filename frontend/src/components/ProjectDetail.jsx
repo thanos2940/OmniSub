@@ -67,6 +67,19 @@ const ProjectDetail = () => {
 
     const engine = useTranslationEngine();
     const selection = useEpisodeSelection(episodes);
+    const {
+        selectedEpisodes, setSelectedEpisodes, toggleEpisode, toggleMultiple, selectAll, clearSelection, invertSelection,
+    } = selection;
+    const episodesSelection = useMemo(() => ({
+        selectedEpisodes,
+        setSelectedEpisodes,
+        toggleEpisode,
+        toggleMultiple,
+        selectAll,
+        clearSelection,
+        invertSelection,
+        selected: selectedEpisodes,
+    }), [selectedEpisodes, setSelectedEpisodes, toggleEpisode, toggleMultiple, selectAll, clearSelection, invertSelection]);
     const { translate, translateMissing, busy, notice, clearNotice } = useTranslate({ projectName: effectiveProjectName, engine, toast, addJob });
     const reload = useCallback(() => loadData(true), [loadData]);
     const { active: queue, refresh: refreshQueue } = useEpisodeQueue(effectiveProjectName, reload);
@@ -131,16 +144,16 @@ const ProjectDetail = () => {
         }
     };
 
-    const afterQueue = async (result) => {
+    const afterQueue = useCallback(async (result) => {
         if (result) {
             await refreshQueue();
             loadData(true);
         }
-    };
-    const handleTranslate = async (names, options) => afterQueue(await translate(names, options));
+    }, [refreshQueue, loadData]);
+    const handleTranslate = useCallback(async (names, options) => afterQueue(await translate(names, options)), [afterQueue, translate]);
     const handleTranslateMissing = async () => afterQueue(await translateMissing());
 
-    const handleAction = (kind, ep) => {
+    const handleAction = useCallback((kind, ep) => {
         if (kind === 'retranslate') setTranslateDialog({ names: [ep.name], mode: 'full', bulk: false });
         else if (kind === 'tracks') setTracksModal({ open: true, episodeName: ep.name });
         else if (kind === 'export') handleBatchExportToPath([ep.name]);
@@ -150,10 +163,10 @@ const ProjectDetail = () => {
         else if (kind === 'missing') setCheckMissingModal({ open: true, episodeName: ep.name });
         else if (kind === 'script') setScriptFixModal({ open: true, episodeName: ep.name });
         else if (kind === 'delete') setDeleteTarget([ep.name]);
-    };
+    }, [effectiveProjectName, handleBatchExportToPath, toast]);
 
-    const handleBulk = async (kind) => {
-        const names = [...selection.selectedEpisodes];
+    const handleBulk = useCallback(async (kind) => {
+        const names = [...selectedEpisodes];
         if (!names.length) return;
         if (kind === 'translate') setTranslateDialog({ names, mode: 'gaps', bulk: true });
         else if (kind === 'extract') setExtractDialog({ names, bulk: true });
@@ -162,7 +175,7 @@ const ProjectDetail = () => {
         else if (kind === 'download') await handleBatchDownload(names);
         else if (kind === 'fixes') setBatchFixes(names);
         else if (kind === 'delete') setDeleteTarget(names);
-    };
+    }, [selectedEpisodes, handleBatchExportToPath, handleBatchDownload]);
 
     const confirmTranslate = async ({ full, overwrite }) => {
         const { names, bulk } = translateDialog;
@@ -311,7 +324,7 @@ const ProjectDetail = () => {
             {activeTab === 'episodes' && !isParent && (
                 <EpisodesTab
                     projectName={effectiveProjectName} episodes={episodes}
-                    selection={{ ...selection, selected: selection.selectedEpisodes, toggleEpisode: selection.toggleEpisode }}
+                    selection={episodesSelection}
                     queue={queue} busy={busy}
                     onTranslate={handleTranslate} onAction={handleAction} onBulk={handleBulk} onUpload={handleUpload}
                 />

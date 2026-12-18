@@ -55,7 +55,9 @@ export function lastTranslated(ep) {
     return Number.isNaN(d.getTime()) ? null : d;
 }
 
-export const formatDate = (d) => (d ? d.toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' }) : '');
+const DATE_FORMATTER = new Intl.DateTimeFormat(undefined, { day: 'numeric', month: 'short', year: 'numeric' });
+
+export const formatDate = (d) => (d ? DATE_FORMATTER.format(d) : '');
 
 // Which filter chips an episode belongs to. `queueEntry` is the live queue state or undefined.
 export function matchesFilter(ep, filter, queueEntry) {
