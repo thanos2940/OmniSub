@@ -225,6 +225,24 @@ describe('api', () => {
         expect(config.validateStatus(304)).toBe(true);
     });
 
+    it('getSystemLog forwards optional signal and etag and allows status 304', async () => {
+        const controller = new AbortController();
+        await api.getSystemLog('omnisub', 500, controller.signal);
+        expect(axios.get.mock.calls[0][0]).toMatch(/\/api\/system\/logs$/);
+        expect(axios.get.mock.calls[0][1].params).toEqual({ name: 'omnisub', lines: 500 });
+        expect(axios.get.mock.calls[0][1].signal).toBe(controller.signal);
+        expect(axios.get.mock.calls[0][1].headers).toEqual({});
+        expect(axios.get.mock.calls[0][1].validateStatus(304)).toBe(true);
+
+        await api.getSystemLog('agent_runner', 2000, controller.signal, 'W/"log-1"');
+        const [url, config] = axios.get.mock.calls[1];
+        expect(url).toMatch(/\/api\/system\/logs$/);
+        expect(config.params).toEqual({ name: 'agent_runner', lines: 2000 });
+        expect(config.signal).toBe(controller.signal);
+        expect(config.headers).toEqual({ 'If-None-Match': 'W/"log-1"' });
+        expect(config.validateStatus(304)).toBe(true);
+    });
+
     it('measureConformance omits config when no signal is given and forwards { signal } when provided', async () => {
         await api.measureConformance('Show', 'Hello world', '00:00:01,000 --> 00:00:03,000');
         const [url1, body1, config1] = axios.post.mock.calls[0];

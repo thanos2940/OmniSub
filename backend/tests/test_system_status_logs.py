@@ -69,11 +69,98 @@ def test_tail_of_a_log_without_line_breaks_is_bounded(tmp_path, monkeypatch):
 
 def test_log_endpoint_returns_name_path_lines_size_modified(client, logs):
     (logs / "omnisub.log").write_text("".join(f"row {i}\n" for i in range(10)), encoding="utf-8")
-    body = client.get("/api/system/logs", params={"name": "omnisub", "lines": 3}).json()
+    resp = client.get("/api/system/logs", params={"name": "omnisub", "lines": 3})
+    assert resp.status_code == 200
+    assert resp.headers.get("etag", "").startswith('W/"')
+    body = resp.json()
     assert body["name"] == "omnisub"
     assert body["lines"] == ["row 7", "row 8", "row 9"]
     assert body["size"] == (logs / "omnisub.log").stat().st_size
     assert body["path"].endswith("omnisub.log") and body["modified"]
+
+
+def test_log_endpoint_304_short_circuits_without_reading_disk(client, logs, monkeypatch):
+    (logs / "omnisub.log").write_text("line 1\nline 2\n", encoding="utf-8")
+    first = client.get("/api/system/logs", params={"name": "omnisub", "lines": 500})
+    assert first.status_code == 200
+    etag = first.headers.get("etag")
+    assert etag and etag.startswith('W/"')
+
+    def fail_if_read(*_args, **_kwargs):
+        raise AssertionError("tail_lines must not be called when ETag matches")
+
+    monkeypatch.setattr(system_info, "tail_lines", fail_if_read)
+    second = client.get(
+        "/api/system/logs",
+        params={"name": "omnisub", "lines": 500},
+        headers={"If-None-Match": etag},
+    )
+    assert second.status_code == 304
+    assert second.headers.get("etag") == etag
+    assert not second.content
+
+
+def test_log_etag_invalidates_on_append_rotation_and_lines_change(client, logs):
+    log_path = logs / "omnisub.log"
+    log_path.write_text("row 1\nrow 2\nrow 3\n", encoding="utf-8")
+
+    first = client.get("/api/system/logs", params={"name": "omnisub", "lines": 2})
+    assert first.status_code == 200
+    etag1 = first.headers["etag"]
+    assert first.json()["lines"] == ["row 2", "row 3"]
+
+    # Append invalidates ETag and returns fresh 200.
+    with open(log_path, "a", encoding="utf-8") as fh:
+        fh.write("row 4\n")
+    appended = client.get(
+        "/api/system/logs",
+        params={"name": "omnisub", "lines": 2},
+        headers={"If-None-Match": etag1},
+    )
+    assert appended.status_code == 200
+    etag2 = appended.headers["etag"]
+    assert etag2 != etag1
+    assert appended.json()["lines"] == ["row 3", "row 4"]
+
+    # Log rotation (new inode even with identical size and mtime) invalidates ETag.
+    old_stat = log_path.stat()
+    rotated_tmp = logs / "omnisub.log.new"
+    rotated_tmp.write_text("new 1\nnew 2\nnew 3\nnew 4\n", encoding="utf-8")
+    assert rotated_tmp.stat().st_size == old_stat.st_size
+    os.utime(rotated_tmp, ns=(old_stat.st_atime_ns, old_stat.st_mtime_ns))
+    rotated_tmp.replace(log_path)
+    assert log_path.stat().st_ino != old_stat.st_ino
+
+    rotated = client.get(
+        "/api/system/logs",
+        params={"name": "omnisub", "lines": 2},
+        headers={"If-None-Match": etag2},
+    )
+    assert rotated.status_code == 200
+    etag3 = rotated.headers["etag"]
+    assert etag3 != etag2
+    assert rotated.json()["lines"] == ["new 3", "new 4"]
+
+    # Changing requested line count invalidates ETag.
+    more_lines = client.get(
+        "/api/system/logs",
+        params={"name": "omnisub", "lines": 4},
+        headers={"If-None-Match": etag3},
+    )
+    assert more_lines.status_code == 200
+    etag4 = more_lines.headers["etag"]
+    assert etag4 != etag3
+    assert more_lines.json()["lines"] == ["new 1", "new 2", "new 3", "new 4"]
+
+    # Values clamped to MAX_LINES share the same clamped ETag.
+    max_first = client.get("/api/system/logs", params={"name": "omnisub", "lines": 5000})
+    assert max_first.status_code == 200
+    max_second = client.get(
+        "/api/system/logs",
+        params={"name": "omnisub", "lines": 9999},
+        headers={"If-None-Match": max_first.headers["etag"]},
+    )
+    assert max_second.status_code == 304
 
 
 def test_log_endpoint_defaults_to_omnisub_and_500_lines(client, logs):

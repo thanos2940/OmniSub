@@ -2,6 +2,7 @@ import { useState, useEffect, useCallback, useRef, useMemo } from 'react';
 import { Download, RefreshCw, ScrollText, Search } from 'lucide-react';
 import { api, saveBlob } from '../../api';
 import { useToast } from '../../context/ToastContext';
+import { usePoll } from '../../hooks/usePoll';
 import { Button, Card, EmptyState, Field, INPUT, Spinner, Toggle } from '../ui';
 import { formatBytes } from './systemFormat';
 
@@ -33,6 +34,11 @@ export default function LogsPanel() {
     const [filter, setFilter] = useState('');
     const [inlineError, setInlineError] = useState(null);
     const failingRef = useRef(false);
+    const etagRef = useRef(null);
+    const manualRef = useRef(false);
+    const loadedRef = useRef(false);
+    const reqControllerRef = useRef(null);
+    const prevKeyRef = useRef('');
     const box = useRef(null);
     const stick = useRef(true);
     const alive = useRef(true);
@@ -55,46 +61,86 @@ export default function LogsPanel() {
         return () => { alive.current = false; };
     }, [toast]);
 
-    const load = useCallback(async (isManual = false) => {
+    const load = useCallback(async ({ signal } = {}) => {
         if (!name) return;
-        setLoading(true);
+        const isManual = manualRef.current;
+        manualRef.current = false;
+        const showLoading = isManual || !loadedRef.current;
+
+        const controller = typeof AbortController === 'function' ? new AbortController() : null;
+        reqControllerRef.current = controller;
+        const onOuterAbort = () => controller?.abort();
+        if (signal) {
+            if (signal.aborted) controller?.abort();
+            else signal.addEventListener('abort', onOuterAbort, { once: true });
+        }
+        const effectiveSignal = controller?.signal ?? signal;
+
+        if (showLoading) setLoading(true);
         try {
-            const res = await api.getSystemLog(name, lines);
-            if (!alive.current) return;
+            const res = await api.getSystemLog(name, lines, effectiveSignal, etagRef.current);
+            if (!alive.current || effectiveSignal?.aborted) return;
+            if (res.status === 304) {
+                if (res.headers?.etag) etagRef.current = res.headers.etag;
+                return;
+            }
+            etagRef.current = res.headers?.etag || null;
+            loadedRef.current = true;
             setData(res.data);
             setMissing(false);
             setInlineError(null);
             failingRef.current = false;
         } catch (err) {
-            if (!alive.current) return;
+            const isAborted = effectiveSignal?.aborted
+                || err?.code === 'ERR_CANCELED'
+                || err?.name === 'CanceledError'
+                || err?.name === 'AbortError';
+            if (!alive.current || isAborted) return;
+            etagRef.current = null;
             if (err.response?.status === 404) {
+                loadedRef.current = true;
                 setData(null);
                 setMissing(true);
                 setInlineError(null);
                 failingRef.current = false;
-            } else {
-                const msg = err.response?.data?.detail || err.response?.data?.message || err.message;
-                setInlineError(`Could not load the log: ${msg}. Retrying.`);
-                if (isManual || !failingRef.current) {
-                    toast.error(`Could not read the log: ${msg}`);
-                }
-                failingRef.current = true;
+                return;
             }
+            const msg = err.response?.data?.detail || err.response?.data?.message || err.message;
+            setInlineError(`Could not load the log: ${msg}. Retrying.`);
+            if (isManual || !failingRef.current) {
+                toast.error(`Could not read the log: ${msg}`);
+            }
+            failingRef.current = true;
+            throw err;
         } finally {
-            if (alive.current) setLoading(false);
+            if (reqControllerRef.current === controller) reqControllerRef.current = null;
+            if (signal) signal.removeEventListener('abort', onOuterAbort);
+            if (showLoading && alive.current && !effectiveSignal?.aborted) setLoading(false);
         }
     }, [name, lines, toast]);
 
-    useEffect(() => {
-        stick.current = true;
-        load();
-    }, [load]);
+    const { refresh } = usePoll(load, {
+        enabled: Boolean(name),
+        intervalMs: auto ? REFRESH_MS : null,
+    });
 
+    const queryKey = name ? `${name}:${lines}` : '';
     useEffect(() => {
-        if (!auto) return undefined;
-        const t = setInterval(() => { if (!document.hidden) load(false); }, REFRESH_MS);
-        return () => clearInterval(t);
-    }, [auto, load]);
+        if (!queryKey) return;
+        const prev = prevKeyRef.current;
+        prevKeyRef.current = queryKey;
+        stick.current = true;
+        etagRef.current = null;
+        if (!prev) return;
+        loadedRef.current = false;
+        reqControllerRef.current?.abort();
+        refresh();
+    }, [queryKey, refresh]);
+
+    const handleRefresh = useCallback(() => {
+        manualRef.current = true;
+        refresh();
+    }, [refresh]);
 
     const shown = useMemo(() => {
         const all = data?.lines || [];
@@ -130,7 +176,7 @@ export default function LogsPanel() {
             subtitle={current ? `${formatBytes(current.size)} · changed ${new Date(data?.modified || current.modified).toLocaleString()}` : undefined}
             actions={(
                 <>
-                    <Button size="sm" icon={RefreshCw} loading={loading} onClick={() => load(true)}>Refresh</Button>
+                    <Button size="sm" icon={RefreshCw} loading={loading} onClick={handleRefresh}>Refresh</Button>
                     <Button size="sm" icon={Download} disabled={!data?.lines?.length} onClick={download}>Download</Button>
                 </>
             )}
