@@ -63,6 +63,7 @@ def _make_session_id(prefix: str) -> str:
 async def _create_session_and_runner(
     agent,
     prefix: str,
+    user_id: str = "default_user",
 ) -> Tuple[Runner, str]:
     """Create a session + runner pair for a one-shot agent execution.
 
@@ -78,10 +79,50 @@ async def _create_session_and_runner(
     )
     await session_service.create_session(
         session_id=session_id,
-        user_id="default_user",
+        user_id=user_id,
         app_name=app_name,
     )
     return runner, session_id
+
+
+async def run_adk_agent_rate_limited(
+    agent,
+    prompt: str,
+    model_name: str,
+    prefix: str = "adk",
+    user_id: str = "default_user",
+    max_retries: int = 3,
+    base_delay: float = 2.0,
+    max_delay: float = 60.0,
+) -> str:
+    """Run an ADK agent through per-model rate limiting with a fresh ephemeral session per attempt.
+
+    Resolves the per-model limiter via ``per_model_rate_limiter.get_limiter(model_name)``
+    and delegates throttling, 429/503 retries, and daily-quota latching to
+    ``rate_limited_call``. Creating a fresh session and runner inside the retry
+    factory ensures retried runs never append duplicate user turns to an existing
+    session history.
+    """
+    from utils.api_call_wrapper import rate_limited_call
+    from utils.rate_limiter import per_model_rate_limiter
+
+    limiter = per_model_rate_limiter.get_limiter(model_name)
+
+    async def _attempt() -> str:
+        runner, session_id = await _create_session_and_runner(
+            agent, prefix, user_id=user_id
+        )
+        return await _collect_response_text(
+            runner, session_id, prompt, user_id=user_id
+        )
+
+    return await rate_limited_call(
+        _attempt,
+        rate_limiter=limiter,
+        max_retries=max_retries,
+        base_delay=base_delay,
+        max_delay=max_delay,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -165,10 +206,10 @@ SUBTITLE TEXT (sample):
             target_language=target_language,
         )
 
-    runner, session_id = await _create_session_and_runner(agent, "glossary")
-
     try:
-        response_text = await _collect_response_text(runner, session_id, prompt)
+        response_text = await run_adk_agent_rate_limited(
+            agent, prompt, model_name=model_name, prefix="glossary"
+        )
 
         # Parse the structured JSON response
         glossary_dict = _parse_glossary_from_text(response_text)
@@ -226,10 +267,11 @@ Structure your findings clearly under these headings:
 ## Tone & Style"""
 
     agent = create_research_agent(model_name=model_name)
-    runner, session_id = await _create_session_and_runner(agent, "research")
 
     try:
-        response_text = await _collect_response_text(runner, session_id, prompt)
+        response_text = await run_adk_agent_rate_limited(
+            agent, prompt, model_name=model_name, prefix="research"
+        )
 
         # Support XML tag extraction for research findings
         findings_match = re.search(r'<research_findings>(.*?)</research_findings>', response_text, re.DOTALL)
@@ -284,10 +326,11 @@ async def translate_batch_adk(
         target_language=target_language,
         context_guide=context_guide,
     )
-    runner, session_id = await _create_session_and_runner(agent, "translate")
 
     try:
-        response_text = await _collect_response_text(runner, session_id, prompt)
+        response_text = await run_adk_agent_rate_limited(
+            agent, prompt, model_name=model_name, prefix="translate"
+        )
 
         translated_lines = _parse_numbered_output(response_text, len(text_lines))
 
@@ -338,10 +381,10 @@ Base your guide on this research:
         output_key="context_guide_result",
     )
 
-    runner, session_id = await _create_session_and_runner(agent, "context")
-
     try:
-        response_text = await _collect_response_text(runner, session_id, prompt)
+        response_text = await run_adk_agent_rate_limited(
+            agent, prompt, model_name=model_name, prefix="context"
+        )
 
         if not response_text:
             logger.debug(f"Context Agent returned empty response for '{show_name}'")

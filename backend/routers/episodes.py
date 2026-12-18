@@ -796,12 +796,9 @@ async def retranslate_single_line(
         target_lang_name = proj_meta.get("target_language", "Greek")
 
         from adk_agents.translator_agent import build_translation_prompt
-        from adk_agents import create_translation_pipeline
-        from adk_config import get_ephemeral_session_service
-        from google.adk.runners import types as adk_types, Runner as _Runner
+        from adk_agents import create_translation_pipeline, run_adk_agent_rate_limited
         from utils.llm_utils import strip_reasoning_blocks
         from utils.structured_output import parse_structured
-        from uuid import uuid4
 
         glossary = proj_meta.get("glossary", {"terms": []})
         context_guide = proj_meta.get("context_guide", "")
@@ -844,21 +841,12 @@ async def retranslate_single_line(
             translator_model=effective_model,
             skip_glossary_step=True,
         )
-        session_id = f"single_{uuid4().hex[:8]}"
-        eph_svc = get_ephemeral_session_service()
-        runner = _Runner(agent=shared_agent, app_name=f"Omnisub_{session_id}", session_service=eph_svc)
-        await eph_svc.create_session(session_id=session_id, user_id="default_user", app_name=f"Omnisub_{session_id}")
-
-        resp_text = ""
-        async for event in runner.run_async(
-            user_id="default_user",
-            session_id=session_id,
-            new_message=adk_types.Content(role="user", parts=[adk_types.Part(text=prompt)])
-        ):
-            if event.content and event.content.parts:
-                for part in event.content.parts:
-                    if part.text:
-                        resp_text += part.text
+        resp_text = await run_adk_agent_rate_limited(
+            shared_agent,
+            prompt,
+            model_name=effective_model,
+            prefix="single",
+        )
 
         clean_resp = strip_reasoning_blocks(resp_text)
         parsed = parse_structured(clean_resp, expected_count=1)

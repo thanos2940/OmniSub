@@ -16,6 +16,7 @@ from .operations import (
     translate_batch_adk,
     enhance_context_guide_adk,
     generate_episode_summary_adk,
+    run_adk_agent_rate_limited,
 )
 
 __all__ = [
@@ -30,4 +31,5 @@ __all__ = [
     "translate_batch_adk",
     "enhance_context_guide_adk",
     "generate_episode_summary_adk",
+    "run_adk_agent_rate_limited",
 ]
