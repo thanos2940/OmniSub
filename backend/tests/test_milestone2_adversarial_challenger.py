@@ -368,16 +368,22 @@ class TestDailyLimitPauseAndResumeStress:
             monitor_task = asyncio.create_task(
                 _monitor_stage3_queue_progress(parent_id, [item1, item2], base_progress=0.0, poll_interval=0.03)
             )
-            await asyncio.sleep(0.06)
-
             parent = jobs[parent_id]
+            # Wait for the monitor's tick instead of a fixed sleep (too short on slow Windows runners).
+            for _ in range(200):
+                if parent.daily_limit_reached:
+                    break
+                await asyncio.sleep(0.01)
             # 1 paused, 1 running -> parent is running, but daily_limit_reached flag is True
             assert parent.status == "running"
             assert parent.daily_limit_reached is True
 
             # Now item2 also gets paused
             queue_state[item2]["status"] = "paused_daily_limit"
-            await asyncio.sleep(0.06)
+            for _ in range(200):
+                if parent.status == "paused":
+                    break
+                await asyncio.sleep(0.01)
 
             # Both paused -> parent transitions to 'paused'
             assert parent.status == "paused"
