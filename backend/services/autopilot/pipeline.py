@@ -38,6 +38,7 @@ MIN_MEDIA_AGE_SECONDS = 60             # a video modified more recently than thi
 LOST_JOB_SECONDS = 30 * 60             # no queue row this long after routing -> route again
 HANDOFF_SECONDS = 120                  # extraction done but the translation row not there yet
 FRESH_SLACK_SECONDS = 2.0              # filesystem timestamp granularity
+DUE_CONCURRENCY = 4                    # bounded concurrency for due-item checks/subprocesses
 
 _REASON_MAP = {
     "image_subtitles_only": "image_only",
@@ -114,18 +115,27 @@ class AutopilotPipeline:
     # Due items
     # ------------------------------------------------------------------
 
-    async def process_due(self, limit: int = 10) -> int:
+    async def process_due(self, limit: int = 10, concurrency: int = DUE_CONCURRENCY) -> int:
         """Process the items whose time has come. Returns how many were handled."""
-        handled = 0
-        for item in await self._blocking(self.store.due_items, self.now(), limit):
-            if item["id"] in self._inflight:
-                continue
-            try:
-                await self.process_item(item)
-            except Exception as e:
-                logger.error(f"Autopilot item {item['id']} crashed: {e}", exc_info=True)
-            handled += 1
-        return handled
+        due = await self._blocking(self.store.due_items, self.now(), limit)
+        pending = [item for item in due if item["id"] not in self._inflight]
+        if not pending:
+            return 0
+
+        sem = asyncio.Semaphore(max(1, concurrency))
+
+        async def _run_one(item: Dict) -> int:
+            async with sem:
+                if item["id"] in self._inflight:
+                    return 0
+                try:
+                    await self.process_item(item)
+                except Exception as e:
+                    logger.error(f"Autopilot item {item['id']} crashed: {e}", exc_info=True)
+                return 1
+
+        results = await asyncio.gather(*(_run_one(item) for item in pending))
+        return sum(results)
 
     async def process_item(self, item: Dict) -> Dict:
         """Run steps 1-5 of the plan for one item; returns the updated item."""

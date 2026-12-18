@@ -505,3 +505,82 @@ def test_custom_config_provider_is_preserved_without_stat_caching(tmp_path):
     finally:
         store.close()
 
+
+# --- concurrent _pipeline_tick -------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_pipeline_tick_runs_track_active_without_waiting_for_blocked_process_due(env):
+    release_due = asyncio.Event()
+    order = []
+
+    async def blocked_process_due():
+        order.append("due_start")
+        await release_due.wait()
+        order.append("due_done")
+        return 1
+
+    async def fast_track_active():
+        order.append("track_start")
+        await asyncio.sleep(0)
+        order.append("track_done")
+        release_due.set()
+        return 1
+
+    env.pipeline.process_due = blocked_process_due
+    env.pipeline.track_active = fast_track_active
+
+    ok = await asyncio.wait_for(env.svc.run_loop_once("pipeline"), timeout=2.0)
+    assert ok is True
+    assert order.index("track_done") < order.index("due_done")
+    loop = env.svc.status()["loops"]["pipeline"]
+    assert loop["last_ok"] is True and loop["last_error"] is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failing", ["process_due", "track_active"])
+async def test_pipeline_tick_reports_errors_through_run_loop_once_after_both_finish(env, failing):
+    sibling_finished = False
+
+    async def run_due():
+        nonlocal sibling_finished
+        if failing == "process_due":
+            raise RuntimeError("due boom")
+        await asyncio.sleep(0.01)
+        sibling_finished = True
+        return 0
+
+    async def run_track():
+        nonlocal sibling_finished
+        if failing == "track_active":
+            raise RuntimeError("track boom")
+        await asyncio.sleep(0.01)
+        sibling_finished = True
+        return 0
+
+    env.pipeline.process_due = run_due
+    env.pipeline.track_active = run_track
+
+    ok = await env.svc.run_loop_once("pipeline")
+    assert ok is False
+    assert sibling_finished is True
+    loop = env.svc.status()["loops"]["pipeline"]
+    assert loop["last_ok"] is False
+    expected_msg = "due boom" if failing == "process_due" else "track boom"
+    assert expected_msg in loop["last_error"]
+
+
+@pytest.mark.asyncio
+async def test_pipeline_tick_reraises_cancelled_error(env):
+    async def cancelled_due():
+        raise asyncio.CancelledError()
+
+    async def ok_track():
+        return 0
+
+    env.pipeline.process_due = cancelled_due
+    env.pipeline.track_active = ok_track
+
+    with pytest.raises(asyncio.CancelledError):
+        await env.svc.run_loop_once("pipeline")
+
+

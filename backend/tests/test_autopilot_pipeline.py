@@ -1131,3 +1131,128 @@ async def test_verify_runs_has_foreign_off_event_loop_thread(env, monkeypatch):
     assert (done["state"], done["reason"]) == ("has_greek", "appeared_during_translation")
     assert len(has_foreign_threads) == 1
     assert has_foreign_threads[0] != loop_thread_id
+
+
+# --- bounded concurrency in process_due -------------------------------------------
+
+@pytest.mark.asyncio
+async def test_process_due_overlaps_items_and_enforces_concurrency_limit(env, monkeypatch):
+    import asyncio
+    from services.autopilot.pipeline import DUE_CONCURRENCY
+
+    assert DUE_CONCURRENCY == 4
+    items = [env.make(f"Show.S01E{n:02d}.mkv", sidecars=[(".el.srt", GREEK_SRT)], episode=n) for n in range(1, 7)]
+
+    active = 0
+    max_active = 0
+    processed = []
+    reached_limit = asyncio.Event()
+
+    async def fake_process_item(item):
+        nonlocal active, max_active
+        active += 1
+        max_active = max(max_active, active)
+        if active == 2:
+            reached_limit.set()
+        try:
+            await asyncio.wait_for(reached_limit.wait(), timeout=2.0)
+            await asyncio.sleep(0.01)
+            processed.append(item["id"])
+            return item
+        finally:
+            active -= 1
+
+    monkeypatch.setattr(env.pipeline, "process_item", fake_process_item)
+
+    handled = await env.pipeline.process_due(limit=10, concurrency=2)
+    assert handled == 6
+    assert max_active == 2
+    assert set(processed) == {it["id"] for it in items}
+
+    # Verify default DUE_CONCURRENCY (4) also overlaps and caps concurrency at 4.
+    active = 0
+    max_active = 0
+    processed.clear()
+    reached_default = asyncio.Event()
+
+    async def fake_default_process_item(item):
+        nonlocal active, max_active
+        active += 1
+        max_active = max(max_active, active)
+        if active == DUE_CONCURRENCY:
+            reached_default.set()
+        try:
+            await asyncio.wait_for(reached_default.wait(), timeout=2.0)
+            await asyncio.sleep(0.01)
+            processed.append(item["id"])
+            return item
+        finally:
+            active -= 1
+
+    monkeypatch.setattr(env.pipeline, "process_item", fake_default_process_item)
+
+    handled = await env.pipeline.process_due(limit=10)
+    assert handled == 6
+    assert max_active == DUE_CONCURRENCY
+    assert set(processed) == {it["id"] for it in items}
+
+
+@pytest.mark.asyncio
+async def test_process_due_isolates_single_item_exception_and_returns_handled_count(env, monkeypatch):
+    import asyncio
+
+    items = [env.make(f"Show.S01E{n:02d}.mkv", sidecars=[(".el.srt", GREEK_SRT)], episode=n) for n in range(1, 5)]
+    failing_id = items[1]["id"]
+    completed = []
+
+    async def fake_process_item(item):
+        await asyncio.sleep(0)
+        if item["id"] == failing_id:
+            raise RuntimeError("simulated item failure")
+        completed.append(item["id"])
+        return item
+
+    monkeypatch.setattr(env.pipeline, "process_item", fake_process_item)
+
+    handled = await env.pipeline.process_due()
+    assert handled == 4
+    assert set(completed) == {it["id"] for it in items if it["id"] != failing_id}
+
+
+@pytest.mark.asyncio
+async def test_process_due_skips_inflight_items_and_returns_exact_handled_count(env, monkeypatch):
+    items = [env.make(f"Show.S01E{n:02d}.mkv", sidecars=[(".el.srt", GREEK_SRT)], episode=n) for n in range(1, 5)]
+    inflight_ids = {items[0]["id"], items[2]["id"]}
+    env.pipeline._inflight.update(inflight_ids)
+    processed = []
+
+    async def fake_process_item(item):
+        processed.append(item["id"])
+        return item
+
+    monkeypatch.setattr(env.pipeline, "process_item", fake_process_item)
+
+    try:
+        handled = await env.pipeline.process_due()
+    finally:
+        env.pipeline._inflight.difference_update(inflight_ids)
+
+    assert handled == 2
+    assert set(processed) == {items[1]["id"], items[3]["id"]}
+
+
+@pytest.mark.asyncio
+async def test_process_due_propagates_cancellation(env, monkeypatch):
+    import asyncio
+
+    env.make("Show.S01E01.mkv", sidecars=[(".el.srt", GREEK_SRT)], episode=1)
+    env.make("Show.S01E02.mkv", sidecars=[(".el.srt", GREEK_SRT)], episode=2)
+
+    async def cancel_process_item(item):
+        raise asyncio.CancelledError()
+
+    monkeypatch.setattr(env.pipeline, "process_item", cancel_process_item)
+
+    with pytest.raises(asyncio.CancelledError):
+        await env.pipeline.process_due()
+
