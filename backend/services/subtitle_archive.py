@@ -18,6 +18,8 @@ Resync priority:
 
 from __future__ import annotations
 
+import atexit
+import contextlib
 import logging
 import os
 import re
@@ -26,10 +28,12 @@ import sqlite3
 import statistics
 import subprocess
 import tempfile
+import threading
 import uuid
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 import pysubs2
 
@@ -98,44 +102,172 @@ def _db_path() -> Path:
     return _archive_root() / "index.db"
 
 
-def _connect() -> sqlite3.Connection:
-    con = sqlite3.connect(str(_db_path()), timeout=10.0)
+_init_lock = threading.Lock()
+_initialized_paths: set[str] = set()
+_thread_local = threading.local()
+
+_SCHEMA_STATEMENTS: Tuple[str, ...] = (
+    """
+    CREATE TABLE IF NOT EXISTS archived_subtitles (
+        id TEXT PRIMARY KEY,
+        kind TEXT NOT NULL,
+        lang TEXT NOT NULL,
+        tmdb_id TEXT,
+        tvdb_id TEXT,
+        imdb_id TEXT,
+        radarr_id INTEGER,
+        sonarr_series_id INTEGER,
+        season INTEGER,
+        episode INTEGER,
+        norm_project TEXT NOT NULL,
+        norm_episode TEXT NOT NULL,
+        project_name TEXT NOT NULL,
+        episode_name TEXT NOT NULL,
+        ext TEXT NOT NULL,
+        cue_count INTEGER NOT NULL DEFAULT 0,
+        target_file TEXT NOT NULL,
+        source_file TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+    )
+    """,
+    "DROP INDEX IF EXISTS idx_archive_lookup",
+    "DROP INDEX IF EXISTS idx_archive_ids",
+    "CREATE INDEX IF NOT EXISTS idx_archive_ep_tvdb ON archived_subtitles (lang, kind, tvdb_id, season, episode, updated_at DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_archive_ep_tmdb ON archived_subtitles (lang, kind, tmdb_id, season, episode, updated_at DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_archive_ep_sonarr ON archived_subtitles (lang, kind, sonarr_series_id, season, episode, updated_at DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_archive_movie_tmdb ON archived_subtitles (lang, kind, tmdb_id, updated_at DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_archive_movie_imdb ON archived_subtitles (lang, kind, imdb_id, updated_at DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_archive_movie_radarr ON archived_subtitles (lang, kind, radarr_id, updated_at DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_archive_movie_project ON archived_subtitles (lang, kind, norm_project, updated_at DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_archive_fallback ON archived_subtitles (lang, norm_project, norm_episode, updated_at DESC)",
+)
+
+
+def _resolve_db_path(db_path: Path | str) -> str:
+    raw = os.fspath(db_path)
+    try:
+        return str(Path(raw).resolve())
+    except OSError:
+        return os.path.abspath(raw)
+
+
+def _stat_inode(db_path: Path | str) -> Optional[Tuple[int, int]]:
+    try:
+        st = os.stat(db_path)
+        return (st.st_dev, st.st_ino)
+    except OSError:
+        return None
+
+
+def _close_thread_connection() -> None:
+    con = getattr(_thread_local, "conn", None)
+    _thread_local.conn = None
+    _thread_local.db_key = None
+    _thread_local.db_inode = None
+    if con is not None:
+        try:
+            con.close()
+        except Exception:
+            pass
+
+
+atexit.register(_close_thread_connection)
+
+
+def _discard_db_state(db_path: Path | str) -> None:
+    db_key = _resolve_db_path(db_path)
+    if getattr(_thread_local, "db_key", None) == db_key:
+        _close_thread_connection()
+    with _init_lock:
+        _initialized_paths.discard(db_key)
+
+
+def _open_connection(db_path: Path | str) -> sqlite3.Connection:
+    con = sqlite3.connect(str(db_path), timeout=10.0)
     con.row_factory = sqlite3.Row
-    con.execute("PRAGMA journal_mode=WAL")
-    con.execute(
-        """
-        CREATE TABLE IF NOT EXISTS archived_subtitles (
-            id TEXT PRIMARY KEY,
-            kind TEXT NOT NULL,
-            lang TEXT NOT NULL,
-            tmdb_id TEXT,
-            tvdb_id TEXT,
-            imdb_id TEXT,
-            radarr_id INTEGER,
-            sonarr_series_id INTEGER,
-            season INTEGER,
-            episode INTEGER,
-            norm_project TEXT NOT NULL,
-            norm_episode TEXT NOT NULL,
-            project_name TEXT NOT NULL,
-            episode_name TEXT NOT NULL,
-            ext TEXT NOT NULL,
-            cue_count INTEGER NOT NULL DEFAULT 0,
-            target_file TEXT NOT NULL,
-            source_file TEXT,
-            created_at TEXT NOT NULL,
-            updated_at TEXT NOT NULL
-        )
-        """
-    )
-    con.execute(
-        "CREATE INDEX IF NOT EXISTS idx_archive_lookup ON archived_subtitles (lang, norm_project, norm_episode)"
-    )
-    con.execute(
-        "CREATE INDEX IF NOT EXISTS idx_archive_ids ON archived_subtitles (lang, tmdb_id, tvdb_id, imdb_id)"
-    )
-    con.commit()
+    try:
+        con.execute("PRAGMA busy_timeout=10000")
+    except Exception:
+        pass
     return con
+
+
+def _ensure_schema(con: sqlite3.Connection, db_key: str) -> None:
+    if db_key in _initialized_paths:
+        return
+    with _init_lock:
+        if db_key in _initialized_paths:
+            return
+        con.execute("PRAGMA journal_mode=WAL")
+        for stmt in _SCHEMA_STATEMENTS:
+            con.execute(stmt)
+        con.commit()
+        _initialized_paths.add(db_key)
+
+
+@contextmanager
+def _connect(db_path: Optional[Path] = None, *, reuse: bool = True) -> Iterator[sqlite3.Connection]:
+    target_path = db_path if db_path is not None else _db_path()
+    db_key = _resolve_db_path(target_path)
+
+    if not reuse:
+        with contextlib.closing(_open_connection(target_path)) as con:
+            try:
+                _ensure_schema(con, db_key)
+                yield con
+            except sqlite3.Error:
+                with _init_lock:
+                    _initialized_paths.discard(db_key)
+                raise
+            except Exception:
+                if con.in_transaction:
+                    try:
+                        con.rollback()
+                    except Exception:
+                        pass
+                raise
+        return
+
+    con = getattr(_thread_local, "conn", None)
+    current_key = getattr(_thread_local, "db_key", None)
+    cached_inode = getattr(_thread_local, "db_inode", None)
+
+    if con is not None:
+        if current_key != db_key:
+            _close_thread_connection()
+            con = None
+        else:
+            current_inode = _stat_inode(target_path)
+            if current_inode is None or (cached_inode is not None and current_inode != cached_inode):
+                _close_thread_connection()
+                with _init_lock:
+                    _initialized_paths.discard(db_key)
+                con = None
+
+    if con is None:
+        con = _open_connection(target_path)
+        _thread_local.conn = con
+        _thread_local.db_key = db_key
+        _thread_local.db_inode = _stat_inode(target_path)
+
+    try:
+        _ensure_schema(con, db_key)
+        if getattr(_thread_local, "db_inode", None) is None:
+            _thread_local.db_inode = _stat_inode(target_path)
+        yield con
+    except sqlite3.Error:
+        _close_thread_connection()
+        with _init_lock:
+            _initialized_paths.discard(db_key)
+        raise
+    except Exception:
+        if con.in_transaction:
+            try:
+                con.rollback()
+            except Exception:
+                pass
+        raise
 
 
 def _str_id(val: Any) -> Optional[str]:
@@ -375,9 +507,11 @@ def lookup_archive(
     norm_project = _norm_title(project_name)
     norm_episode = _norm_episode(episode_name, ids["season"], ids["episode"])
 
-    if not _db_path().is_file():
+    db_path = _db_path()
+    if not db_path.is_file():
+        _discard_db_state(db_path)
         return None
-    with _connect() as con:
+    with _connect(db_path) as con:
         row = _find_existing_row(
             con, lang=lang_code, ids=ids, norm_project=norm_project, norm_episode=norm_episode
         )
