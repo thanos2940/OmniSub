@@ -689,7 +689,14 @@ async def _translate_episode_atomic(
                         in_band_new_terms = list(new_terms)
                         save_suggestions(project_name, new_terms)
 
-                parsed_whole = parse_structured(clean_resp, expected_count=len(remaining))
+                whole_source_texts = [parsed_srt[g].get("original", "") for g in remaining]
+                parsed_whole = parse_structured(
+                    clean_resp,
+                    expected_count=len(remaining),
+                    source_lines=whole_source_texts,
+                    target_lang=target_lang,
+                    target_lang_code=target_lang_code,
+                )
                 if _attempt == 0 and not req.verify_echo:
                     _parsed_indices = [item["index"] for item in parsed_whole]
                     _unique_indices = set(_parsed_indices)
@@ -1007,7 +1014,13 @@ async def _translate_episode_atomic(
                     update_job(job_id, log=f"{episode_name} S{scene['scene_id']} Reasoning: {reasoning_text[:200]}...")
 
                 response_text_clean = strip_reasoning_blocks(response_text)
-                parsed_lines = parse_structured(response_text_clean, expected_count=len(source_texts))
+                parsed_lines = parse_structured(
+                    response_text_clean,
+                    expected_count=len(source_texts),
+                    source_lines=source_texts,
+                    target_lang=target_lang,
+                    target_lang_code=target_lang_code,
+                )
 
                 scene_mapped = set()
                 for item in parsed_lines:
@@ -1115,7 +1128,13 @@ async def _translate_episode_atomic(
                                     _perform_sub_repair,
                                     rate_limiter=failover_state["rate_limiter"]
                                 )
-                            sub_parsed = parse_structured(strip_reasoning_blocks(sub_resp_text or ""), expected_count=len(sub_source_texts))
+                            sub_parsed = parse_structured(
+                                strip_reasoning_blocks(sub_resp_text or ""),
+                                expected_count=len(sub_source_texts),
+                                source_lines=sub_source_texts,
+                                target_lang=target_lang,
+                                target_lang_code=target_lang_code,
+                            )
                             repaired_count = 0
                             for item in sub_parsed:
                                 s_idx = item["index"] - 1

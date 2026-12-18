@@ -323,3 +323,170 @@ class TestEdgeQuotePreservation:
             )
             assert result == expected
 
+
+class TestTightenedPrefixAndArrowRules:
+    """Regression tests ensuring valid prefixes, stutters, and arrow expressions are preserved
+    while real dual-format prompt leaks are still stripped."""
+
+    @pytest.mark.parametrize("text, source_text, target_lang, target_lang_code", [
+        ("El-Melloi II", None, None, None),
+        ("El-Melloi II", "El-Melloi II", "Greek", "el"),
+        ("Target: locked.", None, None, None),
+        ("Target: locked.", "Target: locked.", "Greek", "el"),
+        ("Target: locked.", "Target: locked.", "Spanish", "es"),
+        ("Target: locked.", None, "Spanish", "es"),
+        ("Greek-style salad", None, None, None),
+        ("Greek-style salad", "Greek-style salad", "Greek", "el"),
+        ("Es-espera, por favor!", "W-wait, please!", "Spanish", "es"),
+        ("El - ¡No!", "He - No!", "Spanish", "es"),
+        ("El - ¡No!", None, None, None),
+        ("De-facto", "De-facto", "German", "de"),
+        ("It-it's nothing!", "It-it's nothing!", "Italian", "it"),
+        ("Target: bloqueado.", "Target: locked.", "Spanish", "es"),
+        ("Target: κλειδωμένο.", "Target: locked.", "Greek", "el"),
+        ("el: Πως είσαι", None, "Greek", "el"),
+        ("EL-Πως είσαι", None, "Greek", "el"),
+        ("EL - ¡No!", "He - No!", "Spanish", "es"),
+    ])
+    def test_valid_prefixes_stutters_and_labels_preserved(self, text, source_text, target_lang, target_lang_code):
+        assert sanitize_translation_text(
+            text,
+            source_text=source_text,
+            target_lang=target_lang,
+            target_lang_code=target_lang_code,
+        ) == text
+
+    @pytest.mark.parametrize("text, source_text, target_lang, target_lang_code", [
+        ("Τόκιο → Οσάκα", None, None, None),
+        ("Τόκιο → Οσάκα", "", "Greek", "el"),
+        ("Τόκιο → Οσάκα", "Tokyo to Osaka", "Greek", "el"),
+        ("Επίπεδο 1 -> Επίπεδο 2", None, None, None),
+        ("Επίπεδο 1 -> Επίπεδο 2", "", "Greek", "el"),
+        ("Επίπεδο 1 -> Επίπεδο 2", "Level 1 to Level 2", "Greek", "el"),
+        ("HP 100 => 50", None, None, None),
+        ("HP 100 => 50", "", "Greek", "el"),
+        ("HP 100 => 50", "HP drops from 100 to 50", "Greek", "el"),
+        ("Tokyo -> Osaka", None, "Spanish", "es"),
+        ("Tokyo -> Osaka", "Tokyo to Osaka", "Spanish", "es"),
+    ])
+    def test_valid_arrow_expressions_preserved(self, text, source_text, target_lang, target_lang_code):
+        assert sanitize_translation_text(
+            text,
+            source_text=source_text,
+            target_lang=target_lang,
+            target_lang_code=target_lang_code,
+        ) == text
+
+    def test_real_leaks_still_stripped(self):
+        # Cross-script arrow leak without source_text
+        assert sanitize_translation_text("How are you -> Πως είσαι") == "Πως είσαι"
+        # Source-matched Latin-to-Latin arrow leak
+        assert sanitize_translation_text(
+            "How are you? -> ¿Cómo estás?",
+            source_text="How are you?",
+            target_lang="Spanish",
+            target_lang_code="es",
+        ) == "¿Cómo estás?"
+        # Identical A -> A echo
+        assert sanitize_translation_text(
+            "Tokyo -> Tokyo",
+            source_text="Tokyo",
+            target_lang="Spanish",
+            target_lang_code="es",
+        ) == "Tokyo"
+        # Paired EN: ... EL: ... / ES: ... blocks
+        assert sanitize_translation_text("EN: Hello\nEL: Γεια", target_lang="Greek", target_lang_code="el") == "Γεια"
+        assert sanitize_translation_text("EN: Hello\nES: Hola", target_lang="Spanish", target_lang_code="es") == "Hola"
+        # Bracketed and uppercase single-target labels
+        assert sanitize_translation_text("[el] Πως είσαι", target_lang="Greek", target_lang_code="el") == "Πως είσαι"
+        assert sanitize_translation_text("[es] Hola", target_lang="Spanish", target_lang_code="es") == "Hola"
+        assert sanitize_translation_text("EL: Πως είσαι", target_lang="Greek", target_lang_code="el") == "Πως είσαι"
+        assert sanitize_translation_text("EL - Πως είσαι", target_lang="Greek", target_lang_code="el") == "Πως είσαι"
+        assert sanitize_translation_text("ES: Hola", target_lang="Spanish", target_lang_code="es") == "Hola"
+        assert sanitize_translation_text("TGT: Πως είσαι", target_lang="Greek", target_lang_code="el") == "Πως είσαι"
+        # Prose label with non-matching source / target script
+        assert sanitize_translation_text(
+            "Target: ¿Cómo estás?",
+            source_text="How are you?",
+            target_lang="Spanish",
+            target_lang_code="es",
+        ) == "¿Cómo estás?"
+        assert sanitize_translation_text(
+            "Target: Πως είσαι",
+            source_text="How are you?",
+            target_lang="Greek",
+            target_lang_code="el",
+        ) == "Πως είσαι"
+
+
+class TestParserContextPropagation:
+    """Tests that parse_structured and parse_translations_from_text forward optional
+    source_lines, target_lang, and target_lang_code without breaking legacy callers."""
+
+    def test_parse_structured_forwards_context(self):
+        import json
+
+        payload = json.dumps({
+            "lines": [
+                {"i": 1, "t": "El - ¡No!"},
+                {"i": 2, "t": "Es-espera, por favor!"},
+                {"i": 3, "t": "How are you? -> ¿Cómo estás?"},
+                {"i": 4, "t": "Tokyo -> Osaka"},
+            ]
+        })
+        parsed = parse_structured(
+            payload,
+            expected_count=4,
+            source_lines=["He - No!", "W-wait, please!", "How are you?", "Tokyo to Osaka"],
+            target_lang="Spanish",
+            target_lang_code="es",
+        )
+        assert [p["text"] for p in parsed] == [
+            "El - ¡No!",
+            "Es-espera, por favor!",
+            "¿Cómo estás?",
+            "Tokyo -> Osaka",
+        ]
+
+    def test_parse_structured_fallback_forwards_context(self):
+        raw_pipe = (
+            "1| El - ¡No!\n"
+            "2| How are you? -> ¿Cómo estás?\n"
+            "3| HP 100 => 50"
+        )
+        parsed = parse_structured(
+            raw_pipe,
+            expected_count=3,
+            source_lines=["He - No!", "How are you?", "HP drops from 100 to 50"],
+            target_lang="Spanish",
+            target_lang_code="es",
+        )
+        assert [p["text"] for p in parsed] == [
+            "El - ¡No!",
+            "¿Cómo estás?",
+            "HP 100 => 50",
+        ]
+
+    def test_parse_translations_from_text_forwards_context_all_formats(self):
+        sources = ["He - No!", "How are you?", "Target: locked."]
+
+        pipe_out = "1| El - ¡No!\n2| How are you? -> ¿Cómo estás?\n3| Target: locked."
+        assert [p["text"] for p in parse_translations_from_text(
+            pipe_out, source_lines=sources, target_lang="Spanish", target_lang_code="es"
+        )] == ["El - ¡No!", "¿Cómo estás?", "Target: locked."]
+
+        xml_out = (
+            '<line index="1">El - ¡No!</line>\n'
+            '<line index="2">How are you? -> ¿Cómo estás?</line>\n'
+            '<line index="3">Target: locked.</line>'
+        )
+        assert [p["text"] for p in parse_translations_from_text(
+            xml_out, source_lines=sources, target_lang="Spanish", target_lang_code="es"
+        )] == ["El - ¡No!", "¿Cómo estás?", "Target: locked."]
+
+        colon_out = "1: El - ¡No!\n2: How are you? -> ¿Cómo estás?\n3: Target: locked."
+        assert [p["text"] for p in parse_translations_from_text(
+            colon_out, source_lines=sources, target_lang="Spanish", target_lang_code="es"
+        )] == ["El - ¡No!", "¿Cómo estás?", "Target: locked."]
+
+
