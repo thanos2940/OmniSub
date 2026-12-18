@@ -3,7 +3,7 @@
 // Gemini worker path. Also: the engine setting, and the live queue state of a project's episodes.
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { api } from '../api';
-import { useWsConnected } from '../context/JobContext';
+import { useOptionalJobs, useWsConnected } from '../context/JobContext';
 import { formatErrorMessage } from '../context/ToastContext';
 import { usePoll } from './usePoll';
 
@@ -14,15 +14,23 @@ const plural = (n, one, many) => `${n} ${n === 1 ? one : many}`;
 
 // 'agent' | 'model' (null while the setting is loading).
 export function useTranslationEngine() {
-    const [engine, setEngine] = useState(null);
+    const jobs = useOptionalJobs();
+    const hasSnapshotSlot = jobs !== null && 'snapshot' in jobs;
+    const snapshotEngine = jobs?.snapshot?.translation_engine;
+    const needsFallback = !hasSnapshotSlot || (jobs.snapshot !== null && !snapshotEngine);
+    const [fallbackEngine, setFallbackEngine] = useState(null);
+
     useEffect(() => {
+        if (!needsFallback) return undefined;
         let alive = true;
         api.getSettings()
-            .then(res => { if (alive) setEngine(res.data?.translation_engine === 'model' ? 'model' : 'agent'); })
-            .catch(() => { if (alive) setEngine('agent'); });
+            .then(res => { if (alive) setFallbackEngine(res.data?.translation_engine === 'model' ? 'model' : 'agent'); })
+            .catch(() => { if (alive) setFallbackEngine('agent'); });
         return () => { alive = false; };
-    }, []);
-    return engine;
+    }, [needsFallback]);
+
+    if (snapshotEngine) return snapshotEngine === 'model' ? 'model' : 'agent';
+    return needsFallback ? fallbackEngine : null;
 }
 
 // A runner that is not running would leave queued work waiting; start it. Check `running`, not the status:
@@ -186,6 +194,10 @@ export function useEpisodeQueue(projectName, onSettled) {
         etagRef.current = null;
     }, [projectName]);
 
+    useEffect(() => {
+        previous.current = new Set();
+    }, [projectName]);
+
     const poll = useCallback(async ({ signal } = {}) => {
         if (!projectName) return '';
         try {
@@ -204,10 +216,10 @@ export function useEpisodeQueue(projectName, onSettled) {
             };
             (res.data?.items || []).forEach(i => consider(i, i.kind === 'extraction' ? 'extraction' : 'translation'));
             (res.data?.extractions || []).forEach(i => consider(i, 'extraction'));
-            const gone = [...previous.current].some(name => !next.has(name));
+            const settled = [...previous.current].filter(name => !next.has(name));
             previous.current = new Set(next.keys());
             setActive(prev => (sameActiveMap(prev, next) ? prev : next));
-            if (gone) settledRef.current?.();
+            if (settled.length > 0) settledRef.current?.(settled);
             return JSON.stringify([...next.entries()]);
         } catch (err) {
             if (!signal?.aborted) etagRef.current = null;

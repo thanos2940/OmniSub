@@ -223,6 +223,12 @@ const EpisodeView = () => {
     const fullLoadsRef = React.useRef(0);
     // Bumped on every edit, so a background poll that was in flight while the user typed is dropped.
     const editGenRef = React.useRef(0);
+    // Coalesce overlapping silent reloads (e.g. omnisub:agent-submitted + useEpisodeQueue onSettled)
+    // and ensure internal silent fetches abort cleanly on episode switch or unmount.
+    const silentInFlightRef = React.useRef(null);
+    const silentAbortRef = React.useRef(null);
+    const pendingSilentRef = React.useRef(false);
+    const lastSilentUpdatedAtRef = React.useRef(0);
 
     const [selectedLang, setSelectedLang] = useState('');
 
@@ -375,56 +381,120 @@ const EpisodeView = () => {
             if (!silent) setLoading(false);
             return;
         }
-        if (!authoritative && fullLoadsRef.current > 0) return;
+        const SILENT_COALESCE_MS = 500;
+        if (!authoritative) {
+            if (fullLoadsRef.current > 0) return;
+            if (silentInFlightRef.current) {
+                if (Date.now() - silentInFlightRef.current.startedAt >= SILENT_COALESCE_MS) {
+                    pendingSilentRef.current = true;
+                }
+                return silentInFlightRef.current.promise;
+            }
+            if (!rethrow && lastSilentUpdatedAtRef.current > 0 && Date.now() - lastSilentUpdatedAtRef.current < SILENT_COALESCE_MS) {
+                return;
+            }
+        } else {
+            pendingSilentRef.current = false;
+            silentAbortRef.current?.abort();
+            silentAbortRef.current = null;
+        }
 
         const gen = ++loadGenRef.current;
         const editGen = editGenRef.current;
+        const ownController = (!authoritative && !signal && typeof AbortController === 'function')
+            ? new AbortController()
+            : null;
+        if (ownController) {
+            silentAbortRef.current?.abort();
+            silentAbortRef.current = ownController;
+        }
+        const effectiveSignal = signal || ownController?.signal;
         const isCurrent = () => gen === loadGenRef.current && (authoritative || editGen === editGenRef.current);
         if (authoritative) fullLoadsRef.current += 1;
-        try {
-            if (!silent) setLoading(true);
-            let epRes;
-            let projRes = null;
-            if (authoritative) {
-                [epRes, projRes] = await Promise.all([
-                    api.getEpisode(projectName, episodeName, null, signal),
-                    api.getProject(projectName, signal)
-                ]);
-            } else {
-                epRes = await api.getEpisode(projectName, episodeName, etagRef.current, signal);
-            }
-            if (!isCurrent() || signal?.aborted) return;
-            if (projRes) {
-                setProject(projRes.data);
-                setGlossary(projRes.data.glossary || { terms: [] });
-            }
-            if (epRes.status !== 304) {
-                etagRef.current = epRes.headers?.etag || null;
-                const epData = Array.isArray(epRes.data?.data)
-                    ? epRes.data.data
-                    : (Array.isArray(epRes.data) ? epRes.data : []);
-                setData(epData);
-                setEpisodeMetadata(epRes.data?.metadata || null);
-                if (authoritative) setDirty(false);
-            }
-        } catch (err) {
-            const canceled = signal?.aborted || err?.code === 'ERR_CANCELED' || err?.name === 'CanceledError' || err?.name === 'AbortError';
-            if (!canceled) {
-                console.error("Failed to load episode data", err);
-                if (rethrow) throw err;
-            }
-        } finally {
-            if (authoritative) fullLoadsRef.current -= 1;
-            // The latest load ends the spinner; an older one only when nothing else is loading.
-            if (!signal?.aborted && (gen === loadGenRef.current || (!silent && fullLoadsRef.current === 0))) setLoading(false);
+
+        let shouldRerunSilent = false;
+        const silentEntry = !authoritative ? { gen, promise: null, startedAt: Date.now() } : null;
+        if (silentEntry) {
+            silentInFlightRef.current = silentEntry;
         }
+        const run = (async () => {
+            try {
+                if (!silent) setLoading(true);
+                let epRes;
+                let projRes = null;
+                if (authoritative) {
+                    [epRes, projRes] = await Promise.all([
+                        api.getEpisode(projectName, episodeName, null, effectiveSignal),
+                        api.getProject(projectName, effectiveSignal)
+                    ]);
+                } else {
+                    epRes = await api.getEpisode(projectName, episodeName, etagRef.current, effectiveSignal);
+                }
+                if (!isCurrent() || effectiveSignal?.aborted) return;
+                if (projRes) {
+                    setProject(projRes.data);
+                    setGlossary(projRes.data.glossary || { terms: [] });
+                }
+                if (epRes.status !== 304) {
+                    etagRef.current = epRes.headers?.etag || null;
+                    const epData = Array.isArray(epRes.data?.data)
+                        ? epRes.data.data
+                        : (Array.isArray(epRes.data) ? epRes.data : []);
+                    setData(epData);
+                    setEpisodeMetadata(epRes.data?.metadata || null);
+                    if (authoritative) setDirty(false);
+                    else lastSilentUpdatedAtRef.current = Date.now();
+                }
+            } catch (err) {
+                const canceled = effectiveSignal?.aborted || err?.code === 'ERR_CANCELED' || err?.name === 'CanceledError' || err?.name === 'AbortError';
+                if (!canceled) {
+                    console.error("Failed to load episode data", err);
+                    if (rethrow) throw err;
+                }
+            } finally {
+                if (authoritative) fullLoadsRef.current -= 1;
+                if (ownController && silentAbortRef.current === ownController) {
+                    silentAbortRef.current = null;
+                }
+                if (silentEntry && silentInFlightRef.current === silentEntry) {
+                    silentInFlightRef.current = null;
+                    if (pendingSilentRef.current) {
+                        pendingSilentRef.current = false;
+                        if (!effectiveSignal?.aborted && gen === loadGenRef.current && !dirtyRef.current && fullLoadsRef.current === 0) {
+                            shouldRerunSilent = true;
+                        }
+                    }
+                }
+                // The latest load ends the spinner; an older one only when nothing else is loading.
+                if (!effectiveSignal?.aborted && (gen === loadGenRef.current || (!silent && fullLoadsRef.current === 0))) setLoading(false);
+            }
+        })();
+
+        if (silentEntry) {
+            silentEntry.promise = run;
+        }
+        await run;
+        if (shouldRerunSilent) {
+            lastSilentUpdatedAtRef.current = 0;
+            return loadData(true);
+        }
+        return undefined;
     }, [projectName, episodeName]);
 
     useEffect(() => {
         etagRef.current = null; // switching episodes — the old ETag doesn't apply
+        lastSilentUpdatedAtRef.current = 0;
+        pendingSilentRef.current = false;
         const controller = typeof AbortController === 'function' ? new AbortController() : null;
         loadData(false, { signal: controller?.signal });
-        return () => controller?.abort();
+        return () => {
+            loadGenRef.current += 1;
+            controller?.abort();
+            silentAbortRef.current?.abort();
+            silentAbortRef.current = null;
+            silentInFlightRef.current = null;
+            pendingSilentRef.current = false;
+        };
     }, [loadData]);
 
     const handleCompletedJob = useCallback((completedJob) => {
@@ -469,8 +539,12 @@ const EpisodeView = () => {
     // The runner / worker state of this episode, and the one translate action shared with the project page.
     const engine = useTranslationEngine();
     const { translate, busy: queueing, notice, clearNotice } = useTranslate({ projectName, engine, toast, addJob: addJobStable });
-    const { active: queue, refresh: refreshQueue } = useEpisodeQueue(projectName, () => {
-        if (!dirtyRef.current) {
+    const { active: queue, refresh: refreshQueue } = useEpisodeQueue(projectName, (settledNames) => {
+        if (dirtyRef.current) return;
+        const target = String(episodeName || '').toLowerCase();
+        const includesCurrent = Array.isArray(settledNames)
+            && settledNames.some(name => String(name || '').toLowerCase() === target);
+        if (includesCurrent) {
             etagRef.current = null;
             loadData(true);
         }

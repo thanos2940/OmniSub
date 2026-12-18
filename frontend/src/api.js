@@ -96,7 +96,7 @@ export const api = {
     getProjects: () => axios.get(`${API_URL}/projects`),
     createProject: (name, targetLanguage, parentProject = null, type = 'show', isAnime = null) => axios.post(`${API_URL}/projects`, { name, target_language: targetLanguage, parent_project: parentProject, type, is_anime: isAnime }),
     getProject: (name, signal = undefined) => axios.get(`${API_URL}/projects/${encodeURIComponent(name)}`, { signal }),
-    getProjectTokenSummary: (name) => axios.get(`${API_URL}/projects/${encodeURIComponent(name)}/token-summary`),
+    getProjectTokenSummary: (name, signal = undefined) => axios.get(`${API_URL}/projects/${encodeURIComponent(name)}/token-summary`, { signal }),
     testTranslation: (name, data) => axios.post(`${API_URL}/projects/${encodeURIComponent(name)}/test-translation`, data),
     updateProject: (name, data, globalSave = false) => axios.put(`${API_URL}/projects/${encodeURIComponent(name)}`, data, { params: { global_save: globalSave } }),
     updateProjectPriority: (name, priority) => axios.put(`${API_URL}/projects/${encodeURIComponent(name)}/priority`, { priority }),
@@ -115,7 +115,7 @@ export const api = {
     // Universes: shows of one franchise sharing a glossary, a context guide and characters (services/universe.py).
     getUniverses: () => axios.get(`${API_URL}/api/universes`),
     createUniverse: (name, members = [], targetLanguage = null) => axios.post(`${API_URL}/api/universes`, { name, members, target_language: targetLanguage }),
-    getUniverse: (projectName) => axios.get(`${API_URL}/api/projects/${encodeURIComponent(projectName)}/universe`),
+    getUniverse: (projectName, signal = undefined) => axios.get(`${API_URL}/api/projects/${encodeURIComponent(projectName)}/universe`, { signal }),
     changeUniverseMembers: (universe, { add = [], remove = [] }) => axios.post(`${API_URL}/api/projects/${encodeURIComponent(universe)}/universe/members`, { add, remove }),
     shareUniverseTerms: (universe, terms) => axios.post(`${API_URL}/api/projects/${encodeURIComponent(universe)}/universe/share-terms`, { terms }),
     promoteTerm: (projectName, termData) => axios.post(`${API_URL}/projects/${encodeURIComponent(projectName)}/promote-term`, termData),
@@ -155,7 +155,7 @@ export const api = {
     deleteGlossary: (name) => axios.delete(`${API_URL}/projects/${encodeURIComponent(name)}/glossary`),
 
     // Episodes
-    getEpisodes: (projectName) => axios.get(`${API_URL}/projects/${encodeURIComponent(projectName)}/episodes`),
+    getEpisodes: (projectName, signal = undefined) => axios.get(`${API_URL}/projects/${encodeURIComponent(projectName)}/episodes`, { signal }),
     // `etag` is optional — pass the value of a previous response's ETag header
     // to let an unchanged episode short-circuit to a 304 (EpisodeView.jsx's
     // live-view poll does this; see docs/PLAN_structural_polish.md Part A).

@@ -39,7 +39,7 @@ const ProjectDetail = () => {
     const { projectName, name } = useParams();
     const effectiveProjectName = projectName || name;
     const toast = useToast();
-    const { addJob, activeJobs } = useJobs();
+    const { addJob, activeJobs, snapshot } = useJobs();
     const [searchParams, setSearchParams] = useSearchParams();
     const requestedTab = searchParams.get('tab');
     const activeTab = TAB_IDS.includes(requestedTab) ? requestedTab : 'episodes';
@@ -57,7 +57,6 @@ const ProjectDetail = () => {
     const [batchFixes, setBatchFixes] = useState(null);           // episode names for SubtitleEdit fixes
     const [deleting, setDeleting] = useState(false);
     const [changingPriority, setChangingPriority] = useState(false);
-    const [runner, setRunner] = useState(null);
 
     const {
         project, episodes, subprojects, universe, tokenSummary, loading, error, loadData,
@@ -109,12 +108,6 @@ const ProjectDetail = () => {
             clearNotice();
         }
     }, [queuedCount, clearNotice]);
-
-    // A paused runner leaves queued episodes waiting; say so next to the queue.
-    useEffect(() => {
-        if (engine !== 'agent' || queuedCount === 0) { setRunner(null); return; }
-        api.getAgentRunner().then(res => setRunner(res.data)).catch(() => setRunner(null));
-    }, [engine, queuedCount]);
 
     const setTab = (id) => {
         const next = new URLSearchParams(searchParams);
@@ -226,6 +219,7 @@ const ProjectDetail = () => {
     // The universe this title is part of (not the one it is): linked in the breadcrumb and the subtitle.
     const memberOf = universe && !universe.is_universe ? universe.universe : null;
     const ignored = currentPriority === 'ignored';
+    const runner = snapshot?.runner;
     const runnerPaused = engine === 'agent' && queuedCount > 0 && (runner?.paused || runner?.status === 'paused');
     const subtitle = [
         typeLabel(project),

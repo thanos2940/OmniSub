@@ -16,6 +16,8 @@ import { usePoll } from '../hooks/usePoll';
 const JobContext = createContext(null);
 const WsStatusContext = createContext(false);
 
+export const useOptionalJobs = () => useContext(JobContext);
+
 export const useJobs = () => {
     const context = useContext(JobContext);
     if (!context) {

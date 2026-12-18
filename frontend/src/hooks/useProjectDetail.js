@@ -3,6 +3,11 @@ import { api } from '../api';
 import { errorText } from './useTranslate';
 import { useDialogs } from '../context/DialogContext';
 
+const SILENT_COALESCE_MS = 500;
+
+const isCanceledError = (err, signal) =>
+    Boolean(signal?.aborted || err?.code === 'ERR_CANCELED' || err?.name === 'CanceledError' || err?.name === 'AbortError');
+
 const jobBelongsToProject = (job, projectName) =>
     !!projectName && (job.project_name === projectName || job.metadata?.projectId === projectName);
 
@@ -18,6 +23,10 @@ export const useProjectDetail = ({ projectName, addJob, activeJobs, toast }) => 
     const [error, setError] = useState(null);
     const isMounted = useRef(true);
     const completedJobsRef = useRef(new Set());
+    const loadGenRef = useRef(0);
+    const abortControllerRef = useRef(null);
+    const inFlightRef = useRef(null);
+    const lastSilentCompletedRef = useRef(0);
     const aiActionInFlightRef = useRef({});
     const isBatchExtractingRef = useRef(false);
     const isBatchDownloadingRef = useRef(false);
@@ -33,40 +42,92 @@ export const useProjectDetail = ({ projectName, addJob, activeJobs, toast }) => 
 
     const loadData = useCallback(async (silent = false) => {
         if (!projectName) return;
+        if (silent) {
+            if (inFlightRef.current) {
+                return inFlightRef.current.promise;
+            }
+            if (lastSilentCompletedRef.current > 0 && Date.now() - lastSilentCompletedRef.current < SILENT_COALESCE_MS) {
+                return;
+            }
+        } else {
+            abortControllerRef.current?.abort();
+            abortControllerRef.current = null;
+        }
+
+        const controller = typeof AbortController === 'function' ? new AbortController() : null;
+        abortControllerRef.current = controller;
+        const signal = controller?.signal;
+        const gen = ++loadGenRef.current;
+
         if (!silent) {
             setLoading(true);
         }
         setError(null);
-        try {
-            const [projRes, tokenRes, epRes, uniRes] = await Promise.all([
-                api.getProject(projectName),
-                api.getProjectTokenSummary(projectName).catch(() => ({ data: null })),
-                api.getEpisodes(projectName).catch(() => ({ data: [] })),
-                api.getUniverse(projectName).catch(() => ({ data: null })),
-            ]);
 
-            if (!isMounted.current) return;
+        const entry = { gen, promise: null };
+        inFlightRef.current = entry;
 
-            const projData = projRes.data;
-            setProject(projData);
-            setTokenSummary(tokenRes.data);
-            setUniverse(uniRes.data || null);
-            setSubprojects(uniRes.data?.is_universe ? (uniRes.data.members || []) : []);
-            if (projData.type !== 'parent') setEpisodes(epRes.data || []);
-        } catch (err) {
-            console.error("Failed to load project data", err);
-            if (isMounted.current) {
-                setError("Failed to load project. It might not exist.");
+        const run = (async () => {
+            try {
+                const [projRes, tokenRes, epRes, uniRes] = await Promise.all([
+                    api.getProject(projectName, signal),
+                    api.getProjectTokenSummary(projectName, signal).catch((err) => {
+                        if (isCanceledError(err, signal)) throw err;
+                        return { data: null };
+                    }),
+                    api.getEpisodes(projectName, signal).catch((err) => {
+                        if (isCanceledError(err, signal)) throw err;
+                        return { data: [] };
+                    }),
+                    api.getUniverse(projectName, signal).catch((err) => {
+                        if (isCanceledError(err, signal)) throw err;
+                        return { data: null };
+                    }),
+                ]);
+
+                if (!isMounted.current || signal?.aborted || gen !== loadGenRef.current) return;
+
+                const projData = projRes.data;
+                setProject(projData);
+                setTokenSummary(tokenRes.data);
+                setUniverse(uniRes.data || null);
+                setSubprojects(uniRes.data?.is_universe ? (uniRes.data.members || []) : []);
+                if (projData.type !== 'parent') setEpisodes(epRes.data || []);
+                if (silent) {
+                    lastSilentCompletedRef.current = Date.now();
+                }
+            } catch (err) {
+                if (isCanceledError(err, signal) || gen !== loadGenRef.current) return;
+                console.error("Failed to load project data", err);
+                if (isMounted.current) {
+                    setError("Failed to load project. It might not exist.");
+                }
+            } finally {
+                if (inFlightRef.current === entry) {
+                    inFlightRef.current = null;
+                }
+                if (abortControllerRef.current === controller) {
+                    abortControllerRef.current = null;
+                }
+                if (isMounted.current && !silent && gen === loadGenRef.current) {
+                    setLoading(false);
+                }
             }
-        } finally {
-            if (isMounted.current && !silent) {
-                setLoading(false);
-            }
-        }
+        })();
+
+        entry.promise = run;
+        return run;
     }, [projectName]);
 
     useEffect(() => {
+        lastSilentCompletedRef.current = 0;
         loadData(false);
+        return () => {
+            loadGenRef.current += 1;
+            abortControllerRef.current?.abort();
+            abortControllerRef.current = null;
+            inFlightRef.current = null;
+        };
     }, [loadData]);
 
     // Auto-reload project data when relevant background jobs complete (silent reload to prevent flicker)
