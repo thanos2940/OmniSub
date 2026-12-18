@@ -413,3 +413,183 @@ async def test_targeted_and_comparison_retranslation_gate_priority_block(monkeyp
         if expect_priority:
             assert "Name5 -> Όνομα5" in prompt
 
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("episode_mode", ["whole", "scenes"])
+async def test_atomic_runner_passes_project_vocabulary_to_priority_glossary(monkeypatch, tmp_path, episode_mode):
+    """atomic_runner passes project_vocabulary once per episode so everyday words do not pollute priority prompts."""
+    from unittest.mock import MagicMock, AsyncMock
+    from services.translation.atomic_runner import _translate_episode_atomic
+    from utils import glossary_judgment, storage
+    from utils.jobs_manager import jobs
+
+    project_name = f"VocabFilterAtomic_{episode_mode}"
+    base_terms = _glossary(SYSTEM_GLOSSARY_LIMIT + 5)["terms"]
+    base_terms.extend([
+        {"term": "Load", "translation": "Φόρτωση", "type": "other", "sense": "the menu command"},
+        {"term": "Pillar", "translation": "Πυλώνας", "type": "title"},
+        {"term": "Shadow", "translation": "Σκιά", "type": "organization"},
+        {"term": "Demon Slayer", "translation": "Κυνηγός Δαιμόνων", "type": "organization"},
+    ])
+    proj_meta = {
+        "show_name": project_name,
+        "target_language": "Greek",
+        "glossary": {"terms": base_terms},
+        "context_guide": "Action series",
+    }
+    # Two scenes separated by a >3s gap so scene mode runs multiple scene tasks.
+    ep_rows = [
+        {
+            "index": 1,
+            "start_ms": 0,
+            "end_ms": 1000,
+            "original": "Carry a heavy load past the pillar.",
+            "timecode": "00:00:00,000 --> 00:00:01,000",
+        },
+        {
+            "index": 2,
+            "start_ms": 10000,
+            "end_ms": 11000,
+            "original": "Name5 met the Demon Slayer near Shadow HQ.",
+            "timecode": "00:00:10,000 --> 00:00:11,000",
+        },
+    ]
+
+    vocab_calls = []
+
+    def fake_project_vocab(proj):
+        vocab_calls.append(proj)
+        return glossary_judgment.COMMON_WORDS | {"pillar"}
+
+    generate_calls = []
+
+    async def fake_generate(**kwargs):
+        generate_calls.append(kwargs)
+        # Return matching number of lines for either whole-episode (2) or scene (1)
+        if episode_mode == "whole":
+            return '{"lines": [{"i": 1, "t": "Μετέφερε ένα βαρύ φορτίο."}, {"i": 2, "t": "Ο Όνομα5 συνάντησε τον Κυνηγό Δαιμόνων."}]}'
+        return '{"lines": [{"i": 1, "t": "Μετάφραση."}]}'
+
+    monkeypatch.setattr(glossary_judgment, "project_vocabulary", fake_project_vocab)
+    monkeypatch.setattr(storage, "load_project_metadata", lambda p: proj_meta)
+    monkeypatch.setattr(storage, "load_resolved_project_metadata", lambda p: proj_meta)
+    monkeypatch.setattr(storage, "load_episode", lambda p, e: {"data": ep_rows})
+    monkeypatch.setattr(storage, "load_episode_metadata", lambda p, e: {})
+    monkeypatch.setattr(storage, "save_episode", lambda *a, **k: None)
+    monkeypatch.setattr(storage, "episode_dir", lambda p, e: tmp_path)
+    monkeypatch.setattr("adk_agents.llm_factory.generate", fake_generate)
+
+    limiter = MagicMock()
+    limiter.acquire = AsyncMock()
+    job_id = f"job_vocab_{episode_mode}"
+    jobs[job_id] = MagicMock(cancelled=False, scene_status={})
+    try:
+        ok = await _translate_episode_atomic(
+            job_id=job_id,
+            project_name=project_name,
+            episode_name="S01E01",
+            target_lang="Greek",
+            shared_agent=None,
+            rate_limiter=limiter,
+            global_config={
+                "context_cache_enabled": False,
+                "episode_request_mode": episode_mode,
+                "tm_enabled": False,
+                "character_profiles_enabled": False,
+                "episode_summaries_enabled": False,
+                "qc_enabled": False,
+                "repair_pass_enabled": False,
+            },
+            model_name="gemini-2.5-flash",
+            disable_tm=True,
+        )
+    finally:
+        jobs.pop(job_id, None)
+
+    assert ok is True
+    assert vocab_calls == [project_name]  # called once per episode even across multiple scenes
+    combined_prompts = "\n".join(c["prompt"] for c in generate_calls)
+    assert "Load -> Φόρτωση" not in combined_prompts
+    assert "Pillar -> Πυλώνας" not in combined_prompts
+    assert "Name5 -> Όνομα5" in combined_prompts
+    assert "Demon Slayer -> Κυνηγός Δαιμόνων" in combined_prompts
+    assert "Shadow -> Σκιά" in combined_prompts
+
+
+@pytest.mark.parametrize("episode_mode", ["whole", "scenes"])
+def test_batch_translator_passes_project_vocabulary_to_priority_glossary(monkeypatch, episode_mode):
+    """BatchTranslator._plan_item passes project_vocabulary once per episode for priority glossary filtering."""
+    from services import batch_translator as bt_mod
+    from services.batch_translator import BatchTranslator
+    from services.prompt_assembler import Bible
+    from utils import glossary_judgment
+
+    base_terms = _glossary(SYSTEM_GLOSSARY_LIMIT + 5)["terms"]
+    base_terms.extend([
+        {"term": "Load", "translation": "Φόρτωση", "type": "other", "sense": "the menu command"},
+        {"term": "Pillar", "translation": "Πυλώνας", "type": "title"},
+        {"term": "Shadow", "translation": "Σκιά", "type": "organization"},
+        {"term": "Demon Slayer", "translation": "Κυνηγός Δαιμόνων", "type": "organization"},
+    ])
+    glossary = {"terms": base_terms}
+    rows = [
+        {
+            "start": f"00:00:{i:02d},000",
+            "end": f"00:00:{i:02d},500",
+            "start_ms": i * 1000,
+            "end_ms": i * 1000 + 500,
+            "timecode": f"00:00:{i:02d},000 --> 00:00:{i:02d},500",
+            "original": "Carry a heavy load past the pillar." if i == 0 else (
+                "Name5 met the Demon Slayer near Shadow HQ." if i == 11 else f"Ordinary line {i}."
+            ),
+            "translated": "",
+            "translations": {},
+        }
+        for i in range(12)
+    ]
+
+    vocab_calls = []
+
+    def fake_project_vocab(proj):
+        vocab_calls.append(proj)
+        return glossary_judgment.COMMON_WORDS | {"pillar"}
+
+    monkeypatch.setattr(glossary_judgment, "project_vocabulary", fake_project_vocab)
+    monkeypatch.setattr(bt_mod.storage, "load_episode", lambda p, e: {"data": rows})
+    monkeypatch.setattr(
+        bt_mod.storage,
+        "load_project_metadata",
+        lambda p: {"target_language": "Greek", "glossary": glossary},
+    )
+    bible = Bible(
+        project_name="BatchVocabShow",
+        target_language="Greek",
+        system_instruction="SYS",
+        fingerprint="fp_vocab",
+        glossary=glossary,
+        structured=True,
+        model_name="gemini-2.5-flash",
+        glossary_in_system=False,
+    )
+    monkeypatch.setattr(bt_mod, "compile_bible", lambda *a, **kw: bible)
+
+    bt = BatchTranslator()
+    item = {"id": "q_vocab", "project_name": "BatchVocabShow", "episode_name": "E01"}
+    config = {
+        "tm_enabled": False,
+        "episode_request_mode": episode_mode,
+        "macro_chunking": False,
+        "max_lines_per_scene": 10,
+    }
+    _plan, reqs = bt._plan_item(item, config)
+
+    assert len(reqs) == (1 if episode_mode == "whole" else 2)
+    assert vocab_calls == ["BatchVocabShow"]  # called once per episode even across multiple scenes
+    combined_prompts = "\n".join(r.prompt for r in reqs)
+    assert "Load -> Φόρτωση" not in combined_prompts
+    assert "Pillar -> Πυλώνας" not in combined_prompts
+    assert "Name5 -> Όνομα5" in combined_prompts
+    assert "Demon Slayer -> Κυνηγός Δαιμόνων" in combined_prompts
+    assert "Shadow -> Σκιά" in combined_prompts
+
+

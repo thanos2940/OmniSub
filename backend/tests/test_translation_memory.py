@@ -17,6 +17,7 @@ from utils.translation_memory import (
     TranslationMemory,
     _text_hash,
     encode_texts_cached,
+    filter_glossary_for_chunk,
     get_embedder,
 )
 
@@ -239,3 +240,78 @@ def test_get_embedder_returns_none_when_onnxruntime_missing(monkeypatch):
 
     monkeypatch.setattr(builtins, "__import__", _fake_import)
     assert get_embedder("all-MiniLM-L6-v2") is None
+
+
+def test_filter_glossary_for_chunk_default_common_words_filters_everyday_words():
+    glossary = {
+        "terms": [
+            {"term": "Load", "translation": "Φόρτωση", "type": "other", "sense": "the menu command"},
+            {"term": "Light", "translation": "Λάιτ", "type": "character"},
+            {"term": "Power", "translation": "Πάουερ", "type": "character"},
+            {"term": "Tanjiro", "translation": "Ταντζίρο", "type": "character"},
+            {"term": "Survey Corps", "translation": "Σώμα Αναγνώρισης", "type": "organization"},
+            {"term": "Dark World", "translation": "Σκοτεινός Κόσμος", "type": "location"},
+        ]
+    }
+    # Everyday lowercase and sentence-start uses of COMMON_WORDS should be excluded;
+    # proper nouns, multi-word terms, and mid-sentence capitalized terms should match.
+    lines = [
+        "Carry a heavy load down the stairs.",
+        "Load the cargo before sunrise.",
+        "Turn on the light, it is dark.",
+        "Light the candles now.",
+        "We need more power to escape.",
+        "Tanjiro joined the Survey Corps in the dark world.",
+    ]
+    filtered = filter_glossary_for_chunk(glossary, lines)
+    matched = {t["term"] for t in filtered["terms"]}
+    assert matched == {"Tanjiro", "Survey Corps", "Dark World"}
+
+    # Mid-sentence capitalized everyday words ARE matched as terms.
+    mid_sentence = filter_glossary_for_chunk(
+        glossary,
+        ["Please select Load to continue.", "Tell Light that Power is waiting."],
+    )
+    assert {t["term"] for t in mid_sentence["terms"]} == {"Load", "Light", "Power"}
+
+
+def test_filter_glossary_for_chunk_custom_vocab_and_explicit_empty_vocab():
+    glossary = {
+        "terms": [
+            {"term": "Pillar", "translation": "Πυλώνας", "type": "title"},
+            {"term": "Load", "translation": "Φόρτωση", "type": "other"},
+            {"term": "Tanjiro", "translation": "Ταντζίρο", "type": "character"},
+        ]
+    }
+    lines = [
+        "The pillar collapsed during the quake.",
+        "Pillar of stone stood nearby.",
+        "You carry a heavy load.",
+        "Tanjiro ran forward.",
+    ]
+
+    # With default COMMON_WORDS, "load" is filtered out, while "pillar" (not in COMMON_WORDS) still matches.
+    default_matched = {t["term"] for t in filter_glossary_for_chunk(glossary, lines)["terms"]}
+    assert default_matched == {"Pillar", "Tanjiro"}
+
+    # With a custom project vocabulary containing "pillar" and "load", both everyday uses are excluded.
+    custom_vocab = {"pillar", "load"}
+    custom_matched = {t["term"] for t in filter_glossary_for_chunk(glossary, lines, vocab=custom_vocab)["terms"]}
+    assert custom_matched == {"Tanjiro"}
+
+    # Mid-sentence capitalized "Pillar" still matches even when "pillar" is in custom_vocab.
+    mid = filter_glossary_for_chunk(glossary, ["He became a Pillar last year."], vocab=custom_vocab)
+    assert {t["term"] for t in mid["terms"]} == {"Pillar"}
+
+    # Passing an explicit empty set disables disambiguation (does not fall back to COMMON_WORDS).
+    raw_matched = {t["term"] for t in filter_glossary_for_chunk(glossary, lines, vocab=set())["terms"]}
+    assert raw_matched == {"Pillar", "Load", "Tanjiro"}
+
+
+def test_filter_glossary_for_chunk_empty_inputs():
+    assert filter_glossary_for_chunk({}, ["Hello world"]) == {"terms": []}
+    assert filter_glossary_for_chunk({"terms": []}, ["Hello world"]) == {"terms": []}
+    assert filter_glossary_for_chunk(None, ["Hello world"]) == {"terms": []}
+    glossary = {"terms": [{"term": "Tanjiro", "translation": "Ταντζίρο"}]}
+    assert filter_glossary_for_chunk(glossary, []) == {"terms": []}
+
