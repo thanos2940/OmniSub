@@ -144,6 +144,102 @@ def test_get_item(api):
     assert api.client.get("/api/autopilot/items/nope").status_code == 404
 
 
+# --- ETag / conditional GET (HTTP 304) -------------------------------------------------------
+
+def test_status_etag_and_304(api):
+    api.make(state="done")
+    first = api.client.get("/api/autopilot/status")
+    assert first.status_code == 200
+    etag = first.headers.get("etag")
+    assert etag and etag.startswith('W/"')
+    assert set(first.json()) == {"enabled", "running", "language", "settings", "loops", "arr", "engine", "plex",
+                                 "counts", "next_due"}
+
+    unchanged = api.client.get("/api/autopilot/status", headers={"If-None-Match": etag})
+    assert unchanged.status_code == 304
+    assert unchanged.headers.get("etag") == etag
+    assert not unchanged.content
+
+    stale = api.client.get("/api/autopilot/status", headers={"If-None-Match": 'W/"stale-status"'})
+    assert stale.status_code == 200
+    assert stale.headers.get("etag") == etag
+    assert stale.json() == first.json()
+
+    api.make(state="waiting")
+    changed = api.client.get("/api/autopilot/status", headers={"If-None-Match": etag})
+    assert changed.status_code == 200
+    assert changed.headers.get("etag") != etag
+    assert changed.json()["counts"]["waiting"] == 1
+
+
+def test_items_etag_and_304(api):
+    item = api.make(state="done", title="Severance")
+    first = api.client.get("/api/autopilot/items?limit=25&offset=0")
+    assert first.status_code == 200
+    etag = first.headers.get("etag")
+    assert etag and etag.startswith('W/"')
+    assert first.json()["total"] == 1
+    assert set(first.json()["items"][0]) == ITEM_KEYS
+
+    unchanged = api.client.get("/api/autopilot/items?limit=25&offset=0", headers={"If-None-Match": etag})
+    assert unchanged.status_code == 304
+    assert unchanged.headers.get("etag") == etag
+    assert not unchanged.content
+
+    # Different filter produces a different ETag and returns 200
+    filtered = api.client.get("/api/autopilot/items?state=waiting", headers={"If-None-Match": etag})
+    assert filtered.status_code == 200
+    assert filtered.headers.get("etag") != etag
+    assert filtered.json() == {"items": [], "total": 0}
+
+    # Mutating an item invalidates the cached ETag
+    api.store.transition(item["id"], "skipped", reason="manual")
+    changed = api.client.get("/api/autopilot/items?limit=25&offset=0", headers={"If-None-Match": etag})
+    assert changed.status_code == 200
+    assert changed.headers.get("etag") != etag
+    assert changed.json()["items"][0]["state"] == "skipped"
+
+
+def test_get_item_etag_and_304(api):
+    item = api.make(state="failed", detail="err")
+    url = f"/api/autopilot/items/{item['id']}"
+    first = api.client.get(url)
+    assert first.status_code == 200
+    etag = first.headers.get("etag")
+    assert etag and etag.startswith('W/"')
+    assert set(first.json()) == ITEM_KEYS
+
+    unchanged = api.client.get(url, headers={"If-None-Match": etag})
+    assert unchanged.status_code == 304
+    assert unchanged.headers.get("etag") == etag
+    assert not unchanged.content
+
+    # Retrying changes state + events, yielding HTTP 200 with a new ETag
+    assert api.client.post(f"{url}/retry").status_code == 200
+    changed = api.client.get(url, headers={"If-None-Match": etag})
+    assert changed.status_code == 200
+    assert changed.headers.get("etag") != etag
+    assert changed.json()["state"] == "waiting"
+
+
+@pytest.mark.asyncio
+async def test_direct_router_handlers_return_raw_dicts_when_request_is_none(api):
+    from routers.autopilot import autopilot_item, autopilot_items, autopilot_status
+
+    item = api.make(state="waiting")
+    status_payload = await autopilot_status()
+    assert isinstance(status_payload, dict)
+    assert status_payload["counts"]["waiting"] == 1
+
+    items_payload = await autopilot_items(state=None, q=None, limit=50, offset=0)
+    assert isinstance(items_payload, dict)
+    assert items_payload["total"] == 1
+
+    item_payload = await autopilot_item(item["id"])
+    assert isinstance(item_payload, dict)
+    assert item_payload["id"] == item["id"]
+
+
 # --- actions ---------------------------------------------------------------------------------
 
 @pytest.mark.parametrize("state", ["failed", "no_source", "skipped", "has_greek"])

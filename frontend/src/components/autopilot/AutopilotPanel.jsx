@@ -6,6 +6,7 @@ import StatusHeader from './StatusHeader';
 import Counters from './Counters';
 import ItemsTable from './ItemsTable';
 import UpdateNotice from './UpdateNotice';
+import { ACTIVE_STATES } from './autopilotMeta';
 
 // The Autopilot tab of the Activity page.
 const AutopilotPanel = () => {
@@ -25,6 +26,8 @@ const AutopilotPanel = () => {
         );
     }
 
+    const activeCount = ACTIVE_STATES.reduce((sum, s) => sum + (status.counts?.[s] || 0), 0);
+
     return (
         <div className="space-y-5">
             {error && (
@@ -34,7 +37,7 @@ const AutopilotPanel = () => {
             )}
             <StatusHeader status={status} toast={toast} onChanged={refresh} />
             <Counters counts={status.counts || {}} active={state} onPick={setState} />
-            <ItemsTable state={state} onStateChange={setState} toast={toast} onChanged={refresh} />
+            <ItemsTable state={state} onStateChange={setState} toast={toast} onChanged={refresh} activeCount={activeCount} />
         </div>
     );
 };

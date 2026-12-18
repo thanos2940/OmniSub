@@ -178,6 +178,53 @@ describe('api', () => {
         expect(config.validateStatus(304)).toBe(true);
     });
 
+    it('getAutopilotStatus forwards optional signal and etag while preserving zero-arg calls', async () => {
+        await api.getAutopilotStatus();
+        expect(axios.get.mock.calls[0][0]).toMatch(/\/api\/autopilot\/status$/);
+        expect(axios.get.mock.calls[0][1].headers).toEqual({});
+        expect(axios.get.mock.calls[0][1].validateStatus(304)).toBe(true);
+
+        const controller = new AbortController();
+        await api.getAutopilotStatus(controller.signal, 'W/"ap-status-1"');
+        const [url, config] = axios.get.mock.calls[1];
+        expect(url).toMatch(/\/api\/autopilot\/status$/);
+        expect(config.signal).toBe(controller.signal);
+        expect(config.headers).toEqual({ 'If-None-Match': 'W/"ap-status-1"' });
+        expect(config.validateStatus(304)).toBe(true);
+    });
+
+    it('getAutopilotItems forwards optional signal and etag while preserving params-only calls', async () => {
+        await api.getAutopilotItems({ state: 'waiting', q: 'Show', limit: 25, offset: 50 });
+        expect(axios.get.mock.calls[0][0]).toMatch(/\/api\/autopilot\/items$/);
+        expect(axios.get.mock.calls[0][1].params).toEqual({ state: 'waiting', q: 'Show', limit: 25, offset: 50 });
+        expect(axios.get.mock.calls[0][1].headers).toEqual({});
+        expect(axios.get.mock.calls[0][1].validateStatus(304)).toBe(true);
+
+        const controller = new AbortController();
+        await api.getAutopilotItems({ state: '', q: '', limit: 25, offset: 0 }, controller.signal, 'W/"ap-items-1"');
+        const [url, config] = axios.get.mock.calls[1];
+        expect(url).toMatch(/\/api\/autopilot\/items$/);
+        expect(config.params).toEqual({ state: undefined, q: undefined, limit: 25, offset: 0 });
+        expect(config.signal).toBe(controller.signal);
+        expect(config.headers).toEqual({ 'If-None-Match': 'W/"ap-items-1"' });
+        expect(config.validateStatus(304)).toBe(true);
+    });
+
+    it('getAutopilotItem forwards optional signal and etag while preserving id-only calls', async () => {
+        await api.getAutopilotItem('item/1');
+        expect(axios.get.mock.calls[0][0]).toMatch(/\/api\/autopilot\/items\/item%2F1$/);
+        expect(axios.get.mock.calls[0][1].headers).toEqual({});
+        expect(axios.get.mock.calls[0][1].validateStatus(304)).toBe(true);
+
+        const controller = new AbortController();
+        await api.getAutopilotItem('item-42', controller.signal, 'W/"ap-item-42"');
+        const [url, config] = axios.get.mock.calls[1];
+        expect(url).toMatch(/\/api\/autopilot\/items\/item-42$/);
+        expect(config.signal).toBe(controller.signal);
+        expect(config.headers).toEqual({ 'If-None-Match': 'W/"ap-item-42"' });
+        expect(config.validateStatus(304)).toBe(true);
+    });
+
     it('measureConformance omits config when no signal is given and forwards { signal } when provided', async () => {
         await api.measureConformance('Show', 'Hello world', '00:00:01,000 --> 00:00:03,000');
         const [url1, body1, config1] = axios.post.mock.calls[0];

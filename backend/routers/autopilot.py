@@ -7,10 +7,11 @@ import asyncio
 import logging
 from typing import Optional
 
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, HTTPException, Query, Request
 
 from services.autopilot.service import get_service
 from services.autopilot.store import ALL_STATES
+from utils.http_etag import conditional_json_response
 
 router = APIRouter(prefix="/api/autopilot", tags=["autopilot"])
 logger = logging.getLogger(__name__)
@@ -26,8 +27,9 @@ async def _action(fn, item_id: str):
 
 
 @router.get("/status")
-async def autopilot_status():
-    return await asyncio.to_thread(get_service().status)
+async def autopilot_status(request: Request = None):
+    payload = await asyncio.to_thread(get_service().status)
+    return conditional_json_response(request, payload)
 
 
 @router.get("/items")
@@ -36,21 +38,22 @@ async def autopilot_items(
     q: Optional[str] = Query(None),
     limit: int = Query(50, ge=1, le=500),
     offset: int = Query(0, ge=0),
+    request: Request = None,
 ):
     if state:
         unknown = [s for s in (p.strip() for p in state.split(",")) if s and s not in ALL_STATES]
         if unknown:
             raise HTTPException(status_code=400, detail=f"Unknown state(s): {', '.join(unknown)}")
     items, total = await asyncio.to_thread(get_service().list_items, state, q, limit, offset)
-    return {"items": items, "total": total}
+    return conditional_json_response(request, {"items": items, "total": total})
 
 
 @router.get("/items/{item_id}")
-async def autopilot_item(item_id: str):
+async def autopilot_item(item_id: str, request: Request = None):
     item = await asyncio.to_thread(get_service().store.get, item_id)
     if item is None:
         raise HTTPException(status_code=404, detail="Autopilot item not found")
-    return item
+    return conditional_json_response(request, item)
 
 
 @router.post("/items/{item_id}/retry")
