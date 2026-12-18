@@ -8,10 +8,13 @@ Converts between raw SRT format and structured data for AI processing.
 import re
 from typing import List, Dict
 
-# Regex to validate SRT timecode format: HH:MM:SS,MMM --> HH:MM:SS,MMM
+# Regex to validate SRT timecode format: H(H):MM:SS,MMM --> H(H):MM:SS,MMM (comma or dot ms)
 TIMECODE_RE = re.compile(
-    r'\d{2}:\d{2}:\d{2},\d{3}\s*-->\s*\d{2}:\d{2}:\d{2},\d{3}'
+    r'\d{1,2}:\d{2}:\d{2}[,.]\d{3}\s*-->\s*\d{1,2}:\d{2}:\d{2}[,.]\d{3}'
 )
+
+# Regex to parse a single SRT timecode token: H(H):MM:SS,MMM or H(H):MM:SS.MMM
+_SINGLE_TIMECODE_RE = re.compile(r'^(\d{1,2}):(\d{2}):(\d{2})[,.](\d{3})$')
 
 
 def parse_srt(content: str) -> List[Dict]:
@@ -33,12 +36,12 @@ def parse_srt(content: str) -> List[Dict]:
     
     # Normalize line endings
     content = content.replace('\r\n', '\n').replace('\r', '\n')
-    blocks = content.strip().split('\n\n')
+    blocks = re.split(r'\n(?:[ \t]*\n)+', content.strip())
     
     parsed_data = []
     for block in blocks:
         lines = block.strip().split('\n')
-        if len(lines) < 3:
+        if len(lines) < 2:
             continue
         
         # Validate: first line should be a number, second should be a timecode
@@ -113,12 +116,14 @@ def reconstruct_srt(parsed_data: List[Dict], allow_source_fallback: bool = False
 
 
 def timecode_to_ms(timecode: str) -> int:
-    """Convert SRT timecode HH:MM:SS,MMM to milliseconds."""
-    parts = timecode.replace(',', ':').split(':')
-    if len(parts) != 4:
+    """Convert SRT timecode H(H):MM:SS,MMM (or .MMM) to milliseconds."""
+    if not timecode or not isinstance(timecode, str):
         return 0
-    h, m, s, ms = int(parts[0]), int(parts[1]), int(parts[2]), int(parts[3])
-    return (h * 3600 + m * 60 + s) * 1000 + ms
+    m = _SINGLE_TIMECODE_RE.match(timecode.strip())
+    if not m:
+        return 0
+    h, mn, s, ms = (int(x) for x in m.groups())
+    return (h * 3600 + mn * 60 + s) * 1000 + ms
 
 
 def build_scene_ast(
