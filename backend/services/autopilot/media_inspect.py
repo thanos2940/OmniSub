@@ -351,21 +351,79 @@ def inspect(media_path: str, target_code: str = "el", source_code: str = "en", p
     return info
 
 
+def _resolve_ffmpeg(tools=None, config: Optional[Dict] = None) -> Optional[str]:
+    """Resolve the ffmpeg executable from pre-resolved tools, config, or PATH."""
+    import shutil
+    from integrations import embedded_subs
+
+    ffmpeg = getattr(tools, "ffmpeg", None) if tools is not None else None
+    if ffmpeg:
+        return ffmpeg
+
+    cfg = config if config is not None else (storage.load_global_config() or {})
+    resolved = embedded_subs.resolve_tools(cfg)
+    if resolved and resolved.ffmpeg:
+        return resolved.ffmpeg
+
+    # Extraction only invokes ffmpeg (not ffprobe): allow configured ffmpeg_path or PATH
+    # even when ffprobe is absent.
+    configured = (cfg.get("ffmpeg_path") or "").strip()
+    if configured:
+        p = Path(configured)
+        directory = p if p.is_dir() else p.parent
+        ffmpeg = str(p) if p.is_file() else embedded_subs._find_beside(directory, "ffmpeg")
+        if ffmpeg:
+            return ffmpeg
+    return shutil.which("ffmpeg")
+
+
+def _ass_text_to_dialogue_srt(ass_text: str) -> str:
+    """Convert an ASS document to plain SRT containing only deduplicated spoken dialogue cues."""
+    import re
+    from utils.ass_parser import _srt_timecode_to_ms, parse_ass
+
+    rows = parse_ass(ass_text)
+    cues, seen = [], set()
+    for r in rows:
+        meta = r.get("_ass") or {}
+        if meta.get("kind") != "dialogue" or meta.get("translatable") is False:
+            continue
+        cue_text = r.get("original") or ""
+        cue_text = re.sub(r"\{[^}]*\}", "", cue_text)
+        cue_text = re.sub(r"\\[Nn]", "\n", cue_text).replace("\\h", " ").strip()
+        if not cue_text:
+            continue
+        tc = r.get("timecode") or ""
+        start, end = _srt_timecode_to_ms(tc)
+        key = (start, end, cue_text)
+        if key in seen:
+            continue
+        seen.add(key)
+        cues.append((start, end, tc, cue_text))
+    cues.sort(key=lambda c: (c[0], c[1]))
+    return "\n".join(f"{i}\n{tc}\n{t}\n" for i, (_, _, tc, t) in enumerate(cues, start=1))
+
+
 def extract_embedded_target(
     media_path: str,
     track: Dict,
     target_code: str = "el",
     lang_style: Optional[str] = None,
+    tools=None,
+    config: Optional[Dict] = None,
+    status: Optional[Dict] = None,
 ) -> List[str]:
     """Extract an embedded text target-language subtitle track directly to a sidecar file (0 AI tokens).
 
     Returns the list of written sidecar paths (e.g. ``[...el.srt]`` or ``[...el.ass, ...el.srt]``).
+    When ``status`` (a mutable dict) is supplied, ``status["reason"]`` is populated on failure
+    (e.g. ``"unusable"``, ``"ffmpeg_failed"``, ``"ffmpeg_missing"``).
     """
     import os
-    import shutil
     import subprocess
     import uuid
-    import pysubs2
+    from integrations import embedded_subs
+    from utils import text_repair
     from utils.language_codes import file_lang_tag, to_code
 
     media = Path(media_path)
@@ -374,8 +432,10 @@ def extract_embedded_target(
     stream_idx = track.get("stream_index") if track.get("stream_index") is not None else track.get("index")
     if stream_idx is None:
         return []
-    ffmpeg = shutil.which("ffmpeg")
+    ffmpeg = _resolve_ffmpeg(tools=tools, config=config)
     if not ffmpeg:
+        if status is not None:
+            status["reason"] = "ffmpeg_missing"
         return []
 
     codec = str(track.get("codec") or track.get("codec_name") or "").lower()
@@ -384,7 +444,12 @@ def extract_embedded_target(
     lang_tag = file_lang_tag(to_code(target_code) or "el", lang_style)
     out_main = media.parent / f"{media.stem}.{lang_tag}{ext}"
     if out_main.is_file():
-        return [str(out_main)]
+        try:
+            existing_text = text_repair.decode_subtitle_bytes(out_main.read_bytes())
+        except OSError:
+            existing_text = ""
+        if embedded_subs.looks_like_usable_sub(existing_text, ext=ext):
+            return [str(out_main)]
 
     tmp = out_main.with_name(f"{out_main.name}.omnisub-tmp-{uuid.uuid4().hex[:8]}{ext}")
     try:
@@ -394,18 +459,29 @@ def extract_embedded_target(
             timeout=90,
             check=False,
         )
-        if res.returncode != 0 or not tmp.is_file() or tmp.stat().st_size == 0:
+        if res.returncode != 0:
+            if status is not None:
+                status["reason"] = "ffmpeg_failed"
             return []
-        # Normalize to UTF-8-SIG so Plex & players always render Greek cleanly
+        if not tmp.is_file() or tmp.stat().st_size == 0:
+            if status is not None:
+                status["reason"] = "unusable"
+            return []
+        # Decode unconditionally through text_repair so UTF-8-encoded CP1253 mojibake is repaired.
         raw = tmp.read_bytes()
-        try:
-            text = raw.decode("utf-8-sig")
-        except UnicodeDecodeError:
-            from utils import text_repair
-            text = text_repair.decode_subtitle_bytes(raw)
+        text = text_repair.decode_subtitle_bytes(raw)
+        if not embedded_subs.looks_like_usable_sub(text, ext=ext):
+            if status is not None:
+                status["reason"] = "unusable"
+            logger.warning(
+                f"Extracted embedded {target_code} track from {media.name} failed usability validation; skipping."
+            )
+            return []
         tmp.write_text(text, encoding="utf-8-sig")
         os.replace(tmp, out_main)
     except Exception as e:
+        if status is not None:
+            status["reason"] = "error"
         logger.warning(f"Failed to extract embedded {target_code} track from {media.name}: {e}")
         return []
     finally:
@@ -417,10 +493,11 @@ def extract_embedded_target(
         if not out_srt.is_file():
             tmp_srt = out_srt.with_name(f"{out_srt.name}.omnisub-tmp-{uuid.uuid4().hex[:8]}.srt")
             try:
-                subs = pysubs2.load(str(out_main))
-                tmp_srt.write_text(subs.to_string("srt"), encoding="utf-8-sig")
-                os.replace(tmp_srt, out_srt)
-                outputs.append(str(out_srt))
+                srt_content = _ass_text_to_dialogue_srt(text)
+                if srt_content.strip():
+                    tmp_srt.write_text(srt_content, encoding="utf-8-sig")
+                    os.replace(tmp_srt, out_srt)
+                    outputs.append(str(out_srt))
             except Exception as e:
                 logger.debug(f"Could not write SRT companion for extracted {out_main.name}: {e}")
             finally:

@@ -211,33 +211,48 @@ class AutopilotPipeline:
         if info["embedded_target_kind"] and settings.count_embedded_greek:
             kind = info["embedded_target_kind"]
             extracted: List[str] = []
+            extract_status: Dict = {}
             if (
                 kind == "text"
                 and info.get("embedded_target_track")
                 and cfg.get("autopilot_extract_embedded_target", True)
             ):
+                tools = (
+                    await self._blocking(engine._get_embedded_tools)
+                    if hasattr(engine, "_get_embedded_tools")
+                    else None
+                )
                 extracted = await self._blocking(
                     media_inspect.extract_embedded_target,
                     media_path,
                     info["embedded_target_track"],
                     code,
                     cfg.get("subtitle_lang_style"),
+                    tools=tools,
+                    config=cfg,
+                    status=extract_status,
                 )
-            msg = (
-                f"extracted embedded {lang_name} text track ({', '.join(Path(p).name for p in extracted)})"
-                if extracted
-                else f"embedded {lang_name} {kind} track found"
-            )
-            updated = await self._blocking(
-                self.store.transition,
-                item["id"],
-                "has_greek",
-                reason=f"embedded_greek_{kind}",
-                outputs=extracted,
-                message=msg,
-            )
-            await self._emit("has_greek", updated, reason=updated["reason"], paths=extracted or None)
-            return updated
+            if extract_status.get("reason") == "unusable":
+                logger.info(
+                    f"Autopilot: embedded {lang_name} text track in {Path(media_path).name} "
+                    f"failed usability validation; continuing to source translation."
+                )
+            else:
+                msg = (
+                    f"extracted embedded {lang_name} text track ({', '.join(Path(p).name for p in extracted)})"
+                    if extracted
+                    else f"embedded {lang_name} {kind} track found"
+                )
+                updated = await self._blocking(
+                    self.store.transition,
+                    item["id"],
+                    "has_greek",
+                    reason=f"embedded_greek_{kind}",
+                    outputs=extracted,
+                    message=msg,
+                )
+                await self._emit("has_greek", updated, reason=updated["reason"], paths=extracted or None)
+                return updated
 
         choice = info.get("source_choice")
         if info.get("probe_failed"):
