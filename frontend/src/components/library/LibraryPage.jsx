@@ -144,6 +144,8 @@ export default function LibraryPage() {
         return { titles: items.length, total, done, missing: Math.max(0, total - done), pct: total ? Math.round((done / total) * 100) : 0 };
     }, [groups]);
 
+    const queuedFilterMap = filterStatus === 'queued' ? queueByProject : null;
+
     const visible = useMemo(() => {
         let list = groups[tab] || [];
         const q = search.trim().toLowerCase();
@@ -151,14 +153,14 @@ export default function LibraryPage() {
         if (filterStatus === 'translated') list = list.filter(i => i.episode_count > 0 && i.translated_count >= i.episode_count);
         else if (filterStatus === 'pending') list = list.filter(i => i.episode_count > 0 && i.translated_count < i.episode_count);
         else if (filterStatus === 'no_subs') list = list.filter(i => i.episode_count === 0);
-        else if (filterStatus === 'queued') list = list.filter(i => queueByProject[i.name]);
+        else if (filterStatus === 'queued') list = list.filter(i => queuedFilterMap?.[i.name]);
         if (filterPriority !== 'all') list = list.filter(i => itemPriority(i) === filterPriority);
         const sorted = [...list];
         if (sortBy === 'priority') sorted.sort((a, b) => (PRIORITY_RANK[itemPriority(a)] - PRIORITY_RANK[itemPriority(b)]) || byName(a, b));
         else if (sortBy === 'missing') sorted.sort((a, b) => (missingOf(b) - missingOf(a)) || byName(a, b));
         else sorted.sort(byName);
         return sorted;
-    }, [groups, tab, search, filterStatus, filterPriority, sortBy, queueByProject]);
+    }, [groups, tab, search, filterStatus, filterPriority, sortBy, queuedFilterMap]);
 
     const tabs = [
         { id: 'series', label: 'Series', icon: Tv, count: groups.series.length },

@@ -267,7 +267,7 @@ const SubtitleRow = React.memo(function SubtitleRow({
     );
 });
 
-const EditorView = ({ data, glossary, onRetranslateLine, onUpdateGlossary, onDataUpdate, onSave, isLoading, project, projectName, episodeName, activeLanguage, onDeleteLines, onExportToPath, hasMediaPath, dirty, onUpdateTermsInScenes }) => {
+const EditorView = React.memo(function EditorView({ data, glossary, onRetranslateLine, onUpdateGlossary, onDataUpdate, onSave, isLoading, project, projectName, episodeName, activeLanguage, onDeleteLines, onExportToPath, hasMediaPath, dirty, onUpdateTermsInScenes }) {
     const { confirm } = useDialogs();
     const [showGlossary, setShowGlossary] = useState(false);
     const [selected, setSelected] = useState(new Set());
@@ -746,6 +746,6 @@ const EditorView = ({ data, glossary, onRetranslateLine, onUpdateGlossary, onDat
             </Modal>
         </motion.div>
     );
-};
+});
 
 export default EditorView;
