@@ -47,6 +47,7 @@ BLOCKING_CALL_NAMES = {
     "load_global_config",
     "list_episodes",
     "get_arr_library",
+    "save_episode",
     "save_episode_metadata",
     "auto_export_translated_subtitle",
     "_prepare_srt_content",
@@ -60,6 +61,14 @@ BLOCKING_CALL_NAMES = {
     "update_status",
     "repend",
     "_over_budget",
+    "_record_user_edits",
+    "mark_task_completed",
+    "import_and_clean_srt",
+    "enqueue_translation",
+    "validate_llm_access",
+    "stat",
+    "exists",
+    "unlink",
 }
 
 
@@ -107,6 +116,11 @@ def test_ast_target_async_functions_have_await_and_no_direct_blocking_calls():
         ("routers/episodes.py", None, "batch_export_to_path"),
         ("routers/episodes.py", None, "download_single_episode"),
         ("routers/episodes.py", None, "batch_download"),
+        ("routers/episodes.py", None, "merge_episode_translation"),
+        ("routers/episodes.py", None, "upload_episode"),
+        ("routers/episodes.py", None, "retranslate_single_line"),
+        ("routers/review.py", None, "save_review_line"),
+        ("routers/source_subs.py", None, "upload_source"),
         ("routers/dashboard.py", None, "get_dashboard"),
         ("routers/consistency.py", None, "get_consistency"),
         ("services/worker/export_retry_worker.py", None, "process_export_retry_item"),
@@ -529,11 +543,22 @@ SYNC_CONVERTED_ZERO_AWAIT_ROUTES = (
     ("pipeline.py", "estimate_batch"),
     ("embedded.py", "get_project_embedded_status"),
     ("glossary_context.py", "get_sync_candidates"),
+    ("episodes.py", "get_episode"),
+    ("review.py", "get_feedback_suggestions"),
+    ("jobs.py", "get_job"),
+    ("jobs.py", "cancel_job"),
+    ("projects.py", "bulk_update_project_priority"),
+    ("projects.py", "delete_project"),
+    ("queue.py", "retry_queue_item"),
+    ("queue.py", "prioritize_queue_item"),
+    ("queue.py", "get_queue_item_logs"),
+    ("queue.py", "postpone_queue_item"),
+    ("queue.py", "continue_queue_item"),
 )
 
-# Explicit ratchet allowlist of the 79 pre-existing zero-await `async def` route handlers
-# across backend/routers/*.py. Do NOT add new entries here; only remove entries as handlers
-# are converted to synchronous `def` or given real `await` boundaries.
+# Explicit ratchet allowlist of the 66 remaining pre-existing zero-await `async def` route
+# handlers across backend/routers/*.py. Do NOT add new entries here; only remove entries as
+# handlers are converted to synchronous `def` or given real `await` boundaries.
 ZERO_AWAIT_ROUTE_ALLOWLIST = frozenset({
     ("agent.py", "start_library_audit"),
     ("auth.py", "auth_status"),
@@ -552,8 +577,6 @@ ZERO_AWAIT_ROUTE_ALLOWLIST = frozenset({
     ("consistency.py", "fix_consistency"),
     ("embedded.py", "batch_extract_embedded_endpoint"),
     ("episodes.py", "batch_apply_fixes"),
-    ("episodes.py", "get_episode"),
-    ("episodes.py", "merge_episode_translation"),
     ("episodes.py", "retranslate_episode"),
     ("glossary_context.py", "create_context"),
     ("glossary_context.py", "create_glossary"),
@@ -566,16 +589,12 @@ ZERO_AWAIT_ROUTE_ALLOWLIST = frozenset({
     ("integrations.py", "radarr_sync"),
     ("integrations.py", "sonarr_sync"),
     ("integrations.py", "webhook_urls"),
-    ("jobs.py", "cancel_job"),
-    ("jobs.py", "get_job"),
     ("on_demand.py", "on_demand_status"),
     ("pipeline.py", "continue_pipeline"),
     ("pipeline.py", "scan_episode"),
     ("pipeline.py", "start_full_ingest_pipeline"),
     ("pipeline.py", "translate_episode"),
-    ("projects.py", "bulk_update_project_priority"),
     ("projects.py", "create_project"),
-    ("projects.py", "delete_project"),
     ("projects.py", "get_project_token_summary"),
     ("projects.py", "import_project_data"),
     ("projects.py", "revert_terms_batch"),
@@ -584,17 +603,10 @@ ZERO_AWAIT_ROUTE_ALLOWLIST = frozenset({
     ("projects.py", "sync_project"),
     ("projects.py", "translate_project_missing_endpoint"),
     ("projects.py", "update_project_priority_endpoint"),
-    ("queue.py", "continue_queue_item"),
-    ("queue.py", "get_queue_item_logs"),
     ("queue.py", "pause_queue"),
-    ("queue.py", "postpone_queue_item"),
-    ("queue.py", "prioritize_queue_item"),
     ("queue.py", "resume_queue"),
-    ("queue.py", "retry_queue_item"),
     ("review.py", "accept_feedback_suggestion"),
-    ("review.py", "get_feedback_suggestions"),
     ("review.py", "measure_conformance"),
-    ("review.py", "save_review_line"),
     ("review.py", "script_guard_repair"),
     ("settings.py", "configure_rate_limit"),
     ("settings.py", "delete_api_key"),
@@ -646,7 +658,7 @@ def _discover_zero_await_router_handlers() -> set[tuple[str, str]]:
 
 def test_ast_zero_await_router_handlers_ratchet():
     """Fail if any fixed or newly added router handler uses `async def` without `await`."""
-    assert len(ZERO_AWAIT_ROUTE_ALLOWLIST) == 79
+    assert len(ZERO_AWAIT_ROUTE_ALLOWLIST) == 66
 
     # Fixed routes must stay out of the allowlist and remain synchronous `def`.
     for filename, fn_name in SYNC_CONVERTED_ZERO_AWAIT_ROUTES:
@@ -837,4 +849,278 @@ async def test_sync_converted_routes_heartbeat_under_25ms(tmp_path, monkeypatch)
     # ~15.6 ms timer tick stretches every sleep). The bound stays well under that, but above the ~100 ms worst
     # gaps a busy Windows CI runner shows with four handler threads sharing the GIL with the loop.
     assert max_gap < 200.0, f"Max event-loop heartbeat gap too high: {max_gap:.2f}ms"
+
+
+# ---------------------------------------------------------------------------
+# 6. Hot routes heartbeat regression & hybrid async route offloading tests
+# ---------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_hot_offloaded_routes_heartbeat_under_25ms(tmp_path, monkeypatch):
+    """Concurrent calls to get_episode, save_review_line, merge_episode_translation,
+    bulk_update_project_priority, and get_job stay off the event loop with <25ms p95 heartbeat gaps."""
+    import httpx
+    from main import app
+    from routers import episodes as episodes_router
+    from routers import review as review_router
+    from utils.translation_queue import TranslationQueue
+
+    proj = "HotRouteShow"
+    ep_get = "S01E01"
+    ep_review = "S01E02"
+    ep_merge = "S01E03"
+
+    storage.create_project(proj, {"show_name": proj, "target_language": "Greek"})
+    bulk_projects = []
+    for i in range(6):
+        bp = f"HotBulkShow_{i:02d}"
+        bulk_projects.append(bp)
+        storage.create_project(bp, {"show_name": bp, "target_language": "Greek"})
+
+    sample_lines = [
+        {
+            "id": str(i + 1),
+            "timecode": f"00:00:{i + 1:02d},000 --> 00:00:{i + 2:02d},000",
+            "original": f"Line {i + 1}",
+            "translated": f"Γραμμή {i + 1}",
+            "translations": {"el": f"Γραμμή {i + 1}"},
+            "needs_review": (i == 0),
+        }
+        for i in range(5)
+    ]
+    for ep_name in (ep_get, ep_review, ep_merge):
+        storage.save_episode(proj, ep_name, [dict(x, translations=dict(x["translations"])) for x in sample_lines], {"translated": True})
+
+    # Seed a queue item so get_job hits the SQLite fallback path
+    q = TranslationQueue()
+    q_item_id = q.enqueue(proj, ep_get, priority=5)
+
+    main_tid = threading.current_thread().ident
+    observed_threads: dict[str, list[tuple[int, str]]] = {
+        "get_episode": [],
+        "save_review_line": [],
+        "merge_export": [],
+        "bulk_priority": [],
+        "get_job": [],
+    }
+
+    orig_load_episode = storage.load_episode
+    orig_save_project_meta = storage.save_project_metadata
+    orig_get_item = TranslationQueue.get_item
+
+    def slow_load_episode(project_name, episode_name, *args, **kwargs):
+        if project_name == proj and episode_name == ep_get:
+            observed_threads["get_episode"].append((threading.current_thread().ident, threading.current_thread().name))
+            time.sleep(0.08)
+        return orig_load_episode(project_name, episode_name, *args, **kwargs)
+
+    def slow_record_edits(project_name, episode_name, old_lines, new_lines, lang="el"):
+        observed_threads["save_review_line"].append((threading.current_thread().ident, threading.current_thread().name))
+        time.sleep(0.08)
+
+    def slow_merge_export(project_name, episode_name, lines, metadata, force=False):
+        observed_threads["merge_export"].append((threading.current_thread().ident, threading.current_thread().name))
+        time.sleep(0.10)
+        return str(tmp_path / f"{episode_name}.el.srt")
+
+    def slow_save_project_meta(project_name, meta, *args, **kwargs):
+        if project_name in bulk_projects:
+            observed_threads["bulk_priority"].append((threading.current_thread().ident, threading.current_thread().name))
+            time.sleep(0.015)
+        return orig_save_project_meta(project_name, meta, *args, **kwargs)
+
+    def slow_get_item(self, item_id, *args, **kwargs):
+        if str(item_id) == str(q_item_id):
+            observed_threads["get_job"].append((threading.current_thread().ident, threading.current_thread().name))
+            time.sleep(0.08)
+        return orig_get_item(self, item_id, *args, **kwargs)
+
+    monkeypatch.setattr(storage, "load_episode", slow_load_episode)
+    monkeypatch.setattr("services.translation.helpers._record_user_edits", slow_record_edits)
+    monkeypatch.setattr(episodes_router, "auto_export_translated_subtitle", slow_merge_export)
+    monkeypatch.setattr(storage, "save_project_metadata", slow_save_project_meta)
+    monkeypatch.setattr(TranslationQueue, "get_item", slow_get_item)
+
+    debounce_threads: list[int] = []
+    orig_schedule_debounce = review_router._schedule_debounced_review_export
+
+    def spy_schedule_debounce(project_name, episode_name, delay=2.5):
+        debounce_threads.append(threading.current_thread().ident)
+        return orig_schedule_debounce(project_name, episode_name, delay=delay)
+
+    monkeypatch.setattr(review_router, "_schedule_debounced_review_export", spy_schedule_debounce)
+
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        warm = await client.get("/api/health")
+        assert warm.status_code == 200
+
+        async def _run_concurrent_hot_routes():
+            return await asyncio.gather(
+                client.get(f"/projects/{proj}/episodes/{ep_get}"),
+                client.post(
+                    f"/projects/{proj}/review-queue/save-line",
+                    params={"episode_name": ep_review, "line_index": 0, "translated_text": "Νέα γραμμή"},
+                ),
+                client.post(
+                    f"/projects/{proj}/episodes/{ep_merge}/merge",
+                    json={"selected_lines": {"0": "Συγχωνευμένη γραμμή"}},
+                ),
+                client.post(
+                    "/api/projects/bulk-priority",
+                    json={"projects": bulk_projects, "priority": "high"},
+                ),
+                client.get(f"/jobs/bg_{q_item_id}"),
+            )
+
+        responses, gaps_ms = await _measure_heartbeat_gaps_ms(_run_concurrent_hot_routes(), interval=0.01)
+
+        resp_ep, resp_review, resp_merge, resp_bulk, resp_job = responses
+
+        # Verify HTTP contracts and ETag / 304 behavior
+        assert resp_ep.status_code == 200
+        etag = resp_ep.headers.get("etag")
+        assert etag and etag.startswith('W/"')
+        resp_304 = await client.get(f"/projects/{proj}/episodes/{ep_get}", headers={"If-None-Match": etag})
+        assert resp_304.status_code == 304
+
+        assert resp_review.status_code == 200
+        assert resp_review.json() == {"status": "saved", "episode": ep_review, "index": 0}
+        # Debounced export must be scheduled on the event-loop thread
+        assert debounce_threads == [main_tid]
+        # Clean up pending debounce task
+        pending_task = review_router._export_tasks.pop((proj, ep_review), None)
+        if pending_task and not pending_task.done():
+            pending_task.cancel()
+
+        assert resp_merge.status_code == 200
+        assert resp_merge.json() == {"status": "merged"}
+
+        assert resp_bulk.status_code == 200
+        assert resp_bulk.json()["updated_projects"] == len(bulk_projects)
+        assert resp_bulk.json()["translation_priority"] == "high"
+
+        assert resp_job.status_code == 200
+        assert resp_job.json()["id"] == f"bg_{q_item_id}"
+
+    # Verify all blocking work ran off the event loop, and merge export used the bounded export executor
+    for route_key, calls in observed_threads.items():
+        assert calls, f"Expected thread observation for {route_key}"
+        for tid, _tname in calls:
+            assert tid != main_tid, f"{route_key} executed on the main event-loop thread!"
+    assert all(tname.startswith("omnisub-export") for _tid, tname in observed_threads["merge_export"])
+
+    assert gaps_ms, "Expected heartbeat samples during concurrent hot route calls"
+    median_gap = statistics.median(gaps_ms)
+    p95_gap = _percentile(gaps_ms, 95)
+    assert median_gap < 25.0, f"Median heartbeat gap too high: {median_gap:.2f}ms"
+    assert p95_gap < 25.0, f"p95 heartbeat gap too high: {p95_gap:.2f}ms"
+
+
+@pytest.mark.asyncio
+async def test_hybrid_async_routes_offload_blocking_io_and_preserve_contracts(tmp_path, monkeypatch):
+    """Verify upload_episode, retranslate_single_line, and upload_source offload blocking work."""
+    import httpx
+    from main import app
+
+    proj = "HybridOffloadShow"
+    ep = "S01E01"
+    storage.create_project(proj, {"show_name": proj, "target_language": "Greek"})
+    storage.save_episode(
+        proj,
+        ep,
+        [
+            {
+                "id": "1",
+                "timecode": "00:00:01,000 --> 00:00:02,000",
+                "original": "Hello world",
+                "translated": "Γεια σου κόσμε",
+                "translations": {"el": "Γεια σου κόσμε"},
+            }
+        ],
+        {"translated": True},
+    )
+
+    main_tid = threading.current_thread().ident
+    import_threads: list[int] = []
+    retranslate_save_threads: list[int] = []
+    retranslate_export_threads: list[tuple[int, str]] = []
+    enqueue_threads: list[int] = []
+
+    from utils import source_clean
+    orig_import = source_clean.import_and_clean_srt
+    orig_save_ep = storage.save_episode
+
+    def spy_import(*args, **kwargs):
+        import_threads.append(threading.current_thread().ident)
+        return orig_import(*args, **kwargs)
+
+    def spy_save_ep(*args, **kwargs):
+        retranslate_save_threads.append(threading.current_thread().ident)
+        return orig_save_ep(*args, **kwargs)
+
+    def spy_auto_export(*args, **kwargs):
+        retranslate_export_threads.append((threading.current_thread().ident, threading.current_thread().name))
+        return str(tmp_path / "exported.el.srt")
+
+    def spy_enqueue(*args, **kwargs):
+        enqueue_threads.append(threading.current_thread().ident)
+        return "fake-queue-id"
+
+    monkeypatch.setattr(source_clean, "import_and_clean_srt", spy_import)
+    monkeypatch.setattr(storage, "save_episode", spy_save_ep)
+    monkeypatch.setattr("services.translation_service.auto_export_translated_subtitle", spy_auto_export)
+    monkeypatch.setattr("services.queue_service.enqueue_translation", spy_enqueue)
+    monkeypatch.setattr("routers.episodes.validate_llm_access", lambda *a, **k: None)
+
+    srt_bytes = b"1\n00:00:01,000 --> 00:00:02,000\nHello world\n"
+
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        # 1. upload_episode
+        up_resp = await client.post(
+            f"/projects/{proj}/episodes/S01E02/upload",
+            files={"file": ("S01E02.en.srt", srt_bytes, "text/plain")},
+        )
+        assert up_resp.status_code == 200
+        assert up_resp.json()["status"] == "success"
+        assert up_resp.json()["line_count"] == 1
+
+        # 2. retranslate_single_line: ETag 409 conflict & success path
+        conflict_resp = await client.post(
+            f"/projects/{proj}/episodes/{ep}/retranslate-line",
+            json={"line_index": 0, "new_text": "Νέο"},
+            headers={"If-Match": 'W/"mismatch"'},
+        )
+        assert conflict_resp.status_code == 409
+
+        ok_resp = await client.post(
+            f"/projects/{proj}/episodes/{ep}/retranslate-line",
+            json={"line_index": 0, "new_text": "Καλημέρα κόσμε"},
+        )
+        assert ok_resp.status_code == 200
+        ok_body = ok_resp.json()
+        assert ok_body["status"] == "success"
+        assert ok_body["translated"] == "Καλημέρα κόσμε"
+        assert ok_body["previous_translated"] == "Γεια σου κόσμε"
+        assert ok_body["etag"] and ok_resp.headers.get("etag") == ok_body["etag"]
+
+        # 3. upload_source: unlinks checkpoint.json and enqueues off-loop
+        cp_file = storage.episode_dir(proj, ep) / "checkpoint.json"
+        cp_file.write_text("{}", encoding="utf-8")
+        src_resp = await client.post(
+            f"/projects/{proj}/episodes/{ep}/source/upload",
+            files={"file": ("S01E01.en.srt", srt_bytes, "text/plain")},
+        )
+        assert src_resp.status_code == 200
+        assert src_resp.json() == {"status": "success", "line_count": 1, "job_id": "bg_fake-queue-id"}
+        assert not cp_file.exists()
+
+    assert len(import_threads) == 2 and all(tid != main_tid for tid in import_threads)
+    assert retranslate_save_threads and all(tid != main_tid for tid in retranslate_save_threads)
+    assert len(retranslate_export_threads) == 1
+    assert retranslate_export_threads[0][0] != main_tid
+    assert retranslate_export_threads[0][1].startswith("omnisub-export")
+    assert enqueue_threads == [enqueue_threads[0]] and enqueue_threads[0] != main_tid
+
 

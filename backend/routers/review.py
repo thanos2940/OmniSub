@@ -376,17 +376,12 @@ async def resolve_all_review_items(project_name: str):
 from pydantic import BaseModel
 
 
-@router.post("/projects/{project_name}/review-queue/save-line")
-async def save_review_line(
+def _save_review_line_sync(
     project_name: str,
     episode_name: str,
     line_index: int,
     translated_text: str,
-):
-    """Save edited translation text for a review-flagged line without resolving it.
-
-    The review flags remain in place so the user can continue editing.
-    """
+) -> None:
     data = storage.load_episode(project_name, episode_name)
     if not data:
         raise HTTPException(status_code=404, detail="Episode not found")
@@ -414,6 +409,22 @@ async def save_review_line(
     metadata = storage.load_episode_metadata(project_name, episode_name) or {}
     storage.save_episode(project_name, episode_name, data["data"], metadata)
 
+
+@router.post("/projects/{project_name}/review-queue/save-line")
+async def save_review_line(
+    project_name: str,
+    episode_name: str,
+    line_index: int,
+    translated_text: str,
+):
+    """Save edited translation text for a review-flagged line without resolving it.
+
+    The review flags remain in place so the user can continue editing.
+    """
+    await asyncio.to_thread(
+        _save_review_line_sync, project_name, episode_name, line_index, translated_text
+    )
+
     _schedule_debounced_review_export(project_name, episode_name, delay=2.5)
 
     return {"status": "saved", "episode": episode_name, "index": line_index}
@@ -432,7 +443,7 @@ class MeasureConformanceRequest(BaseModel):
 
 
 @router.get("/projects/{project_name}/feedback/suggestions")
-async def get_feedback_suggestions(project_name: str, min_freq: int = 2):
+def get_feedback_suggestions(project_name: str, min_freq: int = 2):
     """Fetch glossary/reconciliation suggestions for the project."""
     from utils.review_feedback import get_glossary_suggestions
     db_suggestions = get_glossary_suggestions(project_name, min_freq=min_freq)

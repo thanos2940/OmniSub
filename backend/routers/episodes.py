@@ -102,7 +102,7 @@ def _etag_for(stat) -> str:
 
 
 @router.get("/projects/{project_name}/episodes/{episode_name}")
-async def get_episode(project_name: str, episode_name: str, request: Request):
+def get_episode(project_name: str, episode_name: str, request: Request):
     """The live editor polls this every few seconds while a translation is
     running (EpisodeView.jsx), refetching the entire (potentially
     thousands-of-lines) payload each time. An ETag derived from the backing
@@ -146,7 +146,9 @@ async def upload_episode(project_name: str, episode_name: str, file: UploadFile)
     content = await read_subtitle_upload(file)
     from utils.source_clean import import_and_clean_srt
     try:
-        res = import_and_clean_srt(project_name, episode_name, content, filename=file.filename)
+        res = await asyncio.to_thread(
+            import_and_clean_srt, project_name, episode_name, content, filename=file.filename
+        )
     except Exception as e:
         raise HTTPException(status_code=400, detail=f"Failed to import/clean subtitle: {e}")
 
@@ -871,29 +873,23 @@ async def retranslate_episode(
     }
 
 
-@router.post("/projects/{project_name}/episodes/{episode_name}/retranslate-line")
-async def retranslate_single_line(
+def _load_retranslate_line_context_sync(
     project_name: str,
     episode_name: str,
-    request: Dict[str, Any],
-    request_raw: Request = None,
+    line_index_raw: Any,
+    if_match: Optional[str],
 ):
     validate_llm_access()
     data_file = storage.episode_dir(project_name, episode_name) / "data.json"
-    if request_raw and data_file.exists():
-        if_match = request_raw.headers.get("if-match")
-        if if_match and if_match != "*":
-            current_etag = _etag_for(data_file.stat())
-            if if_match != current_etag:
-                raise HTTPException(
-                    status_code=409,
-                    detail=f"Conflict: ETag mismatch. Current: {current_etag}, If-Match: {if_match}",
-                )
+    if if_match and if_match != "*" and data_file.exists():
+        current_etag = _etag_for(data_file.stat())
+        if if_match != current_etag:
+            raise HTTPException(
+                status_code=409,
+                detail=f"Conflict: ETag mismatch. Current: {current_etag}, If-Match: {if_match}",
+            )
 
-    line_index = int(request.get("line_index", 0))
-    new_text = request.get("new_text")
-    model = request.get("model")
-
+    line_index = int(line_index_raw)
     ep = storage.load_episode(project_name, episode_name)
     if not ep or not ep.get("data"):
         raise HTTPException(status_code=404, detail="Episode not found")
@@ -902,13 +898,44 @@ async def retranslate_single_line(
     if line_index < 0 or line_index >= len(data):
         raise HTTPException(status_code=400, detail="Invalid line_index")
 
-    entry = data[line_index]
     proj_meta = storage.load_project_metadata(project_name) or {}
+    from services import agy_llm
+    is_agent_mode = agy_llm.agent_mode()
+    return line_index, data, proj_meta, is_agent_mode
+
+
+def _save_retranslated_line_sync(project_name: str, episode_name: str, data: List[Dict[str, Any]]):
+    ep_meta = storage.load_episode_metadata(project_name, episode_name) or {}
+    storage.save_episode(project_name, episode_name, data, ep_meta)
+    data_file = storage.episode_dir(project_name, episode_name) / "data.json"
+    etag = _etag_for(data_file.stat()) if data_file.exists() else None
+    return ep_meta, etag
+
+
+@router.post("/projects/{project_name}/episodes/{episode_name}/retranslate-line")
+async def retranslate_single_line(
+    project_name: str,
+    episode_name: str,
+    request: Dict[str, Any],
+    request_raw: Request = None,
+):
+    if_match = request_raw.headers.get("if-match") if request_raw else None
+    line_index, data, proj_meta, is_agent_mode = await asyncio.to_thread(
+        _load_retranslate_line_context_sync,
+        project_name,
+        episode_name,
+        request.get("line_index", 0),
+        if_match,
+    )
+    new_text = request.get("new_text")
+    model = request.get("model")
+
+    entry = data[line_index]
     primary_code = _lang_code(proj_meta.get("target_language", "Greek"))
     lang_code = _lang_code(request.get("lang")) if request.get("lang") else primary_code
 
     from services import agy_llm
-    if new_text is None and agy_llm.agent_mode():
+    if new_text is None and is_agent_mode:
         # Agent mode: the agent CLI translates the line with its surroundings; the Gemini API only
         # answers when the CLI's safety filter refuses it (see services/agy_llm.py).
         try:
@@ -995,15 +1022,11 @@ async def retranslate_single_line(
     if lang_code == primary_code:
         entry["translations"][primary_code] = new_text
 
-    ep_meta = storage.load_episode_metadata(project_name, episode_name) or {}
-    storage.save_episode(project_name, episode_name, data, ep_meta)
-
-    data_file = storage.episode_dir(project_name, episode_name) / "data.json"
-    etag = _etag_for(data_file.stat()) if data_file.exists() else None
+    ep_meta, etag = await asyncio.to_thread(_save_retranslated_line_sync, project_name, episode_name, data)
 
     try:
-        from services.translation_service import auto_export_translated_subtitle
-        auto_export_translated_subtitle(project_name, episode_name, data, ep_meta, force=True)
+        from services.translation_service import auto_export_translated_subtitle as _auto_export
+        await run_in_export_executor(_auto_export, project_name, episode_name, data, ep_meta, force=True)
     except Exception:
         pass
 
@@ -1019,13 +1042,12 @@ async def retranslate_single_line(
     )
 
 
-@router.post("/projects/{project_name}/episodes/{episode_name}/merge")
-async def merge_episode_translation(project_name: str, episode_name: str, request: MergeTranslationRequest):
+def _merge_episode_save_sync(project_name: str, episode_name: str, selected_lines: Dict[str, str]):
     data = storage.load_episode(project_name, episode_name)
     if not data:
         raise HTTPException(status_code=404, detail="Episode not found")
 
-    for idx_str, text in request.selected_lines.items():
+    for idx_str, text in selected_lines.items():
         try:
             idx = int(idx_str)
             if 0 <= idx < len(data["data"]):
@@ -1037,11 +1059,21 @@ async def merge_episode_translation(project_name: str, episode_name: str, reques
     metadata["translated"] = True
 
     storage.save_episode(project_name, episode_name, data["data"], metadata)
-    auto_export_translated_subtitle(project_name, episode_name, data["data"], metadata, force=True)
+    return data["data"], metadata
+
+
+@router.post("/projects/{project_name}/episodes/{episode_name}/merge")
+async def merge_episode_translation(project_name: str, episode_name: str, request: MergeTranslationRequest):
+    lines, metadata = await asyncio.to_thread(
+        _merge_episode_save_sync, project_name, episode_name, request.selected_lines
+    )
+    await run_in_export_executor(
+        auto_export_translated_subtitle, project_name, episode_name, lines, metadata, force=True
+    )
 
     try:
         from services.agent_task_service import agent_task_service
-        agent_task_service.mark_task_completed(project_name, episode_name)
+        await asyncio.to_thread(agent_task_service.mark_task_completed, project_name, episode_name)
     except Exception:
         pass
 

@@ -8,7 +8,7 @@ router = APIRouter()
 
 
 @router.get("/jobs/{job_id}")
-async def get_job(job_id: str):
+def get_job(job_id: str):
     if job_id in jobs:
         if job_id.startswith("bg_"):
             # The queue row is the truth for a worker job: when the two disagree, follow the row.
@@ -128,7 +128,7 @@ async def get_job(job_id: str):
 
 
 @router.post("/jobs/{job_id}/cancel")
-async def cancel_job(job_id: str):
+def cancel_job(job_id: str):
     from services.background_worker import worker
     from services.queue_service import cancel_item as _cancel_item
 

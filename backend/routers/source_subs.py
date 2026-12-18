@@ -8,6 +8,8 @@ translation even if an old target is on disk), and enqueues a re-translation.
 Phase B (stub): provider search — returns empty unless a provider is configured.
 """
 
+import asyncio
+
 from fastapi import APIRouter, UploadFile, HTTPException
 
 from utils import storage
@@ -35,16 +37,7 @@ def _decode(raw: bytes) -> str:
         raise HTTPException(status_code=400, detail="Could not decode subtitle file (unknown encoding)")
 
 
-@router.post("/projects/{project}/episodes/{episode}/source/upload")
-async def upload_source(project: str, episode: str, file: UploadFile):
-    text = await read_subtitle_upload(file)
-    from utils.source_clean import import_and_clean_srt
-    try:
-        res = import_and_clean_srt(project, episode, text, filename=file.filename)
-    except Exception as e:
-        raise HTTPException(status_code=400, detail=f"Failed to import/clean subtitle: {e}")
-
-    ep_meta = res["metadata"]
+def _finalize_source_upload_sync(project: str, episode: str, ep_meta: dict) -> str:
     ep_meta["arr_source_origin"] = "manual"
     storage.save_episode_metadata(project, episode, ep_meta)
 
@@ -56,7 +49,19 @@ async def upload_source(project: str, episode: str, file: UploadFile):
             pass
 
     from services.queue_service import enqueue_translation, PRIORITY_MANUAL
-    item_id = enqueue_translation(project, episode, PRIORITY_MANUAL, {"force": True, "translation_type": "original"})
+    return enqueue_translation(project, episode, PRIORITY_MANUAL, {"force": True, "translation_type": "original"})
+
+
+@router.post("/projects/{project}/episodes/{episode}/source/upload")
+async def upload_source(project: str, episode: str, file: UploadFile):
+    text = await read_subtitle_upload(file)
+    from utils.source_clean import import_and_clean_srt
+    try:
+        res = await asyncio.to_thread(import_and_clean_srt, project, episode, text, filename=file.filename)
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=f"Failed to import/clean subtitle: {e}")
+
+    item_id = await asyncio.to_thread(_finalize_source_upload_sync, project, episode, res["metadata"])
     return {"status": "success", "line_count": res["line_count"], "job_id": f"bg_{item_id}"}
 
 

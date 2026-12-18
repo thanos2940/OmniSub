@@ -113,7 +113,7 @@ async def update_project_priority_endpoint(project_name: str, payload: ProjectPr
 
 @router.post("/projects/bulk-priority")
 @router.post("/api/projects/bulk-priority")
-async def bulk_update_project_priority(payload: BulkProjectPriorityRequest):
+def bulk_update_project_priority(payload: BulkProjectPriorityRequest):
     priority = (payload.priority or "").lower().strip()
     if priority not in {"high", "normal", "low", "ignored"}:
         raise HTTPException(status_code=400, detail=f"Invalid priority tier: {payload.priority}. Must be one of: high, normal, low, ignored")
@@ -686,7 +686,7 @@ async def merge_glossary_terms(project_name: str, request: MergeTermsRequest):
 
 
 @router.delete("/projects/{project_name}")
-async def delete_project(project_name: str):
+def delete_project(project_name: str):
     if storage.delete_project(project_name):
         return {"status": "deleted"}
     raise HTTPException(status_code=404, detail="Project not found")
