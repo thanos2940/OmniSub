@@ -757,4 +757,70 @@ def test_tm_stats_and_edit_stats_endpoints_contract(tm_dir):
     assert edit_payload["edit_ratio"] == pytest.approx(0.25)
 
 
+def test_search_threshold_top_k_user_edited_boost_and_local_global_tiebreak(tm_dir, monkeypatch):
+    """Verify similarity_threshold, top_k capping, is_user_edited 1.1x boost, and local-over-global tie-breaking."""
+    # Custom embedder with controlled cosine similarities to query "Q"
+    vec_q = np.zeros(32, dtype=np.float32)
+    vec_q[0] = 1.0
 
+    def vec_with_cos(cos_sim: float, axis: int) -> np.ndarray:
+        v = np.zeros(32, dtype=np.float32)
+        v[0] = cos_sim
+        v[axis] = float(np.sqrt(max(0.0, 1.0 - cos_sim * cos_sim)))
+        return v
+
+    vectors = {
+        "Q": vec_q,
+        "exact_tie": vec_with_cos(0.95, 1),
+        "auto_high": vec_with_cos(0.92, 2),
+        "edited_mid": vec_with_cos(0.86, 3),  # 0.86 * 1.1 = 0.946 > 0.92
+        "below_thresh": vec_with_cos(0.75, 4),
+        "global_only": vec_with_cos(0.91, 5),
+    }
+
+    class ControlledEmbedder:
+        def encode(self, texts, **kwargs):
+            return np.stack([vectors[t] for t in texts]).astype(np.float32)
+
+    monkeypatch.setattr(TranslationMemory, "_get_embedder", lambda self: ControlledEmbedder())
+    monkeypatch.setattr(tm_module, "_EMBEDDING_VECTOR_CACHE", OrderedDict())
+    tm_module._GLOBAL_TM_CACHE.clear()
+
+    tm = TranslationMemory("ScoreShow", lang_code="el")
+    tm.add_translations(
+        ["exact_tie", "auto_high", "below_thresh"],
+        ["local_tie_tgt", "auto_high_tgt", "below_thresh_tgt"],
+        episode_name="S01E01",
+        is_user_edited=False,
+    )
+    tm.add_translations(
+        ["edited_mid"],
+        ["edited_mid_tgt"],
+        episode_name="S01E01",
+        is_user_edited=True,
+    )
+
+    # Also populate global_shared with a same-source tie ("exact_tie") and a distinct global match
+    global_tm = tm_module._get_global_shared_tm(tm._embedder_model, "el")
+    global_tm.add_translations(
+        ["exact_tie", "global_only"],
+        ["global_tie_tgt", "global_only_tgt"],
+        episode_name="Other:S01E01",
+        is_user_edited=False,
+    )
+
+    # top_k=3, threshold=0.80: below_thresh (0.75) excluded; top 3 after boost are exact_tie (0.95 local),
+    # edited_mid (0.86 * 1.1 = 0.946), auto_high (0.92); global_only (0.91) capped out by top_k=3.
+    res = tm.search(["Q"], top_k=3, similarity_threshold=0.80)
+    assert 0 in res
+    hits = res[0]
+    assert len(hits) == 3
+    assert [h["source"] for h in hits] == ["exact_tie", "edited_mid", "auto_high"]
+    # Local wins equal-score tie on "exact_tie"
+    assert hits[0]["target"] == "local_tie_tgt"
+    assert hits[0]["is_global"] is False
+    # Boosted user-edited match outranks higher raw-score automatic match
+    assert hits[1]["is_user_edited"] is True
+    assert hits[1]["score"] == pytest.approx(round(0.86, 4) * 1.1, abs=1e-3)
+    # top_k <= 0 returns empty without error
+    assert tm.search(["Q"], top_k=0, similarity_threshold=0.80) == {}

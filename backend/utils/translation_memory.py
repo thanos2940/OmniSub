@@ -745,6 +745,9 @@ class TranslationMemory:
             ``{line_index: [{source, target, score, episode, is_user_edited}]}``
             Only includes lines with at least one match above threshold.
         """
+        if top_k <= 0:
+            return {}
+
         table = self._get_table()
         embedder = self._get_embedder()
         if embedder is None:
