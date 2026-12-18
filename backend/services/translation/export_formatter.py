@@ -592,11 +592,13 @@ def auto_export_translated_subtitle(project_name: str, episode_name: str, parsed
 
         translated_srt_content = source_clean.reconstruct_cleaned_srt(project_name, episode_name, export_rows, tgt_lang)
 
+        se_applied = False
         if gc.get("apply_subtitle_edit_fixes") and ext not in ["ass", "ssa"]:
             try:
                 import services.translation_service as ts
                 se_fn = getattr(ts, "_run_se_cli", subtitle_fixer._run_se_cli)
                 translated_srt_content = se_fn(translated_srt_content)
+                se_applied = True
             except SubtitleEditUnavailable:
                 pass
             except Exception as e:
@@ -655,6 +657,8 @@ def auto_export_translated_subtitle(project_name: str, episode_name: str, parsed
                             episode_name=episode_name,
                             lang=tgt_lang,
                             target_path=target_srt_path,
+                            target_content=translated_srt_content,
+                            cue_count=None if se_applied else len(export_rows),
                             source_content=original_content,
                             source_ext=original_ext,
                             proj_meta=proj_meta,
