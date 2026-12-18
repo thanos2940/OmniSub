@@ -1,7 +1,6 @@
 import asyncio
 import logging
 from typing import Any, List, Dict, Optional
-from uuid import uuid4
 from fastapi import APIRouter, HTTPException, BackgroundTasks
 from pydantic import BaseModel
 from utils import storage
