@@ -386,13 +386,20 @@ def apply_wrapping(
     target_lang_code: Optional[str] = None,
     primary_code: Optional[str] = None,
 ) -> int:
-    """Re-wrap translated lines whose visual lines exceed the char limit. Returns count changed."""
+    """Re-wrap translated lines whose visual lines exceed the char limit.
+
+    Two-speaker dash-dialogue cues are left untouched so speaker line breaks
+    are preserved. Returns count changed.
+    """
     max_chars = limits["max_chars_per_line"]
     max_lines = limits["max_lines"]
     changed = 0
     for line in parsed_srt:
         t = _get_row_text(line, target_lang_code)
         if not t.strip():
+            continue
+        # Two speakers in one cue — their break is semantic, keep it.
+        if is_dash_dialogue(t):
             continue
         if any(_visible_len(vl) > max_chars for vl in split_visual_lines(t)):
             new = wrap_text(t, max_chars, max_lines, target_lang_code=target_lang_code)

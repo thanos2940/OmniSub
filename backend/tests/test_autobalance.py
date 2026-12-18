@@ -437,3 +437,79 @@ def test_empty_and_tag_only_visual_lines_handled_safely():
     assert m["line_count"] == 0
     assert m["max_line_len"] == 0
 
+
+# ------------------------------ apply_wrapping dash-dialogue preservation
+
+def test_apply_wrapping_preserves_srt_two_speaker_dash_dialogue_and_keeps_violations():
+    from utils.subtitle_conformance import apply_wrapping, measure, flag_violations
+
+    cue = "- Are you coming with us tonight or staying home?\n- Short reply."
+    rows = [_row(cue)]
+
+    assert apply_wrapping(rows, LIMITS) == 0
+    assert rows[0]["translated"] == cue
+
+    # Conformance measurement and flagging remain unchanged for over-long dialogue.
+    res = measure(rows, LIMITS)
+    assert res["count"] == 1
+    assert any("chars" in issue for issue in res["violations"][0]["issues"])
+    assert flag_violations(rows, LIMITS) == 1
+    assert rows[0]["needs_review"] is True
+
+
+def test_apply_wrapping_preserves_ass_two_speaker_dash_dialogue_with_tags():
+    from utils.subtitle_conformance import apply_wrapping
+
+    ass_dialogue = r"- Are you coming with us tonight or staying home?\N- Short reply."
+    tagged_ass_dialogue = r"{\i1}- Are you coming with us tonight or staying home?\N- Short reply.{\i0}"
+    rows = [_row(ass_dialogue), _row(tagged_ass_dialogue)]
+
+    assert apply_wrapping(rows, LIMITS) == 0
+    assert rows[0]["translated"] == ass_dialogue
+    assert rows[1]["translated"] == tagged_ass_dialogue
+
+
+def test_apply_wrapping_wraps_overlong_single_dash_cue():
+    from utils.subtitle_conformance import apply_wrapping
+
+    single_dash = "- This single speaker line is way too long to fit within the forty-two char limit"
+    rows = [_row(single_dash)]
+
+    assert apply_wrapping(rows, LIMITS) == 1
+    lines = rows[0]["translated"].split("\n")
+    assert len(lines) >= 2
+    assert lines[0].startswith("- ")
+    assert all(_visible_len(l) <= 42 for l in lines)
+
+
+def test_apply_output_conformance_preserves_dash_dialogue_and_wraps_non_dialogue():
+    from services.translation.export_formatter import _apply_output_conformance
+
+    dialogue = "- Are you coming with us tonight or staying home?\n- Short reply."
+    long_line = "This is a fairly long non-dialogue sentence that no longer fits on one line"
+    rows = [
+        {
+            "timecode": "00:00:01,000 --> 00:00:04,000",
+            "original": "- Are you coming?\n- No.",
+            "translated": dialogue,
+            "translations": {"el": dialogue},
+        },
+        {
+            "timecode": "00:00:05,000 --> 00:00:08,000",
+            "original": "A long line.",
+            "translated": long_line,
+            "translations": {"el": long_line},
+        },
+    ]
+
+    _apply_output_conformance(rows, "el", {"max_chars_per_line": 42, "max_lines": 2, "max_cps": 17.0})
+
+    assert rows[0]["translated"] == dialogue
+    assert rows[0]["translations"]["el"] == dialogue
+
+    wrapped_lines = rows[1]["translated"].split("\n")
+    assert len(wrapped_lines) >= 2
+    assert all(_visible_len(l) <= 42 for l in wrapped_lines)
+    assert rows[1]["translations"]["el"] == rows[1]["translated"]
+
+
