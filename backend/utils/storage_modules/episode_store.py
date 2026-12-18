@@ -410,12 +410,7 @@ def save_episode(
         "auto_repaired_count": auto_repaired_count,
         "has_translated_cues": has_translated_cues,
     }
-    _index_episode(project_name, episode_name, idx_meta)
-    try:
-        from utils import metadata_index
-        metadata_index.set_review_count(project_name, episode_name, review_count)
-    except Exception:
-        pass
+    _index_episode(project_name, episode_name, idx_meta, ep_dir=ep_dir, review_count=review_count)
 
     if update_stats:
         update_project_stats_on_change(project_name)
@@ -452,7 +447,7 @@ def save_episode_metadata(
             _invalidate_episode_metadata_cache(project_name, episode_name, bump_version=True)
     _invalidate_episodes_list_cache(project_name)
 
-    _index_episode(project_name, episode_name, metadata)  # index first, then count
+    _index_episode(project_name, episode_name, metadata, ep_dir=ep_dir)  # index first, then count
     if update_stats:
         update_project_stats_on_change(project_name)
     else:
@@ -706,6 +701,6 @@ def rename_episode(project_name: str, old_name: str, new_name: str) -> bool:
         metadata_index.remove(project_name, old_name)
     except Exception:
         pass
-    _index_episode(project_name, new_name, load_episode_metadata(project_name, new_name) or {})
+    _index_episode(project_name, new_name, load_episode_metadata(project_name, new_name) or {}, ep_dir=new_dir)
     update_project_stats_on_change(project_name)
     return True

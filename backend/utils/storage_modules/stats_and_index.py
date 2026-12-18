@@ -7,11 +7,13 @@ import logging
 import os
 import threading
 from collections import Counter
-from typing import Dict, List, Optional, Tuple
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple, Union
 
 from utils.storage_modules.atomic_io import (
     _get_resolved_projects_dir,
     _safe_episode_dir,
+    _safe_project_dir,
 )
 
 logger = logging.getLogger(__name__)
@@ -21,6 +23,12 @@ _arr_library_cache = None
 _arr_library_cache_root: Optional[str] = None
 _library_cache = None
 _library_cache_root: Optional[str] = None
+
+# Thread-safe cache of resolved project.json path -> ((st_mtime_ns, st_size), is_disabled).
+# Intentionally separate from _arr_library_cache/_library_cache so episode-save invalidations
+# do not evict project priority status.
+_project_disabled_cache_lock = threading.Lock()
+_project_disabled_cache: Dict[str, Tuple[Tuple[int, int], bool]] = {}
 
 # What a Library row shows of a project's metadata (get_library); the rest (glossary, guide, settings) stays out.
 LIBRARY_FIELDS = ("show_name", "type", "arr_source", "arr_media_type", "target_language", "parent_project",
@@ -37,16 +45,64 @@ def invalidate_arr_library_cache() -> None:
         _library_cache_root = None
 
 
-def _index_episode(project_name: str, episode_name: str, ep_meta: Dict) -> None:
+def invalidate_project_disabled_cache(project_file: Optional[Union[str, Path]] = None) -> None:
+    """Evict a cached project-disabled entry by resolved project.json path (or clear all if None)."""
+    with _project_disabled_cache_lock:
+        if project_file is None:
+            _project_disabled_cache.clear()
+        else:
+            _project_disabled_cache.pop(os.fspath(project_file), None)
+
+
+def _is_project_disabled(project_name: str) -> bool:
+    """Return whether ``project_name`` has effective priority ``ignored``, cached by project.json stat."""
+    project_file = _safe_project_dir(project_name) / "project.json"
+    cache_key = os.fspath(project_file)
+    try:
+        st = os.stat(project_file)
+        stat_sig = (st.st_mtime_ns, st.st_size)
+    except OSError:
+        with _project_disabled_cache_lock:
+            _project_disabled_cache.pop(cache_key, None)
+        return False
+
+    with _project_disabled_cache_lock:
+        cached = _project_disabled_cache.get(cache_key)
+        if cached is not None and cached[0] == stat_sig:
+            return cached[1]
+
+    from utils.storage_modules.project_store import load_project_metadata, resolve_project_priority
+    pmeta = load_project_metadata(project_name) or {}
+    disabled = (resolve_project_priority(pmeta) == "ignored")
+    with _project_disabled_cache_lock:
+        _project_disabled_cache[cache_key] = (stat_sig, disabled)
+    return disabled
+
+
+def _index_episode(
+    project_name: str,
+    episode_name: str,
+    ep_meta: Dict,
+    *,
+    ep_dir: Optional[Path] = None,
+    review_count: Optional[int] = None,
+) -> None:
     """Best-effort upsert into the metadata index (Plan 03)."""
     try:
         from utils import metadata_index
-        from utils.storage_modules.project_store import load_project_metadata, resolve_project_priority
-        from utils.storage_modules.subtitle_store import original_subtitle_exists
-        pmeta = load_project_metadata(project_name) or {}
-        disabled = (resolve_project_priority(pmeta) == "ignored")
-        orig = original_subtitle_exists(project_name, episode_name)
-        metadata_index.upsert(project_name, episode_name, ep_meta or {}, orig, disabled)
+        from utils.storage_modules.episode_store import _has_original_file
+        disabled = _is_project_disabled(project_name)
+        resolved_ep_dir = ep_dir if ep_dir is not None else _safe_episode_dir(project_name, episode_name)
+        meta = ep_meta or {}
+        orig = _has_original_file(resolved_ep_dir, meta)
+        metadata_index.upsert(
+            project_name,
+            episode_name,
+            meta,
+            orig,
+            disabled,
+            review_count=review_count,
+        )
     except Exception:
         pass
 
