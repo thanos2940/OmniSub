@@ -954,6 +954,8 @@ class ArrWatcher:
         """Walk the libraries: queue files that have no item and no subtitle in the target language (new ones, plus
         backlog)."""
         cfg, settings, enabled_at, ctx = await asyncio.to_thread(self._prepare_reconcile)
+        quota = await asyncio.to_thread(self._backlog_quota, settings)
+        collect_backlog = quota > 0
         candidates: List[Dict] = []  # older files, backlog only
         summary: Dict[str, Any] = {"created": 0, "requeued": 0, "backlog": 0}
         for source in SOURCES:
@@ -963,7 +965,9 @@ class ArrWatcher:
                 continue
             try:
                 walker = self._walk_sonarr if source == "sonarr" else self._walk_radarr
-                found = await walker(arr, cfg, settings, enabled_at, candidates, ctx=ctx)
+                found = await walker(
+                    arr, cfg, settings, enabled_at, candidates, ctx=ctx, collect_backlog=collect_backlog
+                )
             except Exception as e:
                 self._record_failure(source, e)
                 summary[source] = {"ok": False, "error": self._state[source].error}
@@ -972,7 +976,7 @@ class ArrWatcher:
             summary[source] = {"ok": True, **found}
             summary["created"] += found["created"]
             summary["requeued"] += found["requeued"]
-        summary["backlog"] = await self._add_backlog(candidates, settings, ctx=ctx)
+        summary["backlog"] = await self._add_backlog(candidates, settings, ctx=ctx, quota=quota)
         return summary
 
     async def _greek_present(
@@ -1017,6 +1021,7 @@ class ArrWatcher:
         counts: Dict,
         *,
         ctx: Optional[_ReconcileContext] = None,
+        collect_backlog: bool = True,
     ) -> None:
         """Queue one library file now, remember it as backlog, or leave it alone."""
         project_name = fields.get("project_name")
@@ -1049,7 +1054,10 @@ class ArrWatcher:
                 counts["requeued"] += 1
             return
         is_new = added is not None and added >= enabled_at
-        if not is_new and settings.backlog_mode == "off":
+        if not is_new:
+            if settings.backlog_mode == "off" or not collect_backlog:
+                return
+            candidates.append({"fields": fields, "added": added})
             return
         if ctx is not None:
             exists = await asyncio.to_thread(ctx.media_exists, fields["media_path"])
@@ -1057,20 +1065,17 @@ class ArrWatcher:
             exists = await asyncio.to_thread(os.path.exists, fields["media_path"])
         if not exists:
             return
-        if is_new:
-            if await self._greek_present(fields["media_path"], project_name, ctx=ctx):
-                return
-            created_item, created = await asyncio.to_thread(
-                self._upsert_detection_and_cancel,
-                **fields,
-                detected_at=added,
-                grace_seconds=0,
-            )
-            if ctx is not None and ctx.has_store_index and isinstance(created_item, dict):
-                ctx.record_item(created_item)
-            counts["created"] += int(created)
-        else:
-            candidates.append({"fields": fields, "added": added})
+        if await self._greek_present(fields["media_path"], project_name, ctx=ctx):
+            return
+        created_item, created = await asyncio.to_thread(
+            self._upsert_detection_and_cancel,
+            **fields,
+            detected_at=added,
+            grace_seconds=0,
+        )
+        if ctx is not None and ctx.has_store_index and isinstance(created_item, dict):
+            ctx.record_item(created_item)
+        counts["created"] += int(created)
 
     async def _has_external_source(
         self,
@@ -1106,6 +1111,7 @@ class ArrWatcher:
         candidates: List[Dict],
         *,
         ctx: Optional[_ReconcileContext] = None,
+        collect_backlog: bool = True,
     ) -> Dict:
         counts = {"created": 0, "requeued": 0}
         eligible_series: List[Dict] = []
@@ -1161,7 +1167,7 @@ class ArrWatcher:
                 used.add(file_id)
                 fields = self._sonarr_fields(cfg, series, ep, ep.get("id"), series["id"], file_id, file["path"])
                 await self._consider("sonarr", fields, parse_iso(file.get("dateAdded")), cfg, settings,
-                                     enabled_at, candidates, counts, ctx=ctx)
+                                     enabled_at, candidates, counts, ctx=ctx, collect_backlog=collect_backlog)
         return counts
 
     async def _walk_radarr(
@@ -1173,6 +1179,7 @@ class ArrWatcher:
         candidates: List[Dict],
         *,
         ctx: Optional[_ReconcileContext] = None,
+        collect_backlog: bool = True,
     ) -> Dict:
         counts = {"created": 0, "requeued": 0}
         radarr_map = ctx.radarr_id_to_project if ctx is not None else None
@@ -1187,7 +1194,7 @@ class ArrWatcher:
             else:
                 fields = await asyncio.to_thread(self._radarr_fields, cfg, movie, mf)
             await self._consider("radarr", fields, parse_iso(mf.get("dateAdded")), cfg, settings,
-                                 enabled_at, candidates, counts, ctx=ctx)
+                                 enabled_at, candidates, counts, ctx=ctx, collect_backlog=collect_backlog)
         return counts
 
     async def _add_backlog(
@@ -1196,9 +1203,11 @@ class ArrWatcher:
         settings: AutopilotSettings,
         *,
         ctx: Optional[_ReconcileContext] = None,
+        quota: Optional[int] = None,
     ) -> int:
-        quota = await asyncio.to_thread(self._backlog_quota, settings)
-        if not quota or not candidates:
+        if quota is None:
+            quota = await asyncio.to_thread(self._backlog_quota, settings)
+        if quota <= 0 or not candidates:
             return 0
         floor = datetime.min.replace(tzinfo=timezone.utc)
         candidates.sort(key=lambda c: c["added"] or floor, reverse=settings.backlog_mode == "newest")
@@ -1212,7 +1221,14 @@ class ArrWatcher:
                     continue
             elif await asyncio.to_thread(self._is_project_ignored, project_name):
                 continue
-            if await self._greek_present(cand["fields"]["media_path"], project_name, ctx=ctx):
+            media_path = cand["fields"]["media_path"]
+            if ctx is not None:
+                exists = await asyncio.to_thread(ctx.media_exists, media_path)
+            else:
+                exists = await asyncio.to_thread(os.path.exists, media_path)
+            if not exists:
+                continue
+            if await self._greek_present(media_path, project_name, ctx=ctx):
                 continue
             _, created = await asyncio.to_thread(
                 self._upsert_detection_and_cancel,

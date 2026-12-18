@@ -1228,3 +1228,184 @@ async def test_reconcile_preloads_store_once_updates_in_pass_index_and_keeps_fal
     await env.watcher._consider("sonarr", no_file_fields, T0, cfg, settings, enabled_at, candidates, counts, ctx=None)
     assert calls["find_for_media"] > prev_for_media
 
+
+@pytest.mark.asyncio
+async def test_reconcile_zero_backlog_quota_runs_zero_backlog_scandirs(env, monkeypatch):
+    import os
+
+    storage.save_global_config({"autopilot_backlog_mode": "newest", "autopilot_backlog_daily_limit": 2})
+    env.arr.add_series(sid=7, title="ShowA")
+    for n in range(1, 5):
+        make_file(env, f"ShowA/Season {n:02d}/S{n:02d}E01.mkv")
+        env.arr.add_episode(
+            100 + n, 1, 200 + n,
+            f"{SONARR_ROOT}/ShowA/Season {n:02d}/S{n:02d}E01.mkv",
+            f"2026-0{n}-01T00:00:00Z",
+            series_id=7, season=n,
+        )
+    for n in range(1, 4):
+        make_file(env, f"Movie{n}/Movie{n}.mkv")
+        env.arr.add_movie(
+            300 + n, f"Movie{n}", 2020 + n, 400 + n,
+            f"{SONARR_ROOT}/Movie{n}/Movie{n}.mkv",
+            f"2025-0{n}-01T00:00:00Z",
+        )
+
+    # Exhaust today's backlog quota
+    env.store.set_cursor("backlog", {"day": env.clock().strftime("%Y-%m-%d"), "count": 2})
+
+    scanned_dirs = []
+    real_scandir = os.scandir
+
+    def counting_scandir(path="."):
+        scanned_dirs.append(Path(path))
+        return real_scandir(path)
+
+    monkeypatch.setattr(os, "scandir", counting_scandir)
+
+    summary = await env.watcher.reconcile_once()
+    assert summary["backlog"] == 0 and summary["created"] == 0
+    assert scanned_dirs == []
+
+    # A new file still gets scanned and queued even when backlog quota is 0, without scanning older folders
+    new_movie = make_file(env, "FreshMovie/FreshMovie.mkv")
+    env.arr.add_movie(
+        500, "FreshMovie", 2026, 600,
+        f"{SONARR_ROOT}/FreshMovie/FreshMovie.mkv",
+        "2026-10-14T11:00:00Z",
+    )
+    summary = await env.watcher.reconcile_once()
+    assert summary["created"] == 1 and summary["backlog"] == 0
+    assert scanned_dirs == [new_movie.parent]
+
+
+@pytest.mark.asyncio
+async def test_reconcile_small_backlog_quota_scans_only_top_ranked_folders_and_skips_missing(env, monkeypatch):
+    import os
+
+    storage.save_global_config({"autopilot_backlog_mode": "newest", "autopilot_backlog_daily_limit": 2})
+    env.arr.add_series(sid=7, title="BacklogShow")
+
+    # 6 older episodes in 6 distinct folders, ranked newest-first: S06 -> S01
+    # S06: missing on disk (should not consume quota)
+    # S05: already has target .el.srt sidecar (should not consume quota)
+    # S04 & S03: valid backlog candidates -> should be queued
+    # S02 & S01: lower-ranked -> must never be scanned
+    for n in range(1, 7):
+        rel = f"BacklogShow/Season {n:02d}/S{n:02d}E01.mkv"
+        if n != 6:
+            make_file(env, rel)
+        if n == 5:
+            make_file(env, f"BacklogShow/Season {n:02d}/S{n:02d}E01.el.srt")
+        env.arr.add_episode(
+            100 + n, 1, 200 + n,
+            f"{SONARR_ROOT}/{rel}",
+            f"2026-0{n}-01T00:00:00Z",
+            series_id=7, season=n,
+        )
+
+    scanned_dirs = []
+    real_scandir = os.scandir
+
+    def counting_scandir(path="."):
+        scanned_dirs.append(Path(path))
+        return real_scandir(path)
+
+    monkeypatch.setattr(os, "scandir", counting_scandir)
+
+    summary = await env.watcher.reconcile_once()
+    assert summary["backlog"] == 2 and summary["created"] == 0
+    queued = sorted(i["episode_name"] for i in env.store.list()[0])
+    assert queued == ["S03E01", "S04E01"]
+
+    scanned_names = [p.name for p in scanned_dirs]
+    assert "Season 01" not in scanned_names
+    assert "Season 02" not in scanned_names
+    # Each top-ranked folder scanned at most once (ctx.media_exists populates sidecars for _greek_present)
+    assert scanned_names == ["Season 06", "Season 05", "Season 04", "Season 03"]
+
+
+@pytest.mark.asyncio
+async def test_reconcile_backlog_multiple_episodes_same_folder_scans_once(env, monkeypatch):
+    import os
+
+    storage.save_global_config({"autopilot_backlog_mode": "newest", "autopilot_backlog_daily_limit": 2})
+    env.arr.add_series(sid=7, title="SameSeason")
+    for n in range(1, 4):
+        make_file(env, f"SameSeason/Season 01/S01E0{n}.mkv")
+        env.arr.add_episode(
+            100 + n, n, 200 + n,
+            f"{SONARR_ROOT}/SameSeason/Season 01/S01E0{n}.mkv",
+            f"2026-0{n}-01T00:00:00Z",
+            series_id=7, season=1,
+        )
+
+    scanned_dirs = []
+    real_scandir = os.scandir
+
+    def counting_scandir(path="."):
+        scanned_dirs.append(Path(path))
+        return real_scandir(path)
+
+    monkeypatch.setattr(os, "scandir", counting_scandir)
+
+    summary = await env.watcher.reconcile_once()
+    assert summary["backlog"] == 2
+    assert len(scanned_dirs) == 1
+    assert scanned_dirs[0].name == "Season 01"
+
+
+@pytest.mark.asyncio
+async def test_direct_consider_and_add_backlog_compat_without_ctx(env, monkeypatch):
+    import os
+    from services.autopilot.watcher import AutopilotSettings
+
+    storage.save_global_config({"autopilot_backlog_mode": "newest", "autopilot_backlog_daily_limit": 1})
+    cfg = storage.load_global_config()
+    settings = AutopilotSettings.from_config(cfg)
+    enabled_at = T0 - timedelta(days=1)
+
+    existing_path = make_file(env, "Compat/S01E01.mkv")
+    missing_path = env.media / "Compat" / "S01E02.mkv"
+
+    missing_fields = dict(
+        source="sonarr", kind="episode", arr_item_id=102, arr_parent_id=7, arr_file_id=202,
+        media_path=str(missing_path), project_name="Compat", episode_name="S01E02",
+        title="Compat", season=1, episode=2,
+    )
+    existing_fields = dict(
+        source="sonarr", kind="episode", arr_item_id=101, arr_parent_id=7, arr_file_id=201,
+        media_path=str(existing_path), project_name="Compat", episode_name="S01E01",
+        title="Compat", season=1, episode=1,
+    )
+
+    exists_calls = []
+    real_exists = os.path.exists
+
+    def tracking_exists(p):
+        exists_calls.append(str(p))
+        return real_exists(p)
+
+    monkeypatch.setattr(os.path, "exists", tracking_exists)
+
+    candidates = []
+    counts = {"created": 0, "requeued": 0}
+    # Direct _consider calls omitting collect_backlog and ctx=None should defer existence checks for older files
+    await env.watcher._consider(
+        "sonarr", missing_fields, parse_iso("2026-03-01T00:00:00Z"),
+        cfg, settings, enabled_at, candidates, counts, ctx=None,
+    )
+    await env.watcher._consider(
+        "sonarr", existing_fields, parse_iso("2026-02-01T00:00:00Z"),
+        cfg, settings, enabled_at, candidates, counts, ctx=None,
+    )
+    assert len(candidates) == 2
+    assert exists_calls == []
+
+    # Direct _add_backlog call omitting quota and ctx=None skips missing file without consuming quota
+    added = await env.watcher._add_backlog(candidates, settings, ctx=None)
+    assert added == 1
+    assert exists_calls == [str(missing_path), str(existing_path)]
+    assert [i["episode_name"] for i in env.store.list()[0]] == ["S01E01"]
+
+
