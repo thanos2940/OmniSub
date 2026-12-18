@@ -179,9 +179,12 @@ class TestConcurrencyAndLifecycleStress:
             monitor_task = asyncio.create_task(
                 _monitor_stage3_queue_progress(parent_id, [item1, item2], base_progress=0.0, poll_interval=0.03)
             )
-            await asyncio.sleep(0.06)
-
             parent = jobs[parent_id]
+            # Wait for the monitor's first tick (a fixed 60 ms sleep was too short on slow Windows runners).
+            for _ in range(200):
+                if parent.scenes_done is not None:
+                    break
+                await asyncio.sleep(0.01)
             assert parent.scenes_done == 2
             assert parent.scenes_total == 4
 
