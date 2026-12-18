@@ -25,6 +25,7 @@ def create_translation_pipeline(
     temperature: Optional[float] = None,
     top_k: Optional[int] = None,
     top_p: Optional[float] = None,
+    japanese_work: bool = True,
 ) -> Union[Agent, SequentialAgent]:
     """Return a translation agent (or pipeline) for the given configuration.
 
@@ -43,6 +44,7 @@ def create_translation_pipeline(
         target_language=target_language,
         context_guide=context_guide,
         glossary_limit=SYSTEM_GLOSSARY_LIMIT,
+        japanese_work=japanese_work,
         **shared_kwargs,
     )
 

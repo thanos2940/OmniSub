@@ -111,6 +111,7 @@ def compile_bible(
 ) -> Bible:
     """Build the stable system instruction + fingerprint for a project."""
     from utils import storage
+    from utils.work_origin import is_japanese_work
     resolved_meta = project_meta
     if project_name:
         db_meta = storage.load_resolved_project_metadata(project_name)
@@ -121,6 +122,7 @@ def compile_bible(
     context_guide = (resolved_meta or {}).get("context_guide", "")
     target = target_language or (resolved_meta or {}).get("target_language", "English")
     structured = use_structured_output(model_name)
+    japanese_work = is_japanese_work(resolved_meta)
     terms = (glossary or {}).get("terms") or []
     glossary_limit = None if explicit_cache else SYSTEM_GLOSSARY_LIMIT
     glossary_in_system = bool(explicit_cache or len(terms) <= SYSTEM_GLOSSARY_LIMIT)
@@ -130,6 +132,7 @@ def compile_bible(
         context_guide,
         structured=structured,
         glossary_limit=glossary_limit,
+        japanese_work=japanese_work,
     )
     return Bible(
         project_name=project_name,
@@ -141,6 +144,7 @@ def compile_bible(
             model_name=model_name,
             target_language=target,
             structured=structured,
+            japanese_work=japanese_work,
         ),
         glossary=glossary,
         structured=structured,

@@ -151,6 +151,9 @@ def _subtitle_cadence_rule(target_language: str) -> str:
 def _second_person_rule(target_language: str) -> str:
     """Guidance for resolving English 'you' (which marks neither number nor register)
     into the correct {target_language} form, using the surrounding dialogue."""
+    from utils.language_codes import to_code
+    if to_code(target_language) == "en":
+        return ""
     return (
         f'- SECOND PERSON ("you"): English "you" shows neither number nor formality. '
         f"Infer from the surrounding dialogue whether ONE person or SEVERAL are being "

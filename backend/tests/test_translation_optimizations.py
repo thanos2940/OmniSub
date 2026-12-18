@@ -238,3 +238,45 @@ def test_cached_translator_singleton_client_per_api_key():
     assert c1 is not c3
     assert len(created) == 2
     clear_client_cache()
+
+
+def test_compile_bible_propagates_is_japanese_work():
+    from services.prompt_assembler import compile_bible
+
+    base_meta = {
+        "target_language": "Greek",
+        "glossary": {"terms": []},
+        "context_guide": "Show guide",
+    }
+    jp_meta = {**base_meta, "series_type": "anime"}
+    western_meta = {**base_meta, "series_type": "standard", "arr_original_language": "English"}
+
+    jp_bible = compile_bible("", jp_meta, "gemini-2.5-flash")
+    western_bible = compile_bible("", western_meta, "gemini-2.5-flash")
+
+    assert "JAPANESE NAMES TONOS" in jp_bible.system_instruction
+    assert "JAPANESE NAMES TONOS" not in western_bible.system_instruction
+    assert jp_bible.fingerprint != western_bible.fingerprint
+
+
+def test_compute_fingerprint_differs_for_japanese_work():
+    from utils.cache_manager import compute_fingerprint
+
+    glossary = {"terms": [{"term": "Hero", "translation": "Ήρωας"}]}
+    fp_true = compute_fingerprint(
+        glossary,
+        "Guide",
+        model_name="gemini-2.5-flash",
+        target_language="Greek",
+        structured=True,
+        japanese_work=True,
+    )
+    fp_false = compute_fingerprint(
+        glossary,
+        "Guide",
+        model_name="gemini-2.5-flash",
+        target_language="Greek",
+        structured=True,
+        japanese_work=False,
+    )
+    assert fp_true != fp_false

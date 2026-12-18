@@ -91,6 +91,7 @@ async def test_atomic_runner_get_or_create_cache_sync_call(tmp_path, monkeypatch
         glossary=project_meta["glossary"],
         context_guide="Guide",
         structured=use_structured_output("gemini-2.5-flash"),
+        japanese_work=False,
     )
     assert mock_get_or_create_cache.call_count == 1
     args, _ = mock_get_or_create_cache.call_args

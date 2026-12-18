@@ -98,38 +98,41 @@ def _build_glossary_context(glossary: Dict, limit: Optional[int] = None) -> str:
     return header + "\n".join(rows)
 
 
+def _build_shared_rules(target_language: str, japanese_work: bool = True) -> str:
+    """Assemble shared translator rule bullets, omitting empty rules without blank lines."""
+    rules = [
+        GLOSSARY_JUDGMENT_RULE,
+        _morphological_guidance_rule(target_language),
+        _spoken_greek_idioms_rule(target_language),
+        _pro_drop_rule(target_language),
+        _active_voice_rule(target_language),
+        _contractions_rule(target_language),
+        _register_boundaries_and_slang_rule(target_language),
+        _profanity_rule(target_language),
+        _subtitle_cadence_rule(target_language),
+        _second_person_rule(target_language),
+        _gender_agreement_rule(target_language),
+        _script_integrity_rule(target_language),
+        _greek_punctuation_rule(target_language),
+        _japanese_names_greek_rule(target_language) if japanese_work else "",
+        "- Flags: cs=match case exactly, ci=adapt casing naturally, ko=KEEP ORIGINAL (do not translate!).",
+        '- Translate only what appears in source: "Rin" ≠ "Rin Tohsaka" unless the full name is present.',
+        f'- TRANSLATION PURITY: Output ONLY the translated target text in {target_language}. NEVER repeat or include the original source text in your translation. NEVER output dual-language or paired text (e.g. "source -> target", "English -> Greek", "EN: ... EL: ..."). Never use arrows ("->", "=>", "→") to separate original and translation.',
+    ]
+    return "\n".join(rule for rule in rules if rule)
+
+
 def _build_instruction(
     target_language: str,
     glossary_context: str,
     context_guide: str = "",
     structured: bool = False,
+    japanese_work: bool = True,
 ) -> str:
     """Build slim instruction for the translator agent."""
 
     context_section = f"\n{context_guide}\n" if context_guide else ""
-    second_person = _second_person_rule(target_language)
-    morphology_rule = _morphological_guidance_rule(target_language)
-    idioms_rule = _spoken_greek_idioms_rule(target_language)
-    pro_drop = _pro_drop_rule(target_language)
-    pro_drop_line = f"\n{pro_drop}" if pro_drop else ""
-    active_voice = _active_voice_rule(target_language)
-    active_voice_line = f"\n{active_voice}" if active_voice else ""
-    contractions = _contractions_rule(target_language)
-    contractions_line = f"\n{contractions}" if contractions else ""
-    register_slang = _register_boundaries_and_slang_rule(target_language)
-    register_slang_line = f"\n{register_slang}" if register_slang else ""
-    profanity = _profanity_rule(target_language)
-    profanity_line = f"\n{profanity}" if profanity else ""
-    cadence = _subtitle_cadence_rule(target_language)
-    cadence_line = f"\n{cadence}" if cadence else ""
-    jp_names_rule = _japanese_names_greek_rule(target_language)
-    jp_line = f"\n{jp_names_rule}" if jp_names_rule else ""
-    script_rule = _script_integrity_rule(target_language)
-    script_line = f"\n{script_rule}" if script_rule else ""
-    gender_rule = _gender_agreement_rule(target_language)
-    script_line = (f"\n{gender_rule}" if gender_rule else "") + script_line
-    punct_rule = _greek_punctuation_rule(target_language)
-    script_line += f"\n{punct_rule}" if punct_rule else ""
+    shared_rules = _build_shared_rules(target_language, japanese_work=japanese_work)
 
     if structured:
         return f"""Translate subtitles to {target_language}. You MUST output valid JSON conforming to the requested schema.
@@ -140,13 +143,7 @@ The JSON object has a "lines" key containing an array of objects, each with:
 Rules:
 - STRICT 1:1 MAPPING: Each input line index must appear EXACTLY ONCE in the output. Never split a translation across two JSON entries. The output array length MUST equal the input line count.
 - ONE LINE PER CUE: each input line is one complete subtitle cue — return its translation as a SINGLE line of plain text with NO line breaks. Never break a cue into multiple lines or entries; subtitle wrapping is applied automatically afterwards.
-{GLOSSARY_JUDGMENT_RULE}
-{morphology_rule}
-{idioms_rule}{pro_drop_line}{active_voice_line}{contractions_line}{register_slang_line}{profanity_line}{cadence_line}
-{second_person}{script_line}{jp_line}
-- Flags: cs=match case exactly, ci=adapt casing naturally, ko=KEEP ORIGINAL (do not translate!).
-- Translate only what appears in source: "Rin" ≠ "Rin Tohsaka" unless the full name is present.
-- TRANSLATION PURITY: Output ONLY the translated target text in {target_language}. NEVER repeat or include the original source text in your translation. NEVER output dual-language or paired text (e.g. "source -> target", "English -> Greek", "EN: ... EL: ..."). Never use arrows ("->", "=>", "→") to separate original and translation.
+{shared_rules}
 - Do NOT output internal reasoning blocks or any text outside the JSON.
 {context_section}
 Glossary (source|translation|type|gender|case):
@@ -161,13 +158,7 @@ Rules:
 - STRICT 1:1 MAPPING: Every input line N must produce EXACTLY ONE output line N|. Never split a translation across two numbered lines. If the translation is long, keep it ALL on a single N| line.
 - The total number of output lines MUST equal the total number of input lines. No extra lines, no missing lines.
 - ONE LINE PER CUE: each input line is one complete subtitle cue — return its translation as a SINGLE line of plain text with NO line breaks; subtitle wrapping is applied automatically afterwards.
-{GLOSSARY_JUDGMENT_RULE}
-{morphology_rule}
-{idioms_rule}{pro_drop_line}{active_voice_line}{contractions_line}{register_slang_line}{profanity_line}{cadence_line}
-{second_person}{script_line}{jp_line}
-- Flags: cs=match case exactly, ci=adapt casing naturally, ko=KEEP ORIGINAL (do not translate!).
-- Translate only what appears in source: "Rin" ≠ "Rin Tohsaka" unless the full name is present.
-- TRANSLATION PURITY: Output ONLY the translated target text in {target_language}. NEVER repeat or include the original source text in your translation. NEVER output dual-language or paired text (e.g. "source -> target", "English -> Greek", "EN: ... EL: ..."). Never use arrows ("->", "=>", "→") to separate original and translation.
+{shared_rules}
 {context_section}
 Glossary (source|translation|type|gender|case):
 {glossary_context}"""
@@ -229,6 +220,7 @@ def build_translator_instruction(
     context_guide: str = "",
     structured: bool = False,
     glossary_limit: Optional[int] = None,
+    japanese_work: bool = True,
 ) -> str:
     """Public helper: the stable translator system-instruction text (for context caching, Plan 02)."""
     return _build_instruction(
@@ -236,6 +228,7 @@ def build_translator_instruction(
         _build_glossary_context(glossary, glossary_limit),
         context_guide,
         structured,
+        japanese_work=japanese_work,
     )
 
 
@@ -248,6 +241,7 @@ def create_translator_agent(
     top_k: Optional[int] = None,
     top_p: Optional[float] = None,
     glossary_limit: Optional[int] = None,
+    japanese_work: bool = True,
 ) -> Agent:
     """Create Translator Agent for context-aware subtitle translation. ``glossary_limit``: see
     SYSTEM_GLOSSARY_LIMIT (only for callers whose prompts carry each batch's own glossary terms)."""
@@ -255,7 +249,13 @@ def create_translator_agent(
 
     from utils.structured_output import SceneTranslationResponse, use_structured_output
     structured = use_structured_output(model_name)
-    instruction = _build_instruction(target_language, glossary_context, context_guide, structured)
+    instruction = _build_instruction(
+        target_language,
+        glossary_context,
+        context_guide,
+        structured,
+        japanese_work=japanese_work,
+    )
     final_temp = temperature  # None: the model's own (Google) default
 
     return Agent(

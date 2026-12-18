@@ -44,3 +44,55 @@ def test_instructions_include_second_person_number_register_rule():
         # Biases toward singular-familiar and names the target language explicitly.
         assert "SINGULAR" in instr
         assert "Greek" in instr
+
+
+def test_second_person_rule_omitted_for_english_targets_and_kept_for_others():
+    from utils.translation_rules import _second_person_rule
+
+    for eng in ("English", "en", "en-US", "en_GB", "English (US)"):
+        assert _second_person_rule(eng) == ""
+        for structured in (True, False):
+            instr = build_translator_instruction(eng, {"terms": []}, "", structured=structured)
+            assert "SECOND PERSON" not in instr
+
+    for lang in ("Greek", "Spanish", "es", "", "UnknownLang"):
+        assert "SECOND PERSON" in _second_person_rule(lang)
+        for structured in (True, False):
+            instr = build_translator_instruction(lang, {"terms": []}, "", structured=structured)
+            assert "SECOND PERSON" in instr
+
+
+def test_japanese_names_rule_gated_by_japanese_work():
+    for structured in (True, False):
+        default_instr = build_translator_instruction("Greek", {"terms": []}, "", structured=structured)
+        jp_instr = build_translator_instruction(
+            "Greek", {"terms": []}, "", structured=structured, japanese_work=True
+        )
+        non_jp_instr = build_translator_instruction(
+            "Greek", {"terms": []}, "", structured=structured, japanese_work=False
+        )
+        assert "JAPANESE NAMES TONOS" in default_instr
+        assert "JAPANESE NAMES TONOS" in jp_instr
+        assert "JAPANESE NAMES TONOS" not in non_jp_instr
+
+
+def test_instructions_emit_no_stray_blank_lines_in_rules_section():
+    cases = [
+        ("English", True),
+        ("English", False),
+        ("Greek", True),
+        ("Greek", False),
+        ("Spanish", False),
+    ]
+    for lang, jp in cases:
+        for structured in (True, False):
+            instr = build_translator_instruction(
+                lang, {"terms": []}, "", structured=structured, japanese_work=jp
+            )
+            rules_start = instr.index("Rules:\n") + len("Rules:\n")
+            rules_end = instr.index("\n\nGlossary (")
+            rules_block = instr[rules_start:rules_end]
+            assert "\n\n" not in rules_block, (
+                f"Stray blank line in Rules block for lang={lang!r}, jp={jp}, structured={structured}"
+            )
+            assert all(line.strip() for line in rules_block.splitlines())

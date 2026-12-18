@@ -242,6 +242,7 @@ async def test_project_translation(project_name: str, request: TestTranslationRe
     
     from adk_agents.translator_agent import create_translator_agent
     from adk_agents import run_adk_agent_rate_limited
+    from utils.work_origin import is_japanese_work
     import re
     
     agent = create_translator_agent(
@@ -251,7 +252,8 @@ async def test_project_translation(project_name: str, request: TestTranslationRe
         context_guide=context_guide,
         temperature=temperature,
         top_k=top_k,
-        top_p=top_p
+        top_p=top_p,
+        japanese_work=is_japanese_work(metadata),
     )
     
     chunk_input = "\n".join([f"{j+1}: {line}" for j, line in enumerate(request.lines)])
