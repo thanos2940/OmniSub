@@ -123,10 +123,30 @@ class BackgroundTranslationWorker:
         """Off-peak scheduling: max claimable priority right now, or None for unrestricted."""
         return get_schedule_ceiling(config)
 
-    def _dispatch_extractions(self, extraction_tasks: set, global_config: dict,
-                              max_priority: Optional[int]) -> None:
+    async def _dispatch_extractions(self, extraction_tasks: set, global_config: dict,
+                                    max_priority: Optional[int]) -> None:
         """Fill the embedded-extraction lane up to its own concurrency cap."""
-        dispatch_extractions(self.queue, extraction_tasks, global_config, max_priority, self.trigger)
+        await dispatch_extractions(self.queue, extraction_tasks, global_config, max_priority, self.trigger)
+
+    def _next_retry_timeout(self) -> float:
+        """Compute idle wait timeout from the earliest pending retry timestamp."""
+        timeout_val = 15.0
+        try:
+            with self.queue._conn() as conn:
+                cursor = conn.execute(
+                    "SELECT MIN(next_retry_at) as earliest FROM translation_queue WHERE status = 'pending' AND next_retry_at IS NOT NULL"
+                )
+                r = cursor.fetchone()
+                if r and r["earliest"]:
+                    earliest_dt = datetime.fromisoformat(r["earliest"])
+                    delay = (earliest_dt - datetime.now(timezone.utc)).total_seconds()
+                    if 0 < delay < 60.0:
+                        timeout_val = max(1.0, delay)
+                    elif delay >= 60.0:
+                        timeout_val = 60.0
+        except Exception:
+            pass
+        return timeout_val
 
     async def _process_item(self, item: dict, global_config: dict):
         """Process one translation queue item."""
@@ -158,18 +178,17 @@ class BackgroundTranslationWorker:
                 max_priority = self._schedule_ceiling(global_config)
 
                 # While an update waits for the work in hand (services/work_hold.py) no lane starts anything.
-                # Read right before each dispatch, with no await in between, so a hold taken on this loop
-                # is never slipped past.
-                held = work_hold.reason()
+                # Re-checked right before each lane dispatch and before the pause branch so a hold taken
+                # while an await is in flight is never slipped past.
 
                 # Embedded-subtitle extraction lane (runs even when translation worker is paused)
-                if not held:
-                    self._dispatch_extractions(extraction_tasks, global_config, max_priority)
+                if not work_hold.reason():
+                    await self._dispatch_extractions(extraction_tasks, global_config, max_priority)
 
                 # Export retry lane (Requirement R1 - runs even when translation worker is paused)
-                if not held:
+                if not work_hold.reason():
                     from services.worker.export_retry_worker import dispatch_export_retries
-                    dispatch_export_retries(self.queue, export_tasks, global_config, self.trigger)
+                    await dispatch_export_retries(self.queue, export_tasks, global_config, self.trigger)
 
                 # Release abandoned agent claims once a minute.
                 import time as _time
@@ -183,7 +202,7 @@ class BackgroundTranslationWorker:
                         pass
 
                 # Check global pause switch (pauses only translation claiming), and the update hold
-                if held or global_config.get("queue_worker_paused", False):
+                if work_hold.reason() or global_config.get("queue_worker_paused", False):
                     try:
                         await asyncio.wait_for(self._new_item_event.wait(), timeout=5.0)
                     except asyncio.TimeoutError:
@@ -206,22 +225,7 @@ class BackgroundTranslationWorker:
                 item = None if work_hold.reason() else await asyncio.to_thread(
                     self._claim_translation, global_config, max_priority)
                 if not item:
-                    timeout_val = 15.0
-                    try:
-                        with self.queue._conn() as conn:
-                            cursor = conn.execute(
-                                "SELECT MIN(next_retry_at) as earliest FROM translation_queue WHERE status = 'pending' AND next_retry_at IS NOT NULL"
-                            )
-                            r = cursor.fetchone()
-                            if r and r["earliest"]:
-                                earliest_dt = datetime.fromisoformat(r["earliest"])
-                                delay = (earliest_dt - datetime.now(timezone.utc)).total_seconds()
-                                if 0 < delay < 60.0:
-                                    timeout_val = max(1.0, delay)
-                                elif delay >= 60.0:
-                                    timeout_val = 60.0
-                    except Exception:
-                        pass
+                    timeout_val = await asyncio.to_thread(self._next_retry_timeout)
 
                     # Whichever comes first: a new item, a running translation finishing, or the timeout (a
                     # gather here waited for a new item AND a finished translation, so a queued episode sat

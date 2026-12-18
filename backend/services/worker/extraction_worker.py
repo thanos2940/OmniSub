@@ -10,6 +10,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional, Callable
 
+from services import work_hold
 from utils import storage
 from utils.language_codes import to_code as get_lang_code
 from integrations.subtitle_scanner import SubtitleScannerService
@@ -17,7 +18,7 @@ from integrations.subtitle_scanner import SubtitleScannerService
 logger = logging.getLogger(__name__)
 
 
-def dispatch_extractions(
+async def dispatch_extractions(
     queue,
     extraction_tasks: set,
     global_config: dict,
@@ -38,8 +39,15 @@ def dispatch_extractions(
         cap = 1
 
     while len(extraction_tasks) < cap:
-        item = queue.claim_next_extraction(max_priority=max_priority)
+        if work_hold.reason():
+            return
+        item = await asyncio.to_thread(queue.claim_next_extraction, max_priority=max_priority)
         if not item:
+            return
+        if work_hold.reason():
+            await asyncio.to_thread(
+                queue.update_status, item["id"], status="pending", started_at=None
+            )
             return
         logger.info(
             f"Background worker claiming extraction {item['id']}: "
@@ -85,10 +93,12 @@ async def process_extraction_item(queue, item: dict, global_config: dict) -> Non
                 pass
 
         from services.queue_service import skips_ignored
-        proj_meta_check = storage.load_project_metadata(project_name)
+        proj_meta_check = await asyncio.to_thread(storage.load_project_metadata, project_name)
         if skips_ignored(proj_meta_check, item.get("priority", 2), options):
             logger.info(f"Project '{project_name}' is ignored; cancelling extraction for {episode_name}.")
-            queue.update_status(item_id, status="cancelled", error="Project set to Ignored")
+            await asyncio.to_thread(
+                queue.update_status, item_id, status="cancelled", error="Project set to Ignored"
+            )
             if job_id in jobs:
                 update_job(job_id, status="cancelled", message="Cancelled (project ignored)")
             return
@@ -103,13 +113,13 @@ async def process_extraction_item(queue, item: dict, global_config: dict) -> Non
 
         if not media_path or stream_index is None:
             raise ValueError("Extraction item is missing media_path or stream_index.")
-        if not Path(media_path).exists():
+        if not await asyncio.to_thread(Path(media_path).exists):
             raise FileNotFoundError(f"Media file is not reachable: {media_path}")
 
         sidecar = embedded_subs.sidecar_path_for(media_path, source_lang, ext=output_fmt)
 
         content = None
-        if sidecar.exists():
+        if await asyncio.to_thread(sidecar.exists):
             content = await loop.run_in_executor(None, MediaSyncEngine._read_file, str(sidecar))
             if content and content.strip():
                 update_job(job_id, log=f"Sidecar already present at {sidecar.name}; skipping extraction.")
@@ -140,18 +150,18 @@ async def process_extraction_item(queue, item: dict, global_config: dict) -> Non
             await loop.run_in_executor(None, embedded_subs.write_sidecar, sidecar, content)
             update_job(job_id, progress=60.0, log=f"Wrote {sidecar.name}.")
 
-        if not storage.load_project_metadata(project_name) and options.get("project_metadata"):
+        if not await asyncio.to_thread(storage.load_project_metadata, project_name) and options.get("project_metadata"):
             await loop.run_in_executor(
                 None, storage.create_project, project_name, options["project_metadata"]
             )
             update_job(job_id, log=f"Created project '{project_name}'.")
 
-        project_meta = storage.load_project_metadata(project_name) or {}
+        project_meta = await asyncio.to_thread(storage.load_project_metadata, project_name) or {}
         tgt_code = get_lang_code(project_meta.get("target_language", "Greek"))
         scanner = SubtitleScannerService(source_lang_code=source_lang, target_lang_code=tgt_code)
         scan = await loop.run_in_executor(None, scanner.scan_media_file, media_path)
 
-        existing_meta = storage.load_episode_metadata(project_name, episode_name)
+        existing_meta = await asyncio.to_thread(storage.load_episode_metadata, project_name, episode_name)
         is_forced_replace = bool(options.get("force") or (existing_meta and existing_meta.get("replace_target_once")))
 
         if existing_meta:
@@ -175,7 +185,7 @@ async def process_extraction_item(queue, item: dict, global_config: dict) -> Non
                     None, MediaSyncEngine._read_file, scan.target_sub_path
                 )
 
-        fingerprint = MediaSyncEngine._fingerprint(str(sidecar))
+        fingerprint = await asyncio.to_thread(MediaSyncEngine._fingerprint, str(sidecar))
         extra_metadata = {
             "arr_source": True,
             "arr_sub_path": str(sidecar),
@@ -202,7 +212,7 @@ async def process_extraction_item(queue, item: dict, global_config: dict) -> Non
             )
         await loop.run_in_executor(None, _do_import)
 
-        row = queue.get_item(item_id)
+        row = await asyncio.to_thread(queue.get_item, item_id)
         if row and row.get("status") == "cancelled":
             # Cancelled while the track was being pulled out: the source stays imported (it is useful as it is),
             # but the row stays cancelled and no translation is chained after it.
@@ -217,14 +227,16 @@ async def process_extraction_item(queue, item: dict, global_config: dict) -> Non
             # straight to translation with the options the request chose. Queued before this row
             # is marked completed, so a waiting runner always sees one or the other.
             from services.queue_service import enqueue_translation
-            enqueue_translation(
+            await asyncio.to_thread(
+                enqueue_translation,
                 project_name, episode_name, item.get("priority", 1),
                 translate_after.get("options") or {}, lang=translate_after.get("lang") or "",
             )
 
         update_job(job_id, status="completed", progress=100.0,
                    message=f"Extracted and imported {sidecar.name}.")
-        queue.update_status(
+        await asyncio.to_thread(
+            queue.update_status,
             item_id, status="completed",
             completed_at=datetime.now(timezone.utc).isoformat(),
             logs=jobs[job_id].logs if job_id in jobs else None,
@@ -232,7 +244,7 @@ async def process_extraction_item(queue, item: dict, global_config: dict) -> Non
         logger.info(f"Extracted embedded subtitle for {project_name}/{episode_name} -> {sidecar}")
 
     except asyncio.CancelledError:
-        queue.update_status(item_id, status="pending", started_at=None)
+        await asyncio.to_thread(queue.update_status, item_id, status="pending", started_at=None)
         raise
 
     except Exception as e:
@@ -254,12 +266,14 @@ async def process_extraction_item(queue, item: dict, global_config: dict) -> Non
 
         if media_path:
             try:
-                media_probe_cache.invalidate(media_path)
+                await asyncio.to_thread(media_probe_cache.invalidate, media_path)
             except Exception:
                 pass
 
         if final_attempt:
-            queue.update_status(item_id, status="failed", error=f"{e}\n\n{tb}", logs=job_logs)
+            await asyncio.to_thread(
+                queue.update_status, item_id, status="failed", error=f"{e}\n\n{tb}", logs=job_logs
+            )
             if job_id in jobs:
                 update_job(job_id, status="failed", message=f"Extraction failed permanently: {e}")
         else:
@@ -267,7 +281,9 @@ async def process_extraction_item(queue, item: dict, global_config: dict) -> Non
             next_retry = datetime.fromtimestamp(
                 datetime.now(timezone.utc).timestamp() + delay, timezone.utc
             ).isoformat()
-            queue.update_status(item_id, status="pending", error=f"{e}\n\n{tb}",
-                                next_retry_at=next_retry, logs=job_logs)
+            await asyncio.to_thread(
+                queue.update_status, item_id, status="pending", error=f"{e}\n\n{tb}",
+                next_retry_at=next_retry, logs=job_logs,
+            )
             if job_id in jobs:
                 update_job(job_id, status="pending", message=f"Extraction failed, retry at {next_retry}: {e}")
