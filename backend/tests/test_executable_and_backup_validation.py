@@ -329,3 +329,36 @@ def test_backup_import_blanks_symlinked_and_data_dir_tool_paths(
     assert installed["ffmpeg_path"] == ""
     assert installed["alass_path"] == ""
     assert installed["default_target_language"] == "Greek"
+
+
+@pytest.mark.parametrize(
+    "member",
+    [
+        "projects/demo/episodes/E01/metadata.json.tmpab12cd",  # leftover of an interrupted atomic save
+        "projects/demo/notes.md",
+        "projects/demo/cover.jpg",
+    ],
+)
+def test_validate_bundle_member_skips_unrecognized_project_files(member: str):
+    from services.backup_service import _SkippedProjectFile
+
+    with pytest.raises(_SkippedProjectFile):
+        _validate_bundle_member(member)
+
+
+def test_backup_import_skips_unrecognized_project_files_and_keeps_the_rest(tmp_path: Path, isolated_data_dir: Path):
+    target_dir = tmp_path / "target_data"
+    target_dir.mkdir()
+    bundle_path = tmp_path / "bundle.zip"
+    bundle_path.write_bytes(_make_bundle_bytes({
+        "config.json": json.dumps({"default_target_language": "Greek"}).encode("utf-8"),
+        "projects/demo/project.json": b'{"show_name": "demo"}',
+        "projects/demo/episodes/E01/original.smi": b"<SAMI></SAMI>",
+        "projects/demo/episodes/E01/metadata.json.tmpab12cd": b"{",
+    }))
+
+    import_migration_bundle(bundle_path, remap_unc_to_local=False, target_data_dir=target_dir)
+
+    assert (target_dir / "projects" / "demo" / "project.json").is_file()
+    assert (target_dir / "projects" / "demo" / "episodes" / "E01" / "original.smi").is_file()
+    assert not (target_dir / "projects" / "demo" / "episodes" / "E01" / "metadata.json.tmpab12cd").exists()

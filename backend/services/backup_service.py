@@ -57,13 +57,30 @@ _ALLOWED_PROJECT_EXTENSIONS = frozenset({
     ".ssa",
     ".vtt",
     ".sub",
+    ".smi",
     ".idx",
     ".txt",
     ".log",
     ".bak",
 })
+# Program and script types (and files with no extension, as Unix executables are): a bundle carrying
+# one of these in projects/ is refused outright. Any other unknown type there is skipped
+# (see _SkippedProjectFile).
+_REFUSED_PROJECT_EXTENSIONS = frozenset({
+    ".exe", ".dll", ".com", ".scr", ".msi", ".bat", ".cmd", ".ps1", ".vbs", ".js", ".jar",
+    ".sh", ".py", ".pyc", ".so", ".dylib", ".app", ".lnk",
+})
 _DISALLOWED_LEAF_SUFFIXES = ("-wal", "-shm", "-journal", ".pre_import.bak")
 _DRIVE_PREFIX_RE = re.compile(r"^[a-zA-Z]:")
+
+
+class _SkippedProjectFile(ValueError):
+    """A safe ``projects/`` entry with a file type Omnisub does not restore: left out, not fatal.
+
+    A project folder can hold files Omnisub never wrote (a leftover ``*.json.tmpXXXX`` from an
+    interrupted save, something the user dropped there). Refusing the whole bundle for one such file
+    would make a good backup impossible to restore, so the import skips it with a warning instead.
+    """
 
 
 def _validate_bundle_member(member: str) -> str:
@@ -101,8 +118,10 @@ def _validate_bundle_member(member: str) -> str:
 
     if parts[0] == "projects" and len(parts) >= 2:
         suffix = PurePosixPath(parts[-1]).suffix.lower()
-        if suffix not in _ALLOWED_PROJECT_EXTENSIONS:
+        if not suffix or suffix in _REFUSED_PROJECT_EXTENSIONS:  # no extension: a Unix executable
             raise ValueError(f"Disallowed file extension in projects/ bundle entry: {member!r}")
+        if suffix not in _ALLOWED_PROJECT_EXTENSIONS:
+            raise _SkippedProjectFile(f"Unrecognized file type in projects/ bundle entry: {member!r}")
         return normalized
 
     if parts[0] == "translation_memory" and len(parts) >= 2:
@@ -473,7 +492,11 @@ def inspect_migration_bundle(zip_path: Path) -> dict:
             raise ValueError("manifest.json 'files' must be a JSON object")
 
         for zip_rel, expected in files_meta.items():
-            normalized_rel = _validate_bundle_member(zip_rel)
+            try:
+                normalized_rel = _validate_bundle_member(zip_rel)
+            except _SkippedProjectFile as skip:
+                logger.warning(f"Migration import: skipping {skip}")
+                continue
             if not isinstance(expected, dict):
                 raise ValueError(f"Invalid manifest metadata for {zip_rel!r}")
             try:
@@ -804,7 +827,12 @@ def _extract_bundle(zip_path: Path, manifest: dict, staging: Path) -> List[str]:
     files_meta = manifest.get("files", {})
     if not isinstance(files_meta, dict):
         raise ValueError("manifest.json 'files' must be a JSON object")
-    members = [_validate_bundle_member(member) for member in files_meta]
+    members: List[str] = []
+    for member in files_meta:
+        try:
+            members.append(_validate_bundle_member(member))
+        except _SkippedProjectFile:
+            continue  # already logged when the manifest was verified
     db_rels: List[str] = []
     with zipfile.ZipFile(zip_path, "r") as zf:
         _check_expansion(zf, members, Path(zip_path), staging)
