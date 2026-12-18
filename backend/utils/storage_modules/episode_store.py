@@ -347,6 +347,8 @@ def save_episode(
         refresh_library_cache_for_project,
         update_project_stats_on_change,
         _index_episode,
+        _count_normalized_lines,
+        invalidate_project_line_frequencies_cache,
     )
     _invalidate_episodes_list_cache(project_name)
     lock = get_episode_lock(project_name, episode_name)
@@ -411,6 +413,16 @@ def save_episode(
         "has_translated_cues": has_translated_cues,
     }
     _index_episode(project_name, episode_name, idx_meta, ep_dir=ep_dir, review_count=review_count)
+    try:
+        from utils import metadata_index
+        from utils.storage_modules.atomic_io import _get_resolved_projects_dir
+        projects_root = str(_get_resolved_projects_dir())
+        metadata_index.upsert_episode_line_counts(
+            projects_root, project_name, episode_name, _count_normalized_lines(data)
+        )
+        invalidate_project_line_frequencies_cache(project_name, projects_root=projects_root)
+    except Exception:
+        invalidate_project_line_frequencies_cache(project_name)
 
     if update_stats:
         update_project_stats_on_change(project_name)
@@ -647,7 +659,10 @@ def load_episode_data(project_name: str, episode_name: str) -> Optional[List[Dic
 
 def delete_episode(project_name: str, episode_name: str) -> bool:
     """Delete an episode and its data."""
-    from utils.storage_modules.stats_and_index import update_project_stats_on_change
+    from utils.storage_modules.stats_and_index import (
+        update_project_stats_on_change,
+        invalidate_project_line_frequencies_cache,
+    )
     ep_dir = _safe_episode_dir(project_name, episode_name)
     # The episode lock (an RLock, so a caller already holding it does not deadlock) keeps
     # the removal from interleaving with a save/load of the same episode.
@@ -660,9 +675,13 @@ def delete_episode(project_name: str, episode_name: str) -> bool:
     if existed:
         try:
             from utils import metadata_index
+            from utils.storage_modules.atomic_io import _get_resolved_projects_dir
+            projects_root = str(_get_resolved_projects_dir())
             metadata_index.remove(project_name, episode_name)
+            metadata_index.remove_episode_line_counts(projects_root, project_name, episode_name)
+            invalidate_project_line_frequencies_cache(project_name, projects_root=projects_root)
         except Exception:
-            pass
+            invalidate_project_line_frequencies_cache(project_name)
         update_project_stats_on_change(project_name)
         return True
     return False
@@ -679,6 +698,7 @@ def rename_episode(project_name: str, old_name: str, new_name: str) -> bool:
     from utils.storage_modules.stats_and_index import (
         update_project_stats_on_change,
         _index_episode,
+        invalidate_project_line_frequencies_cache,
     )
     _invalidate_episodes_list_cache(project_name)
     old_dir = _safe_episode_dir(project_name, old_name)
@@ -698,9 +718,13 @@ def rename_episode(project_name: str, old_name: str, new_name: str) -> bool:
     # until the next full backfill.
     try:
         from utils import metadata_index
+        from utils.storage_modules.atomic_io import _get_resolved_projects_dir
+        projects_root = str(_get_resolved_projects_dir())
         metadata_index.remove(project_name, old_name)
+        metadata_index.rename_episode_line_counts(projects_root, project_name, old_name, new_name)
+        invalidate_project_line_frequencies_cache(project_name, projects_root=projects_root)
     except Exception:
-        pass
+        invalidate_project_line_frequencies_cache(project_name)
     _index_episode(project_name, new_name, load_episode_metadata(project_name, new_name) or {}, ep_dir=new_dir)
     update_project_stats_on_change(project_name)
     return True

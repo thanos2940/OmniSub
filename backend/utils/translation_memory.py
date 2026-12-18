@@ -50,6 +50,42 @@ def _same_line(a: str, b: str) -> bool:
     return bool(norm_a) and norm_a == _normalize_line(b)
 
 
+def _normalize_speaker(speaker: Optional[str]) -> str:
+    """Canonical speaker key matching get_exact_matches() speaker comparison."""
+    return str(speaker or "").strip().lower()
+
+
+def _sql_quote(value: str) -> str:
+    """Escape a string literal for LanceDB SQL filter predicates."""
+    return "'" + str(value).replace("'", "''") + "'"
+
+
+def _delete_matching_rows(
+    table,
+    hash_char_pairs: List[Tuple[str, Optional[str]]],
+    *,
+    auto_only: bool,
+) -> None:
+    """Delete rows matching specific (source_hash, raw_character) pairs in batches."""
+    if not hash_char_pairs:
+        return
+    hashes_by_char: Dict[Optional[str], List[str]] = {}
+    for h, raw_char in hash_char_pairs:
+        hashes_by_char.setdefault(raw_char, []).append(h)
+
+    for raw_char, hashes in hashes_by_char.items():
+        unique_hashes = list(dict.fromkeys(hashes))
+        char_clause = "character IS NULL" if raw_char is None else f"character = {_sql_quote(raw_char)}"
+        auto_clause = " AND is_user_edited = false" if auto_only else ""
+        for start in range(0, len(unique_hashes), _HASH_FILTER_CHUNK_SIZE):
+            chunk = unique_hashes[start : start + _HASH_FILTER_CHUNK_SIZE]
+            hash_list = ", ".join(f"'{h}'" for h in chunk)
+            try:
+                table.delete(f"source_hash IN ({hash_list}) AND {char_clause}{auto_clause}")
+            except Exception:
+                pass  # Table may be empty or filter syntax may vary
+
+
 def _table_names(db) -> List[str]:
     """The table names of a LanceDB connection. ``list_tables()`` gives a plain list in older LanceDB and a
     paged response (``.tables``) in newer ones, where ``name in db.list_tables()`` is always False: every
@@ -482,11 +518,14 @@ class TranslationMemory:
         episode_name: str,
         character: str = "",
         is_user_edited: bool = False,
+        characters: Optional[List[str]] = None,
     ) -> int:
         """Store translated pairs with embeddings.
 
-        Deduplicates by source text hash. If a record already exists for the
-        same source text, it is updated (user edits always overwrite).
+        Deduplicates by normalized source text hash and speaker so distinct
+        speakers keep separate entries for the same line. User edits always
+        overwrite matching entries for that speaker, while automatic writes
+        preserve existing ``is_user_edited = true`` rows.
 
         Returns the number of records added/updated.
         """
@@ -495,11 +534,13 @@ class TranslationMemory:
             return 0
 
         from utils.text_normalize import sanitize_translation_text
-        # Filter out empty pairs, sanitize target translations, and deduplicate by source hash
-        # within the batch so frame-by-frame ASS signs/karaoke don't explode LanceDB size.
-        dedup_pairs: Dict[str, Tuple[str, str]] = {}
-        legacy_hashes_by_norm: Dict[str, set] = {}
-        for src, tgt in zip(source_lines, target_lines):
+        # Filter out empty pairs, sanitize target translations, and deduplicate by
+        # (normalized source hash, speaker) within the batch so frame-by-frame ASS
+        # signs/karaoke don't explode LanceDB size while distinct speakers stay separate.
+        dedup_pairs: Dict[Tuple[str, str], Tuple[str, str, str]] = {}
+        legacy_hashes_by_key: Dict[Tuple[str, str], set] = {}
+        default_char = str(character or "").strip()
+        for idx, (src, tgt) in enumerate(zip(source_lines, target_lines)):
             s_clean = (src or "").strip()
             t_clean = sanitize_translation_text(
                 (tgt or "").strip(),
@@ -507,29 +548,36 @@ class TranslationMemory:
                 target_lang_code=self._lang_code
             )
             if s_clean and t_clean:
+                if characters is not None and idx < len(characters):
+                    row_char = str(characters[idx] or "").strip()
+                else:
+                    row_char = default_char
                 norm_h = _text_hash(s_clean)
-                dedup_pairs[norm_h] = (s_clean, t_clean)
-                legacy_hashes_by_norm.setdefault(norm_h, set()).add(_legacy_text_hash(s_clean))
+                speaker_key = _normalize_speaker(row_char)
+                dedup_key = (norm_h, speaker_key)
+                dedup_pairs[dedup_key] = (s_clean, t_clean, row_char)
+                legacy_hashes_by_key.setdefault(dedup_key, set()).add(_legacy_text_hash(s_clean))
         pairs = list(dedup_pairs.values())
         if not pairs:
             return 0
 
         sources = [p[0] for p in pairs]
         targets = [p[1] for p in pairs]
+        row_chars = [p[2] for p in pairs]
 
         # Batch embed all source lines with RAM caching
         embeddings = encode_texts_cached(embedder, sources)
 
         now = datetime.now().isoformat()
         records = []
-        for src, tgt, emb in zip(sources, targets, embeddings):
+        for src, tgt, row_char, emb in zip(sources, targets, row_chars, embeddings):
             records.append({
                 "source_hash": _text_hash(src),
                 "source": src,
                 "target": tgt,
                 "vector": emb.tolist(),
                 "episode": episode_name,
-                "character": character,
+                "character": row_char,
                 "is_user_edited": is_user_edited,
                 "timestamp": now,
             })
@@ -564,50 +612,86 @@ class TranslationMemory:
             )
         self._table = table
 
+        def _candidate_hashes(rec: Dict) -> List[str]:
+            key = (rec["source_hash"], _normalize_speaker(rec.get("character")))
+            return [rec["source_hash"], *sorted(legacy_hashes_by_key.get(key, ()))]
+
         records_to_add = records
         if not created:
+            all_hashes = list(dict.fromkeys(
+                h for r in records for h in _candidate_hashes(r)
+            ))
+            existing_rows = _query_rows_by_hashes(table, all_hashes)
+
             if is_user_edited:
-                # User edits overwrite all existing entries for matching normalized or legacy source hashes.
-                hashes = list(dict.fromkeys(
-                    h
-                    for r in records
-                    for h in (r["source_hash"], *sorted(legacy_hashes_by_norm.get(r["source_hash"], ())))
-                ))
-                for start in range(0, len(hashes), _HASH_FILTER_CHUNK_SIZE):
-                    chunk = hashes[start : start + _HASH_FILTER_CHUNK_SIZE]
-                    try:
-                        hash_list = ", ".join(f"'{h}'" for h in chunk)
-                        table.delete(f"source_hash IN ({hash_list})")
-                    except Exception:
-                        pass  # Table may be empty or filter syntax may vary
+                # User edits overwrite existing entries for matching (source_hash, speaker)
+                # without clobbering other speakers' entries for the same line.
+                if existing_rows is not None:
+                    existing_chars: Dict[Tuple[str, str], set] = {}
+                    for row in existing_rows:
+                        h = row.get("source_hash")
+                        if h:
+                            existing_chars.setdefault(
+                                (h, _normalize_speaker(row.get("character"))), set()
+                            ).add(row.get("character"))
+                    delete_pairs: List[Tuple[str, Optional[str]]] = []
+                    for r in records:
+                        sp_key = _normalize_speaker(r.get("character"))
+                        for h in _candidate_hashes(r):
+                            for raw_char in existing_chars.get((h, sp_key), ()):
+                                delete_pairs.append((h, raw_char))
+                    _delete_matching_rows(table, delete_pairs, auto_only=False)
+                else:
+                    for start in range(0, len(all_hashes), _HASH_FILTER_CHUNK_SIZE):
+                        chunk = all_hashes[start : start + _HASH_FILTER_CHUNK_SIZE]
+                        try:
+                            hash_list = ", ".join(f"'{h}'" for h in chunk)
+                            table.delete(f"source_hash IN ({hash_list})")
+                        except Exception:
+                            pass  # Table may be empty or filter syntax may vary
                 table.add(records_to_add)
             else:
-                # Automatic writes deduplicate by normalized and legacy source_hash without
-                # deleting or overwriting existing user-edited rows.
-                all_hashes = list(dict.fromkeys(
-                    h
-                    for r in records
-                    for h in (r["source_hash"], *sorted(legacy_hashes_by_norm.get(r["source_hash"], ())))
-                ))
-                protected_hashes = _fetch_user_edited_hashes(table, all_hashes)
-                records_to_add = [
-                    r for r in records
-                    if r["source_hash"] not in protected_hashes
-                    and not (legacy_hashes_by_norm.get(r["source_hash"], set()) & protected_hashes)
-                ]
-                if records_to_add:
-                    replace_hashes = list(dict.fromkeys(
-                        h
-                        for r in records_to_add
-                        for h in (r["source_hash"], *sorted(legacy_hashes_by_norm.get(r["source_hash"], ())))
-                    ))
-                    for start in range(0, len(replace_hashes), _HASH_FILTER_CHUNK_SIZE):
-                        chunk = replace_hashes[start : start + _HASH_FILTER_CHUNK_SIZE]
+                # Automatic writes deduplicate by (source_hash, speaker) without deleting
+                # other speakers or overwriting existing user-edited rows.
+                if existing_rows is not None:
+                    protected_pairs = {
+                        (row.get("source_hash"), _normalize_speaker(row.get("character")))
+                        for row in existing_rows
+                        if row.get("source_hash") and row.get("is_user_edited")
+                    }
+                    auto_chars: Dict[Tuple[str, str], set] = {}
+                    for row in existing_rows:
+                        h = row.get("source_hash")
+                        if h and not row.get("is_user_edited"):
+                            auto_chars.setdefault(
+                                (h, _normalize_speaker(row.get("character"))), set()
+                            ).add(row.get("character"))
+
+                    records_to_add = [
+                        r for r in records
+                        if not any(
+                            (h, _normalize_speaker(r.get("character"))) in protected_pairs
+                            for h in _candidate_hashes(r)
+                        )
+                    ]
+                    if records_to_add:
+                        delete_pairs = []
+                        for r in records_to_add:
+                            sp_key = _normalize_speaker(r.get("character"))
+                            for h in _candidate_hashes(r):
+                                for raw_char in auto_chars.get((h, sp_key), ()):
+                                    delete_pairs.append((h, raw_char))
+                        _delete_matching_rows(table, delete_pairs, auto_only=True)
+                        table.add(records_to_add)
+                else:
+                    # Lightweight test double without scalar search support.
+                    for start in range(0, len(all_hashes), _HASH_FILTER_CHUNK_SIZE):
+                        chunk = all_hashes[start : start + _HASH_FILTER_CHUNK_SIZE]
                         try:
                             hash_list = ", ".join(f"'{h}'" for h in chunk)
                             table.delete(f"source_hash IN ({hash_list}) AND is_user_edited = false")
                         except Exception:
-                            pass  # Table may be empty or filter syntax may vary
+                            pass
                     table.add(records_to_add)
 
         logger.info(
@@ -634,7 +718,8 @@ class TranslationMemory:
                     target_lines,
                     episode_name=f"{self._project}:{episode_name}",
                     character=character,
-                    is_user_edited=True
+                    is_user_edited=True,
+                    characters=characters,
                 )
             except Exception as e:
                 logger.error(f"Failed to add translations to global shared TM: {e}")

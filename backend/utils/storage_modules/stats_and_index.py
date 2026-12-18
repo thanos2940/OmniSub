@@ -23,6 +23,7 @@ _arr_library_cache = None
 _arr_library_cache_root: Optional[str] = None
 _library_cache = None
 _library_cache_root: Optional[str] = None
+_line_freq_cache: Dict[Tuple[str, str], Dict[str, int]] = {}
 
 # Thread-safe cache of resolved project.json path -> ((st_mtime_ns, st_size), is_disabled).
 # Intentionally separate from _arr_library_cache/_library_cache so episode-save invalidations
@@ -36,6 +37,22 @@ LIBRARY_FIELDS = ("show_name", "type", "arr_source", "arr_media_type", "target_l
 _LIBRARY_GROUPS = ("series", "movies", "universes", "other", "ignored")
 
 
+def invalidate_project_line_frequencies_cache(
+    project_name: Optional[str] = None,
+    projects_root: Optional[str] = None,
+) -> None:
+    """Invalidate cached project line frequencies (for one project or all projects)."""
+    with _cache_lock:
+        if project_name is None:
+            _line_freq_cache.clear()
+            return
+        if projects_root is not None:
+            _line_freq_cache.pop((projects_root, project_name), None)
+        else:
+            for key in [k for k in _line_freq_cache if k[1] == project_name]:
+                _line_freq_cache.pop(key, None)
+
+
 def invalidate_arr_library_cache() -> None:
     global _arr_library_cache, _arr_library_cache_root, _library_cache, _library_cache_root
     with _cache_lock:
@@ -43,6 +60,7 @@ def invalidate_arr_library_cache() -> None:
         _arr_library_cache_root = None
         _library_cache = None
         _library_cache_root = None
+        _line_freq_cache.clear()
 
 
 def invalidate_project_disabled_cache(project_file: Optional[Union[str, Path]] = None) -> None:
@@ -569,27 +587,100 @@ def get_library() -> Dict:
     return result
 
 
+def _count_normalized_lines(data: Optional[List[Dict]]) -> Dict[str, int]:
+    """Count occurrences of canonically normalized source lines in an episode cue list."""
+    from utils.translation_memory import _normalize_line
+
+    counts: Counter = Counter()
+    if not isinstance(data, list):
+        return {}
+    for entry in data:
+        if not isinstance(entry, dict):
+            continue
+        orig = entry.get("original", "")
+        if orig:
+            normalized = _normalize_line(str(orig))
+            if normalized:
+                counts[normalized] += 1
+    return dict(counts)
+
+
+def _scan_episode_line_counts_from_disk(project_name: str, episode_name: str) -> Dict[str, int]:
+    """Read one episode's data.json from disk and return its normalized line counts."""
+    ep_dir = _safe_episode_dir(project_name, episode_name)
+    data_file = ep_dir / "data.json"
+    if not data_file.exists():
+        return {}
+    try:
+        with open(data_file, "r", encoding="utf-8") as f:
+            result = json.load(f)
+        data = result if isinstance(result, list) else result.get("data", [])
+        return _count_normalized_lines(data)
+    except Exception:
+        return {}
+
+
+def _scan_project_line_frequencies_from_disk(project_name: str, episodes: List[str]) -> Dict[str, int]:
+    """Fallback: scan all episode data.json files in a project using canonical normalization."""
+    frequencies: Counter = Counter()
+    for ep_name in episodes:
+        counts = _scan_episode_line_counts_from_disk(project_name, ep_name)
+        if counts:
+            frequencies.update(counts)
+    return dict(frequencies)
+
+
 def get_project_line_frequencies(project_name: str) -> Dict[str, int]:
-    """Scan all episode data.json files in a project and count frequencies of original lines."""
+    """Return normalized original-line frequencies across all episodes in a project.
+
+    Uses an in-memory per-project cache backed by the incremental SQLite index in
+    ``metadata_index`` (seeding unindexed episodes on demand), falling back to a
+    normalized on-disk scan if SQLite is unavailable.
+    """
     from utils.storage_modules.episode_store import list_episodes
 
-    frequencies = Counter()
+    projects_root = str(_get_resolved_projects_dir())
+    cache_key = (projects_root, project_name)
+    with _cache_lock:
+        cached = _line_freq_cache.get(cache_key)
+        if cached is not None:
+            return dict(cached)
+
     episodes = list_episodes(project_name)
-    for ep_name in episodes:
-        ep_dir = _safe_episode_dir(project_name, ep_name)
-        data_file = ep_dir / "data.json"
-        if not data_file.exists():
-            continue
-        try:
-            with open(data_file, 'r', encoding='utf-8') as f:
-                result = json.load(f)
-            data = result if isinstance(result, list) else result.get("data", [])
-            for entry in data:
-                orig = entry.get("original", "")
-                if orig:
-                    normalized = orig.strip().lower()
-                    if normalized:
-                        frequencies[normalized] += 1
-        except Exception:
-            pass
-    return dict(frequencies)
+    disk_episodes = set(episodes)
+
+    try:
+        from utils import metadata_index
+
+        indexed_episodes = metadata_index.list_indexed_line_episodes(projects_root, project_name)
+    except Exception:
+        indexed_episodes = None
+
+    if indexed_episodes is not None:
+        stale = indexed_episodes - disk_episodes
+        for ep_name in stale:
+            try:
+                metadata_index.remove_episode_line_counts(projects_root, project_name, ep_name)
+            except Exception:
+                pass
+
+        missing = disk_episodes - indexed_episodes
+        seed_ok = True
+        if missing:
+            per_episode_counts = {
+                ep_name: _scan_episode_line_counts_from_disk(project_name, ep_name)
+                for ep_name in missing
+            }
+            seed_ok = metadata_index.upsert_many_episode_line_counts(
+                projects_root, project_name, per_episode_counts
+            )
+
+        if seed_ok:
+            freqs = metadata_index.get_project_line_frequencies(projects_root, project_name)
+            if freqs is not None:
+                with _cache_lock:
+                    _line_freq_cache[cache_key] = dict(freqs)
+                return dict(freqs)
+
+    # Best-effort fallback: normalized full-project scan from disk.
+    return _scan_project_line_frequencies_from_disk(project_name, episodes)
