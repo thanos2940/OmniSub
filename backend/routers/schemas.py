@@ -211,6 +211,9 @@ class SettingsRequest(BaseModel):
     intra_episode_reconcile_enabled: Optional[bool] = True
     reconcile_min_freq: Optional[int] = 2
     reconcile_max_lines: Optional[int] = 30
+    reconcile_max_terms: Optional[int] = 15
+    reconcile_max_occurrences_per_term: Optional[int] = 12
+    reconcile_prompt_token_budget: Optional[int] = 4000
     # Cap on per-line context-aware fallback calls during atomic translation of an episode
     # with partial (sub-20%) API failures; beyond this, remaining gaps are flagged for review.
     missing_fallback_max_lines: Optional[int] = 50

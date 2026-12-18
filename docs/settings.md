@@ -227,7 +227,7 @@ No field in the app. Change them through `POST /api/settings` only when you know
 | `thinking_budgets` | per role | Thinking tokens per kind of request (`0` = off). |
 | `tm_exact_reuse_max_words`, `tm_exact_reuse_require_same_speaker` | `6`, off | When a remembered short line is reused without asking the model. |
 | `morphology_normalization`, `morphology_stemming` | on, on | Greek-aware glossary matching. |
-| `intra_episode_reconcile_enabled`, `reconcile_min_freq`, `reconcile_max_lines` | on, `2`, `30` | Make repeated names and phrases consistent within an episode. |
+| `intra_episode_reconcile_enabled`, `reconcile_min_freq`, `reconcile_max_lines`, `reconcile_max_terms`, `reconcile_max_occurrences_per_term`, `reconcile_prompt_token_budget` | on, `2`, `30`, `15`, `12`, `4000` | Make repeated names and phrases consistent within an episode, with candidate and prompt token caps. |
 | `missing_fallback_max_lines`, `atomic_failure_threshold` | `50`, `0.20` | Line-by-line fallback for lines a request lost. |
 | `incremental_retranslate_enabled`, `incremental_min_unchanged_ratio` | on, `0.5` | When the English changes a little, translate only the changed lines. |
 | `incremental_save_throttle_seconds` | `8.0` | How often progress is written during a translation. |
