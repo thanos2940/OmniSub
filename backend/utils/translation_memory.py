@@ -1003,25 +1003,49 @@ class TranslationMemory:
         reused_indices: Optional[set] = None,
     ) -> str:
         """Format precomputed TM search results into a few-shot examples block."""
-        seen: set = set()
-        examples: List[str] = []
+        if max_examples <= 0 or not search_results:
+            return ""
+
+        candidates: List[Tuple[Tuple[int, float, int, str, str], str, str, str, bool]] = []
 
         for idx, matches in search_results.items():
             # If this line was actually reused, we skip its matches in few-shot block
             if reused_indices and idx in reused_indices:
                 continue
-            for match in matches:
+            for match in matches or ():
+                raw_score = match.get("score")
+                score = 0.0 if raw_score is None else float(raw_score)
                 # Skip near-exact matches if they were reused
-                if match["score"] >= exact_threshold and (reused_indices is None or idx in reused_indices):
+                if score >= exact_threshold and (reused_indices is None or idx in reused_indices):
                     continue
-                key = match["source"]
-                if key not in seen and len(examples) < max_examples:
-                    seen.add(key)
-                    edited_tag = " [verified]" if match["is_user_edited"] else ""
-                    examples.append(
-                        f"  EN: {match['source']}\n"
-                        f"  {target_language[:2].upper()}: {match['target']}{edited_tag}"
-                    )
+                is_user_edited = bool(match.get("is_user_edited"))
+                source = match.get("source") or ""
+                target = match.get("target") or ""
+                norm_key = _normalize_line(source)
+                dedup_key = norm_key or source
+                sort_key = (-int(is_user_edited), -score, idx, norm_key, source)
+                candidates.append((sort_key, dedup_key, source, target, is_user_edited))
+
+        if not candidates:
+            return ""
+
+        candidates.sort(key=lambda item: item[0])
+
+        seen: set = set()
+        examples: List[str] = []
+        lang_code = target_language[:2].upper()
+
+        for _, dedup_key, source, target, is_user_edited in candidates:
+            if dedup_key in seen:
+                continue
+            seen.add(dedup_key)
+            edited_tag = " [verified]" if is_user_edited else ""
+            examples.append(
+                f"  EN: {source}\n"
+                f"  {lang_code}: {target}{edited_tag}"
+            )
+            if len(examples) >= max_examples:
+                break
 
         if not examples:
             return ""

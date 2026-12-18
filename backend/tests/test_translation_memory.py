@@ -314,4 +314,184 @@ def test_filter_glossary_for_chunk_empty_inputs():
     assert filter_glossary_for_chunk(None, ["Hello world"]) == {"terms": []}
     glossary = {"terms": [{"term": "Tanjiro", "translation": "Ταντζίρο"}]}
     assert filter_glossary_for_chunk(glossary, []) == {"terms": []}
+def test_format_few_shot_block_ranks_verified_over_unverified_and_by_score():
+    search_results = {}
+    # 5 early unverified matches (cues 0..4, scores 0.81..0.85)
+    for i in range(5):
+        search_results[i] = [
+            {
+                "source": f"Early unverified line {i}",
+                "target": f"Πρώιμη γραμμή {i}",
+                "score": 0.81 + i * 0.01,
+                "is_user_edited": False,
+            }
+        ]
+    # 5 late verified matches (cues 100..104, scores 0.90..0.94)
+    for i in range(5):
+        search_results[100 + i] = [
+            {
+                "source": f"Late verified line {i}",
+                "target": f"Επαληθευμένη γραμμή {i}",
+                "score": 0.90 + i * 0.01,
+                "is_user_edited": True,
+            }
+        ]
+
+    block = TranslationMemory.format_few_shot_block(
+        search_results,
+        target_language="Greek",
+        max_examples=5,
+        exact_threshold=0.95,
+        reused_indices=set(),
+    )
+
+    expected = (
+        "Previous translations for reference:\n"
+        "  EN: Late verified line 4\n"
+        "  GR: Επαληθευμένη γραμμή 4 [verified]\n"
+        "  EN: Late verified line 3\n"
+        "  GR: Επαληθευμένη γραμμή 3 [verified]\n"
+        "  EN: Late verified line 2\n"
+        "  GR: Επαληθευμένη γραμμή 2 [verified]\n"
+        "  EN: Late verified line 1\n"
+        "  GR: Επαληθευμένη γραμμή 1 [verified]\n"
+        "  EN: Late verified line 0\n"
+        "  GR: Επαληθευμένη γραμμή 0 [verified]"
+    )
+    assert block == expected
+
+
+def test_format_few_shot_block_verified_beats_higher_score_unverified_and_sorts_scores_desc():
+    search_results = {
+        0: [
+            {"source": "Unverified high", "target": "Ανεπιβεβαίωτο υψηλό", "score": 0.94, "is_user_edited": False},
+            {"source": "Unverified low", "target": "Ανεπιβεβαίωτο χαμηλό", "score": 0.82, "is_user_edited": False},
+        ],
+        10: [
+            {"source": "Verified lower score", "target": "Επαληθευμένο", "score": 0.80, "is_user_edited": True},
+        ],
+    }
+
+    block = TranslationMemory.format_few_shot_block(search_results, max_examples=3)
+    lines = block.splitlines()
+    assert lines == [
+        "Previous translations for reference:",
+        "  EN: Verified lower score",
+        "  GR: Επαληθευμένο [verified]",
+        "  EN: Unverified high",
+        "  GR: Ανεπιβεβαίωτο υψηλό",
+        "  EN: Unverified low",
+        "  GR: Ανεπιβεβαίωτο χαμηλό",
+    ]
+
+
+def test_format_few_shot_block_deterministic_tie_breaking():
+    # Equal (is_user_edited, score) ties break on (idx, norm_key, raw_source)
+    # regardless of dict insertion order.
+    hits_order_a = {
+        5: [
+            {"source": "Beta!", "target": "Βήτα", "score": 0.88, "is_user_edited": False},
+            {"source": "Alpha!", "target": "Άλφα", "score": 0.88, "is_user_edited": False},
+        ],
+        2: [
+            {"source": "Gamma", "target": "Γάμμα", "score": 0.88, "is_user_edited": False},
+        ],
+    }
+    hits_order_b = {
+        2: [
+            {"source": "Gamma", "target": "Γάμμα", "score": 0.88, "is_user_edited": False},
+        ],
+        5: [
+            {"source": "Alpha!", "target": "Άλφα", "score": 0.88, "is_user_edited": False},
+            {"source": "Beta!", "target": "Βήτα", "score": 0.88, "is_user_edited": False},
+        ],
+    }
+
+    block_a = TranslationMemory.format_few_shot_block(hits_order_a, max_examples=5)
+    block_b = TranslationMemory.format_few_shot_block(hits_order_b, max_examples=5)
+    assert block_a == block_b
+    assert block_a.splitlines() == [
+        "Previous translations for reference:",
+        "  EN: Gamma",
+        "  GR: Γάμμα",
+        "  EN: Alpha!",
+        "  GR: Άλφα",
+        "  EN: Beta!",
+        "  GR: Βήτα",
+    ]
+
+
+def test_format_few_shot_block_deduplicates_normalized_variants_keeping_best_ranked():
+    search_results = {
+        0: [{"source": "Wait!", "target": "Περίμενε!", "score": 0.82, "is_user_edited": False}],
+        1: [{"source": "wait...", "target": "περίμενε...", "score": 0.83, "is_user_edited": False}],
+        2: [{"source": "WAIT?!", "target": "ΠΕΡΙΜΕΝΕ;", "score": 0.84, "is_user_edited": False}],
+        3: [{"source": "- Wait", "target": "- Περίμενε", "score": 0.85, "is_user_edited": False}],
+        4: [{"source": "  Wait,  ", "target": "Στάσου,", "score": 0.81, "is_user_edited": True}],
+        5: [{"source": "Let's go.", "target": "Πάμε.", "score": 0.86, "is_user_edited": False}],
+    }
+
+    block = TranslationMemory.format_few_shot_block(search_results, max_examples=5)
+    # All 5 "wait" variants collapse into the verified one; "Let's go." gets the second slot.
+    assert block.splitlines() == [
+        "Previous translations for reference:",
+        "  EN:   Wait,  ",
+        "  GR: Στάσου, [verified]",
+        "  EN: Let's go.",
+        "  GR: Πάμε.",
+    ]
+
+
+def test_format_few_shot_block_respects_reused_indices_and_exact_threshold():
+    search_results = {
+        0: [{"source": "Reused cue", "target": "Επαναχρησιμοποιημένο", "score": 0.90, "is_user_edited": True}],
+        1: [{"source": "Near exact", "target": "Σχεδόν ακριβές", "score": 0.97, "is_user_edited": True}],
+        2: [{"source": "Good reference", "target": "Καλή αναφορά", "score": 0.89, "is_user_edited": False}],
+    }
+
+    # reused_indices=None skips matches with score >= exact_threshold
+    block_default = TranslationMemory.format_few_shot_block(
+        search_results, exact_threshold=0.95, reused_indices=None
+    )
+    assert "Near exact" not in block_default
+    assert "Reused cue" in block_default
+    assert "Good reference" in block_default
+
+    # reused_indices={0} skips cue 0, but keeps cue 1 even though score >= exact_threshold
+    block_with_reused = TranslationMemory.format_few_shot_block(
+        search_results, exact_threshold=0.95, reused_indices={0}
+    )
+    assert "Reused cue" not in block_with_reused
+    assert "Near exact" in block_with_reused
+    assert "Good reference" in block_with_reused
+
+
+def test_format_few_shot_block_edge_cases_punctuation_missing_fields_and_non_positive_max():
+    # Punctuation-only sources normalize to "" -> fall back to raw source so distinct ones survive
+    punct_results = {
+        0: [
+            {"source": "...", "target": "...", "score": 0.85, "is_user_edited": False},
+            {"source": "?!", "target": ";!", "score": 0.84, "is_user_edited": False},
+            {"source": "...", "target": "dup", "score": 0.80, "is_user_edited": False},
+        ],
+        1: [
+            # Missing is_user_edited and score keys default safely to False and 0.0
+            {"source": "Fallback defaults", "target": "Προεπιλογή"},
+        ],
+    }
+
+    block = TranslationMemory.format_few_shot_block(punct_results, max_examples=5)
+    assert block.splitlines() == [
+        "Previous translations for reference:",
+        "  EN: ...",
+        "  GR: ...",
+        "  EN: ?!",
+        "  GR: ;!",
+        "  EN: Fallback defaults",
+        "  GR: Προεπιλογή",
+    ]
+
+    assert TranslationMemory.format_few_shot_block(punct_results, max_examples=0) == ""
+    assert TranslationMemory.format_few_shot_block(punct_results, max_examples=-3) == ""
+    assert TranslationMemory.format_few_shot_block({}, max_examples=5) == ""
 
