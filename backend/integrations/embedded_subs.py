@@ -162,21 +162,29 @@ def _find_beside(directory: Path, base: str) -> Optional[str]:
 
 
 def resolve_tools(config: Optional[Dict] = None) -> Optional[EmbeddedTools]:
-    """Locate the ffmpeg/ffprobe pair, or None when either is missing.
+    """Locate the ffmpeg/ffprobe pair, or None when either is missing or invalid.
 
     ``ffmpeg_path`` may point at the executable itself or at the directory holding
-    it; ffprobe is resolved as its sibling. With no setting we fall back to PATH,
-    which is how the Docker image (and most Linux hosts) will find it.
+    it; both ffmpeg and its sibling ffprobe are validated before use. With no
+    setting we fall back to PATH, which is how the Docker image (and most Linux
+    hosts) will find it.
     """
+    from utils.executable_validation import validate_ffmpeg_path
+
     config = config if config is not None else {}
     configured = (config.get("ffmpeg_path") or "").strip()
 
     ffmpeg = ffprobe = None
     if configured:
-        p = Path(configured)
-        directory = p if p.is_dir() else p.parent
-        ffmpeg = str(p) if p.is_file() else _find_beside(directory, "ffmpeg")
-        ffprobe = _find_beside(directory, "ffprobe")
+        try:
+            validated = validate_ffmpeg_path(configured)
+        except ValueError as e:
+            logger.warning("Ignoring invalid configured ffmpeg_path %r: %s", configured, e)
+            return None
+        if validated is not None:
+            resolved_ffmpeg, resolved_ffprobe = validated
+            ffmpeg = str(resolved_ffmpeg)
+            ffprobe = str(resolved_ffprobe) if resolved_ffprobe is not None else None
 
     if not ffmpeg:
         ffmpeg = shutil.which("ffmpeg")

@@ -50,6 +50,18 @@ CONFIG_FILES = (
 _ALLOWED_CONFIG_FILES = frozenset(CONFIG_FILES)
 _ALLOWED_DB_RELS = frozenset(PurePosixPath(name.replace("\\", "/")).as_posix() for name in KNOWN_DB_NAMES)
 _ALLOWED_SUBTREE_PREFIXES = ("projects", "translation_memory")
+_ALLOWED_PROJECT_EXTENSIONS = frozenset({
+    ".json",
+    ".srt",
+    ".ass",
+    ".ssa",
+    ".vtt",
+    ".sub",
+    ".idx",
+    ".txt",
+    ".log",
+    ".bak",
+})
 _DISALLOWED_LEAF_SUFFIXES = ("-wal", "-shm", "-journal", ".pre_import.bak")
 _DRIVE_PREFIX_RE = re.compile(r"^[a-zA-Z]:")
 
@@ -60,7 +72,8 @@ def _validate_bundle_member(member: str) -> str:
     Allowed targets:
       - Exact matches in ``CONFIG_FILES``
       - ``databases/<rel>`` where ``<rel>`` is in ``KNOWN_DB_NAMES``
-      - Relative files under ``projects/`` or ``translation_memory/``
+      - Relative files under ``projects/`` with an allowed OmniSub data/subtitle extension
+      - Relative files under ``translation_memory/`` (including LanceDB dataset files)
     """
     if not isinstance(member, str) or not member:
         raise ValueError("Migration bundle contains an empty or non-string member path")
@@ -86,7 +99,13 @@ def _validate_bundle_member(member: str) -> str:
             return normalized
         raise ValueError(f"Unknown database path in migration bundle: {member!r}")
 
-    if parts[0] in _ALLOWED_SUBTREE_PREFIXES and len(parts) >= 2:
+    if parts[0] == "projects" and len(parts) >= 2:
+        suffix = PurePosixPath(parts[-1]).suffix.lower()
+        if suffix not in _ALLOWED_PROJECT_EXTENSIONS:
+            raise ValueError(f"Disallowed file extension in projects/ bundle entry: {member!r}")
+        return normalized
+
+    if parts[0] == "translation_memory" and len(parts) >= 2:
         return normalized
 
     raise ValueError(f"Path outside backup allowlist in migration bundle: {member!r}")
@@ -574,20 +593,25 @@ def _check_expansion(zf: zipfile.ZipFile, members: List[str], zip_path: Path, st
         )
 
 
-def _blank_invalid_executable_paths(cfg: dict) -> None:
+def _blank_invalid_executable_paths(cfg: dict, data_dir: Optional[Path] = None) -> None:
     """Run the executable paths through the same checks POST /api/settings applies; a value that
-    fails (unrelated program, or simply not present on this server) is blanked."""
-    from routers.settings import _validate_alass_path, _validate_ffmpeg_path, _validate_subtitle_edit_path
-    for key, validate in (("subtitle_edit_path", _validate_subtitle_edit_path),
-                          ("ffmpeg_path", _validate_ffmpeg_path),
-                          ("alass_path", _validate_alass_path)):
+    fails (unrelated program, symlink bypass, DATA_DIR path, or simply not present on this server)
+    is blanked."""
+    from utils.executable_validation import (
+        validate_alass_path,
+        validate_ffmpeg_path,
+        validate_subtitle_edit_path,
+    )
+    for key, validate in (("subtitle_edit_path", validate_subtitle_edit_path),
+                          ("ffmpeg_path", validate_ffmpeg_path),
+                          ("alass_path", validate_alass_path)):
         value = cfg.get(key)
         if not value:
             continue
         try:
             if not isinstance(value, str):
                 raise ValueError("not a string")
-            validate(value)
+            validate(value, data_dir=data_dir)
         except Exception as e:
             logger.warning(f"Migration import: blanked {key}={value!r} from the bundle "
                            f"({getattr(e, 'detail', None) or e})")
@@ -638,7 +662,7 @@ def _sanitize_staged_config(staging: Path, target_dir: Path) -> None:
         except Exception as e:
             # Unreadable live config: refuse rather than install one with the bundle's credentials.
             raise ValueError(f"Could not read this server's config.json ({e}); fix it before importing.")
-    _blank_invalid_executable_paths(cfg)
+    _blank_invalid_executable_paths(cfg, data_dir=target_dir)
     keep_target_server_settings(cfg, live_cfg)
     with open(staged, "w", encoding="utf-8") as f:
         json.dump(cfg, f, indent=2)

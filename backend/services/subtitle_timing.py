@@ -78,17 +78,12 @@ def apply_export_offset(content: str, ext: str, offset_ms: Optional[int]) -> str
 
 
 def _is_valid_alass_executable(cand: Path) -> bool:
-    """Return True iff ``cand`` is an absolute path to an existing alass* executable file."""
+    """Return True iff ``cand`` is an absolute path to an existing alass* executable outside DATA_DIR."""
+    from utils.executable_validation import validate_alass_path
+
     try:
-        if not cand.is_absolute() or not cand.is_file():
-            return False
-        if not cand.stem.lower().startswith("alass"):
-            return False
-        resolved = cand.resolve()
-        if not resolved.is_file() or not resolved.stem.lower().startswith("alass"):
-            return False
-        return True
-    except OSError:
+        return validate_alass_path(cand) is not None
+    except ValueError:
         return False
 
 
