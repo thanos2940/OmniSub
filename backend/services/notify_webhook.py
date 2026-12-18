@@ -7,6 +7,7 @@
 
 Never raises: a notification that cannot be delivered is logged and dropped.
 """
+import asyncio
 import logging
 from datetime import datetime, timezone
 from typing import Any, Dict, Optional, Tuple
@@ -14,6 +15,7 @@ from typing import Any, Dict, Optional, Tuple
 import httpx
 
 from utils import storage
+from utils.url_validation import validate_outbound_url
 
 logger = logging.getLogger("omnisub.notify_webhook")
 TIMEOUT = 10.0
@@ -55,7 +57,13 @@ def send_sync(event: str, title: str, message: str, details: Optional[Dict[str, 
         url = (url or cfg_url).strip()
         if not url:
             return False
-        resp = httpx.post(url, timeout=TIMEOUT, **request_for(event, title, message, details, fmt or cfg_fmt))
+        url = validate_outbound_url(url, allow_private_lan=True)
+        resp = httpx.post(
+            url,
+            timeout=TIMEOUT,
+            follow_redirects=False,
+            **request_for(event, title, message, details, fmt or cfg_fmt),
+        )
         if resp.status_code >= 400:
             logger.warning("Notification webhook answered %s for '%s'", resp.status_code, event)
             return False
@@ -72,7 +80,8 @@ async def send(event: str, title: str, message: str, details: Optional[Dict[str,
         url, fmt = _target(config)
         if not url:
             return False
-        async with httpx.AsyncClient(timeout=TIMEOUT) as client:
+        url = await asyncio.to_thread(validate_outbound_url, url, allow_private_lan=True)
+        async with httpx.AsyncClient(timeout=TIMEOUT, follow_redirects=False) as client:
             resp = await client.post(url, **request_for(event, title, message, details, fmt))
         if resp.status_code >= 400:
             logger.warning("Notification webhook answered %s for '%s'", resp.status_code, event)

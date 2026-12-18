@@ -15,6 +15,11 @@ from utils.executable_validation import (
     validate_subtitle_edit_path,
 )
 from utils.rate_limiter import translation_rate_limiter, per_model_rate_limiter
+from utils.url_validation import (
+    URLValidationError,
+    validate_discord_webhook_url,
+    validate_outbound_url,
+)
 from routers.schemas import SettingsRequest, ApiKeyRequest
 
 router = APIRouter()
@@ -305,6 +310,28 @@ async def update_settings(settings: SettingsRequest):
     for key in SECRET_KEYS:
         if payload.get(key) == SECRET_SENTINEL:
             payload.pop(key)
+    for url_field in (
+        "notify_webhook_url",
+        "sonarr_url",
+        "radarr_url",
+        "plex_url",
+        "jellyfin_url",
+        "emby_url",
+    ):
+        if url_field in payload:
+            raw_url = str(payload[url_field] or "").strip()
+            if raw_url:
+                try:
+                    validate_outbound_url(raw_url, allow_private_lan=True, resolve_dns=False)
+                except URLValidationError as exc:
+                    raise HTTPException(status_code=400, detail=f"Invalid {url_field}: {exc}")
+    if "discord_webhook_url" in payload:
+        raw_discord_url = str(payload["discord_webhook_url"] or "").strip()
+        if raw_discord_url:
+            try:
+                validate_discord_webhook_url(raw_discord_url, resolve_dns=False)
+            except URLValidationError as exc:
+                raise HTTPException(status_code=400, detail=f"Invalid discord_webhook_url: {exc}")
     if "path_mappings" in payload:
         pm = payload.pop("path_mappings")
         if pm is not None and "arr_path_mappings" not in payload:
@@ -462,10 +489,16 @@ async def test_notification(request: Optional[NotificationTestRequest] = None):
            config.get("notify_webhook_format")) or "json"
     if not str(url).strip():
         raise HTTPException(status_code=400, detail="Enter a webhook URL first.")
+    try:
+        validated_url = await asyncio.to_thread(
+            validate_outbound_url, str(url).strip(), allow_private_lan=True
+        )
+    except URLValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
     ok = await asyncio.to_thread(
         notify_webhook.send_sync, "test", "Omnisub test notification",
         "If you can read this, Omnisub's notifications reach you.", {"show": "Example Show", "episode": "S01E01"},
-        config, str(url).strip(), fmt)
+        config, validated_url, fmt)
     if not ok:
         raise HTTPException(status_code=502, detail="The webhook did not accept the notification. Check the URL and the log.")
     return {"status": "sent"}

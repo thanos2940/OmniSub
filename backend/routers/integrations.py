@@ -13,6 +13,7 @@ from fastapi import APIRouter, HTTPException, BackgroundTasks, Header, Query, Re
 from utils import storage
 from utils.jobs_manager import create_job, update_job
 from utils.language_codes import to_code
+from utils.url_validation import URLValidationError, validate_outbound_url
 from integrations.sonarr import SonarrConfig, test_connection as sonarr_test_connection
 from integrations.radarr import RadarrConfig, test_connection as radarr_test_connection
 from integrations.media_sync_engine import MediaSyncEngine
@@ -134,11 +135,14 @@ def _resolve_test_target(requested_url: Optional[str], requested_key: Optional[s
     if key == SECRET_SENTINEL:
         key = ""
     url = (requested_url or "").strip()
-    if key:
-        return url or stored_url, key
-    if url and _normalize_url(url) != _normalize_url(stored_url):
+    target_url = url or stored_url
+    if not key and url and _normalize_url(url) != _normalize_url(stored_url):
         raise HTTPException(status_code=400, detail=_DIFFERENT_ADDRESS_NEEDS_KEY)
-    return url or stored_url, stored_key or ""
+    try:
+        target_url = validate_outbound_url(target_url, allow_private_lan=True)
+    except URLValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    return target_url, (key if key else (stored_key or ""))
 
 
 @router.post("/integrations/sonarr/test")

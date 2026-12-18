@@ -199,6 +199,10 @@ def test_an_export_survives_a_plex_that_cannot_be_reached(tmp_path, monkeypatch)
 @pytest.fixture
 def plex_http(monkeypatch):
     """Route every PlexClient through a mock transport; the test sets ``.status``."""
+    import ipaddress
+    from utils import url_validation
+
+    monkeypatch.setattr(url_validation, "_resolve_host", lambda host, port: [ipaddress.IPv4Address("192.168.1.50")])
     state = type("State", (), {"requests": [], "status": 200})()
     real = plex_module.PlexClient
     monkeypatch.setattr(

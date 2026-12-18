@@ -180,12 +180,18 @@ class TestNotifier:
         assert n.item_failed(EP) is True
 
     def test_default_sender_posts_embed(self, monkeypatch):
+        import ipaddress
+        from utils import url_validation
+
         posted = {}
 
-        def fake_post(url, json=None, timeout=None):
-            posted.update(url=url, json=json)
+        def fake_post(url, json=None, timeout=None, follow_redirects=None):
+            posted.update(url=url, json=json, follow_redirects=follow_redirects)
             return httpx.Response(204)
+        monkeypatch.setattr(url_validation, "_resolve_host", lambda host, port: [ipaddress.IPv4Address("162.159.137.232")])
         monkeypatch.setattr(discord_notifier.httpx, "post", fake_post)
-        n = AutopilotNotifier(config_provider=lambda: {"discord_webhook_url": "https://d/h"}, clock=Clock())
+        webhook_url = "https://discord.com/api/webhooks/123456/token"
+        n = AutopilotNotifier(config_provider=lambda: {"discord_webhook_url": webhook_url}, clock=Clock())
         assert n.engine_missing(2) is True
-        assert posted["url"] == "https://d/h" and posted["json"]["embeds"][0]["title"].startswith("No translation")
+        assert posted["url"] == webhook_url and posted["follow_redirects"] is False
+        assert posted["json"]["embeds"][0]["title"].startswith("No translation")
