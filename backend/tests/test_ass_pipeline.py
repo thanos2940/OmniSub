@@ -102,6 +102,54 @@ def test_ass_reconstruction_preserves_styles_and_karaoke(temp_projects_dir):
     assert "Dialogue:" in out
 
 
+def test_ssa_reconstruction_applies_translations_and_preserves_styles(temp_projects_dir):
+    """Importing and exporting a .ssa episode routes fmt='ssa' through ass_parser
+    so translations are injected and styles/karaoke are preserved."""
+    sample_ssa = (
+        "[Script Info]\n"
+        "Title: SSA Pipeline Test\n"
+        "ScriptType: v4.00\n"
+        "PlayResX: 1920\n"
+        "PlayResY: 1080\n\n"
+        "[V4 Styles]\n"
+        "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, TertiaryColour, BackColour, Bold, Italic, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, AlphaLevel, Encoding\n"
+        "Style: Default,Arial,20,16777215,65535,65535,-2147483640,0,0,1,2,2,2,10,10,10,0,1\n"
+        "Style: Sign,Arial,24,65535,65535,65535,-2147483640,0,0,1,2,2,6,10,10,10,0,1\n\n"
+        "[Events]\n"
+        "Format: Marked, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+        "Dialogue: Marked=0,0:00:01.00,0:00:02.00,Default,,0000,0000,0000,,I was walking home\n"
+        "Dialogue: Marked=0,0:00:02.10,0:00:03.00,Sign,,0000,0000,0000,,{\\pos(320,40)}WELCOME TO TOKYO\n"
+        "Dialogue: Marked=0,0:00:05.00,0:00:07.00,Default,,0000,0000,0000,,{\\k50}la {\\k50}la {\\k50}la\n"
+    )
+    import_and_clean_srt("proj", "E02_SSA", sample_ssa, filename="video.ssa")
+
+    ep = storage.load_episode("proj", "E02_SSA")
+    data = ep["data"]
+    assert len(data) == 3
+
+    data[0]["translated"] = "Περπατούσα προς το σπίτι"
+    data[0]["translations"] = {"el": "Περπατούσα προς το σπίτι"}
+    data[1]["translated"] = "ΚΑΛΩΣ ΗΡΘΑΤΕ"
+    data[1]["translations"] = {"el": "ΚΑΛΩΣ ΗΡΘΑΤΕ"}
+
+    out = reconstruct_cleaned_srt("proj", "E02_SSA", data, "el")
+
+    # Preserved structural sections and styles.
+    assert "[Script Info]" in out
+    assert "Style: Default" in out
+    assert "Style: Sign" in out
+    # Translations applied (not untranslated English source).
+    assert "Περπατούσα προς το σπίτι" in out
+    assert "I was walking home" not in out
+    assert "{\\pos(320,40)}ΚΑΛΩΣ ΗΡΘΑΤΕ" in out
+    assert "WELCOME TO TOKYO" not in out
+    # Karaoke markup passed through untouched.
+    assert "\\k50" in out
+    # Output is ASS/SSA, not SRT.
+    assert "Dialogue:" in out
+    assert "-->" not in out
+
+
 def test_ass_line_deletion_drops_cue_from_export(temp_projects_dir):
     """Deleting a cue in the editor removes it from the reconstructed .ass export
     instead of leaving the untranslated source text behind (was the last ASS gap)."""
