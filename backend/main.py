@@ -126,6 +126,7 @@ async def _auto_update_loop():
 async def _batch_loop():
     """Drain BACKLOG items via the Gemini Batch API when enabled (Plan 01)."""
     from services.batch_translator import batch_translator
+    from utils.rate_limiter import DailyLimitExhausted
     while True:
         try:
             config = storage.load_global_config()
@@ -136,6 +137,9 @@ async def _batch_loop():
                 await asyncio.sleep(60)
         except asyncio.CancelledError:
             break
+        except DailyLimitExhausted as e:
+            logger.warning(f"Batch loop paused by daily limit: {e}")
+            await asyncio.sleep(120)
         except Exception as e:
             logger.error(f"Batch loop error (non-critical): {e}", exc_info=True)
             await asyncio.sleep(120)

@@ -69,8 +69,8 @@ def test_cache_steps_rejects_handle_expiring_in_5_seconds_and_requests_fresh_cre
             reply = None
 
     assert ("delete", "cachedContents/expiring-in-5s") in ops
-    assert ("acquire", None) in ops
     assert ("create", None) in ops
+    assert ("acquire", None) not in ops
     assert cache_name == "cachedContents/fresh-handle"
     assert updated["context_cache_name"] == "cachedContents/fresh-handle"
 

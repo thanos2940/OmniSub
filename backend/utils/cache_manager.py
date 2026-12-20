@@ -176,8 +176,30 @@ def _is_non_retryable_cache_error(exc: Exception) -> bool:
     return False
 
 
+def _is_rate_limit_error(exc: Exception) -> bool:
+    """True if an exception indicates a 429 / quota / DailyLimitExhausted error."""
+    from utils.rate_limiter import DailyLimitExhausted
+
+    if isinstance(exc, DailyLimitExhausted):
+        return True
+    e_name = type(exc).__name__
+    msg = str(exc).lower()
+    return (
+        "ResourceExhausted" in e_name
+        or "TooManyRequests" in e_name
+        or "429" in msg
+        or "resource_exhausted" in msg
+        or "quota exceeded" in msg
+    )
+
+
 def _delete_remote_cache(cache_name: str) -> None:
-    """Best-effort delete of a single remote Gemini cached content handle."""
+    """Best-effort delete of a single remote Gemini cached content handle.
+
+    Swallows 404 / already-expired / non-rate-limit errors, but re-raises 429
+    and quota errors so ``rate_limited_call`` / ``rate_limited_call_sync`` can
+    report backoff and latch daily exhaustion.
+    """
     if not cache_name:
         return
     try:
@@ -185,6 +207,8 @@ def _delete_remote_cache(cache_name: str) -> None:
         client.caches.delete(name=cache_name)
         logger.debug(f"Deleted old cache: {cache_name}")
     except Exception as e:
+        if _is_rate_limit_error(e):
+            raise
         # Cache may have already expired or been deleted — that's fine
         logger.debug(f"Could not delete cache '{cache_name}': {e}")
 
@@ -321,7 +345,10 @@ def invalidate_cache(metadata: Dict) -> Dict:
         cache_names.append(legacy_name)
 
     for cache_name in cache_names:
-        _delete_remote_cache(cache_name)
+        try:
+            _delete_remote_cache(cache_name)
+        except Exception as e:
+            logger.debug(f"Could not delete cache '{cache_name}' during invalidation: {e}")
 
     _sync_legacy_cache_keys(metadata, None, None, None)
     metadata["context_cache_slots"] = {}
@@ -426,11 +453,11 @@ def _touch_slot(slots: Dict[str, Dict[str, Any]], slot_key: str, slot: Dict[str,
 
 
 # The steps get_or_create_cache and get_or_create_cache_async share. The generator holds every rule (slots,
-# legacy migration, negative-cache cooldowns, LRU eviction); what talks to Gemini or waits on the rate limiter
-# is yielded as a request, which the sync driver runs in place and the async driver runs off the event loop:
+# legacy migration, negative-cache cooldowns, LRU eviction); what talks to Gemini is yielded as a request,
+# which the sync driver runs through rate_limited_call_sync and the async driver runs through rate_limited_call
+# (off the event loop):
 #   ("get", name)     -> client.caches.get(name=name); a failure is thrown back into the generator
-#   ("delete", name)  -> best-effort remote delete; nothing is sent back
-#   ("acquire", None) -> one rate-limiter token for model_name
+#   ("delete", name)  -> best-effort remote delete (rate-limited); DailyLimitExhausted is thrown back
 #   ("create", None)  -> client.caches.create(...); the cache is sent back, a failure is thrown back
 _CacheRequest = Tuple[str, Optional[str]]
 
@@ -559,12 +586,15 @@ def _cache_steps(
                 return stored_name, metadata
         else:
             # No parseable expiry — verify the cache still exists remotely
+            from utils.rate_limiter import DailyLimitExhausted
             try:
                 yield ("get", stored_name)
                 _touch_slot(slots, slot_key, slot, now_iso)
                 _sync_legacy_cache_keys(metadata, stored_name, stored_fingerprint, stored_expiry)
                 logger.debug(f"Reusing valid cache (no expiry check): {stored_name} (slot: {slot_key})")
                 return stored_name, metadata
+            except DailyLimitExhausted:
+                raise
             except Exception:
                 logger.debug(f"Stored cache '{stored_name}' no longer exists")
 
@@ -592,8 +622,8 @@ def _cache_steps(
             slot["expiry"] = None
 
     # 4. Create new cache with rate limiter pacing
+    from utils.rate_limiter import DailyLimitExhausted
     try:
-        yield ("acquire", None)
         cache = yield ("create", None)
 
         # Parse expiry from cache response
@@ -617,6 +647,9 @@ def _cache_steps(
         _sync_legacy_cache_keys(metadata, cache.name, current_fingerprint, cache_expiry)
         logger.debug(f"Created new cache: {cache.name} (slot: {slot_key}, fingerprint: {current_fingerprint})")
         return cache.name, metadata
+
+    except DailyLimitExhausted:
+        raise
 
     except Exception as e:
         logger.debug(f"Failed to create cache for slot '{slot_key}' (will proceed without): {e}")
@@ -722,15 +755,24 @@ def get_or_create_cache(
             return done.value
         reply, error = None, None
         try:
+            from utils.api_call_wrapper import rate_limited_call_sync
+            from utils.rate_limiter import DailyLimitExhausted, per_model_rate_limiter
+
+            limiter = per_model_rate_limiter.get_limiter(model_name)
             if op == "get":
-                reply = _get_remote_cache(arg)
+                reply = rate_limited_call_sync(lambda arg=arg: _get_remote_cache(arg), limiter)
             elif op == "delete":
-                _delete_remote_cache(arg)
-            elif op == "acquire":
-                from utils.rate_limiter import per_model_rate_limiter
-                per_model_rate_limiter.get_limiter(model_name).acquire_sync()
+                try:
+                    rate_limited_call_sync(lambda arg=arg: _delete_remote_cache(arg), limiter)
+                except DailyLimitExhausted:
+                    raise
+                except Exception as del_err:
+                    logger.debug(f"Could not delete cache '{arg}': {del_err}")
             elif op == "create":
-                reply = _create_remote_cache(metadata, model_name, system_instruction, ttl_seconds=effective_ttl)
+                reply = rate_limited_call_sync(
+                    lambda: _create_remote_cache(metadata, model_name, system_instruction, ttl_seconds=effective_ttl),
+                    limiter,
+                )
         except Exception as e:
             error = e
 
@@ -841,20 +883,33 @@ async def get_or_create_cache_async(
                 return cache_name, updated_meta
             reply, error = None, None
             try:
+                from utils.api_call_wrapper import rate_limited_call
+                from utils.rate_limiter import DailyLimitExhausted, per_model_rate_limiter
+
+                limiter = per_model_rate_limiter.get_limiter(model_name)
                 if op == "get":
-                    reply = await asyncio.to_thread(_get_remote_cache, arg)
+                    reply = await rate_limited_call(
+                        lambda arg=arg: asyncio.to_thread(_get_remote_cache, arg),
+                        limiter,
+                    )
                 elif op == "delete":
                     mutated_remote = True
-                    await asyncio.to_thread(_delete_remote_cache, arg)
-                elif op == "acquire":
-                    from utils.rate_limiter import per_model_rate_limiter
-                    acquired = per_model_rate_limiter.get_limiter(model_name).acquire()
-                    if inspect.isawaitable(acquired):
-                        await acquired
+                    try:
+                        await rate_limited_call(
+                            lambda arg=arg: asyncio.to_thread(_delete_remote_cache, arg),
+                            limiter,
+                        )
+                    except DailyLimitExhausted:
+                        raise
+                    except Exception as del_err:
+                        logger.debug(f"Could not delete cache '{arg}': {del_err}")
                 elif op == "create":
                     mutated_remote = True
-                    reply = await asyncio.to_thread(
-                        _create_remote_cache, metadata, model_name, system_instruction, effective_ttl
+                    reply = await rate_limited_call(
+                        lambda: asyncio.to_thread(
+                            _create_remote_cache, metadata, model_name, system_instruction, effective_ttl
+                        ),
+                        limiter,
                     )
             except Exception as e:
                 error = e

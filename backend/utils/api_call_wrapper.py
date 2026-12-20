@@ -143,7 +143,9 @@ async def rate_limited_call(
     last_exception = None
 
     for attempt in range(max_retries + 1):
-        await rate_limiter.acquire()
+        acquired = rate_limiter.acquire()
+        if inspect.isawaitable(acquired):
+            await acquired
 
         try:
             res_or_coro = coro_factory()
@@ -252,6 +254,120 @@ async def rate_limited_call(
 
             # Other errors (400, 401, 500 etc) should fail immediately
             logger.error(f"Non-retryable error in rate_limited_call: {e_name}: {e}")
+            raise
+
+    if last_exception:
+        raise last_exception
+
+
+def rate_limited_call_sync(
+    func: Callable[[], Any],
+    rate_limiter: Any,
+    max_retries: int = 3,
+    base_delay: float = 2.0,
+    max_delay: float = 60.0,
+) -> Any:
+    """
+    Synchronous counterpart to rate_limited_call with proactive throttling and reactive backoff.
+    """
+    last_exception = None
+
+    for attempt in range(max_retries + 1):
+        rate_limiter.acquire_sync()
+
+        try:
+            res = func()
+            if hasattr(rate_limiter, "clear_daily_exhausted_latch"):
+                rate_limiter.clear_daily_exhausted_latch()
+            elif hasattr(rate_limiter, "clear_daily_limit"):
+                rate_limiter.clear_daily_limit()
+            report_success = getattr(rate_limiter, "report_success", None)
+            if callable(report_success):
+                report_success()
+            return res
+
+        except (google.api_core.exceptions.ResourceExhausted,
+                google.api_core.exceptions.TooManyRequests) as e:
+            last_exception = e
+            retry_after = parse_retry_after(e)
+
+            if is_daily_quota_error(e):
+                logger.error("Daily API quota exceeded (detected from 429 response). Halting model for the day.")
+                reset_ts = time.time() + retry_after if retry_after > 60.0 else None
+                rate_limiter.trigger_daily_limit(reset_time=reset_ts)
+                from utils.rate_limiter import DailyLimitExhausted
+                reset_time = getattr(rate_limiter, "_daily_reset", None)
+                raise DailyLimitExhausted(getattr(rate_limiter, "_daily_count", 0), getattr(rate_limiter, "daily_limit", 0), reset_time)
+
+            delay = max(min(base_delay * (2 ** attempt), max_delay), retry_after)
+            logger.warning(f"Rate limit hit (429). Attempt {attempt + 1}/{max_retries + 1}. Retrying after {delay}s.")
+            rate_limiter.report_rate_limit(delay)
+
+            if attempt == max_retries:
+                logger.error("Max retries reached for rate limit.")
+                raise
+
+            if not _limiter_is_backing_off(rate_limiter):
+                time.sleep(delay)
+
+        except (google.api_core.exceptions.ServiceUnavailable,
+                google.api_core.exceptions.DeadlineExceeded) as e:
+            last_exception = e
+            logger.warning(f"Transient error ({type(e).__name__}). Attempt {attempt + 1}/{max_retries + 1}. Retrying...")
+
+            if attempt == max_retries:
+                logger.error(f"Max retries reached for transient error: {e}")
+                raise
+
+            delay = min(base_delay * (2 ** attempt), max_delay)
+            time.sleep(delay)
+
+        except Exception as e:
+            e_name = type(e).__name__
+            msg = str(e).lower()
+
+            is_rate_limit = (
+                "ResourceExhausted" in e_name or
+                "TooManyRequests" in e_name or
+                "429" in msg or
+                "resource_exhausted" in msg or
+                "quota exceeded" in msg
+            )
+
+            if is_rate_limit:
+                last_exception = e
+                retry_after = parse_retry_after(e)
+
+                if is_daily_quota_error(e):
+                    logger.error("Daily API quota exceeded. Triggering global halt.")
+                    reset_ts = time.time() + retry_after if retry_after > 60.0 else None
+                    rate_limiter.trigger_daily_limit(reset_time=reset_ts)
+                    from utils.rate_limiter import DailyLimitExhausted
+                    reset_time = getattr(rate_limiter, "_daily_reset", None)
+                    raise DailyLimitExhausted(getattr(rate_limiter, "_daily_count", 0), getattr(rate_limiter, "daily_limit", 0), reset_time)
+
+                delay = max(min(base_delay * (2 ** attempt), max_delay), retry_after)
+                logger.warning(f"Throttling (caught as {e_name}). Attempt {attempt + 1}/{max_retries + 1}. Retrying...")
+                rate_limiter.report_rate_limit(delay)
+
+                if attempt == max_retries:
+                    raise
+
+                if not _limiter_is_backing_off(rate_limiter):
+                    time.sleep(delay)
+                continue
+
+            if getattr(e, "code", None) in (502, 503, 504) or "UNAVAILABLE" in str(e):
+                last_exception = e
+                logger.warning(f"Transient error ({e_name} {getattr(e, 'code', '')}). "
+                               f"Attempt {attempt + 1}/{max_retries + 1}. Retrying...")
+                if attempt == max_retries:
+                    logger.error(f"Max retries reached for transient error: {e}")
+                    raise
+                time.sleep(min(base_delay * (2 ** attempt), max_delay))
+                continue
+
+            logger.error(f"Non-retryable error in rate_limited_call_sync: {e_name}: {e}")
             raise
 
     if last_exception:
