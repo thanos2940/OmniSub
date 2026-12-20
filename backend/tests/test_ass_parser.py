@@ -732,3 +732,175 @@ def test_indexed_split_without_split_flag_retimes_non_overlapping_parts():
     assert exported[0][1] <= exported[1][0]
 
 
+@pytest.mark.parametrize(
+    "raw_text,expected_prefix,expected_suffix,expected_visible,expected_inline",
+    [
+        # Scoped visibility override reset mid-line -> stripped completely (no empty {})
+        ("{\\alpha&HFF&}Hidden{\\alpha&H00&} visible", "", "", "Hidden visible", ["{\\alpha&H00&}"]),
+        # Scoped italic override reset mid-line -> stripped
+        ("{\\i1}First{\\i0} second", "", "", "First second", ["{\\i0}"]),
+        # Multiple scoped overrides reset by \r or \rStyleName -> stripped
+        ("{\\fs80\\c&H0000FF&}BIG{\\r} normal", "", "", "BIG normal", ["{\\r}"]),
+        ("{\\fs80\\c&H0000FF&}BIG{\\rDefault} normal", "", "", "BIG normal", ["{\\rDefault}"]),
+        # Line-wide \pos preserved while scoped \i1 is stripped
+        ("{\\pos(960,540)\\i1}Lead{\\i0} rest", "{\\pos(960,540)}", "", "Lead rest", ["{\\i0}"]),
+        # All line-wide commands survive inline \r while scoped overrides are stripped
+        (
+            "{\\pos(10,20)\\move(0,0,10,10)\\org(5,5)\\an8\\a2\\fad(100,100)\\fade(0,255,0,0,10,20,30)\\clip(0,0,100,100)\\iclip(1,1,2,2)\\q2\\fs80\\i1}Hi{\\r} there",
+            "{\\pos(10,20)\\move(0,0,10,10)\\org(5,5)\\an8\\a2\\fad(100,100)\\fade(0,255,0,0,10,20,30)\\clip(0,0,100,100)\\iclip(1,1,2,2)\\q2}",
+            "",
+            "Hi there",
+            ["{\\r}"],
+        ),
+        # Multiple prefix blocks: empty block after stripping is omitted
+        ("{\\an8}{\\i1}Lead{\\i0} rest", "{\\an8}", "", "Lead rest", ["{\\i0}"]),
+        # Whole-line leading/trailing tags without inline resets stay untouched
+        ("{\\i1}Entire italic line{\\i0}", "{\\i1}", "{\\i0}", "Entire italic line", []),
+        ("{\\fs80\\c&H0000FF&}WHOLE SIGN", "{\\fs80\\c&H0000FF&}", "", "WHOLE SIGN", []),
+        # Untouched style commands survive unrelated inline overrides
+        ("{\\b1\\i1}Word{\\i0} rest", "{\\b1}", "", "Word rest", ["{\\i0}"]),
+        # Color aliases: \c <-> \1c
+        ("{\\c&H0000FF&}Red{\\1c&HFFFFFF&} white", "", "", "Red white", ["{\\1c&HFFFFFF&}"]),
+        ("{\\1c&H0000FF&}Red{\\c&HFFFFFF&} white", "", "", "Red white", ["{\\c&HFFFFFF&}"]),
+        # Alpha aliases: \alpha <-> \1a..\4a, while distinct channels (\3a vs \1a) stay intact
+        ("{\\alpha&HFF&}Fade{\\1a&H00&} in", "", "", "Fade in", ["{\\1a&H00&}"]),
+        ("{\\1a&HFF&}Fade{\\alpha&H00&} in", "", "", "Fade in", ["{\\alpha&H00&}"]),
+        ("{\\4a&HFF&}Shadow{\\alpha&H00&} on", "", "", "Shadow on", ["{\\alpha&H00&}"]),
+        ("{\\3a&H80&}Outline{\\1a&H00&} fill", "{\\3a&H80&}", "", "Outline fill", ["{\\1a&H00&}"]),
+        # \fn font names with spaces
+        (
+            "{\\fnFontin Sans Rg\\pos(960,540)}Styled{\\fnArial} plain",
+            "{\\pos(960,540)}",
+            "",
+            "Styled plain",
+            ["{\\fnArial}"],
+        ),
+        (
+            "{\\fnFontin Sans Rg\\i1}Styled{\\i0} plain",
+            "{\\fnFontin Sans Rg}",
+            "",
+            "Styled plain",
+            ["{\\i0}"],
+        ),
+        # \t(...) transforms with nested backslashes
+        (
+            "{\\pos(960,540)\\t(0,500,\\fscx120\\alpha&H00&)}Anim{\\r} rest",
+            "{\\pos(960,540)}",
+            "",
+            "Anim rest",
+            ["{\\r}"],
+        ),
+        (
+            "{\\alpha&HFF&}Hidden{\\t(0,500,\\alpha&H00&)} reveal",
+            "",
+            "",
+            "Hidden reveal",
+            ["{\\t(0,500,\\alpha&H00&)}"],
+        ),
+        (
+            "{\\t(0,500,\\fscx120)\\i1}Anim{\\i0} rest",
+            "{\\t(0,500,\\fscx120)}",
+            "",
+            "Anim rest",
+            ["{\\i0}"],
+        ),
+    ],
+)
+def test_split_tags_reconciles_scoped_prefix_overrides(
+    raw_text, expected_prefix, expected_suffix, expected_visible, expected_inline
+):
+    prefix, suffix, visible, inline_tags = ass_parser._split_tags(raw_text)
+    assert prefix == expected_prefix
+    assert suffix == expected_suffix
+    assert visible == expected_visible
+    assert inline_tags == expected_inline
+
+
+def test_reconcile_prefix_tags_end_to_end_and_all_reconstruct_branches():
+    """Verify the 4-cue reproduction (alpha, italic, fs+color+reset, pos+italic) across
+    parse_ass, untranslated round-trip, and all three reconstruct_ass branches including
+    legacy persisted metadata that still carries unreconciled prefix_tags."""
+    import pysubs2
+
+    ass = (
+        "[Script Info]\nScriptType: v4.00+\nPlayResX: 1920\nPlayResY: 1080\n\n"
+        "[V4+ Styles]\n"
+        "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, "
+        "Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, "
+        "Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n"
+        "Style: Default,Arial,48,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,2,10,10,10,1\n\n"
+        "[Events]\n"
+        "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+        "Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,{\\alpha&HFF&}Hidden{\\alpha&H00&} visible\n"
+        "Dialogue: 0,0:00:04.00,0:00:06.00,Default,,0,0,0,,{\\i1}Italic{\\i0} normal\n"
+        "Dialogue: 0,0:00:07.00,0:00:09.00,Default,,0,0,0,,{\\fs80\\c&H0000FF&}Big{\\r} small\n"
+        "Dialogue: 0,0:00:10.00,0:00:12.00,Default,,0,0,0,,{\\pos(960,540)\\i1}Pinned{\\i0} text\n"
+        "Dialogue: 0,0:00:13.00,0:00:15.00,Default,,0,0,0,,{\\i1}Whole line italic{\\i0}\n"
+    )
+
+    entries = ass_parser.parse_ass(ass)
+    assert len(entries) == 5
+
+    # Inline metadata and needs_review stay intact while scoped prefix overrides are reconciled.
+    assert [e["needs_review"] for e in entries] == [True, True, True, True, False]
+    assert [e["_ass"]["inline_tags_dropped"] for e in entries] == [
+        ["{\\alpha&H00&}"],
+        ["{\\i0}"],
+        ["{\\r}"],
+        ["{\\i0}"],
+        [],
+    ]
+    assert [e["_ass"]["prefix_tags"] for e in entries] == [
+        "",
+        "",
+        "",
+        "{\\pos(960,540)}",
+        "{\\i1}",
+    ]
+
+    # Untranslated round-trip preserves authored text verbatim.
+    roundtrip = ass_parser.reconstruct_ass(entries, original_content=ass)
+    rt_subs = pysubs2.SSAFile.from_string(roundtrip)
+    assert rt_subs.events[0].text == "{\\alpha&HFF&}Hidden{\\alpha&H00&} visible"
+
+    translations = [
+        "Κρυφό ορατό",
+        "Πλάγιο κανονικό",
+        "Μεγάλο μικρό",
+        "Καρφιτσωμένο κείμενο",
+        "Ολόκληρη πλάγια γραμμή",
+    ]
+    for entry, tr in zip(entries, translations):
+        entry["translated"] = tr
+
+    expected_texts = [
+        "Κρυφό ορατό",
+        "Πλάγιο κανονικό",
+        "Μεγάλο μικρό",
+        "{\\pos(960,540)}Καρφιτσωμένο κείμενο",
+        "{\\i1}Ολόκληρη πλάγια γραμμή{\\i0}",
+    ]
+
+    # Branch 1: plain-row / index-less fallback with original_content.
+    plain_rows = [
+        {"id": e["id"], "timecode": e["timecode"], "original": e["original"], "translated": e["translated"]}
+        for e in entries
+    ]
+    out_plain = ass_parser.reconstruct_ass(plain_rows, original_content=ass)
+    assert [ev.text for ev in pysubs2.SSAFile.from_string(out_plain).events] == expected_texts
+
+    # Branch 2: indexed path with legacy persisted (unreconciled) prefix_tags + inline_tags_dropped.
+    legacy_entries = [dict(e, _ass=dict(e["_ass"])) for e in entries]
+    legacy_entries[0]["_ass"]["prefix_tags"] = "{\\alpha&HFF&}"
+    legacy_entries[1]["_ass"]["prefix_tags"] = "{\\i1}"
+    legacy_entries[2]["_ass"]["prefix_tags"] = "{\\fs80\\c&H0000FF&}"
+    legacy_entries[3]["_ass"]["prefix_tags"] = "{\\pos(960,540)\\i1}"
+    out_indexed = ass_parser.reconstruct_ass(legacy_entries, original_content=ass)
+    assert [ev.text for ev in pysubs2.SSAFile.from_string(out_indexed).events] == expected_texts
+
+    # Branch 3: fallback without original_content using legacy persisted metadata.
+    out_no_orig = ass_parser.reconstruct_ass(legacy_entries, original_content=None)
+    assert [ev.text for ev in pysubs2.SSAFile.from_string(out_no_orig).events] == expected_texts
+
+
+

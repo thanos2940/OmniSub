@@ -262,3 +262,78 @@ def test_reconstruct_ass_sign_fit_sanitizes_legacy_nested_prefix():
     assert "\\an8" not in texts[0]
     assert "\\i0" not in texts[0]
 
+
+def test_reconcile_prefix_tags_keeps_balanced_braces_and_omits_empty_blocks():
+    """Reconciling malformed/nested legacy prefix_tags against dropped inline resets
+    must never leave unbalanced braces or empty '{}' blocks across any export branch."""
+    sample_ass = (
+        _ASS_HEADER
+        + "Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,{{\\alpha&HFF&}Hidden{\\alpha&H00&} visible\n"
+        + "Dialogue: 0,0:00:04.00,0:00:06.00,Default,,0,0,0,,{\\pos(960,540){\\i1}Pinned{\\i0} text\n"
+    )
+
+    # Path 1: plain-row fallback with original_content
+    plain_rows = [
+        {"id": "1", "original": "Hidden visible", "translated": "Ορατό κείμενο"},
+        {"id": "2", "original": "Pinned text", "translated": "Καρφιτσωμένο κείμενο"},
+    ]
+    out_plain = reconstruct_ass(plain_rows, original_content=sample_ass)
+    texts_plain = _dialogue_texts(out_plain)
+    assert texts_plain == ["Ορατό κείμενο", "{\\pos(960,540)}Καρφιτσωμένο κείμενο"]
+    for t in texts_plain:
+        _assert_balanced_ass_braces(t)
+        assert "{}" not in t
+
+    # Legacy entries carrying malformed nested prefix_tags and inline_tags_dropped
+    legacy_entries = [
+        {
+            "id": "1",
+            "timecode": "00:00:01,000 --> 00:00:03,000",
+            "original": "Hidden visible",
+            "translated": "Ορατό κείμενο",
+            "_ass": {
+                "index": 0,
+                "translatable": True,
+                "kind": "dialogue",
+                "prefix_tags": "{{\\alpha&HFF&}",
+                "suffix_tags": "",
+                "inline_tags_dropped": ["{{\\alpha&H00&}"],
+                "start_ms": 1000,
+                "end_ms": 3000,
+            },
+        },
+        {
+            "id": "2",
+            "timecode": "00:00:04,000 --> 00:00:06,000",
+            "original": "Pinned text",
+            "translated": "Καρφιτσωμένο κείμενο",
+            "_ass": {
+                "index": 1,
+                "translatable": True,
+                "kind": "dialogue",
+                "prefix_tags": "{\\pos(960,540){\\i1}{\\c&H0000FF&}",
+                "suffix_tags": "",
+                "inline_tags_dropped": ["{\\r}"],
+                "start_ms": 4000,
+                "end_ms": 6000,
+            },
+        },
+    ]
+
+    # Path 2: indexed with original_content
+    out_indexed = reconstruct_ass(legacy_entries, original_content=sample_ass)
+    texts_indexed = _dialogue_texts(out_indexed)
+    assert texts_indexed == ["Ορατό κείμενο", "{\\pos(960,540)}Καρφιτσωμένο κείμενο"]
+    for t in texts_indexed:
+        _assert_balanced_ass_braces(t)
+        assert "{}" not in t
+
+    # Path 3: fallback without original_content
+    out_no_orig = reconstruct_ass(legacy_entries, original_content=None)
+    texts_no_orig = _dialogue_texts(out_no_orig)
+    assert texts_no_orig == ["Ορατό κείμενο", "{\\pos(960,540)}Καρφιτσωμένο κείμενο"]
+    for t in texts_no_orig:
+        _assert_balanced_ass_braces(t)
+        assert "{}" not in t
+
+
