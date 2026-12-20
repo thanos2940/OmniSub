@@ -14,6 +14,7 @@ Verifies:
 
 import ast
 import asyncio
+import os
 import statistics
 import threading
 import time
@@ -777,6 +778,7 @@ async def test_sync_converted_routes_heartbeat_under_25ms(tmp_path, monkeypatch)
     orig_load_ep_meta = storage.load_episode_metadata
     orig_list_projects = storage.list_projects
     orig_path_exists = Path.exists
+    orig_scandir = os.scandir
 
     def spy_list_episodes(proj_name, *args, **kwargs):
         if proj_name == series_name:
@@ -798,10 +800,17 @@ async def test_sync_converted_routes_heartbeat_under_25ms(tmp_path, monkeypatch)
             time.sleep(0.003)
         return orig_path_exists(self)
 
+    def slow_nas_scandir(path=".", *args, **kwargs):
+        if str(path).startswith(nas_prefix):
+            route_threads["embedded_status"].add(threading.current_thread().ident)
+            time.sleep(0.05)
+        return orig_scandir(path, *args, **kwargs)
+
     monkeypatch.setattr(storage, "list_episodes", spy_list_episodes)
     monkeypatch.setattr(storage, "load_episode_metadata", spy_load_ep_meta)
     monkeypatch.setattr(storage, "list_projects", spy_list_projects)
     monkeypatch.setattr(Path, "exists", slow_nas_exists)
+    monkeypatch.setattr(os, "scandir", slow_nas_scandir)
 
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
