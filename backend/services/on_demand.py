@@ -22,6 +22,7 @@ see ``render``. There is no status column to drift away from what the worker did
 """
 
 import asyncio
+import contextvars
 import json
 import logging
 import re
@@ -30,7 +31,7 @@ import uuid
 from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from services.autopilot import media_inspect
 from utils import on_demand_store, paths, storage
@@ -53,6 +54,9 @@ CANCELLABLE = ("pending", "queued", "running", "paused_daily_limit", "postponed"
 # Bounded like the sync's own probes: ffprobe is a header read, but a season of
 # them unbounded over SMB still saturates the link.
 _PROBE_CONCURRENCY = 4
+# Bounded title workers for library-wide "Translate all missing" scans so Arr
+# servers and storage are not saturated.
+_LIBRARY_SCAN_CONCURRENCY = 8
 # A lookup probes containers only for small selections; beyond this it reports
 # what the filesystem shows and leaves the probe to request time.
 _LOOKUP_PROBE_LIMIT = 30
@@ -159,11 +163,60 @@ def _match_library(items: List[Dict], q: MediaQuery) -> Optional[Dict]:
     return hits[0] if hits else None
 
 
+@dataclass
+class _LibraryScanContext:
+    """Shared read-only snapshot and prefetched Arr catalogs for a library-wide scan."""
+    config: Dict
+    engine: Any
+    existing_projects: frozenset
+    project_metas: Dict[str, Dict]
+    radarr_movies: Optional[List[Dict]] = None
+    radarr_by_id: Dict[int, Dict] = field(default_factory=dict)
+    radarr_error: Optional[Exception] = None
+    sonarr_series: Optional[List[Dict]] = None
+    sonarr_by_id: Dict[int, Dict] = field(default_factory=dict)
+    sonarr_error: Optional[Exception] = None
+
+
+_library_scan_ctx: contextvars.ContextVar[Optional[_LibraryScanContext]] = contextvars.ContextVar(
+    "_library_scan_ctx", default=None
+)
+
+
+def _index_by_id(items: List[Dict]) -> Dict[int, Dict]:
+    """Index Arr catalog entries by integer ``id`` for O(1) lookup."""
+    indexed: Dict[int, Dict] = {}
+    for item in items:
+        raw_id = item.get("id")
+        if raw_id is None:
+            continue
+        try:
+            indexed[int(raw_id)] = item
+        except (ValueError, TypeError):
+            continue
+    return indexed
+
+
 async def _resolve_movie(engine, q: MediaQuery) -> Optional[Dict]:
     from integrations.radarr import find_movie_by_tmdb, get_all_movies, get_movie
     cfg = engine.radarr
     if not (cfg and cfg.enabled and cfg.api_key):
         raise OnDemandError(503, "radarr_not_configured", "Radarr is not configured in Omnisub.")
+    scan_ctx = _library_scan_ctx.get()
+    if scan_ctx is not None:
+        if scan_ctx.radarr_error is not None:
+            raise scan_ctx.radarr_error
+        if scan_ctx.radarr_movies is not None:
+            if q.tmdb_id:
+                for movie in scan_ctx.radarr_movies:
+                    if movie.get("tmdbId") and str(movie.get("tmdbId")) == str(q.tmdb_id):
+                        return movie
+            if q.radarr_id:
+                if movie := scan_ctx.radarr_by_id.get(int(q.radarr_id)):
+                    return movie
+            if q.imdb_id or q.title:
+                return _match_library(scan_ctx.radarr_movies, q)
+            return None
     if q.tmdb_id:
         if movie := await find_movie_by_tmdb(cfg, int(q.tmdb_id)):
             return movie
@@ -180,6 +233,21 @@ async def _resolve_series(engine, q: MediaQuery) -> Optional[Dict]:
     cfg = engine.sonarr
     if not (cfg and cfg.enabled and cfg.api_key):
         raise OnDemandError(503, "sonarr_not_configured", "Sonarr is not configured in Omnisub.")
+    scan_ctx = _library_scan_ctx.get()
+    if scan_ctx is not None:
+        if scan_ctx.sonarr_error is not None:
+            raise scan_ctx.sonarr_error
+        if scan_ctx.sonarr_series is not None:
+            if q.tvdb_id:
+                for series in scan_ctx.sonarr_series:
+                    if series.get("tvdbId") and str(series.get("tvdbId")) == str(q.tvdb_id):
+                        return series
+            if q.sonarr_id:
+                if series := scan_ctx.sonarr_by_id.get(int(q.sonarr_id)):
+                    return series
+            if q.imdb_id or q.tmdb_id or q.title:
+                return _match_library(scan_ctx.sonarr_series, q)
+            return None
     if q.tvdb_id:
         if series := await find_series_by_tvdb(cfg, int(q.tvdb_id)):
             return series
@@ -217,15 +285,20 @@ def _select_episodes(
     return sorted(chosen, key=lambda e: (e.get("seasonNumber") or 0, e.get("episodeNumber") or 0))
 
 
-async def _movie_units(engine, q: MediaQuery) -> Tuple[Dict, str, List[_Unit]]:
+async def _movie_units(
+    engine, q: MediaQuery, *, known_project_name: Optional[str] = None
+) -> Tuple[Dict, str, List[_Unit]]:
     from integrations.media_sync_engine import MediaSyncEngine, movie_project_name
     movie = await _resolve_movie(engine, q)
     if not movie:
         raise OnDemandError(404, "not_in_library", "This movie is not in the Radarr library.")
-    adopted = await asyncio.get_running_loop().run_in_executor(
-        None, MediaSyncEngine._find_project_by_radarr_id, storage, movie.get("id")
-    )
-    project_name = movie_project_name(movie, adopted=adopted)
+    if known_project_name is not None:
+        project_name = known_project_name
+    else:
+        adopted = await asyncio.get_running_loop().run_in_executor(
+            None, MediaSyncEngine._find_project_by_radarr_id, storage, movie.get("id")
+        )
+        project_name = movie_project_name(movie, adopted=adopted)
     movie_file = movie.get("movieFile") or {}
     unit = _Unit(
         episode_name=project_name,
@@ -245,7 +318,10 @@ async def _series_units(engine, q: MediaQuery, *, require_selection: bool) -> Tu
     series = await _resolve_series(engine, q)
     if not series:
         raise OnDemandError(404, "not_in_library", "This series is not in the Sonarr library.")
-    episodes = await get_episodes(engine.sonarr, series["id"])
+    episodes, raw_files = await asyncio.gather(
+        get_episodes(engine.sonarr, series["id"]),
+        get_episode_files(engine.sonarr, series["id"]),
+    )
     if not episodes:
         raise OnDemandError(502, "arr_error", "Sonarr returned no episodes for this series.")
 
@@ -255,7 +331,7 @@ async def _series_units(engine, q: MediaQuery, *, require_selection: bool) -> Tu
 
     files = {}
     if any(e.get("hasFile") for e in chosen):
-        files = {f.get("id"): f.get("path", "") for f in (await get_episode_files(engine.sonarr, series["id"]) or [])}
+        files = {f.get("id"): f.get("path", "") for f in (raw_files or [])}
 
     units = []
     for ep in chosen:
@@ -1484,7 +1560,11 @@ async def translate_missing(project_name: str, priority: int = PRIORITY_BACKLOG,
     from utils.srt_parser import parse_srt
 
     loop = asyncio.get_running_loop()
-    meta = await loop.run_in_executor(None, storage.load_project_metadata, project_name)
+    scan_ctx = _library_scan_ctx.get()
+    if scan_ctx is not None and project_name in scan_ctx.project_metas:
+        meta = scan_ctx.project_metas[project_name]
+    else:
+        meta = await loop.run_in_executor(None, storage.load_project_metadata, project_name)
     if not meta:
         raise OnDemandError(404, "project_not_found", f"Project '{project_name}' not found.")
 
@@ -1502,27 +1582,37 @@ async def translate_missing(project_name: str, priority: int = PRIORITY_BACKLOG,
         report["enqueued_count"] = report["queued_for_translation"]
         return report
 
-    config = storage.load_global_config()
-    engine = _engine(config)
+    config = scan_ctx.config if scan_ctx is not None else storage.load_global_config()
+    engine = scan_ctx.engine if scan_ctx is not None else _engine(config)
     try:
         if is_movie:
             query = MediaQuery(media_type="movie", radarr_id=meta.get("arr_radarr_id"), title=meta.get("show_name"))
-            movie, _, units = await _movie_units(engine, query)
+            movie, _, units = await _movie_units(engine, query, known_project_name=project_name)
             for unit in units:
                 unit.episode_name = project_name
         else:
             query = MediaQuery(media_type="series", sonarr_id=meta.get("arr_sonarr_id"), title=meta.get("show_name"))
             series, _, units, _ = await _series_units(engine, query, require_selection=False)
-        pending = []
-        for unit in units:
-            if unit.has_file and not await loop.run_in_executor(
-                    None, storage.original_subtitle_exists, project_name, unit.episode_name):
-                pending.append(unit)
+        file_units = [u for u in units if u.has_file]
+        if file_units:
+            missing_names = await loop.run_in_executor(
+                None,
+                storage.missing_original_subtitles,
+                project_name,
+                [u.episode_name for u in file_units],
+            )
+            pending = [u for u in file_units if u.episode_name in missing_names]
+        else:
+            pending = []
 
         entries = []
         if pending:
             sync_result = SyncResult()
-            existing = set(await loop.run_in_executor(None, storage.list_projects))
+            existing = (
+                set(scan_ctx.existing_projects)
+                if scan_ctx is not None
+                else set(await loop.run_in_executor(None, storage.list_projects))
+            )
             if is_movie:
                 await engine._sync_movie(movie, project_name, sync_result, storage, parse_srt, existing)
             else:
@@ -1589,35 +1679,101 @@ def start_library_job() -> str:
 
 
 async def translate_missing_library(job_id: str, priority: int = PRIORITY_BACKLOG) -> Dict:
-    """The part of "Translate all missing" that is slow: every Sonarr/Radarr title is asked for the
-    episodes Omnisub has never imported (their subtitle only exists inside the video), one title at a
-    time, and those are routed to extraction and translation like ``translate_missing`` does. The
-    episodes with an imported source were queued already by the caller."""
+    """The part of "Translate all missing" that scans every Sonarr/Radarr title for episodes
+    Omnisub has never imported (their subtitle only exists inside the video) and routes them to
+    extraction and translation like ``translate_missing`` does. The episodes with an imported source
+    were queued already by the caller."""
+    from integrations import radarr, sonarr
     from utils.jobs_manager import update_job
+
     loop = asyncio.get_running_loop()
-    names = await loop.run_in_executor(None, storage.list_projects)
-    titles = []
-    for name in names:
-        meta = await loop.run_in_executor(None, storage.load_project_metadata, name) or {}
-        if meta.get("arr_source") and not meta.get("arr_disabled"):
-            titles.append(name)
+
+    def _load_snapshot():
+        cfg = storage.load_global_config()
+        all_names = storage.list_projects()
+        active_titles: List[str] = []
+        metas: Dict[str, Dict] = {}
+        for name in all_names:
+            meta = storage.load_project_metadata(name) or {}
+            if meta.get("arr_source") and not meta.get("arr_disabled"):
+                active_titles.append(name)
+                metas[name] = meta
+        return cfg, frozenset(all_names), active_titles, metas
+
+    config, existing_projects, titles, project_metas = await loop.run_in_executor(None, _load_snapshot)
     totals = {"titles": len(titles), "queued_for_translation": 0, "queued_for_extraction": 0,
               "no_usable_source": 0, "errors": 0}
     update_job(job_id, status="running", progress=0.0,
                message=f"Looking for episodes with their subtitle inside the video in {len(titles)} titles")
-    for i, name in enumerate(titles, 1):
+
+    if titles:
+        engine = _engine(config)
+        scan_ctx = _LibraryScanContext(
+            config=config,
+            engine=engine,
+            existing_projects=existing_projects,
+            project_metas=project_metas,
+        )
+
+        has_movies = any(
+            (project_metas[t].get("arr_media_type") or project_metas[t].get("type")) == "movie"
+            for t in titles
+        )
+        has_series = any(
+            (project_metas[t].get("arr_media_type") or project_metas[t].get("type")) != "movie"
+            for t in titles
+        )
+
+        async def _prefetch_radarr() -> None:
+            try:
+                movies = await radarr.get_all_movies(engine.radarr) or []
+                scan_ctx.radarr_movies = movies
+                scan_ctx.radarr_by_id = _index_by_id(movies)
+            except Exception as e:
+                scan_ctx.radarr_error = e
+
+        async def _prefetch_sonarr() -> None:
+            try:
+                series_list = await sonarr.get_all_series(engine.sonarr) or []
+                scan_ctx.sonarr_series = series_list
+                scan_ctx.sonarr_by_id = _index_by_id(series_list)
+            except Exception as e:
+                scan_ctx.sonarr_error = e
+
+        prefetch_tasks = []
+        if has_movies and engine.radarr and engine.radarr.enabled and engine.radarr.api_key:
+            prefetch_tasks.append(_prefetch_radarr())
+        if has_series and engine.sonarr and engine.sonarr.enabled and engine.sonarr.api_key:
+            prefetch_tasks.append(_prefetch_sonarr())
+        if prefetch_tasks:
+            await asyncio.gather(*prefetch_tasks)
+
+        sem = asyncio.Semaphore(_LIBRARY_SCAN_CONCURRENCY)
+        completed = 0
+
+        async def _scan_title(name: str) -> None:
+            nonlocal completed
+            async with sem:
+                try:
+                    report = await translate_missing(name, priority=priority, include_imported=False)
+                except Exception as e:  # one title must never stop the rest
+                    report = {"error": str(e)}
+            completed += 1
+            for key in ("queued_for_translation", "queued_for_extraction", "no_usable_source"):
+                totals[key] += int(report.get(key) or 0)
+            if report.get("error"):
+                totals["errors"] += 1
+                update_job(job_id, log=f"{name}: {report['error']}")
+            update_job(job_id, progress=round(100.0 * completed / max(1, len(titles)), 1),
+                       message=f"{completed}/{len(titles)} titles checked; {totals['queued_for_extraction']} episodes "
+                               f"sent to extraction, {totals['queued_for_translation']} to translation")
+
+        token = _library_scan_ctx.set(scan_ctx)
         try:
-            report = await translate_missing(name, priority=priority, include_imported=False)
-        except Exception as e:  # one title must never stop the rest
-            report = {"error": str(e)}
-        for key in ("queued_for_translation", "queued_for_extraction", "no_usable_source"):
-            totals[key] += int(report.get(key) or 0)
-        if report.get("error"):
-            totals["errors"] += 1
-            update_job(job_id, log=f"{name}: {report['error']}")
-        update_job(job_id, progress=round(100.0 * i / max(1, len(titles)), 1),
-                   message=f"{i}/{len(titles)} titles checked; {totals['queued_for_extraction']} episodes "
-                           f"sent to extraction, {totals['queued_for_translation']} to translation")
+            await asyncio.gather(*[_scan_title(name) for name in titles])
+        finally:
+            _library_scan_ctx.reset(token)
+
     update_job(job_id, status="completed", progress=100.0, result=totals,
                message=f"Checked {len(titles)} titles: {totals['queued_for_extraction']} episodes sent to "
                        f"extraction, {totals['queued_for_translation']} to translation, "
