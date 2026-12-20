@@ -5,7 +5,6 @@ from fastapi import APIRouter, HTTPException, BackgroundTasks
 from utils import storage
 from utils.character_profiles import CharacterProfileManager
 from utils.rate_limiter import active_model_var, translation_rate_limiter
-from utils.api_call_wrapper import rate_limited_call
 from utils.jobs_manager import create_job, update_job
 from routers.settings import validate_api_key
 
@@ -112,21 +111,23 @@ async def _process_profile_generation(job_id: str, project_name: str, model: str
 
         # Create and run the profile agent
         from adk_agents.profile_agent import create_profile_agent, build_profile_prompt
-        from adk_agents.operations import _create_session_and_runner, _collect_response_text
+        from adk_agents.operations import run_adk_agent_rate_limited
 
         agent = create_profile_agent(
             model_name=model,
             target_language=metadata.get("target_language", "Greek"),
         )
-        runner, session_id = await _create_session_and_runner(agent, "profiles")
         prompt = build_profile_prompt(
             subtitle_text,
             character_names,
             show_name=metadata.get("show_name", project_name),
         )
 
-        response_text = await rate_limited_call(
-            lambda: _collect_response_text(runner, session_id, prompt),
+        response_text = await run_adk_agent_rate_limited(
+            agent,
+            prompt,
+            model_name=model,
+            prefix="profiles",
             rate_limiter=translation_rate_limiter,
         )
 

@@ -202,7 +202,7 @@ async def run_review(
         List of ReviewResult objects for lines that have issues.
     """
     from adk_agents.reviewer_agent import create_reviewer_agent, build_review_prompt
-    from adk_agents.operations import _create_session_and_runner, _collect_response_text
+    from adk_agents.operations import run_adk_agent_rate_limited
 
     if not line_indices:
         return []
@@ -215,8 +215,6 @@ async def run_review(
         target_language=target_language,
         glossary=glossary,
     )
-
-    runner, session_id = await _create_session_and_runner(agent, "review")
 
     # Build line pairs for the prompt
     line_pairs = []
@@ -239,15 +237,13 @@ async def run_review(
 
     prompt = build_review_prompt(line_pairs, target_language)
 
-    # Optionally wrap with rate limiter
-    async def _do_review():
-        return await _collect_response_text(runner, session_id, prompt)
-
-    if rate_limiter is not None:
-        from utils.api_call_wrapper import rate_limited_call
-        response = await rate_limited_call(_do_review, rate_limiter=rate_limiter)
-    else:
-        response = await _do_review()
+    response = await run_adk_agent_rate_limited(
+        agent,
+        prompt,
+        model_name=model_name,
+        prefix="review",
+        rate_limiter=rate_limiter,
+    )
 
     # Parse the JSON response, restricting to requested indices
     results = _parse_review_response(

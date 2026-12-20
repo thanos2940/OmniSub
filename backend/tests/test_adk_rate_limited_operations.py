@@ -1,6 +1,7 @@
 """Tests for routing ADK operations and routers through run_adk_agent_rate_limited."""
 
 import ast
+import asyncio
 import json
 from pathlib import Path
 from types import SimpleNamespace
@@ -38,6 +39,9 @@ class _StubLimiter:
     def clear_daily_exhausted_latch(self):
         self.daily_limit_clears += 1
 
+    def report_success(self):
+        pass
+
     def get_stats(self):
         # Return False so rate_limited_call sleeps (which tests patch to no-op)
         return {"is_backing_off": False}
@@ -52,16 +56,22 @@ def _make_event(text: str):
 class _StubRunner:
     """Fake ADK Runner whose run_async executes a scripted sequence of responses/errors."""
 
-    def __init__(self, script, session_log):
+    def __init__(self, script, session_log, messages_by_session=None, on_event=None):
         self._script = script
         self._session_log = session_log
+        self._messages_by_session = messages_by_session
+        self._on_event = on_event
 
     async def run_async(self, *, user_id, session_id, new_message):
         self._session_log.append((session_id, user_id))
+        if self._messages_by_session is not None:
+            self._messages_by_session.setdefault(session_id, []).append(new_message)
         outcome = self._script.pop(0)
         if isinstance(outcome, BaseException):
             raise outcome
-        for chunk in outcome:
+        for idx, chunk in enumerate(outcome):
+            if self._on_event is not None:
+                self._on_event(idx, chunk)
             yield _make_event(chunk)
 
 
@@ -84,7 +94,7 @@ def _patch_limiter_and_sleep(monkeypatch, limiter_map=None):
     return limiters, requested_models
 
 
-def _patch_session_factory(monkeypatch, script):
+def _patch_session_factory(monkeypatch, script, messages_by_session=None, on_event=None):
     """Patch _create_session_and_runner to record every session created and return _StubRunner."""
     created_sessions = []
     run_sessions = []
@@ -94,7 +104,12 @@ def _patch_session_factory(monkeypatch, script):
         counter["n"] += 1
         sid = f"{prefix}_session_{counter['n']}"
         created_sessions.append((sid, user_id, agent))
-        return _StubRunner(script, run_sessions), sid
+        return _StubRunner(
+            script,
+            run_sessions,
+            messages_by_session=messages_by_session,
+            on_event=on_event,
+        ), sid
 
     monkeypatch.setattr(
         operations, "_create_session_and_runner", _fake_create_session_and_runner
@@ -607,17 +622,27 @@ async def test_characters_router_does_not_double_acquire_rate_limiter(monkeypatc
 def test_no_unwrapped_run_async_or_collect_response_text_in_target_modules():
     backend_dir = Path(__file__).resolve().parent.parent
 
-    # 1. None of the four affected routers should call .run_async() directly
+    # 1. None of the affected routers/services/utils should call .run_async() directly
     for rel in (
         "routers/glossary_context.py",
         "routers/pipeline.py",
         "routers/episodes.py",
         "routers/projects.py",
+        "routers/characters.py",
+        "services/translation/batch_runner.py",
+        "services/translation/batch_ops.py",
+        "utils/review_pipeline.py",
     ):
         tree = ast.parse((backend_dir / rel).read_text(encoding="utf-8"))
         for node in ast.walk(tree):
             if isinstance(node, ast.Attribute) and node.attr == "run_async":
                 pytest.fail(f"Found direct .run_async usage in {rel}:{node.lineno}")
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Name)
+                and node.func.id in ("_create_session_and_runner", "_collect_response_text")
+            ):
+                pytest.fail(f"Found direct {node.func.id}() usage in {rel}:{node.lineno}")
 
     # 2. In operations.py, run_async only lives inside _collect_response_text,
     #    and _collect_response_text is only called inside run_adk_agent_rate_limited.
@@ -641,3 +666,339 @@ def test_no_unwrapped_run_async_or_collect_response_text_in_target_modules():
 
     # 3. RETRY_CONFIG remains attempts=1 so rate_limited_call owns backoff & daily quota detection
     assert RETRY_CONFIG.attempts == 1
+
+
+# ---------------------------------------------------------------------------
+# 6. Migrated five ADK call sites: 3 retries -> 4 distinct sessions, 1 msg each
+# ---------------------------------------------------------------------------
+
+
+def _three_retry_script(success_payload: str):
+    return [
+        google.api_core.exceptions.ResourceExhausted("429 per minute limit; retry after 1s"),
+        google.api_core.exceptions.ServiceUnavailable("503 overloaded"),
+        google.api_core.exceptions.ResourceExhausted("429 per minute limit; retry after 1s"),
+        [success_payload],
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "call_site",
+    [
+        "batch_runner_targeted",
+        "batch_runner_comparison",
+        "batch_ops_comparison",
+        "review_pipeline",
+        "characters_router",
+    ],
+)
+async def test_all_five_migrated_call_sites_create_four_distinct_sessions_on_three_retries(
+    monkeypatch, call_site
+):
+    """A failing ADK call retried 3 times creates 4 distinct session_ids with 1 user message each."""
+    limiters, requested = _patch_limiter_and_sleep(monkeypatch)
+    messages_by_session = {}
+
+    if call_site in ("batch_runner_targeted", "batch_runner_comparison", "batch_ops_comparison"):
+        from services.translation import batch_runner, batch_ops
+        from utils import storage
+        from utils.jobs_manager import jobs
+
+        script = _three_retry_script('{"lines": [{"i": 1, "t": "Νέα μετάφραση"}]}')
+        created_sessions, _ = _patch_session_factory(
+            monkeypatch, script, messages_by_session=messages_by_session
+        )
+
+        proj_meta = {
+            "show_name": "RetryShow",
+            "target_language": "Greek",
+            "glossary": {"terms": []},
+            "context_guide": "Guide",
+        }
+        ep_data = {
+            "data": [
+                {
+                    "index": 1,
+                    "original": "Hello SpecialTerm!",
+                    "translated": "Old",
+                    "timecode": "00:00:01,000 --> 00:00:02,000",
+                }
+            ]
+        }
+        monkeypatch.setattr(storage, "load_project_metadata", lambda p: proj_meta)
+        monkeypatch.setattr(storage, "list_episodes", lambda p: ["S01E01"])
+        monkeypatch.setattr(storage, "load_episode", lambda p, e: ep_data)
+        monkeypatch.setattr(storage, "load_episode_metadata", lambda p, e: {})
+        monkeypatch.setattr(storage, "save_episode", lambda *a, **k: None)
+        monkeypatch.setattr(
+            storage,
+            "load_global_config",
+            lambda: {"character_profiles_enabled": False, "macro_chunking": False},
+        )
+        monkeypatch.setattr(
+            "services.translation.export_formatter.auto_export_translated_subtitle",
+            lambda *a, **k: None,
+        )
+        monkeypatch.setattr(batch_runner, "create_translation_pipeline", lambda **kw: object())
+        monkeypatch.setattr(batch_ops, "create_translation_pipeline", lambda **kw: object())
+        monkeypatch.setattr(batch_ops, "auto_export_translated_subtitle", lambda *a, **k: None)
+
+        job_id = f"job_{call_site}"
+        jobs[job_id] = MagicMock(cancelled=False)
+        try:
+            if call_site == "batch_runner_targeted":
+                await batch_runner._process_targeted_retranslation(
+                    job_id, "RetryShow", ["SpecialTerm"], "gemini-2.5-flash"
+                )
+            elif call_site == "batch_runner_comparison":
+                await batch_runner._process_retranslation_for_comparison(
+                    job_id, "RetryShow", "S01E01", "Greek", "gemini-2.5-flash", "cmp"
+                )
+            else:
+                await batch_ops._process_retranslation_for_comparison(
+                    job_id, "RetryShow", "S01E01", "Greek", "gemini-2.5-flash", "cmp"
+                )
+        finally:
+            jobs.pop(job_id, None)
+
+        assert requested == ["gemini-2.5-flash"]
+        assert limiters["gemini-2.5-flash"].acquire_calls == 4
+
+    elif call_site == "review_pipeline":
+        from utils import review_pipeline
+
+        payload = json.dumps(
+            [
+                {
+                    "index": 1,
+                    "scores": {"accuracy": 0.9, "fluency": 0.9, "terminology": 0.9, "tone": 0.9},
+                    "issues": [],
+                }
+            ]
+        )
+        script = _three_retry_script(payload)
+        created_sessions, _ = _patch_session_factory(
+            monkeypatch, script, messages_by_session=messages_by_session
+        )
+        monkeypatch.setattr("adk_agents.reviewer_agent.create_reviewer_agent", lambda **kw: object())
+
+        results = await review_pipeline.run_review(
+            parsed_srt=[{"original": "Hello", "translated": "Γεια"}],
+            line_indices=[0],
+            glossary={"terms": []},
+            target_language="Greek",
+            model_name="gemini-2.5-flash",
+        )
+        assert len(results) == 1
+        assert requested == ["gemini-2.5-flash"]
+        assert limiters["gemini-2.5-flash"].acquire_calls == 4
+
+    else:  # characters_router
+        from routers import characters
+
+        payload = json.dumps([{"name": "Alice", "gender": "feminine"}])
+        script = _three_retry_script(payload)
+        created_sessions, _ = _patch_session_factory(
+            monkeypatch, script, messages_by_session=messages_by_session
+        )
+        monkeypatch.setattr(
+            characters.storage,
+            "load_project_metadata",
+            lambda name: {
+                "show_name": "My Show",
+                "target_language": "Greek",
+                "glossary": {"terms": [{"term": "Alice", "type": "person"}]},
+            },
+        )
+        monkeypatch.setattr(characters.storage, "list_episodes", lambda p: ["ep1"])
+        monkeypatch.setattr(
+            characters.storage,
+            "load_episode",
+            lambda p, e: {"data": [{"original": "Alice said hi"}]},
+        )
+        monkeypatch.setattr("adk_agents.profile_agent.create_profile_agent", lambda **kw: object())
+        monkeypatch.setattr(
+            characters,
+            "CharacterProfileManager",
+            lambda p: MagicMock(load_all=lambda: {}, save_all=lambda x: None),
+        )
+        updates = []
+        monkeypatch.setattr(characters, "update_job", lambda jid, **kw: updates.append(kw))
+
+        await characters._process_profile_generation("job-char-retry", "My Show", "gemini-2.5-flash")
+        assert updates[-1]["status"] == "completed"
+        assert limiters["gemini-2.5-flash"].acquire_calls == 4
+
+    # Core invariant across all five call sites: 4 distinct sessions, 1 user message per session
+    session_ids = [s[0] for s in created_sessions]
+    assert len(session_ids) == 4
+    assert len(set(session_ids)) == 4
+    assert len(messages_by_session) == 4
+    assert all(len(msgs) == 1 for msgs in messages_by_session.values())
+
+
+# ---------------------------------------------------------------------------
+# 7. Review limiter isolation in atomic_runner & review_pipeline
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure_mode", ["429_backoff", "daily_exhausted"])
+async def test_atomic_runner_isolates_review_limiter_from_translation_limiter(
+    monkeypatch, tmp_path, failure_mode
+):
+    """atomic_runner resolves review_model limiter separately; review 429/daily errors never touch translation limiter."""
+    from services.translation.atomic_runner import _translate_episode_atomic
+    from utils import storage
+    from utils.jobs_manager import jobs
+
+    limiters, requested = _patch_limiter_and_sleep(monkeypatch)
+    translation_limiter = _StubLimiter()
+
+    if failure_mode == "429_backoff":
+        review_script = [
+            google.api_core.exceptions.ResourceExhausted("429 per minute quota exceeded; retry after 5s"),
+            [
+                json.dumps(
+                    [
+                        {
+                            "index": 1,
+                            "scores": {
+                                "accuracy": 0.9,
+                                "fluency": 0.9,
+                                "terminology": 0.9,
+                                "tone": 0.9,
+                            },
+                            "issues": [],
+                        }
+                    ]
+                )
+            ],
+        ]
+    else:
+        review_script = [
+            google.api_core.exceptions.ResourceExhausted(
+                "429 GenerateRequestsPerDayPerProjectPerModel quota exceeded"
+            ),
+        ]
+
+    _patch_session_factory(monkeypatch, review_script)
+    monkeypatch.setattr("adk_agents.reviewer_agent.create_reviewer_agent", lambda **kw: object())
+
+    cues = [
+        {
+            "index": 1,
+            "original": "Hello world",
+            "timecode": "00:00:01,000 --> 00:00:02,000",
+        }
+    ]
+    proj_meta = {
+        "show_name": "ReviewIsoShow",
+        "target_language": "Greek",
+        "glossary": {"terms": []},
+        "context_guide": "Guide",
+    }
+
+    async def fake_generate(**kwargs):
+        return '{"lines": [{"i": 1, "t": "Γεια σου κόσμε"}]}'
+
+    monkeypatch.setattr(storage, "load_project_metadata", lambda p: proj_meta)
+    monkeypatch.setattr(storage, "load_resolved_project_metadata", lambda p: proj_meta)
+    monkeypatch.setattr(storage, "load_episode", lambda p, e: {"data": cues})
+    monkeypatch.setattr(storage, "load_episode_metadata", lambda p, e: {})
+    monkeypatch.setattr(storage, "save_episode", lambda *a, **k: None)
+    monkeypatch.setattr(storage, "episode_dir", lambda p, e: tmp_path)
+    monkeypatch.setattr("adk_agents.llm_factory.generate", fake_generate)
+    monkeypatch.setattr(
+        "utils.review_pipeline.select_lines_for_review",
+        lambda parsed_srt, glossary, **kw: [0],
+    )
+    monkeypatch.setattr(
+        "utils.model_resolver.resolve_model",
+        lambda role, meta=None, **kw: "gemini-2.5-flash" if role == "review" else "gemini-2.5-pro",
+    )
+
+    job_id = f"job_review_iso_{failure_mode}"
+    jobs[job_id] = MagicMock(cancelled=False, scene_status={}, result={})
+    try:
+        ok = await _translate_episode_atomic(
+            job_id=job_id,
+            project_name="ReviewIsoShow",
+            episode_name="S01E01",
+            target_lang="Greek",
+            shared_agent=None,
+            rate_limiter=translation_limiter,
+            global_config={
+                "context_cache_enabled": False,
+                "tm_enabled": False,
+                "character_profiles_enabled": False,
+                "episode_summaries_enabled": False,
+                "qc_enabled": False,
+                "repair_pass_enabled": False,
+                "enable_reviewer": True,
+                "review_episode_sample_pct": 1.0,
+            },
+            model_name="gemini-2.5-pro",
+            disable_tm=True,
+        )
+    finally:
+        jobs.pop(job_id, None)
+
+    assert ok is True
+    # Review must have resolved the review model limiter, NOT the translation model limiter
+    assert "gemini-2.5-flash" in requested
+    review_limiter = limiters["gemini-2.5-flash"]
+
+    if failure_mode == "429_backoff":
+        assert review_limiter.acquire_calls == 2
+        assert len(review_limiter.rate_limit_delays) == 1
+        assert review_limiter.rate_limit_delays[0] >= 5.0
+        assert review_limiter.daily_limit_triggers == []
+    else:
+        assert review_limiter.acquire_calls == 1
+        assert len(review_limiter.daily_limit_triggers) == 1
+
+    # Translation limiter must be completely untouched by review errors
+    assert translation_limiter.rate_limit_delays == []
+    assert translation_limiter.daily_limit_triggers == []
+
+
+# ---------------------------------------------------------------------------
+# 8. Streaming cancellation aborts run_adk_agent_rate_limited with CancelledError
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_streaming_cancellation_aborts_run_adk_agent_rate_limited(monkeypatch):
+    """Setting jobs[job_id].cancelled = True during event streaming raises asyncio.CancelledError."""
+    from utils.jobs_manager import jobs
+
+    _patch_limiter_and_sleep(monkeypatch)
+    job_id = "job_cancel_stream"
+    jobs[job_id] = MagicMock(cancelled=False)
+
+    yielded = []
+
+    def _on_event(idx, chunk):
+        yielded.append(chunk)
+        if idx == 1:
+            jobs[job_id].cancelled = True
+
+    script = [["part1", "part2", "part3_should_not_be_reached"]]
+    _patch_session_factory(monkeypatch, script, on_event=_on_event)
+
+    try:
+        with pytest.raises(asyncio.CancelledError):
+            await operations.run_adk_agent_rate_limited(
+                agent=object(),
+                prompt="Translate",
+                model_name="gemini-2.5-flash",
+                prefix="cancel",
+                is_cancelled=lambda: bool(job_id in jobs and jobs[job_id].cancelled),
+            )
+    finally:
+        jobs.pop(job_id, None)
+
+    assert yielded == ["part1", "part2"]
+
