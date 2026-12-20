@@ -1,4 +1,5 @@
 import asyncio
+import inspect
 import logging
 from datetime import datetime
 from uuid import uuid4
@@ -48,7 +49,14 @@ from adk_agents import (
     run_adk_agent_rate_limited,
 )
 from adk_config import adk_session_manager
-from utils.cache_manager import invalidate_cache as _invalidate_translation_cache
+from utils.cache_manager import invalidate_cache_async as _invalidate_translation_cache
+
+
+async def _invalidate_translation_cache_async(metadata: Dict) -> Any:
+    result = _invalidate_translation_cache(metadata)
+    if inspect.isawaitable(result):
+        return await result
+    return result
 from utils.llm_utils import parse_glossary_from_text
 
 from routers.schemas import (
@@ -884,7 +892,7 @@ Existing terms (DO NOT duplicate): {existing_names}
         
         await adk_session_manager.update_glossary(project_name, merged)
         metadata["glossary"] = merged
-        _invalidate_translation_cache(metadata)
+        await _invalidate_translation_cache_async(metadata)
         storage.save_project_metadata(project_name, metadata)
         
         update_job(
@@ -957,7 +965,7 @@ async def _process_auto_translate(
             )
 
             metadata["context_guide"] = context_guide
-            _invalidate_translation_cache(metadata)
+            await _invalidate_translation_cache_async(metadata)
             storage.save_project_metadata(project_name, metadata)
             await adk_session_manager.update_context(project_name, context_guide)
             update_job(job_id, progress=25.0, log="Context guide saved")
@@ -996,7 +1004,7 @@ async def _process_auto_translate(
                         term_obj["translation"] = normalize_japanese_term(term_obj.get("term", ""), term_obj["translation"], is_japanese_work(metadata))
 
             metadata["glossary"] = result
-            _invalidate_translation_cache(metadata)
+            await _invalidate_translation_cache_async(metadata)
             storage.save_project_metadata(project_name, metadata)
             await adk_session_manager.update_glossary(project_name, result)
             update_job(job_id, progress=50.0, log=f"Glossary: {len(result.get('terms', []))} terms")
@@ -1250,7 +1258,7 @@ async def _process_pipeline(job_id: str, project_name: str, request: PipelineReq
             )
 
             metadata["context_guide"] = enhanced_context
-            _invalidate_translation_cache(metadata)
+            await _invalidate_translation_cache_async(metadata)
             storage.save_project_metadata(project_name, metadata)
             await adk_session_manager.update_context(project_name, enhanced_context)
 
@@ -1295,7 +1303,7 @@ async def _process_pipeline(job_id: str, project_name: str, request: PipelineReq
                         term_obj["translation"] = normalize_japanese_term(term_obj.get("term", ""), term_obj["translation"], is_japanese_work(metadata))
 
             metadata["glossary"] = result
-            _invalidate_translation_cache(metadata)
+            await _invalidate_translation_cache_async(metadata)
             storage.save_project_metadata(project_name, metadata)
             await adk_session_manager.update_glossary(project_name, result)
 
@@ -1440,7 +1448,7 @@ async def _process_full_ingest(job_id: str, project_name: str, request: AutoPipe
                 model_name=ctx_model
             )
             metadata["context_guide"] = enhanced_context
-            _invalidate_translation_cache(metadata)
+            await _invalidate_translation_cache_async(metadata)
             storage.save_project_metadata(project_name, metadata)
             await adk_session_manager.update_context(project_name, enhanced_context)
 
@@ -1456,7 +1464,7 @@ async def _process_full_ingest(job_id: str, project_name: str, request: AutoPipe
                 enable_research=bool(not text_lines and metadata.get("show_name"))
             )
             metadata["glossary"] = result
-            _invalidate_translation_cache(metadata)
+            await _invalidate_translation_cache_async(metadata)
             storage.save_project_metadata(project_name, metadata)
             await adk_session_manager.update_glossary(project_name, result)
 

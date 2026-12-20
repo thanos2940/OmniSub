@@ -7,7 +7,10 @@ from utils import storage
 from utils.token_helper import estimate_tokens, estimate_glossary_tokens, get_base_instruction_tokens
 from utils.model_resolver import resolve_model
 from utils.structured_output import use_structured_output
-from utils.cache_manager import invalidate_cache as _invalidate_translation_cache
+from utils.cache_manager import (
+    invalidate_cache_async as _invalidate_translation_cache,
+    invalidate_project_tree_async,
+)
 from utils.jobs_manager import create_job
 from services.translation_service import _process_targeted_retranslation
 from adk_config import adk_session_manager
@@ -416,7 +419,7 @@ async def update_project(project_name: str, data: Dict, background_tasks: Backgr
                         else:
                             updated_parent_terms.append(pt)
                     parent_meta["glossary"] = {"terms": updated_parent_terms}
-                    _invalidate_translation_cache(parent_meta)
+                    await _invalidate_translation_cache(parent_meta)
                     storage.save_project_metadata(parent_name, parent_meta)
                     await adk_session_manager.update_glossary(parent_name, parent_meta["glossary"])
                     
@@ -457,15 +460,16 @@ async def update_project(project_name: str, data: Dict, background_tasks: Backgr
                     affected_terms.add(term)
                     
     if glossary_changed or context_changed:
-        _invalidate_translation_cache(metadata)
-        # Cascading invalidation to all child and grandchild descendant projects
-        from utils.cache_manager import invalidate_project_cache
-        descendant_names = storage.get_descendant_projects(project_name)
-        for desc_name in descendant_names:
-            if invalidate_project_cache(desc_name):
-                resolved_desc = storage.load_resolved_project_metadata(desc_name)
-                if resolved_desc:
-                    await adk_session_manager.update_glossary(desc_name, resolved_desc.get("glossary", {"terms": []}))
+        # Clear parent cache metadata and cascade invalidation to all child and grandchild
+        # descendant projects off the event loop, batching remote deletes in background threads.
+        invalidated_descendants = await invalidate_project_tree_async(
+            project_name,
+            root_metadata=metadata,
+        )
+        for desc_name in invalidated_descendants:
+            resolved_desc = await asyncio.to_thread(storage.load_resolved_project_metadata, desc_name)
+            if resolved_desc:
+                await adk_session_manager.update_glossary(desc_name, resolved_desc.get("glossary", {"terms": []}))
         
     storage.save_project_metadata(project_name, metadata)
     await adk_session_manager.update_glossary(project_name, metadata.get("glossary", {"terms": []}))
@@ -581,7 +585,7 @@ async def suppress_terms_batch(project_name: str, request: BatchSuppressTermsReq
             suppressed.add(t_clean)
             
     meta["suppressed_terms"] = sorted(list(suppressed), key=str.lower)
-    _invalidate_translation_cache(meta)
+    await _invalidate_translation_cache(meta)
     storage.save_project_metadata(project_name, meta)
     return {"status": "suppressed", "suppressed_terms": meta["suppressed_terms"]}
 
@@ -605,7 +609,7 @@ async def revert_terms_batch(project_name: str, request: BatchRevertTermsRequest
     suppressed = {s for s in suppressed if s.lower().strip() not in terms_to_revert}
     meta["suppressed_terms"] = sorted(list(suppressed), key=str.lower)
     
-    _invalidate_translation_cache(meta)
+    await _invalidate_translation_cache(meta)
     storage.save_project_metadata(project_name, meta)
     return {"status": "reverted", "reverted_count": len(terms_to_revert)}
 
@@ -704,7 +708,7 @@ async def import_project_data(project_name: str, request: ImportRequest):
     if request.import_context:
         target["context_guide"] = source.get("context_guide", "")
     
-    _invalidate_translation_cache(target)
+    await _invalidate_translation_cache(target)
     storage.save_project_metadata(project_name, target)
     return target
 

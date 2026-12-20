@@ -445,6 +445,13 @@ async def lifespan(app: FastAPI):
     except Exception:
         pass
 
+    # Drain in-flight background Gemini cache deletions before exit.
+    try:
+        from utils.cache_manager import drain_background_cache_deletes
+        await drain_background_cache_deletes(timeout=5.0, shutdown_executor=True)
+    except Exception as e:
+        logger.debug(f"Background cache delete drain failed (non-critical): {e}")
+
     # Persist any debounced rate-limiter state before exit.
     try:
         per_model_rate_limiter.flush()
