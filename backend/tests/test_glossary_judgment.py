@@ -224,3 +224,27 @@ def test_a_show_without_episodes_has_only_the_common_words():
     assert project_vocabulary("not/a/project") == glossary_judgment.COMMON_WORDS
     assert not _cache_file("Empty Show").exists()
     glossary_judgment._VOCAB.clear()
+
+
+def test_matcher_allow_overlapping_and_enforce_case_sensitive():
+    terms = [
+        {"term": "Shadow Blade", "translation": "Σκιώδης Λεπίδα"},
+        {"term": "Blade", "translation": "Λεπίδα"},
+        {"term": "Will", "translation": "Γουίλ", "case_sensitive": True},
+        {"term": "Light", "translation": "Λάιτ"},
+    ]
+    m = Matcher(terms, glossary_judgment.COMMON_WORDS)
+
+    # Default behavior stays greedy (non-overlapping) and filters sentence-initial everyday words
+    assert names(m.find("He drew the Shadow Blade.")) == ["Shadow Blade"]
+    assert names(m.find("WILL!")) == []
+    assert names(m.find("Light the fire.")) == []
+    assert names(m.find("Turn off the light.")) == []
+
+    # Opt-in QC mode matches overlapping multi-word + single-word terms and enforces explicit case_sensitive=True
+    assert names(m.find("He drew the Shadow Blade.", allow_overlapping=True)) == ["Blade", "Shadow Blade"]
+    assert names(m.find("WILL!", enforce_case_sensitive=True)) == ["Will"]
+    assert names(m.find("I will help you.", enforce_case_sensitive=True)) == []
+    assert names(m.find("Light the fire.", enforce_case_sensitive=True)) == []
+    assert names(m.find("Turn off the light.", enforce_case_sensitive=True)) == []
+

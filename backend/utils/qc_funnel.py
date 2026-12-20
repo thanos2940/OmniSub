@@ -15,7 +15,7 @@ validators that previously existed only as ideas.
 
 import logging
 import re
-from typing import Dict, Iterable, List, Optional, Tuple
+from typing import Dict, Iterable, List, Optional, Set, Tuple
 
 from utils.language_profiles import get_profile, is_likely_english
 from utils.text_normalize import greek_question_marks
@@ -60,31 +60,85 @@ def normalize_post_repair_text(text: str, target_lang_code: str) -> str:
     return text
 
 
-def _build_glossary_index(glossary: Optional[Dict], target_lang_name: str):
-    """Build (glossary_entries, GlossaryTermIndex) once for a glossary dict."""
+class _QCGlossaryIndex:
+    """Combines glossary_judgment.Matcher for source-side matching with
+    GlossaryTermIndex for target-side normalization and Greek stemming."""
+
+    def __init__(self, entries: List[Tuple[str, str]], matcher, target_index) -> None:
+        self.entries = entries
+        self._matcher = matcher
+        self._target_index = target_index
+
+    def match_source(self, text: str) -> List[int]:
+        """Return glossary entry indices whose source term appears in ``text``, in glossary order."""
+        if not text:
+            return []
+        hits = self._matcher.find(
+            text,
+            allow_overlapping=True,
+            enforce_case_sensitive=True,
+        )
+        matched_indices: List[int] = []
+        seen: Set[int] = set()
+        for hit in hits:
+            idx = hit.get("_qc_index")
+            if idx is not None and idx not in seen:
+                seen.add(idx)
+                matched_indices.append(idx)
+        matched_indices.sort()
+        return matched_indices
+
+    def prepare_target(self, text: str):
+        return self._target_index.prepare_target(text)
+
+    def target_contains(self, prepared, term_idx: int) -> bool:
+        return self._target_index.target_contains(prepared, term_idx)
+
+
+def _build_glossary_index(
+    glossary: Optional[Dict],
+    target_lang_name: str,
+    vocab: Optional[Set[str]] = None,
+):
+    """Build (glossary_entries, _QCGlossaryIndex) once for a glossary dict."""
     glossary_entries: List[Tuple[str, str]] = []
-    case_sensitive_flags: List[bool] = []
+    matcher_terms: List[Dict] = []
     glossary_index = None
     if glossary and glossary.get("terms"):
+        from utils.glossary_judgment import COMMON_WORDS, Matcher, is_ambiguous
+        from utils.text_normalize import GlossaryTermIndex
+
+        effective_vocab = COMMON_WORDS if vocab is None else vocab
         for term_def in glossary.get("terms", []):
+            if not isinstance(term_def, dict):
+                continue
             src_term = (term_def.get("term") or "").strip()
             tgt_term = (term_def.get("translation") or "").strip()
-            keep_orig = term_def.get("keep_original", False)
+            keep_orig = bool(term_def.get("keep_original", False))
             sense = (term_def.get("sense") or "").strip()
             if keep_orig or sense or not src_term or not tgt_term:
                 continue
+            case_sensitive = bool(term_def.get("case_sensitive", False))
+            if not case_sensitive and is_ambiguous(term_def, effective_vocab):
+                continue
+            idx = len(glossary_entries)
             glossary_entries.append((src_term, tgt_term))
-            case_sensitive_flags.append(bool(term_def.get("case_sensitive", False)))
+            matcher_terms.append({
+                "term": src_term,
+                "translation": tgt_term,
+                "case_sensitive": case_sensitive,
+                "_qc_index": idx,
+            })
         if glossary_entries:
-            from utils.text_normalize import GlossaryTermIndex
-            glossary_index = GlossaryTermIndex(
+            matcher = Matcher(matcher_terms, effective_vocab)
+            target_index = GlossaryTermIndex(
                 glossary_entries,
                 source_lang="English",
                 target_lang=target_lang_name,
                 normalization=True,
                 stemming=True,
-                case_sensitive=case_sensitive_flags,
             )
+            glossary_index = _QCGlossaryIndex(glossary_entries, matcher, target_index)
     return glossary_entries, glossary_index
 
 
@@ -156,6 +210,7 @@ def validate_line(
     target_lang_code: str,
     glossary: Optional[Dict] = None,
     *,
+    vocab: Optional[Set[str]] = None,
     _glossary_entries: Optional[List[Tuple[str, str]]] = None,
     _glossary_index=None,
 ) -> List[str]:
@@ -177,7 +232,7 @@ def validate_line(
     glossary_entries = _glossary_entries
     glossary_index = _glossary_index
     if glossary_index is None and glossary and glossary.get("terms"):
-        glossary_entries, glossary_index = _build_glossary_index(glossary, target_lang_name)
+        glossary_entries, glossary_index = _build_glossary_index(glossary, target_lang_name, vocab=vocab)
 
     issues: List[str] = []
 
@@ -302,6 +357,7 @@ def validate_lines(
     target_lang_code: str,
     max_tickets: int = 40,
     glossary: Optional[Dict] = None,
+    vocab: Optional[Set[str]] = None,
 ) -> List[Dict]:
     """Scan translated lines and return repair tickets.
 
@@ -316,7 +372,7 @@ def validate_lines(
     """
     issues_by_index: Dict[int, List[str]] = {}
     target_lang_name = "Greek" if _is_greek_code(target_lang_code) else target_lang_code
-    glossary_entries, glossary_index = _build_glossary_index(glossary, target_lang_name)
+    glossary_entries, glossary_index = _build_glossary_index(glossary, target_lang_name, vocab=vocab)
 
     for i, line in enumerate(parsed_srt):
         original = (line.get("original") or "").strip()
@@ -415,6 +471,7 @@ async def run_repair_pass(
     model_name: str,
     rate_limiter,
     glossary: Optional[Dict] = None,
+    vocab: Optional[Set[str]] = None,
 ) -> int:
     """Apply one batched LLM repair call for all tickets. Returns lines fixed.
 
@@ -441,7 +498,7 @@ async def run_repair_pass(
     parsed = parse_translations_from_text(strip_reasoning_blocks(response or ""))
     by_item = {p["index"]: p["text"] for p in parsed}
 
-    glossary_entries, glossary_index = _build_glossary_index(glossary, target_lang_name)
+    glossary_entries, glossary_index = _build_glossary_index(glossary, target_lang_name, vocab=vocab)
 
     candidates: Dict[int, Tuple[Dict, str]] = {}
     for n, t in enumerate(tickets, start=1):

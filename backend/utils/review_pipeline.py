@@ -385,7 +385,14 @@ def apply_review_results(
     requested_set = set(requested_indices) if requested_indices is not None else None
     effective_lang_code = lang_code or primary_code or ""
     target_lang_name = "Greek" if _is_greek_code(effective_lang_code) else effective_lang_code
-    glossary_entries, glossary_index = _build_glossary_index(glossary, target_lang_name)
+    vocab = None
+    if glossary and glossary.get("terms") and project:
+        try:
+            from utils.glossary_judgment import project_vocabulary
+            vocab = project_vocabulary(project)
+        except Exception:
+            vocab = None
+    glossary_entries, glossary_index = _build_glossary_index(glossary, target_lang_name, vocab=vocab)
 
     for result in results:
         idx = result.line_index

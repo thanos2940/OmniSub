@@ -808,4 +808,135 @@ def test_validate_line_and_lines_respect_case_sensitive_and_sense_glossary_rules
     assert any("'Guild'" in issue for issue in tickets[2]["issues"])
 
 
+@pytest.mark.asyncio
+async def test_everyday_lowercase_and_sentence_initial_words_produce_zero_tickets_llm_calls_and_flags():
+    glossary = {
+        "terms": [
+            {"term": "Light", "translation": "Λάιτ"},
+            {"term": "Guard", "translation": "Φύλακας"},
+        ]
+    }
+    rows = [
+        _line("Turn off the light before you sleep.", "Σβήσε το φως πριν κοιμηθείς."),
+        _line("Keep your guard up in the alley.", "Να είσαι σε επιφυλακή στο σοκάκι."),
+        _line("Light the fire.", "Άναψε τη φωτιά."),
+        _line("Guard the door.", "Φύλαξε την πόρτα."),
+    ]
+
+    for row in rows:
+        assert validate_line(row["original"], row["translated"], "el", glossary=glossary) == []
+
+    tickets = validate_lines(rows, "el", glossary=glossary)
+    assert tickets == []
+
+    llm_calls = []
+
+    async def fail_if_called(*args, **kwargs):
+        llm_calls.append((args, kwargs))
+        raise AssertionError("LLM repair pass should not be invoked for everyday words")
+
+    with patch("adk_agents.llm_factory.generate", fail_if_called):
+        fixed = await run_repair_pass(
+            rows, tickets, "el", "Greek", "el", "gemini-2.5-flash", _NoLimiter(), glossary=glossary
+        )
+
+    assert fixed == 0
+    assert llm_calls == []
+    for row in rows:
+        assert not row.get("needs_review")
+        assert "review_issues" not in row
+
+
+@pytest.mark.asyncio
+async def test_project_vocabulary_suppresses_domain_everyday_words_while_enforcing_real_terms():
+    from utils.glossary_judgment import vocabulary
+
+    glossary = {
+        "terms": [
+            {"term": "Pillar", "translation": "Πυλώνας"},
+            {"term": "Survey Corps", "translation": "Σώμα Αναγνώρισης"},
+            {"term": "Will", "translation": "Γουίλ", "case_sensitive": True},
+        ]
+    }
+    project_vocab = vocabulary(["the pillar fell", "behind the pillar", "a stone pillar"])
+
+    # Domain-specific everyday word "Pillar" is skipped once present in project_vocabulary
+    assert validate_line("The pillar collapsed.", "Η κολόνα κατέρρευσε.", "el", glossary=glossary, vocab=project_vocab) == []
+    assert validate_line("Pillar of smoke rose.", "Στήλη καπνού υψώθηκε.", "el", glossary=glossary, vocab=project_vocab) == []
+
+    # True violations on multi-word and explicit case_sensitive=True terms are still ticketed in glossary order
+    rows = [
+        _line("The pillar collapsed.", "Η κολόνα κατέρρευσε."),
+        _line("Will joined the Survey Corps.", "Ο φίλος μπήκε στην ομάδα."),
+    ]
+    tickets = validate_lines(rows, "el", glossary=glossary, vocab=project_vocab)
+    assert [t["index"] for t in tickets] == [1]
+    assert len(tickets[0]["issues"]) == 2
+    assert "'Survey Corps'" in tickets[0]["issues"][0]
+    assert "'Will'" in tickets[0]["issues"][1]
+
+    # Valid inflected repair clears review flags when revalidated with the same vocab
+    async def good_repair(model_name, prompt, **kwargs):
+        return "1| Ο Γουίλ μπήκε στο Σώμα Αναγνώρισης."
+
+    with patch("adk_agents.llm_factory.generate", good_repair):
+        fixed = await run_repair_pass(
+            rows, tickets, "el", "Greek", "el", "gemini-2.5-flash", _NoLimiter(),
+            glossary=glossary, vocab=project_vocab,
+        )
+
+    assert fixed == 1
+    assert rows[1]["translated"] == "Ο Γουίλ μπήκε στο Σώμα Αναγνώρισης."
+    assert "needs_review" not in rows[1]
+    assert "review_issues" not in rows[1]
+
+
+def test_review_pipeline_accepts_everyday_word_suggestions_with_project_vocabulary(monkeypatch):
+    from utils.glossary_judgment import vocabulary
+    from utils.review_pipeline import ReviewResult, apply_review_results
+
+    glossary = {
+        "terms": [
+            {"term": "Light", "translation": "Λάιτ"},
+            {"term": "Pillar", "translation": "Πυλώνας"},
+        ]
+    }
+    project_vocab = vocabulary(["the pillar fell", "behind the pillar", "a stone pillar"])
+    monkeypatch.setattr("utils.glossary_judgment.project_vocabulary", lambda proj: project_vocab)
+
+    rows = [
+        _line("Turn off the light before you sleep.", "Σβήσε το λαμπάκι."),
+        _line("The pillar collapsed.", "Το πράγμα έπεσε."),
+    ]
+    results = [
+        ReviewResult(
+            line_index=0,
+            issues="awkward phrasing",
+            suggestion="Σβήσε το φως πριν κοιμηθείς.",
+            needs_retranslation=True,
+        ),
+        ReviewResult(
+            line_index=1,
+            issues="too vague",
+            suggestion="Η κολόνα κατέρρευσε.",
+            needs_retranslation=True,
+        ),
+    ]
+
+    stats = apply_review_results(
+        rows,
+        results,
+        project="DemoShow",
+        episode="S01E01",
+        lang_code="el",
+        primary_code="el",
+        glossary=glossary,
+    )
+    assert stats["rejected"] == 0
+    assert stats["retranslated"] == 2
+    assert rows[0]["translated"] == "Σβήσε το φως πριν κοιμηθείς."
+    assert rows[1]["translated"] == "Η κολόνα κατέρρευσε."
+
+
+
 
