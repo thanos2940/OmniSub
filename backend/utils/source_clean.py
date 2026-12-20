@@ -395,7 +395,11 @@ def _ass_font_scale(lang_code: Optional[str]) -> float:
 _MIN_SPLIT_PART_MS = 700
 
 
-def _split_row_for_export(row: Dict, parts: List[str]) -> List[Dict]:
+def _split_row_for_export(
+    row: Dict,
+    parts: List[str],
+    target_lang_code: Optional[str] = None,
+) -> List[Dict]:
     """Turn one over-long cue into len(parts) cues sharing the original duration.
 
     The boundary is proportional to each part's visible text length (reading speed
@@ -418,6 +422,11 @@ def _split_row_for_export(row: Dict, parts: List[str]) -> List[Dict]:
         t2 = end if i == len(parts) - 1 else t + int(total_ms * w / total_w)
         new_row = dict(row)
         new_row["translated"] = part
+        if isinstance(row.get("translations"), dict):
+            new_translations = dict(row["translations"])
+            if target_lang_code:
+                new_translations[target_lang_code] = part
+            new_row["translations"] = new_translations
         new_row["timecode"] = _ms_to_srt_timecode(t, t2)
         if isinstance(row.get("_ass"), dict):
             meta = dict(row["_ass"])
@@ -429,7 +438,11 @@ def _split_row_for_export(row: Dict, parts: List[str]) -> List[Dict]:
     return out
 
 
-def _autobalance_for_export(rows: List[Dict], fmt: str) -> None:
+def _autobalance_for_export(
+    rows: List[Dict],
+    fmt: str,
+    target_lang_code: Optional[str] = None,
+) -> None:
     """SubtitleEdit-style auto-balance + long-cue splitting on the EXPORT rows.
 
     Runs here — inside the shared reconstruction path — so every export seam (live
@@ -448,8 +461,9 @@ def _autobalance_for_export(rows: List[Dict], fmt: str) -> None:
             return
         from utils.subtitle_conformance import (
             default_limits, autobalance_rows, split_text_parts, is_dash_dialogue,
+            _get_row_text,
         )
-        limits = default_limits(gc)
+        limits = default_limits(gc, target_lang_code=target_lang_code)
         max_lines = limits["max_lines"]
 
         def eligible(r: Dict) -> bool:
@@ -459,21 +473,26 @@ def _autobalance_for_export(rows: List[Dict], fmt: str) -> None:
             return True
 
         targets = [r for r in rows if eligible(r)]
-        autobalance_rows(targets, limits)
+        autobalance_rows(targets, limits, target_lang_code=target_lang_code)
 
         # Pass 2 — split cues that still exceed the line cap into extra cues.
         new_rows: List[Dict] = []
         split_any = False
         for r in rows:
-            t = r.get("translated") or ""
+            t = _get_row_text(r, target_lang_code)
             if (
                 eligible(r) and t.strip() and not is_dash_dialogue(t)
                 and len([l for l in t.split("\n") if l.strip()]) > max_lines
             ):
                 dur = _get_end_ms(r.get("timecode", "")) - _get_start_ms(r.get("timecode", ""))
-                parts = split_text_parts(t, limits["max_chars_per_line"], max_lines)
+                parts = split_text_parts(
+                    t,
+                    limits["max_chars_per_line"],
+                    max_lines,
+                    target_lang_code=target_lang_code,
+                )
                 if len(parts) > 1 and dur >= _MIN_SPLIT_PART_MS * len(parts):
-                    new_rows.extend(_split_row_for_export(r, parts))
+                    new_rows.extend(_split_row_for_export(r, parts, target_lang_code=target_lang_code))
                     split_any = True
                     continue
             new_rows.append(r)
@@ -598,7 +617,7 @@ def reconstruct_cleaned_srt(
         if fmt in ("ass", "ssa"):
             from utils.ass_parser import unify_layer_duplicates
             unify_layer_duplicates(rows)
-        _autobalance_for_export(rows, fmt)
+        _autobalance_for_export(rows, fmt, target_lang_code=target_lang_code or primary_lang_code)
         if fmt in ("ass", "ssa"):
             deleted_ass_events = {int(i) for i in (metadata.get("deleted_ass_event_indexes") or [])}
             return export_ass(
@@ -624,7 +643,7 @@ def reconstruct_cleaned_srt(
         if fmt in ("ass", "ssa"):
             from utils.ass_parser import unify_layer_duplicates
             unify_layer_duplicates(rows)
-        _autobalance_for_export(rows, fmt)
+        _autobalance_for_export(rows, fmt, target_lang_code=target_lang_code or primary_lang_code)
         if fmt in ("ass", "ssa"):
             deleted_ass_events = {int(i) for i in (metadata.get("deleted_ass_event_indexes") or [])}
             return export_ass(
@@ -661,7 +680,7 @@ def reconstruct_cleaned_srt(
         if fmt in ("ass", "ssa"):
             from utils.ass_parser import unify_layer_duplicates
             unify_layer_duplicates(rows)
-        _autobalance_for_export(rows, fmt)
+        _autobalance_for_export(rows, fmt, target_lang_code=target_lang_code or primary_lang_code)
         if fmt in ("ass", "ssa"):
             return export_ass(
                 rows,
@@ -757,7 +776,7 @@ def reconstruct_cleaned_srt(
 
     # Output-level fix: SE-style auto-balance of over-long / over-stacked lines.
     # kept_entries are freshly parsed from the raw file, so mutation is export-only.
-    _autobalance_for_export(kept_entries, fmt)
+    _autobalance_for_export(kept_entries, fmt, target_lang_code=target_lang_code or primary_lang_code)
 
     if fmt in ("ass", "ssa"):
         deleted_ass_events = {int(i) for i in (metadata.get("deleted_ass_event_indexes") or [])}
