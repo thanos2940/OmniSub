@@ -885,4 +885,514 @@ def test_plan_item_whole_episode_caps_tm_search_deterministically(monkeypatch):
     assert reqs1[0].prompt.count("Αντιστοιχία ") == 5
 
 
+def test_plan_item_applies_song_lyrics_memory_when_enabled(monkeypatch):
+    """_plan_item prefills lyric cues from song_lyrics_memory before computing untranslated_indices."""
+    rows = _timed_rows([
+        "Fly high into the sky",
+        "Wait for me!",
+        "Never give up the dream",
+    ])
+    rows[0]["_ass"] = {"kind": "lyrics", "style": "OP_Romaji", "translatable": True}
+    rows[2]["_ass"] = {"reason": "lyrics", "style": "ED", "translatable": True}
+
+    proj_meta = {
+        "target_language": "Greek",
+        "glossary": {"terms": []},
+        "song_lyrics_memory": {
+            "Fly high into the sky": "Πέτα ψηλά στον ουρανό",
+        },
+    }
+    _setup_plan_item_mocks(monkeypatch, rows, proj_meta=proj_meta)
+
+    bt = BatchTranslator()
+    item = {"id": "lyr1", "project_name": "ShowA", "episode_name": "E01"}
+    plan, reqs = bt._plan_item(item, {"tm_enabled": False})
+
+    # Row 0 was prefilled from song_lyrics_memory and excluded from LLM request.
+    assert plan.rows[0]["translated"] == "Πέτα ψηλά στον ουρανό"
+    assert plan.rows[0]["translations"]["el"] == "Πέτα ψηλά στον ουρανό"
+    assert plan.rows[0]["from_lyrics_memory"] is True
+    assert len(reqs) == 1
+    assert reqs[0].index_map == [1, 2]
+    assert "Fly high into the sky" not in reqs[0].prompt
+    assert "Wait for me!" in reqs[0].prompt
+    assert "Never give up the dream" in reqs[0].prompt
+
+    # When translate_lyrics is disabled in project settings, lyrics memory is skipped.
+    rows_disabled = _timed_rows(["Fly high into the sky", "Wait for me!"])
+    rows_disabled[0]["_ass"] = {"kind": "lyrics", "style": "OP_Romaji", "translatable": True}
+    proj_meta_disabled = {
+        "target_language": "Greek",
+        "glossary": {"terms": []},
+        "settings": {"translate_lyrics": False},
+        "song_lyrics_memory": {"Fly high into the sky": "Πέτα ψηλά στον ουρανό"},
+    }
+    _setup_plan_item_mocks(monkeypatch, rows_disabled, proj_meta=proj_meta_disabled)
+    plan_off, reqs_off = bt._plan_item(item, {"tm_enabled": False})
+    assert plan_off.rows[0]["translated"] == ""
+    assert not plan_off.rows[0].get("from_lyrics_memory")
+    assert reqs_off[0].index_map == [0, 1]
+
+
+def test_run_once_shares_window_context_batches_writeback_and_records_lyrics(monkeypatch):
+    """run_once shares project_meta/bible/TM/vocab per key, batches TM + lyrics writeback once per group, and discards cache on return."""
+    import asyncio
+    import sys
+    import types
+    import utils.translation_memory as tm_mod
+    import utils.glossary_judgment as gj_mod
+    from services import batch_translator as bt_mod
+    from services.prompt_assembler import Bible
+
+    episodes_data = {
+        ("ShowA", "E01"): _timed_rows(["Fly high", "Yes, sir.", "Unique sentence in ep one only"]),
+        ("ShowA", "E02"): _timed_rows(["Fly high", "No way!", "Unique sentence in ep two only"]),
+        ("ShowA", "E03"): _timed_rows(["Fly high", "Hold on", "Unique sentence in ep three only"]),
+        ("ShowB", "E01"): _timed_rows(["Run fast", "Goodbye"]),
+    }
+    # Mark row 0 of ShowA episodes as lyrics so record_song_lyrics_memory captures them
+    for ep in ("E01", "E02", "E03"):
+        episodes_data[("ShowA", ep)][0]["_ass"] = {"kind": "lyrics", "style": "OP", "translatable": True}
+
+    project_metas = {
+        "ShowA": {
+            "target_language": "Greek",
+            "glossary": {"terms": [{"term": "Hero", "translation": "Ήρωας"}]},
+            "song_lyrics_memory": {"Existing lyric": "Υπάρχων στίχος"},
+        },
+        "ShowB": {
+            "target_language": "Greek",
+            "glossary": {"terms": [{"term": "Villain", "translation": "Κακός"}]},
+        },
+    }
+
+    counts = {
+        "load_project_metadata": [],
+        "save_project_metadata": [],
+        "compile_bible": [],
+        "tm_init": [],
+        "project_vocabulary": [],
+        "save_episode": [],
+        "get_project_line_frequencies": [],
+        "tm_add_translations": [],
+    }
+    call_order = []
+
+    monkeypatch.setattr(
+        bt_mod.storage,
+        "load_episode",
+        lambda p, e: {"data": [dict(r, translations=dict(r["translations"])) for r in episodes_data[(p, e)]]},
+    )
+    monkeypatch.setattr(bt_mod.storage, "load_episode_metadata", lambda p, e: {})
+
+    def fake_load_proj_meta(project):
+        counts["load_project_metadata"].append(project)
+        meta = project_metas[project]
+        return {
+            **meta,
+            "song_lyrics_memory": dict(meta.get("song_lyrics_memory") or {}),
+        }
+
+    def fake_save_proj_meta(project, meta):
+        counts["save_project_metadata"].append((project, dict(meta.get("song_lyrics_memory") or {})))
+        project_metas[project] = meta
+
+    def fake_save_episode(project, episode, rows, meta):
+        counts["save_episode"].append((project, episode))
+        call_order.append(("save_episode", project, episode))
+
+    def fake_get_freqs(project):
+        counts["get_project_line_frequencies"].append(project)
+        call_order.append(("get_freqs", project))
+        return {}
+
+    monkeypatch.setattr(bt_mod.storage, "load_project_metadata", fake_load_proj_meta)
+    monkeypatch.setattr(bt_mod.storage, "save_project_metadata", fake_save_proj_meta)
+    monkeypatch.setattr(bt_mod.storage, "save_episode", fake_save_episode)
+    monkeypatch.setattr(bt_mod.storage, "get_project_line_frequencies", fake_get_freqs)
+
+    def fake_compile_bible(project, proj_meta, model, target_language=None, explicit_cache=False):
+        counts["compile_bible"].append((project, target_language, model))
+        return Bible(
+            project_name=project,
+            target_language=target_language or "Greek",
+            system_instruction="SYS",
+            fingerprint=f"fp-{project}-{target_language}",
+            glossary=proj_meta.get("glossary", {"terms": []}),
+            structured=False,
+            model_name=model,
+            glossary_in_system=False,
+        )
+
+    monkeypatch.setattr(bt_mod, "compile_bible", fake_compile_bible)
+
+    def fake_project_vocab(project):
+        counts["project_vocabulary"].append(project)
+        return {"hero", "villain"}
+
+    monkeypatch.setattr(gj_mod, "project_vocabulary", fake_project_vocab)
+
+    class SpyTM:
+        def __init__(self, project, lang_code=None):
+            self.project = project
+            self.lang_code = lang_code
+            counts["tm_init"].append((project, lang_code))
+
+        def get_exact_matches(self, source_lines, **kwargs):
+            return {}
+
+        def build_few_shot_block(self, *a, **kw):
+            return ""
+
+        def add_translations(self, sources, targets, episode_name, characters=None):
+            counts["tm_add_translations"].append((self.project, self.lang_code, list(sources), list(targets), episode_name))
+            call_order.append(("tm_add", self.project, self.lang_code))
+            return len(sources)
+
+    monkeypatch.setattr(tm_mod, "TranslationMemory", SpyTM)
+
+    window_items = [
+        {"id": "a1", "project_name": "ShowA", "episode_name": "E01"},
+        {"id": "a2", "project_name": "ShowA", "episode_name": "E02"},
+        {"id": "a3", "project_name": "ShowA", "episode_name": "E03", "lang": "fr", "options": '{"target_language_name": "French"}'},
+        {"id": "b1", "project_name": "ShowB", "episode_name": "E01"},
+    ]
+
+    class FakeQueue:
+        def __init__(self):
+            self.batches = [list(window_items), [{"id": "b2", "project_name": "ShowB", "episode_name": "E01"}]]
+            self.updated = []
+            self.repended = []
+
+        def claim_backlog_window(self, n):
+            return self.batches.pop(0) if self.batches else []
+
+        def repend(self, item_id):
+            self.repended.append(item_id)
+
+        def update_status(self, item_id, **kwargs):
+            self.updated.append((item_id, kwargs))
+
+    bt = BatchTranslator()
+    bt.queue = FakeQueue()
+    monkeypatch.setattr(bt, "_over_budget", lambda cfg: False)
+    monkeypatch.setattr("services.engine_policy.takes_queue", lambda engine, cfg: True)
+
+    async def fast_sleep(_):
+        return None
+
+    monkeypatch.setattr(asyncio, "sleep", fast_sleep)
+
+    # Responses align 1-to-1 with the 4 submitted whole-episode requests in window 1,
+    # and 1 request in window 2.
+    response_sets = [
+        [
+            "1| Πέτα ψηλά\n2| Μάλιστα, κύριε.\n3| Μοναδική πρόταση ένα",
+            "1| Πέτα ψηλά\n2| Αποκλείεται!\n3| Μοναδική πρόταση δύο",
+            "1| Vole haut\n2| Attends\n3| Phrase unique trois",
+            "1| Τρέξε γρήγορα\n2| Αντίο",
+        ],
+        [
+            "1| Τρέξε γρήγορα\n2| Αντίο",
+        ],
+    ]
+
+    class FakeBatches:
+        def __init__(self):
+            self.current = []
+
+        def create(self, **kwargs):
+            self.current = response_sets.pop(0)
+            return types.SimpleNamespace(name="batches/window")
+
+        def get(self, name):
+            return types.SimpleNamespace(
+                name=name,
+                state="JOB_STATE_SUCCEEDED",
+                dest=types.SimpleNamespace(
+                    inlined_responses=[
+                        types.SimpleNamespace(response=types.SimpleNamespace(text=txt))
+                        for txt in self.current
+                    ]
+                ),
+            )
+
+    class FakeClient:
+        def __init__(self):
+            self.batches = FakeBatches()
+
+    from google.genai import types as real_genai_types
+    fake_genai = types.SimpleNamespace(Client=FakeClient, types=real_genai_types)
+    fake_google = sys.modules.get("google") or types.ModuleType("google")
+    monkeypatch.setattr(fake_google, "genai", fake_genai, raising=False)
+    monkeypatch.setitem(sys.modules, "google.genai", fake_genai)
+
+    cfg = {
+        "batch_api_enabled": True,
+        "queue_worker_paused": False,
+        "tm_enabled": True,
+        "default_translation_model": "gemini-flash-lite-latest",
+    }
+
+    applied1 = asyncio.run(bt.run_once(cfg))
+    assert applied1 == 4
+    assert bt.queue.repended == []
+    assert bt._window_ctx is None
+
+    # Shared window context loaded once per key across the 4 items:
+    # - compile_bible: (ShowA, Greek, model), (ShowA, French, model), (ShowB, Greek, model) -> 3 (not 4)
+    assert len(counts["compile_bible"]) == 3
+    # - TranslationMemory init: (ShowA, el), (ShowA, fr), (ShowB, el) -> 3 (not 4)
+    assert counts["tm_init"] == [("ShowA", "el"), ("ShowA", "fr"), ("ShowB", "el")]
+    # - project_vocabulary: once per project (ShowA, ShowB) -> 2 (not 4)
+    assert counts["project_vocabulary"] == ["ShowA", "ShowB"]
+    # - load_project_metadata during planning: ShowA once, ShowB once (+1 reload for ShowA lyrics save)
+    assert counts["load_project_metadata"].count("ShowB") == 1
+    assert counts["load_project_metadata"].count("ShowA") == 2  # 1 plan + 1 save merge
+
+    # All 4 episodes saved before any get_project_line_frequencies or tm.add_translations
+    assert len(counts["save_episode"]) == 4
+    first_flush_idx = next(i for i, ev in enumerate(call_order) if ev[0] in ("get_freqs", "tm_add"))
+    last_save_idx = max(i for i, ev in enumerate(call_order) if ev[0] == "save_episode")
+    assert last_save_idx < first_flush_idx
+
+    # get_project_line_frequencies called ONCE per project (ShowA once even with el+fr, ShowB once)
+    assert counts["get_project_line_frequencies"] == ["ShowA", "ShowB"]
+
+    # tm.add_translations called ONCE per (project, target_code) group (3 calls, not 4)
+    assert len(counts["tm_add_translations"]) == 3
+    show_a_el_call = next(c for c in counts["tm_add_translations"] if c[0] == "ShowA" and c[1] == "el")
+    # Combined short lines from BOTH ShowA/E01 and ShowA/E02 in a single add_translations call
+    assert "Yes, sir." in show_a_el_call[2]
+    assert "No way!" in show_a_el_call[2]
+    assert "Unique sentence in ep one only" not in show_a_el_call[2]
+
+    # song_lyrics_memory saved ONCE for ShowA (combining existing + new lyrics), 0 times for ShowB
+    assert len(counts["save_project_metadata"]) == 1
+    saved_proj, saved_lyrics = counts["save_project_metadata"][0]
+    assert saved_proj == "ShowA"
+    assert saved_lyrics["Existing lyric"] == "Υπάρχων στίχος"
+    assert "Fly high" in saved_lyrics
+
+    # Window cache must be discarded after run_once returns: a second run_once reloads ShowB fresh.
+    applied2 = asyncio.run(bt.run_once(cfg))
+    assert applied2 == 1
+    assert counts["compile_bible"].count(("ShowB", "Greek", "gemini-flash-lite-latest")) == 2
+    assert counts["tm_init"].count(("ShowB", "el")) == 2
+    assert counts["project_vocabulary"].count("ShowB") == 2
+
+
+def test_run_once_flushes_lyrics_memory_after_local_100_percent_tm_completion(monkeypatch):
+    """When all episodes complete locally (100% TM/lyrics hit), run_once still flushes deferred lyrics/TM writebacks."""
+    import asyncio
+    import sys
+    import types
+    import utils.translation_memory as tm_mod
+    from services import batch_translator as bt_mod
+
+    rows = _timed_rows(["Sing along", "Hello"])
+    rows[0]["_ass"] = {"kind": "lyrics", "style": "OP", "translatable": True}
+    # Pre-translated lyric cue + TM-matched dialogue -> 0 LLM requests needed
+    rows[0]["translated"] = "Τραγούδα μαζί"
+    rows[0]["translations"] = {"el": "Τραγούδα μαζί"}
+    _setup_plan_item_mocks(monkeypatch, rows, proj_meta={"target_language": "Greek", "glossary": {"terms": []}})
+
+    saved_proj_meta = []
+    monkeypatch.setattr(bt_mod.storage, "load_episode_metadata", lambda p, e: {})
+    monkeypatch.setattr(bt_mod.storage, "save_episode", lambda *a, **kw: None)
+    monkeypatch.setattr(bt_mod.storage, "get_project_line_frequencies", lambda p: {})
+    monkeypatch.setattr(bt_mod.storage, "save_project_metadata", lambda p, m: saved_proj_meta.append((p, m)))
+
+    tm_adds = []
+
+    class LocalTM:
+        def __init__(self, project, lang_code=None):
+            pass
+
+        def get_exact_matches(self, source_lines, **kwargs):
+            return {1: {"target": "Γεια", "is_user_edited": False, "episode": "E00"}}
+
+        def add_translations(self, sources, targets, episode_name, characters=None):
+            tm_adds.append((sources, targets, episode_name))
+            return len(sources)
+
+    monkeypatch.setattr(tm_mod, "TranslationMemory", LocalTM)
+
+    class FakeQueue:
+        def __init__(self):
+            self.updated = []
+            self.repended = []
+
+        def claim_backlog_window(self, n):
+            return [{"id": "loc1", "project_name": "ShowA", "episode_name": "E01"}]
+
+        def repend(self, item_id):
+            self.repended.append(item_id)
+
+        def update_status(self, item_id, **kwargs):
+            self.updated.append((item_id, kwargs))
+
+    bt = BatchTranslator()
+    bt.queue = FakeQueue()
+    monkeypatch.setattr(bt, "_over_budget", lambda cfg: False)
+    monkeypatch.setattr("services.engine_policy.takes_queue", lambda engine, cfg: True)
+
+    class FakeClient:
+        def __init__(self):
+            self.batches = types.SimpleNamespace(create=lambda **kw: (_ for _ in ()).throw(AssertionError("no batch")))
+
+    fake_genai = types.SimpleNamespace(Client=FakeClient)
+    fake_google = sys.modules.get("google") or types.ModuleType("google")
+    monkeypatch.setattr(fake_google, "genai", fake_genai, raising=False)
+    monkeypatch.setitem(sys.modules, "google.genai", fake_genai)
+
+    applied = asyncio.run(bt.run_once({"batch_api_enabled": True, "queue_worker_paused": False, "tm_enabled": True}))
+    assert applied == 1
+    assert bt.queue.repended == []
+    assert len(bt.queue.updated) == 1 and bt.queue.updated[0][1]["status"] == "completed"
+    # Deferred flush ran even though no Gemini batch job was submitted
+    assert len(saved_proj_meta) == 1
+    assert saved_proj_meta[0][1]["song_lyrics_memory"]["Sing along"] == "Τραγούδα μαζί"
+    assert len(tm_adds) == 1
+    assert tm_adds[0][0] == ["Sing along"]  # row 1 was from_tm so excluded
+
+
+def test_run_once_keeps_episodes_saved_and_completed_when_deferred_writeback_raises(monkeypatch):
+    """Exceptions during trailing batched TM writeback or lyrics save must not lose saved episodes or fail completed queue items."""
+    import asyncio
+    import sys
+    import types
+    import utils.translation_memory as tm_mod
+    from services import batch_translator as bt_mod
+
+    episodes = {
+        "E01": _timed_rows(["Yes!", "Wait"]),
+        "E02": _timed_rows(["No!", "Stop"]),
+    }
+    episodes["E01"][0]["_ass"] = {"kind": "lyrics", "style": "OP", "translatable": True}
+
+    monkeypatch.setattr(
+        bt_mod.storage,
+        "load_episode",
+        lambda p, e: {"data": [dict(r, translations=dict(r["translations"])) for r in episodes[e]]},
+    )
+    monkeypatch.setattr(
+        bt_mod.storage,
+        "load_project_metadata",
+        lambda p: {"target_language": "Greek", "glossary": {"terms": []}},
+    )
+    monkeypatch.setattr(bt_mod.storage, "load_episode_metadata", lambda p, e: {})
+
+    saved_episodes = []
+    monkeypatch.setattr(
+        bt_mod.storage,
+        "save_episode",
+        lambda p, e, rows, meta: saved_episodes.append((p, e, dict(meta))),
+    )
+    monkeypatch.setattr(bt_mod.storage, "get_project_line_frequencies", lambda p: {})
+    monkeypatch.setattr(
+        bt_mod.storage,
+        "save_project_metadata",
+        lambda p, m: (_ for _ in ()).throw(RuntimeError("Disk full during lyrics save")),
+    )
+
+    from services.prompt_assembler import Bible
+    monkeypatch.setattr(
+        bt_mod,
+        "compile_bible",
+        lambda project, proj_meta, model, target_language=None, explicit_cache=False: Bible(
+            project_name=project,
+            target_language=target_language or "Greek",
+            system_instruction="SYS",
+            fingerprint="fp1",
+            glossary={"terms": []},
+            structured=False,
+            model_name=model,
+        ),
+    )
+
+    class FailingWritebackTM:
+        def __init__(self, project, lang_code=None):
+            pass
+
+        def get_exact_matches(self, source_lines, **kwargs):
+            return {}
+
+        def build_few_shot_block(self, *a, **kw):
+            return ""
+
+        def add_translations(self, *a, **kw):
+            raise RuntimeError("LanceDB commit failed")
+
+    monkeypatch.setattr(tm_mod, "TranslationMemory", FailingWritebackTM)
+
+    class FakeQueue:
+        def __init__(self):
+            self.updated = []
+            self.repended = []
+
+        def claim_backlog_window(self, n):
+            return [
+                {"id": "e1", "project_name": "ShowA", "episode_name": "E01"},
+                {"id": "e2", "project_name": "ShowA", "episode_name": "E02"},
+            ]
+
+        def repend(self, item_id):
+            self.repended.append(item_id)
+
+        def update_status(self, item_id, **kwargs):
+            self.updated.append((item_id, kwargs))
+
+    bt = BatchTranslator()
+    bt.queue = FakeQueue()
+    monkeypatch.setattr(bt, "_over_budget", lambda cfg: False)
+    monkeypatch.setattr("services.engine_policy.takes_queue", lambda engine, cfg: True)
+
+    async def fast_sleep(_):
+        return None
+
+    monkeypatch.setattr(asyncio, "sleep", fast_sleep)
+
+    fake_job = types.SimpleNamespace(
+        name="batches/failwb",
+        state="JOB_STATE_SUCCEEDED",
+        dest=types.SimpleNamespace(
+            inlined_responses=[
+                types.SimpleNamespace(response=types.SimpleNamespace(text="1| Ναι!\n2| Περίμενε")),
+                types.SimpleNamespace(response=types.SimpleNamespace(text="1| Όχι!\n2| Σταμάτα")),
+            ]
+        ),
+    )
+
+    class FakeBatches:
+        def create(self, **kwargs):
+            return types.SimpleNamespace(name="batches/failwb")
+
+        def get(self, name):
+            return fake_job
+
+    class FakeClient:
+        def __init__(self):
+            self.batches = FakeBatches()
+
+    from google.genai import types as real_genai_types
+    fake_genai = types.SimpleNamespace(Client=FakeClient, types=real_genai_types)
+    fake_google = sys.modules.get("google") or types.ModuleType("google")
+    monkeypatch.setattr(fake_google, "genai", fake_genai, raising=False)
+    monkeypatch.setitem(sys.modules, "google.genai", fake_genai)
+
+    applied = asyncio.run(bt.run_once({"batch_api_enabled": True, "queue_worker_paused": False, "tm_enabled": True}))
+
+    assert applied == 2
+    assert bt.queue.repended == []
+    assert bt._window_ctx is None
+    assert len(saved_episodes) == 2
+    for _, _, meta in saved_episodes:
+        assert meta["translated"] is True
+        assert meta["translation_status"] == "completed"
+    assert [item_id for item_id, _ in bt.queue.updated] == ["e1", "e2"]
+    assert all(kwargs["status"] == "completed" for _, kwargs in bt.queue.updated)
+
+
+
 

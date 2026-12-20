@@ -40,9 +40,29 @@ from services.prompt_assembler import (
     assemble_scene_request,
     TranslationRequest,
 )
-from services.tm_policy import prefill_exact_matches, writeback_filtered_translations
+from services.tm_policy import (
+    prefill_exact_matches,
+    writeback_batch_translations,
+    writeback_filtered_translations,
+)
 
 logger = logging.getLogger(__name__)
+
+
+class _WindowContext:
+    """Window-scoped cache and deferred writeback collector for one ``run_once`` pass.
+
+    Discarded when ``run_once`` returns so metadata, glossary, or bible edits
+    take effect on the next run.
+    """
+    __slots__ = ("project_meta", "tms", "vocabularies", "bibles", "completed_plans")
+
+    def __init__(self):
+        self.project_meta: Dict[str, Dict] = {}
+        self.tms: Dict[tuple, object] = {}          # (project, target_code) -> TranslationMemory
+        self.vocabularies: Dict[str, object] = {}   # project -> vocab (may be None)
+        self.bibles: Dict[tuple, object] = {}       # (project, target_code, model) -> Bible
+        self.completed_plans: List["_ItemPlan"] = []
 
 
 class _ItemPlan:
@@ -75,6 +95,7 @@ def _has_translation(row: Dict, target_code: str, is_primary: bool) -> bool:
 class BatchTranslator:
     def __init__(self):
         self.queue = TranslationQueue()
+        self._window_ctx: Optional[_WindowContext] = None
 
     # -- planning -----------------------------------------------------------
 
@@ -90,7 +111,13 @@ class BatchTranslator:
             return None, []
         rows = data["data"]
 
-        proj_meta = storage.load_project_metadata(project) or {}
+        ctx = self._window_ctx
+        if ctx is not None and project in ctx.project_meta:
+            proj_meta = ctx.project_meta[project]
+        else:
+            proj_meta = storage.load_project_metadata(project) or {}
+            if ctx is not None:
+                ctx.project_meta[project] = proj_meta
 
         import json
         options = {}
@@ -110,9 +137,15 @@ class BatchTranslator:
         model = options.get("model") or resolve_model("translation", proj_meta) \
             or config.get("default_translation_model", "gemini-flash-lite-latest")
 
-        bible = compile_bible(
-            project, proj_meta, model, target_language=target_name, explicit_cache=False
-        )
+        bible_key = (project, target_code, model)
+        if ctx is not None and bible_key in ctx.bibles:
+            bible = ctx.bibles[bible_key]
+        else:
+            bible = compile_bible(
+                project, proj_meta, model, target_language=target_name, explicit_cache=False
+            )
+            if ctx is not None:
+                ctx.bibles[bible_key] = bible
 
         # ASS/SSA passthrough events (karaoke timing, vector drawings) are never
         # translated. Seed their raw text as the "translation" — same as the live worker
@@ -126,6 +159,8 @@ class BatchTranslator:
                 r.setdefault("translations", {})[target_code] = r.get("original", "")
 
         # TranslationMemory exact-match pre-filling (shared lane policy).
+        tm_key = (project, target_code)
+        cached_tm = ctx.tms.get(tm_key) if ctx is not None else None
         prefill_res = prefill_exact_matches(
             rows,
             project_name=project,
@@ -133,9 +168,12 @@ class BatchTranslator:
             is_primary=is_primary,
             config=config,
             disable_tm=bool(options.get("disable_tm", False)),
+            tm=cached_tm,
         )
         tm_enabled = prefill_res.enabled
         tm = prefill_res.tm
+        if ctx is not None and tm is not None and tm_key not in ctx.tms:
+            ctx.tms[tm_key] = tm
         if prefill_res.error:
             logger.warning(f"Batch: TM exact match check failed for {project}/{episode}: {prefill_res.error}")
         elif prefill_res.count > 0:
@@ -143,6 +181,22 @@ class BatchTranslator:
                 f"Batch: {project}/{episode}: pre-filled {prefill_res.count} exact match(es) "
                 "from Translation Memory."
             )
+
+        # Pre-fill recurring OP/ED song lyrics from project lyrics memory (parity with live runner).
+        translate_lyrics = (proj_meta.get("settings") or {}).get(
+            "translate_lyrics", proj_meta.get("translate_lyrics", True)
+        )
+        if translate_lyrics:
+            try:
+                from utils.ass_parser import apply_song_lyrics_memory
+                lyrics_filled = apply_song_lyrics_memory(rows, proj_meta, target_code)
+                if lyrics_filled > 0:
+                    logger.info(
+                        f"Batch: {project}/{episode}: pre-filled {lyrics_filled} song lyric line(s) "
+                        "from lyrics memory."
+                    )
+            except Exception as e:
+                logger.warning(f"Batch: failed to apply song lyrics memory for {project}/{episode}: {e}")
 
         from utils.translation_memory import filter_glossary_for_chunk, build_priority_glossary_block
         tm_sim_threshold = float(config.get("tm_similarity_threshold", 0.80))
@@ -228,11 +282,16 @@ class BatchTranslator:
 
         glossary_vocab = None
         if not bible.glossary_in_system and (bible.glossary or {}).get("terms"):
-            try:
-                from utils.glossary_judgment import project_vocabulary
-                glossary_vocab = project_vocabulary(bible.project_name)
-            except Exception:
-                glossary_vocab = None
+            if ctx is not None and project in ctx.vocabularies:
+                glossary_vocab = ctx.vocabularies[project]
+            else:
+                try:
+                    from utils.glossary_judgment import project_vocabulary
+                    glossary_vocab = project_vocabulary(bible.project_name)
+                except Exception:
+                    glossary_vocab = None
+                if ctx is not None:
+                    ctx.vocabularies[project] = glossary_vocab
 
         reqs: List[TranslationRequest] = []
         if use_whole_episode:
@@ -432,24 +491,35 @@ class BatchTranslator:
         meta["bible_fp"] = plan.bible_fp  # D4: which bible this run used
         storage.save_episode(project, episode, plan.rows, meta)
 
-        # Write clean recurring/short completed lines back to Translation Memory (shared lane policy).
-        if plan.tm_enabled:
-            wb_res = writeback_filtered_translations(
-                plan.rows,
-                project_name=project,
-                episode_name=episode,
-                target_code=plan.target_code,
-                is_primary=plan.is_primary,
-                config={"tm_enabled": plan.tm_enabled},
-                tm=plan.tm,
-            )
-            if wb_res.error:
-                logger.warning(f"Batch: TM writeback failed for {project}/{episode} (non-critical): {wb_res.error}")
-            elif wb_res.candidate_count > 0:
-                logger.info(
-                    f"Batch: {project}/{episode}: stored {wb_res.stored_count} common/duplicate line(s) "
-                    f"in Translation Memory (filtered from {wb_res.total_cues} total lines)."
+        # During run_once, TM writeback and song lyrics memory updates are deferred
+        # and flushed once per (project, target_code) at the end of the window.
+        # Standalone direct callers of _write_target still write back immediately.
+        if self._window_ctx is None:
+            if plan.tm_enabled:
+                wb_res = writeback_filtered_translations(
+                    plan.rows,
+                    project_name=project,
+                    episode_name=episode,
+                    target_code=plan.target_code,
+                    is_primary=plan.is_primary,
+                    config={"tm_enabled": plan.tm_enabled},
+                    tm=plan.tm,
                 )
+                if wb_res.error:
+                    logger.warning(f"Batch: TM writeback failed for {project}/{episode} (non-critical): {wb_res.error}")
+                elif wb_res.candidate_count > 0:
+                    logger.info(
+                        f"Batch: {project}/{episode}: stored {wb_res.stored_count} common/duplicate line(s) "
+                        f"in Translation Memory (filtered from {wb_res.total_cues} total lines)."
+                    )
+
+            try:
+                from utils.ass_parser import record_song_lyrics_memory
+                proj_meta = storage.load_project_metadata(project) or {}
+                if record_song_lyrics_memory(plan.rows, proj_meta, plan.target_code):
+                    storage.save_project_metadata(project, proj_meta)
+            except Exception as e:
+                logger.warning(f"Batch: failed to record song lyrics memory for {project}/{episode}: {e}")
 
         media_path = meta.get("arr_media_path")
         if media_path:
@@ -471,6 +541,115 @@ class BatchTranslator:
             except Exception as e:
                 logger.warning(f"Batch: failed writing target for {project}/{episode}: {e}")
         return stats["review_count"]
+
+    @staticmethod
+    def _flush_window_writebacks(window_ctx: _WindowContext) -> None:
+        """Flush deferred TM writebacks and song lyrics memory updates once per group.
+
+        Fetches ``storage.get_project_line_frequencies`` at most once per project
+        after all episode saves have finished, executes one ``tm.add_translations``
+        batch per ``(project, target_code)``, and persists ``song_lyrics_memory``
+        at most once per project. Errors are logged as warnings and never fail
+        already-completed queue items.
+        """
+        if not window_ctx.completed_plans:
+            return
+
+        groups: Dict[tuple, List[_ItemPlan]] = {}
+        projects_order: Dict[str, List[str]] = {}
+        for plan in window_ctx.completed_plans:
+            project = plan.item["project_name"]
+            target_code = plan.target_code
+            key = (project, target_code)
+            if key not in groups:
+                groups[key] = []
+                projects_order.setdefault(project, []).append(target_code)
+            groups[key].append(plan)
+
+        # 1. Batched TM writeback: one frequency lookup per project, one add_translations per (project, target_code).
+        freq_cache: Dict[str, Dict] = {}
+        failed_freq_projects: set = set()
+        for (project, target_code), group_plans in groups.items():
+            tm_plans = [p for p in group_plans if p.tm_enabled]
+            if not tm_plans:
+                continue
+            try:
+                if project in failed_freq_projects:
+                    continue
+                if project not in freq_cache:
+                    try:
+                        freq_cache[project] = storage.get_project_line_frequencies(project) or {}
+                    except Exception as exc:
+                        failed_freq_projects.add(project)
+                        logger.warning(
+                            f"Batch: failed loading line frequencies for {project} "
+                            f"(skipping deferred TM writeback, non-critical): {exc}"
+                        )
+                        continue
+
+                tm_handle = window_ctx.tms.get((project, target_code))
+                if tm_handle is None:
+                    tm_handle = next((p.tm for p in tm_plans if p.tm is not None), None)
+
+                episode_batches = [
+                    (p.item["episode_name"], p.rows, p.is_primary)
+                    for p in tm_plans
+                ]
+                wb_res = writeback_batch_translations(
+                    episode_batches,
+                    project_name=project,
+                    target_code=target_code,
+                    config={"tm_enabled": True},
+                    tm=tm_handle,
+                    frequencies=freq_cache[project],
+                )
+                if wb_res.error:
+                    logger.warning(
+                        f"Batch: deferred TM writeback failed for {project} ({target_code}) "
+                        f"(non-critical): {wb_res.error}"
+                    )
+                elif wb_res.candidate_count > 0:
+                    logger.info(
+                        f"Batch: {project} ({target_code}): stored {wb_res.stored_count} "
+                        f"common/duplicate line(s) in Translation Memory across "
+                        f"{len(tm_plans)} episode(s) (filtered from {wb_res.total_cues} total lines)."
+                    )
+            except Exception as exc:
+                logger.warning(
+                    f"Batch: deferred TM writeback failed for {project} ({target_code}) "
+                    f"(non-critical): {exc}"
+                )
+
+        # 2. Batched song lyrics memory writeback: once per (project, target_code), saved once per project.
+        try:
+            from utils.ass_parser import record_song_lyrics_memory
+        except Exception as exc:
+            logger.warning(f"Batch: unable to import record_song_lyrics_memory (non-critical): {exc}")
+            return
+
+        for project, target_codes in projects_order.items():
+            try:
+                cached_meta = window_ctx.project_meta.get(project) or {}
+                lyrics_meta = {
+                    "song_lyrics_memory": dict(cached_meta.get("song_lyrics_memory") or {})
+                }
+                modified = False
+                for target_code in target_codes:
+                    group_plans = groups[(project, target_code)]
+                    combined_rows = [row for p in group_plans for row in p.rows]
+                    if record_song_lyrics_memory(combined_rows, lyrics_meta, target_code):
+                        modified = True
+                if modified:
+                    latest_pmeta = storage.load_project_metadata(project) or {}
+                    latest_pmeta.setdefault("song_lyrics_memory", {}).update(
+                        lyrics_meta.get("song_lyrics_memory", {})
+                    )
+                    storage.save_project_metadata(project, latest_pmeta)
+                    logger.info(f"Batch: updated song lyrics memory in project metadata for {project}.")
+            except Exception as exc:
+                logger.warning(
+                    f"Batch: failed to record song lyrics memory for {project} (non-critical): {exc}"
+                )
 
     # -- budget gate ---------------------------------------------------------
 
@@ -571,137 +750,150 @@ class BatchTranslator:
 
         default_model = config.get("default_translation_model", "gemini-flash-lite-latest")
 
-        plans: Dict[str, _ItemPlan] = {}
-        ordered: List = []  # (item_id, TranslationRequest)
-        src = []
-        local_applied = 0
-        for it in items:
-            try:
-                plan, reqs = await asyncio.to_thread(self._plan_item, it, config)
-            except Exception as e:
-                logger.warning(f"Batch: planning failed for {it['id']}: {e}")
-                plan, reqs = None, []
-            if not plan:
-                await asyncio.to_thread(self.queue.repend, it["id"])
-                continue
-            if not reqs:
-                # 100% TM-hit (or already-translated) episode: finalize and complete locally
-                # without calling Gemini or re-pending into a loop.
-                try:
-                    stats = await asyncio.to_thread(self._finalize_item, plan)
-                    if not stats["ok"]:
-                        logger.info(
-                            f"Batch: item {it['id']} had {stats['gap_count']} gap line(s) (>20%); re-pending."
-                        )
-                        await asyncio.to_thread(self.queue.repend, it["id"])
-                        continue
-                    review_count = await run_in_export_executor(self._write_target, plan, stats)
-                    await asyncio.to_thread(
-                        self.queue.update_status,
-                        it["id"],
-                        status="completed",
-                        completed_at=datetime.now(timezone.utc).isoformat(),
-                        review_count=review_count,
-                    )
-                    local_applied += 1
-                except Exception as e:
-                    logger.warning(f"Batch: local completion failed for {it['id']}: {e}")
-                    await asyncio.to_thread(self.queue.repend, it["id"])
-                continue
-            plans[it["id"]] = plan
-            # Each request rides on its own project-resolved model (honoring per-project
-            # overrides), not the global default. The per-request InlinedRequest model
-            # is authoritative; the top-level batch model is just a default.
-            for req in reqs:
-                ordered.append((it["id"], req))
-                src.append(self._to_inline_request(req, plan.model or default_model))
-
-        if not src:
-            return local_applied
-
-        # Top-level batch default; each InlinedRequest carries its own model anyway.
-        submit_model = next((p.model for p in plans.values() if p.model), default_model)
-
+        window_ctx = _WindowContext()
+        self._window_ctx = window_ctx
         try:
-            job = await asyncio.to_thread(client.batches.create, model=submit_model, src=src)
-            name = getattr(job, "name", None)
-        except Exception as e:
-            err = str(e)
-            if "FAILED_PRECONDITION" in err or "Precondition check failed" in err:
-                logger.error(
-                    "Batch API unavailable: FAILED_PRECONDITION — the Gemini Batch API "
-                    "requires a Google Cloud project with billing enabled (not a simple API key). "
-                    "Disable batch_api_enabled in Settings or upgrade to a Cloud project key. "
-                    f"Re-pending {len(plans)} item(s) for the live worker."
-                )
-            else:
-                logger.error(f"Batch submit failed ({e}); re-pending {len(plans)} item(s).")
-            await asyncio.to_thread(self._repend_items, list(plans))
-            return local_applied
+            plans: Dict[str, _ItemPlan] = {}
+            ordered: List = []  # (item_id, TranslationRequest)
+            src = []
+            local_applied = 0
+            for it in items:
+                try:
+                    plan, reqs = await asyncio.to_thread(self._plan_item, it, config)
+                except Exception as e:
+                    logger.warning(f"Batch: planning failed for {it['id']}: {e}")
+                    plan, reqs = None, []
+                if not plan:
+                    await asyncio.to_thread(self.queue.repend, it["id"])
+                    continue
+                if not reqs:
+                    # 100% TM-hit (or already-translated) episode: finalize and complete locally
+                    # without calling Gemini or re-pending into a loop.
+                    try:
+                        stats = await asyncio.to_thread(self._finalize_item, plan)
+                        if not stats["ok"]:
+                            logger.info(
+                                f"Batch: item {it['id']} had {stats['gap_count']} gap line(s) (>20%); re-pending."
+                            )
+                            await asyncio.to_thread(self.queue.repend, it["id"])
+                            continue
+                        review_count = await run_in_export_executor(self._write_target, plan, stats)
+                        await asyncio.to_thread(
+                            self.queue.update_status,
+                            it["id"],
+                            status="completed",
+                            completed_at=datetime.now(timezone.utc).isoformat(),
+                            review_count=review_count,
+                        )
+                        window_ctx.completed_plans.append(plan)
+                        local_applied += 1
+                    except Exception as e:
+                        logger.warning(f"Batch: local completion failed for {it['id']}: {e}")
+                        await asyncio.to_thread(self.queue.repend, it["id"])
+                    continue
+                plans[it["id"]] = plan
+                # Each request rides on its own project-resolved model (honoring per-project
+                # overrides), not the global default. The per-request InlinedRequest model
+                # is authoritative; the top-level batch model is just a default.
+                for req in reqs:
+                    ordered.append((it["id"], req))
+                    src.append(self._to_inline_request(req, plan.model or default_model))
 
-        # Poll (bounded). On terminal failure, re-pend everything.
-        poll = max(30, config.get("batch_poll_seconds", 120))
-        for _ in range(240):  # safety cap
-            await asyncio.sleep(poll)
+            if not src:
+                return local_applied
+
+            # Top-level batch default; each InlinedRequest carries its own model anyway.
+            submit_model = next((p.model for p in plans.values() if p.model), default_model)
+
             try:
-                job = await asyncio.to_thread(client.batches.get, name=name)
+                job = await asyncio.to_thread(client.batches.create, model=submit_model, src=src)
+                name = getattr(job, "name", None)
             except Exception as e:
-                logger.warning(f"Batch poll error ({e}); will retry.")
-                continue
-            state = str(getattr(job, "state", "")).upper()
-            if any(s in state for s in ("SUCCEEDED", "COMPLETED", "DONE")):
-                break
-            if any(s in state for s in ("FAILED", "CANCELLED", "EXPIRED", "ERROR")):
-                logger.error(f"Batch {name} state {state}; re-pending.")
+                err = str(e)
+                if "FAILED_PRECONDITION" in err or "Precondition check failed" in err:
+                    logger.error(
+                        "Batch API unavailable: FAILED_PRECONDITION — the Gemini Batch API "
+                        "requires a Google Cloud project with billing enabled (not a simple API key). "
+                        "Disable batch_api_enabled in Settings or upgrade to a Cloud project key. "
+                        f"Re-pending {len(plans)} item(s) for the live worker."
+                    )
+                else:
+                    logger.error(f"Batch submit failed ({e}); re-pending {len(plans)} item(s).")
                 await asyncio.to_thread(self._repend_items, list(plans))
                 return local_applied
-        else:
-            await asyncio.to_thread(self._repend_items, list(plans))
-            return local_applied
 
-        # Extract inline responses (ordered, index-aligned to `ordered`).
-        dest = getattr(job, "dest", None)
-        inlined = getattr(dest, "inlined_responses", None) if dest else None
-        if inlined is None:
-            inlined = getattr(job, "inlined_responses", None) or []
-        inlined = list(inlined)
+            # Poll (bounded). On terminal failure, re-pend everything.
+            poll = max(30, config.get("batch_poll_seconds", 120))
+            for _ in range(240):  # safety cap
+                await asyncio.sleep(poll)
+                try:
+                    job = await asyncio.to_thread(client.batches.get, name=name)
+                except Exception as e:
+                    logger.warning(f"Batch poll error ({e}); will retry.")
+                    continue
+                state = str(getattr(job, "state", "")).upper()
+                if any(s in state for s in ("SUCCEEDED", "COMPLETED", "DONE")):
+                    break
+                if any(s in state for s in ("FAILED", "CANCELLED", "EXPIRED", "ERROR")):
+                    logger.error(f"Batch {name} state {state}; re-pending.")
+                    await asyncio.to_thread(self._repend_items, list(plans))
+                    return local_applied
+            else:
+                await asyncio.to_thread(self._repend_items, list(plans))
+                return local_applied
 
-        if len(inlined) != len(ordered):
-            logger.warning(
-                f"Batch: response count {len(inlined)} != request count {len(ordered)}; "
-                "re-pending all (cannot safely correlate by order)."
-            )
-            await asyncio.to_thread(self._repend_items, list(plans))
-            return local_applied
+            # Extract inline responses (ordered, index-aligned to `ordered`).
+            dest = getattr(job, "dest", None)
+            inlined = getattr(dest, "inlined_responses", None) if dest else None
+            if inlined is None:
+                inlined = getattr(job, "inlined_responses", None) or []
+            inlined = list(inlined)
 
-        await asyncio.to_thread(self._apply_inlined_responses, ordered, inlined, plans, submit_model)
+            if len(inlined) != len(ordered):
+                logger.warning(
+                    f"Batch: response count {len(inlined)} != request count {len(ordered)}; "
+                    "re-pending all (cannot safely correlate by order)."
+                )
+                await asyncio.to_thread(self._repend_items, list(plans))
+                return local_applied
 
-        # Finalize each item: write if all scenes applied and gaps acceptable, else re-pend.
-        applied = 0
-        for item_id, plan in plans.items():
-            if plan.scenes_applied < plan.n_scenes:
-                await asyncio.to_thread(self.queue.repend, item_id)
-                continue
-            stats = await asyncio.to_thread(self._finalize_item, plan)
-            if not stats["ok"]:
-                logger.info(f"Batch: item {item_id} had {stats['gap_count']} gap line(s) (>20%); re-pending.")
-                await asyncio.to_thread(self._save_partial_translations, plan)
-                await asyncio.to_thread(self.queue.repend, item_id)
-                continue
-            # Reuse the stats we just computed — avoids a second (non-idempotent)
-            # finalize pass that would double-append drift notes to review_issues.
-            review_count = await run_in_export_executor(self._write_target, plan, stats)
-            await asyncio.to_thread(
-                self.queue.update_status,
-                item_id,
-                status="completed",
-                completed_at=datetime.now(timezone.utc).isoformat(),
-                review_count=review_count,
-            )
-            applied += 1
+            await asyncio.to_thread(self._apply_inlined_responses, ordered, inlined, plans, submit_model)
 
-        logger.info(f"Batch: applied {local_applied + applied}/{local_applied + len(plans)} item(s).")
-        return local_applied + applied
+            # Finalize each item: write if all scenes applied and gaps acceptable, else re-pend.
+            applied = 0
+            for item_id, plan in plans.items():
+                if plan.scenes_applied < plan.n_scenes:
+                    await asyncio.to_thread(self.queue.repend, item_id)
+                    continue
+                stats = await asyncio.to_thread(self._finalize_item, plan)
+                if not stats["ok"]:
+                    logger.info(f"Batch: item {item_id} had {stats['gap_count']} gap line(s) (>20%); re-pending.")
+                    await asyncio.to_thread(self._save_partial_translations, plan)
+                    await asyncio.to_thread(self.queue.repend, item_id)
+                    continue
+                # Reuse the stats we just computed — avoids a second (non-idempotent)
+                # finalize pass that would double-append drift notes to review_issues.
+                review_count = await run_in_export_executor(self._write_target, plan, stats)
+                await asyncio.to_thread(
+                    self.queue.update_status,
+                    item_id,
+                    status="completed",
+                    completed_at=datetime.now(timezone.utc).isoformat(),
+                    review_count=review_count,
+                )
+                window_ctx.completed_plans.append(plan)
+                applied += 1
+
+            logger.info(f"Batch: applied {local_applied + applied}/{local_applied + len(plans)} item(s).")
+            return local_applied + applied
+        finally:
+            try:
+                if window_ctx.completed_plans:
+                    await asyncio.to_thread(self._flush_window_writebacks, window_ctx)
+            except Exception as e:
+                logger.warning(f"Batch: deferred window writeback failed (non-critical): {e}")
+            finally:
+                self._window_ctx = None
 
 
 batch_translator = BatchTranslator()

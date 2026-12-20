@@ -312,3 +312,108 @@ def writeback_filtered_translations(
             total_cues=total_cues,
             error=str(exc),
         )
+
+
+def writeback_batch_translations(
+    episode_batches: List[Tuple[str, List[Dict[str, Any]], bool]],
+    *,
+    project_name: str,
+    target_code: str,
+    config: Optional[Dict[str, Any]] = None,
+    disable_tm: bool = False,
+    tm: Any = None,
+    tm_cls: Optional[Type[Any]] = None,
+    frequencies: Optional[Dict[str, int]] = None,
+) -> TMWritebackResult:
+    """Filter eligible cue translations across multiple episodes and store in one TM call.
+
+    Each entry in ``episode_batches`` is ``(episode_name, cues, is_primary)``.
+    Fetches ``storage.get_project_line_frequencies`` once (unless ``frequencies``
+    is provided), filters all episodes against that frequency map, and executes
+    a single ``tm.add_translations`` call for the entire batch. Non-fatal: errors
+    are captured on ``result.error``.
+    """
+    total_cues = sum(len(cues) for _, cues, _ in episode_batches)
+    cfg = config if config is not None else (storage.load_global_config() or {})
+    if not is_tm_enabled(cfg, disable_tm=disable_tm):
+        return TMWritebackResult(enabled=False, total_cues=total_cues)
+    if not episode_batches:
+        return TMWritebackResult(enabled=True, total_cues=0)
+
+    try:
+        freq_map = (
+            frequencies
+            if frequencies is not None
+            else (storage.get_project_line_frequencies(project_name) or {})
+        )
+
+        combined_sources: List[str] = []
+        combined_targets: List[str] = []
+        combined_speakers: List[str] = []
+        contributing_episodes: List[str] = []
+
+        for episode_name, cues, is_primary in episode_batches:
+            if not cues:
+                continue
+            filtered_sources, filtered_targets, filtered_speakers = filter_writeback_pairs(
+                cues,
+                project_name=project_name,
+                target_code=target_code,
+                is_primary=is_primary,
+                frequencies=freq_map,
+                include_speakers=True,
+            )
+            if filtered_sources:
+                combined_sources.extend(filtered_sources)
+                combined_targets.extend(filtered_targets)
+                combined_speakers.extend(filtered_speakers)
+                contributing_episodes.append(episode_name)
+
+        if not combined_sources:
+            return TMWritebackResult(
+                enabled=True,
+                stored_count=0,
+                candidate_count=0,
+                total_cues=total_cues,
+            )
+
+        tm_instance = tm
+        if tm_instance is None:
+            cls = _resolve_tm_cls(tm_cls)
+            tm_instance = cls(project_name, lang_code=target_code)
+
+        batch_label = (
+            contributing_episodes[0]
+            if len(contributing_episodes) == 1
+            else f"{contributing_episodes[0]}+{len(contributing_episodes) - 1}"
+        )
+
+        if _accepts_characters_kwarg(tm_instance.add_translations):
+            added = tm_instance.add_translations(
+                combined_sources,
+                combined_targets,
+                batch_label,
+                characters=combined_speakers,
+            )
+        else:
+            added = tm_instance.add_translations(
+                combined_sources,
+                combined_targets,
+                batch_label,
+            )
+        stored_count = int(added) if added is not None else len(combined_sources)
+        return TMWritebackResult(
+            enabled=True,
+            stored_count=stored_count,
+            candidate_count=len(combined_sources),
+            total_cues=total_cues,
+        )
+    except Exception as exc:
+        return TMWritebackResult(
+            enabled=True,
+            stored_count=0,
+            candidate_count=0,
+            total_cues=total_cues,
+            error=str(exc),
+        )
+
