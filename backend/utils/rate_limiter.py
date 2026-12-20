@@ -89,6 +89,7 @@ class RateLimiter:
         self._daily_reset = _calculate_next_daily_reset(time.time())
         self._lock = DualLock()
         self._backoff_until = 0.0
+        self._backoff_epoch = 0
         self._daily_exhausted = False
         # When (epoch secs) we may next auto-probe the API to see if a latched
         # daily limit has lifted. 0.0 = no probe scheduled (not exhausted).
@@ -101,133 +102,182 @@ class RateLimiter:
         with self._lock:
             return now >= self._daily_reset
 
+    def _rollback_reservation(self, reservation_epoch: int, reserved_delta: float) -> None:
+        """Refund an unconsumed future _last_refill reservation if still in the same backoff epoch."""
+        if reserved_delta <= 0.0:
+            return
+        changed = False
+        with self._lock:
+            if reservation_epoch == self._backoff_epoch:
+                now = time.time()
+                if self._last_refill > now:
+                    self._last_refill = max(now, self._last_refill - reserved_delta)
+                    changed = True
+        if changed and self.on_change:
+            self.on_change()
+
     async def acquire(self):
         """Acquire a token, waiting if necessary."""
         reserved = False
-        while True:
-            wait_time = 0.0
-            backoff_wait = 0.0
-            changed = False
-            committed = False
-            async with self._lock:
-                # Check daily reset
-                now = time.time()
-                if now >= self._daily_reset:
-                    self._daily_count = 0
-                    self._daily_exhausted = False
-                    self._daily_reset = _calculate_next_daily_reset(now)
-                    changed = True
+        reservation_epoch = 0
+        reserved_delta = 0.0
+        try:
+            while True:
+                wait_time = 0.0
+                backoff_wait = 0.0
+                changed = False
+                committed = False
+                async with self._lock:
+                    # Check daily reset
+                    now = time.time()
+                    if now >= self._daily_reset:
+                        self._daily_count = 0
+                        self._daily_exhausted = False
+                        self._daily_reset = _calculate_next_daily_reset(now)
+                        changed = True
 
-                # Daily exhaustion is detected from the API's own 429 responses
-                if self._daily_exhausted:
-                    raise DailyLimitExhausted(self._daily_count, self.daily_limit, self._daily_reset)
+                    # Daily exhaustion is detected from the API's own 429 responses
+                    if self._daily_exhausted:
+                        raise DailyLimitExhausted(self._daily_count, self.daily_limit, self._daily_reset)
 
-                # Calculate backoff wait if currently rate-limited by RPM
-                if now < self._backoff_until:
-                    backoff_wait = self._backoff_until - now
-                    reserved = False
-                elif reserved:
-                    # Reserved token slot matured without backoff or exhaustion; commit now
-                    self._daily_count += 1
-                    changed = True
-                    committed = True
-                else:
-                    # Refill tokens
-                    elapsed = now - self._last_refill
-                    refill_amount = elapsed * (self.requests_per_minute / 60.0)
-                    self._tokens = min(float(self.requests_per_minute), self._tokens + refill_amount)
-                    self._last_refill = now
+                    # Invalidate stale reservations if a 429 backoff occurred since we reserved
+                    if reserved and reservation_epoch != self._backoff_epoch:
+                        reserved = False
+                        reserved_delta = 0.0
 
-                    # If no tokens, calculate token wait
-                    if self._tokens < 1.0:
-                        token_wait = (1.0 - self._tokens) / (self.requests_per_minute / 60.0)
-                        self._tokens = 0.0  # Reset tokens to 0 since we are waiting for the next one
-                        self._last_refill = now + token_wait
-                        wait_time = token_wait
-                        reserved = True
-                    else:
-                        self._tokens -= 1.0
-                        # Increment daily count since we are committing to make a request
+                    # Calculate backoff wait if currently rate-limited by RPM
+                    if now < self._backoff_until:
+                        backoff_wait = self._backoff_until - now
+                        reserved = False
+                        reserved_delta = 0.0
+                    elif reserved:
+                        # Reserved token slot matured without backoff or exhaustion; commit now
                         self._daily_count += 1
+                        reserved = False
+                        reserved_delta = 0.0
+                        changed = True
                         committed = True
+                    else:
+                        # Refill tokens
+                        prev_last_refill = self._last_refill
+                        elapsed = now - self._last_refill
+                        refill_amount = elapsed * (self.requests_per_minute / 60.0)
+                        self._tokens = min(float(self.requests_per_minute), self._tokens + refill_amount)
+                        self._last_refill = now
 
-                    changed = True
+                        # If no tokens, calculate token wait
+                        if self._tokens < 1.0:
+                            token_wait = (1.0 - self._tokens) / (self.requests_per_minute / 60.0)
+                            self._tokens = 0.0  # Reset tokens to 0 since we are waiting for the next one
+                            self._last_refill = now + token_wait
+                            wait_time = token_wait
+                            reserved = True
+                            reservation_epoch = self._backoff_epoch
+                            reserved_delta = max(0.0, self._last_refill - max(prev_last_refill, now))
+                        else:
+                            self._tokens -= 1.0
+                            # Increment daily count since we are committing to make a request
+                            self._daily_count += 1
+                            committed = True
 
-            if changed and self.on_change:
-                self.on_change()
+                        changed = True
 
-            if committed:
-                break
+                if changed and self.on_change:
+                    self.on_change()
 
-            # If backing off from an RPM limit, sleep outside the lock without claiming a token
-            if backoff_wait > 0.0:
-                await asyncio.sleep(backoff_wait)
-                continue
+                if committed:
+                    break
 
-            # Sleep outside the lock for normal token refill pacing, then re-check state
-            if wait_time > 0.0:
-                await asyncio.sleep(wait_time)
-                continue
+                # If backing off from an RPM limit, sleep outside the lock without claiming a token
+                if backoff_wait > 0.0:
+                    await asyncio.sleep(backoff_wait)
+                    continue
+
+                # Sleep outside the lock for normal token refill pacing, then re-check state
+                if wait_time > 0.0:
+                    await asyncio.sleep(wait_time)
+                    continue
+        except BaseException:
+            if reserved and reserved_delta > 0.0:
+                self._rollback_reservation(reservation_epoch, reserved_delta)
+            raise
 
     def acquire_sync(self):
         """Synchronous version of acquire for non-async callers."""
         reserved = False
-        while True:
-            wait_time = 0.0
-            backoff_wait = 0.0
-            changed = False
-            committed = False
+        reservation_epoch = 0
+        reserved_delta = 0.0
+        try:
+            while True:
+                wait_time = 0.0
+                backoff_wait = 0.0
+                changed = False
+                committed = False
 
-            with self._lock:
-                now = time.time()
-                if now >= self._daily_reset:
-                    self._daily_count = 0
-                    self._daily_exhausted = False
-                    self._daily_reset = _calculate_next_daily_reset(now)
-                    changed = True
+                with self._lock:
+                    now = time.time()
+                    if now >= self._daily_reset:
+                        self._daily_count = 0
+                        self._daily_exhausted = False
+                        self._daily_reset = _calculate_next_daily_reset(now)
+                        changed = True
 
-                if self._daily_exhausted:
-                    raise DailyLimitExhausted(self._daily_count, self.daily_limit, self._daily_reset)
+                    if self._daily_exhausted:
+                        raise DailyLimitExhausted(self._daily_count, self.daily_limit, self._daily_reset)
 
-                if now < self._backoff_until:
-                    backoff_wait = self._backoff_until - now
-                    reserved = False
-                elif reserved:
-                    self._daily_count += 1
-                    changed = True
-                    committed = True
-                else:
-                    elapsed = now - self._last_refill
-                    refill_amount = elapsed * (self.requests_per_minute / 60.0)
-                    self._tokens = min(float(self.requests_per_minute), self._tokens + refill_amount)
-                    self._last_refill = now
+                    if reserved and reservation_epoch != self._backoff_epoch:
+                        reserved = False
+                        reserved_delta = 0.0
 
-                    if self._tokens < 1.0:
-                        token_wait = (1.0 - self._tokens) / (self.requests_per_minute / 60.0)
-                        self._tokens = 0.0
-                        self._last_refill = now + token_wait
-                        wait_time = token_wait
-                        reserved = True
-                    else:
-                        self._tokens -= 1.0
+                    if now < self._backoff_until:
+                        backoff_wait = self._backoff_until - now
+                        reserved = False
+                        reserved_delta = 0.0
+                    elif reserved:
                         self._daily_count += 1
+                        reserved = False
+                        reserved_delta = 0.0
+                        changed = True
                         committed = True
+                    else:
+                        prev_last_refill = self._last_refill
+                        elapsed = now - self._last_refill
+                        refill_amount = elapsed * (self.requests_per_minute / 60.0)
+                        self._tokens = min(float(self.requests_per_minute), self._tokens + refill_amount)
+                        self._last_refill = now
 
-                    changed = True
+                        if self._tokens < 1.0:
+                            token_wait = (1.0 - self._tokens) / (self.requests_per_minute / 60.0)
+                            self._tokens = 0.0
+                            self._last_refill = now + token_wait
+                            wait_time = token_wait
+                            reserved = True
+                            reservation_epoch = self._backoff_epoch
+                            reserved_delta = max(0.0, self._last_refill - max(prev_last_refill, now))
+                        else:
+                            self._tokens -= 1.0
+                            self._daily_count += 1
+                            committed = True
 
-            if changed and self.on_change:
-                self.on_change()
+                        changed = True
 
-            if committed:
-                break
+                if changed and self.on_change:
+                    self.on_change()
 
-            if backoff_wait > 0.0:
-                time.sleep(backoff_wait)
-                continue
+                if committed:
+                    break
 
-            if wait_time > 0.0:
-                time.sleep(wait_time)
-                continue
+                if backoff_wait > 0.0:
+                    time.sleep(backoff_wait)
+                    continue
+
+                if wait_time > 0.0:
+                    time.sleep(wait_time)
+                    continue
+        except BaseException:
+            if reserved and reserved_delta > 0.0:
+                self._rollback_reservation(reservation_epoch, reserved_delta)
+            raise
 
     def report_success(self) -> None:
         """Called when an API request completes successfully."""
@@ -244,7 +294,8 @@ class RateLimiter:
         changed = False
         with self._lock:
             self._backoff_until = max(self._backoff_until, now + delay)
-            self._last_refill = max(self._last_refill, self._backoff_until)
+            self._backoff_epoch += 1
+            self._last_refill = self._backoff_until
             # Halve and clamp tokens to at most 1.0 so post-backoff wakes
             # dispatch at most one immediate request before RPM pacing resumes
             self._tokens = max(0.0, min(self._tokens * 0.5, 1.0))
