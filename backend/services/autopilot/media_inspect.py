@@ -379,29 +379,9 @@ def _resolve_ffmpeg(tools=None, config: Optional[Dict] = None) -> Optional[str]:
 
 def _ass_text_to_dialogue_srt(ass_text: str) -> str:
     """Convert an ASS document to plain SRT containing only deduplicated spoken dialogue cues."""
-    import re
-    from utils.ass_parser import _srt_timecode_to_ms, parse_ass
+    from utils.ass_parser import ass_text_to_dialogue_srt
 
-    rows = parse_ass(ass_text)
-    cues, seen = [], set()
-    for r in rows:
-        meta = r.get("_ass") or {}
-        if meta.get("kind") != "dialogue" or meta.get("translatable") is False:
-            continue
-        cue_text = r.get("original") or ""
-        cue_text = re.sub(r"\{[^}]*\}", "", cue_text)
-        cue_text = re.sub(r"\\[Nn]", "\n", cue_text).replace("\\h", " ").strip()
-        if not cue_text:
-            continue
-        tc = r.get("timecode") or ""
-        start, end = _srt_timecode_to_ms(tc)
-        key = (start, end, cue_text)
-        if key in seen:
-            continue
-        seen.add(key)
-        cues.append((start, end, tc, cue_text))
-    cues.sort(key=lambda c: (c[0], c[1]))
-    return "\n".join(f"{i}\n{tc}\n{t}\n" for i, (_, _, tc, t) in enumerate(cues, start=1))
+    return ass_text_to_dialogue_srt(ass_text)
 
 
 def extract_embedded_target(
