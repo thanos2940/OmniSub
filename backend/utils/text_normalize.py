@@ -666,6 +666,62 @@ class GlossaryTermIndex:
  
  
 _SHORT_CODE_LABEL_RE = re.compile(r"^[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,4})?$")
+_LEADING_ASS_PREFIX_RE = re.compile(r"^((?:\{\\[^{}]+\})+)")
+_SOURCE_SHORT_CODE_LABELS = ("EN", "SRC", "ORIG")
+_SOURCE_PROSE_LABELS = ("English", "Source", "Original")
+
+
+def _build_label_token_pattern(
+    all_pattern: str,
+    short_pattern: str,
+    prose_pattern: str,
+) -> str:
+    """Build a case-sensitive label token regex:
+    - Bracketed labels match case-insensitively with optional ':' or '='.
+    - Unbracketed short codes require exact UPPERCASE and ':'/'=' or spaced ' - '.
+    - Unbracketed prose labels match case-insensitively with ':'/'=' or spaced ' - '.
+    """
+    parts: List[str] = []
+    if all_pattern:
+        parts.append(rf"(?i:\[(?:{all_pattern})\])\s*[:=]?\s*")
+    if short_pattern:
+        parts.append(rf"(?:{short_pattern})(?:\s*[:=]\s*|\s+-\s+)")
+    if prose_pattern:
+        parts.append(rf"(?i:(?:{prose_pattern}))(?:\s*[:=]\s*|\s+-\s+)")
+    return "(?:" + "|".join(parts) + ")"
+
+
+def _build_labeled_pair_pattern(
+    src_label_pat: str,
+    tgt_label_pat: str,
+    *,
+    multiline: bool,
+) -> re.Pattern:
+    """Compile a shared source/target labeled-pair matcher for Step 1 or Step D."""
+    if multiline:
+        return re.compile(
+            rf"(?:^|[\r\n])\s*{src_label_pat}(.*?)(?:\s*\|\s*|\s+){tgt_label_pat}(.*)$",
+            re.DOTALL,
+        )
+    return re.compile(
+        rf"(?:^|\s*\|\s*|\s+){src_label_pat}(.*?)(?:\s*\|\s*|\s+){tgt_label_pat}(.*)$",
+    )
+
+
+def _source_guards_labeled_pair(
+    src_text: Optional[str],
+    candidate_text: str,
+    pair_pattern: re.Pattern,
+) -> bool:
+    """Return True when source text matches the candidate or itself contains a labeled pair."""
+    if not src_text:
+        return False
+    src_clean = _LEADING_ASS_PREFIX_RE.sub("", src_text.strip()).strip()
+    if not src_clean:
+        return False
+    if _norm_segment_for_compare(src_clean) == _norm_segment_for_compare(candidate_text):
+        return True
+    return bool(pair_pattern.search(src_clean))
 
 
 def _has_latin_letter(text: str) -> bool:
@@ -776,13 +832,20 @@ def sanitize_translation_text(
     active_target_script = _target_script(leak_code) if has_target_lang else None
     step_g_expected_script = active_target_script if has_target_lang else _target_script("el")
 
-    # 1. Block-level labeled pairs (e.g. EN: ... \n EL: ...)
-    labeled_block_pattern = re.compile(
-        rf'(?:^|[\r\n])\s*(?:\[(?:EN|English|Source|Original|SRC|ORIG)\]|(?:EN|English|Source|Original|SRC|ORIG)\s*[:=\-])\s*(.*?)\s*(?:[\r\n]|\s+|\|)\s*(?:\[(?:{lang_labels_pattern})\]|(?:{lang_labels_pattern})\s*[:=\-])\s*(.*)$',
-        re.IGNORECASE | re.DOTALL
+    src_all_pattern = "|".join(
+        re.escape(lbl) for lbl in (*_SOURCE_SHORT_CODE_LABELS, *_SOURCE_PROSE_LABELS)
     )
+    src_short_pattern = "|".join(re.escape(lbl) for lbl in _SOURCE_SHORT_CODE_LABELS)
+    src_prose_pattern = "|".join(re.escape(lbl) for lbl in _SOURCE_PROSE_LABELS)
+
+    src_label_token = _build_label_token_pattern(src_all_pattern, src_short_pattern, src_prose_pattern)
+    tgt_label_token = _build_label_token_pattern(lang_labels_pattern, short_code_pattern, prose_pattern)
+
+    # 1. Block-level labeled pairs (e.g. EN: ... \n EL: ...)
+    labeled_block_pattern = _build_labeled_pair_pattern(src_label_token, tgt_label_token, multiline=True)
+    line_labeled_pattern = _build_labeled_pair_pattern(src_label_token, tgt_label_token, multiline=False)
     m = labeled_block_pattern.search(val)
-    if m:
+    if m and not _source_guards_labeled_pair(source_text, val, labeled_block_pattern):
         target_cand = m.group(2).strip()
         if target_cand:
             val = target_cand
@@ -821,26 +884,26 @@ def sanitize_translation_text(
                 tag_suffix = s[html_wrap.end(2):]
                 s = html_wrap.group(2).strip()
 
-        # C. ASS position tag prefix
+        # C. ASS override tag prefix (one or more contiguous valid blocks)
         ass_prefix = ""
-        pos_m = re.match(r'^(\{\\[^{}]+\})', s)
+        pos_m = _LEADING_ASS_PREFIX_RE.match(s)
         if pos_m:
             ass_prefix = pos_m.group(1)
+            s = s[pos_m.end():].lstrip()
+
+        s_line_clean = s_line.strip() if s_line else ""
+        if s_line_clean:
+            s_line_clean = _LEADING_ASS_PREFIX_RE.sub("", s_line_clean).strip()
 
         # D. In-line labeled pair: EN: ... EL: ...
-        line_labeled = re.compile(
-            rf'(?:^|\s+|\|)\s*(?:\[(?:EN|English|Source|Original|SRC|ORIG)\]|(?:EN|English|Source|Original|SRC|ORIG)\s*[:=\-])\s*(.*?)\s*(?:\||\s+)\s*(?:\[(?:{lang_labels_pattern})\]|(?:{lang_labels_pattern})\s*[:=\-])\s*(.*)$',
-            re.IGNORECASE
-        )
-        lm = line_labeled.search(s)
-        if lm:
+        lm = line_labeled_pattern.search(s)
+        if lm and not _source_guards_labeled_pair(s_line_clean, s, line_labeled_pattern):
             cand = lm.group(2).strip()
             if cand:
                 s = cand
 
         # E. Arrow delimiters: '->', '=>', '→'
         # Split only when positive leak evidence exists.
-        s_line_clean = s_line.strip() if s_line else ""
         s_has_arrow = any(arrow in s_line_clean for arrow in ("->", "=>", "→")) if s_line_clean else False
 
         arrow_pattern = re.compile(r'(?<!\d{2}:\d{2}:\d{2})\s*(?:->|=>|→)\s*(?!\d{2}:\d{2}:\d{2})')
