@@ -21,6 +21,8 @@ from services.runner.common import (
     GUIDE_ADDITIONS_FILE,
     BOOTSTRAP_TIMEOUT,
     BOOTSTRAP_STATE,
+    ZERO_PROGRESS_MIN_SPLIT_LINES,
+    ZERO_PROGRESS_MAX_SPLIT_DEPTH,
     logger,
     _human,
     _now_iso,
@@ -240,7 +242,7 @@ class EpisodeMixin:
                by_id: Dict[int, aw.Unit], chunk: List[aw.Unit], code: str, needs, current, *, part: str,
                first_part: bool, last: bool, tokens: List[int], project: str, episode: str,
                refused: Optional[set] = None, start: Optional[Dict] = None, extras: bool = True,
-               around_done: bool = False):
+               around_done: bool = False, _split_depth: int = 0):
         """Translate one chunk, then fix rounds for what came back missing or wrong. ``refused``: the
         episode's set-aside lines (left out here); ``start``: flags for the first request (see ``_ask``);
         ``extras``: ask for the summary/guide; ``around_done``: show the translated lines around each."""
@@ -251,8 +253,9 @@ class EpisodeMixin:
         problems: Dict[int, str] = {}
         flagged_before: Dict[int, str] = {}
         aside = refused if refused is not None else set()
+        active_model = model
         for round_no in range(1 + fix_rounds):
-            if not self._still_mine(folder, lane, title):
+            if self.stop_event.is_set() or not self._still_mine(folder, lane, title):
                 return False
             cur = current()
             wanted = {u.id for u in chunk if needs(u, cur)} if round_no == 0 else set(problems)
@@ -289,42 +292,110 @@ class EpisodeMixin:
                         units=sub, current=snapshot, problems={i: p for i, p in asked.items() if i in ids},
                         around={i: v for i, v in around.items() if i in ids})
             doing = "translating" if round_no == 0 else "fixing"
-            self._lane_set(lane, state=f"{doing} {len(todo)} line(s){f' ({part})' if part else ''}")
-            prev_cur = cur
+            candidate_models = [active_model]
+            if round_no == 0 and _split_depth == 0:
+                excluded = {active_model, *((start or {}).get("tried") or ())}
+                for alt in self._models():
+                    if alt not in excluded:
+                        candidate_models.append(alt)
+                        excluded.add(alt)
+
+            progressed = False
             refused_before = len(aside)
-            result = self._ask(lane, model, build, todo, folder, title, project, episode, tokens,
-                               refused=refused, start=start)
-            if result is None:
-                return False
-            todo = [u for u in todo if u.id not in aside]  # the request was refused: its lines wait for the end
-            if not todo:
-                return True
-            answers, slip = repair_reply([u.id for u in todo], result["answers"], {u.id: u.text for u in todo},
-                                         result["extra"], code)
-            if slip:
-                self._log_slip(lane, slip)
-                dropped = set(slip.get("dropped_ids") or ()) | {
-                    n for n, v in result["answers"].items() if (v or "").strip() and n not in answers
-                }
-                if dropped:
-                    work.write_text(
-                        aw.write_answers(work.read_text(encoding="utf-8"), {n: "" for n in dropped}, clear=True),
-                        encoding="utf-8",
+            for attempt_idx, try_model in enumerate(candidate_models):
+                if attempt_idx > 0:
+                    if self.stop_event.is_set() or not self._still_mine(folder, lane, title):
+                        return False
+                    if not self._available(try_model):
+                        continue
+                    self.log(
+                        f"Lane {lane + 1}: {title}{f' ({part})' if part else ''} returned zero usable lines "
+                        f"with {active_model or 'default model'}; retrying with {try_model or 'default model'}.",
+                        "warn",
                     )
-            if answers:
-                work.write_text(aw.write_answers(work.read_text(encoding="utf-8"), answers), encoding="utf-8")
-            self._keep_extras(folder, result, ctx)
-            label = "translated" if round_no == 0 else "fix round"
-            self.log(f"Lane {lane + 1}: {label}{f' ({part})' if part else ''} — {len(answers)}/{len(todo)} line(s) back "
-                     f"in {_human(result['seconds'])} ({result['tokens_in']:,} tokens in / {result['tokens_out']:,} out).")
-            if not answers and result.get("text"):
-                self.log(f"Lane {lane + 1}: the reply had no usable lines: {result['text'][:200]!r}", "warn")
-            cur = current()
-            progressed = any(
-                not needs(u, cur) and (cur.get(u.id) or "").strip() != (prev_cur.get(u.id) or "").strip()
-                for u in todo
-            )
+                    active_model = try_model
+                self._lane_set(
+                    lane,
+                    state=f"{doing} {len(todo)} line(s){f' ({part})' if part else ''}",
+                    model=active_model,
+                )
+                prev_cur = current()
+                refused_before = len(aside)
+                result = self._ask(lane, active_model, build, todo, folder, title, project, episode, tokens,
+                                   refused=refused, start=start)
+                if result is None:
+                    return False
+                todo = [u for u in todo if u.id not in aside]  # the request was refused: its lines wait for the end
+                if not todo:
+                    return True
+                answers, slip = repair_reply([u.id for u in todo], result["answers"], {u.id: u.text for u in todo},
+                                             result["extra"], code)
+                if slip:
+                    self._log_slip(lane, slip)
+                    dropped = set(slip.get("dropped_ids") or ()) | {
+                        n for n, v in result["answers"].items() if (v or "").strip() and n not in answers
+                    }
+                    if dropped:
+                        work.write_text(
+                            aw.write_answers(work.read_text(encoding="utf-8"), {n: "" for n in dropped}, clear=True),
+                            encoding="utf-8",
+                        )
+                if answers:
+                    work.write_text(aw.write_answers(work.read_text(encoding="utf-8"), answers), encoding="utf-8")
+                self._keep_extras(folder, result, ctx)
+                label = "translated" if round_no == 0 else "fix round"
+                self.log(f"Lane {lane + 1}: {label}{f' ({part})' if part else ''} — {len(answers)}/{len(todo)} line(s) back "
+                         f"in {_human(result['seconds'])} ({result['tokens_in']:,} tokens in / {result['tokens_out']:,} out).")
+                if not answers and result.get("text"):
+                    self.log(f"Lane {lane + 1}: the reply had no usable lines: {result['text'][:200]!r}", "warn")
+                cur = current()
+                progressed = any(
+                    not needs(u, cur) and (cur.get(u.id) or "").strip() != (prev_cur.get(u.id) or "").strip()
+                    for u in todo
+                )
+                if progressed or len(aside) > refused_before or round_no > 0:
+                    break
+
             if round_no == 0 and not progressed and len(aside) == refused_before:
+                if _split_depth < ZERO_PROGRESS_MAX_SPLIT_DEPTH and len(todo) > ZERO_PROGRESS_MIN_SPLIT_LINES:
+                    if self.stop_event.is_set() or not self._still_mine(folder, lane, title):
+                        return False
+                    split_model = model if self._available(model) else next(
+                        (m for m in self._models() if self._available(m)), None
+                    )
+                    if split_model is None:
+                        return False
+                    mid = len(todo) // 2
+                    left_half, right_half = todo[:mid], todo[mid:]
+                    self.log(
+                        f"Lane {lane + 1}: {title}{f' ({part})' if part else ''} returned zero usable lines; "
+                        f"splitting {len(todo)} line(s) into {len(left_half)} + {len(right_half)} "
+                        f"(level {_split_depth + 1}/{ZERO_PROGRESS_MAX_SPLIT_DEPTH}).",
+                        "warn",
+                    )
+                    sub_parts = (
+                        (left_half, f"{part} (1/2)" if part else "part 1 of 2", first_part, False),
+                        (right_half, f"{part} (2/2)" if part else "part 2 of 2", False, last),
+                    )
+                    for sub_chunk, sub_part, sub_first, sub_last in sub_parts:
+                        if self.stop_event.is_set() or not self._still_mine(folder, lane, title):
+                            return False
+                        sub_model = split_model if self._available(split_model) else next(
+                            (m for m in self._models() if self._available(m)), None
+                        )
+                        if sub_model is None:
+                            return False
+                        sub_ok = self._chunk(
+                            lane, sub_model, folder, title, ctx, units, by_id, sub_chunk, code, needs, current,
+                            part=sub_part, first_part=sub_first, last=sub_last, tokens=tokens, project=project,
+                            episode=episode, refused=refused, start=start, extras=extras, around_done=around_done,
+                            _split_depth=_split_depth + 1,
+                        )
+                        if sub_ok == CHUNK_ZERO_PROGRESS:
+                            return CHUNK_ZERO_PROGRESS
+                        if not sub_ok:
+                            return False
+                    return True
                 self.log(
                     f"Lane {lane + 1}: {title}{f' ({part})' if part else ''} returned zero usable lines; "
                     f"aborting remaining rounds and parts.",

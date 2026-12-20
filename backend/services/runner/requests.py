@@ -86,12 +86,13 @@ class RequestsMixin:
             if reply.failure:
                 self._failure(reply, piece["model"], lane, title)
                 return None
-            with self.lock:
-                self.consecutive_errors = 0
-            self._recovered(piece["model"])
             ids = {u.id for u in piece["units"]}
             parsed = ap.parse_reply(reply.text, allowed=ids,
                                     two_line={u.id for u in piece["units"] if "\n" in u.text.strip()})
+            if parsed["answers"]:
+                with self.lock:
+                    self.consecutive_errors = 0
+                self._recovered(piece["model"])
             merged["answers"].update(parsed["answers"])
             merged["extra"] += parsed["extra"]
             merged["summary"] = merged["summary"] or parsed["summary"]
