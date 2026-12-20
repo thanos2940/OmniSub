@@ -216,7 +216,7 @@ No field in the app. Change them through `POST /api/settings` only when you know
 | `agent_claim_ttl_hours` | `12` | An agent's claim on an episode with no activity for this long goes back to the queue. |
 | `export_retry_concurrency` | `2` | Parallel retries of exports that failed (an unreachable share). |
 | `adaptive_concurrency_enabled`, `concurrency_max` | off, `6` | Let parallelism grow while the API keeps up. |
-| `context_cache_enabled`, `context_cache_ttl_seconds` | off, `3600` | Gemini explicit context caching. |
+| `context_cache_enabled`, `context_cache_ttl_seconds` | on, `3600` | Gemini explicit context caching. |
 | `job_retention_seconds`, `job_registry_max` | `1800`, `500` | How long finished jobs stay in memory. |
 | `daily_limit_recheck_minutes` | `30` | How often an exhausted model's quota is probed. |
 | `structured_output_enabled` | on | Ask Gemini for JSON answers. |
