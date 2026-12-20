@@ -9,6 +9,7 @@ import json
 import logging
 import os
 import shutil
+import sys
 import threading
 from pathlib import Path
 from typing import Iterable, List, Dict, NamedTuple, Optional, Tuple
@@ -200,6 +201,44 @@ def list_episodes(project_name: str) -> List[str]:
     if not episodes_dir.exists():
         return []
     return sorted([d.name for d in episodes_dir.iterdir() if d.is_dir()])
+
+
+def list_translated_episodes(project_name: str) -> List[str]:
+    """List episode names in sorted order that may contain translated cues.
+
+    Reads stat-validated cached episode metadata via ``load_episode_metadata``
+    to skip episodes confirmed to have no translations without opening
+    ``data.json``. Episodes with missing metadata or without the
+    ``has_translated_cues`` flag are retained for safe legacy fallback.
+    """
+    storage_mod = sys.modules.get("utils.storage")
+    _list_episodes = (
+        getattr(storage_mod, "list_episodes", list_episodes)
+        if storage_mod is not None
+        else list_episodes
+    )
+    _load_meta = (
+        getattr(storage_mod, "load_episode_metadata", load_episode_metadata)
+        if storage_mod is not None
+        else load_episode_metadata
+    )
+
+    result: List[str] = []
+    for ep_name in _list_episodes(project_name):
+        meta = _load_meta(project_name, ep_name)
+        if isinstance(meta, dict):
+            meta_has_translated_cues = meta.get("has_translated_cues")
+            meta_marked_translated = bool(
+                meta.get("translated")
+                or meta.get("translation_status") == "completed"
+            )
+            if not meta_marked_translated:
+                if meta_has_translated_cues is False:
+                    continue
+                if meta.get("line_count") == 0 and meta_has_translated_cues is not True:
+                    continue
+        result.append(ep_name)
+    return result
 
 
 def list_episodes_with_metadata(project_name: str) -> List[Dict]:

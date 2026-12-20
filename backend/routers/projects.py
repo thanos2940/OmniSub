@@ -643,12 +643,14 @@ async def harvest_project_terms_endpoint(
             discovered.extend(ep_terms)
     else:
         # Scan recent/all translated episodes up to 3
-        episodes = storage.list_episodes(project_name)
+        episodes = storage.list_translated_episodes(project_name)
         translated_eps = []
         for ep in episodes:
             ep_data = storage.load_episode_data(project_name, ep)
             if ep_data and any(x.get("translated") or x.get("translations") or x.get("translation") for x in ep_data):
                 translated_eps.append(ep)
+                if len(translated_eps) >= 3:
+                    break
         for ep_name in translated_eps[:3]:
             ep_terms = await harvest_terms_for_episode(project_name, ep_name, model_name=model)
             discovered.extend(ep_terms)
@@ -909,7 +911,7 @@ def _queue_episodes_with_gaps(job_id: str, project_name: str) -> None:
     try:
         meta = storage.load_project_metadata(project_name) or {}
         code = to_code(meta.get("target_language") or "Greek")
-        names = storage.list_episodes(project_name)
+        names = storage.list_translated_episodes(project_name)
         update_job(job_id, status="running", progress=5.0, message="Looking for lines without a translation...")
         gaps = []
         for i, ep in enumerate(names, 1):
