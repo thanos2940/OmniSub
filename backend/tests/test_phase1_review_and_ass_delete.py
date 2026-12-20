@@ -605,3 +605,101 @@ def test_automated_review_does_not_blacklist_or_write_gold_tm(monkeypatch, tmp_p
         episode_name="S01E01",
         is_user_edited=True,
     )
+
+
+def test_select_lines_for_review_overlapping_person_names_and_metacharacters():
+    """Combined person regex matches overlapping names, duplicates, and regex metacharacters identically."""
+    from utils.review_pipeline import _compile_person_pattern, select_lines_for_review
+
+    glossary = {
+        "terms": [
+            {"term": "Al", "translation": "Αλ", "type": "person"},
+            {"term": "al", "translation": "Αλ", "type": "person"},
+            {"term": "Al Pacino", "translation": "Αλ Πατσίνο", "type": "person"},
+            {"term": "Alan", "translation": "Άλαν", "type": "person"},
+            {"term": "Sung", "translation": "Σουνγκ", "type": "person"},
+            {"term": "Sung Jin-Woo", "translation": "Σουνγκ Τζιν-Γου", "type": "person"},
+            {"term": "Dr. C++", "translation": "Δρ. C++", "type": "person"},
+            {"term": "J.R. (Jr.)", "translation": "Τζ.Ρ. (Τζρ.)", "type": "person"},
+            {"term": "   ", "translation": "", "type": "person"},
+            {"term": "Tokyo", "translation": "Τόκιο", "type": "place"},
+        ]
+    }
+
+    pattern = _compile_person_pattern(glossary)
+    assert pattern is not None
+    # Longest-first alternation matches full longer name rather than shorter prefix
+    match = pattern.search("We met Al Pacino and Sung Jin-Woo yesterday.")
+    assert match is not None and match.group(0) == "Al Pacino"
+
+    rows = [
+        {"original": "We walked through Tokyo calmly.", "translated": "Περπατήσαμε στο Τόκιο ήρεμα."},
+        {"original": "We also balanced sunglasses here.", "translated": "Επίσης ισορροπήσαμε γυαλιά εδώ."},
+        {"original": "<i>Al Pacino</i> arrived early.", "translated": "Ο Αλ Πατσίνο έφτασε νωρίς."},
+        {"original": "Alan spoke with Sung Jin-Woo.", "translated": "Ο Άλαν μίλησε με τον Σουνγκ."},
+        {"original": "Call Dr. C++ right now.", "translated": "Κάλεσε τον Δρ. τώρα."},
+        {"original": "Ask J.R. (Jr.) about it.", "translated": "Ρώτα τον Τζ.Ρ. για αυτό."},
+        {"original": "{\\fnArial}Nothing matches in tags.", "translated": "Τίποτα δεν ταιριάζει εδώ."},
+        {"original": "Just a calm neutral sentence.", "translated": "Απλά μια ήρεμη πρόταση."},
+    ]
+
+    selected = select_lines_for_review(rows, glossary, max_review_pct=1.0, target_lang_code="el")
+    assert set(selected) == {2, 3, 4, 5}
+
+
+def test_select_lines_for_review_empty_and_non_person_glossaries():
+    """Empty, None, or non-person glossaries skip person pattern compilation cleanly."""
+    from utils.review_pipeline import _compile_person_pattern, select_lines_for_review
+
+    rows = [
+        {"original": "Normal line one.", "translated": "Κανονική γραμμή ένα."},
+        {"original": "Normal line two.", "translated": "Κανονική γραμμή δύο."},
+        {"original": "Normal line three.", "translated": "Κανονική γραμμή τρία."},
+    ]
+
+    for empty_glossary in (
+        None,
+        {},
+        {"terms": None},
+        {"terms": []},
+        {"terms": [{"term": "Tokyo", "translation": "Τόκιο", "type": "place"}]},
+    ):
+        assert _compile_person_pattern(empty_glossary) is None
+        assert select_lines_for_review(rows, empty_glossary, target_lang_code="el") == []
+
+
+def test_select_lines_for_review_compiles_at_most_once_per_call(monkeypatch):
+    """select_lines_for_review compiles zero regexes without persons and one regex with 200 persons."""
+    import re
+    from utils import review_pipeline
+
+    compile_calls = 0
+    real_compile = re.compile
+
+    def counting_compile(*args, **kwargs):
+        nonlocal compile_calls
+        compile_calls += 1
+        return real_compile(*args, **kwargs)
+
+    monkeypatch.setattr(review_pipeline.re, "compile", counting_compile)
+
+    rows = [
+        {
+            "original": f"Line {i} with Person{i % 20} talking calmly.",
+            "translated": f"Γραμμή {i} με ομιλία ήρεμα.",
+        }
+        for i in range(200)
+    ]
+
+    # Empty glossary -> 0 re.compile calls
+    review_pipeline.select_lines_for_review(rows, {"terms": []}, target_lang_code="el")
+    assert compile_calls == 0
+
+    # 200 person terms -> exactly 1 re.compile call (never per person or per cue)
+    big_glossary = {
+        "terms": [{"term": f"Person{i}", "translation": f"Άτομο{i}", "type": "person"} for i in range(200)]
+    }
+    selected = review_pipeline.select_lines_for_review(rows, big_glossary, target_lang_code="el")
+    assert compile_calls == 1
+    assert len(selected) > 0
+

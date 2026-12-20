@@ -490,3 +490,105 @@ class TestParserContextPropagation:
         )] == ["El - ¡No!", "¿Cómo estás?", "Target: locked."]
 
 
+class TestSanitizerPrecompilationAndCaching:
+    """Equivalence and regression tests for precompiled sanitizer regexes and bounded language caching."""
+
+    def test_multilanguage_label_parity(self):
+        cases = [
+            # Default unspecified target language falls back to Greek labels
+            ("EN: Hello\nEL: Γεια", None, None, None, "Γεια"),
+            ("Greek: Πως είσαι", None, None, None, "Πως είσαι"),
+            ("[EL] - Πως είσαι;", None, None, None, "- Πως είσαι;"),
+            # Explicit Greek (including whitespace-padded lang/code)
+            ("EN: Hello\nEL: Γεια", "Hello", " Greek ", " el ", "Γεια"),
+            ("EL: Καλημέρα", "Good morning", "Greek", None, "Καλημέρα"),
+            ("EL: Καλημέρα", "Good morning", None, "el", "Καλημέρα"),
+            # Spanish / German / Italian / French / Japanese
+            ("English: Hello | Spanish: Hola", "Hello", "Spanish", "es", "Hola"),
+            ("ES: Hola", "Hello", "Spanish", "es", "Hola"),
+            ("[es] Hola", "Hello", "Spanish", "es", "Hola"),
+            ("EN: Hello\nDE: Hallo", "Hello", "German", "de", "Hallo"),
+            ("DE: Hallo", "Hello", "German", "de", "Hallo"),
+            ("EN: Hello | IT: Ciao", "Hello", "Italian", "it", "Ciao"),
+            ("EN: Hello\nFR: Bonjour", "Hello", "French", "fr", "Bonjour"),
+            ("EN: Hello\nJA: こんにちは", "Hello", "Japanese", "ja", "こんにちは"),
+            ("Japanese: こんにちは", "Hello", "Japanese", "ja", "こんにちは"),
+            # Cross-language isolation: Spanish label is untouched when target is Greek
+            ("ES: Hola", "ES: Hola", "Greek", "el", "ES: Hola"),
+            # Dynamic cue-specific branches preserved
+            ("MP: 100 -> 200 -> ΜΠ: 100 -> 200", "MP: 100 -> 200", "Greek", "el", "ΜΠ: 100 -> 200"),
+            ("Target: locked.", "Target: locked.", "Spanish", "es", "Target: locked."),
+        ]
+        for text, source, target_lang, target_code, expected in cases:
+            assert sanitize_translation_text(
+                text,
+                source_text=source,
+                target_lang=target_lang,
+                target_lang_code=target_code,
+            ) == expected
+
+    def test_hot_path_does_not_call_re_compile_per_cue(self, monkeypatch):
+        import re
+        from utils import text_normalize
+
+        # Warm the language pattern cache for Greek and Spanish
+        sanitize_translation_text("Καλημέρα", target_lang="Greek", target_lang_code="el")
+        sanitize_translation_text("Hola", target_lang="Spanish", target_lang_code="es")
+        sanitize_translation_text("Καλημέρα")
+
+        compile_calls = 0
+        real_compile = re.compile
+
+        def counting_compile(*args, **kwargs):
+            nonlocal compile_calls
+            compile_calls += 1
+            return real_compile(*args, **kwargs)
+
+        monkeypatch.setattr(text_normalize.re, "compile", counting_compile)
+
+        cues = [
+            ("Καλημέρα κόσμε.", "Good morning world.", "Greek", "el"),
+            ("How are you -> Πως είσαι", "How are you", "Greek", "el"),
+            ("<i>How are you -> Πως είσαι</i>", "<i>How are you</i>", "Greek", "el"),
+            (r"{\an8}Anything besides this? -> {\an8}Κάτι άλλο;", "Anything besides this?", "Greek", "el"),
+            ("EN: Hello\nEL: Γεια", "Hello", "Greek", "el"),
+            ("EN: Hello EL: Γεια", "Hello", "Greek", "el"),
+            ("[el] Πως είσαι", "How are you", "Greek", "el"),
+            ("EL: Πως είσαι", "How are you", "Greek", "el"),
+            ("How are you? -> Πώς είσαι;\nI am fine. -> Είμαι καλά.", "How are you?\nI am fine.", "Greek", "el"),
+            ("00:00:01,000 --> 00:00:04,000", None, "Greek", "el"),
+            ("EN: Hello\nES: Hola", "Hello", "Spanish", "es"),
+            ("How are you? -> ¿Cómo estás?", "How are you?", "Spanish", "es"),
+            ("ES: Hola", "Hello", "Spanish", "es"),
+            ('"How are you" -> "Πως είσαι"', "How are you", None, None),
+        ]
+
+        for _ in range(5):
+            for text, source, t_lang, t_code in cues:
+                sanitize_translation_text(
+                    text,
+                    source_text=source,
+                    target_lang=t_lang,
+                    target_lang_code=t_code,
+                )
+
+        assert compile_calls == 0
+
+    def test_language_pattern_cache_is_bounded(self):
+        from utils.text_normalize import _get_target_lang_sanitizer_patterns
+
+        info = _get_target_lang_sanitizer_patterns.cache_info()
+        assert info.maxsize is not None and info.maxsize > 0
+
+        for i in range(info.maxsize + 50):
+            sanitize_translation_text(
+                "Hello world",
+                target_lang=f"CustomLang{i}",
+                target_lang_code=f"x{i}",
+            )
+
+        after = _get_target_lang_sanitizer_patterns.cache_info()
+        assert after.currsize <= after.maxsize
+
+
+
