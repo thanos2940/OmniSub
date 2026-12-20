@@ -714,9 +714,10 @@ def reconstruct_ass(
                         suffix = _sanitize_tag_blocks(raw_suffix)
                         if chosen_font and "\\fn" in prefix:
                             prefix = re.sub(r"\\fn[^\}\\]+", lambda m: f"\\fn{chosen_font}", prefix)
-                        target.text = prefix + _plain_to_ass_text(text) + suffix
+                        ass_body = _plain_to_ass_text(text)
+                        target.text = prefix + ass_body + suffix
                         if kind == "sign" and text.strip() != visible.strip() and text.strip() != (entry.get("original") or "").strip():
-                            sign_items.append((target, prefix, text, suffix,
+                            sign_items.append((target, prefix, _ass_text_to_plain(ass_body), suffix,
                                                int(target.start), int(target.end)))
                     kept_events.append(target)
 
@@ -800,15 +801,16 @@ def reconstruct_ass(
                         suffix = _sanitize_tag_blocks(meta.get("suffix_tags", ""))
                         if chosen_font and "\\fn" in prefix:
                             prefix = re.sub(r"\\fn[^\}\\]+", lambda m: f"\\fn{chosen_font}", prefix)
+                        ass_body = _plain_to_ass_text(text)
                         target.text = (
                             prefix
-                            + _plain_to_ass_text(text)
+                            + ass_body
                             + suffix
                         )
                         # Text left as authored keeps the typesetter's layout; only real
                         # translations need to be fitted to the frame.
                         if meta.get("kind") == "sign" and text.strip() != (entry.get("original") or "").strip():
-                            sign_items.append((target, prefix, text, suffix,
+                            sign_items.append((target, prefix, _ass_text_to_plain(ass_body), suffix,
                                                int(target.start),
                                                int(target.end)))
                     # else: pure round trip without translation — target.text remains untouched (ev.text)

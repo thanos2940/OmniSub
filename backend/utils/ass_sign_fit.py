@@ -73,11 +73,25 @@ def text_width(text: str, fs: float, bold: bool = False) -> float:
     return len(text) * FALLBACK_EM * fs
 
 
+def _normalize_sign_text(text: str) -> str:
+    """Normalize ASS line-break/space escapes and strip leaked override blocks.
+
+    Converts ``\\r\\n``, ``\\N``, and ``\\n`` into literal ``\\n``, ``\\h`` into
+    a space, and removes closed/unclosed ``{\\...}`` override blocks while keeping
+    plain words inside non-override braces.
+    """
+    if not text:
+        return ""
+    from utils.ass_parser import _ass_text_to_plain, _plain_to_ass_text
+
+    return _ass_text_to_plain(_plain_to_ass_text(text))
+
+
 def wrap_words(text: str, fs: float, bold: bool, limit: float) -> Optional[List[str]]:
     """Greedy word wrap of ``text`` (existing newlines kept) to ``limit`` px, or None if a
     single word is wider than the limit."""
     out: List[str] = []
-    for hard in text.split("\n"):
+    for hard in _normalize_sign_text(text).split("\n"):
         words = hard.split()
         if not words:
             out.append("")
@@ -277,10 +291,11 @@ def fit_sign_events(subs, raw_items: List[Tuple]) -> int:
 
     items: List[_Item] = []
     for ev, prefix, text, suffix, start, end in raw_items:
+        norm_text = _normalize_sign_text(text)
         static_prefix = _strip_transforms(prefix)
         pos_m = _POS.search(static_prefix)
         move_m = None if pos_m else _MOVE.search(static_prefix)
-        if (not pos_m and not move_m) or not text.strip():
+        if (not pos_m and not move_m) or not norm_text.strip():
             continue  # un-pinned events are wrapped by the player inside the margins
         if pos_m:
             x, y = float(pos_m.group(1)), float(pos_m.group(2))
@@ -301,7 +316,7 @@ def fit_sign_events(subs, raw_items: List[Tuple]) -> int:
             bold = b_val == 1 or b_val >= 600
         else:
             bold = bool(getattr(style, "bold", False))
-        items.append(_Item(ev, prefix, text, suffix, x, y, an, fs, fscx, bold, start, end, x2=x2, y2=y2))
+        items.append(_Item(ev, prefix, norm_text, suffix, x, y, an, fs, fscx, bold, start, end, x2=x2, y2=y2))
 
     sign_groups: Dict[Tuple[str, str], List[_Item]] = {}
     for it in items:
