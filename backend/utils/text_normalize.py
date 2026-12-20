@@ -87,15 +87,15 @@ def tokenize_and_normalize(text: str, lang: str = "Greek", stem_tokens: bool = F
     text = strip_subtitle_markup(text)
     text = text.lower()
     text = strip_accents_and_normalize(text)
-    if lang.lower() == "greek":
+    is_greek = to_code(lang) == "el"
+    if is_greek:
         text = text.replace('ς', 'σ')
     
     # Extract word characters only
     tokens = re.findall(r'\w+', text)
     
-    if stem_tokens:
-        if lang.lower() == "greek":
-            tokens = [stem_greek(t) for t in tokens]
+    if stem_tokens and is_greek:
+        tokens = [stem_greek(t) for t in tokens]
     return tokens
 
 
