@@ -386,7 +386,8 @@ def encode_texts_cached(embedder, texts: List[str]) -> np.ndarray:
         return np.array([])
 
     cached_vectors: Dict[int, np.ndarray] = {}
-    uncached_indices: List[int] = []
+    uncached_indices_by_hash: Dict[str, List[int]] = {}
+    uncached_hashes: List[str] = []
     uncached_texts: List[str] = []
 
     with _EMBEDDING_CACHE_LOCK:
@@ -397,8 +398,12 @@ def encode_texts_cached(embedder, texts: List[str]) -> np.ndarray:
                     _EMBEDDING_VECTOR_CACHE.move_to_end(h)
                 cached_vectors[i] = _EMBEDDING_VECTOR_CACHE[h]
             else:
-                uncached_indices.append(i)
-                uncached_texts.append(t)
+                if h not in uncached_indices_by_hash:
+                    uncached_indices_by_hash[h] = [i]
+                    uncached_hashes.append(h)
+                    uncached_texts.append(t)
+                else:
+                    uncached_indices_by_hash[h].append(i)
 
     if uncached_texts:
         new_embeddings = embedder.encode(
@@ -407,14 +412,14 @@ def encode_texts_cached(embedder, texts: List[str]) -> np.ndarray:
             normalize_embeddings=True,
         )
         with _EMBEDDING_CACHE_LOCK:
-            for idx, text, vec in zip(uncached_indices, uncached_texts, new_embeddings):
-                h = _text_hash(text)
+            for h, vec in zip(uncached_hashes, new_embeddings):
                 _EMBEDDING_VECTOR_CACHE[h] = vec
                 if isinstance(_EMBEDDING_VECTOR_CACHE, OrderedDict):
                     _EMBEDDING_VECTOR_CACHE.move_to_end(h)
                     while len(_EMBEDDING_VECTOR_CACHE) > _EMBEDDING_CACHE_MAX_ENTRIES:
                         _EMBEDDING_VECTOR_CACHE.popitem(last=False)
-                cached_vectors[idx] = vec
+                for idx in uncached_indices_by_hash[h]:
+                    cached_vectors[idx] = vec
 
     result_list = [cached_vectors[i] for i in range(len(texts))]
     return np.array(result_list)
@@ -557,36 +562,41 @@ class TranslationMemory:
                 dedup_key = (norm_h, speaker_key)
                 dedup_pairs[dedup_key] = (s_clean, t_clean, row_char)
                 legacy_hashes_by_key.setdefault(dedup_key, set()).add(_legacy_text_hash(s_clean))
-        pairs = list(dedup_pairs.values())
-        if not pairs:
+        candidates = [
+            (norm_h, speaker_key, s_clean, t_clean, row_char)
+            for (norm_h, speaker_key), (s_clean, t_clean, row_char) in dedup_pairs.items()
+        ]
+        if not candidates:
             return 0
 
-        sources = [p[0] for p in pairs]
-        targets = [p[1] for p in pairs]
-        row_chars = [p[2] for p in pairs]
+        def _candidate_hashes_for(norm_h: str, speaker_key: str) -> List[str]:
+            return [norm_h, *sorted(legacy_hashes_by_key.get((norm_h, speaker_key), ()))]
 
-        # Batch embed all source lines with RAM caching
-        embeddings = encode_texts_cached(embedder, sources)
-
-        now = datetime.now().isoformat()
-        records = []
-        for src, tgt, row_char, emb in zip(sources, targets, row_chars, embeddings):
-            records.append({
-                "source_hash": _text_hash(src),
-                "source": src,
-                "target": tgt,
-                "vector": emb.tolist(),
-                "episode": episode_name,
-                "character": row_char,
-                "is_user_edited": is_user_edited,
-                "timestamp": now,
-            })
+        def _build_records(selected_candidates: List[Tuple[str, str, str, str, str]]) -> List[Dict]:
+            sources = [c[2] for c in selected_candidates]
+            embeddings = encode_texts_cached(embedder, sources)
+            now = datetime.now().isoformat()
+            built = []
+            for (norm_h, _sp_key, src, tgt, row_char), emb in zip(selected_candidates, embeddings):
+                built.append({
+                    "source_hash": norm_h,
+                    "source": src,
+                    "target": tgt,
+                    "vector": emb.tolist(),
+                    "episode": episode_name,
+                    "character": row_char,
+                    "is_user_edited": is_user_edited,
+                    "timestamp": now,
+                })
+            return built
 
         db = self._get_db()
         created = False
         table = None
+        records: Optional[List[Dict]] = None
 
         if self.TABLE_NAME not in _table_names(db):
+            records = _build_records(candidates)
             try:
                 # create_table writes `records` as the initial data.
                 table = db.create_table(self.TABLE_NAME, data=records)
@@ -612,20 +622,23 @@ class TranslationMemory:
             )
         self._table = table
 
-        def _candidate_hashes(rec: Dict) -> List[str]:
-            key = (rec["source_hash"], _normalize_speaker(rec.get("character")))
-            return [rec["source_hash"], *sorted(legacy_hashes_by_key.get(key, ()))]
-
-        records_to_add = records
-        if not created:
+        records_to_add: List[Dict] = []
+        if created:
+            records_to_add = records or []
+        else:
             all_hashes = list(dict.fromkeys(
-                h for r in records for h in _candidate_hashes(r)
+                h
+                for norm_h, sp_key, *_ in candidates
+                for h in _candidate_hashes_for(norm_h, sp_key)
             ))
             existing_rows = _query_rows_by_hashes(table, all_hashes)
 
             if is_user_edited:
                 # User edits overwrite existing entries for matching (source_hash, speaker)
                 # without clobbering other speakers' entries for the same line.
+                if records is None:
+                    records = _build_records(candidates)
+                records_to_add = records
                 if existing_rows is not None:
                     existing_chars: Dict[Tuple[str, str], set] = {}
                     for row in existing_rows:
@@ -635,9 +648,8 @@ class TranslationMemory:
                                 (h, _normalize_speaker(row.get("character"))), set()
                             ).add(row.get("character"))
                     delete_pairs: List[Tuple[str, Optional[str]]] = []
-                    for r in records:
-                        sp_key = _normalize_speaker(r.get("character"))
-                        for h in _candidate_hashes(r):
+                    for norm_h, sp_key, *_ in candidates:
+                        for h in _candidate_hashes_for(norm_h, sp_key):
                             for raw_char in existing_chars.get((h, sp_key), ()):
                                 delete_pairs.append((h, raw_char))
                     _delete_matching_rows(table, delete_pairs, auto_only=False)
@@ -652,39 +664,62 @@ class TranslationMemory:
                 table.add(records_to_add)
             else:
                 # Automatic writes deduplicate by (source_hash, speaker) without deleting
-                # other speakers or overwriting existing user-edited rows.
+                # other speakers, overwriting existing user-edited rows, or re-writing
+                # unchanged automatic rows.
                 if existing_rows is not None:
                     protected_pairs = {
                         (row.get("source_hash"), _normalize_speaker(row.get("character")))
                         for row in existing_rows
                         if row.get("source_hash") and row.get("is_user_edited")
                     }
-                    auto_chars: Dict[Tuple[str, str], set] = {}
+                    auto_rows_by_pair: Dict[Tuple[str, str], List[Dict]] = {}
                     for row in existing_rows:
                         h = row.get("source_hash")
                         if h and not row.get("is_user_edited"):
-                            auto_chars.setdefault(
-                                (h, _normalize_speaker(row.get("character"))), set()
-                            ).add(row.get("character"))
+                            auto_rows_by_pair.setdefault(
+                                (h, _normalize_speaker(row.get("character"))), []
+                            ).append(row)
 
-                    records_to_add = [
-                        r for r in records
-                        if not any(
-                            (h, _normalize_speaker(r.get("character"))) in protected_pairs
-                            for h in _candidate_hashes(r)
-                        )
-                    ]
-                    if records_to_add:
-                        delete_pairs = []
-                        for r in records_to_add:
-                            sp_key = _normalize_speaker(r.get("character"))
-                            for h in _candidate_hashes(r):
-                                for raw_char in auto_chars.get((h, sp_key), ()):
-                                    delete_pairs.append((h, raw_char))
-                        _delete_matching_rows(table, delete_pairs, auto_only=True)
-                        table.add(records_to_add)
+                    candidates_to_add: List[Tuple[str, str, str, str, str]] = []
+                    for cand in candidates:
+                        norm_h, sp_key, _src, tgt, _row_char = cand
+                        cand_hashes = _candidate_hashes_for(norm_h, sp_key)
+                        if any((h, sp_key) in protected_pairs for h in cand_hashes):
+                            continue
+                        matching_auto_rows: List[Dict] = []
+                        for h in cand_hashes:
+                            matching_auto_rows.extend(auto_rows_by_pair.get((h, sp_key), ()))
+                        if matching_auto_rows and all(
+                            row.get("source_hash") == norm_h and row.get("target") == tgt
+                            for row in matching_auto_rows
+                        ):
+                            continue
+                        candidates_to_add.append(cand)
+
+                    if not candidates_to_add:
+                        return 0
+
+                    if records is None:
+                        records_to_add = _build_records(candidates_to_add)
+                    else:
+                        keep_keys = {(c[0], c[1]) for c in candidates_to_add}
+                        records_to_add = [
+                            r for r in records
+                            if (r["source_hash"], _normalize_speaker(r.get("character"))) in keep_keys
+                        ]
+
+                    delete_pairs = []
+                    for norm_h, sp_key, *_ in candidates_to_add:
+                        for h in _candidate_hashes_for(norm_h, sp_key):
+                            for row in auto_rows_by_pair.get((h, sp_key), ()):
+                                delete_pairs.append((h, row.get("character")))
+                    _delete_matching_rows(table, delete_pairs, auto_only=True)
+                    table.add(records_to_add)
                 else:
                     # Lightweight test double without scalar search support.
+                    if records is None:
+                        records = _build_records(candidates)
+                    records_to_add = records
                     for start in range(0, len(all_hashes), _HASH_FILTER_CHUNK_SIZE):
                         chunk = all_hashes[start : start + _HASH_FILTER_CHUNK_SIZE]
                         try:

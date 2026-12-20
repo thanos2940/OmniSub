@@ -392,3 +392,122 @@ def test_record_feedback_wrapper_and_blacklist_add_batch_standalone(monkeypatch,
     assert counts["commits"] == 2
     bl_rows = _fetch_all(db_path, "SELECT * FROM translation_blacklist ORDER BY line_index")
     assert [r["line_index"] for r in bl_rows] == [7, 8, 10]
+
+
+def test_record_user_edits_forwards_speakers_from_character_and_ass(monkeypatch, tmp_path):
+    """_record_user_edits extracts speakers from character or _ass.name and forwards them to TM."""
+    _setup_temp_dbs(monkeypatch, tmp_path)
+    monkeypatch.setattr(review_feedback.storage, "load_global_config", lambda: {"tm_enabled": True})
+    monkeypatch.setattr(storage, "load_project_metadata", lambda p: {"target_language": "Greek"})
+
+    mock_tm_instance = MagicMock()
+    monkeypatch.setattr(review_feedback, "TranslationMemory", MagicMock(return_value=mock_tm_instance))
+
+    old_data = [
+        {"index": 0, "original": "Hold on!", "translated": "Old0", "translations": {"el": "Old0"}, "character": "Alice"},
+        {"index": 1, "original": "Hold on!", "translated": "Old1", "translations": {"el": "Old1"}, "_ass": {"name": "Bob"}},
+        {"index": 2, "original": "Chapter 1", "translated": "Old2", "translations": {"el": "Old2"}, "_ass": {"name": "Signs"}},
+        {"index": 3, "original": "Let's go.", "translated": "Old3", "translations": {"el": "Old3"}},
+    ]
+    new_data = [
+        {"index": 0, "original": "Hold on!", "translated": "New0", "translations": {"el": "New0"}, "character": "  Alice  "},
+        {"index": 1, "original": "Hold on!", "translated": "New1", "translations": {"el": "New1"}, "_ass": {"name": "Bob"}},
+        {"index": 2, "original": "Chapter 1", "translated": "New2", "translations": {"el": "New2"}, "_ass": {"name": "Signs"}},
+        {"index": 3, "original": "Let's go.", "translated": "New3", "translations": {"el": "New3"}},
+    ]
+
+    _record_user_edits("projSpeakers", "S01E01", old_data, new_data, lang="el")
+
+    mock_tm_instance.add_translations.assert_called_once_with(
+        source_lines=["Hold on!", "Hold on!", "Chapter 1", "Let's go."],
+        target_lines=["New0", "New1", "New2", "New3"],
+        episode_name="S01E01",
+        is_user_edited=True,
+        characters=["Alice", "Bob", "", ""],
+    )
+
+
+def test_record_feedback_forwards_optional_character(monkeypatch, tmp_path):
+    """Single-item record_feedback forwards optional character metadata to TM."""
+    _setup_temp_dbs(monkeypatch, tmp_path)
+    monkeypatch.setattr(review_feedback.storage, "load_global_config", lambda: {"tm_enabled": True})
+
+    mock_tm_instance = MagicMock()
+    monkeypatch.setattr(review_feedback, "TranslationMemory", MagicMock(return_value=mock_tm_instance))
+
+    review_feedback.record_feedback(
+        project="projS",
+        episode="S01E01",
+        line_index=3,
+        source="Wait!",
+        bad_target="Περίμενε!",
+        corrected_target="Στάσου!",
+        reason="Manual edit",
+        lang_code="el",
+        character="Alice",
+    )
+
+    mock_tm_instance.add_translations.assert_called_once_with(
+        source_lines=["Wait!"],
+        target_lines=["Στάσου!"],
+        episode_name="S01E01",
+        is_user_edited=True,
+        characters=["Alice"],
+    )
+
+
+def test_record_user_edits_overwrites_speaker_auto_row_and_matches_speaker_gated_reuse(monkeypatch, tmp_path):
+    """Human edits on speaker-tagged cues overwrite stale speaker auto rows and match require_same_speaker."""
+    from collections import OrderedDict
+    import numpy as np
+    import utils.translation_memory as tmod
+
+    _setup_temp_dbs(monkeypatch, tmp_path)
+    monkeypatch.setattr(tmod, "TM_DIR", tmp_path / "tm")
+    monkeypatch.setattr(tmod, "_EMBEDDING_VECTOR_CACHE", OrderedDict())
+    monkeypatch.setattr(tmod, "_GLOBAL_TM_CACHE", {})
+    monkeypatch.setattr(review_feedback.storage, "load_global_config", lambda: {"tm_enabled": True})
+    monkeypatch.setattr(storage, "load_project_metadata", lambda p: {"target_language": "Greek"})
+
+    class _SimpleEmbedder:
+        def encode(self, texts, **kwargs):
+            return np.array([[1.0, 0.0, 0.0, 0.0] for _ in texts], dtype=np.float32)
+
+    monkeypatch.setattr(tmod, "get_embedder", lambda model_name="all-MiniLM-L6-v2": _SimpleEmbedder())
+
+    tm = tmod.TranslationMemory("SpeakerEditShow", lang_code="el")
+    tm.add_translations(
+        ["Hold on!", "Hold on!"],
+        ["Αυτόματο-Αλίκη", "Αυτόματο-Μπομπ"],
+        episode_name="S01E01",
+        characters=["Alice", "Bob"],
+        is_user_edited=False,
+    )
+    assert tm.get_stats()["total_records"] == 2
+
+    old_data = [
+        {"index": 0, "original": "Hold on!", "translated": "Αυτόματο-Αλίκη", "translations": {"el": "Αυτόματο-Αλίκη"}, "_ass": {"name": "Alice"}},
+    ]
+    new_data = [
+        {"index": 0, "original": "Hold on!", "translated": "Χρήστης-Αλίκη", "translations": {"el": "Χρήστης-Αλίκη"}, "_ass": {"name": "Alice"}},
+    ]
+    _record_user_edits("SpeakerEditShow", "S01E01", old_data, new_data, lang="el")
+
+    # Stale Alice auto row was overwritten in place (no orphan character="" row)
+    tm_fresh = tmod.TranslationMemory("SpeakerEditShow", lang_code="el")
+    stats = tm_fresh.get_stats()
+    assert stats["total_records"] == 2
+    assert stats["user_edited_count"] == 1
+
+    # Speaker-gated exact reuse returns Alice's gold edit, keeps Bob's auto row, rejects Charlie
+    alice_exact = tm_fresh.get_exact_matches(["Hold on!"], require_same_speaker=True, speakers=["Alice"])
+    assert alice_exact[0]["target"] == "Χρήστης-Αλίκη"
+    assert alice_exact[0]["is_user_edited"] is True
+
+    bob_exact = tm_fresh.get_exact_matches(["Hold on!"], require_same_speaker=True, speakers=["Bob"])
+    assert bob_exact[0]["target"] == "Αυτόματο-Μπομπ"
+    assert bob_exact[0]["is_user_edited"] is False
+
+    charlie_exact = tm_fresh.get_exact_matches(["Hold on!"], require_same_speaker=True, speakers=["Charlie"])
+    assert charlie_exact == {}
+

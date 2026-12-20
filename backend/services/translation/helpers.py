@@ -53,6 +53,8 @@ def _record_user_edits(
     lang_code = to_code(lang)
     primary_lang_code = to_code(primary_lang)
 
+    from services.agent_workspace import speaker_of
+
     feedback_items: List[Dict] = []
     for idx, (old_line, new_line) in enumerate(zip(old_data, new_data)):
         old_trans = old_line.get("translations", {}).get(lang_code) or ""
@@ -68,6 +70,7 @@ def _record_user_edits(
         original = (new_line.get("original") or "").strip()
 
         if old_trans and new_trans and original and old_trans != new_trans:
+            speaker = str(new_line.get("character") or "").strip() or speaker_of(new_line.get("_ass"))
             feedback_items.append({
                 "project": project_name,
                 "episode": episode_name,
@@ -78,6 +81,7 @@ def _record_user_edits(
                 "reason": "User edit in editor",
                 "lang_code": lang_code,
                 "is_human_approved": True,
+                "character": speaker,
             })
             new_line.pop("needs_review", None)
             new_line.pop("review_issues", None)

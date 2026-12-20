@@ -97,6 +97,7 @@ def record_feedback_batch(items: List[Dict]) -> None:
             "reason": item.get("reason") or "",
             "lang_code": item.get("lang_code"),
             "is_human_approved": bool(item.get("is_human_approved", True)),
+            "character": str(item.get("character") or "").strip(),
         })
 
     if not normalized_items:
@@ -183,19 +184,23 @@ def record_feedback_batch(items: List[Dict]) -> None:
             for item in human_items:
                 key = (item["project"], item["episode"], item["lang_code"])
                 if key not in tm_groups:
-                    tm_groups[key] = ([], [])
+                    tm_groups[key] = ([], [], [])
                 tm_groups[key][0].append(item["source"])
                 tm_groups[key][1].append(item["corrected_target"])
+                tm_groups[key][2].append(item["character"])
 
-            for (proj, ep, lc), (sources, targets) in tm_groups.items():
+            for (proj, ep, lc), (sources, targets, characters) in tm_groups.items():
                 try:
                     tm = TranslationMemory(proj, lang_code=lc)
-                    tm.add_translations(
-                        source_lines=sources,
-                        target_lines=targets,
-                        episode_name=ep,
-                        is_user_edited=True,
-                    )
+                    add_kwargs = {
+                        "source_lines": sources,
+                        "target_lines": targets,
+                        "episode_name": ep,
+                        "is_user_edited": True,
+                    }
+                    if any(characters):
+                        add_kwargs["characters"] = characters
+                    tm.add_translations(**add_kwargs)
                 except Exception as e:
                     logger.error(f"Failed to add corrected target to TM: {e}")
     except Exception as e:
@@ -212,6 +217,7 @@ def record_feedback(
     reason: str = "",
     lang_code: Optional[str] = None,
     is_human_approved: bool = True,
+    character: str = "",
 ) -> None:
     """Record reviewer or human correction and route to blacklist/TM/suggestions.
 
@@ -230,6 +236,7 @@ def record_feedback(
         "reason": reason,
         "lang_code": lang_code,
         "is_human_approved": is_human_approved,
+        "character": character,
     }])
 
 
