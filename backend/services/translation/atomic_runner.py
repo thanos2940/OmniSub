@@ -338,6 +338,7 @@ async def _translate_episode_atomic(
         "cache_model": effective_model,
         "context_cache_name": None,
         "cached_system_instruction": cached_system_instruction,
+        "full_cache_instruction": None,
         "lock": asyncio.Lock(),
         "failover_count": 0,
     }
@@ -395,6 +396,7 @@ async def _translate_episode_atomic(
             failover_state["rate_limiter"] = fb_limiter
             failover_state["cache_model"] = fallback_model
             failover_state["context_cache_name"] = None
+            failover_state["full_cache_instruction"] = None
             failover_state["failover_count"] += 1
             active_model_var.set(fallback_model)
 
@@ -481,6 +483,7 @@ async def _translate_episode_atomic(
                 structured=cache_structured,
                 japanese_work=japanese_work,
             )
+            failover_state["full_cache_instruction"] = full_cache_instruction
             cache_meta_copy = dict(project_meta) if project_meta is not None else {}
             cache_info = await get_or_create_cache_async(
                 cache_meta_copy,
@@ -879,15 +882,17 @@ async def _translate_episode_atomic(
                 except Exception:
                     pass
 
-            priority_block = ""
+            filtered_glossary = None
             if len((glossary or {}).get("terms") or []) > SYSTEM_GLOSSARY_LIMIT:
-                filtered = filter_glossary_for_chunk(glossary, source_texts, vocab=_glossary_vocab)
-                if filtered.get("terms"):
-                    if use_context_cache and failover_state["context_cache_name"]:
-                        from utils.translation_memory import build_priority_glossary_reminder_block
-                        priority_block = build_priority_glossary_reminder_block(filtered)
-                    else:
-                        priority_block = build_priority_glossary_block(filtered)
+                filtered_glossary = filter_glossary_for_chunk(glossary, source_texts, vocab=_glossary_vocab)
+
+            def _scene_priority_block(cache_active: bool) -> str:
+                if not filtered_glossary or not filtered_glossary.get("terms"):
+                    return ""
+                if use_context_cache and cache_active:
+                    from utils.translation_memory import build_priority_glossary_reminder_block
+                    return build_priority_glossary_reminder_block(filtered_glossary)
+                return build_priority_glossary_block(filtered_glossary)
 
             character_block = ""
             if profiles_enabled:
@@ -920,6 +925,8 @@ async def _translate_episode_atomic(
             sent_prompt = {"text": ""}
 
             async def _perform_translation():
+                active_cache_name = failover_state["context_cache_name"]
+                priority_block = _scene_priority_block(bool(active_cache_name))
                 context_hint = get_scene_context_hint(prev_scene_lines) if prev_scene_lines else ""
                 prompt = sent_prompt["text"] = build_translation_prompt(
                     source_texts,
@@ -938,11 +945,16 @@ async def _translate_episode_atomic(
                     from adk_agents.llm_factory import generate
                     from utils.structured_output import SceneTranslationResponse, use_structured_output
                     structured = use_structured_output(failover_state["cache_model"])
+                    scene_system_instruction = (
+                        failover_state["full_cache_instruction"] or failover_state["cached_system_instruction"]
+                        if active_cache_name
+                        else failover_state["cached_system_instruction"]
+                    )
                     return await generate(
                         model_name=failover_state["cache_model"],
                         prompt=prompt,
-                        cache_name=failover_state["context_cache_name"],
-                        system_instruction=failover_state["cached_system_instruction"],
+                        cache_name=active_cache_name,
+                        system_instruction=scene_system_instruction,
                         temperature=global_config.get("temperature"),
                         response_schema=SceneTranslationResponse if structured else None,
                         role="translation",
@@ -1067,12 +1079,14 @@ async def _translate_episode_atomic(
                         )
 
                         async def _perform_sub_repair():
+                            active_cache_name = failover_state["context_cache_name"]
+                            sub_priority_block = _scene_priority_block(bool(active_cache_name))
                             sub_prompt = build_translation_prompt(
                                 sub_source_texts,
                                 target_lang,
                                 context_hint=f"CRITICAL REPAIR: Translate ONLY these {len(sub_source_texts)} missing cue(s) from scene {scene['scene_id']}.",
                                 few_shot_context=few_shot_block,
-                                priority_glossary=priority_block,
+                                priority_glossary=sub_priority_block,
                                 character_context=character_block,
                                 episode_context=episode_context,
                                 conformance_hint=conformance_hint,
@@ -1082,11 +1096,16 @@ async def _translate_episode_atomic(
                                 from adk_agents.llm_factory import generate
                                 from utils.structured_output import SceneTranslationResponse, use_structured_output
                                 structured = use_structured_output(failover_state["cache_model"])
+                                sub_system_instruction = (
+                                    failover_state["full_cache_instruction"] or failover_state["cached_system_instruction"]
+                                    if active_cache_name
+                                    else failover_state["cached_system_instruction"]
+                                )
                                 return await generate(
                                     model_name=failover_state["cache_model"],
                                     prompt=sub_prompt,
-                                    cache_name=failover_state["context_cache_name"],
-                                    system_instruction=failover_state["cached_system_instruction"],
+                                    cache_name=active_cache_name,
+                                    system_instruction=sub_system_instruction,
                                     temperature=global_config.get("temperature"),
                                     response_schema=SceneTranslationResponse if structured else None,
                                     role="repair",
