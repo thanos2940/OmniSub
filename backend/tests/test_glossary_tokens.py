@@ -365,34 +365,23 @@ async def test_targeted_and_comparison_retranslation_gate_priority_block(monkeyp
 
     captured_prompts = []
 
-    class FakeRunner:
-        def __init__(self, **kwargs):
-            pass
-
-        async def run_async(self, user_id, session_id, new_message):
-            captured_prompts.append(new_message.parts[0].text)
-            part = SimpleNamespace(text='{"lines": [{"i": 1, "t": "Γεια Όνομα5!"}]}')
-            yield SimpleNamespace(content=SimpleNamespace(parts=[part]))
-
-    fake_sess = MagicMock()
-    fake_sess.create_session = AsyncMock()
-
-    async def fake_rate_limited(fn, **kw):
-        return await fn()
+    async def fake_generate(**kwargs):
+        captured_prompts.append(kwargs["prompt"])
+        return '{"lines": [{"i": 1, "t": "Γεια Όνομα5!"}]}'
 
     monkeypatch.setattr(storage, "load_project_metadata", lambda p: proj_meta)
+    monkeypatch.setattr(storage, "load_resolved_project_metadata", lambda p: proj_meta)
     monkeypatch.setattr(storage, "list_episodes", lambda p: ["S01E01"])
     monkeypatch.setattr(storage, "load_episode", lambda p, e: _make_ep())
     monkeypatch.setattr(storage, "load_episode_metadata", lambda p, e: {})
     monkeypatch.setattr(storage, "save_episode", lambda *a, **k: None)
-    monkeypatch.setattr(storage, "load_global_config", lambda: {"character_profiles_enabled": False})
+    monkeypatch.setattr(
+        storage,
+        "load_global_config",
+        lambda: {"character_profiles_enabled": False, "context_cache_enabled": False, "tm_enabled": False},
+    )
     monkeypatch.setattr("services.translation.export_formatter.auto_export_translated_subtitle", lambda *a, **k: None)
-
-    for mod in (batch_runner, batch_ops):
-        monkeypatch.setattr(mod, "_Runner", FakeRunner)
-        monkeypatch.setattr(mod, "get_ephemeral_session_service", lambda: fake_sess)
-        monkeypatch.setattr(mod, "rate_limited_call", fake_rate_limited)
-        monkeypatch.setattr(mod, "create_translation_pipeline", lambda **kw: MagicMock())
+    monkeypatch.setattr("adk_agents.llm_factory.generate", fake_generate)
     monkeypatch.setattr(batch_ops, "auto_export_translated_subtitle", lambda *a, **k: None)
 
     jobs["j_tgt"] = MagicMock(cancelled=False)

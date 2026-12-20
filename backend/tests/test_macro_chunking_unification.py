@@ -128,22 +128,12 @@ async def test_comparison_runners_use_macro_chunks_and_comparison_lane(monkeypat
 
     observed_calls = []
 
-    class FakeRunner:
-        def __init__(self, **kwargs):
-            pass
-
-        async def run_async(self, user_id, session_id, new_message):
-            observed_calls.append(dict(usage_ctx.get() or {}))
-            part = SimpleNamespace(text='{"lines": [{"i": 1, "t": "Νέα γραμμή"}]}')
-            yield SimpleNamespace(content=SimpleNamespace(parts=[part]))
-
-    fake_sess = MagicMock()
-    fake_sess.create_session = AsyncMock()
-
-    async def fake_rate_limited(fn, **kw):
-        return await fn()
+    async def fake_generate(**kwargs):
+        observed_calls.append(dict(usage_ctx.get() or {}))
+        return '{"lines": [{"i": 1, "t": "Νέα γραμμή"}]}'
 
     monkeypatch.setattr(storage, "load_project_metadata", lambda p: proj_meta)
+    monkeypatch.setattr(storage, "load_resolved_project_metadata", lambda p: proj_meta)
     monkeypatch.setattr(
         storage,
         "load_episode",
@@ -154,14 +144,9 @@ async def test_comparison_runners_use_macro_chunks_and_comparison_lane(monkeypat
     monkeypatch.setattr(
         storage,
         "load_global_config",
-        lambda: {"character_profiles_enabled": False, "macro_chunking": True},
+        lambda: {"character_profiles_enabled": False, "macro_chunking": True, "context_cache_enabled": False},
     )
-
-    for mod in (batch_runner, batch_ops):
-        monkeypatch.setattr(mod, "_Runner", FakeRunner)
-        monkeypatch.setattr(mod, "get_ephemeral_session_service", lambda: fake_sess)
-        monkeypatch.setattr(mod, "rate_limited_call", fake_rate_limited)
-        monkeypatch.setattr(mod, "create_translation_pipeline", lambda **kw: MagicMock())
+    monkeypatch.setattr("adk_agents.llm_factory.generate", fake_generate)
     monkeypatch.setattr(batch_ops, "auto_export_translated_subtitle", lambda *a, **k: None)
 
     jobs["j_cmp_runner"] = MagicMock(cancelled=False)
@@ -214,22 +199,12 @@ async def test_targeted_retranslation_merges_adjacent_affected_scenes_and_sets_t
 
     observed_calls = []
 
-    class FakeRunner:
-        def __init__(self, **kwargs):
-            pass
-
-        async def run_async(self, user_id, session_id, new_message):
-            observed_calls.append((dict(usage_ctx.get() or {}), new_message.parts[0].text))
-            part = SimpleNamespace(text='{"lines": [{"i": 1, "t": "Ενημερωμένο"}]}')
-            yield SimpleNamespace(content=SimpleNamespace(parts=[part]))
-
-    fake_sess = MagicMock()
-    fake_sess.create_session = AsyncMock()
-
-    async def fake_rate_limited(fn, **kw):
-        return await fn()
+    async def fake_generate(**kwargs):
+        observed_calls.append((dict(usage_ctx.get() or {}), kwargs["prompt"]))
+        return '{"lines": [{"i": 1, "t": "Ενημερωμένο"}]}'
 
     monkeypatch.setattr(storage, "load_project_metadata", lambda p: proj_meta)
+    monkeypatch.setattr(storage, "load_resolved_project_metadata", lambda p: proj_meta)
     monkeypatch.setattr(storage, "list_episodes", lambda p: ["S01E01"])
     monkeypatch.setattr(storage, "load_episode", lambda p, e: {"data": cues})
     monkeypatch.setattr(storage, "load_episode_metadata", lambda p, e: {})
@@ -237,13 +212,15 @@ async def test_targeted_retranslation_merges_adjacent_affected_scenes_and_sets_t
     monkeypatch.setattr(
         storage,
         "load_global_config",
-        lambda: {"character_profiles_enabled": False, "max_lines_per_scene": 200},
+        lambda: {
+            "character_profiles_enabled": False,
+            "max_lines_per_scene": 200,
+            "context_cache_enabled": False,
+            "tm_enabled": False,
+        },
     )
     monkeypatch.setattr("services.translation.export_formatter.auto_export_translated_subtitle", lambda *a, **k: None)
-    monkeypatch.setattr(batch_runner, "_Runner", FakeRunner)
-    monkeypatch.setattr(batch_runner, "get_ephemeral_session_service", lambda: fake_sess)
-    monkeypatch.setattr(batch_runner, "rate_limited_call", fake_rate_limited)
-    monkeypatch.setattr(batch_runner, "create_translation_pipeline", lambda **kw: MagicMock())
+    monkeypatch.setattr("adk_agents.llm_factory.generate", fake_generate)
 
     jobs["j_targeted_merge"] = MagicMock(cancelled=False)
     try:
