@@ -207,3 +207,67 @@ def test_structure_authoritative_ass_export_preserves_order_splits_and_does_not_
     assert indexed_defaults == [(1000, 2500, "Μέρος Α"), (2500, 5000, "Μέρος Β")]
     assert indexed_defaults[0][1] <= indexed_defaults[1][0]
 
+
+def test_prepare_srt_content_runs_se_after_reconstruct_for_secondary_language():
+    """Browser download must reconstruct the requested secondary language first, then
+    run _run_se_cli on that SRT string without mutating saved editor data."""
+    import copy
+    from routers import episodes
+
+    lines = [
+        {
+            "id": "1",
+            "timecode": "00:00:01,000 --> 00:00:03,000",
+            "original": "Hello world",
+            "translated": "Γεια σου κόσμε",
+            "translations": {"el": "Γεια σου κόσμε", "es": "Hola mundo"},
+            "speaker": "Alice",
+            "review_issues": "check tone",
+            "is_edited": True,
+            "needs_review": True,
+            "src_hash": "abc123",
+        }
+    ]
+    snapshot = copy.deepcopy(lines)
+    ep_data = {"data": lines}
+    reconstructed_es = "1\n00:00:01,000 --> 00:00:03,000\nHola mundo\n"
+    fixed_es = "1\n00:00:01,000 --> 00:00:03,000\n¡Hola mundo!\n"
+    call_order = []
+
+    def fake_reconstruct(proj, ep, rows, lang):
+        call_order.append(("reconstruct", lang))
+        assert rows is lines
+        return reconstructed_es
+
+    def fake_se(srt):
+        call_order.append(("se", srt))
+        return fixed_es
+
+    with patch("utils.storage.load_episode_metadata", return_value={"original_extension": ".srt"}), \
+         patch("utils.source_clean.reconstruct_cleaned_srt", side_effect=fake_reconstruct), \
+         patch.object(episodes, "_run_se_cli", side_effect=fake_se):
+        out = episodes._prepare_srt_content(
+            "proj", "E01", ep_data, {"apply_subtitle_edit_fixes": True}, "es"
+        )
+
+    assert out == fixed_es
+    assert call_order == [("reconstruct", "es"), ("se", reconstructed_es)]
+    assert lines == snapshot
+
+
+def test_prepare_srt_content_skips_se_for_ass_and_ssa():
+    """ASS/SSA episodes must never be passed through _run_se_cli."""
+    from routers import episodes
+
+    ep_data = {"data": [{"id": "1", "timecode": "00:00:01,000 --> 00:00:02,000", "original": "Hi", "translated": "Hola"}]}
+    for ext in (".ass", "ASS", ".ssa", "ssa"):
+        with patch("utils.storage.load_episode_metadata", return_value={"original_extension": ext}), \
+             patch("utils.source_clean.reconstruct_cleaned_srt", return_value="RAW_ASS"), \
+             patch.object(episodes, "_run_se_cli") as mock_se:
+            out = episodes._prepare_srt_content(
+                "proj", "E01", ep_data, {"apply_subtitle_edit_fixes": True}, "es"
+            )
+        assert out == "RAW_ASS"
+        mock_se.assert_not_called()
+
+

@@ -1,3 +1,4 @@
+import copy
 import subprocess
 import sys
 import os
@@ -5,7 +6,7 @@ import tempfile
 import hashlib
 import logging
 from pathlib import Path
-from typing import List, Dict, Optional
+from typing import List, Dict, Optional, Tuple
 from utils.srt_parser import reconstruct_srt, parse_srt, timecode_to_ms
 from utils.storage import load_global_config
 from utils.text_normalize import sanitize_translation_text
@@ -107,122 +108,77 @@ def _balance_srt(srt_content: str) -> str:
     return "\n\n".join(parts) + "\n"
 
 
+def _infer_is_primary_lang(parsed_data: List[Dict], target_lang_code: Optional[str]) -> bool:
+    """Return False when ``target_lang_code`` is clearly a secondary language
+    (i.e. ``translated`` mirrors a different language in ``translations``)."""
+    if not target_lang_code:
+        return True
+    for entry in parsed_data:
+        tr_dict = entry.get("translations") or {}
+        translated = (entry.get("translated") or "").strip()
+        if not translated or not tr_dict:
+            continue
+        if (tr_dict.get(target_lang_code) or "").strip() == translated:
+            return True
+        if any(
+            k != target_lang_code and (v or "").strip() == translated
+            for k, v in tr_dict.items()
+        ):
+            return False
+    return True
+
+
 def fix_subtitles_with_se(parsed_data: List[Dict], target_lang_code: Optional[str] = None) -> List[Dict]:
     """
     Run SubtitleEdit fixes on parsed subtitle data.
 
     This runs SubtitleEdit 'Fix common errors' (the only line-fix action SE exposes
-    on the command line) and then balances long lines in-house. The fixes operate on
-    the translated text (``reconstruct_srt`` prefers ``translated``); the fixed text is
-    written back to ``translated`` AND to ``translations[target_lang_code]`` so
-    downstream passes (conformance, final save) that read the per-language dict don't
-    see it as empty and blank the line.
+    on the command line) and then balances long lines in-house via ``_run_se_cli``.
+    The fixes operate on ``target_lang_code`` (falling back to ``translated`` when
+    omitted), and output cues are rebuilt by timecode overlap while preserving all
+    existing cue metadata and other-language translations.
     """
-    config = load_global_config()
-    se_path = _se_executable(config)
+    if not parsed_data:
+        return parsed_data
 
-    if not se_path:
+    config = load_global_config()
+    if not _se_executable(config):
         return parsed_data  # Skip if SE not configured, missing, or invalid
 
-    from utils.subtitle_conformance import default_limits
-    limits = default_limits(config)
+    srt_content = reconstruct_srt(parsed_data, target_lang_code=target_lang_code)
 
-    # 1. Reconstruct to temporary file
-    srt_content = reconstruct_srt(parsed_data)
-    
-    with tempfile.TemporaryDirectory() as tmpdir:
-        input_file = Path(tmpdir) / "input.srt"
-        output_dir = Path(tmpdir) / "output"
-        output_dir.mkdir()
-        
-        # Use utf-8-sig for SRT files to ensure proper BOM handling if SE expects it, 
-        # but SE is usually fine with utf-8. Omnisub uses utf-8.
-        with open(input_file, 'w', encoding='utf-8') as f:
-            f.write(srt_content)
-            
-        # 2. Run SubtitleEdit
-        # Batch syntax: /convert <input-pattern> <format> [/options]. The input file
-        # comes before the format name, and value options use colon syntax.
-        # Only /fixcommonerrors is a valid /convert action — /splitlonglines,
-        # /balancelines and /mergesametexts are GUI Batch-Convert options, not CLI
-        # parameters (SubtitleEdit#7555), so they were removed. Line balancing is done
-        # by _balance_block below.
-        cmd = [
-            se_path,
-            "/convert", str(input_file), "subrip",
-            "/fixcommonerrors",
-            f"/outputfolder:{output_dir}",
-            "/overwrite",
-        ]
-        
-        try:
-            # We use shell=False for security and subprocess.run for blocking execution
-            result = subprocess.run(
-                cmd,
-                check=True,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                creationflags=_SUBPROCESS_FLAGS,
-                timeout=SE_TIMEOUT_SECONDS,
-                stdin=subprocess.DEVNULL,
-            )
-            
-            # 3. Read result back
-            # SE usually keeps the same filename in the output folder
-            result_file = output_dir / "input.srt"
-            if result_file.exists():
-                with open(result_file, 'r', encoding='utf-8-sig') as f:
-                    fixed_content = f.read()
-                
-                fixed_data = parse_srt(fixed_content)
-                
-                # Map fixed text to 'translated' and try to restore 'original' for context
-                # We use a map for quick lookup from the input data
-                input_map = {entry['id']: entry for entry in parsed_data}
+    try:
+        fixed_content = _run_se_cli(srt_content)
+    except SubtitleEditUnavailable:
+        return parsed_data
+    except subprocess.TimeoutExpired:
+        logger.warning(
+            "SubtitleEdit did not finish within %d seconds; skipping fix.",
+            SE_TIMEOUT_SECONDS,
+        )
+        return parsed_data
+    except Exception as e:
+        logger.error(f"Error running SubtitleEdit: {e}")
+        if hasattr(e, 'stderr'):
+            logger.error(f"SE Stderr: {e.stderr}")
+        return parsed_data
 
-                for entry in fixed_data:
-                    # parse_srt puts the (SE-fixed) text in 'original'; that text is the
-                    # fixed *translation* here, since reconstruct_srt rendered 'translated'.
-                    # Auto-balance long lines in-house (SE's CLI can't).
-                    fixed_text = _balance_block(
-                        entry["original"], limits["max_chars_per_line"], limits["max_lines"]
-                    )
-                    matched = input_map.get(entry["id"])
-                    fixed_text = sanitize_translation_text(
-                        fixed_text,
-                        source_text=(matched or {}).get("original", ""),
-                        target_lang_code=target_lang_code
-                    )
-                    entry["translated"] = fixed_text
-                    # Carry the matched source line's other-language translations, then
-                    # overwrite this language with the fixed text. Without a populated
-                    # translations dict, the conformance pass reads it as empty and wipes
-                    # the line (the cause of "translation completed but editor is blank").
-                    base_tr = dict((matched or {}).get("translations") or {})
-                    if target_lang_code:
-                        base_tr[target_lang_code] = fixed_text
-                    entry["translations"] = base_tr
+    fixed_data = parse_srt(fixed_content)
+    if not fixed_data:
+        return parsed_data
 
-                    # Restore the real source text when the id still maps 1:1; for lines
-                    # SE split into new cues there is no clean source, so leave as-is.
-                    if matched:
-                        entry["original"] = matched.get("original", "")
-
-                return fixed_data
-        except subprocess.TimeoutExpired:
-            logger.warning(
-                "SubtitleEdit did not finish within %d seconds; skipping fix.",
-                SE_TIMEOUT_SECONDS,
-            )
-            return parsed_data
-        except Exception as e:
-            logger.error(f"Error running SubtitleEdit: {e}")
-            if hasattr(e, 'stderr'):
-                logger.error(f"SE Stderr: {e.stderr}")
-
-    return parsed_data
+    is_primary = _infer_is_primary_lang(parsed_data, target_lang_code)
+    rebuilt, _changed = _rebuild_cues_from_se(
+        parsed_data=parsed_data,
+        fixed=fixed_data,
+        sent_indices=list(range(len(parsed_data))),
+        skipped_cues=[],
+        track="target",
+        lang_code=target_lang_code,
+        primary_code=target_lang_code if is_primary else None,
+        require_existing_target=False,
+    )
+    return rebuilt
 
 
 # ---------------------------------------------------------------------------
@@ -282,6 +238,8 @@ def _run_se_cli(srt_content: str) -> str:
                 cmd,
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 creationflags=_SUBPROCESS_FLAGS,
                 timeout=SE_TIMEOUT_SECONDS,
                 stdin=subprocess.DEVNULL,
@@ -340,6 +298,156 @@ def _best_overlap_index(start: int, end: int, ranges) -> Optional[int]:
     return best_idx
 
 
+def _entry_target_text(entry: Dict, lang_code: Optional[str], primary_code: Optional[str]) -> str:
+    if lang_code:
+        t = (entry.get("translations") or {}).get(lang_code)
+        if not t and lang_code == primary_code:
+            t = entry.get("translated")
+        return t or ""
+    return entry.get("translated") or ""
+
+
+def _compute_src_hash(text: str) -> str:
+    return hashlib.sha256((text or "").strip().encode("utf-8")).hexdigest()[:16]
+
+
+def _rebuild_cues_from_se(
+    parsed_data: List[Dict],
+    fixed: List[Dict],
+    sent_indices: List[int],
+    skipped_cues: List[Tuple[int, Dict]],
+    track: str,
+    lang_code: Optional[str],
+    primary_code: Optional[str],
+    require_existing_target: bool = True,
+) -> Tuple[List[Dict], bool]:
+    """Rebuild cue dicts from SubtitleEdit output using timecode overlap,
+    preserving all existing metadata keys, reinserting held skipped cues in
+    order, and computing whether cue structure changed."""
+    is_source = (track == "source")
+    ranges = [
+        (idx, *_tc_ms_range(parsed_data[idx].get("timecode", "")))
+        for idx in sent_indices
+    ]
+
+    rebuilt_with_pos: List[Tuple[Optional[int], Dict]] = []
+    matched_orig_indices: List[Optional[int]] = []
+    old_used = set()  # >1 fixed cue mapping to one old cue => that old cue was split
+
+    for nc in fixed:
+        s, en = _tc_ms_range(nc["timecode"])
+        m = _best_overlap_index(s, en, ranges)
+        old = parsed_data[m] if (m is not None and 0 <= m < len(parsed_data)) else {}
+        fixed_text = (nc.get("original") or "").strip()  # parse_srt stores text in 'original'
+        first_for_old = (m is not None and m not in old_used)
+        if m is not None:
+            old_used.add(m)
+        matched_orig_indices.append(m)
+
+        entry = copy.deepcopy(old) if old else {}
+        entry["id"] = nc["id"]
+        entry["timecode"] = nc["timecode"]
+
+        if is_source:
+            old_original = old.get("original", "") if old else ""
+            entry["original"] = fixed_text
+            had_translation = bool((old.get("translations") or {}) or old.get("translated"))
+            carry = had_translation and first_for_old
+            flagged = had_translation and not first_for_old
+            if carry:
+                entry["translated"] = old.get("translated") or ""
+                entry["translations"] = dict(old.get("translations") or {})
+                entry.setdefault("is_edited", False)
+                entry.setdefault("needs_review", False)
+            else:
+                entry["translated"] = ""
+                entry["translations"] = {}
+                if flagged:
+                    entry["is_edited"] = False
+                    entry["needs_review"] = True
+                    entry["review_issues"] = "New line from a SubtitleEdit split — needs translation"
+                else:
+                    entry.setdefault("is_edited", False)
+                    entry.setdefault("needs_review", False)
+
+            if fixed_text != old_original or not entry.get("src_hash"):
+                entry["src_hash"] = _compute_src_hash(entry["original"])
+        else:
+            fixed_text = sanitize_translation_text(
+                fixed_text,
+                source_text=(old.get("original") or "") if old else "",
+                target_lang_code=lang_code,
+            )
+            entry["original"] = old.get("original", "") if old else fixed_text
+            if require_existing_target:
+                had_target = bool(_entry_target_text(old, lang_code, primary_code).strip())
+            else:
+                had_target = bool(fixed_text) or bool(_entry_target_text(old, lang_code, primary_code).strip())
+
+            is_primary = (lang_code is None) or (primary_code is not None and lang_code == primary_code)
+
+            if first_for_old or not old:
+                translations = dict(old.get("translations") or {})
+                if lang_code:
+                    if had_target:
+                        translations[lang_code] = fixed_text
+                    else:
+                        translations.pop(lang_code, None)
+                entry["translations"] = translations
+                if is_primary:
+                    entry["translated"] = fixed_text if had_target else ""
+                else:
+                    entry["translated"] = (
+                        translations.get(primary_code)
+                        if primary_code and primary_code in translations
+                        else (old.get("translated") or "")
+                    )
+                entry.setdefault("is_edited", False)
+                entry.setdefault("needs_review", False)
+            else:
+                # Secondary half of a split cue: do not duplicate other languages.
+                translations = {}
+                if lang_code and had_target:
+                    translations[lang_code] = fixed_text
+                entry["translations"] = translations
+                entry["translated"] = fixed_text if (is_primary and had_target) else ""
+                entry.setdefault("is_edited", False)
+                entry["needs_review"] = True
+                entry["review_issues"] = "New line from a SubtitleEdit split — needs review"
+
+            if not entry.get("src_hash"):
+                entry["src_hash"] = _compute_src_hash(entry["original"])
+
+        rebuilt_with_pos.append((m, entry))
+
+    # Reinsert skipped cues (empty text or missing timecode) in original relative order.
+    new_data: List[Dict] = []
+    skip_ptr = 0
+    for m, entry in rebuilt_with_pos:
+        if m is not None:
+            while skip_ptr < len(skipped_cues) and skipped_cues[skip_ptr][0] < m:
+                new_data.append(copy.deepcopy(skipped_cues[skip_ptr][1]))
+                skip_ptr += 1
+        new_data.append(entry)
+    while skip_ptr < len(skipped_cues):
+        new_data.append(copy.deepcopy(skipped_cues[skip_ptr][1]))
+        skip_ptr += 1
+
+    # Renumber sequentially after reinsertion/splits.
+    for idx, entry in enumerate(new_data, start=1):
+        entry["id"] = str(idx)
+
+    structure_changed = (
+        len(new_data) != len(parsed_data)
+        or matched_orig_indices != sent_indices
+        or any(
+            (new_c.get("timecode") or "").strip() != (old_c.get("timecode") or "").strip()
+            for new_c, old_c in zip(new_data, parsed_data)
+        )
+    )
+    return new_data, structure_changed
+
+
 def apply_common_fixes(parsed_data: List[Dict], track: str, lang_code: str, primary_code: str):
     """Apply SubtitleEdit common fixes to one track and rebuild the cue list from the
     re-read output. The line count may change (long lines get split into new cues).
@@ -358,27 +466,32 @@ def apply_common_fixes(parsed_data: List[Dict], track: str, lang_code: str, prim
 
     is_source = (track == "source")
 
-    def _target_text(e: Dict) -> str:
-        t = (e.get("translations") or {}).get(lang_code)
-        if not t and lang_code == primary_code:
-            t = e.get("translated")
-        return t or ""
-
-    # 1. Render the chosen track to a valid SRT (timecodes preserved). For the target
-    #    track, untranslated cues fall back to source text so the SRT stays valid and
-    #    no cue is dropped; the source-fallback text is discarded again on rebuild.
+    # 1. Render the chosen track to a valid SRT (timecodes preserved). Cues with empty
+    #    text or missing timecodes are held aside with their original positions and
+    #    reinserted in order after SubtitleEdit completes. For the target track,
+    #    untranslated cues fall back to source text so the SRT stays valid and no cue
+    #    is dropped; the source-fallback text is discarded again on rebuild.
     in_cues = []
-    for e in parsed_data:
-        tc = e.get("timecode", "")
+    sent_indices: List[int] = []
+    skipped_cues: List[Tuple[int, Dict]] = []
+    for idx, e in enumerate(parsed_data):
+        tc = (e.get("timecode") or "").strip()
         if not tc:
+            skipped_cues.append((idx, e))
             continue
-        text = (e.get("original", "") if is_source else (_target_text(e) or e.get("original", "")))
+        text = (
+            e.get("original", "")
+            if is_source
+            else (_entry_target_text(e, lang_code, primary_code) or e.get("original", ""))
+        )
         text = (text or "").replace("\r", "").strip()
         if not text:
+            skipped_cues.append((idx, e))
             continue
+        sent_indices.append(idx)
         in_cues.append((tc, text))
     if not in_cues:
-        return list(parsed_data), base_stats
+        return [copy.deepcopy(e) for e in parsed_data], base_stats
 
     srt_in = "\n\n".join(f"{i + 1}\n{tc}\n{txt}" for i, (tc, txt) in enumerate(in_cues)) + "\n"
 
@@ -388,64 +501,23 @@ def apply_common_fixes(parsed_data: List[Dict], track: str, lang_code: str, prim
     if not fixed:
         raise RuntimeError("SubtitleEdit output could not be parsed into cues.")
 
-    # 3. Rebuild, re-attaching the counterpart track by timecode overlap.
-    ranges = [(i, *_tc_ms_range(e.get("timecode", ""))) for i, e in enumerate(parsed_data)]
-
-    new_data: List[Dict] = []
-    old_used = set()  # >1 fixed cue mapping to one old cue ⇒ that old cue was split
-    for nc in fixed:
-        s, en = _tc_ms_range(nc["timecode"])
-        m = _best_overlap_index(s, en, ranges)
-        old = parsed_data[m] if (m is not None and 0 <= m < len(parsed_data)) else {}
-        fixed_text = (nc.get("original") or "").strip()  # parse_srt stores text in 'original'
-        first_for_old = (m is not None and m not in old_used)
-        if m is not None:
-            old_used.add(m)
-
-        if is_source:
-            had_translation = bool((old.get("translations") or {}) or old.get("translated"))
-            carry = had_translation and first_for_old
-            flagged = had_translation and not first_for_old
-            entry = {
-                "id": nc["id"],
-                "timecode": nc["timecode"],
-                "original": fixed_text,
-                "translated": (old.get("translated") or "") if carry else "",
-                "translations": dict(old.get("translations") or {}) if carry else {},
-                "is_edited": False,
-                "needs_review": flagged,
-            }
-            if flagged:
-                entry["review_issues"] = "New line from a SubtitleEdit split — needs translation"
-        else:
-            fixed_text = sanitize_translation_text(
-                fixed_text,
-                source_text=(old.get("original") or "") if old else "",
-                target_lang_code=lang_code
-            )
-            had_target = bool(_target_text(old).strip())
-            translations = dict(old.get("translations") or {})
-            if had_target:
-                translations[lang_code] = fixed_text
-            else:
-                translations.pop(lang_code, None)
-            entry = {
-                "id": nc["id"],
-                "timecode": nc["timecode"],
-                "original": old.get("original", "") or "",
-                "translated": fixed_text if (lang_code == primary_code and had_target) else (old.get("translated") or ""),
-                "translations": translations,
-                "is_edited": True,
-                "needs_review": False,
-            }
-
-        entry["src_hash"] = hashlib.sha256((entry["original"] or "").strip().encode("utf-8")).hexdigest()[:16]
-        new_data.append(entry)
+    # 3. Rebuild, re-attaching the counterpart track by timecode overlap, preserving
+    #    metadata, reinserting skipped cues, and computing structural diff stats.
+    new_data, structure_changed = _rebuild_cues_from_se(
+        parsed_data=parsed_data,
+        fixed=fixed,
+        sent_indices=sent_indices,
+        skipped_cues=skipped_cues,
+        track=track,
+        lang_code=lang_code,
+        primary_code=primary_code,
+        require_existing_target=True,
+    )
 
     stats = {
         "before": len(parsed_data),
         "after": len(new_data),
-        "changed": len(new_data) != len(parsed_data),
+        "changed": structure_changed,
         "track": track,
     }
     return new_data, stats

@@ -52,6 +52,7 @@ BLOCKING_CALL_NAMES = {
     "auto_export_translated_subtitle",
     "_prepare_srt_content",
     "fix_subtitles_with_se",
+    "_run_se_cli",
     "build_report",
     "claim_backlog_window",
     "_plan_item",
@@ -398,7 +399,7 @@ async def test_episodes_export_and_download_offloading_and_contracts(tmp_path, m
 
     # Download with SubtitleEdit enabled -> bounded export executor
     monkeypatch.setattr(storage, "load_global_config", lambda: {"apply_subtitle_edit_fixes": True})
-    monkeypatch.setattr(episodes, "fix_subtitles_with_se", lambda lines: lines)
+    monkeypatch.setattr(episodes, "_run_se_cli", lambda srt: srt)
 
     await episodes.download_single_episode(proj, ep)
     assert prep_threads[-1][0] != main_tid

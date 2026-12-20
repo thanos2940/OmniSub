@@ -11,7 +11,7 @@ from fastapi.responses import StreamingResponse, JSONResponse
 from utils import storage
 from utils.executors import run_in_export_executor
 from utils.srt_parser import reconstruct_srt
-from utils.subtitle_fixer import fix_subtitles_with_se
+from utils.subtitle_fixer import _run_se_cli, SubtitleEditUnavailable
 from utils.jobs_manager import create_job
 from services.translation_service import _record_user_edits, auto_export_translated_subtitle
 from routers.schemas import SaveEpisodeRequest, TranslateRequest, MergeTranslationRequest, BatchDownloadRequest, DeleteLinesRequest, ApplyFixesRequest, BatchApplyFixesRequest
@@ -72,17 +72,20 @@ def _output_filename(ep_name: str, ep_metadata: Dict, lang_code: str) -> str:
 
 
 def _prepare_srt_content(project_name: str, episode_name: str, ep_data: Dict, global_config: Dict, target_lang_code: str) -> str:
-    """Apply SubtitleEdit fixes if enabled, then reconstruct SRT using reconstruct_cleaned_srt."""
+    """Reconstruct SRT using reconstruct_cleaned_srt, then apply SubtitleEdit fixes if enabled."""
     lines = ep_data.get("data", [])
     ep_meta = storage.load_episode_metadata(project_name, episode_name) or {}
-    orig_ext = (ep_meta.get("original_extension") or "").lstrip(".")
-    if global_config.get("apply_subtitle_edit_fixes") and orig_ext not in ["ass", "ssa"]:
+    orig_ext = (ep_meta.get("original_extension") or ep_meta.get("original_format") or "").lstrip(".").lower()
+    from utils.source_clean import reconstruct_cleaned_srt
+    srt_content = reconstruct_cleaned_srt(project_name, episode_name, lines, target_lang_code)
+    if global_config.get("apply_subtitle_edit_fixes") and orig_ext not in ("ass", "ssa"):
         try:
-            lines = fix_subtitles_with_se(lines)
+            srt_content = _run_se_cli(srt_content)
+        except SubtitleEditUnavailable:
+            pass  # non-critical; fall back to unprocessed
         except Exception:
             pass  # non-critical; fall back to unprocessed
-    from utils.source_clean import reconstruct_cleaned_srt
-    return reconstruct_cleaned_srt(project_name, episode_name, lines, target_lang_code)
+    return srt_content
 
 
 # ---------------------------------------------------------------------------
