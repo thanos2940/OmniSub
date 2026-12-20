@@ -58,7 +58,7 @@ def _error(exc: on_demand.OnDemandError) -> JSONResponse:
 @router.get("/status")
 async def on_demand_status():
     """What this instance can do — used by clients as a key-checking health probe."""
-    return on_demand.capabilities()
+    return await asyncio.to_thread(on_demand.capabilities)
 
 
 @router.post("/subtitles/lookup")

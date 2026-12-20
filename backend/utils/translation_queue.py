@@ -120,13 +120,16 @@ class TranslationQueue:
     # construction (TranslationQueue() is instantiated per request in routers).
     _migration_done = False
     _initialized_dbs = set()
+    _init_lock = threading.Lock()
 
     def __init__(self, db_path: Path = DB_FILE):
         self.db_path = DB_FILE if db_path == _INITIAL_DB_FILE else (db_path or DB_FILE)
         db_key = str(Path(self.db_path).resolve())
         if db_key not in TranslationQueue._initialized_dbs:
-            self._init_db()
-            TranslationQueue._initialized_dbs.add(db_key)
+            with TranslationQueue._init_lock:
+                if db_key not in TranslationQueue._initialized_dbs:
+                    self._init_db()
+                    TranslationQueue._initialized_dbs.add(db_key)
 
     _thread_local = threading.local()
 
