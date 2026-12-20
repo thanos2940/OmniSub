@@ -251,6 +251,70 @@ class TestAccentRepair:
         fixed = storage.load_episode_data("Show", "S01E01")[-1]
         assert fixed["translated"] == "Περίμενε!" and fixed["translations"]["el"] == "Περίμενε!"
 
+    def test_ass_escapes_do_not_glue_to_adjacent_greek_words(self):
+        from utils.accent_repair import collect_evidence, repair_line
+        ev = collect_evidence(self.LINES)
+
+        new, changes, left = repair_line(r"\NΠέριμενε!", ev)
+        assert new == r"\NΠερίμενε!"
+        assert changes == [("Πέριμενε", "Περίμενε")]
+        assert left == []
+
+        assert repair_line(r"πέριμενε\nσόβαρα", ev)[0] == r"περίμενε\nσοβαρά"
+        assert repair_line(r"πέριμενε\hσόβαρα", ev)[0] == r"περίμενε\hσοβαρά"
+        assert repair_line(r"Πρώτη γραμμή\NΠέριμενε!", ev)[0] == r"Πρώτη γραμμή\NΠερίμενε!"
+
+    def test_tagged_short_cues_remain_standalone_and_do_not_poison_evidence(self):
+        from utils.accent_repair import collect_evidence, repair_line
+        tagged_short = [
+            "<i>πέριμενε</i>",
+            "{\\i1}πέριμενε{\\i0}",
+            "{\\an8}πέριμενε",
+            '<font color="#fff">πέριμενε</font>',
+        ]
+        # Tagged 1-word cues must not count tag names as dialogue words or poison evidence.
+        assert collect_evidence(tagged_short) == {}
+
+        # 3+ visible words with markup still contribute evidence normally.
+        ev = collect_evidence([
+            "<i>Θα σε περιμένω, περίμενε λίγο ακόμα.</i>",
+            "{\\an8}Πες μου, περίμενε εδώ μαζί μου.",
+            "Το λες σοβαρά τώρα;",
+            "Μιλάω σοβαρά, πίστεψέ με.",
+        ])
+        assert repair_line("<i>πέριμενε</i>", ev)[0] == "<i>περίμενε</i>"
+        assert repair_line("{\\i1}πέριμενε{\\i0}", ev)[0] == "{\\i1}περίμενε{\\i0}"
+        assert repair_line("{\\an8}Πέριμενε!", ev)[0] == "{\\an8}Περίμενε!"
+        assert repair_line("<i>πέριμενε</i> <b>σόβαρα</b>", ev)[0] == "<i>περίμενε</i> <b>σοβαρά</b>"
+
+    def test_greek_inside_ass_override_blocks_and_html_tags_is_preserved(self):
+        from utils.accent_repair import collect_evidence, repair_line
+        ev = collect_evidence(self.LINES)
+
+        line = r"{\fn My Σάραντα\r Σόβαρα\r Μάρια}Είναι σάραντα χρονών."
+        new, changes, left = repair_line(line, ev)
+        assert new == r"{\fn My Σάραντα\r Σόβαρα\r Μάρια}Είναι σαράντα χρονών."
+        assert changes == [("σάραντα", "σαράντα")]
+        assert "Μάρια" not in left and "Σάραντα" not in left and "Σόβαρα" not in left
+
+        html_line = '<font face="Σόβαρα Μάρια">Πέριμενε!</font>'
+        new_html, html_changes, html_left = repair_line(html_line, ev)
+        assert new_html == '<font face="Σόβαρα Μάρια">Περίμενε!</font>'
+        assert html_changes == [("Πέριμενε", "Περίμενε")]
+        assert html_left == []
+
+    def test_malformed_markup_and_mid_word_tags_are_handled_safely(self):
+        from utils.accent_repair import collect_evidence, repair_line
+        ev = collect_evidence(self.LINES)
+
+        # Unclosed tags/braces stay literal without crashing.
+        assert repair_line("<unclosed Πέριμενε!", ev)[0] == "<unclosed Περίμενε!"
+        assert repair_line(r"{\an8 Πέριμενε!", ev)[0] == r"{\an8 Περίμενε!"
+
+        # Words split across mid-word inline tags keep markup intact and are not stripped/reordered.
+        assert repair_line("Πέ<i>ριμενε</i>", ev)[0] == "Πέ<i>ριμενε</i>"
+        assert repair_line("Πέ{\\i1}ριμενε{\\i0}", ev)[0] == "Πέ{\\i1}ριμενε{\\i0}"
+
 
 class TestThreeSyllableRule:
     """Japanese names take the accent on the first syllable, but Greek never accents a syllable before the third
