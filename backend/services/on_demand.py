@@ -36,6 +36,7 @@ from services.autopilot import media_inspect
 from utils import on_demand_store, paths, storage
 from utils.language_codes import LANG_CODES, to_code
 from utils.translation_queue import (
+    _DEFAULT_SUMMARY_COLUMNS,
     KIND_EXTRACTION,
     KIND_TRANSLATION,
     PRIORITY_BACKLOG,
@@ -457,12 +458,13 @@ def _build_render_snapshot(
     ahead_by_id: Optional[Dict[str, int]] = {} if include_ahead else None
     job_history_logs: Dict[str, List[str]] = {}
 
+    select_sql = "*" if include_logs else ", ".join((*_DEFAULT_SUMMARY_COLUMNS, "options"))
     with queue._conn() as conn:
         for start in range(0, len(unique_projects), _SQLITE_IN_CHUNK):
             chunk = unique_projects[start:start + _SQLITE_IN_CHUNK]
             placeholders = ",".join("?" for _ in chunk)
             cursor = conn.execute(
-                f"SELECT * FROM translation_queue WHERE project_name COLLATE NOCASE IN ({placeholders})",
+                f"SELECT {select_sql} FROM translation_queue WHERE project_name COLLATE NOCASE IN ({placeholders})",
                 chunk,
             )
             for row in cursor.fetchall():

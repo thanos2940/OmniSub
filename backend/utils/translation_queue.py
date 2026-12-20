@@ -78,6 +78,12 @@ _ALLOWED_ITEM_COLUMNS = frozenset({
     "attempts", "last_error", "created_at", "started_at", "completed_at",
     "next_retry_at", "options", "logs", "kind", "review_count", "lang",
 })
+_DEFAULT_SUMMARY_COLUMNS = (
+    "id", "project_name", "episode_name", "priority", "status",
+    "attempts", "last_error", "created_at", "started_at", "completed_at",
+    "next_retry_at", "kind", "review_count", "lang",
+)
+_ENGINE_PROJECTION_SQL = f"COALESCE(NULLIF({_json_opt('engine')}, ''), 'model') AS engine"
 _DEFAULT_BATCH_ITEM_COLUMNS = ("id", "status", "episode_name", "project_name")
 _DEFAULT_EPISODE_LOOKUP_COLUMNS = (
     "id", "project_name", "episode_name", "status", "completed_at", "last_error", "kind",
@@ -967,10 +973,21 @@ class TranslationQueue:
         include_all_kinds: bool = False,
         project: Optional[str] = None,
         active_only: bool = False,
+        include_logs: bool = False,
+        include_options: bool = False,
     ) -> List[Dict]:
         """Retrieve items from queue ordered by status, priority, and created time (optionally one project's)."""
         if limit <= 0:
             return []
+
+        select_cols = list(_DEFAULT_SUMMARY_COLUMNS)
+        if include_options:
+            select_cols.append("options")
+        else:
+            select_cols.append(_ENGINE_PROJECTION_SQL)
+        if include_logs:
+            select_cols.append("logs")
+        select_sql = ", ".join(select_cols)
 
         if isinstance(work_types, str):
             types_list = [work_types]
@@ -1042,7 +1059,7 @@ class TranslationQueue:
                             break
                         if len(kinds) == 1:
                             rows = conn.execute(
-                                "SELECT * FROM translation_queue "
+                                f"SELECT {select_sql} FROM translation_queue "
                                 "WHERE kind = ? AND status = ? AND priority = ? "
                                 "ORDER BY created_at DESC LIMIT ?",
                                 (kinds[0], st, prio, remaining),
@@ -1052,7 +1069,7 @@ class TranslationQueue:
                             for k in kinds:
                                 cand.extend(
                                     conn.execute(
-                                        "SELECT * FROM translation_queue "
+                                        f"SELECT {select_sql} FROM translation_queue "
                                         "WHERE kind = ? AND status = ? AND priority = ? "
                                         "ORDER BY created_at DESC LIMIT ?",
                                         (k, st, prio, remaining),
@@ -1086,7 +1103,7 @@ class TranslationQueue:
 
                 cursor = conn.execute(
                     f"""
-                    SELECT * FROM translation_queue
+                    SELECT {select_sql} FROM translation_queue
                     WHERE {' AND '.join(where_clauses)}
                     ORDER BY {prio_order_sql}
                     LIMIT ?
@@ -1116,7 +1133,7 @@ class TranslationQueue:
                 params.append(remaining)
                 cursor = conn.execute(
                     f"""
-                    SELECT * FROM translation_queue
+                    SELECT {select_sql} FROM translation_queue
                     WHERE {' AND '.join(where_clauses)}
                     ORDER BY {prio_order_sql}
                     LIMIT ?
@@ -1135,14 +1152,24 @@ class TranslationQueue:
         limit: int = 100,
         work_types: Optional[Union[tuple, list, str]] = None,
         include_all_kinds: bool = True,
+        include_logs: bool = False,
+        include_options: bool = False,
     ) -> List[Dict]:
-        return self.get_all(limit=limit, work_types=work_types, include_all_kinds=include_all_kinds)
+        return self.get_all(
+            limit=limit,
+            work_types=work_types,
+            include_all_kinds=include_all_kinds,
+            include_logs=include_logs,
+            include_options=include_options,
+        )
 
     def get_extractions(
         self,
         limit: int = 50,
         project: Optional[str] = None,
         active_only: bool = False,
+        include_logs: bool = False,
+        include_options: bool = False,
     ) -> List[Dict]:
         """Pending/running/failed embedded-subtitle extractions, newest first.
 
@@ -1150,11 +1177,17 @@ class TranslationQueue:
         (review counts, per-scene progress) — extractions are surfaced as their own
         list by the queue endpoint.
         """
+        select_cols = list(_DEFAULT_SUMMARY_COLUMNS)
+        if include_options:
+            select_cols.append("options")
+        if include_logs:
+            select_cols.append("logs")
+        select_sql = ", ".join(select_cols)
         status_clause = "AND status IN ('running', 'pending', 'queued')" if active_only else ""
         with self._conn() as conn:
             cursor = conn.execute(
                 f"""
-                SELECT * FROM translation_queue
+                SELECT {select_sql} FROM translation_queue
                 WHERE kind = ? AND (? IS NULL OR project_name = ? COLLATE NOCASE) {status_clause}
                 ORDER BY
                     CASE status

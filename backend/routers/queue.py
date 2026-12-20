@@ -277,13 +277,16 @@ def _queue_status(project: Optional[str], active_only: bool = False):
         lanes = {}
     import json as _json
     for it in items:
-        opts = it.get("options")
-        if isinstance(opts, str):
-            try:
-                opts = _json.loads(opts)
-            except Exception:
-                opts = {}
-        it["engine"] = (opts or {}).get("engine") or "model"
+        if "options" in it:
+            opts = it.get("options")
+            if isinstance(opts, str):
+                try:
+                    opts = _json.loads(opts)
+                except Exception:
+                    opts = {}
+            it["engine"] = (opts if isinstance(opts, dict) else {}).get("engine") or "model"
+        else:
+            it["engine"] = it.get("engine") or "model"
         agent = active_agent.get(it.get("id"))
         if agent:
             it["agent"] = {k: agent.get(k) for k in ("task_id", "units", "units_done", "last_activity", "workspace_dir")}

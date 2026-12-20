@@ -1,4 +1,5 @@
 import asyncio
+import json
 import re
 from datetime import datetime, timezone
 from io import BytesIO
@@ -845,24 +846,43 @@ async def retranslate_episode(
     }
     
     from routers.pipeline import _pipeline_thread_lock
-    from utils.translation_queue import TranslationQueue
+    from utils.translation_queue import (
+        KIND_TRANSLATION,
+        TranslationQueue,
+        episode_lookup_key,
+    )
     from services.queue_service import enqueue_translation, PRIORITY_MANUAL
 
     tq = TranslationQueue()
     with _pipeline_thread_lock:
-        active_items = tq.get_all(limit=500)
-        for item in active_items:
-            if (
-                str(item.get("project_name") or "").casefold() == project_name.casefold()
-                and str(item.get("episode_name") or "").casefold() == episode_name.casefold()
-            ):
-                active_id = item["id"]
-                return {
-                    "job_id": f"bg_{active_id}",
-                    "item_id": active_id,
-                    "comparison_key": (item.get("options") or {}).get("comparison_key") or comparison_key,
-                    "already_active": True
-                }
+        found = tq.find_items_by_episodes(
+            [(project_name, episode_name)],
+            kinds=(KIND_TRANSLATION,),
+            columns=("id", "project_name", "episode_name", "status", "options"),
+        )
+        item = found.get(episode_lookup_key(project_name, episode_name), {}).get(KIND_TRANSLATION)
+        if item and item.get("status") in ("pending", "queued", "running"):
+            active_id = item["id"]
+            raw_opts = item.get("options")
+            if isinstance(raw_opts, str):
+                try:
+                    existing_opts = json.loads(raw_opts) or {}
+                except Exception:
+                    existing_opts = {}
+            elif isinstance(raw_opts, dict):
+                existing_opts = raw_opts
+            else:
+                existing_opts = {}
+            return {
+                "job_id": f"bg_{active_id}",
+                "item_id": active_id,
+                "comparison_key": (
+                    existing_opts.get("comparison_key")
+                    if isinstance(existing_opts, dict)
+                    else None
+                ) or comparison_key,
+                "already_active": True
+            }
 
         item_id = enqueue_translation(project_name, episode_name, PRIORITY_MANUAL, options)
     
