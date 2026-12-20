@@ -337,6 +337,13 @@ class BatchTranslator:
                      project: Optional[str] = None) -> None:
         """Parse one scene response and write its lines into the episode rows."""
         parsed = parse_structured(text or "", expected_count=req.expected_count)
+        if req.expected_count > 0 and len(parsed) > req.expected_count:
+            ep_name = (plan.item or {}).get("episode_name", "<unknown>")
+            logger.warning(
+                f"Batch: line-count overflow for {ep_name} "
+                f"(parsed {len(parsed)}, expected {req.expected_count}); "
+                "preserving raw indices and ignoring out-of-range entries."
+            )
         if getattr(req, "verify_echo", False) and parsed:
             from utils.alignment_audit import filter_by_source_echo
             source_texts = [

@@ -379,80 +379,92 @@ def test_large_glossary_over_512_terms_is_fast_and_matches_baseline():
     assert elapsed < 1.0, f"audit_alignment with 1500 cues x 550 terms took {elapsed:.3f}s"
 
 
-# --- renumber-guard regression (the other silent-shift source) ----------------
+# --- fail-closed overflow guard (preserve raw indices, never blind-merge) -----
 
-def test_full_overflow_reconciliation_renumbers():
-    # Model split one line into two; the merge fully accounts for the surplus, so
-    # renumbering to a clean 1..N is safe.
+def test_overflow_with_comma_and_lowercase_preserves_raw_indices(caplog):
+    import logging
+    # Model output N+1 lines with a comma/lowercase pair; must NOT blindly merge
+    # or renumber 1..N (that shifts unrelated cues when the true split is later).
     results = [
         {"index": 1, "text": "Hello,"},
         {"index": 2, "text": "world"},
         {"index": 3, "text": "Goodbye."},
     ]
-    merged = _fix_line_count_mismatch(results, expected_count=2)
-    assert [m["index"] for m in merged] == [1, 2]
-    assert merged[0]["text"] == "Hello, world"
+    with caplog.at_level(logging.WARNING, logger="omnisub.structured_output"):
+        out = _fix_line_count_mismatch(results, expected_count=2)
+    assert [m["index"] for m in out] == [1, 2, 3]
+    assert [m["text"] for m in out] == ["Hello,", "world", "Goodbye."]
+    assert any("Line-count mismatch" in rec.message for rec in caplog.records)
 
 
-def test_partial_overflow_does_not_renumber():
-    # Two surplus lines but only one confidently merges → must NOT renumber (that
-    # would shift the tail). Echoed indices are preserved so callers gap-map safely.
+def test_partial_overflow_preserves_raw_indices_without_merging(caplog):
+    import logging
+    # Two surplus lines: neither pair is merged and raw indices 1..4 stay intact.
     results = [
         {"index": 1, "text": "Wait,"},
-        {"index": 2, "text": "please"},   # merges into 1 (incomplete + lowercase)
+        {"index": 2, "text": "please"},
         {"index": 3, "text": "Stop."},
-        {"index": 4, "text": "Now."},     # cannot merge — both complete/capitalised
+        {"index": 4, "text": "Now."},
     ]
-    merged = _fix_line_count_mismatch(results, expected_count=2)
-    # "Stop." keeps its echoed index 3, NOT a renumbered 2.
-    assert {m["index"] for m in merged} == {1, 3, 4}
-    assert merged[0]["text"] == "Wait, please"
+    with caplog.at_level(logging.WARNING, logger="omnisub.structured_output"):
+        out = _fix_line_count_mismatch(results, expected_count=2)
+    assert [m["index"] for m in out] == [1, 2, 3, 4]
+    assert [m["text"] for m in out] == ["Wait,", "please", "Stop.", "Now."]
+    assert any("Line-count mismatch" in rec.message for rec in caplog.records)
 
 
-def test_greek_question_mark_not_merged_when_later_split_exists():
-    # In Greek, ';' is the question mark, not an incomplete clause. A +1 overflow
-    # must leave the complete question intact and merge the genuine comma-split cue.
+def test_greek_question_mark_and_comma_overflow_leaves_all_cues_unmerged(caplog):
+    import logging
+    # Neither the Greek question mark nor the later comma pair is blindly merged;
+    # callers see the raw 1..4 indices and escalate via retry or bounds checks.
     results = [
         {"index": 1, "text": "Πού πας;"},
         {"index": 2, "text": "Φεύγω τώρα,"},
         {"index": 3, "text": "θα τα πούμε αύριο."},
         {"index": 4, "text": "Καληνύχτα."},
     ]
-    merged = _fix_line_count_mismatch(results, expected_count=3)
-    assert [m["index"] for m in merged] == [1, 2, 3]
-    assert [m["text"] for m in merged] == [
+    with caplog.at_level(logging.WARNING, logger="omnisub.structured_output"):
+        out = _fix_line_count_mismatch(results, expected_count=3)
+    assert [m["index"] for m in out] == [1, 2, 3, 4]
+    assert [m["text"] for m in out] == [
         "Πού πας;",
-        "Φεύγω τώρα, θα τα πούμε αύριο.",
+        "Φεύγω τώρα,",
+        "θα τα πούμε αύριο.",
         "Καληνύχτα.",
     ]
+    assert any("Line-count mismatch" in rec.message for rec in caplog.records)
 
 
-def test_greek_question_mark_overflow_without_split_leaves_surplus_unmerged():
-    # Without a genuine split, a Greek question mark must not be falsely merged to
-    # hide the overflow — callers rely on len(parsed) != expected_count to trigger
-    # source_echo retry.
+def test_greek_question_mark_overflow_without_split_leaves_surplus_unmerged(caplog):
+    import logging
+    # Surplus lines remain unmerged with raw indices so callers detect overflow.
     results = [
         {"index": 1, "text": "Είσαι καλά;"},
         {"index": 2, "text": "Ναι, είμαι."},
         {"index": 3, "text": "Ωραία."},
     ]
-    merged = _fix_line_count_mismatch(results, expected_count=2)
-    assert len(merged) == 3
-    assert [m["index"] for m in merged] == [1, 2, 3]
-    assert [m["text"] for m in merged] == ["Είσαι καλά;", "Ναι, είμαι.", "Ωραία."]
+    with caplog.at_level(logging.WARNING, logger="omnisub.structured_output"):
+        out = _fix_line_count_mismatch(results, expected_count=2)
+    assert len(out) == 3
+    assert [m["index"] for m in out] == [1, 2, 3]
+    assert [m["text"] for m in out] == ["Είσαι καλά;", "Ναι, είμαι.", "Ωραία."]
+    assert any("Line-count mismatch" in rec.message for rec in caplog.records)
 
 
-def test_non_greek_semicolon_with_lowercase_continuation_still_merges():
-    # A non-Greek clause split at ';' followed by a lowercase continuation still
-    # merges via next_starts_lower.
+def test_non_greek_semicolon_with_lowercase_continuation_preserves_raw_indices(caplog):
+    import logging
+    # Even with ';' + lowercase continuation, fail-closed parsing preserves raw
+    # indices instead of guessing where to merge.
     results = [
         {"index": 1, "text": "He stayed;"},
         {"index": 2, "text": "she left."},
         {"index": 3, "text": "The end."},
     ]
-    merged = _fix_line_count_mismatch(results, expected_count=2)
-    assert [m["index"] for m in merged] == [1, 2]
-    assert [m["text"] for m in merged] == ["He stayed; she left.", "The end."]
+    with caplog.at_level(logging.WARNING, logger="omnisub.structured_output"):
+        out = _fix_line_count_mismatch(results, expected_count=2)
+    assert [m["index"] for m in out] == [1, 2, 3]
+    assert [m["text"] for m in out] == ["He stayed;", "she left.", "The end."]
+    assert any("Line-count mismatch" in rec.message for rec in caplog.records)
 
 
 # --- source-echo markup stripping ---------------------------------------------
@@ -1310,3 +1322,190 @@ async def test_whole_episode_lean_pass_with_neighbor_owned_shared_anchors_comple
     assert not any("retrying with source_echo verification" in log for log in jobs[job_id].logs)
     data = storage.load_episode("TP_ANCHOR", "E01")["data"]
     assert [row["translations"]["el"] for row in data] == expected_translations
+
+
+# --- N+1 overflow preservation & whole-episode force_echo escalation ----------
+
+def _eleven_line_overflow_items():
+    """11-line output for 10 expected cues where cues 1-2 have a normal comma +
+    lowercase continuation and cue 9 was split across indices 9 and 10."""
+    return [
+        {"i": 1, "t": "Περίμενε,"},
+        {"i": 2, "t": "δεν τελείωσα ακόμα."},
+        {"i": 3, "t": "Άκουσέ με."},
+        {"i": 4, "t": "Ήρθα νωρίς."},
+        {"i": 5, "t": "Όλα είναι έτοιμα."},
+        {"i": 6, "t": "Πάμε μέσα."},
+        {"i": 7, "t": "Κλείσε την πόρτα."},
+        {"i": 8, "t": "Κάτσε εδώ."},
+        {"i": 9, "t": "Θα σου εξηγήσω"},
+        {"i": 10, "t": "τα πάντα αύριο."},
+        {"i": 11, "t": "Καληνύχτα."},
+    ]
+
+
+def test_parse_structured_overflow_json_preserves_raw_indices_without_merging(caplog):
+    import json
+    import logging
+    from utils.structured_output import parse_structured
+
+    payload = json.dumps({"lines": _eleven_line_overflow_items()})
+    with caplog.at_level(logging.WARNING, logger="omnisub.structured_output"):
+        parsed = parse_structured(payload, expected_count=10)
+
+    assert len(parsed) == 11
+    assert [item["index"] for item in parsed] == list(range(1, 12))
+    assert parsed[0]["text"] == "Περίμενε,"
+    assert parsed[1]["text"] == "δεν τελείωσα ακόμα."
+    assert any("Line-count mismatch" in rec.message for rec in caplog.records)
+
+
+def test_parse_structured_overflow_fallback_text_preserves_raw_indices_without_merging(caplog):
+    import logging
+    from utils.structured_output import parse_structured
+
+    raw_text = "\n".join(f"{item['i']}| {item['t']}" for item in _eleven_line_overflow_items())
+    with caplog.at_level(logging.WARNING, logger="omnisub.structured_output"):
+        parsed = parse_structured(raw_text, expected_count=10)
+
+    assert len(parsed) == 11
+    assert [item["index"] for item in parsed] == list(range(1, 12))
+    assert parsed[0]["text"] == "Περίμενε,"
+    assert parsed[1]["text"] == "δεν τελείωσα ακόμα."
+    assert any("Line-count mismatch" in rec.message for rec in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_whole_episode_lean_pass_retries_with_source_echo_on_n_plus_1_json_overflow(tmp_path, monkeypatch):
+    import asyncio
+    import json
+    from services import translation_service
+    from utils.rate_limiter import no_op_rate_limiter
+    from utils.structured_output import SceneTranslationResponse, VerifiedEpisodeTranslationResponse
+
+    job_id = "itest_whole_n_plus_1_json_overflow"
+    rows = _make_rows(10)
+    storage, jobs = _setup_custom_whole_episode_env(tmp_path, monkeypatch, job_id, rows)
+    schemas = []
+
+    async def scripted_generate(model_name, prompt, **kwargs):
+        schemas.append(kwargs.get("response_schema"))
+        if len(schemas) == 1:
+            return json.dumps({"lines": _eleven_line_overflow_items()})
+        return json.dumps({
+            "lines": [
+                {"i": i + 1, "s": f"Source line {i + 1}", "t": f"Μετάφραση {i + 1}"}
+                for i in range(10)
+            ]
+        })
+
+    monkeypatch.setattr("adk_agents.llm_factory.generate", scripted_generate)
+
+    cfg = {**_whole_episode_config(), "repair_pass_enabled": True}
+    ok = await translation_service._translate_episode_atomic(
+        job_id=job_id,
+        project_name="TP_LEAN",
+        episode_name="E01",
+        target_lang="Greek",
+        shared_agent=None,
+        rate_limiter=no_op_rate_limiter,
+        semaphore=asyncio.Semaphore(2),
+        global_config=cfg,
+        total_episodes=1,
+        episode_idx=0,
+        start_progress=0.0,
+        model_name="gemini-2.5-flash",
+    )
+
+    assert ok is True
+    assert schemas == [SceneTranslationResponse, VerifiedEpisodeTranslationResponse]
+    assert any(
+        "out-of-range indices" in log and "retrying with source_echo verification" in log
+        for log in jobs[job_id].logs
+    )
+    data = storage.load_episode("TP_LEAN", "E01")["data"]
+    assert [row["translations"]["el"] for row in data] == [f"Μετάφραση {i + 1}" for i in range(10)]
+
+
+@pytest.mark.asyncio
+async def test_whole_episode_lean_pass_retries_with_source_echo_on_n_plus_1_fallback_text_overflow(tmp_path, monkeypatch):
+    import asyncio
+    import json
+    from services import translation_service
+    from utils.rate_limiter import no_op_rate_limiter
+    from utils.structured_output import SceneTranslationResponse, VerifiedEpisodeTranslationResponse
+
+    job_id = "itest_whole_n_plus_1_text_overflow"
+    rows = _make_rows(10)
+    storage, jobs = _setup_custom_whole_episode_env(tmp_path, monkeypatch, job_id, rows)
+    schemas = []
+
+    async def scripted_generate(model_name, prompt, **kwargs):
+        schemas.append(kwargs.get("response_schema"))
+        if len(schemas) == 1:
+            return "\n".join(f"{item['i']}| {item['t']}" for item in _eleven_line_overflow_items())
+        return json.dumps({
+            "lines": [
+                {"i": i + 1, "s": f"Source line {i + 1}", "t": f"Μετάφραση {i + 1}"}
+                for i in range(10)
+            ]
+        })
+
+    monkeypatch.setattr("adk_agents.llm_factory.generate", scripted_generate)
+
+    cfg = {**_whole_episode_config(), "repair_pass_enabled": True}
+    ok = await translation_service._translate_episode_atomic(
+        job_id=job_id,
+        project_name="TP_LEAN",
+        episode_name="E01",
+        target_lang="Greek",
+        shared_agent=None,
+        rate_limiter=no_op_rate_limiter,
+        semaphore=asyncio.Semaphore(2),
+        global_config=cfg,
+        total_episodes=1,
+        episode_idx=0,
+        start_progress=0.0,
+        model_name="gemini-2.5-flash",
+    )
+
+    assert ok is True
+    assert schemas == [SceneTranslationResponse, VerifiedEpisodeTranslationResponse]
+    assert any(
+        "out-of-range indices" in log and "retrying with source_echo verification" in log
+        for log in jobs[job_id].logs
+    )
+    data = storage.load_episode("TP_LEAN", "E01")["data"]
+    assert [row["translations"]["el"] for row in data] == [f"Μετάφραση {i + 1}" for i in range(10)]
+
+
+def test_batch_translator_apply_scene_logs_overflow_warning_without_shifting(caplog):
+    import json
+    import logging
+    from types import SimpleNamespace
+    from services.batch_translator import BatchTranslator, _ItemPlan
+
+    rows = _make_rows(10)
+    plan = _ItemPlan(
+        item={"project_name": "TP_BATCH", "episode_name": "E01"},
+        rows=rows,
+        target_code="el",
+        is_primary=True,
+        n_scenes=1,
+    )
+    req = SimpleNamespace(
+        expected_count=10,
+        index_map=list(range(10)),
+        verify_echo=False,
+    )
+    payload = json.dumps({"lines": _eleven_line_overflow_items()})
+
+    with caplog.at_level(logging.WARNING, logger="services.batch_translator"):
+        BatchTranslator._apply_scene(plan, req, payload)
+
+    assert any("line-count overflow" in rec.message for rec in caplog.records)
+    # Cues 1 and 2 must remain unmerged and cues 3..8 must not be shifted earlier.
+    assert rows[0]["translations"]["el"] == "Περίμενε,"
+    assert rows[1]["translations"]["el"] == "δεν τελείωσα ακόμα."
+    assert rows[2]["translations"]["el"] == "Άκουσέ με."
+    assert rows[7]["translations"]["el"] == "Κάτσε εδώ."

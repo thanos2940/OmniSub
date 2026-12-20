@@ -151,6 +151,12 @@ async def _process_retranslation_for_comparison(
                 resp_text = await rate_limited_call(_perform_translation, rate_limiter=translation_rate_limiter)
                 clean_resp = strip_reasoning_blocks(resp_text)
                 parsed_lines = parse_structured(clean_resp, expected_count=len(source_texts))
+                if len(parsed_lines) > len(source_texts):
+                    logger.warning(
+                        f"{episode_name} Scene {scene['scene_id']}: line-count overflow "
+                        f"(parsed {len(parsed_lines)}, expected {len(source_texts)}); "
+                        "preserving raw indices and ignoring out-of-range entries."
+                    )
 
                 for item in parsed_lines:
                     llm_idx = item["index"] - 1
