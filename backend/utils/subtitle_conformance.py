@@ -10,6 +10,7 @@ from typing import Dict, List, Optional
 
 from utils.language_profiles import get_profile
 from utils.srt_parser import timecode_to_ms
+from utils.translation_lookup import get_entry_translation, set_entry_translation
 
 _TAG_RE = re.compile(r"(<[^>]+>|\{[^}]+\})")
 _VISUAL_LINE_BREAK_RE = re.compile(r"\r?\n|\\[Nn]")
@@ -93,12 +94,16 @@ def default_limits(config: Dict, target_lang_code: Optional[str] = None) -> Dict
     }
 
 
-def _get_row_text(row: Dict, target_lang_code: Optional[str] = None) -> str:
-    if target_lang_code:
-        val = (row.get("translations") or {}).get(target_lang_code)
-        if val is not None:
-            return val
-    return row.get("translated") or ""
+def _get_row_text(
+    row: Dict,
+    target_lang_code: Optional[str] = None,
+    primary_code: Optional[str] = None,
+) -> str:
+    return get_entry_translation(
+        row,
+        target_lang_code=target_lang_code,
+        primary_lang_code=primary_code,
+    )
 
 
 def _set_row_text(
@@ -107,25 +112,26 @@ def _set_row_text(
     target_lang_code: Optional[str] = None,
     primary_code: Optional[str] = None,
 ) -> None:
-    if target_lang_code:
-        row.setdefault("translations", {})[target_lang_code] = text
-        if primary_code is None or target_lang_code == primary_code:
-            row["translated"] = text
-    else:
-        row["translated"] = text
+    set_entry_translation(
+        row,
+        text,
+        target_lang_code=target_lang_code,
+        primary_lang_code=primary_code,
+    )
 
 
 def measure(
     parsed_srt: List[Dict],
     limits: Dict,
     target_lang_code: Optional[str] = None,
+    primary_code: Optional[str] = None,
 ) -> Dict:
     max_cps = limits["max_cps"]
     max_chars = limits["max_chars_per_line"]
     max_lines = limits["max_lines"]
     violations = []
     for i, line in enumerate(parsed_srt):
-        text = _get_row_text(line, target_lang_code)
+        text = _get_row_text(line, target_lang_code, primary_code)
         if not text.strip():
             continue
         m = measure_line(text, line.get("timecode", ""))
@@ -362,7 +368,7 @@ def autobalance_rows(
     max_lines = limits["max_lines"]
     changed = 0
     for row in rows:
-        t = _get_row_text(row, target_lang_code)
+        t = _get_row_text(row, target_lang_code, primary_code)
         if not t.strip():
             continue
         lines = split_visual_lines(t)
@@ -395,7 +401,7 @@ def apply_wrapping(
     max_lines = limits["max_lines"]
     changed = 0
     for line in parsed_srt:
-        t = _get_row_text(line, target_lang_code)
+        t = _get_row_text(line, target_lang_code, primary_code)
         if not t.strip():
             continue
         # Two speakers in one cue — their break is semantic, keep it.
@@ -413,9 +419,15 @@ def flag_violations(
     parsed_srt: List[Dict],
     limits: Dict,
     target_lang_code: Optional[str] = None,
+    primary_code: Optional[str] = None,
 ) -> int:
     """Flag residual conformance violations as needs_review. Returns count flagged."""
-    res = measure(parsed_srt, limits, target_lang_code=target_lang_code)
+    res = measure(
+        parsed_srt,
+        limits,
+        target_lang_code=target_lang_code,
+        primary_code=primary_code,
+    )
     for v in res["violations"]:
         line = parsed_srt[v["index"]]
         line["needs_review"] = True

@@ -10,6 +10,7 @@ from uuid import uuid4
 
 from utils import storage
 from utils.language_codes import to_code
+from utils.translation_lookup import set_entry_translation
 from utils.srt_parser import build_scene_ast, build_macro_chunks, get_scene_context_hint
 from utils.llm_utils import strip_reasoning_blocks
 from utils.structured_output import parse_structured
@@ -167,23 +168,28 @@ async def _process_retranslation_for_comparison(
             await asyncio.gather(*tasks)
 
         target_lang_code = to_code(target_lang)
+        primary_code = to_code(project_meta.get("target_language") or "Greek")
         for idx, new_text in translated_map.items():
             if 0 <= idx < len(parsed_srt):
                 entry = parsed_srt[idx]
-                if "comparisons" not in entry:
-                    entry["comparisons"] = {}
-                entry["comparisons"][comparison_key] = new_text
+                comparisons = entry.get("comparisons")
+                if not isinstance(comparisons, dict):
+                    comparisons = {}
+                    entry["comparisons"] = comparisons
+                comparisons[comparison_key] = new_text
 
-                old_translated = entry.get("translated", "")
-                if old_translated and old_translated != new_text:
-                    entry["previous_translated"] = old_translated
+                if target_lang_code == primary_code:
+                    old_translated = entry.get("translated", "")
+                    if old_translated and old_translated != new_text:
+                        entry["previous_translated"] = old_translated
 
-                entry["translated"] = new_text
+                set_entry_translation(
+                    entry,
+                    new_text,
+                    target_lang_code=target_lang_code,
+                    primary_lang_code=primary_code,
+                )
                 entry["retranslated_text"] = new_text
-
-                if "translations" not in entry:
-                    entry["translations"] = {}
-                entry["translations"][target_lang_code] = new_text
 
         ep_meta = storage.load_episode_metadata(project_name, episode_name) or {}
         ep_meta["translated"] = True

@@ -1558,7 +1558,12 @@ async def _translate_episode_atomic(
     if global_config.get("repair_pass_enabled", True):
         try:
             from utils.qc_funnel import validate_lines, run_repair_pass
-            _tickets = validate_lines(parsed_srt, target_lang_code, glossary=glossary)
+            _tickets = validate_lines(
+                parsed_srt,
+                target_lang_code,
+                glossary=glossary,
+                primary_code=primary_code,
+            )
             if _tickets:
                 update_job(job_id, log=f"{episode_name}: validators ticketed {len(_tickets)} line(s); running one batched repair call...")
                 from utils.model_resolver import resolve_model as _rm
@@ -1650,6 +1655,7 @@ async def _translate_episode_atomic(
             review_indices = select_lines_for_review(
                 parsed_srt, glossary, max_review_pct=review_max_pct,
                 target_lang_code=target_lang_code,
+                primary_code=primary_code,
             )
 
             if review_indices:
@@ -1668,6 +1674,7 @@ async def _translate_episode_atomic(
                     retranslation_threshold=review_threshold,
                     rate_limiter=rate_limiter,
                     target_lang_code=target_lang_code,
+                    primary_code=primary_code,
                 )
 
                 if review_results:
