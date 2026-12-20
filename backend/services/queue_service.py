@@ -1,7 +1,7 @@
 import json
 import logging
 from pathlib import Path
-from typing import List, Dict, Optional, Union
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 from utils import skip_marker, storage
 from utils.translation_queue import (
@@ -91,6 +91,129 @@ def enqueue_translation(project_name: str, episode_name: str, priority: int = PR
     return item_id
 
 
+# Captured so batch callers can still honor test monkeypatches on enqueue_translation.
+_ORIG_ENQUEUE_TRANSLATION = enqueue_translation
+
+
+def _enqueue_translations_batch(
+    items: Sequence[Dict[str, Any]],
+    *,
+    project_metadata: Optional[Dict[str, Optional[Dict]]] = None,
+    queue: Optional[TranslationQueue] = None,
+) -> List[Tuple[str, str]]:
+    """Batch-enqueue translation items and return ``(project_name, item_id)`` pairs."""
+    if not items:
+        return []
+
+    if enqueue_translation is not _ORIG_ENQUEUE_TRANSLATION:
+        pairs: List[Tuple[str, str]] = []
+        for raw in items:
+            proj = raw.get("project_name", "")
+            ep = raw.get("episode_name", "")
+            prio = raw.get("priority", PRIORITY_MANUAL)
+            opts = raw.get("options")
+            lang = raw.get("lang") or ""
+            delay_seconds = raw.get("delay_seconds", 0)
+            next_retry_at = raw.get("next_retry_at")
+            if not lang and not delay_seconds and next_retry_at is None:
+                item_id = enqueue_translation(proj, ep, prio, opts)
+            else:
+                kwargs: Dict[str, Any] = {}
+                if delay_seconds:
+                    kwargs["delay_seconds"] = delay_seconds
+                if next_retry_at is not None:
+                    kwargs["next_retry_at"] = next_retry_at
+                item_id = enqueue_translation(proj, ep, prio, opts, lang, **kwargs)
+            if item_id:
+                pairs.append((str(proj).strip(), item_id))
+        return pairs
+
+    meta_cache: Dict[str, Optional[Dict]] = dict(project_metadata) if project_metadata is not None else {}
+    tier_cache: Dict[str, str] = {}
+    prepared: List[Dict[str, Any]] = []
+
+    for raw in items:
+        project_name = raw.get("project_name", "")
+        episode_name = raw.get("episode_name", "")
+        if not project_name or not str(project_name).strip() or not episode_name or not str(episode_name).strip():
+            logger.warning(
+                f"Skipping enqueue_translations item with empty project ({project_name!r}) or episode ({episode_name!r})"
+            )
+            continue
+
+        proj_clean = str(project_name).strip()
+        ep_clean = str(episode_name).strip()
+        priority = raw.get("priority", PRIORITY_MANUAL)
+        options = raw.get("options")
+        lang = raw.get("lang") or ""
+        delay_seconds = raw.get("delay_seconds", 0)
+        next_retry_at = raw.get("next_retry_at")
+
+        if proj_clean not in meta_cache:
+            meta_cache[proj_clean] = storage.load_project_metadata(proj_clean)
+        proj_meta = meta_cache[proj_clean] or {}
+
+        if proj_clean not in tier_cache:
+            tier_cache[proj_clean] = storage.resolve_project_priority(proj_meta)
+        tier = tier_cache[proj_clean]
+
+        if skips_ignored(proj_meta, priority, options):
+            logger.info(f"Project '{proj_clean}' is ignored; not queueing {ep_clean} (priority {priority}).")
+            continue
+
+        opts = dict(options or {})
+        if priority not in EXPLICIT_PRIORITIES:
+            opts["base_priority"] = priority
+            if tier == "high":
+                priority = PRIORITY_HIGH
+            elif tier == "low":
+                priority = PRIORITY_LOW
+
+        prepared.append({
+            "project_name": proj_clean,
+            "episode_name": ep_clean,
+            "priority": priority,
+            "options": opts,
+            "lang": lang,
+            "kind": KIND_TRANSLATION,
+            "next_retry_at": next_retry_at,
+            "delay_seconds": delay_seconds,
+        })
+
+    if not prepared:
+        return []
+
+    q = queue if queue is not None else TranslationQueue()
+    item_ids = q.enqueue_many(prepared)
+    if item_ids:
+        _wake_worker()
+        _wake_runner()
+    return [(p["project_name"], item_id) for p, item_id in zip(prepared, item_ids) if item_id]
+
+
+def enqueue_translations(
+    items: Sequence[Dict[str, Any]],
+    *,
+    project_metadata: Optional[Dict[str, Optional[Dict]]] = None,
+    queue: Optional[TranslationQueue] = None,
+) -> List[str]:
+    """Batch-enqueue multiple translation items inside one SQLite transaction.
+
+    Loads ``project.json`` at most once per project (reusing ``project_metadata`` when
+    provided), applies ``skips_ignored`` and project priority tier rules, writes all items
+    via ``TranslationQueue.enqueue_many``, and triggers ``_wake_worker`` / ``_wake_runner``
+    once when at least one item is queued.
+    """
+    return [
+        item_id
+        for _, item_id in _enqueue_translations_batch(
+            items,
+            project_metadata=project_metadata,
+            queue=queue,
+        )
+    ]
+
+
 def enqueue_extraction(project_name: str, episode_name: str, priority: int, options: Dict) -> str:
     """Enqueue an embedded-subtitle extraction and wake the worker."""
     if not project_name or not str(project_name).strip() or not episode_name or not str(episode_name).strip():
@@ -136,19 +259,29 @@ def enqueue_export_retry(project_name: str, episode_name: str, target_path: str,
 
 from utils.model_resolver import resolve_model
 
-def _skip_marked(project_name: str, episode_name: str) -> bool:
+def _skip_marked(
+    project_name: str,
+    episode_name: str,
+    cache: Optional[Dict[str, bool]] = None,
+) -> bool:
     """The episode's video is under a folder with an .omnisub-skip file (utils/skip_marker.py)."""
-    return skip_marker.episode_skipped(storage.load_episode_metadata(project_name, episode_name))
+    return skip_marker.episode_skipped(
+        storage.load_episode_metadata(project_name, episode_name),
+        cache=cache,
+    )
 
 
-def enqueue_missing_for_project(project_name: str, priority: int = PRIORITY_BACKLOG) -> List[str]:
-    """Enqueue all missing episodes (original exists, target doesn't) for a project."""
-    proj_meta = storage.load_project_metadata(project_name)
-    if not proj_meta or proj_meta.get("arr_disabled", False):
-        logger.info(f"Project {project_name} is disabled or missing; skipping bulk enqueue.")
-        return []
-        
-    global_config = storage.load_global_config()
+def _collect_missing_items_for_project(
+    project_name: str,
+    priority: int,
+    proj_meta: Dict,
+    global_config: Dict,
+    skip_cache: Dict[str, bool],
+    *,
+    use_prebuilt_index: bool = False,
+    index_missing: Optional[List[str]] = None,
+) -> List[Dict[str, Any]]:
+    """Collect queue item dicts for all untranslated, non-skipped episodes in ``project_name``."""
     model = resolve_model("translation", proj_meta)
     ai_provider = storage.get_project_setting(proj_meta, "ai_provider") or global_config.get("ai_provider", "cloud")
 
@@ -159,31 +292,44 @@ def enqueue_missing_for_project(project_name: str, priority: int = PRIORITY_BACK
     # Single-language project: keep the fast index path (Plan 03).
     if len(target_names) <= 1:
         options = {"model": model, "ai_provider": ai_provider}
-        missing: Optional[List[str]] = None
-        try:
-            from utils import metadata_index
-            if metadata_index.is_populated():
-                missing = [ep for (_p, ep) in metadata_index.list_untranslated(project_name)]
-        except Exception:
+        if use_prebuilt_index:
+            missing = index_missing
+        else:
             missing = None
+            try:
+                from utils import metadata_index
+                if metadata_index.is_populated():
+                    missing = [ep for (_p, ep) in metadata_index.list_untranslated(project_name)]
+            except Exception:
+                missing = None
         if missing is None:
             missing = []
             for ep_name in storage.list_episodes(project_name):
                 ep_meta = storage.load_episode_metadata(project_name, ep_name)
                 original_srt_exists = storage.original_subtitle_exists(project_name, ep_name)
                 if original_srt_exists and (not storage.episode_has_target(ep_meta) or storage.episode_translation_is_stale(ep_meta)):
-                    missing.append(ep_name)
-        missing = [ep for ep in missing if not _skip_marked(project_name, ep)]
-        return [enqueue_translation(project_name, ep_name, priority, options) for ep_name in missing]
+                    if not skip_marker.episode_skipped(ep_meta, cache=skip_cache):
+                        missing.append(ep_name)
+        else:
+            missing = [ep for ep in missing if not _skip_marked(project_name, ep, cache=skip_cache)]
+        return [
+            {
+                "project_name": project_name,
+                "episode_name": ep_name,
+                "priority": priority,
+                "options": options,
+            }
+            for ep_name in missing
+        ]
 
     # Multi-language project (Plan 15): one queue item per (episode, language).
-    enqueued_ids = []
+    items: List[Dict[str, Any]] = []
     for ep_name in storage.list_episodes(project_name):
         original_srt_exists = storage.original_subtitle_exists(project_name, ep_name)
         if not original_srt_exists:
             continue
         ep_meta = storage.load_episode_metadata(project_name, ep_name)
-        if skip_marker.episode_skipped(ep_meta):
+        if skip_marker.episode_skipped(ep_meta, cache=skip_cache):
             continue
         for name in target_names:
             code = to_code(name)
@@ -192,16 +338,88 @@ def enqueue_missing_for_project(project_name: str, priority: int = PRIORITY_BACK
             if storage.episode_has_target(ep_meta, lang_code_for_check) and not storage.episode_translation_is_stale(ep_meta, lang_code_for_check):
                 continue
             opts = {"model": model, "ai_provider": ai_provider, "target_language_name": name}
-            enqueued_ids.append(enqueue_translation(project_name, ep_name, priority, opts, "" if is_primary else code))
-    return enqueued_ids
+            items.append({
+                "project_name": project_name,
+                "episode_name": ep_name,
+                "priority": priority,
+                "options": opts,
+                "lang": "" if is_primary else code,
+            })
+    return items
+
+
+def enqueue_missing_for_project(project_name: str, priority: int = PRIORITY_BACKLOG) -> List[str]:
+    """Enqueue all missing episodes (original exists, target doesn't) for a project."""
+    proj_meta = storage.load_project_metadata(project_name)
+    if not proj_meta or proj_meta.get("arr_disabled", False):
+        logger.info(f"Project {project_name} is disabled or missing; skipping bulk enqueue.")
+        return []
+
+    global_config = storage.load_global_config()
+    skip_cache: Dict[str, bool] = {}
+    items = _collect_missing_items_for_project(
+        project_name,
+        priority,
+        proj_meta,
+        global_config,
+        skip_cache,
+    )
+    if not items:
+        return []
+    return enqueue_translations(items, project_metadata={project_name: proj_meta})
+
 
 def enqueue_missing_for_library(priority: int = PRIORITY_BACKLOG) -> Dict[str, List[str]]:
     """Enqueue all missing episodes across all enabled projects in the library."""
-    results = {}
-    for project_name in storage.list_projects():
-        enqueued = enqueue_missing_for_project(project_name, priority)
-        if enqueued:
-            results[project_name] = enqueued
+    projects = storage.list_projects()
+    if not projects:
+        return {}
+
+    global_config = storage.load_global_config()
+    index_by_project: Optional[Dict[str, List[str]]] = None
+    try:
+        from utils import metadata_index
+        if metadata_index.is_populated():
+            index_by_project = {}
+            for proj, ep in metadata_index.list_untranslated(None):
+                index_by_project.setdefault(proj, []).append(ep)
+    except Exception:
+        index_by_project = None
+
+    skip_cache: Dict[str, bool] = {}
+    project_meta_cache: Dict[str, Optional[Dict]] = {}
+    batch_items: List[Dict[str, Any]] = []
+
+    for project_name in projects:
+        proj_meta = storage.load_project_metadata(project_name)
+        project_meta_cache[project_name] = proj_meta
+        if not proj_meta or proj_meta.get("arr_disabled", False):
+            logger.info(f"Project {project_name} is disabled or missing; skipping bulk enqueue.")
+            continue
+        if skips_ignored(proj_meta, priority):
+            logger.info(f"Project '{project_name}' is ignored; skipping bulk enqueue (priority {priority}).")
+            continue
+
+        proj_index_missing = index_by_project.get(project_name, []) if index_by_project is not None else None
+        batch_items.extend(
+            _collect_missing_items_for_project(
+                project_name,
+                priority,
+                proj_meta,
+                global_config,
+                skip_cache,
+                use_prebuilt_index=True,
+                index_missing=proj_index_missing,
+            )
+        )
+
+    if not batch_items:
+        return {}
+
+    pairs = _enqueue_translations_batch(batch_items, project_metadata=project_meta_cache)
+    results: Dict[str, List[str]] = {}
+    for proj_name, item_id in pairs:
+        results.setdefault(proj_name, []).append(item_id)
     return results
 
 

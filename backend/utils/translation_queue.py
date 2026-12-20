@@ -426,6 +426,157 @@ class TranslationQueue:
                     continue
                 raise
 
+    def enqueue_many(self, items: Sequence[Dict[str, Any]]) -> List[str]:
+        """Enqueue multiple items inside a single SQLite transaction.
+
+        Preserves the exact conflict semantics of ``enqueue`` (``COLLATE NOCASE`` matching,
+        ``QUEUE_STATUS_QUEUED`` preservation, ``postponed`` protection for non-explicit
+        priorities, priority ranking, ``options`` coalescing, and busy-lock retries) while
+        committing once for the entire batch.
+        """
+        if not items:
+            return []
+
+        from datetime import timedelta
+
+        now_dt = datetime.now(timezone.utc)
+        now_str = now_dt.isoformat()
+
+        prepared: List[Tuple[str, str, str, int, Optional[str], Optional[Dict], str, str, Optional[str]]] = []
+        for raw in items:
+            project_name = raw.get("project_name", "")
+            episode_name = raw.get("episode_name", "")
+            priority = raw.get("priority", 1)
+            options = raw.get("options")
+            lang = raw.get("lang") or ""
+            kind = raw.get("kind") or KIND_TRANSLATION
+            next_retry_at = raw.get("next_retry_at")
+            delay_seconds = raw.get("delay_seconds", 0)
+            if delay_seconds > 0 and not next_retry_at:
+                next_retry_at = (now_dt + timedelta(seconds=delay_seconds)).isoformat()
+            item_id = str(uuid.uuid4())
+            options_str = json.dumps(options, ensure_ascii=False) if options else None
+            prepared.append(
+                (item_id, project_name, episode_name, priority, options_str, options, lang, kind, next_retry_at)
+            )
+
+        max_retries = 5
+        for attempt in range(max_retries):
+            try:
+                with self._conn() as conn:
+                    if conn.in_transaction:
+                        conn.rollback()
+                    conn.execute("BEGIN IMMEDIATE")
+                    try:
+                        result_ids: List[str] = []
+                        for (
+                            item_id,
+                            project_name,
+                            episode_name,
+                            priority,
+                            options_str,
+                            options,
+                            lang,
+                            kind,
+                            next_retry_at,
+                        ) in prepared:
+                            try:
+                                conn.execute(
+                                    """
+                                    INSERT INTO translation_queue
+                                    (id, project_name, episode_name, priority, status, created_at, options, lang, kind, next_retry_at)
+                                    VALUES (?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?)
+                                    """,
+                                    (
+                                        item_id,
+                                        project_name,
+                                        episode_name,
+                                        priority,
+                                        now_str,
+                                        options_str,
+                                        lang,
+                                        kind,
+                                        next_retry_at,
+                                    ),
+                                )
+                                result_ids.append(item_id)
+                            except sqlite3.IntegrityError:
+                                cursor = conn.execute(
+                                    "SELECT id, status FROM translation_queue "
+                                    "WHERE project_name = ? COLLATE NOCASE AND episode_name = ? COLLATE NOCASE "
+                                    "AND lang = ? AND kind = ?",
+                                    (project_name, episode_name, lang, kind),
+                                )
+                                row = cursor.fetchone()
+                                existing_id = row["id"] if row else item_id
+                                existing_status = row["status"] if row else None
+
+                                if existing_status == QUEUE_STATUS_QUEUED:
+                                    if options_str is not None:
+                                        conn.execute(
+                                            "UPDATE translation_queue SET options = ? WHERE id = ? AND status = 'queued'",
+                                            (options_str, existing_id),
+                                        )
+                                    result_ids.append(existing_id)
+                                    continue
+
+                                resettable = "'completed', 'failed', 'cancelled', 'paused_daily_limit', 'pending'"
+                                if priority in EXPLICIT_PRIORITIES or (options or {}).get("force"):
+                                    resettable += ", 'postponed'"
+
+                                new_rank = (
+                                    -3
+                                    if priority == PRIORITY_RUN_NOW
+                                    else (-2 if priority == PRIORITY_MANUAL else priority)
+                                )
+                                conn.execute(
+                                    f"""
+                                    UPDATE translation_queue
+                                    SET priority = CASE
+                                            WHEN status = 'pending' THEN (
+                                                CASE WHEN (CASE WHEN priority = 10 THEN -3 WHEN priority = 1 THEN -2 ELSE priority END) <= ?
+                                                     THEN priority ELSE ? END
+                                            )
+                                            ELSE ?
+                                        END,
+                                        status = 'pending',
+                                        next_retry_at = ?,
+                                        attempts = 0,
+                                        options = COALESCE(?, options),
+                                        started_at = NULL,
+                                        completed_at = NULL,
+                                        last_error = NULL,
+                                        logs = NULL
+                                    WHERE project_name = ? COLLATE NOCASE AND episode_name = ? COLLATE NOCASE
+                                      AND lang = ? AND kind = ?
+                                      AND status IN ({resettable})
+                                    """,
+                                    (
+                                        new_rank,
+                                        priority,
+                                        priority,
+                                        next_retry_at,
+                                        options_str,
+                                        project_name,
+                                        episode_name,
+                                        lang,
+                                        kind,
+                                    ),
+                                )
+                                result_ids.append(existing_id)
+                        conn.commit()
+                        return result_ids
+                    except Exception:
+                        if conn.in_transaction:
+                            conn.rollback()
+                        raise
+            except sqlite3.OperationalError as e:
+                if ("locked" in str(e).lower() or "busy" in str(e).lower()) and attempt < max_retries - 1:
+                    time.sleep(0.1 * (2 ** attempt) + random.uniform(0.02, 0.1))
+                    continue
+                raise
+        return []
+
     def claim_next(self, max_priority: Optional[int] = None, exclude_agent: bool = False,
                    model_only: bool = False) -> Optional[Dict]:
         """Claim the next pending translation atomically (status -> 'running', attempts += 1).

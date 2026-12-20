@@ -535,20 +535,37 @@ async def batch_translate(
             options_with_parent = dict(options)
             options_with_parent["parent_job_id"] = job_id
 
-            from services.queue_service import enqueue_translation, PRIORITY_MANUAL
-            enqueued_ids = []
-            for ep_name in req_episodes:
-                item_id = enqueue_translation(project_name, ep_name, PRIORITY_MANUAL, options_with_parent)
-                enqueued_ids.append(item_id)
-                
-            jobs[job_id].sub_jobs = enqueued_ids
-            background_tasks.add_task(_monitor_batch_queue_progress, job_id, enqueued_ids)
-            
-            return {
-                "job_id": job_id,
-                "sub_jobs": enqueued_ids,
-                "item_ids": enqueued_ids
+        from services.queue_service import enqueue_translations, PRIORITY_MANUAL
+        batch_items = [
+            {
+                "project_name": project_name,
+                "episode_name": ep_name,
+                "priority": PRIORITY_MANUAL,
+                "options": options_with_parent,
             }
+            for ep_name in req_episodes
+        ]
+        try:
+            enqueued_ids = await asyncio.to_thread(
+                enqueue_translations,
+                batch_items,
+                project_metadata={project_name: metadata},
+            )
+        except Exception:
+            with _pipeline_thread_lock:
+                jobs.pop(job_id, None)
+                _batch_target_episodes.pop(job_id, None)
+            raise
+
+        with _pipeline_thread_lock:
+            jobs[job_id].sub_jobs = enqueued_ids
+        background_tasks.add_task(_monitor_batch_queue_progress, job_id, enqueued_ids)
+        
+        return {
+            "job_id": job_id,
+            "sub_jobs": enqueued_ids,
+            "item_ids": enqueued_ids
+        }
 
 
 @router.post("/projects/{project_name}/batch-translate/estimate")
@@ -1050,14 +1067,22 @@ async def _process_auto_translate(
             "translation_type": translation_type,
             "parent_job_id": job_id,
         }
-        from services.queue_service import enqueue_translation, PRIORITY_MANUAL
-        enqueued_ids = []
-        for ep_name in episodes:
-            clean_ep = str(ep_name).strip() if ep_name else ""
-            if clean_ep:
-                item_id = enqueue_translation(project_name, clean_ep, PRIORITY_MANUAL, options)
-                if item_id:
-                    enqueued_ids.append(item_id)
+        from services.queue_service import enqueue_translations, PRIORITY_MANUAL
+        batch_items = [
+            {
+                "project_name": project_name,
+                "episode_name": clean_ep,
+                "priority": PRIORITY_MANUAL,
+                "options": options,
+            }
+            for ep_name in episodes
+            if (clean_ep := str(ep_name).strip() if ep_name else "")
+        ]
+        enqueued_ids = await asyncio.to_thread(
+            enqueue_translations,
+            batch_items,
+            project_metadata={project_name: metadata},
+        )
 
         update_job(
             job_id,
@@ -1176,13 +1201,22 @@ async def _process_simple_pipeline(
             "glossary_model": glossary_model,
             "parent_job_id": job_id,
         }
-        from services.queue_service import enqueue_translation, PRIORITY_MANUAL
+        from services.queue_service import enqueue_translations, PRIORITY_MANUAL
         valid_episodes = [str(e).strip() for e in episodes if e and str(e).strip()]
-        enqueued_ids = []
-        for ep_name in valid_episodes:
-            item_id = enqueue_translation(project_name, ep_name, PRIORITY_MANUAL, options)
-            if item_id:
-                enqueued_ids.append(item_id)
+        batch_items = [
+            {
+                "project_name": project_name,
+                "episode_name": ep_name,
+                "priority": PRIORITY_MANUAL,
+                "options": options,
+            }
+            for ep_name in valid_episodes
+        ]
+        enqueued_ids = await asyncio.to_thread(
+            enqueue_translations,
+            batch_items,
+            project_metadata={project_name: metadata},
+        )
 
         update_job(
             job_id,
@@ -1330,12 +1364,21 @@ async def _process_pipeline(job_id: str, project_name: str, request: PipelineReq
             "glossary_model": gls_model,
             "parent_job_id": job_id,
         }
-        from services.queue_service import enqueue_translation, PRIORITY_MANUAL
-        enqueued_ids = []
-        for ep_name in episode_names:
-            item_id = enqueue_translation(project_name, ep_name, PRIORITY_MANUAL, options)
-            if item_id:
-                enqueued_ids.append(item_id)
+        from services.queue_service import enqueue_translations, PRIORITY_MANUAL
+        batch_items = [
+            {
+                "project_name": project_name,
+                "episode_name": ep_name,
+                "priority": PRIORITY_MANUAL,
+                "options": options,
+            }
+            for ep_name in episode_names
+        ]
+        enqueued_ids = await asyncio.to_thread(
+            enqueue_translations,
+            batch_items,
+            project_metadata={project_name: metadata},
+        )
 
         update_job(
             job_id,
@@ -1462,8 +1505,9 @@ async def _process_full_ingest(job_id: str, project_name: str, request: AutoPipe
 
         # Stage 4: Enqueue Untranslated Episodes
         update_job(job_id, progress=80.0, message="Stage 4/4: Enqueuing pending episodes for translation...", log="Enqueuing batch translations")
-        from services.queue_service import enqueue_translation, PRIORITY_MANUAL
-        untranslated_ids = []
+        from services.queue_service import enqueue_translations, PRIORITY_MANUAL
+        ingest_options = {"model": tr_model, "context_model": ctx_model, "glossary_model": gls_model, "parent_job_id": job_id}
+        batch_items = []
         for ep_name in ep_names:
             # An episode with no source subtitle (nothing on disk, nothing muxed) can
             # only fail in the worker; queueing it just produced retried errors.
@@ -1473,14 +1517,17 @@ async def _process_full_ingest(job_id: str, project_name: str, request: AutoPipe
             if storage.episode_has_target(ep_meta) and not storage.episode_translation_is_stale(ep_meta):
                 continue
             if not ep_meta.get("translated", False) or storage.episode_translation_is_stale(ep_meta):
-                item_id = enqueue_translation(
-                    project_name,
-                    ep_name,
-                    PRIORITY_MANUAL,
-                    {"model": tr_model, "context_model": ctx_model, "glossary_model": gls_model, "parent_job_id": job_id}
-                )
-                if item_id:
-                    untranslated_ids.append(item_id)
+                batch_items.append({
+                    "project_name": project_name,
+                    "episode_name": ep_name,
+                    "priority": PRIORITY_MANUAL,
+                    "options": ingest_options,
+                })
+        untranslated_ids = await asyncio.to_thread(
+            enqueue_translations,
+            batch_items,
+            project_metadata={project_name: metadata},
+        )
 
         update_job(
             job_id,

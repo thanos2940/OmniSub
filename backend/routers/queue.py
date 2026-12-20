@@ -356,13 +356,15 @@ def _queue_status(project: Optional[str], active_only: bool = False):
 
 @router.post("/api/queue/enqueue")
 async def enqueue_episodes(request: EnqueueRequest):
-    from services.queue_service import enqueue_translation, enqueue_missing_for_project, PRIORITY_MANUAL
+    from services.queue_service import enqueue_translations, enqueue_missing_for_project, PRIORITY_MANUAL
     priority = request.priority if request.priority is not None else PRIORITY_MANUAL
     
     if request.episodes:
-        def _enqueue_explicit():
-            return [enqueue_translation(request.project, ep_name, priority) for ep_name in request.episodes]
-        enqueued_ids = await asyncio.to_thread(_enqueue_explicit)
+        items = [
+            {"project_name": request.project, "episode_name": ep_name, "priority": priority}
+            for ep_name in request.episodes
+        ]
+        enqueued_ids = await asyncio.to_thread(enqueue_translations, items)
         return {"status": "success", "enqueued_count": len(enqueued_ids), "item_ids": enqueued_ids}
     else:
         enqueued_ids = await asyncio.to_thread(enqueue_missing_for_project, request.project, priority)
