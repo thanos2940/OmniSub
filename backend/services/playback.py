@@ -155,9 +155,12 @@ def find_project(event: Dict) -> Optional[str]:
     title = event.get("show") if event["kind"] == "episode" else event.get("title")
     wanted = _norm_title(title)
     ids = event.get("ids") or {}
+    require_provider_fields = bool(ids) or bool(event.get("year"))
     by_title: List[str] = []
-    for name in storage.list_projects():
-        meta = storage.load_project_metadata(name) or {}
+    for meta in storage.list_playback_project_candidates(require_provider_fields=require_provider_fields):
+        name = meta.get("name")
+        if not name:
+            continue
         kind = str(meta.get("arr_media_type") or meta.get("type") or "").lower()
         if kind and kind not in (want_kind, "episode" if want_kind == "series" else "movie"):
             if not (want_kind == "series" and kind in ("series", "show", "tv")):

@@ -151,9 +151,26 @@ def _init():
                     arr_disabled INTEGER DEFAULT 0,
                     arr_total_episodes INTEGER,
                     arr_translated_episodes INTEGER,
+                    arr_tvdb_id TEXT,
+                    arr_tmdb_id TEXT,
+                    arr_imdb_id TEXT,
+                    arr_year INTEGER,
                     PRIMARY KEY (projects_root, name)
                 )
                 """
+            )
+            pcols = [r[1] for r in c.execute("PRAGMA table_info(projects_index)")]
+            if "arr_tvdb_id" not in pcols:
+                c.execute("ALTER TABLE projects_index ADD COLUMN arr_tvdb_id TEXT")
+            if "arr_tmdb_id" not in pcols:
+                c.execute("ALTER TABLE projects_index ADD COLUMN arr_tmdb_id TEXT")
+            if "arr_imdb_id" not in pcols:
+                c.execute("ALTER TABLE projects_index ADD COLUMN arr_imdb_id TEXT")
+            if "arr_year" not in pcols:
+                c.execute("ALTER TABLE projects_index ADD COLUMN arr_year INTEGER")
+            c.execute(
+                "CREATE INDEX IF NOT EXISTS idx_pi_root_parent "
+                "ON projects_index(projects_root, parent_project, name)"
             )
             c.execute(
                 """
@@ -509,6 +526,22 @@ def get_project_line_frequencies(projects_root: str, project: str) -> Optional[D
         return None
 
 
+def _optional_str(value) -> Optional[str]:
+    if not value:
+        return None
+    text = str(value).strip()
+    return text if text else None
+
+
+def _optional_int(value) -> Optional[int]:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        return int(str(value).strip())
+    except (TypeError, ValueError):
+        return None
+
+
 def _project_summary_row(projects_root: str, name: str, meta: Dict) -> Tuple:
     """Build a projects_index parameter tuple from project metadata."""
     from utils.storage_modules.project_store import resolve_project_priority
@@ -533,6 +566,10 @@ def _project_summary_row(projects_root: str, name: str, meta: Dict) -> Tuple:
         arr_disabled,
         int(total_eps) if total_eps is not None else None,
         int(translated_eps) if translated_eps is not None else None,
+        _optional_str(meta.get("arr_tvdb_id")),
+        _optional_str(meta.get("arr_tmdb_id")),
+        _optional_str(meta.get("arr_imdb_id")),
+        _optional_int(meta.get("arr_year")),
     )
 
 
@@ -546,9 +583,10 @@ def upsert_project(projects_root: str, name: str, meta: Dict) -> None:
                 INSERT INTO projects_index (
                     projects_root, name, show_name, type, arr_source, arr_media_type,
                     target_language, parent_project, arr_last_sync, translation_priority,
-                    arr_disabled, arr_total_episodes, arr_translated_episodes
+                    arr_disabled, arr_total_episodes, arr_translated_episodes,
+                    arr_tvdb_id, arr_tmdb_id, arr_imdb_id, arr_year
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(projects_root, name) DO UPDATE SET
                     show_name=excluded.show_name,
                     type=excluded.type,
@@ -560,7 +598,11 @@ def upsert_project(projects_root: str, name: str, meta: Dict) -> None:
                     translation_priority=excluded.translation_priority,
                     arr_disabled=excluded.arr_disabled,
                     arr_total_episodes=excluded.arr_total_episodes,
-                    arr_translated_episodes=excluded.arr_translated_episodes
+                    arr_translated_episodes=excluded.arr_translated_episodes,
+                    arr_tvdb_id=excluded.arr_tvdb_id,
+                    arr_tmdb_id=excluded.arr_tmdb_id,
+                    arr_imdb_id=excluded.arr_imdb_id,
+                    arr_year=excluded.arr_year
                 """,
                 row,
             )
@@ -593,9 +635,10 @@ def replace_projects_for_root(projects_root: str, rows: List[Tuple]) -> None:
                     INSERT OR REPLACE INTO projects_index (
                         projects_root, name, show_name, type, arr_source, arr_media_type,
                         target_language, parent_project, arr_last_sync, translation_priority,
-                        arr_disabled, arr_total_episodes, arr_translated_episodes
+                        arr_disabled, arr_total_episodes, arr_translated_episodes,
+                        arr_tvdb_id, arr_tmdb_id, arr_imdb_id, arr_year
                     )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     rows,
                 )
@@ -616,7 +659,8 @@ def list_projects_index(projects_root: str) -> Optional[List[Dict]]:
                 SELECT name, show_name, type, arr_source, arr_media_type,
                        target_language, parent_project, arr_last_sync,
                        translation_priority, arr_disabled,
-                       arr_total_episodes, arr_translated_episodes
+                       arr_total_episodes, arr_translated_episodes,
+                       arr_tvdb_id, arr_tmdb_id, arr_imdb_id, arr_year
                 FROM projects_index
                 WHERE projects_root = ?
                 """,
@@ -640,10 +684,123 @@ def list_projects_index(projects_root: str) -> Optional[List[Dict]]:
                 "arr_disabled": bool(r["arr_disabled"]),
                 "arr_total_episodes": r["arr_total_episodes"],
                 "arr_translated_episodes": r["arr_translated_episodes"],
+                "arr_tvdb_id": r["arr_tvdb_id"],
+                "arr_tmdb_id": r["arr_tmdb_id"],
+                "arr_imdb_id": r["arr_imdb_id"],
+                "arr_year": r["arr_year"],
             })
         return out
     except Exception as e:
         logger.warning(f"metadata_index list_projects_index failed: {e}")
+        return None
+
+
+def list_project_names_index(projects_root: str) -> Optional[Set[str]]:
+    """Return all indexed project names for projects_root via a covering PK scan.
+
+    Returns None on SQLite error so callers can fall back to the filesystem scan.
+    """
+    try:
+        with _conn() as c:
+            rows = c.execute(
+                "SELECT name FROM projects_index WHERE projects_root = ?",
+                (projects_root,),
+            ).fetchall()
+        return {r["name"] for r in rows}
+    except Exception as e:
+        logger.warning(f"metadata_index list_project_names_index failed: {e}")
+        return None
+
+
+def list_direct_children(projects_root: str, parent_project: str) -> Optional[List[str]]:
+    """Return direct child project names for parent_project ordered alphabetically.
+
+    Returns None on SQLite error so callers can fall back to the filesystem scan.
+    """
+    try:
+        with _conn() as c:
+            rows = c.execute(
+                """
+                SELECT name
+                FROM projects_index
+                WHERE projects_root = ? AND parent_project = ?
+                ORDER BY name
+                """,
+                (projects_root, parent_project),
+            ).fetchall()
+        return [r["name"] for r in rows if r["name"] != parent_project]
+    except Exception as e:
+        logger.warning(f"metadata_index list_direct_children failed for {parent_project}: {e}")
+        return None
+
+
+def list_descendant_projects(projects_root: str, project_name: str) -> Optional[List[str]]:
+    """Return all deduplicated descendant project names in pre-order DFS traversal order.
+
+    Guards against corrupted parent cycles using a visited set.
+    Returns None on SQLite error so callers can fall back to the filesystem scan.
+    """
+    try:
+        visited: Set[str] = {project_name}
+        descendants: List[str] = []
+        with _conn() as c:
+            def _walk(current: str) -> None:
+                rows = c.execute(
+                    """
+                    SELECT name
+                    FROM projects_index
+                    WHERE projects_root = ? AND parent_project = ?
+                    ORDER BY name
+                    """,
+                    (projects_root, current),
+                ).fetchall()
+                for r in rows:
+                    child = r["name"]
+                    if not child or child in visited:
+                        continue
+                    visited.add(child)
+                    descendants.append(child)
+                    _walk(child)
+
+            _walk(project_name)
+        return descendants
+    except Exception as e:
+        logger.warning(f"metadata_index list_descendant_projects failed for {project_name}: {e}")
+        return None
+
+
+def list_playback_candidates(projects_root: str) -> Optional[List[Dict]]:
+    """Return lightweight playback-matching rows for projects_root ordered by name.
+
+    Returns None on SQLite error so callers can fall back to the filesystem scan.
+    """
+    try:
+        with _conn() as c:
+            rows = c.execute(
+                """
+                SELECT name, show_name, type, arr_media_type,
+                       arr_tvdb_id, arr_tmdb_id, arr_imdb_id, arr_year
+                FROM projects_index
+                WHERE projects_root = ?
+                ORDER BY name
+                """,
+                (projects_root,),
+            ).fetchall()
+        return [
+            {
+                "name": r["name"],
+                "show_name": r["show_name"],
+                "type": r["type"],
+                "arr_media_type": r["arr_media_type"],
+                "arr_tvdb_id": r["arr_tvdb_id"],
+                "arr_tmdb_id": r["arr_tmdb_id"],
+                "arr_imdb_id": r["arr_imdb_id"],
+                "arr_year": r["arr_year"],
+            }
+            for r in rows
+        ]
+    except Exception as e:
+        logger.warning(f"metadata_index list_playback_candidates failed: {e}")
         return None
 
 
@@ -714,6 +871,18 @@ class MetadataIndex:
 
     def list_projects_index(self, projects_root: str) -> Optional[List[Dict]]:
         return list_projects_index(projects_root)
+
+    def list_project_names_index(self, projects_root: str) -> Optional[Set[str]]:
+        return list_project_names_index(projects_root)
+
+    def list_direct_children(self, projects_root: str, parent_project: str) -> Optional[List[str]]:
+        return list_direct_children(projects_root, parent_project)
+
+    def list_descendant_projects(self, projects_root: str, project_name: str) -> Optional[List[str]]:
+        return list_descendant_projects(projects_root, project_name)
+
+    def list_playback_candidates(self, projects_root: str) -> Optional[List[Dict]]:
+        return list_playback_candidates(projects_root)
 
     def count_project_episodes(self, project: str) -> Optional[Tuple[int, int]]:
         return count_project_episodes(project)

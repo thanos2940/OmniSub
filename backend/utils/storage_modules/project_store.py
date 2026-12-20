@@ -4,9 +4,11 @@ Project Metadata, Universe Inheritance, and Hierarchy Resolution.
 
 import json
 import logging
+import os
 import shutil
 import threading
-from typing import List, Dict, Optional
+from pathlib import Path
+from typing import List, Dict, Optional, Set, Tuple
 
 from utils.storage_modules.atomic_io import (
     _safe_project_dir,
@@ -304,22 +306,196 @@ def strip_inherited_context(context_guide: Optional[str]) -> str:
     return context_guide[:idx].rstrip() if idx != -1 else context_guide
 
 
-def get_descendant_projects(project_name: str) -> List[str]:
-    """Find all projects that directly or indirectly inherit from project_name."""
-    descendants = []
-    direct_children = []
-    for p in list_projects():
-        if p == project_name:
+def _scan_disk_project_dirs(root: Path) -> Dict[str, str]:
+    """Return mapping of project directory name -> path under root."""
+    root.mkdir(parents=True, exist_ok=True)
+    disk_dirs: Dict[str, str] = {}
+    with os.scandir(root) as it:
+        for entry in it:
+            if entry.is_dir():
+                disk_dirs[entry.name] = entry.path
+    return disk_dirs
+
+
+def _is_projects_index_complete(disk_dirs: Dict[str, str], indexed_names: Optional[Set[str]]) -> bool:
+    """Validate that SQLite projects_index matches the project.json directories on disk."""
+    if indexed_names is None:
+        return False
+    if not disk_dirs and not indexed_names:
+        return True
+    if indexed_names:
+        missing_on_disk = indexed_names - disk_dirs.keys()
+        extra_on_disk = disk_dirs.keys() - indexed_names
+        missing_in_index = [
+            n for n in extra_on_disk
+            if os.path.exists(os.path.join(disk_dirs[n], "project.json"))
+        ]
+        return not missing_on_disk and not missing_in_index
+    return not any(
+        os.path.exists(os.path.join(p, "project.json"))
+        for p in disk_dirs.values()
+    )
+
+
+def _load_all_projects_and_backfill(
+    projects_root: str, disk_dirs: Dict[str, str]
+) -> List[Tuple[str, Dict]]:
+    """Load all project.json files under disk_dirs once and backfill projects_index (best-effort)."""
+    loaded: List[Tuple[str, Dict]] = []
+    project_rows: List[Tuple] = []
+    for p_name in sorted(disk_dirs.keys()):
+        try:
+            meta = load_project_metadata(p_name)
+        except Exception:
+            meta = None
+        if not meta:
             continue
-        meta = load_project_metadata(p)
-        if meta and meta.get("parent_project") == project_name:
-            direct_children.append(p)
-    
-    for child in direct_children:
-        descendants.append(child)
-        descendants.extend(get_descendant_projects(child))
-        
-    return list(dict.fromkeys(descendants))
+        loaded.append((p_name, meta))
+        try:
+            from utils import metadata_index
+            project_rows.append(metadata_index._project_summary_row(projects_root, p_name, meta))
+        except Exception:
+            pass
+
+    try:
+        from utils import metadata_index
+        metadata_index.replace_projects_for_root(projects_root, project_rows)
+    except Exception:
+        pass
+
+    return loaded
+
+
+def list_direct_child_projects(project_name: str) -> List[str]:
+    """Return alphabetically sorted names of projects whose parent_project is project_name.
+
+    Reads from SQLite projects_index when complete and falls back to disk (with backfill)
+    if rows are missing, stale, or SQLite fails.
+    """
+    root = _get_resolved_projects_dir()
+    projects_root = str(root)
+    disk_dirs = _scan_disk_project_dirs(root)
+
+    indexed_names: Optional[Set[str]] = None
+    try:
+        from utils import metadata_index
+        indexed_names = metadata_index.list_project_names_index(projects_root)
+    except Exception:
+        indexed_names = None
+
+    if _is_projects_index_complete(disk_dirs, indexed_names):
+        try:
+            from utils import metadata_index
+            children = metadata_index.list_direct_children(projects_root, project_name)
+            if children is not None:
+                return [c for c in children if c != project_name]
+        except Exception:
+            pass
+
+    loaded = _load_all_projects_and_backfill(projects_root, disk_dirs)
+    return [
+        p_name
+        for p_name, meta in loaded
+        if p_name != project_name and meta.get("parent_project") == project_name
+    ]
+
+
+def get_descendant_projects(project_name: str) -> List[str]:
+    """Find all projects that directly or indirectly inherit from project_name.
+
+    Returns deduplicated descendant names in pre-order traversal order and stops
+    safely if corrupted metadata creates a parent cycle.
+    """
+    root = _get_resolved_projects_dir()
+    projects_root = str(root)
+    disk_dirs = _scan_disk_project_dirs(root)
+
+    indexed_names: Optional[Set[str]] = None
+    try:
+        from utils import metadata_index
+        indexed_names = metadata_index.list_project_names_index(projects_root)
+    except Exception:
+        indexed_names = None
+
+    if _is_projects_index_complete(disk_dirs, indexed_names):
+        try:
+            from utils import metadata_index
+            descendants = metadata_index.list_descendant_projects(projects_root, project_name)
+            if descendants is not None:
+                return descendants
+        except Exception:
+            pass
+
+    loaded = _load_all_projects_and_backfill(projects_root, disk_dirs)
+    children_map: Dict[str, List[str]] = {}
+    for p_name, meta in loaded:
+        parent = meta.get("parent_project")
+        if parent and parent != p_name:
+            children_map.setdefault(parent, []).append(p_name)
+
+    visited: Set[str] = {project_name}
+    descendants: List[str] = []
+
+    def _walk(current: str) -> None:
+        for child in children_map.get(current, ()):
+            if child in visited:
+                continue
+            visited.add(child)
+            descendants.append(child)
+            _walk(child)
+
+    _walk(project_name)
+    return descendants
+
+
+def list_playback_project_candidates(require_provider_fields: bool = False) -> List[Dict]:
+    """Return lightweight project candidate dicts for playback webhook matching.
+
+    Reads from SQLite projects_index when complete and falls back to disk (with backfill)
+    if rows are missing, provider columns are unpopulated, or SQLite fails.
+    """
+    root = _get_resolved_projects_dir()
+    projects_root = str(root)
+    disk_dirs = _scan_disk_project_dirs(root)
+
+    rows: Optional[List[Dict]] = None
+    try:
+        from utils import metadata_index
+        rows = metadata_index.list_playback_candidates(projects_root)
+    except Exception:
+        rows = None
+
+    if rows is not None:
+        indexed_names = {r["name"] for r in rows}
+        if _is_projects_index_complete(disk_dirs, indexed_names):
+            provider_populated = (
+                not require_provider_fields
+                or not rows
+                or any(
+                    r.get("arr_tvdb_id")
+                    or r.get("arr_tmdb_id")
+                    or r.get("arr_imdb_id")
+                    or r.get("arr_year") is not None
+                    for r in rows
+                )
+            )
+            if provider_populated:
+                return rows
+
+    loaded = _load_all_projects_and_backfill(projects_root, disk_dirs)
+    return [
+        {
+            "name": p_name,
+            "show_name": meta.get("show_name"),
+            "type": meta.get("type"),
+            "arr_media_type": meta.get("arr_media_type"),
+            "arr_tvdb_id": meta.get("arr_tvdb_id"),
+            "arr_tmdb_id": meta.get("arr_tmdb_id"),
+            "arr_imdb_id": meta.get("arr_imdb_id"),
+            "arr_year": meta.get("arr_year"),
+        }
+        for p_name, meta in loaded
+    ]
 
 
 def save_project_metadata(project_name: str, metadata: Dict) -> None:
@@ -410,7 +586,7 @@ def delete_project(project_name: str) -> bool:
     _invalidate_episode_metadata_cache_for_project(project_name)
 
     # Decouple any children referencing this project as their parent
-    for p in list_projects():
+    for p in list_direct_child_projects(project_name):
         if p == project_name:
             continue
         try:

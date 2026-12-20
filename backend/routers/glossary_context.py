@@ -468,8 +468,8 @@ def get_sync_candidates(project_name: str):
     glossary_by_term: Dict[str, Dict] = {}
     chars_by_name: Dict[str, Dict] = {}
     
-    all_projects = storage.list_projects()
-    for child in all_projects:
+    direct_children = storage.list_direct_child_projects(project_name)
+    for child in direct_children:
         child_name = child.get("name") if isinstance(child, dict) else child
         if not child_name or child_name == project_name:
             continue
