@@ -334,6 +334,7 @@ async def test_atomic_runner_issues_at_most_one_batched_fallback_for_25_still_mi
     monkeypatch.setattr(storage, "PROJECTS_DIR", projects_dir)
     monkeypatch.setattr(metadata_index, "upsert", lambda *a, **k: None)
     monkeypatch.setattr(metadata_index, "count_translated", lambda *a, **k: None)
+    monkeypatch.setattr(metadata_index, "count_project_episodes", lambda *a, **k: None)
     monkeypatch.setattr(metadata_index, "set_review_count", lambda *a, **k: None)
     monkeypatch.setattr(
         "services.translation.export_formatter.auto_export_translated_subtitle",
