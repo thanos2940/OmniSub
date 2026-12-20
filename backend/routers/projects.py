@@ -205,6 +205,16 @@ async def get_project(project_name: str):
     metadata["translation_priority"] = prio
     metadata["arr_disabled"] = (prio == "ignored")
     metadata["skip_marker_folder"] = await asyncio.to_thread(_skip_marker_folder, metadata)
+    try:
+        from services import universe as uv
+        u_info = await asyncio.to_thread(uv.membership, project_name)
+        metadata["universe"] = u_info.get("universe")
+        metadata["is_universe"] = bool(u_info.get("is_universe"))
+        metadata["universe_show_name"] = u_info.get("universe_show_name")
+    except Exception:
+        metadata["universe"] = None
+        metadata["is_universe"] = metadata.get("type") == "parent"
+        metadata["universe_show_name"] = None
     return metadata
 
 

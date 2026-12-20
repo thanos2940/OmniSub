@@ -216,8 +216,9 @@ const ProjectDetail = () => {
     }
 
     const isParent = project.type === 'parent';
+    const isUniverse = Boolean(isParent || universe?.is_universe || project?.is_universe);
     // The universe this title is part of (not the one it is): linked in the breadcrumb and the subtitle.
-    const memberOf = universe && !universe.is_universe ? universe.universe : null;
+    const memberOf = !isUniverse ? (universe?.universe ?? project?.universe ?? null) : null;
     const ignored = currentPriority === 'ignored';
     const runner = snapshot?.runner;
     const runnerPaused = engine === 'agent' && queuedCount > 0 && (runner?.paused || runner?.status === 'paused');
@@ -310,7 +311,7 @@ const ProjectDetail = () => {
 
             <Tabs tabs={tabs} value={activeTab} onChange={setTab} />
 
-            {activeTab === 'episodes' && (isParent || universe?.is_universe) && (
+            {activeTab === 'episodes' && isUniverse && (
                 <div className={isParent ? '' : 'mb-4'}>
                     <UniverseShows universe={effectiveProjectName} members={subprojects} onChanged={reload} toast={toast} compact={!isParent} />
                 </div>

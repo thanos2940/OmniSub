@@ -11,6 +11,21 @@ const isCanceledError = (err, signal) =>
 const jobBelongsToProject = (job, projectName) =>
     !!projectName && (job.project_name === projectName || job.metadata?.projectId === projectName);
 
+const buildLightweightUniverse = (projData) => {
+    if (!projData) return null;
+    const isUni = Boolean(projData.is_universe || projData.type === 'parent');
+    const uniName = 'universe' in projData
+        ? (projData.universe || null)
+        : (isUni ? (projData.name || null) : (projData.parent_project || null));
+    return {
+        name: projData.name,
+        universe: uniName,
+        is_universe: isUni,
+        universe_show_name: 'universe_show_name' in projData ? (projData.universe_show_name || null) : uniName,
+        parent: projData.parent_project || null,
+    };
+};
+
 export const useProjectDetail = ({ projectName, addJob, activeJobs, toast }) => {
     const { confirm } = useDialogs();
     const [project, setProject] = useState(null);
@@ -69,7 +84,7 @@ export const useProjectDetail = ({ projectName, addJob, activeJobs, toast }) => 
 
         const run = (async () => {
             try {
-                const [projRes, tokenRes, epRes, uniRes] = await Promise.all([
+                const [projRes, tokenRes, epRes] = await Promise.all([
                     api.getProject(projectName, signal),
                     api.getProjectTokenSummary(projectName, signal).catch((err) => {
                         if (isCanceledError(err, signal)) throw err;
@@ -79,19 +94,29 @@ export const useProjectDetail = ({ projectName, addJob, activeJobs, toast }) => 
                         if (isCanceledError(err, signal)) throw err;
                         return { data: [] };
                     }),
-                    api.getUniverse(projectName, signal).catch((err) => {
-                        if (isCanceledError(err, signal)) throw err;
-                        return { data: null };
-                    }),
                 ]);
 
                 if (!isMounted.current || signal?.aborted || gen !== loadGenRef.current) return;
 
                 const projData = projRes.data;
+                const isUni = Boolean(projData?.is_universe || projData?.type === 'parent');
+                let uniData = buildLightweightUniverse(projData);
+
+                if (isUni) {
+                    const uniRes = await api.getUniverse(projectName, signal).catch((err) => {
+                        if (isCanceledError(err, signal)) throw err;
+                        return { data: null };
+                    });
+                    if (!isMounted.current || signal?.aborted || gen !== loadGenRef.current) return;
+                    if (uniRes.data) {
+                        uniData = uniRes.data;
+                    }
+                }
+
                 setProject(projData);
                 setTokenSummary(tokenRes.data);
-                setUniverse(uniRes.data || null);
-                setSubprojects(uniRes.data?.is_universe ? (uniRes.data.members || []) : []);
+                setUniverse(uniData);
+                setSubprojects(uniData?.is_universe ? (uniData.members || []) : []);
                 if (projData.type !== 'parent') setEpisodes(epRes.data || []);
                 if (silent) {
                     lastSilentCompletedRef.current = Date.now();
