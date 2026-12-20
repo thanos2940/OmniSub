@@ -18,7 +18,14 @@ from uuid import uuid4
 from utils import storage
 from utils.language_codes import to_code
 from utils.work_origin import is_japanese_work
-from utils.srt_parser import build_scene_ast, build_macro_chunks, get_scene_context_hint, get_scene_lookahead_hint
+from utils.srt_parser import (
+    build_scene_ast,
+    build_macro_chunks,
+    get_scene_context_hint,
+    get_scene_lookahead_hint,
+    get_boundary_context_hint,
+    get_boundary_lookahead_hint,
+)
 from utils.llm_utils import strip_reasoning_blocks
 from utils.structured_output import parse_structured
 from utils.text_normalize import sanitize_translation_text
@@ -240,26 +247,6 @@ async def _translate_episode_atomic(
         except Exception as e:
             update_job(job_id, log=f"{episode_name}: Failed to load checkpoint (will start fresh): {e}")
 
-    from adk_agents.llm_factory import get_recommended_chunk_size
-    from utils.model_resolver import resolve_model as _resolve_model_for_chunks
-    effective_model = model_name or active_model_var.get()
-    if not effective_model or effective_model == "default":
-        effective_model = _resolve_model_for_chunks("translation", project_meta)
-    configured_max = global_config.get("max_lines_per_scene", 450)
-    model_max = get_recommended_chunk_size(effective_model)
-    max_lines = max(10, min(configured_max, model_max))
-    if model_max < configured_max:
-        update_job(job_id, log=f"{episode_name}: capping scene size at {max_lines} lines for model '{effective_model}' (configured {configured_max}).")
-    
-    use_macro = global_config.get("macro_chunking", True)
-    if use_macro and max_lines >= 100:
-        scenes = build_macro_chunks(parsed_srt, max_lines_per_chunk=max_lines, gap_threshold_ms=3000)
-    else:
-        scenes = build_scene_ast(parsed_srt, gap_threshold_ms=3000, max_lines_per_scene=max_lines)
-    total_scenes = len(scenes)
-
-    update_job(job_id, log=f"Translating {episode_name} ({total_scenes} scenes/macro-chunks)")
-
     _eph_svc = get_ephemeral_session_service()
 
     profile_mgr = CharacterProfileManager(project_name)
@@ -303,6 +290,46 @@ async def _translate_episode_atomic(
                 update_job(job_id, log=f"{episode_name}: Pre-filled {lyrics_filled} song lyric lines from lyrics memory.")
         except Exception as e:
             logger.warning(f"Failed to apply song lyrics memory: {e}")
+
+    from adk_agents.llm_factory import get_recommended_chunk_size
+    from utils.model_resolver import resolve_model as _resolve_model_for_chunks
+    effective_model = model_name or active_model_var.get()
+    if not effective_model or effective_model == "default":
+        effective_model = _resolve_model_for_chunks("translation", project_meta)
+    configured_max = global_config.get("max_lines_per_scene", 450)
+    model_max = get_recommended_chunk_size(effective_model)
+    max_lines = max(10, min(configured_max, model_max))
+    if model_max < configured_max:
+        update_job(job_id, log=f"{episode_name}: capping scene size at {max_lines} lines for model '{effective_model}' (configured {configured_max}).")
+
+    _untranslated = [
+        i for i in range(len(parsed_srt))
+        if i not in translated_map and parsed_srt[i].get("original", "").strip()
+    ]
+    untranslated_cues = [parsed_srt[i] for i in _untranslated]
+
+    use_macro = global_config.get("macro_chunking", True)
+    if not untranslated_cues:
+        scenes = []
+    elif use_macro and max_lines >= 100:
+        scenes = build_macro_chunks(untranslated_cues, max_lines_per_chunk=max_lines, gap_threshold_ms=3000)
+    else:
+        scenes = build_scene_ast(untranslated_cues, gap_threshold_ms=3000, max_lines_per_scene=max_lines)
+
+    for scene in scenes:
+        s_start = scene.get("start_index", 0)
+        s_len = len(scene.get("lines", []))
+        scene["global_indices"] = [
+            _untranslated[s_start + j]
+            for j in range(s_len)
+            if 0 <= s_start + j < len(_untranslated)
+        ]
+
+    total_scenes = len(scenes)
+    if total_scenes == 0:
+        update_job(job_id, log=f"{episode_name}: All cues pre-filled; skipping LLM scene translation.")
+    else:
+        update_job(job_id, log=f"Translating {episode_name} ({total_scenes} scenes/macro-chunks)")
 
     glossary = project_meta.get("glossary", {"terms": []})
     context_guide = project_meta.get("context_guide", "")
@@ -463,7 +490,7 @@ async def _translate_episode_atomic(
     cache_model = effective_model
     conformance_hint = ""
 
-    if use_context_cache:
+    if use_context_cache and _untranslated:
         try:
             from utils.cache_manager import (
                 _CACHE_METADATA_KEYS,
@@ -524,8 +551,6 @@ async def _translate_episode_atomic(
     # Whole-episode single-call mode
     episode_mode = global_config.get("episode_request_mode", "auto")
     whole_cap = global_config.get("whole_episode_max_cues", 1200)
-    _untranslated = [i for i in range(len(parsed_srt))
-                     if i not in translated_map and parsed_srt[i].get("original", "").strip()]
     use_whole_episode = (
         episode_mode != "scenes"
         and len(_untranslated) > 0
@@ -843,18 +868,22 @@ async def _translate_episode_atomic(
                 update_job(job_id, scene_status={scene_label: "completed"})
                 return
 
+            scene_global_indices = scene.get("global_indices")
+            if scene_global_indices is None:
+                scene_global_indices = [scene["start_index"] + j for j in range(len(lines))]
+
             lines_to_translate = []
-            original_scene_indices = []
+            global_indices_to_translate = []
             for j, line in enumerate(lines):
-                global_idx = scene["start_index"] + j
+                global_idx = scene_global_indices[j] if j < len(scene_global_indices) else (scene["start_index"] + j)
                 if global_idx not in translated_map:
                     lines_to_translate.append(line)
-                    original_scene_indices.append(j)
+                    global_indices_to_translate.append(global_idx)
 
             if not lines_to_translate:
                 update_job(job_id, scene_status={scene_label: "completed"})
                 completed_count = len([s for s in jobs[job_id].scene_status.items() if s[1] == "completed" and s[0].startswith("Scene")])
-                progress = start_progress + ((completed_count / total_scenes) * (100.0 / total_episodes))
+                progress = start_progress + ((completed_count / max(1, total_scenes)) * (100.0 / total_episodes))
                 update_job(job_id, progress=progress)
                 return
 
@@ -864,9 +893,9 @@ async def _translate_episode_atomic(
             if episode_tm_search_results:
                 try:
                     scene_hits = {
-                        scene["start_index"] + orig_j: episode_tm_search_results[scene["start_index"] + orig_j]
-                        for orig_j in original_scene_indices
-                        if (scene["start_index"] + orig_j) in episode_tm_search_results
+                        g_idx: episode_tm_search_results[g_idx]
+                        for g_idx in global_indices_to_translate
+                        if g_idx in episode_tm_search_results
                     }
                     if scene_hits:
                         few_shot_block = TranslationMemory.format_few_shot_block(
@@ -899,8 +928,8 @@ async def _translate_episode_atomic(
                     pass
 
             scene_local_to_global = {
-                k + 1: scene["start_index"] + original_scene_indices[k]
-                for k in range(len(original_scene_indices))
+                k + 1: g_idx
+                for k, g_idx in enumerate(global_indices_to_translate)
             }
             negative_block = ""
             blacklist_map = {}
@@ -912,15 +941,31 @@ async def _translate_episode_atomic(
             except Exception:
                 pass
 
+            first_global_idx = global_indices_to_translate[0]
+            last_global_idx = global_indices_to_translate[-1]
             lookahead_k = global_config.get("scene_lookahead_lines", 2)
-            lookahead_hint = get_scene_lookahead_hint(next_scene_lines, lookahead_k) if next_scene_lines else ""
+            lookahead_hint = (
+                get_scene_lookahead_hint(next_scene_lines, lookahead_k)
+                if next_scene_lines is not None
+                else get_boundary_lookahead_hint(parsed_srt, last_global_idx, lookahead_k)
+            )
 
             # The prompt is built inside the retried call below; the job's debug view
             # reads it after the call returns, from out here.
             sent_prompt = {"text": ""}
 
             async def _perform_translation():
-                context_hint = get_scene_context_hint(prev_scene_lines) if prev_scene_lines else ""
+                context_hint = (
+                    get_scene_context_hint(prev_scene_lines)
+                    if prev_scene_lines is not None
+                    else get_boundary_context_hint(
+                        parsed_srt,
+                        first_global_idx,
+                        translated_map=translated_map,
+                        target_lang_code=target_lang_code,
+                        is_primary=(target_lang_code == primary_code),
+                    )
+                )
                 prompt = sent_prompt["text"] = build_translation_prompt(
                     source_texts,
                     target_lang,
@@ -1025,9 +1070,8 @@ async def _translate_episode_atomic(
                 scene_mapped = set()
                 for item in parsed_lines:
                     llm_idx = item["index"] - 1
-                    if 0 <= llm_idx < len(original_scene_indices):
-                        scene_local_idx = original_scene_indices[llm_idx]
-                        global_idx = scene["start_index"] + scene_local_idx
+                    if 0 <= llm_idx < len(global_indices_to_translate):
+                        global_idx = global_indices_to_translate[llm_idx]
                         raw_translated = item["text"]
                         source_text_for_line = source_texts[llm_idx] if 0 <= llm_idx < len(source_texts) else ""
                         translated_text = sanitize_translation_text(
@@ -1047,18 +1091,17 @@ async def _translate_episode_atomic(
                             parsed_srt[global_idx]["needs_review"] = True
                             parsed_srt[global_idx]["review_issues"] = "Reproduced a blacklisted translation"
 
-                missing_in_scene = len(original_scene_indices) - len(scene_mapped)
+                missing_in_scene = len(global_indices_to_translate) - len(scene_mapped)
                 if missing_in_scene > 0:
-                    missing_pct_scene = missing_in_scene / len(original_scene_indices)
+                    missing_pct_scene = missing_in_scene / len(global_indices_to_translate)
                     update_job(
                         job_id,
-                        log=f"Scene {scene['scene_id']} translation incomplete. Expected {len(original_scene_indices)} lines, parsed {len(scene_mapped)}. Missing {missing_in_scene} lines ({missing_pct_scene:.1%})."
+                        log=f"Scene {scene['scene_id']} translation incomplete. Expected {len(global_indices_to_translate)} lines, parsed {len(scene_mapped)}. Missing {missing_in_scene} lines ({missing_pct_scene:.1%})."
                     )
 
                     # Automated localized sub-chunk repair pass (up to 25 missing cues in scene)
                     if 0 < missing_in_scene <= 25:
-                        missing_scene_locals = [orig_idx for orig_idx in original_scene_indices if (scene["start_index"] + orig_idx) not in scene_mapped]
-                        sub_missing_global = [scene["start_index"] + orig_idx for orig_idx in missing_scene_locals]
+                        sub_missing_global = [g_idx for g_idx in global_indices_to_translate if g_idx not in scene_mapped]
                         sub_source_texts = [parsed_srt[g_idx].get("original", "") for g_idx in sub_missing_global]
 
                         update_job(
@@ -1170,8 +1213,7 @@ async def _translate_episode_atomic(
                     # If after localized repair some residual cues remain missing, flag only those residual lines for review
                     # CRITICAL: Do NOT set translated_map[g_idx] = "" here! Falsely populating translated_map
                     # neutralizes the >20% atomic failure guard and bypasses the downstream batched repair pass.
-                    for orig_idx in original_scene_indices:
-                        g_idx = scene["start_index"] + orig_idx
+                    for g_idx in global_indices_to_translate:
                         if g_idx not in scene_mapped:
                             parsed_srt[g_idx]["needs_review"] = True
                             parsed_srt[g_idx]["review_issues"] = "Translation missing — dropped line unrepaired"
@@ -1202,7 +1244,7 @@ async def _translate_episode_atomic(
                 update_job(job_id, scene_status={scene_label: "completed"})
 
                 completed_count = len([s for s in jobs[job_id].scene_status.items() if s[1] == "completed" and s[0].startswith("Scene")])
-                progress = start_progress + ((completed_count / total_scenes) * (100.0 / total_episodes))
+                progress = start_progress + ((completed_count / max(1, total_scenes)) * (100.0 / total_episodes))
                 update_job(
                     job_id,
                     progress=progress,
@@ -1222,61 +1264,66 @@ async def _translate_episode_atomic(
                 update_job(job_id, scene_status={scene_label: "failed"}, log=log_msg)
                 raise
 
-    update_job(job_id, scene_status={f"Scene {s['scene_id']}": "pending" for s in scenes})
+    if scenes:
+        update_job(job_id, scene_status={f"Scene {s['scene_id']}": "pending" for s in scenes})
 
-    sequential = global_config.get("sequential_scenes", False)
+        sequential = global_config.get("sequential_scenes", False)
 
-    for outer_attempt in range(2):
-        results = []
-        if sequential:
-            hit_daily = None
-            for i, scene in enumerate(scenes):
+        for outer_attempt in range(2):
+            results = []
+            if sequential:
+                hit_daily = None
+                for scene in scenes:
+                    if _is_cancelled():
+                        break
+                    try:
+                        await _translate_scene_task(scene)
+                        results.append(None)
+                    except DailyLimitExhausted as dle:
+                        hit_daily = dle
+                        break
+                    except Exception as e:
+                        results.append(e)
+
+                if hit_daily is not None:
+                    if outer_attempt == 0 and daily_limit_policy == "auto_fallback":
+                        if await _handle_daily_limit_failover(hit_daily):
+                            continue
+                    raise hit_daily
+                break
+            else:
+                tasks = [_translate_scene_task(scene) for scene in scenes]
+
+                results = await asyncio.gather(*tasks, return_exceptions=True)
+
                 if _is_cancelled():
-                    break
-                prev_scene_lines = scenes[i - 1]["lines"] if i > 0 else None
-                next_scene_lines = scenes[i + 1]["lines"] if i < len(scenes) - 1 else None
-                try:
-                    await _translate_scene_task(scene, prev_scene_lines, next_scene_lines)
-                    results.append(None)
-                except DailyLimitExhausted as dle:
-                    hit_daily = dle
-                    break
-                except Exception as e:
-                    results.append(e)
+                    return False
 
-            if hit_daily is not None:
-                if outer_attempt == 0 and daily_limit_policy == "auto_fallback":
-                    if await _handle_daily_limit_failover(hit_daily):
-                        continue
-                raise hit_daily
-            break
-        else:
-            tasks = []
-            for i, scene in enumerate(scenes):
-                prev_scene_lines = scenes[i - 1]["lines"] if i > 0 else None
-                next_scene_lines = scenes[i + 1]["lines"] if i < len(scenes) - 1 else None
-                tasks.append(_translate_scene_task(scene, prev_scene_lines, next_scene_lines))
+                daily_err = next((r for r in results if isinstance(r, DailyLimitExhausted)), None)
+                if daily_err is not None:
+                    if outer_attempt == 0 and daily_limit_policy == "auto_fallback":
+                        if await _handle_daily_limit_failover(daily_err):
+                            continue
+                    raise daily_err
+                break
 
-            results = await asyncio.gather(*tasks, return_exceptions=True)
+        for r in results:
+            if isinstance(r, DailyLimitExhausted):
+                raise r
 
-            if _is_cancelled():
-                return False
-
-            daily_err = next((r for r in results if isinstance(r, DailyLimitExhausted)), None)
-            if daily_err is not None:
-                if outer_attempt == 0 and daily_limit_policy == "auto_fallback":
-                    if await _handle_daily_limit_failover(daily_err):
-                        continue
-                raise daily_err
-            break
-
-    for r in results:
-        if isinstance(r, DailyLimitExhausted):
-            raise r
-
-    for e in [r for r in results
-              if isinstance(r, Exception) and not isinstance(r, asyncio.CancelledError)]:
-        update_job(job_id, log=f"{episode_name}: scene task error (tolerated — affected lines flagged for review): {e}")
+        for e in [r for r in results
+                  if isinstance(r, Exception) and not isinstance(r, asyncio.CancelledError)]:
+            update_job(job_id, log=f"{episode_name}: scene task error (tolerated — affected lines flagged for review): {e}")
+    else:
+        progress = start_progress + (100.0 / total_episodes)
+        update_job(
+            job_id,
+            progress=progress,
+            scenes_done=0,
+            scenes_total=0,
+            cues_translated=len([k for k, v in translated_map.items() if str(v).strip()]),
+            cues_total=len(parsed_srt),
+        )
 
     if _is_cancelled():
         return False

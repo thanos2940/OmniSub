@@ -26,7 +26,12 @@ from typing import Dict, List, Optional
 from utils.translation_queue import TranslationQueue
 from utils import storage
 from utils.language_codes import to_code
-from utils.srt_parser import build_scene_ast, build_macro_chunks
+from utils.srt_parser import (
+    build_scene_ast,
+    build_macro_chunks,
+    get_boundary_context_hint,
+    get_boundary_lookahead_hint,
+)
 from utils.structured_output import parse_structured, parse_new_terms
 from utils.model_resolver import resolve_model
 from utils.translation_memory import (
@@ -144,6 +149,20 @@ class BatchTranslator:
                 "from Translation Memory."
             )
 
+        # Pre-fill song lyrics from song_lyrics_memory before computing untranslated_indices.
+        translate_lyrics = proj_meta.get("settings", {}).get("translate_lyrics", proj_meta.get("translate_lyrics", True))
+        if translate_lyrics:
+            try:
+                from utils.ass_parser import apply_song_lyrics_memory
+                lyrics_filled = apply_song_lyrics_memory(rows, proj_meta, target_code)
+                if lyrics_filled > 0:
+                    logger.info(
+                        f"Batch: {project}/{episode}: pre-filled {lyrics_filled} song lyric line(s) "
+                        "from lyrics memory."
+                    )
+            except Exception as e:
+                logger.warning(f"Batch: failed to apply song lyrics memory for {project}/{episode}: {e}")
+
         from utils.translation_memory import filter_glossary_for_chunk, build_priority_glossary_block
         tm_sim_threshold = float(config.get("tm_similarity_threshold", 0.80))
         tm_exact_threshold = float(config.get("tm_exact_match_threshold", 0.95))
@@ -257,25 +276,26 @@ class BatchTranslator:
             configured_max = config.get("max_lines_per_scene", 450)
             max_lines = max(10, min(configured_max, get_recommended_chunk_size(model)))
             use_macro = config.get("macro_chunking", True)
+            untranslated_rows = [rows[i] for i in untranslated_indices]
             if use_macro and max_lines >= 100:
-                scenes = build_macro_chunks(rows, max_lines_per_chunk=max_lines, gap_threshold_ms=3000)
+                scenes = build_macro_chunks(untranslated_rows, max_lines_per_chunk=max_lines, gap_threshold_ms=3000)
             else:
-                scenes = build_scene_ast(rows, gap_threshold_ms=3000, max_lines_per_scene=max_lines)
+                scenes = build_scene_ast(untranslated_rows, gap_threshold_ms=3000, max_lines_per_scene=max_lines)
 
+            lookahead_k = config.get("scene_lookahead_lines", 2)
             for scene in scenes:
                 lines = scene.get("lines", [])
                 start_idx = scene["start_index"]
                 source_texts: List[str] = []
                 indices: List[int] = []
                 for j, line in enumerate(lines):
-                    global_idx = start_idx + j
+                    filtered_idx = start_idx + j
+                    if not (0 <= filtered_idx < len(untranslated_indices)):
+                        continue
+                    global_idx = untranslated_indices[filtered_idx]
                     row = rows[global_idx] if 0 <= global_idx < len(rows) else line
                     orig = row.get("original") or ""
                     if not orig.strip():
-                        continue
-                    if row.get("_ass", {}).get("translatable") is False:
-                        continue
-                    if _has_translation(row, target_code, is_primary):
                         continue
                     source_texts.append(orig)
                     indices.append(global_idx)
@@ -290,12 +310,21 @@ class BatchTranslator:
                     filtered = filter_glossary_for_chunk(bible.glossary, source_texts, vocab=glossary_vocab)
                     if filtered.get("terms"):
                         priority_block = build_priority_glossary_block(filtered)
+                context_hint = get_boundary_context_hint(
+                    rows,
+                    indices[0],
+                    target_lang_code=target_code,
+                    is_primary=is_primary,
+                )
+                lookahead_hint = get_boundary_lookahead_hint(rows, indices[-1], lookahead_k)
                 reqs.append(assemble_scene_request(
                     bible,
                     source_texts,
                     indices,
+                    context_hint=context_hint,
                     few_shot_block=few_shot_block,
                     priority_block=priority_block,
+                    lookahead_hint=lookahead_hint,
                 ))
 
         plan = _ItemPlan(

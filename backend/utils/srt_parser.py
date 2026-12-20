@@ -236,6 +236,7 @@ def build_macro_chunks(
     if total == 0:
         return []
 
+    import math
     if total <= max_lines_per_chunk:
         chunk_count = 1
     elif total <= 850:
@@ -247,8 +248,9 @@ def build_macro_chunks(
     elif total <= 2200:
         chunk_count = 5
     else:
-        import math
         chunk_count = max(5, math.ceil(total / max_lines_per_chunk))
+
+    chunk_count = max(chunk_count, math.ceil(total / max(1, max_lines_per_chunk)))
 
     if chunk_count <= 1:
         return [{
@@ -268,23 +270,36 @@ def build_macro_chunks(
             end_ms = timecode_to_ms(tc_parts[1].strip())
         cues_meta.append((start_ms, end_ms))
 
+    min_chunk_size = min(10, max(1, max_lines_per_chunk))
     split_indices = [0]
     for k in range(1, chunk_count):
+        remaining_chunks = chunk_count - k
         target_idx = round(k * total / chunk_count)
         window_radius = min(75, max(10, total // (2 * chunk_count)))
-        w_start = max(split_indices[-1] + 10, target_idx - window_radius)
-        w_end = min(total - (chunk_count - k) * 10, target_idx + window_radius)
+        w_start = max(
+            split_indices[-1] + min_chunk_size,
+            target_idx - window_radius,
+            total - remaining_chunks * max_lines_per_chunk,
+        )
+        w_end = min(
+            total - remaining_chunks * min_chunk_size,
+            target_idx + window_radius,
+            split_indices[-1] + max_lines_per_chunk,
+        )
 
-        best_split = target_idx
-        best_gap = -1
+        if w_start > w_end:
+            best_split = min(split_indices[-1] + max_lines_per_chunk, total - remaining_chunks)
+        else:
+            best_split = min(max(target_idx, w_start), w_end)
+            best_gap = -1
 
-        for j in range(w_start, w_end):
-            prev_end = cues_meta[j - 1][1]
-            curr_start = cues_meta[j][0]
-            gap = curr_start - prev_end
-            if gap > best_gap:
-                best_gap = gap
-                best_split = j
+            for j in range(w_start, min(w_end, total - 1) + 1):
+                prev_end = cues_meta[j - 1][1]
+                curr_start = cues_meta[j][0]
+                gap = curr_start - prev_end
+                if gap > best_gap:
+                    best_gap = gap
+                    best_split = j
 
         split_indices.append(best_split)
 
@@ -333,4 +348,49 @@ def get_scene_lookahead_hint(scene_lines: List[Dict], k: int = 2) -> str:
     if not parts:
         return ""
     return " | ".join(parts)
+
+
+def get_boundary_context_hint(
+    all_cues: List[Dict],
+    first_global_idx: int,
+    translated_map: Optional[Dict[int, str]] = None,
+    target_lang_code: Optional[str] = None,
+    is_primary: bool = True,
+) -> str:
+    """Return a one-line context hint from the full episode timeline before ``first_global_idx``.
+
+    Includes already-translated neighbors (checkpoint-resumed, TM-prefilled, lyrics-prefilled,
+    or previously translated scenes) as well as untranslated source lines when no translation
+    is available yet.
+    """
+    if not all_cues or first_global_idx <= 0:
+        return ""
+    start = min(first_global_idx, len(all_cues)) - 1
+    for idx in range(start, -1, -1):
+        entry = all_cues[idx]
+        translated_val = ""
+        if translated_map is not None and idx in translated_map:
+            translated_val = str(translated_map.get(idx) or "")
+        if not translated_val.strip() and target_lang_code:
+            translated_val = str((entry.get("translations") or {}).get(target_lang_code) or "")
+        if not translated_val.strip() and is_primary:
+            translated_val = str(entry.get("translated") or "")
+        original_val = str(entry.get("original") or "")
+        if translated_val.strip() or original_val.strip():
+            return get_scene_context_hint([{"translated": translated_val, "original": original_val}])
+    return ""
+
+
+def get_boundary_lookahead_hint(
+    all_cues: List[Dict],
+    last_global_idx: int,
+    k: int = 2,
+) -> str:
+    """Return the first ``k`` lines after ``last_global_idx`` in the full episode timeline."""
+    if not all_cues or k <= 0:
+        return ""
+    next_start = last_global_idx + 1
+    if next_start < 0 or next_start >= len(all_cues):
+        return ""
+    return get_scene_lookahead_hint(all_cues[next_start : next_start + k], k)
 
