@@ -30,7 +30,13 @@ from typing import Any, Dict, List, Optional
 from utils import storage
 from utils.paths import DATA_DIR
 from utils.storage_modules.atomic_io import safe_name
-from utils.translation_queue import TranslationQueue, KIND_TRANSLATION
+from utils.translation_queue import (
+    AGENT_PRIORITY_ORDER,
+    KIND_TRANSLATION,
+    TranslationQueue,
+    _agent_priority_rank,
+    query_priority_buckets,
+)
 from utils.language_codes import to_code
 from services import agent_workspace as aw
 
@@ -200,12 +206,15 @@ class AgentTaskService(WorkspacesMixin, SubmissionMixin, KnowledgeMixin, AuditMi
         self.housekeeping()
         q = TranslationQueue()
         with q._conn() as conn:
-            rows = conn.execute("""
-                SELECT id, project_name, episode_name, priority, status, created_at, lang, options
-                FROM translation_queue
-                WHERE status IN ('pending', 'queued') AND kind = ?
-                ORDER BY CASE WHEN priority = 10 THEN -2 ELSE priority END ASC, created_at ASC
-            """, (KIND_TRANSLATION,)).fetchall()
+            rows = query_priority_buckets(
+                conn,
+                columns="id, project_name, episode_name, priority, status, created_at, lang, options",
+                kinds=(KIND_TRANSLATION,),
+                statuses=("pending", "queued"),
+                priority_order=AGENT_PRIORITY_ORDER,
+                priority_rank=_agent_priority_rank,
+                limit=None,
+            )
         items = []
         for r in rows:
             opts = _options(r)

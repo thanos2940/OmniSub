@@ -13,7 +13,14 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from utils import storage
-from utils.translation_queue import TranslationQueue, KIND_TRANSLATION, PRIORITY_MANUAL
+from utils.translation_queue import (
+    AGENT_PRIORITY_ORDER,
+    KIND_TRANSLATION,
+    PRIORITY_MANUAL,
+    TranslationQueue,
+    _agent_priority_rank,
+    query_priority_buckets,
+)
 from utils.language_codes import to_code
 from utils.episode_summaries import EpisodeSummaryManager
 from services import agent_workspace as aw
@@ -27,20 +34,18 @@ class WorkspacesMixin:
         q = TranslationQueue()
         now_str = _now()
         with q._conn() as conn:
-            prio_clause = "AND priority <= ?" if max_priority is not None else ""
-            params = [now_str, KIND_TRANSLATION] + ([max_priority] if max_priority is not None else [])
-            rows = conn.execute(
-                f"""
-                SELECT * FROM translation_queue
-                WHERE status IN ('queued', 'pending')
-                  AND (next_retry_at IS NULL OR next_retry_at <= ?)
-                  AND kind = ?
-                  {prio_clause}
-                ORDER BY CASE WHEN priority = 10 THEN -2 ELSE priority END ASC, created_at ASC
-                LIMIT 50
-                """,
-                params
-            ).fetchall()
+            rows = query_priority_buckets(
+                conn,
+                columns="*",
+                kinds=(KIND_TRANSLATION,),
+                statuses=("pending", "queued"),
+                priority_order=AGENT_PRIORITY_ORDER,
+                priority_rank=_agent_priority_rank,
+                max_priority=max_priority,
+                extra_where="(next_retry_at IS NULL OR next_retry_at <= ?)",
+                extra_params=(now_str,),
+                limit=50,
+            )
         for row in rows:
             if _ignored_item(row, _options(row)):
                 q.update_status(row["id"], status="cancelled", error="Project set to Ignored", completed_at=_now())
