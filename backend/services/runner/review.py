@@ -17,16 +17,22 @@ the episode up: it is submitted as translated.
 
 from __future__ import annotations
 
+import hashlib
 import json
+import re
 import time
 from pathlib import Path
 from typing import Dict, List
 
 from services import agent_cli, agent_prompts as ap, agent_workspace as aw
 from services.runner.common import API_PREFIX, _human
+from utils.language_profiles import get_profile
+from utils.review_pipeline import _visible_text
 
 REVIEW_MODES = ("fix", "flag", "off")
 REVIEW_FILE = "review.json"
+_STOP_REVIEW_FAILURES = ("quota", "rate", "auth")
+_PERSON_TYPES = ("person", "character")
 
 
 class ReviewMixin:
@@ -34,20 +40,115 @@ class ReviewMixin:
         mode = str(self.config.get("review") or "fix").lower()
         return mode if mode in REVIEW_MODES else "fix"
 
+    def _review_float_setting(self, key: str, default: float) -> float:
+        raw = self.config.get(key)
+        if raw is None or isinstance(raw, bool):
+            return default
+        try:
+            val = float(raw)
+        except (TypeError, ValueError):
+            return default
+        if val != val or val in (float("inf"), float("-inf")):
+            return default
+        return max(0.0, min(1.0, val))
+
+    @staticmethod
+    def _episode_sampled_in(project: str, episode: str, sample_pct: float) -> bool:
+        """Deterministically decide whether an episode falls inside ``sample_pct`` (matches atomic_runner)."""
+        if sample_pct <= 0.0:
+            return False
+        if sample_pct >= 1.0:
+            return True
+        bucket = int(hashlib.sha256(f"{project}/{episode}".encode("utf-8")).hexdigest(), 16) % 10000
+        return bucket < sample_pct * 10000
+
+    @staticmethod
+    def _select_review_units(done: List[aw.Unit], cur: Dict[int, str], glossary: Dict, code: str,
+                             max_pct: float) -> List[aw.Unit]:
+        """Deterministically select high-risk translated units for review, capped at ``max_pct``.
+
+        Uses the same risk signals as ``utils.review_pipeline.select_lines_for_review``:
+        +3 glossary person/character name in visible source text
+        +3 high Latin character ratio (>0.3) in visible target text on non-Latin target scripts
+        +2 target length >1.5x source length (expansion / CPS risk)
+        +1 dialogue marker (? or !) at end of visible source text
+        +1 first or last line of the episode (context boundary)
+        """
+        if not done or max_pct <= 0.0:
+            return []
+        if max_pct >= 1.0:
+            return list(done)
+
+        person_patterns = []
+        for t in (glossary or {}).get("terms", []):
+            if t.get("type") in _PERSON_TYPES:
+                term = (t.get("term") or "").strip()
+                if term:
+                    person_patterns.append(re.compile(rf"(?<!\w){re.escape(term)}(?!\w)", re.IGNORECASE))
+
+        profile = get_profile(code)
+        check_latin = profile is not None and "LATIN" not in profile.scripts
+
+        total = len(done)
+        candidates = []
+        for i, u in enumerate(done):
+            visible_original = _visible_text(u.text)
+            visible_translated = _visible_text(cur.get(u.id, ""))
+            if not visible_original or not visible_translated:
+                continue
+
+            score = 0
+            if any(pat.search(visible_original) for pat in person_patterns):
+                score += 3
+            if check_latin:
+                cleaned_trans = re.sub(r"[0-9\s\W]", "", visible_translated)
+                if cleaned_trans:
+                    latin_chars = sum(1 for c in cleaned_trans if "A" <= c <= "Z" or "a" <= c <= "z")
+                    if latin_chars / len(cleaned_trans) > 0.3:
+                        score += 3
+            if len(visible_translated) > len(visible_original) * 1.5:
+                score += 2
+            stripped = visible_original.rstrip()
+            if stripped.endswith("?") or stripped.endswith("!"):
+                score += 1
+            if i == 0 or i == total - 1:
+                score += 1
+
+            if score >= 2:
+                candidates.append((i, score))
+
+        if not candidates:
+            return []
+
+        candidates.sort(key=lambda x: (-x[1], x[0]))
+        max_count = max(1, int(total * max_pct))
+        selected_indices = sorted(idx for idx, _ in candidates[:max_count])
+        return [done[idx] for idx in selected_indices]
+
     def _review(self, lane: int, model: str, folder: Path, title: str, ctx: Dict, units: List[aw.Unit], code: str,
                 needs, current, *, tokens: List[int], project: str, episode: str) -> bool:
-        """Review the translated units part by part. False only when the episode must stop here (stopped,
-        cancelled); a failed request just leaves that part unreviewed."""
+        """Review selected translated units part by part. False only when the episode must stop here (stopped,
+        cancelled); a failed request never blocks submission."""
         from utils.glossary_judgment import GLOSSARY_INSTRUCTION, brief_lines
         mode = self._review_mode()
         if mode == "off":
+            return True
+        sample_pct = self._review_float_setting("review_episode_sample_pct", 1.0)
+        if not self._episode_sampled_in(project, episode, sample_pct):
+            self.log(f"Lane {lane + 1}: skipped review of {title} (not in episode sample {sample_pct:.0%}).")
             return True
         work = folder / aw.WORK_FILE
         cur = current()
         done = [u for u in units if not needs(u, cur)]
         if not done:
             return True
-        parts = self._chunks(done, int(self.config["chunk_lines"] or 250))
+        max_pct = self._review_float_setting("review_max_pct", 0.25)
+        selected = self._select_review_units(done, cur, ctx.get("glossary") or {}, code, max_pct)
+        if not selected:
+            self.log(f"Lane {lane + 1}: skipped review of {title} (no high-risk candidate lines).")
+            return True
+        filtered = len(selected) < len(done)
+        parts = self._chunks(selected, int(self.config["chunk_lines"] or 250))
         found = {"fixes": [], "flags": []}
         started = time.time()
         for k, part_units in enumerate(parts):
@@ -56,18 +157,27 @@ class ReviewMixin:
             part = f"part {k + 1} of {len(parts)}" if len(parts) > 1 else ""
             cur = current()
             self._lane_set(lane, state=f"reviewing {len(part_units)} line(s){f' ({part})' if part else ''}")
+            around = self._around_done(units, part_units, cur, needs) if filtered else None
             prompt = ap.review_prompt(
                 ctx["static"], title=title, part=part,
                 glossary_lines=brief_lines(ctx["matcher"].find_all([u.text for u in part_units])),
                 glossary_note=GLOSSARY_INSTRUCTION,
                 characters=self._characters(project, ctx["glossary"], [u.text for u in part_units]),
-                units=part_units, current=cur)
+                units=part_units, current=cur, around=around)
             reply = self._review_request(lane, model, prompt, project, episode)
             tokens[0] += reply.tokens_in
             tokens[1] += reply.tokens_out
             if reply.failure == "stopped":
                 return False
             if reply.failure:
+                if reply.failure in _STOP_REVIEW_FAILURES:
+                    self._failure(reply, model, lane, title)
+                    if not self._still_mine(folder, lane, title):
+                        return False
+                    self.log(f"Lane {lane + 1}: the review{f' of {part}' if part else ''} of {title} stopped "
+                             f"({reply.message[:160] or reply.failure}); remaining review skipped and episode submitted "
+                             f"as translated.", "warn")
+                    break
                 if not self._still_mine(folder, lane, title):
                     return False
                 self.log(f"Lane {lane + 1}: the review{f' of {part}' if part else ''} of {title} did not run "

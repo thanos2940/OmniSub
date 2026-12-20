@@ -99,10 +99,12 @@ DEFAULT_CONFIG = {
     "rescue_model": "",          # the Gemini API model for lines the CLI refuses ("": the project's translation model)
     "bootstrap": True,           # a show without a context guide or glossary gets both before its first episode
     "review": "fix",             # second pass per part: "fix" corrects real errors (unsure ones flagged), "flag", "off"
+    "review_max_pct": 0.25,      # max fraction of translated lines selected by heuristic for review (1.0 = full episode)
+    "review_episode_sample_pct": 1.0,  # fraction of episodes deterministically sampled for review (0.0-1.0)
     "api_url": DEFAULT_API_URL,
 }
 LIVE_KEYS = ("model", "fallback_models", "per_show", "chunk_lines", "fix_rounds", "max_episodes", "watch",
-             "rescue_model", "bootstrap", "review", "api_url")
+             "rescue_model", "bootstrap", "review", "review_max_pct", "review_episode_sample_pct", "api_url")
 WATCH_SECONDS = 60
 PAUSE_CACHE_SECONDS = 3          # the "Pause translations" switch is read at most this often
 
@@ -180,6 +182,18 @@ def clean_config(cfg: Optional[Dict]) -> Dict:
         if key in out:
             try:
                 out[key] = max(low, min(high, int(out[key])))
+            except (TypeError, ValueError):
+                out[key] = DEFAULT_CONFIG[key]
+    for key, low, high in (("review_max_pct", 0.0, 1.0), ("review_episode_sample_pct", 0.0, 1.0)):
+        if key in out:
+            raw = out[key]
+            try:
+                if isinstance(raw, bool):
+                    raise TypeError("bool is not a valid float percentage")
+                val = float(raw)
+                if val != val or val in (float("inf"), float("-inf")):
+                    raise ValueError("non-finite float")
+                out[key] = max(low, min(high, val))
             except (TypeError, ValueError):
                 out[key] = DEFAULT_CONFIG[key]
     return out
