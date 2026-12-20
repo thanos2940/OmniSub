@@ -560,3 +560,384 @@ def test_path_resolver_validate_mappings_bypasses_root_cache(monkeypatch):
     status = resolver.validate_mappings()
     assert status["valid"] is True
     assert status["mappings"][0]["reachable"] is True
+
+
+# ---------------------------------------------------------------------------
+# 7. Pure prefix mapping, DirEntry retention, and scanned-entry series sync
+# ---------------------------------------------------------------------------
+
+def test_path_resolver_map_prefix_no_filesystem_io(monkeypatch):
+    def fail_io(*args, **kwargs):
+        raise AssertionError(f"Unexpected filesystem I/O in map_prefix: {args}")
+
+    monkeypatch.setattr(os.path, "exists", fail_io)
+    monkeypatch.setattr(os, "stat", fail_io)
+
+    resolver = PathResolver([
+        {"remote": "/data/tv/", "local": "P:\\Media\\TV"},
+        {"remote": "/mnt/anime", "local": "/local/anime"},
+    ])
+
+    assert resolver.map_prefix("/data/tv/Show/S01E01.mkv") == "P:\\Media\\TV\\Show\\S01E01.mkv"
+    assert resolver.map_prefix("/data/tv") == "P:\\Media\\TV"
+    assert resolver.map_prefix("/data/tv_other/Show/S01E01.mkv") is None
+    assert resolver.map_prefix("/mnt/anime/Ep1.mkv") == "/local/anime/Ep1.mkv"
+    assert resolver.map_prefix("/unmapped/Ep1.mkv") is None
+    assert resolver.map_prefix("") is None
+
+
+def test_scan_directory_retains_dir_entries_without_stat(tmp_path, monkeypatch):
+    season_dir = tmp_path / "Season 1"
+    season_dir.mkdir()
+    mkv = season_dir / "Show.S01E01.mkv"
+    srt = season_dir / "Show.S01E01.en.srt"
+    mkv.write_text("video")
+    srt.write_text(SAMPLE_SRT, encoding="utf-8")
+
+    stat_calls = 0
+    real_stat = os.stat
+
+    def counting_stat(*args, **kwargs):
+        nonlocal stat_calls
+        stat_calls += 1
+        return real_stat(*args, **kwargs)
+
+    monkeypatch.setattr(os, "stat", counting_stat)
+
+    scanner = SubtitleScannerService(source_lang_code="en", target_lang_code="el", include_ass=True)
+    dir_scan = scanner.scan_directory(str(season_dir))
+
+    assert dir_scan.accessible is True
+    assert stat_calls == 0
+    assert str(mkv) in dir_scan.entries
+    assert str(srt) in dir_scan.entries
+    assert isinstance(dir_scan.entries[str(srt)], os.DirEntry)
+
+    # Fingerprinting with DirEntry matches Path.stat() fingerprint
+    monkeypatch.setattr(os, "stat", real_stat)
+    fp_entry = MediaSyncEngine._fingerprint(str(srt), dir_scan.entries[str(srt)])
+    fp_path = MediaSyncEngine._fingerprint(str(srt))
+    assert fp_entry is not None
+    assert fp_entry == fp_path
+
+
+@pytest.mark.asyncio
+async def test_series_sync_steady_state_single_format_reuses_scan_entries(
+    isolated_storage, tmp_path, monkeypatch
+):
+    season_dir = tmp_path / "Show" / "Season 1"
+    season_dir.mkdir(parents=True)
+
+    num_episodes = 5
+    episodes_payload = []
+    ep_files_payload = []
+    for i in range(1, num_episodes + 1):
+        stem = f"Show.S01E{i:02d}"
+        (season_dir / f"{stem}.mkv").write_text("video")
+        (season_dir / f"{stem}.en.srt").write_text(SAMPLE_SRT, encoding="utf-8")
+        episodes_payload.append({
+            "id": 100 + i,
+            "seasonNumber": 1,
+            "episodeNumber": i,
+            "title": f"Ep {i}",
+            "hasFile": True,
+            "episodeFileId": 200 + i,
+        })
+        ep_files_payload.append({"id": 200 + i, "path": f"/remote/Show/Season 1/{stem}.mkv"})
+
+    project_name = "SingleFormatShow"
+    storage.create_project(project_name, {"show_name": "Show", "target_language": "Greek"})
+
+    async def mock_get_episodes(cfg, s_id):
+        return episodes_payload
+
+    async def mock_get_episode_files(cfg, s_id):
+        return ep_files_payload
+
+    monkeypatch.setattr("integrations.media_sync_engine.get_episodes", mock_get_episodes)
+    monkeypatch.setattr("integrations.media_sync_engine.get_episode_files", mock_get_episode_files)
+
+    resolver = PathResolver([{"remote": "/remote/Show", "local": str(tmp_path / "Show")}])
+    engine = MediaSyncEngine(
+        sonarr_config=SonarrConfig(base_url="http://localhost:8989", api_key="k", enabled=True),
+        resolver=resolver,
+        target_lang_code="el",
+        target_language="Greek",
+    )
+
+    # First sync seeds storage to reach steady state
+    await engine._sync_series(
+        {"id": 1, "title": "Show", "path": "/remote/Show"},
+        project_name,
+        SyncResult(),
+        storage,
+        parse_srt,
+        {project_name},
+    )
+
+    resolve_calls = []
+    monkeypatch.setattr(resolver, "resolve", lambda p: (resolve_calls.append(p), p)[1])
+
+    mkv_exists_calls = []
+    real_exists = os.path.exists
+
+    def tracked_exists(p):
+        if str(p).endswith(".mkv"):
+            mkv_exists_calls.append(str(p))
+        return real_exists(p)
+
+    monkeypatch.setattr(os.path, "exists", tracked_exists)
+
+    fp_calls = []
+    real_fp = MediaSyncEngine._fingerprint
+
+    def tracked_fp(path, dir_entry=None):
+        fp_calls.append((path, dir_entry))
+        return real_fp(path, dir_entry)
+
+    monkeypatch.setattr(engine, "_fingerprint", tracked_fp)
+
+    # Steady-state second sync
+    res = SyncResult()
+    await engine._sync_series(
+        {"id": 1, "title": "Show", "path": "/remote/Show"},
+        project_name,
+        res,
+        storage,
+        parse_srt,
+        {project_name},
+    )
+
+    assert resolve_calls == [], f"Expected 0 resolver.resolve calls on steady-state sync, got {resolve_calls}"
+    assert mkv_exists_calls == [], f"Expected 0 Step 1 os.path.exists calls on .mkv files, got {mkv_exists_calls}"
+    assert len(fp_calls) == num_episodes
+    assert all(isinstance(entry, os.DirEntry) for _, entry in fp_calls)
+    assert res.new_episodes == 0
+    assert res.updated_episodes == 0
+    assert res.unreachable_paths == []
+
+
+@pytest.mark.asyncio
+async def test_series_sync_steady_state_dual_format_reuses_scan_entries(
+    isolated_storage, tmp_path, monkeypatch
+):
+    season_dir = tmp_path / "DualShow" / "Season 1"
+    season_dir.mkdir(parents=True)
+
+    num_episodes = 4
+    episodes_payload = []
+    ep_files_payload = []
+    for i in range(1, num_episodes + 1):
+        stem = f"DualShow.S01E{i:02d}"
+        (season_dir / f"{stem}.mkv").write_text("video")
+        (season_dir / f"{stem}.en.ass").write_text(SAMPLE_ASS, encoding="utf-8")
+        (season_dir / f"{stem}.en.srt").write_text(SAMPLE_SRT, encoding="utf-8")
+        episodes_payload.append({
+            "id": 300 + i,
+            "seasonNumber": 1,
+            "episodeNumber": i,
+            "title": f"Ep {i}",
+            "hasFile": True,
+            "episodeFileId": 400 + i,
+        })
+        ep_files_payload.append({"id": 400 + i, "path": f"/remote/DualShow/Season 1/{stem}.mkv"})
+
+    project_name = "DualShow"
+    storage.create_project(project_name, {
+        "show_name": "DualShow",
+        "target_language": "Greek",
+        "settings": {"translate_all_source_formats": True},
+    })
+
+    async def mock_get_episodes(cfg, s_id):
+        return episodes_payload
+
+    async def mock_get_episode_files(cfg, s_id):
+        return ep_files_payload
+
+    monkeypatch.setattr("integrations.media_sync_engine.get_episodes", mock_get_episodes)
+    monkeypatch.setattr("integrations.media_sync_engine.get_episode_files", mock_get_episode_files)
+
+    resolver = PathResolver([{"remote": "/remote/DualShow", "local": str(tmp_path / "DualShow")}])
+    engine = MediaSyncEngine(
+        sonarr_config=SonarrConfig(base_url="http://localhost:8989", api_key="k", enabled=True),
+        resolver=resolver,
+        target_lang_code="el",
+        target_language="Greek",
+    )
+
+    # Seed steady state
+    await engine._sync_series(
+        {"id": 2, "title": "DualShow", "path": "/remote/DualShow"},
+        project_name,
+        SyncResult(),
+        storage,
+        parse_srt,
+        {project_name},
+    )
+
+    resolve_calls = []
+    monkeypatch.setattr(resolver, "resolve", lambda p: (resolve_calls.append(p), p)[1])
+
+    fp_calls = []
+    real_fp = MediaSyncEngine._fingerprint
+
+    def tracked_fp(path, dir_entry=None):
+        fp_calls.append((path, dir_entry))
+        return real_fp(path, dir_entry)
+
+    monkeypatch.setattr(engine, "_fingerprint", tracked_fp)
+
+    res = SyncResult()
+    await engine._sync_series(
+        {"id": 2, "title": "DualShow", "path": "/remote/DualShow"},
+        project_name,
+        res,
+        storage,
+        parse_srt,
+        {project_name},
+    )
+
+    assert resolve_calls == []
+    # Exactly 2 fingerprints per episode (primary .ass + secondary .srt), all from DirEntry
+    assert len(fp_calls) == num_episodes * 2
+    assert all(isinstance(entry, os.DirEntry) for _, entry in fp_calls)
+    eps = storage.list_episodes(project_name)
+    for i in range(1, num_episodes + 1):
+        assert f"S01E{i:02d}" in eps
+        assert f"S01E{i:02d} [srt]" in eps
+
+
+@pytest.mark.asyncio
+async def test_series_sync_missing_file_falls_back_to_resolver_resolve(
+    isolated_storage, tmp_path, monkeypatch
+):
+    season_dir = tmp_path / "Show" / "Season 1"
+    season_dir.mkdir(parents=True)
+    # Episode 1 exists; Episode 2 is missing from the mapped folder
+    (season_dir / "Show.S01E01.mkv").write_text("video")
+    (season_dir / "Show.S01E01.en.srt").write_text(SAMPLE_SRT, encoding="utf-8")
+
+    fallback_dir = tmp_path / "Fallback" / "Season 1"
+    fallback_dir.mkdir(parents=True)
+    fallback_ep2 = fallback_dir / "Show.S01E02.mkv"
+    fallback_ep2.write_text("video")
+    (fallback_dir / "Show.S01E02.en.srt").write_text(SAMPLE_SRT, encoding="utf-8")
+
+    project_name = "MissingFallbackShow"
+    storage.create_project(project_name, {"show_name": "Show", "target_language": "Greek"})
+
+    async def mock_get_episodes(cfg, s_id):
+        return [
+            {"id": 1, "seasonNumber": 1, "episodeNumber": 1, "title": "E1", "hasFile": True, "episodeFileId": 11},
+            {"id": 2, "seasonNumber": 1, "episodeNumber": 2, "title": "E2", "hasFile": True, "episodeFileId": 12},
+        ]
+
+    async def mock_get_episode_files(cfg, s_id):
+        return [
+            {"id": 11, "path": "/remote/Show/Season 1/Show.S01E01.mkv"},
+            {"id": 12, "path": "/remote/Show/Season 1/Show.S01E02.mkv"},
+        ]
+
+    monkeypatch.setattr("integrations.media_sync_engine.get_episodes", mock_get_episodes)
+    monkeypatch.setattr("integrations.media_sync_engine.get_episode_files", mock_get_episode_files)
+
+    resolver = PathResolver([{"remote": "/remote/Show", "local": str(tmp_path / "Show")}])
+    loop_thread_id = threading.get_ident()
+    resolve_calls = []
+
+    def custom_resolve(p):
+        resolve_calls.append((p, threading.get_ident()))
+        if p.endswith("Show.S01E02.mkv"):
+            return str(fallback_ep2)
+        return resolver.map_prefix(p) or p
+
+    monkeypatch.setattr(resolver, "resolve", custom_resolve)
+
+    engine = MediaSyncEngine(
+        sonarr_config=SonarrConfig(base_url="http://localhost:8989", api_key="k", enabled=True),
+        resolver=resolver,
+        target_lang_code="el",
+        target_language="Greek",
+    )
+
+    res = SyncResult()
+    await engine._sync_series(
+        {"id": 3, "title": "Show", "path": "/remote/Show"},
+        project_name,
+        res,
+        storage,
+        parse_srt,
+        {project_name},
+    )
+
+    # Only the missing episode should trigger resolver.resolve(), off the event loop thread
+    assert len(resolve_calls) == 1
+    assert resolve_calls[0][0] == "/remote/Show/Season 1/Show.S01E02.mkv"
+    assert resolve_calls[0][1] != loop_thread_id
+    eps = storage.list_episodes(project_name)
+    assert "S01E01" in eps
+    assert "S01E02" in eps
+    assert res.unreachable_paths == []
+
+
+@pytest.mark.asyncio
+async def test_series_sync_unreachable_unc_folder_falls_back_to_local_dir(
+    isolated_storage, tmp_path, monkeypatch
+):
+    local_season = tmp_path / "LocalDrive" / "Show" / "Season 1"
+    local_season.mkdir(parents=True)
+    local_mkv = local_season / "Show.S01E01.mkv"
+    local_mkv.write_text("video")
+    (local_season / "Show.S01E01.en.srt").write_text(SAMPLE_SRT, encoding="utf-8")
+
+    project_name = "UncFallbackShow"
+    storage.create_project(project_name, {"show_name": "Show", "target_language": "Greek"})
+
+    async def mock_get_episodes(cfg, s_id):
+        return [
+            {"id": 1, "seasonNumber": 1, "episodeNumber": 1, "title": "E1", "hasFile": True, "episodeFileId": 11},
+        ]
+
+    async def mock_get_episode_files(cfg, s_id):
+        return [
+            {"id": 11, "path": "/remote/Show/Season 1/Show.S01E01.mkv"},
+        ]
+
+    monkeypatch.setattr("integrations.media_sync_engine.get_episodes", mock_get_episodes)
+    monkeypatch.setattr("integrations.media_sync_engine.get_episode_files", mock_get_episode_files)
+
+    # Prefix maps to an unreachable UNC share; fallback resolves to the local drive copy
+    resolver = PathResolver([{"remote": "/remote/Show", "local": r"\\OfflineNAS\e\Show"}])
+    loop_thread_id = threading.get_ident()
+    resolve_calls = []
+
+    def fallback_resolve(p):
+        resolve_calls.append((p, threading.get_ident()))
+        return str(local_mkv)
+
+    monkeypatch.setattr(resolver, "resolve", fallback_resolve)
+
+    engine = MediaSyncEngine(
+        sonarr_config=SonarrConfig(base_url="http://localhost:8989", api_key="k", enabled=True),
+        resolver=resolver,
+        target_lang_code="el",
+        target_language="Greek",
+    )
+
+    res = SyncResult()
+    await engine._sync_series(
+        {"id": 4, "title": "Show", "path": "/remote/Show"},
+        project_name,
+        res,
+        storage,
+        parse_srt,
+        {project_name},
+    )
+
+    assert len(resolve_calls) == 1
+    assert resolve_calls[0][1] != loop_thread_id
+    assert "S01E01" in storage.list_episodes(project_name)
+    # Abandoned UNC share must not be recorded as unreachable when fallback succeeded
+    assert res.unreachable_paths == []
+
