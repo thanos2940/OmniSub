@@ -28,7 +28,7 @@ from typing import Dict, List, Optional, Any
 
 from .sonarr import SonarrConfig, get_all_series, get_episodes, get_episode_files
 from .radarr import RadarrConfig, get_all_movies
-from .subtitle_scanner import ScanResult, SubtitleScannerService
+from .subtitle_scanner import ScanResult, SubtitleScannerService, _DirectoryIndex
 from .path_resolver import PathResolver
 from utils.text_repair import decode_subtitle_bytes
 
@@ -861,9 +861,11 @@ class MediaSyncEngine:
         # the default for dual-format sibling creation below.
         prefer_ass = prefer_ass_for_project(project_meta)
 
-        episodes = await get_episodes(self.sonarr, series_id)
-        # Fetch all episode files for the series in a single API call to avoid N+1 requests
-        episode_files = await get_episode_files(self.sonarr, series_id)
+        # Fetch episodes and episode files concurrently (independent Sonarr API calls)
+        episodes, episode_files = await asyncio.gather(
+            get_episodes(self.sonarr, series_id),
+            get_episode_files(self.sonarr, series_id),
+        )
 
         # INT-P0-01: Detect Sonarr file API error or empty anomaly
         has_file_episodes = any(ep.get("hasFile") for ep in episodes)
@@ -981,9 +983,12 @@ class MediaSyncEngine:
             else:
                 dir_index = dir_scan.index if dir_scan is not None else None
                 dir_files = dir_scan.files if dir_scan is not None else None
-                scan = await loop.run_in_executor(
-                    None, self.scanner.scan_media_file, media_path, dir_index, dir_files
-                )
+                if isinstance(dir_index, _DirectoryIndex) or dir_files is not None:
+                    scan = self.scanner.scan_media_file(media_path, dir_index, dir_files)
+                else:
+                    scan = await loop.run_in_executor(
+                        None, self.scanner.scan_media_file, media_path, dir_index, dir_files
+                    )
             logger.debug(f"  [{episode_name}] Scan complete: has_source={scan.has_source_sub}, has_target={scan.has_target_sub}")
 
             total_with_file += 1
@@ -1107,6 +1112,9 @@ class MediaSyncEngine:
                     seen_episode_names.add(migrated_sibling)
                     existing_meta = None  # the base slot is free; import the .ass fresh
 
+            item["existing_meta"] = existing_meta
+            item["was_imported"] = False
+
             if should_import:
                 logger.debug(f"  [{episode_name}] Reading subtitle file...")
                 srt_content = await loop.run_in_executor(None, self._read_file, scan.source_sub_path)
@@ -1153,6 +1161,8 @@ class MediaSyncEngine:
                         update_stats=False,
                     )
                 await loop.run_in_executor(None, _do_import)
+                item["was_imported"] = True
+                item["existing_meta"] = None
                 episodes_changed = True
                 if scan.has_target_sub:
                     await loop.run_in_executor(None, self._mark_queue_item_completed, project_name, episode_name)
@@ -1215,7 +1225,8 @@ class MediaSyncEngine:
         if embedded_candidates:
             from utils.translation_queue import PRIORITY_SYNC
             queued = await self._run_embedded_probes(
-                project_name, embedded_candidates, PRIORITY_SYNC, result
+                project_name, embedded_candidates, PRIORITY_SYNC, result,
+                existing_project_meta=project_meta,
             )
             # Treat a queued extraction as "seen" so prune doesn't delete an episode —
             # and its exported translation — in the window before the sidecar is
@@ -1231,6 +1242,12 @@ class MediaSyncEngine:
                 continue
             scan = item["scan"]
             episode_name = item["episode_name"]
+            existing_meta = item.get("existing_meta")
+            was_imported = bool(item.get("was_imported"))
+            has_secondary_subs = bool(scan and scan.source_subs and len(scan.source_subs) > 1)
+            if not has_secondary_subs and not was_imported and not (existing_meta and existing_meta.get("arr_alt_formats")):
+                continue
+
             media_path = item["media_path"]
             season = item["season"]
             episode_num = item["episode_num"]
@@ -1259,6 +1276,7 @@ class MediaSyncEngine:
                 result,
                 storage,
                 dir_files,
+                None if was_imported else existing_meta,
             )
             seen_episode_names.update(seen_siblings)
 
@@ -1381,6 +1399,7 @@ class MediaSyncEngine:
         self, project_name: str, base_episode_name: str, scan, media_path: str,
         base_extra_meta: Dict, create_new: bool, result: SyncResult, storage,
         dir_files=None,
+        base_meta: Optional[Dict] = None,
     ) -> set:
         """Import/maintain sibling episodes for every non-primary source format in
         scan.source_subs. Returns the set of sibling episode names that are 'seen'
@@ -1388,7 +1407,8 @@ class MediaSyncEngine:
         """
         seen_siblings = set()
         if not scan or not scan.source_subs or len(scan.source_subs) <= 1:
-            base_meta = storage.load_episode_metadata(project_name, base_episode_name)
+            if base_meta is None:
+                base_meta = storage.load_episode_metadata(project_name, base_episode_name)
             if base_meta and base_meta.get("arr_alt_formats"):
                 base_meta["arr_alt_formats"] = []
                 storage.save_episode_metadata(project_name, base_episode_name, base_meta, update_stats=False)
@@ -1526,7 +1546,8 @@ class MediaSyncEngine:
             if storage.load_episode_metadata(project_name, sib_name) is not None:
                 seen_formats.append(ext)
 
-        base_meta = storage.load_episode_metadata(project_name, base_episode_name)
+        if base_meta is None:
+            base_meta = storage.load_episode_metadata(project_name, base_episode_name)
         if base_meta:
             if base_meta.get("arr_alt_formats") != seen_formats:
                 base_meta["arr_alt_formats"] = seen_formats
@@ -2343,12 +2364,21 @@ class MediaSyncEngine:
     async def _run_embedded_probes(
         self, project_name: str, candidates: List[Dict], priority: int, result: SyncResult,
         project_metadata: Optional[Dict] = None,
+        existing_project_meta: Optional[Dict] = None,
     ) -> set:
         """Probe several containers concurrently; return the episode names that got a job.
 
         Bounded at 4: ffprobe is a header read, but on a network share a few hundred
         unbounded probes would still saturate the link.
         """
+        if existing_project_meta is not None:
+            from utils import storage
+            if (
+                existing_project_meta.get("arr_disabled")
+                or storage.resolve_project_priority(existing_project_meta) == "ignored"
+            ):
+                return set()
+
         loop = asyncio.get_running_loop()
         sem = asyncio.Semaphore(4)
         queued: set = set()
@@ -2360,6 +2390,7 @@ class MediaSyncEngine:
                         None, self._probe_and_enqueue_extraction,
                         project_name, candidate["episode_name"], candidate["media_path"],
                         candidate["import_metadata"], priority, result, project_metadata,
+                        None, existing_project_meta,
                     )
                 except Exception as e:
                     logger.warning(
@@ -2377,6 +2408,7 @@ class MediaSyncEngine:
         import_metadata: Dict, priority: int, result: SyncResult,
         project_metadata: Optional[Dict] = None,
         extra_options: Optional[Dict] = None,
+        existing_project_meta: Optional[Dict] = None,
     ) -> bool:
         """Probe a container that has no source sidecar and queue an extraction job.
 
@@ -2394,7 +2426,11 @@ class MediaSyncEngine:
         from integrations import embedded_subs
         from utils import media_probe_cache, storage
 
-        existing_proj_meta = storage.load_project_metadata(project_name)
+        existing_proj_meta = (
+            existing_project_meta
+            if existing_project_meta is not None
+            else storage.load_project_metadata(project_name)
+        )
         if existing_proj_meta and (
             existing_proj_meta.get("arr_disabled")
             or storage.resolve_project_priority(existing_proj_meta) == "ignored"
@@ -2434,6 +2470,7 @@ class MediaSyncEngine:
             priority=priority,
             project_metadata=project_metadata,
             extra_options=extra_options,
+            existing_project_meta=existing_proj_meta,
         )
 
     def _enqueue_extraction_track(
@@ -2447,12 +2484,17 @@ class MediaSyncEngine:
         priority: int,
         project_metadata: Optional[Dict] = None,
         extra_options: Optional[Dict] = None,
+        existing_project_meta: Optional[Dict] = None,
     ) -> bool:
         """Enqueue an extraction job for an already-selected track without re-probing."""
         from integrations import embedded_subs
         from utils import storage
 
-        existing_proj_meta = storage.load_project_metadata(project_name)
+        existing_proj_meta = (
+            existing_project_meta
+            if existing_project_meta is not None
+            else storage.load_project_metadata(project_name)
+        )
         if existing_proj_meta and (
             existing_proj_meta.get("arr_disabled")
             or storage.resolve_project_priority(existing_proj_meta) == "ignored"
