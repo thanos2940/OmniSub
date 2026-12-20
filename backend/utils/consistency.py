@@ -355,17 +355,61 @@ def _is_sub_ngram(shorter: str, longer: str) -> bool:
     return f" {shorter} " in f" {longer} "
 
 
+def _normalize_term_key(term: str) -> str:
+    """Normalize a term string to match `_extract_ngrams_with_caps` n-gram keys."""
+    if not term:
+        return ""
+    cleaned = strip_subtitle_markup(term).replace("\u2019", "'").lower()
+    tokens = _TOKEN_RE.findall(cleaned)
+    return " ".join(tokens) if tokens else cleaned.strip()
+
+
+def extract_verified_glossary_terms(proj_meta: Optional[Dict]) -> Set[str]:
+    """Return normalized lowercase keys for project glossary terms already verified
+    by deterministic glossary enforcement / QC validation (those with a defined
+    translation or marked keep_original).
+    """
+    verified: Set[str] = set()
+    if not proj_meta:
+        return verified
+    for entry in (proj_meta.get("glossary") or {}).get("terms", []) or []:
+        raw_term = (entry.get("term") or "").strip()
+        if not raw_term:
+            continue
+        has_translation = bool((entry.get("translation") or "").strip())
+        keep_orig = bool(entry.get("keep_original", False))
+        if not (has_translation or keep_orig):
+            continue
+        norm = _normalize_term_key(raw_term)
+        if norm:
+            verified.add(norm)
+        verified.add(raw_term.lower())
+    return verified
+
+
 def _select_ledger_candidates(
     parsed_srt: List[Dict],
     reconcile_min_freq: int = 2,
     reconcile_max_terms: int = DEFAULT_RECONCILE_MAX_TERMS,
     reconcile_max_doc_freq_ratio: float = DEFAULT_RECONCILE_MAX_DOC_FREQ_RATIO,
+    excluded_terms: Optional[Set[str]] = None,
 ) -> List[Tuple[str, List[int]]]:
-    """Select and rank candidate terms by specificity while enforcing frequency bounds
-    and dropping shorter sub-n-grams covered by a selected longer phrase.
+    """Select and rank candidate terms by specificity while enforcing frequency bounds,
+    excluding already-verified glossary terms, and dropping shorter sub-n-grams
+    covered by a selected longer phrase.
     """
     if reconcile_max_terms <= 0 or not parsed_srt:
         return []
+
+    normalized_excluded: Set[str] = set()
+    if excluded_terms:
+        for t in excluded_terms:
+            if not t:
+                continue
+            norm = _normalize_term_key(t)
+            if norm:
+                normalized_excluded.add(norm)
+            normalized_excluded.add(t.strip().lower())
 
     ngram_to_lines: Dict[str, List[int]] = {}
     ngram_mid_cap_counts: Dict[str, int] = {}
@@ -399,6 +443,11 @@ def _select_ledger_candidates(
     denom_ratio = max(reconcile_max_doc_freq_ratio, 0.01)
 
     for ng, line_indices in ngram_to_lines.items():
+        if normalized_excluded and (
+            ng in normalized_excluded
+            or any(_is_sub_ngram(ng, ex) for ex in normalized_excluded)
+        ):
+            continue
         freq = len(line_indices)
         if freq < reconcile_min_freq:
             continue
@@ -435,14 +484,23 @@ def _select_ledger_candidates(
     return selected
 
 
-def _format_ledger_prompt(target_lang_name: str, prompt_lines: List[str]) -> str:
-    return (
+def _format_ledger_prompt(
+    target_lang_name: str,
+    prompt_lines: List[str],
+    include_json_schema: bool = False,
+) -> str:
+    base = (
         f"You are a translation alignment auditor. Given a list of English terms and the translated subtitle lines "
         f"they appear in, identify the exact target language ({target_lang_name}) translation (rendering) used for "
         f"each term in each line.\n"
         f"Do not translate the term yourself; extract the translation that was actually written in the translated text.\n\n"
         f"Subtitles:\n"
-        f"{chr(10).join(prompt_lines)}\n\n"
+        f"{chr(10).join(prompt_lines)}\n"
+    )
+    if not include_json_schema:
+        return base
+    return (
+        f"{base}\n"
         f"Output JSON format:\n"
         f"{{\n"
         f"  \"terms\": [\n"
@@ -465,6 +523,7 @@ def _build_ledger_prompt(
     reconcile_min_freq: int = 2,
     reconcile_max_occurrences_per_term: int = DEFAULT_RECONCILE_MAX_OCCURRENCES_PER_TERM,
     reconcile_prompt_token_budget: int = DEFAULT_RECONCILE_PROMPT_TOKEN_BUDGET,
+    include_json_schema: bool = False,
 ) -> Tuple[str, List[Tuple[str, List[int]]]]:
     """Build a bounded consistency alignment prompt using stratified occurrence sampling
     and enforcing a hard `estimate_tokens(prompt) <= reconcile_prompt_token_budget` cap.
@@ -496,7 +555,9 @@ def _build_ledger_prompt(
             continue
 
         block = _format_term_block(term, sampled)
-        trial_prompt = _format_ledger_prompt(target_lang_name, prompt_lines + block)
+        trial_prompt = _format_ledger_prompt(
+            target_lang_name, prompt_lines + block, include_json_schema=include_json_schema
+        )
         if estimate_tokens(trial_prompt) <= reconcile_prompt_token_budget:
             prompt_lines.extend(block)
             included.append((term, sampled))
@@ -508,7 +569,9 @@ def _build_ledger_prompt(
         for k in range(len(sampled) - 1, min_occ - 1, -1):
             sub_indices = _stratified_sample_indices(all_indices, k)
             sub_block = _format_term_block(term, sub_indices)
-            sub_prompt = _format_ledger_prompt(target_lang_name, prompt_lines + sub_block)
+            sub_prompt = _format_ledger_prompt(
+                target_lang_name, prompt_lines + sub_block, include_json_schema=include_json_schema
+            )
             if estimate_tokens(sub_prompt) <= reconcile_prompt_token_budget:
                 fitted_block = sub_block
                 fitted_indices = sub_indices
@@ -523,7 +586,10 @@ def _build_ledger_prompt(
     if not included:
         return "", []
 
-    return _format_ledger_prompt(target_lang_name, prompt_lines), included
+    return (
+        _format_ledger_prompt(target_lang_name, prompt_lines, include_json_schema=include_json_schema),
+        included,
+    )
 
 
 def save_suggestions(project_name: str, new_suggestions: List[Dict]):
@@ -557,6 +623,9 @@ async def build_intra_episode_ledger(
     reconcile_prompt_token_budget: Optional[int] = DEFAULT_RECONCILE_PROMPT_TOKEN_BUDGET,
     reconcile_max_doc_freq_ratio: float = DEFAULT_RECONCILE_MAX_DOC_FREQ_RATIO,
     min_dominant_ratio: float = DEFAULT_MIN_DOMINANT_RATIO,
+    project_meta: Optional[Dict] = None,
+    exclude_glossary_terms: bool = True,
+    preselected_candidates: Optional[List[Tuple[str, List[int]]]] = None,
 ) -> List[Dict]:
     """Scan parsed_srt, build occurrences, call GenAI to align renderings,
     and find terms with target drift (different stems).
@@ -573,14 +642,31 @@ async def build_intra_episode_ledger(
         else reconcile_prompt_token_budget
     )
 
-    candidates = _select_ledger_candidates(
-        parsed_srt=parsed_srt,
-        reconcile_min_freq=reconcile_min_freq,
-        reconcile_max_terms=max_terms,
-        reconcile_max_doc_freq_ratio=reconcile_max_doc_freq_ratio,
-    )
+    proj_meta = project_meta if project_meta is not None else (storage.load_project_metadata(project_name) or {})
+    glossary_terms = {
+        t.get("term", "").strip().lower(): (t.get("translation") or "").strip()
+        for t in (proj_meta.get("glossary") or {}).get("terms", []) or []
+        if (t.get("term") or "").strip()
+    }
+    verified_glossary_terms = extract_verified_glossary_terms(proj_meta) if exclude_glossary_terms else None
+
+    if preselected_candidates is not None:
+        candidates = preselected_candidates
+    else:
+        candidates = _select_ledger_candidates(
+            parsed_srt=parsed_srt,
+            reconcile_min_freq=reconcile_min_freq,
+            reconcile_max_terms=max_terms,
+            reconcile_max_doc_freq_ratio=reconcile_max_doc_freq_ratio,
+            excluded_terms=verified_glossary_terms,
+        )
     if not candidates:
         return []
+
+    from utils.model_resolver import resolve_model
+    from utils.structured_output import use_structured_output
+    model_name = resolve_model("consistency", proj_meta)
+    structured_active = use_structured_output(model_name)
 
     prompt, included_candidates = _build_ledger_prompt(
         parsed_srt=parsed_srt,
@@ -590,6 +676,7 @@ async def build_intra_episode_ledger(
         reconcile_min_freq=reconcile_min_freq,
         reconcile_max_occurrences_per_term=max_occ,
         reconcile_prompt_token_budget=token_budget,
+        include_json_schema=not structured_active,
     )
     if not prompt or not included_candidates:
         return []
@@ -608,10 +695,6 @@ async def build_intra_episode_ledger(
 
         class LedgerResponse(BaseModel):
             terms: TypingList[TermRenderings]
-
-        from utils.model_resolver import resolve_model
-        metadata = storage.load_project_metadata(project_name) or {}
-        model_name = resolve_model("consistency", metadata)
 
         from adk_agents.llm_factory import generate
         response_text = await generate(
@@ -647,13 +730,6 @@ async def build_intra_episode_ledger(
 
         drift_findings = []
         new_suggestions = []
-
-        proj_meta = storage.load_project_metadata(project_name) or {}
-        glossary_terms = {
-            t.get("term", "").lower(): t.get("translation", "")
-            for t in proj_meta.get("glossary", {}).get("terms", [])
-            if t.get("term")
-        }
 
         for t_entry in terms_data:
             term = t_entry.get("term", "").strip()

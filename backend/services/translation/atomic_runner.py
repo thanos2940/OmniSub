@@ -824,11 +824,14 @@ async def _translate_episode_atomic(
                 update_job(job_id, log=f"{episode_name}: whole-episode request failed ({e}); falling back to scenes.")
                 break
 
+    scene_chunks_translated = 0
+
     async def _translate_scene_task(
         scene: Dict,
         prev_scene_lines: List[Dict] = None,
         next_scene_lines: List[Dict] = None
     ):
+        nonlocal scene_chunks_translated
         scene_label = f"Scene {scene['scene_id']}"
         update_job(job_id, scene_status={scene_label: "pending"})
 
@@ -858,6 +861,7 @@ async def _translate_episode_atomic(
                 update_job(job_id, progress=progress)
                 return
 
+            scene_chunks_translated += 1
             source_texts = [line.get("original", "") for line in lines_to_translate]
 
             few_shot_block = ""
@@ -1597,42 +1601,81 @@ async def _translate_episode_atomic(
         return False
 
     # Intra-episode consistency reconciliation
+    is_whole_episode_single_call = bool(use_whole_episode and scene_chunks_translated == 0)
     if global_config.get("intra_episode_reconcile_enabled", True):
         try:
-            from utils.consistency import build_intra_episode_ledger
-            update_job(job_id, log=f"Running intra-episode consistency reconciliation for {episode_name}...")
-            drift_findings = await build_intra_episode_ledger(
-                project_name=project_name,
-                parsed_srt=parsed_srt,
-                target_lang_code=target_lang_code,
-                target_lang_name=target_lang,
-                reconcile_min_freq=global_config.get("reconcile_min_freq", 2),
-                reconcile_max_terms=global_config.get("reconcile_max_terms", 15),
-                reconcile_max_occurrences_per_term=global_config.get("reconcile_max_occurrences_per_term", 12),
-                reconcile_prompt_token_budget=global_config.get("reconcile_prompt_token_budget", 4000),
+            from utils.consistency import (
+                _select_ledger_candidates,
+                build_intra_episode_ledger,
+                extract_verified_glossary_terms,
             )
-            if drift_findings:
-                total_minority = sum(len(d["minority_lines"]) for d in drift_findings)
-                max_reconcile = global_config.get("reconcile_max_lines", 30)
-                if total_minority <= max_reconcile:
-                    update_job(job_id, log=f"Found {len(drift_findings)} drifting terms affecting {total_minority} line(s). Re-translating...")
-                    retranslated_count = await _retranslate_minority_lines(
-                        project_name=project_name,
-                        parsed_srt=parsed_srt,
-                        drift_findings=drift_findings,
-                        target_lang_code=target_lang_code,
-                        target_lang_name=target_lang,
-                        job_id=job_id,
-                        rate_limiter=rate_limiter
+            strict_audit = bool(global_config.get("intra_episode_reconcile_strict", False))
+            reconcile_min_freq = global_config.get("reconcile_min_freq", 2)
+            reconcile_max_terms = global_config.get("reconcile_max_terms", 15)
+            excluded_terms = None if strict_audit else extract_verified_glossary_terms(project_meta)
+            ledger_candidates = _select_ledger_candidates(
+                parsed_srt=parsed_srt,
+                reconcile_min_freq=reconcile_min_freq,
+                reconcile_max_terms=reconcile_max_terms,
+                excluded_terms=excluded_terms,
+            )
+            if not ledger_candidates:
+                if is_whole_episode_single_call and not strict_audit:
+                    update_job(
+                        job_id,
+                        log=f"{episode_name}: skipping intra-episode consistency ledger (whole-episode single-call run; no unverified repeated terms).",
                     )
-                    if retranslated_count > 0:
-                        update_job(job_id, log=f"Reconciled {retranslated_count} lines successfully.")
+                    qc_stages["consistency_ledger"] = "skipped (whole-episode, no unverified candidates)"
                 else:
-                    update_job(job_id, log=f"Drift affects {total_minority} lines (exceeds cap of {max_reconcile}), skipping auto-reconciliation.")
+                    update_job(
+                        job_id,
+                        log=f"{episode_name}: skipping intra-episode consistency ledger (no unverified repeated terms).",
+                    )
+                    qc_stages["consistency_ledger"] = "skipped (no unverified candidates)"
             else:
-                update_job(job_id, log="No intra-episode consistency drift detected.")
+                update_job(job_id, log=f"Running intra-episode consistency reconciliation for {episode_name}...")
+                drift_findings = await build_intra_episode_ledger(
+                    project_name=project_name,
+                    parsed_srt=parsed_srt,
+                    target_lang_code=target_lang_code,
+                    target_lang_name=target_lang,
+                    reconcile_min_freq=reconcile_min_freq,
+                    reconcile_max_terms=reconcile_max_terms,
+                    reconcile_max_occurrences_per_term=global_config.get("reconcile_max_occurrences_per_term", 12),
+                    reconcile_prompt_token_budget=global_config.get("reconcile_prompt_token_budget", 4000),
+                    project_meta=project_meta,
+                    exclude_glossary_terms=not strict_audit,
+                    preselected_candidates=ledger_candidates,
+                )
+                if drift_findings:
+                    total_minority = sum(len(d["minority_lines"]) for d in drift_findings)
+                    max_reconcile = global_config.get("reconcile_max_lines", 30)
+                    if total_minority <= max_reconcile:
+                        update_job(job_id, log=f"Found {len(drift_findings)} drifting terms affecting {total_minority} line(s). Re-translating...")
+                        retranslated_count = await _retranslate_minority_lines(
+                            project_name=project_name,
+                            parsed_srt=parsed_srt,
+                            drift_findings=drift_findings,
+                            target_lang_code=target_lang_code,
+                            target_lang_name=target_lang,
+                            job_id=job_id,
+                            rate_limiter=rate_limiter
+                        )
+                        if retranslated_count > 0:
+                            update_job(job_id, log=f"Reconciled {retranslated_count} lines successfully.")
+                        qc_stages["consistency_ledger"] = f"ok ({len(drift_findings)} terms, {retranslated_count} reconciled)"
+                    else:
+                        update_job(job_id, log=f"Drift affects {total_minority} lines (exceeds cap of {max_reconcile}), skipping auto-reconciliation.")
+                        qc_stages["consistency_ledger"] = f"ok (cap exceeded: {total_minority}>{max_reconcile})"
+                else:
+                    update_job(job_id, log="No intra-episode consistency drift detected.")
+                    qc_stages["consistency_ledger"] = "ok (0 drift)"
         except Exception as e:
+            qc_stages["consistency_ledger"] = f"failed: {e}"
             update_job(job_id, log=f"Intra-episode reconciliation failed (non-critical): {e}")
+    else:
+        qc_stages["consistency_ledger"] = "skipped (disabled)"
+        update_job(job_id, log=f"{episode_name}: skipping intra-episode consistency ledger (disabled in settings).")
 
     # Sampled judge reviewer
     _review_sample_pct = float(global_config.get("review_episode_sample_pct", 1.0) or 0.0)
@@ -1753,24 +1796,63 @@ async def _translate_episode_atomic(
             from utils.episode_summaries import EpisodeSummaryManager
             from adk_agents.operations import generate_episode_summary_adk
 
-            proj_meta = storage.load_project_metadata(project_name)
-            show_name = proj_meta.get("show_name", project_name) if proj_meta else project_name
-            from utils.model_resolver import resolve_model
-            summary_model = resolve_model("summary", proj_meta)
+            try:
+                stored_episode_count = len(storage.list_episodes(project_name))
+            except Exception:
+                stored_episode_count = total_episodes
 
-            summary = await generate_episode_summary_adk(
-                parsed_srt,
-                episode_name,
-                show_name=show_name,
-                model_name=summary_model,
-            )
-
-            if summary:
+            if total_episodes <= 1 and stored_episode_count <= 1:
+                update_job(
+                    job_id,
+                    log=f"{episode_name}: skipping episode summary (single-episode project; no cross-episode context needed).",
+                )
+                qc_stages["episode_summary"] = "skipped (single-episode project)"
+            else:
                 ep_summary_mgr = EpisodeSummaryManager(project_name)
-                ep_summary_mgr.save_summary(episode_name, summary)
-                update_job(job_id, log=f"{episode_name}: Summary stored for future context.")
+                existing_summary = ep_summary_mgr.get_summary(episode_name)
+                if existing_summary and existing_summary.strip():
+                    update_job(
+                        job_id,
+                        log=f"{episode_name}: skipping episode summary (reusing existing summary).",
+                    )
+                    qc_stages["episode_summary"] = "skipped (existing summary reused)"
+                else:
+                    proj_meta = project_meta or storage.load_project_metadata(project_name)
+                    show_name = proj_meta.get("show_name", project_name) if proj_meta else project_name
+                    from utils.model_resolver import resolve_model
+                    summary_model = resolve_model("summary", proj_meta)
+
+                    summary = await generate_episode_summary_adk(
+                        parsed_srt,
+                        episode_name,
+                        show_name=show_name,
+                        model_name=summary_model,
+                    )
+
+                    if summary:
+                        ep_summary_mgr.save_summary(episode_name, summary)
+                        update_job(job_id, log=f"{episode_name}: Summary stored for future context.")
+                        qc_stages["episode_summary"] = "ok"
+                    else:
+                        qc_stages["episode_summary"] = "ok (empty)"
         except Exception as e:
+            qc_stages["episode_summary"] = f"failed: {e}"
             update_job(job_id, log=f"{episode_name}: Summary generation failed (non-critical): {e}")
+    else:
+        qc_stages["episode_summary"] = "skipped (disabled)"
+        update_job(job_id, log=f"{episode_name}: skipping episode summary (disabled in settings).")
+
+    try:
+        metadata["qc_stages"] = qc_stages
+        storage.save_episode_metadata(
+            project_name,
+            episode_name,
+            metadata,
+            update_stats=False,
+            refresh_cache=False,
+        )
+    except Exception as e:
+        logger.debug(f"{episode_name}: failed to persist post-summary qc_stages metadata: {e}")
 
     if checkpoint_path.exists():
         try:
