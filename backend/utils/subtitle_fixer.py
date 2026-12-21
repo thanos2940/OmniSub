@@ -1,3 +1,4 @@
+import bisect
 import copy
 import subprocess
 import sys
@@ -298,6 +299,74 @@ def _best_overlap_index(start: int, end: int, ranges) -> Optional[int]:
     return best_idx
 
 
+class _CueRangeIndex:
+    """Sorted start-time + prefix-max end-time index for cue overlap matching.
+
+    Equivalent to ``_best_overlap_index`` with earliest original ``idx``
+    tie-breaking, avoiding quadratic scans when matching many cues.
+    """
+
+    __slots__ = ("_entries", "_starts", "_prefix_max_end")
+
+    def __init__(self, ranges) -> None:
+        sorted_entries = sorted(ranges, key=lambda item: (item[1], item[0]))
+        self._entries = sorted_entries
+        self._starts = [rs for _, rs, _ in sorted_entries]
+        prefix_max_end = []
+        running_max = None
+        for _, _, re_ in sorted_entries:
+            if running_max is None or re_ > running_max:
+                running_max = re_
+            prefix_max_end.append(running_max)
+        self._prefix_max_end = prefix_max_end
+
+    def best_overlap_index(self, start: int, end: int) -> Optional[int]:
+        entries = self._entries
+        if not entries:
+            return None
+
+        starts = self._starts
+        best_idx: Optional[int] = None
+
+        if end > start:
+            prefix_max_end = self._prefix_max_end
+            best_ov = 0
+            pos = bisect.bisect_left(starts, end) - 1
+            while pos >= 0 and prefix_max_end[pos] > start:
+                idx, rs, re_ = entries[pos]
+                if re_ > start:
+                    ov = (end if end < re_ else re_) - (start if start > rs else rs)
+                    if ov > best_ov or (ov == best_ov and best_ov > 0 and idx < best_idx):
+                        best_ov = ov
+                        best_idx = idx
+                pos -= 1
+
+        if best_idx is None:
+            pos = bisect.bisect_left(starts, start)
+            n = len(entries)
+            if pos < n and starts[pos] == start:
+                return entries[pos][0]
+
+            right_idx: Optional[int] = None
+            right_dist: Optional[int] = None
+            if pos < n:
+                right_idx = entries[pos][0]
+                right_dist = starts[pos] - start
+
+            if pos > 0:
+                left_start = starts[pos - 1]
+                left_first = bisect.bisect_left(starts, left_start)
+                left_idx = entries[left_first][0]
+                left_dist = start - left_start
+                if right_dist is None or left_dist < right_dist or (
+                    left_dist == right_dist and left_idx < right_idx
+                ):
+                    return left_idx
+            return right_idx
+
+        return best_idx
+
+
 def _entry_target_text(entry: Dict, lang_code: Optional[str], primary_code: Optional[str]) -> str:
     if lang_code:
         t = (entry.get("translations") or {}).get(lang_code)
@@ -329,6 +398,7 @@ def _rebuild_cues_from_se(
         (idx, *_tc_ms_range(parsed_data[idx].get("timecode", "")))
         for idx in sent_indices
     ]
+    range_index = _CueRangeIndex(ranges)
 
     rebuilt_with_pos: List[Tuple[Optional[int], Dict]] = []
     matched_orig_indices: List[Optional[int]] = []
@@ -336,7 +406,7 @@ def _rebuild_cues_from_se(
 
     for nc in fixed:
         s, en = _tc_ms_range(nc["timecode"])
-        m = _best_overlap_index(s, en, ranges)
+        m = range_index.best_overlap_index(s, en)
         old = parsed_data[m] if (m is not None and 0 <= m < len(parsed_data)) else {}
         fixed_text = (nc.get("original") or "").strip()  # parse_srt stores text in 'original'
         first_for_old = (m is not None and m not in old_used)
