@@ -47,6 +47,7 @@ _NON_ALNUM_RE = re.compile(r"[^\w]+", re.UNICODE)
 _SE_RE = re.compile(r"(?i)\bS(\d{1,3})E(\d{1,3})\b")
 _YEAR_RE = re.compile(r"\s*\(\d{4}\)\s*$")
 _TEXT_EXTS = {".srt", ".ass", ".ssa", ".vtt"}
+_FORMATS = {".srt": "srt", ".ass": "ass", ".ssa": "ssa", ".vtt": "vtt"}
 
 # Alignment safety thresholds — if a new release is a drastically different cut
 # (e.g. Theatrical -> Director's Cut), we refuse to blindly resync and let
@@ -415,7 +416,7 @@ def archive_subtitle(
             resolved_cue_count = 0
     else:
         try:
-            subs = pysubs2.load(str(target_p))
+            subs = _load_subtitle_file(target_p)
             resolved_cue_count = len(subs.events)
         except Exception:
             resolved_cue_count = 0
@@ -527,8 +528,15 @@ def lookup_archive(
 # Alignment / Resync
 # ---------------------------------------------------------------------------
 
+def _load_subtitle_file(sub_path: Path) -> pysubs2.SSAFile:
+    from utils.text_repair import decode_subtitle_bytes
+
+    text = decode_subtitle_bytes(sub_path.read_bytes())
+    return pysubs2.SSAFile.from_string(text)
+
+
 def _dialogue_cues(sub_path: Path) -> List[Tuple[int, str]]:
-    subs = pysubs2.load(str(sub_path))
+    subs = _load_subtitle_file(sub_path)
     out: List[Tuple[int, str]] = []
     for ev in subs.events:
         if ev.is_comment:
@@ -621,14 +629,14 @@ def compute_linear_alignment(
 
 
 def _apply_linear_transform(target_in: Path, target_out: Path, scale: float, offset_ms: float) -> None:
-    subs = pysubs2.load(str(target_in))
+    subs = _load_subtitle_file(target_in)
     for ev in subs.events:
         ev.start = max(0, int(round(ev.start * scale + offset_ms)))
         ev.end = max(ev.start + 50, int(round(ev.end * scale + offset_ms)))
     target_out.parent.mkdir(parents=True, exist_ok=True)
     tmp = target_out.with_name(f"{target_out.name}.omnisub-tmp-{uuid.uuid4().hex[:8]}")
     try:
-        fmt = "ass" if target_out.suffix.lower() in (".ass", ".ssa") else "srt"
+        fmt = _FORMATS.get(target_out.suffix.lower(), "srt")
         content = subs.to_string(fmt)
         tmp.write_text(content, encoding="utf-8-sig")
         os.replace(tmp, target_out)
@@ -636,8 +644,23 @@ def _apply_linear_transform(target_in: Path, target_out: Path, scale: float, off
         tmp.unlink(missing_ok=True)
 
 
-def _try_alass(reference_sub: Path, target_in: Path, target_out: Path) -> bool:
-    binary = shutil.which("alass-cli") or shutil.which("alass")
+def _try_alass(
+    reference_sub: Path,
+    target_in: Path,
+    target_out: Path,
+    alass_path: Optional[str] = None,
+) -> bool:
+    from services.subtitle_timing import resolve_alass_cli
+
+    configured = alass_path
+    if configured is None:
+        try:
+            from utils import storage
+
+            configured = (storage.load_global_config() or {}).get("alass_path")
+        except Exception:
+            configured = None
+    binary = resolve_alass_cli(configured) if configured else resolve_alass_cli()
     if not binary:
         return False
     tmp = target_out.with_name(f"{target_out.name}.omnisub-tmp-{uuid.uuid4().hex[:8]}{target_out.suffix}")
@@ -699,12 +722,33 @@ def _extract_embedded_to_temp(media_path: Path, stream_index: int, ext: str, tmp
     return None
 
 
-def _write_srt_companion(ass_path: Path, srt_path: Path) -> bool:
+def _write_srt_companion(
+    ass_path: Path,
+    srt_path: Path,
+    ep_meta: Optional[Dict] = None,
+) -> bool:
     try:
-        subs = pysubs2.load(str(ass_path))
+        if srt_path.exists() or srt_path.is_symlink():
+            from services.autopilot import ownership
+
+            if not ownership.is_ours(srt_path, ep_meta):
+                logger.info(
+                    f"Skipping SRT companion for {ass_path.name}: existing {srt_path.name} is not OmniSub-owned"
+                )
+                return False
+
+        from utils.ass_parser import ass_text_to_dialogue_srt
+        from utils.text_repair import decode_subtitle_bytes
+
+        ass_text = decode_subtitle_bytes(ass_path.read_bytes())
+        srt_content = ass_text_to_dialogue_srt(ass_text)
+        if not srt_content.strip():
+            logger.debug(f"Skipping empty SRT companion for {ass_path.name} (no dialogue cues)")
+            return False
+
         tmp = srt_path.with_name(f"{srt_path.name}.omnisub-tmp-{uuid.uuid4().hex[:8]}")
         try:
-            tmp.write_text(subs.to_string("srt"), encoding="utf-8-sig")
+            tmp.write_text(srt_content, encoding="utf-8-sig")
             os.replace(tmp, srt_path)
         finally:
             tmp.unlink(missing_ok=True)
@@ -769,14 +813,20 @@ def restore_and_resync(
 
         # 2. Built-in pysubs2 cue-anchor linear resync (zero external dependencies)
         if method is None and ref_sub and archived_source and archived_source.is_file():
-            fit = compute_linear_alignment(archived_source, ref_sub)
-            if fit is not None:
-                _apply_linear_transform(archived_target, out_main, fit["scale"], fit["offset_ms"])
-                method = "anchor_linear"
-                off_s = fit["offset_ms"] / 1000.0
-                detail = (
-                    f"offset {off_s:+.2f}s, scale {fit['scale']:.4f}, "
-                    f"{int(fit['anchors'])} anchors ({fit['overlap']*100:.0f}% overlap)"
+            try:
+                fit = compute_linear_alignment(archived_source, ref_sub)
+                if fit is not None:
+                    _apply_linear_transform(archived_target, out_main, fit["scale"], fit["offset_ms"])
+                    method = "anchor_linear"
+                    off_s = fit["offset_ms"] / 1000.0
+                    detail = (
+                        f"offset {off_s:+.2f}s, scale {fit['scale']:.4f}, "
+                        f"{int(fit['anchors'])} anchors ({fit['overlap']*100:.0f}% overlap)"
+                    )
+            except Exception as e:
+                logger.warning(
+                    f"Linear archive alignment failed for {project_name}/{episode_name}; "
+                    f"falling back to audio sync: {e}"
                 )
 
         # 3. Fallback: ffsubsync against the new video's audio track
@@ -790,7 +840,7 @@ def restore_and_resync(
     outputs = [str(out_main)]
     if ext in (".ass", ".ssa"):
         out_srt = media.parent / f"{media.stem}.{lang_tag}.srt"
-        if _write_srt_companion(out_main, out_srt):
+        if _write_srt_companion(out_main, out_srt, ep_meta=ep_meta):
             outputs.append(str(out_srt))
 
     logger.info(

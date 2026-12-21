@@ -786,3 +786,370 @@ def test_deleted_db_and_sqlite_error_recovery(
         proj_meta={"media_type": "movie", "tmdb_id": "777"},
     ) is not None
     subtitle_archive._close_thread_connection()
+
+
+def _write_encoded_srt(path: Path, lines: list[tuple[int, int, str]], encoding: str) -> Path:
+    subs = pysubs2.SSAFile()
+    for start, end, text in lines:
+        subs.events.append(pysubs2.SSAEvent(start=start, end=end, text=text))
+    path.write_bytes(subs.to_string("srt").encode(encoding))
+    return path
+
+
+def test_linear_alignment_and_restore_handle_cp1252_and_cp1253_encodings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """CP1252 (e.g. byte 0x97 em-dash) and CP1253 (Greek) files decode and align without UnicodeDecodeError."""
+    monkeypatch.setattr(paths, "SUBTITLE_ARCHIVE_DIR", tmp_path / "archive")
+
+    # 1. CP1252 source with em-dash (\u2014 -> byte 0x97 in cp1252) and smart quotes
+    old_en_cp1252 = [
+        (10_000 + i * 15_000, 12_500 + i * 15_000, f"Wait\u2014unique CP1252 dialogue line {i}.")
+        for i in range(24)
+    ]
+    new_en_cp1252 = [
+        (13_500 + i * 15_000, 16_000 + i * 15_000, f"Wait\u2014unique CP1252 dialogue line {i}.")
+        for i in range(24)
+    ]
+    old_el_cp1253 = [
+        (10_000 + i * 15_000, 12_500 + i * 15_000, f"Μοναδική ελληνική γραμμή {i} από παλιό αρχείο.")
+        for i in range(24)
+    ]
+
+    old_dir = tmp_path / "old_cp1252"
+    old_dir.mkdir()
+    old_en_path = _write_encoded_srt(old_dir / "Movie.en.srt", old_en_cp1252, "cp1252")
+    old_el_path = _write_encoded_srt(old_dir / "Movie.el.srt", old_el_cp1253, "cp1253")
+    assert b"\x97" in old_en_path.read_bytes()
+
+    archive_id = subtitle_archive.archive_subtitle(
+        project_name="Legacy Encoding Movie",
+        episode_name="Legacy Encoding Movie",
+        lang="el",
+        target_path=old_el_path,
+        source_path=old_en_path,
+        proj_meta={"media_type": "movie", "tmdb_id": "4242"},
+    )
+    assert archive_id is not None
+    rec = subtitle_archive.lookup_archive(
+        project_name="Legacy Encoding Movie",
+        episode_name="Legacy Encoding Movie",
+        lang="el",
+        proj_meta={"media_type": "movie", "tmdb_id": "4242"},
+    )
+    assert rec is not None
+    assert rec["cue_count"] == 24
+
+    new_dir = tmp_path / "new_cp1252"
+    new_dir.mkdir()
+    new_video = new_dir / "Legacy Encoding Movie Bluray.mkv"
+    new_video.write_bytes(b"fake-mkv")
+    new_en_path = _write_encoded_srt(new_dir / "Legacy Encoding Movie Bluray.en.srt", new_en_cp1252, "cp1252")
+
+    res = subtitle_archive.restore_and_resync(
+        media_path=new_video,
+        project_name="Legacy Encoding Movie",
+        episode_name="Legacy Encoding Movie",
+        lang="el",
+        new_source_path=new_en_path,
+        proj_meta={"media_type": "movie", "tmdb_id": "4242"},
+    )
+    assert res is not None
+    assert res["method"] == "anchor_linear"
+    restored = pysubs2.load(res["outputs"][0])
+    assert len(restored.events) == 24
+    assert abs(restored.events[0].start - 13_500) <= 20
+    assert "Μοναδική ελληνική γραμμή 0" in restored.events[0].text
+
+    # 2. CP1253 source subtitles also succeed directly in compute_linear_alignment
+    cp1253_old = _write_encoded_srt(tmp_path / "src_old_1253.srt", old_el_cp1253, "cp1253")
+    cp1253_new = _write_encoded_srt(
+        tmp_path / "src_new_1253.srt",
+        [(s + 2000, e + 2000, t) for s, e, t in old_el_cp1253],
+        "cp1253",
+    )
+    fit = subtitle_archive.compute_linear_alignment(cp1253_old, cp1253_new)
+    assert fit is not None
+    assert abs(fit["offset_ms"] - 2000.0) <= 20.0
+
+
+def test_linear_alignment_parse_failure_falls_through_to_ffsubsync(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+):
+    """A decode/parse error during linear alignment logs a warning and falls through to _try_ffsubsync."""
+    monkeypatch.setattr(paths, "SUBTITLE_ARCHIVE_DIR", tmp_path / "archive")
+
+    old_en, old_el = _sample_dialogue(24, offset_ms=0, scale=1.0)
+    old_dir = tmp_path / "old_corrupt"
+    old_dir.mkdir()
+    old_en_path = _make_srt(old_dir / "Show.S01E01.en.srt", old_en)
+    old_el_path = _make_srt(old_dir / "Show.S01E01.el.srt", old_el)
+
+    subtitle_archive.archive_subtitle(
+        project_name="Corrupt Source Show",
+        episode_name="S01E01",
+        lang="el",
+        target_path=old_el_path,
+        source_path=old_en_path,
+        proj_meta={"media_type": "series", "tvdb_id": "5151"},
+        ep_meta={"season": 1, "episode": 1},
+    )
+
+    new_dir = tmp_path / "new_corrupt"
+    new_dir.mkdir()
+    new_video = new_dir / "Corrupt Source Show - S01E01.mkv"
+    new_video.write_bytes(b"fake-mkv")
+    corrupt_source = new_dir / "Corrupt Source Show - S01E01.en.srt"
+    corrupt_source.write_bytes(b"\x00\x01\x02not-a-valid-subtitle-file\xff\xfe")
+
+    monkeypatch.setattr(subtitle_archive, "_try_alass", lambda *a, **kw: False)
+
+    ffsubsync_calls = []
+
+    def fake_ffsubsync(video_path: Path, target_in: Path, target_out: Path) -> bool:
+        ffsubsync_calls.append((video_path, target_in, target_out))
+        target_out.write_bytes(target_in.read_bytes())
+        return True
+
+    monkeypatch.setattr(subtitle_archive, "_try_ffsubsync", fake_ffsubsync)
+
+    with caplog.at_level("WARNING", logger=subtitle_archive.logger.name):
+        res = subtitle_archive.restore_and_resync(
+            media_path=new_video,
+            project_name="Corrupt Source Show",
+            episode_name="S01E01",
+            lang="el",
+            new_source_path=corrupt_source,
+            proj_meta={"media_type": "series", "tvdb_id": "5151"},
+            ep_meta={"season": 1, "episode": 1},
+        )
+
+    assert res is not None
+    assert res["method"] == "ffsubsync"
+    assert len(ffsubsync_calls) == 1
+    assert "falling back to audio sync" in caplog.text
+
+
+def test_try_alass_uses_resolve_alass_cli_and_linear_transform_writes_vtt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """_try_alass resolves alass via subtitle_timing.resolve_alass_cli and _apply_linear_transform writes WebVTT."""
+    from unittest.mock import MagicMock
+    from services import subtitle_timing
+
+    ref_sub = _make_srt(tmp_path / "ref.en.srt", [(1000, 2000, "Hello")])
+    target_in = _make_srt(tmp_path / "target.el.srt", [(1000, 2000, "Γεια")])
+    target_out = tmp_path / "out.el.srt"
+
+    fake_alass = str(tmp_path / "custom-alass-cli")
+    resolve_calls = []
+
+    def fake_resolve(*args, **kwargs):
+        resolve_calls.append((args, kwargs))
+        return fake_alass
+
+    monkeypatch.setattr(subtitle_timing, "resolve_alass_cli", fake_resolve)
+    monkeypatch.setattr(subtitle_archive.shutil, "which", lambda *_a, **_kw: (_ for _ in ()).throw(
+        AssertionError("shutil.which should not be called directly by _try_alass")
+    ))
+
+    run_cmds = []
+
+    def fake_run(cmd, capture_output=True, timeout=60, check=False):
+        run_cmds.append(cmd)
+        Path(cmd[-1]).write_text("1\n00:00:02,000 --> 00:00:03,000\nΓεια\n", encoding="utf-8")
+        m = MagicMock()
+        m.returncode = 0
+        return m
+
+    monkeypatch.setattr(subtitle_archive.subprocess, "run", fake_run)
+
+    assert subtitle_archive._try_alass(ref_sub, target_in, target_out) is True
+    assert len(resolve_calls) == 1
+    assert run_cmds and run_cmds[0][0] == fake_alass
+    assert target_out.is_file()
+
+    # Verify _apply_linear_transform saves .vtt as valid WebVTT (not SRT)
+    vtt_in = tmp_path / "in.el.vtt"
+    vtt_in.write_text(
+        "WEBVTT\n\n00:00:01.000 --> 00:00:03.000\nΓεια σου κόσμε\n",
+        encoding="utf-8",
+    )
+    vtt_out = tmp_path / "shifted.el.vtt"
+    subtitle_archive._apply_linear_transform(vtt_in, vtt_out, scale=1.0, offset_ms=2500.0)
+    vtt_text = vtt_out.read_text(encoding="utf-8-sig")
+    assert vtt_text.startswith("WEBVTT")
+    assert "00:00:03.500 --> 00:00:05.500" in vtt_text
+    assert "Γεια σου κόσμε" in vtt_text
+
+
+def _layered_ass_text(*, include_dialogue: bool = True) -> str:
+    header = (
+        "[Script Info]\n"
+        "ScriptType: v4.00+\n"
+        "PlayResX: 1920\n"
+        "PlayResY: 1080\n\n"
+        "[V4+ Styles]\n"
+        "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, "
+        "Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, "
+        "Alignment, MarginL, MarginR, MarginV, Encoding\n"
+        "Style: Default,Arial,48,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,2,10,10,10,1\n"
+        "Style: Sign,Arial,36,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,8,10,10,10,1\n"
+        "Style: OP-Romaji,Arial,36,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,8,10,10,10,1\n\n"
+        "[Events]\n"
+        "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+    )
+    events = [
+        # Sign event
+        "Dialogue: 0,0:00:01.00,0:00:04.00,Sign,,0,0,0,,{\\pos(960,120)}ΚΕΦΑΛΑΙΟ 1\n",
+        # Vector drawing event (\p1)
+        "Dialogue: 0,0:00:01.00,0:00:04.00,Default,,0,0,0,,{\\p1}m 0 0 l 100 0 100 100 0 100{\\p0}\n",
+        # OP/ED karaoke event
+        "Dialogue: 0,0:00:05.00,0:00:09.00,OP-Romaji,,0,0,0,fx,{\\k30}Ka{\\k40}ra{\\k30}oke\n",
+    ]
+    if include_dialogue:
+        # Stacked duplicate dialogue layers with override tags
+        events.append("Dialogue: 0,0:00:10.00,0:00:13.00,Default,,0,0,0,,{\\bord4}Καλημέρα κόσμε!\n")
+        events.append("Dialogue: 1,0:00:10.00,0:00:13.00,Default,,0,0,0,,{\\i1}Καλημέρα κόσμε!{\\i0}\n")
+    return header + "".join(events)
+
+
+def test_layered_ass_companion_deduplicates_dialogue_skips_empty_and_respects_ownership(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Layered ASS restore emits 1 deduplicated dialogue cue, skips signs-only companions,
+    preserves unowned user SRTs, and refreshes OmniSub-owned SRTs."""
+    from services.autopilot import ownership
+
+    monkeypatch.setattr(paths, "SUBTITLE_ARCHIVE_DIR", tmp_path / "archive")
+    monkeypatch.setattr(paths, "DATA_DIR", tmp_path / "data")
+    monkeypatch.setattr(subtitle_archive, "_try_alass", lambda *a, **kw: False)
+
+    old_en, _ = _sample_dialogue(24, offset_ms=0, scale=1.0)
+    new_en, _ = _sample_dialogue(24, offset_ms=1000, scale=1.0)
+
+    old_dir = tmp_path / "old_layered"
+    old_dir.mkdir()
+    old_en_path = _make_srt(old_dir / "Anime.S01E01.en.srt", old_en)
+    old_ass_path = old_dir / "Anime.S01E01.el.ass"
+    old_ass_path.write_text(_layered_ass_text(include_dialogue=True), encoding="utf-8-sig")
+
+    subtitle_archive.archive_subtitle(
+        project_name="Layered Anime",
+        episode_name="S01E01",
+        lang="el",
+        target_path=old_ass_path,
+        source_path=old_en_path,
+        proj_meta={"media_type": "series", "tvdb_id": "8801"},
+        ep_meta={"season": 1, "episode": 1},
+    )
+
+    # 1. Missing SRT companion -> writes 1 deduplicated dialogue cue (no signs, drawings, or karaoke)
+    rel1 = tmp_path / "rel1"
+    rel1.mkdir()
+    vid1 = rel1 / "Layered Anime - S01E01.mkv"
+    vid1.write_bytes(b"fake")
+    en1 = _make_srt(rel1 / "Layered Anime - S01E01.en.srt", new_en)
+
+    res1 = subtitle_archive.restore_and_resync(
+        media_path=vid1,
+        project_name="Layered Anime",
+        episode_name="S01E01",
+        lang="el",
+        new_source_path=en1,
+        proj_meta={"media_type": "series", "tvdb_id": "8801"},
+        ep_meta={"season": 1, "episode": 1},
+    )
+    assert res1 is not None
+    out_ass1 = rel1 / "Layered Anime - S01E01.el.ass"
+    out_srt1 = rel1 / "Layered Anime - S01E01.el.srt"
+    assert str(out_ass1) in res1["outputs"]
+    assert str(out_srt1) in res1["outputs"]
+    srt_subs1 = pysubs2.load(str(out_srt1))
+    assert len(srt_subs1.events) == 1
+    assert srt_subs1.events[0].text == "Καλημέρα κόσμε!"
+
+    # 2. Existing foreign (unowned) user .el.srt -> preserved untouched and omitted from outputs
+    rel2 = tmp_path / "rel2"
+    rel2.mkdir()
+    vid2 = rel2 / "Layered Anime - S01E01.mkv"
+    vid2.write_bytes(b"fake")
+    en2 = _make_srt(rel2 / "Layered Anime - S01E01.en.srt", new_en)
+    user_srt = rel2 / "Layered Anime - S01E01.el.srt"
+    user_content = "1\n00:00:01,000 --> 00:00:02,000\nΧειροκίνητος υπότιτλος χρήστη\n"
+    user_srt.write_text(user_content, encoding="utf-8")
+
+    res2 = subtitle_archive.restore_and_resync(
+        media_path=vid2,
+        project_name="Layered Anime",
+        episode_name="S01E01",
+        lang="el",
+        new_source_path=en2,
+        proj_meta={"media_type": "series", "tvdb_id": "8801"},
+        ep_meta={"season": 1, "episode": 1},
+    )
+    assert res2 is not None
+    assert str(rel2 / "Layered Anime - S01E01.el.ass") in res2["outputs"]
+    assert str(user_srt) not in res2["outputs"]
+    assert user_srt.read_text(encoding="utf-8") == user_content
+
+    # 3. Existing OmniSub-owned .el.srt -> atomically refreshed with clean dialogue and included in outputs
+    rel3 = tmp_path / "rel3"
+    rel3.mkdir()
+    vid3 = rel3 / "Layered Anime - S01E01.mkv"
+    vid3.write_bytes(b"fake")
+    en3 = _make_srt(rel3 / "Layered Anime - S01E01.en.srt", new_en)
+    owned_srt = rel3 / "Layered Anime - S01E01.el.srt"
+    owned_srt.write_text("1\n00:00:01,000 --> 00:00:02,000\nΠαλιός σύντροφος OmniSub\n", encoding="utf-8-sig")
+    ownership.register_file(str(owned_srt), "Layered Anime", "S01E01")
+
+    res3 = subtitle_archive.restore_and_resync(
+        media_path=vid3,
+        project_name="Layered Anime",
+        episode_name="S01E01",
+        lang="el",
+        new_source_path=en3,
+        proj_meta={"media_type": "series", "tvdb_id": "8801"},
+        ep_meta={"season": 1, "episode": 1},
+    )
+    assert res3 is not None
+    assert str(owned_srt) in res3["outputs"]
+    refreshed_subs = pysubs2.load(str(owned_srt))
+    assert len(refreshed_subs.events) == 1
+    assert refreshed_subs.events[0].text == "Καλημέρα κόσμε!"
+
+    # 4. Signs-only ASS track -> skips writing .el.srt companion and omits from outputs
+    signs_ass = old_dir / "SignsOnly.S01E02.el.ass"
+    signs_ass.write_text(_layered_ass_text(include_dialogue=False), encoding="utf-8-sig")
+    subtitle_archive.archive_subtitle(
+        project_name="Layered Anime",
+        episode_name="S01E02",
+        lang="el",
+        target_path=signs_ass,
+        source_path=old_en_path,
+        proj_meta={"media_type": "series", "tvdb_id": "8801"},
+        ep_meta={"season": 1, "episode": 2},
+    )
+
+    rel4 = tmp_path / "rel4"
+    rel4.mkdir()
+    vid4 = rel4 / "Layered Anime - S01E02.mkv"
+    vid4.write_bytes(b"fake")
+    en4 = _make_srt(rel4 / "Layered Anime - S01E02.en.srt", new_en)
+
+    res4 = subtitle_archive.restore_and_resync(
+        media_path=vid4,
+        project_name="Layered Anime",
+        episode_name="S01E02",
+        lang="el",
+        new_source_path=en4,
+        proj_meta={"media_type": "series", "tvdb_id": "8801"},
+        ep_meta={"season": 1, "episode": 2},
+    )
+    assert res4 is not None
+    out_ass4 = rel4 / "Layered Anime - S01E02.el.ass"
+    out_srt4 = rel4 / "Layered Anime - S01E02.el.srt"
+    assert res4["outputs"] == [str(out_ass4)]
+    assert out_ass4.is_file()
+    assert not out_srt4.exists()
+
