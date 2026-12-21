@@ -21,6 +21,7 @@ _ACCENTED = "άέήίόύώΐΰ"
 _PLAIN = str.maketrans("άέήίόύώΐΰΆΈΉΊΌΎΏ", "αεηιουωϊϋΑΕΗΙΟΥΩ")
 _VOWELS = "αεηιουωϊϋ"
 _DIGRAPHS = ("ου", "αι", "ει", "οι", "αυ", "ευ", "υι")
+_MARKUP_TOKEN_RE = re.compile(r"</?[a-zA-Z][^>]*>|\{\\[^}]*\}|\\[Nnh]")
 _SPLIT = re.compile(r"(\s+|[.,;!?\"'\-…«»()\[\]<>{}\\/])")
 _GREEK = re.compile(r"[Ͱ-Ͽἀ-῿]")
 FIXED_WORDS = {"σάραντα": "σαράντα"}   # wrong entries of the old list of known names
@@ -32,12 +33,35 @@ def _plain(word: str) -> str:
     return word.lower().translate(_PLAIN)
 
 
-def _tokens(line: str) -> List[str]:
-    return _SPLIT.split(line or "")
+def _segment_subtitle_line(text: str) -> List[Tuple[str, bool]]:
+    """Split a subtitle line into ordered ``(segment_text, is_markup)`` tuples."""
+    if not text:
+        return []
+    segments: List[Tuple[str, bool]] = []
+    pos = 0
+    for match in _MARKUP_TOKEN_RE.finditer(text):
+        start, end = match.span()
+        if start > pos:
+            segments.append((text[pos:start], False))
+        segments.append((match.group(0), True))
+        pos = end
+    if pos < len(text):
+        segments.append((text[pos:], False))
+    return segments
 
 
-def _words(tokens: Iterable[str]) -> List[str]:
-    return [t for t in tokens if t and any(c.isalpha() for c in t)]
+def _tokens(line: str) -> List[Tuple[str, bool]]:
+    tokens: List[Tuple[str, bool]] = []
+    for seg_text, is_markup in _segment_subtitle_line(line or ""):
+        if is_markup:
+            tokens.append((seg_text, True))
+        else:
+            tokens.extend((t, False) for t in _SPLIT.split(seg_text) if t)
+    return tokens
+
+
+def _words(tokens: Iterable[Tuple[str, bool]]) -> List[str]:
+    return [t for t, is_markup in tokens if not is_markup and t and any(c.isalpha() for c in t)]
 
 
 def accent_on_first_syllable(word: str) -> bool:
@@ -83,8 +107,8 @@ def repair_line(line: str, evidence: Dict[str, Counter]) -> Tuple[str, List[Tupl
     changes: List[Tuple[str, str]] = []
     unresolved: List[str] = []
     out = []
-    for t in tokens:
-        if not t or not any(c.isalpha() for c in t) or not _GREEK.search(t):
+    for t, is_markup in tokens:
+        if is_markup or not t or not any(c.isalpha() for c in t) or not _GREEK.search(t):
             out.append(t)
             continue
         low = t.lower()
