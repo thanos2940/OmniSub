@@ -5,6 +5,7 @@ import re
 import pysubs2
 import pytest
 
+from utils.ass_parser import reconstruct_ass
 from utils.ass_sign_fit import (
     MIN_CONDENSE,
     MIN_FONT_FRACTION,
@@ -12,6 +13,7 @@ from utils.ass_sign_fit import (
     _strip_transforms,
     fit_sign_events,
     text_width,
+    wrap_words,
 )
 
 
@@ -649,5 +651,307 @@ class TestStackedSignLayers:
         fill_body = ev_fill.text[len(p_fill):]
         assert r"\N" in fill_body
         assert r"\fscx" not in fill_body
+
+
+class TestAssTextNormalizationBeforeSignFit:
+    @staticmethod
+    def _sample_ass_doc(
+        event_text: str,
+        *,
+        play_res_x: int = 1920,
+        fontsize: int = 60,
+        alignment: int = 5,
+    ) -> str:
+        return (
+            "[Script Info]\n"
+            "ScriptType: v4.00+\n"
+            f"PlayResX: {play_res_x}\n"
+            "PlayResY: 1080\n\n"
+            "[V4+ Styles]\n"
+            "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, "
+            "Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, "
+            "Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n"
+            f"Style: Sign,Arial,{fontsize},&H00FFFFFF,&H000000FF,&H00000000,&H00000000,"
+            f"0,0,0,0,100,100,0,0,1,2,0,{alignment},10,10,10,1\n\n"
+            "[Events]\n"
+            "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+            f"Dialogue: 0,0:00:01.00,0:00:04.00,Sign,,0,0,0,,{event_text}\n"
+        )
+
+    @pytest.mark.parametrize("sep", [r"\N", r"\n", "\r\n", "\n"])
+    def test_wrap_words_normalizes_line_breaks_identically(self, sep):
+        text = f"Alpha Beta{sep}Gamma Delta"
+        expected = wrap_words("Alpha Beta\nGamma Delta", 60.0, False, 1000.0)
+        assert wrap_words(text, 60.0, False, 1000.0) == expected == ["Alpha Beta", "Gamma Delta"]
+
+    def test_wrap_words_normalizes_hard_space_and_leaked_tags(self):
+        # \h must act as a word separator so wrapping can split across it.
+        limit = text_width("Department", 60.0, False) + 10.0
+        assert wrap_words(r"Department\hOperations", 60.0, False, limit) == ["Department", "Operations"]
+
+        # Closed and unclosed override tags must be stripped before measuring;
+        # plain non-override braces must preserve their inner word.
+        assert wrap_words(r"{\c&H00FF00&\fs90}Alpha Beta", 60.0, False, 1000.0) == ["Alpha Beta"]
+        assert wrap_words(r"{\fs90\c&H00FF00&Alpha Beta", 60.0, False, 1000.0) == ["Alpha Beta"]
+        assert wrap_words("a {b} c", 60.0, False, 1000.0) == ["a b c"]
+
+    @pytest.mark.parametrize("sep", [r"\N", r"\n", "\r\n"])
+    def test_fit_sign_events_multiline_escapes_that_fit_remain_untouched(self, sep):
+        """A two-line sign whose lines each fit individually must not be re-wrapped or
+        condensed just because the input uses \\N, \\n, or \\r\\n."""
+        subs = _make_subs(play_res_x=1920, fontsize=60.0, alignment=5)
+        line1 = "Central Station"
+        line2 = "North Entrance"
+        # Room at x=1500 is 2 * (1920*0.96 - 1500) = 686.4px:
+        # each line fits individually, while combined on one line they overflow.
+        room = 2.0 * (1920.0 * (1.0 - SAFE_MARGIN) - 1500.0)
+        assert text_width(line1, 60.0, False) < room
+        assert text_width(line2, 60.0, False) < room
+        assert text_width(f"{line1} {line2}", 60.0, False) > room
+
+        prefix = r"{\pos(1500,540)\an5\fs60}"
+        raw_text = f"{line1}{sep}{line2}"
+        ev = pysubs2.SSAEvent(start=0, end=3000, style="Sign", text=prefix + raw_text)
+        subs.events = [ev]
+
+        changed = fit_sign_events(subs, [(ev, prefix, raw_text, "", 0, 3000)])
+
+        assert changed == 0
+        assert ev.text == prefix + raw_text
+
+    def test_fit_sign_events_hard_space_wraps_instead_of_condensing(self):
+        """Words separated by \\h must be treated as space-separated words for wrapping."""
+        subs = _make_subs(play_res_x=1920, fontsize=60.0, alignment=7)
+        # Room at x=1400 is 1920*0.96 - 1400 = 443.2px; each word fits, together they overflow.
+        text_h = r"Department\hOperations"
+        prefix = r"{\pos(1400,200)\an7\fs60}"
+        ev = pysubs2.SSAEvent(start=0, end=3000, style="Sign", text=prefix + text_h)
+        subs.events = [ev]
+
+        changed = fit_sign_events(subs, [(ev, prefix, text_h, "", 0, 3000)])
+
+        assert changed == 1
+        body = ev.text[len(prefix):]
+        assert body == r"Department\NOperations"
+        assert r"\fscx" not in body
+
+    def test_fit_sign_events_parity_between_literal_newline_and_ass_newline(self):
+        """Literal \\n and ASS \\N inputs must produce identical fitting outcomes."""
+        line1 = "Department of Strategic Operations"
+        line2 = "Central Command"
+        prefix = r"{\pos(1150,200)\an7\fs60}"
+
+        subs_nl = _make_subs(play_res_x=1920, fontsize=60.0, alignment=7)
+        ev_nl = pysubs2.SSAEvent(start=0, end=3000, style="Sign", text=prefix + f"{line1}\\N{line2}")
+        subs_nl.events = [ev_nl]
+        changed_nl = fit_sign_events(subs_nl, [(ev_nl, prefix, f"{line1}\n{line2}", "", 0, 3000)])
+
+        subs_ass = _make_subs(play_res_x=1920, fontsize=60.0, alignment=7)
+        ev_ass = pysubs2.SSAEvent(start=0, end=3000, style="Sign", text=prefix + f"{line1}\\N{line2}")
+        subs_ass.events = [ev_ass]
+        changed_ass = fit_sign_events(subs_ass, [(ev_ass, prefix, f"{line1}\\N{line2}", "", 0, 3000)])
+
+        assert changed_nl == changed_ass == 1
+        assert ev_nl.text == ev_ass.text
+        assert r"\fscx" not in ev_nl.text
+
+    @pytest.mark.parametrize(
+        "leaked_text",
+        [
+            r"{\pos(960,540)\an5\fs80\c&H00FF00&\fnSomeVeryLongFontName}OPEN",
+            r"{\fs80\c&H00FF00&\bord4\shad2\fscx120OPEN",
+        ],
+    )
+    def test_fit_sign_events_leaked_override_tags_do_not_trigger_false_condense(self, leaked_text):
+        """Leaked closed or unclosed override tags must be stripped before measuring width."""
+        subs = _make_subs(play_res_x=640, fontsize=60.0, alignment=5)
+        # Room at x=320 is 640 * 0.92 = 588.8px: "OPEN" fits easily, whereas the raw tag
+        # string is a single long token that would previously trigger {\fscx62\fs43}.
+        prefix = r"{\pos(320,200)\an5\fs60}"
+        ev = pysubs2.SSAEvent(start=0, end=3000, style="Sign", text=prefix + "OPEN")
+        subs.events = [ev]
+
+        changed = fit_sign_events(subs, [(ev, prefix, leaked_text, "", 0, 3000)])
+
+        assert changed == 0
+        assert ev.text == prefix + "OPEN"
+
+    @pytest.mark.parametrize(
+        "tags_only",
+        [
+            r"{\i1}{\b1}",
+            r"  {\an5\fs60\c&HFFFFFF&}  ",
+            r"{\fs60\c&H00FF00&",
+        ],
+    )
+    def test_fit_sign_events_skips_tags_only_text_without_injecting_scale(self, tags_only):
+        """If stripping leaked override tags leaves empty or whitespace-only text,
+        fit_sign_events must skip the item without injecting \\fscx or \\fs."""
+        subs = _make_subs(play_res_x=640, fontsize=60.0, alignment=5)
+        prefix = r"{\pos(320,200)\an5\fs60}"
+        ev = pysubs2.SSAEvent(start=0, end=3000, style="Sign", text=prefix)
+        subs.events = [ev]
+
+        changed = fit_sign_events(subs, [(ev, prefix, tags_only, "", 0, 3000)])
+
+        assert changed == 0
+        assert ev.text == prefix
+        assert r"\fscx" not in ev.text
+        assert ev.text.count(r"\fs") == 1
+
+    def test_fit_sign_events_preserves_words_in_non_override_braces(self):
+        """Plain non-override braces like 'a {b} c' must keep their inner words."""
+        subs = _make_subs(play_res_x=1920, fontsize=60.0, alignment=7)
+        # Room at x=1400 is 443.2px; text overflows so it wraps and rewrites ev.text.
+        text = "Department {Special} Operations"
+        prefix = r"{\pos(1400,200)\an7\fs60}"
+        ev = pysubs2.SSAEvent(start=0, end=3000, style="Sign", text=prefix + text)
+        subs.events = [ev]
+
+        changed = fit_sign_events(subs, [(ev, prefix, text, "", 0, 3000)])
+
+        assert changed == 1
+        body = ev.text[len(prefix):]
+        assert "Special" in body
+        assert "{" not in body and "}" not in body
+        assert r"\N" in body
+
+    @pytest.mark.parametrize("use_metadata", [True, False])
+    @pytest.mark.parametrize("sep", [r"\N", r"\n", "\r\n", "\n"])
+    def test_reconstruct_ass_fitting_two_line_sign_not_oversplit(self, use_metadata, sep):
+        """Both reconstruct_ass branches must pass sanitized plain text to sign fitting so a
+        fitting two-line sign with \\N, \\n, or \\r\\n stays two lines instead of splitting."""
+        prefix = r"{\pos(1500,540)\an5\fs60}"
+        orig_doc = self._sample_ass_doc(f"{prefix}Original Sign")
+        line1 = "Central Station"
+        line2 = "North Entrance"
+        translated = f"{line1}{sep}{line2}"
+
+        entry = {
+            "id": "1",
+            "timecode": "00:00:01,000 --> 00:00:04,000",
+            "original": "Original Sign",
+            "translated": translated,
+        }
+        if use_metadata:
+            entry["_ass"] = {
+                "index": 0,
+                "translatable": True,
+                "kind": "sign",
+                "prefix_tags": prefix,
+                "suffix_tags": "",
+                "start_ms": 1000,
+                "end_ms": 4000,
+            }
+
+        out = reconstruct_ass([entry], original_content=orig_doc)
+        subs = pysubs2.SSAFile.from_string(out, format_="ass")
+        assert len(subs.events) == 1
+        ev_text = subs.events[0].text
+        assert ev_text.startswith(prefix)
+        body = ev_text[len(prefix):]
+        expected_sep = r"\n" if sep == r"\n" else r"\N"
+        assert body == f"{line1}{expected_sep}{line2}"
+        assert r"\fscx" not in body
+
+    @pytest.mark.parametrize("use_metadata", [True, False])
+    @pytest.mark.parametrize(
+        "leaked_translated",
+        [
+            r"{\pos(320,200)\an5\fs80\c&H00FF00&\fnSomeVeryLongFontName}OPEN",
+            r"{\fs80\c&H00FF00&\bord4\shad2\fscx120OPEN",
+        ],
+    )
+    def test_reconstruct_ass_leaked_override_tags_do_not_shrink_fitting_sign(
+        self, use_metadata, leaked_translated
+    ):
+        """Both reconstruct_ass branches must strip leaked override tags before sign fitting
+        so a short fitting sign is not shrunk with \\fscx / \\fs."""
+        prefix = r"{\pos(320,200)\an5\fs60}"
+        orig_doc = self._sample_ass_doc(f"{prefix}Sign", play_res_x=640)
+
+        entry = {
+            "id": "1",
+            "timecode": "00:00:01,000 --> 00:00:04,000",
+            "original": "Sign",
+            "translated": leaked_translated,
+        }
+        if use_metadata:
+            entry["_ass"] = {
+                "index": 0,
+                "translatable": True,
+                "kind": "sign",
+                "prefix_tags": prefix,
+                "suffix_tags": "",
+                "start_ms": 1000,
+                "end_ms": 4000,
+            }
+
+        out = reconstruct_ass([entry], original_content=orig_doc)
+        subs = pysubs2.SSAFile.from_string(out, format_="ass")
+        assert len(subs.events) == 1
+        assert subs.events[0].text == prefix + "OPEN"
+
+    @pytest.mark.parametrize("use_metadata", [True, False])
+    def test_reconstruct_ass_tags_only_sign_does_not_inject_scale(self, use_metadata):
+        """Tags-only translation must leave empty body without injecting \\fscx or \\fs."""
+        prefix = r"{\pos(320,200)\an5\fs60}"
+        orig_doc = self._sample_ass_doc(f"{prefix}Sign", play_res_x=640)
+
+        entry = {
+            "id": "1",
+            "timecode": "00:00:01,000 --> 00:00:04,000",
+            "original": "Sign",
+            "translated": r"{\c&H00FF00&\fs80}",
+        }
+        if use_metadata:
+            entry["_ass"] = {
+                "index": 0,
+                "translatable": True,
+                "kind": "sign",
+                "prefix_tags": prefix,
+                "suffix_tags": "",
+                "start_ms": 1000,
+                "end_ms": 4000,
+            }
+
+        out = reconstruct_ass([entry], original_content=orig_doc)
+        subs = pysubs2.SSAFile.from_string(out, format_="ass")
+        assert len(subs.events) == 1
+        assert subs.events[0].text == prefix
+
+    def test_reconstruct_ass_parity_between_literal_newline_and_ass_newline(self):
+        """reconstruct_ass must produce identical output for literal \\n and ASS \\N signs."""
+        prefix = r"{\pos(1150,200)\an7\fs60}"
+        orig_doc = self._sample_ass_doc(f"{prefix}Original Sign", alignment=7)
+        line1 = "Department of Strategic Operations"
+        line2 = "Central Command"
+
+        def _run(translated: str) -> str:
+            entry = {
+                "id": "1",
+                "timecode": "00:00:01,000 --> 00:00:04,000",
+                "original": "Original Sign",
+                "translated": translated,
+                "_ass": {
+                    "index": 0,
+                    "translatable": True,
+                    "kind": "sign",
+                    "prefix_tags": prefix,
+                    "suffix_tags": "",
+                    "start_ms": 1000,
+                    "end_ms": 4000,
+                },
+            }
+            out = reconstruct_ass([entry], original_content=orig_doc)
+            subs = pysubs2.SSAFile.from_string(out, format_="ass")
+            return subs.events[0].text
+
+        out_nl = _run(f"{line1}\n{line2}")
+        out_ass = _run(f"{line1}\\N{line2}")
+        assert out_nl == out_ass
+        assert out_nl.startswith(prefix)
+        assert r"\fscx" not in out_nl
+
 
 
