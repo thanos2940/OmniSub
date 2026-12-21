@@ -3,7 +3,10 @@ from datetime import datetime
 from typing import List, Dict, Optional
 from fastapi import APIRouter, HTTPException, BackgroundTasks
 from utils import storage
-from utils.cache_manager import invalidate_cache as _invalidate_translation_cache
+from utils.cache_manager import (
+    invalidate_cache_async as _invalidate_translation_cache,
+    invalidate_project_tree_async,
+)
 from utils.jobs_manager import create_job, update_job
 from utils.llm_utils import parse_glossary_from_text
 from adk_config import adk_session_manager
@@ -176,7 +179,7 @@ async def _process_create_glossary(job_id: str, project_name: str, episode_names
             )
 
         metadata["glossary"] = result
-        _invalidate_translation_cache(metadata)
+        await _invalidate_translation_cache(metadata)
         storage.save_project_metadata(project_name, metadata)
         await adk_session_manager.update_glossary(project_name, result)
 
@@ -376,7 +379,7 @@ async def _process_create_context(job_id: str, project_name: str, episode_names:
 
 
         metadata["context_guide"] = enhanced_context
-        _invalidate_translation_cache(metadata)
+        await _invalidate_translation_cache(metadata)
         storage.save_project_metadata(project_name, metadata)
         await adk_session_manager.update_context(project_name, enhanced_context)
         
@@ -436,7 +439,7 @@ async def _process_enhance_context(job_id: str, project_name: str, model: str, w
             )
 
         metadata["context_guide"] = enhanced_guide
-        _invalidate_translation_cache(metadata)
+        await _invalidate_translation_cache(metadata)
         storage.save_project_metadata(project_name, metadata)
         await adk_session_manager.update_context(project_name, enhanced_guide)
         
@@ -575,17 +578,9 @@ async def sync_import(project_name: str, request: SyncImportRequest):
                 added_count += 1
                 
         parent_metadata["glossary"] = {"terms": parent_terms}
-        _invalidate_translation_cache(parent_metadata)
+        await invalidate_project_tree_async(project_name, root_metadata=parent_metadata)
         storage.save_project_metadata(project_name, parent_metadata)
         await adk_session_manager.update_glossary(project_name, parent_metadata["glossary"])
-        
-        # Cascade cache invalidation to all descendants
-        from utils.cache_manager import invalidate_project_cache
-        for desc in storage.get_descendant_projects(project_name):
-            desc_name = desc.get("name") if isinstance(desc, dict) else desc
-            if not desc_name:
-                continue
-            invalidate_project_cache(desc_name)
         
     # Import character profiles
     if request.characters:

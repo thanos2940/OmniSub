@@ -55,6 +55,7 @@ async def ensure_project_context(
     """
     say = log or (lambda _msg: None)
 
+    should_invalidate = False
     async with _project_lock(project_name):
         meta = storage.load_project_metadata(project_name) or {}
         glossary = meta.get("glossary") or {"terms": []}
@@ -114,11 +115,7 @@ async def ensure_project_context(
 
         if changed:
             storage.save_project_metadata(project_name, fresh)
-            try:
-                from utils.cache_manager import invalidate_project_cache
-                invalidate_project_cache(project_name)
-            except Exception:
-                pass
+            should_invalidate = True
             try:
                 from adk_config import adk_session_manager
                 if need_context:
@@ -133,10 +130,19 @@ async def ensure_project_context(
                 f"glossary_terms={len((fresh.get('glossary') or {}).get('terms', []))}"
             )
 
-        return (
+        result_pair = (
             fresh.get("glossary") or glossary,
             fresh.get("context_guide") or context_guide,
         )
+
+    if should_invalidate:
+        try:
+            from utils.cache_manager import invalidate_project_cache_async
+            await invalidate_project_cache_async(project_name)
+        except Exception:
+            pass
+
+    return result_pair
 
 
 # ---------------------------------------------------------------------------

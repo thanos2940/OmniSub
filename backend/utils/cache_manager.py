@@ -26,8 +26,9 @@ import logging
 import os
 import threading
 import weakref
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, Generator, List, Optional, Tuple
+from typing import Any, Dict, Generator, List, Optional, Sequence, Set, Tuple
 
 from google import genai
 from google.genai import types as genai_types
@@ -48,6 +49,9 @@ MAX_CACHE_TTL_SECONDS = 86400
 DEFAULT_EXPIRY_MARGIN_SECONDS = 300
 TRANSIENT_FAILURE_COOLDOWN_SECONDS = 300
 NON_RETRYABLE_COOLDOWN_SECONDS = 86400
+REMOTE_DELETE_MAX_WORKERS = 6
+REMOTE_DELETE_TIMEOUT_SECONDS = 10.0
+_BACKGROUND_DELETE_GRACE_SECONDS = 0.005
 
 _NON_RETRYABLE_ERROR_MARKERS = (
     "too small",
@@ -86,6 +90,57 @@ _client_cache: Dict[Tuple[str, Any], Any] = {}
 _slot_locks_by_loop: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, Dict[Tuple[str, str], asyncio.Lock]]" = (
     weakref.WeakKeyDictionary()
 )
+_delete_executor_lock = threading.Lock()
+_delete_executor: Optional[ThreadPoolExecutor] = None
+_delete_semaphores_by_loop: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore]" = (
+    weakref.WeakKeyDictionary()
+)
+_background_delete_tasks_by_loop: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, Set[asyncio.Task]]" = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def _get_delete_executor() -> ThreadPoolExecutor:
+    """Return a dedicated bounded ThreadPoolExecutor for background remote cache deletes."""
+    global _delete_executor
+    with _delete_executor_lock:
+        if _delete_executor is None:
+            _delete_executor = ThreadPoolExecutor(
+                max_workers=REMOTE_DELETE_MAX_WORKERS,
+                thread_name_prefix="cache-delete",
+            )
+        return _delete_executor
+
+
+def _get_delete_semaphore() -> asyncio.Semaphore:
+    """Return a per-event-loop Semaphore bounding concurrent remote cache deletes."""
+    loop = asyncio.get_running_loop()
+    sem = _delete_semaphores_by_loop.get(loop)
+    if sem is None:
+        sem = asyncio.Semaphore(REMOTE_DELETE_MAX_WORKERS)
+        _delete_semaphores_by_loop[loop] = sem
+    return sem
+
+
+def _get_background_delete_tasks() -> Set[asyncio.Task]:
+    """Return the set of active background remote delete tasks for the running loop."""
+    loop = asyncio.get_running_loop()
+    tasks = _background_delete_tasks_by_loop.get(loop)
+    if tasks is None:
+        tasks = set()
+        _background_delete_tasks_by_loop[loop] = tasks
+    return tasks
+
+
+def _consume_future_exception(fut: Any) -> None:
+    """Retrieve any exception on a completed future so Python never logs unhandled warnings."""
+    try:
+        if not fut.cancelled():
+            exc = fut.exception()
+            if exc is not None:
+                logger.debug(f"Background remote cache delete raised: {exc}")
+    except Exception:
+        pass
 
 
 def _get_slot_lock(project_key: str, slot_key: str) -> asyncio.Lock:
@@ -318,17 +373,18 @@ def compute_fingerprint(
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
 
 
-def invalidate_cache(metadata: Dict) -> Dict:
+def extract_and_clear_cache_metadata(metadata: Dict) -> List[str]:
     """
-    Clear all cached content references from project metadata.
-    
-    Call this whenever glossary or context_guide is modified.
-    Deletes every remote cache tracked in context_cache_slots as well as any
-    legacy context_cache_name, then clears all cache metadata fields.
-    Returns the updated metadata dict (caller must save it).
+    Extract deduplicated remote cache names from context_cache_slots and legacy
+    context_cache_name, then clear all cache metadata fields in memory.
+
+    Does NOT perform any remote Gemini delete RPCs or disk I/O.
     """
-    cache_names = []
-    seen = set()
+    if not isinstance(metadata, dict):
+        return []
+
+    cache_names: List[str] = []
+    seen: Set[str] = set()
 
     slots = metadata.get("context_cache_slots")
     if isinstance(slots, dict):
@@ -344,14 +400,138 @@ def invalidate_cache(metadata: Dict) -> Dict:
         seen.add(legacy_name)
         cache_names.append(legacy_name)
 
+    _sync_legacy_cache_keys(metadata, None, None, None)
+    metadata["context_cache_slots"] = {}
+    return cache_names
+
+
+def _dedupe_cache_names(cache_names: Sequence[str]) -> List[str]:
+    seen: Set[str] = set()
+    unique: List[str] = []
+    for name in cache_names:
+        if name and name not in seen:
+            seen.add(name)
+            unique.append(name)
+    return unique
+
+
+async def _delete_remote_cache_with_timeout(
+    cache_name: str,
+    *,
+    timeout: float = REMOTE_DELETE_TIMEOUT_SECONDS,
+) -> None:
+    """Run a single best-effort remote delete in the bounded delete pool with a timeout."""
+    sem = _get_delete_semaphore()
+    loop = asyncio.get_running_loop()
+    executor = _get_delete_executor()
+    async with sem:
+        fut = loop.run_in_executor(executor, _delete_remote_cache, cache_name)
+        fut.add_done_callback(_consume_future_exception)
+        try:
+            await asyncio.wait_for(asyncio.shield(fut), timeout=timeout)
+        except asyncio.TimeoutError:
+            logger.debug(f"Timed out deleting remote cache '{cache_name}' after {timeout:.1f}s")
+        except asyncio.CancelledError:
+            logger.debug(f"Cancelled remote cache delete task for '{cache_name}'")
+            raise
+        except Exception as e:
+            logger.debug(f"Background delete failed for '{cache_name}': {e}")
+
+
+async def _schedule_remote_cache_deletes(
+    cache_names: Sequence[str],
+    *,
+    timeout: Optional[float] = None,
+    grace_seconds: Optional[float] = None,
+) -> List[asyncio.Task]:
+    """
+    Dispatch remote cache deletes to bounded background tasks on the running event loop.
+
+    Performs a short non-blocking wait (default 15ms) so fast deletes complete before
+    returning while slow RPCs continue in the background without blocking the caller or
+    stalling the event loop.
+    """
+    unique_names = _dedupe_cache_names(cache_names)
+    if not unique_names:
+        return []
+
+    effective_timeout = REMOTE_DELETE_TIMEOUT_SECONDS if timeout is None else float(timeout)
+    effective_grace = _BACKGROUND_DELETE_GRACE_SECONDS if grace_seconds is None else float(grace_seconds)
+    active_tasks = _get_background_delete_tasks()
+    created_tasks: List[asyncio.Task] = []
+
+    for name in unique_names:
+        task = asyncio.create_task(
+            _delete_remote_cache_with_timeout(name, timeout=effective_timeout),
+            name=f"cache-delete:{name}",
+        )
+        active_tasks.add(task)
+
+        def _on_done(done_task: asyncio.Task, _bucket: Set[asyncio.Task] = active_tasks) -> None:
+            _bucket.discard(done_task)
+            _consume_future_exception(done_task)
+
+        task.add_done_callback(_on_done)
+        created_tasks.append(task)
+
+    if effective_grace > 0:
+        await asyncio.wait(created_tasks, timeout=effective_grace)
+
+    return created_tasks
+
+
+async def drain_background_cache_deletes(
+    timeout: float = 5.0,
+    *,
+    shutdown_executor: bool = False,
+) -> None:
+    """
+    Wait up to ``timeout`` seconds for in-flight background remote cache delete tasks
+    on the current event loop, cancelling any stragglers cleanly.
+    """
+    global _delete_executor
+    loop = asyncio.get_running_loop()
+    tasks = list(_background_delete_tasks_by_loop.get(loop) or ())
+    if tasks:
+        _, pending = await asyncio.wait(tasks, timeout=max(0.0, float(timeout)))
+        if pending:
+            for task in pending:
+                task.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
+
+    if shutdown_executor:
+        with _delete_executor_lock:
+            executor = _delete_executor
+            _delete_executor = None
+        if executor is not None:
+            executor.shutdown(wait=False, cancel_futures=True)
+
+
+def invalidate_cache(metadata: Dict) -> Dict:
+    """
+    Clear all cached content references from project metadata.
+    
+    Call this whenever glossary or context_guide is modified.
+    Deletes every remote cache tracked in context_cache_slots as well as any
+    legacy context_cache_name, then clears all cache metadata fields.
+    Returns the updated metadata dict (caller must save it).
+    """
+    cache_names = extract_and_clear_cache_metadata(metadata)
     for cache_name in cache_names:
         try:
             _delete_remote_cache(cache_name)
         except Exception as e:
             logger.debug(f"Could not delete cache '{cache_name}' during invalidation: {e}")
+    return metadata
 
-    _sync_legacy_cache_keys(metadata, None, None, None)
-    metadata["context_cache_slots"] = {}
+
+async def invalidate_cache_async(metadata: Dict) -> Dict:
+    """
+    Async version of invalidate_cache: clears cache metadata in memory immediately and
+    dispatches remote Gemini cache deletes to the bounded background worker pool.
+    """
+    cache_names = extract_and_clear_cache_metadata(metadata)
+    await _schedule_remote_cache_deletes(cache_names)
     return metadata
 
 
@@ -393,20 +573,134 @@ def invalidate_cache_slot(
     return metadata
 
 
-def invalidate_project_cache(project_name: str) -> Optional[Dict]:
+def _clear_project_cache_local(project_name: str) -> Tuple[Optional[Dict], List[str]]:
     """
-    Delete all remote caches, clear context_cache_* fields, and persist project.json
-    atomically under storage.get_project_lock(project_name).
+    Load project.json, clear context_cache_* fields, and save project.json under
+    storage.get_project_lock(project_name). Releases the lock before returning
+    the extracted remote cache names.
     """
     from utils import storage
 
     with storage.get_project_lock(project_name):
         metadata = storage.load_project_metadata(project_name)
         if not metadata:
-            return None
-        invalidate_cache(metadata)
+            return None, []
+        cache_names = extract_and_clear_cache_metadata(metadata)
         storage.save_project_metadata(project_name, metadata)
-        return metadata
+        return metadata, cache_names
+
+
+def _clear_projects_cache_local(project_names: Sequence[str]) -> Tuple[List[str], List[str]]:
+    """
+    Clear and persist cache metadata for multiple projects sequentially, holding each
+    project's lock only across its own load + clear + save.
+    Returns (invalidated_project_names, deduplicated_cache_names).
+    """
+    invalidated: List[str] = []
+    all_cache_names: List[str] = []
+    for proj_name in project_names:
+        if not proj_name:
+            continue
+        meta, names = _clear_project_cache_local(proj_name)
+        if meta is not None:
+            invalidated.append(proj_name)
+            all_cache_names.extend(names)
+    return invalidated, _dedupe_cache_names(all_cache_names)
+
+
+def invalidate_project_cache(project_name: str) -> Optional[Dict]:
+    """
+    Clear context_cache_* fields and persist project.json atomically under
+    storage.get_project_lock(project_name), release the lock, and then delete
+    all extracted remote caches.
+    """
+    metadata, cache_names = _clear_project_cache_local(project_name)
+    if metadata is None:
+        return None
+    for cache_name in cache_names:
+        try:
+            _delete_remote_cache(cache_name)
+        except Exception as e:
+            logger.debug(f"Could not delete cache '{cache_name}' during invalidation: {e}")
+    return metadata
+
+
+async def invalidate_project_cache_async(project_name: str) -> Optional[Dict]:
+    """
+    Async version of invalidate_project_cache: runs project_lock + disk I/O off the
+    event loop via asyncio.to_thread, releases project_lock immediately after saving,
+    and dispatches remote deletes to the bounded background worker pool.
+    """
+    metadata, cache_names = await asyncio.to_thread(_clear_project_cache_local, project_name)
+    if metadata is None:
+        return None
+    await _schedule_remote_cache_deletes(cache_names)
+    return metadata
+
+
+def _clear_project_tree_local(
+    project_name: str,
+    *,
+    include_root: bool,
+) -> Tuple[List[str], List[str]]:
+    """
+    Clear cache metadata for the root project (when include_root is True) and all
+    descendant projects in a single worker-thread call, holding each project's lock
+    only across its own load + clear + save.
+    Returns (invalidated_descendant_names, deduplicated_cache_names).
+    """
+    from utils import storage
+
+    cache_names: List[str] = []
+    if include_root:
+        _, root_names = _clear_project_cache_local(project_name)
+        cache_names.extend(root_names)
+
+    raw_descendants = storage.get_descendant_projects(project_name)
+    descendant_names: List[str] = []
+    for desc in raw_descendants or ():
+        desc_name = desc.get("name") if isinstance(desc, dict) else desc
+        if desc_name:
+            descendant_names.append(desc_name)
+
+    invalidated_descendants: List[str] = []
+    if descendant_names:
+        invalidated_descendants, desc_cache_names = _clear_projects_cache_local(descendant_names)
+        cache_names.extend(desc_cache_names)
+
+    return invalidated_descendants, _dedupe_cache_names(cache_names)
+
+
+async def invalidate_project_tree_async(
+    project_name: str,
+    *,
+    include_root: bool = True,
+    root_metadata: Optional[Dict] = None,
+) -> List[str]:
+    """
+    Clear cache metadata for a parent project and all of its descendants off the event
+    loop, then enqueue all extracted remote cache names together for bounded parallel
+    background deletion.
+
+    If ``root_metadata`` is provided, its cache fields are cleared in memory (for callers
+    that are about to persist ``root_metadata`` themselves). Otherwise, when
+    ``include_root`` is True, ``project_name`` is also cleared and saved on disk.
+
+    Returns the list of descendant project names that existed and were invalidated.
+    """
+    cache_names: List[str] = []
+    if root_metadata is not None:
+        cache_names.extend(extract_and_clear_cache_metadata(root_metadata))
+
+    invalidated_descendants, tree_cache_names = await asyncio.to_thread(
+        _clear_project_tree_local,
+        project_name,
+        include_root=(include_root and root_metadata is None),
+    )
+    cache_names.extend(tree_cache_names)
+
+    await _schedule_remote_cache_deletes(cache_names)
+    return invalidated_descendants
 
 
 def persist_cache_metadata(project_name: str, cache_metadata: Dict) -> Optional[Dict]:
