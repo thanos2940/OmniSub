@@ -298,6 +298,9 @@ async def test_review_accept_suggestion_invalidates_and_persists(monkeypatch):
     res = await accept_feedback_suggestion(project_name, req)
     assert res["status"] == "success"
 
+    # Remote deletes run in the background since #178; wait for them before asserting.
+    from utils.cache_manager import drain_background_cache_deletes
+    await drain_background_cache_deletes(timeout=5.0)
     mock_client.caches.delete.assert_called_once_with(name="cachedContents/review_old")
     reloaded = storage.load_project_metadata(project_name)
     assert reloaded["context_cache_name"] is None
@@ -393,6 +396,9 @@ async def test_project_bootstrap_invalidates_and_persists(monkeypatch):
 
     await ensure_project_context(project_name, "S01E01", "Greek", want_context=True)
 
+    # Remote deletes run in the background since #178; wait for them before asserting.
+    from utils.cache_manager import drain_background_cache_deletes
+    await drain_background_cache_deletes(timeout=5.0)
     mock_client.caches.delete.assert_called_once_with(name="cachedContents/boot_old")
     reloaded = storage.load_project_metadata(project_name)
     assert reloaded["context_cache_name"] is None
