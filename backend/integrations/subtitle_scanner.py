@@ -79,6 +79,7 @@ class DirectoryScanResult:
     accessible: bool
     files: List[Path] = field(default_factory=list)
     index: dict = field(default_factory=dict)
+    entries: Dict[str, os.DirEntry] = field(default_factory=dict)
 
 class SubtitleScannerService:
     """Detect subtitle presence by inspecting the filesystem directly.
@@ -230,6 +231,7 @@ class SubtitleScannerService:
         format), and the stem index of the formats this scanner reads."""
         supported_exts = self.supported_extensions
         files: List[Path] = []
+        entries: Dict[str, os.DirEntry] = {}
         subs_by_stem: Dict[str, List[str]] = {}
         video_entries: List[Tuple[str, str]] = []  # (full_path, filename)
 
@@ -250,6 +252,7 @@ class SubtitleScannerService:
                     except OSError:
                         continue
                     files.append(Path(entry.path))
+                    entries[entry.path] = entry
                     if is_video:
                         video_entries.append((entry.path, name))
                     elif is_sub:
@@ -262,7 +265,7 @@ class SubtitleScannerService:
             return DirectoryScanResult(accessible=False)
 
         index = self._build_directory_index(video_entries, subs_by_stem)
-        return DirectoryScanResult(accessible=True, files=files, index=index)
+        return DirectoryScanResult(accessible=True, files=files, index=index, entries=entries)
 
     def scan_directory_index(self, dir_path: str, files: Optional[List[Path]] = None) -> dict:
         """Scan a directory once and build a mapping of clean stems to ScanResults."""

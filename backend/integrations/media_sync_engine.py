@@ -929,12 +929,83 @@ class MediaSyncEngine:
                 "ep_title": ep_title,
             })
 
+        dir_scans: Dict[str, Any] = {}
         if pending_episodes:
-            raw_paths = [item["raw_media_path"] for item in pending_episodes]
-            resolved_paths = await loop.run_in_executor(
-                None, lambda: [self.resolver.resolve(p) for p in raw_paths]
-            )
-            for item, media_path in zip(pending_episodes, resolved_paths):
+            map_prefix_fn = getattr(self.resolver, "map_prefix", None)
+            mapped_paths: List[Optional[str]] = []
+            initial_parent_dirs = set()
+            for item in pending_episodes:
+                mapped = map_prefix_fn(item["raw_media_path"]) if callable(map_prefix_fn) else None
+                mapped_paths.append(mapped)
+                if mapped is not None:
+                    initial_parent_dirs.add(str(Path(mapped).parent))
+
+            # Step 2: Scan unique mapped parent directories in parallel in a single pass.
+            # Iterate a fixed list, not the set — the zip below pairs results back up by
+            # position, so the two traversals must be in the same order.
+            if initial_parent_dirs:
+                parent_dir_list = sorted(initial_parent_dirs)
+                scan_tasks = [
+                    loop.run_in_executor(None, self.scanner.scan_directory, d_path)
+                    for d_path in parent_dir_list
+                ]
+                scan_results = await asyncio.gather(*scan_tasks)
+                dir_scans.update(zip(parent_dir_list, scan_results))
+
+            # Accept mapped paths already confirmed by the directory scan without
+            # calling resolver.resolve(); fall back to resolver.resolve() only for
+            # unmapped paths, inaccessible folders, or files missing from entries.
+            lower_entry_keys: Dict[str, set] = {}
+
+            def _entry_present(d_path: str, d_scan, path_str: str) -> bool:
+                if d_scan is None or not d_scan.accessible or not d_scan.entries:
+                    return False
+                if path_str in d_scan.entries:
+                    return True
+                norm = str(Path(path_str))
+                if norm in d_scan.entries:
+                    return True
+                if os.name == "nt":
+                    lowered = lower_entry_keys.get(d_path)
+                    if lowered is None:
+                        lowered = {os.path.normcase(k) for k in d_scan.entries}
+                        lower_entry_keys[d_path] = lowered
+                    return os.path.normcase(norm) in lowered
+                return False
+
+            final_paths: List[Optional[str]] = [None] * len(pending_episodes)
+            needs_resolve_indices: List[int] = []
+            for idx, (item, mapped) in enumerate(zip(pending_episodes, mapped_paths)):
+                if mapped is not None:
+                    p_dir = str(Path(mapped).parent)
+                    if _entry_present(p_dir, dir_scans.get(p_dir), mapped):
+                        final_paths[idx] = mapped
+                        continue
+                needs_resolve_indices.append(idx)
+
+            if needs_resolve_indices:
+                fallback_raw_paths = [
+                    pending_episodes[idx]["raw_media_path"] for idx in needs_resolve_indices
+                ]
+                fallback_resolved_paths = await loop.run_in_executor(
+                    None, lambda: [self.resolver.resolve(p) for p in fallback_raw_paths]
+                )
+                extra_parent_dirs = set()
+                for idx, media_path in zip(needs_resolve_indices, fallback_resolved_paths):
+                    final_paths[idx] = media_path
+                    p_dir = str(Path(media_path).parent)
+                    if p_dir not in dir_scans:
+                        extra_parent_dirs.add(p_dir)
+                if extra_parent_dirs:
+                    extra_dir_list = sorted(extra_parent_dirs)
+                    extra_scan_tasks = [
+                        loop.run_in_executor(None, self.scanner.scan_directory, d_path)
+                        for d_path in extra_dir_list
+                    ]
+                    extra_scan_results = await asyncio.gather(*extra_scan_tasks)
+                    dir_scans.update(zip(extra_dir_list, extra_scan_results))
+
+            for item, media_path in zip(pending_episodes, final_paths):
                 resolved_episodes.append({
                     "ep": item["ep"],
                     "episode_name": item["episode_name"],
@@ -945,20 +1016,51 @@ class MediaSyncEngine:
                 })
                 parent_dirs.add(str(Path(media_path).parent))
 
-        # Step 2: Scan unique directories in parallel in a single pass.
-        # Iterate a fixed list, not the set — the zip below pairs results back up by
-        # position, so the two traversals must be in the same order.
-        parent_dir_list = sorted(parent_dirs)
-        scan_tasks = [
-            loop.run_in_executor(None, self.scanner.scan_directory, d_path)
-            for d_path in parent_dir_list
-        ]
-        scan_results = await asyncio.gather(*scan_tasks)
-        dir_scans = dict(zip(parent_dir_list, scan_results))
-        for d_path, d_scan in dir_scans.items():
-            if not d_scan.accessible:
+        for d_path in sorted(parent_dirs):
+            d_scan = dir_scans.get(d_path)
+            if d_scan is not None and not d_scan.accessible:
                 if d_path not in result.unreachable_paths:
                     result.unreachable_paths.append(d_path)
+
+        # Pre-resolve per-episode scans and batch-compute fingerprints in parallel using
+        # DirEntry handles captured during Step 2.
+        fp_targets: Dict[str, Optional[os.DirEntry]] = {}
+        for item in resolved_episodes:
+            media_path = item["media_path"]
+            p_dir = str(Path(media_path).parent)
+            dir_scan = dir_scans.get(p_dir)
+            if dir_scan is not None and not dir_scan.accessible:
+                pre_scan = ScanResult(media_path=media_path, has_source_sub=False, has_target_sub=False)
+            else:
+                dir_index = dir_scan.index if dir_scan is not None else None
+                dir_files = dir_scan.files if dir_scan is not None else None
+                pre_scan = await loop.run_in_executor(
+                    None, self.scanner.scan_media_file, media_path, dir_index, dir_files
+                )
+            item["_pre_scan"] = pre_scan
+            if pre_scan.has_source_sub:
+                entries_map = dir_scan.entries if dir_scan is not None else {}
+                if pre_scan.source_sub_path and pre_scan.source_sub_path not in fp_targets:
+                    fp_targets[pre_scan.source_sub_path] = entries_map.get(pre_scan.source_sub_path)
+                if pre_scan.source_subs and len(pre_scan.source_subs) > 1:
+                    seen_exts = set()
+                    for sec_path in pre_scan.source_subs[1:]:
+                        sec_ext = Path(sec_path).suffix.lstrip(".").lower()
+                        if sec_ext in seen_exts:
+                            continue
+                        seen_exts.add(sec_ext)
+                        if sec_path not in fp_targets:
+                            fp_targets[sec_path] = entries_map.get(sec_path)
+
+        fingerprint_map: Dict[str, Optional[str]] = {}
+        if fp_targets:
+            fp_paths = list(fp_targets.keys())
+            fp_tasks = [
+                loop.run_in_executor(None, self._fingerprint, sub_path, fp_targets[sub_path])
+                for sub_path in fp_paths
+            ]
+            fp_values = await asyncio.gather(*fp_tasks)
+            fingerprint_map = dict(zip(fp_paths, fp_values))
 
         logger.debug(f"Step 3: Processing {len(resolved_episodes)} resolved episodes...")
         # Media files with no source sidecar — probed for embedded ASS after the loop
@@ -976,14 +1078,7 @@ class MediaSyncEngine:
             dir_scan = dir_scans.get(p_dir)
 
             logger.debug(f"  [{episode_name}] Scanning media file...")
-            if dir_scan is not None and not dir_scan.accessible:
-                scan = ScanResult(media_path=media_path, has_source_sub=False, has_target_sub=False)
-            else:
-                dir_index = dir_scan.index if dir_scan is not None else None
-                dir_files = dir_scan.files if dir_scan is not None else None
-                scan = await loop.run_in_executor(
-                    None, self.scanner.scan_media_file, media_path, dir_index, dir_files
-                )
+            scan = item.pop("_pre_scan")
             logger.debug(f"  [{episode_name}] Scan complete: has_source={scan.has_source_sub}, has_target={scan.has_target_sub}")
 
             total_with_file += 1
@@ -1074,7 +1169,13 @@ class MediaSyncEngine:
             item["scan"] = scan
 
             logger.debug(f"  [{episode_name}] Generating fingerprint for {scan.source_sub_path}...")
-            fingerprint = await loop.run_in_executor(None, self._fingerprint, scan.source_sub_path)
+            if scan.source_sub_path in fingerprint_map:
+                fingerprint = fingerprint_map[scan.source_sub_path]
+            else:
+                dir_entry = dir_scan.entries.get(scan.source_sub_path) if dir_scan is not None else None
+                fingerprint = await loop.run_in_executor(
+                    None, self._fingerprint, scan.source_sub_path, dir_entry
+                )
             logger.debug(f"  [{episode_name}] Loading episode metadata...")
             existing_meta = await loop.run_in_executor(None, storage.load_episode_metadata, project_name, episode_name)
 
@@ -1259,6 +1360,7 @@ class MediaSyncEngine:
                 result,
                 storage,
                 dir_files,
+                fingerprint_map,
             )
             seen_episode_names.update(seen_siblings)
 
@@ -1381,6 +1483,7 @@ class MediaSyncEngine:
         self, project_name: str, base_episode_name: str, scan, media_path: str,
         base_extra_meta: Dict, create_new: bool, result: SyncResult, storage,
         dir_files=None,
+        fingerprints: Optional[Dict[str, Optional[str]]] = None,
     ) -> set:
         """Import/maintain sibling episodes for every non-primary source format in
         scan.source_subs. Returns the set of sibling episode names that are 'seen'
@@ -1429,7 +1532,10 @@ class MediaSyncEngine:
             if existing_meta is None and not create_new:
                 continue
 
-            fp = self._fingerprint(source_path)
+            if fingerprints is not None and source_path in fingerprints:
+                fp = fingerprints[source_path]
+            else:
+                fp = self._fingerprint(source_path)
             tgt_path = self.scanner.same_format_target(files, stem, "." + ext)
             has_target = bool(tgt_path)
 
@@ -2495,12 +2601,18 @@ class MediaSyncEngine:
         return True
 
     @staticmethod
-    def _fingerprint(path: Optional[str]) -> Optional[str]:
+    def _fingerprint(
+        path: Optional[str],
+        dir_entry: Optional[os.DirEntry] = None,
+    ) -> Optional[str]:
         """mtime_ns_size fingerprint for change detection."""
         if not path:
             return None
         try:
-            stat = Path(path).stat()
+            if dir_entry is not None:
+                stat = dir_entry.stat(follow_symlinks=True)
+            else:
+                stat = Path(path).stat()
             return f"{int(stat.st_mtime_ns)}_{stat.st_size}"
         except OSError:
             return None
