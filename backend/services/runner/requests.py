@@ -42,7 +42,26 @@ class RequestsMixin:
             self._touch_pid()
             via_api = piece["model"].startswith(API_PREFIX)
             if via_api:
-                reply = self._api_call(piece["model"][len(API_PREFIX):], prompt, project, episode)
+                api_model = piece["model"][len(API_PREFIX):]
+                sys_inst = piece.get("system_instruction")
+                cache_name = piece.get("cache_name")
+                if sys_inst is not None or cache_name is not None:
+                    call_prompt = prompt
+                    if sys_inst and call_prompt.startswith(sys_inst):
+                        call_prompt = call_prompt[len(sys_inst):].lstrip("\n")
+                    try:
+                        reply = self._api_call(
+                            api_model,
+                            call_prompt,
+                            project,
+                            episode,
+                            system_instruction=sys_inst,
+                            cache_name=cache_name,
+                        )
+                    except TypeError:
+                        reply = self._api_call(api_model, prompt, project, episode)
+                else:
+                    reply = self._api_call(api_model, prompt, project, episode)
             else:
                 reply = agent_cli.call_model(engine, exe, piece["model"], prompt, agent_cli.call_dir(), self.stop_event,
                                              on_proc=lambda p: self.procs.__setitem__(lane, p))
@@ -137,7 +156,11 @@ class RequestsMixin:
             if risky and rest:
                 self.log(f"Lane {lane + 1}: setting aside {len(risky)} line(s) that often trip the filter; "
                          f"sending the other {len(rest)} on their own.", "warn")
-                carried = {k: piece[k] for k in ("tried", "after_rescue") if k in piece}
+                carried = {
+                    k: piece[k]
+                    for k in ("tried", "after_rescue", "system_instruction", "cache_name")
+                    if k in piece
+                }
                 return [{"units": rest, "model": piece["model"], "tries": 1, "isolated": True, "first": piece["first"], **carried},
                         {"units": risky, "model": piece["model"], "tries": 1, "isolated": True, "first": False, **carried}]
         if len(units) <= SMALL_BLOCK:
@@ -160,7 +183,15 @@ class RequestsMixin:
                     {"units": units[mid:], "model": first, "tries": 1, "isolated": True, "tried": tried, "first": False}]
         return []
 
-    def _api_call(self, model: str, prompt: str, project: str, episode: str) -> agent_cli.Reply:
+    def _api_call(
+        self,
+        model: str,
+        prompt: str,
+        project: str,
+        episode: str,
+        system_instruction: Optional[str] = None,
+        cache_name: Optional[str] = None,
+    ) -> agent_cli.Reply:
         """One request to the Gemini API through Omnisub's model seam (rate limiter, usage and cost
         telemetry, the Gemini safety setting). No text back counts as a failure, with the reason."""
         import asyncio
@@ -173,7 +204,16 @@ class RequestsMixin:
         started = time.time()
         token = telemetry.usage_ctx.set({"project": project, "episode": episode})
         try:
-            text = asyncio.run(generate(model, prompt, role="translation", on_blocked=blocked.append))
+            text = asyncio.run(
+                generate(
+                    model,
+                    prompt,
+                    system_instruction=system_instruction,
+                    cache_name=cache_name,
+                    role="translation",
+                    on_blocked=blocked.append,
+                )
+            )
         except Exception as exc:
             return agent_cli.Reply(failure="error", message=f"{type(exc).__name__}: {exc}"[:300],
                                    seconds=time.time() - started)
@@ -184,6 +224,45 @@ class RequestsMixin:
             reply.failure = "blocked" if blocked else "error"
             reply.message = blocked[0] if blocked else "the answer was empty"
         return reply
+
+    def _resolve_rescue_cache(
+        self,
+        project: str,
+        api_model: str,
+        system_instruction: Optional[str],
+    ) -> Optional[str]:
+        """Resolve or create a project context cache for Gemini API rescue calls when caching is enabled."""
+        if not project or not api_model or not system_instruction:
+            return None
+        try:
+            global_config = storage.load_global_config() or {}
+            if not global_config.get("context_cache_enabled", True):
+                return None
+            project_meta = storage.load_resolved_project_metadata(project)
+            if not isinstance(project_meta, dict):
+                return None
+            from utils.cache_manager import get_or_create_cache, persist_cache_metadata
+            from utils.work_origin import is_japanese_work
+
+            cache_meta_copy = dict(project_meta)
+            target_lang = project_meta.get("target_language", "")
+            cache_name, updated_meta = get_or_create_cache(
+                cache_meta_copy,
+                api_model,
+                system_instruction,
+                target_language=target_lang,
+                structured=False,
+                japanese_work=is_japanese_work(project_meta),
+                ttl_seconds=global_config.get("context_cache_ttl_seconds"),
+            )
+            if isinstance(updated_meta, dict):
+                try:
+                    persist_cache_metadata(project, updated_meta)
+                except Exception:
+                    pass
+            return cache_name
+        except Exception:
+            return None
 
     def _has_gemini_api_key(self) -> bool:
         return bool(self._get_gemini_api_key())
@@ -236,11 +315,20 @@ class RequestsMixin:
         need_summary = ctx["whole"] and not self._summary(folder)  # the refused part was the one asked for it
         parts = self._chunks(todo, int(self.config["chunk_lines"] or 250))
         from services.runner.episode import CHUNK_ZERO_PROGRESS
+        start_opts: Dict = {"after_rescue": True, "tried": (model,)}
+        if target.startswith(API_PREFIX):
+            api_model = target[len(API_PREFIX):]
+            static_inst = (ctx.get("static") or "").strip() or None
+            if static_inst:
+                start_opts["system_instruction"] = static_inst
+            cache_name = self._resolve_rescue_cache(project, api_model, static_inst)
+            if cache_name:
+                start_opts["cache_name"] = cache_name
         for k, chunk in enumerate(parts):
             part = "refused lines" + (f", part {k + 1} of {len(parts)}" if len(parts) > 1 else "")
             ok = self._chunk(lane, target, folder, title, ctx, units, by_id, chunk, code, needs, current, part=part,
                              first_part=False, last=k == len(parts) - 1, tokens=tokens, project=project,
-                             episode=episode, start={"after_rescue": True, "tried": (model,)}, extras=need_summary,
+                             episode=episode, start=dict(start_opts), extras=need_summary,
                              around_done=True)
             if ok == CHUNK_ZERO_PROGRESS:
                 break

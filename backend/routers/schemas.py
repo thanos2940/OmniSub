@@ -154,7 +154,7 @@ class SettingsRequest(BaseModel):
     batch_window_size: Optional[int] = 200
     batch_poll_seconds: Optional[int] = 120
     # --- Context caching (Plan 02) ---
-    context_cache_enabled: Optional[bool] = False
+    context_cache_enabled: Optional[bool] = True
     context_cache_ttl_seconds: Optional[int] = 3600
     # --- Job registry eviction (Plan 04) ---
     job_retention_seconds: Optional[int] = 1800

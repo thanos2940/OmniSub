@@ -734,7 +734,11 @@ async def test_all_five_migrated_call_sites_create_four_distinct_sessions_on_thr
         monkeypatch.setattr(
             storage,
             "load_global_config",
-            lambda: {"character_profiles_enabled": False, "macro_chunking": False},
+            lambda: {
+                "character_profiles_enabled": False,
+                "macro_chunking": False,
+                "context_cache_enabled": False,
+            },
         )
         monkeypatch.setattr(
             "services.translation.export_formatter.auto_export_translated_subtitle",

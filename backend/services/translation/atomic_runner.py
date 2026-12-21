@@ -358,6 +358,11 @@ async def _translate_episode_atomic(
         japanese_work=japanese_work,
     )
 
+    use_context_cache = global_config.get("context_cache_enabled", True)
+    context_cache_name = None
+    cache_model = effective_model
+    conformance_hint = ""
+
     failover_state = {
         "model_name": effective_model,
         "rate_limiter": rate_limiter or per_model_rate_limiter.get_limiter(effective_model),
@@ -368,7 +373,84 @@ async def _translate_episode_atomic(
         "full_cache_instruction": None,
         "lock": asyncio.Lock(),
         "failover_count": 0,
+        "stale_cache_recreated": False,
     }
+
+    async def _create_or_reuse_cache(
+        target_model: str,
+        *,
+        reject_cache_name: Optional[str] = None,
+        raise_daily_limit: bool = False,
+    ) -> Optional[str]:
+        """Resolve or create a Gemini explicit context cache for target_model, persisting changed metadata."""
+        nonlocal project_meta
+        if not use_context_cache:
+            return None
+        try:
+            from utils.cache_manager import (
+                _CACHE_METADATA_KEYS,
+                get_or_create_cache_async,
+                persist_cache_metadata_async,
+            )
+            from utils.structured_output import use_structured_output
+
+            cache_structured = use_structured_output(target_model)
+            full_cache_instruction = build_translator_instruction(
+                target_language=target_lang,
+                glossary=glossary,
+                context_guide=context_guide,
+                structured=cache_structured,
+                japanese_work=japanese_work,
+            )
+            cache_meta_copy = dict(project_meta) if project_meta is not None else {}
+            cache_info = await get_or_create_cache_async(
+                cache_meta_copy,
+                target_model,
+                full_cache_instruction,
+                target_language=target_lang,
+                structured=cache_structured,
+                japanese_work=japanese_work,
+                ttl_seconds=global_config.get("context_cache_ttl_seconds"),
+                project_name=project_name,
+            )
+            resolved_cache_name = None
+            updated_cache_meta = None
+            if isinstance(cache_info, tuple):
+                resolved_cache_name = cache_info[0]
+                if len(cache_info) > 1 and isinstance(cache_info[1], dict):
+                    updated_cache_meta = cache_info[1]
+            elif isinstance(cache_info, dict):
+                resolved_cache_name = cache_info.get("name") or cache_info.get("context_cache_name")
+                updated_cache_meta = cache_info
+            else:
+                resolved_cache_name = cache_info
+
+            if reject_cache_name and resolved_cache_name == reject_cache_name:
+                return None
+            if resolved_cache_name:
+                failover_state["full_cache_instruction"] = full_cache_instruction
+
+            if updated_cache_meta is not None:
+                if isinstance(project_meta, dict):
+                    merged_meta = dict(project_meta)
+                    for key in _CACHE_METADATA_KEYS:
+                        if key in updated_cache_meta:
+                            merged_meta[key] = updated_cache_meta[key]
+                    project_meta = merged_meta
+                try:
+                    await persist_cache_metadata_async(project_name, updated_cache_meta)
+                except Exception as persist_err:
+                    logger.warning(f"{episode_name}: Failed to persist context cache metadata: {persist_err}")
+
+            return resolved_cache_name
+        except DailyLimitExhausted:
+            if raise_daily_limit:
+                raise
+            update_job(job_id, log=f"{episode_name}: Context cache setup skipped (daily limit reached); translating directly.")
+            return None
+        except Exception as ce:
+            update_job(job_id, log=f"{episode_name}: Context cache setup skipped ({ce}); translating directly.")
+            return None
 
     async def _handle_daily_limit_failover(
         exc: Optional[Exception] = None,
@@ -419,11 +501,13 @@ async def _translate_episode_atomic(
             logger.info(f"{episode_name}: {failover_msg}")
             update_job(job_id, log=f"{episode_name}: {failover_msg}")
 
+            previous_cache_name = failover_state["context_cache_name"]
             failover_state["model_name"] = fallback_model
             failover_state["rate_limiter"] = fb_limiter
             failover_state["cache_model"] = fallback_model
             failover_state["context_cache_name"] = None
             failover_state["full_cache_instruction"] = None
+            failover_state["stale_cache_recreated"] = False
             failover_state["failover_count"] += 1
             active_model_var.set(fallback_model)
 
@@ -455,104 +539,80 @@ async def _translate_episode_atomic(
                 japanese_work=japanese_work,
             )
 
+            if use_context_cache:
+                recreated_cache = await _create_or_reuse_cache(
+                    fallback_model,
+                    reject_cache_name=previous_cache_name,
+                )
+                if recreated_cache:
+                    failover_state["context_cache_name"] = recreated_cache
+                    update_job(
+                        job_id,
+                        log=f"{episode_name}: using Gemini context cache '{recreated_cache}' after failover (model: {fallback_model})",
+                    )
+
             return True
 
     async def _handle_stale_cache(stale_name: Optional[str] = None) -> None:
-        """Clear stale context cache handle from episode state and persisted metadata without cooldown."""
+        """Clear stale context cache handle from episode state and persisted metadata, then attempt one recreation."""
         nonlocal project_meta
-        current_cache = failover_state["context_cache_name"]
-        target_name = stale_name or current_cache
-        if not current_cache and not target_name:
-            return
-        if stale_name and current_cache and current_cache != stale_name:
-            return
-        failover_state["context_cache_name"] = None
-        update_job(
-            job_id,
-            log=f"{episode_name}: context cache '{target_name}' expired or missing; falling back to uncached requests.",
-        )
-        try:
-            from utils.cache_manager import invalidate_cache_slot, persist_cache_metadata_async
-            from utils.structured_output import use_structured_output
+        async with failover_state["lock"]:
+            current_cache = failover_state["context_cache_name"]
+            target_name = stale_name or current_cache
+            if not current_cache and not target_name:
+                return
+            if stale_name and current_cache and current_cache != stale_name:
+                return
+            failover_state["context_cache_name"] = None
+            try:
+                from utils.cache_manager import invalidate_cache_slot, persist_cache_metadata_async
+                from utils.structured_output import use_structured_output
 
-            if isinstance(project_meta, dict):
-                invalidate_cache_slot(
-                    project_meta,
+                if isinstance(project_meta, dict):
+                    invalidate_cache_slot(
+                        project_meta,
+                        failover_state["cache_model"],
+                        target_language=target_lang,
+                        structured=use_structured_output(failover_state["cache_model"]),
+                        stale_cache_name=target_name,
+                    )
+                    await persist_cache_metadata_async(project_name, project_meta)
+            except Exception as inv_err:
+                logger.warning(f"{episode_name}: Failed to persist invalidated cache slot: {inv_err}")
+
+            if use_context_cache and not failover_state["stale_cache_recreated"]:
+                failover_state["stale_cache_recreated"] = True
+                recreated_cache = await _create_or_reuse_cache(
                     failover_state["cache_model"],
-                    target_language=target_lang,
-                    structured=use_structured_output(failover_state["cache_model"]),
-                    stale_cache_name=target_name,
+                    reject_cache_name=target_name,
                 )
-                await persist_cache_metadata_async(project_name, project_meta)
-        except Exception as inv_err:
-            logger.warning(f"{episode_name}: Failed to persist invalidated cache slot: {inv_err}")
+                if recreated_cache:
+                    failover_state["context_cache_name"] = recreated_cache
+                    update_job(
+                        job_id,
+                        log=(
+                            f"{episode_name}: context cache '{target_name}' expired or missing; "
+                            f"recreated cache '{recreated_cache}' (model: {failover_state['cache_model']})."
+                        ),
+                    )
+                    return
 
-    use_context_cache = global_config.get("context_cache_enabled", False)
-    context_cache_name = None
-    cache_model = effective_model
-    conformance_hint = ""
+            update_job(
+                job_id,
+                log=f"{episode_name}: context cache '{target_name}' expired or missing; falling back to uncached requests.",
+            )
 
     if use_context_cache and _untranslated:
+        failover_state["cached_system_instruction"] = cached_system_instruction
         try:
-            from utils.cache_manager import (
-                _CACHE_METADATA_KEYS,
-                get_or_create_cache_async,
-                persist_cache_metadata_async,
-            )
-            from utils.structured_output import use_structured_output
-
-            failover_state["cached_system_instruction"] = cached_system_instruction
-            cache_structured = use_structured_output(cache_model)
-            full_cache_instruction = build_translator_instruction(
-                target_language=target_lang,
-                glossary=glossary,
-                context_guide=context_guide,
-                structured=cache_structured,
-                japanese_work=japanese_work,
-            )
-            failover_state["full_cache_instruction"] = full_cache_instruction
-            cache_meta_copy = dict(project_meta) if project_meta is not None else {}
-            cache_info = await get_or_create_cache_async(
-                cache_meta_copy,
-                cache_model,
-                full_cache_instruction,
-                target_language=target_lang,
-                structured=cache_structured,
-                japanese_work=japanese_work,
-                ttl_seconds=global_config.get("context_cache_ttl_seconds"),
-                project_name=project_name,
-            )
-            updated_cache_meta = None
-            if isinstance(cache_info, tuple):
-                context_cache_name = cache_info[0]
-                if len(cache_info) > 1 and isinstance(cache_info[1], dict):
-                    updated_cache_meta = cache_info[1]
-            elif isinstance(cache_info, dict):
-                context_cache_name = cache_info.get("name") or cache_info.get("context_cache_name")
-                updated_cache_meta = cache_info
-            else:
-                context_cache_name = cache_info
-
-            if updated_cache_meta is not None:
-                if isinstance(project_meta, dict):
-                    merged_meta = dict(project_meta)
-                    for key in _CACHE_METADATA_KEYS:
-                        if key in updated_cache_meta:
-                            merged_meta[key] = updated_cache_meta[key]
-                    project_meta = merged_meta
-                try:
-                    await persist_cache_metadata_async(project_name, updated_cache_meta)
-                except Exception as persist_err:
-                    logger.warning(f"{episode_name}: Failed to persist context cache metadata: {persist_err}")
-
-            if context_cache_name:
-                failover_state["context_cache_name"] = context_cache_name
-                update_job(job_id, log=f"{episode_name}: using Gemini context cache '{context_cache_name}' (model: {cache_model})")
+            context_cache_name = await _create_or_reuse_cache(cache_model, raise_daily_limit=True)
         except DailyLimitExhausted as dle:
+            context_cache_name = None
             if not (daily_limit_policy == "auto_fallback" and await _handle_daily_limit_failover(dle)):
                 raise
-        except Exception as ce:
-            update_job(job_id, log=f"{episode_name}: Context cache setup skipped ({ce}); translating directly.")
+        if context_cache_name:
+            failover_state["context_cache_name"] = context_cache_name
+            update_job(job_id, log=f"{episode_name}: using Gemini context cache '{context_cache_name}' (model: {cache_model})")
 
     # Whole-episode single-call mode
     episode_mode = global_config.get("episode_request_mode", "auto")

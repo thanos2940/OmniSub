@@ -21,12 +21,154 @@ from adk_agents import (
     create_translation_pipeline,
     run_adk_agent_rate_limited,
 )
-from adk_agents.translator_agent import SYSTEM_GLOSSARY_LIMIT, build_translation_prompt
+from adk_agents.translator_agent import (
+    SYSTEM_GLOSSARY_LIMIT,
+    build_translation_prompt,
+    build_translator_instruction,
+)
 
 from services.translation.atomic_runner import _translate_episode_atomic
 from services.translation.helpers import _pipeline_pause
 
 logger = logging.getLogger(__name__)
+
+
+async def _setup_retranslation_cache(
+    project_name: str,
+    metadata: Dict,
+    model_name: str,
+    target_lang: str,
+    glossary: Dict,
+    context_guide: str,
+    global_config: Dict,
+    job_id: str,
+    *,
+    reject_cache_name: Optional[str] = None,
+):
+    """Resolve or create a shared Gemini context cache for multi-scene retranslation jobs."""
+    from utils.structured_output import use_structured_output
+    from utils.work_origin import is_japanese_work
+
+    japanese_work = is_japanese_work(metadata)
+    cache_structured = use_structured_output(model_name)
+    full_instruction = build_translator_instruction(
+        target_language=target_lang,
+        glossary=glossary,
+        context_guide=context_guide,
+        structured=cache_structured,
+        japanese_work=japanese_work,
+    )
+    if not global_config.get("context_cache_enabled", True):
+        return None, full_instruction, metadata
+
+    try:
+        from utils.cache_manager import (
+            _CACHE_METADATA_KEYS,
+            get_or_create_cache_async,
+            persist_cache_metadata_async,
+        )
+
+        cache_meta_copy = dict(metadata) if isinstance(metadata, dict) else {}
+        cache_info = await get_or_create_cache_async(
+            cache_meta_copy,
+            model_name,
+            full_instruction,
+            target_language=target_lang,
+            structured=cache_structured,
+            japanese_work=japanese_work,
+            ttl_seconds=global_config.get("context_cache_ttl_seconds"),
+            project_name=project_name,
+        )
+        cache_name = None
+        updated_meta = None
+        if isinstance(cache_info, tuple):
+            cache_name = cache_info[0]
+            if len(cache_info) > 1 and isinstance(cache_info[1], dict):
+                updated_meta = cache_info[1]
+        elif isinstance(cache_info, dict):
+            cache_name = cache_info.get("name") or cache_info.get("context_cache_name")
+            updated_meta = cache_info
+        else:
+            cache_name = cache_info
+
+        if reject_cache_name and cache_name == reject_cache_name:
+            return None, full_instruction, metadata
+
+        merged_meta = metadata
+        if updated_meta is not None:
+            if isinstance(metadata, dict):
+                merged_meta = dict(metadata)
+                for key in _CACHE_METADATA_KEYS:
+                    if key in updated_meta:
+                        merged_meta[key] = updated_meta[key]
+            try:
+                await persist_cache_metadata_async(project_name, updated_meta)
+            except Exception as persist_err:
+                logger.warning(f"{project_name}: Failed to persist retranslation cache metadata: {persist_err}")
+
+        if cache_name:
+            update_job(job_id, log=f"{project_name}: using Gemini context cache '{cache_name}' (model: {model_name})")
+        return cache_name, full_instruction, merged_meta
+    except Exception as ce:
+        logger.debug(f"{project_name}: Retranslation context cache setup skipped: {ce}")
+        return None, full_instruction, metadata
+
+
+def _make_retranslation_stale_cache_handler(
+    cache_state: Dict,
+    project_name: str,
+    model_name: str,
+    target_lang: str,
+    glossary: Dict,
+    context_guide: str,
+    global_config: Dict,
+    job_id: str,
+):
+    """Build an on_cache_invalidated callback that clears a stale slot and attempts one recreation."""
+    async def _handle_stale_cache(stale_name: Optional[str] = None) -> None:
+        async with cache_state["lock"]:
+            current_cache = cache_state["context_cache_name"]
+            target_name = stale_name or current_cache
+            if not current_cache and not target_name:
+                return
+            if stale_name and current_cache and current_cache != stale_name:
+                return
+            cache_state["context_cache_name"] = None
+            try:
+                from utils.cache_manager import invalidate_cache_slot, persist_cache_metadata_async
+                from utils.structured_output import use_structured_output
+
+                meta = cache_state.get("metadata")
+                if isinstance(meta, dict):
+                    invalidate_cache_slot(
+                        meta,
+                        model_name,
+                        target_language=target_lang,
+                        structured=use_structured_output(model_name),
+                        stale_cache_name=target_name,
+                    )
+                    await persist_cache_metadata_async(project_name, meta)
+            except Exception as inv_err:
+                logger.warning(f"{project_name}: Failed to persist invalidated retranslation cache slot: {inv_err}")
+
+            if global_config.get("context_cache_enabled", True) and not cache_state["stale_cache_recreated"]:
+                cache_state["stale_cache_recreated"] = True
+                recreated, _, merged = await _setup_retranslation_cache(
+                    project_name,
+                    cache_state.get("metadata") or {},
+                    model_name,
+                    target_lang,
+                    glossary,
+                    context_guide,
+                    global_config,
+                    job_id,
+                    reject_cache_name=target_name,
+                )
+                cache_state["metadata"] = merged
+                if recreated:
+                    cache_state["context_cache_name"] = recreated
+
+    return _handle_stale_cache
 
 
 def _merge_adjacent_scenes(scenes: List[Dict], max_lines: int) -> List[Dict]:
@@ -321,6 +463,33 @@ async def _process_targeted_retranslation(job_id: str, project_name: str, affect
         profile_mgr = CharacterProfileManager(project_name)
         profiles_enabled = global_config.get("character_profiles_enabled", True)
 
+        cache_name, cache_instruction, metadata = await _setup_retranslation_cache(
+            project_name,
+            metadata,
+            model,
+            target_lang,
+            glossary,
+            context_guide,
+            global_config,
+            job_id,
+        )
+        cache_state = {
+            "context_cache_name": cache_name,
+            "metadata": metadata,
+            "stale_cache_recreated": False,
+            "lock": asyncio.Lock(),
+        }
+        _handle_targeted_stale_cache = _make_retranslation_stale_cache_handler(
+            cache_state,
+            project_name,
+            model,
+            target_lang,
+            glossary,
+            context_guide,
+            global_config,
+            job_id,
+        )
+
         total_scenes_retranslated = 0
         total_lines_updated = 0
 
@@ -365,7 +534,11 @@ async def _process_targeted_retranslation(job_id: str, project_name: str, affect
                     priority_block = ""
                     if len((glossary or {}).get("terms") or []) > SYSTEM_GLOSSARY_LIMIT:
                         filtered_glossary = filter_glossary_for_chunk(glossary, source_texts)
-                        priority_block = build_priority_glossary_block(filtered_glossary)
+                        if cache_state["context_cache_name"]:
+                            from utils.translation_memory import build_priority_glossary_reminder_block
+                            priority_block = build_priority_glossary_reminder_block(filtered_glossary)
+                        else:
+                            priority_block = build_priority_glossary_block(filtered_glossary)
 
                     character_block = ""
                     if profiles_enabled:
@@ -389,13 +562,31 @@ async def _process_targeted_retranslation(job_id: str, project_name: str, affect
                         lookahead_line="",
                     )
 
-                    resp_text = await run_adk_agent_rate_limited(
-                        pipeline,
-                        prompt,
-                        model_name=model,
-                        prefix="targeted",
-                        is_cancelled=lambda: bool(job_id in jobs and jobs[job_id].cancelled),
-                    )
+                    if cache_state["context_cache_name"]:
+                        from adk_agents import llm_factory
+                        from utils.structured_output import SceneTranslationResponse, use_structured_output
+
+                        structured = use_structured_output(model)
+                        resp_text = await llm_factory.generate(
+                            model_name=model,
+                            prompt=prompt,
+                            system_instruction=cache_instruction,
+                            temperature=storage.get_project_setting(metadata, "temperature"),
+                            top_k=storage.get_project_setting(metadata, "top_k"),
+                            top_p=storage.get_project_setting(metadata, "top_p"),
+                            response_schema=SceneTranslationResponse if structured else None,
+                            cache_name=cache_state["context_cache_name"],
+                            role="translation",
+                            on_cache_invalidated=_handle_targeted_stale_cache,
+                        )
+                    else:
+                        resp_text = await run_adk_agent_rate_limited(
+                            pipeline,
+                            prompt,
+                            model_name=model,
+                            prefix="targeted",
+                            is_cancelled=lambda: bool(job_id in jobs and jobs[job_id].cancelled),
+                        )
                     clean_resp = strip_reasoning_blocks(resp_text)
                     parsed_lines = parse_structured(clean_resp, expected_count=len(source_texts))
 
@@ -498,6 +689,33 @@ async def _process_retranslation_for_comparison(
         profile_mgr = CharacterProfileManager(project_name)
         profiles_enabled = global_config.get("character_profiles_enabled", True)
 
+        cache_name, cache_instruction, project_meta = await _setup_retranslation_cache(
+            project_name,
+            project_meta,
+            model_name,
+            target_lang,
+            glossary,
+            context_guide,
+            global_config,
+            job_id,
+        )
+        cache_state = {
+            "context_cache_name": cache_name,
+            "metadata": project_meta,
+            "stale_cache_recreated": False,
+            "lock": asyncio.Lock(),
+        }
+        _handle_comparison_stale_cache = _make_retranslation_stale_cache_handler(
+            cache_state,
+            project_name,
+            model_name,
+            target_lang,
+            glossary,
+            context_guide,
+            global_config,
+            job_id,
+        )
+
         translated_map = {}
 
         async def _translate_scene_task(scene: Dict, prev_lines: List[Dict] = None):
@@ -513,7 +731,12 @@ async def _process_retranslation_for_comparison(
                 context_hint = get_scene_context_hint(prev_lines) if prev_lines else ""
                 priority_block = ""
                 if len((glossary or {}).get("terms") or []) > SYSTEM_GLOSSARY_LIMIT:
-                    priority_block = build_priority_glossary_block(filter_glossary_for_chunk(glossary, source_texts))
+                    filtered_glossary = filter_glossary_for_chunk(glossary, source_texts)
+                    if cache_state["context_cache_name"]:
+                        from utils.translation_memory import build_priority_glossary_reminder_block
+                        priority_block = build_priority_glossary_reminder_block(filtered_glossary)
+                    else:
+                        priority_block = build_priority_glossary_block(filtered_glossary)
 
                 character_block = ""
                 if profiles_enabled:
@@ -537,13 +760,31 @@ async def _process_retranslation_for_comparison(
                     lookahead_line="",
                 )
 
-                resp_text = await run_adk_agent_rate_limited(
-                    shared_agent,
-                    prompt,
-                    model_name=model_name,
-                    prefix="comp",
-                    is_cancelled=lambda: bool(job_id in jobs and jobs[job_id].cancelled),
-                )
+                if cache_state["context_cache_name"]:
+                    from adk_agents import llm_factory
+                    from utils.structured_output import SceneTranslationResponse, use_structured_output
+
+                    structured = use_structured_output(model_name)
+                    resp_text = await llm_factory.generate(
+                        model_name=model_name,
+                        prompt=prompt,
+                        system_instruction=cache_instruction,
+                        temperature=storage.get_project_setting(project_meta, "temperature"),
+                        top_k=storage.get_project_setting(project_meta, "top_k"),
+                        top_p=storage.get_project_setting(project_meta, "top_p"),
+                        response_schema=SceneTranslationResponse if structured else None,
+                        cache_name=cache_state["context_cache_name"],
+                        role="translation",
+                        on_cache_invalidated=_handle_comparison_stale_cache,
+                    )
+                else:
+                    resp_text = await run_adk_agent_rate_limited(
+                        shared_agent,
+                        prompt,
+                        model_name=model_name,
+                        prefix="comp",
+                        is_cancelled=lambda: bool(job_id in jobs and jobs[job_id].cancelled),
+                    )
                 clean_resp = strip_reasoning_blocks(resp_text)
                 parsed_lines = parse_structured(clean_resp, expected_count=len(source_texts))
 
