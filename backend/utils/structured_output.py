@@ -103,12 +103,15 @@ def use_structured_output(model_name: str) -> bool:
 
 
 def _fix_line_count_mismatch(results: List[Dict[str, Any]], expected_count: int) -> List[Dict[str, Any]]:
-    """Fix output when model produces more lines than expected by splitting translations.
+    """Log duplicate-index and line-count overflow anomalies without mutating indices.
 
-    If the model outputs N+k lines for N input lines, it likely split some
-    translations across multiple indices. We detect this by finding consecutive
-    pairs where the first line ends with an incomplete clause (comma, conjunction)
-    and merge them. This prevents the "shift-down" alignment bug.
+    When the model produces more lines than expected (N+k for N input lines),
+    greedily merging on punctuation/lowercase heuristics and renumbering 1..N
+    risks merging unrelated early cues and silently shifting every subsequent
+    cue onto the wrong timestamp. Instead, preserve the model's raw parsed
+    indices so callers can detect out-of-range indices (e.g. triggering a
+    whole-episode force_echo retry) or safely exclude out-of-range entries via
+    bounds checks.
     """
     if not results:
         return results
@@ -118,73 +121,19 @@ def _fix_line_count_mismatch(results: List[Dict[str, Any]], expected_count: int)
     if dup_indices:
         logger.warning(
             f"Duplicate line indices detected ({dup_indices}); "
-            "skipping heuristic line-count merging and renumbering."
+            "preserving raw parsed indices without merging or renumbering."
         )
         return results
 
     if expected_count <= 0 or len(results) <= expected_count:
         return results
 
-    # Sort by index
-    results = sorted(results, key=lambda x: x["index"])
     overflow = len(results) - expected_count
-    logger.warning(f"Line-count mismatch: model output {len(results)} lines, expected {expected_count}. Attempting to merge {overflow} split translation(s).")
-
-    # Try to merge overflow lines into their predecessor
-    merged = []
-    skip_next = False
-    merges_done = 0
-
-    for i, item in enumerate(results):
-        if skip_next:
-            skip_next = False
-            continue
-
-        if merges_done < overflow and i + 1 < len(results):
-            current_text = item["text"].rstrip()
-            next_item = results[i + 1]
-
-            # Heuristic: merge if the current line ends with a comma, conjunction,
-            # or the next line starts lowercase (continuation).
-            # Exclude ';' because it is the Greek question mark (matching _COMPLETE
-            # in line_alignment.py and terminal_punct in language_profiles.py).
-            ends_incomplete = current_text and current_text[-1] in (',', '–', '—', '-', '…')
-            next_text = next_item["text"].strip()
-            next_starts_lower = next_text and next_text[0].islower()
-
-            # Also check if consecutive indices share what should be one entry
-            indices_consecutive = next_item["index"] == item["index"] + 1
-
-            if indices_consecutive and (ends_incomplete or next_starts_lower):
-                separator = " " if current_text and current_text[-1] != ' ' else ""
-                merged.append({
-                    "index": item["index"],
-                    "text": current_text + separator + next_text,
-                    "src_head": item.get("src_head", ""),
-                    "source_text": item.get("source_text") or item.get("src_head", ""),
-                })
-                skip_next = True
-                merges_done += 1
-                continue
-
-        merged.append(item)
-
-    # Only renumber when the merges fully reconcile the overflow. A *partial*
-    # reconciliation means we still can't account for every surplus line, so
-    # renumbering 1..N would silently shift every line after the unaccounted
-    # surplus — the exact drift this whole machinery exists to prevent. In that
-    # case keep the model's echoed indices (callers map by index; any source left
-    # unmapped stays a safe gap) and let the alignment audit catch the residual.
-    if merges_done > 0 and merges_done == overflow:
-        for i, item in enumerate(merged):
-            item["index"] = i + 1
-    elif merges_done > 0:
-        logger.warning(
-            f"Line-count mismatch only partially reconciled ({merges_done}/{overflow} "
-            "merges); keeping echoed indices instead of renumbering to avoid a shift."
-        )
-
-    return merged
+    logger.warning(
+        f"Line-count mismatch: model output {len(results)} lines, expected {expected_count} "
+        f"(+{overflow} overflow); preserving raw parsed indices without heuristic merging or renumbering."
+    )
+    return results
 
 
 def parse_structured(
@@ -201,8 +150,8 @@ def parse_structured(
     Args:
         text: Raw model response text.
         expected_count: Number of input lines sent to the model. When > 0,
-            triggers post-processing to fix line-count mismatches from split
-            translations.
+            logs warnings for duplicate indices or line-count overflow while
+            preserving raw parsed indices.
     """
     if not text or not text.strip():
         return []

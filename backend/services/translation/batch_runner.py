@@ -642,6 +642,12 @@ async def _process_targeted_retranslation(job_id: str, project_name: str, affect
                         target_lang=target_lang,
                         target_lang_code=target_lang_code,
                     )
+                    if req.expected_count > 0 and len(parsed_lines) > req.expected_count:
+                        logger.warning(
+                            f"{ep_name}: line-count overflow "
+                            f"(parsed {len(parsed_lines)}, expected {req.expected_count}); "
+                            "preserving raw indices and ignoring out-of-range entries."
+                        )
 
                     for item in parsed_lines:
                         llm_idx = item["index"] - 1
@@ -833,6 +839,12 @@ async def _process_retranslation_for_comparison(
                 target_lang=target_lang,
                 target_lang_code=target_lang_code,
             )
+            if req.expected_count > 0 and len(parsed_lines) > req.expected_count:
+                logger.warning(
+                    f"{episode_name}: line-count overflow "
+                    f"(parsed {len(parsed_lines)}, expected {req.expected_count}); "
+                    "preserving raw indices and ignoring out-of-range entries."
+                )
             if req.verify_echo:
                 from utils.alignment_audit import filter_by_source_echo
                 parsed_lines, _ = filter_by_source_echo(parsed_lines, whole_sources)
@@ -915,6 +927,12 @@ async def _process_retranslation_for_comparison(
                         target_lang=target_lang,
                         target_lang_code=target_lang_code,
                     )
+                    if req.expected_count > 0 and len(parsed_lines) > req.expected_count:
+                        logger.warning(
+                            f"{episode_name}: line-count overflow "
+                            f"(parsed {len(parsed_lines)}, expected {req.expected_count}); "
+                            "preserving raw indices and ignoring out-of-range entries."
+                        )
 
                     for item in parsed_lines:
                         llm_idx = item["index"] - 1

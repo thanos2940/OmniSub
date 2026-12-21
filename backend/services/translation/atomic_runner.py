@@ -1145,6 +1145,19 @@ async def _translate_episode_atomic(
                     target_lang=target_lang,
                     target_lang_code=target_lang_code,
                 )
+                if len(parsed_lines) > len(source_texts):
+                    logger.warning(
+                        f"{episode_name} Scene {scene['scene_id']}: line-count overflow "
+                        f"(parsed {len(parsed_lines)}, expected {len(source_texts)}); "
+                        "preserving raw indices and ignoring out-of-range entries."
+                    )
+                    update_job(
+                        job_id,
+                        log=(
+                            f"Scene {scene['scene_id']} line-count overflow: parsed {len(parsed_lines)} lines, "
+                            f"expected {len(source_texts)}; preserving raw indices and ignoring out-of-range entries."
+                        ),
+                    )
 
                 scene_mapped = set()
                 for item in parsed_lines:
@@ -1264,6 +1277,12 @@ async def _translate_episode_atomic(
                                 target_lang=target_lang,
                                 target_lang_code=target_lang_code,
                             )
+                            if len(sub_parsed) > len(sub_source_texts):
+                                logger.warning(
+                                    f"{episode_name} Scene {scene['scene_id']}: sub-chunk repair line-count overflow "
+                                    f"(parsed {len(sub_parsed)}, expected {len(sub_source_texts)}); "
+                                    "preserving raw indices and ignoring out-of-range entries."
+                                )
                             repaired_count = 0
                             for item in sub_parsed:
                                 s_idx = item["index"] - 1
