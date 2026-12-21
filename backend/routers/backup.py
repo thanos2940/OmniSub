@@ -103,13 +103,37 @@ async def _bundle_response(mode: str) -> FileResponse:
     )
 
 
+def _unlink_temp_file(path: Path) -> None:
+    """Best-effort removal of a temporary file."""
+    try:
+        path.unlink(missing_ok=True)
+    except Exception:
+        pass
+
+
+def _spool_upload_to_temp(file_obj, suffix: str) -> Path:
+    """Copy an uploaded file stream to a temporary file on disk.
+
+    If copying fails partway through, remove the partial temporary file before
+    re-raising so failed uploads do not leave large files behind.
+    """
+    tmp_path: Optional[Path] = None
+    try:
+        with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
+            tmp_path = Path(tmp.name)
+            shutil.copyfileobj(file_obj, tmp)
+        return tmp_path
+    except BaseException:
+        if tmp_path is not None:
+            _unlink_temp_file(tmp_path)
+        raise
+
+
 @router.post("/inspect")
 async def inspect_backup(file: UploadFile = File(...)):
     """Inspect and verify checksums of an uploaded migration bundle."""
     suffix = Path(file.filename or "bundle.zip").suffix or ".zip"
-    with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
-        tmp_path = Path(tmp.name)
-        shutil.copyfileobj(file.file, tmp)
+    tmp_path = await asyncio.to_thread(_spool_upload_to_temp, file.file, suffix)
 
     try:
         manifest_info = await asyncio.to_thread(inspect_migration_bundle, tmp_path)
@@ -117,10 +141,7 @@ async def inspect_backup(file: UploadFile = File(...)):
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     finally:
-        try:
-            tmp_path.unlink(missing_ok=True)
-        except Exception:
-            pass
+        await asyncio.to_thread(_unlink_temp_file, tmp_path)
 
 
 @router.post("/import")
@@ -151,51 +172,53 @@ async def import_backup(
         )
 
     suffix = Path(file.filename or "bundle.zip").suffix or ".zip"
-    with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
-        tmp_path = Path(tmp.name)
-        shutil.copyfileobj(file.file, tmp)
+    tmp_path = await asyncio.to_thread(_spool_upload_to_temp, file.file, suffix)
 
     from utils import storage
-    was_paused = bool(storage.load_global_config().get("queue_worker_paused", False))
-    storage.save_global_config({"queue_worker_paused": True})
+    was_paused = False
+    paused = False
     try:
-        # Import migration bundle (the staged config keeps this server's pause switch, see
-        # backup_service.keep_target_server_settings, so claiming stays paused until the restore below)
-        result = await asyncio.to_thread(
-            import_migration_bundle,
-            zip_path=tmp_path,
-            remap_unc_to_local=do_remap,
-            path_replacements=path_replacements,
-        )
+        cfg = await asyncio.to_thread(storage.load_global_config)
+        was_paused = bool(cfg.get("queue_worker_paused", False))
+        await asyncio.to_thread(storage.save_global_config, {"queue_worker_paused": True})
+        paused = True
 
-        # Reload storage configuration and state
         try:
-            if hasattr(storage, "load_config_and_state"):
-                storage.load_config_and_state()
-        except Exception:
-            pass
+            # Import migration bundle (the staged config keeps this server's pause switch, see
+            # backup_service.keep_target_server_settings, so claiming stays paused until the restore below)
+            result = await asyncio.to_thread(
+                import_migration_bundle,
+                zip_path=tmp_path,
+                remap_unc_to_local=do_remap,
+                path_replacements=path_replacements,
+            )
 
-        # Trigger metadata_index backfill if available
-        try:
-            from utils import metadata_index
-            if hasattr(metadata_index, "backfill_from_disk"):
-                await asyncio.to_thread(metadata_index.backfill_from_disk)
-            elif hasattr(metadata_index, "backfill"):
-                await asyncio.to_thread(metadata_index.backfill)
-        except Exception:
-            pass
+            # Reload storage configuration and state
+            try:
+                if hasattr(storage, "load_config_and_state"):
+                    await asyncio.to_thread(storage.load_config_and_state)
+            except Exception:
+                pass
 
-        update_service.trigger_restart(delay_seconds=1.5)
-        return result
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
+            # Trigger metadata_index backfill if available
+            try:
+                from utils import metadata_index
+                if hasattr(metadata_index, "backfill_from_disk"):
+                    await asyncio.to_thread(metadata_index.backfill_from_disk)
+                elif hasattr(metadata_index, "backfill"):
+                    await asyncio.to_thread(metadata_index.backfill)
+            except Exception:
+                pass
+
+            update_service.trigger_restart(delay_seconds=1.5)
+            return result
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
     finally:
         # Written into whichever config.json is live now (the imported one after a success).
-        try:
-            storage.save_global_config({"queue_worker_paused": was_paused})
-        except Exception as e:
-            logger.error(f"Could not restore queue_worker_paused={was_paused} after import: {e}")
-        try:
-            tmp_path.unlink(missing_ok=True)
-        except Exception:
-            pass
+        if paused:
+            try:
+                await asyncio.to_thread(storage.save_global_config, {"queue_worker_paused": was_paused})
+            except Exception as e:
+                logger.error(f"Could not restore queue_worker_paused={was_paused} after import: {e}")
+        await asyncio.to_thread(_unlink_temp_file, tmp_path)
