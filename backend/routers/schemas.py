@@ -209,6 +209,7 @@ class SettingsRequest(BaseModel):
     morphology_stemming: Optional[bool] = True
     # --- Intra-episode consistency reconciliation (Plan 20) ---
     intra_episode_reconcile_enabled: Optional[bool] = True
+    intra_episode_reconcile_strict: Optional[bool] = False
     reconcile_min_freq: Optional[int] = 2
     reconcile_max_lines: Optional[int] = 30
     reconcile_max_terms: Optional[int] = 15

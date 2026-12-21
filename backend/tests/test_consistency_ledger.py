@@ -291,6 +291,8 @@ class TestDominantStemGatingAndLedger:
                 target_lang_code="el",
                 target_lang_name="Greek",
                 reconcile_min_freq=2,
+                # Glossed terms are only audited by the ledger in strict mode (#191).
+                exclude_glossary_terms=False,
             )
 
         by_term = {f["term"]: f for f in findings}
@@ -334,11 +336,137 @@ class TestDominantStemGatingAndLedger:
             )
         assert findings == []
 
+    def test_verified_glossary_terms_excluded_before_candidate_selection(self):
+        lines = [
+            {"original": "We joined the Demon Slayer Corps yesterday.", "translated": "Μπήκαμε στο Σώμα Κυνηγών Δαιμόνων."},
+            {"original": "The Demon Slayer Corps protects the valley.", "translated": "Το Σώμα Κυνηγών Δαιμόνων προστατεύει."},
+            {"original": "Call the Hashira immediately.", "translated": "Κάλεσε τον Χασίρα αμέσως."},
+            {"original": "The Hashira arrived.", "translated": "Ο Χασίρα έφτασε."},
+            {"original": "Protect Winterfell today.", "translated": "Προστάτεψε το Γουίντερφελ."},
+            {"original": "Return to Winterfell tonight.", "translated": "Επίστρεψε στο Γουίντερφελ."},
+            {"original": "Open the Vault immediately.", "translated": "Άνοιξε το Θησαυροφυλάκιο."},
+            {"original": "Seal the Vault now.", "translated": "Σφράγισε το Θησαυροφυλάκιο."},
+        ]
+        for _ in range(30):
+            lines.append({"original": "I don't think we should stay here.", "translated": "Δεν νομίζω ότι πρέπει να μείνουμε."})
+
+        meta = {
+            "glossary": {
+                "terms": [
+                    {"term": "Demon Slayer Corps", "translation": "Σώμα Κυνηγών Δαιμόνων"},
+                    {"term": "Hashira", "keep_original": True, "translation": ""},
+                    # Empty translation without keep_original is unverified -> should NOT be excluded
+                    {"term": "Vault", "translation": ""},
+                ]
+            }
+        }
+        excluded = consistency.extract_verified_glossary_terms(meta)
+        selected = consistency._select_ledger_candidates(lines, reconcile_min_freq=2, excluded_terms=excluded)
+        terms = [t for t, _ in selected]
+
+        assert "winterfell" in terms
+        assert "vault" in terms
+        for verified_or_sub in ("demon slayer corps", "demon slayer", "slayer corps", "demon", "slayer", "corps", "hashira"):
+            assert verified_or_sub not in terms
+
+    @pytest.mark.asyncio
+    async def test_build_ledger_returns_early_without_llm_when_all_candidates_in_glossary(self):
+        parsed_srt = [
+            {"original": "Call the Hashira.", "translated": "Κάλεσε τον Χασίρα."},
+            {"original": "The Hashira arrived.", "translated": "Ο Χασίρα έφτασε."},
+            {"original": "Trust the Hashira.", "translated": "Εμπιστεύσου τον Χασίρα."},
+        ]
+        for _ in range(25):
+            parsed_srt.append({"original": "I don't know what to say.", "translated": "Δεν ξέρω τι να πω."})
+
+        meta = {"glossary": {"terms": [{"term": "Hashira", "translation": "Χασίρα"}]}}
+        mock_load_meta = patch("utils.storage.load_project_metadata", return_value=meta)
+        mock_generate = AsyncMock(return_value='{"terms": []}')
+
+        with mock_load_meta as load_meta_spy, patch("adk_agents.llm_factory.generate", new=mock_generate):
+            findings = await consistency.build_intra_episode_ledger(
+                project_name="demo",
+                parsed_srt=parsed_srt,
+                target_lang_code="el",
+                target_lang_name="Greek",
+                reconcile_min_freq=2,
+            )
+
+        assert findings == []
+        assert load_meta_spy.call_count == 1
+        mock_generate.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_build_ledger_loads_metadata_once_and_omits_json_schema_when_structured(self):
+        parsed_srt = [
+            {"original": "Protect Winterfell today.", "translated": "Προστάτεψε το Γουίντερφελ."},
+            {"original": "Return to Winterfell.", "translated": "Επίστρεψε στο Γουίντερφελ."},
+            {"original": "Defend Winterfell always.", "translated": "Υπερασπίσου το Γουίντερφελ."},
+        ]
+        for _ in range(25):
+            parsed_srt.append({"original": "I don't know what to say.", "translated": "Δεν ξέρω τι να πω."})
+
+        captured_prompts = []
+
+        async def _fake_generate(*args, **kwargs):
+            captured_prompts.append(kwargs.get("prompt", ""))
+            return '{"terms": []}'
+
+        with (
+            patch("utils.storage.load_project_metadata", return_value={}) as load_meta_spy,
+            patch("utils.model_resolver.resolve_model", return_value="gemini-flash-lite-latest"),
+            patch("utils.structured_output.use_structured_output", return_value=True),
+            patch("adk_agents.llm_factory.generate", new=AsyncMock(side_effect=_fake_generate)),
+        ):
+            await consistency.build_intra_episode_ledger(
+                project_name="demo",
+                parsed_srt=parsed_srt,
+                target_lang_code="el",
+                target_lang_name="Greek",
+            )
+
+        assert load_meta_spy.call_count == 1
+        assert len(captured_prompts) == 1
+        assert "Output JSON format:" not in captured_prompts[0]
+
+    @pytest.mark.asyncio
+    async def test_build_ledger_includes_json_schema_when_structured_output_disabled(self):
+        parsed_srt = [
+            {"original": "Protect Winterfell today.", "translated": "Προστάτεψε το Γουίντερφελ."},
+            {"original": "Return to Winterfell.", "translated": "Επίστρεψε στο Γουίντερφελ."},
+            {"original": "Defend Winterfell always.", "translated": "Υπερασπίσου το Γουίντερφελ."},
+        ]
+        for _ in range(25):
+            parsed_srt.append({"original": "I don't know what to say.", "translated": "Δεν ξέρω τι να πω."})
+
+        captured_prompts = []
+
+        async def _fake_generate(*args, **kwargs):
+            captured_prompts.append(kwargs.get("prompt", ""))
+            return '{"terms": []}'
+
+        with (
+            patch("utils.storage.load_project_metadata", return_value={}),
+            patch("utils.model_resolver.resolve_model", return_value="gemini-flash-lite-latest"),
+            patch("utils.structured_output.use_structured_output", return_value=False),
+            patch("adk_agents.llm_factory.generate", new=AsyncMock(side_effect=_fake_generate)),
+        ):
+            await consistency.build_intra_episode_ledger(
+                project_name="demo",
+                parsed_srt=parsed_srt,
+                target_lang_code="el",
+                target_lang_name="Greek",
+            )
+
+        assert len(captured_prompts) == 1
+        assert "Output JSON format:" in captured_prompts[0]
+
 
 class TestReconcileSchemaDefaults:
     def test_settings_request_reconcile_defaults(self):
         req = SettingsRequest()
         assert req.intra_episode_reconcile_enabled is True
+        assert req.intra_episode_reconcile_strict is False
         assert req.reconcile_min_freq == 2
         assert req.reconcile_max_lines == 30
         assert req.reconcile_max_terms == 15
@@ -659,6 +787,8 @@ class TestConsistencyLedgerHardening:
                 target_lang_code="el",
                 target_lang_name="Greek",
                 reconcile_min_freq=2,
+                # Glossed terms are only audited by the ledger in strict mode (#191).
+                exclude_glossary_terms=False,
             )
 
         assert len(findings) == 1
