@@ -495,3 +495,212 @@ def test_format_few_shot_block_edge_cases_punctuation_missing_fields_and_non_pos
     assert TranslationMemory.format_few_shot_block(punct_results, max_examples=-3) == ""
     assert TranslationMemory.format_few_shot_block({}, max_examples=5) == ""
 
+
+def test_encode_texts_cached_deduplicates_duplicate_uncached_hashes(monkeypatch):
+    import utils.translation_memory as tmod
+
+    monkeypatch.setattr(tmod, "_EMBEDDING_VECTOR_CACHE", OrderedDict())
+
+    calls = []
+
+    class _CountingEmbedder:
+        def encode(self, texts, **kwargs):
+            calls.append(list(texts))
+            return np.array(
+                [[float(i + 1), 0.0, 0.0, 0.0] for i, _ in enumerate(texts)],
+                dtype=np.float32,
+            )
+
+    embedder = _CountingEmbedder()
+    vecs = encode_texts_cached(embedder, ["Wait!", "wait...", "Hello.", "WAIT?!", "hello"])
+
+    assert len(calls) == 1
+    assert calls[0] == ["Wait!", "Hello."]
+    assert vecs.shape == (5, 4)
+    assert np.array_equal(vecs[0], vecs[1])
+    assert np.array_equal(vecs[0], vecs[3])
+    assert np.array_equal(vecs[2], vecs[4])
+    assert not np.array_equal(vecs[0], vecs[2])
+
+
+def test_add_translations_skips_unchanged_auto_rows_without_embedding_or_churn(tmp_path, monkeypatch):
+    import utils.translation_memory as tmod
+
+    monkeypatch.setattr(tmod, "TM_DIR", tmp_path)
+    monkeypatch.setattr(tmod, "_EMBEDDING_VECTOR_CACHE", OrderedDict())
+    TranslationMemory._writes_since_optimize.clear()
+
+    encode_calls = []
+
+    class _CountingEmbedder:
+        def encode(self, texts, **kwargs):
+            encode_calls.append(list(texts))
+            return np.array(
+                [[1.0, 0.0, 0.0, 0.0] for _ in texts],
+                dtype=np.float32,
+            )
+
+    tm = TranslationMemory("NoopShow", lang_code="el")
+    monkeypatch.setattr(tm, "_get_embedder", lambda: _CountingEmbedder())
+
+    added_first = tm.add_translations(
+        ["Hello.", "Goodbye."],
+        ["Γεια.", "Αντίο."],
+        episode_name="S01E01",
+        characters=["Alice", "Bob"],
+        is_user_edited=False,
+    )
+    assert added_first == 2
+    assert len(encode_calls) == 1
+    key = str(tm._db_path)
+    assert TranslationMemory._writes_since_optimize.get(key) == 1
+
+    # Clear embedding cache and spy on delete/add to prove unchanged writes are true no-ops
+    tmod._EMBEDDING_VECTOR_CACHE.clear()
+    encode_calls.clear()
+    table = tm._get_table()
+    delete_calls = []
+    add_calls = []
+    orig_delete = table.delete
+    orig_add = table.add
+    monkeypatch.setattr(table, "delete", lambda *a, **kw: (delete_calls.append((a, kw)), orig_delete(*a, **kw))[1])
+    monkeypatch.setattr(table, "add", lambda *a, **kw: (add_calls.append((a, kw)), orig_add(*a, **kw))[1])
+
+    added_noop = tm.add_translations(
+        ["Hello!", "Goodbye."],
+        ["Γεια.", "Αντίο."],
+        episode_name="S01E02",
+        characters=["Alice", "Bob"],
+        is_user_edited=False,
+    )
+    assert added_noop == 0
+    assert encode_calls == []
+    assert delete_calls == []
+    assert add_calls == []
+    assert TranslationMemory._writes_since_optimize.get(key) == 1
+
+    # Mixed batch: 1 unchanged + 1 changed -> embeds and writes only the changed line
+    added_partial = tm.add_translations(
+        ["Hello!", "Goodbye."],
+        ["Γεια.", "Εις το επανιδείν."],
+        episode_name="S01E03",
+        characters=["Alice", "Bob"],
+        is_user_edited=False,
+    )
+    assert added_partial == 1
+    assert encode_calls == [["Goodbye."]]
+    assert len(add_calls) == 1
+    assert tm.get_stats()["total_records"] == 2
+    exact_bob = tm.get_exact_matches(["Goodbye."], require_same_speaker=True, speakers=["Bob"])
+    assert exact_bob[0]["target"] == "Εις το επανιδείν."
+
+
+def test_add_translations_skips_embedding_for_protected_user_edited_rows(tmp_path, monkeypatch):
+    import utils.translation_memory as tmod
+
+    monkeypatch.setattr(tmod, "TM_DIR", tmp_path)
+    monkeypatch.setattr(tmod, "_EMBEDDING_VECTOR_CACHE", OrderedDict())
+    monkeypatch.setattr(tmod, "_GLOBAL_TM_CACHE", {})
+
+    encode_calls = []
+
+    class _CountingEmbedder:
+        def encode(self, texts, **kwargs):
+            encode_calls.append(list(texts))
+            return np.array([[1.0, 0.0, 0.0, 0.0] for _ in texts], dtype=np.float32)
+
+    monkeypatch.setattr(tmod, "get_embedder", lambda model_name="all-MiniLM-L6-v2": _CountingEmbedder())
+    tm = TranslationMemory("ProtectedShow", lang_code="el")
+
+    tm.add_translations(
+        ["Hold on."],
+        ["Κρατήσου."],
+        episode_name="S01E01",
+        characters=["Alice"],
+        is_user_edited=True,
+    )
+
+    tmod._EMBEDDING_VECTOR_CACHE.clear()
+    encode_calls.clear()
+
+    # All lines protected -> 0 added, 0 embedder calls
+    added_all_protected = tm.add_translations(
+        ["Hold on!"],
+        ["Περίμενε!"],
+        episode_name="S01E02",
+        characters=["Alice"],
+        is_user_edited=False,
+    )
+    assert added_all_protected == 0
+    assert encode_calls == []
+
+    # One protected + one new -> only the new line is embedded
+    added_mixed = tm.add_translations(
+        ["Hold on!", "See you."],
+        ["Περίμενε!", "Τα λέμε."],
+        episode_name="S01E02",
+        characters=["Alice", "Bob"],
+        is_user_edited=False,
+    )
+    assert added_mixed == 1
+    assert encode_calls == [["See you."]]
+    exact = tm.get_exact_matches(["Hold on!"], require_same_speaker=True, speakers=["Alice"])
+    assert exact[0]["target"] == "Κρατήσου."
+    assert exact[0]["is_user_edited"] is True
+
+
+def test_add_translations_migrates_legacy_hash_auto_row_once_then_skips(tmp_path, monkeypatch):
+    import utils.translation_memory as tmod
+
+    monkeypatch.setattr(tmod, "TM_DIR", tmp_path)
+    monkeypatch.setattr(tmod, "_EMBEDDING_VECTOR_CACHE", OrderedDict())
+
+    encode_calls = []
+
+    class _CountingEmbedder:
+        def encode(self, texts, **kwargs):
+            encode_calls.append(list(texts))
+            return np.array([[1.0, 0.0, 0.0, 0.0] for _ in texts], dtype=np.float32)
+
+    tm = TranslationMemory("LegacyNoopShow", lang_code="el")
+    monkeypatch.setattr(tm, "_get_embedder", lambda: _CountingEmbedder())
+
+    legacy_h = tmod._legacy_text_hash("Good morning.")
+    assert legacy_h != _text_hash("Good morning.")
+    tm._get_db().create_table(
+        tm.TABLE_NAME,
+        data=[{
+            "source_hash": legacy_h,
+            "source": "Good morning.",
+            "target": "Καλημέρα.",
+            "vector": [1.0, 0.0, 0.0, 0.0],
+            "episode": "S01E01",
+            "character": "",
+            "is_user_edited": False,
+            "timestamp": "2026-01-01T00:00:00",
+        }],
+    )
+
+    # First write migrates legacy hash to normalized hash even though target is identical
+    added_migrate = tm.add_translations(
+        ["Good morning."],
+        ["Καλημέρα."],
+        episode_name="S01E02",
+        is_user_edited=False,
+    )
+    assert added_migrate == 1
+    assert tm.get_stats()["total_records"] == 1
+
+    # Second write sees normalized hash + identical target -> skips without embedding
+    tmod._EMBEDDING_VECTOR_CACHE.clear()
+    encode_calls.clear()
+    added_again = tm.add_translations(
+        ["Good morning."],
+        ["Καλημέρα."],
+        episode_name="S01E03",
+        is_user_edited=False,
+    )
+    assert added_again == 0
+    assert encode_calls == []
+
+
