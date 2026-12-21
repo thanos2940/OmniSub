@@ -23,6 +23,7 @@ see ``render``. There is no status column to drift away from what the worker did
 
 import asyncio
 import contextvars
+import functools
 import json
 import logging
 import re
@@ -1102,10 +1103,10 @@ def list_requests(limit: int = 50) -> List[Dict]:
 
 async def lookup(q: MediaQuery) -> Dict:
     """What subtitles exist for a title, and what a request would do. No side effects."""
-    config = storage.load_global_config()
+    loop = asyncio.get_running_loop()
+    config = await loop.run_in_executor(None, storage.load_global_config)
     engine = _engine(config)
     lang_code, lang_name = _language(config, q.language)
-    loop = asyncio.get_running_loop()
 
     if q.media_type == "movie":
         movie, project_name, units = await _movie_units(engine, q)
@@ -1162,13 +1163,19 @@ async def lookup(q: MediaQuery) -> Dict:
         return {**base, "seasons": [seasons[k] for k in sorted(seasons)], "episodes": []}
 
     probe = len([u for u in units if u.has_file]) <= _LOOKUP_PROBE_LIMIT
-    queue = TranslationQueue(paths.DB_FILE)
-    snapshot = _build_render_snapshot(
-        queue,
-        [project_name] if any(u.has_file for u in units) else [],
-        include_ahead=False,
-        include_logs=False,
-    )
+    snapshot_projects = [project_name] if any(u.has_file for u in units) else []
+
+    def _load_snapshot() -> Tuple[TranslationQueue, _RenderSnapshot]:
+        q_db = TranslationQueue(paths.DB_FILE)
+        snap = _build_render_snapshot(
+            q_db,
+            snapshot_projects,
+            include_ahead=False,
+            include_logs=False,
+        )
+        return q_db, snap
+
+    queue, snapshot = await loop.run_in_executor(None, _load_snapshot)
     sem = asyncio.Semaphore(_PROBE_CONCURRENCY)
     dir_cache = _DirScanCache(engine, lang_code)
 
@@ -1181,18 +1188,23 @@ async def lookup(q: MediaQuery) -> Dict:
             return {**row, "state": "not_downloaded", "detail": None, "source": None}
 
         # Something already on its way wins over what the disk shows.
-        live = _live_state(
-            queue,
-            project_name,
-            {"episode_name": unit.episode_name, "initial_state": None},
-            lang_key,
-            snapshot=snapshot,
+        live = await loop.run_in_executor(
+            None,
+            functools.partial(
+                _live_state,
+                queue,
+                project_name,
+                {"episode_name": unit.episode_name, "initial_state": None},
+                lang_key,
+                snapshot=snapshot,
+            ),
         )
         if live["state"] in ACTIVE_STATES:
             return {**row, "state": "in_progress", "detail": live["state"], "progress": live["progress"], "source": None}
 
-        media_path = engine.resolver.resolve(unit.raw_media_path)
+        origin = None
         async with sem:
+            media_path = await loop.run_in_executor(None, engine.resolver.resolve, unit.raw_media_path)
             dir_index, dir_files = await dir_cache.get(media_path, loop)
             info = await loop.run_in_executor(
                 None, _inspect_media, engine, media_path, lang_code, probe, dir_index, False, dir_files,
@@ -1202,14 +1214,19 @@ async def lookup(q: MediaQuery) -> Dict:
                 info = await loop.run_in_executor(
                     None, media_inspect.probe_into, info, media_path, lang_code, engine.source_lang_code, engine, True,
                 )
+            if info["has_target"] or info["embedded_target"]:
+                def _resolve_origin() -> Optional[str]:
+                    try:
+                        ep_meta = storage.load_episode_metadata(project_name, unit.episode_name) if project_meta else None
+                    except ValueError:
+                        ep_meta = None
+                    return _origin(info, ep_meta)
+
+                origin = await loop.run_in_executor(None, _resolve_origin)
         if info["has_target"] or info["embedded_target"]:
-            try:
-                ep_meta = storage.load_episode_metadata(project_name, unit.episode_name) if project_meta else None
-            except ValueError:
-                ep_meta = None
             retranslatable = bool(info["has_source"] or info["embedded_source"]) or (
                 None if not probe and info["embedded_source"] is None else False)
-            existing = {"origin": _origin(info, ep_meta), "retranslatable": retranslatable}
+            existing = {"origin": origin, "retranslatable": retranslatable}
             if info["has_target"]:
                 return {**row, "state": "available", "detail": info["target_file"], "source": None, **existing}
             return {**row, "state": "available", "detail": f"embedded_{info['embedded_target']}", "source": None,
@@ -1238,10 +1255,10 @@ async def create_request(q: MediaQuery, requested_by: Optional[str] = None,
     from integrations.media_sync_engine import SyncResult
     from utils.srt_parser import parse_srt
 
-    config = storage.load_global_config()
+    loop = asyncio.get_running_loop()
+    config = await loop.run_in_executor(None, storage.load_global_config)
     engine = _engine(config)
     lang_code, lang_name = _language(config, q.language)
-    loop = asyncio.get_running_loop()
     request_id = uuid.uuid4().hex
     try:
         max_episodes = max(1, int(config.get("on_demand_max_episodes", 30) or 30))
@@ -1294,7 +1311,7 @@ async def create_request(q: MediaQuery, requested_by: Optional[str] = None,
         for unit in units
     ])
 
-    record = on_demand_store.create({
+    record = await loop.run_in_executor(None, on_demand_store.create, {
         "id": request_id,
         "requested_by": requested_by,
         "client": client,
@@ -1312,7 +1329,7 @@ async def create_request(q: MediaQuery, requested_by: Optional[str] = None,
         f"On-demand {lang_code} subtitle request {request_id} from {requested_by or client or 'unknown'} "
         f"for {project_name}: {dict(dispositions)}"
     )
-    return render(record)
+    return await loop.run_in_executor(None, render, record)
 
 
 def _reenable_project(project_name: str) -> Optional[Dict]:
@@ -1398,7 +1415,12 @@ async def _route_to_pipeline(engine, config: Dict, project_name: str, unit: _Uni
         None, storage.original_subtitle_exists, project_name, unit.episode_name
     )
     if has_imported_source:
-        enqueue_translation(project_name, unit.episode_name, priority, dict(translation_options), lang=lang_key)
+        await loop.run_in_executor(
+            None,
+            functools.partial(
+                enqueue_translation, project_name, unit.episode_name, priority, dict(translation_options), lang=lang_key
+            ),
+        )
         return {**entry, "initial_state": "queued", "detail": None}
 
     if not info["embedded_source"]:
@@ -1430,7 +1452,12 @@ async def _route_to_pipeline(engine, config: Dict, project_name: str, unit: _Uni
 
     # The extraction lane is switched off; the translation worker extracts a muxed
     # track inline when an episode has no source (translation_item_worker).
-    enqueue_translation(project_name, unit.episode_name, priority, dict(translation_options), lang=lang_key)
+    await loop.run_in_executor(
+        None,
+        functools.partial(
+            enqueue_translation, project_name, unit.episode_name, priority, dict(translation_options), lang=lang_key
+        ),
+    )
     return {**entry, "initial_state": "queued", "detail": None}
 
 
@@ -1456,10 +1483,10 @@ async def shift_subtitles(q: MediaQuery, offset_ms: int) -> Dict:
         raise OnDemandError(400, "bad_offset",
                             f"offset_ms must be non-zero and within ±{subtitle_timing.MAX_OFFSET_MS}.")
 
-    config = storage.load_global_config()
+    loop = asyncio.get_running_loop()
+    config = await loop.run_in_executor(None, storage.load_global_config)
     engine = _engine(config)
     lang_code, _ = _language(config, q.language)
-    loop = asyncio.get_running_loop()
 
     if q.media_type == "movie":
         _, project_name, units = await _movie_units(engine, q)
@@ -1471,9 +1498,8 @@ async def shift_subtitles(q: MediaQuery, offset_ms: int) -> Dict:
     if not unit.has_file:
         raise OnDemandError(404, "not_downloaded", "This episode is not downloaded.")
 
-    media_path = engine.resolver.resolve(unit.raw_media_path)
-
     def _work() -> Dict:
+        media_path = engine.resolver.resolve(unit.raw_media_path)
         if not Path(media_path).exists():
             raise OnDemandError(503, "media_unreachable", "The video file cannot be reached right now.")
         sidecars = [p for p in media_inspect.find_language_sidecars(media_path, lang_code)
@@ -1582,8 +1608,12 @@ async def translate_missing(project_name: str, priority: int = PRIORITY_BACKLOG,
         report["enqueued_count"] = report["queued_for_translation"]
         return report
 
-    config = scan_ctx.config if scan_ctx is not None else storage.load_global_config()
-    engine = scan_ctx.engine if scan_ctx is not None else _engine(config)
+    if scan_ctx is not None:
+        config = scan_ctx.config
+        engine = scan_ctx.engine
+    else:
+        config = await loop.run_in_executor(None, storage.load_global_config)
+        engine = _engine(config)
     try:
         if is_movie:
             query = MediaQuery(media_type="movie", radarr_id=meta.get("arr_radarr_id"), title=meta.get("show_name"))
@@ -1621,7 +1651,8 @@ async def translate_missing(project_name: str, priority: int = PRIORITY_BACKLOG,
             fresh = await loop.run_in_executor(None, storage.load_project_metadata, project_name) or meta
             lang_code, lang_name = _language(config, fresh.get("target_language"))
             lang_key = _lang_key(fresh, lang_code)
-            options = {**{k: v for k, v in translation_options_for(project_name).items() if v is not None},
+            base_options = await loop.run_in_executor(None, translation_options_for, project_name)
+            options = {**{k: v for k, v in base_options.items() if v is not None},
                        "target_language_name": lang_name, "ensure_context": True}
             sem = asyncio.Semaphore(_PROBE_CONCURRENCY)
             dir_cache = _DirScanCache(engine, lang_code)
