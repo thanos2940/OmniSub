@@ -586,7 +586,9 @@ async def test_comparison_retranslation_shares_project_cache_and_calls_generate(
         jobs.pop("j_cmp_cache", None)
 
     assert len(cache_calls) == 1
-    assert len(gen_calls) == 2
+    # #198 merges adjacent scenes into shared requests, so both tiny scenes ride one
+    # call; every call must still use the shared project cache.
+    assert gen_calls
     for call in gen_calls:
         assert call["model_name"] == "gemini-flash-lite-latest"
         assert call["cache_name"] == "cachedContents/compare-shared"

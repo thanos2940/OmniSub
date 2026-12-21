@@ -892,17 +892,21 @@ class TestComparisonRetranslationSecondaryLang:
 
                 yield _Event()
 
-        monkeypatch.setattr(batch_ops, "create_translation_pipeline", lambda **kwargs: object())
-        async def _fake_run_adk(agent, prompt, **kwargs):
+        async def _fake_generate(**kwargs):
             out = ""
             async for event in _FakeRunner().run_async():
                 for part in event.content.parts:
                     out += part.text
             return out
 
-        monkeypatch.setattr(batch_ops, "run_adk_agent_rate_limited", _fake_run_adk)
+        monkeypatch.setattr("adk_agents.llm_factory.generate", _fake_generate)
+        monkeypatch.setattr(
+            storage,
+            "load_global_config",
+            lambda: {"context_cache_enabled": False, "tm_enabled": False, "character_profiles_enabled": False},
+        )
         monkeypatch.setattr(batch_ops, "auto_export_translated_subtitle", lambda *a, **kw: None)
-        monkeypatch.setattr(batch_ops, "update_job", lambda *a, **kw: None)
+        monkeypatch.setattr("services.translation.batch_runner.update_job", lambda *a, **kw: None)
 
         await batch_ops._process_retranslation_for_comparison(
             job_id="job-es",
@@ -962,17 +966,21 @@ class TestComparisonRetranslationSecondaryLang:
 
                 yield _Event()
 
-        monkeypatch.setattr(batch_ops, "create_translation_pipeline", lambda **kwargs: object())
-        async def _fake_run_adk(agent, prompt, **kwargs):
+        async def _fake_generate(**kwargs):
             out = ""
             async for event in _FakeRunner().run_async():
                 for part in event.content.parts:
                     out += part.text
             return out
 
-        monkeypatch.setattr(batch_ops, "run_adk_agent_rate_limited", _fake_run_adk)
+        monkeypatch.setattr("adk_agents.llm_factory.generate", _fake_generate)
+        monkeypatch.setattr(
+            storage,
+            "load_global_config",
+            lambda: {"context_cache_enabled": False, "tm_enabled": False, "character_profiles_enabled": False},
+        )
         monkeypatch.setattr(batch_ops, "auto_export_translated_subtitle", lambda *a, **kw: None)
-        monkeypatch.setattr(batch_ops, "update_job", lambda *a, **kw: None)
+        monkeypatch.setattr("services.translation.batch_runner.update_job", lambda *a, **kw: None)
 
         await batch_ops._process_retranslation_for_comparison(
             job_id="job-el",

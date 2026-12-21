@@ -686,9 +686,8 @@ def _three_retry_script(success_payload: str):
 @pytest.mark.parametrize(
     "call_site",
     [
-        "batch_runner_targeted",
-        "batch_runner_comparison",
-        "batch_ops_comparison",
+        # Targeted and comparison retranslation no longer run ADK sessions: since
+        # #198 they go through PromptAssembler + llm_factory.generate.
         "review_pipeline",
         "characters_router",
     ],

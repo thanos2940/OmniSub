@@ -63,11 +63,10 @@ async def test_in_place_retranslate_saves_previous_and_exports(mock_env, monkeyp
     proj, ep, _ = mock_env
 
     # Mock the LLM translation call inside _process_retranslation_for_comparison
-    # by mocking run_adk_agent_rate_limited to return structured json response
-    async def fake_run_adk_agent_rate_limited(agent, prompt, model_name, **kwargs):
+    async def fake_generate(**kwargs):
         return '[{"index": 1, "text": "Καλημέρα, καλέ μου φίλε!"}, {"index": 2, "text": "Πώς είσαι σήμερα;"}]'
 
-    monkeypatch.setattr("services.translation.batch_ops.run_adk_agent_rate_limited", fake_run_adk_agent_rate_limited)
+    monkeypatch.setattr("adk_agents.llm_factory.generate", fake_generate)
 
     exported_calls = []
     def fake_export(p, e, data, meta, force=True):
