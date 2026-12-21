@@ -490,3 +490,83 @@ class TestParserContextPropagation:
         )] == ["El - ¡No!", "¿Cómo estás?", "Target: locked."]
 
 
+class TestLabeledPairGuardsAndAssPrefixes:
+    """Regression tests for guarded labeled-pair matching, source guards, and ASS prefix stripping."""
+
+    @pytest.mark.parametrize("text, source_text, target_lang, target_lang_code", [
+        # Spanish and French hyphenated stutters
+        ("En-en serio, es-espera!", "S-seriously, w-wait!", "Spanish", "es"),
+        ("En-espera, es-esto es real?", "W-wait, i-is this real?", "Spanish", "es"),
+        ("En-enfin, fr-franchement!", "W-well, fr-frankly!", "French", "fr"),
+        ("En-encore, fr-frère...", "A-again, br-brother...", "French", "fr"),
+        # Uppercase short codes with unspaced hyphens must not match
+        ("EN-espera, ES-verdad", "W-wait, t-true", "Spanish", "es"),
+        # Lowercase unbracketed short codes must not match
+        ("en: espera es: verdad", "wait true", "Spanish", "es"),
+        ("En - espera, es - verdad", "Wait, true", "Spanish", "es"),
+        # Legitimate Source: / Target: dialogue guarded by source_text
+        ("Source: unknown. Target: locked.", "Source: unknown. Target: locked.", "English", "en"),
+        ("Source: unknown. Target: locked.", "Source: unknown. Target: locked.", "Spanish", "es"),
+        ("Source: desconocido. Target: bloqueado.", "Source: unknown. Target: locked.", "Spanish", "es"),
+        ("Source: άγνωστο. Target: κλειδωμένο.", "Source: unknown. Target: locked.", "Greek", "el"),
+        ("Source: inconnu. Target: verrouillé.", "Source: unknown. Target: locked.", "French", "fr"),
+        ("Source: unknown.\nTarget: locked.", "Source: unknown.\nTarget: locked.", "Spanish", "es"),
+        # ASS-prefixed valid dialogue
+        (r"{\an8}Target: locked.", r"{\an8}Target: locked.", "Greek", "el"),
+        (r"{\an8}Target: κλειδωμένο.", r"{\an8}Target: locked.", "Greek", "el"),
+        (r"{\an8}Source: άγνωστο. Target: κλειδωμένο.", r"{\an8}Source: unknown. Target: locked.", "Greek", "el"),
+        (r"{\an8}El - ¡No!", r"{\an8}He - No!", "Spanish", "es"),
+        (r"{\an8}Es-espera, por favor!", r"{\an8}W-wait, please!", "Spanish", "es"),
+        (r"{\an8}MP: 100 -> 200", r"{\an8}MP: 100 -> 200", "Greek", "el"),
+        # Lines containing only valid ASS override tags remain intact
+        (r"{\an8}", None, "Greek", "el"),
+        (r"{\an8}{\i1}", None, "Greek", "el"),
+    ])
+    def test_valid_stutters_labeled_dialogue_and_ass_lines_preserved(
+        self, text, source_text, target_lang, target_lang_code
+    ):
+        assert sanitize_translation_text(
+            text,
+            source_text=source_text,
+            target_lang=target_lang,
+            target_lang_code=target_lang_code,
+        ) == text
+
+    @pytest.mark.parametrize("text, source_text, target_lang, target_lang_code, expected", [
+        # Single ASS-prefixed leaks
+        (r"{\an8}EL: Πώς είσαι;", "How are you?", "Greek", "el", r"{\an8}Πώς είσαι;"),
+        (r"{\an8}Target: Πώς είσαι;", "How are you?", "Greek", "el", r"{\an8}Πώς είσαι;"),
+        (r"{\an8}Target: ¿Cómo estás?", "How are you?", "Spanish", "es", r"{\an8}¿Cómo estás?"),
+        (r"{\an8}[el] Πώς είσαι;", "How are you?", "Greek", "el", r"{\an8}Πώς είσαι;"),
+        (r"{\an8}EN: Hello | EL: Γεια", "Hello", "Greek", "el", r"{\an8}Γεια"),
+        (r"{\an8}Source: Hello - Target: Γεια", "Hello", "Greek", "el", r"{\an8}Γεια"),
+        # Chained ASS-prefixed leaks
+        (r"{\an8}{\i1}EL: Πώς είσαι;", "How are you?", "Greek", "el", r"{\an8}{\i1}Πώς είσαι;"),
+        (r"{\an8}{\i1}Target: Πώς είσαι;", "How are you?", "Greek", "el", r"{\an8}{\i1}Πώς είσαι;"),
+        (r"{\an8}{\i1}EN: Hello | ES: Hola", "Hello", "Spanish", "es", r"{\an8}{\i1}Hola"),
+        # ASS-prefixed arrow leaks without duplicating ASS prefix on Step J re-attachment
+        (r"{\an8}Anything besides this? -> {\an8}Κάτι άλλο;", "Anything besides this?", "Greek", "el", r"{\an8}Κάτι άλλο;"),
+        (r"{\an8}{\i1}Anything besides this? -> {\an8}{\i1}Κάτι άλλο;", "Anything besides this?", "Greek", "el", r"{\an8}{\i1}Κάτι άλλο;"),
+        (r"{\an8}How are you? -> ¿Cómo estás?", r"{\an8}How are you?", "Spanish", "es", r"{\an8}¿Cómo estás?"),
+        # Malformed nested ASS tags must not match Step C or be re-attached
+        (r"{\an8{\i1}Anything besides this? -> Κάτι άλλο;", "Anything besides this?", "Greek", "el", "Κάτι άλλο;"),
+        # Real dual-format leaks still stripped
+        ("[en] How are you [el]: Πώς είσαι;", "How are you", "Greek", "el", "Πώς είσαι;"),
+        ("[src]=Hello [tgt]=Hola", "Hello", "Spanish", "es", "Hola"),
+        ("EN - Hello | ES - Hola", "Hello", "Spanish", "es", "Hola"),
+        ("EN: Hello\nES: Hola", "Hello", "Spanish", "es", "Hola"),
+        ("Source: Hello - Target: Γεια", "Hello", "Greek", "el", "Γεια"),
+        ("Original: Hello\nTranslation: Hola", "Hello", "Spanish", "es", "Hola"),
+    ])
+    def test_ass_prefixed_and_dual_format_leaks_stripped(
+        self, text, source_text, target_lang, target_lang_code, expected
+    ):
+        assert sanitize_translation_text(
+            text,
+            source_text=source_text,
+            target_lang=target_lang,
+            target_lang_code=target_lang_code,
+        ) == expected
+
+
+
