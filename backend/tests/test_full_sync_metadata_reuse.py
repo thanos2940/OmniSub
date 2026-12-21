@@ -433,3 +433,283 @@ class TestFullSyncMetadataReuseAndCoalescing:
         assert saved["Exists"]["arr_total_episodes"] == 5
 
         assert MediaSyncEngine._update_project_metadata(mock_storage, "Missing", {"arr_total_episodes": 5}) is None
+
+
+class TestSeriesSyncOptimizations:
+    @pytest.mark.asyncio
+    async def test_sonarr_episodes_and_files_fetched_concurrently(self, tmp_path, monkeypatch):
+        import asyncio
+
+        engine = _make_engine(sonarr_enabled=True, radarr_enabled=False)
+        s_data, eps, ep_files = _seed_series_on_disk(tmp_path, "ConcurrentFetchShow", 301)
+
+        both_started = asyncio.Event()
+        started = {"episodes": False, "files": False}
+
+        async def slow_get_episodes(_cfg, _sid):
+            started["episodes"] = True
+            if started["files"]:
+                both_started.set()
+            await asyncio.wait_for(both_started.wait(), timeout=1.0)
+            return eps
+
+        async def slow_get_episode_files(_cfg, _sid):
+            started["files"] = True
+            if started["episodes"]:
+                both_started.set()
+            await asyncio.wait_for(both_started.wait(), timeout=1.0)
+            return ep_files
+
+        monkeypatch.setattr("integrations.media_sync_engine.get_episodes", slow_get_episodes)
+        monkeypatch.setattr("integrations.media_sync_engine.get_episode_files", slow_get_episode_files)
+
+        res = SyncResult()
+        await engine._sync_series(
+            s_data, "ConcurrentFetchShow", res, storage, parse_srt, set()
+        )
+        assert both_started.is_set()
+        assert res.errors == []
+        assert res.new_episodes == 1
+
+    @pytest.mark.asyncio
+    async def test_directory_index_scan_runs_inline_and_non_indexed_falls_back_to_executor(
+        self, tmp_path, monkeypatch
+    ):
+        import asyncio
+        from integrations.subtitle_scanner import DirectoryScanResult
+
+        engine = _make_engine(sonarr_enabled=True, radarr_enabled=False)
+        s_data, eps, ep_files = _seed_series_on_disk(tmp_path, "InlineScanShow", 302)
+
+        monkeypatch.setattr("integrations.media_sync_engine.get_episodes", AsyncMock(return_value=eps))
+        monkeypatch.setattr("integrations.media_sync_engine.get_episode_files", AsyncMock(return_value=ep_files))
+
+        loop = asyncio.get_running_loop()
+        orig_run_in_executor = loop.run_in_executor
+        executor_funcs = []
+
+        def tracking_run_in_executor(executor, func, *args):
+            executor_funcs.append(func)
+            return orig_run_in_executor(executor, func, *args)
+
+        # 1. Pre-indexed directory (_DirectoryIndex) -> scan_media_file runs inline (not via executor)
+        monkeypatch.setattr(loop, "run_in_executor", tracking_run_in_executor)
+        await engine._sync_series(s_data, "InlineScanShow", SyncResult(), storage, parse_srt, set())
+        assert engine.scanner.scan_media_file not in executor_funcs
+
+        # 2. Custom non-indexed result with dir_files=None -> falls back to run_in_executor
+        executor_funcs.clear()
+        monkeypatch.setattr(
+            engine.scanner,
+            "scan_directory",
+            lambda _path: DirectoryScanResult(accessible=True, files=None, index={}),
+        )
+        await engine._sync_series(
+            s_data,
+            "InlineScanShow",
+            SyncResult(),
+            storage,
+            parse_srt,
+            {"InlineScanShow"},
+            preloaded_meta=storage.load_project_metadata("InlineScanShow"),
+        )
+        assert engine.scanner.scan_media_file in executor_funcs
+
+    @pytest.mark.asyncio
+    async def test_single_format_episode_skips_secondary_formats_and_avoids_metadata_reload(
+        self, tmp_path, monkeypatch
+    ):
+        engine = _make_engine(sonarr_enabled=True, radarr_enabled=False)
+        s_data, eps, ep_files = _seed_series_on_disk(tmp_path, "SingleFormatShow", 303)
+
+        monkeypatch.setattr("integrations.media_sync_engine.get_episodes", AsyncMock(return_value=eps))
+        monkeypatch.setattr("integrations.media_sync_engine.get_episode_files", AsyncMock(return_value=ep_files))
+
+        # Initial import
+        await engine._sync_series(s_data, "SingleFormatShow", SyncResult(), storage, parse_srt, set())
+
+        # Steady-state sync: unchanged single-format episode should skip _sync_secondary_formats
+        # and load episode metadata only once (Step 3).
+        preloaded = storage.load_project_metadata("SingleFormatShow")
+        with (
+            patch.object(
+                engine, "_sync_secondary_formats", wraps=engine._sync_secondary_formats
+            ) as mock_secondary,
+            patch.object(
+                storage, "load_episode_metadata", wraps=storage.load_episode_metadata
+            ) as mock_load_ep,
+        ):
+            res = SyncResult()
+            await engine._sync_series(
+                s_data,
+                "SingleFormatShow",
+                res,
+                storage,
+                parse_srt,
+                {"SingleFormatShow"},
+                preloaded_meta=preloaded,
+            )
+
+        assert res.errors == []
+        assert mock_secondary.call_count == 0
+        # Only Step 3 loads S01E01 metadata (no second load in _sync_secondary_formats)
+        ep_loads = [c.args for c in mock_load_ep.call_args_list if c.args == ("SingleFormatShow", "S01E01")]
+        assert len(ep_loads) == 1
+
+    @pytest.mark.asyncio
+    async def test_stale_arr_alt_formats_cleared_without_reloading_base_metadata(
+        self, tmp_path, monkeypatch
+    ):
+        engine = _make_engine(sonarr_enabled=True, radarr_enabled=False)
+        s_data, eps, ep_files = _seed_series_on_disk(tmp_path, "DualDropShow", 304)
+        series_dir = Path(ep_files[0]["path"]).parent
+        ass_sub = series_dir / "DualDropShow - S01E01.en.ass"
+        ass_sub.write_text(
+            "[Script Info]\nTitle: Test\nScriptType: v4.00+\n\n"
+            "[V4+ Styles]\n"
+            "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n"
+            "Style: Default,Arial,20,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,2,10,10,10,1\n\n"
+            "[Events]\n"
+            "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+            "Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,Hello\n",
+            encoding="utf-8",
+        )
+        s_data["seriesType"] = "anime"
+
+        monkeypatch.setattr("integrations.media_sync_engine.get_episodes", AsyncMock(return_value=eps))
+        monkeypatch.setattr("integrations.media_sync_engine.get_episode_files", AsyncMock(return_value=ep_files))
+
+        # Initial sync imports primary .ass and sibling .srt, setting arr_alt_formats=["srt"]
+        await engine._sync_series(s_data, "DualDropShow", SyncResult(), storage, parse_srt, set())
+        meta_before = storage.load_episode_metadata("DualDropShow", "S01E01")
+        assert meta_before["arr_alt_formats"] == ["srt"]
+
+        # Remove the secondary .srt from disk so episode drops back to single-format (.ass only)
+        (series_dir / "DualDropShow - S01E01.en.srt").unlink()
+
+        preloaded = storage.load_project_metadata("DualDropShow")
+        with (
+            patch.object(
+                engine, "_sync_secondary_formats", wraps=engine._sync_secondary_formats
+            ) as mock_secondary,
+            patch.object(
+                storage, "load_episode_metadata", wraps=storage.load_episode_metadata
+            ) as mock_load_ep,
+        ):
+            res = SyncResult()
+            await engine._sync_series(
+                s_data,
+                "DualDropShow",
+                res,
+                storage,
+                parse_srt,
+                {"DualDropShow"},
+                preloaded_meta=preloaded,
+            )
+
+        assert res.errors == []
+        # _sync_secondary_formats MUST still run to clear stale arr_alt_formats
+        assert mock_secondary.call_count == 1
+        meta_after = storage.load_episode_metadata("DualDropShow", "S01E01")
+        assert meta_after["arr_alt_formats"] == []
+        # Base episode metadata was loaded only once (Step 3), reused inside _sync_secondary_formats
+        base_loads = [c.args for c in mock_load_ep.call_args_list if c.args == ("DualDropShow", "S01E01")]
+        assert len(base_loads) == 1
+
+    @pytest.mark.asyncio
+    async def test_embedded_probes_reuse_project_meta_and_short_circuit_ignored(
+        self, tmp_path, monkeypatch
+    ):
+        from integrations.embedded_subs import SubtitleTrack
+        from utils import media_probe_cache
+
+        engine = _make_engine(sonarr_enabled=True, radarr_enabled=False)
+        engine.embedded_extraction = True
+        series_dir = tmp_path / "media" / "EmbeddedShow" / "Season 01"
+        series_dir.mkdir(parents=True, exist_ok=True)
+        ep_list = []
+        ep_files = []
+        for idx in (1, 2):
+            vid = series_dir / f"EmbeddedShow - S01E0{idx}.mkv"
+            vid.write_bytes(b"video")
+            ep_list.append({
+                "id": 400 + idx,
+                "seasonNumber": 1,
+                "episodeNumber": idx,
+                "title": f"Ep {idx}",
+                "hasFile": True,
+                "episodeFileId": 4000 + idx,
+            })
+            ep_files.append({"id": 4000 + idx, "path": str(vid)})
+
+        s_data = {
+            "id": 305,
+            "title": "EmbeddedShow",
+            "seriesType": "standard",
+            "path": str(series_dir.parent),
+        }
+        storage.create_project("EmbeddedShow", {
+            "show_name": "EmbeddedShow",
+            "arr_source": True,
+            "arr_media_type": "series",
+            "arr_sonarr_id": 305,
+            "arr_disabled": False,
+        })
+
+        fake_track = SubtitleTrack(
+            index=2,
+            codec="ass",
+            language="eng",
+            title="English",
+            default=True,
+            forced=False,
+            frames=100,
+        )
+        enqueued = []
+
+        monkeypatch.setattr("integrations.media_sync_engine.get_episodes", AsyncMock(return_value=ep_list))
+        monkeypatch.setattr("integrations.media_sync_engine.get_episode_files", AsyncMock(return_value=ep_files))
+        monkeypatch.setattr(engine, "_get_embedded_tools", lambda: SimpleNamespace(ffmpeg="ffmpeg", ffprobe="ffprobe"))
+        monkeypatch.setattr(media_probe_cache, "get_or_probe_tracks", lambda *a, **kw: [fake_track])
+        monkeypatch.setattr(
+            "services.queue_service.enqueue_extraction",
+            lambda project_name, ep_name, priority, opts: enqueued.append((project_name, ep_name)),
+        )
+
+        # 1. Active project: probes run and enqueue jobs with 0 load_project_metadata calls
+        preloaded = storage.load_project_metadata("EmbeddedShow")
+        with patch.object(storage, "load_project_metadata", wraps=storage.load_project_metadata) as mock_load_proj:
+            await engine._sync_series(
+                s_data,
+                "EmbeddedShow",
+                SyncResult(),
+                storage,
+                parse_srt,
+                {"EmbeddedShow"},
+                preloaded_meta=preloaded,
+            )
+
+        assert set(enqueued) == {("EmbeddedShow", "S01E01"), ("EmbeddedShow", "S01E02")}
+        assert mock_load_proj.call_count == 0
+
+        # 2. Ignored project: _run_embedded_probes short-circuits before spawning any probe tasks
+        enqueued.clear()
+        ignored_meta = dict(preloaded, translation_priority="ignored")
+        with (
+            patch.object(engine, "_probe_and_enqueue_extraction", wraps=engine._probe_and_enqueue_extraction) as mock_probe,
+            patch.object(storage, "load_project_metadata", wraps=storage.load_project_metadata) as mock_load_proj,
+        ):
+            await engine._sync_series(
+                s_data,
+                "EmbeddedShow",
+                SyncResult(),
+                storage,
+                parse_srt,
+                {"EmbeddedShow"},
+                preloaded_meta=ignored_meta,
+            )
+
+        assert enqueued == []
+        assert mock_probe.call_count == 0
+        assert mock_load_proj.call_count == 0
+
