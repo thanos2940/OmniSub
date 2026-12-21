@@ -3,9 +3,14 @@ Original Subtitle File Storage (SRT, ASS, SSA).
 """
 
 import logging
-from typing import Optional, Tuple
+from typing import Iterable, Optional, Set, Tuple
 
-from utils.storage_modules.atomic_io import _safe_episode_dir
+from utils.storage_modules.atomic_io import (
+    _get_resolved_projects_dir,
+    _safe_episode_dir,
+    _safe_project_dir,
+    safe_name,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -138,6 +143,39 @@ def original_subtitle_exists(project_name: str, episode_name: str) -> bool:
         if (ep_dir / f"original.{possible_ext}").exists():
             return True
     return False
+
+
+def missing_original_subtitles(project_name: str, episode_names: Iterable[str]) -> Set[str]:
+    """Return the subset of ``episode_names`` that do not have an ``original.{srt,ass,ssa}`` file.
+
+    Checks all candidate episode directories directly on disk in a single pass without
+    invoking ``load_episode_metadata`` per episode.
+    """
+    names = list(episode_names)
+    if not names:
+        return set()
+    root = _get_resolved_projects_dir()
+    proj_dir = _safe_project_dir(project_name, resolved_root=root)
+    episodes_root = proj_dir / "episodes"
+    if not episodes_root.is_dir():
+        for ep_name in names:
+            safe_name(ep_name)
+        return set(names)
+    missing: Set[str] = set()
+    for ep_name in names:
+        ep_dir = episodes_root / safe_name(ep_name)
+        if ep_dir.is_symlink():
+            resolved = ep_dir.resolve()
+            if not resolved.is_relative_to(root):
+                raise ValueError(f"Path escapes projects directory: {ep_name!r}")
+            ep_dir = resolved
+        if not (
+            (ep_dir / "original.srt").exists()
+            or (ep_dir / "original.ass").exists()
+            or (ep_dir / "original.ssa").exists()
+        ):
+            missing.add(ep_name)
+    return missing
 
 
 def target_subtitle_exists(project_name: str, episode_name: str, lang_code: Optional[str] = None) -> bool:

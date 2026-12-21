@@ -82,6 +82,7 @@ from utils.storage_modules.subtitle_store import (
     load_original_subtitle,
     load_original_srt,
     original_subtitle_exists,
+    missing_original_subtitles,
     target_subtitle_exists,
 )
 
@@ -138,6 +139,7 @@ __all__ = [
     "load_original_subtitle",
     "load_original_srt",
     "original_subtitle_exists",
+    "missing_original_subtitles",
     "target_subtitle_exists",
     "invalidate_arr_library_cache",
     "refresh_library_cache_for_project",
