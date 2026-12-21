@@ -29,6 +29,20 @@ def test_resolve_no_matching_mapping_returns_unchanged():
     assert resolver.resolve("/other/Show/ep.mkv") == "/other/Show/ep.mkv"
 
 
+def test_map_prefix_performs_no_filesystem_calls(monkeypatch):
+    import os
+
+    def forbid_exists(path):
+        raise AssertionError(f"os.path.exists should not be called by map_prefix: {path}")
+
+    monkeypatch.setattr(os.path, "exists", forbid_exists)
+
+    resolver = PathResolver([{"remote": "/data/tv", "local": r"\\OfflineNAS\tv"}])
+    assert resolver.map_prefix("/data/tv/Show/S01E01.mkv") == r"\\OfflineNAS\tv\Show\S01E01.mkv"
+    assert resolver.map_prefix("/other/Show/S01E01.mkv") == "/other/Show/S01E01.mkv"
+    assert resolver.map_prefix("") == ""
+
+
 def test_find_media_file_discovers_renamed_file(tmp_path):
     show_dir = tmp_path / "Show" / "Season 1"
     show_dir.mkdir(parents=True)

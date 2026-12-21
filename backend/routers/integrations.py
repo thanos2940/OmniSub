@@ -263,7 +263,7 @@ async def arr_test_path(request: PathTestRequest):
             "error": None if exists else f"Path does not exist or is unreachable: {resolved_path}",
         }
     except asyncio.TimeoutError:
-        resolved_path = resolver.resolve(request.remote_path)
+        resolved_path = resolver.map_prefix(request.remote_path)
         return {
             "remote_path": request.remote_path,
             "resolved_path": resolved_path,

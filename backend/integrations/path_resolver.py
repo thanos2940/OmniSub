@@ -152,12 +152,8 @@ class PathResolver:
 
         return None
 
-    def resolve(self, remote_path: str) -> str:
-        """Apply explicit mappings first with fallback to dual UNC/Local Drive resolution."""
-        if not remote_path:
-            return ""
-
-        mapped_path = None
+    def _apply_prefix_mapping(self, remote_path: str) -> Optional[str]:
+        """Apply explicit remote->local prefix mappings without any filesystem I/O."""
         for mapping in self.mappings:
             remote_prefix = mapping.get("remote", "")
             local_prefix = mapping.get("local", "")
@@ -170,10 +166,10 @@ class PathResolver:
 
             if norm_path == norm_remote or norm_path.startswith(norm_remote + "/"):
                 suffix = remote_path[len(norm_remote):]
-                
+
                 has_local_sep = local_prefix.endswith("/") or local_prefix.endswith("\\")
                 has_suffix_sep = suffix.startswith("/") or suffix.startswith("\\")
-                
+
                 if not suffix:
                     translated = local_prefix
                 elif not has_local_sep and not has_suffix_sep:
@@ -187,8 +183,22 @@ class PathResolver:
                 else:
                     translated = translated.replace("\\", "/")
 
-                mapped_path = translated
-                break
+                return translated
+        return None
+
+    def map_prefix(self, remote_path: str) -> str:
+        """Apply explicit prefix mappings without performing any filesystem calls."""
+        if not remote_path:
+            return ""
+        mapped = self._apply_prefix_mapping(remote_path)
+        return mapped if mapped is not None else remote_path
+
+    def resolve(self, remote_path: str) -> str:
+        """Apply explicit mappings first with fallback to dual UNC/Local Drive resolution."""
+        if not remote_path:
+            return ""
+
+        mapped_path = self._apply_prefix_mapping(remote_path)
 
         if mapped_path is not None:
             if self._path_exists(mapped_path):

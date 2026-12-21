@@ -257,3 +257,72 @@ async def test_arr_test_path_timeout_on_hanging_smb(monkeypatch):
     assert 4.8 <= elapsed <= 7.0
     assert resp["exists"] is False
     assert "timed out after 5.0s" in resp["error"]
+
+
+@pytest.mark.asyncio
+async def test_arr_test_path_timeout_does_not_block_event_loop_when_os_path_exists_hangs(monkeypatch):
+    import os
+    import threading
+    from routers.schemas import PathTestRequest
+    from routers.integrations import arr_test_path
+
+    loop_thread_id = threading.get_ident()
+    release_hang = threading.Event()
+    event_loop_exists_calls = []
+
+    def hanging_exists(path):
+        if threading.get_ident() == loop_thread_id:
+            event_loop_exists_calls.append(str(path))
+            # Sleep briefly on the event loop so any regression is caught by max_lag_ms without deadlocking
+            time.sleep(0.25)
+            return False
+        release_hang.wait(timeout=10.0)
+        return False
+
+    monkeypatch.setattr(os.path, "exists", hanging_exists)
+
+    # Shorten wait_for timeout for fast test execution while keeping real asyncio.TimeoutError path
+    orig_wait_for = asyncio.wait_for
+
+    async def fast_wait_for(aw, timeout):
+        return await orig_wait_for(aw, timeout=0.05)
+
+    monkeypatch.setattr("routers.integrations.asyncio.wait_for", fast_wait_for)
+
+    max_lag_ms = 0.0
+    stop = asyncio.Event()
+
+    async def heartbeat():
+        nonlocal max_lag_ms
+        interval = 0.005
+        last = time.perf_counter()
+        while not stop.is_set():
+            await asyncio.sleep(interval)
+            now = time.perf_counter()
+            lag_ms = max(0.0, (now - last - interval) * 1000.0)
+            if lag_ms > max_lag_ms:
+                max_lag_ms = lag_ms
+            last = now
+
+    hb_task = asyncio.create_task(heartbeat())
+    try:
+        await asyncio.sleep(0.01)
+        resp = await arr_test_path(
+            PathTestRequest(
+                remote_path="/data/tv/Show/S01E01.mkv",
+                path_mappings=[{"remote": "/data/tv", "local": r"\\OfflineNAS\tv"}],
+            )
+        )
+        await asyncio.sleep(0.01)
+    finally:
+        stop.set()
+        await hb_task
+        release_hang.set()
+
+    assert resp["exists"] is False
+    assert resp["resolved_path"] == r"\\OfflineNAS\tv\Show\S01E01.mkv"
+    assert "timed out after 5.0s" in resp["error"]
+    assert event_loop_exists_calls == [], (
+        f"os.path.exists was called on the event loop thread during timeout: {event_loop_exists_calls}"
+    )
+    assert max_lag_ms < 40.0, f"arr_test_path timeout stalled event loop by {max_lag_ms:.2f} ms"

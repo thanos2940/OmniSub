@@ -72,6 +72,7 @@ def _is_forbidden_direct_call(call: ast.Call) -> str | None:
                 "_is_project_ignored",
                 "_upsert_detection_and_cancel",
                 "_mark_gone",
+                "_resolve_path",
             )
         ):
             return f"self.{func.attr}()"
@@ -325,3 +326,204 @@ async def test_arr_media_info_offloads_blocking_config_provider():
 
     assert result == {}
     assert max_lag_ms < 30.0, f"ArrMediaInfo.__call__ stalled event loop by {max_lag_ms:.2f} ms"
+
+
+# ---------------------------------------------------------------------------
+# 5. UNC-Mapped reconcile_once: Single PathResolver Reuse, Deferred & Offloaded Probes
+# ---------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_reconcile_once_unc_mapped_reuses_resolver_and_keeps_exists_off_event_loop(tmp_path, monkeypatch):
+    import os
+    from integrations.path_resolver import PathResolver
+    from utils import storage
+
+    projects_dir = tmp_path / "projects"
+    projects_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(storage, "PROJECTS_DIR", projects_dir)
+    storage.save_project_metadata("Ignored Show", {"translation_priority": "ignored"})
+
+    media_root = tmp_path / "media"
+    media_root.mkdir(parents=True, exist_ok=True)
+    unc_prefix = r"\\NAS\tv"
+
+    # Build a library with:
+    # - 1 ignored series (10 episodes) -> must skip path resolution completely
+    # - 1 tracked series with 30 'done' episodes -> must skip path resolution completely
+    # - 1 tracked 'no_source' episode with an external .en.srt -> must resolve off-loop and requeue
+    # - 2 new episodes (added >= enabled_at) -> must resolve off-loop and create
+    # - 20 older backlog episodes with daily quota = 2 -> only top-2 inspected within quota
+    series_list = [
+        {"id": 1, "title": "Ignored Show", "monitored": True, "statistics": {"episodeFileCount": 10}},
+        {"id": 2, "title": "Main Show", "monitored": True, "statistics": {"episodeFileCount": 53}},
+    ]
+    episodes_by_series = {1: [], 2: []}
+    files_by_series = {1: [], 2: []}
+
+    for i in range(1, 11):
+        fid = 1000 + i
+        episodes_by_series[1].append({
+            "id": 1000 + i, "seriesId": 1, "seasonNumber": 1, "episodeNumber": i,
+            "episodeFileId": fid, "monitored": True,
+        })
+        files_by_series[1].append({
+            "id": fid, "path": f"/data/tv/Ignored Show/S01E{i:02d}.mkv",
+            "dateAdded": "2026-10-14T11:00:00Z",
+        })
+
+    store = AutopilotStore(tmp_path / "ap.db", clock=lambda: T0)
+    enabled_at = T0 - timedelta(days=1)
+
+    # 30 already-tracked 'done' episodes
+    for i in range(1, 31):
+        fid = 2000 + i
+        episodes_by_series[2].append({
+            "id": 2000 + i, "seriesId": 2, "seasonNumber": 1, "episodeNumber": i,
+            "episodeFileId": fid, "monitored": True,
+        })
+        files_by_series[2].append({
+            "id": fid, "path": f"/data/tv/Main Show/S01E{i:02d}.mkv",
+            "dateAdded": "2026-10-14T10:00:00Z",
+        })
+        it, _ = store.upsert_detection(
+            source="sonarr", kind="episode", arr_item_id=2000 + i, arr_parent_id=2, arr_file_id=fid,
+            media_path=f"{unc_prefix}\\Main Show\\S01E{i:02d}.mkv",
+            project_name="Main Show", episode_name=f"S01E{i:02d}", title="Main Show",
+            season=1, episode=i, detected_at=T0, grace_seconds=0,
+        )
+        store.transition(it["id"], "done")
+
+    # 1 tracked 'no_source' episode with newly arrived external subtitle
+    ns_dir = media_root / "Main Show" / "Season 02"
+    ns_dir.mkdir(parents=True, exist_ok=True)
+    ns_local = ns_dir / "S02E01.mkv"
+    ns_local.write_text("video")
+    (ns_dir / "S02E01.en.srt").write_text("1\n00:00:01,000 --> 00:00:02,000\nHello\n")
+    episodes_by_series[2].append({
+        "id": 3001, "seriesId": 2, "seasonNumber": 2, "episodeNumber": 1,
+        "episodeFileId": 3001, "monitored": True,
+    })
+    files_by_series[2].append({
+        "id": 3001, "path": "/data/tv/Main Show/Season 02/S02E01.mkv",
+        "dateAdded": "2026-10-14T10:00:00Z",
+    })
+    ns_item, _ = store.upsert_detection(
+        source="sonarr", kind="episode", arr_item_id=3001, arr_parent_id=2, arr_file_id=3001,
+        media_path=str(ns_local), project_name="Main Show", episode_name="S02E01",
+        title="Main Show", season=2, episode=1, detected_at=T0, grace_seconds=0,
+    )
+    store.transition(ns_item["id"], "no_source")
+
+    # 2 new episodes
+    new_dir = media_root / "Main Show" / "Season 03"
+    new_dir.mkdir(parents=True, exist_ok=True)
+    for i in (1, 2):
+        (new_dir / f"S03E0{i}.mkv").write_text("video")
+        episodes_by_series[2].append({
+            "id": 4000 + i, "seriesId": 2, "seasonNumber": 3, "episodeNumber": i,
+            "episodeFileId": 4000 + i, "monitored": True,
+        })
+        files_by_series[2].append({
+            "id": 4000 + i, "path": f"/data/tv/Main Show/Season 03/S03E0{i}.mkv",
+            "dateAdded": "2026-10-14T11:30:00Z",
+        })
+
+    # 20 older backlog episodes (daily quota = 2)
+    bl_dir = media_root / "Main Show" / "Season 04"
+    bl_dir.mkdir(parents=True, exist_ok=True)
+    for i in range(1, 21):
+        (bl_dir / f"S04E{i:02d}.mkv").write_text("video")
+        episodes_by_series[2].append({
+            "id": 5000 + i, "seriesId": 2, "seasonNumber": 4, "episodeNumber": i,
+            "episodeFileId": 5000 + i, "monitored": True,
+        })
+        files_by_series[2].append({
+            "id": 5000 + i, "path": f"/data/tv/Main Show/Season 04/S04E{i:02d}.mkv",
+            "dateAdded": f"2026-09-{i:02d}T10:00:00Z",
+        })
+
+    async def fake_all_series(arr):
+        return series_list
+
+    async def fake_episodes(arr, sid):
+        return episodes_by_series[sid]
+
+    async def fake_files(arr, sid):
+        return files_by_series[sid]
+
+    monkeypatch.setattr(sonarr_api, "get_all_series", fake_all_series)
+    monkeypatch.setattr(sonarr_api, "get_episodes", fake_episodes)
+    monkeypatch.setattr(sonarr_api, "get_episode_files", fake_files)
+
+    # Track PathResolver instantiations and map UNC paths to tmp_path media_root for existence/scanning
+    resolver_inits = 0
+    orig_init = PathResolver.__init__
+    orig_resolve = PathResolver.resolve
+
+    def spy_init(self, *args, **kwargs):
+        nonlocal resolver_inits
+        resolver_inits += 1
+        return orig_init(self, *args, **kwargs)
+
+    def unc_to_local_resolve(self, remote_path):
+        resolved = orig_resolve(self, remote_path)
+        if resolved.startswith(unc_prefix + "\\"):
+            rel = resolved[len(unc_prefix) + 1:].replace("\\", "/")
+            return str(media_root / rel)
+        return resolved
+
+    monkeypatch.setattr(PathResolver, "__init__", spy_init)
+    monkeypatch.setattr(PathResolver, "resolve", unc_to_local_resolve)
+
+    # Track os.path.exists calls and simulate SMB latency
+    loop_thread_id = threading.get_ident()
+    event_loop_exists_calls = []
+    worker_exists_calls = []
+    real_exists = os.path.exists
+
+    def tracking_exists(path):
+        p_str = str(path)
+        if p_str.startswith(unc_prefix):
+            time.sleep(0.005)
+            if threading.get_ident() == loop_thread_id:
+                event_loop_exists_calls.append(p_str)
+            else:
+                worker_exists_calls.append(p_str)
+            return True
+        if threading.get_ident() == loop_thread_id:
+            event_loop_exists_calls.append(p_str)
+        return real_exists(path)
+
+    monkeypatch.setattr(os.path, "exists", tracking_exists)
+
+    watcher = ArrWatcher(
+        store,
+        clock=lambda: T0,
+        config_provider=lambda: {
+            "sonarr_enabled": True,
+            "sonarr_url": "http://sonarr",
+            "sonarr_api_key": "key",
+            "radarr_enabled": False,
+            "autopilot_enabled_at": iso_utc(enabled_at),
+            "autopilot_backlog_mode": "newest",
+            "autopilot_backlog_daily_limit": 2,
+            "arr_path_mappings": [{"remote": "/data/tv", "local": unc_prefix}],
+        },
+    )
+
+    summary, max_lag_ms = await _measure_max_loop_lag_ms(watcher.reconcile_once())
+
+    assert summary["sonarr"]["ok"] is True
+    assert summary["requeued"] == 1
+    assert summary["created"] == 2
+    assert summary["backlog"] == 2
+    assert resolver_inits == 1, f"Expected 1 pass-scoped PathResolver, got {resolver_inits}"
+    assert event_loop_exists_calls == [], (
+        f"os.path.exists ran on the event loop thread: {event_loop_exists_calls}"
+    )
+    # 1 root check (cached across all 5 resolved items) + 5 file checks = 6 UNC stat calls
+    # (vs 126 stat calls if all 63 items were resolved with a fresh PathResolver per call)
+    assert len(worker_exists_calls) == 6, (
+        f"Expected 1 cached root check + 5 deferred file checks, got {len(worker_exists_calls)}: {worker_exists_calls}"
+    )
+    assert max_lag_ms < 40.0, f"UNC-mapped reconcile_once stalled event loop by {max_lag_ms:.2f} ms"
