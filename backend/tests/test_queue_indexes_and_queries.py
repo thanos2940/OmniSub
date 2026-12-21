@@ -10,6 +10,7 @@ Verifies:
    dequeue_next, peek, and on_demand._ahead / _live_state.
 4. _live_state invokes _ahead once per waiting episode and derives queue_position from it.
 """
+import json
 import os
 import re
 import sqlite3
@@ -553,3 +554,176 @@ def test_on_demand_ahead_breaks_equal_timestamps_by_insertion_order(temp_db):
     assert on_demand._ahead(q, rows["S01E02"]) == 1
     claimed = q.claim_next()
     assert claimed["episode_name"] == "S01E01"
+
+
+def test_get_all_and_get_extractions_project_summary_columns_and_engine(temp_db):
+    q = TranslationQueue(temp_db)
+    big_logs = json.dumps([f"log line {i}" for i in range(200)])
+    now = datetime(2026, 2, 1, 12, 0, 0, tzinfo=timezone.utc)
+
+    specs = [
+        ("tr-agent", "ShowA", "S01E01", "running", json.dumps({"engine": "agent", "mode": "gaps"}), KIND_TRANSLATION),
+        ("tr-model", "ShowA", "S01E02", "pending", json.dumps({"engine": "model"}), KIND_TRANSLATION),
+        ("tr-empty-eng", "ShowA", "S01E03", "queued", json.dumps({"engine": ""}), KIND_TRANSLATION),
+        ("tr-null-eng", "ShowA", "S01E04", "completed", json.dumps({"engine": None}), KIND_TRANSLATION),
+        ("tr-no-eng", "ShowB", "S01E05", "completed", json.dumps({"model": "gemini-flash"}), KIND_TRANSLATION),
+        ("tr-null-opts", "ShowB", "S01E06", "failed", None, KIND_TRANSLATION),
+        ("tr-bad-json", "ShowB", "S01E07", "cancelled", "{not-valid-json", KIND_TRANSLATION),
+        ("tr-list-json", "ShowB", "S01E08", "weird_status", "[1, 2, 3]", KIND_TRANSLATION),
+        ("ext-1", "ShowA", "S01E09", "pending", json.dumps({"translate_after": {"lang": ""}}), KIND_EXTRACTION),
+    ]
+    with q._conn() as conn:
+        for idx, (rid, proj, ep, status, opts, kind) in enumerate(specs):
+            conn.execute(
+                """
+                INSERT INTO translation_queue
+                (id, project_name, episode_name, priority, status, created_at, options, logs, kind, lang)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, '')
+                """,
+                (rid, proj, ep, PRIORITY_MANUAL, status, (now + timedelta(seconds=idx)).isoformat(), opts, big_logs, kind),
+            )
+        conn.commit()
+
+    # Global get_all (exercises single-kind, multi-kind, pending/queued, and unknown-status SQL paths)
+    rows = {r["id"]: r for r in q.get_all(limit=100, include_all_kinds=True)}
+    assert set(rows) == {s[0] for s in specs}
+    for row in rows.values():
+        assert "logs" not in row
+        assert "options" not in row
+        assert "engine" in row
+        assert row["work_type"] == row["kind"]
+
+    assert rows["tr-agent"]["engine"] == "agent"
+    for rid in ("tr-model", "tr-empty-eng", "tr-null-eng", "tr-no-eng", "tr-null-opts", "tr-bad-json", "tr-list-json"):
+        assert rows[rid]["engine"] == "model", f"Unexpected engine for {rid}: {rows[rid]['engine']}"
+
+    # Project-scoped get_all (exercises WHERE project_name = ? path)
+    show_a_rows = {r["id"]: r for r in q.get_all(limit=100, project="showa")}
+    assert "tr-agent" in show_a_rows
+    assert show_a_rows["tr-agent"]["engine"] == "agent"
+    assert all("logs" not in r and "options" not in r for r in show_a_rows.values())
+
+    # Opt-in include_logs and include_options
+    with_opts = {r["id"]: r for r in q.get_all(limit=100, include_options=True)}
+    assert "options" in with_opts["tr-agent"]
+    assert "logs" not in with_opts["tr-agent"]
+    assert "engine" not in with_opts["tr-agent"]
+
+    with_logs = {r["id"]: r for r in q.get_all(limit=100, include_logs=True)}
+    assert with_logs["tr-agent"]["logs"] == big_logs
+    assert "options" not in with_logs["tr-agent"]
+    assert with_logs["tr-agent"]["engine"] == "agent"
+
+    # get_extractions omits logs and options by default, and supports opt-in flags
+    exts = q.get_extractions(limit=50)
+    assert len(exts) == 1
+    assert exts[0]["id"] == "ext-1"
+    assert "logs" not in exts[0]
+    assert "options" not in exts[0]
+
+    exts_full = q.get_extractions(limit=50, include_logs=True, include_options=True)
+    assert exts_full[0]["logs"] == big_logs
+    assert json.loads(exts_full[0]["options"]) == {"translate_after": {"lang": ""}}
+
+
+def test_queue_endpoint_omits_logs_and_options_and_keeps_logs_endpoint(temp_db, monkeypatch):
+    from fastapi.testclient import TestClient
+    from main import app
+
+    monkeypatch.setattr("utils.translation_queue.DB_FILE", temp_db)
+    q = TranslationQueue(temp_db)
+    agent_id = q.enqueue("Show", "S01E01", PRIORITY_MANUAL, options={"engine": "agent"})
+    model_id = q.enqueue("Show", "S01E02", PRIORITY_MANUAL, options={"model": "gemini-flash"})
+    ext_id = q.enqueue("Show", "S01E03", PRIORITY_MANUAL, options={"translate_after": {"lang": ""}}, kind=KIND_EXTRACTION)
+    with q._conn() as conn:
+        conn.execute(
+            "UPDATE translation_queue SET logs = ? WHERE id IN (?, ?, ?)",
+            (json.dumps(["line one", "line two"]), agent_id, model_id, ext_id),
+        )
+        conn.commit()
+
+    client = TestClient(app)
+    resp = client.get("/api/queue")
+    assert resp.status_code == 200
+    body = resp.json()
+
+    items_by_id = {it["id"]: it for it in body["items"]}
+    assert items_by_id[agent_id]["engine"] == "agent"
+    assert items_by_id[model_id]["engine"] == "model"
+    for it in body["items"]:
+        assert "logs" not in it
+        assert "options" not in it
+    for ext in body["extractions"]:
+        assert "logs" not in ext
+        assert "options" not in ext
+
+    # On-demand log endpoint still returns full persisted logs
+    logs_resp = client.get(f"/api/queue/{agent_id}/logs")
+    assert logs_resp.status_code == 200
+    assert logs_resp.json()["logs"] == ["line one", "line two"]
+
+
+@pytest.mark.asyncio
+async def test_retranslate_episode_deduplicates_targeted_without_full_scan(temp_db, monkeypatch):
+    from routers.episodes import retranslate_episode
+    from routers.schemas import TranslateRequest
+    from utils import storage
+
+    monkeypatch.setattr("utils.translation_queue.DB_FILE", temp_db)
+    monkeypatch.setattr("routers.episodes.validate_api_key", lambda: None)
+
+    project_name = "DedupeShow"
+    storage.create_project(project_name, {
+        "show_name": project_name,
+        "target_language": "Greek",
+        "settings": {"translation_model": "gemini-2.5-pro"},
+    })
+
+    q = TranslationQueue(temp_db)
+    active_id = q.enqueue(
+        project_name,
+        "S01E01",
+        PRIORITY_MANUAL,
+        options={"comparison_mode": True, "comparison_key": "compare_existing_key"},
+    )
+
+    # Guard against regressing back to a 500-row get_all scan
+    monkeypatch.setattr(
+        TranslationQueue,
+        "get_all",
+        lambda *a, **kw: pytest.fail("retranslate_episode must not call get_all()"),
+    )
+
+    enqueued = []
+    monkeypatch.setattr(
+        "services.queue_service.enqueue_translation",
+        lambda *a, **kw: enqueued.append((a, kw)) or "new_item_id",
+    )
+
+    req = TranslateRequest(model="gemini-2.5-pro", enhance_glossary=False)
+
+    # Case-insensitive deduplication with string-encoded JSON options
+    res = await retranslate_episode("dedupeshow", "s01e01", req)
+    assert res["already_active"] is True
+    assert res["item_id"] == active_id
+    assert res["job_id"] == f"bg_{active_id}"
+    assert res["comparison_key"] == "compare_existing_key"
+    assert enqueued == []
+
+    # Malformed JSON in options does not raise AttributeError and falls back to new comparison_key
+    with q._conn() as conn:
+        conn.execute("UPDATE translation_queue SET options = '{bad-json' WHERE id = ?", (active_id,))
+        conn.commit()
+    res_bad_json = await retranslate_episode(project_name, "S01E01", req)
+    assert res_bad_json["already_active"] is True
+    assert res_bad_json["item_id"] == active_id
+    assert res_bad_json["comparison_key"].startswith("compare_")
+    assert enqueued == []
+
+    # Once completed (not active), retranslate_episode enqueues a fresh comparison
+    q.update_status(active_id, status="completed")
+    res_fresh = await retranslate_episode(project_name, "S01E01", req)
+    assert "already_active" not in res_fresh
+    assert res_fresh["item_id"] == "new_item_id"
+    assert len(enqueued) == 1
+

@@ -45,7 +45,8 @@ def _engine(name):
 
 
 def _options(queue, item_id):
-    row = next(i for i in queue.get_all(include_all_kinds=True) if i["id"] == item_id)
+    row = queue.get_item(item_id)
+    assert row is not None
     return json.loads(row["options"] or "{}")
 
 

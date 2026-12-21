@@ -1746,3 +1746,52 @@ def test_batched_snapshot_chunks_over_500_ids_and_handles_missing_history_and_ah
     assert live["queue_position"] is None
 
 
+def test_render_snapshot_omits_logs_when_include_logs_false_and_preserves_options(od_env, monkeypatch):
+    from services import on_demand
+
+    queue = od_env["queue"]
+    tr_id = queue.enqueue("Severance", "S01E01", PRIORITY_MANUAL)
+    ext_id = queue.enqueue(
+        "Severance",
+        "S01E02",
+        PRIORITY_MANUAL,
+        options={"translate_after": {"lang": ""}},
+        kind=KIND_EXTRACTION,
+    )
+    persisted_logs = json.dumps(["heavy log entry 1", "heavy log entry 2"])
+    with queue._conn() as conn:
+        conn.execute(
+            "UPDATE translation_queue SET logs = ? WHERE id IN (?, ?)",
+            (persisted_logs, tr_id, ext_id),
+        )
+        conn.commit()
+
+    sql_log = _capture_sql(monkeypatch)
+    snap_no_logs = on_demand._build_render_snapshot(
+        queue,
+        ["Severance"],
+        include_ahead=False,
+        include_logs=False,
+    )
+    assert len(sql_log) == 1
+    assert "SELECT *" not in sql_log[0].upper()
+    assert "logs" not in sql_log[0].lower()
+
+    tr_row = snap_no_logs.find_item("Severance", "S01E01", "", KIND_TRANSLATION)
+    ext_row = snap_no_logs.find_item("Severance", "S01E02", "", KIND_EXTRACTION)
+    assert tr_row is not None and "logs" not in tr_row
+    assert ext_row is not None and "logs" not in ext_row
+    assert "options" in ext_row
+    assert on_demand._chains_to(ext_row, "") is True
+
+    snap_with_logs = on_demand._build_render_snapshot(
+        queue,
+        ["Severance"],
+        include_ahead=False,
+        include_logs=True,
+    )
+    tr_row_full = snap_with_logs.find_item("Severance", "S01E01", "", KIND_TRANSLATION)
+    assert tr_row_full is not None and tr_row_full["logs"] == persisted_logs
+
+
+
