@@ -1265,24 +1265,45 @@ class TestSlipFixRounds:
 class TestZeroProgressAndPartialPersistence:
     """Zero-progress early abort, fix-round early exit, pre-review coverage gating, and partial persistence."""
 
-    def test_zero_progress_432_line_episode_uses_one_call_per_attempt(self, tmp_path, monkeypatch):
+    def test_zero_progress_432_line_episode_uses_bounded_recovery_per_attempt(self, tmp_path, monkeypatch):
         lines = [f"Dialogue line number {i} in this episode." for i in range(1, 433)]
         _show(lines=lines)
-        prompts = []
+        calls = []
+
+        def _count_prompt_lines(prompt: str) -> int:
+            inside = False
+            n = 0
+            for ln in prompt.splitlines():
+                if ln.startswith("## "):
+                    inside = ln.startswith("## Lines to translate")
+                    continue
+                if inside and re.match(r"^\d+\| ", ln):
+                    n += 1
+            return n
 
         def empty_reply(engine, exe, model, prompt, *a, **k):
-            prompts.append(prompt)
+            calls.append((model, _count_prompt_lines(prompt), prompt))
             return agent_cli.Reply(text="Sorry, I cannot output translations right now.", seconds=0.01)
 
         monkeypatch.setattr(agent_cli, "call_model", empty_reply)
         runner = _run(tmp_path, chunk_lines=250, fix_rounds=2, review="fix")
 
-        # MAX_FAILURES == 2 attempts; each attempt must execute exactly 1 LLM call (chunk 1 round 0 only),
-        # skipping fix rounds, chunk 2, and _review.
-        assert len(prompts) == agent_runner.MAX_FAILURES
+        # MAX_FAILURES == 2 attempts; each attempt runs bounded inline recovery on chunk 1 only:
+        # primary + 1 fallback (rotation pass) + 2 halving levels = 4 calls per attempt,
+        # still skipping fix rounds, chunk 2, and _review.
+        expected_per_attempt = 2 + agent_runner.ZERO_PROGRESS_MAX_SPLIT_DEPTH
+        assert len(calls) == agent_runner.MAX_FAILURES * expected_per_attempt
+        prompts = [p for _, _, p in calls]
         assert all("## Lines to translate" in p for p in prompts)
         assert not any("## Lines to fix" in p for p in prompts)
         assert not any("## The translation to check" in p for p in prompts)
+        attempt1_models = [m for m, _, _ in calls[:expected_per_attempt]]
+        attempt1_sizes = [sz for _, sz, _ in calls[:expected_per_attempt]]
+        assert attempt1_models[0] == agent_runner.DEFAULT_CONFIG["model"]
+        assert attempt1_models[1] == agent_runner.DEFAULT_CONFIG["fallback_models"][0]
+        assert attempt1_sizes[0] == attempt1_sizes[1]
+        assert attempt1_sizes[2] == attempt1_sizes[0] // 2
+        assert attempt1_sizes[3] == attempt1_sizes[2] // 2
         assert runner.gave_up == 1
         assert all(t is None for _, t in _greek())
 
@@ -1486,5 +1507,203 @@ class TestZeroProgressAndPartialPersistence:
         assert sum(1 for c in cues if (c.get("translations") or {}).get("el")) == 373
         reclaimed = service.prepare_task_workspace(queue_item_id=queue_id)
         assert reclaimed["status"] == "claimed" and reclaimed["mode"] == "gaps" and reclaimed["units"] == 302
+
+    def test_ask_does_not_mark_model_recovered_or_reset_errors_on_prose_reply(self, tmp_path, monkeypatch):
+        runner = _runner(tmp_path)
+        model = runner.config["model"]
+        runner.consecutive_errors = 2
+        runner.recovering[model] = 0
+        runner.quota_streak[model] = 3
+        recovered_calls = []
+        orig_recovered = runner._recovered
+
+        def spy_recovered(m):
+            recovered_calls.append(m)
+            return orig_recovered(m)
+
+        monkeypatch.setattr(runner, "_recovered", spy_recovered)
+        monkeypatch.setattr(runner, "_still_mine", lambda *a, **k: True)
+        monkeypatch.setattr(runner, "_usage", lambda *a, **k: None)
+
+        units = [aw.Unit(id=1, kind="dialogue", text="Hello there.", cues=[1], start_ms=1000, end_ms=2000)]
+        replies = iter([
+            agent_cli.Reply(text="I am happy to help! Let me explain the scene first.", seconds=0.01,
+                            tokens_in=50, tokens_out=20),
+            agent_cli.Reply(text="1| Γεια σου εκεί.", seconds=0.01, tokens_in=50, tokens_out=10),
+        ])
+        monkeypatch.setattr(agent_cli, "call_model", lambda *a, **k: next(replies))
+
+        tokens = [0, 0]
+        res1 = runner._ask(0, model, lambda u, f: "prompt", units, tmp_path, "Show — S01E01", "Show", "S01E01", tokens)
+        assert res1 is not None and res1["answers"] == {}
+        assert recovered_calls == []
+        assert runner.consecutive_errors == 2
+        assert model in runner.recovering
+        assert runner.quota_streak[model] == 3
+        assert tokens == [50, 20]
+
+        res2 = runner._ask(0, model, lambda u, f: "prompt", units, tmp_path, "Show — S01E01", "Show", "S01E01", tokens)
+        assert res2 is not None and res2["answers"] == {1: "Γεια σου εκεί."}
+        assert recovered_calls == [model]
+        assert runner.consecutive_errors == 0
+        assert model not in runner.recovering
+        assert runner.quota_streak[model] == 0
+        assert tokens == [100, 30]
+
+    def test_zero_progress_rotates_to_fallback_model_and_completes_chunk(self, tmp_path, monkeypatch):
+        lines = [f"Fallback rotation dialogue line {i}." for i in range(1, 251)]
+        _show(lines=lines)
+        called_models = []
+
+        def primary_prose_fallback_ok(engine, exe, model, prompt, *a, **k):
+            called_models.append(model)
+            if model == "gemini-3.8-flash-low":
+                return agent_cli.Reply(text="Here is a summary instead of translations.", seconds=0.01,
+                                       tokens_in=100, tokens_out=20)
+            return agent_cli.Reply(text=_api_answers(prompt), seconds=0.01, tokens_in=150, tokens_out=300)
+
+        monkeypatch.setattr(agent_cli, "call_model", primary_prose_fallback_ok)
+        runner = _run(tmp_path, model="gemini-3.8-flash-low", fallback_models=["claude-sonnet-5-5-low"],
+                      chunk_lines=250, fix_rounds=1, review="off")
+
+        assert called_models == ["gemini-3.8-flash-low", "claude-sonnet-5-5-low"]
+        assert runner.session["episodes"] == 1
+        assert runner.gave_up == 0
+        assert runner.session["calls"] == 2
+        assert runner.session["tokens_in"] == 250
+        assert runner.session["tokens_out"] == 320
+        assert all(t == f"Ελ: {s}" for s, t in _greek())
+
+    def test_zero_progress_skips_paused_fallback_and_halves_chunk(self, tmp_path, monkeypatch):
+        lines = [f"Paused fallback chunk split line {i}." for i in range(1, 251)]
+        _show(lines=lines)
+        calls = []
+
+        def extract_units(prompt: str):
+            req, inside = [], False
+            for ln in prompt.splitlines():
+                if ln.startswith("## "):
+                    inside = ln.startswith("## Lines to translate")
+                    continue
+                if inside:
+                    m = re.match(r"^(\d+)\| (.*)$", ln)
+                    if m:
+                        req.append((int(m.group(1)), m.group(2)))
+            return req
+
+        def smaller_chunks_succeed(engine, exe, model, prompt, *a, **k):
+            req = extract_units(prompt)
+            calls.append((model, len(req)))
+            if len(req) > 150:
+                return agent_cli.Reply(text="Too many lines to translate at once.", seconds=0.01,
+                                       tokens_in=80, tokens_out=15)
+            return agent_cli.Reply(text="\n".join(f"{uid}| Ελ: {txt}" for uid, txt in req), seconds=0.01,
+                                   tokens_in=60, tokens_out=120)
+
+        monkeypatch.setattr(agent_cli, "call_model", smaller_chunks_succeed)
+        service = AgentTaskService(tasks_dir=tmp_path / "agent_tasks")
+        runner = AgentRunner(service=service, exe_override={"antigravity": FAKE}, state_dir=tmp_path / "state")
+        runner.pauses["claude-sonnet-5-5-low"] = time.time() + 3600
+        runner.start({"lanes": 1, "model": "gemini-3.8-flash-low", "fallback_models": ["claude-sonnet-5-5-low"],
+                      "chunk_lines": 250, "fix_rounds": 1, "review": "off"})
+        _join(runner, timeout=60)
+
+        assert all(m == "gemini-3.8-flash-low" for m, _ in calls)
+        assert [n for _, n in calls] == [250, 125, 125]
+        assert runner.session["episodes"] == 1
+        assert runner.gave_up == 0
+        assert all(t == f"Ελ: {s}" for s, t in _greek())
+
+    def test_zero_progress_halves_chunk_when_fallback_also_returns_zero_lines(self, tmp_path, monkeypatch):
+        lines = [f"Fallback and split line {i}." for i in range(1, 251)]
+        _show(lines=lines)
+        calls = []
+
+        def extract_units(prompt: str):
+            req, inside = [], False
+            for ln in prompt.splitlines():
+                if ln.startswith("## "):
+                    inside = ln.startswith("## Lines to translate")
+                    continue
+                if inside:
+                    m = re.match(r"^(\d+)\| (.*)$", ln)
+                    if m:
+                        req.append((int(m.group(1)), m.group(2)))
+            return req
+
+        def both_fail_large_succeed_small(engine, exe, model, prompt, *a, **k):
+            req = extract_units(prompt)
+            calls.append((model, len(req)))
+            if len(req) > 150:
+                return agent_cli.Reply(text="No translated lines here.", seconds=0.01)
+            return agent_cli.Reply(text="\n".join(f"{uid}| Ελ: {txt}" for uid, txt in req), seconds=0.01)
+
+        monkeypatch.setattr(agent_cli, "call_model", both_fail_large_succeed_small)
+        runner = _run(tmp_path, model="gemini-3.8-flash-low", fallback_models=["claude-sonnet-5-5-low"],
+                      chunk_lines=250, fix_rounds=1, review="off")
+
+        assert calls == [
+            ("gemini-3.8-flash-low", 250),
+            ("claude-sonnet-5-5-low", 250),
+            ("gemini-3.8-flash-low", 125),
+            ("gemini-3.8-flash-low", 125),
+        ]
+        assert runner.session["episodes"] == 1
+        assert runner.gave_up == 0
+        assert all(t == f"Ελ: {s}" for s, t in _greek())
+
+    def test_zero_progress_partial_subchunk_preserved_when_second_half_fails(self, tmp_path, monkeypatch):
+        lines = [f"Partial subchunk persistence line {i}." for i in range(1, 251)]
+        storage.create_project("SplitPartialShow", {"show_name": "SplitPartialShow", "target_language": "Greek"})
+        storage.save_episode("SplitPartialShow", "S01E01", _cues(lines))
+        queue_id = TranslationQueue().enqueue(
+            project_name="SplitPartialShow",
+            episode_name="S01E01",
+            priority=PRIORITY_MANUAL,
+            kind=KIND_TRANSLATION,
+            options={"engine": "agent", "mode": "full"},
+        )
+
+        def first_half_only(engine, exe, model, prompt, *a, **k):
+            req, inside = [], False
+            for ln in prompt.splitlines():
+                if ln.startswith("## "):
+                    inside = ln.startswith("## Lines to translate")
+                    continue
+                if inside:
+                    m = re.match(r"^(\d+)\| (.*)$", ln)
+                    if m:
+                        req.append((int(m.group(1)), m.group(2)))
+            # Fail full 250-line chunk; succeed on first half (1..125); fail second half (126..250) at all sizes.
+            if len(req) <= 125 and all(uid <= 125 for uid, _ in req):
+                return agent_cli.Reply(text="\n".join(f"{uid}| Ελ: {txt}" for uid, txt in req), seconds=0.01)
+            return agent_cli.Reply(text="Still no translations.", seconds=0.01)
+
+        monkeypatch.setattr(agent_cli, "call_model", first_half_only)
+        service = AgentTaskService(tasks_dir=tmp_path / "agent_tasks")
+        runner = AgentRunner(service=service, exe_override={"antigravity": FAKE}, state_dir=tmp_path / "state")
+        orig_put_back = runner._put_back
+
+        def stop_after_first(task, why, crash=False):
+            res = orig_put_back(task, why, crash=crash)
+            runner.stop_event.set()
+            return res
+
+        monkeypatch.setattr(runner, "_put_back", stop_after_first)
+        runner.start({"lanes": 1, "model": "gemini-3.8-flash-low", "fallback_models": [],
+                      "chunk_lines": 250, "fix_rounds": 1, "review": "off"})
+        _join(runner, timeout=60)
+
+        cues = storage.load_episode_data("SplitPartialShow", "S01E01")
+        assert sum(1 for c in cues if (c.get("translations") or {}).get("el")) == 125
+        for idx in range(125):
+            assert cues[idx]["translations"]["el"] == f"Ελ: {lines[idx]}"
+        for idx in range(125, 250):
+            assert not (cues[idx].get("translations") or {}).get("el")
+        row = TranslationQueue().get_item(queue_id)
+        assert row["status"] == "pending"
+        opts = json.loads(row["options"])
+        assert opts.get("partial_progress") is True
+        assert opts.get("mode") == "gaps"
 
 
