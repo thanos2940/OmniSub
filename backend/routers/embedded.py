@@ -1,8 +1,10 @@
 import asyncio
 import functools
 import logging
+import os
+import stat
 from pathlib import Path
-from typing import List, Dict, Optional
+from typing import Dict, Iterable, List, Optional
 from datetime import datetime, timezone
 
 from fastapi import APIRouter, HTTPException, BackgroundTasks
@@ -38,6 +40,92 @@ def _get_project_embedded_settings(proj_meta: Dict, global_config: Dict):
     return source_lang, keywords, prefer_ass
 
 
+def _batch_media_paths_exist(media_paths: Iterable[str]) -> Dict[str, bool]:
+    """Check existence of media paths using one ``os.scandir()`` per unique parent directory.
+
+    Normalizes entry names with ``os.path.normcase`` for Windows/SMB compatibility.
+    Falls back to ``Path.exists()`` only for symlink entries (so broken symlinks still
+    return ``False``), degenerate paths without a filename, or folders where
+    ``os.scandir()`` raises ``PermissionError`` or another ``OSError``.
+    """
+    results: Dict[str, bool] = {}
+    grouped: Dict[str, tuple[Path, List[tuple[str, str]]]] = {}
+
+    for raw_path in media_paths:
+        if not raw_path or raw_path in results:
+            continue
+        p = Path(raw_path)
+        if not p.name:
+            try:
+                results[raw_path] = p.exists()
+            except OSError:
+                results[raw_path] = False
+            continue
+        parent = p.parent
+        parent_key = os.path.normcase(str(parent))
+        bucket = grouped.get(parent_key)
+        if bucket is None:
+            grouped[parent_key] = (parent, [(raw_path, os.path.normcase(p.name))])
+        else:
+            bucket[1].append((raw_path, os.path.normcase(p.name)))
+
+    for parent_dir, items in grouped.values():
+        try:
+            with os.scandir(parent_dir) as it:
+                entries: Dict[str, bool] = {}
+                for entry in it:
+                    norm_entry = os.path.normcase(entry.name)
+                    try:
+                        is_link = entry.is_symlink()
+                    except OSError:
+                        is_link = True
+                    if norm_entry in entries:
+                        entries[norm_entry] = entries[norm_entry] or is_link
+                    else:
+                        entries[norm_entry] = is_link
+        except (FileNotFoundError, NotADirectoryError):
+            for raw_path, _ in items:
+                results[raw_path] = False
+            continue
+        except OSError:
+            for raw_path, _ in items:
+                try:
+                    results[raw_path] = Path(raw_path).exists()
+                except OSError:
+                    results[raw_path] = False
+            continue
+
+        for raw_path, norm_name in items:
+            is_link = entries.get(norm_name)
+            if is_link is None:
+                results[raw_path] = False
+            elif is_link:
+                try:
+                    results[raw_path] = Path(raw_path).exists()
+                except OSError:
+                    results[raw_path] = False
+            else:
+                results[raw_path] = True
+
+    return results
+
+
+def _load_probe_context_sync(project_name: str, episode_name: str):
+    """Load project/episode metadata, global config, and embedded tools off the event loop."""
+    proj_meta = storage.load_project_metadata(project_name)
+    if not proj_meta:
+        raise HTTPException(status_code=404, detail="Project not found")
+
+    ep_meta = storage.load_episode_metadata(project_name, episode_name)
+    if ep_meta is None:
+        if not storage.episode_dir(project_name, episode_name).exists():
+            raise HTTPException(status_code=404, detail="Episode not found")
+        ep_meta = {}
+
+    tools, global_config = _get_tools_and_config()
+    return proj_meta, ep_meta, tools, global_config
+
+
 def _resolve_and_verify_media_file_sync(resolver: PathResolver, raw_path: str, ep_name: str) -> Optional[str]:
     """Synchronous media file resolution with existence checks (INT-P1-01)."""
     try:
@@ -55,20 +143,13 @@ def _resolve_and_verify_media_file_sync(resolver: PathResolver, raw_path: str, e
 @router.get("/projects/{project_name}/episodes/{episode_name}/embedded/probe")
 async def probe_episode_embedded(project_name: str, episode_name: str, force_refresh: bool = False):
     """Probe the media container linked to an episode and return diagnostic analysis of all subtitle tracks."""
-    proj_meta = storage.load_project_metadata(project_name)
-    if not proj_meta:
-        raise HTTPException(status_code=404, detail="Project not found")
-
-    ep_meta = storage.load_episode_metadata(project_name, episode_name)
-    if ep_meta is None:
-        if not storage.episode_dir(project_name, episode_name).exists():
-            raise HTTPException(status_code=404, detail="Episode not found")
-        ep_meta = {}
+    proj_meta, ep_meta, tools, global_config = await asyncio.to_thread(
+        _load_probe_context_sync, project_name, episode_name
+    )
 
     media_path = ep_meta.get("arr_media_path")
     if media_path:
-        cfg = storage.load_global_config()
-        resolver = PathResolver(cfg.get("arr_path_mappings", []))
+        resolver = PathResolver(global_config.get("arr_path_mappings", []))
         try:
             resolved_media = await asyncio.wait_for(
                 asyncio.to_thread(_resolve_and_verify_media_file_sync, resolver, media_path, episode_name),
@@ -78,7 +159,13 @@ async def probe_episode_embedded(project_name: str, episode_name: str, force_ref
                 media_path = resolved_media
                 if ep_meta.get("arr_media_path") != media_path:
                     ep_meta["arr_media_path"] = media_path
-                    storage.save_episode_metadata(project_name, episode_name, ep_meta, update_stats=False)
+                    await asyncio.to_thread(
+                        storage.save_episode_metadata,
+                        project_name,
+                        episode_name,
+                        ep_meta,
+                        update_stats=False,
+                    )
             else:
                 media_path = None
         except asyncio.TimeoutError:
@@ -91,12 +178,11 @@ async def probe_episode_embedded(project_name: str, episode_name: str, force_ref
             "media_path": media_path,
             "media_filename": Path(media_path).name if media_path else None,
             "error": "No media file linked to this episode or media file is unreachable on disk.",
-            "tools_available": bool(embedded_subs.resolve_tools(storage.load_global_config())),
+            "tools_available": bool(tools),
             "tracks": [],
             "current_format": (ep_meta.get("original_format") or ep_meta.get("original_extension") or "srt").lstrip(".").lower(),
         }
 
-    tools, global_config = _get_tools_and_config()
     if not tools:
         return {
             "has_media": True,
@@ -136,7 +222,7 @@ async def probe_episode_embedded(project_name: str, episode_name: str, force_ref
     analysis = embedded_subs.analyze_tracks_for_ui(tracks, source_lang, keywords)
 
     sidecar = embedded_subs.sidecar_path_for(media_path, source_lang)
-    sidecar_exists = sidecar.exists()
+    sidecar_exists = await asyncio.to_thread(sidecar.exists)
 
     current_format = (ep_meta.get("original_format") or ep_meta.get("original_extension") or "srt").lstrip(".").lower()
     is_embedded_extracted = bool(ep_meta.get("embedded_extracted"))
@@ -199,8 +285,8 @@ def get_project_embedded_status(project_name: str):
 
     Declared as a synchronous ``def`` handler so FastAPI dispatches it to AnyIO's
     default 40-thread worker pool instead of blocking the asyncio event loop.
-    Slow NAS ``stat()`` calls (``Path(media_path).exists()``) remain serial inside
-    that single worker thread per request.
+    Media file existence checks are batched per unique parent directory via
+    ``os.scandir()`` to avoid serial per-episode NAS ``stat()`` round-trips.
     """
     proj_meta = storage.load_project_metadata(project_name)
     if not proj_meta:
@@ -217,6 +303,10 @@ def get_project_embedded_status(project_name: str):
     extracted_count = 0
     extractable_candidates = []
 
+    media_exists = _batch_media_paths_exist(
+        (ep.get("metadata") or {}).get("arr_media_path") for ep in episodes
+    )
+
     for ep in episodes:
         meta = ep.get("metadata") or {}
         media_path = meta.get("arr_media_path")
@@ -229,7 +319,7 @@ def get_project_embedded_status(project_name: str):
         if meta.get("embedded_extracted"):
             extracted_count += 1
 
-        if media_path and Path(media_path).exists():
+        if media_path and media_exists.get(media_path, False):
             with_media += 1
             if orig_fmt not in ("ass", "ssa") or prefer_ass:
                 extractable_candidates.append(ep.get("name"))
@@ -643,18 +733,17 @@ async def batch_extract_embedded_endpoint(project_name: str, background_tasks: B
     return {"job_id": job_id}
 
 
-@router.post("/api/settings/test-media-probe")
-async def test_media_probe_endpoint(request: ProbeMediaTestRequest):
-    """Diagnostic tool endpoint to test ffprobe on any arbitrary video file path from the settings UI."""
-    media_path = (request.media_path or "").strip()
-    if not media_path:
-        raise HTTPException(status_code=400, detail="media_path is required")
-
+def _validate_media_probe_target_sync(media_path: str):
+    """Validate media_path with a single stat() call and resolve tools/config off the event loop."""
     from utils.subtitle_naming import VIDEO_EXTS
+
     p = Path(media_path)
-    if not p.exists():
+    try:
+        st = p.stat()
+    except OSError:
         raise HTTPException(status_code=400, detail=f"File does not exist: {media_path}")
-    if not p.is_file() or p.suffix.lower() not in VIDEO_EXTS:
+
+    if not stat.S_ISREG(st.st_mode) or p.suffix.lower() not in VIDEO_EXTS:
         raise HTTPException(
             status_code=400,
             detail=f"Not a video file (expected one of {', '.join(sorted(VIDEO_EXTS))}): {media_path}",
@@ -663,6 +752,20 @@ async def test_media_probe_endpoint(request: ProbeMediaTestRequest):
     tools, global_config = _get_tools_and_config()
     if not tools:
         raise HTTPException(status_code=400, detail="ffmpeg / ffprobe not found on system or settings.")
+
+    return p.name, st.st_size, tools, global_config
+
+
+@router.post("/api/settings/test-media-probe")
+async def test_media_probe_endpoint(request: ProbeMediaTestRequest):
+    """Diagnostic tool endpoint to test ffprobe on any arbitrary video file path from the settings UI."""
+    media_path = (request.media_path or "").strip()
+    if not media_path:
+        raise HTTPException(status_code=400, detail="media_path is required")
+
+    media_filename, file_size_bytes, tools, global_config = await asyncio.to_thread(
+        _validate_media_probe_target_sync, media_path
+    )
 
     loop = asyncio.get_running_loop()
     tracks = await loop.run_in_executor(None, embedded_subs.probe_subtitle_tracks, media_path, tools)
@@ -673,8 +776,8 @@ async def test_media_probe_endpoint(request: ProbeMediaTestRequest):
 
     return {
         "media_path": media_path,
-        "media_filename": p.name,
-        "file_size_mb": round(p.stat().st_size / (1024 * 1024), 2),
+        "media_filename": media_filename,
+        "file_size_mb": round(file_size_bytes / (1024 * 1024), 2),
         "tools": {
             "ffmpeg": tools.ffmpeg,
             "ffprobe": tools.ffprobe,
