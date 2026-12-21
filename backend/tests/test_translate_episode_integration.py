@@ -61,6 +61,7 @@ def _setup(tmp_path, monkeypatch, n_lines):
     # Keep the real metadata index DB untouched by this temp project.
     monkeypatch.setattr(metadata_index, "upsert", lambda *a, **k: None)
     monkeypatch.setattr(metadata_index, "count_translated", lambda *a, **k: None)
+    monkeypatch.setattr(metadata_index, "count_project_episodes", lambda *a, **k: None)
     monkeypatch.setattr(metadata_index, "set_review_count", lambda *a, **k: None)
 
     storage.create_project("TP", {

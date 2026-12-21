@@ -581,6 +581,7 @@ def _setup_whole_episode_retry_env(tmp_path, monkeypatch, job_id: str):
     monkeypatch.setattr(storage, "PROJECTS_DIR", tmp_path / "projects")
     monkeypatch.setattr(metadata_index, "upsert", lambda *a, **k: None)
     monkeypatch.setattr(metadata_index, "count_translated", lambda *a, **k: None)
+    monkeypatch.setattr(metadata_index, "count_project_episodes", lambda *a, **k: None)
     monkeypatch.setattr(metadata_index, "set_review_count", lambda *a, **k: None)
     monkeypatch.setattr(
         "utils.storage.load_global_config",
@@ -804,6 +805,7 @@ def _setup_custom_whole_episode_env(
     monkeypatch.setattr(storage, "PROJECTS_DIR", tmp_path / "projects")
     monkeypatch.setattr(metadata_index, "upsert", lambda *a, **k: None)
     monkeypatch.setattr(metadata_index, "count_translated", lambda *a, **k: None)
+    monkeypatch.setattr(metadata_index, "count_project_episodes", lambda *a, **k: None)
     monkeypatch.setattr(metadata_index, "set_review_count", lambda *a, **k: None)
     monkeypatch.setattr(
         "utils.storage.load_global_config",
@@ -1239,6 +1241,7 @@ async def test_whole_episode_lean_pass_with_neighbor_owned_shared_anchors_comple
     monkeypatch.setattr(storage, "PROJECTS_DIR", tmp_path / "projects")
     monkeypatch.setattr(metadata_index, "upsert", lambda *a, **k: None)
     monkeypatch.setattr(metadata_index, "count_translated", lambda *a, **k: None)
+    monkeypatch.setattr(metadata_index, "count_project_episodes", lambda *a, **k: None)
     monkeypatch.setattr(metadata_index, "set_review_count", lambda *a, **k: None)
     monkeypatch.setattr(
         "utils.storage.load_global_config",

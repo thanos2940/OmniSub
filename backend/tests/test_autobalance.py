@@ -135,6 +135,7 @@ def env(tmp_path, monkeypatch):
     import utils.metadata_index as metadata_index
     monkeypatch.setattr(metadata_index, "upsert", lambda *a, **k: None)
     monkeypatch.setattr(metadata_index, "count_translated", lambda *a, **k: None)
+    monkeypatch.setattr(metadata_index, "count_project_episodes", lambda *a, **k: None)
     monkeypatch.setattr(metadata_index, "set_review_count", lambda *a, **k: None)
     monkeypatch.setattr(storage, "load_global_config", lambda: {
         "autobalance_export_lines": True,
