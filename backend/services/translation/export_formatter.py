@@ -33,7 +33,7 @@ def _apply_output_conformance(
     try:
         from utils.subtitle_conformance import default_limits, apply_wrapping
         from utils.text_normalize import sanitize_translation_text
-        limits = default_limits(global_config)
+        limits = default_limits(global_config, target_lang_code=target_lang_code)
         had_text: List[bool] = []
         for line in rows:
             raw_trans = get_entry_translation(
@@ -41,8 +41,9 @@ def _apply_output_conformance(
                 target_lang_code,
                 primary_lang_code=primary_lang_code,
             )
-            had_text.append(bool(raw_trans))
-            line["translated"] = (
+            has_text = bool(raw_trans)
+            had_text.append(has_text)
+            sanitized = (
                 sanitize_translation_text(
                     raw_trans,
                     source_text=line.get("original", ""),
@@ -51,7 +52,10 @@ def _apply_output_conformance(
                 if raw_trans
                 else ""
             )
-        apply_wrapping(rows, limits)
+            line["translated"] = sanitized
+            if has_text:
+                line.setdefault("translations", {})[target_lang_code] = sanitized
+        apply_wrapping(rows, limits, target_lang_code=target_lang_code)
         for line, has_text in zip(rows, had_text):
             if has_text:
                 line.setdefault("translations", {})[target_lang_code] = line.get("translated", "")

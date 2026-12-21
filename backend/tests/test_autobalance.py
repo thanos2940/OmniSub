@@ -513,3 +513,274 @@ def test_apply_output_conformance_preserves_dash_dialogue_and_wraps_non_dialogue
     assert rows[1]["translations"]["el"] == rows[1]["translated"]
 
 
+# ---------------- CJK & non-space-delimited export conformance & auto-balance
+
+# 26 Japanese chars: exceeds 16-CPL Japanese limit, fits in 2 lines.
+JA_26 = "これは日本語の字幕テスト用の二十六文字の文章です。"
+# 48 Japanese chars: exceeds 2×16 Japanese limit, requires 3 lines -> splits into 2 cues.
+JA_48 = "これは非常に長い日本語の字幕テキストであり、十六文字の制限を超えて二行に収まらない文章です。"
+# 3-line Japanese cue (24 chars total) that should reflow into 2 lines with NO ASCII spaces.
+JA_3LINE = "これは三行に\n分かれた短い\n日本語の字幕です"
+# 26 Chinese (Simplified) chars: exceeds 16-CPL Chinese limit.
+ZH_26 = "这是一段用于测试中文字幕换行的二十六字例句内容。"
+# 45 Thai chars (no spaces): exceeds 36-CPL Thai limit.
+TH_45 = "นี่คือข้อความคำบรรยายภาษาไทยที่ยาวเกินสามสิบหกตัวอักษร"
+
+
+def test_apply_output_conformance_wraps_cjk_and_thai_without_ascii_spaces():
+    from services.translation.export_formatter import _apply_output_conformance
+
+    # Japanese: 26-char and 48-char cues wrap at 16 CPL with no ASCII spaces.
+    ja_rows = [
+        {
+            "timecode": "00:00:01,000 --> 00:00:05,000",
+            "original": "A medium Japanese subtitle line.",
+            "translated": JA_26,
+            "translations": {"ja": JA_26},
+        },
+        {
+            "timecode": "00:00:06,000 --> 00:00:12,000",
+            "original": "A very long Japanese subtitle line.",
+            "translated": JA_48,
+            "translations": {"ja": JA_48},
+        },
+    ]
+    _apply_output_conformance(ja_rows, "ja", {})
+    for row, src_text in zip(ja_rows, (JA_26, JA_48)):
+        out = row["translated"]
+        assert "\n" in out
+        assert " " not in out
+        lines = out.split("\n")
+        assert all(_visible_len(l) <= 16 for l in lines)
+        assert "".join(lines) == src_text
+        assert row["translations"]["ja"] == out
+
+    # Chinese (Simplified): 16 CPL, no ASCII spaces.
+    zh_rows = [
+        {
+            "timecode": "00:00:01,000 --> 00:00:05,000",
+            "original": "A medium Chinese subtitle line.",
+            "translated": ZH_26,
+            "translations": {"zh-Hans": ZH_26},
+        }
+    ]
+    _apply_output_conformance(zh_rows, "zh-Hans", {})
+    zh_lines = zh_rows[0]["translated"].split("\n")
+    assert len(zh_lines) == 2
+    assert " " not in zh_rows[0]["translated"]
+    assert all(_visible_len(l) <= 16 for l in zh_lines)
+    assert zh_rows[0]["translations"]["zh-Hans"] == zh_rows[0]["translated"]
+
+    # Thai: 36 CPL, no ASCII spaces.
+    th_rows = [
+        {
+            "timecode": "00:00:01,000 --> 00:00:05,000",
+            "original": "A long Thai subtitle line.",
+            "translated": TH_45,
+            "translations": {"th": TH_45},
+        }
+    ]
+    _apply_output_conformance(th_rows, "th", {})
+    th_lines = th_rows[0]["translated"].split("\n")
+    assert len(th_lines) == 2
+    assert " " not in th_rows[0]["translated"]
+    assert all(_visible_len(l) <= 36 for l in th_lines)
+    assert th_rows[0]["translations"]["th"] == th_rows[0]["translated"]
+
+
+def test_apply_output_conformance_syncs_sanitized_text_before_wrapping():
+    from services.translation.export_formatter import _apply_output_conformance
+
+    # Raw translation contains a language-prefix leak that sanitize_translation_text strips.
+    dirty_ja = f"JA: {JA_26}"
+    rows = [
+        {
+            "timecode": "00:00:01,000 --> 00:00:05,000",
+            "original": "A medium Japanese subtitle line.",
+            "translated": dirty_ja,
+            "translations": {"ja": dirty_ja},
+        }
+    ]
+    _apply_output_conformance(rows, "ja", {})
+    assert "JA:" not in rows[0]["translated"]
+    assert "JA:" not in rows[0]["translations"]["ja"]
+    assert rows[0]["translated"] == rows[0]["translations"]["ja"]
+    assert "".join(rows[0]["translated"].split("\n")) == JA_26
+    assert all(_visible_len(l) <= 16 for l in rows[0]["translated"].split("\n"))
+
+
+def test_apply_output_conformance_secondary_japanese_isolation_and_latin_defaults():
+    from services.translation.export_formatter import _apply_output_conformance
+
+    rows = [
+        {
+            "timecode": "00:00:01,000 --> 00:00:05,000",
+            "original": "Translated into Japanese.",
+            "translated": "Ελληνική γραμμή.",
+            "translations": {"el": "Ελληνική γραμμή.", "ja": JA_26},
+        },
+        {
+            "timecode": "00:00:06,000 --> 00:00:09,000",
+            "original": "Untranslated in Japanese.",
+            "translated": "Αμετάφραστο στα ιαπωνικά.",
+            "translations": {"el": "Αμετάφραστο στα ιαπωνικά."},
+        },
+    ]
+    _apply_output_conformance(rows, "ja", {}, primary_lang_code="el")
+
+    # Cue 1 wrapped at 16 CPL for Japanese.
+    assert "\n" in rows[0]["translations"]["ja"]
+    assert all(_visible_len(l) <= 16 for l in rows[0]["translations"]["ja"].split("\n"))
+    assert rows[0]["translated"] == rows[0]["translations"]["ja"]
+    # Cue 2 stays empty and does not create a "ja" key.
+    assert "ja" not in rows[1]["translations"]
+    assert rows[1]["translated"] == ""
+    assert rows[1]["translations"]["el"] == "Αμετάφραστο στα ιαπωνικά."
+
+    # Latin default remains 42 CPL when config omits max_chars_per_line.
+    latin_35 = "This thirty-five character line fits"
+    en_rows = [
+        {
+            "timecode": "00:00:01,000 --> 00:00:04,000",
+            "original": latin_35,
+            "translated": latin_35,
+            "translations": {"en": latin_35},
+        }
+    ]
+    _apply_output_conformance(en_rows, "en", {})
+    assert en_rows[0]["translated"] == latin_35
+
+
+def test_autobalance_for_export_cjk_reflow_split_and_none_fallback(monkeypatch):
+    from utils.source_clean import _autobalance_for_export
+
+    monkeypatch.setattr(storage, "load_global_config", lambda: {"autobalance_export_lines": True})
+
+    # 3-line Japanese cue reflows to <= 2 lines without injecting ASCII spaces.
+    rows_reflow = [
+        {
+            "id": "1",
+            "timecode": "00:00:01,000 --> 00:00:05,000",
+            "original": "Three short lines.",
+            "translated": JA_3LINE,
+        }
+    ]
+    _autobalance_for_export(rows_reflow, "srt", target_lang_code="ja")
+    reflowed = rows_reflow[0]["translated"]
+    assert " " not in reflowed
+    reflowed_lines = reflowed.split("\n")
+    assert len(reflowed_lines) <= 2
+    assert all(_visible_len(l) <= 16 for l in reflowed_lines)
+    assert "".join(reflowed_lines) == JA_3LINE.replace("\n", "")
+
+    # 48-char Japanese cue splits into 2 cues, each <= 2 lines and <= 16 CPL, no ASCII spaces.
+    rows_split = [
+        {
+            "id": "1",
+            "timecode": "00:00:01,000 --> 00:00:07,000",
+            "original": "A very long Japanese cue.",
+            "translated": JA_48,
+        }
+    ]
+    _autobalance_for_export(rows_split, "srt", target_lang_code="ja")
+    assert len(rows_split) == 2
+    combined = ""
+    for r in rows_split:
+        assert " " not in r["translated"]
+        lines = r["translated"].split("\n")
+        assert 1 <= len(lines) <= 2
+        assert all(_visible_len(l) <= 16 for l in lines)
+        if "translations" in r:
+            assert r["translations"]["ja"] == r["translated"]
+        combined += "".join(lines)
+    assert combined == JA_48
+
+    # Chinese and Thai cues wrap using their language profiles without ASCII spaces.
+    rows_zh = [{"id": "1", "timecode": "00:00:01,000 --> 00:00:05,000", "original": "src", "translated": ZH_26}]
+    _autobalance_for_export(rows_zh, "srt", target_lang_code="zh")
+    assert " " not in rows_zh[0]["translated"]
+    assert all(_visible_len(l) <= 16 for l in rows_zh[0]["translated"].split("\n"))
+
+    rows_th = [{"id": "1", "timecode": "00:00:01,000 --> 00:00:05,000", "original": "src", "translated": TH_45}]
+    _autobalance_for_export(rows_th, "srt", target_lang_code="th")
+    assert " " not in rows_th[0]["translated"]
+    assert all(_visible_len(l) <= 36 for l in rows_th[0]["translated"].split("\n"))
+
+    # target_lang_code=None falls back cleanly to 42-char space-delimited defaults.
+    latin_35 = "This thirty-five character line fits"
+    rows_none = [{"id": "1", "timecode": "00:00:01,000 --> 00:00:04,000", "original": "src", "translated": latin_35}]
+    _autobalance_for_export(rows_none, "srt", target_lang_code=None)
+    assert rows_none[0]["translated"] == latin_35
+
+
+def test_reconstruct_cleaned_srt_forwards_japanese_target_lang_and_splits_cleanly(env, monkeypatch):
+    from utils.source_clean import reconstruct_cleaned_srt
+
+    # Leave max_chars_per_line unset so language profile limits (16 CPL for ja) apply.
+    monkeypatch.setattr(storage, "load_global_config", lambda: {
+        "autobalance_export_lines": True,
+        "source_clean_enabled": False,
+        "incremental_retranslate_enabled": False,
+    })
+
+    # Secondary Japanese export on Greek primary project "TP".
+    data = [
+        {
+            "id": "1",
+            "timecode": "00:00:01,000 --> 00:00:07,000",
+            "original": "A very long English source line for the first cue",
+            "translated": "Ελληνική μετάφραση",
+            "translations": {"el": "Ελληνική μετάφραση", "ja": JA_48},
+        },
+        {
+            "id": "2",
+            "timecode": "00:00:08,000 --> 00:00:11,000",
+            "original": "Second cue",
+            "translated": "Δεύτερη γραμμή",
+            "translations": {"el": "Δεύτερη γραμμή", "ja": JA_26},
+        },
+    ]
+    meta = {"clean_to_orig_map": {"0": [0], "1": [1]}, "line_count": 2}
+    storage.save_episode("TP", "E_JA", data, meta)
+    ep_dir = storage.PROJECTS_DIR / "TP" / "episodes" / "E_JA"
+    (ep_dir / "original.srt").write_text(
+        "1\n00:00:01,000 --> 00:00:07,000\nA very long English source line for the first cue\n\n"
+        "2\n00:00:08,000 --> 00:00:11,000\nSecond cue\n",
+        encoding="utf-8",
+    )
+
+    out = reconstruct_cleaned_srt("TP", "E_JA", data, target_lang_code="ja")
+    blocks = [b for b in out.strip().split("\n\n") if b.strip()]
+    # Cue 1 (48 JP chars, 6s) split into 2 cues + Cue 2 (26 JP chars) wrapped into 2 lines => 3 blocks.
+    assert len(blocks) == 3
+    assert [b.splitlines()[0] for b in blocks] == ["1", "2", "3"]
+
+    split_text_1 = "".join(blocks[0].splitlines()[2:])
+    split_text_2 = "".join(blocks[1].splitlines()[2:])
+    assert split_text_1 != split_text_2
+    assert split_text_1 + split_text_2 == JA_48
+
+    for b in blocks:
+        lines = b.splitlines()[2:]
+        assert 1 <= len(lines) <= 2
+        assert all(" " not in l for l in lines)
+        assert all(_visible_len(l) <= 16 for l in lines)
+
+    # Editor data remains untouched (1:1 invariant).
+    assert data[0]["translations"]["ja"] == JA_48
+    assert data[1]["translations"]["ja"] == JA_26
+
+    # Direct-mode reconstruct_cleaned_srt with target_lang_code=None falls back to 42-char Latin default.
+    direct_rows = [
+        {
+            "id": "1",
+            "timecode": "00:00:01,000 --> 00:00:04,000",
+            "original": "Short English source",
+            "translated": "This thirty-five character line fits",
+        }
+    ]
+    direct_out = reconstruct_cleaned_srt(direct_rows)
+    assert "This thirty-five character line fits" in direct_out
+
+
+
