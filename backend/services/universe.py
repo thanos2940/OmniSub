@@ -15,13 +15,49 @@ moves them into the universe and drops the members' identical copies so they inh
 from __future__ import annotations
 
 import logging
-from typing import Dict, Iterable, List, Optional
+import threading
+from typing import Dict, Iterable, List, Optional, Tuple
 
 from utils import storage
 
 logger = logging.getLogger("omnisub.universe")
 
 TERM_FIELDS = ("term", "translation", "type", "gender", "description", "case_sensitive", "keep_original", "sense")
+
+_overview_cache_lock = threading.RLock()
+_overview_cache: Dict[Tuple[str, str], Dict] = {}
+
+
+def _projects_root() -> str:
+    from utils.storage_modules.atomic_io import _get_resolved_projects_dir
+    return str(_get_resolved_projects_dir())
+
+
+def invalidate_overview_cache(
+    project_names: Optional[Iterable[str]] = None,
+    projects_root: Optional[str] = None,
+) -> None:
+    """Evict cached universe overviews affected by mutations to ``project_names`` (or all if None)."""
+    with _overview_cache_lock:
+        if project_names is None:
+            if projects_root is None:
+                _overview_cache.clear()
+            else:
+                for key in [k for k in _overview_cache if k[0] == projects_root]:
+                    _overview_cache.pop(key, None)
+            return
+        if isinstance(project_names, str):
+            targets = {project_names}
+        else:
+            targets = {n for n in project_names if n}
+        if not targets:
+            return
+        for key, cached in list(_overview_cache.items()):
+            root, uni_name = key
+            if projects_root is not None and root != projects_root:
+                continue
+            if uni_name in targets or (cached["member_set"] & targets):
+                _overview_cache.pop(key, None)
 
 
 class UniverseError(ValueError):
@@ -88,6 +124,35 @@ def _own_terms(meta: Dict) -> List[Dict]:
     return [t for t in (meta.get("glossary") or {}).get("terms") or [] if isinstance(t, dict) and t.get("term")]
 
 
+def _membership_from_index(name: str, index: Dict[str, Dict]) -> Dict:
+    entry = index.get(name)
+    if entry is None:
+        raise UniverseError(f"No project named {name!r}.")
+    is_uni = (
+        entry.get("type") == "parent"
+        or bool(entry.get("members_count"))
+        or any(n != name and e.get("parent_project") == name for n, e in index.items())
+    )
+    parent = entry.get("parent_project") or None
+    if is_uni:
+        universe = name
+    else:
+        universe = parent if parent and parent in index else None
+    universe_show_name = (index[universe].get("show_name") or universe) if universe else None
+    return {
+        "name": name,
+        "universe": universe,
+        "is_universe": is_uni,
+        "universe_show_name": universe_show_name,
+        "parent": parent,
+    }
+
+
+def membership(name: str) -> Dict:
+    """Lightweight universe membership computed from the cached library index without disk scans or glossary diffs."""
+    return _membership_from_index(name, _index())
+
+
 def overview(name: str) -> Dict:
     """What the universe part of a project's page shows.
 
@@ -96,28 +161,55 @@ def overview(name: str) -> Dict:
     ``candidates``: own terms of two or more members that the universe does not have yet, with each translation and
     who uses it (sharing them gives every member the same rendering). ``conflicts``: members whose own term renders a
     universe term differently (on purpose sometimes: a show may keep its own)."""
-    meta = _meta(name)
-    universe = universe_of(name)
-    out: Dict = {"name": name, "universe": universe, "is_universe": universe == name,
-                 "parent": meta.get("parent_project") or None, "members": [], "shared_terms": 0,
-                 "candidates": [], "conflicts": []}
+    index = _index()
+    info = _membership_from_index(name, index)
+    universe = info["universe"]
+    parent = info["parent"]
     if not universe:
-        return out
+        return {
+            "name": name,
+            "universe": None,
+            "is_universe": False,
+            "parent": parent,
+            "members": [],
+            "shared_terms": 0,
+            "candidates": [],
+            "conflicts": [],
+        }
+
+    projects_root = _projects_root()
+    cache_key = (projects_root, universe)
+    with _overview_cache_lock:
+        cached = _overview_cache.get(cache_key)
+    if cached is not None:
+        return {
+            "name": name,
+            "universe": universe,
+            "is_universe": universe == name,
+            "parent": parent,
+            "members": cached["members"],
+            "shared_terms": cached["shared_terms"],
+            "universe_show_name": cached["universe_show_name"],
+            "candidates": cached["candidates"],
+            "conflicts": cached["conflicts"],
+        }
+
     umeta = storage.load_project_metadata(universe) or {}
     shared = {_key(t["term"]): t for t in _own_terms(umeta)}
-    out["shared_terms"] = len(shared)
-    out["universe_show_name"] = umeta.get("show_name") or universe
+    universe_show_name = umeta.get("show_name") or info["universe_show_name"] or universe
+    member_names = sorted(
+        (n for n, e in index.items() if n != universe and e.get("parent_project") == universe),
+        key=str.lower,
+    )
+    members_out: List[Dict] = []
     seen: Dict[str, Dict] = {}
     conflicts: Dict[str, Dict] = {}
-    for member in members(universe):
+    for member in member_names:
         mmeta = storage.load_project_metadata(member) or {}
         own = _own_terms(mmeta)
         settings = mmeta.get("settings") if isinstance(mmeta.get("settings"), dict) else {}
-        try:
-            episodes = len(storage.list_episodes(member))
-        except Exception:
-            episodes = 0
-        out["members"].append({
+        episodes = int((index.get(member) or {}).get("episode_count") or 0)
+        members_out.append({
             "name": member, "show_name": mmeta.get("show_name") or member, "type": mmeta.get("type") or "show",
             "arr_media_type": mmeta.get("arr_media_type"), "target_language": mmeta.get("target_language"),
             "episodes": episodes, "own_terms": len(own),
@@ -136,17 +228,40 @@ def overview(name: str) -> Dict:
                                           "translations": {}})
             entry["projects"].add(member)
             entry["translations"].setdefault(translation, []).append(member)
+    candidates_out: List[Dict] = []
     for entry in seen.values():
         if len(entry["projects"]) < 2:
             continue
         translations = sorted(({"translation": tr, "projects": sorted(ps, key=str.lower)}
                                for tr, ps in entry["translations"].items()),
                               key=lambda x: (-len(x["projects"]), x["translation"]))
-        out["candidates"].append({"term": entry["term"], "type": entry["type"], "shows": len(entry["projects"]),
-                                  "agreed": len(translations) == 1, "translations": translations})
-    out["candidates"].sort(key=lambda c: (c["agreed"] is False, -c["shows"], c["term"].lower()))
-    out["conflicts"] = sorted(conflicts.values(), key=lambda c: c["term"].lower())
-    return out
+        candidates_out.append({"term": entry["term"], "type": entry["type"], "shows": len(entry["projects"]),
+                               "agreed": len(translations) == 1, "translations": translations})
+    candidates_out.sort(key=lambda c: (c["agreed"] is False, -c["shows"], c["term"].lower()))
+    conflicts_out = sorted(conflicts.values(), key=lambda c: c["term"].lower())
+
+    cached_payload = {
+        "universe_show_name": universe_show_name,
+        "shared_terms": len(shared),
+        "members": members_out,
+        "candidates": candidates_out,
+        "conflicts": conflicts_out,
+        "member_set": frozenset(member_names),
+    }
+    with _overview_cache_lock:
+        _overview_cache[cache_key] = cached_payload
+
+    return {
+        "name": name,
+        "universe": universe,
+        "is_universe": universe == name,
+        "parent": parent,
+        "members": members_out,
+        "shared_terms": len(shared),
+        "universe_show_name": universe_show_name,
+        "candidates": candidates_out,
+        "conflicts": conflicts_out,
+    }
 
 
 # ------------------------------------------------------------------ linking
@@ -163,8 +278,10 @@ def _ancestors(name: str) -> List[str]:
 
 
 def _invalidate(names: Iterable[str]) -> None:
+    name_list = [n for n in names if n]
+    invalidate_overview_cache(name_list)
     from utils.cache_manager import invalidate_project_cache
-    for name in names:
+    for name in name_list:
         try:
             invalidate_project_cache(name)
         except Exception:
@@ -177,19 +294,23 @@ def link(universe: str, names: Iterable[str]) -> List[str]:
     _meta(universe)
     chain = set(_ancestors(universe))
     done = []
+    old_parents = []
     for name in dict.fromkeys(n for n in names if n):
         meta = _meta(name)
         if name == universe:
             raise UniverseError("A universe cannot be part of itself.")
         if name in chain:
             raise UniverseError(f"{name!r} already contains {universe!r}; linking it would make a loop.")
-        if meta.get("parent_project") == universe:
+        old_parent = meta.get("parent_project")
+        if old_parent == universe:
             continue
+        if old_parent:
+            old_parents.append(old_parent)
         meta["parent_project"] = universe
         storage.save_project_metadata(name, meta)
         done.append(name)
     if done:
-        _invalidate([universe, *done])
+        _invalidate([universe, *done, *old_parents])
         logger.info(f"Linked to the universe {universe}: {', '.join(done)}")
     return done
 
@@ -205,7 +326,7 @@ def unlink(universe: str, names: Iterable[str]) -> List[str]:
         storage.save_project_metadata(name, meta)
         done.append(name)
     if done:
-        _invalidate(done)
+        _invalidate([universe, *done])
         logger.info(f"Taken out of the universe {universe}: {', '.join(done)}")
     return done
 
@@ -230,6 +351,7 @@ def create(name: str, target_language: Optional[str] = None, member_names: Itera
         meta["target_language"] = target_language
     storage.create_project(name, meta)
     linked = link(name, member_names) if member_names else []
+    invalidate_overview_cache([name])
     return {"name": name, "target_language": target_language, "members": linked}
 
 

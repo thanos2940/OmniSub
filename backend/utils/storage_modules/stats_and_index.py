@@ -61,6 +61,11 @@ def invalidate_arr_library_cache() -> None:
         _library_cache = None
         _library_cache_root = None
         _line_freq_cache.clear()
+    try:
+        from services.universe import invalidate_overview_cache
+        invalidate_overview_cache()
+    except Exception:
+        pass
 
 
 def invalidate_project_disabled_cache(project_file: Optional[Union[str, Path]] = None) -> None:
@@ -416,6 +421,11 @@ def remove_project_from_library_cache(
 
 def refresh_library_cache_for_project(project_name: str) -> None:
     """Reload a single project's metadata and patch warm caches (used when update_stats=False)."""
+    try:
+        from services.universe import invalidate_overview_cache
+        invalidate_overview_cache([project_name], projects_root=str(_get_resolved_projects_dir()))
+    except Exception:
+        pass
     with _cache_lock:
         if _library_cache is None and _arr_library_cache is None:
             return
@@ -423,6 +433,12 @@ def refresh_library_cache_for_project(project_name: str) -> None:
     meta = load_project_metadata(project_name)
     if meta:
         update_library_cache_for_project(project_name, meta)
+        if meta.get("parent_project"):
+            try:
+                from services.universe import invalidate_overview_cache
+                invalidate_overview_cache([meta["parent_project"]], projects_root=str(_get_resolved_projects_dir()))
+            except Exception:
+                pass
     else:
         remove_project_from_library_cache(project_name)
 

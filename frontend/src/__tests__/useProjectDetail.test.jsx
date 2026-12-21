@@ -47,11 +47,12 @@ describe('useProjectDetail', () => {
         expect(api.getProject).toHaveBeenCalledTimes(2);
     });
 
-    it('coalesces overlapping and short-window silent reloads into one 4-request cycle', async () => {
+    it('coalesces overlapping and short-window silent reloads into one 3-request cycle for regular shows', async () => {
         const pending = deferred();
         const { result } = renderHook(() => useProjectDetail({ projectName: 'Show', activeJobs: {} }));
         await flush();
         expect(api.getProject).toHaveBeenCalledTimes(1);
+        expect(api.getUniverse).toHaveBeenCalledTimes(0);
 
         api.getProject.mockClear();
         api.getProjectTokenSummary.mockClear();
@@ -67,7 +68,7 @@ describe('useProjectDetail', () => {
         expect(api.getProject).toHaveBeenCalledTimes(1);
         expect(api.getProjectTokenSummary).toHaveBeenCalledTimes(1);
         expect(api.getEpisodes).toHaveBeenCalledTimes(1);
-        expect(api.getUniverse).toHaveBeenCalledTimes(1);
+        expect(api.getUniverse).toHaveBeenCalledTimes(0);
 
         await act(async () => {
             pending.resolve({ data: { name: 'Show', type: 'show' } });
@@ -81,10 +82,80 @@ describe('useProjectDetail', () => {
         expect(api.getProject).toHaveBeenCalledTimes(1);
         expect(api.getProjectTokenSummary).toHaveBeenCalledTimes(1);
         expect(api.getEpisodes).toHaveBeenCalledTimes(1);
-        expect(api.getUniverse).toHaveBeenCalledTimes(1);
+        expect(api.getUniverse).toHaveBeenCalledTimes(0);
     });
 
-    it('forwards AbortSignal to all 4 getters, aborts on project switch and unmount, and ignores late responses', async () => {
+    it('resolves parent universe breadcrumb for regular child shows with zero getUniverse calls on mount and silent reload', async () => {
+        api.getProject.mockImplementation(() => Promise.resolve({
+            data: {
+                name: 'Gundam Zeta',
+                type: 'show',
+                parent_project: 'Gundam Universe',
+                universe: 'Gundam Universe',
+                is_universe: false,
+                universe_show_name: 'Gundam Universe',
+            },
+        }));
+
+        const { result, rerender } = renderHook(
+            ({ activeJobs }) => useProjectDetail({ projectName: 'Gundam Zeta', activeJobs }),
+            { initialProps: { activeJobs: {} } },
+        );
+        await flush();
+
+        expect(api.getProject).toHaveBeenCalledTimes(1);
+        expect(api.getUniverse).toHaveBeenCalledTimes(0);
+        expect(result.current.universe).toEqual({
+            name: 'Gundam Zeta',
+            universe: 'Gundam Universe',
+            is_universe: false,
+            universe_show_name: 'Gundam Universe',
+            parent: 'Gundam Universe',
+        });
+        expect(result.current.subprojects).toEqual([]);
+
+        // Silent reload after a background job completes still skips api.getUniverse.
+        rerender({
+            activeJobs: {
+                j1: { id: 'j1', type: 'translate', status: 'completed', project_name: 'Gundam Zeta', metadata: { projectId: 'Gundam Zeta' } },
+            },
+        });
+        await flush();
+        expect(api.getProject).toHaveBeenCalledTimes(2);
+        expect(api.getUniverse).toHaveBeenCalledTimes(0);
+    });
+
+    it('fetches full universe overview with AbortSignal for parent and main-series universes', async () => {
+        const overviewPayload = {
+            name: 'Main Series',
+            universe: 'Main Series',
+            is_universe: true,
+            members: [{ name: 'Spin-Off', episodes: 12, own_terms: 4 }],
+            candidates: [{ term: 'Hero', shows: 2, agreed: true, translations: [] }],
+            conflicts: [],
+        };
+        api.getProject.mockImplementation(() => Promise.resolve({
+            data: {
+                name: 'Main Series',
+                type: 'show',
+                universe: 'Main Series',
+                is_universe: true,
+                universe_show_name: 'Main Series',
+            },
+        }));
+        api.getUniverse.mockImplementation(() => Promise.resolve({ data: overviewPayload }));
+
+        const { result } = renderHook(() => useProjectDetail({ projectName: 'Main Series', activeJobs: {} }));
+        await flush();
+
+        expect(api.getUniverse).toHaveBeenCalledTimes(1);
+        expect(api.getUniverse.mock.calls[0][0]).toBe('Main Series');
+        expect(api.getUniverse.mock.calls[0][1]).toBeInstanceOf(AbortSignal);
+        expect(result.current.universe).toEqual(overviewPayload);
+        expect(result.current.subprojects).toEqual(overviewPayload.members);
+    });
+
+    it('forwards AbortSignal to all getters, aborts on project switch and unmount, and ignores late responses', async () => {
         const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
         const showADef = deferred();
         const showBDef = deferred();
@@ -105,7 +176,7 @@ describe('useProjectDetail', () => {
         expect(signals[0].aborted).toBe(false);
         expect(api.getProjectTokenSummary.mock.calls[0][1]).toBe(signals[0]);
         expect(api.getEpisodes.mock.calls[0][1]).toBe(signals[0]);
-        expect(api.getUniverse.mock.calls[0][1]).toBe(signals[0]);
+        expect(api.getUniverse).toHaveBeenCalledTimes(0);
 
         // Switch project while ShowA is still in flight -> ShowA signal aborts
         rerender({ projectName: 'ShowB' });

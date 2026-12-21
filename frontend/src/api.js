@@ -115,7 +115,10 @@ export const api = {
     // Universes: shows of one franchise sharing a glossary, a context guide and characters (services/universe.py).
     getUniverses: () => axios.get(`${API_URL}/api/universes`),
     createUniverse: (name, members = [], targetLanguage = null) => axios.post(`${API_URL}/api/universes`, { name, members, target_language: targetLanguage }),
-    getUniverse: (projectName, signal = undefined) => axios.get(`${API_URL}/api/projects/${encodeURIComponent(projectName)}/universe`, { signal }),
+    getUniverse: (projectName, signal = undefined, { lightweight = false } = {}) => axios.get(
+        `${API_URL}/api/projects/${encodeURIComponent(projectName)}/universe`,
+        { signal, ...(lightweight ? { params: { lightweight: true } } : {}) },
+    ),
     changeUniverseMembers: (universe, { add = [], remove = [] }) => axios.post(`${API_URL}/api/projects/${encodeURIComponent(universe)}/universe/members`, { add, remove }),
     shareUniverseTerms: (universe, terms) => axios.post(`${API_URL}/api/projects/${encodeURIComponent(universe)}/universe/share-terms`, { terms }),
     promoteTerm: (projectName, termData) => axios.post(`${API_URL}/projects/${encodeURIComponent(projectName)}/promote-term`, termData),

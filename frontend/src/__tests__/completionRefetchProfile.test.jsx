@@ -239,9 +239,23 @@ describe('Completion refetch coalescing and JobContext snapshot reuse profile', 
         expect(api.getSettings).toHaveBeenCalledTimes(0);
     });
 
-    it('ProjectDetail: collapses 3 overlapping completion triggers from 12 requests (baseline) to 4, with 0 getSettings and 0 getAgentRunner calls', async () => {
+    it('ProjectDetail: collapses 3 overlapping completion triggers from 12 requests (baseline) to 3, with 0 getUniverse, 0 getSettings, and 0 getAgentRunner calls', async () => {
         const BASELINE_OVERLAPPING_COMPLETION_REQUESTS = 12;
 
+        api.getProject.mockResolvedValue({
+            status: 200,
+            data: {
+                name: 'Show',
+                type: 'show',
+                target_language: 'Greek',
+                parent_project: 'Franchise Universe',
+                universe: 'Franchise Universe',
+                is_universe: false,
+                universe_show_name: 'Franchise Universe',
+                glossary: { terms: [] },
+                episodes: [],
+            },
+        });
         api.getActivity.mockResolvedValue({
             status: 200,
             headers: { etag: 'W/"act-1"' },
@@ -277,6 +291,10 @@ describe('Completion refetch coalescing and JobContext snapshot reuse profile', 
         await tick(0);
         act(() => { MockWebSocket.instances[0]?.open(); });
         await tick(0);
+
+        // Parent universe breadcrumb renders from project metadata with 0 getUniverse calls.
+        expect(screen.getAllByText('Franchise Universe').length).toBeGreaterThan(0);
+        expect(api.getUniverse).toHaveBeenCalledTimes(0);
 
         // Snapshot runner paused banner renders without calling getAgentRunner or getSettings.
         expect(screen.getByText('The runner is paused')).toBeInTheDocument();
@@ -318,8 +336,8 @@ describe('Completion refetch coalescing and JobContext snapshot reuse profile', 
         expect(api.getProject).toHaveBeenCalledTimes(1);
         expect(api.getProjectTokenSummary).toHaveBeenCalledTimes(1);
         expect(api.getEpisodes).toHaveBeenCalledTimes(1);
-        expect(api.getUniverse).toHaveBeenCalledTimes(1);
-        expect(reloadRequests).toBe(4);
+        expect(api.getUniverse).toHaveBeenCalledTimes(0);
+        expect(reloadRequests).toBe(3);
         expect(reloadRequests).toBeLessThan(BASELINE_OVERLAPPING_COMPLETION_REQUESTS);
 
         // queuedCount transitioned from 1 -> 0 with 0 getAgentRunner and 0 getSettings calls.

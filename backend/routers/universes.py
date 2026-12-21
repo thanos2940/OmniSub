@@ -46,9 +46,10 @@ async def create_universe(request: CreateUniverseRequest):
 
 
 @router.get("/api/projects/{project_name}/universe")
-async def universe_overview(project_name: str):
+async def universe_overview(project_name: str, lightweight: bool = False):
     """The universe a project belongs to (or is): its shows, the terms worth sharing and the conflicts."""
-    return await asyncio.to_thread(_run, uv.overview, project_name)
+    fn = uv.membership if lightweight else uv.overview
+    return await asyncio.to_thread(_run, fn, project_name)
 
 
 @router.post("/api/projects/{project_name}/universe/members")

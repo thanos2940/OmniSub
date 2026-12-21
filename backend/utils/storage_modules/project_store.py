@@ -527,6 +527,14 @@ def save_project_metadata(project_name: str, metadata: Dict) -> None:
         pass
 
     update_library_cache_for_project(project_name, metadata, projects_root=projects_root)
+    try:
+        from services.universe import invalidate_overview_cache
+        invalidate_overview_cache(
+            [project_name, (previous or {}).get("parent_project"), metadata.get("parent_project")],
+            projects_root=projects_root,
+        )
+    except Exception:
+        pass
 
 
 def update_project_metadata(project_name: str, updates: Dict) -> Optional[Dict]:
@@ -568,6 +576,14 @@ def update_project_metadata(project_name: str, updates: Dict) -> Optional[Dict]:
         pass
 
     update_library_cache_for_project(project_name, metadata, projects_root=projects_root)
+    try:
+        from services.universe import invalidate_overview_cache
+        invalidate_overview_cache(
+            [project_name, previous.get("parent_project"), metadata.get("parent_project")],
+            projects_root=projects_root,
+        )
+    except Exception:
+        pass
     return metadata
 
 
@@ -610,6 +626,11 @@ def delete_project(project_name: str) -> bool:
             pass
         invalidate_project_line_frequencies_cache(project_name, projects_root=projects_root)
         remove_project_from_library_cache(project_name, projects_root=projects_root)
+        try:
+            from services.universe import invalidate_overview_cache
+            invalidate_overview_cache([project_name], projects_root=projects_root)
+        except Exception:
+            pass
         return True
     return False
 
