@@ -12,7 +12,14 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, List, Optional
 
-from utils.translation_queue import TranslationQueue, KIND_TRANSLATION, _json_opt
+from utils.translation_queue import (
+    AGENT_PRIORITY_ORDER,
+    KIND_TRANSLATION,
+    TranslationQueue,
+    _agent_priority_rank,
+    _json_opt,
+    query_priority_buckets,
+)
 from services import work_hold
 from services.runner.common import (
     MAX_FAILURES,
@@ -43,7 +50,7 @@ class ClaimsMixin:
             self.started += 1
         return task
 
-    def _pending_items(self) -> List[Dict]:
+    def _pending_items(self, limit: int = 200) -> List[Dict]:
         """Pending translation items in claim order (``list_pending_tasks``' order), without its per-episode
         metadata reads: id, project and episode are all a claim needs. An item whose retry time has not come
         (a media share that was offline, a delayed request) waits for it, as it does for the worker.
@@ -56,14 +63,17 @@ class ClaimsMixin:
         engine = _json_opt("engine")
         mine = f"{engine} != 'model'" if engine_policy.takes_queue("agent") else f"{engine} = 'agent'"
         with TranslationQueue()._conn() as conn:
-            rows = conn.execute(f"""
-                SELECT id, project_name, episode_name
-                FROM translation_queue
-                WHERE status IN ('pending', 'queued') AND kind = ?
-                  AND (next_retry_at IS NULL OR next_retry_at <= ?)
-                  AND {mine}
-                ORDER BY CASE WHEN priority = 10 THEN -2 ELSE priority END ASC, created_at ASC
-            """, (KIND_TRANSLATION, now)).fetchall()
+            rows = query_priority_buckets(
+                conn,
+                columns="id, project_name, episode_name, created_at",
+                kinds=(KIND_TRANSLATION,),
+                statuses=("pending", "queued"),
+                priority_order=AGENT_PRIORITY_ORDER,
+                priority_rank=_agent_priority_rank,
+                extra_where=f"(next_retry_at IS NULL OR next_retry_at <= ?) AND {mine}",
+                extra_params=(now,),
+                limit=limit,
+            )
         return [{k: r[k] for k in ("id", "project_name", "episode_name")} for r in rows]
 
     def _standing_by(self) -> bool:

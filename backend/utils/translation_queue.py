@@ -5,7 +5,7 @@ import uuid
 import time
 import random
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import List, Dict, Optional, Sequence, Tuple, Union, Any
 
@@ -24,6 +24,174 @@ PRIORITY_RUN_NOW = 10  # Explicit single-episode Run Now
 # queue_service.EXPLICIT_PRIORITIES). PRIORITY_HIGH is not in it: it is the
 # high-tier remap of *any* source, automatic work included.
 EXPLICIT_PRIORITIES = (PRIORITY_MANUAL, PRIORITY_RUN_NOW)
+
+# Ordered priority buckets for index-backed walks on idx_tq_kind_status_priority_created.
+# Worker claims rank RUN_NOW (10) -> -3, MANUAL (1) -> -2, then natural priority order.
+WORKER_PRIORITY_ORDER = (
+    PRIORITY_RUN_NOW,
+    PRIORITY_MANUAL,
+    PRIORITY_HIGH,
+    PRIORITY_WEBHOOK,
+    PRIORITY_SYNC,
+    PRIORITY_BACKLOG,
+    PRIORITY_LOW,
+)
+# Agent claims rank RUN_NOW (10) -> -2, keeping MANUAL (1) in natural priority order.
+AGENT_PRIORITY_ORDER = (
+    PRIORITY_RUN_NOW,
+    PRIORITY_HIGH,
+    PRIORITY_WEBHOOK,
+    PRIORITY_MANUAL,
+    PRIORITY_SYNC,
+    PRIORITY_BACKLOG,
+    PRIORITY_LOW,
+)
+# Natural ascending priority order (used by get_extractions).
+NATURAL_PRIORITY_ORDER = (
+    PRIORITY_HIGH,
+    PRIORITY_WEBHOOK,
+    PRIORITY_MANUAL,
+    PRIORITY_SYNC,
+    PRIORITY_BACKLOG,
+    PRIORITY_LOW,
+    PRIORITY_RUN_NOW,
+)
+_KNOWN_PRIORITIES_SQL = ",".join(str(p) for p in WORKER_PRIORITY_ORDER)
+
+
+def _worker_priority_rank(priority: int) -> int:
+    return -3 if priority == PRIORITY_RUN_NOW else (-2 if priority == PRIORITY_MANUAL else priority)
+
+
+def _agent_priority_rank(priority: int) -> int:
+    return -2 if priority == PRIORITY_RUN_NOW else priority
+
+
+def query_priority_buckets(
+    conn: sqlite3.Connection,
+    *,
+    columns: str,
+    kinds: Sequence[str],
+    statuses: Sequence[str],
+    priority_order: Sequence[int],
+    priority_rank,
+    max_priority: Optional[int] = None,
+    extra_where: str = "",
+    extra_params: Sequence[Any] = (),
+    limit: Optional[int] = None,
+    order_desc: bool = False,
+) -> List[sqlite3.Row]:
+    """Walk idx_tq_kind_status_priority_created by (kind, status, priority) without temp B-tree sorts.
+
+    Probes each (kind, status, priority) bucket in exact created_at/rowid order and stops as soon
+    as ``limit`` rows have been collected. When ``limit`` is None (full listing), discovers all
+    distinct priorities present so any custom priority values are ordered accurately.
+    """
+    if limit is not None and limit <= 0:
+        return []
+    if not kinds or not statuses:
+        return []
+
+    direction = "DESC" if order_desc else "ASC"
+    order_sql = f"created_at {direction}, rowid {direction}"
+    extra_sql = f" AND {extra_where}" if extra_where else ""
+    limit_sql = " LIMIT ?" if limit is not None else ""
+
+    def _fetch_bucket(prio: int, remaining: Optional[int]) -> List[sqlite3.Row]:
+        if len(kinds) == 1 and len(statuses) == 1:
+            sql = (
+                f"SELECT rowid AS _rowid, {columns} FROM translation_queue "
+                f"WHERE kind = ? AND status = ? AND priority = ?{extra_sql} "
+                f"ORDER BY {order_sql}{limit_sql}"
+            )
+            params: List[Any] = [kinds[0], statuses[0], prio, *extra_params]
+            if remaining is not None:
+                params.append(remaining)
+            return conn.execute(sql, params).fetchall()
+
+        cands: List[sqlite3.Row] = []
+        non_empty_sources = 0
+        for k in kinds:
+            for st in statuses:
+                sql = (
+                    f"SELECT rowid AS _rowid, {columns} FROM translation_queue "
+                    f"WHERE kind = ? AND status = ? AND priority = ?{extra_sql} "
+                    f"ORDER BY {order_sql}{limit_sql}"
+                )
+                params = [k, st, prio, *extra_params]
+                if remaining is not None:
+                    params.append(remaining)
+                batch = conn.execute(sql, params).fetchall()
+                if batch:
+                    non_empty_sources += 1
+                    cands.extend(batch)
+        if non_empty_sources > 1:
+            cands.sort(key=lambda r: (r["created_at"] or "", r["_rowid"]), reverse=order_desc)
+        return cands[:remaining] if remaining is not None else cands
+
+    if limit is None:
+        present: Dict[int, List[Tuple[str, str]]] = {}
+        for k in kinds:
+            for st in statuses:
+                for r in conn.execute(
+                    "SELECT DISTINCT priority FROM translation_queue WHERE kind = ? AND status = ?",
+                    (k, st),
+                ).fetchall():
+                    if max_priority is None or r[0] <= max_priority:
+                        present.setdefault(r[0], []).append((k, st))
+        results: List[sqlite3.Row] = []
+        for prio in sorted(present, key=priority_rank):
+            pairs = present[prio]
+            if len(pairs) == 1:
+                k, st = pairs[0]
+                sql = (
+                    f"SELECT {columns} FROM translation_queue "
+                    f"WHERE kind = ? AND status = ? AND priority = ?{extra_sql} "
+                    f"ORDER BY {order_sql}"
+                )
+                results.extend(conn.execute(sql, [k, st, prio, *extra_params]).fetchall())
+            else:
+                cands: List[sqlite3.Row] = []
+                for k, st in pairs:
+                    sql = (
+                        f"SELECT rowid AS _rowid, {columns} FROM translation_queue "
+                        f"WHERE kind = ? AND status = ? AND priority = ?{extra_sql} "
+                        f"ORDER BY {order_sql}"
+                    )
+                    cands.extend(conn.execute(sql, [k, st, prio, *extra_params]).fetchall())
+                if len(cands) > 1:
+                    cands.sort(key=lambda r: (r["created_at"] or "", r["_rowid"]), reverse=order_desc)
+                results.extend(cands)
+        return results
+
+    results = []
+    for prio in priority_order:
+        if max_priority is not None and prio > max_priority:
+            continue
+        remaining = limit - len(results)
+        if remaining <= 0:
+            break
+        results.extend(_fetch_bucket(prio, remaining))
+
+    # Fallback for any non-standard priority values not in priority_order.
+    if len(results) < limit:
+        extra_prios = set()
+        for k in kinds:
+            for st in statuses:
+                for r in conn.execute(
+                    f"SELECT DISTINCT priority FROM translation_queue "
+                    f"WHERE kind = ? AND status = ? AND priority NOT IN ({_KNOWN_PRIORITIES_SQL})",
+                    (k, st),
+                ).fetchall():
+                    if max_priority is None or r[0] <= max_priority:
+                        extra_prios.add(r[0])
+        for prio in sorted(extra_prios, key=priority_rank):
+            remaining = limit - len(results)
+            if remaining <= 0:
+                break
+            results.extend(_fetch_bucket(prio, remaining))
+
+    return results
 
 # Queue Status constants
 QUEUE_STATUS_QUEUED = "queued"
@@ -294,6 +462,16 @@ class TranslationQueue:
                 "CREATE INDEX IF NOT EXISTS idx_tq_active_kind_project "
                 "ON translation_queue (kind, status, project_name) "
                 "WHERE status IN ('pending', 'queued', 'running', 'paused_daily_limit')"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_tq_active3_kind_project_status "
+                "ON translation_queue (kind, project_name, status) "
+                "WHERE status IN ('pending', 'queued', 'running')"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_tq_active3_kind_project_nocase_status "
+                "ON translation_queue (kind, project_name COLLATE NOCASE, status) "
+                "WHERE status IN ('pending', 'queued', 'running')"
             )
 
             # Create job_history table
@@ -666,35 +844,34 @@ class TranslationQueue:
                         conn.rollback()
                     conn.execute("BEGIN IMMEDIATE")
                     try:
-                        prio_clause = "AND priority <= ?" if max_priority is not None else ""
                         agent_clause = (f"AND {MODEL_ONLY_SQL}" if model_only
                                         else f"AND {NOT_AGENT_SQL}" if exclude_agent else "")
 
-                        kind_clause = ""
-                        params = [now_str]
-                        if types_list:
-                            placeholders = ",".join("?" for _ in types_list)
-                            kind_clause = f"AND kind IN ({placeholders})"
-                            params.extend(types_list)
-                        if max_priority is not None:
-                            params.append(max_priority)
+                        if types_list is not None:
+                            kinds = types_list
+                        else:
+                            kinds = [
+                                r[0]
+                                for r in conn.execute("SELECT DISTINCT kind FROM translation_queue").fetchall()
+                            ]
 
-                        cursor = conn.execute(
-                            f"""
-                            SELECT * FROM translation_queue
-                            WHERE status IN ('queued', 'pending')
-                              AND (next_retry_at IS NULL OR next_retry_at <= ?)
-                              {kind_clause}
-                              {prio_clause}
-                              {agent_clause}
-                            ORDER BY CASE WHEN priority = 10 THEN -3 WHEN priority = 1 THEN -2 ELSE priority END ASC, created_at ASC, rowid ASC
-                            LIMIT 1
-                            """,
-                            params
+                        extra_where = f"(next_retry_at IS NULL OR next_retry_at <= ?) {agent_clause}".strip()
+                        rows = query_priority_buckets(
+                            conn,
+                            columns="*",
+                            kinds=kinds,
+                            statuses=("pending", "queued"),
+                            priority_order=WORKER_PRIORITY_ORDER,
+                            priority_rank=_worker_priority_rank,
+                            max_priority=max_priority,
+                            extra_where=extra_where,
+                            extra_params=(now_str,),
+                            limit=1,
                         )
-                        row = cursor.fetchone()
+                        row = rows[0] if rows else None
                         if row:
                             item = dict(row)
+                            item.pop("_rowid", None)
                             conn.execute(
                                 "UPDATE translation_queue SET status = 'running', started_at = ?, attempts = attempts + 1 WHERE id = ?",
                                 (now_str, item["id"])
@@ -1105,20 +1282,23 @@ class TranslationQueue:
         """Inspect the next claimable pending item without claiming it (status remains pending)."""
         now_str = datetime.now(timezone.utc).isoformat()
         with self._conn() as conn:
-            prio_clause = "AND priority <= ?" if max_priority is not None else ""
-            params = [KIND_TRANSLATION, now_str] + ([max_priority] if max_priority is not None else [])
-            cursor = conn.execute(
-                f"""
-                SELECT * FROM translation_queue
-                WHERE status IN ('pending', 'queued') AND kind = ? AND (next_retry_at IS NULL OR next_retry_at <= ?)
-                {prio_clause}
-                ORDER BY CASE WHEN priority = 10 THEN -3 WHEN priority = 1 THEN -2 ELSE priority END ASC, created_at ASC, rowid ASC
-                LIMIT 1
-                """,
-                params
+            rows = query_priority_buckets(
+                conn,
+                columns="*",
+                kinds=(KIND_TRANSLATION,),
+                statuses=("pending", "queued"),
+                priority_order=WORKER_PRIORITY_ORDER,
+                priority_rank=_worker_priority_rank,
+                max_priority=max_priority,
+                extra_where="(next_retry_at IS NULL OR next_retry_at <= ?)",
+                extra_params=(now_str,),
+                limit=1,
             )
-            row = cursor.fetchone()
-            return dict(row) if row else None
+            if not rows:
+                return None
+            item = dict(rows[0])
+            item.pop("_rowid", None)
+            return item
 
     def get_all(
         self,
@@ -1331,34 +1511,114 @@ class TranslationQueue:
         (review counts, per-scene progress) — extractions are surfaced as their own
         list by the queue endpoint.
         """
+        if limit <= 0:
+            return []
+
         select_cols = list(_DEFAULT_SUMMARY_COLUMNS)
         if include_options:
             select_cols.append("options")
         if include_logs:
             select_cols.append("logs")
         select_sql = ", ".join(select_cols)
-        status_clause = "AND status IN ('running', 'pending', 'queued')" if active_only else ""
-        with self._conn() as conn:
-            cursor = conn.execute(
-                f"""
-                SELECT {select_sql} FROM translation_queue
-                WHERE kind = ? AND (? IS NULL OR project_name = ? COLLATE NOCASE) {status_clause}
-                ORDER BY
-                    CASE status
-                        WHEN 'running' THEN 1
-                        WHEN 'pending' THEN 2
-                        WHEN 'queued' THEN 2
-                        WHEN 'failed' THEN 3
-                        WHEN 'completed' THEN 4
-                        ELSE 5
-                    END,
-                    priority ASC,
-                    created_at DESC
-                LIMIT ?
-                """,
-                (KIND_EXTRACTION, project or None, project or None, limit)
+
+        if active_only:
+            status_groups: Tuple[Tuple[str, ...], ...] = (
+                ("running",),
+                ("pending", "queued"),
             )
-            return [dict(row) for row in cursor.fetchall()]
+        else:
+            status_groups = (
+                ("running",),
+                ("pending", "queued"),
+                ("failed",),
+                ("completed",),
+            )
+        known_statuses = tuple(s for grp in status_groups for s in grp)
+
+        items: List[Dict] = []
+        with self._conn() as conn:
+            if not project:
+                # Discover present (status, priority) buckets via one covering-index SEARCH
+                # on idx_tq_kind_status_priority_created so empty buckets are never probed.
+                status_prios: Dict[str, set] = {}
+                for r in conn.execute(
+                    "SELECT DISTINCT status, priority FROM translation_queue WHERE kind = ?",
+                    (KIND_EXTRACTION,),
+                ).fetchall():
+                    status_prios.setdefault(r[0], set()).add(r[1])
+
+                def _walk_group(grp_statuses: Sequence[str], max_rows: int) -> None:
+                    present_statuses = [st for st in grp_statuses if st in status_prios]
+                    if not present_statuses:
+                        return
+                    prios = sorted({p for st in present_statuses for p in status_prios[st]})
+                    for prio in prios:
+                        rem = max_rows - len(items)
+                        if rem <= 0:
+                            break
+                        cands: List[sqlite3.Row] = []
+                        sources = 0
+                        for st in present_statuses:
+                            if prio not in status_prios[st]:
+                                continue
+                            batch = conn.execute(
+                                f"SELECT rowid AS _rowid, {select_sql} FROM translation_queue "
+                                "WHERE kind = ? AND status = ? AND priority = ? "
+                                "ORDER BY created_at DESC, rowid DESC LIMIT ?",
+                                (KIND_EXTRACTION, st, prio, rem),
+                            ).fetchall()
+                            if batch:
+                                sources += 1
+                                cands.extend(batch)
+                        if sources > 1:
+                            cands.sort(key=lambda r: (r["created_at"] or "", r["_rowid"]), reverse=True)
+                        for row in cands[:rem]:
+                            d = dict(row)
+                            d.pop("_rowid", None)
+                            items.append(d)
+
+                for grp in status_groups:
+                    if len(items) >= limit:
+                        break
+                    _walk_group(grp, limit)
+
+                if not active_only and len(items) < limit:
+                    other_statuses = [st for st in status_prios if st not in known_statuses]
+                    if other_statuses:
+                        _walk_group(other_statuses, limit)
+            else:
+                for grp in status_groups:
+                    remaining = limit - len(items)
+                    if remaining <= 0:
+                        break
+                    if len(grp) == 1:
+                        status_sql = "status = ?"
+                        params: List[Any] = [KIND_EXTRACTION, project, grp[0], remaining]
+                    else:
+                        s_ph = ",".join("?" for _ in grp)
+                        status_sql = f"status IN ({s_ph})"
+                        params = [KIND_EXTRACTION, project, *grp, remaining]
+                    rows = conn.execute(
+                        f"SELECT {select_sql} FROM translation_queue "
+                        f"WHERE kind = ? AND project_name = ? COLLATE NOCASE AND {status_sql} "
+                        f"ORDER BY priority ASC, created_at DESC LIMIT ?",
+                        params,
+                    ).fetchall()
+                    items.extend(dict(row) for row in rows)
+
+                # Fallback for any unrecognized status values (preserves ELSE 5 ordering)
+                remaining = limit - len(items)
+                if not active_only and remaining > 0:
+                    ks_ph = ",".join("?" for _ in known_statuses)
+                    rows = conn.execute(
+                        f"SELECT {select_sql} FROM translation_queue "
+                        f"WHERE kind = ? AND project_name = ? COLLATE NOCASE AND status NOT IN ({ks_ph}) "
+                        f"ORDER BY priority ASC, created_at DESC LIMIT ?",
+                        (KIND_EXTRACTION, project, *known_statuses, remaining),
+                    ).fetchall()
+                    items.extend(dict(row) for row in rows)
+
+        return items
 
     def get_summary(self) -> Dict:
         """Get counts of tasks by status and limits consumed today."""
@@ -1626,17 +1886,31 @@ class TranslationQueue:
 
     def completions_by_day(self, days: int = 14) -> List[Dict]:
         """Completed-translation counts per UTC day, most recent first (Plan 08)."""
+        if days <= 0:
+            return []
+        cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).strftime("%Y-%m-%d")
         with self._conn() as conn:
-            cur = conn.execute(
+            rows = conn.execute(
                 """
                 SELECT substr(completed_at, 1, 10) AS d, COUNT(*) AS c
                 FROM translation_queue
                 WHERE kind = 'translation' AND status = 'completed' AND completed_at IS NOT NULL
+                  AND completed_at >= ?
                 GROUP BY d ORDER BY d DESC LIMIT ?
                 """,
-                (days,)
-            )
-            return [{"date": row["d"], "count": row["c"]} for row in cur.fetchall()]
+                (cutoff, days),
+            ).fetchall()
+            if len(rows) < days:
+                rows = conn.execute(
+                    """
+                    SELECT substr(completed_at, 1, 10) AS d, COUNT(*) AS c
+                    FROM translation_queue
+                    WHERE kind = 'translation' AND status = 'completed' AND completed_at IS NOT NULL
+                    GROUP BY d ORDER BY d DESC LIMIT ?
+                    """,
+                    (days,),
+                ).fetchall()
+            return [{"date": row["d"], "count": row["c"]} for row in rows]
 
     def reset_orphaned_running(self) -> int:
         """Reset items stuck in 'running' (e.g. after a crash/restart) back to 'pending'.
