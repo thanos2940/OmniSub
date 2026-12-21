@@ -494,7 +494,7 @@ async def _process_targeted_retranslation(job_id: str, project_name: str, affect
         target_lang = metadata.get("target_language", "English")
         target_lang_code = to_code(target_lang)
 
-        episode_names = storage.list_episodes(project_name)
+        episode_names = storage.list_translated_episodes(project_name)
         if not episode_names:
             update_job(job_id, status="completed", progress=100.0, message="No episodes to process")
             return

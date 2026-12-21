@@ -48,7 +48,7 @@ def collect_project_issues(project_name: str, target_code: str) -> Dict:
     tickets: List[Dict] = []
     chars_fixed = 0
 
-    for ep_name in storage.list_episodes(project_name):
+    for ep_name in storage.list_translated_episodes(project_name):
         ep_data = storage.load_episode(project_name, ep_name)
         if not ep_data or not ep_data.get("data"):
             continue

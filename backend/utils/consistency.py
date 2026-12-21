@@ -41,7 +41,7 @@ def build_report(project_name: str) -> Dict:
 
     agg = {t["term"]: {"canonical": t["translation"], "occurrences": 0, "with_canonical": 0, "drift": []} for t in terms}
 
-    for ep in storage.list_episodes(project_name):
+    for ep in storage.list_translated_episodes(project_name):
         data = storage.load_episode(project_name, ep)
         if not data:
             continue
