@@ -12,8 +12,10 @@ import re
 from typing import Dict, List, Optional, Set, Tuple
 
 from utils import storage
-from utils.text_normalize import strip_subtitle_markup
+from utils.language_codes import to_code
+from utils.text_normalize import strip_subtitle_markup, tokenize_and_normalize
 from utils.token_helper import estimate_tokens
+from utils.translation_lookup import get_entry_translation
 
 
 def build_report(project_name: str) -> Dict:
@@ -457,6 +459,11 @@ def _format_ledger_prompt(target_lang_name: str, prompt_lines: List[str]) -> str
     )
 
 
+def _clean_prompt_text(text: str) -> str:
+    """Strip subtitle markup and collapse all whitespace for alignment prompts."""
+    return " ".join(strip_subtitle_markup(text or "").split())
+
+
 def _build_ledger_prompt(
     parsed_srt: List[Dict],
     candidates: List[Tuple[str, List[int]]],
@@ -465,6 +472,7 @@ def _build_ledger_prompt(
     reconcile_min_freq: int = 2,
     reconcile_max_occurrences_per_term: int = DEFAULT_RECONCILE_MAX_OCCURRENCES_PER_TERM,
     reconcile_prompt_token_budget: int = DEFAULT_RECONCILE_PROMPT_TOKEN_BUDGET,
+    primary_lang_code: Optional[str] = None,
 ) -> Tuple[str, List[Tuple[str, List[int]]]]:
     """Build a bounded consistency alignment prompt using stratified occurrence sampling
     and enforcing a hard `estimate_tokens(prompt) <= reconcile_prompt_token_budget` cap.
@@ -480,9 +488,14 @@ def _build_ledger_prompt(
         block = [f'Term: "{term}"']
         for line_idx in line_indices:
             line = parsed_srt[line_idx]
-            orig = (line.get("original", "") or "").replace("\n", " ")
-            trans = line.get("translations", {}).get(target_lang_code, "") or line.get("translated", "")
-            trans = (trans or "").replace("\n", " ")
+            orig = _clean_prompt_text(line.get("original", "") or "")
+            trans = _clean_prompt_text(
+                get_entry_translation(
+                    line,
+                    target_lang_code,
+                    primary_lang_code=primary_lang_code,
+                )
+            )
             block.append(f'  Line {line_idx}: "{orig}" -> "{trans}"')
         return block
 
@@ -491,7 +504,22 @@ def _build_ledger_prompt(
     min_occ = max(1, reconcile_min_freq)
 
     for term, all_indices in candidates:
-        sampled = _stratified_sample_indices(all_indices, reconcile_max_occurrences_per_term)
+        translated_indices = [
+            idx
+            for idx in all_indices
+            if 0 <= idx < len(parsed_srt)
+            and _clean_prompt_text(
+                get_entry_translation(
+                    parsed_srt[idx],
+                    target_lang_code,
+                    primary_lang_code=primary_lang_code,
+                )
+            )
+        ]
+        if len(translated_indices) < min_occ:
+            continue
+
+        sampled = _stratified_sample_indices(translated_indices, reconcile_max_occurrences_per_term)
         if len(sampled) < min_occ:
             continue
 
@@ -506,7 +534,7 @@ def _build_ledger_prompt(
         fitted_block: Optional[List[str]] = None
         fitted_indices: Optional[List[int]] = None
         for k in range(len(sampled) - 1, min_occ - 1, -1):
-            sub_indices = _stratified_sample_indices(all_indices, k)
+            sub_indices = _stratified_sample_indices(translated_indices, k)
             sub_block = _format_term_block(term, sub_indices)
             sub_prompt = _format_ledger_prompt(target_lang_name, prompt_lines + sub_block)
             if estimate_tokens(sub_prompt) <= reconcile_prompt_token_budget:
@@ -582,6 +610,9 @@ async def build_intra_episode_ledger(
     if not candidates:
         return []
 
+    proj_meta = storage.load_project_metadata(project_name) or {}
+    primary_lang_code = to_code(proj_meta.get("target_language", "Greek"))
+
     prompt, included_candidates = _build_ledger_prompt(
         parsed_srt=parsed_srt,
         candidates=candidates,
@@ -590,9 +621,14 @@ async def build_intra_episode_ledger(
         reconcile_min_freq=reconcile_min_freq,
         reconcile_max_occurrences_per_term=max_occ,
         reconcile_prompt_token_budget=token_budget,
+        primary_lang_code=primary_lang_code,
     )
     if not prompt or not included_candidates:
         return []
+
+    allowed_indices_by_term: Dict[str, Set[int]] = {}
+    for cand_term, cand_indices in included_candidates:
+        allowed_indices_by_term.setdefault(cand_term.strip().lower(), set()).update(cand_indices)
 
     try:
         from pydantic import BaseModel, Field
@@ -610,8 +646,7 @@ async def build_intra_episode_ledger(
             terms: TypingList[TermRenderings]
 
         from utils.model_resolver import resolve_model
-        metadata = storage.load_project_metadata(project_name) or {}
-        model_name = resolve_model("consistency", metadata)
+        model_name = resolve_model("consistency", proj_meta)
 
         from adk_agents.llm_factory import generate
         response_text = await generate(
@@ -643,82 +678,124 @@ async def build_intra_episode_ledger(
         parsed = json.loads(clean_candidate)
         terms_data = parsed.get("terms", [])
 
-        from utils.text_normalize import stem_greek, strip_accents_and_normalize
-
         drift_findings = []
         new_suggestions = []
 
-        proj_meta = storage.load_project_metadata(project_name) or {}
         glossary_terms = {
             t.get("term", "").lower(): t.get("translation", "")
             for t in proj_meta.get("glossary", {}).get("terms", [])
             if t.get("term")
         }
 
+        lang_hint = target_lang_name or target_lang_code
+        is_greek = to_code(lang_hint) == "el" or to_code(target_lang_code) == "el"
+        norm_lang = "el" if is_greek else lang_hint
+        processed_terms: Set[str] = set()
+
         for t_entry in terms_data:
-            term = t_entry.get("term", "").strip()
-            occurrences = t_entry.get("occurrences", [])
+            if not isinstance(t_entry, dict):
+                continue
+            term = (t_entry.get("term") or "").strip()
+            occurrences = t_entry.get("occurrences") or []
             if not term or not occurrences:
                 continue
 
-            stemmed_groups: Dict[str, List[Tuple[int, str]]] = {}
+            term_key = term.lower()
+            allowed_indices = allowed_indices_by_term.get(term_key)
+            if not allowed_indices or term_key in processed_terms:
+                continue
+            processed_terms.add(term_key)
+
+            stemmed_groups: Dict[Tuple[str, ...], List[Tuple[int, str]]] = {}
+            seen_indices: Set[int] = set()
             for occ in occurrences:
+                if not isinstance(occ, dict):
+                    continue
                 idx = occ.get("line_index")
-                rendering = occ.get("rendering", "").strip()
-                if not rendering or not isinstance(idx, int) or idx < 0 or idx >= len(parsed_srt):
+                raw_rendering = occ.get("rendering")
+                rendering = raw_rendering.strip() if isinstance(raw_rendering, str) else ""
+                if (
+                    not rendering
+                    or isinstance(idx, bool)
+                    or not isinstance(idx, int)
+                    or idx not in allowed_indices
+                    or idx < 0
+                    or idx >= len(parsed_srt)
+                    or idx in seen_indices
+                ):
                     continue
 
-                if target_lang_name.lower() == "greek":
-                    stem = stem_greek(rendering)
-                else:
-                    stem = strip_accents_and_normalize(rendering).lower()
+                stem = tuple(
+                    tokenize_and_normalize(
+                        rendering,
+                        lang=norm_lang,
+                        stem_tokens=is_greek,
+                    )
+                )
+                if not stem:
+                    continue
 
-                if stem not in stemmed_groups:
-                    stemmed_groups[stem] = []
-                stemmed_groups[stem].append((idx, rendering))
+                seen_indices.add(idx)
+                stemmed_groups.setdefault(stem, []).append((idx, rendering))
 
             total_valid = sum(len(v) for v in stemmed_groups.values())
-            if len(stemmed_groups) > 1 and total_valid > 0:
-                glossary_translation = glossary_terms.get(term.lower())
+            if total_valid == 0:
+                continue
 
-                if glossary_translation:
-                    canonical_rendering = glossary_translation
-                    if target_lang_name.lower() == "greek":
-                        canonical_stem = stem_greek(glossary_translation)
-                    else:
-                        canonical_stem = strip_accents_and_normalize(glossary_translation).lower()
-                else:
-                    sorted_stems = sorted(stemmed_groups.items(), key=lambda x: len(x[1]), reverse=True)
-                    majority_count = len(sorted_stems[0][1])
-                    if (majority_count / total_valid) < min_dominant_ratio:
-                        continue
-                    canonical_stem = sorted_stems[0][0]
-                    raw_renderings = [r for _, r in sorted_stems[0][1]]
-                    canonical_rendering = max(set(raw_renderings), key=raw_renderings.count)
+            glossary_translation = glossary_terms.get(term_key)
+            glossary_stem = (
+                tuple(
+                    tokenize_and_normalize(
+                        glossary_translation,
+                        lang=norm_lang,
+                        stem_tokens=is_greek,
+                    )
+                )
+                if glossary_translation
+                else ()
+            )
 
-                minority_lines = []
-                for stem, occ_list in stemmed_groups.items():
-                    if stem != canonical_stem:
-                        for idx, rendering in occ_list:
-                            minority_lines.append({
-                                "index": idx,
-                                "original": parsed_srt[idx].get("original", ""),
-                                "current_translation": parsed_srt[idx].get("translations", {}).get(target_lang_code, "") or parsed_srt[idx].get("translated", "")
-                            })
+            if glossary_translation and glossary_stem:
+                canonical_rendering = glossary_translation
+                canonical_stem = glossary_stem
+            else:
+                if len(stemmed_groups) <= 1:
+                    continue
+                sorted_stems = sorted(stemmed_groups.items(), key=lambda x: len(x[1]), reverse=True)
+                majority_count = len(sorted_stems[0][1])
+                if (majority_count / total_valid) < min_dominant_ratio:
+                    continue
+                canonical_stem = sorted_stems[0][0]
+                raw_renderings = [r for _, r in sorted_stems[0][1]]
+                canonical_rendering = max(set(raw_renderings), key=raw_renderings.count)
 
-                if minority_lines:
-                    drift_findings.append({
-                        "term": term,
-                        "canonical": canonical_rendering,
-                        "minority_lines": minority_lines
-                    })
+            minority_lines = []
+            for stem, occ_list in stemmed_groups.items():
+                if stem != canonical_stem:
+                    for idx, _rendering in occ_list:
+                        minority_lines.append({
+                            "index": idx,
+                            "original": parsed_srt[idx].get("original", ""),
+                            "current_translation": get_entry_translation(
+                                parsed_srt[idx],
+                                target_lang_code,
+                                primary_lang_code=primary_lang_code,
+                            ),
+                        })
 
-                    new_suggestions.append({
-                        "term": term,
-                        "suggested_translation": canonical_rendering,
-                        "occurrences": len(occurrences),
-                        "accepted": False
-                    })
+            if minority_lines:
+                drift_findings.append({
+                    "term": term,
+                    "canonical": canonical_rendering,
+                    "minority_lines": minority_lines,
+                })
+
+                new_suggestions.append({
+                    "term": term,
+                    "suggested_translation": canonical_rendering,
+                    "occurrences": total_valid,
+                    "accepted": False,
+                })
 
         if new_suggestions:
             save_suggestions(project_name, new_suggestions)

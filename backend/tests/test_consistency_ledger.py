@@ -344,3 +344,329 @@ class TestReconcileSchemaDefaults:
         assert req.reconcile_max_terms == 15
         assert req.reconcile_max_occurrences_per_term == 12
         assert req.reconcile_prompt_token_budget == 4000
+
+
+class TestConsistencyLedgerHardening:
+    def test_prompt_sanitizes_ass_and_html_markup_and_collapses_whitespace(self):
+        parsed_srt = [
+            {
+                "original": r'<i>{\an8}Protect the</i> <font color="#ffffff">Nichirin\NBlade</font>{\i0}\hnow!' + "\n  quickly.",
+                "translated": r'{\pos(320,240)}<i>Προστάτεψε</i> το\N<font color="#00ff00">Σπαθί\hΝίτσιριν</font>{\i0}' + "\n  τώρα!",
+            },
+            {
+                "original": r"{\i1}Bring\nthe\hNichirin Blade</i>\Nhere.",
+                "translated": r"<b>Φέρε</b>\nτο\h{\an8}Σπαθί\NΝίτσιριν εδώ.",
+            },
+        ]
+        candidates = [("nichirin blade", [0, 1])]
+        prompt, included = consistency._build_ledger_prompt(
+            parsed_srt=parsed_srt,
+            candidates=candidates,
+            target_lang_code="el",
+            target_lang_name="Greek",
+            reconcile_min_freq=2,
+            reconcile_prompt_token_budget=4000,
+            primary_lang_code="el",
+        )
+        assert prompt
+        assert included == [("nichirin blade", [0, 1])]
+        assert estimate_tokens(prompt) <= 4000
+        for forbidden in (r"{\an8}", r"{\i0}", r"{\i1}", r"{\pos", "<i>", "</i>", "<font", "</font>", "<b>", "</b>", r"\N", r"\n", r"\h"):
+            assert forbidden not in prompt
+        assert 'Line 0: "Protect the Nichirin Blade now! quickly." -> "Προστάτεψε το Σπαθί Νίτσιριν τώρα!"' in prompt
+        assert 'Line 1: "Bring the Nichirin Blade here." -> "Φέρε το Σπαθί Νίτσιριν εδώ."' in prompt
+
+    @pytest.mark.parametrize("lang_variant", ["Greek", "el", "el-GR", "ell"])
+    def test_tokenize_and_normalize_greek_detection_across_language_variants(self, lang_variant):
+        from utils.text_normalize import tokenize_and_normalize
+
+        nom = tuple(tokenize_and_normalize("Σώμα Κυνηγών Δαιμόνων", lang=lang_variant, stem_tokens=True))
+        gen = tuple(tokenize_and_normalize("Σώματος Κυνηγών Δαιμόνων", lang=lang_variant, stem_tokens=True))
+        styled = tuple(tokenize_and_normalize(r"<i>Σώμα</i> {\an8}Κυνηγών\NΔαιμόνων", lang=lang_variant, stem_tokens=True))
+        assert nom == gen == styled
+        assert len(nom) == 3
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("target_lang_name", ["Greek", "el", "el-GR", "ell"])
+    async def test_multiword_greek_inflections_and_markup_produce_zero_false_drift(self, tmp_path, target_lang_name):
+        parsed_srt = [
+            {"original": "We joined the Demon Slayer Corps yesterday.", "translated": "Μπήκαμε στο Σώμα Κυνηγών Δαιμόνων."},
+            {"original": "Every member of the Demon Slayer Corps trains.", "translated": "Κάθε μέλος του Σώματος Κυνηγών Δαιμόνων προπονείται."},
+            {"original": "The Demon Slayer Corps protects us.", "translated": r"<i>Το Σώμα</i> {\an8}Κυνηγών\NΔαιμόνων μας προστατεύει."},
+        ]
+        for _ in range(30):
+            parsed_srt.append({"original": "I don't think we should stay here.", "translated": "Δεν νομίζω ότι πρέπει να μείνουμε."})
+
+        llm_payload = {
+            "terms": [
+                {
+                    "term": "demon slayer corps",
+                    "occurrences": [
+                        {"line_index": 0, "rendering": "Σώμα Κυνηγών Δαιμόνων"},
+                        {"line_index": 1, "rendering": "Σώματος Κυνηγών Δαιμόνων"},
+                        {"line_index": 2, "rendering": r"<i>Σώμα</i> {\an8}Κυνηγών\NΔαιμόνων"},
+                    ],
+                }
+            ]
+        }
+
+        with (
+            patch("utils.storage.load_project_metadata", return_value={"target_language": "Greek"}),
+            patch("utils.storage.project_dir", return_value=tmp_path),
+            patch("utils.model_resolver.resolve_model", return_value="gemini-flash-lite-latest"),
+            patch("adk_agents.llm_factory.generate", new=AsyncMock(return_value=json.dumps(llm_payload))),
+        ):
+            findings = await consistency.build_intra_episode_ledger(
+                project_name="demo",
+                parsed_srt=parsed_srt,
+                target_lang_code="el",
+                target_lang_name=target_lang_name,
+                reconcile_min_freq=2,
+            )
+
+        assert findings == []
+        assert not (tmp_path / "suggestions.json").exists()
+
+    @pytest.mark.asyncio
+    async def test_secondary_language_audit_isolates_missing_target_and_skips_before_budget(self, tmp_path):
+        # Part A: Spanish translations missing on almost all lines -> must skip before LLM call and never leak Greek
+        untranslated_es_srt = [
+            {"original": "Reach the Citadel now.", "translated": "Φτάσε στην Ακρόπολη τώρα.", "translations": {"el": "Φτάσε στην Ακρόπολη τώρα.", "es": "Llega a la Ciudadela ahora."}},
+            {"original": "Defend the Citadel walls.", "translated": "Υπερασπίσου την Ακρόπολη.", "translations": {"el": "Υπερασπίσου την Ακρόπολη."}},
+            {"original": "Leave the Citadel soon.", "translated": "Φύγε από την Ακρόπολη."},
+        ]
+        for _ in range(25):
+            untranslated_es_srt.append({"original": "I don't know what to say.", "translated": "Δεν ξέρω τι να πω.", "translations": {"el": "Δεν ξέρω τι να πω."}})
+
+        prompt_empty, included_empty = consistency._build_ledger_prompt(
+            parsed_srt=untranslated_es_srt,
+            candidates=[("citadel", [0, 1, 2])],
+            target_lang_code="es",
+            target_lang_name="Spanish",
+            reconcile_min_freq=2,
+            primary_lang_code="el",
+        )
+        assert prompt_empty == ""
+        assert included_empty == []
+
+        mock_generate = AsyncMock()
+        with (
+            patch("utils.storage.load_project_metadata", return_value={"target_language": "Greek"}),
+            patch("utils.storage.project_dir", return_value=tmp_path),
+            patch("utils.model_resolver.resolve_model", return_value="gemini-flash-lite-latest"),
+            patch("adk_agents.llm_factory.generate", new=mock_generate),
+        ):
+            findings_empty = await consistency.build_intra_episode_ledger(
+                project_name="demo",
+                parsed_srt=untranslated_es_srt,
+                target_lang_code="es",
+                target_lang_name="Spanish",
+                reconcile_min_freq=2,
+            )
+        assert findings_empty == []
+        mock_generate.assert_not_awaited()
+
+        # Part B: 4 lines have Spanish, 1 line lacks Spanish (has only Greek) -> Greek must never appear in prompt or minority_lines
+        partial_es_srt = [
+            {"original": "Reach the Citadel now.", "translated": "Φτάσε στην Ακρόπολη.", "translations": {"el": "Φτάσε στην Ακρόπολη.", "es": "Llega a la Ciudadela."}},
+            {"original": "Defend the Citadel walls.", "translated": "Υπερασπίσου την Ακρόπολη.", "translations": {"el": "Υπερασπίσου την Ακρόπολη.", "es": "Defiende la Ciudadela."}},
+            {"original": "Guard the Citadel gate.", "translated": "Φύλαξε την Ακρόπολη.", "translations": {"el": "Φύλαξε την Ακρόπολη.", "es": "Vigila la Ciudadela."}},
+            {"original": "Enter the Citadel quietly.", "translated": "Μπες στην Ακρόπολη.", "translations": {"el": "Μπες στην Ακρόπολη.", "es": "Entra en la Fortaleza."}},
+            {"original": "Leave the Citadel soon.", "translated": "Φύγε από την Ακρόπολη.", "translations": {"el": "Φύγε από την Ακρόπολη."}},
+        ]
+        for _ in range(30):
+            partial_es_srt.append({"original": "I don't think we should wait.", "translated": "Δεν νομίζω ότι πρέπει να περιμένουμε.", "translations": {"el": "Δεν νομίζω ότι πρέπει να περιμένουμε."}})
+
+        captured_prompts = []
+
+        async def _fake_generate(**kwargs):
+            captured_prompts.append(kwargs["prompt"])
+            return json.dumps({
+                "terms": [
+                    {
+                        "term": "citadel",
+                        "occurrences": [
+                            {"line_index": 0, "rendering": "Ciudadela"},
+                            {"line_index": 1, "rendering": "Ciudadela"},
+                            {"line_index": 2, "rendering": "Ciudadela"},
+                            {"line_index": 3, "rendering": "Fortaleza"},
+                            # Line 4 was untranslated in Spanish and excluded from prompt
+                            {"line_index": 4, "rendering": "Ακρόπολη"},
+                        ],
+                    }
+                ]
+            })
+
+        with (
+            patch("utils.storage.load_project_metadata", return_value={"target_language": "Greek"}),
+            patch("utils.storage.project_dir", return_value=tmp_path),
+            patch("utils.model_resolver.resolve_model", return_value="gemini-flash-lite-latest"),
+            patch("adk_agents.llm_factory.generate", side_effect=_fake_generate),
+        ):
+            findings = await consistency.build_intra_episode_ledger(
+                project_name="demo",
+                parsed_srt=partial_es_srt,
+                target_lang_code="es",
+                target_lang_name="Spanish",
+                reconcile_min_freq=2,
+            )
+
+        assert len(captured_prompts) == 1
+        assert "Ακρόπολη" not in captured_prompts[0]
+        assert "Line 4:" not in captured_prompts[0]
+        assert len(findings) == 1
+        assert findings[0]["term"] == "citadel"
+        assert findings[0]["canonical"] == "Ciudadela"
+        assert findings[0]["minority_lines"] == [
+            {
+                "index": 3,
+                "original": "Enter the Citadel quietly.",
+                "current_translation": "Entra en la Fortaleza.",
+            }
+        ]
+
+    @pytest.mark.asyncio
+    async def test_candidate_index_bounds_deduplication_and_suggestions_count(self, tmp_path):
+        parsed_srt = [
+            # citadel: lines 0..3
+            {"original": "Reach the Citadel now.", "translated": "Φτάσε στην Ακρόπολη τώρα."},
+            {"original": "Defend the Citadel walls.", "translated": "Υπερασπίσου την Ακρόπολη."},
+            {"original": "Leave the Citadel soon.", "translated": "Φύγε από την Ακρόπολη."},
+            {"original": "Enter the Citadel quietly.", "translated": "Μπες στο Κάστρο ήσυχα."},
+            # spirit: lines 4..7 (true 50/50 split; duplicates must NOT inflate ratio above 60%)
+            {"original": "A restless spirit appeared.", "translated": "Ένα ανήσυχο Πνεύμα εμφανίστηκε."},
+            {"original": "The spirit spoke softly.", "translated": "Το Πνεύμα μίλησε απαλά."},
+            {"original": "Calm the spirit down.", "translated": "Ηρέμησε την Ψυχή."},
+            {"original": "Every spirit remembers.", "translated": "Κάθε Ψυχή θυμάται."},
+        ]
+        for _ in range(30):
+            parsed_srt.append({"original": "I don't think we can't wait.", "translated": "Δεν νομίζω ότι πρέπει να περιμένουμε."})
+
+        llm_payload = {
+            "terms": [
+                {
+                    "term": "citadel",
+                    "occurrences": [
+                        {"line_index": 0, "rendering": "Ακρόπολη"},
+                        {"line_index": 0, "rendering": "Ακρόπολη"},  # duplicate
+                        {"line_index": 1, "rendering": "Ακρόπολη"},
+                        {"line_index": True, "rendering": "Κάστρο"},  # boolean index
+                        {"line_index": False, "rendering": "Κάστρο"},  # boolean index
+                        {"line_index": 2, "rendering": "Ακρόπολη"},
+                        {"line_index": 3, "rendering": "Κάστρο"},
+                        {"line_index": 10, "rendering": "Κάστρο"},  # in-bounds of parsed_srt, but NOT requested for citadel
+                        {"line_index": 2, "rendering": "<i>...</i>"},  # empty normalized stem
+                    ],
+                },
+                {
+                    "term": "spirit",
+                    "occurrences": [
+                        {"line_index": 4, "rendering": "Πνεύμα"},
+                        {"line_index": 4, "rendering": "Πνεύμα"},  # duplicate trying to inflate majority
+                        {"line_index": 4, "rendering": "Πνεύμα"},  # duplicate trying to inflate majority
+                        {"line_index": 5, "rendering": "Πνεύμα"},
+                        {"line_index": 6, "rendering": "Ψυχή"},
+                        {"line_index": 7, "rendering": "Ψυχή"},
+                    ],
+                },
+                {
+                    "term": "unknown hallucinated term",
+                    "occurrences": [
+                        {"line_index": 0, "rendering": "Άλλο"},
+                        {"line_index": 1, "rendering": "Κάτι"},
+                    ],
+                },
+            ]
+        }
+
+        with (
+            patch("utils.storage.load_project_metadata", return_value={"target_language": "Greek"}),
+            patch("utils.storage.project_dir", return_value=tmp_path),
+            patch("utils.model_resolver.resolve_model", return_value="gemini-flash-lite-latest"),
+            patch("adk_agents.llm_factory.generate", new=AsyncMock(return_value=json.dumps(llm_payload))),
+        ):
+            findings = await consistency.build_intra_episode_ledger(
+                project_name="demo",
+                parsed_srt=parsed_srt,
+                target_lang_code="el",
+                target_lang_name="Greek",
+                reconcile_min_freq=2,
+            )
+
+        by_term = {f["term"]: f for f in findings}
+        assert list(by_term.keys()) == ["citadel"]
+        assert [m["index"] for m in by_term["citadel"]["minority_lines"]] == [3]
+
+        saved = json.loads((tmp_path / "suggestions.json").read_text(encoding="utf-8"))
+        assert len(saved) == 1
+        assert saved[0]["term"] == "citadel"
+        # Must record total_valid (4 unique valid occurrences), NOT raw len(occurrences) (9)
+        assert saved[0]["occurrences"] == 4
+
+    @pytest.mark.asyncio
+    async def test_100_percent_glossary_violation_emits_all_occurrences_and_match_emits_none(self, tmp_path):
+        parsed_srt = [
+            # Hashira: 100% wrong (all 3 rendered as Στύλος instead of glossary Χασίρα)
+            {"original": "Call the Hashira immediately.", "translated": "Κάλεσε τον Στύλο αμέσως."},
+            {"original": "The Hashira arrived at dawn.", "translated": "Ο Στύλος έφτασε την αυγή."},
+            {"original": "Every Hashira protects the village.", "translated": "Κάθε Στύλος προστατεύει το χωριό."},
+            # Demon Slayer Corps: 100% matching glossary via Greek inflection
+            {"original": "Join the Demon Slayer Corps.", "translated": "Μπες στο Σώμα Κυνηγών Δαιμόνων."},
+            {"original": "Orders from the Demon Slayer Corps.", "translated": "Διαταγές του Σώματος Κυνηγών Δαιμόνων."},
+        ]
+        for _ in range(30):
+            parsed_srt.append({"original": "I don't think we should stay here.", "translated": "Δεν νομίζω ότι πρέπει να μείνουμε."})
+
+        llm_payload = {
+            "terms": [
+                {
+                    "term": "hashira",
+                    "occurrences": [
+                        {"line_index": 0, "rendering": "Στύλο"},
+                        {"line_index": 1, "rendering": "Στύλος"},
+                        {"line_index": 2, "rendering": "Στύλος"},
+                    ],
+                },
+                {
+                    "term": "demon slayer corps",
+                    "occurrences": [
+                        {"line_index": 3, "rendering": "Σώμα Κυνηγών Δαιμόνων"},
+                        {"line_index": 4, "rendering": "Σώματος Κυνηγών Δαιμόνων"},
+                    ],
+                },
+            ]
+        }
+
+        meta = {
+            "target_language": "Greek",
+            "glossary": {
+                "terms": [
+                    {"term": "Hashira", "translation": "Χασίρα"},
+                    {"term": "Demon Slayer Corps", "translation": "Σώμα Κυνηγών Δαιμόνων"},
+                ]
+            },
+        }
+
+        with (
+            patch("utils.storage.load_project_metadata", return_value=meta),
+            patch("utils.storage.project_dir", return_value=tmp_path),
+            patch("utils.model_resolver.resolve_model", return_value="gemini-flash-lite-latest"),
+            patch("adk_agents.llm_factory.generate", new=AsyncMock(return_value=json.dumps(llm_payload))),
+        ):
+            findings = await consistency.build_intra_episode_ledger(
+                project_name="demo",
+                parsed_srt=parsed_srt,
+                target_lang_code="el",
+                target_lang_name="Greek",
+                reconcile_min_freq=2,
+            )
+
+        assert len(findings) == 1
+        assert findings[0]["term"] == "hashira"
+        assert findings[0]["canonical"] == "Χασίρα"
+        assert [m["index"] for m in findings[0]["minority_lines"]] == [0, 1, 2]
+
+        saved = json.loads((tmp_path / "suggestions.json").read_text(encoding="utf-8"))
+        assert len(saved) == 1
+        assert saved[0]["term"] == "hashira"
+        assert saved[0]["occurrences"] == 3
