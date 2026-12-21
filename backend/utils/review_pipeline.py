@@ -33,6 +33,31 @@ from utils.translation_lookup import get_entry_translation, set_entry_translatio
 
 logger = logging.getLogger(__name__)
 
+_WHITESPACE_RE = re.compile(r"\s+")
+_NON_LETTER_RE = re.compile(r"[0-9\s\W]")
+
+
+def _compile_person_pattern(glossary: Optional[Dict]) -> Optional[re.Pattern]:
+    """Compile a single case-insensitive alternation regex for person glossary terms.
+
+    Deduplicates terms case-insensitively, escapes them, and sorts longest-first so
+    shorter prefixes do not shadow longer names. Returns ``None`` when no person
+    terms exist.
+    """
+    unique_terms: Dict[str, str] = {}
+    for t in ((glossary or {}).get("terms") or []):
+        if t.get("type") == "person":
+            term = (t.get("term") or "").strip()
+            if term:
+                unique_terms.setdefault(term.casefold(), term)
+    if not unique_terms:
+        return None
+    ordered = sorted(unique_terms.values(), key=lambda t: (-len(t), t.casefold(), t))
+    return re.compile(
+        rf"(?<!\w)(?:{'|'.join(re.escape(t) for t in ordered)})(?!\w)",
+        re.IGNORECASE,
+    )
+
 
 def _visible_text(text: str) -> str:
     """Strip HTML tags, ASS override blocks, and ASS escapes to visible text."""
@@ -40,7 +65,7 @@ def _visible_text(text: str) -> str:
         return ""
     no_tags = _TAG_RE.sub("", text)
     no_escapes = _ASS_ESCAPE_RE.sub(" ", no_tags)
-    return re.sub(r"\s+", " ", no_escapes).strip()
+    return _WHITESPACE_RE.sub(" ", no_escapes).strip()
 
 
 def _merge_review_note(row: Dict, note: str, scores: Optional[Dict] = None) -> None:
@@ -97,15 +122,8 @@ def select_lines_for_review(
     if not parsed_srt:
         return []
 
-    # Compile word-boundary patterns for person names from glossary
-    person_patterns = []
-    for t in (glossary or {}).get("terms", []):
-        if t.get("type") == "person":
-            term = (t.get("term") or "").strip()
-            if term:
-                person_patterns.append(
-                    re.compile(rf"(?<!\w){re.escape(term)}(?!\w)", re.IGNORECASE)
-                )
+    # Compile a single word-boundary alternation pattern for person names from glossary
+    person_pattern = _compile_person_pattern(glossary)
 
     profile = get_profile(target_lang_code)
     check_latin = profile is not None and "LATIN" not in profile.scripts
@@ -133,13 +151,13 @@ def select_lines_for_review(
         score = 0
 
         # Proper noun present in visible source text (word-boundary match)
-        if any(pat.search(visible_original) for pat in person_patterns):
+        if person_pattern is not None and person_pattern.search(visible_original):
             score += 3
 
         # High Latin character ratio in target (potential untranslated words)
         # Only applicable when the target language does not use the Latin script.
         if check_latin:
-            cleaned_trans = re.sub(r'[0-9\s\W]', '', visible_translated)
+            cleaned_trans = _NON_LETTER_RE.sub("", visible_translated)
             if cleaned_trans:
                 latin_chars = sum(1 for c in cleaned_trans if 'A' <= c <= 'Z' or 'a' <= c <= 'z')
                 latin_ratio = latin_chars / len(cleaned_trans)

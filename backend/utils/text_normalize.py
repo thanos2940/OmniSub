@@ -2,9 +2,10 @@
 Text Normalization and Morphology-aware Matching utilities.
 """
 
+from functools import lru_cache
 import unicodedata
 import re
-from typing import Dict, List, Optional, Sequence, Set, Tuple
+from typing import Dict, List, NamedTuple, Optional, Sequence, Set, Tuple
 
 from utils.language_codes import to_code
 from utils.text_repair import _target_script, _visible, salvage_leak
@@ -724,78 +725,34 @@ def _source_guards_labeled_pair(
     return bool(pair_pattern.search(src_clean))
 
 
-def _has_latin_letter(text: str) -> bool:
-    for ch in text:
-        if ch.isalpha():
-            name = unicodedata.name(ch, "")
-            if "LATIN" in name:
-                return True
-    return False
+_WHITESPACE_RE = re.compile(r"\s+")
+_SRT_TIMECODE_RE = re.compile(r'^\s*\d{2}:\d{2}:\d{2}[,\.]\d{3}\s*-->\s*\d{2}:\d{2}:\d{2}[,\.]\d{3}')
+_OUTER_HTML_WRAP_RE = re.compile(r'^<([a-zA-Z0-9]+)(?:\s+[^>]*)?>(.*)</\1>$', re.DOTALL)
+_ARROW_DELIMITER_RE = re.compile(r'(?<!\d{2}:\d{2}:\d{2})\s*(?:->|=>|→)\s*(?!\d{2}:\d{2}:\d{2})')
+_SOURCE_SEP_RE = re.compile(r'^(?:->|=>|→|[:=\/\|]|-)\s*(.*)$')
+_LEADING_COLON_EQ_RE = re.compile(r'^[:=]+\s*')
 
 
-def _has_non_latin_letter(text: str) -> bool:
-    for ch in text:
-        if ch.isalpha():
-            name = unicodedata.name(ch, "")
-            if name and "LATIN" not in name:
-                return True
-    return False
+class _TargetLangSanitizerPatterns(NamedTuple):
+    has_target_lang: bool
+    leak_code: str
+    active_target_script: Optional[re.Pattern]
+    step_g_expected_script: Optional[re.Pattern]
+    labeled_block_pattern: re.Pattern
+    line_labeled_pattern: re.Pattern
+    bracket_label_pattern: re.Pattern
+    short_code_label_pattern: Optional[re.Pattern]
+    prose_label_pattern: Optional[re.Pattern]
 
 
-def _norm_segment_for_compare(text: str) -> str:
-    """Normalize a line or arrow segment for source/duplicate comparison."""
-    vis = _visible(text or "").strip()
-    for q_open, q_close in (('"', '"'), ("'", "'"), ('“', '”')):
-        if len(vis) >= 2 and vis.startswith(q_open) and vis.endswith(q_close):
-            vis = vis[1:-1].strip()
-    return re.sub(r"\s+", " ", vis).casefold()
-
-
-def sanitize_translation_text(
-    text: str,
-    source_text: Optional[str] = None,
-    target_lang: Optional[str] = None,
-    target_lang_code: Optional[str] = None,
-) -> str:
-    """Detect and strip any dual source/target formatting from translation output.
-    
-    Protects against LLM prompt leaks where translations are emitted as:
-    - 'How are you -> Πως είσαι'
-    - 'source => target' or 'source → target'
-    - 'EN: How are you EL: Πως είσαι' or 'EN: ... \\n EL: ...'
-    - 'English: How are you | Greek: Πως είσαι'
-    - 'Source: How are you - Target: Πως είσαι'
-    - 'EL: Πως είσαι' or 'Target: Πως είσαι'
-    - '<i>An E-rank hunter...</i> -> <i>Ένας κυνηγός...</i>'
-    - '{\\an8}Source -> {\\an8}Target'
-
-    Also strips prompt text that leaked in place of a translation (``utils.text_repair.salvage_leak``):
-    a work-file prefix ('12| Γεια'), an echoed '[prev] ...' marker, a 'EN: ... CORRECTED: ...' reviewer
-    block, an episode summary. What is salvageable is kept; a leak with nothing of a translation in it
-    gives "", which every caller treats as an untranslated line (the model path retries it, the export
-    leaves it blank, the agent audit lists it as a gap) rather than storing another line's text.
-    """
-    if not text or not isinstance(text, str):
-        return text or ""
-
-    val = text.strip()
-    if not val:
-        return ""
-
-    # Guard: Do not modify valid subtitle timecodes
-    if re.match(r'^\s*\d{2}:\d{2}:\d{2}[,\.]\d{3}\s*-->\s*\d{2}:\d{2}:\d{2}[,\.]\d{3}', val):
-        return val
-
-    # Leaked prompt text is no translation. Without a source line the checks that need it are skipped.
-    clean_target_lang = (target_lang or "").strip()
-    clean_target_code = (target_lang_code or "").strip()
+@lru_cache(maxsize=128)
+def _get_target_lang_sanitizer_patterns(
+    clean_target_lang: str,
+    clean_target_code: str,
+) -> _TargetLangSanitizerPatterns:
+    """Build and cache target-language label regexes for ``sanitize_translation_text``."""
     has_target_lang = bool(clean_target_lang or clean_target_code)
     leak_code = clean_target_code or (to_code(clean_target_lang) if clean_target_lang else "")
-    leak = salvage_leak(val, source_text, leak_code)
-    if leak:
-        val = leak[1].strip()
-        if not val:
-            return ""
 
     # Build language labels scoped to the active target language (Greek fallback only when unspecified)
     if has_target_lang:
@@ -844,8 +801,117 @@ def sanitize_translation_text(
     # 1. Block-level labeled pairs (e.g. EN: ... \n EL: ...)
     labeled_block_pattern = _build_labeled_pair_pattern(src_label_token, tgt_label_token, multiline=True)
     line_labeled_pattern = _build_labeled_pair_pattern(src_label_token, tgt_label_token, multiline=False)
-    m = labeled_block_pattern.search(val)
-    if m and not _source_guards_labeled_pair(source_text, val, labeled_block_pattern):
+    bracket_label_pattern = re.compile(
+        rf'^(\[(?:{lang_labels_pattern})\]\s*[:=]?\s*)(.+)$',
+        flags=re.IGNORECASE,
+    )
+    short_code_label_pattern = (
+        re.compile(rf'^((?:{short_code_pattern})(?:\s*[:=]\s*|\s+-\s+))(.+)$')
+        if short_code_pattern
+        else None
+    )
+    prose_label_pattern = (
+        re.compile(
+            rf'^((?:{prose_pattern}))(?:\s*[:=]\s*|\s+-\s+)(.+)$',
+            flags=re.IGNORECASE,
+        )
+        if prose_pattern
+        else None
+    )
+
+    return _TargetLangSanitizerPatterns(
+        has_target_lang=has_target_lang,
+        leak_code=leak_code,
+        active_target_script=active_target_script,
+        step_g_expected_script=step_g_expected_script,
+        labeled_block_pattern=labeled_block_pattern,
+        line_labeled_pattern=line_labeled_pattern,
+        bracket_label_pattern=bracket_label_pattern,
+        short_code_label_pattern=short_code_label_pattern,
+        prose_label_pattern=prose_label_pattern,
+    )
+
+
+def _has_latin_letter(text: str) -> bool:
+    for ch in text:
+        if ch.isalpha():
+            name = unicodedata.name(ch, "")
+            if "LATIN" in name:
+                return True
+    return False
+
+
+def _has_non_latin_letter(text: str) -> bool:
+    for ch in text:
+        if ch.isalpha():
+            name = unicodedata.name(ch, "")
+            if name and "LATIN" not in name:
+                return True
+    return False
+
+
+def _norm_segment_for_compare(text: str) -> str:
+    """Normalize a line or arrow segment for source/duplicate comparison."""
+    vis = _visible(text or "").strip()
+    for q_open, q_close in (('"', '"'), ("'", "'"), ('“', '”')):
+        if len(vis) >= 2 and vis.startswith(q_open) and vis.endswith(q_close):
+            vis = vis[1:-1].strip()
+    return _WHITESPACE_RE.sub(" ", vis).casefold()
+
+
+def sanitize_translation_text(
+    text: str,
+    source_text: Optional[str] = None,
+    target_lang: Optional[str] = None,
+    target_lang_code: Optional[str] = None,
+) -> str:
+    """Detect and strip any dual source/target formatting from translation output.
+    
+    Protects against LLM prompt leaks where translations are emitted as:
+    - 'How are you -> Πως είσαι'
+    - 'source => target' or 'source → target'
+    - 'EN: How are you EL: Πως είσαι' or 'EN: ... \\n EL: ...'
+    - 'English: How are you | Greek: Πως είσαι'
+    - 'Source: How are you - Target: Πως είσαι'
+    - 'EL: Πως είσαι' or 'Target: Πως είσαι'
+    - '<i>An E-rank hunter...</i> -> <i>Ένας κυνηγός...</i>'
+    - '{\\an8}Source -> {\\an8}Target'
+
+    Also strips prompt text that leaked in place of a translation (``utils.text_repair.salvage_leak``):
+    a work-file prefix ('12| Γεια'), an echoed '[prev] ...' marker, a 'EN: ... CORRECTED: ...' reviewer
+    block, an episode summary. What is salvageable is kept; a leak with nothing of a translation in it
+    gives "", which every caller treats as an untranslated line (the model path retries it, the export
+    leaves it blank, the agent audit lists it as a gap) rather than storing another line's text.
+    """
+    if not text or not isinstance(text, str):
+        return text or ""
+
+    val = text.strip()
+    if not val:
+        return ""
+
+    # Guard: Do not modify valid subtitle timecodes
+    if _SRT_TIMECODE_RE.match(val):
+        return val
+
+    # Leaked prompt text is no translation. Without a source line the checks that need it are skipped.
+    clean_target_lang = (target_lang or "").strip()
+    clean_target_code = (target_lang_code or "").strip()
+    lang_patterns = _get_target_lang_sanitizer_patterns(clean_target_lang, clean_target_code)
+    has_target_lang = lang_patterns.has_target_lang
+    leak_code = lang_patterns.leak_code
+    leak = salvage_leak(val, source_text, leak_code)
+    if leak:
+        val = leak[1].strip()
+        if not val:
+            return ""
+
+    active_target_script = lang_patterns.active_target_script
+    step_g_expected_script = lang_patterns.step_g_expected_script
+
+    # 1. Block-level labeled pairs (e.g. EN: ... \n EL: ...)
+    m = lang_patterns.labeled_block_pattern.search(val)
+    if m and not _source_guards_labeled_pair(source_text, val, lang_patterns.labeled_block_pattern):
         target_cand = m.group(2).strip()
         if target_cand:
             val = target_cand
@@ -854,7 +920,7 @@ def sanitize_translation_text(
         s = line.strip()
         if not s:
             return ""
-        if re.match(r'^\s*\d{2}:\d{2}:\d{2}[,\.]\d{3}\s*-->\s*\d{2}:\d{2}:\d{2}[,\.]\d{3}', s):
+        if _SRT_TIMECODE_RE.match(s):
             return s
 
         # A. Strip outer quotes wrapping the whole line first
@@ -875,7 +941,7 @@ def sanitize_translation_text(
         # B. Outer HTML tag wrapping
         tag_prefix = ""
         tag_suffix = ""
-        html_wrap = re.match(r'^<([a-zA-Z0-9]+)(?:\s+[^>]*)?>(.*)</\1>$', s, re.DOTALL)
+        html_wrap = _OUTER_HTML_WRAP_RE.match(s)
         if html_wrap:
             tag_name = html_wrap.group(1)
             # Only treat as outer wrap if not closed inside (e.g. not <i>A</i> -> <i>B</i>)
@@ -896,8 +962,8 @@ def sanitize_translation_text(
             s_line_clean = _LEADING_ASS_PREFIX_RE.sub("", s_line_clean).strip()
 
         # D. In-line labeled pair: EN: ... EL: ...
-        lm = line_labeled_pattern.search(s)
-        if lm and not _source_guards_labeled_pair(s_line_clean, s, line_labeled_pattern):
+        lm = lang_patterns.line_labeled_pattern.search(s)
+        if lm and not _source_guards_labeled_pair(s_line_clean, s, lang_patterns.line_labeled_pattern):
             cand = lm.group(2).strip()
             if cand:
                 s = cand
@@ -906,8 +972,7 @@ def sanitize_translation_text(
         # Split only when positive leak evidence exists.
         s_has_arrow = any(arrow in s_line_clean for arrow in ("->", "=>", "→")) if s_line_clean else False
 
-        arrow_pattern = re.compile(r'(?<!\d{2}:\d{2}:\d{2})\s*(?:->|=>|→)\s*(?!\d{2}:\d{2}:\d{2})')
-        if arrow_pattern.search(s):
+        if _ARROW_DELIMITER_RE.search(s):
             if s_has_arrow:
                 # Source itself contains an arrow: split only if the line literally starts with
                 # the echoed source followed by an arrow delimiter.
@@ -919,7 +984,7 @@ def sanitize_translation_text(
                 if echo_m and echo_m.group(1).strip():
                     s = echo_m.group(1).strip()
             else:
-                parts = arrow_pattern.split(s)
+                parts = _ARROW_DELIMITER_RE.split(s)
                 if len(parts) >= 2:
                     left_part = parts[0].strip()
                     right_part = parts[-1].strip()
@@ -958,7 +1023,7 @@ def sanitize_translation_text(
             s_norm = s_line_clean.strip('"\'').strip()
             if s.lower().startswith(s_norm.lower()):
                 rem = s[len(s_norm):].strip()
-                sep_m = re.match(r'^(?:->|=>|→|[:=\/\|]|-)\s*(.*)$', rem)
+                sep_m = _SOURCE_SEP_RE.match(rem)
                 if sep_m and sep_m.group(1).strip():
                     s = sep_m.group(1).strip()
 
@@ -967,34 +1032,23 @@ def sanitize_translation_text(
         #   - Unbracketed short codes (EL, ES, DE, IT, TGT) require exact UPPERCASE matching.
         #   - Hyphen delimiters require whitespace on BOTH sides so hyphenated words/stutters never match.
         #   - Unbracketed prose labels (Target:, Greek:, Translation:) are guarded against valid dialogue prefixes.
-        bracket_m = re.match(
-            rf'^(\[(?:{lang_labels_pattern})\]\s*[:=]?\s*)(.+)$',
-            s,
-            flags=re.IGNORECASE,
-        )
+        bracket_m = lang_patterns.bracket_label_pattern.match(s)
         if bracket_m:
             prefix_txt, rem_txt = bracket_m.group(1), bracket_m.group(2).strip()
             if rem_txt and not (s_line_clean and s_line_clean.lower().startswith(prefix_txt.strip().lower())):
                 s = rem_txt
         else:
             stripped_short = False
-            if short_code_pattern:
-                short_m = re.match(
-                    rf'^((?:{short_code_pattern})(?:\s*[:=]\s*|\s+-\s+))(.+)$',
-                    s,
-                )
+            if lang_patterns.short_code_label_pattern is not None:
+                short_m = lang_patterns.short_code_label_pattern.match(s)
                 if short_m:
                     prefix_txt, rem_txt = short_m.group(1), short_m.group(2).strip()
                     if rem_txt and not (s_line_clean and s_line_clean.lower().startswith(prefix_txt.strip().lower())):
                         s = rem_txt
                         stripped_short = True
 
-            if not stripped_short and prose_pattern:
-                prose_m = re.match(
-                    rf'^((?:{prose_pattern}))(?:\s*[:=]\s*|\s+-\s+)(.+)$',
-                    s,
-                    flags=re.IGNORECASE,
-                )
+            if not stripped_short and lang_patterns.prose_label_pattern is not None:
+                prose_m = lang_patterns.prose_label_pattern.match(s)
                 if prose_m:
                     label_txt = prose_m.group(1)
                     rem_txt = prose_m.group(2).strip()
@@ -1016,7 +1070,7 @@ def sanitize_translation_text(
                             s = rem_txt
 
         # H. Strip stray leading colons or equals (PRESERVING leading '-' for dialogue dashes!)
-        s = re.sub(r'^[:=]+\s*', '', s).strip()
+        s = _LEADING_COLON_EQ_RE.sub('', s).strip()
 
         # I. Clean up matched outer quotes around target candidate (preserving multi-phrase quotes and unmatched edge quotes)
         for q_open, q_close in (('"', '"'), ("'", "'"), ('“', '”')):
