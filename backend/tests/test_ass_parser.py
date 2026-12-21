@@ -289,6 +289,35 @@ def test_router_parse_and_reconstruct_ass():
     assert "[Script Info]" in out
 
 
+@pytest.mark.parametrize("fmt", ["ssa", ".ssa", "SSA", ".ASS", "  "])
+def test_router_parse_and_reconstruct_normalized_ssa_formats(fmt):
+    entries = subtitle_io.parse_subtitle(SAMPLE_ASS, fmt=fmt)
+    assert len(entries) == len(ass_parser.parse_ass(SAMPLE_ASS))
+    for e in entries:
+        if e["_ass"]["translatable"]:
+            e["translated"] = "[T] " + e["original"].replace("\n", " ")
+
+    out = subtitle_io.reconstruct_subtitle(
+        entries, fmt=fmt, original_content=SAMPLE_ASS
+    )
+    assert "[Script Info]" in out
+    assert "Dialogue:" in out
+    assert "-->" not in out
+    assert "{\\pos(960,820)}[T] I am absolutely certain." in out
+
+
+def test_router_unknown_format_falls_back_to_srt():
+    srt_content = "1\n00:00:01,000 --> 00:00:02,000\nHello\n"
+    entries = subtitle_io.parse_subtitle(srt_content, fmt="vtt")
+    assert len(entries) == 1
+    assert entries[0]["original"] == "Hello"
+    entries[0]["translated"] = "Γεια"
+
+    out = subtitle_io.reconstruct_subtitle(entries, fmt="vtt")
+    assert "-->" in out
+    assert "Γεια" in out
+
+
 def test_reconstruct_ass_greek_font_remapping():
     """Greek ASS exports remap Latin-only fonts (like Fontin Sans Rg) to Arial."""
     ass_with_latin_font = (

@@ -20,6 +20,19 @@ SRT = "srt"
 ASS = "ass"
 
 
+def _normalize_format(fmt: Optional[str]) -> str:
+    """Normalize an explicit subtitle format string.
+
+    Trims whitespace, strips leading dots, lowercases, and maps both ``"ass"``
+    and ``"ssa"`` to ``ASS``. Returns an empty string for blank input so
+    callers fall back to ``detect_format``.
+    """
+    normalized = (fmt or "").strip().lstrip(".").strip().lower()
+    if normalized in (ASS, "ssa"):
+        return ASS
+    return normalized
+
+
 def detect_format(filename: str = "", content: str = "") -> str:
     """Determine the subtitle format from a filename and/or its content.
 
@@ -40,8 +53,8 @@ def detect_format(filename: str = "", content: str = "") -> str:
 
 def parse_subtitle(content: str, filename: str = "", fmt: Optional[str] = None) -> List[Dict]:
     """Parse subtitle content into pipeline entries, auto-detecting the format."""
-    fmt = fmt or detect_format(filename, content)
-    if fmt == ASS:
+    resolved_fmt = _normalize_format(fmt) or detect_format(filename, content)
+    if resolved_fmt == ASS:
         return ass_parser.parse_ass(content)
     return srt_parser.parse_srt(content)
 
@@ -66,8 +79,8 @@ def reconstruct_subtitle(
     ``target_lang_code`` / ``target_font`` remap style font families to a font
     with full Unicode coverage (e.g. Arial for Greek).
     """
-    fmt = fmt or detect_format(filename, original_content or "")
-    if fmt == ASS:
+    resolved_fmt = _normalize_format(fmt) or detect_format(filename, original_content or "")
+    if resolved_fmt == ASS:
         return ass_parser.reconstruct_ass(
             parsed_data,
             original_content,
