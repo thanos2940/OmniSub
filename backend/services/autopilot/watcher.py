@@ -93,6 +93,8 @@ class _ReconcileContext:
         self._dir_sidecars: Dict[str, Optional[media_inspect.SortedSidecars]] = {}
         self._dir_indexes: Dict[str, Dict] = {}
         self._scanner = None
+        from integrations.path_resolver import PathResolver
+        self._path_resolver = PathResolver(cfg.get("arr_path_mappings", []))
 
     @classmethod
     def build(
@@ -189,6 +191,13 @@ class _ReconcileContext:
         if project_name and project_name in self.project_target_codes:
             return self.project_target_codes[project_name]
         return self.default_target_code
+
+    def resolve_path(self, raw_path: str) -> str:
+        """Resolve a remote *arr path using the pass-scoped PathResolver."""
+        if not raw_path:
+            return raw_path
+        with self._lock:
+            return self._path_resolver.resolve(raw_path)
 
     @staticmethod
     def _dir_key(parent: Path) -> str:
@@ -323,9 +332,26 @@ class ArrWatcher:
         return arr if arr.enabled and arr.api_key else None
 
     @staticmethod
-    def _resolve_path(cfg: Dict, raw_path: str) -> str:
-        from integrations.path_resolver import PathResolver
-        return PathResolver(cfg.get("arr_path_mappings", [])).resolve(raw_path) if raw_path else raw_path
+    def _resolve_path(cfg: Dict, raw_path: str, resolver=None) -> str:
+        if not raw_path:
+            return raw_path
+        if resolver is None:
+            from integrations.path_resolver import PathResolver
+            resolver = PathResolver(cfg.get("arr_path_mappings", []))
+        return resolver.resolve(raw_path)
+
+    async def _resolve_path_async(
+        self,
+        cfg: Dict,
+        raw_path: str,
+        *,
+        ctx: Optional[_ReconcileContext] = None,
+    ) -> str:
+        if not raw_path:
+            return raw_path
+        if ctx is not None:
+            return await asyncio.to_thread(ctx.resolve_path, raw_path)
+        return await asyncio.to_thread(self._resolve_path, cfg, raw_path)
 
     # ------------------------------------------------------------------
     # Health / backoff
@@ -503,14 +529,28 @@ class ArrWatcher:
             series = await sonarr_api.get_series(arr, series_id) if series_id else None
             if not series:
                 raise RuntimeError(f"series {series_id} could not be fetched")
-        return self._sonarr_fields(cfg, series, ep, episode_id, series_id, file_id, raw_path)
+        return await asyncio.to_thread(
+            self._sonarr_fields, cfg, series, ep, episode_id, series_id, file_id, raw_path,
+        )
 
-    def _sonarr_fields(self, cfg: Dict, series: Dict, ep: Dict, episode_id, series_id, file_id, raw_path) -> Dict:
+    def _sonarr_fields(
+        self,
+        cfg: Dict,
+        series: Dict,
+        ep: Dict,
+        episode_id,
+        series_id,
+        file_id,
+        raw_path,
+        *,
+        resolve_path: bool = True,
+    ) -> Dict:
         from integrations.media_sync_engine import make_episode_name, make_project_name
         season, number = ep.get("seasonNumber") or 0, ep.get("episodeNumber") or 0
+        media_path = self._resolve_path(cfg, raw_path) if resolve_path else raw_path
         return dict(
             source="sonarr", kind="episode", arr_item_id=episode_id, arr_parent_id=series_id,
-            arr_file_id=file_id, media_path=self._resolve_path(cfg, raw_path),
+            arr_file_id=file_id, media_path=media_path,
             project_name=make_project_name(series.get("title") or "Unknown"),
             episode_name=make_episode_name(season, number), title=series.get("title"),
             season=season, episode=number,
@@ -555,6 +595,8 @@ class ArrWatcher:
         movie: Dict,
         mf: Dict,
         radarr_id_to_project: Optional[Dict[str, str]] = None,
+        *,
+        resolve_path: bool = True,
     ) -> Dict:
         from integrations.media_sync_engine import MediaSyncEngine, movie_project_name
         movie_id = movie.get("id")
@@ -563,9 +605,11 @@ class ArrWatcher:
         else:
             adopted = MediaSyncEngine._find_project_by_radarr_id(storage, movie_id)
         project = movie_project_name(movie, adopted=adopted)
+        raw_path = mf.get("path")
+        media_path = self._resolve_path(cfg, raw_path) if resolve_path else raw_path
         return dict(
             source="radarr", kind="movie", arr_item_id=movie_id, arr_parent_id=None,
-            arr_file_id=mf.get("id"), media_path=self._resolve_path(cfg, mf.get("path")),
+            arr_file_id=mf.get("id"), media_path=media_path,
             project_name=project, episode_name=project, title=movie.get("title"), season=None, episode=None,
         )
 
@@ -600,7 +644,7 @@ class ArrWatcher:
         item_id, file_id, raw_path = await self._current_file(source, arr, rec)
         if not item_id or not file_id or not raw_path:
             return "ignored"
-        new_path = self._resolve_path(cfg, raw_path)
+        new_path = await self._resolve_path_async(cfg, raw_path)
         renamed = 0
         for item in await asyncio.to_thread(self.store.find_for_media, source, item_id):
             if item["arr_file_id"] == file_id and item["state"] not in ("superseded", "gone"):
@@ -1022,6 +1066,7 @@ class ArrWatcher:
         *,
         ctx: Optional[_ReconcileContext] = None,
         collect_backlog: bool = True,
+        resolve_media_path: bool = False,
     ) -> None:
         """Queue one library file now, remember it as backlog, or leave it alone."""
         project_name = fields.get("project_name")
@@ -1040,32 +1085,43 @@ class ArrWatcher:
             rows = await asyncio.to_thread(self.store.find_for_media, source, fields["arr_item_id"])
             item = next((i for i in rows if i["arr_file_id"] is None), None)
         if item is not None:
-            if item["state"] == "no_source" and await self._has_external_source(fields["media_path"], ctx=ctx):
-                updated = await asyncio.to_thread(
-                    self.store.transition,
-                    item["id"],
-                    "waiting",
-                    message="a source subtitle appeared",
-                    due_at=self.now(),
-                    attempts=0,
-                )
-                if ctx is not None and ctx.has_store_index:
-                    ctx.record_item(updated if isinstance(updated, dict) else {**item, "state": "waiting"})
-                counts["requeued"] += 1
+            if item["state"] == "no_source":
+                media_path = fields["media_path"]
+                if resolve_media_path:
+                    media_path = await self._resolve_path_async(cfg, media_path, ctx=ctx)
+                if await self._has_external_source(media_path, ctx=ctx):
+                    updated = await asyncio.to_thread(
+                        self.store.transition,
+                        item["id"],
+                        "waiting",
+                        message="a source subtitle appeared",
+                        due_at=self.now(),
+                        attempts=0,
+                    )
+                    if ctx is not None and ctx.has_store_index:
+                        ctx.record_item(updated if isinstance(updated, dict) else {**item, "state": "waiting"})
+                    counts["requeued"] += 1
             return
         is_new = added is not None and added >= enabled_at
         if not is_new:
             if settings.backlog_mode == "off" or not collect_backlog:
                 return
-            candidates.append({"fields": fields, "added": added})
+            cand = {"fields": fields, "added": added}
+            if resolve_media_path:
+                cand["resolve_path"] = True
+            candidates.append(cand)
             return
+        media_path = fields["media_path"]
+        if resolve_media_path:
+            media_path = await self._resolve_path_async(cfg, media_path, ctx=ctx)
+            fields = {**fields, "media_path": media_path}
         if ctx is not None:
-            exists = await asyncio.to_thread(ctx.media_exists, fields["media_path"])
+            exists = await asyncio.to_thread(ctx.media_exists, media_path)
         else:
-            exists = await asyncio.to_thread(os.path.exists, fields["media_path"])
+            exists = await asyncio.to_thread(os.path.exists, media_path)
         if not exists:
             return
-        if await self._greek_present(fields["media_path"], project_name, ctx=ctx):
+        if await self._greek_present(media_path, project_name, ctx=ctx):
             return
         created_item, created = await asyncio.to_thread(
             self._upsert_detection_and_cancel,
@@ -1165,9 +1221,13 @@ class ArrWatcher:
                 if settings.monitored_only and not ep.get("monitored", True):
                     continue
                 used.add(file_id)
-                fields = self._sonarr_fields(cfg, series, ep, ep.get("id"), series["id"], file_id, file["path"])
+                fields = self._sonarr_fields(
+                    cfg, series, ep, ep.get("id"), series["id"], file_id, file["path"],
+                    resolve_path=False,
+                )
                 await self._consider("sonarr", fields, parse_iso(file.get("dateAdded")), cfg, settings,
-                                     enabled_at, candidates, counts, ctx=ctx, collect_backlog=collect_backlog)
+                                     enabled_at, candidates, counts, ctx=ctx, collect_backlog=collect_backlog,
+                                     resolve_media_path=True)
         return counts
 
     async def _walk_radarr(
@@ -1190,11 +1250,14 @@ class ArrWatcher:
             if settings.monitored_only and not movie.get("monitored", True):
                 continue
             if radarr_map is not None:
-                fields = self._radarr_fields(cfg, movie, mf, radarr_id_to_project=radarr_map)
+                fields = self._radarr_fields(
+                    cfg, movie, mf, radarr_id_to_project=radarr_map, resolve_path=False,
+                )
             else:
-                fields = await asyncio.to_thread(self._radarr_fields, cfg, movie, mf)
+                fields = await asyncio.to_thread(self._radarr_fields, cfg, movie, mf, resolve_path=False)
             await self._consider("radarr", fields, parse_iso(mf.get("dateAdded")), cfg, settings,
-                                 enabled_at, candidates, counts, ctx=ctx, collect_backlog=collect_backlog)
+                                 enabled_at, candidates, counts, ctx=ctx, collect_backlog=collect_backlog,
+                                 resolve_media_path=True)
         return counts
 
     async def _add_backlog(
@@ -1221,7 +1284,12 @@ class ArrWatcher:
                     continue
             elif await asyncio.to_thread(self._is_project_ignored, project_name):
                 continue
-            media_path = cand["fields"]["media_path"]
+            fields = cand["fields"]
+            media_path = fields["media_path"]
+            if cand.get("resolve_path"):
+                cfg = ctx.cfg if ctx is not None else await asyncio.to_thread(self._cfg)
+                media_path = await self._resolve_path_async(cfg, media_path, ctx=ctx)
+                fields = {**fields, "media_path": media_path}
             if ctx is not None:
                 exists = await asyncio.to_thread(ctx.media_exists, media_path)
             else:
@@ -1232,7 +1300,7 @@ class ArrWatcher:
                 continue
             _, created = await asyncio.to_thread(
                 self._upsert_detection_and_cancel,
-                **cand["fields"],
+                **fields,
                 detected_at=self.now(),
                 grace_seconds=0,
             )
