@@ -227,7 +227,8 @@ _REVIEW_LINE = re.compile(r"^\s*(?:[-*]\s*)?(\d+)\s*(\?)?\s*[|｜][ \t]?(.*?)\s*
 
 
 def review_prompt(static: str, *, title: str, part: str = "", glossary_lines: List[str], glossary_note: str,
-                  characters: str, units: List[aw.Unit], current: Dict[int, str]) -> str:
+                  characters: str, units: List[aw.Unit], current: Dict[int, str],
+                  around: Optional[Neighbours] = None) -> str:
     """The second pass: the same shared part (so the CLI's cache serves it), then the English lines with their
     translations, and what to correct. The answer lists only the lines that change (``N|``) or that a person
     should look at (``N?|``), each with the problem after ``##``."""
@@ -236,6 +237,10 @@ def review_prompt(static: str, *, title: str, part: str = "", glossary_lines: Li
         parts.append("## Characters\n" + characters.strip())
     if glossary_lines:
         parts.append("## Glossary terms in these lines\n" + glossary_note + "\n" + "\n".join(glossary_lines))
+    context = _around_block(units, around or {})
+    if context:
+        parts.append("## Around these lines (already translated, for context only — do not review or answer these)\n"
+                     + "\n".join(context))
     speakers = speakers_block(units)
     if speakers:
         parts.append("## Who speaks (the subtitle file's own names)\n" + speakers)

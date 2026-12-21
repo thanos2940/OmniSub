@@ -1040,7 +1040,7 @@ class TestReview:
     def test_sure_corrections_are_applied_and_noted(self, tmp_path, monkeypatch):
         monkeypatch.setenv("FAKE_AGY_REVIEW", "fix:2,flag:5,english:7")
         _show()
-        runner = _run(tmp_path, review="fix")
+        runner = _run(tmp_path, review="fix", review_max_pct=1.0)
         cues = storage.load_episode_data("Runner Show", "S01E01")
         assert cues[1]["translations"]["el"] == "Διορθωμένη γραμμή 2"
         assert "the speaker is a woman" in cues[1]["review_note"] and "Ελ: I was at the station" in cues[1]["review_note"]
@@ -1052,7 +1052,7 @@ class TestReview:
     def test_flag_mode_changes_nothing_and_flags_everything(self, tmp_path, monkeypatch):
         monkeypatch.setenv("FAKE_AGY_REVIEW", "fix:2,flag:5")
         _show()
-        _run(tmp_path, review="flag")
+        _run(tmp_path, review="flag", review_max_pct=1.0)
         cues = storage.load_episode_data("Runner Show", "S01E01")
         assert all(c["translations"]["el"] == f"Ελ: {c['original']}" for c in cues)
         assert [i for i, c in enumerate(cues) if c.get("needs_review")] == [1, 4]
@@ -1077,6 +1077,126 @@ class TestReview:
     def test_the_setting_is_validated(self):
         assert clean_config({"review": "FLAG"})["review"] == "flag"
         assert clean_config({"review": "sometimes"})["review"] == agent_runner.DEFAULT_CONFIG["review"]
+        assert clean_config({"review_max_pct": 1.5})["review_max_pct"] == 1.0
+        assert clean_config({"review_max_pct": -0.2})["review_max_pct"] == 0.0
+        assert clean_config({"review_max_pct": "bad"})["review_max_pct"] == 0.25
+        assert clean_config({"review_max_pct": True})["review_max_pct"] == 0.25
+        assert clean_config({"review_max_pct": float("nan")})["review_max_pct"] == 0.25
+        assert clean_config({"review_episode_sample_pct": 0.4})["review_episode_sample_pct"] == 0.4
+        assert clean_config({"review_episode_sample_pct": 2.0})["review_episode_sample_pct"] == 1.0
+        assert clean_config({"review_episode_sample_pct": -1})["review_episode_sample_pct"] == 0.0
+        assert clean_config({"review_episode_sample_pct": "nope"})["review_episode_sample_pct"] == 1.0
+
+    def test_heuristic_selection_signals_and_determinism(self):
+        from services.runner.review import ReviewMixin
+
+        units = [
+            aw.Unit(id=1, cues=[0], start_ms=0, end_ms=1000, text="Ready?", kind="dialogue"),              # boundary +1, ? +1 => 2
+            aw.Unit(id=2, cues=[1], start_ms=1200, end_ms=2200, text="Plain line here.", kind="dialogue"), # 0
+            aw.Unit(id=3, cues=[2], start_ms=2400, end_ms=3400, text="Tell Johnny now.", kind="dialogue"), # person +3
+            aw.Unit(id=4, cues=[3], start_ms=3600, end_ms=4600, text="Short line.", kind="dialogue"),      # expansion +2
+            aw.Unit(id=5, cues=[4], start_ms=4800, end_ms=5800, text="Normal line.", kind="dialogue"),     # latin ratio +3 (non-Latin only)
+            aw.Unit(id=6, cues=[5], start_ms=6000, end_ms=7000, text="Another plain.", kind="dialogue"),   # 0
+            aw.Unit(id=7, cues=[6], start_ms=7200, end_ms=8200, text="Goodbye.", kind="dialogue"),         # boundary +1 only => 1
+        ]
+        cur = {
+            1: "Έτοιμος;",
+            2: "Απλή γραμμή εδώ.",
+            3: "Πες στον Τζόνι.",
+            4: "Μια πάρα πολύ μακριά μετάφραση για μια τόσο μικρή γραμμή.",
+            5: "Ελ: Normal.",
+            6: "Άλλη μια απλή.",
+            7: "Αντίο.",
+        }
+        glossary = {"terms": [{"term": "Johnny", "translation": "Τζόνι", "type": "character"}]}
+
+        # Greek (non-Latin): lines 1 (2), 3 (3), 4 (2), 5 (3) qualify; cap at 50% (int(7*0.5)=3) -> top 3 are 3, 5, 1
+        picked_a = ReviewMixin._select_review_units(units, cur, glossary, "el", 0.5)
+        picked_b = ReviewMixin._select_review_units(units, cur, glossary, "el", 0.5)
+        assert [u.id for u in picked_a] == [1, 3, 5]
+        assert [u.id for u in picked_a] == [u.id for u in picked_b]  # deterministic
+
+        # Spanish (Latin script): line 5 does NOT get the non-Latin penalty
+        picked_es = ReviewMixin._select_review_units(units, cur, glossary, "es", 0.99)
+        assert [u.id for u in picked_es] == [1, 3, 4]
+
+        # Full-episode review (1.0) returns all units; 0.0 returns none
+        assert [u.id for u in ReviewMixin._select_review_units(units, cur, glossary, "el", 1.0)] == [1, 2, 3, 4, 5, 6, 7]
+        assert ReviewMixin._select_review_units(units, cur, glossary, "el", 0.0) == []
+
+    def test_250_line_episode_caps_review_at_default_25_pct_with_context(self, tmp_path):
+        lines = [f"Dialogue line {i}?" for i in range(1, 251)]
+        _show(lines=lines)
+        _run(tmp_path, review="fix", chunk_lines=250)
+        (prompt,) = self._review_prompts(tmp_path)
+        m = re.search(r"## The translation to check \((\d+) lines:", prompt)
+        assert m is not None
+        reviewed_count = int(m.group(1))
+        assert 1 <= reviewed_count <= 62  # at most 25% of 250 lines
+        assert "## Around these lines (already translated, for context only — do not review or answer these)" in prompt
+
+    def test_full_episode_review_at_max_pct_1_0_reviews_all_lines_without_around_block(self, tmp_path):
+        lines = [f"Dialogue line {i}." for i in range(1, 51)]
+        _show(lines=lines)
+        _run(tmp_path, review="fix", review_max_pct=1.0, review_episode_sample_pct=1.0, chunk_lines=250)
+        (prompt,) = self._review_prompts(tmp_path)
+        m = re.search(r"## The translation to check \((\d+) lines:", prompt)
+        assert m is not None and int(m.group(1)) == 50
+        assert "## Around these lines" not in prompt
+
+    def test_zero_candidates_skips_review_llm_call(self, tmp_path, monkeypatch):
+        real = agent_cli.call_model
+
+        def pure_greek_translate(engine, exe, model, prompt, *a, **k):
+            if "## Lines to translate" in prompt:
+                out = []
+                for m in re.finditer(r"^(\d+)\| ", prompt, re.M):
+                    out.append(f"{m.group(1)}| Απλή γραμμή {m.group(1)}.")
+                return agent_cli.Reply(text="\n".join(out), seconds=0.01)
+            return real(engine, exe, model, prompt, *a, **k)
+
+        monkeypatch.setattr(agent_cli, "call_model", pure_greek_translate)
+        lines = [f"Plain sentence number {i}." for i in range(1, 21)]
+        _show(lines=lines)
+        runner = _run(tmp_path, review="fix", review_max_pct=0.25)
+        assert self._review_prompts(tmp_path) == []
+        assert "skipped review" in _log(runner) and "no high-risk candidate lines" in _log(runner)
+        assert "submitted" in _log(runner)
+
+    def test_episode_sampling_excludes_episode_and_skips_llm_call(self, tmp_path):
+        _show()
+        runner = _run(tmp_path, review="fix", review_episode_sample_pct=0.0)
+        assert self._review_prompts(tmp_path) == []
+        assert "skipped review" in _log(runner) and "not in episode sample" in _log(runner)
+        assert "submitted" in _log(runner)
+        assert all(t == f"Ελ: {s}" for s, t in _greek())
+
+    @pytest.mark.parametrize("failure_kind", ["quota", "rate", "auth"])
+    def test_review_quota_rate_auth_failure_calls_failure_and_stops_remaining_chunks(self, tmp_path, monkeypatch, failure_kind):
+        review_calls = {"n": 0}
+        real = agent_cli.call_model
+
+        def fail_first_review(engine, exe, model, prompt, *a, **k):
+            if "## The translation to check" in prompt:
+                review_calls["n"] += 1
+                return agent_cli.Reply(failure=failure_kind, message=f"simulated {failure_kind} error", wait=120)
+            return real(engine, exe, model, prompt, *a, **k)
+
+        monkeypatch.setattr(agent_cli, "call_model", fail_first_review)
+        # 100 lines with chunk_lines=40 and review_max_pct=1.0 -> multi-chunk review (>= 2 chunks)
+        lines = [f"Dialogue line {i}?" for i in range(1, 101)]
+        _show(lines=lines)
+        runner = _run(tmp_path, review="fix", review_max_pct=1.0, chunk_lines=40)
+
+        assert review_calls["n"] == 1  # chunk 2+ were NOT sent
+        assert "submitted" in _log(runner)  # episode still submitted cleanly
+        if failure_kind in ("quota", "rate"):
+            model_key = runner.config["model"] or "default"
+            assert runner.pauses.get(model_key, 0) > time.time()
+            if failure_kind == "quota":
+                assert runner.session["quota_hits"] >= 1
+        else:
+            assert runner.status == "error"
 
 
 class TestWaitingForExtractions:

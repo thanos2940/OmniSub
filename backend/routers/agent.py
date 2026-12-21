@@ -82,6 +82,8 @@ class RunnerStartRequest(BaseModel):
     watch: Optional[bool] = None
     rescue_model: Optional[str] = None   # the Gemini API model for refused lines (whether they go there: second_engine)
     review: Optional[str] = None
+    review_max_pct: Optional[float] = None
+    review_episode_sample_pct: Optional[float] = None
 
 
 class RunnerConfigRequest(BaseModel):
@@ -98,6 +100,8 @@ class RunnerConfigRequest(BaseModel):
     rescue_model: Optional[str] = None   # the Gemini API model for refused lines (whether they go there: second_engine)
     bootstrap: Optional[bool] = None
     review: Optional[str] = None   # "fix" | "flag" | "off": the second pass over every translated part
+    review_max_pct: Optional[float] = None
+    review_episode_sample_pct: Optional[float] = None
 
 
 def _result(result: Dict[str, Any], not_found_statuses=("not_found",)) -> Any:

@@ -72,12 +72,17 @@ def test_saving_while_running_applies_live_keys_now(runner, client):
     started = client.post("/api/agent/runner/start", json={"lanes": 1, "watch": True}).json()
     assert started["running"] is True
     try:
-        res = client.put("/api/agent/runner/config", json={"model": "claude-opus-5-5-medium", "per_show": 1, "lanes": 4})
+        res = client.put("/api/agent/runner/config", json={
+            "model": "claude-opus-5-5-medium", "per_show": 1, "lanes": 4,
+            "review_max_pct": 0.4, "review_episode_sample_pct": 0.5,
+        })
         assert res.status_code == 200
         body = res.json()
         assert body["running"] is True
         assert body["config"]["model"] == "claude-opus-5-5-medium"  # live key: applied at once
         assert body["config"]["per_show"] == 1
+        assert body["config"]["review_max_pct"] == 0.4               # live key: applied at once
+        assert body["config"]["review_episode_sample_pct"] == 0.5    # live key: applied at once
         assert body["config"]["lanes"] == 1                          # not live: changes at the next start
     finally:
         runner.stop(now=True)
