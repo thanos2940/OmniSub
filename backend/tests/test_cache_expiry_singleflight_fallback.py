@@ -697,3 +697,258 @@ async def test_atomic_runner_child_project_uses_inherited_parent_glossary_and_co
     )
     assert captured_cache_args["fingerprint"] == expected_resolved_fp
     assert captured_cache_args["fingerprint"] != raw_fp
+
+
+# ============================================================================
+# 7. Scene-mode stale-cache fallback with >SYSTEM_GLOSSARY_LIMIT (65-term) glossary
+# ============================================================================
+
+
+@pytest.mark.asyncio
+async def test_atomic_runner_scene_mode_stale_cache_65_term_glossary_preserves_targets_and_switches_to_priority_block(
+    tmp_path, monkeypatch
+):
+    """With >60 glossary terms, scene 1's in-place stale-cache retry receives canonical target
+    translations in cfg.system_instruction, and scene 2 switches to build_priority_glossary_block
+    with the compact 60-term-limited system instruction."""
+    from adk_agents.translator_agent import SYSTEM_GLOSSARY_LIMIT
+    from services.translation.atomic_runner import _translate_episode_atomic
+    from utils.jobs_manager import JobStatus, jobs
+
+    forget_refusals()
+    project_name = "StaleScene65Glossary"
+    model_name = "gemini-2.5-flash"
+    terms_65 = [{"term": f"Term{i}", "translation": f"Όρος{i}", "type": "other"} for i in range(65)]
+    assert len(terms_65) > SYSTEM_GLOSSARY_LIMIT
+
+    storage.create_project(
+        project_name,
+        {
+            "show_name": project_name,
+            "target_language": "Greek",
+            "glossary": {"terms": terms_65},
+            "context_guide": "Large glossary show guide.",
+        },
+    )
+
+    monkeypatch.setattr(
+        "utils.cache_manager.get_or_create_cache",
+        MagicMock(return_value=("cachedContents/stale-65", {"context_cache_name": "cachedContents/stale-65"})),
+    )
+
+    parsed_srt = [
+        {"index": 1, "original": "Term0 meets Term64.", "start": "00:00:01,000", "end": "00:00:02,000"},
+        {"index": 2, "original": "Term64 returns alone.", "start": "00:00:10,000", "end": "00:00:12,000"},
+    ]
+    monkeypatch.setattr(
+        "services.translation.atomic_runner.build_scene_ast",
+        lambda data, **kw: [
+            {"scene_id": 1, "start_index": 0, "lines": data[:1]},
+            {"scene_id": 2, "start_index": 1, "lines": data[1:]},
+        ],
+    )
+    monkeypatch.setattr(storage, "load_episode", lambda p, e: {"data": parsed_srt})
+    monkeypatch.setattr(storage, "episode_dir", lambda p, e: tmp_path)
+    monkeypatch.setattr(storage, "save_episode", lambda *a, **k: None)
+    monkeypatch.setattr(storage, "load_episode_metadata", lambda *a, **k: {})
+    monkeypatch.setattr("services.translation.atomic_runner.get_ephemeral_session_service", lambda: MagicMock())
+
+    observed_calls = []
+
+    class _FakeModels:
+        def generate_content(self, model, contents, config):
+            observed_calls.append(
+                {
+                    "contents": contents,
+                    "cached_content": config.cached_content,
+                    "system_instruction": config.system_instruction,
+                }
+            )
+            if len(observed_calls) == 1:
+                raise RuntimeError("404 NOT_FOUND: CachedContent 'cachedContents/stale-65' not found.")
+            if len(observed_calls) == 2:
+                return SimpleNamespace(text='{"lines": [{"i": 1, "t": "Ο Όρος0 συναντά τον Όρος64."}]}', model_version=model)
+            return SimpleNamespace(text='{"lines": [{"i": 1, "t": "Ο Όρος64 επιστρέφει μόνος."}]}', model_version=model)
+
+    fake_client = SimpleNamespace(models=_FakeModels())
+    monkeypatch.setattr("services.cached_translator._get_client", lambda api_key=None: fake_client)
+
+    async def fake_rate_limited_call(fn, rate_limiter=None):
+        return await fn()
+
+    monkeypatch.setattr("utils.api_call_wrapper.rate_limited_call", fake_rate_limited_call)
+    monkeypatch.setattr("utils.rate_limiter.per_model_rate_limiter.get_limiter", lambda m: MagicMock())
+
+    job_id = "job_stale_scene_65"
+    jobs[job_id] = JobStatus(id=job_id, status="running", scene_status={})
+
+    try:
+        ok = await _translate_episode_atomic(
+            job_id=job_id,
+            project_name=project_name,
+            episode_name="S01E01",
+            target_lang="Greek",
+            shared_agent=None,
+            rate_limiter=MagicMock(),
+            model_name=model_name,
+            global_config={
+                "context_cache_enabled": True,
+                "episode_request_mode": "scenes",
+                "macro_chunking": False,
+                "character_profiles_enabled": False,
+                "tm_enabled": False,
+                "episode_summaries_enabled": False,
+                "repair_pass_enabled": False,
+                "enable_reviewer": False,
+                "intra_episode_reconcile_enabled": False,
+                "sequential_scenes": True,
+            },
+        )
+    finally:
+        jobs.pop(job_id, None)
+
+    assert ok is True
+    assert len(observed_calls) == 3
+
+    # Call 1: Scene 1 cached attempt sends reminder-only glossary block in prompt and cached_content handle
+    assert observed_calls[0]["cached_content"] == "cachedContents/stale-65"
+    assert observed_calls[0]["system_instruction"] is None
+    assert "Glossary terms in this chunk:" in observed_calls[0]["contents"]
+    assert "Όρος0" not in observed_calls[0]["contents"]
+    assert "Όρος64" not in observed_calls[0]["contents"]
+
+    # Call 2: Scene 1 in-place stale-cache retry restores full_cache_instruction with canonical target translations
+    assert observed_calls[1]["cached_content"] is None
+    retry_sys = observed_calls[1]["system_instruction"] or ""
+    assert "Term0|Όρος0" in retry_sys
+    assert "Term64|Όρος64" in retry_sys
+    assert "Priority glossary for this scene" not in retry_sys
+
+    # Call 3: Scene 2 runs uncached with compact 60-term-limited system_instruction and chunk-filtered priority block
+    assert observed_calls[2]["cached_content"] is None
+    scene2_sys = observed_calls[2]["system_instruction"] or ""
+    assert "Priority glossary for this scene" in scene2_sys
+    assert "Term0|Όρος0" not in scene2_sys
+    assert "Term64|Όρος64" not in scene2_sys
+    assert "Priority glossary for this scene:" in observed_calls[2]["contents"]
+    assert "Term64 -> Όρος64" in observed_calls[2]["contents"]
+    assert "Term0 -> Όρος0" not in observed_calls[2]["contents"]
+
+
+@pytest.mark.asyncio
+async def test_atomic_runner_scene_mode_concurrent_stale_cache_65_term_glossary(
+    tmp_path, monkeypatch
+):
+    """In-flight concurrent scenes that both hit a stale cache both receive canonical target
+    glossary translations in their in-place retry system_instruction."""
+    import threading
+    from services.translation.atomic_runner import _translate_episode_atomic
+    from utils.jobs_manager import JobStatus, jobs
+
+    forget_refusals()
+    project_name = "ConcurrentStale65Show"
+    model_name = "gemini-2.5-flash"
+    terms_65 = [{"term": f"Term{i}", "translation": f"Όρος{i}", "type": "other"} for i in range(65)]
+
+    storage.create_project(
+        project_name,
+        {
+            "show_name": project_name,
+            "target_language": "Greek",
+            "glossary": {"terms": terms_65},
+            "context_guide": "Concurrent scene guide.",
+        },
+    )
+
+    monkeypatch.setattr(
+        "utils.cache_manager.get_or_create_cache",
+        MagicMock(
+            return_value=("cachedContents/stale-concurrent", {"context_cache_name": "cachedContents/stale-concurrent"})
+        ),
+    )
+
+    parsed_srt = [
+        {"index": 1, "original": "Term0 speaks.", "start": "00:00:01,000", "end": "00:00:02,000"},
+        {"index": 2, "original": "Term64 answers.", "start": "00:00:10,000", "end": "00:00:12,000"},
+    ]
+    monkeypatch.setattr(
+        "services.translation.atomic_runner.build_scene_ast",
+        lambda data, **kw: [
+            {"scene_id": 1, "start_index": 0, "lines": data[:1]},
+            {"scene_id": 2, "start_index": 1, "lines": data[1:]},
+        ],
+    )
+    monkeypatch.setattr(storage, "load_episode", lambda p, e: {"data": parsed_srt})
+    monkeypatch.setattr(storage, "episode_dir", lambda p, e: tmp_path)
+    monkeypatch.setattr(storage, "save_episode", lambda *a, **k: None)
+    monkeypatch.setattr(storage, "load_episode_metadata", lambda *a, **k: {})
+    monkeypatch.setattr("services.translation.atomic_runner.get_ephemeral_session_service", lambda: MagicMock())
+
+    observed_calls = []
+    barrier = threading.Barrier(2)
+
+    class _FakeModels:
+        def generate_content(self, model, contents, config):
+            call_record = {
+                "contents": contents,
+                "cached_content": config.cached_content,
+                "system_instruction": config.system_instruction,
+            }
+            observed_calls.append(call_record)
+            if config.cached_content is not None:
+                # Hold both cached calls until both are in-flight simultaneously
+                barrier.wait(timeout=5)
+                raise RuntimeError("404 NOT_FOUND: CachedContent 'cachedContents/stale-concurrent' not found.")
+            if "Term0 speaks." in contents:
+                return SimpleNamespace(text='{"lines": [{"i": 1, "t": "Ο Όρος0 μιλάει."}]}', model_version=model)
+            return SimpleNamespace(text='{"lines": [{"i": 1, "t": "Ο Όρος64 απαντάει."}]}', model_version=model)
+
+    fake_client = SimpleNamespace(models=_FakeModels())
+    monkeypatch.setattr("services.cached_translator._get_client", lambda api_key=None: fake_client)
+
+    async def fake_rate_limited_call(fn, rate_limiter=None):
+        return await fn()
+
+    monkeypatch.setattr("utils.api_call_wrapper.rate_limited_call", fake_rate_limited_call)
+    monkeypatch.setattr("utils.rate_limiter.per_model_rate_limiter.get_limiter", lambda m: MagicMock())
+
+    job_id = "job_concurrent_stale_65"
+    jobs[job_id] = JobStatus(id=job_id, status="running", scene_status={})
+
+    try:
+        ok = await _translate_episode_atomic(
+            job_id=job_id,
+            project_name=project_name,
+            episode_name="S01E01",
+            target_lang="Greek",
+            shared_agent=None,
+            rate_limiter=MagicMock(),
+            semaphore=asyncio.Semaphore(2),
+            model_name=model_name,
+            global_config={
+                "context_cache_enabled": True,
+                "episode_request_mode": "scenes",
+                "macro_chunking": False,
+                "character_profiles_enabled": False,
+                "tm_enabled": False,
+                "episode_summaries_enabled": False,
+                "repair_pass_enabled": False,
+                "enable_reviewer": False,
+                "intra_episode_reconcile_enabled": False,
+                "sequential_scenes": False,
+            },
+        )
+    finally:
+        jobs.pop(job_id, None)
+
+    assert ok is True
+    cached_attempts = [c for c in observed_calls if c["cached_content"] == "cachedContents/stale-concurrent"]
+    retry_attempts = [c for c in observed_calls if c["cached_content"] is None]
+    assert len(cached_attempts) == 2
+    assert len(retry_attempts) == 2
+    for retry in retry_attempts:
+        sys_inst = retry["system_instruction"] or ""
+        assert "Term0|Όρος0" in sys_inst
+        assert "Term64|Όρος64" in sys_inst
+        assert "Priority glossary for this scene" not in sys_inst
+
