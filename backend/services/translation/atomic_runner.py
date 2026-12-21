@@ -578,7 +578,7 @@ async def _translate_episode_atomic(
             logger.debug(f"{episode_name}: Episode-level TM semantic search skipped: {e}")
 
     _glossary_vocab = None
-    if len((glossary or {}).get("terms") or []) > SYSTEM_GLOSSARY_LIMIT:
+    if (glossary or {}).get("terms"):
         try:
             from utils.glossary_judgment import project_vocabulary
             _glossary_vocab = project_vocabulary(project_name)
@@ -1577,7 +1577,7 @@ async def _translate_episode_atomic(
     if global_config.get("repair_pass_enabled", True):
         try:
             from utils.qc_funnel import validate_lines, run_repair_pass
-            _tickets = validate_lines(parsed_srt, target_lang_code, glossary=glossary)
+            _tickets = validate_lines(parsed_srt, target_lang_code, glossary=glossary, vocab=_glossary_vocab)
             if _tickets:
                 update_job(job_id, log=f"{episode_name}: validators ticketed {len(_tickets)} line(s); running one batched repair call...")
                 from utils.model_resolver import resolve_model as _rm
@@ -1586,6 +1586,7 @@ async def _translate_episode_atomic(
                     parsed_srt, _tickets, target_lang_code, target_lang,
                     primary_code, _repair_model, failover_state["rate_limiter"],
                     glossary=glossary,
+                    vocab=_glossary_vocab,
                 )
                 update_job(job_id, log=f"{episode_name}: repair pass fixed {_fixed}/{len(_tickets)} line(s).")
                 qc_stages["repair"] = f"ok ({_fixed}/{len(_tickets)})"
@@ -1598,6 +1599,7 @@ async def _translate_episode_atomic(
                         parsed_srt, _tickets, target_lang_code, target_lang,
                         primary_code, failover_state["model_name"], failover_state["rate_limiter"],
                         glossary=glossary,
+                        vocab=_glossary_vocab,
                     )
                     update_job(job_id, log=f"{episode_name}: repair pass fixed {_fixed}/{len(_tickets)} line(s).")
                     qc_stages["repair"] = f"ok ({_fixed}/{len(_tickets)})"

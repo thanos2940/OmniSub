@@ -261,7 +261,13 @@ class Matcher:
             return True
         return all(a[:1] == b[:1] for a, b in zip(_TOKEN.findall(term["term"]), span))
 
-    def find(self, text: str) -> List[Dict]:
+    def find(
+        self,
+        text: str,
+        *,
+        allow_overlapping: bool = False,
+        enforce_case_sensitive: bool = False,
+    ) -> List[Dict]:
         """The terms used in ``text``; each hit is a copy of the term with ``ambiguous`` set."""
         plain = _plain(text)
         spans = [(m.group(0), m.start()) for m in _TOKEN.finditer(plain)]
@@ -279,13 +285,23 @@ class Matcher:
                     for term in self.index.get(k, ()):
                         if not self._case_ok(term, span):
                             continue
-                        if n == 1 and self.vocab and not self._as_term(span[0], spans[i][1], plain):
+                        skip_everyday_check = (
+                            enforce_case_sensitive
+                            and bool(term.get("case_sensitive"))
+                            and not (term.get("sense") or "").strip()
+                        )
+                        if (
+                            n == 1
+                            and self.vocab
+                            and not skip_everyday_check
+                            and not self._as_term(span[0], spans[i][1], plain)
+                        ):
                             continue
                         found[id(term)] = dict(term, ambiguous=self.ambiguous.get(id(term), False))
                         matched = n
-                if matched:
+                if matched and not allow_overlapping:
                     break
-            i += matched or 1
+            i += 1 if allow_overlapping else (matched or 1)
         return list(found.values())
 
     def find_all(self, texts: Iterable[str]) -> List[Dict]:
