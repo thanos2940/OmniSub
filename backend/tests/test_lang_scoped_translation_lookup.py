@@ -24,7 +24,7 @@ from services.translation.line_recovery import (
 )
 from utils import alignment_audit, source_clean, storage, subtitle_io
 from utils.srt_parser import reconstruct_srt
-from utils.translation_lookup import get_entry_translation
+from utils.translation_lookup import get_entry_translation, set_entry_translation
 
 
 # ---------------------------------------------------------------------------
@@ -556,3 +556,436 @@ class TestAuditAndRecoverySecondaryLang:
         assert "Γραμμή ένα" not in captured_prompts[0]
         assert "Γραμμή τρία" not in captured_prompts[0]
         assert "Ligne trois" in captured_prompts[0]
+
+
+# ---------------------------------------------------------------------------
+# 6. set_entry_translation shared write helper
+# ---------------------------------------------------------------------------
+
+
+class TestSetEntryTranslation:
+    def test_secondary_write_isolates_primary_and_normalizes_non_dict_translations(self):
+        for bad_translations in (None, "invalid", ["not", "a", "dict"]):
+            entry = {
+                "original": "Hello",
+                "translated": "Γεια σου",
+                "translations": bad_translations,
+            }
+            set_entry_translation(entry, "Hola", target_lang_code="es", primary_lang_code="el")
+            assert entry["translations"] == {"es": "Hola"}
+            assert entry["translated"] == "Γεια σου"
+
+    def test_primary_and_legacy_writes_update_translated_field(self):
+        primary_entry = {"original": "Hello", "translated": "Παλιό", "translations": None}
+        set_entry_translation(primary_entry, "Γεια σου", target_lang_code="el", primary_lang_code="el")
+        assert primary_entry["translations"] == {"el": "Γεια σου"}
+        assert primary_entry["translated"] == "Γεια σου"
+
+        legacy_entry = {"original": "Hello", "translated": "Παλιό"}
+        set_entry_translation(legacy_entry, "Γεια σου", target_lang_code="el")
+        assert legacy_entry["translations"] == {"el": "Γεια σου"}
+        assert legacy_entry["translated"] == "Γεια σου"
+
+        unscoped_entry = {"original": "Hello", "translated": "Παλιό"}
+        set_entry_translation(unscoped_entry, "Γεια σου")
+        assert unscoped_entry["translated"] == "Γεια σου"
+        assert "translations" not in unscoped_entry
+
+    def test_non_dict_entry_is_noop(self):
+        set_entry_translation(None, "Hola", target_lang_code="es", primary_lang_code="el")
+
+
+# ---------------------------------------------------------------------------
+# 7. qc_funnel secondary-language isolation and translations=None safety
+# ---------------------------------------------------------------------------
+
+
+class TestQcFunnelSecondaryLang:
+    def test_validate_lines_and_build_repair_prompt_never_leak_primary_text(self):
+        from utils.qc_funnel import build_repair_prompt, validate_lines
+
+        rows = [
+            {
+                "id": "1",
+                "original": "Year 1985 was cold.",
+                "translated": "Χρονιά 1990 ζεστή.",
+                "translations": {"el": "Χρονιά 1990 ζεστή."},
+            },
+            {
+                "id": "2",
+                "original": "Year 1990 was warm.",
+                "translated": "Χρονιά 2001 νέα.",
+                "translations": None,
+            },
+            {
+                "id": "3",
+                "original": "Year 2001 was new.",
+                "translated": "Χρονιά 2010 άλλη.",
+            },
+        ]
+
+        # Greek primary text must NOT trigger wrong-script or alignment tickets for French
+        assert validate_lines(rows, "fr", primary_code="el") == []
+        # Primary Greek still gets alignment tickets
+        assert validate_lines(rows, "el", primary_code="el") != []
+
+        # build_repair_prompt must never leak primary Greek into CURRENT: for missing French
+        prompt = build_repair_prompt(
+            rows,
+            [{"index": 0, "issues": ["test"]}, {"index": 1, "issues": ["test"]}, {"index": 2, "issues": ["test"]}],
+            target_lang_code="fr",
+            target_lang_name="French",
+            primary_code="el",
+        )
+        assert "Χρονιά 1990 ζεστή." not in prompt
+        assert "Χρονιά 2001 νέα." not in prompt
+        assert "Χρονιά 2010 άλλη." not in prompt
+
+        # Legacy single-language caller without primary_code still works
+        legacy_rows = [{"original": "<i>Hello world</i>", "translated": "Γεια σου κόσμε"}]
+        legacy_tickets = validate_lines(legacy_rows, "el")
+        assert len(legacy_tickets) == 1
+        legacy_prompt = build_repair_prompt(legacy_rows, legacy_tickets, "el", "Greek")
+        assert "CURRENT: Γεια σου κόσμε" in legacy_prompt
+
+    @pytest.mark.asyncio
+    async def test_run_repair_pass_handles_none_translations_and_isolates_primary(self):
+        from utils.qc_funnel import run_repair_pass
+
+        rows = [
+            {
+                "id": "1",
+                "original": "Hello world",
+                "translated": "Γεια σου κόσμε",
+                "translations": None,
+            }
+        ]
+        tickets = [{"index": 0, "issues": ["test issue"]}]
+        captured_prompts = []
+
+        async def fake_generate(**kwargs):
+            captured_prompts.append(kwargs["prompt"])
+            return "1| Bonjour le monde"
+
+        with patch("adk_agents.llm_factory.generate", side_effect=fake_generate):
+            fixed = await run_repair_pass(
+                rows,
+                tickets,
+                target_lang_code="fr",
+                target_lang_name="French",
+                primary_code="el",
+                model_name="gemini-2.5-flash",
+                rate_limiter=None,
+            )
+
+        assert fixed == 1
+        assert len(captured_prompts) == 1
+        assert "Γεια σου κόσμε" not in captured_prompts[0]
+        assert rows[0]["translations"] == {"fr": "Bonjour le monde"}
+        assert rows[0]["translated"] == "Γεια σου κόσμε"
+
+
+# ---------------------------------------------------------------------------
+# 8. review_pipeline secondary-language isolation and translations=None safety
+# ---------------------------------------------------------------------------
+
+
+class TestReviewPipelineSecondaryLang:
+    @pytest.mark.asyncio
+    async def test_select_and_run_review_skip_untranslated_secondary_rows(self, monkeypatch):
+        from utils.review_pipeline import run_review, select_lines_for_review
+
+        glossary = {"terms": [{"term": "Alice", "type": "person"}]}
+        rows = [
+            {
+                "id": "1",
+                "original": "Alice, where are you going?",
+                "translated": "Αλίκη, πού πηγαίνεις τόσο γρήγορα σήμερα το πρωί;",
+                "translations": {"el": "Αλίκη, πού πηγαίνεις τόσο γρήγορα σήμερα το πρωί;"},
+            },
+            {
+                "id": "2",
+                "original": "Alice is here!",
+                "translated": "Η Αλίκη είναι εδώ!",
+                "translations": None,
+            },
+        ]
+
+        # Primary Greek selects both rows, secondary French selects none
+        assert select_lines_for_review(rows, glossary, target_lang_code="el", primary_code="el") != []
+        assert select_lines_for_review(rows, glossary, target_lang_code="fr", primary_code="el") == []
+
+        # run_review skips untranslated secondary rows without invoking the reviewer LLM
+        def fail_if_called(**kwargs):
+            raise AssertionError("Reviewer agent should not be called when no secondary translations exist")
+
+        monkeypatch.setattr("adk_agents.reviewer_agent.create_reviewer_agent", fail_if_called)
+        res = await run_review(
+            rows,
+            [0, 1],
+            glossary,
+            target_language="French",
+            target_lang_code="fr",
+            primary_code="el",
+        )
+        assert res == []
+
+        # Legacy single-language caller without primary_code still selects lines
+        legacy = [{"original": "Alice is here!", "translated": "Η Αλίκη είναι εδώ!"}]
+        assert select_lines_for_review(legacy, glossary, target_lang_code="el") == [0]
+
+    def test_apply_review_results_handles_none_translations_and_never_leaks_bad_target(self):
+        from utils.review_pipeline import ReviewResult, apply_review_results
+
+        rows = [
+            {
+                "id": "1",
+                "original": "Good morning",
+                "translated": "Καλημέρα",
+                "translations": None,
+            }
+        ]
+        recorded = []
+
+        with patch("utils.review_feedback.record_feedback_batch", side_effect=recorded.extend):
+            stats = apply_review_results(
+                rows,
+                [
+                    ReviewResult(
+                        line_index=0,
+                        scores={"accuracy": 0.4},
+                        avg_score=0.4,
+                        issues="missing translation",
+                        suggestion="Bonjour",
+                        needs_retranslation=True,
+                    )
+                ],
+                project="Show",
+                episode="S01E01",
+                lang_code="fr",
+                primary_code="el",
+            )
+
+        assert stats["retranslated"] == 1
+        assert rows[0]["translations"] == {"fr": "Bonjour"}
+        assert rows[0]["translated"] == "Καλημέρα"
+        assert len(recorded) == 1
+        assert recorded[0]["bad_target"] == ""
+
+
+# ---------------------------------------------------------------------------
+# 9. subtitle_conformance secondary-language isolation and translations=None
+# ---------------------------------------------------------------------------
+
+
+class TestSubtitleConformanceSecondaryLang:
+    def test_conformance_passes_ignore_missing_secondary_and_handle_none_translations(self):
+        from utils.subtitle_conformance import (
+            _set_row_text,
+            apply_wrapping,
+            autobalance_rows,
+            default_limits,
+            flag_violations,
+            measure,
+        )
+
+        long_greek = (
+            "Αυτή είναι μια εξαιρετικά μεγάλη ελληνική πρόταση που ξεπερνάει "
+            "κατά πολύ το επιτρεπτό όριο χαρακτήρων ανά γραμμή."
+        )
+        rows = [
+            {
+                "id": "1",
+                "timecode": "00:00:01,000 --> 00:00:02,000",
+                "original": "Very long English subtitle line for conformance testing.",
+                "translated": long_greek,
+                "translations": {"el": long_greek},
+            },
+            {
+                "id": "2",
+                "timecode": "00:00:03,000 --> 00:00:04,000",
+                "original": "Another long English subtitle line for conformance testing.",
+                "translated": long_greek,
+                "translations": None,
+            },
+            {
+                "id": "3",
+                "timecode": "00:00:05,000 --> 00:00:06,000",
+                "original": "Legacy single-language row without translations map.",
+                "translated": long_greek,
+            },
+        ]
+        limits = default_limits({"max_chars_per_line": 42, "max_lines": 2, "max_cps": 17.0})
+
+        assert measure(rows, limits, target_lang_code="fr", primary_code="el")["count"] == 0
+        assert flag_violations(rows, limits, target_lang_code="fr", primary_code="el") == 0
+        assert autobalance_rows(rows, limits, target_lang_code="fr", primary_code="el") == 0
+        assert apply_wrapping(rows, limits, target_lang_code="fr", primary_code="el") == 0
+
+        # Primary Greek text was never copied into French slots or flagged
+        assert "fr" not in rows[0]["translations"]
+        assert rows[1]["translations"] is None
+        assert "translations" not in rows[2]
+        assert not rows[0].get("needs_review")
+        assert not rows[1].get("needs_review")
+        assert not rows[2].get("needs_review")
+
+        # Writing to a row with translations=None succeeds without TypeError
+        _set_row_text(rows[1], "Bonjour le monde", target_lang_code="fr", primary_code="el")
+        assert rows[1]["translations"] == {"fr": "Bonjour le monde"}
+        assert rows[1]["translated"] == long_greek
+
+        # Legacy single-language row without primary_code still wraps normally
+        legacy_rows = [{"timecode": "00:00:01,000 --> 00:00:04,000", "translated": long_greek}]
+        assert apply_wrapping(legacy_rows, limits) == 1
+        assert "\n" in legacy_rows[0]["translated"]
+
+
+# ---------------------------------------------------------------------------
+# 10. batch_ops._process_retranslation_for_comparison primary isolation
+# ---------------------------------------------------------------------------
+
+
+class TestComparisonRetranslationSecondaryLang:
+    @pytest.mark.asyncio
+    async def test_secondary_comparison_preserves_primary_and_handles_none_maps(self, tmp_path, monkeypatch):
+        from services.translation import batch_ops
+
+        projects_dir = tmp_path / "projects"
+        projects_dir.mkdir(parents=True, exist_ok=True)
+        monkeypatch.setattr(storage, "PROJECTS_DIR", projects_dir)
+        storage.create_project("Show", metadata={"target_language": "Greek"})
+
+        initial_rows = [
+            {
+                "id": "1",
+                "timecode": "00:00:01,000 --> 00:00:03,000",
+                "original": "Hello world",
+                "translated": "Γεια σου κόσμε",
+                "previous_translated": "Παλιό ελληνικό",
+                "translations": {"el": "Γεια σου κόσμε"},
+                "comparisons": None,
+            },
+            {
+                "id": "2",
+                "timecode": "00:00:04,000 --> 00:00:06,000",
+                "original": "Goodbye",
+                "translated": "Αντίο",
+                "translations": None,
+            },
+        ]
+        storage.save_episode("Show", "S01E01", initial_rows, {})
+
+        class _FakeRunner:
+            def __init__(self, **kwargs):
+                pass
+
+            async def run_async(self, **kwargs):
+                class _Part:
+                    text = '[{"index": 1, "text": "Hola mundo"}, {"index": 2, "text": "Adiós"}]'
+
+                class _Content:
+                    parts = [_Part()]
+
+                class _Event:
+                    content = _Content()
+
+                yield _Event()
+
+        monkeypatch.setattr(batch_ops, "create_translation_pipeline", lambda **kwargs: object())
+        async def _fake_run_adk(agent, prompt, **kwargs):
+            out = ""
+            async for event in _FakeRunner().run_async():
+                for part in event.content.parts:
+                    out += part.text
+            return out
+
+        monkeypatch.setattr(batch_ops, "run_adk_agent_rate_limited", _fake_run_adk)
+        monkeypatch.setattr(batch_ops, "auto_export_translated_subtitle", lambda *a, **kw: None)
+        monkeypatch.setattr(batch_ops, "update_job", lambda *a, **kw: None)
+
+        await batch_ops._process_retranslation_for_comparison(
+            job_id="job-es",
+            project_name="Show",
+            episode_name="S01E01",
+            target_lang="Spanish",
+            model_name="gemini-2.5-flash",
+            comparison_key="comp_es",
+        )
+
+        saved = storage.load_episode("Show", "S01E01")["data"]
+        assert saved[0]["comparisons"]["comp_es"] == "Hola mundo"
+        assert saved[0]["translations"]["es"] == "Hola mundo"
+        assert saved[0]["translations"]["el"] == "Γεια σου κόσμε"
+        assert saved[0]["translated"] == "Γεια σου κόσμε"
+        assert saved[0]["previous_translated"] == "Παλιό ελληνικό"
+
+        assert saved[1]["comparisons"]["comp_es"] == "Adiós"
+        assert saved[1]["translations"] == {"es": "Adiós"}
+        assert saved[1]["translated"] == "Αντίο"
+        assert "previous_translated" not in saved[1]
+
+    @pytest.mark.asyncio
+    async def test_primary_comparison_updates_translated_and_previous_translated(self, tmp_path, monkeypatch):
+        from services.translation import batch_ops
+
+        projects_dir = tmp_path / "projects"
+        projects_dir.mkdir(parents=True, exist_ok=True)
+        monkeypatch.setattr(storage, "PROJECTS_DIR", projects_dir)
+        storage.create_project("Show", metadata={"target_language": "Greek"})
+
+        initial_rows = [
+            {
+                "id": "1",
+                "timecode": "00:00:01,000 --> 00:00:03,000",
+                "original": "Hello world",
+                "translated": "Παλιό ελληνικό",
+                "translations": None,
+                "comparisons": None,
+            }
+        ]
+        storage.save_episode("Show", "S01E01", initial_rows, {})
+
+        class _FakeRunner:
+            def __init__(self, **kwargs):
+                pass
+
+            async def run_async(self, **kwargs):
+                class _Part:
+                    text = '[{"index": 1, "text": "Νέο ελληνικό"}]'
+
+                class _Content:
+                    parts = [_Part()]
+
+                class _Event:
+                    content = _Content()
+
+                yield _Event()
+
+        monkeypatch.setattr(batch_ops, "create_translation_pipeline", lambda **kwargs: object())
+        async def _fake_run_adk(agent, prompt, **kwargs):
+            out = ""
+            async for event in _FakeRunner().run_async():
+                for part in event.content.parts:
+                    out += part.text
+            return out
+
+        monkeypatch.setattr(batch_ops, "run_adk_agent_rate_limited", _fake_run_adk)
+        monkeypatch.setattr(batch_ops, "auto_export_translated_subtitle", lambda *a, **kw: None)
+        monkeypatch.setattr(batch_ops, "update_job", lambda *a, **kw: None)
+
+        await batch_ops._process_retranslation_for_comparison(
+            job_id="job-el",
+            project_name="Show",
+            episode_name="S01E01",
+            target_lang="Greek",
+            model_name="gemini-2.5-flash",
+            comparison_key="comp_el",
+        )
+
+        saved = storage.load_episode("Show", "S01E01")["data"]
+        assert saved[0]["comparisons"]["comp_el"] == "Νέο ελληνικό"
+        assert saved[0]["translations"]["el"] == "Νέο ελληνικό"
+        assert saved[0]["translated"] == "Νέο ελληνικό"
+        assert saved[0]["previous_translated"] == "Παλιό ελληνικό"
+

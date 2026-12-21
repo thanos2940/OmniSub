@@ -48,3 +48,38 @@ def get_entry_translation(
             return entry.get("translated") or ""
         return ""
     return entry.get("translated") or ""
+
+
+def set_entry_translation(
+    entry: Dict[str, Any],
+    text: str,
+    target_lang_code: Optional[str] = None,
+    primary_lang_code: Optional[str] = None,
+) -> None:
+    """Write ``text`` to ``entry`` scoped to ``target_lang_code``.
+
+    Write rules:
+    1. When ``target_lang_code`` is omitted, write ``entry["translated"] = text``.
+    2. When ``target_lang_code`` is provided, normalize non-dict ``entry["translations"]``
+       values (including ``None``) to ``{}`` before writing
+       ``entry["translations"][target_lang_code] = text``.
+    3. Write ``entry["translated"] = text`` only when ``target_lang_code`` is omitted,
+       matches ``primary_lang_code``, or ``primary_lang_code`` is omitted (legacy
+       single-language writes).
+    """
+    if not isinstance(entry, dict):
+        return
+
+    if not target_lang_code:
+        entry["translated"] = text
+        return
+
+    translations = entry.get("translations")
+    if not isinstance(translations, dict):
+        translations = {}
+        entry["translations"] = translations
+    translations[target_lang_code] = text
+
+    if primary_lang_code is None or target_lang_code == primary_lang_code:
+        entry["translated"] = text
+

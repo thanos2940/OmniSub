@@ -29,6 +29,7 @@ from utils.qc_funnel import (
     validate_line,
 )
 from utils.text_normalize import sanitize_translation_text
+from utils.translation_lookup import get_entry_translation, set_entry_translation
 
 logger = logging.getLogger(__name__)
 
@@ -72,6 +73,7 @@ def select_lines_for_review(
     tm_fuzzy_indices: Optional[List[int]] = None,
     max_review_pct: float = 0.25,
     target_lang_code: Optional[str] = None,
+    primary_code: Optional[str] = None,
 ) -> List[int]:
     """Heuristic filter to select lines worth reviewing.
 
@@ -114,10 +116,10 @@ def select_lines_for_review(
     candidates = []
     for i, line in enumerate(parsed_srt):
         original = (line.get("original") or "").strip()
-        translated = (
-            ((line.get("translations") or {}).get(target_lang_code) if target_lang_code else None)
-            or line.get("translated")
-            or ""
+        translated = get_entry_translation(
+            line,
+            target_lang_code=target_lang_code,
+            primary_lang_code=primary_code,
         ).strip()
 
         if not original or not translated:
@@ -186,6 +188,7 @@ async def run_review(
     retranslation_threshold: float = 0.70,
     rate_limiter=None,
     target_lang_code: Optional[str] = None,
+    primary_code: Optional[str] = None,
 ) -> List[ReviewResult]:
     """Send selected lines to the Reviewer Agent and parse results.
 
@@ -207,6 +210,28 @@ async def run_review(
     if not line_indices:
         return []
 
+    # Build line pairs for the prompt
+    line_pairs = []
+    requested_indices = []
+    for idx in line_indices:
+        if 0 <= idx < len(parsed_srt):
+            tr_val = get_entry_translation(
+                parsed_srt[idx],
+                target_lang_code=target_lang_code,
+                primary_lang_code=primary_code,
+            )
+            if not tr_val.strip():
+                continue
+            requested_indices.append(idx)
+            line_pairs.append({
+                "index": idx + 1,  # 1-based for the LLM
+                "original": parsed_srt[idx].get("original", ""),
+                "translated": tr_val,
+            })
+
+    if not line_pairs:
+        return []
+
     from utils.rate_limiter import active_model_var
     active_model_var.set(model_name)
 
@@ -216,24 +241,6 @@ async def run_review(
         glossary=glossary,
     )
 
-    # Build line pairs for the prompt
-    line_pairs = []
-    requested_indices = []
-    for idx in line_indices:
-        if 0 <= idx < len(parsed_srt):
-            requested_indices.append(idx)
-            tr_val = (
-                ((parsed_srt[idx].get("translations") or {}).get(target_lang_code) if target_lang_code else None)
-                or parsed_srt[idx].get("translated", "")
-            )
-            line_pairs.append({
-                "index": idx + 1,  # 1-based for the LLM
-                "original": parsed_srt[idx].get("original", ""),
-                "translated": tr_val,
-            })
-
-    if not line_pairs:
-        return []
 
     prompt = build_review_prompt(line_pairs, target_language)
 
@@ -399,10 +406,10 @@ def apply_review_results(
 
         if result.needs_retranslation and result.suggestion:
             original = parsed_srt[idx].get("original", "") or ""
-            old_trans = (
-                ((parsed_srt[idx].get("translations") or {}).get(lang_code) if lang_code else None)
-                or parsed_srt[idx].get("translated")
-                or ""
+            old_trans = get_entry_translation(
+                parsed_srt[idx],
+                target_lang_code=lang_code,
+                primary_lang_code=primary_code,
             )
 
             sanitized = sanitize_translation_text(
@@ -438,13 +445,12 @@ def apply_review_results(
                 continue
 
             # Apply the validated reviewer correction
-            if not lang_code or primary_code is None or lang_code == primary_code:
-                parsed_srt[idx]["translated"] = normalized
-
-            if "translations" not in parsed_srt[idx]:
-                parsed_srt[idx]["translations"] = {}
-            if lang_code:
-                parsed_srt[idx]["translations"][lang_code] = normalized
+            set_entry_translation(
+                parsed_srt[idx],
+                normalized,
+                target_lang_code=lang_code,
+                primary_lang_code=primary_code,
+            )
 
             _merge_review_note(parsed_srt[idx], result.issues, scores=result.scores)
 

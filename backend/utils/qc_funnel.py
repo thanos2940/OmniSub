@@ -19,6 +19,7 @@ from typing import Dict, Iterable, List, Optional, Set, Tuple
 
 from utils.language_profiles import get_profile, is_likely_english
 from utils.text_normalize import greek_question_marks
+from utils.translation_lookup import get_entry_translation, set_entry_translation
 
 logger = logging.getLogger(__name__)
 
@@ -358,6 +359,7 @@ def validate_lines(
     max_tickets: int = 40,
     glossary: Optional[Dict] = None,
     vocab: Optional[Set[str]] = None,
+    primary_code: Optional[str] = None,
 ) -> List[Dict]:
     """Scan translated lines and return repair tickets.
 
@@ -378,8 +380,11 @@ def validate_lines(
         original = (line.get("original") or "").strip()
         if not original:
             continue
-        translated = (line.get("translations", {}).get(target_lang_code)
-                      or line.get("translated") or "").strip()
+        translated = get_entry_translation(
+            line,
+            target_lang_code,
+            primary_lang_code=primary_code,
+        ).strip()
         if not translated:
             continue  # gaps are handled by the gap-fill/flag logic, not repair
 
@@ -397,7 +402,12 @@ def validate_lines(
     # to a neighbour. Merged into the same tickets so they ride the one repair call.
     try:
         from utils.alignment_audit import alignment_tickets, _verbatim_terms
-        for t in alignment_tickets(parsed_srt, target_lang_code, _verbatim_terms(glossary)):
+        for t in alignment_tickets(
+            parsed_srt,
+            target_lang_code,
+            _verbatim_terms(glossary),
+            primary_lang_code=primary_code,
+        ):
             issues_by_index.setdefault(t["index"], []).extend(t["issues"])
     except Exception as e:  # detection must never break the pipeline
         logger.warning(f"Alignment audit failed (non-critical): {e}")
@@ -436,6 +446,7 @@ def build_repair_prompt(
     tickets: List[Dict],
     target_lang_code: str,
     target_lang_name: str,
+    primary_code: Optional[str] = None,
 ) -> str:
     """One prompt fixing every ticketed line of an episode."""
     items = []
@@ -443,8 +454,11 @@ def build_repair_prompt(
         line = parsed_srt[t["index"]]
         items.append({
             "source": line.get("original", ""),
-            "current": (line.get("translations", {}).get(target_lang_code)
-                        or line.get("translated") or ""),
+            "current": get_entry_translation(
+                line,
+                target_lang_code,
+                primary_lang_code=primary_code,
+            ),
             "issues": t["issues"],
         })
     return build_repair_prompt_items(items, target_lang_name)
@@ -486,7 +500,13 @@ async def run_repair_pass(
     from adk_agents.llm_factory import generate
     from utils.llm_utils import parse_translations_from_text, strip_reasoning_blocks
 
-    prompt = build_repair_prompt(parsed_srt, tickets, target_lang_code, target_lang_name)
+    prompt = build_repair_prompt(
+        parsed_srt,
+        tickets,
+        target_lang_code,
+        target_lang_name,
+        primary_code=primary_code,
+    )
 
     response = await generate(
         model_name=model_name,
@@ -546,14 +566,26 @@ async def run_repair_pass(
             candidate_srt = list(parsed_srt)
             for idx, (_, new_text) in candidates.items():
                 row_copy = dict(parsed_srt[idx])
-                translations_copy = dict(row_copy.get("translations") or {})
-                translations_copy[target_lang_code] = new_text
-                row_copy["translations"] = translations_copy
-                if target_lang_code == primary_code:
-                    row_copy["translated"] = new_text
+                existing_translations = row_copy.get("translations")
+                row_copy["translations"] = (
+                    dict(existing_translations)
+                    if isinstance(existing_translations, dict)
+                    else {}
+                )
+                set_entry_translation(
+                    row_copy,
+                    new_text,
+                    target_lang_code=target_lang_code,
+                    primary_lang_code=primary_code,
+                )
                 candidate_srt[idx] = row_copy
 
-            for dt in alignment_tickets(candidate_srt, target_lang_code, _verbatim_terms(glossary)):
+            for dt in alignment_tickets(
+                candidate_srt,
+                target_lang_code,
+                _verbatim_terms(glossary),
+                primary_lang_code=primary_code,
+            ):
                 residual_drift_by_idx.setdefault(dt["index"], []).extend(dt["issues"])
         except Exception as e:
             logger.warning(f"Post-repair alignment revalidation failed (non-critical): {e}")
@@ -568,9 +600,12 @@ async def run_repair_pass(
             )
             continue
 
-        parsed_srt[idx].setdefault("translations", {})[target_lang_code] = new_text
-        if target_lang_code == primary_code:
-            parsed_srt[idx]["translated"] = new_text
+        set_entry_translation(
+            parsed_srt[idx],
+            new_text,
+            target_lang_code=target_lang_code,
+            primary_lang_code=primary_code,
+        )
         reconcile_review_flags(
             parsed_srt[idx],
             resolved_issues=t.get("issues") or [],
