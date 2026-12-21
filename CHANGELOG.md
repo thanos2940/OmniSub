@@ -1,5 +1,32 @@
 # Changelog
 
+## 1.7.0 — 2026-12-21
+
+**Changed defaults**
+- Gemini context caching is now on by default (`context_cache_enabled`). A long guide and glossary are cached and
+  billed at Google's reduced rate for cached tokens (plus a small storage fee). An expired cache is recreated once
+  automatically, and a daily-limit fallback to another model gets its own cache.
+
+**Translation quality**
+- Targeted and comparison retranslation build their requests the same way as a normal translation and share the
+  project's context cache. A retranslation in a second language no longer overwrites the main language's text.
+- The episode consistency check skips glossary terms that already have a translation (the glossary check covers
+  them); `intra_episode_reconcile_strict` (off) audits them too. Redundant episode summaries are skipped.
+- A model answer with more lines than asked keeps the original line numbers and ignores the extras, and the
+  recovery retry asks the model to echo each source line.
+- The answer cleaner's patterns are compiled once per language; lyrics and karaoke lines are handled more safely.
+
+**Reliability**
+- Cache and batch API calls respect the per-model rate limiter; reaching a daily limit pauses the affected
+  batch items instead of retrying them. Batch status checks don't count against the daily request limit.
+- Changing a glossary or guide clears cached content in the background instead of holding the project.
+- Many slow file, database and network operations (on-demand requests, library scans, sign-in, exports, the
+  dashboard, autopilot path checks) run off the main loop, so the web interface stays responsive during heavy work.
+
+**Speed**
+- Library syncs fetch from Sonarr in parallel, scan each folder once, and reuse episode metadata.
+- Queue pages and lookups use new targeted indexes; project-wide scans skip episodes with nothing translated.
+
 ## 1.6.0 — 2026-12-18
 
 **New**
