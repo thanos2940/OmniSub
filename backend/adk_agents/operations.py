@@ -5,11 +5,12 @@ Provides ADK-based implementations of all agent operations.
 Uses ADK Runner for proper session management and observability.
 """
 
+import asyncio
 import logging
 import re
 from uuid import uuid4
 from datetime import datetime
-from typing import List, Dict, Tuple, Optional
+from typing import Callable, List, Dict, Tuple, Optional
 
 from google.adk.runners import Runner, types as adk_types
 from google.adk.agents import Agent
@@ -32,7 +33,8 @@ async def _collect_response_text(
     runner: Runner,
     session_id: str,
     prompt: str,
-    user_id: str = "default_user"
+    user_id: str = "default_user",
+    is_cancelled: Optional[Callable[[], bool]] = None,
 ) -> str:
     """Run an agent and collect the full text response.
 
@@ -48,6 +50,8 @@ async def _collect_response_text(
             parts=[adk_types.Part(text=prompt)]
         ),
     ):
+        if is_cancelled is not None and is_cancelled():
+            raise asyncio.CancelledError()
         if event.content and event.content.parts:
             for part in event.content.parts:
                 if part.text:
@@ -94,26 +98,38 @@ async def run_adk_agent_rate_limited(
     max_retries: int = 3,
     base_delay: float = 2.0,
     max_delay: float = 60.0,
+    rate_limiter=None,
+    is_cancelled: Optional[Callable[[], bool]] = None,
 ) -> str:
     """Run an ADK agent through per-model rate limiting with a fresh ephemeral session per attempt.
 
     Resolves the per-model limiter via ``per_model_rate_limiter.get_limiter(model_name)``
-    and delegates throttling, 429/503 retries, and daily-quota latching to
-    ``rate_limited_call``. Creating a fresh session and runner inside the retry
-    factory ensures retried runs never append duplicate user turns to an existing
-    session history.
+    when ``rate_limiter`` is ``None`` and delegates throttling, 429/503 retries, and
+    daily-quota latching to ``rate_limited_call``. Creating a fresh session and runner
+    inside the retry factory ensures retried runs never append duplicate user turns to
+    an existing session history.
     """
     from utils.api_call_wrapper import rate_limited_call
     from utils.rate_limiter import per_model_rate_limiter
 
-    limiter = per_model_rate_limiter.get_limiter(model_name)
+    limiter = (
+        rate_limiter
+        if rate_limiter is not None
+        else per_model_rate_limiter.get_limiter(model_name)
+    )
 
     async def _attempt() -> str:
+        if is_cancelled is not None and is_cancelled():
+            raise asyncio.CancelledError()
         runner, session_id = await _create_session_and_runner(
             agent, prefix, user_id=user_id
         )
         return await _collect_response_text(
-            runner, session_id, prompt, user_id=user_id
+            runner,
+            session_id,
+            prompt,
+            user_id=user_id,
+            is_cancelled=is_cancelled,
         )
 
     return await rate_limited_call(

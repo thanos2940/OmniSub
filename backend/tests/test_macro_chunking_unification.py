@@ -128,20 +128,9 @@ async def test_comparison_runners_use_macro_chunks_and_comparison_lane(monkeypat
 
     observed_calls = []
 
-    class FakeRunner:
-        def __init__(self, **kwargs):
-            pass
-
-        async def run_async(self, user_id, session_id, new_message):
-            observed_calls.append(dict(usage_ctx.get() or {}))
-            part = SimpleNamespace(text='{"lines": [{"i": 1, "t": "Νέα γραμμή"}]}')
-            yield SimpleNamespace(content=SimpleNamespace(parts=[part]))
-
-    fake_sess = MagicMock()
-    fake_sess.create_session = AsyncMock()
-
-    async def fake_rate_limited(fn, **kw):
-        return await fn()
+    async def fake_run_adk(agent, prompt, model_name, **kwargs):
+        observed_calls.append(dict(usage_ctx.get() or {}))
+        return '{"lines": [{"i": 1, "t": "Νέα γραμμή"}]}'
 
     monkeypatch.setattr(storage, "load_project_metadata", lambda p: proj_meta)
     monkeypatch.setattr(
@@ -158,9 +147,7 @@ async def test_comparison_runners_use_macro_chunks_and_comparison_lane(monkeypat
     )
 
     for mod in (batch_runner, batch_ops):
-        monkeypatch.setattr(mod, "_Runner", FakeRunner)
-        monkeypatch.setattr(mod, "get_ephemeral_session_service", lambda: fake_sess)
-        monkeypatch.setattr(mod, "rate_limited_call", fake_rate_limited)
+        monkeypatch.setattr(mod, "run_adk_agent_rate_limited", fake_run_adk)
         monkeypatch.setattr(mod, "create_translation_pipeline", lambda **kw: MagicMock())
     monkeypatch.setattr(batch_ops, "auto_export_translated_subtitle", lambda *a, **k: None)
 
@@ -214,20 +201,9 @@ async def test_targeted_retranslation_merges_adjacent_affected_scenes_and_sets_t
 
     observed_calls = []
 
-    class FakeRunner:
-        def __init__(self, **kwargs):
-            pass
-
-        async def run_async(self, user_id, session_id, new_message):
-            observed_calls.append((dict(usage_ctx.get() or {}), new_message.parts[0].text))
-            part = SimpleNamespace(text='{"lines": [{"i": 1, "t": "Ενημερωμένο"}]}')
-            yield SimpleNamespace(content=SimpleNamespace(parts=[part]))
-
-    fake_sess = MagicMock()
-    fake_sess.create_session = AsyncMock()
-
-    async def fake_rate_limited(fn, **kw):
-        return await fn()
+    async def fake_run_adk(agent, prompt, model_name, **kwargs):
+        observed_calls.append((dict(usage_ctx.get() or {}), prompt))
+        return '{"lines": [{"i": 1, "t": "Ενημερωμένο"}]}'
 
     monkeypatch.setattr(storage, "load_project_metadata", lambda p: proj_meta)
     monkeypatch.setattr(storage, "list_episodes", lambda p: ["S01E01"])
@@ -240,9 +216,7 @@ async def test_targeted_retranslation_merges_adjacent_affected_scenes_and_sets_t
         lambda: {"character_profiles_enabled": False, "max_lines_per_scene": 200},
     )
     monkeypatch.setattr("services.translation.export_formatter.auto_export_translated_subtitle", lambda *a, **k: None)
-    monkeypatch.setattr(batch_runner, "_Runner", FakeRunner)
-    monkeypatch.setattr(batch_runner, "get_ephemeral_session_service", lambda: fake_sess)
-    monkeypatch.setattr(batch_runner, "rate_limited_call", fake_rate_limited)
+    monkeypatch.setattr(batch_runner, "run_adk_agent_rate_limited", fake_run_adk)
     monkeypatch.setattr(batch_runner, "create_translation_pipeline", lambda **kw: MagicMock())
 
     jobs["j_targeted_merge"] = MagicMock(cancelled=False)

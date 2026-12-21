@@ -6,22 +6,18 @@ import asyncio
 import logging
 from datetime import datetime, timezone
 from typing import Dict, List
-from uuid import uuid4
 
 from utils import storage
 from utils.language_codes import to_code
 from utils.srt_parser import build_scene_ast, build_macro_chunks, get_scene_context_hint
 from utils.llm_utils import strip_reasoning_blocks
 from utils.structured_output import parse_structured
-from utils.rate_limiter import translation_rate_limiter, active_model_var
-from utils.api_call_wrapper import rate_limited_call
+from utils.rate_limiter import active_model_var
 from utils.translation_memory import build_priority_glossary_block, filter_glossary_for_chunk
 from utils.character_profiles import CharacterProfileManager
 from utils.jobs_manager import update_job, jobs
-from adk_agents import create_translation_pipeline
+from adk_agents import create_translation_pipeline, run_adk_agent_rate_limited
 from adk_agents.translator_agent import SYSTEM_GLOSSARY_LIMIT, build_translation_prompt
-from adk_config import get_ephemeral_session_service
-from google.adk.runners import types as adk_types, Runner as _Runner
 from services.translation_service import auto_export_translated_subtitle
 
 logger = logging.getLogger(__name__)
@@ -84,7 +80,6 @@ async def _process_retranslation_for_comparison(
         else:
             scenes = build_scene_ast(parsed_srt, gap_threshold_ms=3000, max_lines_per_scene=max_lines)
 
-        _eph_svc = get_ephemeral_session_service()
         profile_mgr = CharacterProfileManager(project_name)
         profiles_enabled = global_config.get("character_profiles_enabled", True)
 
@@ -127,28 +122,13 @@ async def _process_retranslation_for_comparison(
                     lookahead_line="",
                 )
 
-                session_id = f"comp_{uuid4().hex[:8]}"
-                runner = _Runner(agent=shared_agent, app_name=f"Omnisub_{session_id}", session_service=_eph_svc)
-                await _eph_svc.create_session(
-                    session_id=session_id, user_id="default_user", app_name=f"Omnisub_{session_id}"
+                resp_text = await run_adk_agent_rate_limited(
+                    shared_agent,
+                    prompt,
+                    model_name=model_name,
+                    prefix="comp",
+                    is_cancelled=lambda: bool(job_id in jobs and jobs[job_id].cancelled),
                 )
-
-                async def _perform_translation():
-                    response_text = ""
-                    async for event in runner.run_async(
-                        user_id="default_user",
-                        session_id=session_id,
-                        new_message=adk_types.Content(role="user", parts=[adk_types.Part(text=prompt)])
-                    ):
-                        if job_id in jobs and jobs[job_id].cancelled:
-                            raise asyncio.CancelledError()
-                        if event.content and event.content.parts:
-                            for part in event.content.parts:
-                                if part.text:
-                                    response_text += part.text
-                    return response_text
-
-                resp_text = await rate_limited_call(_perform_translation, rate_limiter=translation_rate_limiter)
                 clean_resp = strip_reasoning_blocks(resp_text)
                 parsed_lines = parse_structured(clean_resp, expected_count=len(source_texts))
 

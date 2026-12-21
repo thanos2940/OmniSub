@@ -1687,7 +1687,6 @@ async def _translate_episode_atomic(
                     target_lang,
                     model_name=review_model,
                     retranslation_threshold=review_threshold,
-                    rate_limiter=rate_limiter,
                     target_lang_code=target_lang_code,
                 )
 
