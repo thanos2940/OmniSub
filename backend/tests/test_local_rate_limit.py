@@ -579,7 +579,7 @@ async def test_token_sleep_single_charge_and_cancellation_accounting(monkeypatch
     assert limiter._tokens == pytest.approx(0.0)
     assert limiter._last_refill == pytest.approx(4008.0)
 
-    # 3. Cancelled async sleeper must not increment _daily_count or call on_success
+    # 3. Cancelled async sleeper must not increment _daily_count, call on_success, or leak _last_refill
     success_calls = []
     monkeypatch.setattr(concurrency_manager, "on_success", lambda model: success_calls.append(model))
 
@@ -593,6 +593,15 @@ async def test_token_sleep_single_charge_and_cancellation_accounting(monkeypatch
 
     assert limiter._daily_count == 2
     assert success_calls == []
+    assert limiter._last_refill == pytest.approx(4008.0)
+
+    # Subsequent caller must commit within one normal interval (4.0s) with no phantom delay
+    monkeypatch.setattr(rl_mod.asyncio, "sleep", fake_async_sleep)
+    async_sleeps.clear()
+    await limiter.acquire()
+    assert async_sleeps == [pytest.approx(4.0)]
+    assert limiter._daily_count == 3
+    assert limiter._last_refill == pytest.approx(4012.0)
 
 
 @pytest.mark.asyncio
@@ -791,6 +800,351 @@ def test_concurrency_manager_thread_safe_mutations():
     assert mixed_errors == []
     final_val = mgr.current(model)
     assert 1 <= final_val <= mgr.c_max
+
+
+@pytest.mark.asyncio
+async def test_virtual_clock_cancel_10_queued_callers_no_phantom_stall(monkeypatch):
+    """Cancelling 10 queued callers at 15 RPM leaves _daily_count == 0, refunds _last_refill,
+    and allows the next caller to acquire within one normal 4.0s interval instead of 44.0s."""
+    import utils.rate_limiter as rl_mod
+
+    now = [1000.0]
+    monkeypatch.setattr(rl_mod.time, "time", lambda: now[0])
+
+    waiter_futures = []
+    real_sleep = asyncio.sleep
+
+    async def controllable_sleep(duration):
+        fut = asyncio.get_running_loop().create_future()
+        waiter_futures.append((duration, fut))
+        await fut
+
+    monkeypatch.setattr(rl_mod.asyncio, "sleep", controllable_sleep)
+
+    limiter = RateLimiter(requests_per_minute=15, daily_limit=1500)
+    limiter._tokens = 0.0
+    limiter._last_refill = now[0]
+
+    tasks = [asyncio.create_task(limiter.acquire()) for _ in range(10)]
+    # Yield so all 10 tasks reserve slots and enter sleep
+    for _ in range(20):
+        if len(waiter_futures) == 10:
+            break
+        await real_sleep(0)
+
+    assert len(waiter_futures) == 10
+    assert limiter._last_refill == pytest.approx(1040.0)
+    assert [d for d, _ in waiter_futures] == [pytest.approx(4.0 * i) for i in range(1, 11)]
+
+    # Cancel all 10 queued tasks
+    for t in tasks:
+        t.cancel()
+    results = await asyncio.gather(*tasks, return_exceptions=True)
+    assert all(isinstance(r, asyncio.CancelledError) for r in results)
+
+    assert limiter._daily_count == 0
+    assert limiter._last_refill == pytest.approx(1000.0)
+
+    # Next caller should only wait one normal 4.0s interval (not 44.0s)
+    next_sleeps = []
+
+    async def advancing_sleep(duration):
+        next_sleeps.append(duration)
+        now[0] += duration
+
+    monkeypatch.setattr(rl_mod.asyncio, "sleep", advancing_sleep)
+    await limiter.acquire()
+
+    assert next_sleeps == [pytest.approx(4.0)]
+    assert now[0] == pytest.approx(1004.0)
+    assert limiter._daily_count == 1
+    assert limiter._last_refill == pytest.approx(1004.0)
+
+
+@pytest.mark.asyncio
+async def test_virtual_clock_partial_cancel_and_post_429_cancel_do_not_corrupt_last_refill(monkeypatch):
+    """Partial cancellation refunds only cancelled slots; cancellation after a 429 epoch bump
+    must not refund or pull back the post-429 _last_refill."""
+    import utils.rate_limiter as rl_mod
+
+    now = [2000.0]
+    monkeypatch.setattr(rl_mod.time, "time", lambda: now[0])
+
+    waiter_futures = []
+    real_sleep = asyncio.sleep
+
+    async def controllable_sleep(duration):
+        fut = asyncio.get_running_loop().create_future()
+        waiter_futures.append((duration, fut))
+        await fut
+
+    monkeypatch.setattr(rl_mod.asyncio, "sleep", controllable_sleep)
+
+    limiter = RateLimiter(requests_per_minute=15, daily_limit=1500)
+    limiter._tokens = 0.0
+    limiter._last_refill = now[0]
+
+    # Queue 4 callers -> _last_refill = 2016.0
+    tasks = [asyncio.create_task(limiter.acquire()) for _ in range(4)]
+    for _ in range(20):
+        if len(waiter_futures) == 4:
+            break
+        await real_sleep(0)
+    assert limiter._last_refill == pytest.approx(2016.0)
+
+    # Cancel 2 of the 4 callers -> _last_refill refunds 8.0s to 2008.0
+    tasks[2].cancel()
+    tasks[3].cancel()
+    res = await asyncio.gather(tasks[2], tasks[3], return_exceptions=True)
+    assert all(isinstance(r, asyncio.CancelledError) for r in res)
+    assert limiter._last_refill == pytest.approx(2008.0)
+
+    # Trigger a 429 backoff -> epoch increments and _last_refill resets to 2010.0
+    limiter.report_rate_limit(retry_after=10.0)
+    assert limiter._backoff_epoch == 1
+    assert limiter._last_refill == pytest.approx(2010.0)
+
+    # Cancel remaining pre-429 callers -> must NOT refund post-429 _last_refill
+    tasks[0].cancel()
+    tasks[1].cancel()
+    res2 = await asyncio.gather(tasks[0], tasks[1], return_exceptions=True)
+    assert all(isinstance(r, asyncio.CancelledError) for r in res2)
+    assert limiter._last_refill == pytest.approx(2010.0)
+    assert limiter._daily_count == 0
+
+
+@pytest.mark.asyncio
+async def test_virtual_clock_6_concurrent_callers_short_10s_429_uniform_repacing(monkeypatch):
+    """6 concurrent callers at 15 RPM with a short 10s 429 must neither bypass backoff
+    nor be double-charged beyond the post-backoff RPM schedule."""
+    import heapq
+    import utils.rate_limiter as rl_mod
+
+    now = [1000.0]
+    monkeypatch.setattr(rl_mod.time, "time", lambda: now[0])
+
+    # Deterministic virtual-clock event queue: (wake_time, seq, future)
+    heap = []
+    seq = 0
+    real_sleep = asyncio.sleep
+
+    async def virtual_sleep(duration):
+        nonlocal seq
+        seq += 1
+        fut = asyncio.get_running_loop().create_future()
+        heapq.heappush(heap, (now[0] + duration, seq, fut))
+        await fut
+
+    monkeypatch.setattr(rl_mod.asyncio, "sleep", virtual_sleep)
+
+    limiter = RateLimiter(requests_per_minute=15, daily_limit=1500)
+    limiter._tokens = 0.0
+    limiter._last_refill = now[0]
+
+    commit_times = []
+
+    async def worker():
+        await limiter.acquire()
+        commit_times.append(now[0])
+
+    tasks = [asyncio.create_task(worker()) for _ in range(6)]
+    # Let all 6 callers reserve pre-429 slots (1004, 1008, 1012, 1016, 1020, 1024)
+    for _ in range(20):
+        if len(heap) == 6:
+            break
+        await real_sleep(0)
+    assert len(heap) == 6
+    assert limiter._last_refill == pytest.approx(1024.0)
+
+    # At t=1001.0, an in-flight call reports a short 10s 429 (backoff_until = 1011.0 < 1024.0)
+    now[0] = 1001.0
+    limiter.report_rate_limit(retry_after=10.0)
+    assert limiter._backoff_until == pytest.approx(1011.0)
+    assert limiter._last_refill == pytest.approx(1011.0)
+    assert limiter._backoff_epoch == 1
+
+    # Drive the virtual clock until all 6 callers finish
+    while heap:
+        next_t, _, fut = heapq.heappop(heap)
+        now[0] = next_t
+        if not fut.done():
+            fut.set_result(None)
+        # Drain all ready waiters at the exact same timestamp
+        while heap and heap[0][0] == next_t:
+            _, _, same_fut = heapq.heappop(heap)
+            if not same_fut.done():
+                same_fut.set_result(None)
+        for _ in range(5):
+            await real_sleep(0)
+
+    await asyncio.gather(*tasks)
+
+    # All 6 callers commit strictly after backoff_until (1011.0) on a clean 4.0s RPM cadence
+    expected = [1015.0, 1019.0, 1023.0, 1027.0, 1031.0, 1035.0]
+    assert commit_times == [pytest.approx(t) for t in expected]
+    assert limiter._daily_count == 6
+    assert limiter._last_refill == pytest.approx(1035.0)
+
+
+@pytest.mark.asyncio
+async def test_virtual_clock_long_429_backoff_async(monkeypatch):
+    """Long 429 backoff (longer than queued horizon) resets all queued async callers cleanly."""
+    import heapq
+    import utils.rate_limiter as rl_mod
+
+    now = [5000.0]
+    monkeypatch.setattr(rl_mod.time, "time", lambda: now[0])
+
+    heap = []
+    seq = 0
+    real_sleep = asyncio.sleep
+
+    async def virtual_sleep(duration):
+        nonlocal seq
+        seq += 1
+        fut = asyncio.get_running_loop().create_future()
+        heapq.heappush(heap, (now[0] + duration, seq, fut))
+        await fut
+
+    monkeypatch.setattr(rl_mod.asyncio, "sleep", virtual_sleep)
+
+    limiter = RateLimiter(requests_per_minute=15, daily_limit=1500)
+    limiter._tokens = 0.0
+    limiter._last_refill = now[0]
+
+    commit_times = []
+
+    async def worker():
+        await limiter.acquire()
+        commit_times.append(now[0])
+
+    tasks = [asyncio.create_task(worker()) for _ in range(3)]
+    for _ in range(20):
+        if len(heap) == 3:
+            break
+        await real_sleep(0)
+    assert limiter._last_refill == pytest.approx(5012.0)
+
+    # 60s 429 at t=5001.0 -> backoff_until = 5061.0
+    now[0] = 5001.0
+    limiter.report_rate_limit(retry_after=60.0)
+    assert limiter._backoff_until == pytest.approx(5061.0)
+    assert limiter._last_refill == pytest.approx(5061.0)
+
+    while heap:
+        next_t, _, fut = heapq.heappop(heap)
+        now[0] = next_t
+        if not fut.done():
+            fut.set_result(None)
+        while heap and heap[0][0] == next_t:
+            _, _, same_fut = heapq.heappop(heap)
+            if not same_fut.done():
+                same_fut.set_result(None)
+        for _ in range(5):
+            await real_sleep(0)
+
+    await asyncio.gather(*tasks)
+
+    assert commit_times == [pytest.approx(5065.0), pytest.approx(5069.0), pytest.approx(5073.0)]
+    assert limiter._daily_count == 3
+
+
+def test_acquire_sync_cancellation_rollback_and_backoff_epochs(monkeypatch):
+    """acquire_sync refunds _last_refill on interruption, invalidates stale reservations
+    across short/long 429 epochs, and handles daily exhaustion without leaking reservations."""
+    import utils.rate_limiter as rl_mod
+
+    now = [6000.0]
+    monkeypatch.setattr(rl_mod.time, "time", lambda: now[0])
+
+    limiter = RateLimiter(requests_per_minute=15, daily_limit=1500)
+    limiter._tokens = 0.0
+    limiter._last_refill = now[0]
+
+    # 1. Interruption (BaseException) during time.sleep refunds _last_refill
+    def interrupting_sleep(duration):
+        raise KeyboardInterrupt()
+
+    monkeypatch.setattr(rl_mod.time, "sleep", interrupting_sleep)
+    with pytest.raises(KeyboardInterrupt):
+        limiter.acquire_sync()
+
+    assert limiter._daily_count == 0
+    assert limiter._last_refill == pytest.approx(6000.0)
+
+    # Subsequent sync caller commits in one normal 4.0s interval
+    sleeps = []
+
+    def normal_sleep(duration):
+        sleeps.append(duration)
+        now[0] += duration
+
+    monkeypatch.setattr(rl_mod.time, "sleep", normal_sleep)
+    limiter.acquire_sync()
+    assert sleeps == [pytest.approx(4.0)]
+    assert limiter._daily_count == 1
+    assert limiter._last_refill == pytest.approx(6004.0)
+
+    # 2. Short 429 that expires BEFORE the sync sleeper wakes up:
+    # epoch mismatch must invalidate the stale reservation and force re-pacing.
+    sleeps.clear()
+    triggered_short = False
+
+    def short_429_sleep(duration):
+        nonlocal triggered_short
+        sleeps.append(duration)
+        if not triggered_short:
+            triggered_short = True
+            # 1s into a 4s token wait, a 2s 429 fires (backoff_until = 6007.0 < wake time 6008.0)
+            now[0] += 1.0
+            limiter.report_rate_limit(retry_after=2.0)  # backoff_until = 6007.0, epoch = 1
+            now[0] += duration - 1.0  # wakes at 6008.0 (>= backoff_until, stale epoch 0 != 1)
+        else:
+            now[0] += duration
+
+    monkeypatch.setattr(rl_mod.time, "sleep", short_429_sleep)
+    limiter.acquire_sync()
+    # At 6008.0, 1.0s elapsed since _last_refill=6007.0 -> 0.25 tokens refilled -> needs 3.0s more -> commits at 6011.0
+    assert sleeps == [pytest.approx(4.0), pytest.approx(3.0)]
+    assert now[0] == pytest.approx(6011.0)
+    assert limiter._daily_count == 2
+    assert limiter._last_refill == pytest.approx(6011.0)
+
+    # 3. Long 429 backoff (60s) during sync token wait
+    sleeps.clear()
+    triggered_long = False
+
+    def long_429_sleep(duration):
+        nonlocal triggered_long
+        sleeps.append(duration)
+        if not triggered_long:
+            triggered_long = True
+            now[0] += 1.0
+            limiter.report_rate_limit(retry_after=60.0)  # backoff_until = 6072.0, epoch = 2
+            now[0] += duration - 1.0  # wakes at 6015.0 (57.0s left in backoff)
+        else:
+            now[0] += duration
+
+    monkeypatch.setattr(rl_mod.time, "sleep", long_429_sleep)
+    limiter.acquire_sync()
+    assert sleeps == [pytest.approx(4.0), pytest.approx(57.0), pytest.approx(4.0)]
+    assert now[0] == pytest.approx(6076.0)
+    assert limiter._daily_count == 3
+    assert limiter._last_refill == pytest.approx(6076.0)
+
+    # 4. Cancellation after a mid-sleep 429 must NOT roll back post-429 _last_refill
+    def backoff_then_interrupt(duration):
+        now[0] += 1.0
+        limiter.report_rate_limit(retry_after=10.0)  # backoff_until = 6087.0, epoch = 3
+        raise KeyboardInterrupt()
+
+    monkeypatch.setattr(rl_mod.time, "sleep", backoff_then_interrupt)
+    with pytest.raises(KeyboardInterrupt):
+        limiter.acquire_sync()
+    assert limiter._backoff_epoch == 3
+    assert limiter._last_refill == pytest.approx(6087.0)
+    assert limiter._daily_count == 3
+
 
 
 
