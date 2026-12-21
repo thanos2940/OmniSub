@@ -709,6 +709,14 @@ class BatchTranslator:
         for k in item_ids:
             self.queue.repend(k)
 
+    def _pause_daily_limit_items(self, plans: Dict[str, _ItemPlan], error: str) -> None:
+        for item_id, plan in plans.items():
+            attempts = plan.item.get("attempts")
+            kwargs: Dict = {"status": "paused_daily_limit", "error": error}
+            if isinstance(attempts, int):
+                kwargs["attempts"] = max(0, attempts - 1)
+            self.queue.update_status(item_id, **kwargs)
+
     def _apply_inlined_responses(
         self,
         ordered: List,
@@ -820,9 +828,24 @@ class BatchTranslator:
             # Top-level batch default; each InlinedRequest carries its own model anyway.
             submit_model = next((p.model for p in plans.values() if p.model), default_model)
 
+            from utils.api_call_wrapper import rate_limited_call
+            from utils.rate_limiter import DailyLimitExhausted, per_model_rate_limiter
+
+            limiter = per_model_rate_limiter.get_limiter(submit_model)
+
             try:
-                job = await asyncio.to_thread(client.batches.create, model=submit_model, src=src)
+                job = await rate_limited_call(
+                    lambda: asyncio.to_thread(client.batches.create, model=submit_model, src=src),
+                    rate_limiter=limiter,
+                )
                 name = getattr(job, "name", None)
+            except DailyLimitExhausted as e:
+                logger.warning(
+                    f"Batch submit halted by daily quota exhaustion for model {submit_model} ({e}); "
+                    f"pausing {len(plans)} item(s) until daily quota resets."
+                )
+                await asyncio.to_thread(self._pause_daily_limit_items, plans, str(e))
+                raise
             except Exception as e:
                 err = str(e)
                 if "FAILED_PRECONDITION" in err or "Precondition check failed" in err:

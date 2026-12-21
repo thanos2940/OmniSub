@@ -175,7 +175,6 @@ class UpdateService:
 
     def _local_metadata_key(self) -> tuple:
         git_dir = ROOT_DIR / ".git"
-        run_git_override = self.__dict__.get("_run_git")
         return (
             str(ROOT_DIR),
             self._path_mtime(git_dir / "HEAD"),
@@ -183,7 +182,6 @@ class UpdateService:
             self._path_mtime(git_dir / "refs" / "tags"),
             str(self.RELEASE_VERSION_FILE),
             self._path_mtime(self.RELEASE_VERSION_FILE),
-            id(run_git_override) if run_git_override is not None else None,
         )
 
     def clear_local_metadata_cache(self) -> None:
@@ -192,15 +190,17 @@ class UpdateService:
             self._local_meta_cache.clear()
 
     def _get_cached_local_meta(self, name: str, key: tuple) -> tuple:
+        run_git_override = self.__dict__.get("_run_git")
         with self._local_meta_lock:
             entry = self._local_meta_cache.get(name)
-            if entry is not None and entry[0] == key:
-                return True, entry[1]
+            if entry is not None and entry[0] == key and entry[1] is run_git_override:
+                return True, entry[2]
         return False, None
 
     def _set_cached_local_meta(self, name: str, key: tuple, value: Any) -> None:
+        run_git_override = self.__dict__.get("_run_git")
         with self._local_meta_lock:
-            self._local_meta_cache[name] = (key, value)
+            self._local_meta_cache[name] = (key, run_git_override, value)
 
     def resolve_channel(self, release_only: Optional[bool] = None) -> str:
         """The channel in force: ``release_only`` (True = releases, False = main) wins, then the

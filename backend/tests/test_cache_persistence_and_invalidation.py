@@ -670,6 +670,7 @@ def test_negative_cache_transient_cooldown_blocks_then_retries_after_expiry(monk
 
     monkeypatch.setattr("utils.cache_manager._get_client", lambda: mock_client)
     monkeypatch.setattr("utils.rate_limiter.per_model_rate_limiter.get_limiter", lambda m: mock_limiter)
+    monkeypatch.setattr("utils.api_call_wrapper.time.sleep", lambda _: None)
 
     meta = {
         "show_name": "TransientShow",
@@ -680,7 +681,9 @@ def test_negative_cache_transient_cooldown_blocks_then_retries_after_expiry(monk
 
     c1, meta = get_or_create_cache(meta, "gemini-2.5-flash", "sys", target_language="Greek", structured=True)
     assert c1 is None
-    assert mock_limiter.acquire_sync.call_count == 1
+    # rate_limited_call_sync retries 503 UNAVAILABLE up to max_retries=3 (4 total attempts)
+    assert mock_limiter.acquire_sync.call_count == 4
+    assert mock_client.caches.create.call_count == 4
     slot = next(iter(meta["context_cache_slots"].values()))
     assert slot["non_retryable"] is False
     assert slot["retry_after"] is not None
@@ -688,8 +691,8 @@ def test_negative_cache_transient_cooldown_blocks_then_retries_after_expiry(monk
     # During cooldown window -> skips rate limiter and RPC
     c2, meta = get_or_create_cache(meta, "gemini-2.5-flash", "sys", target_language="Greek", structured=True)
     assert c2 is None
-    assert mock_limiter.acquire_sync.call_count == 1
-    assert mock_client.caches.create.call_count == 1
+    assert mock_limiter.acquire_sync.call_count == 4
+    assert mock_client.caches.create.call_count == 4
 
     # Once cooldown expires -> retries and succeeds
     slot["retry_after"] = (datetime.now(timezone.utc) - timedelta(seconds=1)).isoformat()
@@ -701,8 +704,8 @@ def test_negative_cache_transient_cooldown_blocks_then_retries_after_expiry(monk
 
     c3, meta = get_or_create_cache(meta, "gemini-2.5-flash", "sys", target_language="Greek", structured=True)
     assert c3 == "cachedContents/recovered"
-    assert mock_limiter.acquire_sync.call_count == 2
-    assert mock_client.caches.create.call_count == 2
+    assert mock_limiter.acquire_sync.call_count == 5
+    assert mock_client.caches.create.call_count == 5
 
 
 def test_multi_slot_alternating_models_and_languages_and_full_invalidation(monkeypatch):

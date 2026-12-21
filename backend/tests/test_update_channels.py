@@ -428,3 +428,17 @@ async def test_local_changes_are_set_aside_with_git_stash_and_the_update_goes_on
     assert any(c.startswith("stash push") for c in inner.calls)
     assert any(c.startswith("reset --hard") for c in inner.calls)
     assert restarts == [True]
+
+
+def test_local_metadata_cache_does_not_collide_on_run_git_id_reuse(svc):
+    """Replacing _run_git repeatedly must never reuse a stale cache entry via CPython id() recycling."""
+    for i in range(10):
+        branch = f"feature-{i}"
+        svc._run_git = FakeGit({
+            "rev-parse HEAD": SHA_A + "\n",
+            "rev-parse --abbrev-ref HEAD": branch + "\n",
+        })
+        assert svc.get_current_version_info()["branch"] == branch
+        # Swap to a different FakeGit without reading version info so the previous object is eligible for GC
+        svc._run_git = FakeGit({"status --porcelain": " M backend/main.py\n"})
+

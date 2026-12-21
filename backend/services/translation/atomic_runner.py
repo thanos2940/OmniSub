@@ -548,6 +548,9 @@ async def _translate_episode_atomic(
             if context_cache_name:
                 failover_state["context_cache_name"] = context_cache_name
                 update_job(job_id, log=f"{episode_name}: using Gemini context cache '{context_cache_name}' (model: {cache_model})")
+        except DailyLimitExhausted as dle:
+            if not (daily_limit_policy == "auto_fallback" and await _handle_daily_limit_failover(dle)):
+                raise
         except Exception as ce:
             update_job(job_id, log=f"{episode_name}: Context cache setup skipped ({ce}); translating directly.")
 
