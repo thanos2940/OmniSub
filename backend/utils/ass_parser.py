@@ -160,6 +160,152 @@ def _sanitize_tag_blocks(tags: str) -> str:
     return "".join(cleaned)
 
 
+# ASS override commands that apply line-wide and persist across mid-line resets.
+_LINE_WIDE_ASS_COMMANDS = frozenset({
+    "pos",
+    "move",
+    "org",
+    "an",
+    "a",
+    "fad",
+    "fade",
+    "clip",
+    "iclip",
+    "q",
+})
+
+_NUMBERED_COLOR_ALPHA_RE = re.compile(r"^([1-4][ca])", re.IGNORECASE)
+_ALPHA_CMD_NAME_RE = re.compile(r"^([a-zA-Z]+)")
+
+
+def _split_ass_commands(inner: str) -> List[str]:
+    """Split the body of a sanitized ``{...}`` block into individual ASS commands.
+
+    Keeps parenthesized arguments (such as ``\\t(0,500,\\fscx120\\alpha&H00&)``)
+    and spaces inside ``\\fn...`` font names intact, while preserving any leading
+    non-command comment text before the first top-level ``\\``.
+    """
+    if not inner:
+        return []
+    parts: List[str] = []
+    start = 0
+    paren_depth = 0
+    for i, ch in enumerate(inner):
+        if ch == "(":
+            paren_depth += 1
+        elif ch == ")" and paren_depth > 0:
+            paren_depth -= 1
+        elif ch == "\\" and paren_depth == 0:
+            if i > start:
+                parts.append(inner[start:i])
+            start = i
+    if start < len(inner):
+        parts.append(inner[start:])
+    return parts
+
+
+def _extract_ass_command_name(cmd: str) -> Optional[str]:
+    """Return the lowercased ASS command name for a command starting with ``\\``."""
+    if not cmd or not cmd.startswith("\\"):
+        return None
+    body = cmd[1:]
+    if not body:
+        return None
+    m_num = _NUMBERED_COLOR_ALPHA_RE.match(body)
+    if m_num:
+        return m_num.group(1).lower()
+    if body[:2].lower() == "fn":
+        return "fn"
+    if body[0].lower() == "r":
+        return "r"
+    m_alpha = _ALPHA_CMD_NAME_RE.match(body)
+    if m_alpha:
+        return m_alpha.group(1).lower()
+    return None
+
+
+def _ass_command_groups(cmd: str, name: str) -> set[str]:
+    """Map an ASS override command to its canonical state group(s)."""
+    if name in ("c", "1c"):
+        return {"1c"}
+    if name == "alpha":
+        return {"1a", "2a", "3a", "4a"}
+    if name in ("fr", "frz"):
+        return {"frz"}
+    if name == "bord":
+        return {"xbord", "ybord"}
+    if name == "shad":
+        return {"xshad", "yshad"}
+    if name == "t":
+        groups: set[str] = {"t"}
+        open_idx = cmd.find("(")
+        close_idx = cmd.rfind(")")
+        if open_idx != -1 and close_idx > open_idx:
+            arg_body = cmd[open_idx + 1:close_idx]
+            first_slash = arg_body.find("\\")
+            if first_slash != -1:
+                for sub_cmd in _split_ass_commands(arg_body[first_slash:]):
+                    sub_name = _extract_ass_command_name(sub_cmd)
+                    if sub_name and sub_name != "t":
+                        groups.update(_ass_command_groups(sub_cmd, sub_name))
+        return groups
+    return {name}
+
+
+def _reconcile_prefix_tags(prefix_tags: str, inline_tags: Optional[List[str]]) -> str:
+    """Strip scoped opening overrides from ``prefix_tags`` when ``inline_tags`` resets
+    or overrides them, while preserving line-wide commands and untouched styles.
+
+    Always returns balanced, non-empty ``{...}`` blocks.
+    """
+    sanitized_prefix = _sanitize_tag_blocks(prefix_tags)
+    if not sanitized_prefix or not inline_tags:
+        return sanitized_prefix
+
+    has_reset = False
+    inline_groups: set[str] = set()
+    for raw_block in inline_tags:
+        if not raw_block or not isinstance(raw_block, str):
+            continue
+        sanitized_block = _sanitize_tag_blocks(raw_block)
+        for m in _TAG_BLOCK_RE.finditer(sanitized_block):
+            inner = m.group(0)[1:-1]
+            for cmd in _split_ass_commands(inner):
+                if not cmd.startswith("\\"):
+                    continue
+                name = _extract_ass_command_name(cmd)
+                if not name:
+                    continue
+                if name == "r":
+                    has_reset = True
+                else:
+                    inline_groups.update(_ass_command_groups(cmd, name))
+
+    if not has_reset and not inline_groups:
+        return sanitized_prefix
+
+    rebuilt_blocks: List[str] = []
+    for m in _TAG_BLOCK_RE.finditer(sanitized_prefix):
+        inner = m.group(0)[1:-1]
+        kept_parts: List[str] = []
+        for part in _split_ass_commands(inner):
+            if not part.startswith("\\"):
+                kept_parts.append(part)
+                continue
+            name = _extract_ass_command_name(part)
+            if not name or name in _LINE_WIDE_ASS_COMMANDS:
+                kept_parts.append(part)
+                continue
+            if has_reset:
+                continue
+            if _ass_command_groups(part, name) & inline_groups:
+                continue
+            kept_parts.append(part)
+        if kept_parts:
+            rebuilt_blocks.append("{" + "".join(kept_parts) + "}")
+    return "".join(rebuilt_blocks)
+
+
 def _strip_unclosed_override_tags(text: str) -> str:
     """Remove unclosed ``{\\...`` override command prefixes while keeping visible text."""
     if not text or "{" not in text:
@@ -209,6 +355,7 @@ def _split_tags(text: str) -> Tuple[str, str, str, List[str]]:
 
     middle = tokens[start:end]
     inline_tags = [t[1] for t in middle if t[0] == "tag"]
+    prefix = _reconcile_prefix_tags(prefix, inline_tags)
     visible_raw = "".join(t[1] for t in middle if t[0] == "text")
 
     visible = _ass_text_to_plain(visible_raw)
@@ -632,21 +779,21 @@ def reconstruct_ass(
             # match translatable non-comment events in chronological (start_ms, index) order
             # to align with parse_ass() output, and clone the nearest template event for any
             # excess split rows instead of dropping them.
-            translatable_slots: List[Tuple[int, pysubs2.SSAEvent, str, str, str, str]] = []
+            translatable_slots: List[Tuple[int, pysubs2.SSAEvent, str, str, str, str, List[str]]] = []
             for idx, ev in enumerate(subs.events):
                 if deleted_event_indices and idx in deleted_event_indices:
                     continue
                 if ev.is_comment:
                     continue
                 kind = _classify(ev.style or "", ev.text or "", getattr(ev, "effect", "") or "")
-                prefix, suffix, visible, _ = _split_tags(ev.text or "")
+                prefix, suffix, visible, inline_tags = _split_tags(ev.text or "")
                 translatable = (
                     kind not in ("karaoke", "drawing")
                     and bool(visible.strip())
                     and (ev.style or "") not in fragmented_styles
                 )
                 if translatable:
-                    translatable_slots.append((idx, ev, kind, prefix, suffix, visible))
+                    translatable_slots.append((idx, ev, kind, prefix, suffix, visible, inline_tags))
 
             translatable_slots.sort(key=lambda item: (int(item[1].start), item[0]))
 
@@ -687,8 +834,8 @@ def reconstruct_ass(
                     slot_entries.setdefault(slot_idx, []).append(entry)
 
             slot_meta_by_idx = {
-                idx: (kind, prefix, suffix, visible)
-                for idx, _ev, kind, prefix, suffix, visible in translatable_slots
+                idx: (kind, prefix, suffix, visible, inline_tags)
+                for idx, _ev, kind, prefix, suffix, visible, inline_tags in translatable_slots
             }
 
             for idx, ev in enumerate(subs.events):
@@ -700,7 +847,7 @@ def reconstruct_ass(
                 if not mapped:
                     kept_events.append(ev)
                     continue
-                kind, raw_prefix, raw_suffix, visible = slot_meta_by_idx[idx]
+                kind, raw_prefix, raw_suffix, visible, raw_inline_tags = slot_meta_by_idx[idx]
                 for part_no, entry in enumerate(mapped):
                     target = ev if part_no == 0 else _copy.copy(ev)
                     tc_pair = _parse_srt_timecode_ms(entry.get("timecode", ""))
@@ -710,7 +857,7 @@ def reconstruct_ass(
                     if target_lang_code:
                         text = (entry.get("translations", {}) or {}).get(target_lang_code) or text
                     if text and not is_untranslatable_text(visible):
-                        prefix = _sanitize_tag_blocks(raw_prefix)
+                        prefix = _reconcile_prefix_tags(raw_prefix, raw_inline_tags)
                         suffix = _sanitize_tag_blocks(raw_suffix)
                         if chosen_font and "\\fn" in prefix:
                             prefix = re.sub(r"\\fn[^\}\\]+", lambda m: f"\\fn{chosen_font}", prefix)
@@ -796,7 +943,10 @@ def reconstruct_ass(
                     # An event nobody translated keeps its authored text — blanking it
                     # would silently delete signs and info cards from the output.
                     if text and not is_untranslatable_text(entry.get("original", ""), kind=meta.get("kind")):
-                        prefix = _sanitize_tag_blocks(meta.get("prefix_tags", ""))
+                        prefix = _reconcile_prefix_tags(
+                            meta.get("prefix_tags", ""),
+                            meta.get("inline_tags_dropped"),
+                        )
                         suffix = _sanitize_tag_blocks(meta.get("suffix_tags", ""))
                         if chosen_font and "\\fn" in prefix:
                             prefix = re.sub(r"\\fn[^\}\\]+", lambda m: f"\\fn{chosen_font}", prefix)
@@ -844,7 +994,10 @@ def reconstruct_ass(
             if target_lang_code:
                 text = (entry.get("translations", {}) or {}).get(target_lang_code) or text
         if meta.get("translatable", True) and (text or "raw_text" not in meta):
-            prefix = _sanitize_tag_blocks(meta.get("prefix_tags", ""))
+            prefix = _reconcile_prefix_tags(
+                meta.get("prefix_tags", ""),
+                meta.get("inline_tags_dropped"),
+            )
             suffix = _sanitize_tag_blocks(meta.get("suffix_tags", ""))
             if chosen_font and "\\fn" in prefix:
                 prefix = re.sub(r"\\fn[^\}\\]+", lambda m: f"\\fn{chosen_font}", prefix)
