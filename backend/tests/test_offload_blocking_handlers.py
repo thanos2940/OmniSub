@@ -558,15 +558,13 @@ SYNC_CONVERTED_ZERO_AWAIT_ROUTES = (
     ("queue.py", "continue_queue_item"),
 )
 
-# Explicit ratchet allowlist of the 66 remaining pre-existing zero-await `async def` route
+# Explicit ratchet allowlist of the 64 remaining pre-existing zero-await `async def` route
 # handlers across backend/routers/*.py. Do NOT add new entries here; only remove entries as
 # handlers are converted to synchronous `def` or given real `await` boundaries.
 ZERO_AWAIT_ROUTE_ALLOWLIST = frozenset({
     ("agent.py", "start_library_audit"),
     ("auth.py", "auth_status"),
     ("auth.py", "disable_auth"),
-    ("auth.py", "login"),
-    ("auth.py", "set_credentials"),
     ("auth.py", "set_local_bypass"),
     ("backup.py", "export_link"),
     ("blacklist.py", "add_blacklist"),
@@ -660,7 +658,7 @@ def _discover_zero_await_router_handlers() -> set[tuple[str, str]]:
 
 def test_ast_zero_await_router_handlers_ratchet():
     """Fail if any fixed or newly added router handler uses `async def` without `await`."""
-    assert len(ZERO_AWAIT_ROUTE_ALLOWLIST) == 66
+    assert len(ZERO_AWAIT_ROUTE_ALLOWLIST) == 64
 
     # Fixed routes must stay out of the allowlist and remain synchronous `def`.
     for filename, fn_name in SYNC_CONVERTED_ZERO_AWAIT_ROUTES:
@@ -1132,5 +1130,140 @@ async def test_hybrid_async_routes_offload_blocking_io_and_preserve_contracts(tm
     assert retranslate_export_threads[0][0] != main_tid
     assert retranslate_export_threads[0][1].startswith("omnisub-export")
     assert enqueue_threads == [enqueue_threads[0]] and enqueue_threads[0] != main_tid
+
+
+@pytest.mark.asyncio
+@pytest.mark.real_auth
+async def test_auth_login_and_credentials_offload_pbkdf2_and_config_writes(monkeypatch):
+    """Verify /api/auth/login and /api/auth/credentials offload PBKDF2 and config writes off the event loop."""
+    import httpx
+    from main import app
+    from routers import auth as auth_router
+    from utils.auth import generate_api_key, hash_password
+
+    auth_router._login_failures.clear()
+    try:
+        api_key = generate_api_key()
+        initial_password = "initial-secret-password"
+        updated_password = "updated-secret-password"
+        storage.save_global_config({
+            "auth_enabled": True,
+            "auth_username": "admin",
+            "auth_password_hash": hash_password(initial_password),
+            "api_key": api_key,
+        })
+
+        main_tid = threading.current_thread().ident
+        observed_threads: dict[str, list[int]] = {
+            "verify_password": [],
+            "hash_password": [],
+            "save_global_config": [],
+        }
+
+        orig_verify = auth_router.verify_password
+        orig_hash = auth_router.hash_password
+        orig_save_config = storage.save_global_config
+
+        def spy_verify(password: str, stored: str) -> bool:
+            observed_threads["verify_password"].append(threading.current_thread().ident)
+            return orig_verify(password, stored)
+
+        def spy_hash(password: str) -> str:
+            observed_threads["hash_password"].append(threading.current_thread().ident)
+            return orig_hash(password)
+
+        def spy_save_config(updates: dict, *args, **kwargs):
+            observed_threads["save_global_config"].append(threading.current_thread().ident)
+            return orig_save_config(updates, *args, **kwargs)
+
+        monkeypatch.setattr(auth_router, "verify_password", spy_verify)
+        monkeypatch.setattr(auth_router, "hash_password", spy_hash)
+        monkeypatch.setattr(storage, "save_global_config", spy_save_config)
+
+        async def _run_with_health_polling(client, request_coro):
+            health_latencies_ms: list[float] = []
+            stop_health = asyncio.Event()
+
+            async def _poll_health():
+                while not stop_health.is_set():
+                    t0 = time.perf_counter()
+                    resp = await client.get("/api/health")
+                    assert resp.status_code == 200
+                    health_latencies_ms.append((time.perf_counter() - t0) * 1000.0)
+                    await asyncio.sleep(0.01)
+
+            poller = asyncio.create_task(_poll_health())
+            try:
+                resp = await request_coro
+            finally:
+                stop_health.set()
+                await poller
+            return resp, health_latencies_ms
+
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            warm = await client.get("/api/health")
+            assert warm.status_code == 200
+
+            (login_resp, login_health_ms), login_gaps_ms = await _measure_heartbeat_gaps_ms(
+                _run_with_health_polling(
+                    client,
+                    client.post(
+                        "/api/auth/login",
+                        json={"username": "admin", "password": initial_password},
+                    ),
+                ),
+                interval=0.01,
+            )
+            assert login_resp.status_code == 200
+            assert login_resp.json() == {"api_key": api_key}
+
+            (creds_resp, creds_health_ms), creds_gaps_ms = await _measure_heartbeat_gaps_ms(
+                _run_with_health_polling(
+                    client,
+                    client.post(
+                        "/api/auth/credentials",
+                        json={
+                            "username": "admin",
+                            "password": updated_password,
+                            "current_password": initial_password,
+                        },
+                        headers={"X-Api-Key": api_key},
+                    ),
+                ),
+                interval=0.01,
+            )
+            assert creds_resp.status_code == 200
+            assert creds_resp.json() == {"status": "success", "api_key": api_key}
+
+            # Verify updated credentials work for subsequent login
+            relogin_resp = await client.post(
+                "/api/auth/login",
+                json={"username": "admin", "password": updated_password},
+            )
+            assert relogin_resp.status_code == 200
+            assert relogin_resp.json() == {"api_key": api_key}
+
+        for fn_name, tids in observed_threads.items():
+            assert tids, f"Expected thread observation for {fn_name}"
+            assert main_tid not in tids, f"{fn_name} executed on the main event-loop thread!"
+
+        # Blocking 600k-iteration PBKDF2 stalls the event loop for ~500ms (login) to ~1000ms (set_credentials).
+        # Keep bounds well below blocking PBKDF2 while tolerating busy CI runner jitter.
+        for label, gaps_ms, health_ms in (
+            ("login", login_gaps_ms, login_health_ms),
+            ("set_credentials", creds_gaps_ms, creds_health_ms),
+        ):
+            assert gaps_ms, f"Expected heartbeat samples during {label}"
+            assert health_ms, f"Expected /api/health samples during {label}"
+            median_gap = statistics.median(gaps_ms)
+            max_gap = max(gaps_ms)
+            max_health = max(health_ms)
+            assert median_gap < 30.0, f"{label} median heartbeat gap too high: {median_gap:.2f}ms"
+            assert max_gap < 200.0, f"{label} max heartbeat gap too high: {max_gap:.2f}ms"
+            assert max_health < 200.0, f"{label} max /api/health latency too high: {max_health:.2f}ms"
+    finally:
+        auth_router._login_failures.clear()
+
 
 

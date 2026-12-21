@@ -4,6 +4,7 @@ See docs/PLAN_auth_security.md. Not gated by SettingsRequest — auth fields liv
 directly in config.json and are only ever written here, never through the generic
 POST /settings endpoint.
 """
+import asyncio
 import logging
 import time
 from typing import Dict, Optional
@@ -113,7 +114,7 @@ async def login(body: LoginRequest, request: Request):
 
     stored_hash = config.get("auth_password_hash") or ""
     username_ok = body.username == config.get("auth_username")
-    password_ok = bool(stored_hash) and verify_password(body.password, stored_hash)
+    password_ok = bool(stored_hash) and await asyncio.to_thread(verify_password, body.password, stored_hash)
 
     if not (username_ok and password_ok):
         _record_failure(ip)
@@ -124,7 +125,7 @@ async def login(body: LoginRequest, request: Request):
     if not api_key:
         # Should not happen (main.py generates one at startup) — self-heal.
         api_key = generate_api_key()
-        storage.save_global_config({"api_key": api_key})
+        await asyncio.to_thread(storage.save_global_config, {"api_key": api_key})
     return {"api_key": api_key}
 
 
@@ -143,17 +144,22 @@ async def set_credentials(body: CredentialsRequest, request: Request):
         raise HTTPException(status_code=403, detail=REMOTE_SETUP_REFUSED)
     if credentials_set(config):
         stored_hash = config.get("auth_password_hash") or ""
-        if not body.current_password or not stored_hash or not verify_password(body.current_password, stored_hash):
+        if (
+            not body.current_password
+            or not stored_hash
+            or not await asyncio.to_thread(verify_password, body.current_password, stored_hash)
+        ):
             raise HTTPException(status_code=401, detail="Current password is required and must be correct.")
 
+    password_hash = await asyncio.to_thread(hash_password, body.password)
     update = {
         "auth_enabled": True,
         "auth_username": body.username.strip(),
-        "auth_password_hash": hash_password(body.password),
+        "auth_password_hash": password_hash,
     }
     if body.regenerate_api_key or not config.get("api_key"):
         update["api_key"] = generate_api_key()
-    storage.save_global_config(update)
+    await asyncio.to_thread(storage.save_global_config, update)
 
     logger.info("Auth credentials updated for user %r", update["auth_username"])
     return {"status": "success", "api_key": update.get("api_key") or config.get("api_key")}
