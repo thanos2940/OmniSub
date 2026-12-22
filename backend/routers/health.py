@@ -35,16 +35,44 @@ def _ok(passed: bool, detail: str = "", hint: str = "") -> Dict[str, Any]:
     return {"status": "pass" if passed else "fail", "detail": detail, "hint": hint}
 
 
-def _sample_media_dir() -> str:
+_MAX_MEDIA_DIR_PROBES = 10
+_MAX_MEDIA_EPISODES_PER_PROJECT = 5
+_MAX_MEDIA_EPISODE_READS = 50
+
+
+def _sample_media_dir(
+    *,
+    max_dir_probes: int = _MAX_MEDIA_DIR_PROBES,
+    max_episodes_per_project: int = _MAX_MEDIA_EPISODES_PER_PROJECT,
+    max_episode_reads: int = _MAX_MEDIA_EPISODE_READS,
+) -> str:
     """Find one resolved media directory from synced episodes (for a write test)."""
+    probed_dirs: set[str] = set()
+    total_reads = 0
+
     for p in storage.list_projects():
+        if total_reads >= max_episode_reads or len(probed_dirs) >= max_dir_probes:
+            break
+        project_reads = 0
         for ep in storage.list_episodes(p):
+            if (
+                project_reads >= max_episodes_per_project
+                or total_reads >= max_episode_reads
+                or len(probed_dirs) >= max_dir_probes
+            ):
+                break
+            project_reads += 1
+            total_reads += 1
             meta = storage.load_episode_metadata(p, ep) or {}
             mp = meta.get("arr_media_path")
-            if mp:
-                parent = str(Path(mp).parent)
-                if Path(parent).exists():
-                    return parent
+            if not mp:
+                continue
+            parent = str(Path(mp).parent)
+            if parent in probed_dirs:
+                continue
+            probed_dirs.add(parent)
+            if Path(parent).exists():
+                return parent
     return ""
 
 
@@ -82,31 +110,35 @@ def _check_paths(config: Dict[str, Any]) -> Dict[str, Any]:
 
 @router.get("/api/health/full")
 async def full_health() -> Dict[str, Any]:
-    config = storage.load_global_config()
+    config = await asyncio.to_thread(storage.load_global_config)
     out: Dict[str, Any] = {}
 
     # API Key check: strictly required for Google Gemini cloud architecture
-    key_ok = has_api_key()
-    if key_ok:
-        # Present is not the same as working: a revoked or mistyped key passed this
-        # check while every translation failed. The verdict is cached (10 min).
-        verdict = await _verify_api_key()
-        if verdict.get("valid") is False:
-            out["api_key"] = {
-                "status": "fail",
-                "detail": "rejected by Gemini",
-                "hint": f"Gemini refused the key ({verdict.get('error')}). Replace it in Settings.",
-            }
-        elif verdict.get("valid") is None:
-            out["api_key"] = _ok(True, "configured (Gemini unreachable — could not verify)")
-        else:
-            out["api_key"] = _ok(True, "configured")
-    else:
-        out["api_key"] = {
-            "status": "fail",
-            "detail": "missing",
-            "hint": "Set the Google Gemini API key in Settings (Required for translation pipelines).",
-        }
+    async def _check_api_key() -> Dict[str, Any]:
+        try:
+            key_ok = has_api_key()
+            if key_ok:
+                # Present is not the same as working: a revoked or mistyped key passed this
+                # check while every translation failed. The verdict is cached (10 min).
+                verdict = await _verify_api_key()
+                if verdict.get("valid") is False:
+                    return {
+                        "status": "fail",
+                        "detail": "rejected by Gemini",
+                        "hint": f"Gemini refused the key ({verdict.get('error')}). Replace it in Settings.",
+                    }
+                elif verdict.get("valid") is None:
+                    return _ok(True, "configured (Gemini unreachable — could not verify)")
+                else:
+                    return _ok(True, "configured")
+            else:
+                return {
+                    "status": "fail",
+                    "detail": "missing",
+                    "hint": "Set the Google Gemini API key in Settings (Required for translation pipelines).",
+                }
+        except Exception as e:
+            return _ok(False, str(e))
 
     # Sonarr / Radarr (concurrent, guarded)
     async def _arr(test_fn, cfg_cls, url_key, key_key, enabled_key, default_url):
@@ -123,59 +155,78 @@ async def full_health() -> Dict[str, Any]:
         except Exception as e:
             return _ok(False, str(e))
 
-    out["sonarr"], out["radarr"] = await asyncio.gather(
-        _arr(sonarr_test, SonarrConfig, "sonarr_url", "sonarr_api_key", "sonarr_enabled", "http://localhost:8989"),
-        _arr(radarr_test, RadarrConfig, "radarr_url", "radarr_api_key", "radarr_enabled", "http://localhost:7878"),
-    )
-
-    out["paths"] = await asyncio.to_thread(_check_paths, config)
+    async def _check_paths_async() -> Dict[str, Any]:
+        try:
+            return await asyncio.to_thread(_check_paths, config)
+        except Exception as e:
+            return _ok(False, str(e))
 
     # Worker + queue
-    try:
-        from services.background_worker import worker
-        from utils.translation_queue import TranslationQueue
-        summary = TranslationQueue().get_summary()
-        running = bool(worker.running_task and not worker.running_task.done())
-        out["worker"] = {
-            "status": "pass" if running else "fail",
-            "running": running,
-            "paused": config.get("queue_worker_paused", False),
-            "queue": summary,
-            "hint": "" if running else "Background worker is not running — restart the backend.",
-        }
-    except Exception as e:
-        out["worker"] = _ok(False, str(e))
+    async def _check_worker() -> Dict[str, Any]:
+        try:
+            from services.background_worker import worker
+            from utils.translation_queue import TranslationQueue
+            summary = await asyncio.to_thread(lambda: TranslationQueue().get_summary())
+            running = bool(worker.running_task and not worker.running_task.done())
+            return {
+                "status": "pass" if running else "fail",
+                "running": running,
+                "paused": config.get("queue_worker_paused", False),
+                "queue": summary,
+                "hint": "" if running else "Background worker is not running — restart the backend.",
+            }
+        except Exception as e:
+            return _ok(False, str(e))
 
     # ffmpeg (embedded subtitle extraction)
-    try:
-        from integrations.embedded_subs import tools_status
-        if not config.get("embedded_extraction_enabled", False):
-            out["ffmpeg"] = {
-                "status": "skip",
-                "detail": "embedded extraction disabled",
-                "hint": "Enable it in Settings to extract subtitles muxed into media files.",
-            }
-        else:
-            status = tools_status(config)
-            out["ffmpeg"] = {
+    async def _check_ffmpeg() -> Dict[str, Any]:
+        try:
+            from integrations.embedded_subs import tools_status
+            if not config.get("embedded_extraction_enabled", False):
+                return {
+                    "status": "skip",
+                    "detail": "embedded extraction disabled",
+                    "hint": "Enable it in Settings to extract subtitles muxed into media files.",
+                }
+            status = await asyncio.to_thread(tools_status, config)
+            return {
                 "status": "pass" if status["available"] else "fail",
                 "detail": status["ffmpeg"] or "ffmpeg/ffprobe not found",
                 "hint": "" if status["available"] else "Install ffmpeg or set ffmpeg_path in Settings — extraction is skipped without it.",
             }
-    except Exception as e:
-        out["ffmpeg"] = _ok(False, str(e))
+        except Exception as e:
+            return _ok(False, str(e))
 
     # Disk
-    try:
-        usage = shutil.disk_usage(str(storage.PROJECTS_DIR))
-        free_gb = round(usage.free / (1024 ** 3), 1)
-        out["disk"] = _ok(
-            free_gb > 1.0,
-            f"{free_gb} GB free",
-            "" if free_gb > 1.0 else "Low disk space for translations/checkpoints.",
-        )
-    except Exception as e:
-        out["disk"] = _ok(False, str(e))
+    async def _check_disk() -> Dict[str, Any]:
+        try:
+            usage = await asyncio.to_thread(shutil.disk_usage, str(storage.PROJECTS_DIR))
+            free_gb = round(usage.free / (1024 ** 3), 1)
+            return _ok(
+                free_gb > 1.0,
+                f"{free_gb} GB free",
+                "" if free_gb > 1.0 else "Low disk space for translations/checkpoints.",
+            )
+        except Exception as e:
+            return _ok(False, str(e))
+
+    (
+        out["api_key"],
+        out["sonarr"],
+        out["radarr"],
+        out["paths"],
+        out["worker"],
+        out["ffmpeg"],
+        out["disk"],
+    ) = await asyncio.gather(
+        _check_api_key(),
+        _arr(sonarr_test, SonarrConfig, "sonarr_url", "sonarr_api_key", "sonarr_enabled", "http://localhost:8989"),
+        _arr(radarr_test, RadarrConfig, "radarr_url", "radarr_api_key", "radarr_enabled", "http://localhost:7878"),
+        _check_paths_async(),
+        _check_worker(),
+        _check_ffmpeg(),
+        _check_disk(),
+    )
 
     # Webhooks
     secret = (config.get("webhook_secret") or "").strip()
