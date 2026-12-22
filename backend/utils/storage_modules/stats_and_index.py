@@ -10,6 +10,7 @@ from collections import Counter
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple, Union
 
+from utils.http_etag import etag_from_payload
 from utils.storage_modules.atomic_io import (
     _get_resolved_projects_dir,
     _safe_episode_dir,
@@ -23,6 +24,7 @@ _arr_library_cache = None
 _arr_library_cache_root: Optional[str] = None
 _library_cache = None
 _library_cache_root: Optional[str] = None
+_library_cache_etag: Optional[str] = None
 _line_freq_cache: Dict[Tuple[str, str], Dict[str, int]] = {}
 
 # Thread-safe cache of resolved project.json path -> ((st_mtime_ns, st_size), is_disabled).
@@ -54,12 +56,13 @@ def invalidate_project_line_frequencies_cache(
 
 
 def invalidate_arr_library_cache() -> None:
-    global _arr_library_cache, _arr_library_cache_root, _library_cache, _library_cache_root
+    global _arr_library_cache, _arr_library_cache_root, _library_cache, _library_cache_root, _library_cache_etag
     with _cache_lock:
         _arr_library_cache = None
         _arr_library_cache_root = None
         _library_cache = None
         _library_cache_root = None
+        _library_cache_etag = None
         _line_freq_cache.clear()
     try:
         from services.universe import invalidate_overview_cache
@@ -351,7 +354,7 @@ def update_library_cache_for_project(
     projects_root: Optional[str] = None,
 ) -> None:
     """Patch a single project in _library_cache and _arr_library_cache without rescanning others."""
-    global _library_cache, _library_cache_root, _arr_library_cache, _arr_library_cache_root
+    global _library_cache, _library_cache_root, _library_cache_etag, _arr_library_cache, _arr_library_cache_root
     with _cache_lock:
         if _library_cache is None and _arr_library_cache is None:
             return
@@ -361,6 +364,7 @@ def update_library_cache_for_project(
             if _library_cache_root != current_root:
                 _library_cache = None
                 _library_cache_root = None
+                _library_cache_etag = None
             else:
                 groups: Dict[str, list] = {
                     g: [dict(e) for e in _library_cache[g] if e["name"] != project_name]
@@ -369,6 +373,7 @@ def update_library_cache_for_project(
                 group, entry = _build_library_entry(project_name, meta)
                 groups[group].append(entry)
                 _library_cache = _finalize_library(groups)
+                _library_cache_etag = None
 
         if _arr_library_cache is not None:
             if _arr_library_cache_root != current_root:
@@ -392,7 +397,7 @@ def remove_project_from_library_cache(
     projects_root: Optional[str] = None,
 ) -> None:
     """Remove a single project from _library_cache and _arr_library_cache without rescanning others."""
-    global _library_cache, _library_cache_root, _arr_library_cache, _arr_library_cache_root
+    global _library_cache, _library_cache_root, _library_cache_etag, _arr_library_cache, _arr_library_cache_root
     with _cache_lock:
         if _library_cache is None and _arr_library_cache is None:
             return
@@ -402,12 +407,14 @@ def remove_project_from_library_cache(
             if _library_cache_root != current_root:
                 _library_cache = None
                 _library_cache_root = None
+                _library_cache_etag = None
             else:
                 groups: Dict[str, list] = {
                     g: [dict(e) for e in _library_cache[g] if e["name"] != project_name]
                     for g in _LIBRARY_GROUPS
                 }
                 _library_cache = _finalize_library(groups)
+                _library_cache_etag = None
 
         if _arr_library_cache is not None:
             if _arr_library_cache_root != current_root:
@@ -501,7 +508,7 @@ def get_library() -> Dict:
     loads in one small answer however large the glossaries grow. Reads from the SQLite ``projects_index``
     table on cold cache misses and falls back to scanning ``project.json`` files if the index is empty,
     mismatched, or unavailable."""
-    global _library_cache, _library_cache_root
+    global _library_cache, _library_cache_root, _library_cache_etag
     root = _get_resolved_projects_dir()
     projects_root = str(root)
     with _cache_lock:
@@ -604,7 +611,28 @@ def get_library() -> Dict:
     with _cache_lock:
         _library_cache = result
         _library_cache_root = projects_root
+        _library_cache_etag = None
     return result
+
+
+def get_library_with_etag() -> Tuple[Dict, str]:
+    """Return ``(library_payload, weak_etag)`` sharing the in-memory ``_library_cache``."""
+    global _library_cache_etag
+    root = _get_resolved_projects_dir()
+    projects_root = str(root)
+    with _cache_lock:
+        if _library_cache is not None and _library_cache_root == projects_root:
+            if _library_cache_etag is None:
+                _library_cache_etag = etag_from_payload(_library_cache)
+            return _library_cache, _library_cache_etag
+
+    result = get_library()
+    with _cache_lock:
+        if _library_cache is result and _library_cache_root == projects_root:
+            if _library_cache_etag is None:
+                _library_cache_etag = etag_from_payload(result)
+            return result, _library_cache_etag
+    return result, etag_from_payload(result)
 
 
 def _count_normalized_lines(data: Optional[List[Dict]]) -> Dict[str, int]:

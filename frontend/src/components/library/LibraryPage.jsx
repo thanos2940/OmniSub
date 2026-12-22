@@ -12,11 +12,13 @@ import NewProjectModal from './NewProjectModal';
 import AddToUniverseModal from './AddToUniverseModal';
 import { describeEnqueueResult, itemPriority } from './libraryUtils';
 import { getSavedSyncOptions } from './syncOptions';
+import { seedLibraryCache } from '../../utils/libraryCache';
 
 const PRIORITY_RANK = { high: 0, normal: 1, low: 2, ignored: 3 };
 const PAGE = 200;               // rows rendered at first (and per "Show more"); a big library renders in steps
 const RELOAD_GAP_MS = 15000;    // finished episodes reload the counts at most this often
 const NO_COUNTS = {};
+const isDocumentHidden = () => typeof document !== 'undefined' && document.hidden;
 
 const byName = (a, b) => (a.show_name || a.name || '').localeCompare(b.show_name || b.name || '');
 const missingOf = (item) => Math.max(0, (item.episode_count || 0) - (item.translated_count || 0));
@@ -53,15 +55,36 @@ export default function LibraryPage() {
 
     // Every project in one small answer (GET /api/library). Per-title queue counts are not in it: they come with
     // the activity snapshot every page already polls (`snapshot.by_project`).
+    const etagRef = useRef(null);
+    const loadControllerRef = useRef(null);
     const loadLibrary = useCallback(async () => {
+        loadControllerRef.current?.abort();
+        const controller = new AbortController();
+        loadControllerRef.current = controller;
         try {
-            const res = await api.getLibrary();
+            const res = await api.getLibrary({ etag: etagRef.current, signal: controller.signal });
+            if (controller.signal.aborted || loadControllerRef.current !== controller) return;
+            const nextEtag = res?.headers?.etag ?? res?.headers?.ETag;
+            if (nextEtag) etagRef.current = nextEtag;
+            if (res?.status === 304) return;
             setLibrary(res.data);
+            seedLibraryCache(res.data);
         } catch (err) {
+            if (
+                controller.signal.aborted
+                || err?.name === 'CanceledError'
+                || err?.name === 'AbortError'
+                || err?.code === 'ERR_CANCELED'
+            ) {
+                return;
+            }
             console.error('Failed to load library', err);
             toast.error('Could not load the library.');
         } finally {
-            setLoading(false);
+            if (loadControllerRef.current === controller) {
+                loadControllerRef.current = null;
+                setLoading(false);
+            }
         }
     }, [toast]);
 
@@ -81,9 +104,10 @@ export default function LibraryPage() {
         : 0;
 
     // A finished episode changes a title's counts: reload them, at most every RELOAD_GAP_MS (a runner finishing an
-    // episode every minute must not reload the library each time it does).
+    // episode every minute must not reload the library each time it does). Defer reloads while the tab is hidden
+    // and perform one catch-up load when it becomes visible again.
     const finishedCount = summaryNow?.completed ?? null;
-    const reloadState = useRef({ seen: null, last: 0, timer: null });
+    const reloadState = useRef({ seen: null, last: 0, timer: null, pendingWhileHidden: false });
     useEffect(() => {
         const st = reloadState.current;
         if (finishedCount == null) return;
@@ -92,15 +116,49 @@ export default function LibraryPage() {
             return;
         }
         st.seen = finishedCount;
+        if (isDocumentHidden()) {
+            st.pendingWhileHidden = true;
+            if (st.timer) {
+                clearTimeout(st.timer);
+                st.timer = null;
+            }
+            return;
+        }
         if (st.timer) return;
         const wait = Math.max(0, st.last + RELOAD_GAP_MS - Date.now());
         st.timer = setTimeout(() => {
             st.timer = null;
+            if (isDocumentHidden()) {
+                st.pendingWhileHidden = true;
+                return;
+            }
             st.last = Date.now();
             loadLibrary();
         }, wait);
     }, [finishedCount, loadLibrary]);
-    useEffect(() => () => clearTimeout(reloadState.current.timer), []);
+
+    useEffect(() => {
+        if (typeof document === 'undefined') return undefined;
+        const onVisibilityChange = () => {
+            const st = reloadState.current;
+            if (document.hidden || !st.pendingWhileHidden) return;
+            st.pendingWhileHidden = false;
+            if (st.timer) {
+                clearTimeout(st.timer);
+                st.timer = null;
+            }
+            st.last = Date.now();
+            loadLibrary();
+        };
+        document.addEventListener('visibilitychange', onVisibilityChange);
+        return () => document.removeEventListener('visibilitychange', onVisibilityChange);
+    }, [loadLibrary]);
+
+    useEffect(() => () => {
+        clearTimeout(reloadState.current.timer);
+        reloadState.current.timer = null;
+        loadControllerRef.current?.abort();
+    }, []);
 
     // The library sync runs as a background job.
     useEffect(() => {

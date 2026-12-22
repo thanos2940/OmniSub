@@ -99,6 +99,27 @@ describe('api', () => {
         });
     });
 
+    it('getLibrary supports zero arguments and forwards optional etag and AbortSignal via conditionalGet', async () => {
+        await api.getLibrary();
+        expect(axios.get.mock.calls[0][0]).toMatch(/\/api\/library$/);
+        expect(axios.get.mock.calls[0][1]).toMatchObject({
+            timeout: 60000,
+            headers: {},
+            signal: undefined,
+        });
+        expect(axios.get.mock.calls[0][1].validateStatus(304)).toBe(true);
+
+        const controller = new AbortController();
+        await api.getLibrary({ etag: 'W/"lib-1"', signal: controller.signal });
+        expect(axios.get.mock.calls[1][0]).toMatch(/\/api\/library$/);
+        expect(axios.get.mock.calls[1][1]).toMatchObject({
+            timeout: 60000,
+            headers: { 'If-None-Match': 'W/"lib-1"' },
+            signal: controller.signal,
+        });
+        expect(axios.get.mock.calls[1][1].validateStatus(304)).toBe(true);
+    });
+
     it('getQueue omits active_only by default and sends active_only: true when enabled', async () => {
         const controller = new AbortController();
         await api.getQueue(false, 'ShowA', controller.signal);

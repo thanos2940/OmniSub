@@ -517,3 +517,113 @@ class TestSystemUpdateStatusSubprocessAndEventLoop:
         assert svc.get_current_version_info()["commit_hash"] == "3" * 40
         assert len(calls) > 0
 
+
+# ---------------------------------------------------------------------------
+# GET /api/library
+# ---------------------------------------------------------------------------
+
+class TestLibraryEtag:
+
+    def test_emits_weak_etag_304_stale_and_updates_on_project_and_episode_mutations(
+        self, client, tmp_path, monkeypatch
+    ):
+        from utils import storage
+
+        monkeypatch.setattr(storage, "PROJECTS_DIR", tmp_path)
+        storage.invalidate_arr_library_cache()
+
+        try:
+            # 1. Initial GET returns 200 with weak ETag
+            first = client.get("/api/library")
+            assert first.status_code == 200
+            etag1 = first.headers.get("etag")
+            assert etag1 and etag1.startswith('W/"')
+            assert first.json()["totals"] == {
+                "series": 0,
+                "movies": 0,
+                "universes": 0,
+                "other": 0,
+                "ignored": 0,
+            }
+
+            # 2. Matching If-None-Match returns 304 with empty body and matching ETag
+            second = client.get("/api/library", headers={"If-None-Match": etag1})
+            assert second.status_code == 304
+            assert not second.content
+            assert second.headers.get("etag") == etag1
+
+            # 3. Stale If-None-Match returns 200 with payload and current ETag
+            stale = client.get("/api/library", headers={"If-None-Match": 'W/"stale-library"'})
+            assert stale.status_code == 200
+            assert stale.headers.get("etag") == etag1
+
+            # 4. Creating a project updates the cached ETag and returns 200
+            storage.create_project(
+                "EtagTestShow",
+                {
+                    "show_name": "Etag Test Show",
+                    "target_language": "Greek",
+                    "type": "show",
+                    "translation_priority": "normal",
+                },
+            )
+            after_create = client.get("/api/library", headers={"If-None-Match": etag1})
+            assert after_create.status_code == 200
+            etag2 = after_create.headers.get("etag")
+            assert etag2 and etag2 != etag1
+            assert len(after_create.json()["other"]) == 1
+            assert after_create.json()["other"][0]["episode_count"] == 0
+
+            # Warm 304 with the new ETag
+            warm_304 = client.get("/api/library", headers={"If-None-Match": etag2})
+            assert warm_304.status_code == 304
+            assert not warm_304.content
+
+            # 5. Episode mutation updates counts and changes the ETag
+            storage.save_episode(
+                "EtagTestShow",
+                "S01E01",
+                [{"index": 1, "original": "Hello", "translation": "Γεια"}],
+                metadata={"status": "completed", "translated_lines": 1, "total_lines": 1},
+            )
+            after_episode = client.get("/api/library", headers={"If-None-Match": etag2})
+            assert after_episode.status_code == 200
+            etag3 = after_episode.headers.get("etag")
+            assert etag3 and etag3 != etag2
+            assert after_episode.json()["other"][0]["episode_count"] == 1
+
+            # 6. Project metadata mutation updates the ETag
+            meta = storage.load_project_metadata("EtagTestShow")
+            meta["show_name"] = "Etag Test Show Updated"
+            storage.save_project_metadata("EtagTestShow", meta)
+            after_meta = client.get("/api/library", headers={"If-None-Match": etag3})
+            assert after_meta.status_code == 200
+            etag4 = after_meta.headers.get("etag")
+            assert etag4 and etag4 != etag3
+            assert after_meta.json()["other"][0]["show_name"] == "Etag Test Show Updated"
+
+            # 7. Deleting the project updates the ETag again
+            storage.delete_project("EtagTestShow")
+            after_delete = client.get("/api/library", headers={"If-None-Match": etag4})
+            assert after_delete.status_code == 200
+            etag5 = after_delete.headers.get("etag")
+            assert etag5 and etag5 != etag4
+            assert after_delete.json()["other"] == []
+        finally:
+            storage.invalidate_arr_library_cache()
+
+    @pytest.mark.asyncio
+    async def test_direct_python_call_without_request_returns_dict(self, tmp_path, monkeypatch):
+        from routers import projects as projects_router
+        from utils import storage
+
+        monkeypatch.setattr(storage, "PROJECTS_DIR", tmp_path)
+        storage.invalidate_arr_library_cache()
+        try:
+            result = await projects_router.library()
+            assert isinstance(result, dict)
+            assert set(result) >= {"series", "movies", "universes", "other", "ignored", "totals"}
+        finally:
+            storage.invalidate_arr_library_cache()
+
+

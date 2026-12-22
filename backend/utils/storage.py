@@ -100,6 +100,7 @@ from utils.storage_modules.stats_and_index import (
     update_project_stats_on_change,
     get_arr_library,
     get_library,
+    get_library_with_etag,
     get_project_line_frequencies,
     _arr_library_cache,
 )
@@ -158,5 +159,6 @@ __all__ = [
     "update_project_stats_on_change",
     "get_arr_library",
     "get_library",
+    "get_library_with_etag",
     "get_project_line_frequencies",
 ]

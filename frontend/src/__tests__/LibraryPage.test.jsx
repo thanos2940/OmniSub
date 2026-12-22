@@ -24,7 +24,9 @@ vi.mock('../components/library/AddToUniverseModal', () => ({ default: () => null
 vi.mock('../components/project/modals/EmbeddedTracksModal', () => ({ default: () => null }));
 
 import { api } from '../api';
+import CommandPalette from '../components/CommandPalette';
 import LibraryPage from '../components/library/LibraryPage';
+import { getCachedLibraryProjects, invalidateLibraryCache } from '../utils/libraryCache';
 
 const flush = () => act(async () => {
     await Promise.resolve();
@@ -155,5 +157,184 @@ describe('LibraryPage sorting narrowing and live queue badges', () => {
         expect(screen.queryByText('Zeta')).not.toBeInTheDocument();
         expect(screen.getByText('Translating')).toBeInTheDocument();
         expect(screen.getByText('1 queued')).toBeInTheDocument();
+    });
+});
+
+describe('LibraryPage ETag, visibility guard, abort cleanup, and cache priming', () => {
+    const setDocumentHidden = (hidden) => {
+        Object.defineProperty(document, 'hidden', {
+            configurable: true,
+            get: () => hidden,
+        });
+    };
+
+    beforeEach(() => {
+        vi.useFakeTimers();
+        pushJobState = null;
+        invalidateLibraryCache();
+        setDocumentHidden(false);
+        api.getLibrary.mockReset();
+        api.getArrStatus.mockReset();
+        api.getSettings.mockReset();
+        toast.error.mockReset();
+        api.getLibrary.mockResolvedValue({
+            status: 200,
+            headers: { etag: 'W/"lib-1"' },
+            data: sampleLibrary,
+        });
+        api.getArrStatus.mockResolvedValue({ data: { sonarr: { configured: true }, radarr: { configured: false } } });
+        api.getSettings.mockResolvedValue({ data: { default_target_language: 'Greek' } });
+    });
+
+    afterEach(() => {
+        setDocumentHidden(false);
+        vi.useRealTimers();
+        vi.restoreAllMocks();
+    });
+
+    it('defers finishedCount reloads while hidden and performs one catch-up reload on visibilitychange', async () => {
+        renderLibrary({ summary: { completed: 0, pending: 3, running: 1 }, by_project: {} });
+        await flush();
+
+        expect(api.getLibrary).toHaveBeenCalledTimes(1);
+        expect(api.getLibrary.mock.calls[0][0]).toMatchObject({ etag: null });
+
+        // Hide tab and emit three completion increments spaced past RELOAD_GAP_MS.
+        setDocumentHidden(true);
+        for (const completed of [1, 2, 3]) {
+            await act(async () => {
+                pushJobState(prev => ({
+                    ...prev,
+                    snapshot: {
+                        summary: { completed, pending: 3 - completed, running: 0 },
+                        by_project: {},
+                    },
+                }));
+            });
+            await act(async () => {
+                await vi.advanceTimersByTimeAsync(20000);
+            });
+        }
+
+        // Zero hidden-tab reloads must have occurred.
+        expect(api.getLibrary).toHaveBeenCalledTimes(1);
+
+        // Return to visible tab -> triggers exactly one catch-up reload carrying the stored ETag.
+        setDocumentHidden(false);
+        await act(async () => {
+            document.dispatchEvent(new Event('visibilitychange'));
+            await Promise.resolve();
+            await Promise.resolve();
+        });
+
+        expect(api.getLibrary).toHaveBeenCalledTimes(2);
+        expect(api.getLibrary.mock.calls[1][0]).toMatchObject({ etag: 'W/"lib-1"' });
+
+        // A second visibilitychange with no new completions must not refetch.
+        await act(async () => {
+            document.dispatchEvent(new Event('visibilitychange'));
+            await Promise.resolve();
+        });
+        expect(api.getLibrary).toHaveBeenCalledTimes(2);
+    });
+
+    it('preserves existing library state on HTTP 304 and seeds libraryCache on HTTP 200', async () => {
+        api.getLibrary
+            .mockResolvedValueOnce({
+                status: 200,
+                headers: { etag: 'W/"lib-v1"' },
+                data: sampleLibrary,
+            })
+            .mockResolvedValueOnce({
+                status: 304,
+                headers: { etag: 'W/"lib-v1"' },
+                data: '',
+            });
+
+        renderLibrary({ summary: { completed: 0 }, by_project: {} });
+        await flush();
+
+        expect(screen.getByText('Alpha')).toBeInTheDocument();
+        expect(screen.getByText('Beta')).toBeInTheDocument();
+
+        // Shared cache should be primed immediately from the initial 200 response.
+        const cached = getCachedLibraryProjects();
+        expect(cached.isFresh).toBe(true);
+        expect(cached.projects.map(p => p.name)).toEqual(['Zeta', 'Alpha', 'Beta']);
+
+        // Trigger a reload that answers 304 -> existing rows remain intact and no error toast is shown.
+        await act(async () => {
+            pushJobState(prev => ({
+                ...prev,
+                snapshot: { summary: { completed: 1 }, by_project: {} },
+            }));
+        });
+        await act(async () => {
+            await vi.advanceTimersByTimeAsync(16000);
+            await Promise.resolve();
+            await Promise.resolve();
+        });
+
+        expect(api.getLibrary).toHaveBeenCalledTimes(2);
+        expect(api.getLibrary.mock.calls[1][0]).toMatchObject({ etag: 'W/"lib-v1"' });
+        expect(screen.getByText('Alpha')).toBeInTheDocument();
+        expect(screen.getByText('Beta')).toBeInTheDocument();
+        expect(toast.error).not.toHaveBeenCalled();
+    });
+
+    it('aborts in-flight getLibrary request and cleans up visibilitychange listener on unmount', async () => {
+        let capturedSignal = null;
+        let rejectRequest = null;
+        api.getLibrary.mockImplementationOnce(({ signal }) => {
+            capturedSignal = signal;
+            return new Promise((_resolve, reject) => {
+                rejectRequest = reject;
+            });
+        });
+
+        const { unmount } = renderLibrary({ summary: { completed: 0 }, by_project: {} });
+        await flush();
+
+        expect(capturedSignal).toBeTruthy();
+        expect(capturedSignal.aborted).toBe(false);
+
+        unmount();
+        expect(capturedSignal.aborted).toBe(true);
+
+        // Settling the aborted promise with a CanceledError must not toast an error.
+        await act(async () => {
+            const err = new Error('canceled');
+            err.name = 'CanceledError';
+            err.code = 'ERR_CANCELED';
+            rejectRequest(err);
+            await Promise.resolve();
+        });
+        expect(toast.error).not.toHaveBeenCalled();
+    });
+
+    it('primes CommandPalette so opening it after LibraryPage loads issues zero duplicate api.getLibrary calls', async () => {
+        render(
+            <TestJobProvider
+                initial={{
+                    activeJobs: {},
+                    addJob: vi.fn(),
+                    snapshot: { summary: {}, by_project: {} },
+                    refresh: vi.fn(),
+                }}
+            >
+                <MemoryRouter>
+                    <LibraryPage />
+                    <CommandPalette />
+                </MemoryRouter>
+            </TestJobProvider>
+        );
+        await flush();
+
+        expect(api.getLibrary).toHaveBeenCalledTimes(1);
+
+        // Open CommandPalette with Ctrl+K -> renders titles from primed cache with zero extra fetches.
+        fireEvent.keyDown(window, { key: 'k', ctrlKey: true });
+        expect(screen.getByPlaceholderText('Search titles, pages and actions...')).toBeInTheDocument();
+        expect(api.getLibrary).toHaveBeenCalledTimes(1);
     });
 });
