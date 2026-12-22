@@ -782,11 +782,10 @@ async def clear_episode_translation(project_name: str, episode_name: str, delete
 # Translate / Retranslate / Merge
 # ---------------------------------------------------------------------------
 
-@router.post("/projects/{project_name}/episodes/{episode_name}/retranslate")
-async def retranslate_episode(
+def _retranslate_episode_sync(
     project_name: str,
     episode_name: str,
-    request: TranslateRequest
+    request: TranslateRequest,
 ):
     validate_api_key()
     metadata = storage.load_project_metadata(project_name) or {}
@@ -814,7 +813,7 @@ async def retranslate_episode(
         "top_p": storage.get_project_setting(metadata, "top_p") or global_config.get("top_p")
     }
     
-    from routers.pipeline import _pipeline_thread_lock
+    from routers.pipeline import _episode_enqueue_lock
     from utils.translation_queue import (
         KIND_TRANSLATION,
         TranslationQueue,
@@ -823,7 +822,7 @@ async def retranslate_episode(
     from services.queue_service import enqueue_translation, PRIORITY_MANUAL
 
     tq = TranslationQueue()
-    with _pipeline_thread_lock:
+    with _episode_enqueue_lock:
         found = tq.find_items_by_episodes(
             [(project_name, episode_name)],
             kinds=(KIND_TRANSLATION,),
@@ -860,6 +859,20 @@ async def retranslate_episode(
         "item_id": item_id,
         "comparison_key": comparison_key
     }
+
+
+@router.post("/projects/{project_name}/episodes/{episode_name}/retranslate")
+async def retranslate_episode(
+    project_name: str,
+    episode_name: str,
+    request: TranslateRequest
+):
+    return await asyncio.to_thread(
+        _retranslate_episode_sync,
+        project_name,
+        episode_name,
+        request,
+    )
 
 
 def _load_retranslate_line_context_sync(

@@ -427,16 +427,33 @@ def _stop_running_work() -> None:
     cancel_agent_claims()
 
 
+def _cancel_all_queue_items_sync(target_status: str) -> int:
+    return TranslationQueue().cancel_all(target_status)
+
+
+def _clear_queue_sync(target_status: str) -> int:
+    return TranslationQueue().clear(target_status)
+
+
+def _delete_queue_item_sync(item_id: str) -> bool:
+    return TranslationQueue().delete_item(item_id)
+
+
+def _unpause_daily_limit_items_sync() -> None:
+    TranslationQueue().unpause_daily_limit_items(
+        lambda m: per_model_rate_limiter.get_limiter(m)._daily_exhausted
+    )
+
+
 @router.post("/api/queue/cancel-all")
 async def cancel_all_queue_items(request: Optional[CancelAllRequest] = None, status: Optional[str] = None):
     """Cancel queue items by status: ``active`` (the default: waiting and running), ``pending`` (waiting only),
     ``running``. Work on running items stops (worker jobs aborted, agent workspaces closed). The status may come
     in the body or the query string."""
-    queue = TranslationQueue()
     target_status = (request.status if request and request.status else None) or status or "active"
     if target_status in ("active", "all", "running"):
         await asyncio.to_thread(_stop_running_work)
-    cancelled_count = queue.cancel_all(target_status)
+    cancelled_count = await asyncio.to_thread(_cancel_all_queue_items_sync, target_status)
     return {"status": "success", "cancelled_count": cancelled_count, "cancelled": cancelled_count,
             "target_status": target_status}
 
@@ -444,7 +461,6 @@ async def cancel_all_queue_items(request: Optional[CancelAllRequest] = None, sta
 @router.delete("/api/queue/clear")
 async def clear_queue(status: Optional[str] = None, request: Optional[ClearQueueRequest] = None):
     """Clear queue items by status ('history', 'pending', 'cancelled', 'active', or 'all')."""
-    queue = TranslationQueue()
     target_status = status
     if request and request.status:
         target_status = request.status
@@ -455,7 +471,7 @@ async def clear_queue(status: Optional[str] = None, request: Optional[ClearQueue
     if target_status in ("all", "active", "*"):
         await asyncio.to_thread(_stop_running_work)
 
-    cleared_count = queue.clear(target_status)
+    cleared_count = await asyncio.to_thread(_clear_queue_sync, target_status)
     return {"status": "success", "cleared_count": cleared_count, "target_status": target_status}
 
 
@@ -464,8 +480,7 @@ async def delete_queue_item(item_id: str):
     """Permanently delete a single queue item (work on it is stopped first)."""
     from services.queue_service import cancel_item
     await asyncio.to_thread(cancel_item, item_id)
-    queue = TranslationQueue()
-    deleted = queue.delete_item(item_id)
+    deleted = await asyncio.to_thread(_delete_queue_item_sync, item_id)
     return {"status": "success", "deleted": deleted}
 
 
@@ -505,10 +520,7 @@ async def check_daily_limit():
 
     if outcome["cleared"]:
         # Return paused items to pending for the recovered models, then wake the worker.
-        queue = TranslationQueue()
-        queue.unpause_daily_limit_items(
-            lambda m: per_model_rate_limiter.get_limiter(m)._daily_exhausted
-        )
+        await asyncio.to_thread(_unpause_daily_limit_items_sync)
         from services.background_worker import worker
         worker.trigger()
 
