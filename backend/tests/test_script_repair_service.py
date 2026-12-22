@@ -491,3 +491,97 @@ async def test_daily_limit_exhausted_stops_repair_loop_and_flags_remaining_lines
         assert "Wrong-script" in ep[idx]["review_issues"]
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_agent_mode", [False, True], ids=["standard_llm", "agent_mode"])
+async def test_repair_chunk_forwards_sanitization_context_in_both_modes(monkeypatch, use_agent_mode):
+    from utils.llm_utils import parse_translations_from_text as real_parse
+
+    chunk = [
+        {"source": "How are you?", "current": "Ταγματάρχה", "issues": ["Wrong-script"]},
+        {"source": "He - No!", "current": "Ελ - Όχιה!", "issues": ["Wrong-script"]},
+    ]
+    reply = (
+        "```text\n"
+        "1| How are you? -> ¿Cómo estás?\n"
+        "2| El - ¡No!\n"
+        "```\n"
+        "Done."
+    )
+
+    monkeypatch.setattr("services.agy_llm.agent_mode", lambda: use_agent_mode)
+    if use_agent_mode:
+        async def fake_acomplete(prompt, **kwargs):
+            return reply
+        monkeypatch.setattr("services.agy_llm.acomplete", fake_acomplete)
+    else:
+        async def fake_generate(**kwargs):
+            return reply
+        monkeypatch.setattr("adk_agents.llm_factory.generate", fake_generate)
+
+    captured_calls = []
+
+    def spy_parse(*args, **kwargs):
+        captured_calls.append(kwargs)
+        return real_parse(*args, **kwargs)
+
+    monkeypatch.setattr("utils.llm_utils.parse_translations_from_text", spy_parse)
+
+    result = await srs._repair_chunk(chunk, "Spanish", "gemini-2.5-flash", target_lang_code="es")
+
+    assert len(captured_calls) == 1
+    assert captured_calls[0]["source_lines"] == ["How are you?", "He - No!"]
+    assert captured_calls[0]["target_lang"] == "Spanish"
+    assert captured_calls[0]["target_lang_code"] == "es"
+    assert result == {
+        1: "¿Cómo estás?",
+        2: "El - ¡No!",
+    }
+
+
+@pytest.mark.asyncio
+async def test_repair_project_scripts_passes_target_lang_code_and_handles_fenced_multiline_reply(project):
+    _seed(project, {
+        "S01E01": [
+            ("- Major!\n- Wait!", "- Ταγματάρχה!\n- Περίμενε!"),
+            ("Colonel!", "Συνταγματάρχה!"),
+        ]
+    })
+
+    captured_lang_codes = []
+    real_repair_chunk = srs._repair_chunk
+
+    async def spy_repair_chunk(chunk, target_lang_name, model_name, target_lang_code=None):
+        captured_lang_codes.append(target_lang_code)
+        return await real_repair_chunk(
+            chunk, target_lang_name, model_name, target_lang_code=target_lang_code
+        )
+
+    fenced_reply = (
+        "```\n"
+        "1| - Ταγματάρχη!\n"
+        "- Περίμενε!\n"
+        "2| Συνταγματάρχη!\n"
+        "```\n"
+        "All lines fixed."
+    )
+
+    with (
+        patch.object(srs, "_repair_chunk", side_effect=spy_repair_chunk),
+        patch("adk_agents.llm_factory.generate", _Recorder(reply=fenced_reply)),
+    ):
+        from utils.jobs_manager import create_job
+        job_id = create_job("script_repair", project_name=project)
+        await srs.repair_project_scripts(job_id, project, model="fake-model", export=False)
+
+    assert captured_lang_codes == ["el"]
+    result = jobs[job_id].result
+    assert result["lines_repaired"] == 2
+    assert result["lines_flagged"] == 0
+    ep = storage.load_episode(project, "S01E01")["data"]
+    assert ep[0]["translated"] == "- Ταγματάρχη!\n- Περίμενε!"
+    assert ep[1]["translated"] == "Συνταγματάρχη!"
+    assert "```" not in ep[1]["translated"]
+    assert "All lines fixed" not in ep[1]["translated"]
+
+
+

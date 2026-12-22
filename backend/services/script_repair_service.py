@@ -81,6 +81,7 @@ async def _repair_chunk(
     chunk: List[Dict],
     target_lang_name: str,
     model_name: str,
+    target_lang_code: Optional[str] = None,
 ) -> Dict[int, str]:
     """One model call for a whole chunk. Returns ``{item_number: corrected_text}``."""
     from adk_agents.llm_factory import generate
@@ -88,13 +89,20 @@ async def _repair_chunk(
     from utils.qc_funnel import build_repair_prompt_items
 
     prompt = build_repair_prompt_items(chunk, target_lang_name)
+    source_lines = [item.get("source") or "" for item in chunk]
+    resolved_lang_code = target_lang_code or (to_code(target_lang_name) if target_lang_name else None)
 
     from services import agy_llm
     if agy_llm.agent_mode():
         # Agent mode: the agent CLI corrects the lines (the Gemini API only for a prompt its filter refuses).
         from services import agent_prompts as ap
         response = await agy_llm.acomplete(ap.repair_prompt(prompt), purpose="script_repair")
-        parsed = parse_translations_from_text(strip_reasoning_blocks(response or ""))
+        parsed = parse_translations_from_text(
+            strip_reasoning_blocks(response or ""),
+            source_lines=source_lines,
+            target_lang=target_lang_name,
+            target_lang_code=resolved_lang_code,
+        )
         return {p["index"]: (p["text"] or "").strip() for p in parsed}
 
     response = await generate(
@@ -103,7 +111,12 @@ async def _repair_chunk(
         system_instruction=f"You are a meticulous {target_lang_name} subtitle corrector.",
         role="repair",
     )
-    parsed = parse_translations_from_text(strip_reasoning_blocks(response or ""))
+    parsed = parse_translations_from_text(
+        strip_reasoning_blocks(response or ""),
+        source_lines=source_lines,
+        target_lang=target_lang_name,
+        target_lang_code=resolved_lang_code,
+    )
     return {p["index"]: (p["text"] or "").strip() for p in parsed}
 
 
@@ -160,7 +173,12 @@ async def repair_project_scripts(
 
             for c_i, chunk in enumerate(chunks):
                 try:
-                    by_item = await _repair_chunk(chunk, target_lang, model)
+                    by_item = await _repair_chunk(
+                        chunk,
+                        target_lang,
+                        model,
+                        target_lang_code=target_code,
+                    )
                     requests_made += 1
                 except DailyLimitExhausted:
                     update_job(job_id, log="Daily model quota exhausted — remaining lines stay flagged for review")

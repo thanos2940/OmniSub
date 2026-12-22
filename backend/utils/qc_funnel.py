@@ -515,7 +515,13 @@ async def run_repair_pass(
         temperature=0.2,
         role="repair",
     )
-    parsed = parse_translations_from_text(strip_reasoning_blocks(response or ""))
+    source_lines = [parsed_srt[t["index"]].get("original") or "" for t in tickets]
+    parsed = parse_translations_from_text(
+        strip_reasoning_blocks(response or ""),
+        source_lines=source_lines,
+        target_lang=target_lang_name,
+        target_lang_code=target_lang_code,
+    )
     by_item = {p["index"]: p["text"] for p in parsed}
 
     glossary_entries, glossary_index = _build_glossary_index(glossary, target_lang_name, vocab=vocab)
