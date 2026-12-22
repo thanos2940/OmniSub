@@ -66,7 +66,10 @@ def no_leaked_daily_quota():
     yield
     from utils.rate_limiter import per_model_rate_limiter
     for model in list(per_model_rate_limiter.exhausted_models()):
-        per_model_rate_limiter.get_limiter(model).clear_daily_limit()
+        # Set directly: clear_daily_limit() would also save, to whatever STATE_FILE this test mocked.
+        limiter = per_model_rate_limiter.get_limiter(model)
+        limiter._daily_exhausted = False
+        limiter._next_daily_probe = 0.0
 
 
 @pytest.fixture(autouse=True)
