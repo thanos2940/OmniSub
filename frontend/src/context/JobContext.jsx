@@ -36,6 +36,8 @@ const GRACE_MS = 10 * 1000;              // a vanished snapshot entry stays this
 const HOUSEKEEPING_MS = 30 * 1000;
 const WS_RECONNECT_BASE_MS = 3000;
 const WS_RECONNECT_MAX_MS = 60000;
+const EVENT_POLL_BASE_MS = 6000;
+const EVENT_POLL_MAX_MS = 60000;
 const FINAL_FETCH_ATTEMPTS = 3;          // a non-terminal answer is re-checked this many times
 const TERMINAL_STATUSES = ['completed', 'failed', 'cancelled'];
 const REFRESH_EVENTS = [
@@ -531,7 +533,11 @@ export const JobProvider = ({ children }) => {
     useEffect(() => {
         let ws = null;
         let reconnectTimeout = null;
-        let pollInterval = null;
+        let eventPollTimeout = null;
+        let eventPollInFlight = false;
+        let eventPollController = null;
+        let eventPollErrors = 0;
+        let eventEtag = null;
         let lastEventId = null;
         let isUnmounted = false;
         let reconnectAttempt = 0;
@@ -539,10 +545,29 @@ export const JobProvider = ({ children }) => {
 
         const isDocumentHidden = () => typeof document !== 'undefined' && document.hidden;
 
+        const isWsOpen = () => wsConnectedRef.current || (ws && ws.readyState === (WebSocket.OPEN ?? 1));
+
+        const canPollEvents = () => !isUnmounted && !isDocumentHidden() && !isWsOpen();
+
         const clearReconnectTimeout = () => {
             if (reconnectTimeout) {
                 clearTimeout(reconnectTimeout);
                 reconnectTimeout = null;
+            }
+        };
+
+        const clearEventPollTimeout = () => {
+            if (eventPollTimeout) {
+                clearTimeout(eventPollTimeout);
+                eventPollTimeout = null;
+            }
+        };
+
+        const stopEventPoll = () => {
+            clearEventPollTimeout();
+            if (eventPollController) {
+                eventPollController.abort();
+                eventPollController = null;
             }
         };
 
@@ -567,7 +592,11 @@ export const JobProvider = ({ children }) => {
         const handleIncomingEvent = (payload) => {
             if (!payload || !payload.type) return;
             if (payload.id) {
-                lastEventId = Math.max(lastEventId ?? 0, payload.id);
+                const nextId = Math.max(lastEventId ?? 0, payload.id);
+                if (nextId !== lastEventId) {
+                    lastEventId = nextId;
+                    eventEtag = null;
+                }
             }
 
             window.dispatchEvent(new CustomEvent('omnisub:event', { detail: payload }));
@@ -585,6 +614,71 @@ export const JobProvider = ({ children }) => {
             }
             if (payload.type === 'sync_completed') {
                 window.dispatchEvent(new CustomEvent('omnisub:sync-completed', { detail: data }));
+            }
+        };
+
+        const scheduleEventPoll = () => {
+            clearEventPollTimeout();
+            if (!canPollEvents() || eventPollInFlight) return;
+            const delay = eventPollErrors > 0
+                ? Math.min(EVENT_POLL_BASE_MS * (2 ** eventPollErrors), EVENT_POLL_MAX_MS)
+                : EVENT_POLL_BASE_MS;
+            eventPollTimeout = setTimeout(() => {
+                eventPollTimeout = null;
+                pollEventFallback();
+            }, delay);
+        };
+
+        const pollEventFallback = async () => {
+            if (!canPollEvents() || eventPollInFlight) return;
+            clearEventPollTimeout();
+            eventPollInFlight = true;
+            const controller = typeof AbortController === 'function' ? new AbortController() : null;
+            eventPollController = controller;
+            const sinceSent = lastEventId ?? 0;
+
+            try {
+                const res = await api.getEvents(sinceSent, controller?.signal, eventEtag);
+                if (isUnmounted || controller?.signal?.aborted) return;
+                eventPollErrors = 0;
+
+                if (res?.status === 304) {
+                    if (res.headers?.etag) eventEtag = res.headers.etag;
+                    return;
+                }
+
+                const responseEtag = res?.headers?.etag ?? res?.headers?.ETag ?? null;
+                const latestId = res?.data?.latest_id ?? 0;
+                const events = res?.data?.events || [];
+
+                if (lastEventId === null) {
+                    // First calibration run: record latest ID without replaying historical events
+                    lastEventId = latestId || (events.length > 0 ? events[events.length - 1].id : 0);
+                    eventEtag = (lastEventId ?? 0) === sinceSent ? responseEtag : null;
+                    return;
+                }
+
+                const prevEventId = lastEventId;
+                for (const ev of events) {
+                    handleIncomingEvent(ev);
+                }
+                if (latestId > lastEventId) {
+                    lastEventId = latestId;
+                }
+                eventEtag = lastEventId === prevEventId && lastEventId === sinceSent ? responseEtag : null;
+            } catch {
+                if (!isUnmounted && !controller?.signal?.aborted) {
+                    eventEtag = null;
+                    eventPollErrors += 1;
+                }
+            } finally {
+                if (eventPollController === controller) {
+                    eventPollController = null;
+                }
+                eventPollInFlight = false;
+                if (canPollEvents()) {
+                    scheduleEventPoll();
+                }
             }
         };
 
@@ -615,8 +709,10 @@ export const JobProvider = ({ children }) => {
                             return;
                         }
                         reconnectAttempt = 0;
+                        eventPollErrors = 0;
                         wsConnectedRef.current = true;
                         setWsConnected(true);
+                        stopEventPoll();
                         socket._pingInterval = setInterval(() => {
                             if (ws === socket && socket.readyState === (WebSocket.OPEN ?? 1)) {
                                 socket.send('ping');
@@ -642,6 +738,7 @@ export const JobProvider = ({ children }) => {
                         wsConnectedRef.current = false;
                         setWsConnected(false);
                         scheduleReconnect();
+                        scheduleEventPoll();
                     };
 
                     socket.onerror = () => {
@@ -654,6 +751,7 @@ export const JobProvider = ({ children }) => {
                     wsConnectedRef.current = false;
                     setWsConnected(false);
                     scheduleReconnect();
+                    scheduleEventPoll();
                 }
             } finally {
                 isConnecting = false;
@@ -664,46 +762,23 @@ export const JobProvider = ({ children }) => {
             if (isUnmounted) return;
             if (isDocumentHidden()) {
                 clearReconnectTimeout();
+                stopEventPoll();
                 return;
             }
+            eventPollErrors = 0;
             if (!hasActiveSocket()) {
                 reconnectAttempt = 0;
                 clearReconnectTimeout();
                 connectWs();
             }
-        };
-
-        const pollEventFallback = async () => {
-            if (isDocumentHidden()) return;
-            // Skip HTTP polling when WebSocket is connected and pushing events
-            if (wsConnectedRef.current || (ws && ws.readyState === (WebSocket.OPEN ?? 1))) return;
-            try {
-                const res = await api.getEvents(lastEventId ?? 0);
-                const latestId = res.data?.latest_id ?? 0;
-                const events = res.data?.events || [];
-
-                if (lastEventId === null) {
-                    // First calibration run: record latest ID without replaying historical events
-                    lastEventId = latestId || (events.length > 0 ? events[events.length - 1].id : 0);
-                    return;
-                }
-
-                for (const ev of events) {
-                    handleIncomingEvent(ev);
-                }
-                if (latestId > lastEventId) {
-                    lastEventId = latestId;
-                }
-            } catch {
-                // ignore polling errors
-            }
+            scheduleEventPoll();
         };
 
         if (typeof document !== 'undefined') {
             document.addEventListener('visibilitychange', onVisibilityChange);
         }
         if (typeof WebSocket !== 'undefined') connectWs();
-        pollInterval = setInterval(pollEventFallback, 6000);
+        scheduleEventPoll();
 
         return () => {
             isUnmounted = true;
@@ -712,7 +787,7 @@ export const JobProvider = ({ children }) => {
                 document.removeEventListener('visibilitychange', onVisibilityChange);
             }
             clearReconnectTimeout();
-            if (pollInterval) clearInterval(pollInterval);
+            stopEventPoll();
             if (ws) {
                 if (ws._pingInterval) clearInterval(ws._pingInterval);
                 ws.close();

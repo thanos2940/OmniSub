@@ -273,4 +273,22 @@ describe('api', () => {
         expect(config2.headers).toEqual({});
         expect(config2.validateStatus(304)).toBe(true);
     });
+
+    it('getEvents forwards optional signal and etag while preserving single-arg calls', async () => {
+        await api.getEvents(12);
+        const [url1, config1] = axios.get.mock.calls[0];
+        expect(url1).toMatch(/\/api\/events\/poll$/);
+        expect(config1.params).toEqual({ since: 12 });
+        expect(config1.headers).toEqual({});
+        expect(config1.validateStatus(304)).toBe(true);
+
+        const controller = new AbortController();
+        await api.getEvents(42, controller.signal, 'W/"events-42-50-42"');
+        const [url2, config2] = axios.get.mock.calls[1];
+        expect(url2).toMatch(/\/api\/events\/poll$/);
+        expect(config2.params).toEqual({ since: 42 });
+        expect(config2.signal).toBe(controller.signal);
+        expect(config2.headers).toEqual({ 'If-None-Match': 'W/"events-42-50-42"' });
+        expect(config2.validateStatus(304)).toBe(true);
+    });
 });

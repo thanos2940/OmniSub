@@ -49,6 +49,8 @@ describe('conditional polling hooks (ETag + HTTP 304)', () => {
         vi.stubGlobal('WebSocket', undefined);
         localStorage.clear();
         api.getActivity.mockReset();
+        api.getEvents.mockReset();
+        api.getEvents.mockResolvedValue({ data: { events: [], latest_id: 0 } });
         api.getQueue.mockReset();
         api.getAgentRunner.mockReset();
         api.getGlobalReviewCount.mockReset();
@@ -251,5 +253,72 @@ describe('conditional polling hooks (ETag + HTTP 304)', () => {
         expect(api.getUpdateStatus).toHaveBeenCalledTimes(3);
         expect(api.getUpdateStatus.mock.calls[2][1]).toBe('W/"upd-1"');
         expect(screen.queryByLabelText('An update is available')).not.toBeInTheDocument();
+    });
+
+    it('JobContext event fallback forwards ETag, skips replay on 304, and clears ETag on cursor advance or error', async () => {
+        api.getActivity.mockResolvedValue({ status: 200, headers: { etag: 'W/"act-e"' }, data: emptySnapshot() });
+        api.getEvents
+            .mockResolvedValueOnce({ status: 200, headers: { etag: 'W/"events-0-50-0"' }, data: { events: [], latest_id: 0 } })
+            .mockResolvedValueOnce({ status: 304, headers: { etag: 'W/"events-0-50-0"' }, data: '' })
+            .mockResolvedValueOnce({
+                status: 200,
+                headers: { etag: 'W/"events-0-50-5"' },
+                data: { events: [{ id: 5, type: 'queue_updated', data: { reason: 'enqueued' } }], latest_id: 5 },
+            })
+            .mockResolvedValueOnce({ status: 200, headers: { etag: 'W/"events-5-50-5"' }, data: { events: [], latest_id: 5 } })
+            .mockRejectedValueOnce(Object.assign(new Error('503'), { response: { status: 503 } }))
+            .mockResolvedValueOnce({ status: 200, headers: { etag: 'W/"events-5-50-5"' }, data: { events: [], latest_id: 5 } });
+
+        const received = [];
+        const onEvent = (e) => received.push(e.detail);
+        window.addEventListener('omnisub:event', onEvent);
+
+        try {
+            const wrapper = ({ children }) => <JobProvider>{children}</JobProvider>;
+            renderHook(() => useJobs(), { wrapper });
+
+            // 1. First poll at 6s (since=0, etag=null) -> stores ETag
+            await tick(6000);
+            expect(api.getEvents).toHaveBeenCalledTimes(1);
+            expect(api.getEvents.mock.calls[0][0]).toBe(0);
+            expect(api.getEvents.mock.calls[0][1]).toBeInstanceOf(AbortSignal);
+            expect(api.getEvents.mock.calls[0][2]).toBeNull();
+            expect(received).toHaveLength(0);
+
+            // 2. Second poll at 12s sends ETag -> 304 skips replay
+            await tick(6000);
+            expect(api.getEvents).toHaveBeenCalledTimes(2);
+            expect(api.getEvents.mock.calls[1][0]).toBe(0);
+            expect(api.getEvents.mock.calls[1][2]).toBe('W/"events-0-50-0"');
+            expect(received).toHaveLength(0);
+
+            // 3. Third poll at 18s sends ETag -> 200 with event id 5 replays once and clears ETag
+            await tick(6000);
+            expect(api.getEvents).toHaveBeenCalledTimes(3);
+            expect(api.getEvents.mock.calls[2][0]).toBe(0);
+            expect(api.getEvents.mock.calls[2][2]).toBe('W/"events-0-50-0"');
+            expect(received).toHaveLength(1);
+            expect(received[0]).toMatchObject({ id: 5, type: 'queue_updated' });
+
+            // 4. Fourth poll at 24s uses new cursor since=5 and cleared etag=null
+            await tick(6000);
+            expect(api.getEvents).toHaveBeenCalledTimes(4);
+            expect(api.getEvents.mock.calls[3][0]).toBe(5);
+            expect(api.getEvents.mock.calls[3][2]).toBeNull();
+
+            // 5. Fifth poll at 30s forwards new ETag, fails with 503 -> clears ETag and backs off to 12s
+            await tick(6000);
+            expect(api.getEvents).toHaveBeenCalledTimes(5);
+            expect(api.getEvents.mock.calls[4][0]).toBe(5);
+            expect(api.getEvents.mock.calls[4][2]).toBe('W/"events-5-50-5"');
+
+            // 6. Sixth poll after 12s backoff sends since=5 with cleared etag=null
+            await tick(12000);
+            expect(api.getEvents).toHaveBeenCalledTimes(6);
+            expect(api.getEvents.mock.calls[5][0]).toBe(5);
+            expect(api.getEvents.mock.calls[5][2]).toBeNull();
+        } finally {
+            window.removeEventListener('omnisub:event', onEvent);
+        }
     });
 });
