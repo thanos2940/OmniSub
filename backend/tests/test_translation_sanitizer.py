@@ -777,6 +777,78 @@ class TestMarkdownFencesAndMultilineParsing:
             {"index": 2, "text": "Τρίτη γραμμή\n~τέταρτη~ γραμμή"},
         ]
 
+class TestSourceSeparatorWhitespaceBoundaries:
+    """Regression tests ensuring Step F requires whitespace boundaries around single-char separators."""
+
+    @pytest.mark.parametrize("text, source_text, target_lang, target_lang_code", [
+        # Hyphenated compounds
+        ("Tokyo-3", "Tokyo", "English", "en"),
+        ("Tokyo-3", "Tokyo", "Greek", "el"),
+        ("Naruto-kun", "Naruto", "English", "en"),
+        ("Naruto-kun", "Naruto", "Spanish", "es"),
+        ("New York-style pizza", "New York", "English", "en"),
+        # Slash-delimited values
+        ("Unit 01/02", "Unit 01", "English", "en"),
+        ("2024/05/01", "2024", "English", "en"),
+        # Colon-separated titles
+        ("Star Wars: A New Hope", "Star Wars", "English", "en"),
+        ("Episode 1: The Beginning", "Episode 1", "English", "en"),
+        # Multiline compounds
+        ("Alex-kun\nGood morning", "Alex", "English", "en"),
+        ("Alex-kun\nΚαλημέρα", "Alex\nGood morning", "Greek", "el"),
+        # Single-sided whitespace around single-char separator must not strip
+        ("Hunter Cha- Κυνηγός Τσα", "Hunter Cha", "Greek", "el"),
+        ("Hunter Cha -Κυνηγός Τσα", "Hunter Cha", "Greek", "el"),
+        # Trailing-whitespace-only after separator must not strip to empty
+        ("Hunter Cha? -", "Hunter Cha?", "Greek", "el"),
+        # Quote-only source lines must not match empty prefixes
+        ("-> Hello", '"""', "English", "en"),
+        ("-> Hello", "'''", "English", "en"),
+        ("→ Hello", '" "', "English", "en"),
+    ])
+    def test_compounds_dates_titles_and_edge_cases_preserved(
+        self, text, source_text, target_lang, target_lang_code
+    ):
+        assert sanitize_translation_text(
+            text,
+            source_text=source_text,
+            target_lang=target_lang,
+            target_lang_code=target_lang_code,
+        ) == text
+
+    @pytest.mark.parametrize("text, source_text, target_lang, target_lang_code, expected", [
+        # Spaced single-character source echoes
+        ("Hunter Cha? - Κυνηγός Τσα;", "Hunter Cha?", "Greek", "el", "Κυνηγός Τσα;"),
+        ("Hunter Cha? | Κυνηγός Τσα;", "Hunter Cha?", "Greek", "el", "Κυνηγός Τσα;"),
+        ("Hunter Cha? = Κυνηγός Τσα;", "Hunter Cha?", "Greek", "el", "Κυνηγός Τσα;"),
+        ("Hunter Cha? / Κυνηγός Τσα;", "Hunter Cha?", "Greek", "el", "Κυνηγός Τσα;"),
+        ("Hunter Cha? : Κυνηγός Τσα;", "Hunter Cha?", "Greek", "el", "Κυνηγός Τσα;"),
+        # Latin-to-Latin spaced source echoes
+        ("How are you? - ¿Cómo estás?", "How are you?", "Spanish", "es", "¿Cómo estás?"),
+        ("How are you? | ¿Cómo estás?", "How are you?", "Spanish", "es", "¿Cómo estás?"),
+        ("How are you? = ¿Cómo estás?", "How are you?", "Spanish", "es", "¿Cómo estás?"),
+        ("How are you? / ¿Cómo estás?", "How are you?", "Spanish", "es", "¿Cómo estás?"),
+        ("How are you? : ¿Cómo estás?", "How are you?", "Spanish", "es", "¿Cómo estás?"),
+        # Arrow source echoes (with and without spaces)
+        ("Hunter Cha? -> Κυνηγός Τσα;", "Hunter Cha?", "Greek", "el", "Κυνηγός Τσα;"),
+        ("Hunter Cha?->Κυνηγός Τσα;", "Hunter Cha?", "Greek", "el", "Κυνηγός Τσα;"),
+        ("Hunter Cha? => Κυνηγός Τσα;", "Hunter Cha?", "Greek", "el", "Κυνηγός Τσα;"),
+        ("Hunter Cha? → Κυνηγός Τσα;", "Hunter Cha?", "Greek", "el", "Κυνηγός Τσα;"),
+        ("How are you?->¿Cómo estás?", "How are you?", "Spanish", "es", "¿Cómo estás?"),
+    ])
+    def test_spaced_source_echoes_and_arrows_still_stripped(
+        self, text, source_text, target_lang, target_lang_code, expected
+    ):
+        assert sanitize_translation_text(
+            text,
+            source_text=source_text,
+            target_lang=target_lang,
+            target_lang_code=target_lang_code,
+        ) == expected
+
+
+
+
 
 
 

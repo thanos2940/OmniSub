@@ -796,7 +796,7 @@ _WHITESPACE_RE = re.compile(r"\s+")
 _SRT_TIMECODE_RE = re.compile(r'^\s*\d{2}:\d{2}:\d{2}[,\.]\d{3}\s*-->\s*\d{2}:\d{2}:\d{2}[,\.]\d{3}')
 _OUTER_HTML_WRAP_RE = re.compile(r'^<([a-zA-Z0-9]+)(?:\s+[^>]*)?>(.*)</\1>$', re.DOTALL)
 _ARROW_DELIMITER_RE = re.compile(r'(?<!\d{2}:\d{2}:\d{2})\s*(?:->|=>|→)\s*(?!\d{2}:\d{2}:\d{2})')
-_SOURCE_SEP_RE = re.compile(r'^(?:->|=>|→|[:=\/\|]|-)\s*(.*)$')
+_SOURCE_SEP_RE = re.compile(r'^(?:\s*(?:->|=>|→)\s*|\s+[:=/|\-]\s+)(.*)$')
 _LEADING_COLON_EQ_RE = re.compile(r'^[:=]+\s*')
 
 
@@ -1086,10 +1086,10 @@ def sanitize_translation_text(
                             s = right_part
 
         # F. If s_line_clean is provided and matches the start of s
-        if s_line_clean and len(s_line_clean) >= 3 and not s_has_arrow:
+        if s_line_clean and not s_has_arrow:
             s_norm = s_line_clean.strip('"\'').strip()
-            if s.lower().startswith(s_norm.lower()):
-                rem = s[len(s_norm):].strip()
+            if len(s_norm) >= 3 and s.lower().startswith(s_norm.lower()):
+                rem = s[len(s_norm):]
                 sep_m = _SOURCE_SEP_RE.match(rem)
                 if sep_m and sep_m.group(1).strip():
                     s = sep_m.group(1).strip()
