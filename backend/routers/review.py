@@ -211,18 +211,12 @@ async def get_review_queue(project_name: str, episode: Optional[str] = None):
     return {"items": flagged, "count": len(flagged)}
 
 
-@router.post("/projects/{project_name}/review-queue/resolve")
-async def resolve_review_item(
+def _resolve_review_item_sync(
     project_name: str,
     episode_name: str,
     line_index: int,
     translated_text: Optional[str] = None,
 ):
-    """Mark a review-flagged line as resolved (user has verified it).
-
-    Clears the needs_review flag and review metadata for the line.
-    Optionally saves the user-edited translated text at the same time and records it in TM.
-    """
     data = storage.load_episode(project_name, episode_name)
     if not data:
         raise HTTPException(status_code=404, detail="Episode not found")
@@ -253,22 +247,43 @@ async def resolve_review_item(
             from services.translation.helpers import _record_user_edits
             _record_user_edits(project_name, episode_name, [old_line], [line], lang=lang_code)
 
-    metadata = storage.load_episode_metadata(project_name, episode_name) or {}
-    storage.save_episode(project_name, episode_name, data["data"], metadata)
-
-    # Check if there are any remaining needs_review lines in this episode
+    # Check if there are any remaining needs_review lines in this episode before saving
     remaining_review = any(l.get("needs_review") for l in data["data"])
+    metadata = storage.load_episode_metadata(project_name, episode_name) or {}
+    if not remaining_review:
+        metadata["review_status"] = "approved"
+    storage.save_episode(project_name, episode_name, data["data"], metadata)
+    return data["data"], metadata, remaining_review
+
+
+@router.post("/projects/{project_name}/review-queue/resolve")
+async def resolve_review_item(
+    project_name: str,
+    episode_name: str,
+    line_index: int,
+    translated_text: Optional[str] = None,
+):
+    """Mark a review-flagged line as resolved (user has verified it).
+
+    Clears the needs_review flag and review metadata for the line.
+    Optionally saves the user-edited translated text at the same time and records it in TM.
+    """
+    lines, metadata, remaining_review = await asyncio.to_thread(
+        _resolve_review_item_sync,
+        project_name,
+        episode_name,
+        line_index,
+        translated_text,
+    )
+
     delivered = False
     output_path = ""
     if not remaining_review:
-        # All resolved: cancel debounced task, mark approved, immediately auto-export
+        # All resolved: cancel debounced task, immediately auto-export
         key = (project_name, episode_name)
         existing_task = _export_tasks.pop(key, None)
         if existing_task and not existing_task.done():
             existing_task.cancel()
-
-        metadata["review_status"] = "approved"
-        storage.save_episode(project_name, episode_name, data["data"], metadata)
 
         try:
             from services.translation.export_formatter import auto_export_translated_subtitle
@@ -276,7 +291,7 @@ async def resolve_review_item(
                 auto_export_translated_subtitle,
                 project_name,
                 episode_name,
-                data["data"],
+                lines,
                 metadata,
                 True,
             )
