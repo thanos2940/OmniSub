@@ -425,7 +425,6 @@ async def _translate_episode_atomic(
             from utils.cache_manager import (
                 _CACHE_METADATA_KEYS,
                 get_or_create_cache_async,
-                persist_cache_metadata_async,
             )
             from utils.structured_output import use_structured_output
 
@@ -472,10 +471,6 @@ async def _translate_episode_atomic(
                         if key in updated_cache_meta:
                             merged_meta[key] = updated_cache_meta[key]
                     project_meta = merged_meta
-                try:
-                    await persist_cache_metadata_async(project_name, updated_cache_meta)
-                except Exception as persist_err:
-                    logger.warning(f"{episode_name}: Failed to persist context cache metadata: {persist_err}")
 
             return resolved_cache_name
         except DailyLimitExhausted:
@@ -600,18 +595,28 @@ async def _translate_episode_atomic(
                 return
             failover_state["context_cache_name"] = None
             try:
-                from utils.cache_manager import invalidate_cache_slot, persist_cache_metadata_async
+                from utils.cache_manager import (
+                    _make_slot_key,
+                    invalidate_cache_slot,
+                    persist_cache_metadata_async,
+                )
                 from utils.structured_output import use_structured_output
 
                 if isinstance(project_meta, dict):
+                    cache_structured = use_structured_output(failover_state["cache_model"])
                     invalidate_cache_slot(
                         project_meta,
                         failover_state["cache_model"],
                         target_language=target_lang,
-                        structured=use_structured_output(failover_state["cache_model"]),
+                        structured=cache_structured,
                         stale_cache_name=target_name,
                     )
-                    await persist_cache_metadata_async(project_name, project_meta)
+                    slot_key = _make_slot_key(
+                        failover_state["cache_model"],
+                        target_lang,
+                        cache_structured,
+                    )
+                    await persist_cache_metadata_async(project_name, project_meta, slot_key=slot_key)
             except Exception as inv_err:
                 logger.warning(f"{episode_name}: Failed to persist invalidated cache slot: {inv_err}")
 

@@ -195,11 +195,12 @@ async def test_get_or_create_cache_async_singleflight_creates_once_for_concurren
     meta_ep1 = storage.load_project_metadata(project_name)
     meta_ep2 = storage.load_project_metadata(project_name)
 
+    cacheable_instruction = "Full system instruction. " * 200
     res1, res2 = await asyncio.gather(
         get_or_create_cache_async(
             meta_ep1,
             "gemini-2.5-flash",
-            "Full system instruction",
+            cacheable_instruction,
             target_language="Greek",
             structured=True,
             project_name=project_name,
@@ -207,7 +208,7 @@ async def test_get_or_create_cache_async_singleflight_creates_once_for_concurren
         get_or_create_cache_async(
             meta_ep2,
             "gemini-2.5-flash",
-            "Full system instruction",
+            cacheable_instruction,
             target_language="Greek",
             structured=True,
             project_name=project_name,

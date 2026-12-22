@@ -41,8 +41,15 @@ _CACHE_METADATA_KEYS = (
     "context_cache_expiry",
     "context_cache_slots",
 )
+_LEGACY_CACHE_METADATA_KEYS = (
+    "context_cache_name",
+    "context_cache_fingerprint",
+    "context_cache_expiry",
+)
 
 DEFAULT_MAX_CACHE_SLOTS = 8
+DEFAULT_MIN_CACHE_TOKENS = 900
+PRO_MIN_CACHE_TOKENS = 1800
 DEFAULT_CACHE_TTL_SECONDS = 3600
 MIN_CACHE_TTL_SECONDS = 60
 MAX_CACHE_TTL_SECONDS = 86400
@@ -52,6 +59,26 @@ NON_RETRYABLE_COOLDOWN_SECONDS = 86400
 REMOTE_DELETE_MAX_WORKERS = 6
 REMOTE_DELETE_TIMEOUT_SECONDS = 10.0
 _BACKGROUND_DELETE_GRACE_SECONDS = 0.005
+
+_MODEL_UNSUPPORTED_ERROR_MARKERS = (
+    "not supported",
+    "unsupported",
+    "does not support",
+    "not enabled for",
+    "caching is not enabled",
+    "context caching is not",
+    "cached content is not",
+    "unimplemented",
+)
+
+_UNSUPPORTED_MODEL_PREFIXES = (
+    "gemma-",
+    "gemma",
+    "local/",
+    "local:",
+    "ollama/",
+    "ollama:",
+)
 
 _NON_RETRYABLE_ERROR_MARKERS = (
     "too small",
@@ -87,6 +114,8 @@ _TRANSIENT_ERROR_MARKERS = (
 
 _client_lock = threading.Lock()
 _client_cache: Dict[Tuple[str, Any], Any] = {}
+_unsupported_models_lock = threading.Lock()
+_unsupported_cache_models: Set[str] = set()
 _slot_locks_by_loop: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, Dict[Tuple[str, str], asyncio.Lock]]" = (
     weakref.WeakKeyDictionary()
 )
@@ -216,6 +245,63 @@ def _parse_utc_datetime(raw: Any) -> Optional[datetime]:
         return dt
     except (ValueError, TypeError):
         return None
+
+
+def _normalize_model_key(model_name: Optional[str]) -> str:
+    """Normalize a model name for cache-eligibility and refusal-set lookups."""
+    key = (model_name or "").strip().lower()
+    if key.startswith("models/"):
+        key = key[len("models/"):]
+    return key
+
+
+def is_model_cache_supported(model_name: Optional[str]) -> bool:
+    """Return True if ``model_name`` is eligible for Gemini explicit context caching."""
+    key = _normalize_model_key(model_name)
+    if not key:
+        return False
+    if key.startswith(_UNSUPPORTED_MODEL_PREFIXES):
+        return False
+    if not key.startswith("gemini-"):
+        return False
+    with _unsupported_models_lock:
+        if key in _unsupported_cache_models:
+            return False
+    return True
+
+
+def mark_model_cache_unsupported(model_name: Optional[str]) -> None:
+    """Record ``model_name`` in the process-level refusal set (independent of metadata invalidation)."""
+    key = _normalize_model_key(model_name)
+    if not key:
+        return
+    with _unsupported_models_lock:
+        _unsupported_cache_models.add(key)
+
+
+def clear_unsupported_cache_models() -> None:
+    """Clear the process-level unsupported-model refusal set (for tests)."""
+    with _unsupported_models_lock:
+        _unsupported_cache_models.clear()
+
+
+def get_min_cache_tokens(model_name: Optional[str]) -> int:
+    """Return a conservative estimated-token floor below Gemini's documented minimum cacheable token count."""
+    key = _normalize_model_key(model_name)
+    if "pro" in key and "flash" not in key:
+        return PRO_MIN_CACHE_TOKENS
+    return DEFAULT_MIN_CACHE_TOKENS
+
+
+def _is_model_unsupported_cache_error(exc: Exception) -> bool:
+    """True when a caches.create error indicates the model itself does not support explicit caching."""
+    msg = str(exc).lower()
+    if any(marker in msg for marker in _TRANSIENT_ERROR_MARKERS):
+        return False
+    if any(marker in msg for marker in _MODEL_UNSUPPORTED_ERROR_MARKERS):
+        return True
+    code = getattr(exc, "code", None) or getattr(exc, "status_code", None)
+    return code == 501
 
 
 def _is_non_retryable_cache_error(exc: Exception) -> bool:
@@ -703,10 +789,32 @@ async def invalidate_project_tree_async(
     return invalidated_descendants
 
 
-def persist_cache_metadata(project_name: str, cache_metadata: Dict) -> Optional[Dict]:
+def _slot_is_newer_or_equal(incoming: Any, existing: Any) -> bool:
+    """True when ``incoming`` slot metadata is at least as recent as ``existing``."""
+    if not isinstance(incoming, dict) or not isinstance(existing, dict):
+        return True
+    in_ts = _parse_utc_datetime(incoming.get("last_used"))
+    ex_ts = _parse_utc_datetime(existing.get("last_used"))
+    if in_ts is None or ex_ts is None:
+        return True
+    return in_ts >= ex_ts
+
+
+def persist_cache_metadata(
+    project_name: str,
+    cache_metadata: Dict,
+    *,
+    slot_key: Optional[str] = None,
+    max_slots: int = DEFAULT_MAX_CACHE_SLOTS,
+) -> Optional[Dict]:
     """
-    Atomically merge only context_cache_* keys into fresh disk metadata under the
-    project lock so concurrent glossary/context edits are never overwritten.
+    Atomically merge context_cache_* keys into fresh disk metadata under the
+    project lock so concurrent glossary/context edits and sibling cache slots
+    are never overwritten.
+
+    When ``slot_key`` is provided, only that slot entry is merged into disk's
+    ``context_cache_slots`` map; otherwise each incoming slot key is merged
+    individually. LRU eviction enforces ``max_slots`` (default ``DEFAULT_MAX_CACHE_SLOTS``).
     """
     if not project_name or not isinstance(cache_metadata, dict):
         return None
@@ -719,24 +827,84 @@ def persist_cache_metadata(project_name: str, cache_metadata: Dict) -> Optional[
             return None
         merged = dict(fresh)
         changed = False
-        for key in _CACHE_METADATA_KEYS:
-            if key in cache_metadata:
-                incoming_val = copy.deepcopy(cache_metadata[key])
-                if merged.get(key) != incoming_val:
-                    merged[key] = incoming_val
-                    changed = True
+
+        prev_slot_name: Optional[str] = None
+        prev_slot_fp: Optional[str] = None
+        incoming_slots = cache_metadata.get("context_cache_slots")
+        if isinstance(incoming_slots, dict):
+            existing_slots = merged.get("context_cache_slots")
+            disk_slots = copy.deepcopy(existing_slots) if isinstance(existing_slots, dict) else {}
+
+            if slot_key is not None:
+                prev_slot = disk_slots.get(slot_key)
+                if isinstance(prev_slot, dict):
+                    prev_slot_name = prev_slot.get("name")
+                    prev_slot_fp = prev_slot.get("fingerprint")
+                if slot_key in incoming_slots:
+                    disk_slots[slot_key] = copy.deepcopy(incoming_slots[slot_key])
+                _evict_lru_slots(disk_slots, active_key=slot_key, max_slots=max_slots)
+            else:
+                active_key = ""
+                newest_ts: Optional[datetime] = None
+                for key, slot_val in incoming_slots.items():
+                    if key not in disk_slots or _slot_is_newer_or_equal(slot_val, disk_slots[key]):
+                        disk_slots[key] = copy.deepcopy(slot_val)
+                    ts = _parse_utc_datetime(slot_val.get("last_used")) if isinstance(slot_val, dict) else None
+                    if ts is not None and (newest_ts is None or ts >= newest_ts):
+                        newest_ts = ts
+                        active_key = key
+                    elif not active_key:
+                        active_key = key
+                _evict_lru_slots(disk_slots, active_key=active_key, max_slots=max_slots)
+
+            if merged.get("context_cache_slots") != disk_slots:
+                merged["context_cache_slots"] = disk_slots
+                changed = True
+
+        incoming_legacy_name = cache_metadata.get("context_cache_name")
+        allow_legacy_update = True
+        if slot_key is not None and "context_cache_name" in cache_metadata and incoming_legacy_name is None:
+            # Do not clobber a healthy sibling slot's legacy pointer when invalidating or failing a different slot.
+            existing_legacy_name = merged.get("context_cache_name")
+            if existing_legacy_name is not None:
+                matches_prev_slot = (
+                    (prev_slot_name is not None and existing_legacy_name == prev_slot_name)
+                    or (prev_slot_fp is not None and merged.get("context_cache_fingerprint") == prev_slot_fp)
+                )
+                allow_legacy_update = matches_prev_slot
+
+        if allow_legacy_update:
+            for key in _LEGACY_CACHE_METADATA_KEYS:
+                if key in cache_metadata:
+                    incoming_val = copy.deepcopy(cache_metadata[key])
+                    if merged.get(key) != incoming_val:
+                        merged[key] = incoming_val
+                        changed = True
+
         if changed:
             storage.save_project_metadata(project_name, merged)
         return merged
 
 
-async def persist_cache_metadata_async(project_name: str, cache_metadata: Dict) -> Optional[Dict]:
+async def persist_cache_metadata_async(
+    project_name: str,
+    cache_metadata: Dict,
+    *,
+    slot_key: Optional[str] = None,
+    max_slots: int = DEFAULT_MAX_CACHE_SLOTS,
+) -> Optional[Dict]:
     """
     Async wrapper around persist_cache_metadata that offloads the project lock
     and disk I/O to a worker thread so the asyncio event loop is never blocked.
     """
     cache_snapshot = copy.deepcopy(cache_metadata) if isinstance(cache_metadata, dict) else cache_metadata
-    return await asyncio.to_thread(persist_cache_metadata, project_name, cache_snapshot)
+    return await asyncio.to_thread(
+        persist_cache_metadata,
+        project_name,
+        cache_snapshot,
+        slot_key=slot_key,
+        max_slots=max_slots,
+    )
 
 
 def _touch_slot(slots: Dict[str, Dict[str, Any]], slot_key: str, slot: Dict[str, Any], now_iso: str) -> None:
@@ -840,7 +1008,14 @@ def _cache_steps(
     japanese_work: Optional[bool] = None,
     ttl_seconds: Optional[int] = None,
     expiry_margin_seconds: Optional[int] = None,
+    system_instruction: Optional[str] = None,
+    min_tokens: Optional[int] = None,
 ) -> Generator[_CacheRequest, Any, Tuple[Optional[str], Dict]]:
+    # 0. Pre-flight model eligibility gate (before any remote op or rate-limiter slot)
+    if not is_model_cache_supported(model_name):
+        logger.debug(f"Skipping context cache for unsupported model '{model_name}'")
+        return None, metadata
+
     from utils.work_origin import is_japanese_work
 
     glossary = metadata.get("glossary", {"terms": []})
@@ -935,6 +1110,18 @@ def _cache_steps(
             )
             return None, metadata
 
+    # 2b. Pre-flight token-size gate before acquiring any rate-limiter slot or creating a cache
+    if system_instruction is not None:
+        from utils.token_helper import estimate_tokens
+
+        token_floor = get_min_cache_tokens(model_name) if min_tokens is None else max(0, int(min_tokens))
+        estimated = estimate_tokens(system_instruction)
+        if estimated < token_floor:
+            logger.debug(
+                f"Skipping context cache for slot '{slot_key}': estimated {estimated} tokens < floor {token_floor}"
+            )
+            return None, metadata
+
     # 3. Fingerprint mismatch or cache expired/missing — delete ONLY this slot's remote cache
     if stored_name:
         yield ("delete", stored_name)
@@ -974,6 +1161,8 @@ def _cache_steps(
 
     except Exception as e:
         logger.debug(f"Failed to create cache for slot '{slot_key}' (will proceed without): {e}")
+        if _is_model_unsupported_cache_error(e):
+            mark_model_cache_unsupported(model_name)
         non_retryable = _is_non_retryable_cache_error(e)
         cooldown_secs = (
             NON_RETRYABLE_COOLDOWN_SECONDS if non_retryable else TRANSIENT_FAILURE_COOLDOWN_SECONDS
@@ -1030,6 +1219,7 @@ def get_or_create_cache(
     japanese_work: Optional[bool] = None,
     ttl_seconds: Optional[int] = None,
     expiry_margin_seconds: Optional[int] = None,
+    min_tokens: Optional[int] = None,
 ) -> Tuple[Optional[str], Dict]:
     """
     Get an existing cache or create a new one for translation.
@@ -1052,6 +1242,7 @@ def get_or_create_cache(
         japanese_work: Optional Japanese work origin flag for fingerprinting
         ttl_seconds: Optional explicit TTL in seconds (defaults to global context_cache_ttl_seconds)
         expiry_margin_seconds: Optional safety margin before expiry (defaults to 300s, max TTL // 2)
+        min_tokens: Optional minimum estimated token floor (defaults to model-aware floor; 0 disables)
 
     Returns:
         Tuple of (cache_name or None, updated metadata)
@@ -1066,6 +1257,8 @@ def get_or_create_cache(
         japanese_work=japanese_work,
         ttl_seconds=effective_ttl,
         expiry_margin_seconds=expiry_margin_seconds,
+        system_instruction=system_instruction,
+        min_tokens=min_tokens,
     )
     reply: Any = None
     error: Optional[BaseException] = None
@@ -1117,6 +1310,7 @@ async def get_or_create_cache_async(
     ttl_seconds: Optional[int] = None,
     expiry_margin_seconds: Optional[int] = None,
     project_name: Optional[str] = None,
+    min_tokens: Optional[int] = None,
 ) -> Tuple[Optional[str], Dict]:
     """
     Async version of get_or_create_cache for asyncio callers: the same slots, cooldowns and eviction.
@@ -1130,6 +1324,8 @@ async def get_or_create_cache_async(
         forward_kwargs = dict(target_language=target_language, structured=structured)
         if japanese_work is not None:
             forward_kwargs["japanese_work"] = japanese_work
+        if min_tokens is not None:
+            forward_kwargs["min_tokens"] = min_tokens
         result = get_or_create_cache(
             metadata,
             model_name,
@@ -1139,6 +1335,10 @@ async def get_or_create_cache_async(
         if inspect.isawaitable(result):
             return await result
         return result
+
+    if not is_model_cache_supported(model_name):
+        logger.debug(f"Skipping context cache for unsupported model '{model_name}'")
+        return None, metadata
 
     effective_ttl = _resolve_cache_ttl_seconds(ttl_seconds)
     effective_target_language = (
@@ -1185,6 +1385,8 @@ async def get_or_create_cache_async(
             japanese_work=japanese_work,
             ttl_seconds=effective_ttl,
             expiry_margin_seconds=expiry_margin_seconds,
+            system_instruction=system_instruction,
+            min_tokens=min_tokens,
         )
         reply: Any = None
         error: Optional[BaseException] = None
@@ -1196,7 +1398,12 @@ async def get_or_create_cache_async(
                 cache_name, updated_meta = done.value
                 if mutated_remote and effective_project and isinstance(updated_meta, dict):
                     try:
-                        await persist_cache_metadata_async(effective_project, updated_meta)
+                        await persist_cache_metadata_async(
+                            effective_project,
+                            updated_meta,
+                            slot_key=slot_key,
+                            max_slots=max_slots,
+                        )
                     except Exception as persist_err:
                         logger.debug(
                             f"Could not persist cache metadata for '{effective_project}': {persist_err}"

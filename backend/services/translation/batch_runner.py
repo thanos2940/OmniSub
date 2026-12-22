@@ -123,7 +123,6 @@ async def _setup_retranslation_bible_and_cache(
             from utils.cache_manager import (
                 _CACHE_METADATA_KEYS,
                 get_or_create_cache_async,
-                persist_cache_metadata_async,
             )
             from utils.work_origin import is_japanese_work
 
@@ -158,10 +157,6 @@ async def _setup_retranslation_bible_and_cache(
                         if key in updated_cache_meta:
                             merged_meta[key] = updated_cache_meta[key]
                     cache_state["project_meta"] = merged_meta
-                try:
-                    await persist_cache_metadata_async(project_name, updated_cache_meta)
-                except Exception as persist_err:
-                    logger.warning(f"{log_prefix}: Failed to persist context cache metadata: {persist_err}")
 
             if context_cache_name:
                 cache_state["context_cache_name"] = context_cache_name
@@ -220,18 +215,24 @@ async def _setup_retranslation_bible_and_cache(
             log=f"{log_prefix}: context cache '{target_name}' expired or missing; falling back to uncached requests.",
         )
         try:
-            from utils.cache_manager import invalidate_cache_slot, persist_cache_metadata_async
+            from utils.cache_manager import (
+                _make_slot_key,
+                invalidate_cache_slot,
+                persist_cache_metadata_async,
+            )
 
             meta_ref = cache_state["project_meta"]
             if isinstance(meta_ref, dict):
+                cache_structured = cache_state["bible"].structured
                 invalidate_cache_slot(
                     meta_ref,
                     model_name,
                     target_language=target_lang,
-                    structured=cache_state["bible"].structured,
+                    structured=cache_structured,
                     stale_cache_name=target_name,
                 )
-                await persist_cache_metadata_async(project_name, meta_ref)
+                slot_key = _make_slot_key(model_name, target_lang, cache_structured)
+                await persist_cache_metadata_async(project_name, meta_ref, slot_key=slot_key)
         except Exception as inv_err:
             logger.warning(f"{log_prefix}: Failed to persist invalidated cache slot: {inv_err}")
 

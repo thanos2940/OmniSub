@@ -241,7 +241,7 @@ class RequestsMixin:
             project_meta = storage.load_resolved_project_metadata(project)
             if not isinstance(project_meta, dict):
                 return None
-            from utils.cache_manager import get_or_create_cache, persist_cache_metadata
+            from utils.cache_manager import _make_slot_key, get_or_create_cache, persist_cache_metadata
             from utils.work_origin import is_japanese_work
 
             cache_meta_copy = dict(project_meta)
@@ -257,7 +257,8 @@ class RequestsMixin:
             )
             if isinstance(updated_meta, dict):
                 try:
-                    persist_cache_metadata(project, updated_meta)
+                    slot_key = _make_slot_key(api_model, target_lang, False)
+                    persist_cache_metadata(project, updated_meta, slot_key=slot_key)
                 except Exception:
                     pass
             return cache_name

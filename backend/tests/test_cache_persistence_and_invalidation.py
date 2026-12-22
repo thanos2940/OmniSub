@@ -26,6 +26,9 @@ from utils.cache_manager import (
 )
 
 
+_CACHEABLE_SYS = "System instruction. " * 250
+
+
 def _create_project_with_cache(
     project_name: str,
     cache_name: str = "cachedContents/old_cache",
@@ -113,7 +116,7 @@ def test_get_or_create_cache_fingerprint_separates_language_and_structured(monke
 
     # Initial creation for Greek + structured=True
     c1, meta = get_or_create_cache(
-        meta, "gemini-2.5-flash", "sys", target_language="Greek", structured=True
+        meta, "gemini-2.5-flash", _CACHEABLE_SYS, target_language="Greek", structured=True
     )
     assert c1 == "cachedContents/c1"
     fp1 = meta["context_cache_fingerprint"]
@@ -121,14 +124,14 @@ def test_get_or_create_cache_fingerprint_separates_language_and_structured(monke
 
     # Same language + structured=True -> reuses cache
     c1_reuse, meta = get_or_create_cache(
-        meta, "gemini-2.5-flash", "sys", target_language="Greek", structured=True
+        meta, "gemini-2.5-flash", _CACHEABLE_SYS, target_language="Greek", structured=True
     )
     assert c1_reuse == "cachedContents/c1"
     assert mock_client.caches.create.call_count == 1
 
     # Change target_language -> distinct slot & fingerprint; keeps c1 alive without deleting
     c2, meta = get_or_create_cache(
-        meta, "gemini-2.5-flash", "sys", target_language="Spanish", structured=True
+        meta, "gemini-2.5-flash", _CACHEABLE_SYS, target_language="Spanish", structured=True
     )
     assert c2 == "cachedContents/c2"
     fp2 = meta["context_cache_fingerprint"]
@@ -138,7 +141,7 @@ def test_get_or_create_cache_fingerprint_separates_language_and_structured(monke
 
     # Change structured mode -> distinct slot & fingerprint; keeps c1 and c2 alive
     c3, meta = get_or_create_cache(
-        meta, "gemini-2.5-flash", "sys", target_language="Spanish", structured=False
+        meta, "gemini-2.5-flash", _CACHEABLE_SYS, target_language="Spanish", structured=False
     )
     assert c3 == "cachedContents/c3"
     fp3 = meta["context_cache_fingerprint"]
@@ -149,7 +152,7 @@ def test_get_or_create_cache_fingerprint_separates_language_and_structured(monke
 
     # Returning to Greek + structured=True reuses c1 without recreating
     c1_again, meta = get_or_create_cache(
-        meta, "gemini-2.5-flash", "sys", target_language="Greek", structured=True
+        meta, "gemini-2.5-flash", _CACHEABLE_SYS, target_language="Greek", structured=True
     )
     assert c1_again == "cachedContents/c1"
     assert meta["context_cache_name"] == "cachedContents/c1"
@@ -619,7 +622,7 @@ def test_negative_cache_skips_rate_limiter_and_clears_on_fingerprint_change(monk
 
     # First call fails and records non-retryable negative-cache metadata
     c1, meta = get_or_create_cache(
-        meta, "gemini-flash-lite-latest", "sys", target_language="Greek", structured=True
+        meta, "gemini-flash-lite-latest", _CACHEABLE_SYS, target_language="Greek", structured=True
     )
     assert c1 is None
     assert mock_limiter.acquire_sync.call_count == 1
@@ -633,7 +636,7 @@ def test_negative_cache_skips_rate_limiter_and_clears_on_fingerprint_change(monk
 
     # Second call with same fingerprint skips rate limiter and caches.create completely
     c2, meta = get_or_create_cache(
-        meta, "gemini-flash-lite-latest", "sys", target_language="Greek", structured=True
+        meta, "gemini-flash-lite-latest", _CACHEABLE_SYS, target_language="Greek", structured=True
     )
     assert c2 is None
     assert mock_limiter.acquire_sync.call_count == 1
@@ -642,7 +645,7 @@ def test_negative_cache_skips_rate_limiter_and_clears_on_fingerprint_change(monk
     # Even if retry_after is in the past, non_retryable stays blocked for the same fingerprint
     slot["retry_after"] = (datetime.now(timezone.utc) - timedelta(seconds=10)).isoformat()
     c3, meta = get_or_create_cache(
-        meta, "gemini-flash-lite-latest", "sys", target_language="Greek", structured=True
+        meta, "gemini-flash-lite-latest", _CACHEABLE_SYS, target_language="Greek", structured=True
     )
     assert c3 is None
     assert mock_limiter.acquire_sync.call_count == 1
@@ -657,7 +660,7 @@ def test_negative_cache_skips_rate_limiter_and_clears_on_fingerprint_change(monk
 
     meta["context_guide"] = "Expanded context guide with many more tokens."
     c4, meta = get_or_create_cache(
-        meta, "gemini-flash-lite-latest", "sys expanded", target_language="Greek", structured=True
+        meta, "gemini-flash-lite-latest", _CACHEABLE_SYS + " expanded", target_language="Greek", structured=True
     )
     assert c4 == "cachedContents/eligible_now"
     assert mock_limiter.acquire_sync.call_count == 2
@@ -685,7 +688,7 @@ def test_negative_cache_transient_cooldown_blocks_then_retries_after_expiry(monk
         "context_guide": "Guide",
     }
 
-    c1, meta = get_or_create_cache(meta, "gemini-2.5-flash", "sys", target_language="Greek", structured=True)
+    c1, meta = get_or_create_cache(meta, "gemini-2.5-flash", _CACHEABLE_SYS, target_language="Greek", structured=True)
     assert c1 is None
     # rate_limited_call_sync retries 503 UNAVAILABLE up to max_retries=3 (4 total attempts)
     assert mock_limiter.acquire_sync.call_count == 4
@@ -695,7 +698,7 @@ def test_negative_cache_transient_cooldown_blocks_then_retries_after_expiry(monk
     assert slot["retry_after"] is not None
 
     # During cooldown window -> skips rate limiter and RPC
-    c2, meta = get_or_create_cache(meta, "gemini-2.5-flash", "sys", target_language="Greek", structured=True)
+    c2, meta = get_or_create_cache(meta, "gemini-2.5-flash", _CACHEABLE_SYS, target_language="Greek", structured=True)
     assert c2 is None
     assert mock_limiter.acquire_sync.call_count == 4
     assert mock_client.caches.create.call_count == 4
@@ -708,7 +711,7 @@ def test_negative_cache_transient_cooldown_blocks_then_retries_after_expiry(monk
     mock_client.caches.create.side_effect = None
     mock_client.caches.create.return_value = mock_cache
 
-    c3, meta = get_or_create_cache(meta, "gemini-2.5-flash", "sys", target_language="Greek", structured=True)
+    c3, meta = get_or_create_cache(meta, "gemini-2.5-flash", _CACHEABLE_SYS, target_language="Greek", structured=True)
     assert c3 == "cachedContents/recovered"
     assert mock_limiter.acquire_sync.call_count == 5
     assert mock_client.caches.create.call_count == 5
@@ -748,9 +751,9 @@ def test_multi_slot_alternating_models_and_languages_and_full_invalidation(monke
     )
     meta = storage.load_project_metadata(project_name)
 
-    c_flash_el, meta = get_or_create_cache(meta, "gemini-2.5-flash", "sys", target_language="Greek", structured=True)
-    c_lite_el, meta = get_or_create_cache(meta, "gemini-flash-lite-latest", "sys", target_language="Greek", structured=True)
-    c_flash_es, meta = get_or_create_cache(meta, "gemini-2.5-flash", "sys", target_language="Spanish", structured=True)
+    c_flash_el, meta = get_or_create_cache(meta, "gemini-2.5-flash", _CACHEABLE_SYS, target_language="Greek", structured=True)
+    c_lite_el, meta = get_or_create_cache(meta, "gemini-flash-lite-latest", _CACHEABLE_SYS, target_language="Greek", structured=True)
+    c_flash_es, meta = get_or_create_cache(meta, "gemini-2.5-flash", _CACHEABLE_SYS, target_language="Spanish", structured=True)
 
     assert (c_flash_el, c_lite_el, c_flash_es) == (
         "cachedContents/flash_el",
@@ -761,9 +764,9 @@ def test_multi_slot_alternating_models_and_languages_and_full_invalidation(monke
     assert mock_client.caches.create.call_count == 3
 
     # Alternating reuse hits every slot without creating or deleting anything
-    assert get_or_create_cache(meta, "gemini-2.5-flash", "sys", target_language="Greek", structured=True)[0] == "cachedContents/flash_el"
-    assert get_or_create_cache(meta, "gemini-flash-lite-latest", "sys", target_language="Greek", structured=True)[0] == "cachedContents/lite_el"
-    assert get_or_create_cache(meta, "gemini-2.5-flash", "sys", target_language="Spanish", structured=True)[0] == "cachedContents/flash_es"
+    assert get_or_create_cache(meta, "gemini-2.5-flash", _CACHEABLE_SYS, target_language="Greek", structured=True)[0] == "cachedContents/flash_el"
+    assert get_or_create_cache(meta, "gemini-flash-lite-latest", _CACHEABLE_SYS, target_language="Greek", structured=True)[0] == "cachedContents/lite_el"
+    assert get_or_create_cache(meta, "gemini-2.5-flash", _CACHEABLE_SYS, target_language="Spanish", structured=True)[0] == "cachedContents/flash_es"
     assert mock_client.caches.create.call_count == 3
     assert deleted_names == []
 
@@ -809,16 +812,16 @@ def test_lru_eviction_bounds_slots_and_deletes_evicted_remote_cache(monkeypatch)
     meta = {"show_name": "LruShow", "target_language": "Greek", "glossary": {"terms": []}, "context_guide": "G"}
 
     # Create 2 slots with max_slots=2
-    c1, meta = get_or_create_cache(meta, "m1", "sys", target_language="Greek", structured=True, max_slots=2)
-    c2, meta = get_or_create_cache(meta, "m2", "sys", target_language="Greek", structured=True, max_slots=2)
+    c1, meta = get_or_create_cache(meta, "gemini-2.5-flash-m1", _CACHEABLE_SYS, target_language="Greek", structured=True, max_slots=2)
+    c2, meta = get_or_create_cache(meta, "gemini-2.5-flash-m2", _CACHEABLE_SYS, target_language="Greek", structured=True, max_slots=2)
     assert (c1, c2) == ("cachedContents/slot_1", "cachedContents/slot_2")
     assert deleted_names == []
 
     # Reuse m1 so m2 becomes the least-recently-used slot
-    assert get_or_create_cache(meta, "m1", "sys", target_language="Greek", structured=True, max_slots=2)[0] == c1
+    assert get_or_create_cache(meta, "gemini-2.5-flash-m1", _CACHEABLE_SYS, target_language="Greek", structured=True, max_slots=2)[0] == c1
 
     # Creating m3 evicts m2 (LRU) and deletes its remote cache, keeping m1 and m3
-    c3, meta = get_or_create_cache(meta, "m3", "sys", target_language="Greek", structured=True, max_slots=2)
+    c3, meta = get_or_create_cache(meta, "gemini-2.5-flash-m3", _CACHEABLE_SYS, target_language="Greek", structured=True, max_slots=2)
     assert c3 == "cachedContents/slot_3"
     assert deleted_names == ["cachedContents/slot_2"]
     assert len(meta["context_cache_slots"]) == 2
@@ -1003,14 +1006,14 @@ def test_fingerprint_mismatch_deletes_only_matching_slot_remote_cache(monkeypatc
         "context_guide": "v1",
     }
 
-    c_el_1, meta = get_or_create_cache(meta, "gemini-2.5-flash", "sys", target_language="Greek", structured=True)
-    c_es_1, meta = get_or_create_cache(meta, "gemini-2.5-flash", "sys", target_language="Spanish", structured=True)
+    c_el_1, meta = get_or_create_cache(meta, "gemini-2.5-flash", _CACHEABLE_SYS, target_language="Greek", structured=True)
+    c_es_1, meta = get_or_create_cache(meta, "gemini-2.5-flash", _CACHEABLE_SYS, target_language="Spanish", structured=True)
     assert (c_el_1, c_es_1) == ("cachedContents/greek_v1", "cachedContents/spanish_v1")
     assert deleted_names == []
 
     # Change context_guide and refresh ONLY the Greek slot -> deletes greek_v1, keeps spanish_v1 intact
     meta["context_guide"] = "v2"
-    c_el_2, meta = get_or_create_cache(meta, "gemini-2.5-flash", "sys v2", target_language="Greek", structured=True)
+    c_el_2, meta = get_or_create_cache(meta, "gemini-2.5-flash", _CACHEABLE_SYS + " v2", target_language="Greek", structured=True)
     assert c_el_2 == "cachedContents/greek_v2"
     assert deleted_names == ["cachedContents/greek_v1"]
     slot_names = {slot["name"] for slot in meta["context_cache_slots"].values()}
@@ -1233,7 +1236,7 @@ async def test_get_or_create_cache_async_cancellation_during_429_backoff_is_prom
 
     start = time.monotonic()
     task = asyncio.create_task(
-        get_or_create_cache_async(meta, "gemini-2.5-flash", "sys", target_language="Greek", structured=True)
+        get_or_create_cache_async(meta, "gemini-2.5-flash", _CACHEABLE_SYS, target_language="Greek", structured=True)
     )
     await asyncio.sleep(0.03)
     task.cancel()
@@ -1296,7 +1299,7 @@ async def test_get_or_create_cache_async_offloads_sdk_and_persist_to_worker_thre
     meta["context_cache_expiry"] = None
 
     c_name, meta = await get_or_create_cache_async(
-        meta, "gemini-2.5-flash", "sys", target_language="Greek", structured=True
+        meta, "gemini-2.5-flash", _CACHEABLE_SYS, target_language="Greek", structured=True
     )
     assert c_name == "cachedContents/existing_no_expiry"
     assert observed_threads["get"] != loop_thread_id
@@ -1304,7 +1307,7 @@ async def test_get_or_create_cache_async_offloads_sdk_and_persist_to_worker_thre
     # 2. Fingerprint mismatch -> offloads client.caches.delete and client.caches.create
     meta["context_guide"] = "Updated guide"
     c_new, meta = await get_or_create_cache_async(
-        meta, "gemini-2.5-flash", "sys2", target_language="Greek", structured=True
+        meta, "gemini-2.5-flash", _CACHEABLE_SYS + " v2", target_language="Greek", structured=True
     )
     assert c_new == "cachedContents/recreated_async"
     assert observed_threads["delete"] != loop_thread_id
@@ -1350,7 +1353,7 @@ async def test_get_or_create_cache_async_error_fallback_returns_none(monkeypatch
         "context_guide": "Guide",
     }
     cache_name, updated = await get_or_create_cache_async(
-        meta, "gemini-2.5-flash", "sys", target_language="Greek", structured=True
+        meta, "gemini-2.5-flash", _CACHEABLE_SYS, target_language="Greek", structured=True
     )
     assert cache_name is None
     assert updated["context_cache_name"] is None

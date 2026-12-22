@@ -147,7 +147,7 @@ class TestCompileBibleAndFingerprint:
             cache_name, updated_meta = get_or_create_cache(
                 metadata=metadata,
                 model_name="gemini-2.5-flash",
-                system_instruction="Instruction v2",
+                system_instruction="Instruction v2. " * 250,
             )
             
             # Old cache should have been deleted/invalidated and new cache returned
