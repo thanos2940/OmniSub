@@ -241,13 +241,16 @@ def foreign_issues(original: str, translated: str, target_lang_code: str) -> Lis
     allow_extended_latin = "LATIN" in target_scripts
     non_latin_scripts = target_scripts - {"LATIN"}
 
-    src = strip_subtitle_markup(original or "")
-    visible_translated = strip_subtitle_markup(translated)
+    src = unicodedata.normalize("NFC", strip_subtitle_markup(original or ""))
+    visible_translated = unicodedata.normalize("NFC", strip_subtitle_markup(translated))
     issues: List[str] = []
 
+    src_chars_folded = {ch.casefold() for ch in src}
     stray = {
         c for c in visible_translated
-        if _is_foreign(c, allowed, allow_extended_latin=allow_extended_latin) and c not in src
+        if _is_foreign(c, allowed, allow_extended_latin=allow_extended_latin)
+        and c not in src
+        and c.casefold() not in src_chars_folded
     }
     if stray:
         scripts = sorted({script_of(c) for c in stray})
@@ -263,7 +266,7 @@ def foreign_issues(original: str, translated: str, target_lang_code: str) -> Lis
         # native text attaches directly to valid source Latin acronyms/terms without spaces.
         allow_attached_source_latin = (not profile.space_delimited) or profile.iso639_1 == "ko"
         src_latin_tokens = (
-            {unicodedata.normalize("NFKC", run) for run in _LATIN_RUN_RE.findall(src)}
+            {unicodedata.normalize("NFKC", run).casefold() for run in _LATIN_RUN_RE.findall(src)}
             if allow_attached_source_latin
             else set()
         )
@@ -282,7 +285,7 @@ def foreign_issues(original: str, translated: str, target_lang_code: str) -> Lis
                         latin_runs
                         and sum(len(run) for run in latin_runs) == len(latin)
                         and all(
-                            unicodedata.normalize("NFKC", run) in src_latin_tokens
+                            unicodedata.normalize("NFKC", run).casefold() in src_latin_tokens
                             for run in latin_runs
                         )
                     ):

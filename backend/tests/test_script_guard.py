@@ -5,6 +5,8 @@ between "fix for free" and "send to the repair pass" is anchored to what models
 (and imported OCR'd targets) actually produce.
 """
 
+import unicodedata
+
 import pytest
 
 from utils.qc_funnel import validate_line
@@ -302,6 +304,10 @@ def test_cjk_marks_and_mixed_cyrillic_latin_still_fail_negative_cases(lang, bad,
     ("ko", "Call the FBI!", "FBI로부터는 이미 조사 중입니다."),
     ("ko", "Open the (PDF) file now.", "지금 PDF파일부터 열어주세요."),
     ("ko", "The AI system is ready.", "AI로부터는 아직 응답이 없습니다."),
+    # Case-folded attached Latin acronyms/terms from source
+    ("ja", "Call the FBI!", "fbiに連絡して。"),
+    ("ja", "The ai system is ready.", "AIシステムは準備完了です。"),
+    ("ko", "The ai system is ready.", "AI로부터는 아직 응답이 없습니다."),
 ])
 def test_attached_source_latin_terms_are_accepted_in_non_space_and_korean(lang, original, translated):
     assert foreign_issues(original, translated, lang) == []
@@ -317,8 +323,6 @@ def test_attached_source_latin_terms_are_accepted_in_non_space_and_korean(lang, 
     # Mixed clause: one source-present Latin term + one hallucinated Latin term
     ("ja", "The FBI arrived.", "FBIとXYZが今日ここに来た。"),
     ("zh", "The FBI arrived.", "FBI和XYZ今天都已经到达了。"),
-    # Case-sensitive: lowercase 'fbi' is not exempted when source only has 'FBI'
-    ("ja", "Call the FBI!", "fbiに連絡して。"),
     # Substring of a longer source word is not a standalone source token
     ("ja", "The artificial system is ready.", "artシステムは準備完了です。"),
     # Space-delimited Greek must still flag mid-word Latin splices even if 'she' is in source
@@ -445,6 +449,39 @@ def test_scrub_rows_secondary_cleanup_persists_without_touching_primary_translat
     assert rows[0]["translations"]["es"] == "No lo sé."
     assert rows[0]["translated"] == "Δεν ξέρω."
     assert scrub_rows(rows, "es", "el") == 0
+
+
+# --------------------------------------------------------------------------
+# NFC normalization and case-folding in foreign_issues pass-through checks
+# --------------------------------------------------------------------------
+
+def test_nfd_source_passes_through_after_nfc_normalization():
+    """NFD Hiragana in source must match NFC translation produced by normalize_confusables."""
+    nfd_src = unicodedata.normalize("NFD", "がっこう")
+    assert nfd_src != unicodedata.normalize("NFC", "がっこう")
+
+    translated_raw = f"{nfd_src} (σχολείο)"
+    normalized, _ = normalize_confusables(translated_raw, "el")
+    assert normalized == "がっこう (σχολείο)"
+    assert foreign_issues(nfd_src, normalized, "el") == []
+    assert validate_line(nfd_src, normalized, "el") == []
+
+
+@pytest.mark.parametrize("original, translated", [
+    ("DVOŘÁK played tonight.", "Ο Dvořák έπαιξε απόψε."),
+    ("SHŌGUN is on tonight.", "Το Shōgun παίζει απόψε."),
+])
+def test_case_folded_extended_latin_names_pass_through(original, translated):
+    assert foreign_issues(original, translated, "el") == []
+    assert validate_line(original, translated, "el") == []
+
+
+def test_multi_char_casefold_expansion_does_not_match_ascii_substring():
+    """Ligature 'ﬁ' (casefolds to 'fi') must still be flagged against ASCII source 'find'."""
+    issues = foreign_issues("We must find it.", "Πρέπει να το \ufb01 βρούμε.", "el")
+    assert issues
+    assert "writing system" in issues[0]
+
 
 
 
