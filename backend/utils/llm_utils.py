@@ -8,6 +8,8 @@ from typing import Any, List, Dict, Optional
 
 # Outermost JSON object or array, across newlines.
 _JSON_SPAN_RE = re.compile(r'(\{.*\})|(\[.*\])', re.DOTALL)
+# Opening or closing markdown code fence line (triple+ backticks or tildes).
+_MARKDOWN_FENCE_RE = re.compile(r'^(?:`{3,}[^`]*|~{3,}[^~]*)$')
 
 
 def extract_json_text(text: str) -> str:
@@ -223,13 +225,19 @@ def parse_translations_from_text(
             stripped = line.strip()
             if not stripped:
                 continue
+            if _MARKDOWN_FENCE_RE.match(stripped):
+                current_idx = None
+                continue
             pipe_m = re.match(r'^(\d+)\s*\|\s*(.*)', stripped)
             if pipe_m:
                 current_idx = int(pipe_m.group(1))
                 idx_map[current_idx] = pipe_m.group(2).strip()
             elif current_idx is not None and current_idx in idx_map:
-                # Continuation line — append to the current entry
-                idx_map[current_idx] += " " + stripped
+                # Continuation line — preserve line break within the current cue
+                if idx_map[current_idx]:
+                    idx_map[current_idx] += "\n" + stripped
+                else:
+                    idx_map[current_idx] = stripped
 
         for k in idx_map:
             val_clean = idx_map[k].replace("<br>", "\n")
@@ -268,6 +276,9 @@ def parse_translations_from_text(
         line = line.strip()
         if not line:
             continue
+        if _MARKDOWN_FENCE_RE.match(line):
+            current_idx = None
+            continue
         match = re.match(r'^(\d+)\s*[:.]\s*(.*)', line)
         if match:
             current_idx = int(match.group(1))
@@ -276,7 +287,11 @@ def parse_translations_from_text(
                 "text": match.group(2).strip().replace("<br>", "\n"),
             })
         elif current_idx is not None and results:
-            results[-1]["text"] += "\n" + line
+            continuation = line.replace("<br>", "\n")
+            if results[-1]["text"]:
+                results[-1]["text"] += "\n" + continuation
+            else:
+                results[-1]["text"] = continuation
 
     for r in results:
         r["text"] = sanitize_translation_text(

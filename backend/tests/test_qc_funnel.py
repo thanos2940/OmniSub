@@ -1058,6 +1058,91 @@ async def test_run_repair_pass_injects_glossary_and_accepts_compliant_missing_li
     assert "needs_review" not in rows[0]
     assert "needs_review" not in rows[1]
 
+@pytest.mark.asyncio
+async def test_repair_pass_strips_markdown_fences_and_preserves_two_speaker_newlines():
+    rows = [
+        _line("- Where are you going?\n- Home.", "- Where are you going?\n- Home."),
+        _line("This was not translated", "This was not translated"),
+    ]
+    tickets = validate_lines(rows, "el")
+    assert [t["index"] for t in tickets] == [0, 1]
+
+    async def fenced_generate(model_name, prompt, **kwargs):
+        return (
+            "```text\n"
+            "1| - Πού πας;\n"
+            "- Στο σπίτι.\n"
+            "2| Αυτό δεν μεταφράστηκε.\n"
+            "```\n"
+            "Hope this helps!"
+        )
+
+    with patch("adk_agents.llm_factory.generate", fenced_generate):
+        fixed = await run_repair_pass(
+            rows, tickets, "el", "Greek", "el", "gemini-2.5-flash", _NoLimiter()
+        )
+
+    assert fixed == 2
+    assert rows[0]["translated"] == "- Πού πας;\n- Στο σπίτι."
+    assert rows[1]["translated"] == "Αυτό δεν μεταφράστηκε."
+    assert "```" not in rows[1]["translated"]
+    assert "Hope this helps" not in rows[1]["translated"]
+
+
+@pytest.mark.asyncio
+async def test_repair_pass_forwards_source_and_language_context_to_parser():
+    rows = [
+        {
+            "original": "How are you doing today?",
+            "translated": "How are you doing today?",
+            "translations": {"es": "How are you doing today?"},
+        },
+        {
+            "original": "<i>He - No!</i>",
+            "translated": "El - ¡No!",
+            "translations": {"es": "El - ¡No!"},
+        },
+    ]
+    tickets = validate_lines(rows, "es")
+    assert [t["index"] for t in tickets] == [0, 1]
+
+    async def leaky_generate(model_name, prompt, **kwargs):
+        return (
+            "1| How are you doing today? -> ¿Cómo estás hoy?\n"
+            "2| <i>El - ¡No!</i>"
+        )
+
+    from utils.llm_utils import parse_translations_from_text as real_parse
+
+    captured_calls = []
+
+    def spy_parse(*args, **kwargs):
+        captured_calls.append(kwargs)
+        return real_parse(*args, **kwargs)
+
+    with (
+        patch("adk_agents.llm_factory.generate", leaky_generate),
+        patch("utils.llm_utils.parse_translations_from_text", side_effect=spy_parse),
+    ):
+        fixed = await run_repair_pass(
+            rows, tickets, "es", "Spanish", "es", "gemini-2.5-flash", _NoLimiter()
+        )
+
+    assert fixed == 2
+    assert len(captured_calls) == 1
+    assert captured_calls[0]["source_lines"] == [
+        "How are you doing today?",
+        "<i>He - No!</i>",
+    ]
+    assert captured_calls[0]["target_lang"] == "Spanish"
+    assert captured_calls[0]["target_lang_code"] == "es"
+    # Source-matched Latin-to-Latin arrow leak stripped; legitimate "El - ¡No!" preserved.
+    assert rows[0]["translations"]["es"] == "¿Cómo estás hoy?"
+    assert rows[1]["translations"]["es"] == "<i>El - ¡No!</i>"
+
+
+
+
 
 
 

@@ -670,4 +670,113 @@ class TestSanitizerPrecompilationAndCaching:
         assert after.currsize <= after.maxsize
 
 
+class TestMarkdownFencesAndMultilineParsing:
+    """Regression tests for markdown code fence stripping, post-fence commentary,
+    and newline preservation in parse_translations_from_text."""
+
+    @pytest.mark.parametrize("open_fence, close_fence", [
+        ("```", "```"),
+        ("```text", "```"),
+        ("```srt", "```"),
+        ("````plaintext", "````"),
+        ("~~~", "~~~"),
+        ("~~~text", "~~~"),
+    ])
+    def test_fenced_pipe_replies_ignore_backticks_and_tildes(self, open_fence, close_fence):
+        raw = (
+            f"{open_fence}\n"
+            "1| Πρώτη γραμμή.\n"
+            "2| Δεύτερη γραμμή.\n"
+            f"{close_fence}"
+        )
+        parsed = parse_translations_from_text(raw)
+        assert parsed == [
+            {"index": 1, "text": "Πρώτη γραμμή."},
+            {"index": 2, "text": "Δεύτερη γραμμή."},
+        ]
+
+    @pytest.mark.parametrize("open_fence, close_fence, sep", [
+        ("```", "```", ":"),
+        ("```text", "```", "."),
+        ("~~~", "~~~", ":"),
+        ("~~~srt", "~~~", "."),
+    ])
+    def test_fenced_colon_and_dot_replies_ignore_backticks_and_tildes(self, open_fence, close_fence, sep):
+        raw = (
+            f"{open_fence}\n"
+            f"1{sep} Πρώτη γραμμή.\n"
+            f"2{sep} Δεύτερη γραμμή.\n"
+            f"{close_fence}"
+        )
+        parsed = parse_translations_from_text(raw)
+        assert parsed == [
+            {"index": 1, "text": "Πρώτη γραμμή."},
+            {"index": 2, "text": "Δεύτερη γραμμή."},
+        ]
+
+    def test_trailing_post_fence_commentary_not_appended(self):
+        pipe_raw = (
+            "```text\n"
+            "1| Καλημέρα.\n"
+            "2| Πώς είσαι;\n"
+            "```\n"
+            "Note: Fixed punctuation on line 2.\n"
+            "Let me know if you need any other changes."
+        )
+        assert parse_translations_from_text(pipe_raw) == [
+            {"index": 1, "text": "Καλημέρα."},
+            {"index": 2, "text": "Πώς είσαι;"},
+        ]
+
+        colon_raw = (
+            "~~~\n"
+            "1: Καλημέρα.\n"
+            "2: Πώς είσαι;\n"
+            "~~~\n"
+            "All issues have been resolved."
+        )
+        assert parse_translations_from_text(colon_raw) == [
+            {"index": 1, "text": "Καλημέρα."},
+            {"index": 2, "text": "Πώς είσαι;"},
+        ]
+
+    def test_pipe_multiline_two_speaker_dialogue_preserves_newlines(self):
+        raw = (
+            "```\n"
+            "1| - Πού πας;\n"
+            "- Στο σπίτι.\n"
+            "2| Κατάλαβα.\n"
+            "```"
+        )
+        parsed = parse_translations_from_text(raw)
+        assert parsed == [
+            {"index": 1, "text": "- Πού πας;\n- Στο σπίτι."},
+            {"index": 2, "text": "Κατάλαβα."},
+        ]
+
+        # Also handle empty first line after N| followed by two speaker lines
+        raw_next_line = (
+            "1|\n"
+            "- Πού πας;\n"
+            "- Στο σπίτι.\n"
+        )
+        assert parse_translations_from_text(raw_next_line) == [
+            {"index": 1, "text": "- Πού πας;\n- Στο σπίτι."},
+        ]
+
+    def test_inline_backticks_and_tildes_not_treated_as_fences(self):
+        raw = (
+            "1| Πρώτη γραμμή\n"
+            "`δεύτερη` γραμμή\n"
+            "2| Τρίτη γραμμή\n"
+            "~τέταρτη~ γραμμή"
+        )
+        parsed = parse_translations_from_text(raw)
+        assert parsed == [
+            {"index": 1, "text": "Πρώτη γραμμή\n`δεύτερη` γραμμή"},
+            {"index": 2, "text": "Τρίτη γραμμή\n~τέταρτη~ γραμμή"},
+        ]
+
+
+
 
