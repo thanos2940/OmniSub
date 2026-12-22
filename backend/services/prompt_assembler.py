@@ -145,6 +145,7 @@ def compile_bible(
             target_language=target,
             structured=structured,
             japanese_work=japanese_work,
+            system_instruction=instruction,
         ),
         glossary=glossary,
         structured=structured,

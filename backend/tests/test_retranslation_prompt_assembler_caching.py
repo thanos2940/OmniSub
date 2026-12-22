@@ -437,6 +437,7 @@ async def test_retranslate_single_line_uses_prompt_assembler_usage_ctx_active_ca
     and reuses an existing active cache without creating a cold cache."""
     import json
     from datetime import datetime, timedelta, timezone
+    from adk_agents.translator_agent import build_translator_instruction
     from routers import episodes
     from services import prompt_assembler
     from utils.cache_manager import compute_fingerprint
@@ -454,6 +455,9 @@ async def test_retranslate_single_line_uses_prompt_assembler_usage_ctx_active_ca
         target_language="Greek",
         structured=structured,
         japanese_work=False,
+        system_instruction=build_translator_instruction(
+            "Greek", glossary, "Western crime drama.", structured=structured, japanese_work=False,
+        ),
     )
     future_expiry = (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat()
 

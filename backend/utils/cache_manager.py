@@ -224,14 +224,25 @@ def _resolve_expiry_margin_seconds(
     return max(0, min(margin, max_margin))
 
 
+def _normalize_prompt_family(prompt_family: Optional[str]) -> Optional[str]:
+    """Normalize optional prompt_family; return None for omitted, blank, or 'default'."""
+    family = (prompt_family or "").strip()
+    if not family or family == "default":
+        return None
+    return family
+
+
 def _make_slot_key(
     model_name: str,
     target_language: str,
     structured: Optional[bool],
+    prompt_family: Optional[str] = None,
 ) -> str:
-    """Return a deterministic JSON-safe slot key for (model_name, target_language, structured)."""
+    """Return a deterministic JSON-safe slot key for (model_name, target_language, structured[, prompt_family])."""
     structured_tag = "none" if structured is None else ("true" if structured else "false")
-    return f"{model_name or ''}::{target_language or ''}::{structured_tag}"
+    base = f"{model_name or ''}::{target_language or ''}::{structured_tag}"
+    family = _normalize_prompt_family(prompt_family)
+    return f"{base}::{family}" if family else base
 
 
 def _parse_utc_datetime(raw: Any) -> Optional[datetime]:
@@ -433,13 +444,14 @@ def compute_fingerprint(
     target_language: str = "",
     structured: Optional[bool] = None,
     japanese_work: Optional[bool] = None,
+    system_instruction: Optional[str] = None,
 ) -> str:
     """
-    Compute a deterministic hash of glossary + context guide (+ optional model/language/structured/japanese_work).
+    Compute a deterministic hash of glossary + context guide (+ optional model/language/structured/japanese_work/system_instruction).
     
     Used to detect when cached content is stale and needs recreation.
     Changes to glossary terms, context guide text, model, target language,
-    structured mode, or Japanese work origin will produce a different fingerprint.
+    structured mode, Japanese work origin, or system_instruction text will produce a different fingerprint.
     """
     # Sort terms by (term, sense, translation) for deterministic ordering matching rendered rows
     terms = sorted(
@@ -455,6 +467,8 @@ def compute_fingerprint(
         data["structured"] = bool(structured)
     if japanese_work:
         data["japanese_work"] = True
+    if system_instruction:
+        data["system_instruction_sha256"] = hashlib.sha256(system_instruction.encode("utf-8")).hexdigest()
     payload = json.dumps(data, sort_keys=True)
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
 
@@ -627,6 +641,7 @@ def invalidate_cache_slot(
     target_language: Optional[str] = None,
     structured: Optional[bool] = None,
     stale_cache_name: Optional[str] = None,
+    prompt_family: Optional[str] = None,
 ) -> Dict:
     """
     Clear a single expired or missing cache handle from metadata without recording
@@ -638,7 +653,12 @@ def invalidate_cache_slot(
     effective_target_language = (
         target_language if target_language is not None else metadata.get("target_language", "")
     )
-    slot_key = _make_slot_key(model_name, effective_target_language, structured)
+    slot_key = _make_slot_key(
+        model_name,
+        effective_target_language,
+        structured,
+        prompt_family=prompt_family,
+    )
 
     slots = metadata.get("context_cache_slots")
     if isinstance(slots, dict):
@@ -932,6 +952,8 @@ def get_active_cache_name(
     ttl_seconds: Optional[int] = None,
     expiry_margin_seconds: Optional[int] = None,
     japanese_work: Optional[bool] = None,
+    system_instruction: Optional[str] = None,
+    prompt_family: Optional[str] = None,
 ) -> Optional[str]:
     """Return an existing, fingerprint-matching, non-expiring cache handle from metadata without creating one."""
     if not isinstance(metadata, dict):
@@ -949,8 +971,10 @@ def get_active_cache_name(
         target_language=effective_target_language,
         structured=structured,
         japanese_work=is_japanese_work(metadata) if japanese_work is None else japanese_work,
+        system_instruction=system_instruction,
     )
-    slot_key = _make_slot_key(model_name, effective_target_language, structured)
+    family = _normalize_prompt_family(prompt_family)
+    slot_key = _make_slot_key(model_name, effective_target_language, structured, prompt_family=family)
     slots = metadata.get("context_cache_slots")
     slot = slots.get(slot_key) if isinstance(slots, dict) else None
 
@@ -958,10 +982,14 @@ def get_active_cache_name(
         stored_name = slot.get("name")
         stored_fingerprint = slot.get("fingerprint")
         stored_expiry = slot.get("expiry")
-    else:
+    elif family is None:
         stored_name = metadata.get("context_cache_name")
         stored_fingerprint = metadata.get("context_cache_fingerprint")
         stored_expiry = metadata.get("context_cache_expiry")
+    else:
+        stored_name = None
+        stored_fingerprint = None
+        stored_expiry = None
 
     if not stored_name or stored_fingerprint != current_fingerprint:
         return None
@@ -983,6 +1011,8 @@ def _has_valid_in_memory_cache(
     ttl_seconds: int,
     expiry_margin_seconds: Optional[int] = None,
     japanese_work: Optional[bool] = None,
+    system_instruction: Optional[str] = None,
+    prompt_family: Optional[str] = None,
 ) -> bool:
     """True when metadata already holds a matching, non-expiring handle for this slot."""
     return (
@@ -994,6 +1024,8 @@ def _has_valid_in_memory_cache(
             ttl_seconds=ttl_seconds,
             expiry_margin_seconds=expiry_margin_seconds,
             japanese_work=japanese_work,
+            system_instruction=system_instruction,
+            prompt_family=prompt_family,
         )
         is not None
     )
@@ -1010,6 +1042,8 @@ def _cache_steps(
     expiry_margin_seconds: Optional[int] = None,
     system_instruction: Optional[str] = None,
     min_tokens: Optional[int] = None,
+
+    prompt_family: Optional[str] = None,
 ) -> Generator[_CacheRequest, Any, Tuple[Optional[str], Dict]]:
     # 0. Pre-flight model eligibility gate (before any remote op or rate-limiter slot)
     if not is_model_cache_supported(model_name):
@@ -1033,13 +1067,15 @@ def _cache_steps(
         target_language=effective_target_language,
         structured=structured,
         japanese_work=effective_japanese_work,
+        system_instruction=system_instruction,
     )
 
     effective_ttl = _resolve_cache_ttl_seconds(ttl_seconds)
     margin = timedelta(seconds=_resolve_expiry_margin_seconds(effective_ttl, expiry_margin_seconds))
     now = datetime.now(timezone.utc)
     now_iso = now.isoformat()
-    slot_key = _make_slot_key(model_name, effective_target_language, structured)
+    family = _normalize_prompt_family(prompt_family)
+    slot_key = _make_slot_key(model_name, effective_target_language, structured, prompt_family=family)
 
     slots = metadata.get("context_cache_slots")
     if not isinstance(slots, dict):
@@ -1047,7 +1083,7 @@ def _cache_steps(
         metadata["context_cache_slots"] = slots
 
     # Backward-compatible migration: adopt legacy single-slot metadata if fingerprint matches
-    if slot_key not in slots:
+    if family is None and slot_key not in slots:
         legacy_name = metadata.get("context_cache_name")
         legacy_fp = metadata.get("context_cache_fingerprint")
         legacy_expiry = metadata.get("context_cache_expiry")
@@ -1220,12 +1256,14 @@ def get_or_create_cache(
     ttl_seconds: Optional[int] = None,
     expiry_margin_seconds: Optional[int] = None,
     min_tokens: Optional[int] = None,
+
+    prompt_family: Optional[str] = None,
 ) -> Tuple[Optional[str], Dict]:
     """
     Get an existing cache or create a new one for translation.
 
     Maintains a per-project multi-slot registry (`context_cache_slots`) keyed by
-    `(model_name, target_language, structured)` with LRU eviction and per-slot
+    `(model_name, target_language, structured[, prompt_family])` with LRU eviction and per-slot
     negative-cache cooldowns on creation failure. Legacy single-slot keys
     (`context_cache_name`, `context_cache_fingerprint`, `context_cache_expiry`)
     are kept synchronized with the active slot for backward compatibility.
@@ -1243,6 +1281,7 @@ def get_or_create_cache(
         ttl_seconds: Optional explicit TTL in seconds (defaults to global context_cache_ttl_seconds)
         expiry_margin_seconds: Optional safety margin before expiry (defaults to 300s, max TTL // 2)
         min_tokens: Optional minimum estimated token floor (defaults to model-aware floor; 0 disables)
+        prompt_family: Optional namespace suffix for incompatible prompt families (e.g. "rescue")
 
     Returns:
         Tuple of (cache_name or None, updated metadata)
@@ -1259,6 +1298,7 @@ def get_or_create_cache(
         expiry_margin_seconds=expiry_margin_seconds,
         system_instruction=system_instruction,
         min_tokens=min_tokens,
+        prompt_family=prompt_family,
     )
     reply: Any = None
     error: Optional[BaseException] = None
@@ -1311,6 +1351,8 @@ async def get_or_create_cache_async(
     expiry_margin_seconds: Optional[int] = None,
     project_name: Optional[str] = None,
     min_tokens: Optional[int] = None,
+
+    prompt_family: Optional[str] = None,
 ) -> Tuple[Optional[str], Dict]:
     """
     Async version of get_or_create_cache for asyncio callers: the same slots, cooldowns and eviction.
@@ -1326,6 +1368,8 @@ async def get_or_create_cache_async(
             forward_kwargs["japanese_work"] = japanese_work
         if min_tokens is not None:
             forward_kwargs["min_tokens"] = min_tokens
+        if prompt_family is not None:
+            forward_kwargs["prompt_family"] = prompt_family
         result = get_or_create_cache(
             metadata,
             model_name,
@@ -1346,7 +1390,12 @@ async def get_or_create_cache_async(
         if target_language is not None
         else (metadata.get("target_language", "") if isinstance(metadata, dict) else "")
     )
-    slot_key = _make_slot_key(model_name, effective_target_language, structured)
+    slot_key = _make_slot_key(
+        model_name,
+        effective_target_language,
+        structured,
+        prompt_family=prompt_family,
+    )
     effective_project = (
         project_name
         or (metadata.get("project_name") if isinstance(metadata, dict) else None)
@@ -1365,6 +1414,8 @@ async def get_or_create_cache_async(
             ttl_seconds=effective_ttl,
             expiry_margin_seconds=expiry_margin_seconds,
             japanese_work=japanese_work,
+            system_instruction=system_instruction,
+            prompt_family=prompt_family,
         ):
             try:
                 from utils import storage
@@ -1387,6 +1438,7 @@ async def get_or_create_cache_async(
             expiry_margin_seconds=expiry_margin_seconds,
             system_instruction=system_instruction,
             min_tokens=min_tokens,
+            prompt_family=prompt_family,
         )
         reply: Any = None
         error: Optional[BaseException] = None

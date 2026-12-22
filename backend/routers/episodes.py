@@ -995,7 +995,16 @@ async def retranslate_single_line(
 
         use_context_cache = bool(global_config.get("context_cache_enabled", True))
         active_cache_name = None
-        if use_context_cache:
+        bible = None
+        if use_context_cache and (proj_meta.get("context_cache_slots") or proj_meta.get("context_cache_name")):
+            # The cache fingerprint covers the exact instruction it was created with (the full-glossary one).
+            bible = compile_bible(
+                project_name,
+                proj_meta,
+                effective_model,
+                target_language=target_lang_name,
+                explicit_cache=True,
+            )
             active_cache_name = get_active_cache_name(
                 proj_meta,
                 effective_model,
@@ -1003,15 +1012,17 @@ async def retranslate_single_line(
                 structured=use_structured_output(effective_model),
                 ttl_seconds=global_config.get("context_cache_ttl_seconds"),
                 japanese_work=is_japanese_work(proj_meta),
+                system_instruction=bible.system_instruction,
             )
 
-        bible = compile_bible(
-            project_name,
-            proj_meta,
-            effective_model,
-            target_language=target_lang_name,
-            explicit_cache=bool(active_cache_name),
-        )
+        if not active_cache_name:
+            bible = compile_bible(
+                project_name,
+                proj_meta,
+                effective_model,
+                target_language=target_lang_name,
+                explicit_cache=False,
+            )
         glossary = bible.glossary
 
         priority_block = ""
