@@ -1,11 +1,11 @@
-import { useState, useEffect, useRef, useCallback } from 'react';
+import { memo, useState, useEffect, useRef, useCallback } from 'react';
 import { FileText, Sparkles, Plus, Edit2, Trash2, Check, RefreshCw } from 'lucide-react';
 import { Button, Card, Field, INPUT, Modal } from './ui';
 import { errorText } from '../hooks/useTranslate';
 import { api } from '../api';
 import { useToast } from '../context/ToastContext';
 import { useDialogs } from '../context/DialogContext';
-import { useJobs } from '../context/JobContext';
+import { useJobActions, useJobStore } from '../context/JobContext';
 
 const CharacterProfilesPanel = ({ projectName, projectSettings }) => {
     const [characters, setCharacters] = useState({});
@@ -17,7 +17,8 @@ const CharacterProfilesPanel = ({ projectName, projectSettings }) => {
     
     const toast = useToast();
     const { confirm } = useDialogs();
-    const { activeJobs, addJob } = useJobs();
+    const { addJob } = useJobActions();
+    const jobStore = useJobStore();
     const isMounted = useRef(true);
 
     useEffect(() => {
@@ -48,25 +49,29 @@ const CharacterProfilesPanel = ({ projectName, projectSettings }) => {
         loadCharacters();
     }, [loadCharacters]);
 
-    // Track active character generation job through JobContext
+    // Track active character generation job through JobContext only while a job ID is active
     useEffect(() => {
-        if (!generatingJobId) return;
-        const job = activeJobs[generatingJobId];
-        if (!job) return;
+        if (!generatingJobId || !jobStore) return undefined;
+        const checkJob = () => {
+            const job = jobStore.getSnapshot()?.activeJobs?.[generatingJobId];
+            if (!job) return;
 
-        if (job.status === 'completed') {
-            if (isMounted.current) {
-                toast.success("Character profiles generated successfully!");
-                loadCharacters();
-                setGeneratingJobId(null);
+            if (job.status === 'completed') {
+                if (isMounted.current) {
+                    toast.success("Character profiles generated successfully!");
+                    loadCharacters();
+                    setGeneratingJobId(null);
+                }
+            } else if (job.status === 'failed' || job.status === 'cancelled') {
+                if (isMounted.current) {
+                    toast.error(`Profile generation failed: ${job.message || 'Error occurred'}`);
+                    setGeneratingJobId(null);
+                }
             }
-        } else if (job.status === 'failed' || job.status === 'cancelled') {
-            if (isMounted.current) {
-                toast.error(`Profile generation failed: ${job.message || 'Error occurred'}`);
-                setGeneratingJobId(null);
-            }
-        }
-    }, [activeJobs, generatingJobId, loadCharacters, toast]);
+        };
+        checkJob();
+        return jobStore.subscribe(checkJob);
+    }, [jobStore, generatingJobId, loadCharacters, toast]);
 
     const handleGenerate = async () => {
         if (generatingJobId) return;
@@ -287,4 +292,4 @@ const CharacterProfilesPanel = ({ projectName, projectSettings }) => {
     );
 };
 
-export default CharacterProfilesPanel;
+export default memo(CharacterProfilesPanel);

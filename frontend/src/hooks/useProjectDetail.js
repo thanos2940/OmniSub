@@ -2,6 +2,7 @@ import { useState, useEffect, useCallback, useRef } from 'react';
 import { api } from '../api';
 import { errorText } from './useTranslate';
 import { useDialogs } from '../context/DialogContext';
+import { useJobStore } from '../context/JobContext';
 
 const SILENT_COALESCE_MS = 500;
 
@@ -28,6 +29,7 @@ const buildLightweightUniverse = (projData) => {
 
 export const useProjectDetail = ({ projectName, addJob, activeJobs, toast }) => {
     const { confirm } = useDialogs();
+    const jobStore = useJobStore();
     const [project, setProject] = useState(null);
     const [episodes, setEpisodes] = useState([]);
     const [subprojects, setSubprojects] = useState([]);
@@ -156,10 +158,10 @@ export const useProjectDetail = ({ projectName, addJob, activeJobs, toast }) => 
     }, [loadData]);
 
     // Auto-reload project data when relevant background jobs complete (silent reload to prevent flicker)
-    useEffect(() => {
-        if (!activeJobs) return;
+    const checkCompletedJobs = useCallback((jobsMap) => {
+        if (!jobsMap) return;
         let shouldReload = false;
-        Object.values(activeJobs).forEach(job => {
+        Object.values(jobsMap).forEach(job => {
             if (!job || !job.id) return;
             if (job.status === 'completed' && !completedJobsRef.current.has(job.id)) {
                 completedJobsRef.current.add(job.id);
@@ -174,7 +176,20 @@ export const useProjectDetail = ({ projectName, addJob, activeJobs, toast }) => 
         if (shouldReload) {
             loadData(true);
         }
-    }, [activeJobs, projectName, loadData]);
+    }, [projectName, loadData]);
+
+    useEffect(() => {
+        if (activeJobs !== undefined) {
+            checkCompletedJobs(activeJobs);
+        }
+    }, [activeJobs, checkCompletedJobs]);
+
+    useEffect(() => {
+        if (activeJobs !== undefined || !jobStore) return undefined;
+        const check = () => checkCompletedJobs(jobStore.getSnapshot()?.activeJobs);
+        check();
+        return jobStore.subscribe(check);
+    }, [activeJobs, jobStore, checkCompletedJobs]);
 
 
 

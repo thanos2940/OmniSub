@@ -1,4 +1,4 @@
-import { createContext, useContext, useState, useEffect, useRef, useCallback, useMemo } from 'react';
+import { createContext, useContext, useState, useEffect, useRef, useCallback, useMemo, useSyncExternalStore } from 'react';
 import { api } from '../api';
 import { usePoll } from '../hooks/usePoll';
 
@@ -14,6 +14,8 @@ import { usePoll } from '../hooks/usePoll';
 // localStorage keeps only the ids started here (`omnisub_started_jobs`), 10 minutes at most.
 
 const JobContext = createContext(null);
+const JobActionsContext = createContext(null);
+const JobStoreContext = createContext(null);
 const WsStatusContext = createContext(false);
 
 export const useOptionalJobs = () => useContext(JobContext);
@@ -24,6 +26,53 @@ export const useJobs = () => {
         throw new Error('useJobs must be used within a JobProvider');
     }
     return context;
+};
+
+export const useJobActions = () => {
+    const context = useContext(JobActionsContext);
+    if (!context) {
+        throw new Error('useJobActions must be used within a JobProvider');
+    }
+    return context;
+};
+
+export const useJobStore = () => useContext(JobStoreContext);
+
+const useStoreSelector = (store, selector, fallback, isEqual) => {
+    const selectorRef = useRef(selector);
+    const isEqualRef = useRef(isEqual);
+    const fallbackRef = useRef(fallback);
+    selectorRef.current = selector;
+    isEqualRef.current = isEqual;
+    fallbackRef.current = fallback;
+
+    const cacheRef = useRef({ initialized: false, value: undefined });
+
+    const subscribe = useCallback((listener) => (store ? store.subscribe(listener) : () => {}), [store]);
+
+    const getSnapshot = useCallback(() => {
+        const next = store ? selectorRef.current(store.getSnapshot()) : fallbackRef.current;
+        if (cacheRef.current.initialized && isEqualRef.current(cacheRef.current.value, next)) {
+            return cacheRef.current.value;
+        }
+        cacheRef.current = { initialized: true, value: next };
+        return next;
+    }, [store]);
+
+    return useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
+};
+
+export const useJobSelector = (selector, isEqual = Object.is) => {
+    const store = useContext(JobStoreContext);
+    if (!store) {
+        throw new Error('useJobSelector must be used within a JobProvider');
+    }
+    return useStoreSelector(store, selector, undefined, isEqual);
+};
+
+export const useOptionalJobSelector = (selector, fallback, isEqual = Object.is) => {
+    const store = useContext(JobStoreContext);
+    return useStoreSelector(store, selector, fallback, isEqual);
 };
 
 export const useWsConnected = () => useContext(WsStatusContext);
@@ -763,6 +812,47 @@ export const JobProvider = ({ children }) => {
         });
     }, [snapshot, graced, hidden]);
 
+    const storeRef = useRef(null);
+    if (!storeRef.current) {
+        const listeners = new Set();
+        storeRef.current = {
+            state: { activeJobs: {}, snapshot: null, connected: false, wsConnected: false },
+            getSnapshot() {
+                return this.state;
+            },
+            subscribe(listener) {
+                listeners.add(listener);
+                return () => listeners.delete(listener);
+            },
+            emit() {
+                for (const listener of listeners) {
+                    listener();
+                }
+            },
+        };
+    }
+
+    const storeState = useMemo(() => ({
+        activeJobs,
+        snapshot,
+        connected,
+        wsConnected,
+    }), [activeJobs, snapshot, connected, wsConnected]);
+
+    storeRef.current.state = storeState;
+
+    useEffect(() => {
+        storeRef.current.emit();
+    }, [storeState]);
+
+    const actionsValue = useMemo(() => ({
+        addJob,
+        removeJob,
+        clearAll,
+        cancelJob,
+        refresh,
+    }), [addJob, removeJob, clearAll, cancelJob, refresh]);
+
     const contextValue = useMemo(() => ({
         activeJobs,
         snapshot,
@@ -778,9 +868,13 @@ export const JobProvider = ({ children }) => {
 
     return (
         <WsStatusContext.Provider value={wsConnected}>
-            <JobContext.Provider value={contextValue}>
-                {children}
-            </JobContext.Provider>
+            <JobStoreContext.Provider value={storeRef.current}>
+                <JobActionsContext.Provider value={actionsValue}>
+                    <JobContext.Provider value={contextValue}>
+                        {children}
+                    </JobContext.Provider>
+                </JobActionsContext.Provider>
+            </JobStoreContext.Provider>
         </WsStatusContext.Provider>
     );
 };

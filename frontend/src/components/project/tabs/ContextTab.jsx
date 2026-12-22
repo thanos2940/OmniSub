@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { memo, useEffect, useRef, useState } from 'react';
 import { Check, ChevronDown, ChevronRight, Compass, Copy, Edit3, Eye, Loader2, RotateCcw, Save, Sparkles } from 'lucide-react';
 import { api } from '../../../api';
 import { Button, Card, EmptyState, Notice } from '../../ui';
@@ -192,4 +192,4 @@ const ContextTab = ({ project, projectName, engine, onAiAction, onReload, toast 
     );
 };
 
-export default ContextTab;
+export default memo(ContextTab);

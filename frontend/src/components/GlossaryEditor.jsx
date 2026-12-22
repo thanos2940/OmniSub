@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { memo, useState } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { Save, Sparkles, EyeOff, Globe, RotateCcw, Trash2 } from 'lucide-react';
 import { Button, Notice } from './ui';
@@ -276,4 +276,4 @@ const GlossaryEditor = ({
     );
 };
 
-export default GlossaryEditor;
+export default memo(GlossaryEditor);
