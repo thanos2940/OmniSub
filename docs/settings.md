@@ -119,6 +119,7 @@ Gemini API request, and an episode with a subtitle already on disk (from Bazarr,
 | Plex path mappings | `plex_path_mappings` | Sonarr's mappings | When Plex sees the media under other paths than Omnisub. |
 | Jellyfin rescan, address, API key | `jellyfin_refresh_enabled`, `jellyfin_url`, `jellyfin_api_key` | off, `http://localhost:8096` | Jellyfin › Dashboard › API Keys. |
 | Emby rescan, address, API key | `emby_refresh_enabled`, `emby_url`, `emby_api_key` | off, `http://localhost:8096` | Emby › Settings › API Keys. |
+| Only use mapped folders | `strict_media_roots` | off | Omnisub reads, writes and probes media only inside the *On this machine* folders of your path mappings, and refuses webhooks for anything else. Every library folder then needs a mapping (one with the same path on both sides will do), and links that lead out of it are refused. A whole drive (`Z:\`) does not count as a folder for exports. |
 | Webhook token | `webhook_secret` | generated | The token in every webhook URL (Sonarr, Radarr, playback). Webhooks without it are refused. |
 | OpenSubtitles API key | `opensubtitles_api_key` | | Lets a show's page search OpenSubtitles for a missing English source. |
 

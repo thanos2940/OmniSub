@@ -295,6 +295,7 @@ class SettingsRequest(BaseModel):
     url_base: Optional[str] = ""
     # Addresses whose X-Forwarded-For/-Proto headers are trusted (comma separated; "*" = any). Takes effect after a restart.
     trusted_proxies: Optional[str] = "127.0.0.1"
+    strict_media_roots: Optional[bool] = False  # only touch media inside the path mappings (utils/media_roots.py)
     # --- Playback started (Plex, Tautulli, Jellyfin, Emby webhooks; services/playback.py) ---
     playback_queue_enabled: Optional[bool] = False
     playback_queue_ahead: Optional[int] = 1        # episodes after the one being watched (0-3)

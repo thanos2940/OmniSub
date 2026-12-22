@@ -313,6 +313,12 @@ function PathMappingsCard({ settings, onChange }) {
                         ))}
                     </div>
                 )}
+                <Toggle
+                    label="Only use mapped folders"
+                    description="Refuse to read, write or probe media outside the folders above. Every library folder needs a mapping first, also when the path is the same on both sides."
+                    checked={!!settings.strict_media_roots}
+                    onChange={(v) => onChange('strict_media_roots', v)}
+                />
                 <Divider />
                 <Field label="Try a path" htmlFor="path-test" hint="Uses the mappings above, including ones you have not saved yet.">
                     <div className="flex flex-col gap-2 sm:flex-row">
