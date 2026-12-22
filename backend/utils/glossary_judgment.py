@@ -26,6 +26,8 @@ from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Dict, Iterable, Iterator, List, Optional, Set
 
+from utils.text_normalize import tokens_match_case
+
 logger = logging.getLogger("omnisub.glossary")
 
 _TOKEN = re.compile(r"[A-Za-z0-9À-ÖØ-öø-ÿ]+(?:['’][A-Za-zÀ-ÖØ-öø-ÿ]+)*")
@@ -73,17 +75,21 @@ def _plain(text: str) -> str:
 
 
 def _singulars(word: str) -> List[str]:
+    raw = word
     w = word.lower()
     out = []
     for poss in ("'s", "’s"):
         if w.endswith(poss):
+            raw = raw[:-2]
             w = w[:-2]
             out.append(w)
     if w.endswith("ies") and len(w) > 4:
         out.append(w[:-3] + "y")
     elif w.endswith("es") and len(w) > 4:
         out += [w[:-2], w[:-1]]
-    elif w.endswith("s") and not w.endswith("ss") and len(w) > 3:
+    elif w.endswith("s") and not w.endswith("ss") and (
+        len(w) > 3 or (len(raw) == 3 and raw[:-1].isupper() and raw[-1] == "s")
+    ):
         out.append(w[:-1])
     return out
 
@@ -259,7 +265,7 @@ class Matcher:
     def _case_ok(term: Dict, span: List[str]) -> bool:
         if not term.get("case_sensitive"):
             return True
-        return all(a[:1] == b[:1] for a, b in zip(_TOKEN.findall(term["term"]), span))
+        return tokens_match_case(_TOKEN.findall(term["term"]), span, allow_inflection=True)
 
     def find(
         self,
