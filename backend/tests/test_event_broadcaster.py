@@ -202,18 +202,26 @@ async def test_broadcast_event_bounds_tasks_from_async_caller():
     try:
         eb.broadcast_event("burst", {"seq": 0})
         await asyncio.wait_for(first_started.wait(), timeout=1.0)
+        tasks_before_burst = len(created_tasks)
 
         for i in range(1, 30):
             eb.broadcast_event("burst", {"seq": i})
 
-        # Only a single drain task should have been spawned for the entire burst
-        # (plus 1 internal _send_one task from asyncio.gather for the single in-flight event).
+        # Only a single drain task (and single in-flight _send_one task) should exist
+        # for the entire burst, and queuing 29 more events must spawn 0 additional tasks.
+        # (Python <=3.11's asyncio.wait_for also wraps awaited coroutines in Tasks,
+        # whereas Python 3.12+ uses asyncio.timeout without extra Tasks.)
         drain_tasks = [
             t for t in created_tasks
             if t.get_coro().__qualname__.endswith("_drain_broadcasts")
         ]
+        send_tasks = [
+            t for t in created_tasks
+            if t.get_coro().__qualname__.endswith("_send_one")
+        ]
         assert len(drain_tasks) == 1
-        assert len(created_tasks) == 2
+        assert len(send_tasks) == 1
+        assert len(created_tasks) == tasks_before_burst
         assert eb._drain_task is drain_tasks[0]
 
         gate.set()
@@ -260,8 +268,12 @@ async def test_broadcast_event_bounds_tasks_from_sync_background_thread():
             t for t in created_tasks
             if t.get_coro().__qualname__.endswith("_drain_broadcasts")
         ]
+        send_tasks = [
+            t for t in created_tasks
+            if t.get_coro().__qualname__.endswith("_send_one")
+        ]
         assert len(drain_tasks) == 1
-        assert len(created_tasks) == 2
+        assert len(send_tasks) == 1
         assert eb._drain_task is drain_tasks[0]
 
         gate.set()
