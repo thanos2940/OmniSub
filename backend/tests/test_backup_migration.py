@@ -1048,3 +1048,214 @@ def test_import_sanitizes_invalid_episode_metadata_target_paths(
     assert installed_list_meta["arr_targets"][1]["target_path"] == "/media/Shows/Attack on Titan/S01E01.en.ssa"
 
 
+def test_single_pass_projects_walk_counts_and_filters(sample_data_dir: Path, tmp_path: Path, monkeypatch):
+    """get_backup_estimate and create_migration_bundle traverse projects/ in a single os.walk pass."""
+    import services.backup_service as bs
+
+    # Add a second project with two episodes, a nested backup folder, agent_workspace, and .bak files
+    proj2 = sample_data_dir / "projects" / "Fullmetal Alchemist"
+    for ep_name in ("S01E01", "S01E02"):
+        ep_dir = proj2 / "episodes" / ep_name
+        ep_dir.mkdir(parents=True)
+        (ep_dir / "metadata.json").write_text(json.dumps({"ep": ep_name}), encoding="utf-8")
+        (ep_dir / "original.srt").write_text("source subtitle", encoding="utf-8")
+        (ep_dir / "temp.bak").write_text("ignored bak", encoding="utf-8")
+        ws = ep_dir / "agent_workspace"
+        ws.mkdir()
+        (ws / "scratch.json").write_text("{}", encoding="utf-8")
+    (proj2 / "project.json").write_text(json.dumps({"title": "FMA"}), encoding="utf-8")
+    # Add an empty third project (no episodes folder)
+    (sample_data_dir / "projects" / "Empty Show").mkdir()
+
+    projects_dir = sample_data_dir / "projects"
+    walk_calls: list[Path] = []
+    real_walk = os.walk
+
+    def spy_walk(top, *args, **kwargs):
+        walk_calls.append(Path(top))
+        return real_walk(top, *args, **kwargs)
+
+    monkeypatch.setattr(bs.os, "walk", spy_walk)
+
+    est = get_backup_estimate(data_dir=sample_data_dir)
+    assert est["project_count"] == 3
+    assert est["episode_count"] == 3
+    assert sum(1 for p in walk_calls if p == projects_dir) == 1
+
+    walk_calls.clear()
+    bundle_zip = tmp_path / "single_walk.zip"
+    create_migration_bundle(output_path=bundle_zip, mode="compact", data_dir=sample_data_dir)
+    assert sum(1 for p in walk_calls if p == projects_dir) == 1
+
+    with zipfile.ZipFile(bundle_zip, "r") as zf:
+        manifest = json.loads(zf.read("manifest.json").decode("utf-8"))
+        names = set(zf.namelist())
+    assert manifest["project_count"] == 3
+    assert manifest["episode_count"] == 3
+    assert not any("agent_workspace" in n or n.endswith(".bak") for n in names)
+    assert "projects/Fullmetal Alchemist/episodes/S01E01/metadata.json" in names
+    assert "projects/Fullmetal Alchemist/episodes/S01E01/original.srt" not in names
+
+
+def test_export_streams_each_file_once_and_writes_manifest_last(
+    sample_data_dir: Path, tmp_path: Path, monkeypatch
+):
+    """create_migration_bundle reads each packed file once, writes manifest.json last, and supports ZIP64."""
+    import builtins
+    import services.backup_service as bs
+
+    hash_helper_calls = 0
+    orig_hash_helper = bs._compute_sha256_and_size
+
+    def spy_hash_helper(path: Path):
+        nonlocal hash_helper_calls
+        hash_helper_calls += 1
+        return orig_hash_helper(path)
+
+    read_open_counts: dict[Path, int] = {}
+    real_open = builtins.open
+
+    def spy_open(file, mode="r", *args, **kwargs):
+        if "r" in mode and "b" in mode:
+            try:
+                resolved = Path(file).resolve()
+                read_open_counts[resolved] = read_open_counts.get(resolved, 0) + 1
+            except TypeError:
+                pass
+        return real_open(file, mode, *args, **kwargs)
+
+    force_zip64_flags: list[bool] = []
+    real_zf_open = zipfile.ZipFile.open
+
+    def spy_zf_open(self, name, mode="r", *args, **kwargs):
+        if mode == "w":
+            force_zip64_flags.append(bool(kwargs.get("force_zip64", False)))
+        return real_zf_open(self, name, mode, *args, **kwargs)
+
+    monkeypatch.setattr(bs, "_compute_sha256_and_size", spy_hash_helper)
+    monkeypatch.setattr(builtins, "open", spy_open)
+    monkeypatch.setattr(zipfile.ZipFile, "open", spy_zf_open)
+    # Lower ZIP64_LIMIT to exercise force_zip64=True on real files without allocating multi-GB fixtures
+    monkeypatch.setattr(zipfile, "ZIP64_LIMIT", 64)
+
+    bundle_zip = tmp_path / "streamed.zip"
+    create_migration_bundle(output_path=bundle_zip, mode="full", data_dir=sample_data_dir, include_tm=True)
+
+    assert hash_helper_calls == 0
+    assert any(force_zip64_flags), "Expected force_zip64=True for files exceeding ZIP64_LIMIT"
+
+    # Every file under sample_data_dir that was packed must have been opened for reading only once
+    for tracked_path, count in read_open_counts.items():
+        if sample_data_dir.resolve() in tracked_path.parents:
+            assert count == 1, f"{tracked_path} was read {count} times during export"
+
+    # Restore spies before inspecting and verifying bundle
+    monkeypatch.undo()
+    with zipfile.ZipFile(bundle_zip, "r") as zf:
+        names = zf.namelist()
+        assert names[-1] == "manifest.json"
+        for info in zf.infolist():
+            assert info.compress_type == zipfile.ZIP_DEFLATED
+
+    inspection = inspect_migration_bundle(bundle_zip)
+    assert inspection["valid"] is True
+    assert inspection["sha256_verified"] is True
+    assert len(inspection["sha256"]) == 16
+
+
+def test_import_decompresses_each_member_once_without_outer_zip_hash(
+    sample_data_dir: Path, tmp_path: Path, monkeypatch
+):
+    """import_migration_bundle decompresses each member once and skips hashing the outer zip."""
+    import services.backup_service as bs
+
+    bundle_zip = tmp_path / "single_pass_import.zip"
+    create_migration_bundle(output_path=bundle_zip, mode="full", data_dir=sample_data_dir, include_tm=True)
+
+    with zipfile.ZipFile(bundle_zip, "r") as zf:
+        manifest = json.loads(zf.read("manifest.json").decode("utf-8"))
+        expected_members = set(manifest["files"].keys())
+
+    outer_hash_calls = 0
+    orig_hash = bs._compute_sha256_and_size
+
+    def spy_hash(path: Path):
+        nonlocal outer_hash_calls
+        outer_hash_calls += 1
+        return orig_hash(path)
+
+    open_counts: dict[str, int] = {}
+    real_zf_open = zipfile.ZipFile.open
+
+    def spy_zf_open(self, name, mode="r", *args, **kwargs):
+        if mode == "r":
+            key = name.filename if isinstance(name, zipfile.ZipInfo) else str(name)
+            open_counts[key] = open_counts.get(key, 0) + 1
+        return real_zf_open(self, name, mode, *args, **kwargs)
+
+    monkeypatch.setattr(bs, "_compute_sha256_and_size", spy_hash)
+    monkeypatch.setattr(zipfile.ZipFile, "open", spy_zf_open)
+
+    target_dir = tmp_path / "target_single_pass"
+    summary = import_migration_bundle(bundle_zip, remap_unc_to_local=False, target_data_dir=target_dir)
+
+    assert summary["status"] == "success"
+    assert outer_hash_calls == 0
+    assert open_counts.get("manifest.json") == 1
+    for member in expected_members:
+        assert open_counts.get(member) == 1, f"Expected {member} to be decompressed once, got {open_counts.get(member)}"
+
+    # inspect_migration_bundle still computes outer sha256
+    inspection = inspect_migration_bundle(bundle_zip)
+    assert outer_hash_calls == 1
+    assert inspection["valid"] is True
+    assert len(inspection["sha256"]) == 16
+
+
+@pytest.mark.parametrize("tamper_kind,expected_error", [
+    ("sha256", "Checksum mismatch"),
+    ("size", "Size mismatch"),
+])
+def test_single_pass_import_cleans_staging_on_mid_stream_failure(
+    tmp_path: Path, tamper_kind: str, expected_error: str
+):
+    """A checksum or size mismatch after earlier entries were staged cleans up staging and leaves target untouched."""
+    good_payload = b'{"title": "Good Project"}'
+    bad_payload = b'{"title": "Tampered Project"}'
+    manifest = {
+        "schema_version": 1,
+        "created_at": "2026-12-21T00:00:00+00:00",
+        "hostname": "verify-host",
+        "mode": "compact",
+        "project_count": 2,
+        "episode_count": 0,
+        "files": {
+            "projects/First/project.json": {
+                "size": len(good_payload),
+                "sha256": hashlib.sha256(good_payload).hexdigest(),
+            },
+            "projects/Second/project.json": {
+                "size": len(bad_payload) + (1 if tamper_kind == "size" else 0),
+                "sha256": ("0" * 64) if tamper_kind == "sha256" else hashlib.sha256(bad_payload).hexdigest(),
+            },
+        },
+    }
+    bundle_zip = tmp_path / f"tampered_{tamper_kind}.zip"
+    with zipfile.ZipFile(bundle_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("projects/First/project.json", good_payload)
+        zf.writestr("projects/Second/project.json", bad_payload)
+        zf.writestr("manifest.json", json.dumps(manifest))
+
+    target_dir = tmp_path / f"target_{tamper_kind}"
+    target_dir.mkdir()
+    canary = target_dir / "canary.txt"
+    canary.write_text("untouched", encoding="utf-8")
+
+    with pytest.raises(ValueError, match=expected_error):
+        import_migration_bundle(bundle_zip, remap_unc_to_local=False, target_data_dir=target_dir)
+
+    assert canary.read_text(encoding="utf-8") == "untouched"
+    assert [p.name for p in target_dir.iterdir()] == ["canary.txt"]
+
+
+
