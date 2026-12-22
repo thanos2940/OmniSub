@@ -38,6 +38,7 @@ BACKOFF_SECONDS = (60, 120, 300, 600)
 MAX_RECORD_ATTEMPTS = 5
 MEDIA_INFO_TTL_SECONDS = 300
 SONARR_RECONCILE_CONCURRENCY = 8
+RECONCILE_IO_CONCURRENCY = 8
 LIVE_STATES = ("waiting", "checking", "extracting", "translating", "no_source", "failed")
 CANCEL_STATES = ("waiting", "checking", "extracting", "translating")
 
@@ -88,6 +89,7 @@ class _ReconcileContext:
             items_by_media_no_file if items_by_media_no_file is not None else {}
         )
         self._lock = threading.Lock()
+        self._dir_locks: Dict[str, threading.Lock] = {}
         self._dir_files: Dict[str, Optional[List[Path]]] = {}
         self._dir_file_names: Dict[str, Set[str]] = {}
         self._dir_sidecars: Dict[str, Optional[media_inspect.SortedSidecars]] = {}
@@ -199,9 +201,54 @@ class _ReconcileContext:
         with self._lock:
             return self._path_resolver.resolve(raw_path)
 
+    def try_cached_resolve_and_exists(self, raw_path: str) -> Tuple[bool, str, bool]:
+        """Non-blocking fast path when ``map_prefix()`` hits an already-cached parent directory.
+
+        Returns ``(hit, mapped_path, True)`` when the mapped file is present in the cached
+        directory snapshot, or ``(False, raw_path, False)`` when directory listing or fallback
+        resolution is still required.
+        """
+        if not raw_path:
+            return True, raw_path, False
+        mapped_path = self._path_resolver.map_prefix(raw_path)
+        if mapped_path is None:
+            return False, raw_path, False
+        media = Path(mapped_path)
+        key = self._dir_key(media.parent)
+        with self._lock:
+            names = self._dir_file_names.get(key)
+        if names is not None and os.path.normcase(media.name) in names:
+            return True, mapped_path, True
+        return False, raw_path, False
+
+    def resolve_and_check_exists(self, raw_path: str) -> Tuple[str, bool]:
+        """Resolve ``raw_path`` and check existence via the per-pass directory snapshot.
+
+        Calls pure-string ``PathResolver.map_prefix()`` without acquiring ``self._lock`` and
+        checks ``media_exists(mapped_path)``. Falls back to ``resolve_path()`` only when no
+        explicit prefix matched or the mapped file is absent from the cached directory listing.
+        """
+        if not raw_path:
+            return raw_path, False
+        mapped_path = self._path_resolver.map_prefix(raw_path)
+        if mapped_path is not None and self.media_exists(mapped_path):
+            return mapped_path, True
+        resolved = self.resolve_path(raw_path)
+        if resolved == mapped_path:
+            return resolved, False
+        return resolved, self.media_exists(resolved)
+
     @staticmethod
     def _dir_key(parent: Path) -> str:
         return os.path.normcase(os.path.normpath(str(parent)))
+
+    def _get_dir_lock(self, key: str) -> threading.Lock:
+        with self._lock:
+            lock = self._dir_locks.get(key)
+            if lock is None:
+                lock = threading.Lock()
+                self._dir_locks[key] = lock
+            return lock
 
     def get_dir_files(self, media_path: str) -> Optional[List[Path]]:
         """List ``Path(media_path).parent`` at most once per reconcile pass."""
@@ -210,20 +257,28 @@ class _ReconcileContext:
         with self._lock:
             if key in self._dir_files:
                 return self._dir_files[key]
-        try:
-            files = media_inspect._list_dir_files(parent)
-            names = {os.path.normcase(f.name) for f in files}
-            sidecars = media_inspect.build_sorted_sidecars(files)
-        except OSError as e:
-            logger.debug(f"Could not list {parent}: {e}")
-            files = None
-            names = set()
-            sidecars = None
-        with self._lock:
-            self._dir_files[key] = files
-            self._dir_file_names[key] = names
-            self._dir_sidecars[key] = sidecars
-        return files
+            dir_lock = self._dir_locks.get(key)
+            if dir_lock is None:
+                dir_lock = threading.Lock()
+                self._dir_locks[key] = dir_lock
+        with dir_lock:
+            with self._lock:
+                if key in self._dir_files:
+                    return self._dir_files[key]
+            try:
+                files = media_inspect._list_dir_files(parent)
+                names = {os.path.normcase(f.name) for f in files}
+                sidecars = media_inspect.build_sorted_sidecars(files)
+            except OSError as e:
+                logger.debug(f"Could not list {parent}: {e}")
+                files = None
+                names = set()
+                sidecars = None
+            with self._lock:
+                self._dir_files[key] = files
+                self._dir_file_names[key] = names
+                self._dir_sidecars[key] = sidecars
+            return files
 
     def get_cached_dir_sidecars(self, media_path: str) -> Tuple[bool, Optional[media_inspect.SortedSidecars]]:
         """Return ``(hit, sidecars)`` from the per-pass cache without performing filesystem I/O."""
@@ -258,8 +313,10 @@ class _ReconcileContext:
     @property
     def scanner(self):
         if self._scanner is None:
-            from integrations.subtitle_scanner import SubtitleScannerService
-            self._scanner = SubtitleScannerService(self.source_lang_code, self.default_target_code)
+            with self._lock:
+                if self._scanner is None:
+                    from integrations.subtitle_scanner import SubtitleScannerService
+                    self._scanner = SubtitleScannerService(self.source_lang_code, self.default_target_code)
         return self._scanner
 
     def get_dir_index(self, media_path: str) -> Optional[Dict]:
@@ -271,24 +328,26 @@ class _ReconcileContext:
         media = Path(media_path)
         key = self._dir_key(media.parent)
         scanner = self.scanner
-        with self._lock:
-            dir_index = self._dir_indexes.get(key)
-        if dir_index is None:
-            dir_index = scanner.scan_directory_index(str(media.parent), files=files)
+        dir_lock = self._get_dir_lock(key)
+        with dir_lock:
             with self._lock:
-                self._dir_indexes[key] = dir_index
-        stem = scanner._get_clean_stem(media)
-        if stem not in dir_index:
-            src_path, _src_ext, tgt_path, src_all = scanner._match_source_target(files, stem)
-            dir_index[stem] = ScanResult(
-                media_path=media_path,
-                has_source_sub=bool(src_path),
-                has_target_sub=bool(tgt_path),
-                source_sub_path=src_path,
-                target_sub_path=tgt_path,
-                source_subs=src_all,
-            )
-        return dir_index
+                dir_index = self._dir_indexes.get(key)
+            if dir_index is None:
+                dir_index = scanner.scan_directory_index(str(media.parent), files=files)
+                with self._lock:
+                    self._dir_indexes[key] = dir_index
+            stem = scanner._get_clean_stem(media)
+            if stem not in dir_index:
+                src_path, _src_ext, tgt_path, src_all = scanner._match_source_target(files, stem)
+                dir_index[stem] = ScanResult(
+                    media_path=media_path,
+                    has_source_sub=bool(src_path),
+                    has_target_sub=bool(tgt_path),
+                    source_sub_path=src_path,
+                    target_sub_path=tgt_path,
+                    source_subs=src_all,
+                )
+            return dir_index
 
 
 class ArrWatcher:
@@ -352,6 +411,24 @@ class ArrWatcher:
         if ctx is not None:
             return await asyncio.to_thread(ctx.resolve_path, raw_path)
         return await asyncio.to_thread(self._resolve_path, cfg, raw_path)
+
+    async def _resolve_and_exists_async(
+        self,
+        cfg: Dict,
+        raw_path: str,
+        *,
+        ctx: Optional[_ReconcileContext] = None,
+    ) -> Tuple[str, bool]:
+        if not raw_path:
+            return raw_path, False
+        if ctx is not None:
+            hit, resolved, exists = ctx.try_cached_resolve_and_exists(raw_path)
+            if hit:
+                return resolved, exists
+            return await asyncio.to_thread(ctx.resolve_and_check_exists, raw_path)
+        media_path = await asyncio.to_thread(self._resolve_path, cfg, raw_path)
+        exists = await asyncio.to_thread(os.path.exists, media_path)
+        return media_path, exists
 
     # ------------------------------------------------------------------
     # Health / backoff
@@ -1000,26 +1077,40 @@ class ArrWatcher:
         cfg, settings, enabled_at, ctx = await asyncio.to_thread(self._prepare_reconcile)
         quota = await asyncio.to_thread(self._backlog_quota, settings)
         collect_backlog = quota > 0
-        candidates: List[Dict] = []  # older files, backlog only
         summary: Dict[str, Any] = {"created": 0, "requeued": 0, "backlog": 0}
+
+        configured_sources: List[Tuple[str, Any]] = []
         for source in SOURCES:
             arr = self.arr_config(source, cfg)
             self._state[source].configured = arr is not None
-            if arr is None:
-                continue
+            if arr is not None:
+                configured_sources.append((source, arr))
+
+        async def _run_source(source: str, arr: Any) -> Tuple[str, Optional[Dict], Optional[Exception], List[Dict]]:
+            source_candidates: List[Dict] = []
             try:
                 walker = self._walk_sonarr if source == "sonarr" else self._walk_radarr
                 found = await walker(
-                    arr, cfg, settings, enabled_at, candidates, ctx=ctx, collect_backlog=collect_backlog
+                    arr, cfg, settings, enabled_at, source_candidates, ctx=ctx, collect_backlog=collect_backlog
                 )
+                return source, found, None, source_candidates
             except Exception as e:
-                self._record_failure(source, e)
+                return source, None, e, []
+
+        results = await asyncio.gather(*(_run_source(source, arr) for source, arr in configured_sources))
+
+        candidates: List[Dict] = []  # older files, backlog only
+        for source, found, err, source_candidates in results:
+            if err is not None:
+                self._record_failure(source, err)
                 summary[source] = {"ok": False, "error": self._state[source].error}
                 continue
             self._record_ok(source)
             summary[source] = {"ok": True, **found}
             summary["created"] += found["created"]
             summary["requeued"] += found["requeued"]
+            candidates.extend(source_candidates)
+
         summary["backlog"] = await self._add_backlog(candidates, settings, ctx=ctx, quota=quota)
         return summary
 
@@ -1088,7 +1179,10 @@ class ArrWatcher:
             if item["state"] == "no_source":
                 media_path = fields["media_path"]
                 if resolve_media_path:
-                    media_path = await self._resolve_path_async(cfg, media_path, ctx=ctx)
+                    if ctx is not None:
+                        media_path, _ = await self._resolve_and_exists_async(cfg, media_path, ctx=ctx)
+                    else:
+                        media_path = await self._resolve_path_async(cfg, media_path, ctx=None)
                 if await self._has_external_source(media_path, ctx=ctx):
                     updated = await asyncio.to_thread(
                         self.store.transition,
@@ -1113,9 +1207,9 @@ class ArrWatcher:
             return
         media_path = fields["media_path"]
         if resolve_media_path:
-            media_path = await self._resolve_path_async(cfg, media_path, ctx=ctx)
+            media_path, exists = await self._resolve_and_exists_async(cfg, media_path, ctx=ctx)
             fields = {**fields, "media_path": media_path}
-        if ctx is not None:
+        elif ctx is not None:
             exists = await asyncio.to_thread(ctx.media_exists, media_path)
         else:
             exists = await asyncio.to_thread(os.path.exists, media_path)
@@ -1157,6 +1251,48 @@ class ArrWatcher:
             return bool(scan.has_source_sub)
 
         return await asyncio.to_thread(_scan)
+
+    async def _consider_items(
+        self,
+        source: str,
+        work_items: List[Tuple[Dict, Optional[datetime]]],
+        cfg: Dict,
+        settings: AutopilotSettings,
+        enabled_at: datetime,
+        candidates: List[Dict],
+        counts: Dict,
+        *,
+        ctx: Optional[_ReconcileContext] = None,
+        collect_backlog: bool = True,
+    ) -> None:
+        """Run ``_consider`` across ``work_items`` with bounded I/O concurrency and deterministic candidate order."""
+        if not work_items:
+            return
+        io_sem = asyncio.Semaphore(RECONCILE_IO_CONCURRENCY)
+        per_item_candidates: List[List[Dict]] = [[] for _ in work_items]
+
+        async def _consider_one(idx: int, fields: Dict, added: Optional[datetime]) -> None:
+            async with io_sem:
+                await self._consider(
+                    source, fields, added, cfg, settings, enabled_at,
+                    per_item_candidates[idx], counts, ctx=ctx, collect_backlog=collect_backlog,
+                    resolve_media_path=True,
+                )
+
+        consider_tasks = [
+            asyncio.create_task(_consider_one(idx, fields, added))
+            for idx, (fields, added) in enumerate(work_items)
+        ]
+        try:
+            await asyncio.gather(*consider_tasks)
+        except BaseException:
+            for t in consider_tasks:
+                if not t.done():
+                    t.cancel()
+            await asyncio.gather(*consider_tasks, return_exceptions=True)
+            raise
+        for item_cands in per_item_candidates:
+            candidates.extend(item_cands)
 
     async def _walk_sonarr(
         self,
@@ -1208,6 +1344,7 @@ class ArrWatcher:
             await asyncio.gather(*tasks, return_exceptions=True)
             raise
 
+        work_items: List[Tuple[Dict, Optional[datetime]]] = []
         for series, episodes, files in fetched:
             if not episodes or files is None:
                 continue
@@ -1225,9 +1362,12 @@ class ArrWatcher:
                     cfg, series, ep, ep.get("id"), series["id"], file_id, file["path"],
                     resolve_path=False,
                 )
-                await self._consider("sonarr", fields, parse_iso(file.get("dateAdded")), cfg, settings,
-                                     enabled_at, candidates, counts, ctx=ctx, collect_backlog=collect_backlog,
-                                     resolve_media_path=True)
+                work_items.append((fields, parse_iso(file.get("dateAdded"))))
+
+        await self._consider_items(
+            "sonarr", work_items, cfg, settings, enabled_at, candidates, counts,
+            ctx=ctx, collect_backlog=collect_backlog,
+        )
         return counts
 
     async def _walk_radarr(
@@ -1243,6 +1383,7 @@ class ArrWatcher:
     ) -> Dict:
         counts = {"created": 0, "requeued": 0}
         radarr_map = ctx.radarr_id_to_project if ctx is not None else None
+        work_items: List[Tuple[Dict, Optional[datetime]]] = []
         for movie in await radarr_api.get_all_movies(arr):
             mf = movie.get("movieFile") or {}
             if not movie.get("hasFile", bool(mf)) or not mf.get("path"):
@@ -1255,9 +1396,12 @@ class ArrWatcher:
                 )
             else:
                 fields = await asyncio.to_thread(self._radarr_fields, cfg, movie, mf, resolve_path=False)
-            await self._consider("radarr", fields, parse_iso(mf.get("dateAdded")), cfg, settings,
-                                 enabled_at, candidates, counts, ctx=ctx, collect_backlog=collect_backlog,
-                                 resolve_media_path=True)
+            work_items.append((fields, parse_iso(mf.get("dateAdded"))))
+
+        await self._consider_items(
+            "radarr", work_items, cfg, settings, enabled_at, candidates, counts,
+            ctx=ctx, collect_backlog=collect_backlog,
+        )
         return counts
 
     async def _add_backlog(
@@ -1274,37 +1418,59 @@ class ArrWatcher:
             return 0
         floor = datetime.min.replace(tzinfo=timezone.utc)
         candidates.sort(key=lambda c: c["added"] or floor, reverse=settings.backlog_mode == "newest")
+        cfg = ctx.cfg if ctx is not None else None
         added = 0
-        for cand in candidates:
-            if added >= quota:
-                break
+        idx = 0
+        total = len(candidates)
+
+        async def _prefetch_candidate(cand: Dict) -> Optional[Dict]:
+            nonlocal cfg
             project_name = cand["fields"].get("project_name")
             if ctx is not None:
                 if ctx.is_project_ignored(project_name):
-                    continue
+                    return None
             elif await asyncio.to_thread(self._is_project_ignored, project_name):
-                continue
+                return None
             fields = cand["fields"]
             media_path = fields["media_path"]
             if cand.get("resolve_path"):
-                cfg = ctx.cfg if ctx is not None else await asyncio.to_thread(self._cfg)
-                media_path = await self._resolve_path_async(cfg, media_path, ctx=ctx)
+                if cfg is None:
+                    cfg = await asyncio.to_thread(self._cfg)
+                media_path, exists = await self._resolve_and_exists_async(cfg, media_path, ctx=ctx)
                 fields = {**fields, "media_path": media_path}
-            if ctx is not None:
+            elif ctx is not None:
                 exists = await asyncio.to_thread(ctx.media_exists, media_path)
             else:
                 exists = await asyncio.to_thread(os.path.exists, media_path)
             if not exists:
-                continue
+                return None
             if await self._greek_present(media_path, project_name, ctx=ctx):
-                continue
-            _, created = await asyncio.to_thread(
-                self._upsert_detection_and_cancel,
-                **fields,
-                detected_at=self.now(),
-                grace_seconds=0,
-            )
-            added += int(created)
+                return None
+            return fields
+
+        while added < quota and idx < total:
+            remaining = quota - added
+            batch_size = min(remaining, RECONCILE_IO_CONCURRENCY, total - idx)
+            batch = candidates[idx:idx + batch_size]
+            idx += batch_size
+            if batch_size <= 1 or quota <= 2:
+                prefetched = [await _prefetch_candidate(cand) for cand in batch]
+            else:
+                prefetched = await asyncio.gather(*(_prefetch_candidate(cand) for cand in batch))
+            for fields in prefetched:
+                if added >= quota:
+                    break
+                if fields is None:
+                    continue
+                created_item, created = await asyncio.to_thread(
+                    self._upsert_detection_and_cancel,
+                    **fields,
+                    detected_at=self.now(),
+                    grace_seconds=0,
+                )
+                if ctx is not None and ctx.has_store_index and isinstance(created_item, dict):
+                    ctx.record_item(created_item)
+                added += int(created)
         await asyncio.to_thread(self._backlog_used, added)
         return added
 

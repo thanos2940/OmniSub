@@ -1418,3 +1418,208 @@ async def test_direct_consider_and_add_backlog_compat_without_ctx(env, monkeypat
     assert [i["episode_name"] for i in env.store.list()[0]] == ["S01E01"]
 
 
+@pytest.mark.asyncio
+async def test_reconcile_fast_path_skips_live_exists_for_mapped_files_and_falls_back_for_unmapped_or_missing(
+    env, monkeypatch
+):
+    import os
+    from integrations.path_resolver import PathResolver
+
+    storage.save_global_config({"autopilot_backlog_mode": "newest", "autopilot_backlog_daily_limit": 5})
+
+    # Mapped existing new episode, mapped existing no_source episode, mapped existing backlog episode,
+    # and mapped existing movie
+    env.arr.add_series(sid=7, title="FastShow")
+    make_file(env, "FastShow/Season 01/S01E01.mkv")
+    env.arr.add_episode(101, 1, 201, f"{SONARR_ROOT}/FastShow/Season 01/S01E01.mkv", "2026-10-14T10:00:00Z")
+
+    no_src_p = make_file(env, "FastShow/Season 01/S01E02.mkv")
+    make_file(env, "FastShow/Season 01/S01E02.en.srt")
+    env.arr.add_episode(102, 2, 202, f"{SONARR_ROOT}/FastShow/Season 01/S01E02.mkv", "2026-10-14T10:00:00Z")
+    ns_item, _ = env.store.upsert_detection(
+        source="sonarr", kind="episode", arr_item_id=102, arr_parent_id=7, arr_file_id=202,
+        media_path=str(no_src_p), project_name="FastShow", episode_name="S01E02",
+        title="FastShow", season=1, episode=2, detected_at=T0, grace_seconds=0,
+    )
+    env.store.transition(ns_item["id"], "no_source")
+
+    make_file(env, "FastShow/Season 01/S01E03.mkv")
+    env.arr.add_episode(103, 3, 203, f"{SONARR_ROOT}/FastShow/Season 01/S01E03.mkv", "2026-05-01T00:00:00Z")
+
+    make_file(env, "FastMovie/FastMovie.mkv")
+    env.arr.add_movie(60, "FastMovie", 2026, 700, f"{SONARR_ROOT}/FastMovie/FastMovie.mkv", "2026-10-14T10:30:00Z")
+
+    path_exists_calls = []
+    os_exists_calls = []
+    resolve_calls = []
+    orig_path_exists = PathResolver._path_exists
+    orig_os_exists = os.path.exists
+    orig_resolve = PathResolver.resolve
+
+    def spy_path_exists(self, path_str):
+        path_exists_calls.append(path_str)
+        return orig_path_exists(self, path_str)
+
+    def spy_os_exists(path):
+        p = str(path)
+        if str(env.media) in p or SONARR_ROOT in p:
+            os_exists_calls.append(p)
+        return orig_os_exists(path)
+
+    def spy_resolve(self, remote_path):
+        resolve_calls.append(remote_path)
+        return orig_resolve(self, remote_path)
+
+    monkeypatch.setattr(PathResolver, "_path_exists", spy_path_exists)
+    monkeypatch.setattr(os.path, "exists", spy_os_exists)
+    monkeypatch.setattr(PathResolver, "resolve", spy_resolve)
+
+    summary = await env.watcher.reconcile_once()
+    assert summary["created"] == 2
+    assert summary["requeued"] == 1
+    assert summary["backlog"] == 1
+    assert path_exists_calls == []
+    assert os_exists_calls == []
+    assert resolve_calls == []
+
+    # Now add a mapped missing file and an unmapped local file; both must fall back to PathResolver.resolve()
+    missing_remote = f"{SONARR_ROOT}/FastShow/Season 01/S01E04.mkv"
+    env.arr.add_episode(104, 4, 204, missing_remote, "2026-10-14T11:00:00Z")
+
+    unmapped_local = make_file(env, "Unmapped/Unmapped.mkv")
+    env.arr.add_movie(61, "Unmapped", 2026, 701, str(unmapped_local), "2026-10-14T11:00:00Z")
+
+    summary2 = await env.watcher.reconcile_once()
+    assert summary2["created"] == 1
+    assert missing_remote in resolve_calls
+    assert str(unmapped_local) in resolve_calls
+
+
+@pytest.mark.asyncio
+async def test_reconcile_concurrent_same_directory_checks_deduplicate_scandir(env, monkeypatch):
+    import os
+    import time
+
+    env.arr.add_series(sid=7, title="BusySeason")
+    for n in range(1, 13):
+        make_file(env, f"BusySeason/Season 01/S01E{n:02d}.mkv")
+        env.arr.add_episode(
+            100 + n, n, 200 + n,
+            f"{SONARR_ROOT}/BusySeason/Season 01/S01E{n:02d}.mkv",
+            "2026-10-14T10:00:00Z",
+            series_id=7, season=1,
+        )
+
+    season_dir = env.media / "BusySeason" / "Season 01"
+    scandir_count = 0
+    real_scandir = os.scandir
+
+    def slow_scandir(path="."):
+        nonlocal scandir_count
+        if Path(path) == season_dir:
+            scandir_count += 1
+            time.sleep(0.03)
+        return real_scandir(path)
+
+    monkeypatch.setattr(os, "scandir", slow_scandir)
+
+    summary = await env.watcher.reconcile_once()
+    assert summary["created"] == 12
+    assert scandir_count == 1
+
+
+@pytest.mark.asyncio
+async def test_reconcile_concurrent_sources_failure_isolation_and_deterministic_backlog_quota(env, monkeypatch):
+    import asyncio
+
+    storage.save_global_config({"autopilot_backlog_mode": "newest", "autopilot_backlog_daily_limit": 5})
+
+    # 1) Verify Sonarr and Radarr run concurrently in reconcile_once
+    env.arr.add_series(sid=7, title="ShowConc")
+    make_file(env, "ShowConc/S01E01.mkv")
+    env.arr.add_episode(101, 1, 201, f"{SONARR_ROOT}/ShowConc/S01E01.mkv", "2026-10-14T10:00:00Z")
+
+    make_file(env, "MovieConc/MovieConc.mkv")
+    env.arr.add_movie(60, "MovieConc", 2026, 700, f"{SONARR_ROOT}/MovieConc/MovieConc.mkv", "2026-10-14T10:00:00Z")
+
+    both_started = asyncio.Event()
+    started = set()
+    orig_get_all_series = sonarr_api.get_all_series
+    orig_get_all_movies = radarr_api.get_all_movies
+
+    async def barrier_series(cfg):
+        started.add("sonarr")
+        if len(started) == 2:
+            both_started.set()
+        await asyncio.wait_for(both_started.wait(), timeout=2.0)
+        return await orig_get_all_series(cfg)
+
+    async def barrier_movies(cfg):
+        started.add("radarr")
+        if len(started) == 2:
+            both_started.set()
+        await asyncio.wait_for(both_started.wait(), timeout=2.0)
+        return await orig_get_all_movies(cfg)
+
+    monkeypatch.setattr(sonarr_api, "get_all_series", barrier_series)
+    monkeypatch.setattr(radarr_api, "get_all_movies", barrier_movies)
+
+    summary = await env.watcher.reconcile_once()
+    assert summary["sonarr"]["ok"] is True
+    assert summary["radarr"]["ok"] is True
+    assert summary["created"] == 2
+    assert started == {"sonarr", "radarr"}
+
+    # Restore APIs and test failure isolation: Sonarr down does not abort Radarr
+    monkeypatch.setattr(sonarr_api, "get_all_series", orig_get_all_series)
+    monkeypatch.setattr(radarr_api, "get_all_movies", orig_get_all_movies)
+    env.arr.down["sonarr"] = True
+    make_file(env, "MovieIso/MovieIso.mkv")
+    env.arr.add_movie(61, "MovieIso", 2026, 701, f"{SONARR_ROOT}/MovieIso/MovieIso.mkv", "2026-10-14T10:30:00Z")
+
+    summary_iso = await env.watcher.reconcile_once()
+    assert summary_iso["sonarr"]["ok"] is False
+    assert summary_iso["radarr"]["ok"] is True
+    assert summary_iso["created"] == 1
+    env.arr.down["sonarr"] = False
+
+    # 2) Verify _add_backlog enforces quota=5 and deterministic newest-first sort order across mixed sources
+    #    with concurrent batch prefetch (10 older candidates, including 1 missing and 1 already having .el.srt)
+    for n in range(1, 11):
+        day = f"2026-01-{n:02d}T00:00:00Z"
+        if n % 2 == 1:
+            rel = f"BacklogS/Season {n:02d}/S{n:02d}E01.mkv"
+            if n != 9:  # n=9 missing
+                make_file(env, rel)
+            env.arr.add_episode(
+                500 + n, 1, 600 + n, f"{SONARR_ROOT}/{rel}", day, series_id=7, season=n,
+            )
+        else:
+            rel = f"BacklogM{n:02d}/Movie{n:02d}.mkv"
+            make_file(env, rel)
+            if n == 8:  # n=8 already has target subtitle
+                make_file(env, f"BacklogM{n:02d}/Movie{n:02d}.el.srt")
+            env.arr.add_movie(700 + n, f"Movie{n:02d}", 2020, 800 + n, f"{SONARR_ROOT}/{rel}", day)
+
+    commit_order = []
+    orig_upsert = env.watcher._upsert_detection_and_cancel
+
+    def spy_upsert(*args, **kwargs):
+        commit_order.append((kwargs["source"], kwargs["arr_file_id"]))
+        return orig_upsert(*args, **kwargs)
+
+    monkeypatch.setattr(env.watcher, "_upsert_detection_and_cancel", spy_upsert)
+
+    summary_bl = await env.watcher.reconcile_once()
+    assert summary_bl["backlog"] == 5
+    # Newest first: 10 (valid), 9 (missing), 8 (has .el.srt), 7 (valid), 6 (valid), 5 (valid), 4 (valid) -> 5 items
+    assert commit_order == [
+        ("radarr", 810),
+        ("sonarr", 607),
+        ("radarr", 806),
+        ("sonarr", 605),
+        ("radarr", 804),
+    ]
+
+
+
