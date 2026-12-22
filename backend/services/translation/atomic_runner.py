@@ -202,7 +202,7 @@ async def _translate_episode_atomic(
 ) -> bool:
     """Translates an entire episode. Resumable via checkpointing."""
     if global_config is None:
-        global_config = storage.load_global_config() or {}
+        global_config = await asyncio.to_thread(storage.load_global_config) or {}
     # The first error the model API returned. When the episode ends up failing,
     # this — "API key not valid", "quota exceeded" — is the reason worth showing,
     # not the "N lines untranslated" consequence of it.
@@ -214,7 +214,11 @@ async def _translate_episode_atomic(
         rate_limiter = get_rate_limiter(model_name or "default")
 
     from utils.model_resolver import resolve_model
-    project_meta = storage.load_resolved_project_metadata(project_name) or storage.load_project_metadata(project_name)
+
+    def _load_project_meta() -> Optional[Dict]:
+        return storage.load_resolved_project_metadata(project_name) or storage.load_project_metadata(project_name)
+
+    project_meta = await asyncio.to_thread(_load_project_meta)
     if model_name:
         active_model_var.set(model_name)
     elif active_model_var.get() in (None, "default"):
@@ -227,7 +231,7 @@ async def _translate_episode_atomic(
     except Exception:
         pass
 
-    episode_data = storage.load_episode(project_name, episode_name)
+    episode_data = await asyncio.to_thread(storage.load_episode, project_name, episode_name)
     if not episode_data:
         update_job(job_id, log=f"Episode {episode_name} not found, skipping.")
         return False
@@ -262,9 +266,16 @@ async def _translate_episode_atomic(
     # One lock per episode run: the scene tasks share translated_map / parsed_srt and
     # must not interleave their checkpoint + incremental-save writes.
     _save_lock = asyncio.Lock()
-    if checkpoint_path.exists():
-        try:
-            checkpoint_data = json.loads(checkpoint_path.read_text(encoding="utf-8"))
+    _NO_CHECKPOINT = object()
+
+    def _read_checkpoint() -> Any:
+        if not checkpoint_path.exists():
+            return _NO_CHECKPOINT
+        return json.loads(checkpoint_path.read_text(encoding="utf-8"))
+
+    try:
+        checkpoint_data = await asyncio.to_thread(_read_checkpoint)
+        if checkpoint_data is not _NO_CHECKPOINT:
             checkpoint_map, _cp_discarded = _filter_checkpoint(checkpoint_data, parsed_srt)
             translated_map.update(checkpoint_map)
             logger.info(
@@ -272,8 +283,8 @@ async def _translate_episode_atomic(
                 f"entries, discarded {_cp_discarded} (source changed or old format)."
             )
             update_job(job_id, log=f"{episode_name}: Resumed {len(checkpoint_map)} lines from checkpoint file ({_cp_discarded} stale entries discarded).")
-        except Exception as e:
-            update_job(job_id, log=f"{episode_name}: Failed to load checkpoint (will start fresh): {e}")
+    except Exception as e:
+        update_job(job_id, log=f"{episode_name}: Failed to load checkpoint (will start fresh): {e}")
 
     _eph_svc = get_ephemeral_session_service()
 
@@ -377,7 +388,9 @@ async def _translate_episode_atomic(
         try:
             from utils.episode_summaries import EpisodeSummaryManager
             ep_summary_mgr = EpisodeSummaryManager(project_name)
-            prev_summaries = ep_summary_mgr.get_previous_summaries(episode_name, count=2)
+            prev_summaries = await asyncio.to_thread(
+                ep_summary_mgr.get_previous_summaries, episode_name, count=2
+            )
             if prev_summaries:
                 episode_context = ep_summary_mgr.format_summaries_for_prompt(prev_summaries)
         except Exception as e:
@@ -666,16 +679,19 @@ async def _translate_episode_atomic(
         and (episode_mode == "whole" or len(_untranslated) <= whole_cap)
     )
 
-    def _is_cancelled() -> bool:
+    def _check_queue_cancelled(raw_id: str) -> bool:
+        from utils.translation_queue import TranslationQueue
+        q = TranslationQueue()
+        item = q.get_item(raw_id)
+        return bool(item and item.get("status") == "cancelled")
+
+    async def _is_cancelled() -> bool:
         if job_id and job_id in jobs and jobs[job_id].cancelled:
             return True
         if job_id:
             try:
-                from utils.translation_queue import TranslationQueue
-                q = TranslationQueue()
                 raw_id = job_id[3:] if job_id.startswith("bg_") else job_id
-                item = q.get_item(raw_id)
-                if item and item.get("status") == "cancelled":
+                if await asyncio.to_thread(_check_queue_cancelled, raw_id):
                     if job_id in jobs:
                         jobs[job_id].cancelled = True
                     return True
@@ -712,7 +728,7 @@ async def _translate_episode_atomic(
     if (glossary or {}).get("terms"):
         try:
             from utils.glossary_judgment import project_vocabulary
-            _glossary_vocab = project_vocabulary(project_name)
+            _glossary_vocab = await asyncio.to_thread(project_vocabulary, project_name)
         except Exception:
             _glossary_vocab = None
     _glossary_matcher = (
@@ -740,8 +756,10 @@ async def _translate_episode_atomic(
         whole_char_block = ""
         if profiles_enabled:
             try:
-                _profs = profile_mgr.get_profiles_for_chunk(
-                    [parsed_srt[i].get("original", "") for i in _untranslated], glossary)
+                _whole_profile_texts = [parsed_srt[i].get("original", "") for i in _untranslated]
+                _profs = await asyncio.to_thread(
+                    profile_mgr.get_profiles_for_chunk, _whole_profile_texts, glossary
+                )
                 if _profs:
                     whole_char_block = profile_mgr.build_profile_context(_profs)
             except Exception:
@@ -749,7 +767,7 @@ async def _translate_episode_atomic(
 
         _force_echo_retry = False
         for _attempt in range(2):
-            if _is_cancelled():
+            if await _is_cancelled():
                 return False
             remaining = [i for i in _untranslated if i not in translated_map]
             if not remaining:
@@ -1000,7 +1018,7 @@ async def _translate_episode_atomic(
         update_job(job_id, scene_status={scene_label: "pending"})
 
         async with semaphore:
-            if _is_cancelled():
+            if await _is_cancelled():
                 return
 
             update_job(job_id, scene_status={scene_label: "running"})
@@ -1071,7 +1089,9 @@ async def _translate_episode_atomic(
             character_block = ""
             if profiles_enabled:
                 try:
-                    scene_profiles = profile_mgr.get_profiles_for_chunk(source_texts, glossary)
+                    scene_profiles = await asyncio.to_thread(
+                        profile_mgr.get_profiles_for_chunk, list(source_texts), glossary
+                    )
                     if scene_profiles:
                         character_block = profile_mgr.build_profile_context(scene_profiles)
                 except Exception:
@@ -1174,7 +1194,7 @@ async def _translate_episode_atomic(
 
             response_text = ""
             for attempt_idx in range(2):
-                if _is_cancelled():
+                if await _is_cancelled():
                     return
                 attempt_model = failover_state["model_name"]
                 use_direct_generate = not failover_state["shared_agent"] or use_context_cache
@@ -1206,7 +1226,7 @@ async def _translate_episode_atomic(
                     update_job(job_id, scene_status={scene_label: "failed"}, log=log_msg)
                     raise
 
-            if _is_cancelled():
+            if await _is_cancelled():
                 return
 
             try:
@@ -1476,7 +1496,7 @@ async def _translate_episode_atomic(
             if sequential:
                 hit_daily = None
                 for scene in scenes:
-                    if _is_cancelled():
+                    if await _is_cancelled():
                         break
                     try:
                         await _translate_scene_task(scene)
@@ -1498,7 +1518,7 @@ async def _translate_episode_atomic(
 
                 results = await asyncio.gather(*tasks, return_exceptions=True)
 
-                if _is_cancelled():
+                if await _is_cancelled():
                     return False
 
                 daily_err = next((r for r in results if isinstance(r, DailyLimitExhausted)), None)
@@ -1527,7 +1547,7 @@ async def _translate_episode_atomic(
             cues_total=len(parsed_srt),
         )
 
-    if _is_cancelled():
+    if await _is_cancelled():
         return False
 
     # Ensure any translated representatives are fanned out before missing-line checks.
@@ -1718,7 +1738,7 @@ async def _translate_episode_atomic(
             and parsed_srt[i].get("original", "").strip()
             and not str(translated_map.get(i, "")).strip()
         ]
-        if cli_todo and not _is_cancelled():
+        if cli_todo and not await _is_cancelled():
             try:
                 from services import agy_llm, engine_policy
                 if (engine_policy.first(global_config) == "model" and engine_policy.crosses_refusals(global_config)
@@ -1911,7 +1931,7 @@ async def _translate_episode_atomic(
     else:
         qc_stages["repair"] = "skipped"
 
-    if _is_cancelled():
+    if await _is_cancelled():
         return False
 
     # Intra-episode consistency reconciliation
@@ -2057,10 +2077,10 @@ async def _translate_episode_atomic(
             qc_stages["review"] = f"failed: {e}"
             update_job(job_id, log=f"{episode_name}: Review failed (non-critical): {e}")
 
-    if _is_cancelled():
+    if await _is_cancelled():
         return False
 
-    metadata = storage.load_episode_metadata(project_name, episode_name) or {}
+    metadata = await asyncio.to_thread(storage.load_episode_metadata, project_name, episode_name) or {}
     metadata["translated"] = True
     metadata["translation_status"] = "completed"
     metadata["last_translation_attempt"] = datetime.now().isoformat()
@@ -2073,7 +2093,7 @@ async def _translate_episode_atomic(
     except Exception:
         pass
 
-    storage.save_episode(project_name, episode_name, parsed_srt, metadata)
+    await asyncio.to_thread(storage.save_episode, project_name, episode_name, parsed_srt, metadata)
 
     if tm is not None:
         wb_res = await asyncio.to_thread(
@@ -2100,14 +2120,20 @@ async def _translate_episode_atomic(
         from utils.ass_parser import record_song_lyrics_memory, merge_song_lyrics_memory
         is_primary_target = (target_lang_code == primary_code)
         if record_song_lyrics_memory(parsed_srt, project_meta, target_lang_code, is_primary=is_primary_target):
-            latest_pmeta = storage.load_project_metadata(project_name) or {}
-            merge_song_lyrics_memory(
-                latest_pmeta,
-                project_meta.get("song_lyrics_memory"),
-                lang_codes=[target_lang_code],
-                primary_lang_code=target_lang_code if is_primary_target else None,
-            )
-            storage.save_project_metadata(project_name, latest_pmeta)
+            recorded_lyrics_memory = copy.deepcopy(project_meta.get("song_lyrics_memory"))
+
+            def _persist_song_lyrics_memory() -> None:
+                with storage.get_project_lock(project_name):
+                    latest_pmeta = storage.load_project_metadata(project_name) or {}
+                    merge_song_lyrics_memory(
+                        latest_pmeta,
+                        recorded_lyrics_memory,
+                        lang_codes=[target_lang_code],
+                        primary_lang_code=target_lang_code if is_primary_target else None,
+                    )
+                    storage.save_project_metadata(project_name, latest_pmeta)
+
+            await asyncio.to_thread(_persist_song_lyrics_memory)
             update_job(job_id, log=f"{episode_name}: Updated song lyrics memory in project metadata.")
     except Exception as e:
         logger.warning(f"Failed to record song lyrics memory for {episode_name}: {e}")
@@ -2118,7 +2144,7 @@ async def _translate_episode_atomic(
             from adk_agents.operations import generate_episode_summary_adk
 
             try:
-                stored_episode_count = len(storage.list_episodes(project_name))
+                stored_episode_count = len(await asyncio.to_thread(storage.list_episodes, project_name))
             except Exception:
                 stored_episode_count = total_episodes
 
@@ -2130,7 +2156,7 @@ async def _translate_episode_atomic(
                 qc_stages["episode_summary"] = "skipped (single-episode project)"
             else:
                 ep_summary_mgr = EpisodeSummaryManager(project_name)
-                existing_summary = ep_summary_mgr.get_summary(episode_name)
+                existing_summary = await asyncio.to_thread(ep_summary_mgr.get_summary, episode_name)
                 if existing_summary and existing_summary.strip():
                     update_job(
                         job_id,
@@ -2138,7 +2164,7 @@ async def _translate_episode_atomic(
                     )
                     qc_stages["episode_summary"] = "skipped (existing summary reused)"
                 else:
-                    proj_meta = project_meta or storage.load_project_metadata(project_name)
+                    proj_meta = project_meta or await asyncio.to_thread(storage.load_project_metadata, project_name)
                     show_name = proj_meta.get("show_name", project_name) if proj_meta else project_name
                     from utils.model_resolver import resolve_model
                     summary_model = resolve_model("summary", proj_meta)
@@ -2151,7 +2177,7 @@ async def _translate_episode_atomic(
                     )
 
                     if summary:
-                        ep_summary_mgr.save_summary(episode_name, summary)
+                        await asyncio.to_thread(ep_summary_mgr.save_summary, episode_name, summary)
                         update_job(job_id, log=f"{episode_name}: Summary stored for future context.")
                         qc_stages["episode_summary"] = "ok"
                     else:
@@ -2165,21 +2191,26 @@ async def _translate_episode_atomic(
 
     try:
         metadata["qc_stages"] = qc_stages
-        storage.save_episode_metadata(
+        metadata_snapshot = copy.deepcopy(metadata)
+        await asyncio.to_thread(
+            storage.save_episode_metadata,
             project_name,
             episode_name,
-            metadata,
+            metadata_snapshot,
             update_stats=False,
             refresh_cache=False,
         )
     except Exception as e:
         logger.debug(f"{episode_name}: failed to persist post-summary qc_stages metadata: {e}")
 
-    if checkpoint_path.exists():
-        try:
-            checkpoint_path.unlink()
-        except Exception:
-            pass
+    def _unlink_checkpoint() -> None:
+        if checkpoint_path.exists():
+            try:
+                checkpoint_path.unlink()
+            except Exception:
+                pass
+
+    await asyncio.to_thread(_unlink_checkpoint)
 
     if job_id and job_id in jobs:
         job_res = dict(jobs[job_id].result or {})

@@ -334,7 +334,7 @@ async def _process_batch_translation(
     """Process batch translation across multiple episodes with optional auto-pipeline steps."""
     update_job(job_id, status="running", progress=0.0, message="Starting translation...", log="Job started")
     try:
-        metadata = storage.load_project_metadata(project_name)
+        metadata = await asyncio.to_thread(storage.load_project_metadata, project_name)
         if not metadata:
             update_job(job_id, status="failed", message="Project not found")
             return
@@ -347,7 +347,7 @@ async def _process_batch_translation(
         target_lang = metadata.get("target_language", "English")
         context_guide = metadata.get("context_guide", "")
 
-        global_config = storage.load_global_config()
+        global_config = await asyncio.to_thread(storage.load_global_config)
         concurrent_limit = global_config.get("concurrent_scenes", 3)
         semaphore = asyncio.Semaphore(concurrent_limit)
 
@@ -365,14 +365,20 @@ async def _process_batch_translation(
             japanese_work=is_japanese_work(metadata),
         )
 
-        valid_episode_names = []
-        skipped_existing = 0
-        for ep_name in episode_names:
-            ep_meta = storage.load_episode_metadata(project_name, ep_name)
-            if not force and storage.episode_has_target(ep_meta):
-                skipped_existing += 1
-                continue
-            valid_episode_names.append(ep_name)
+        episode_names_snapshot = list(episode_names)
+
+        def _filter_episodes_for_batch() -> Tuple[List[str], int]:
+            valid: List[str] = []
+            skipped = 0
+            for ep_name in episode_names_snapshot:
+                ep_meta = storage.load_episode_metadata(project_name, ep_name)
+                if not force and storage.episode_has_target(ep_meta):
+                    skipped += 1
+                    continue
+                valid.append(ep_name)
+            return valid, skipped
+
+        valid_episode_names, skipped_existing = await asyncio.to_thread(_filter_episodes_for_batch)
 
         if skipped_existing > 0:
             update_job(job_id, log=f"Skipped {skipped_existing} episode(s) that already have a {target_lang} subtitle.")
@@ -385,9 +391,11 @@ async def _process_batch_translation(
 
         if force:
             force_code = to_code(target_lang)
-            for ep_name in episode_names:
+
+            def _reset_episode_for_force(ep_name: str) -> bool:
                 try:
                     ep_data = storage.load_episode(project_name, ep_name)
+                    saved = False
                     if ep_data and ep_data.get("data"):
                         for line in ep_data["data"]:
                             line.pop("translated", None)
@@ -404,15 +412,49 @@ async def _process_batch_translation(
                         ep_meta["translation_status"] = "pending"
                         ep_meta.pop("translation_failed", None)
                         ep_meta.pop("translation_error", None)
-                        storage.save_episode(project_name, ep_name, ep_data["data"], ep_meta)
+                        storage.save_episode(
+                            project_name,
+                            ep_name,
+                            ep_data["data"],
+                            ep_meta,
+                            update_stats=False,
+                        )
+                        saved = True
                     checkpoint_path = storage.episode_dir(project_name, ep_name) / "checkpoint.json"
                     if checkpoint_path.exists():
                         try:
                             checkpoint_path.unlink()
                         except Exception:
                             pass
+                    return saved
                 except Exception as e:
                     logger.warning(f"Failed to reset episode {ep_name} for force-translation: {e}")
+                    return False
+
+            reset_any = False
+            for ep_name in episode_names:
+                if _is_job_cancelled(job_id):
+                    if reset_any:
+                        try:
+                            await asyncio.to_thread(storage.update_project_stats_on_change, project_name)
+                        except Exception as e:
+                            logger.warning(f"Failed to update project stats after cancelled force-reset: {e}")
+                    update_job(job_id, status="cancelled", message="Cancelled by user")
+                    return
+                if await asyncio.to_thread(_reset_episode_for_force, ep_name):
+                    reset_any = True
+
+            if _is_job_cancelled(job_id):
+                if reset_any:
+                    try:
+                        await asyncio.to_thread(storage.update_project_stats_on_change, project_name)
+                    except Exception as e:
+                        logger.warning(f"Failed to update project stats after cancelled force-reset: {e}")
+                update_job(job_id, status="cancelled", message="Cancelled by user")
+                return
+
+            if reset_any:
+                await asyncio.to_thread(storage.update_project_stats_on_change, project_name)
 
         # Delegate initial glossary/context guide setup to ensure_project_context
         if episode_names and (not glossary.get("terms") or is_simple_pipeline):
@@ -429,7 +471,7 @@ async def _process_batch_translation(
             if new_glossary != glossary or new_guide != context_guide:
                 glossary = new_glossary
                 context_guide = new_guide
-                metadata = storage.load_project_metadata(project_name) or metadata
+                metadata = await asyncio.to_thread(storage.load_project_metadata, project_name) or metadata
                 shared_agent = create_translation_pipeline(
                     project_name=project_name,
                     target_language=target_lang,
@@ -446,11 +488,11 @@ async def _process_batch_translation(
 
         if is_simple_pipeline:
             await _pipeline_pause(job_id, "context", "Context guide generated. Review before translation.")
-            if jobs[job_id].cancelled:
+            if _is_job_cancelled(job_id):
                 update_job(job_id, status="cancelled", message="Cancelled by user")
                 return
 
-            metadata = storage.load_project_metadata(project_name)
+            metadata = await asyncio.to_thread(storage.load_project_metadata, project_name)
             context_guide = metadata.get("context_guide", "")
             glossary = metadata.get("glossary", {"terms": []})
             
