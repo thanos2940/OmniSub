@@ -1,5 +1,39 @@
 # Changelog
 
+## 1.8.0 — 2026-12-22
+
+**New**
+- *Only use mapped folders* (`strict_media_roots`, off; Settings › Connections): Omnisub reads, writes and probes
+  media only inside your path mappings and refuses webhooks for anything else.
+
+**Changed defaults**
+- Automatic term collection stops once a glossary has 150 terms (`glossary_harvest_max_terms`, 0 for no limit).
+- The agent CLI's lines per request follow the model's recommendation instead of a fixed 250.
+- An episode translated in one request skips the consistency check, unless `intra_episode_reconcile_strict` is on.
+
+**Translation quality**
+- Repeated signs, lyrics and layered lines are translated once per episode, so they always match.
+- Song lyrics are remembered per target language.
+- Repair requests get the glossary and surrounding lines, and a rejected repair keeps the original review flags.
+- Glossary terms are matched the same way everywhere, on whole words with their case rules.
+- Answers with shifted lines are realigned more carefully, and unsure lines are left for recovery.
+- Translation memory ignores subtitle markup when matching and puts it back around the reused line.
+- Split cues keep their italics and other formatting balanced.
+
+**Reliability**
+- Context caches are kept per model, language and kind of request; an expired one no longer loses the glossary.
+- Lines a safety filter refuses are split and retried on the same model.
+- Changing rate limits no longer resets the requests already counted.
+- Edited source files keep more of their existing translations, also in very large files.
+
+**Security**
+- Imported backups are checked for unsafe paths, and webhook paths with `..` or into Omnisub's own data are refused.
+- Outgoing web requests connect only to the address that was checked.
+
+**Speed**
+- Library syncs, the queue, on-demand requests, exports and backups do far fewer file, database and network
+  operations, and more of them run off the main loop.
+
 ## 1.7.0 — 2026-12-21
 
 **Changed defaults**
