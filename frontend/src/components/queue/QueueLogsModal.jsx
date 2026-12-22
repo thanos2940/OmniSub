@@ -1,6 +1,10 @@
+import { memo, useCallback, useMemo } from 'react';
 import { Copy } from 'lucide-react';
 import { useToast } from '../../context/ToastContext';
+import VirtualizedLogList from '../common/VirtualizedLogList';
 import { Button, Modal } from '../ui';
+
+const EMPTY_LINES = [];
 
 const lineClass = (line) => {
     const l = line.toLowerCase();
@@ -11,17 +15,21 @@ const lineClass = (line) => {
 };
 
 // The execution log of one queue item.
-export default function QueueLogsModal({ logs, onClose }) {
+const QueueLogsModal = memo(function QueueLogsModal({ logs, onClose }) {
     const toast = useToast();
-    const lines = logs?.lines || [];
-    const copy = async () => {
+    const lines = logs?.lines || EMPTY_LINES;
+    const indexedLines = useMemo(
+        () => lines.map((text) => ({ text, className: lineClass(text) })),
+        [lines],
+    );
+    const copy = useCallback(async () => {
         try {
             await navigator.clipboard.writeText(lines.join('\n'));
             toast.info('Log copied.');
         } catch {
             toast.error('Could not copy the log.');
         }
-    };
+    }, [lines, toast]);
     return (
         <Modal
             open={!!logs}
@@ -35,13 +43,18 @@ export default function QueueLogsModal({ logs, onClose }) {
                 </>
             )}
         >
-            {lines.length === 0 ? (
+            {indexedLines.length === 0 ? (
                 <p className="text-sm text-gray-500 dark:text-gray-400">Nothing was logged for this item.</p>
             ) : (
-                <div className="max-h-[60vh] select-text space-y-0.5 overflow-y-auto rounded-lg bg-gray-950 p-3 font-mono text-xs leading-relaxed">
-                    {lines.map((line, i) => <div key={i} className={`whitespace-pre-wrap break-words ${lineClass(line)}`}>{line}</div>)}
-                </div>
+                <VirtualizedLogList
+                    items={indexedLines}
+                    wrap
+                    rowClassName="pb-0.5"
+                    className="max-h-[60vh] select-text overflow-y-auto rounded-lg bg-gray-950 p-3 font-mono text-xs leading-relaxed"
+                />
             )}
         </Modal>
     );
-}
+});
+
+export default QueueLogsModal;
