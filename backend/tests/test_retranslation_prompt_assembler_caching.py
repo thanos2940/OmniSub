@@ -353,6 +353,391 @@ async def test_retranslation_stale_cache_invalidation_falls_back_to_uncached(mon
     assert generate_calls[0]["cache_name"] == "cachedContents/expired-1"
     assert generate_calls[1]["cache_name"] is None
     assert invalidated_slots == [("gemini-2.5-flash", "cachedContents/expired-1")]
+    # Initial cached call sent reminder-only priority block; stale-cache retry rebuilt full definitions
+    assert "Term5 -> Όρος5" not in generate_calls[0]["prompt"]
+    assert "Priority glossary for this scene:" in generate_calls[1]["prompt"]
+    assert "Term5 -> Όρος5" in generate_calls[1]["prompt"]
+
+
+@pytest.mark.asyncio
+async def test_targeted_retranslation_stale_cache_retry_rebuilds_full_glossary_definitions(monkeypatch):
+    """Targeted retranslation stale-cache retry rebuilds priority_block with full definitions on >60-term shows."""
+    from services.translation import batch_runner
+    from utils import storage
+    from utils.jobs_manager import jobs
+
+    proj_meta = {
+        "show_name": "StaleTargetedShow",
+        "origin_country": "US",
+        "original_language": "en",
+        "target_language": "Greek",
+        "glossary": _make_glossary(65),
+        "context_guide": "Guide",
+    }
+    cues = [
+        {"index": 1, "original": "Hello Term5!", "translated": "Old", "timecode": "00:00:01,000 --> 00:00:02,000"},
+    ]
+
+    generate_calls = []
+
+    async def fake_get_or_create_cache_async(meta, model_name, instruction, **kwargs):
+        return "cachedContents/expired-tgt", {**meta, "context_cache_name": "cachedContents/expired-tgt"}
+
+    async def fake_persist_cache_metadata_async(project, meta):
+        return None
+
+    async def fake_generate(**kwargs):
+        generate_calls.append(kwargs)
+        if kwargs.get("cache_name"):
+            raise RuntimeError("404 NOT_FOUND: CachedContent cachedContents/expired-tgt not found")
+        return '{"lines": [{"i": 1, "t": "Γεια Όρος5!"}]}'
+
+    monkeypatch.setattr(storage, "load_project_metadata", lambda p: proj_meta)
+    monkeypatch.setattr(storage, "load_resolved_project_metadata", lambda p: proj_meta)
+    monkeypatch.setattr(storage, "list_translated_episodes", lambda p: ["S01E01"])
+    monkeypatch.setattr(storage, "load_episode", lambda p, e: {"data": deepcopy(cues)})
+    monkeypatch.setattr(storage, "load_episode_metadata", lambda p, e: {})
+    monkeypatch.setattr(storage, "save_episode", lambda *a, **k: None)
+    monkeypatch.setattr(
+        storage,
+        "load_global_config",
+        lambda: {"context_cache_enabled": True, "character_profiles_enabled": False, "tm_enabled": False},
+    )
+    monkeypatch.setattr("utils.cache_manager.get_or_create_cache_async", fake_get_or_create_cache_async)
+    monkeypatch.setattr("utils.cache_manager.persist_cache_metadata_async", fake_persist_cache_metadata_async)
+    monkeypatch.setattr("utils.cache_manager.invalidate_cache_slot", lambda *a, **k: None)
+    monkeypatch.setattr("adk_agents.llm_factory.generate", fake_generate)
+    monkeypatch.setattr("services.translation.export_formatter.auto_export_translated_subtitle", lambda *a, **k: None)
+
+    jobs["j_tgt_stale"] = MagicMock(cancelled=False)
+    try:
+        await batch_runner._process_targeted_retranslation("j_tgt_stale", "StaleTargetedShow", ["Term5"], "gemini-2.5-flash")
+    finally:
+        jobs.pop("j_tgt_stale", None)
+
+    assert len(generate_calls) == 2
+    assert generate_calls[0]["cache_name"] == "cachedContents/expired-tgt"
+    assert "Term5 -> Όρος5" not in generate_calls[0]["prompt"]
+    assert generate_calls[1]["cache_name"] is None
+    assert "Priority glossary for this scene:" in generate_calls[1]["prompt"]
+    assert "Term5 -> Όρος5" in generate_calls[1]["prompt"]
+
+
+@pytest.mark.asyncio
+async def test_retranslate_single_line_uses_prompt_assembler_usage_ctx_active_cache_and_japanese_gating(
+    monkeypatch, tmp_path
+):
+    """retranslate_single_line routes through compile_bible, assemble_scene_request, and llm_factory.generate,
+    sets/resets usage_ctx with lane='retranslate_line', omits priority_block for <=60 terms, respects japanese_work=False,
+    and reuses an existing active cache without creating a cold cache."""
+    import json
+    from datetime import datetime, timedelta, timezone
+    from routers import episodes
+    from services import prompt_assembler
+    from utils.cache_manager import compute_fingerprint
+    from utils.structured_output import SceneTranslationResponse, use_structured_output
+    from utils.telemetry import usage_ctx
+    from utils.translation_rules import _japanese_names_greek_rule
+
+    glossary = _make_glossary(10)
+    model_name = "gemini-2.5-flash"
+    structured = use_structured_output(model_name)
+    fp = compute_fingerprint(
+        glossary,
+        "Western crime drama.",
+        model_name=model_name,
+        target_language="Greek",
+        structured=structured,
+        japanese_work=False,
+    )
+    future_expiry = (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat()
+
+    proj_meta = {
+        "show_name": "WesternLineShow",
+        "origin_country": "US",
+        "original_language": "en",
+        "target_language": "Greek",
+        "glossary": glossary,
+        "context_guide": "Western crime drama.",
+        "context_cache_slots": {
+            f"{model_name}::Greek::{'true' if structured else 'false'}": {
+                "name": "cachedContents/existing-warm-1",
+                "fingerprint": fp,
+                "expiry": future_expiry,
+            }
+        },
+    }
+
+    ep_dir = tmp_path / "S01E01"
+    ep_dir.mkdir()
+    cues = [
+        {"original": "Watch out for Term5!", "translated": "Παλιά γραμμή"},
+    ]
+
+    compile_calls = []
+    assemble_calls = []
+    generate_calls = []
+    observed_ctx = []
+
+    orig_compile = prompt_assembler.compile_bible
+    orig_assemble = prompt_assembler.assemble_scene_request
+
+    def spy_compile(*args, **kwargs):
+        compile_calls.append((args, kwargs))
+        return orig_compile(*args, **kwargs)
+
+    def spy_assemble(*args, **kwargs):
+        assemble_calls.append((args, kwargs))
+        return orig_assemble(*args, **kwargs)
+
+    async def fake_generate(**kwargs):
+        observed_ctx.append(usage_ctx.get())
+        generate_calls.append(kwargs)
+        return '<think>reasoning</think>{"lines": [{"i": 1, "t": "Πρόσεχε τον Όρος5!"}]}'
+
+    def fail_cold_cache(*args, **kwargs):
+        raise AssertionError("retranslate_single_line must never create a cold cache")
+
+    monkeypatch.setattr(episodes, "validate_llm_access", lambda: None)
+    monkeypatch.setattr("services.agy_llm.agent_mode", lambda: False)
+    monkeypatch.setattr(episodes.storage, "episode_dir", lambda p, e: ep_dir)
+    monkeypatch.setattr(episodes.storage, "load_episode", lambda p, e: {"data": deepcopy(cues)})
+    monkeypatch.setattr(episodes.storage, "load_project_metadata", lambda p: proj_meta)
+    monkeypatch.setattr(episodes.storage, "load_resolved_project_metadata", lambda p: proj_meta)
+    monkeypatch.setattr(episodes.storage, "load_global_config", lambda: {"context_cache_enabled": True})
+    monkeypatch.setattr(episodes.storage, "load_episode_metadata", lambda p, e: {})
+    monkeypatch.setattr(episodes.storage, "save_episode", lambda *a, **k: None)
+    monkeypatch.setattr(prompt_assembler, "compile_bible", spy_compile)
+    monkeypatch.setattr(prompt_assembler, "assemble_scene_request", spy_assemble)
+    monkeypatch.setattr("adk_agents.llm_factory.generate", fake_generate)
+    monkeypatch.setattr("utils.cache_manager.get_or_create_cache", fail_cold_cache)
+    monkeypatch.setattr("utils.cache_manager.get_or_create_cache_async", fail_cold_cache)
+
+    assert usage_ctx.get() is None
+    resp = await episodes.retranslate_single_line(
+        "WesternLineShow",
+        "S01E01",
+        {"line_index": 0, "model": model_name},
+    )
+    body = json.loads(resp.body.decode("utf-8"))
+
+    assert body["status"] == "success"
+    assert body["translated"] == "Πρόσεχε τον Όρος5!"
+    assert len(compile_calls) == 1
+    assert compile_calls[0][1]["explicit_cache"] is True
+    assert len(assemble_calls) == 1
+    assert len(generate_calls) == 1
+    assert generate_calls[0]["cache_name"] == "cachedContents/existing-warm-1"
+    assert generate_calls[0]["response_schema"] is SceneTranslationResponse
+    assert "Priority glossary" not in generate_calls[0]["prompt"]
+    assert _japanese_names_greek_rule("Greek") not in generate_calls[0]["system_instruction"]
+    assert observed_ctx == [{"project": "WesternLineShow", "episode": "S01E01", "lane": "retranslate_line"}]
+    # usage_ctx must be reset after the call
+    assert usage_ctx.get() is None
+
+    # Also verify cold-cache creation is skipped when no active cache exists, and usage_ctx resets on error
+    uncached_meta = {k: v for k, v in proj_meta.items() if k != "context_cache_slots"}
+    monkeypatch.setattr(episodes.storage, "load_project_metadata", lambda p: uncached_meta)
+    monkeypatch.setattr(episodes.storage, "load_resolved_project_metadata", lambda p: uncached_meta)
+
+    async def failing_generate(**kwargs):
+        assert usage_ctx.get() == {"project": "WesternLineShow", "episode": "S01E01", "lane": "retranslate_line"}
+        assert kwargs["cache_name"] is None
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr("adk_agents.llm_factory.generate", failing_generate)
+    with pytest.raises(RuntimeError, match="boom"):
+        await episodes.retranslate_single_line("WesternLineShow", "S01E01", {"line_index": 0, "model": model_name})
+    assert usage_ctx.get() is None
+
+
+@pytest.mark.asyncio
+async def test_batch_runner_and_worker_pass_japanese_work_false_and_cached_uncached_match(monkeypatch, tmp_path):
+    """batch_runner, translation_item_worker, and _resolve_translator_instruction align japanese_work=False
+    so cached and uncached prompts match byte-for-byte and omit _japanese_names_greek_rule."""
+    from types import SimpleNamespace
+    from adk_agents.translation_pipeline import create_translation_pipeline
+    from adk_agents.translator_agent import build_translator_instruction
+    from services.translation import batch_runner
+    from services.translation.atomic_runner import _resolve_translator_instruction
+    from services.worker import translation_item_worker as worker_mod
+    from utils import storage
+    from utils.jobs_manager import jobs
+    from utils.translation_rules import _japanese_names_greek_rule
+
+    jp_rule = _japanese_names_greek_rule("Greek")
+    assert jp_rule
+
+    # 1. _resolve_translator_instruction strips Japanese-name rule when japanese_work=False
+    #    and matches cached build_translator_instruction(..., japanese_work=False) byte-for-byte.
+    glossary = _make_glossary(10)
+    stale_jp_agent = create_translation_pipeline(
+        project_name="WesternShow",
+        target_language="Greek",
+        glossary=glossary,
+        context_guide="Western drama.",
+        translator_model="gemini-2.5-flash",
+        skip_glossary_step=True,
+        japanese_work=True,
+    )
+    assert jp_rule in stale_jp_agent.instruction
+
+    uncached_resolved = _resolve_translator_instruction(
+        stale_jp_agent,
+        target_language="Greek",
+        glossary=glossary,
+        context_guide="Western drama.",
+        model_name="gemini-2.5-flash",
+        japanese_work=False,
+    )
+    cached_instruction = build_translator_instruction(
+        target_language="Greek",
+        glossary=glossary,
+        context_guide="Western drama.",
+        structured=True,
+        japanese_work=False,
+    )
+    assert jp_rule not in uncached_resolved
+    assert uncached_resolved == cached_instruction
+
+    # 2. batch_runner._process_batch_translation passes japanese_work=False for non-Japanese metadata
+    non_jp_meta = {
+        "show_name": "BreakingShow",
+        "origin_country": "US",
+        "original_language": "en",
+        "target_language": "Greek",
+        "glossary": glossary,
+        "context_guide": "US drama.",
+    }
+    pipeline_calls = []
+
+    def spy_pipeline(**kwargs):
+        pipeline_calls.append(kwargs)
+        return SimpleNamespace(instruction="stub")
+
+    monkeypatch.setattr(storage, "load_project_metadata", lambda p: non_jp_meta)
+    monkeypatch.setattr(storage, "load_episode_metadata", lambda p, e: {})
+    monkeypatch.setattr(storage, "episode_has_target", lambda m: False)
+    monkeypatch.setattr(storage, "load_global_config", lambda: {"concurrent_scenes": 1})
+    monkeypatch.setattr(batch_runner, "create_translation_pipeline", spy_pipeline)
+
+    async def fake_translate_atomic(**kwargs):
+        return True
+
+    monkeypatch.setattr(batch_runner, "_translate_episode_atomic", fake_translate_atomic)
+
+    jobs["j_batch_nonjp"] = MagicMock(cancelled=False)
+    try:
+        await batch_runner._process_batch_translation(
+            "j_batch_nonjp", "BreakingShow", ["S01E01"], "gemini-2.5-flash", enhance_glossary_flag=False
+        )
+    finally:
+        jobs.pop("j_batch_nonjp", None)
+
+    assert len(pipeline_calls) >= 1
+    assert all(call.get("japanese_work") is False for call in pipeline_calls)
+
+    # 3. translation_item_worker.process_translation_item passes japanese_work=False to create_translation_pipeline
+    from services import queue_service
+    from utils.translation_queue import TranslationQueue
+
+    storage.create_project("WorkerWesternShow", deepcopy(non_jp_meta))
+    media_file = tmp_path / "WorkerWesternShow - S01E01.mkv"
+    media_file.write_bytes(b"fake-mkv")
+    src_srt = tmp_path / "WorkerWesternShow - S01E01.en.srt"
+    src_srt.write_text("1\n00:00:01,000 --> 00:00:02,000\nHello world\n", encoding="utf-8")
+    ep_meta = {
+        "arr_media_path": str(media_file),
+        "arr_source_path": str(src_srt),
+        "has_source_sub": True,
+        "line_count": 1,
+        "translated": False,
+    }
+    storage.save_episode(
+        "WorkerWesternShow",
+        "S01E01",
+        [{"index": 1, "original": "Hello world", "timecode": "00:00:01,000 --> 00:00:02,000"}],
+        metadata=ep_meta,
+    )
+    monkeypatch.setattr(storage, "load_project_metadata", lambda p: deepcopy(non_jp_meta))
+    monkeypatch.setattr(storage, "load_resolved_project_metadata", lambda p: deepcopy(non_jp_meta))
+    monkeypatch.setattr(storage, "load_episode_metadata", lambda p, e: deepcopy(ep_meta))
+
+    worker_pipeline_calls = []
+
+    class _StopAtWorkerPipeline(RuntimeError):
+        pass
+
+    def spy_worker_pipeline(**kwargs):
+        worker_pipeline_calls.append(kwargs)
+        raise _StopAtWorkerPipeline("captured")
+
+    async def fake_ensure_context(*args, **kwargs):
+        return glossary, "US drama."
+
+    monkeypatch.setattr(worker_mod, "create_translation_pipeline", spy_worker_pipeline)
+    monkeypatch.setattr("services.project_bootstrap.ensure_project_context", fake_ensure_context)
+
+    item_id = queue_service.enqueue_translation(
+        "WorkerWesternShow", "S01E01", options={"force_new": True, "model": "gemini-2.5-flash"}
+    )
+    q = TranslationQueue()
+    item = q.get_item(item_id)
+    try:
+        await worker_mod.process_translation_item(q, item, global_config={"concurrent_scenes": 1})
+    except _StopAtWorkerPipeline:
+        pass
+    assert len(worker_pipeline_calls) == 1
+    assert worker_pipeline_calls[0]["japanese_work"] is False
+
+
+@pytest.mark.asyncio
+async def test_translate_batch_adk_sends_context_guide_only_in_system_instruction(monkeypatch):
+    """translate_batch_adk sends context_guide only in system instructions, never duplicates it in user prompt,
+    and forwards glossary_limit=SYSTEM_GLOSSARY_LIMIT and japanese_work."""
+    from adk_agents import operations
+    from adk_agents.translator_agent import SYSTEM_GLOSSARY_LIMIT
+    from utils.translation_rules import _japanese_names_greek_rule
+
+    created_agents = []
+    sent_prompts = []
+
+    orig_create = operations.create_translator_agent
+
+    def spy_create(**kwargs):
+        agent = orig_create(**kwargs)
+        created_agents.append((kwargs, agent))
+        return agent
+
+    async def fake_run_adk(agent, prompt, **kwargs):
+        sent_prompts.append(prompt)
+        return "1| Γεια σου"
+
+    monkeypatch.setattr(operations, "create_translator_agent", spy_create)
+    monkeypatch.setattr(operations, "run_adk_agent_rate_limited", fake_run_adk)
+
+    guide = "UNIQUE_CONTEXT_GUIDE_MARKER_XYZ"
+    lines, debug = await operations.translate_batch_adk(
+        ["Hello"],
+        _make_glossary(5),
+        "Greek",
+        context_guide=guide,
+        model_name="gemini-2.5-flash",
+        japanese_work=False,
+    )
+
+    assert lines == ["Γεια σου"]
+    assert len(created_agents) == 1
+    kwargs, agent = created_agents[0]
+    assert kwargs["glossary_limit"] == SYSTEM_GLOSSARY_LIMIT
+    assert kwargs["japanese_work"] is False
+    assert kwargs["context_guide"] == guide
+    assert guide in agent.instruction
+    assert _japanese_names_greek_rule("Greek") not in agent.instruction
+    assert len(sent_prompts) == 1
+    assert guide not in sent_prompts[0]
+    assert "Additional Context" not in sent_prompts[0]
+    assert guide not in debug["prompt"]
 
 
 def test_batch_ops_delegates_without_duplicated_loop():

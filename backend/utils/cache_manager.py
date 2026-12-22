@@ -756,18 +756,18 @@ def _touch_slot(slots: Dict[str, Dict[str, Any]], slot_key: str, slot: Dict[str,
 _CacheRequest = Tuple[str, Optional[str]]
 
 
-def _has_valid_in_memory_cache(
+def get_active_cache_name(
     metadata: Dict,
     model_name: str,
-    target_language: Optional[str],
-    structured: Optional[bool],
-    ttl_seconds: int,
+    target_language: Optional[str] = None,
+    structured: Optional[bool] = None,
+    ttl_seconds: Optional[int] = None,
     expiry_margin_seconds: Optional[int] = None,
     japanese_work: Optional[bool] = None,
-) -> bool:
-    """True when metadata already holds a matching, non-expiring handle for this slot."""
+) -> Optional[str]:
+    """Return an existing, fingerprint-matching, non-expiring cache handle from metadata without creating one."""
     if not isinstance(metadata, dict):
-        return False
+        return None
     from utils.work_origin import is_japanese_work
     glossary = metadata.get("glossary", {"terms": []})
     context_guide = metadata.get("context_guide", "")
@@ -796,12 +796,39 @@ def _has_valid_in_memory_cache(
         stored_expiry = metadata.get("context_cache_expiry")
 
     if not stored_name or stored_fingerprint != current_fingerprint:
-        return False
+        return None
     expiry_dt = _parse_utc_datetime(stored_expiry)
     if expiry_dt is None:
-        return False
-    margin = timedelta(seconds=_resolve_expiry_margin_seconds(ttl_seconds, expiry_margin_seconds))
-    return expiry_dt > datetime.now(timezone.utc) + margin
+        return None
+    effective_ttl = _resolve_cache_ttl_seconds(ttl_seconds)
+    margin = timedelta(seconds=_resolve_expiry_margin_seconds(effective_ttl, expiry_margin_seconds))
+    if expiry_dt > datetime.now(timezone.utc) + margin:
+        return stored_name
+    return None
+
+
+def _has_valid_in_memory_cache(
+    metadata: Dict,
+    model_name: str,
+    target_language: Optional[str],
+    structured: Optional[bool],
+    ttl_seconds: int,
+    expiry_margin_seconds: Optional[int] = None,
+    japanese_work: Optional[bool] = None,
+) -> bool:
+    """True when metadata already holds a matching, non-expiring handle for this slot."""
+    return (
+        get_active_cache_name(
+            metadata,
+            model_name,
+            target_language=target_language,
+            structured=structured,
+            ttl_seconds=ttl_seconds,
+            expiry_margin_seconds=expiry_margin_seconds,
+            japanese_work=japanese_work,
+        )
+        is not None
+    )
 
 
 def _cache_steps(

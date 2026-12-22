@@ -922,9 +922,11 @@ def _load_retranslate_line_context_sync(
         raise HTTPException(status_code=400, detail="Invalid line_index")
 
     proj_meta = storage.load_project_metadata(project_name) or {}
+    resolved_meta = storage.load_resolved_project_metadata(project_name) or proj_meta
+    global_config = storage.load_global_config() or {}
     from services import agy_llm
     is_agent_mode = agy_llm.agent_mode()
-    return line_index, data, proj_meta, is_agent_mode
+    return line_index, data, resolved_meta, is_agent_mode, global_config
 
 
 def _save_retranslated_line_sync(project_name: str, episode_name: str, data: List[Dict[str, Any]]):
@@ -943,7 +945,7 @@ async def retranslate_single_line(
     request_raw: Request = None,
 ):
     if_match = request_raw.headers.get("if-match") if request_raw else None
-    line_index, data, proj_meta, is_agent_mode = await asyncio.to_thread(
+    line_index, data, proj_meta, is_agent_mode, global_config = await asyncio.to_thread(
         _load_retranslate_line_context_sync,
         project_name,
         episode_name,
@@ -969,22 +971,58 @@ async def retranslate_single_line(
             raise HTTPException(status_code=status, detail=str(e))
 
     if new_text is None:
+        from adk_agents import llm_factory
+        from adk_agents.translator_agent import SYSTEM_GLOSSARY_LIMIT
+        from services.prompt_assembler import assemble_scene_request, compile_bible
+        from utils.cache_manager import (
+            get_active_cache_name,
+            invalidate_cache_slot,
+            persist_cache_metadata_async,
+        )
+        from utils.llm_utils import strip_reasoning_blocks
         from utils.model_resolver import resolve_model
+        from utils.structured_output import parse_structured, use_structured_output
+        from utils.telemetry import usage_ctx
+        from utils.translation_memory import (
+            build_priority_glossary_block,
+            build_priority_glossary_reminder_block,
+            filter_glossary_for_chunk,
+        )
+        from utils.work_origin import is_japanese_work
+
         effective_model = model or resolve_model("translation", proj_meta)
         target_lang_name = proj_meta.get("target_language", "Greek")
 
-        from adk_agents.translator_agent import build_translation_prompt
-        from adk_agents import create_translation_pipeline, run_adk_agent_rate_limited
-        from utils.llm_utils import strip_reasoning_blocks
-        from utils.structured_output import parse_structured
+        use_context_cache = bool(global_config.get("context_cache_enabled", True))
+        active_cache_name = None
+        if use_context_cache:
+            active_cache_name = get_active_cache_name(
+                proj_meta,
+                effective_model,
+                target_language=target_lang_name,
+                structured=use_structured_output(effective_model),
+                ttl_seconds=global_config.get("context_cache_ttl_seconds"),
+                japanese_work=is_japanese_work(proj_meta),
+            )
 
-        glossary = proj_meta.get("glossary", {"terms": []})
-        context_guide = proj_meta.get("context_guide", "")
-
-        from utils.translation_memory import build_priority_glossary_block, filter_glossary_for_chunk
-        priority_block = build_priority_glossary_block(
-            filter_glossary_for_chunk(glossary, [entry.get("original", "")])
+        bible = compile_bible(
+            project_name,
+            proj_meta,
+            effective_model,
+            target_language=target_lang_name,
+            explicit_cache=bool(active_cache_name),
         )
+        glossary = bible.glossary
+
+        priority_block = ""
+        if len((glossary or {}).get("terms") or []) > SYSTEM_GLOSSARY_LIMIT:
+            filtered = filter_glossary_for_chunk(glossary, [entry.get("original", "")])
+            if filtered.get("terms"):
+                if active_cache_name:
+                    priority_block = build_priority_glossary_reminder_block(filtered)
+                else:
+                    priority_block = build_priority_glossary_block(filtered)
+
         prev_lines = [
             f"{d.get('original', '')} -> {d.get('translated', '')}"
             if d.get("translated") else d.get("original", "")
@@ -997,36 +1035,53 @@ async def retranslate_single_line(
             if d.get("original")
         ]
 
-        prompt = build_translation_prompt(
+        req = assemble_scene_request(
+            bible,
             [entry.get("original", "")],
-            target_lang_name,
+            [line_index],
             context_hint="\n".join(prev_lines),
-            few_shot_context="",
-            priority_glossary=priority_block,
-            character_context="",
-            episode_context="",
-            conformance_hint="",
-            negative_examples="",
-            lookahead_line="\n".join(next_lines),
+            priority_block=priority_block,
+            lookahead_hint="\n".join(next_lines),
         )
 
-        shared_agent = create_translation_pipeline(
-            project_name=project_name,
-            target_language=target_lang_name,
-            glossary=glossary,
-            context_guide=context_guide,
-            cartographer_model=effective_model,
-            translator_model=effective_model,
-            skip_glossary_step=True,
-        )
-        resp_text = await run_adk_agent_rate_limited(
-            shared_agent,
-            prompt,
-            model_name=effective_model,
-            prefix="single",
-        )
+        async def _on_cache_invalidated(stale_name: Optional[str] = None) -> None:
+            try:
+                if isinstance(proj_meta, dict):
+                    meta_copy = dict(proj_meta)
+                    invalidate_cache_slot(
+                        meta_copy,
+                        effective_model,
+                        target_language=target_lang_name,
+                        structured=bible.structured,
+                        stale_cache_name=stale_name or active_cache_name,
+                    )
+                    await persist_cache_metadata_async(project_name, meta_copy)
+            except Exception:
+                pass
 
-        clean_resp = strip_reasoning_blocks(resp_text)
+        usage_token = usage_ctx.set({
+            "project": project_name,
+            "episode": episode_name,
+            "lane": "retranslate_line",
+        })
+        try:
+            resp_text = await llm_factory.generate(
+                model_name=effective_model,
+                prompt=req.prompt,
+                system_instruction=req.system_instruction,
+                temperature=storage.get_project_setting(proj_meta, "temperature"),
+                top_k=storage.get_project_setting(proj_meta, "top_k"),
+                top_p=storage.get_project_setting(proj_meta, "top_p"),
+                response_schema=req.response_schema,
+                cache_name=active_cache_name,
+                request_rules=req.request_rules,
+                role="translation",
+                on_cache_invalidated=_on_cache_invalidated if active_cache_name else None,
+            )
+        finally:
+            usage_ctx.reset(usage_token)
+
+        clean_resp = strip_reasoning_blocks(resp_text or "")
         parsed = parse_structured(clean_resp, expected_count=1)
         if parsed and len(parsed) > 0:
             new_text = parsed[0]["text"]

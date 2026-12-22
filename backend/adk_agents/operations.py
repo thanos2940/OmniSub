@@ -17,7 +17,7 @@ from google.adk.agents import Agent
 from .llm_factory import create_model
 from .cartographer_agent import create_cartographer_agent
 from .research_agent import create_research_agent
-from .translator_agent import create_translator_agent
+from .translator_agent import SYSTEM_GLOSSARY_LIMIT, create_translator_agent
 from .glossary_orchestrator import create_glossary_orchestrator
 from adk_config.session_service import get_ephemeral_session_service
 from utils.llm_utils import strip_reasoning_blocks, parse_glossary_from_text
@@ -319,7 +319,8 @@ async def translate_batch_adk(
     glossary: Dict,
     target_language: str,
     context_guide: str = "",
-    model_name: str = "gemini-flash-lite-latest"
+    model_name: str = "gemini-flash-lite-latest",
+    japanese_work: bool = True,
 ) -> Tuple[List[str], Dict]:
     """
     Translate batch of subtitle lines using ADK TranslatorAgent.
@@ -332,15 +333,15 @@ async def translate_batch_adk(
 
     prompt = f"""Translate these subtitles:
 
-{numbered_lines}
-
-{"Additional Context: " + context_guide if context_guide else ""}"""
+{numbered_lines}"""
 
     agent = create_translator_agent(
         model_name=model_name,
         glossary=glossary,
         target_language=target_language,
         context_guide=context_guide,
+        glossary_limit=SYSTEM_GLOSSARY_LIMIT,
+        japanese_work=japanese_work,
     )
 
     try:

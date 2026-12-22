@@ -687,6 +687,8 @@ async def process_translation_item(*args, **kwargs) -> None:
         concurrent_limit = global_config.get("concurrent_scenes", 3)
         semaphore = asyncio.Semaphore(concurrent_limit)
 
+        from utils.work_origin import is_japanese_work
+
         shared_agent = create_translation_pipeline(
             project_name=project_name,
             target_language=target_lang_name,
@@ -697,7 +699,8 @@ async def process_translation_item(*args, **kwargs) -> None:
             skip_glossary_step=not options.get("live_cartographer", False),
             temperature=options.get("temperature") or global_config.get("temperature"),
             top_k=options.get("top_k") or global_config.get("top_k"),
-                        top_p=options.get("top_p") or global_config.get("top_p"),
+            top_p=options.get("top_p") or global_config.get("top_p"),
+            japanese_work=is_japanese_work(project_meta),
         )
 
         active_model_var.set(model_name)

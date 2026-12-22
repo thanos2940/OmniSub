@@ -132,20 +132,38 @@ def _resolve_translator_instruction(
     japanese_work: bool = True,
 ) -> str:
     """Resolve the translator system instruction from an Agent, SequentialAgent, or fallback builder."""
+    resolved: Optional[str] = None
     if agent is not None:
         direct = getattr(agent, "instruction", None)
         if isinstance(direct, str) and direct.strip():
-            return direct
-        sub_agents = getattr(agent, "sub_agents", None) or []
-        for sub in sub_agents:
-            if getattr(sub, "name", "") == "TranslatorAgent":
-                sub_inst = getattr(sub, "instruction", None)
-                if isinstance(sub_inst, str) and sub_inst.strip():
-                    return sub_inst
-        for sub in reversed(sub_agents):
-            sub_inst = getattr(sub, "instruction", None)
-            if isinstance(sub_inst, str) and sub_inst.strip():
-                return sub_inst
+            resolved = direct
+        else:
+            sub_agents = getattr(agent, "sub_agents", None) or []
+            for sub in sub_agents:
+                if getattr(sub, "name", "") == "TranslatorAgent":
+                    sub_inst = getattr(sub, "instruction", None)
+                    if isinstance(sub_inst, str) and sub_inst.strip():
+                        resolved = sub_inst
+                        break
+            if resolved is None:
+                for sub in reversed(sub_agents):
+                    sub_inst = getattr(sub, "instruction", None)
+                    if isinstance(sub_inst, str) and sub_inst.strip():
+                        resolved = sub_inst
+                        break
+
+    if resolved is not None:
+        if not japanese_work:
+            from utils.translation_rules import _japanese_names_greek_rule
+
+            jp_rule = _japanese_names_greek_rule(target_language)
+            if jp_rule and jp_rule in resolved:
+                resolved = (
+                    resolved.replace(f"\n{jp_rule}", "")
+                    .replace(f"{jp_rule}\n", "")
+                    .replace(jp_rule, "")
+                )
+        return resolved
 
     from utils.structured_output import use_structured_output
 
