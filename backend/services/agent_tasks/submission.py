@@ -7,7 +7,7 @@ Moved here unchanged from that module; ``self`` is the service.
 import json
 import re
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from utils import storage
 from utils.translation_queue import TranslationQueue, KIND_TRANSLATION
@@ -565,6 +565,61 @@ class SubmissionMixin:
                     update_job(j.id, status="completed", progress=100.0, message="Translation completed.")
         except Exception:
             pass
+
+    @staticmethod
+    def _complete_jobs_batch(items: Sequence[Tuple[str, str, Optional[str]]]) -> None:
+        if not items:
+            return
+        try:
+            from utils.jobs_manager import jobs, update_job
+            queue_job_ids = {f"bg_{qid}" for _, _, qid in items if qid}
+            episode_keys = {(proj, ep) for proj, ep, _ in items}
+            for j in list(jobs.values()):
+                if j.status in ("running", "pending") and (
+                    j.id in queue_job_ids or (j.project_name, j.episode_name) in episode_keys
+                ):
+                    update_job(j.id, status="completed", progress=100.0, message="Translation completed.")
+        except Exception:
+            pass
+
+    def mark_tasks_completed_batch(
+        self,
+        items: Sequence[Tuple[str, str, str]],
+    ) -> int:
+        """Complete a batch of queue items by ``(project_name, episode_name, queue_id)``
+        in one explicit SQLite transaction, then complete matching in-memory jobs in one pass."""
+        if not items:
+            return 0
+        queue_ids = list(dict.fromkeys(qid for _, _, qid in items if qid))
+        if not queue_ids:
+            return 0
+
+        q = TranslationQueue()
+        now = _now()
+        completed = 0
+        active_placeholders = ",".join("?" * len(_ACTIVE))
+        with q._conn() as conn:
+            if conn.in_transaction:
+                conn.rollback()
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                for i in range(0, len(queue_ids), 500):
+                    chunk = queue_ids[i : i + 500]
+                    id_placeholders = ",".join("?" * len(chunk))
+                    cur = conn.execute(
+                        f"UPDATE translation_queue SET status = 'completed', completed_at = COALESCE(completed_at, ?) "
+                        f"WHERE id IN ({id_placeholders}) AND status IN ({active_placeholders})",
+                        (now, *chunk, *_ACTIVE),
+                    )
+                    completed += cur.rowcount
+                conn.execute("COMMIT")
+            except Exception:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                raise
+        if completed:
+            self._complete_jobs_batch(items)
+        return completed
 
     def mark_task_completed(
         self,

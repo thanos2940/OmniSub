@@ -27,15 +27,49 @@ class LifecycleMixin:
                 SELECT id, project_name, episode_name, lang, options FROM translation_queue
                 WHERE status IN ('pending', 'paused_daily_limit', 'paused') AND kind = ?
             """, (KIND_TRANSLATION,)).fetchall()
-        done = 0
+        if not rows:
+            return 0
+
+        candidates = []
+        primary_pairs = []
         for r in rows:
             opts = _options(r)
             if opts.get("mode") or opts.get("force") or opts.get("translation_type") == "original":
                 continue
             lang_code = to_code(r["lang"]) if r["lang"] else None
-            ep_meta = storage.load_episode_metadata(r["project_name"], r["episode_name"]) or {}
-            if storage.episode_has_target(ep_meta, lang_code=lang_code) and not storage.episode_translation_is_stale(ep_meta, lang_code):
-                done += self.mark_task_completed(r["project_name"], r["episode_name"], queue_id=r["id"])
+            candidates.append((r, lang_code))
+            if not lang_code:
+                primary_pairs.append((r["project_name"], r["episode_name"]))
+
+        if not candidates:
+            return 0
+
+        from utils import metadata_index
+
+        episode_index_map = metadata_index.get_episodes_batch(primary_pairs) if primary_pairs else {}
+        ep_meta_cache: Dict[tuple, Dict[str, Any]] = {}
+        to_complete = []
+
+        for r, lang_code in candidates:
+            proj = r["project_name"]
+            ep = r["episode_name"]
+            key = (proj, ep)
+            if not lang_code and key in episode_index_map:
+                ep_info = episode_index_map[key]
+                has_target = bool(ep_info["has_target"])
+                src_fp = ep_info["src_fp"]
+                translated_fp = ep_info["translated_fp"]
+                is_stale = bool(translated_fp and src_fp and translated_fp != src_fp)
+                if has_target and not is_stale:
+                    to_complete.append((proj, ep, r["id"]))
+            else:
+                if key not in ep_meta_cache:
+                    ep_meta_cache[key] = storage.load_episode_metadata(proj, ep) or {}
+                ep_meta = ep_meta_cache[key]
+                if storage.episode_has_target(ep_meta, lang_code=lang_code) and not storage.episode_translation_is_stale(ep_meta, lang_code):
+                    to_complete.append((proj, ep, r["id"]))
+
+        done = self.mark_tasks_completed_batch(to_complete) if to_complete else 0
         if done:
             self._broadcast("queue_updated", {"reason": "storage_reconciliation", "reconciled_count": done})
         return done
