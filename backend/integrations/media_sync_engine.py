@@ -1815,17 +1815,49 @@ class MediaSyncEngine:
                 "is_new": is_new,
             }
 
-        media_path = await loop.run_in_executor(None, self.resolver.resolve, raw_media_path)
+        map_prefix_fn = getattr(self.resolver, "map_prefix", None)
+        mapped = map_prefix_fn(raw_media_path) if callable(map_prefix_fn) else None
+
+        parent_dir: Optional[str] = None
+        dir_scan = None
+        media_path: Optional[str] = None
+
+        if mapped is not None:
+            parent_dir = str(Path(mapped).parent)
+            dir_scan = await loop.run_in_executor(None, self.scanner.scan_directory, parent_dir)
+            entry_present = False
+            if dir_scan is not None and dir_scan.accessible and dir_scan.entries:
+                if mapped in dir_scan.entries:
+                    entry_present = True
+                else:
+                    norm = str(Path(mapped))
+                    if norm in dir_scan.entries:
+                        entry_present = True
+                    elif os.name == "nt":
+                        norm_lower = os.path.normcase(norm)
+                        entry_present = any(
+                            os.path.normcase(k) == norm_lower for k in dir_scan.entries
+                        )
+            if entry_present:
+                media_path = mapped
+
+        if media_path is None:
+            media_path = await loop.run_in_executor(None, self.resolver.resolve, raw_media_path)
+            fallback_parent_dir = str(Path(media_path).parent)
+            if fallback_parent_dir != parent_dir or dir_scan is None:
+                parent_dir = fallback_parent_dir
+                dir_scan = await loop.run_in_executor(None, self.scanner.scan_directory, parent_dir)
 
         # Single-pass parent directory scan (accessibility + file list + stem index)
-        parent_dir = str(Path(media_path).parent)
-        dir_scan = await loop.run_in_executor(None, self.scanner.scan_directory, parent_dir)
         if dir_scans_out is not None:
             dir_scans_out[parent_dir] = dir_scan
         if not dir_scan.accessible:
             if parent_dir not in result.unreachable_paths:
                 result.unreachable_paths.append(parent_dir)
             scan = ScanResult(media_path=media_path, has_source_sub=False, has_target_sub=False)
+        elif isinstance(dir_scan.index, _DirectoryIndex) or dir_scan.files is not None:
+            # The folder listing is already in memory: the scan is pure lookups.
+            scan = self.scanner.scan_media_file(media_path, dir_scan.index, dir_scan.files)
         else:
             scan = await loop.run_in_executor(
                 None, self.scanner.scan_media_file, media_path, dir_scan.index, dir_scan.files
@@ -1835,6 +1867,9 @@ class MediaSyncEngine:
 
         has_target = scan.has_target_sub
         imported = False
+        was_imported = False
+        existing_meta = None
+        fingerprint_map: Dict[str, Optional[str]] = {}
         migrated_sibling = None
 
         # Movies are single-episode-per-project: the episode folder always mirrors
@@ -1846,7 +1881,34 @@ class MediaSyncEngine:
         episode_name = project_name
 
         if scan.has_source_sub:
-            fingerprint = await loop.run_in_executor(None, self._fingerprint, scan.source_sub_path)
+            entries_map = (dir_scan.entries or {}) if dir_scan is not None else {}
+            fp_targets: Dict[str, Optional[os.DirEntry]] = {}
+            if scan.source_sub_path:
+                fp_targets[scan.source_sub_path] = entries_map.get(scan.source_sub_path)
+            if scan.source_subs and len(scan.source_subs) > 1:
+                seen_exts = set()
+                for sec_path in scan.source_subs[1:]:
+                    sec_ext = Path(sec_path).suffix.lstrip(".").lower()
+                    if sec_ext in seen_exts:
+                        continue
+                    seen_exts.add(sec_ext)
+                    if sec_path not in fp_targets:
+                        fp_targets[sec_path] = entries_map.get(sec_path)
+            if fp_targets:
+                fp_paths = list(fp_targets.keys())
+                if len(fp_paths) == 1:
+                    fp_val = await loop.run_in_executor(
+                        None, self._fingerprint, fp_paths[0], fp_targets[fp_paths[0]]
+                    )
+                    fingerprint_map[fp_paths[0]] = fp_val
+                else:
+                    fp_tasks = [
+                        loop.run_in_executor(None, self._fingerprint, sub_path, fp_targets[sub_path])
+                        for sub_path in fp_paths
+                    ]
+                    fp_values = await asyncio.gather(*fp_tasks)
+                    fingerprint_map = dict(zip(fp_paths, fp_values))
+            fingerprint = fingerprint_map.get(scan.source_sub_path)
             existing_meta = await loop.run_in_executor(None, storage.load_episode_metadata, project_name, episode_name)
 
             should_import = True
@@ -1915,6 +1977,8 @@ class MediaSyncEngine:
                             },
                         )
                     await loop.run_in_executor(None, _do_import_movie)
+                    was_imported = True
+                    existing_meta = None
                     if has_target:
                         await loop.run_in_executor(None, self._mark_queue_item_completed, project_name, episode_name)
                     imported = True
@@ -2018,27 +2082,32 @@ class MediaSyncEngine:
                 }],
                 PRIORITY_SYNC,
                 result,
+                existing_project_meta=project_meta,
             ))
         if scan.has_source_sub:
-            create_alt = self._create_alt_formats(project_meta, prefer_ass)
+            has_secondary_subs = bool(scan.source_subs and len(scan.source_subs) > 1)
+            if has_secondary_subs or was_imported or (existing_meta and existing_meta.get("arr_alt_formats")):
+                create_alt = self._create_alt_formats(project_meta, prefer_ass)
 
-            base_extra_meta = {
-                "arr_radarr_id": radarr_id,
-            }
-            seen_siblings = await loop.run_in_executor(
-                None,
-                self._sync_secondary_formats,
-                project_name,
-                episode_name,
-                scan,
-                media_path,
-                base_extra_meta,
-                create_alt,
-                result,
-                storage,
-                dir_scan.files if dir_scan.accessible else None,
-            )
-            _seen.update(seen_siblings)
+                base_extra_meta = {
+                    "arr_radarr_id": radarr_id,
+                }
+                seen_siblings = await loop.run_in_executor(
+                    None,
+                    self._sync_secondary_formats,
+                    project_name,
+                    episode_name,
+                    scan,
+                    media_path,
+                    base_extra_meta,
+                    create_alt,
+                    result,
+                    storage,
+                    dir_scan.files if dir_scan.accessible else None,
+                    fingerprint_map,
+                    None if was_imported else existing_meta,
+                )
+                _seen.update(seen_siblings)
 
         result.removed_episodes += await loop.run_in_executor(
             None, self._prune_removed_episodes, project_name, _seen, result
@@ -2842,7 +2911,10 @@ class MediaSyncEngine:
                 raise ValueError(f"Movie '{project_name}' not found in Radarr")
 
             _progress(50.0, f"Scanning movie filesystem path...")
-            sync_info = await self._sync_movie(movie_data, project_name, result, storage, parse_srt, existing_projects_set)
+            sync_info = await self._sync_movie(
+                movie_data, project_name, result, storage, parse_srt, existing_projects_set,
+                preloaded_meta=meta,
+            )
             if sync_info:
                 result.synced_movies.append(sync_info)
         else:
@@ -2870,7 +2942,10 @@ class MediaSyncEngine:
                 raise ValueError(f"Series '{project_name}' not found in Sonarr")
 
             _progress(50.0, f"Syncing series episodes and scanning filesystem...")
-            sync_info = await self._sync_series(series_data, project_name, result, storage, parse_srt, existing_projects_set)
+            sync_info = await self._sync_series(
+                series_data, project_name, result, storage, parse_srt, existing_projects_set,
+                preloaded_meta=meta,
+            )
             if sync_info:
                 result.synced_series.append(sync_info)
 
