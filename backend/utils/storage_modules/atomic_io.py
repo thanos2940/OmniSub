@@ -84,16 +84,13 @@ def _safe_project_dir(project_name: str, resolved_root: Optional[Path] = None) -
 
 def _safe_episode_dir(project_name: str, episode_name: str) -> Path:
     """Resolve an episode's directory, guaranteed to stay inside PROJECTS_DIR."""
-    root = _get_resolved_projects_dir()
-    proj_dir = _safe_project_dir(project_name, resolved_root=root)
-    episodes_dir = proj_dir / "episodes"
-    candidate_path = episodes_dir / safe_name(episode_name)
-    if episodes_dir.is_symlink() or candidate_path.is_symlink():
-        candidate = candidate_path.resolve()
-        if not candidate.is_relative_to(root):
-            raise ValueError(f"Path escapes projects directory: {episode_name!r}")
-        return candidate
-    return candidate_path
+    root = _get_projects_dir().resolve()
+    proj = safe_name(project_name)
+    ep = safe_name(episode_name)
+    candidate = (root / proj / "episodes" / ep).resolve()
+    if not candidate.is_relative_to(root):
+        raise ValueError(f"Path escapes projects directory: {episode_name!r}")
+    return candidate
 
 
 # Public aliases for other modules (``storage.project_dir(name)`` /
