@@ -37,6 +37,7 @@ from utils.translation_queue import (
 
 EXPECTED_INDEXES = {
     "idx_tq_kind_status_priority_created",
+    "idx_tq_status_priority_created",
     "idx_tq_running_started",
     "idx_tq_completed_at",
     "idx_tq_pending_next_retry",
@@ -1107,3 +1108,247 @@ def test_agent_pending_items_bounded_and_preserves_agent_priority_order(temp_db,
 
     bounded = mixin._pending_items(limit=3)
     assert [i["id"] for i in bounded] == ["rn-1", "hi-1", "wh-1"]
+
+
+def test_status_led_index_query_plans_and_behavior(temp_db):
+    """Verify idx_tq_status_priority_created is used for unpause_daily_limit_items, clear, cancel_all, and get_all(include_all_kinds=True)."""
+    q = TranslationQueue(temp_db)
+    base = datetime(2026, 4, 1, 12, 0, 0, tzinfo=timezone.utc)
+
+    with q._conn() as conn:
+        rows = []
+        for i in range(120):
+            ts = (base + timedelta(seconds=i)).isoformat()
+            kind = KIND_EXTRACTION if i % 10 == 0 else KIND_TRANSLATION
+            prio = PRIORITY_MANUAL if i % 15 == 0 else PRIORITY_BACKLOG
+            rows.append((
+                f"comp-{i}", f"Show{i % 5}", f"S01E{i:03d}", prio, "completed",
+                1, None, ts, ts, ts, None, None, None, kind, 0, ""
+            ))
+        for i in range(5):
+            ts = (base + timedelta(seconds=200 + i)).isoformat()
+            rows.append((
+                f"paused-{i}", "Show0", f"S02E{i:03d}", PRIORITY_MANUAL, "paused_daily_limit",
+                1, None, ts, None, None, None, json.dumps({"model": "gemini-2.5-flash"}), None, KIND_TRANSLATION, 0, ""
+            ))
+        for i in range(4):
+            ts = (base + timedelta(seconds=300 + i)).isoformat()
+            rows.append((
+                f"fail-{i}", "Show1", f"S03E{i:03d}", PRIORITY_BACKLOG, "failed",
+                2, "err", ts, None, None, None, None, None, KIND_TRANSLATION, 0, ""
+            ))
+        rows.append((
+            "pend-1", "Show0", "S04E01", PRIORITY_MANUAL, "pending",
+            0, None, (base + timedelta(seconds=400)).isoformat(), None, None, None, None, None, KIND_TRANSLATION, 0, ""
+        ))
+        rows.append((
+            "que-1", "Show0", "S04E02", PRIORITY_RUN_NOW, "queued",
+            0, None, (base + timedelta(seconds=401)).isoformat(), None, None, None, None, None, KIND_EXTRACTION, 0, ""
+        ))
+        rows.append((
+            "run-1", "Show0", "S04E03", PRIORITY_HIGH, "running",
+            1, None, (base + timedelta(seconds=402)).isoformat(), (base + timedelta(seconds=402)).isoformat(),
+            None, None, None, None, KIND_TRANSLATION, 0, ""
+        ))
+        conn.executemany(
+            """
+            INSERT INTO translation_queue
+            (id, project_name, episode_name, priority, status, attempts, last_error,
+             created_at, started_at, completed_at, next_retry_at, options, logs, kind, review_count, lang)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            rows,
+        )
+        conn.commit()
+
+        # 1. unpause_daily_limit_items (both direct UPDATE and filtered SELECT paths)
+        _assert_index_search_no_temp_sort(
+            conn,
+            "UPDATE translation_queue SET status = 'pending', next_retry_at = NULL WHERE status = 'paused_daily_limit'",
+            (),
+            "unpause_daily_limit_items_update",
+            expect_index="idx_tq_status_priority_created",
+        )
+        _assert_index_search_no_temp_sort(
+            conn,
+            "SELECT id, options FROM translation_queue WHERE status = 'paused_daily_limit'",
+            (),
+            "unpause_daily_limit_items_select",
+            expect_index="idx_tq_status_priority_created",
+        )
+
+        # 2. clear (history, active, pending, failed, completed, postponed, cancelled)
+        for label, sql, params in (
+            ("clear_history", "DELETE FROM translation_queue WHERE status IN ('completed', 'cancelled', 'failed')", ()),
+            ("clear_active", "DELETE FROM translation_queue WHERE status IN ('pending', 'queued', 'running', 'paused', 'paused_daily_limit', 'postponed')", ()),
+            ("clear_pending", "DELETE FROM translation_queue WHERE status IN ('pending', 'queued')", ()),
+            ("clear_failed", "DELETE FROM translation_queue WHERE status = 'failed'", ()),
+            ("clear_completed", "DELETE FROM translation_queue WHERE status = 'completed'", ()),
+            ("clear_postponed", "DELETE FROM translation_queue WHERE status = 'postponed'", ()),
+            ("clear_cancelled", "DELETE FROM translation_queue WHERE status = 'cancelled'", ()),
+            ("clear_param", "DELETE FROM translation_queue WHERE status = ?", ("failed",)),
+        ):
+            _assert_index_search_no_temp_sort(
+                conn,
+                sql,
+                params,
+                label,
+                expect_index="idx_tq_status_priority_created",
+            )
+
+        # 3. cancel_all (active, pending, running, specific status)
+        for label, sql, params in (
+            ("cancel_all_active", "UPDATE translation_queue SET status = 'cancelled' WHERE status IN ('pending', 'queued', 'running', 'paused_daily_limit', 'paused', 'postponed')", ()),
+            ("cancel_all_pending", "UPDATE translation_queue SET status = 'cancelled' WHERE status IN ('pending', 'queued')", ()),
+            ("cancel_all_running", "UPDATE translation_queue SET status = 'cancelled' WHERE status = 'running'", ()),
+            ("cancel_all_param", "UPDATE translation_queue SET status = 'cancelled' WHERE status = ?", ("paused_daily_limit",)),
+        ):
+            _assert_index_search_no_temp_sort(
+                conn,
+                sql,
+                params,
+                label,
+                expect_index="idx_tq_status_priority_created",
+            )
+
+        # 4. get_all(include_all_kinds=True) status-led bucket queries
+        _assert_index_search_no_temp_sort(
+            conn,
+            "SELECT DISTINCT priority FROM translation_queue WHERE status = ?",
+            ("completed",),
+            "get_all_all_kinds_distinct_priority",
+            expect_index="idx_tq_status_priority_created",
+            expect_covering=True,
+        )
+        _assert_index_search_no_temp_sort(
+            conn,
+            "SELECT id, project_name, episode_name, kind, status, priority, created_at "
+            "FROM translation_queue WHERE status = ? AND priority = ? ORDER BY created_at DESC LIMIT ?",
+            ("completed", PRIORITY_BACKLOG, 100),
+            "get_all_all_kinds_status_priority_bucket",
+            expect_index="idx_tq_status_priority_created",
+        )
+        plan_pq = [
+            row["detail"]
+            for row in conn.execute(
+                "EXPLAIN QUERY PLAN SELECT id FROM translation_queue "
+                "WHERE status IN ('pending', 'queued') "
+                "ORDER BY CASE WHEN priority = 10 THEN -3 WHEN priority = 1 THEN -2 ELSE priority END ASC, created_at DESC LIMIT ?",
+                (100,),
+            ).fetchall()
+        ]
+        assert any("SEARCH translation_queue USING INDEX idx_tq_status_priority_created" in line for line in plan_pq), (
+            f"Expected idx_tq_status_priority_created SEARCH for pending/queued, got: {plan_pq}"
+        )
+
+    # Trace actual SQL emitted by get_all(include_all_kinds=True, limit=100)
+    traced_sql = []
+    real_conn_ctx = q._conn
+
+    class _TracingConnCtx:
+        def __enter__(self_inner):
+            self_inner._ctx = real_conn_ctx()
+            c = self_inner._ctx.__enter__()
+            c.set_trace_callback(traced_sql.append)
+            return c
+
+        def __exit__(self_inner, exc_type, exc_val, exc_tb):
+            try:
+                self_inner._ctx.__exit__(exc_type, exc_val, exc_tb)
+            finally:
+                pass
+
+    q._conn = lambda: _TracingConnCtx()
+    try:
+        items = q.get_all(include_all_kinds=True, limit=100)
+    finally:
+        q._conn = real_conn_ctx
+
+    assert len(items) == 100
+    assert not any("SELECT DISTINCT kind FROM translation_queue" in s for s in traced_sql), (
+        f"get_all(include_all_kinds=True) must not execute SELECT DISTINCT kind: {traced_sql}"
+    )
+
+    # Every traced SELECT on translation_queue must use idx_tq_status_priority_created
+    with q._conn() as conn:
+        for stmt in traced_sql:
+            if "FROM translation_queue" in stmt:
+                plan = [row["detail"] for row in conn.execute(f"EXPLAIN QUERY PLAN {stmt}").fetchall()]
+                assert any(
+                    "SEARCH translation_queue" in line and "idx_tq_status_priority_created" in line
+                    for line in plan
+                ), f"Expected idx_tq_status_priority_created SEARCH for traced SQL:\n{stmt}\nPlan: {plan}"
+
+    # Verify exact ordering: running -> pending/queued (RUN_NOW before MANUAL) -> paused_daily_limit -> failed -> completed (MANUAL before BACKLOG, newest first)
+    ids = [r["id"] for r in items]
+    assert ids[0] == "run-1"
+    assert ids[1:3] == ["que-1", "pend-1"]
+    assert ids[3:8] == [f"paused-{i}" for i in range(4, -1, -1)]
+    assert ids[8:12] == [f"fail-{i}" for i in range(3, -1, -1)]
+    # Completed MANUAL rows (i = 105, 90, 75, 60, 45, 30, 15, 0) come before completed BACKLOG rows
+    expected_manual_comp = [f"comp-{i}" for i in range(105, -1, -15)]
+    assert ids[12:12 + len(expected_manual_comp)] == expected_manual_comp
+    # Next item is the newest completed BACKLOG row (comp-119)
+    assert ids[12 + len(expected_manual_comp)] == "comp-119"
+
+
+@pytest.mark.asyncio
+async def test_translate_episode_dedup_uses_nocase_unique_index(temp_db, monkeypatch):
+    """Verify routers.pipeline.translate_episode executes a COLLATE NOCASE dedup query that uses idx_translation_queue_nocase."""
+    from routers.pipeline import translate_episode
+    from routers.schemas import TranslateRequest
+    from utils import storage
+
+    monkeypatch.setattr("utils.translation_queue.DB_FILE", temp_db)
+    monkeypatch.setattr("routers.pipeline.validate_api_key", lambda: None)
+
+    project_name = "NocaseDedupShow"
+    storage.create_project(project_name, {
+        "show_name": project_name,
+        "target_language": "Greek",
+        "settings": {"translation_model": "gemini-2.5-flash"},
+    })
+
+    q = TranslationQueue(temp_db)
+    existing_id = q.enqueue(project_name, "S01E01", PRIORITY_MANUAL)
+
+    traced_sql = []
+    real_conn = TranslationQueue._conn
+
+    class _TracingConnCtx:
+        def __init__(self_inner, tq_self):
+            self_inner._tq_self = tq_self
+
+        def __enter__(self_inner):
+            self_inner._ctx = real_conn(self_inner._tq_self)
+            c = self_inner._ctx.__enter__()
+            c.set_trace_callback(traced_sql.append)
+            return c
+
+        def __exit__(self_inner, exc_type, exc_val, exc_tb):
+            return self_inner._ctx.__exit__(exc_type, exc_val, exc_tb)
+
+    monkeypatch.setattr(TranslationQueue, "_conn", lambda self: _TracingConnCtx(self))
+
+    req = TranslateRequest()
+    res = await translate_episode(project_name.lower(), "s01e01", req)
+    assert res["item_id"] == existing_id
+    assert res["job_id"] == f"bg_{existing_id}"
+
+    dedup_queries = [
+        s for s in traced_sql
+        if "SELECT id FROM translation_queue" in s and "status IN ('pending', 'running')" in s
+    ]
+    assert dedup_queries, f"Expected translate_episode dedup SELECT in traced SQL: {traced_sql}"
+
+    # Verify the actual executed SQL uses idx_translation_queue_nocase with no temp B-tree sort
+    with real_conn(q) as conn:
+        for sql in dedup_queries:
+            _assert_index_search_no_temp_sort(
+                conn,
+                sql,
+                (),
+                "translate_episode_dedup",
+                expect_index="idx_translation_queue_nocase",
+            )
+
