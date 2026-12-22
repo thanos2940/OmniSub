@@ -7,7 +7,13 @@ import pytest
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
 from utils import ass_parser
-from utils.ass_parser import _plain_to_ass_text, parse_ass, reconstruct_ass
+from utils.ass_parser import (
+    _plain_to_ass_text,
+    ass_text_to_dialogue_srt,
+    parse_ass,
+    reconstruct_ass,
+    strip_ass_overrides_to_plain_text,
+)
 
 
 def test_plain_to_ass_text_removes_braces():
@@ -157,11 +163,13 @@ def test_plain_to_ass_text_strips_override_blocks_and_truncated_tags():
     assert _plain_to_ass_text("{{\\an8}Hello") == "Hello"
     assert _plain_to_ass_text("{\\an8{\\i1}Hello") == "Hello"
     assert _plain_to_ass_text("{\\i1Hello world") == "Hello world"
+    assert _plain_to_ass_text("{\\i1Hello {world}") == "Hello world"
     assert _plain_to_ass_text("Wait for me{\\i0") == "Wait for me"
     assert _plain_to_ass_text("Hello {\\pos(100,200") == "Hello "
     assert _plain_to_ass_text("{\\c&H00FF00&Green") == "Green"
     # Non-override braces still preserve inner words
     assert _plain_to_ass_text("a {b} c") == "a b c"
+    assert _plain_to_ass_text("Keep {this} word") == "Keep this word"
     assert _plain_to_ass_text("x {y") == "x y"
 
 
@@ -335,5 +343,40 @@ def test_reconcile_prefix_tags_keeps_balanced_braces_and_omits_empty_blocks():
     for t in texts_no_orig:
         _assert_balanced_ass_braces(t)
         assert "{}" not in t
+
+
+def test_strip_ass_overrides_to_plain_text_handles_malformed_braces_and_escapes():
+    assert strip_ass_overrides_to_plain_text("") == ""
+    assert strip_ass_overrides_to_plain_text("{\\i1Hello world") == "Hello world"
+    assert strip_ass_overrides_to_plain_text("{\\i1Hello {world}") == "Hello world"
+    assert strip_ass_overrides_to_plain_text("Keep {this} word") == "Keep this word"
+    assert strip_ass_overrides_to_plain_text("{{\\an8}Hello") == "Hello"
+    assert strip_ass_overrides_to_plain_text("{\\an8{\\i1}Hello") == "Hello"
+    assert strip_ass_overrides_to_plain_text(r"{\i1}Line 1\NLine 2\nLine\h3{\i0}") == "Line 1\nLine 2\nLine 3"
+    assert strip_ass_overrides_to_plain_text("{\\i1}{\\i0}") == ""
+
+
+def test_ass_text_to_dialogue_srt_brace_safety_and_filtering():
+    sample_ass = (
+        _ASS_HEADER
+        + "Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,{\\i1Hello world\n"
+        + "Dialogue: 0,0:00:04.00,0:00:06.00,Default,,0,0,0,,{\\i1Hello {world}\n"
+        + "Dialogue: 0,0:00:07.00,0:00:09.00,Default,,0,0,0,,Keep {this} word\n"
+        + "Dialogue: 0,0:00:10.00,0:00:12.00,Default,,0,0,0,,{\\an8{\\i1}Nested\\Nline\\nbreak\\hspace\n"
+        + "Dialogue: 0,0:00:10.00,0:00:12.00,Default,,0,0,0,,{{\\an8}Nested\\Nline\\nbreak\\hspace\n"
+        + "Dialogue: 0,0:00:13.00,0:00:15.00,Default,,0,0,0,,{\\i1}{\\i0}\n"
+        + "Dialogue: 0,0:00:16.00,0:00:18.00,Sign,,0,0,0,,{\\pos(100,200)}ON SCREEN SIGN\n"
+        + "Dialogue: 0,0:00:19.00,0:00:21.00,Default,,0,0,0,,{\\k50}Ka{\\k50}ra\n"
+        + "Dialogue: 0,0:00:22.00,0:00:24.00,Default,,0,0,0,,{\\p1}m 0 0 l 10 10{\\p0}\n"
+    )
+    srt = ass_text_to_dialogue_srt(sample_ass)
+    expected = (
+        "1\n00:00:01,000 --> 00:00:03,000\nHello world\n\n"
+        "2\n00:00:04,000 --> 00:00:06,000\nHello world\n\n"
+        "3\n00:00:07,000 --> 00:00:09,000\nKeep this word\n\n"
+        "4\n00:00:10,000 --> 00:00:12,000\nNested\nline\nbreak space\n"
+    )
+    assert srt == expected
+
 
 

@@ -4,7 +4,7 @@ import subprocess
 from pathlib import Path
 
 from services import subtitle_timing
-from services.translation.export_formatter import _write_plain_srt_companion
+from services.translation.export_formatter import _ass_rows_to_srt, _write_plain_srt_companion
 
 
 SAMPLE_SRT = (
@@ -96,6 +96,81 @@ def test_plain_srt_companion_applies_output_conformance(tmp_path):
     assert len(cue_lines) >= 2
     # Original caller rows were not mutated
     assert "{\\i1}" in rows[0]["translated"]
+
+
+def test_ass_rows_to_srt_and_companion_strip_overrides_without_dropping_or_leaking(tmp_path):
+    media = tmp_path / "Show - S01E02.mkv"
+    media.write_bytes(b"fake")
+    rows = [
+        {
+            "_ass": {"kind": "dialogue", "translatable": True},
+            "timecode": "00:00:01,000 --> 00:00:03,000",
+            "original": "Cue 1",
+            "translated": "{\\i1Hello world",
+            "translations": {"el": "{\\i1Hello world"},
+        },
+        {
+            "_ass": {"kind": "dialogue", "translatable": True},
+            "timecode": "00:00:04,000 --> 00:00:06,000",
+            "original": "Cue 2",
+            "translated": "{\\i1Hello {world}",
+            "translations": {"el": "{\\i1Hello {world}"},
+        },
+        {
+            "_ass": {"kind": "dialogue", "translatable": True},
+            "timecode": "00:00:07,000 --> 00:00:09,000",
+            "original": "Cue 3",
+            "translated": "Keep {this} word",
+            "translations": {"el": "Keep {this} word"},
+        },
+        {
+            "_ass": {"kind": "dialogue", "translatable": True},
+            "timecode": "00:00:10,000 --> 00:00:12,000",
+            "original": "Cue 4",
+            "translated": r"{\an8{\i1}Hello\Nline\nbreak\hhere",
+            "translations": {"el": r"{\an8{\i1}Hello\Nline\nbreak\hhere"},
+        },
+        {
+            "_ass": {"kind": "dialogue", "translatable": True},
+            "timecode": "00:00:13,000 --> 00:00:15,000",
+            "original": "Cue 5",
+            "translated": "{\\i1}{\\i0}",
+            "translations": {"el": "{\\i1}{\\i0}"},
+        },
+    ]
+
+    expected_srt = (
+        "1\n00:00:01,000 --> 00:00:03,000\nHello world\n\n"
+        "2\n00:00:04,000 --> 00:00:06,000\nHello world\n\n"
+        "3\n00:00:07,000 --> 00:00:09,000\nKeep this word\n\n"
+        "4\n00:00:10,000 --> 00:00:12,000\nHello\nline\nbreak here\n"
+    )
+    assert _ass_rows_to_srt(rows, "el") == expected_srt
+
+    out_path = _write_plain_srt_companion(
+        rows,
+        media,
+        "el",
+        metadata={},
+        project_name="Show",
+        episode_name="S01E02",
+        protect=False,
+        force=True,
+        global_config={"max_chars_per_line": 42, "max_lines": 3},
+    )
+    assert out_path is not None
+    written = Path(out_path).read_text(encoding="utf-8-sig")
+    assert "{\\i1" not in written
+    assert "{" not in written and "}" not in written
+    assert "1\n00:00:01,000 --> 00:00:03,000\nHello world\n" in written
+    assert "2\n00:00:04,000 --> 00:00:06,000\nHello world\n" in written
+    assert "3\n00:00:07,000 --> 00:00:09,000\nKeep this word\n" in written
+    assert "4\n00:00:10,000 --> 00:00:12,000\nHello\n" in written
+    assert "break here" in written
+    # Override-only cue 5 was dropped
+    assert "00:00:13,000 --> 00:00:15,000" not in written
+    # Original caller rows were not mutated
+    assert rows[0]["translated"] == "{\\i1Hello world"
 
 
 def test_resolve_alass_cli_rejects_invalid_paths_and_falls_through(tmp_path, monkeypatch, caplog):
