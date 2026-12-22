@@ -35,7 +35,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from services.autopilot import media_inspect
-from utils import on_demand_store, paths, storage
+from utils import metadata_index, on_demand_store, paths, storage
 from utils.language_codes import LANG_CODES, to_code
 from utils.translation_queue import (
     _DEFAULT_SUMMARY_COLUMNS,
@@ -487,11 +487,12 @@ _SQLITE_IN_CHUNK = 500
 
 @dataclass
 class _RenderSnapshot:
-    """Batched read of queue rows, pending ranks, and fallback job_history logs."""
+    """Batched read of queue rows, pending ranks, fallback job_history logs, and episode target index."""
 
     items: Dict[Tuple[str, str, str, str], Dict] = field(default_factory=dict)
     ahead_by_id: Optional[Dict[str, int]] = field(default_factory=dict)
     job_history_logs: Dict[str, List[str]] = field(default_factory=dict)
+    episode_targets: Dict[Tuple[str, str], Tuple[bool, Optional[str], Optional[str]]] = field(default_factory=dict)
     include_ahead: bool = True
     include_logs: bool = True
 
@@ -613,10 +614,14 @@ def _build_render_snapshot(
                 except Exception:
                     pass
 
+    exact_projects = list(dict.fromkeys(name for name in project_names if name))
+    episode_targets = metadata_index.get_episode_targets_by_projects(exact_projects)
+
     return _RenderSnapshot(
         items=items,
         ahead_by_id=ahead_by_id,
         job_history_logs=job_history_logs,
+        episode_targets=episode_targets,
         include_ahead=include_ahead,
         include_logs=include_logs,
     )
@@ -715,13 +720,24 @@ def _live_state(
         return {"state": state, "detail": detail, "progress": None, "last_error": None, "logs": []}
 
     ep_name = entry["episode_name"]
-    try:
-        ep_meta = storage.load_episode_metadata(project_name, ep_name)
-    except ValueError:
-        ep_meta = None
-    meta_lang = lang_key or None
-    has_target = bool(ep_meta) and storage.episode_has_target(ep_meta, meta_lang) \
-        and not storage.episode_translation_is_stale(ep_meta, meta_lang)
+    ep_meta: Optional[Dict] = None
+    idx_entry = (
+        snapshot.episode_targets.get((project_name, ep_name))
+        if snapshot is not None and not lang_key
+        else None
+    )
+    if idx_entry is not None:
+        idx_has_target, src_fp, translated_fp = idx_entry
+        is_stale = bool(translated_fp and src_fp and translated_fp != src_fp)
+        has_target = bool(idx_has_target) and not is_stale
+    else:
+        try:
+            ep_meta = storage.load_episode_metadata(project_name, ep_name)
+        except ValueError:
+            ep_meta = None
+        meta_lang = lang_key or None
+        has_target = bool(ep_meta) and storage.episode_has_target(ep_meta, meta_lang) \
+            and not storage.episode_translation_is_stale(ep_meta, meta_lang)
 
     if snapshot is not None:
         tr = snapshot.find_item(project_name, ep_name, lang_key, KIND_TRANSLATION)
@@ -739,9 +755,14 @@ def _live_state(
     # For a retranslation the target on disk is the old one until this request's row completes.
     finished = tr["status"] == "completed" if tr is not None else not retranslate
     if has_target and finished:
+        if ep_meta is None:
+            try:
+                ep_meta = storage.load_episode_metadata(project_name, ep_name)
+            except ValueError:
+                ep_meta = None
         target_path = (
-            ((ep_meta.get("arr_targets") or {}).get(lang_key) or {}).get("target_path")
-            if lang_key else ep_meta.get("arr_target_path")
+            (((ep_meta or {}).get("arr_targets") or {}).get(lang_key) or {}).get("target_path")
+            if lang_key else (ep_meta or {}).get("arr_target_path")
         )
         return {
             "state": "completed",
@@ -1059,26 +1080,58 @@ def _owner(row: Dict) -> Optional[str]:
     return opts.get("on_demand_request_id")
 
 
+_CANCEL_LOOKUP_COLUMNS = ("id", "project_name", "episode_name", "kind", "status", "options")
+
+
 def cancel_request(request_id: str) -> Optional[Dict]:
     """Stop the work a request queued that has not finished: its waiting or running translations and extractions
     are cancelled (a runner lane on one lets go at once, nothing is saved for it). Work that belongs to another
     request since (a later request for the same episode took the queue row over), work queued by someone else,
     and everything already done stay as they are. The request as it stands now, or None for an unknown id."""
-    from services.queue_service import cancel_item
+    from services.queue_service import cancel_items
     record = on_demand_store.get(request_id)
     if not record:
         return None
     queue = TranslationQueue(paths.DB_FILE)
+    project_name = record["project_name"]
     lang_key = record.get("lang_key") or ""
-    cancelled = 0
-    for entry in record.get("episodes") or []:
-        for kind, lang in ((KIND_TRANSLATION, lang_key), (KIND_EXTRACTION, "")):
-            row = queue.find_item(record["project_name"], entry["episode_name"], lang, kind)
-            if row and row["status"] in CANCELLABLE and _owner(row) == request_id:
-                cancelled += bool(cancel_item(row["id"], queue=queue))
+    ep_pairs = [
+        (project_name, entry["episode_name"])
+        for entry in (record.get("episodes") or [])
+        if entry.get("episode_name")
+    ]
+    lookup_maps: List[Dict[Tuple[str, str], Dict[str, Dict]]] = []
+    if ep_pairs:
+        if lang_key:
+            lookup_maps.append(
+                queue.find_items_by_episodes(
+                    ep_pairs, lang=lang_key, kinds=(KIND_TRANSLATION,), columns=_CANCEL_LOOKUP_COLUMNS
+                )
+            )
+            lookup_maps.append(
+                queue.find_items_by_episodes(
+                    ep_pairs, lang="", kinds=(KIND_EXTRACTION,), columns=_CANCEL_LOOKUP_COLUMNS
+                )
+            )
+        else:
+            lookup_maps.append(
+                queue.find_items_by_episodes(
+                    ep_pairs,
+                    lang="",
+                    kinds=(KIND_TRANSLATION, KIND_EXTRACTION),
+                    columns=_CANCEL_LOOKUP_COLUMNS,
+                )
+            )
+    to_cancel: Dict[str, Dict] = {}
+    for by_ep in lookup_maps:
+        for kind_map in by_ep.values():
+            for row in kind_map.values():
+                if row and row.get("status") in CANCELLABLE and _owner(row) == request_id:
+                    to_cancel[str(row["id"])] = row
+    cancelled = cancel_items(list(to_cancel), queue=queue, rows_by_id=to_cancel) if to_cancel else 0
     logger.info(f"On-demand request {request_id} cancelled: {cancelled} queue item(s) stopped.")
-    on_demand_store.mark_cancelled(request_id)
-    return render(on_demand_store.get(request_id))
+    updated = on_demand_store.mark_cancelled(request_id)
+    return render(updated, queue=queue) if updated else None
 
 
 def list_requests(limit: int = 50) -> List[Dict]:

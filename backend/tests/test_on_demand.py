@@ -1794,4 +1794,410 @@ def test_render_snapshot_omits_logs_when_include_logs_false_and_preserves_option
     assert tr_row_full is not None and tr_row_full["logs"] == persisted_logs
 
 
+# ---------------------------------------------------------------------------
+# Batched episodes_index reads and batched queue cancellation
+# ---------------------------------------------------------------------------
+
+def test_render_snapshot_uses_episodes_index_and_falls_back_when_needed(od_env, monkeypatch):
+    from services import on_demand
+    from utils import metadata_index, on_demand_store
+
+    queue = od_env["queue"]
+    storage.create_project("IndexShow", {"show_name": "IndexShow", "target_language": "Greek"})
+
+    # S01E01: indexed, no target, pending -> must NOT load episode metadata from disk
+    storage.episode_dir("IndexShow", "S01E01").mkdir(parents=True, exist_ok=True)
+    storage.save_episode("IndexShow", "S01E01", [], {"arr_has_target": False})
+    queue.enqueue("IndexShow", "S01E01", PRIORITY_MANUAL)
+
+    # S01E02: indexed, has_target=True but stale fingerprints, pending -> must NOT load from disk
+    storage.episode_dir("IndexShow", "S01E02").mkdir(parents=True, exist_ok=True)
+    storage.save_episode(
+        "IndexShow",
+        "S01E02",
+        [],
+        {
+            "arr_has_target": True,
+            "arr_sub_fingerprint": "fp-new",
+            "arr_translated_from_fingerprint": "fp-old",
+            "arr_target_path": "/media/IndexShow.S01E02.el.srt",
+        },
+    )
+    queue.enqueue("IndexShow", "S01E02", PRIORITY_MANUAL)
+
+    # S01E03: indexed, has_target=True fresh, retranslate=True with pending row -> must NOT load from disk
+    storage.episode_dir("IndexShow", "S01E03").mkdir(parents=True, exist_ok=True)
+    storage.save_episode(
+        "IndexShow",
+        "S01E03",
+        [],
+        {
+            "arr_has_target": True,
+            "arr_sub_fingerprint": "fp-3",
+            "arr_translated_from_fingerprint": "fp-3",
+            "arr_target_path": "/media/IndexShow.S01E03.el.srt",
+        },
+    )
+    queue.enqueue("IndexShow", "S01E03", PRIORITY_MANUAL)
+
+    # S01E04: indexed, has_target=True fresh, completed -> MUST load from disk for arr_target_path basename
+    storage.episode_dir("IndexShow", "S01E04").mkdir(parents=True, exist_ok=True)
+    storage.save_episode(
+        "IndexShow",
+        "S01E04",
+        [],
+        {
+            "arr_has_target": True,
+            "arr_sub_fingerprint": "fp-4",
+            "arr_translated_from_fingerprint": "fp-4",
+            "arr_target_path": "/media/IndexShow.S01E04.el.srt",
+        },
+    )
+    e4_id = queue.enqueue("IndexShow", "S01E04", PRIORITY_MANUAL)
+    queue.update_status(e4_id, status="completed")
+
+    # S01E05: unindexed (removed from episodes_index), completed on disk -> MUST fall back to disk
+    storage.episode_dir("IndexShow", "S01E05").mkdir(parents=True, exist_ok=True)
+    storage.save_episode(
+        "IndexShow",
+        "S01E05",
+        [],
+        {
+            "arr_has_target": True,
+            "arr_target_path": "/media/IndexShow.S01E05.el.srt",
+        },
+    )
+    metadata_index.remove("IndexShow", "S01E05")
+
+    # S01E06: secondary language (fr) stored in arr_targets -> MUST fall back to disk
+    storage.episode_dir("IndexShow", "S01E06").mkdir(parents=True, exist_ok=True)
+    storage.save_episode(
+        "IndexShow",
+        "S01E06",
+        [],
+        {
+            "arr_has_target": False,
+            "arr_targets": {
+                "fr": {
+                    "has_target": True,
+                    "target_path": "/media/IndexShow.S01E06.fr.srt",
+                }
+            },
+        },
+    )
+
+    rec_primary = on_demand_store.create({
+        "id": "req-idx-primary",
+        "media_type": "series",
+        "title": "IndexShow",
+        "project_name": "IndexShow",
+        "language": "el",
+        "lang_key": "",
+        "episodes": [
+            {"episode_name": "S01E01", "season": 1, "episode": 1, "initial_state": "queued"},
+            {"episode_name": "S01E02", "season": 1, "episode": 2, "initial_state": "queued"},
+            {
+                "episode_name": "S01E03", "season": 1, "episode": 3,
+                "initial_state": "queued", "retranslate": True, "requested_at": "2026-01-01T00:10:00+00:00",
+            },
+            {"episode_name": "S01E04", "season": 1, "episode": 4, "initial_state": "queued"},
+            {"episode_name": "S01E05", "season": 1, "episode": 5, "initial_state": "queued"},
+        ],
+    })
+    rec_secondary = on_demand_store.create({
+        "id": "req-idx-secondary",
+        "media_type": "series",
+        "title": "IndexShow",
+        "project_name": "IndexShow",
+        "language": "fr",
+        "lang_key": "fr",
+        "episodes": [
+            {"episode_name": "S01E06", "season": 1, "episode": 6, "initial_state": "queued"},
+        ],
+    })
+
+    loaded_episodes = []
+    real_load = storage.load_episode_metadata
+
+    def spy_load(project_name, episode_name):
+        loaded_episodes.append((project_name, episode_name))
+        return real_load(project_name, episode_name)
+
+    monkeypatch.setattr(storage, "load_episode_metadata", spy_load)
+    batched = on_demand.list_requests(limit=50)
+    monkeypatch.setattr(storage, "load_episode_metadata", real_load)
+
+    # Only completed (S01E04), unindexed (S01E05), and secondary-language (S01E06) touched disk metadata.
+    assert loaded_episodes == [
+        ("IndexShow", "S01E06"),
+        ("IndexShow", "S01E04"),
+        ("IndexShow", "S01E05"),
+    ] or set(loaded_episodes) == {
+        ("IndexShow", "S01E04"),
+        ("IndexShow", "S01E05"),
+        ("IndexShow", "S01E06"),
+    }
+    assert len(loaded_episodes) == 3
+
+    # Exact parity with unbatched rendering
+    all_records = on_demand_store.list_recent(50)
+    expected = [_unbatched_render(r) for r in all_records]
+    assert batched == expected
+
+    primary_out = next(r for r in batched if r["id"] == rec_primary["id"])
+    by_ep = {e["episode_name"]: e for e in primary_out["episodes"]}
+    assert by_ep["S01E01"]["state"] == "queued"
+    assert by_ep["S01E02"]["state"] == "queued"
+    assert by_ep["S01E03"]["state"] == "queued"
+    assert by_ep["S01E04"]["state"] == "completed"
+    assert by_ep["S01E04"]["detail"] == "IndexShow.S01E04.el.srt"
+    assert by_ep["S01E05"]["state"] == "completed"
+    assert by_ep["S01E05"]["detail"] == "IndexShow.S01E05.el.srt"
+
+    secondary_out = next(r for r in batched if r["id"] == rec_secondary["id"])
+    assert secondary_out["episodes"][0]["state"] == "completed"
+    assert secondary_out["episodes"][0]["detail"] == "IndexShow.S01E06.fr.srt"
+
+
+def test_metadata_index_get_episode_targets_chunks_over_500_projects(od_env):
+    from utils import metadata_index
+
+    projects = [f"ChunkProj{i:04d}" for i in range(520)]
+    with metadata_index._conn() as conn:
+        conn.executemany(
+            "INSERT OR REPLACE INTO episodes_index "
+            "(project, episode, has_target, translated, src_fp, translated_fp, original_exists, disabled) "
+            "VALUES (?, ?, ?, ?, ?, ?, 1, 0)",
+            [(p, "S01E01", i % 2, 0, f"src-{i}", f"tr-{i}" if i % 2 else None) for i, p in enumerate(projects)],
+        )
+        conn.commit()
+
+    targets = metadata_index.get_episode_targets_by_projects(projects)
+    assert len(targets) == 520
+    assert targets[("ChunkProj0000", "S01E01")] == (False, "src-0", None)
+    assert targets[("ChunkProj0519", "S01E01")] == (True, "src-519", "tr-519")
+
+
+def test_cancel_request_batches_lookups_commits_and_reuses_mark_cancelled_record(od_env, monkeypatch):
+    import contextlib
+    from services import on_demand
+    from services.agent_task_service import agent_task_service
+    from services.background_worker import worker
+    from utils import on_demand_store
+    from utils.jobs_manager import JobStatus, jobs
+
+    queue = od_env["queue"]
+    req_id = "req-batch-cancel-24"
+    episodes = []
+    owned_ids = []
+
+    # 20 pending translations owned by req_id
+    for i in range(1, 21):
+        ep = f"S01E{i:02d}"
+        item_id = queue.enqueue("BatchShow", ep, PRIORITY_MANUAL, options={"on_demand_request_id": req_id})
+        owned_ids.append(item_id)
+        episodes.append({"episode_name": ep, "season": 1, "episode": i, "initial_state": "queued"})
+
+    # 1 running translation with live job + agent_task_id
+    running_id = queue.enqueue(
+        "BatchShow",
+        "S01E21",
+        PRIORITY_MANUAL,
+        options={"on_demand_request_id": req_id, "agent_task_id": "agent-task-21"},
+    )
+    queue.update_status(running_id, status="running")
+    owned_ids.append(running_id)
+    episodes.append({"episode_name": "S01E21", "season": 1, "episode": 21, "initial_state": "queued"})
+
+    # 2 pending extractions owned by req_id
+    for i in (22, 23):
+        ep = f"S01E{i:02d}"
+        ex_id = queue.enqueue(
+            "BatchShow",
+            ep,
+            PRIORITY_MANUAL,
+            options={"translate_after": {"lang": "", "options": {"on_demand_request_id": req_id}}},
+            kind=KIND_EXTRACTION,
+        )
+        owned_ids.append(ex_id)
+        episodes.append({"episode_name": ep, "season": 1, "episode": i, "initial_state": "extracting"})
+
+    # 1 episode owned by a DIFFERENT request (must NOT be cancelled)
+    foreign_id = queue.enqueue(
+        "BatchShow",
+        "S01E24",
+        PRIORITY_MANUAL,
+        options={"on_demand_request_id": "other-req"},
+    )
+    episodes.append({"episode_name": "S01E24", "season": 1, "episode": 24, "initial_state": "queued"})
+
+    on_demand_store.create({
+        "id": req_id,
+        "media_type": "series",
+        "title": "BatchShow",
+        "project_name": "BatchShow",
+        "language": "el",
+        "lang_key": "",
+        "episodes": episodes,
+    })
+
+    # Spy on side effects: jobs_manager, worker.cancel_task, agent_task_service, _changed, on_demand_store.get
+    live_job = JobStatus(id=f"bg_{running_id}", status="running")
+    jobs[f"bg_{running_id}"] = live_job
+    worker_cancelled = []
+    agent_cancelled = []
+    changed_events = []
+    store_get_calls = []
+
+    monkeypatch.setattr(worker, "cancel_task", lambda item_id: worker_cancelled.append(str(item_id)))
+    monkeypatch.setattr(agent_task_service, "cancel_agent_task", lambda tid: agent_cancelled.append(tid) or True)
+
+    real_changed = TranslationQueue._changed
+    monkeypatch.setattr(
+        TranslationQueue,
+        "_changed",
+        lambda self, reason: (changed_events.append(reason), real_changed(self, reason)),
+    )
+
+    real_store_get = on_demand_store.get
+    monkeypatch.setattr(
+        on_demand_store,
+        "get",
+        lambda rid: (store_get_calls.append(rid), real_store_get(rid))[1],
+    )
+
+    # Capture ALL SQL statements including COMMITs on queue + on_demand_store
+    selects = []
+    commits = []
+    real_tq_conn = TranslationQueue._conn
+    real_store_connect = on_demand_store._connect
+
+    def _trace(sql):
+        norm = " ".join(str(sql).split())
+        upper = norm.upper()
+        if upper.startswith("SELECT"):
+            selects.append(norm)
+        elif upper.startswith("COMMIT"):
+            commits.append(norm)
+
+    @contextlib.contextmanager
+    def traced_tq_conn(self):
+        with real_tq_conn(self) as conn:
+            conn.set_trace_callback(_trace)
+            try:
+                yield conn
+            finally:
+                conn.set_trace_callback(None)
+
+    def traced_store_connect():
+        conn = real_store_connect()
+        conn.set_trace_callback(_trace)
+        return conn
+
+    monkeypatch.setattr(TranslationQueue, "_conn", traced_tq_conn)
+    monkeypatch.setattr(on_demand_store, "_connect", traced_store_connect)
+
+    try:
+        result = on_demand.cancel_request(req_id)
+    finally:
+        jobs.pop(f"bg_{running_id}", None)
+
+    cancel_selects = list(selects)
+    cancel_commits = list(commits)
+
+    assert result is not None
+    assert result["cancelled_at"] is not None
+    # S01E24 belongs to other-req and stays queued, so the rendered request reports in_progress with 23 cancelled + 1 queued.
+    assert result["status"] == "in_progress"
+    assert result["summary"] == {"cancelled": 23, "queued": 1}
+
+    # All 23 owned items cancelled; foreign item untouched
+    for oid in owned_ids:
+        assert queue.get_item(oid)["status"] == "cancelled"
+    assert queue.get_item(foreign_id)["status"] == "pending"
+
+    # All runtime side effects fired
+    assert live_job.cancelled is True
+    assert set(worker_cancelled) == set(owned_ids)
+    assert agent_cancelled == ["agent-task-21"]
+    assert changed_events == ["cancel"]
+
+    # on_demand_store.get called only for initial lookup + inside mark_cancelled (no redundant 3rd get)
+    assert len(store_get_calls) == 2
+
+    # Constant commits (1 cancel_many + 1 mark_cancelled) and bounded selects (not O(N))
+    assert len(cancel_commits) == 2, f"Expected 2 commits, got {len(cancel_commits)}: {cancel_commits}"
+    assert len(cancel_selects) <= 6, f"Expected <=6 selects for 24-episode cancel, got {len(cancel_selects)}: {cancel_selects}"
+
+
+def test_cancel_request_secondary_language_cancels_translation_and_extraction_and_cancel_items_prefetch(od_env, monkeypatch):
+    from services import on_demand, queue_service
+    from services.agent_task_service import agent_task_service
+    from utils import on_demand_store
+
+    queue = od_env["queue"]
+    req_id = "req-sec-lang-cancel"
+
+    # Secondary-language translation (lang="fr") owned by req_id
+    tr_fr = queue.enqueue(
+        "SecShow",
+        "S01E01",
+        PRIORITY_MANUAL,
+        lang="fr",
+        options={"on_demand_request_id": req_id},
+    )
+    # Extraction row ALWAYS uses lang="" even for secondary-language requests
+    ex_fr = queue.enqueue(
+        "SecShow",
+        "S01E02",
+        PRIORITY_MANUAL,
+        lang="",
+        options={"translate_after": {"lang": "fr", "options": {"on_demand_request_id": req_id}}},
+        kind=KIND_EXTRACTION,
+    )
+    # Primary-language translation on the same episode owned by another request must stay pending
+    tr_primary = queue.enqueue(
+        "SecShow",
+        "S01E01",
+        PRIORITY_MANUAL,
+        lang="",
+        options={"on_demand_request_id": "primary-req"},
+    )
+
+    on_demand_store.create({
+        "id": req_id,
+        "media_type": "series",
+        "title": "SecShow",
+        "project_name": "SecShow",
+        "language": "fr",
+        "lang_key": "fr",
+        "episodes": [
+            {"episode_name": "S01E01", "season": 1, "episode": 1, "initial_state": "queued"},
+            {"episode_name": "S01E02", "season": 1, "episode": 2, "initial_state": "extracting"},
+        ],
+    })
+
+    res = on_demand.cancel_request(req_id)
+    assert res is not None
+    assert res["status"] == "cancelled"
+    assert queue.get_item(tr_fr)["status"] == "cancelled"
+    assert queue.get_item(ex_fr)["status"] == "cancelled"
+    assert queue.get_item(tr_primary)["status"] == "pending"
+
+    # Verify queue_service.cancel_items without rows_by_id prefetches options and cancels agent workspace
+    agent_id = queue.enqueue(
+        "SecShow",
+        "S01E03",
+        PRIORITY_MANUAL,
+        options={"agent_task_id": "agent-prefetch-3"},
+    )
+    queue.update_status(agent_id, status="running")
+    closed_tasks = []
+    monkeypatch.setattr(agent_task_service, "cancel_agent_task", lambda tid: closed_tasks.append(tid) or True)
+    count = queue_service.cancel_items([agent_id], queue=queue)
+    assert count == 1
+    assert closed_tasks == ["agent-prefetch-3"]
+    assert queue.get_item(agent_id)["status"] == "cancelled"
+
+
 

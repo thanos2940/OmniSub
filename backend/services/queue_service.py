@@ -506,6 +506,79 @@ def cancel_item(item_id: Union[str, int], queue: Optional[TranslationQueue] = No
     return bool(now) and now.get("status") == "cancelled"
 
 
+def cancel_items(
+    item_ids: Sequence[Union[str, int]],
+    *,
+    queue: Optional[TranslationQueue] = None,
+    rows_by_id: Optional[Dict[str, Dict]] = None,
+) -> int:
+    """Cancel multiple queue items in one SQLite transaction, aborting any in-memory
+    jobs, worker tasks, and agent workspaces for every target row first.
+
+    ``rows_by_id``: optional pre-fetched ``{item_id: row_dict}`` map (carrying at least
+    ``options``) to avoid re-reading rows from SQLite. Any ID missing from ``rows_by_id``
+    is fetched in one batched query. Returns the number of rows transitioned to ``cancelled``."""
+    unique_ids = list(dict.fromkeys(str(i) for i in item_ids if i is not None and str(i)))
+    if not unique_ids:
+        return 0
+    queue = queue or get_queue()
+
+    resolved_rows: Dict[str, Dict] = {}
+    if rows_by_id:
+        for k, v in rows_by_id.items():
+            if v is not None:
+                resolved_rows[str(k)] = v
+    missing_ids = [item_id for item_id in unique_ids if item_id not in resolved_rows]
+    if missing_ids:
+        try:
+            fetched = queue.get_items_by_ids(missing_ids, columns=("id", "status", "options"))
+            for k, v in fetched.items():
+                resolved_rows[str(k)] = v
+        except Exception as e:
+            logger.debug(f"Could not prefetch rows for cancel_items: {e}")
+
+    jobs_mgr = None
+    try:
+        from utils.jobs_manager import jobs as _jobs
+        jobs_mgr = _jobs
+    except Exception:
+        pass
+
+    bg_worker = None
+    try:
+        from services.background_worker import worker as _worker
+        bg_worker = _worker
+    except Exception:
+        pass
+
+    agent_svc = None
+    for item_id in unique_ids:
+        if jobs_mgr is not None:
+            try:
+                job = jobs_mgr.get(f"bg_{item_id}")
+                if job is not None:
+                    job.cancelled = True
+            except Exception:
+                pass
+        if bg_worker is not None:
+            try:
+                bg_worker.cancel_task(item_id)
+            except Exception as e:
+                logger.debug(f"Could not cancel the worker task of {item_id}: {e}")
+        row = resolved_rows.get(item_id)
+        task_id = _row_options(row).get("agent_task_id") if row else None
+        if task_id:
+            try:
+                if agent_svc is None:
+                    from services.agent_task_service import agent_task_service as _agent_svc
+                    agent_svc = _agent_svc
+                agent_svc.cancel_agent_task(task_id)
+            except Exception as e:
+                logger.warning(f"Could not close the agent workspace {task_id} of {item_id}: {e}")
+
+    return queue.cancel_many(unique_ids)
+
+
 def cancel_agent_claims() -> int:
     """Close the workspace of every episode an agent holds (``running`` rows with an agent task), cutting off
     the runner lanes on them: what "cancel everything" and "clear the queue" do before touching the rows.

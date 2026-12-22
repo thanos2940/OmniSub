@@ -40,6 +40,10 @@ def isolate_test_data_dir(monkeypatch, tmp_path):
     # Patch storage module references
     monkeypatch.setattr(storage, "PROJECTS_DIR", test_data_dir / "projects")
     monkeypatch.setattr(storage, "CONFIG_FILE", test_data_dir / "config.json")
+    # Isolate metadata_index per test so episodes_index rows never leak across tests.
+    from utils import metadata_index
+    monkeypatch.setattr(metadata_index, "DB_FILE", test_data_dir / "omnisub.db")
+    metadata_index._init()
     # The storage submodules captured PROJECTS_DIR at import. atomic_io's resolver
     # returns its own copy whenever paths/storage agree on a value that differs from
     # it — which is exactly the state the two patches above create — so without these
@@ -52,6 +56,7 @@ def isolate_test_data_dir(monkeypatch, tmp_path):
     (test_data_dir / "translation_memory").mkdir(parents=True, exist_ok=True)
 
     yield test_data_dir
+    metadata_index._close_thread_connection()
 
 
 @pytest.fixture(autouse=True)
