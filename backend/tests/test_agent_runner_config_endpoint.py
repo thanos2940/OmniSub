@@ -88,3 +88,29 @@ def test_saving_while_running_applies_live_keys_now(runner, client):
         runner.stop(now=True)
         for t in list(runner.threads):
             t.join(timeout=30)
+
+
+def test_chunk_lines_uses_model_default_until_explicitly_overridden(runner, client, tmp_path):
+    # Default model (gemini-3.8-flash-low) resolves to 450
+    initial = client.get("/api/agent/runner").json()
+    assert initial["config"]["chunk_lines"] == 450
+    assert initial["defaults"]["chunk_lines"] == 450
+
+    # Switching model without setting chunk_lines updates the model-derived default
+    switched = client.put("/api/agent/runner/config", json={"model": "gemini-3.8-pro"}).json()
+    assert switched["config"]["chunk_lines"] == 300
+    assert runner.config["chunk_lines"] is None
+
+    # Explicit chunk_lines overrides model default and persists across restarts
+    overridden = client.put("/api/agent/runner/config", json={"chunk_lines": 180}).json()
+    assert overridden["config"]["chunk_lines"] == 180
+    assert runner.config["chunk_lines"] == 180
+
+    # Switching model again keeps the explicit override
+    after_model_change = client.put("/api/agent/runner/config", json={"model": "gemini-3.8-flash-low"}).json()
+    assert after_model_change["config"]["chunk_lines"] == 180
+
+    # Persisted on disk for a fresh runner
+    again = _new_runner(tmp_path)
+    assert again.config["chunk_lines"] == 180
+    assert again._chunk_lines("gemini-3.8-flash-low") == 180

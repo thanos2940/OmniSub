@@ -10,7 +10,7 @@ comes last. Fix rounds resend only the lines that are missing or wrong, with the
 from __future__ import annotations
 
 import re
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple, Union
 
 from services import agent_workspace as aw
 
@@ -139,6 +139,7 @@ def speakers_block(units: List[aw.Unit]) -> str:
 
 
 Neighbours = Dict[int, Tuple[List[Tuple[str, str]], List[Tuple[str, str]]]]
+ReviewContext = Sequence[Tuple[int, str, str]]  # chronological (unit_id, source, translation)
 
 
 def _around_block(units: List[aw.Unit], around: Neighbours) -> List[str]:
@@ -152,6 +153,36 @@ def _around_block(units: List[aw.Unit], around: Neighbours) -> List[str]:
         out += [f"- {escape(s)} → {escape(t)}" for s, t in before]
         out.append(f"- ({u.id}: {escape(u.text)})")
         out += [f"- {escape(s)} → {escape(t)}" for s, t in after]
+    return out
+
+
+def _review_around_block(units: List[aw.Unit], around: Optional[Union[ReviewContext, Neighbours]]) -> List[str]:
+    """Merged, deduplicated neighbor lines for a filtered review prompt (no target echoes or duplicate blocks)."""
+    if not around:
+        return []
+    target_ids = {u.id for u in units}
+    out: List[str] = []
+    if isinstance(around, dict):
+        seen_pairs = set()
+        for u in units:
+            before, after = around.get(u.id, ([], []))
+            for s, t in (*before, *after):
+                pair = (s, t)
+                if pair in seen_pairs:
+                    continue
+                seen_pairs.add(pair)
+                out.append(f"- {escape(s)} → {escape(t)}")
+        return out
+    seen_ids = set()
+    prev_uid: Optional[int] = None
+    for uid, src, tgt in around:
+        if uid in target_ids or uid in seen_ids:
+            continue
+        seen_ids.add(uid)
+        if prev_uid is not None and uid > prev_uid + 1 and not any(prev_uid < tid < uid for tid in target_ids):
+            out.append("")
+        out.append(f"- {uid}: {escape(src)} → {escape(tgt)}")
+        prev_uid = uid
     return out
 
 
@@ -228,7 +259,7 @@ _REVIEW_LINE = re.compile(r"^\s*(?:[-*]\s*)?(\d+)\s*(\?)?\s*[|｜][ \t]?(.*?)\s*
 
 def review_prompt(static: str, *, title: str, part: str = "", glossary_lines: List[str], glossary_note: str,
                   characters: str, units: List[aw.Unit], current: Dict[int, str],
-                  around: Optional[Neighbours] = None) -> str:
+                  around: Optional[Union[ReviewContext, Neighbours]] = None) -> str:
     """The second pass: the same shared part (so the CLI's cache serves it), then the English lines with their
     translations, and what to correct. The answer lists only the lines that change (``N|``) or that a person
     should look at (``N?|``), each with the problem after ``##``."""
@@ -237,7 +268,7 @@ def review_prompt(static: str, *, title: str, part: str = "", glossary_lines: Li
         parts.append("## Characters\n" + characters.strip())
     if glossary_lines:
         parts.append("## Glossary terms in these lines\n" + glossary_note + "\n" + "\n".join(glossary_lines))
-    context = _around_block(units, around or {})
+    context = _review_around_block(units, around)
     if context:
         parts.append("## Around these lines (already translated, for context only — do not review or answer these)\n"
                      + "\n".join(context))

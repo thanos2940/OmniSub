@@ -14,7 +14,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from utils import storage
 from services import agent_cli, agent_prompts as ap, agent_workspace as aw
-from services.runner.common import API_PREFIX, SMALL_BLOCK, SENSITIVE
+from services.runner.common import API_PREFIX, SMALL_BLOCK, resolve_chunk_lines, SENSITIVE
 
 # What a piece carries only for a direct Gemini API call; none of it applies to a CLI model.
 API_CALL_KEYS = ("system_instruction", "cache_name", "cache_state", "on_cache_invalidated")
@@ -352,7 +352,7 @@ class RequestsMixin:
         where = f"the Gemini API ({target[len(API_PREFIX):]})" if target.startswith(API_PREFIX) else target
         self.log(f"Lane {lane + 1}: sending the {len(todo)} refused line(s) of {title} to {where}.")
         need_summary = ctx["whole"] and not self._summary(folder)  # the refused part was the one asked for it
-        parts = self._chunks(todo, int(self.config["chunk_lines"] or 250))
+        parts = self._chunks(todo, resolve_chunk_lines(self.config, target))
         from services.runner.episode import CHUNK_ZERO_PROGRESS
         start_opts: Dict = {"after_rescue": True, "tried": (model,)}
         if target.startswith(API_PREFIX):

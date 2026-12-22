@@ -23,6 +23,7 @@ from services.runner.common import (
     BOOTSTRAP_STATE,
     ZERO_PROGRESS_MIN_SPLIT_LINES,
     ZERO_PROGRESS_MAX_SPLIT_DEPTH,
+    resolve_chunk_lines,
     logger,
     _human,
     _now_iso,
@@ -119,7 +120,7 @@ class EpisodeMixin:
         cur = current()
         todo = [u for u in units if needs(u, cur)]
         progress(cur)
-        chunks = self._chunks(todo, int(self.config["chunk_lines"] or 250))
+        chunks = self._chunks(todo, resolve_chunk_lines(self.config, model))
         resumed = len(todo) < len(units)
         self.log(f"Lane {lane + 1}: {title} — {len(todo)} line(s){f' of {len(units)} (resumed)' if resumed else ''}"
                  f"{f' in {len(chunks)} parts' if len(chunks) > 1 else ''}, {model or 'default model'}"

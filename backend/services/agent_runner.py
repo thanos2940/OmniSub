@@ -91,7 +91,7 @@ DEFAULT_CONFIG = {
     "fallback_models": ["claude-sonnet-5-5-low"],   # tried while the main model's quota is used up
     "lanes": 3,                  # episodes translated at the same time
     "per_show": 2,               # at most this many of them from one show
-    "chunk_lines": 250,          # lines per request; longer episodes are split at scene changes
+    "chunk_lines": None,         # None: model-recommended size (40-600); explicit int overrides
     "fix_rounds": 2,             # follow-up requests for lines that came back missing or wrong
     "max_episodes": 0,           # 0: until the queue is empty or the runner is stopped
     "watch": False,              # keep running on an empty queue and take new episodes as they are queued
@@ -111,7 +111,8 @@ PAUSE_CACHE_SECONDS = 3          # the "Pause translations" switch is read at mo
 from services.runner.common import (  # noqa: F401 — re-exported: agent_runner.X keeps working
     API_PREFIX, QUOTA_MARGIN, QUOTA_CACHE_SECONDS, SMALL_BLOCK, ZERO_PROGRESS_MIN_SPLIT_LINES,
     ZERO_PROGRESS_MAX_SPLIT_DEPTH, EARLIER_LINES, AROUND_BEFORE,
-    AROUND_AFTER, MAX_AROUND, MAX_FAILURES, MAX_CRASHES, KEEPALIVE_SECONDS, ENGINE_CACHE_SECONDS,
+    AROUND_AFTER, MAX_AROUND, MAX_REVIEW_AROUND_LINES, CHUNK_LINES_MIN, CHUNK_LINES_MAX,
+    recommended_chunk_lines, resolve_chunk_lines, MAX_FAILURES, MAX_CRASHES, KEEPALIVE_SECONDS, ENGINE_CACHE_SECONDS,
     HOUSEKEEPING_SECONDS, PENDING_CACHE_SECONDS, PAUSED_MESSAGE, GUIDE_GROWTH_EVERY, GUIDE_ADDITIONS_FILE, BOOTSTRAP_TIMEOUT,
     BOOTSTRAP_STATE, PREPARING_STATE, HELD_STATE, CLAIM_PREFIX, CONTEXT_CACHE_SECONDS, PID_STALE_SECONDS, TERMINAL,
     NO_WORK, SENSITIVE, _human, _now_iso,
@@ -178,7 +179,18 @@ def clean_config(cfg: Optional[Dict]) -> Dict:
         if isinstance(fb, str):
             fb = fb.split(",")
         out["fallback_models"] = [str(m).strip() for m in fb if str(m).strip()]
-    for key, low, high in (("lanes", 1, 8), ("per_show", 1, 8), ("chunk_lines", 40, 600), ("fix_rounds", 0, 4),
+    if "chunk_lines" in out:
+        raw_chunk = out["chunk_lines"]
+        if raw_chunk is None or raw_chunk == "":
+            out["chunk_lines"] = None
+        elif isinstance(raw_chunk, bool):
+            out["chunk_lines"] = DEFAULT_CONFIG["chunk_lines"]
+        else:
+            try:
+                out["chunk_lines"] = max(CHUNK_LINES_MIN, min(CHUNK_LINES_MAX, int(raw_chunk)))
+            except (TypeError, ValueError):
+                out["chunk_lines"] = DEFAULT_CONFIG["chunk_lines"]
+    for key, low, high in (("lanes", 1, 8), ("per_show", 1, 8), ("fix_rounds", 0, 4),
                            ("max_episodes", 0, 100000)):
         if key in out:
             try:
@@ -876,6 +888,10 @@ class AgentRunner(ModelsMixin, ClaimsMixin, EpisodeMixin, ReviewMixin, RequestsM
                       "active_minutes": round(minutes, 3)}
         return throughput, round(pending * (lines / episodes) / rate, 1) if rate else None
 
+    def _chunk_lines(self, model: Optional[str] = None) -> int:
+        """Configured chunk size when explicitly set, otherwise model-recommended size clamped to [40, 600]."""
+        return resolve_chunk_lines(self.config, model)
+
     def info(self, log_since: int = 0, quota: bool = False) -> Dict:
         if quota:
             self.quota_status(force=True)
@@ -891,10 +907,13 @@ class AgentRunner(ModelsMixin, ClaimsMixin, EpisodeMixin, ReviewMixin, RequestsM
                     for b in g.get("buckets") or []]} for g in self.quota["groups"]]
             log = [e for e in self.log_lines if e["seq"] > log_since]
             throughput, eta = self._rates(now, pending)
+            active_model = self.config["model"] if "model" in self.config else DEFAULT_CONFIG["model"]
+            effective_config = {**self.config, "chunk_lines": self._chunk_lines(active_model)}
+            effective_defaults = {**DEFAULT_CONFIG, "chunk_lines": recommended_chunk_lines(active_model or DEFAULT_CONFIG["model"])}
             return {
                 "enabled": self.enabled, "running": self.running(), "status": self.status, "message": self.message,
                 "paused": self._paused(),
-                "config": dict(self.config), "defaults": dict(DEFAULT_CONFIG), "models": self._models(),
+                "config": effective_config, "defaults": effective_defaults, "models": self._models(),
                 "lanes": [{"lane": i + 1, **v} for i, v in sorted(self.lanes.items())],
                 "pauses": pauses, "session": dict(self.session), "started": self.started,
                 "pending": pending, "throughput": throughput, "eta_minutes": eta,

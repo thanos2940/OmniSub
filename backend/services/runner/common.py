@@ -22,6 +22,7 @@ ZERO_PROGRESS_MAX_SPLIT_DEPTH = 2    # maximum halving levels per chunk during i
 EARLIER_LINES = 8                # translated lines of the previous chunk shown for continuity
 AROUND_BEFORE, AROUND_AFTER = 2, 1   # translated lines shown around a line filled into a translated episode
 MAX_AROUND = 80                  # ... for at most this many lines per request
+MAX_REVIEW_AROUND_LINES = MAX_AROUND * (AROUND_BEFORE + AROUND_AFTER)  # max unique neighbor lines in a filtered review prompt
 MAX_FAILURES = 2                 # an episode that fails this often in one session is left for a person
 MAX_CRASHES = 5                  # unexpected errors in a row (nothing submitted between them) that stop the runner
 KEEPALIVE_SECONDS = 1800         # a waiting runner touches its claimed workspaces so they are not released as idle
@@ -45,6 +46,29 @@ SENSITIVE = re.compile(r"\b(child|children|kids?|bab(?:y|ies)|infants?|toddlers?
                        r"grand(?:daughter|son|child)s?|orphans?|little ones?|lads?|lass(?:es)?|brats?|offspring|"
                        r"pregnan\w*|womb|unborn)\b", re.I)
 
+
+
+CHUNK_LINES_MIN = 40
+CHUNK_LINES_MAX = 600
+
+
+def recommended_chunk_lines(model: str | None) -> int:
+    """Model-appropriate chunk size clamped to the runner's supported bounds."""
+    from adk_agents.llm_factory import get_recommended_chunk_size
+    name = str(model or "").strip()
+    if name.startswith(API_PREFIX):
+        name = name[len(API_PREFIX):]
+    size = get_recommended_chunk_size(name or None)
+    return max(CHUNK_LINES_MIN, min(CHUNK_LINES_MAX, int(size)))
+
+
+def resolve_chunk_lines(runner_cfg: dict, model: str | None = None) -> int:
+    """Configured chunk size when explicitly set, otherwise model-recommended size clamped to [40, 600]."""
+    configured = runner_cfg["chunk_lines"] if "chunk_lines" in runner_cfg else None
+    if configured is not None:
+        return max(CHUNK_LINES_MIN, min(CHUNK_LINES_MAX, int(configured)))
+    active_model = model if model is not None else (runner_cfg["model"] if "model" in runner_cfg else "")
+    return recommended_chunk_lines(active_model)
 
 
 def _human(seconds: float) -> str:
