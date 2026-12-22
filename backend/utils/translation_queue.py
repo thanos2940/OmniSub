@@ -1730,6 +1730,37 @@ class TranslationQueue:
             self._changed("cancel")
             return cursor.rowcount > 0
 
+    def cancel_many(self, item_ids: Sequence[Union[str, int]]) -> int:
+        """Cancel multiple queue items in one transaction and emit one change event."""
+        unique_ids = list(dict.fromkeys(str(i) for i in item_ids if i is not None and str(i)))
+        if not unique_ids:
+            return 0
+        cancelled = 0
+        with self._conn() as conn:
+            started_tx = not conn.in_transaction
+            if started_tx:
+                conn.execute("BEGIN IMMEDIATE")
+            try:
+                for start in range(0, len(unique_ids), 500):
+                    chunk = unique_ids[start:start + 500]
+                    placeholders = ",".join("?" for _ in chunk)
+                    cursor = conn.execute(
+                        f"UPDATE translation_queue SET status = 'cancelled' "
+                        f"WHERE id IN ({placeholders}) "
+                        f"AND status IN ('pending', 'queued', 'running', 'failed', 'paused_daily_limit', 'postponed')",
+                        chunk,
+                    )
+                    cancelled += cursor.rowcount
+                if started_tx:
+                    conn.commit()
+            except Exception:
+                if started_tx and conn.in_transaction:
+                    conn.rollback()
+                raise
+        if cancelled > 0:
+            self._changed("cancel")
+        return cancelled
+
     def release_agent_items(self) -> int:
         """Waiting translations queued for the agent runner (``options.engine == "agent"``) become ordinary
         items the Gemini worker takes, for when the translation engine is switched to the model API. A full

@@ -1212,6 +1212,39 @@ def count_episodes_by_projects(projects: List[str]) -> Dict[str, Tuple[int, int]
     return result
 
 
+def get_episode_targets_by_projects(
+    projects: Sequence[str],
+) -> Dict[Tuple[str, str], Tuple[bool, Optional[str], Optional[str]]]:
+    """Batch-fetch (has_target, src_fp, translated_fp) for multiple projects from episodes_index.
+
+    Returns a mapping of (project, episode) -> (has_target, src_fp, translated_fp).
+    Returns {} on empty input or SQLite error so callers can fall back to disk metadata.
+    """
+    unique_projects = list(dict.fromkeys(p for p in projects if p))
+    if not unique_projects:
+        return {}
+    result: Dict[Tuple[str, str], Tuple[bool, Optional[str], Optional[str]]] = {}
+    try:
+        with _conn() as c:
+            for start in range(0, len(unique_projects), 500):
+                chunk = unique_projects[start:start + 500]
+                placeholders = ",".join("?" for _ in chunk)
+                rows = c.execute(
+                    f"SELECT project, episode, has_target, src_fp, translated_fp "
+                    f"FROM episodes_index WHERE project IN ({placeholders})",
+                    chunk,
+                ).fetchall()
+                for r in rows:
+                    result[(r["project"], r["episode"])] = (
+                        bool(r["has_target"]),
+                        r["src_fp"],
+                        r["translated_fp"],
+                    )
+    except Exception as e:
+        logger.warning(f"metadata_index get_episode_targets_by_projects failed: {e}")
+    return result
+
+
 def list_translated(project: Optional[str] = None) -> List[Tuple[str, str]]:
     """Episodes marked translated and not disabled — used to scope the review-queue scan
     so it only opens data.json for episodes that could possibly have flags."""
