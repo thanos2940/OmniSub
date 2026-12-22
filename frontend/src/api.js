@@ -500,7 +500,8 @@ export const api = {
     // Library-wide translation check (background job on the server). POST starts it (HTTP 409 + the
     // current state if one is already running); GET returns { status, progress, result, ... } to poll.
     startLibraryAudit: (options = {}) => axios.post(`${API_URL}/api/agent/library-audit`, options, JOB_START),
-    getLibraryAudit: () => axios.get(`${API_URL}/api/agent/library-audit`),
+    getLibraryAudit: (signal = undefined, etag = null) =>
+        conditionalGet(`${API_URL}/api/agent/library-audit`, { signal, etag }),
     submitAgentTask: (taskId, payload = {}) => axios.post(`${API_URL}/api/agent/tasks/${encodeURIComponent(taskId)}/submit`, payload, LONG_CALL),
     syncAgentTasks: () => axios.post(`${API_URL}/api/agent/tasks/sync`, null, JOB_START),
     cancelAgentTask: (taskId) => axios.post(`${API_URL}/api/agent/tasks/${encodeURIComponent(taskId)}/cancel`),

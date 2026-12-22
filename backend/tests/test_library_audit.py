@@ -309,6 +309,106 @@ def test_a_damaged_state_file_reads_as_idle(client):
     assert client.get("/api/agent/library-audit").json()["status"] == "idle"
 
 
+def test_library_audit_etag_304_transitions_and_zero_copy_or_disk_reads(client, monkeypatch):
+    # 1. Idle state (no file on disk) returns weak ETag and 304 on match without disk reads
+    first = client.get("/api/agent/library-audit")
+    assert first.status_code == 200
+    idle_etag = first.headers.get("etag")
+    assert idle_etag and idle_etag.startswith('W/"')
+    assert first.json()["status"] == "idle"
+
+    load_calls = []
+    real_load = library_audit_job._load
+    monkeypatch.setattr(library_audit_job, "_load", lambda: (load_calls.append(1), real_load())[1])
+
+    second = client.get("/api/agent/library-audit", headers={"If-None-Match": idle_etag})
+    assert second.status_code == 304
+    assert not second.content
+    assert second.headers.get("etag") == idle_etag
+    assert load_calls == []
+
+    # 2. Running state: ETag changes on start and progress; 304 skips deepcopy(_state)
+    entered, gate_progress, gate_finish = threading.Event(), threading.Event(), threading.Event()
+
+    def controlled(self, requeue=False, repair=False, misplaced=True, progress=None):
+        entered.set()
+        gate_progress.wait(30)
+        progress(1, 2, "Show A")
+        gate_finish.wait(30)
+        return {"success": True, "projects": [], "totals": {"projects": 2}}
+
+    monkeypatch.setattr(AgentTaskService, "audit_library", controlled)
+    assert client.post("/api/agent/library-audit").status_code == 200
+    assert entered.wait(10)
+
+    running_resp = client.get("/api/agent/library-audit", headers={"If-None-Match": idle_etag})
+    assert running_resp.status_code == 200
+    running_etag = running_resp.headers.get("etag")
+    assert running_etag and running_etag != idle_etag
+    assert running_resp.json()["status"] == "running"
+
+    deepcopy_calls = []
+    real_deepcopy = library_audit_job.deepcopy
+    monkeypatch.setattr(library_audit_job, "deepcopy", lambda obj: (deepcopy_calls.append(1), real_deepcopy(obj))[1])
+
+    running_304 = client.get("/api/agent/library-audit", headers={"If-None-Match": running_etag})
+    assert running_304.status_code == 304
+    assert not running_304.content
+    assert running_304.headers.get("etag") == running_etag
+    assert deepcopy_calls == []
+
+    # Progress update changes ETag and returns 200
+    gate_progress.set()
+    deadline = time.time() + 10
+    progress_resp = None
+    while time.time() < deadline:
+        resp = client.get("/api/agent/library-audit", headers={"If-None-Match": running_etag})
+        if resp.status_code == 200 and resp.json()["progress"]["done"] == 1:
+            progress_resp = resp
+            break
+        time.sleep(0.02)
+    assert progress_resp is not None
+    progress_etag = progress_resp.headers.get("etag")
+    assert progress_etag and progress_etag != running_etag
+
+    # Finish run -> done state has new ETag
+    gate_finish.set()
+    done_state = _wait_finished(client)
+    assert done_state["status"] == "done"
+    done_resp = client.get("/api/agent/library-audit", headers={"If-None-Match": progress_etag})
+    assert done_resp.status_code == 200
+    done_etag = done_resp.headers.get("etag")
+    assert done_etag and done_etag != progress_etag
+
+    # 3. After reset() (simulated server restart), disk-loaded state has distinct ETag from idle
+    #    and matching If-None-Match returns 304 without reading library_audit.json from disk.
+    library_audit_job.reset()
+    load_calls.clear()
+    disk_resp = client.get("/api/agent/library-audit", headers={"If-None-Match": idle_etag})
+    assert disk_resp.status_code == 200
+    disk_etag = disk_resp.headers.get("etag")
+    assert disk_etag and disk_etag.startswith('W/"')
+    assert disk_etag != idle_etag
+    assert disk_resp.json()["status"] == "done"
+    assert len(load_calls) == 1
+
+    load_calls.clear()
+    disk_304 = client.get("/api/agent/library-audit", headers={"If-None-Match": disk_etag})
+    assert disk_304.status_code == 304
+    assert not disk_304.content
+    assert disk_304.headers.get("etag") == disk_etag
+    assert load_calls == []
+
+
+@pytest.mark.asyncio
+async def test_library_audit_state_direct_python_call_without_request_returns_dict():
+    from routers import agent as agent_router
+
+    result = await agent_router.library_audit_state()
+    assert isinstance(result, dict)
+    assert result["status"] == "idle"
+
+
 def test_the_project_audit_endpoint_takes_repair(client, library, exports):
     res = client.post("/api/agent/audit", json={"project_name": "Mojibake Show", "repair": True})
     assert res.status_code == 200

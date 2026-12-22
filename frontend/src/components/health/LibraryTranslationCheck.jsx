@@ -5,6 +5,7 @@ import {
     AlertTriangle, CheckCircle2, ArrowRight,
 } from 'lucide-react';
 import { api } from '../../api';
+import { usePoll } from '../../hooks/usePoll';
 import { Button, Card } from '../ui';
 import { useToast, formatErrorMessage } from '../../context/ToastContext';
 import { BROKEN_LABELS, BROKEN_HINTS, brokenGroups, joinParts, repairParts, toCount } from '../../utils/translationAudit';
@@ -31,6 +32,8 @@ const VALUE_TONES = {
 
 
 const isState = (data) => !!data && typeof data === 'object' && typeof data.status === 'string';
+const isAbortError = (err, signal) =>
+    Boolean(signal?.aborted || err?.name === 'AbortError' || err?.name === 'CanceledError' || err?.code === 'ERR_CANCELED');
 
 const toDate = (value) => {
     if (value == null || value === '') return null;
@@ -242,8 +245,29 @@ const LibraryTranslationCheck = () => {
     const [confirming, setConfirming] = useState(false);
     const [open, setOpen] = useState({});           // project name -> expanded?
     const alive = useRef(true);
-    const inFlight = useRef(false);
     const prevStatus = useRef(null);
+    const etagRef = useRef(null);
+    const loadedRef = useRef(false);
+    const loadFailedRef = useRef(false);
+
+    useEffect(() => {
+        alive.current = true;
+        return () => { alive.current = false; };
+    }, []);
+
+    const markLoaded = useCallback(() => {
+        if (!loadedRef.current) {
+            loadedRef.current = true;
+            setLoaded(true);
+        }
+    }, []);
+
+    const markLoadFailed = useCallback((failed) => {
+        if (loadFailedRef.current !== failed) {
+            loadFailedRef.current = failed;
+            setLoadFailed(failed);
+        }
+    }, []);
 
     // Takes a state from the server. A run we saw going finish (or fail) gets a toast; the state we
     // find on load never does.
@@ -252,71 +276,63 @@ const LibraryTranslationCheck = () => {
         const before = prevStatus.current;
         prevStatus.current = data.status;
         setJob(data);
-        setLoadFailed(false);
+        markLoadFailed(false);
         if (before === 'running' && data.status === 'done') {
             const [kind, message] = finishedToast(data);
             toast[kind](message);
         } else if (before === 'running' && data.status === 'error') {
             toast.error(`Library check failed: ${formatErrorMessage(data.error) || 'unknown error'}`);
         }
-    }, [toast]);
+    }, [markLoadFailed, toast]);
 
-    const fetchState = useCallback(async () => {
-        if (inFlight.current) return;
-        inFlight.current = true;
+    const pollState = useCallback(async ({ signal } = {}) => {
         try {
-            const res = await api.getLibraryAudit();
+            const res = await api.getLibraryAudit(signal, etagRef.current);
+            if (!alive.current || signal?.aborted) return;
+            if (res.headers?.etag) etagRef.current = res.headers.etag;
+            if (res.status === 304) {
+                markLoadFailed(false);
+                markLoaded();
+                return;
+            }
             applyState(res.data);
-        } catch {
-            // A failed poll is not fatal (the next tick tries again); the load error is shown below.
-            if (alive.current) setLoadFailed(true);
-        } finally {
-            inFlight.current = false;
-            if (alive.current) setLoaded(true);
+            markLoaded();
+        } catch (err) {
+            if (!alive.current || isAbortError(err, signal)) return;
+            markLoadFailed(true);
+            markLoaded();
+            throw err;
         }
-    }, [applyState]);
+    }, [applyState, markLoaded, markLoadFailed]);
 
-    useEffect(() => {
-        alive.current = true;
-        fetchState();
-        return () => { alive.current = false; };
-    }, [fetchState]);
-
-    // Poll every 2 s while a run is going; skip ticks while the tab is hidden and catch up as soon as
-    // it is visible again. The interval is cleared when the run ends or the page unmounts.
+    // Initial load plus 2 s polling while a run is going. usePoll pauses timers while the tab is
+    // hidden, catches up when visible again, backs off 2x up to 60 s on errors, and aborts on unmount.
     const running = job?.status === 'running';
-    useEffect(() => {
-        if (!running) return undefined;
-        const tick = () => { if (!document.hidden) fetchState(); };
-        const timer = setInterval(tick, POLL_MS);
-        document.addEventListener('visibilitychange', tick);
-        return () => {
-            clearInterval(timer);
-            document.removeEventListener('visibilitychange', tick);
-        };
-    }, [running, fetchState]);
+    const { refresh } = usePoll(pollState, { intervalMs: running ? POLL_MS : null, enabled: true });
 
     const startRun = useCallback(async (options) => {
         setConfirming(false);
         setStarting(true);
+        etagRef.current = null;
         try {
             const res = await api.startLibraryAudit(options);
             if (isState(res.data)) applyState(res.data);
-            else await fetchState();
+            else await refresh();
         } catch (err) {
             const body = err?.response?.data;
             if (err?.response?.status === 409) {
                 // Already running (maybe started elsewhere): just follow it.
                 toast.info('A library check is already running — following its progress.');
+                etagRef.current = null;
                 if (isState(body)) applyState(body);
-                else await fetchState();
+                else await refresh();
             } else {
                 toast.error(`Could not start the library check: ${formatErrorMessage(body?.detail ?? body?.message ?? err?.message) || 'unknown error'}`);
             }
         } finally {
             if (alive.current) setStarting(false);
         }
-    }, [applyState, fetchState, toast]);
+    }, [applyState, refresh, toast]);
 
     const busy = starting || running;
     const result = running ? null : (job?.result || null);

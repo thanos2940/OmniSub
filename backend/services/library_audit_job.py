@@ -23,6 +23,7 @@ from datetime import datetime, timezone
 from typing import Any, Dict, Optional, Tuple
 
 from utils import paths
+from utils.http_etag import etag_matches, make_weak_etag
 
 logger = logging.getLogger("omnisub.library_audit")
 
@@ -30,6 +31,7 @@ STATE_FILE = "library_audit.json"
 _lock = threading.Lock()
 _state: Dict[str, Any] = {}  # this process's latest run; empty until one starts
 _thread: Optional[threading.Thread] = None
+_version: int = 0
 
 
 def _now() -> str:
@@ -64,6 +66,36 @@ def _load() -> Optional[Dict[str, Any]]:
     return state if isinstance(state, dict) and state.get("status") in ("done", "error") else None
 
 
+def _disk_etag() -> str:
+    try:
+        st = _state_path().stat()
+    except OSError:
+        return make_weak_etag("library-audit-idle")
+    return make_weak_etag(f"library-audit-disk-{st.st_mtime_ns}-{st.st_size}")
+
+
+def get_etag() -> str:
+    """Current weak ETag for the library audit state, without copying state or reading disk."""
+    with _lock:
+        if _state:
+            return make_weak_etag(f"library-audit-v{_version}")
+    return _disk_etag()
+
+
+def get_state_if_modified(if_none_match: Optional[str] = None) -> Tuple[Optional[Dict[str, Any]], str]:
+    """Return ``(state_or_None, etag)`` without copying ``_state`` or reading disk on an ETag match."""
+    with _lock:
+        if _state:
+            etag = make_weak_etag(f"library-audit-v{_version}")
+            if etag_matches(if_none_match, etag):
+                return None, etag
+            return deepcopy(_state), etag
+    etag = _disk_etag()
+    if etag_matches(if_none_match, etag):
+        return None, etag
+    return _load() or _idle(), etag
+
+
 def get_state() -> Dict[str, Any]:
     """The run of this process (going or finished), else the last finished one from disk, else idle."""
     with _lock:
@@ -80,12 +112,13 @@ def is_running() -> bool:
 def start(repair: bool = False, requeue: bool = False, misplaced: bool = True) -> Tuple[bool, Dict[str, Any]]:
     """Start a run unless one is going: ``(started, state)`` - the state of the new run, or of the
     one that is still going."""
-    global _state, _thread
+    global _state, _thread, _version
     with _lock:
         if _state.get("status") == "running":
             return False, deepcopy(_state)
         options = {"repair": bool(repair), "requeue": bool(requeue), "misplaced": bool(misplaced)}
         _state = {**_idle(), "status": "running", "started_at": _now(), "options": options}
+        _version += 1
         snapshot = deepcopy(_state)
         _thread = threading.Thread(target=_run, args=(options, snapshot["started_at"]), name="library-audit",
                                    daemon=True)
@@ -103,10 +136,11 @@ def wait(timeout: Optional[float] = None) -> bool:
 
 def reset() -> None:
     """Forget this process's run (the saved state on disk stays)."""
-    global _state, _thread
+    global _state, _thread, _version
     with _lock:
         _state = {}
         _thread = None
+        _version += 1
 
 
 def _run(options: Dict[str, bool], started_at: str) -> None:
@@ -114,10 +148,12 @@ def _run(options: Dict[str, bool], started_at: str) -> None:
     from utils import storage
 
     def update(**changes: Any) -> Optional[Dict[str, Any]]:
+        global _version
         with _lock:
             if _state.get("started_at") != started_at:  # forgotten by reset() meanwhile
                 return None
             _state.update(changes)
+            _version += 1
             return deepcopy(_state)
 
     def progress(done: int, total: int, project: str) -> None:
