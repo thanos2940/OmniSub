@@ -797,6 +797,16 @@ LONG_EN_5LINE = (
     "and finally we must present our complete findings before the committee meets tomorrow morning"
 )
 
+# ---------------- ASS \N / \n visual-line counting in export auto-split
+
+FIVE_LINE_ASS_HARD = (
+    "First line of dialogue that is quite long\\N"
+    "Second line of dialogue that is quite long\\N"
+    "Third line of dialogue that is quite long\\N"
+    "Fourth line of dialogue that is quite long\\N"
+    "Fifth line of dialogue that is quite long"
+)
+
 
 def test_split_text_parts_balances_italic_and_nested_html_tags():
     from utils.subtitle_conformance import split_text_parts
@@ -961,6 +971,155 @@ def test_autobalance_for_export_srt_balances_html_tags_and_preserves_weights(mon
         lines = t.split("\n")
         assert 1 <= len(lines) <= 2
         assert all(_visible_len(l) <= 42 for l in lines)
+
+
+
+
+
+def _ass_dialogue_row(text, timecode="00:00:01,000 --> 00:00:09,000", start_ms=1000, end_ms=9000):
+    return {
+        "id": "1",
+        "timecode": timecode,
+        "original": "src",
+        "translated": text,
+        "translations": {"el": text},
+        "_ass": {
+            "index": 0,
+            "kind": "dialogue",
+            "translatable": True,
+            "start_ms": start_ms,
+            "end_ms": end_ms,
+        },
+    }
+
+
+def test_autobalance_for_export_splits_ass_backslash_n_and_soft_n_cues(monkeypatch):
+    from utils.source_clean import _autobalance_for_export
+    from utils.subtitle_conformance import split_visual_lines
+
+    monkeypatch.setattr(storage, "load_global_config", lambda: {
+        "autobalance_export_lines": True,
+        "max_chars_per_line": 42,
+        "max_lines": 2,
+        "max_cps": 17.0,
+    })
+
+    # Hard ASS \N breaks (5 lines over 8s) must split into 3 timed cues preserving \N.
+    rows_hard = [_ass_dialogue_row(FIVE_LINE_ASS_HARD)]
+    _autobalance_for_export(rows_hard, "ass", target_lang_code="el")
+    assert len(rows_hard) == 3
+    assert [r["id"] for r in rows_hard] == ["1", "2", "3"]
+    assert rows_hard[0]["_ass"]["start_ms"] == 1000
+    assert rows_hard[-1]["_ass"]["end_ms"] == 9000
+    for i, r in enumerate(rows_hard):
+        assert r["_ass"]["split"] is True
+        if i > 0:
+            assert rows_hard[i - 1]["_ass"]["end_ms"] == r["_ass"]["start_ms"]
+        assert "\n" not in r["translated"]
+        if len(split_visual_lines(r["translated"])) > 1:
+            assert "\\N" in r["translated"]
+        vis_lines = split_visual_lines(r["translated"])
+        assert 1 <= len(vis_lines) <= 2
+        assert all(_visible_len(l) <= 42 for l in vis_lines)
+        assert r["translations"]["el"] == r["translated"]
+
+    # Soft ASS \n breaks (5 lines over 8s) must also split into timed cues within max_lines.
+    rows_soft = [_ass_dialogue_row(FIVE_LINE_ASS_HARD.replace("\\N", "\\n"))]
+    _autobalance_for_export(rows_soft, "ass", target_lang_code="el")
+    assert len(rows_soft) == 3
+    assert rows_soft[0]["_ass"]["start_ms"] == 1000
+    assert rows_soft[-1]["_ass"]["end_ms"] == 9000
+    for i, r in enumerate(rows_soft):
+        assert r["_ass"]["split"] is True
+        if i > 0:
+            assert rows_soft[i - 1]["_ass"]["end_ms"] == r["_ass"]["start_ms"]
+        vis_lines = split_visual_lines(r["translated"])
+        assert 1 <= len(vis_lines) <= 2
+        assert all(_visible_len(l) <= 42 for l in vis_lines)
+
+
+def test_autobalance_for_export_ass_edge_cases_tag_only_dash_and_short(monkeypatch):
+    from utils.source_clean import _autobalance_for_export
+
+    monkeypatch.setattr(storage, "load_global_config", lambda: {
+        "autobalance_export_lines": True,
+        "max_chars_per_line": 42,
+        "max_lines": 2,
+        "max_cps": 17.0,
+    })
+
+    # Tag-only visual line (e.g. {\an8}\N) does not count as a visible line and must not split.
+    tag_only_cue = r"{\an8}\NFirst normal line under the limit\NSecond normal line under the limit"
+    rows_tag = [_ass_dialogue_row(tag_only_cue)]
+    _autobalance_for_export(rows_tag, "ass", target_lang_code="el")
+    assert len(rows_tag) == 1
+    assert rows_tag[0]["translated"] == tag_only_cue
+
+    # Two-speaker ASS dash dialogue must not be split even with > 2 lines.
+    dash_cue = (
+        r"- First speaker says a very long sentence here.\N"
+        r"- Second speaker replies with another long line.\N"
+        r"- First speaker continues talking even more."
+    )
+    rows_dash = [_ass_dialogue_row(dash_cue)]
+    _autobalance_for_export(rows_dash, "ass", target_lang_code="el")
+    assert len(rows_dash) == 1
+    assert rows_dash[0]["translated"] == dash_cue
+
+    # Short cue below _MIN_SPLIT_PART_MS * len(parts) (1.5s < 3 * 700ms) must not split.
+    rows_short = [_ass_dialogue_row(
+        FIVE_LINE_ASS_HARD,
+        timecode="00:00:01,000 --> 00:00:02,500",
+        start_ms=1000,
+        end_ms=2500,
+    )]
+    _autobalance_for_export(rows_short, "ass", target_lang_code="el")
+    assert len(rows_short) == 1
+    assert "\n" not in rows_short[0]["translated"]
+    assert "\\N" in rows_short[0]["translated"]
+
+
+def test_reconstruct_cleaned_srt_ass_export_splits_multiline_backslash_n_dialogue(env):
+    from utils.source_clean import import_and_clean_srt, reconstruct_cleaned_srt
+    from utils.subtitle_conformance import split_visual_lines
+    import pysubs2
+
+    long_ass = SAMPLE_ASS.replace("0:00:01.00,0:00:04.00", "0:00:01.00,0:00:09.00")
+    import_and_clean_srt("TP", "E_ASS_N", long_ass, filename="video.ass")
+    ep = storage.load_episode("TP", "E_ASS_N")
+    data = ep["data"]
+    for d in data:
+        if d["_ass"]["kind"] == "dialogue":
+            d["translated"] = FIVE_LINE_ASS_HARD
+            d["translations"] = {"el": FIVE_LINE_ASS_HARD}
+        elif d["_ass"]["kind"] == "sign":
+            d["translated"] = "ΤΑΜΠΕΛΑ"
+            d["translations"] = {"el": "ΤΑΜΠΕΛΑ"}
+
+    out = reconstruct_cleaned_srt("TP", "E_ASS_N", data, "el")
+    subs = pysubs2.SSAFile.from_string(out)
+
+    dlg = sorted([e for e in subs.events if e.style == "Default"], key=lambda e: e.start)
+    assert len(dlg) == 3
+    assert dlg[0].start == 1000
+    assert dlg[-1].end == 9000
+    for i, e in enumerate(dlg):
+        if i > 0:
+            assert dlg[i - 1].end == e.start
+        assert "\n" not in e.text
+        vis_lines = split_visual_lines(e.text)
+        assert 1 <= len(vis_lines) <= 2
+        assert all(_visible_len(l) <= 42 for l in vis_lines)
+        if len(vis_lines) > 1:
+            assert "\\N" in e.text
+
+    # Sign event stays untouched as a single event.
+    assert sum(1 for e in subs.events if "ΤΑΜΠΕΛΑ" in e.text) == 1
+
+    # Editor data remains untouched (1:1 invariant).
+    dlg_data = [d for d in data if d["_ass"]["kind"] == "dialogue"]
+    assert len(dlg_data) == 1
+    assert dlg_data[0]["translated"] == FIVE_LINE_ASS_HARD
 
 
 
