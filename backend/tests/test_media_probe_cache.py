@@ -31,6 +31,12 @@ def sample_project(tmp_path, monkeypatch):
     projects_dir = tmp_path / "projects"
     projects_dir.mkdir(parents=True, exist_ok=True)
     monkeypatch.setattr(storage, "PROJECTS_DIR", projects_dir)
+    _real_load_cfg = storage.load_global_config
+    monkeypatch.setattr(
+        storage,
+        "load_global_config",
+        lambda: {**_real_load_cfg(), "arr_path_mappings": [{"remote": "/media", "local": str(tmp_path)}]},
+    )
     proj_name = "ProbeCacheTestShow"
     storage.create_project(proj_name, {
         "show_name": "Probe Cache Test Show",

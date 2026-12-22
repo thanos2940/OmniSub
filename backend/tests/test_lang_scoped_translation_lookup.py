@@ -380,6 +380,7 @@ class TestSrtSiblingAndPlainCompanion:
         )
         media = dual_env / "Anime - S01E01.mkv"
         media.write_bytes(b"video")
+        storage.save_global_config({"arr_path_mappings": [{"remote": "/media", "local": str(dual_env)}]})
         cues = [
             {
                 "id": "1",

@@ -744,6 +744,11 @@ class TestExportRetryQueue:
         projects_dir = tmp_path / "projects"
         projects_dir.mkdir(parents=True, exist_ok=True)
         monkeypatch.setattr(storage, "PROJECTS_DIR", projects_dir)
+        monkeypatch.setattr(
+            storage,
+            "load_global_config",
+            lambda: {**BASE_TEST_CONFIG, "arr_path_mappings": [{"remote": "/media", "local": str(tmp_path)}]},
+        )
 
         proj = "TestExportRetryProj"
         ep = "E01"

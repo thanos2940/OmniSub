@@ -229,8 +229,13 @@ def validate_mapping_root_path(
     *,
     require_existing_dir: bool = False,
     allow_symlink: bool = False,
+    allow_drive_root: bool = False,
 ) -> Tuple[bool, str]:
-    """Validate a configured media root or mapping ``local``/``local_path`` directory."""
+    """Validate a configured media root or mapping ``local``/``local_path`` directory.
+
+    ``allow_drive_root`` accepts a whole Windows drive or drive share (``Z:\\``), a common mapping
+    on Windows; ``/`` is always refused.
+    """
     if not isinstance(value, str):
         return False, "not a string"
     if not value or not value.strip():
@@ -241,7 +246,8 @@ def validate_mapping_root_path(
         return False, "contains path traversal segment"
     if not is_absolute_any_platform(value):
         return False, "path is not absolute"
-    if is_filesystem_root(value):
+    whole_drive = allow_drive_root and not value.strip().startswith("/")
+    if is_filesystem_root(value) and not whole_drive:
         return False, "points to a filesystem root"
 
     if is_native_local_path(value):
@@ -250,7 +256,7 @@ def validate_mapping_root_path(
             if not allow_symlink and os.path.islink(cleaned):
                 return False, "points to a symlink"
             resolved = Path(cleaned).resolve()
-            if resolved == resolved.parent:
+            if resolved == resolved.parent and not whole_drive:
                 return False, "resolves to a filesystem root"
             if require_existing_dir:
                 if not resolved.is_dir():

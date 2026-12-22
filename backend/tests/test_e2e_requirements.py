@@ -651,6 +651,7 @@ class TestTier4RealWorldWorkloadsAndResilience:
         cfg = storage.load_global_config()
         cfg["conformance_enabled"] = True
         cfg["max_cpl"] = 37
+        cfg["arr_path_mappings"] = [{"remote": "/media", "local": str(tmp_path / "media")}]
         storage.save_global_config(cfg)
 
         # Run auto_export

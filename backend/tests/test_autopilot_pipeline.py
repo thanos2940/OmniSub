@@ -90,7 +90,8 @@ def env(tmp_path, monkeypatch):
     e.fail_events = False
 
     storage.save_global_config({"embedded_extraction_enabled": True, "default_target_language": "Greek",
-                                "arr_source_language": "en"})
+                                "arr_source_language": "en",
+                                "arr_path_mappings": [{"remote": "/tv", "local": str(tmp_path / "tv")}]})
     monkeypatch.setattr(embedded_subs, "resolve_tools",
                         lambda *a, **k: embedded_subs.EmbeddedTools("ffmpeg", "ffprobe") if e.tools else None)
     monkeypatch.setattr(embedded_subs, "probe_subtitle_tracks",

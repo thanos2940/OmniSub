@@ -1,4 +1,4 @@
-﻿"""Tests for Plan 1: File Safety, Export Unification, Priority/Ignore Enforcement, and Sidecar Filtering."""
+"""Tests for Plan 1: File Safety, Export Unification, Priority/Ignore Enforcement, and Sidecar Filtering."""
 
 from pathlib import Path
 from unittest.mock import patch
@@ -105,6 +105,7 @@ def test_disk_sync_preserves_cues_and_respects_export_retry(tmp_path, monkeypatc
 def test_secondary_lang_export_and_sidecar_filtering(tmp_path):
     media_dir = tmp_path / "show"
     media_dir.mkdir()
+    storage.save_global_config({"arr_path_mappings": [{"remote": "/media", "local": str(media_dir)}]})
     media_file = media_dir / "Show.S01E01.mkv"
     media_file.write_bytes(b"")
 

@@ -38,6 +38,10 @@ def test_project(tmp_path, monkeypatch):
         "strip_sdh": False,
         "preserve_italics": False,
         "incremental_retranslate_enabled": False,
+        "arr_path_mappings": [
+            {"remote": "/media", "local": str(tmp_path / "Media")},
+            {"remote": "/movies", "local": str(tmp_path / "Movies")},
+        ],
     })
 
     proj_name = "AdversarialShow"

@@ -78,6 +78,7 @@ class TestExportNaming:
         storage.save_episode(project, "S01E01", cues)
         media = tmp_path / "Season 1"
         media.mkdir()
+        storage.save_global_config({"arr_path_mappings": [{"remote": "/media", "local": str(media)}]})
         _touch(media, "Show - S01E01 - A Bluray Opus 2.0.mkv", "Show - S01E01 - A HDTV AAC 2.0.el.srt",
                "Show - S01E01 - A HDTV AAC 2.0.el.ass")
         meta = {"arr_media_path": str(media / "Show - S01E01 - A HDTV AAC 2.0.mkv"),   # replaced by the upgrade
@@ -139,6 +140,7 @@ class TestPlainSrtCompanion:
         storage.save_episode(project, "S01E01", cues)
         media = tmp_path / "S"
         media.mkdir()
+        storage.save_global_config({"arr_path_mappings": [{"remote": "/media", "local": str(media)}]})
         (media / "Show - S01E01 Opus.mkv").touch()
         meta = {"arr_media_path": str(media / "Show - S01E01 Opus.mkv")}
         storage.save_episode_metadata(project, "S01E01", meta)

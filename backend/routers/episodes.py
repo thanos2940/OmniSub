@@ -503,39 +503,9 @@ async def batch_apply_fixes(project_name: str, background_tasks: BackgroundTasks
 
 def _configured_media_roots() -> List["Path"]:
     """Return resolved allowed root directories for episode subtitle disk deletion."""
-    from pathlib import Path
-    from utils import paths
+    from utils.media_roots import configured_media_roots, runtime_roots
 
-    raw_roots: List[Any] = [paths.DATA_DIR, storage.PROJECTS_DIR]
-    try:
-        global_config = storage.load_global_config() or {}
-    except Exception:
-        global_config = {}
-
-    for key in ("arr_path_mappings", "plex_path_mappings", "path_mappings"):
-        mappings = global_config.get(key)
-        if isinstance(mappings, list):
-            for mapping in mappings:
-                if isinstance(mapping, dict):
-                    for lk in ("local", "local_path"):
-                        val = mapping.get(lk)
-                        if isinstance(val, str) and val.strip():
-                            raw_roots.append(val)
-
-    resolved_roots: List[Path] = []
-    seen = set()
-    for root in raw_roots:
-        if not root:
-            continue
-        try:
-            r = Path(root).resolve()
-        except OSError:
-            continue
-        key = str(r)
-        if key not in seen:
-            seen.add(key)
-            resolved_roots.append(r)
-    return resolved_roots
+    return runtime_roots() or configured_media_roots(include_app_dirs=True)
 
 
 def _is_path_within_roots(resolved_path: "Path", allowed_roots: List["Path"]) -> bool:

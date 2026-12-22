@@ -30,7 +30,10 @@ def test_se_fixes_apply_to_file_but_not_editor_data(tmp_path):
     fixed = "1\n00:00:01,000 --> 00:00:02,000\nΜια πολύ\nμεγάλη γραμμή\n\n2\n00:00:02,000 --> 00:00:03,000\nΔεύτερη\n"
 
     with patch("utils.storage.load_project_metadata", return_value={"target_language": "Greek"}), \
-         patch("utils.storage.load_global_config", return_value={"apply_subtitle_edit_fixes": True}), \
+         patch("utils.storage.load_global_config", return_value={
+             "apply_subtitle_edit_fixes": True,
+             "arr_path_mappings": [{"remote": "/media", "local": str(tmp_path)}],
+         }), \
          patch("utils.storage.save_episode_metadata"), \
          patch("utils.source_clean.reconstruct_cleaned_srt", return_value="RAW_SRT"), \
          patch("services.translation_service._run_se_cli", return_value=fixed) as se:
@@ -82,7 +85,10 @@ def test_se_skipped_when_disabled(tmp_path):
     metadata = {"arr_media_path": str(media)}
 
     with patch("utils.storage.load_project_metadata", return_value={"target_language": "Greek"}), \
-         patch("utils.storage.load_global_config", return_value={"apply_subtitle_edit_fixes": False}), \
+         patch("utils.storage.load_global_config", return_value={
+             "apply_subtitle_edit_fixes": False,
+             "arr_path_mappings": [{"remote": "/media", "local": str(tmp_path)}],
+         }), \
          patch("utils.storage.save_episode_metadata"), \
          patch("utils.source_clean.reconstruct_cleaned_srt", return_value="RAW_SRT"), \
          patch("services.translation_service._run_se_cli") as se:
