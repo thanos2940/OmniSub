@@ -15,7 +15,7 @@ import threading
 import logging
 import os
 import warnings
-from typing import List, Dict, Optional, Set, Tuple
+from typing import Any, List, Dict, Optional, Set, Tuple
 from datetime import datetime, timedelta
 
 import numpy as np
@@ -1199,10 +1199,27 @@ _ORIGINAL_TM_SEARCH = TranslationMemory.search
 # Glossary-as-RAG: filter glossary by chunk relevance
 # ---------------------------------------------------------------------------
 
+def build_glossary_matcher(
+    glossary: Optional[Dict],
+    vocab: Optional[Set[str]] = None,
+) -> Optional[Any]:
+    """Build a reusable ``Matcher`` for a glossary and everyday-word vocabulary.
+
+    Returns ``None`` when ``glossary`` has no terms. ``vocab=None`` defaults to
+    ``COMMON_WORDS``, while an explicit empty ``set()`` disables disambiguation.
+    """
+    if not glossary or not glossary.get("terms"):
+        return None
+    from utils.glossary_judgment import COMMON_WORDS, Matcher
+    effective_vocab = COMMON_WORDS if vocab is None else vocab
+    return Matcher(glossary["terms"], effective_vocab)
+
+
 def filter_glossary_for_chunk(
     glossary: Dict,
     source_lines: List[str],
     vocab: Optional[Set[str]] = None,
+    matcher: Optional[Any] = None,
 ) -> Dict:
     """Return only glossary terms that appear in the given source lines.
 
@@ -1217,18 +1234,22 @@ def filter_glossary_for_chunk(
         vocab: Optional everyday-word vocabulary for single-word disambiguation.
             Defaults to ``COMMON_WORDS`` when omitted (``None``). Pass an
             explicit empty set ``set()`` to disable disambiguation.
+        matcher: Optional prebuilt ``Matcher`` from ``build_glossary_matcher``.
+            When provided, avoids rebuilding the glossary n-gram index per call.
 
     Returns:
         Filtered glossary dict with the same structure, containing only
         terms whose source text appears in at least one source line.
     """
-    if not glossary or not glossary.get("terms"):
+    if not glossary or not glossary.get("terms") or not source_lines:
         return {"terms": []}
 
     # Whole words only ("Ren" is not the inside of "current"), plurals and possessives included.
-    from utils.glossary_judgment import COMMON_WORDS, Matcher
-    effective_vocab = COMMON_WORDS if vocab is None else vocab
-    found = {h["term"].lower() for h in Matcher(glossary["terms"], effective_vocab).find_all(source_lines)}
+    if matcher is None:
+        matcher = build_glossary_matcher(glossary, vocab=vocab)
+        if matcher is None:
+            return {"terms": []}
+    found = {h["term"].lower() for h in matcher.find_all(source_lines)}
     relevant = [t for t in glossary["terms"] if (t.get("term") or "").lower() in found]
 
     return {"terms": relevant}

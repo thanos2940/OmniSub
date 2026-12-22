@@ -15,7 +15,11 @@ from utils.srt_parser import build_scene_ast, build_macro_chunks, get_scene_cont
 from utils.llm_utils import strip_reasoning_blocks
 from utils.structured_output import parse_structured
 from utils.rate_limiter import translation_rate_limiter, active_model_var
-from utils.translation_memory import build_priority_glossary_block, filter_glossary_for_chunk
+from utils.translation_memory import (
+    build_glossary_matcher,
+    build_priority_glossary_block,
+    filter_glossary_for_chunk,
+)
 from utils.character_profiles import CharacterProfileManager
 from utils.jobs_manager import update_job, jobs
 
@@ -64,11 +68,12 @@ def _build_priority_block(
     source_texts: List[str],
     vocab: Any,
     has_active_cache: bool,
+    matcher: Any = None,
 ) -> str:
     """Build priority glossary block (reminder when cached, full when uncached) above SYSTEM_GLOSSARY_LIMIT."""
     if len((glossary or {}).get("terms") or []) <= SYSTEM_GLOSSARY_LIMIT:
         return ""
-    filtered = filter_glossary_for_chunk(glossary, source_texts, vocab=vocab)
+    filtered = filter_glossary_for_chunk(glossary, source_texts, vocab=vocab, matcher=matcher)
     if not filtered.get("terms"):
         return ""
     if has_active_cache:
@@ -557,6 +562,11 @@ async def _process_targeted_retranslation(job_id: str, project_name: str, affect
         )
         glossary = cache_state["bible"].glossary
         glossary_vocab = _load_project_glossary_vocab(project_name, glossary)
+        glossary_matcher = (
+            build_glossary_matcher(glossary, vocab=glossary_vocab)
+            if len((glossary or {}).get("terms") or []) > SYSTEM_GLOSSARY_LIMIT
+            else None
+        )
 
         temperature = storage.get_project_setting(metadata, "temperature")
         top_k = storage.get_project_setting(metadata, "top_k")
@@ -603,6 +613,7 @@ async def _process_targeted_retranslation(job_id: str, project_name: str, affect
                         source_texts,
                         glossary_vocab,
                         has_active_cache=bool(cache_state["context_cache_name"]),
+                        matcher=glossary_matcher,
                     )
 
                     character_block = ""
@@ -765,6 +776,11 @@ async def _process_retranslation_for_comparison(
         )
         glossary = cache_state["bible"].glossary
         glossary_vocab = _load_project_glossary_vocab(project_name, glossary)
+        glossary_matcher = (
+            build_glossary_matcher(glossary, vocab=glossary_vocab)
+            if len((glossary or {}).get("terms") or []) > SYSTEM_GLOSSARY_LIMIT
+            else None
+        )
 
         temperature = storage.get_project_setting(project_meta, "temperature")
         top_k = storage.get_project_setting(project_meta, "top_k")
@@ -797,6 +813,7 @@ async def _process_retranslation_for_comparison(
                 whole_sources,
                 glossary_vocab,
                 has_active_cache=bool(cache_state["context_cache_name"]),
+                matcher=glossary_matcher,
             )
 
             character_block = ""
@@ -887,6 +904,7 @@ async def _process_retranslation_for_comparison(
                         source_texts,
                         glossary_vocab,
                         has_active_cache=bool(cache_state["context_cache_name"]),
+                        matcher=glossary_matcher,
                     )
 
                     character_block = ""

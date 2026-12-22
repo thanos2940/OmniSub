@@ -60,13 +60,14 @@ class _WindowContext:
     Discarded when ``run_once`` returns so metadata, glossary, or bible edits
     take effect on the next run.
     """
-    __slots__ = ("project_meta", "tms", "vocabularies", "bibles", "completed_plans")
+    __slots__ = ("project_meta", "tms", "vocabularies", "glossary_matchers", "bibles", "completed_plans")
 
     def __init__(self):
         self.project_meta: Dict[str, Dict] = {}
-        self.tms: Dict[tuple, object] = {}          # (project, target_code) -> TranslationMemory
-        self.vocabularies: Dict[str, object] = {}   # project -> vocab (may be None)
-        self.bibles: Dict[tuple, object] = {}       # (project, target_code, model) -> Bible
+        self.tms: Dict[tuple, object] = {}               # (project, target_code) -> TranslationMemory
+        self.vocabularies: Dict[str, object] = {}        # project -> vocab (may be None)
+        self.glossary_matchers: Dict[str, object] = {}   # project -> Matcher (may be None)
+        self.bibles: Dict[tuple, object] = {}            # (project, target_code, model) -> Bible
         self.completed_plans: List["_ItemPlan"] = []
 
 
@@ -203,7 +204,11 @@ class BatchTranslator:
             except Exception as e:
                 logger.warning(f"Batch: failed to apply song lyrics memory for {project}/{episode}: {e}")
 
-        from utils.translation_memory import filter_glossary_for_chunk, build_priority_glossary_block
+        from utils.translation_memory import (
+            build_glossary_matcher,
+            build_priority_glossary_block,
+            filter_glossary_for_chunk,
+        )
         tm_sim_threshold = float(config.get("tm_similarity_threshold", 0.80))
         tm_exact_threshold = float(config.get("tm_exact_match_threshold", 0.95))
 
@@ -286,6 +291,7 @@ class BatchTranslator:
                 return ""
 
         glossary_vocab = None
+        glossary_matcher = None
         if not bible.glossary_in_system and (bible.glossary or {}).get("terms"):
             if ctx is not None and project in ctx.vocabularies:
                 glossary_vocab = ctx.vocabularies[project]
@@ -297,6 +303,12 @@ class BatchTranslator:
                     glossary_vocab = None
                 if ctx is not None:
                     ctx.vocabularies[project] = glossary_vocab
+            if ctx is not None and project in ctx.glossary_matchers:
+                glossary_matcher = ctx.glossary_matchers[project]
+            else:
+                glossary_matcher = build_glossary_matcher(bible.glossary, vocab=glossary_vocab)
+                if ctx is not None:
+                    ctx.glossary_matchers[project] = glossary_matcher
 
         reqs: List[TranslationRequest] = []
         if use_whole_episode:
@@ -305,7 +317,12 @@ class BatchTranslator:
             few_shot_block = _build_chunk_few_shot(untranslated_indices, whole_sources)
             priority_block = ""
             if not bible.glossary_in_system:
-                filtered = filter_glossary_for_chunk(bible.glossary, whole_sources, vocab=glossary_vocab)
+                filtered = filter_glossary_for_chunk(
+                    bible.glossary,
+                    whole_sources,
+                    vocab=glossary_vocab,
+                    matcher=glossary_matcher,
+                )
                 if filtered.get("terms"):
                     priority_block = build_priority_glossary_block(filtered)
             collect_terms = bool(config.get("new_terms_suggest_enabled", True))
@@ -352,7 +369,12 @@ class BatchTranslator:
 
                 priority_block = ""
                 if not bible.glossary_in_system:
-                    filtered = filter_glossary_for_chunk(bible.glossary, source_texts, vocab=glossary_vocab)
+                    filtered = filter_glossary_for_chunk(
+                        bible.glossary,
+                        source_texts,
+                        vocab=glossary_vocab,
+                        matcher=glossary_matcher,
+                    )
                     if filtered.get("terms"):
                         priority_block = build_priority_glossary_block(filtered)
                 context_hint = get_boundary_context_hint(

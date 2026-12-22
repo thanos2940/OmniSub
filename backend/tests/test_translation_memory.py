@@ -16,6 +16,7 @@ from utils.translation_memory import (
     OnnxMiniLMEmbedder,
     TranslationMemory,
     _text_hash,
+    build_glossary_matcher,
     encode_texts_cached,
     filter_glossary_for_chunk,
     get_embedder,
@@ -314,6 +315,64 @@ def test_filter_glossary_for_chunk_empty_inputs():
     assert filter_glossary_for_chunk(None, ["Hello world"]) == {"terms": []}
     glossary = {"terms": [{"term": "Tanjiro", "translation": "Ταντζίρο"}]}
     assert filter_glossary_for_chunk(glossary, []) == {"terms": []}
+
+
+def test_filter_glossary_for_chunk_prebuilt_matcher_matches_uncached_and_avoids_rebuilds(monkeypatch):
+    from utils.glossary_judgment import Matcher
+
+    assert build_glossary_matcher(None) is None
+    assert build_glossary_matcher({}) is None
+    assert build_glossary_matcher({"terms": []}) is None
+
+    glossary = {
+        "terms": [
+            {"term": "Pillar", "translation": "Πυλώνας", "type": "title"},
+            {"term": "Load", "translation": "Φόρτωση", "type": "other", "sense": "the menu command"},
+            {"term": "Tanjiro", "translation": "Ταντζίρο", "type": "character"},
+            {"term": "Survey Corps", "translation": "Σώμα Αναγνώρισης", "type": "organization"},
+        ]
+    }
+    chunks = [
+        [
+            "The pillar collapsed during the quake.",
+            "You carry a heavy load.",
+            "Tanjiro joined the Survey Corps.",
+        ],
+        [
+            "He became a Pillar last year.",
+            "Please select Load to continue.",
+        ],
+        [],
+    ]
+
+    for vocab in (None, {"pillar", "load"}, set()):
+        matcher = build_glossary_matcher(glossary, vocab=vocab)
+        assert matcher is not None
+        for lines in chunks:
+            expected = filter_glossary_for_chunk(glossary, lines, vocab=vocab)
+            actual = filter_glossary_for_chunk(glossary, lines, vocab=vocab, matcher=matcher)
+            assert actual == expected
+
+    init_calls = 0
+    orig_init = Matcher.__init__
+
+    def spy_init(self, *args, **kwargs):
+        nonlocal init_calls
+        init_calls += 1
+        return orig_init(self, *args, **kwargs)
+
+    monkeypatch.setattr(Matcher, "__init__", spy_init)
+
+    # Empty source_lines returns early without constructing a Matcher.
+    assert filter_glossary_for_chunk(glossary, []) == {"terms": []}
+    assert init_calls == 0
+
+    # Building once and filtering multiple chunks constructs Matcher only once.
+    prebuilt = build_glossary_matcher(glossary, vocab={"pillar", "load"})
+    assert init_calls == 1
+    for lines in chunks:
+        filter_glossary_for_chunk(glossary, lines, vocab={"pillar", "load"}, matcher=prebuilt)
+    assert init_calls == 1
 def test_format_few_shot_block_ranks_verified_over_unverified_and_by_score():
     search_results = {}
     # 5 early unverified matches (cues 0..4, scores 0.81..0.85)

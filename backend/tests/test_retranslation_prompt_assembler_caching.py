@@ -104,11 +104,13 @@ async def test_targeted_retranslation_uses_prompt_assembler_context_cache_single
         return {"term5"}
 
     filter_vocab_seen = []
+    filter_matchers_seen = []
     orig_filter = batch_runner.filter_glossary_for_chunk
 
-    def spy_filter(glossary, lines, vocab=None):
+    def spy_filter(glossary, lines, vocab=None, matcher=None):
         filter_vocab_seen.append(vocab)
-        return orig_filter(glossary, lines, vocab=vocab)
+        filter_matchers_seen.append(matcher)
+        return orig_filter(glossary, lines, vocab=vocab, matcher=matcher)
 
     writeback_calls = []
 
@@ -155,9 +157,12 @@ async def test_targeted_retranslation_uses_prompt_assembler_context_cache_single
     # 3. Non-Japanese work omits honorific rules in system_instruction
     assert all("honorific" not in (c["system_instruction"] or "").lower() for c in generate_calls)
 
-    # 4. project_vocabulary loaded once and passed to filter_glossary_for_chunk
+    # 4. project_vocabulary and Matcher loaded/built once and reused across filter_glossary_for_chunk calls
     assert vocab_calls == ["WesternDrama"]
     assert filter_vocab_seen == [{"term5"}, {"term5"}]
+    assert len(filter_matchers_seen) == 2
+    assert filter_matchers_seen[0] is not None
+    assert filter_matchers_seen[0] is filter_matchers_seen[1]
 
     # 5. ASS passthrough and blank cues excluded from prompt and untouched on save
     assert "SIGN TITLE" not in generate_calls[0]["prompt"]
@@ -365,3 +370,65 @@ def test_batch_ops_delegates_without_duplicated_loop():
     assert "build_macro_chunks" not in src
     assert "build_scene_ast" not in src
     assert "_shared_process_retranslation_for_comparison" in src
+
+
+@pytest.mark.asyncio
+async def test_glossary_matcher_reused_across_scenes_in_batch_runner(monkeypatch):
+    """Multi-scene comparison retranslation with >60 glossary terms constructs Matcher only once."""
+    from services.translation import batch_runner
+    from utils import storage
+    from utils.glossary_judgment import Matcher
+    from utils.jobs_manager import jobs
+
+    proj_meta = {
+        "show_name": "MatcherReuseShow",
+        "origin_country": "US",
+        "original_language": "en",
+        "target_language": "Greek",
+        "glossary": _make_glossary(75),
+        "context_guide": "Show guide",
+    }
+    multi_scene_cues = _make_cues(36, pause_every=12, pause_ms=4000)
+    multi_scene_cues[0]["original"] = "Term5 enters the room."
+    multi_scene_cues[12]["original"] = "Term10 answers back."
+    multi_scene_cues[24]["original"] = "Term20 leaves the stage."
+
+    matcher_inits = 0
+    orig_init = Matcher.__init__
+
+    def spy_init(self, *args, **kwargs):
+        nonlocal matcher_inits
+        matcher_inits += 1
+        return orig_init(self, *args, **kwargs)
+
+    async def fake_generate(**kwargs):
+        return '{"lines": [{"i": 1, "t": "Μετάφραση"}]}'
+
+    monkeypatch.setattr(Matcher, "__init__", spy_init)
+    monkeypatch.setattr(storage, "load_project_metadata", lambda p: proj_meta)
+    monkeypatch.setattr(storage, "load_resolved_project_metadata", lambda p: proj_meta)
+    monkeypatch.setattr(storage, "load_episode", lambda p, e: {"data": deepcopy(multi_scene_cues)})
+    monkeypatch.setattr(storage, "load_episode_metadata", lambda p, e: {})
+    monkeypatch.setattr(storage, "save_episode", lambda *a, **k: None)
+    monkeypatch.setattr(
+        storage,
+        "load_global_config",
+        lambda: {
+            "context_cache_enabled": False,
+            "character_profiles_enabled": False,
+            "whole_episode_max_cues": 10,
+            "max_lines_per_scene": 12,
+            "macro_chunking": False,
+        },
+    )
+    monkeypatch.setattr("adk_agents.llm_factory.generate", fake_generate)
+
+    jobs["j_matcher_reuse"] = MagicMock(cancelled=False)
+    try:
+        await batch_runner._process_retranslation_for_comparison(
+            "j_matcher_reuse", "MatcherReuseShow", "S01E01", "Greek", "gemini-2.5-flash", "cmp_matcher"
+        )
+    finally:
+        jobs.pop("j_matcher_reuse", None)
+
+    assert matcher_inits == 1
