@@ -360,8 +360,8 @@ async def update_settings(settings: SettingsRequest):
     if "second_engine" in payload and payload["second_engine"] not in engine_policy.SECOND_MODES:
         raise HTTPException(status_code=422, detail="second_engine must be one of: " + ", ".join(engine_policy.SECOND_MODES))
     storage.save_global_config(payload)
-    # Reload rate-limit config in case rpm/rpd or model limits changed.
-    per_model_rate_limiter.load_config_and_state()
+    # Reload rate-limit config in place in case rpm/rpd or model limits changed.
+    per_model_rate_limiter.reload_config(payload.get("rate_limits"))
     result = {"status": "success"}
     engines_after = {k: payload.get(k, v) for k, v in engines_before.items()}
     if engines_after != engines_before:
@@ -440,16 +440,12 @@ async def get_rate_limit_stats():
 async def configure_rate_limit(model: str = "default", rpm: int = 15, rpd: int = 1500):
     if rpm < 1 or rpd < 1:
         raise HTTPException(status_code=422, detail="rpm and rpd must be at least 1.")
-    limiter = per_model_rate_limiter.get_limiter(model)
-    limiter.requests_per_minute = rpm
-    limiter.daily_limit = rpd
-    
     cfg = storage.load_global_config()
-    rate_limits = cfg.get("rate_limits", {})
+    rate_limits = dict(cfg.get("rate_limits") or {})
     rate_limits[model] = {"rpm": rpm, "rpd": rpd}
     storage.save_global_config({"rate_limits": rate_limits})
-    
-    per_model_rate_limiter.load_config_and_state()
+
+    per_model_rate_limiter.reload_config(rate_limits)
     return {"status": "updated", "model": model, "rpm": rpm, "rpd": rpd}
 
 
