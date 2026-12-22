@@ -127,18 +127,19 @@ def test_sample_media_dir_deduplicates_and_caps_probes(monkeypatch, tmp_path):
     monkeypatch.setattr(health_router.storage, "list_projects", lambda: projects)
     monkeypatch.setattr(health_router.storage, "list_episodes", lambda p: episodes)
 
+    offline_root = tmp_path / "offline_mount"
+
     def fake_load_meta(p, ep):
         read_calls.append((p, ep))
-        return {"arr_media_path": f"/offline_mount/{p}/Season 1/{ep}.mkv"}
+        return {"arr_media_path": str(offline_root / p / "Season 1" / f"{ep}.mkv")}
 
     monkeypatch.setattr(health_router.storage, "load_episode_metadata", fake_load_meta)
 
     orig_exists = Path.exists
 
     def tracking_exists(self):
-        s = str(self)
-        if s.startswith("/offline_mount/"):
-            exists_calls.append(s)
+        if self.is_relative_to(offline_root):
+            exists_calls.append(str(self))
             return False
         return orig_exists(self)
 
@@ -159,6 +160,7 @@ def test_sample_media_dir_skips_empty_paths_and_finds_reachable(monkeypatch, tmp
 
     reachable_dir = tmp_path / "media" / "ShowC" / "Season 1"
     reachable_dir.mkdir(parents=True)
+    missing_media_path = tmp_path / "definitely_missing_mount_xyz" / "Show" / "ep.mkv"
 
     projects = ["empty_show_1", "empty_show_2", "offline_show", "reachable_show"]
     episodes_by_project = {
@@ -175,7 +177,7 @@ def test_sample_media_dir_skips_empty_paths_and_finds_reachable(monkeypatch, tmp
         if p.startswith("empty_show"):
             return {}
         if p == "offline_show":
-            return {"arr_media_path": "/definitely_missing_mount_xyz/Show/ep.mkv"}
+            return {"arr_media_path": str(missing_media_path)}
         return {"arr_media_path": str(reachable_dir / f"{ep}.mkv")}
 
     monkeypatch.setattr(health_router.storage, "load_episode_metadata", fake_load_meta)
@@ -191,7 +193,7 @@ async def test_full_health_runs_probes_concurrently_and_keeps_event_loop_respons
     import time
     from contextlib import ExitStack
 
-    delay = 0.08  # 80 ms per probe; 7 probes sequentially would take >= 560 ms
+    delay = 0.12  # 120 ms per probe; 7 probes sequentially would take >= 840 ms
 
     def slow_config():
         time.sleep(0.03)
@@ -268,10 +270,10 @@ async def test_full_health_runs_probes_concurrently_and_keeps_event_loop_respons
     assert res["worker"]["status"] == "pass"
     assert res["ffmpeg"]["status"] == "pass"
     assert res["disk"]["status"] == "pass"
-    # 7 probes x 80ms = 560ms sequentially; concurrently should be ~110ms (30ms config + 80ms probes).
-    assert elapsed < 0.35, f"Probes did not overlap concurrently: elapsed={elapsed:.3f}s"
-    # Event loop must not stall for the 80ms blocking SQLite/disk/tools calls.
-    assert max_gap < 0.05, f"Event loop stalled for {max_gap * 1000:.1f} ms"
+    # 7 probes x 120ms = 840ms sequentially; concurrently should be ~150ms (30ms config + 120ms probes).
+    assert elapsed < 0.50, f"Probes did not overlap concurrently: elapsed={elapsed:.3f}s"
+    # Event loop must not stall for the 120ms blocking SQLite/disk/tools calls.
+    assert max_gap < 0.08, f"Event loop stalled for {max_gap * 1000:.1f} ms"
 
 
 @pytest.mark.asyncio
