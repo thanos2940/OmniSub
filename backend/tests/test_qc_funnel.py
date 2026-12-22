@@ -1210,6 +1210,49 @@ async def test_repair_pass_preserves_cooccurring_glossary_flag_on_alignment_reje
     assert "missing glossary term" in rows[0]["review_issues"]
     assert "mis-aligned" in rows[0]["review_issues"]
 
+def test_validate_line_and_lines_do_not_match_sentence_initial_words_to_uppercase_acronyms():
+    glossary = {
+        "terms": [
+            {"term": "IT", "translation": "Πληροφορική", "case_sensitive": True},
+            {"term": "US", "translation": "ΗΠΑ", "case_sensitive": True},
+            {"term": "AI", "translation": "Τεχνητή Νοημοσύνη", "case_sensitive": True},
+            {"term": "iPhone", "translation": "Άιφον", "case_sensitive": True},
+            {"term": "Will", "translation": "Γουίλ", "case_sensitive": True},
+        ]
+    }
+
+    # Sentence-initial everyday words and wrong-case variants produce zero missing-glossary issues
+    assert validate_line("It is raining outside.", "Βρέχει έξω.", "el", glossary=glossary) == []
+    assert validate_line("It's raining outside.", "Βρέχει έξω.", "el", glossary=glossary) == []
+    assert validate_line("Us? We didn't do it!", "Εμείς; Δεν το κάναμε εμείς!", "el", glossary=glossary) == []
+    assert validate_line("Ai is the best idol.", "Η Άι είναι το καλύτερο είδωλο.", "el", glossary=glossary) == []
+    assert validate_line("Iphone is on the table.", "Το κινητό είναι στο τραπέζι.", "el", glossary=glossary) == []
+
+    # True uppercase acronym occurrences, inflections, mixed-case exact/shouting, and proper-noun shouting still flag
+    issues_it = validate_line("Call IT now.", "Κάλεσε το τμήμα τώρα.", "el", glossary=glossary)
+    assert any("missing glossary term 'IT'" in issue for issue in issues_it)
+
+    issues_it_poss = validate_line("IT's servers are down.", "Οι διακομιστές έπεσαν.", "el", glossary=glossary)
+    assert any("missing glossary term 'IT'" in issue for issue in issues_it_poss)
+
+    issues_us = validate_line("He left the US.", "Έφυγε από τη χώρα.", "el", glossary=glossary)
+    assert any("missing glossary term 'US'" in issue for issue in issues_us)
+
+    issues_ai = validate_line("The AI answered.", "Το σύστημα απάντησε.", "el", glossary=glossary)
+    assert any("missing glossary term 'AI'" in issue for issue in issues_ai)
+
+    issues_ais = validate_line("The AIs answered.", "Τα συστήματα απάντησαν.", "el", glossary=glossary)
+    assert any("missing glossary term 'AI'" in issue for issue in issues_ais)
+
+    issues_iphone = validate_line("CHECK YOUR IPHONE!", "Έλεγξε το κινητό σου!", "el", glossary=glossary)
+    assert any("missing glossary term 'iPhone'" in issue for issue in issues_iphone)
+
+    issues_will = validate_line("WILL!", "Έλα!", "el", glossary=glossary)
+    assert any("missing glossary term 'Will'" in issue for issue in issues_will)
+
+
+
+
 
 
 

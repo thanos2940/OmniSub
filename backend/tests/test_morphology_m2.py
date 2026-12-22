@@ -737,6 +737,45 @@ class TestGlossaryTermIndex:
         assert raw_idx.match_source("Find the holy grail.") == []
         assert raw_idx.match_source("Find the Holy Grail.") == [2]
 
+    def test_case_sensitive_uppercase_acronyms_and_mixed_case_full_token_matching(self):
+        """GlossaryTermIndex compares full tokens so sentence-initial words do not match uppercase acronyms."""
+        entries = [
+            ("IT", "Πληροφορική"),
+            ("US", "ΗΠΑ"),
+            ("AI", "Τεχνητή Νοημοσύνη"),
+        ]
+        idx = GlossaryTermIndex(
+            entries,
+            source_lang="English",
+            target_lang="Greek",
+            normalization=True,
+            stemming=True,
+            case_sensitive=[True, True, True],
+        )
+        assert idx.match_source("It is raining outside.") == []
+        assert idx.match_source("It's raining outside.") == []
+        assert idx.match_source("Us? We didn't do it!") == []
+        assert idx.match_source("Ai is the best idol.") == []
+
+        assert idx.match_source("Call IT now.") == [0]
+        assert idx.match_source("IT's servers are down.") == [0]
+        assert idx.match_source("He left the US.") == [1]
+        assert idx.match_source("The AI answered.") == [2]
+
+        mixed_idx = GlossaryTermIndex(
+            [("iPhone", "Άιφον"), ("Will", "Γουίλ")],
+            source_lang="English",
+            target_lang="Greek",
+            normalization=True,
+            stemming=True,
+            case_sensitive=[True, True],
+        )
+        assert mixed_idx.match_source("Iphone is misspelled.") == []
+        assert mixed_idx.match_source("Check your iPhone.") == [0]
+        assert mixed_idx.match_source("CHECK YOUR IPHONE!") == [0]
+        assert mixed_idx.match_source("WILL!") == [1]
+        assert mixed_idx.match_source("I will help you.") == []
+
     @pytest.mark.parametrize("normalization", [True, False])
     def test_enforcer_and_violations_respect_case_sensitive_and_sense(self, normalization):
         """enforce_glossary and detect_glossary_violations honor case_sensitive and skip sense-scoped terms."""

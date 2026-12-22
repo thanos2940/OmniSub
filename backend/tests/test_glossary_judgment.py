@@ -248,3 +248,60 @@ def test_matcher_allow_overlapping_and_enforce_case_sensitive():
     assert names(m.find("Light the fire.", enforce_case_sensitive=True)) == []
     assert names(m.find("Turn off the light.", enforce_case_sensitive=True)) == []
 
+
+def test_full_token_case_matching_for_acronyms_inflections_mixed_case_and_shouting():
+    from utils.text_normalize import tokens_match_case
+
+    # Direct helper checks
+    assert tokens_match_case(["IT"], ["IT"])
+    assert not tokens_match_case(["IT"], ["It"])
+    assert not tokens_match_case(["IT"], ["it"])
+    assert tokens_match_case(["IT"], ["IT's"], allow_inflection=True)
+    assert tokens_match_case(["IT"], ["IT’s"], allow_inflection=True)
+    assert not tokens_match_case(["IT"], ["It's"], allow_inflection=True)
+    assert tokens_match_case(["AI"], ["AIs"], allow_inflection=True)
+    assert not tokens_match_case(["AI"], ["Ais"], allow_inflection=True)
+    assert tokens_match_case(["Will"], ["WILL"])
+    assert tokens_match_case(["Will"], ["WILL'S"], allow_inflection=True)
+    assert tokens_match_case(["iPhone"], ["iPhone"])
+    assert tokens_match_case(["iPhone"], ["IPHONE"])
+    assert not tokens_match_case(["iPhone"], ["Iphone"])
+    assert not tokens_match_case(["load"], ["LOAD"])
+    assert not tokens_match_case(["Will"], ["HELLO"])
+
+    terms = [
+        {"term": "IT", "translation": "Πληροφορική", "case_sensitive": True},
+        {"term": "US", "translation": "ΗΠΑ", "case_sensitive": True},
+        {"term": "AI", "translation": "Τεχνητή Νοημοσύνη", "case_sensitive": True},
+        {"term": "iPhone", "translation": "iPhone", "case_sensitive": True},
+        {"term": "Will", "translation": "Γουίλ", "case_sensitive": True},
+    ]
+    m = Matcher(terms, glossary_judgment.COMMON_WORDS)
+
+    # Sentence-initial everyday words must not match uppercase acronyms
+    assert names(m.find("It is raining outside.", enforce_case_sensitive=True)) == []
+    assert names(m.find("It's raining outside.", enforce_case_sensitive=True)) == []
+    assert names(m.find("Us? We didn't do it!", enforce_case_sensitive=True)) == []
+    assert names(m.find("Ai is the best idol.", enforce_case_sensitive=True)) == []
+    assert names(m.find("Ais are not acronyms.", enforce_case_sensitive=True)) == []
+
+    # True uppercase acronyms and their inflected forms must match
+    assert names(m.find("Call IT now.", enforce_case_sensitive=True)) == ["IT"]
+    assert names(m.find("IT's servers are down.", enforce_case_sensitive=True)) == ["IT"]
+    assert names(m.find("IT’s servers are down.", enforce_case_sensitive=True)) == ["IT"]
+    assert names(m.find("He left the US.", enforce_case_sensitive=True)) == ["US"]
+    assert names(m.find("The US's policy changed.", enforce_case_sensitive=True)) == ["US"]
+    assert names(m.find("The AI answered.", enforce_case_sensitive=True)) == ["AI"]
+    assert names(m.find("The AIs answered.", enforce_case_sensitive=True)) == ["AI"]
+    assert names(m.find("The AI's answer was clear.", enforce_case_sensitive=True)) == ["AI"]
+
+    # Mixed-case terms match exact or all-caps shouting, not title-cased variants
+    assert names(m.find("Check your iPhone.", enforce_case_sensitive=True)) == ["iPhone"]
+    assert names(m.find("CHECK YOUR IPHONE!", enforce_case_sensitive=True)) == ["iPhone"]
+    assert names(m.find("Iphone is misspelled.", enforce_case_sensitive=True)) == []
+
+    # Shouting cues on proper nouns remain matched
+    assert names(m.find("WILL!", enforce_case_sensitive=True)) == ["Will"]
+    assert names(m.find("WILL'S jacket is here!", enforce_case_sensitive=True)) == ["Will"]
+
+

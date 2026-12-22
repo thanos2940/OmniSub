@@ -477,6 +477,75 @@ def _tokenize_preserving_case(text: str) -> List[str]:
     return re.findall(r'\w+', text)
 
 
+def _strip_case_preserving_inflection(expected: str, source: str) -> str:
+    """Strip English possessive/plural suffixes from ``source`` while preserving base-token case."""
+    exp_low = expected.lower()
+    cand = source
+    cand_low = cand.lower()
+
+    if cand_low.endswith("'s"):
+        cand = cand[:-2]
+        cand_low = cand.lower()
+        if cand_low == exp_low:
+            return cand
+
+    if cand_low.endswith("ies") and len(cand_low) > 4:
+        if cand_low[:-3] + "y" == exp_low:
+            y_char = "Y" if cand[-3:].isupper() else "y"
+            return cand[:-3] + y_char
+    elif cand_low.endswith("es") and len(cand_low) > 4:
+        if cand_low[:-2] == exp_low:
+            return cand[:-2]
+        if cand_low[:-1] == exp_low:
+            return cand[:-1]
+    elif cand_low.endswith("s") and not cand_low.endswith("ss") and len(cand_low) >= 3:
+        if cand_low[:-1] == exp_low:
+            return cand[:-1]
+
+    return source
+
+
+def _token_case_matches(expected: str, source_base: str) -> bool:
+    """Accept exact case match or all-caps shouting when the glossary token has an uppercase letter."""
+    if source_base == expected:
+        return True
+    return source_base.isupper() and any(ch.isupper() for ch in expected)
+
+
+def tokens_match_case(
+    expected_tokens: Sequence[str],
+    source_tokens: Sequence[str],
+    *,
+    allow_inflection: bool = False,
+) -> bool:
+    """Compare full tokens for case-sensitive glossary matching.
+
+    Accepts each token pair when the source base token matches the glossary token
+    exactly, or when the source base token is all uppercase and the glossary token
+    contains at least one uppercase letter (preserving shouting cues like ``WILL!``).
+    When ``allow_inflection=True``, English possessive/plural suffixes on the source
+    token are stripped before comparing base tokens.
+    """
+    if len(expected_tokens) != len(source_tokens):
+        return False
+    for expected_raw, source_raw in zip(expected_tokens, source_tokens):
+        expected = expected_raw.replace("’", "'")
+        source = source_raw.replace("’", "'")
+        exp_norm = expected.lower().replace("ς", "σ")
+        src_norm = source.lower().replace("ς", "σ")
+        if src_norm == exp_norm:
+            source_base = source
+        elif allow_inflection:
+            source_base = _strip_case_preserving_inflection(expected, source)
+            if source_base.lower().replace("ς", "σ") != exp_norm:
+                return False
+        else:
+            return False
+        if not _token_case_matches(expected, source_base):
+            return False
+    return True
+
+
 class GlossaryTermIndex:
     """Pre-indexed glossary matcher with exact `contains_term` semantics.
 
@@ -514,7 +583,7 @@ class GlossaryTermIndex:
         self._has_case_sensitive = any(self._case_sensitive)
 
         self._src_ngram_index: Dict[Tuple[str, ...], List[int]] = {}
-        self._src_case_initials: Dict[int, Tuple[str, ...]] = {}
+        self._src_case_tokens: Dict[int, Tuple[str, ...]] = {}
         self._src_lengths: Tuple[int, ...] = ()
         self._src_substrings: List[Tuple[int, str, bool]] = []
 
@@ -545,7 +614,7 @@ class GlossaryTermIndex:
                     else:
                         bucket.append(idx)
                     if self._case_sensitive[idx]:
-                        self._src_case_initials[idx] = tuple(t[:1] for t in raw_src_toks)
+                        self._src_case_tokens[idx] = tuple(raw_src_toks)
                     src_lengths.add(len(src_toks))
 
             if tgt_term:
@@ -598,7 +667,7 @@ class GlossaryTermIndex:
         matched: Set[int] = set()
         ngram_index = self._src_ngram_index
         case_sensitive = self._case_sensitive
-        case_initials = self._src_case_initials
+        case_tokens = self._src_case_tokens
         for n in self._src_lengths:
             if n > num_tokens:
                 break
@@ -613,10 +682,8 @@ class GlossaryTermIndex:
                 for idx in hits:
                     if idx in matched:
                         continue
-                    if case_sensitive[idx]:
-                        expected = case_initials[idx]
-                        if any(a != b[:1] for a, b in zip(expected, raw_span)):
-                            continue
+                    if case_sensitive[idx] and not tokens_match_case(case_tokens[idx], raw_span):
+                        continue
                     matched.add(idx)
 
         if not matched:
