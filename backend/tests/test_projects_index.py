@@ -367,3 +367,178 @@ def test_backfill_populates_projects_index(isolated_index):
         "CustomManual",
         "IgnoredManual",
     }
+
+
+EXCLUDED_BLOB_FIELDS = (
+    "glossary",
+    "context_guide",
+    "song_lyrics_memory",
+    "context_cache_slots",
+    "settings",
+)
+
+
+def _seed_rich_arr_projects():
+    storage.create_project(
+        "ShowAlpha",
+        {
+            "show_name": "Alpha",
+            "type": "show",
+            "arr_source": "sonarr",
+            "arr_media_type": "series",
+            "target_language": "Greek",
+            "arr_last_sync": "2026-10-30T10:00:00",
+            "arr_total_episodes": 10,
+            "arr_translated_episodes": 4,
+            "arr_tvdb_id": "12345",
+            "arr_imdb_id": "tt0123456",
+            "arr_year": 2024,
+            "glossary": BIG_GLOSSARY,
+            "context_guide": "Detailed show guide " * 100,
+            "song_lyrics_memory": {"op": "lyrics"},
+            "context_cache_slots": {"default": {"id": "c1"}},
+            "settings": {"inherit_glossary": True},
+        },
+    )
+    storage.create_project(
+        "MovieBeta",
+        {
+            "show_name": "Beta Movie",
+            "type": "movie",
+            "arr_source": "radarr",
+            "arr_media_type": "movie",
+            "target_language": "Greek",
+            "arr_last_sync": "2026-10-31T09:00:00",
+            "arr_total_episodes": 1,
+            "arr_translated_episodes": 1,
+            "arr_tmdb_id": "67890",
+            "arr_radarr_id": "42",
+            "arr_year": 2025,
+            "glossary": BIG_GLOSSARY,
+            "context_guide": "Movie guide " * 100,
+            "song_lyrics_memory": {"ed": "ending"},
+            "context_cache_slots": {"default": {"id": "c2"}},
+            "settings": {"inherit_context": False},
+        },
+    )
+    storage.create_project(
+        "ManualProject",
+        {
+            "show_name": "Manual Show",
+            "type": "show",
+            "target_language": "English",
+            "glossary": BIG_GLOSSARY,
+            "context_guide": "Manual guide " * 50,
+            "settings": {"inherit_glossary": False},
+        },
+    )
+
+
+def test_cold_projects_list_and_arr_library_use_projects_index_without_disk_metadata_reads(
+    isolated_index, monkeypatch
+):
+    from routers import projects as projects_router
+
+    _seed_rich_arr_projects()
+    storage.invalidate_arr_library_cache()
+
+    load_spy = MagicMock(
+        side_effect=AssertionError("load_project_metadata must not be called on projects_index fast path")
+    )
+    monkeypatch.setattr(project_store, "load_project_metadata", load_spy)
+    monkeypatch.setattr(storage, "load_project_metadata", load_spy)
+
+    summaries = projects_router._get_projects_list()
+    arr_lib = storage.get_arr_library()
+
+    assert not load_spy.called
+    assert [s["name"] for s in summaries] == ["ManualProject", "MovieBeta", "ShowAlpha"]
+    for s in summaries:
+        for field in EXCLUDED_BLOB_FIELDS:
+            assert field not in s
+
+    alpha_summary = next(s for s in summaries if s["name"] == "ShowAlpha")
+    assert alpha_summary["show_name"] == "Alpha"
+    assert alpha_summary["arr_tvdb_id"] == "12345"
+    assert alpha_summary["arr_imdb_id"] == "tt0123456"
+    assert alpha_summary["arr_year"] == 2024
+    assert alpha_summary["translation_priority"] == "normal"
+    assert alpha_summary["arr_disabled"] is False
+
+    beta_summary = next(s for s in summaries if s["name"] == "MovieBeta")
+    assert beta_summary["arr_tmdb_id"] == "67890"
+    assert beta_summary["arr_radarr_id"] == "42"
+
+    assert arr_lib["totals"] == {"series": 1, "movies": 1, "disabled": 0}
+    assert arr_lib["last_sync"] == "2026-10-31T09:00:00"
+    alpha_arr = arr_lib["series"][0]
+    assert alpha_arr["name"] == "ShowAlpha"
+    assert alpha_arr["episode_count"] == 10
+    assert alpha_arr["translated_count"] == 4
+    assert alpha_arr["arr_tvdb_id"] == "12345"
+    for group in ("series", "movies", "disabled"):
+        for entry in arr_lib[group]:
+            for field in EXCLUDED_BLOB_FIELDS:
+                assert field not in entry
+        for cached_entry in stats_and_index._arr_library_cache[group]:
+            for field in EXCLUDED_BLOB_FIELDS:
+                assert field not in cached_entry
+
+
+def test_projects_list_and_arr_library_fallback_and_backfill_on_empty_or_sqlite_error(
+    isolated_index, monkeypatch
+):
+    from routers import projects as projects_router
+
+    _, _, db_file = isolated_index
+    _seed_rich_arr_projects()
+    expected_projects = projects_router._get_projects_list()
+    expected_arr = storage.get_arr_library()
+
+    # Empty projects_index -> fallback to disk scan + backfill.
+    with sqlite3.connect(db_file) as conn:
+        conn.execute("DELETE FROM projects_index")
+        conn.commit()
+    storage.invalidate_arr_library_cache()
+
+    assert projects_router._get_projects_list() == expected_projects
+
+    # Backfill should now satisfy cold get_arr_library with zero load_project_metadata calls.
+    storage.invalidate_arr_library_cache()
+    with monkeypatch.context() as mp:
+        load_spy = MagicMock(side_effect=AssertionError("should read repopulated projects_index"))
+        mp.setattr(project_store, "load_project_metadata", load_spy)
+        assert storage.get_arr_library() == expected_arr
+        assert not load_spy.called
+
+    # SQLite error -> both endpoints still fall back cleanly and omit blob fields.
+    storage.invalidate_arr_library_cache()
+    monkeypatch.setattr(
+        metadata_index,
+        "list_projects_index",
+        MagicMock(side_effect=sqlite3.OperationalError("database is locked")),
+    )
+    fallback_projects = projects_router._get_projects_list()
+    fallback_arr = storage.get_arr_library()
+    assert fallback_projects == expected_projects
+    assert fallback_arr == expected_arr
+
+
+def test_update_library_cache_keeps_arr_library_entries_projected(isolated_index):
+    _seed_rich_arr_projects()
+    # Warm _arr_library_cache
+    arr_before = storage.get_arr_library()
+    assert arr_before["series"][0]["translated_count"] == 4
+
+    meta = storage.load_project_metadata("ShowAlpha")
+    meta["arr_translated_episodes"] = 9
+    meta["glossary"] = BIG_GLOSSARY
+    meta["context_guide"] = "Updated huge guide " * 200
+    storage.save_project_metadata("ShowAlpha", meta)
+
+    arr_after = storage.get_arr_library()
+    entry = arr_after["series"][0]
+    assert entry["translated_count"] == 9
+    for field in EXCLUDED_BLOB_FIELDS:
+        assert field not in entry
+

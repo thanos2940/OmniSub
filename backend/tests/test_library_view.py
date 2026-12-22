@@ -33,7 +33,11 @@ def clean():
 
 def _project(name, **meta):
     storage.create_project(name, {"show_name": name, "target_language": "Greek", "glossary": BIG_GLOSSARY,
-                                  "context_guide": "A long guide " * 200, **meta})
+                                  "context_guide": "A long guide " * 200,
+                                  "song_lyrics_memory": {"opening": "La la la " * 100},
+                                  "context_cache_slots": {"slot1": {"name": "cached"}},
+                                  "settings": {"inherit_glossary": True, "inherit_context": True},
+                                  **meta})
 
 
 def _library():
@@ -71,15 +75,59 @@ def test_a_changed_project_is_seen_at_once():
     assert storage.get_library()["series"][0]["translated_count"] == 7
 
 
+EXCLUDED_BLOB_FIELDS = (
+    "glossary",
+    "context_guide",
+    "song_lyrics_memory",
+    "context_cache_slots",
+    "settings",
+)
+
+
 def test_the_endpoint_answers_far_less_than_the_full_metadata():
     _library()
     from main import app
     client = TestClient(app)
     lean = client.get("/api/library")
-    full = client.get("/integrations/arr/library")
-    assert lean.status_code == 200 and full.status_code == 200
+    projects = client.get("/projects")
+    api_projects = client.get("/api/projects")
+    arr_lib = client.get("/integrations/arr/library")
+    full_single = client.get("/projects/Harbour Lights")
+
+    assert lean.status_code == 200
+    assert projects.status_code == 200
+    assert api_projects.status_code == 200
+    assert arr_lib.status_code == 200
+    assert full_single.status_code == 200
+
     assert [e["name"] for e in lean.json()["series"]] == ["Harbour Lights"]
-    assert len(lean.content) * 20 < len(full.content)   # the glossaries and guides stay out
+    assert [e["name"] for e in arr_lib.json()["series"]] == ["Harbour Lights"]
+    assert len(projects.json()) == 5
+    assert api_projects.json() == projects.json()
+
+    # Single-project detail endpoint still returns full resolved metadata.
+    full_body = full_single.json()
+    assert "glossary" in full_body and len(full_body["glossary"]["terms"]) == 500
+    assert "context_guide" in full_body and full_body["context_guide"]
+    assert "song_lyrics_memory" in full_body
+    assert "settings" in full_body
+
+    # Every projected list endpoint across all 5 projects is far smaller than a single full project.
+    for resp in (lean, projects, api_projects, arr_lib):
+        assert len(resp.content) * 5 < len(full_single.content)
+
+    # Heavy metadata blobs must stay absent from /api/library, /projects, and /integrations/arr/library.
+    for group in ("series", "movies", "universes", "other", "ignored"):
+        for entry in lean.json()[group]:
+            for field in EXCLUDED_BLOB_FIELDS:
+                assert field not in entry
+    for entry in projects.json():
+        for field in EXCLUDED_BLOB_FIELDS:
+            assert field not in entry
+    for group in ("series", "movies", "disabled"):
+        for entry in arr_lib.json()[group]:
+            for field in EXCLUDED_BLOB_FIELDS:
+                assert field not in entry
 
 
 def test_the_snapshot_counts_waiting_and_running_work_per_title():
