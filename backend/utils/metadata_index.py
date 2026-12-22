@@ -16,7 +16,7 @@ import sqlite3
 import threading
 from contextlib import contextmanager
 from pathlib import Path
-from typing import List, Dict, Optional, Set, Tuple, Union
+from typing import Any, List, Dict, Optional, Sequence, Set, Tuple, Union
 
 from utils.paths import DB_FILE
 
@@ -121,6 +121,7 @@ def _init():
                     original_exists INTEGER DEFAULT 0,
                     disabled INTEGER DEFAULT 0,
                     arr_secondary_of TEXT,
+                    line_count INTEGER,
                     PRIMARY KEY (project, episode)
                 )
                 """
@@ -132,6 +133,8 @@ def _init():
                 c.execute("ALTER TABLE episodes_index ADD COLUMN needs_review INTEGER DEFAULT 0")
             if "arr_secondary_of" not in cols:
                 c.execute("ALTER TABLE episodes_index ADD COLUMN arr_secondary_of TEXT")
+            if "line_count" not in cols:
+                c.execute("ALTER TABLE episodes_index ADD COLUMN line_count INTEGER")
             c.execute("CREATE INDEX IF NOT EXISTS idx_ei_review ON episodes_index(disabled, needs_review, project, episode)")
             c.execute("CREATE INDEX IF NOT EXISTS idx_ei_translated ON episodes_index(disabled, translated, project, episode)")
             c.execute("CREATE INDEX IF NOT EXISTS idx_ei_project_untranslated ON episodes_index(project, disabled, original_exists, has_target, episode)")
@@ -278,18 +281,20 @@ def upsert(
     review_count: Optional[int] = None,
 ) -> None:
     try:
+        line_count = _optional_int(meta.get("line_count"))
         with _conn() as c:
             if review_count is not None:
                 c.execute(
                     """
-                    INSERT INTO episodes_index (project, episode, has_target, translated, src_fp, translated_fp, original_exists, disabled, needs_review, arr_secondary_of)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    INSERT INTO episodes_index (project, episode, has_target, translated, src_fp, translated_fp, original_exists, disabled, needs_review, arr_secondary_of, line_count)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(project, episode) DO UPDATE SET
                         has_target=excluded.has_target, translated=excluded.translated,
                         src_fp=excluded.src_fp, translated_fp=excluded.translated_fp,
                         original_exists=excluded.original_exists, disabled=excluded.disabled,
                         needs_review=excluded.needs_review,
-                        arr_secondary_of=excluded.arr_secondary_of
+                        arr_secondary_of=excluded.arr_secondary_of,
+                        line_count=COALESCE(excluded.line_count, episodes_index.line_count)
                     """,
                     (
                         project, episode,
@@ -301,6 +306,7 @@ def upsert(
                         1 if disabled else 0,
                         int(review_count),
                         meta.get("arr_secondary_of"),
+                        line_count,
                     ),
                 )
             else:
@@ -308,13 +314,14 @@ def upsert(
                 # needs_review untouched on conflict so we never clobber the real count.
                 c.execute(
                     """
-                    INSERT INTO episodes_index (project, episode, has_target, translated, src_fp, translated_fp, original_exists, disabled, needs_review, arr_secondary_of)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, COALESCE(?, 0), ?)
+                    INSERT INTO episodes_index (project, episode, has_target, translated, src_fp, translated_fp, original_exists, disabled, needs_review, arr_secondary_of, line_count)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, COALESCE(?, 0), ?, ?)
                     ON CONFLICT(project, episode) DO UPDATE SET
                         has_target=excluded.has_target, translated=excluded.translated,
                         src_fp=excluded.src_fp, translated_fp=excluded.translated_fp,
                         original_exists=excluded.original_exists, disabled=excluded.disabled,
-                        arr_secondary_of=excluded.arr_secondary_of
+                        arr_secondary_of=excluded.arr_secondary_of,
+                        line_count=COALESCE(excluded.line_count, episodes_index.line_count)
                     """,
                     (
                         project, episode,
@@ -326,6 +333,7 @@ def upsert(
                         1 if disabled else 0,
                         meta.get("needs_review_count"),
                         meta.get("arr_secondary_of"),
+                        line_count,
                     ),
                 )
             c.commit()
@@ -965,6 +973,16 @@ class MetadataIndex:
     def find_project_by_radarr_id(self, projects_root: str, radarr_id) -> Optional[str]:
         return find_project_by_radarr_id(projects_root, radarr_id)
 
+    def get_project_priorities(
+        self, projects_root: str, project_names: Sequence[str]
+    ) -> Dict[str, Dict[str, Any]]:
+        return get_project_priorities(projects_root, project_names)
+
+    def get_episodes_batch(
+        self, pairs: Sequence[Tuple[str, str]]
+    ) -> Dict[Tuple[str, str], Dict[str, Any]]:
+        return get_episodes_batch(pairs)
+
     def count_project_episodes(self, project: str) -> Optional[Tuple[int, int]]:
         return count_project_episodes(project)
 
@@ -1084,6 +1102,87 @@ def count_project_episodes(project: str) -> Optional[Tuple[int, int]]:
         return None
 
 
+def get_project_priorities(
+    projects_root: str,
+    project_names: Sequence[str],
+) -> Dict[str, Dict[str, Any]]:
+    """Batch-fetch project priority fields from projects_index in chunks of 500 keys.
+
+    Returns a mapping ``{name: {"translation_priority": ..., "arr_disabled": bool}}``
+    for indexed projects. Missing projects are omitted so callers can fall back to
+    ``storage.load_project_metadata()``.
+    """
+    unique_names = list(dict.fromkeys(p for p in project_names if p))
+    if not unique_names:
+        return {}
+    result: Dict[str, Dict[str, Any]] = {}
+    try:
+        with _conn() as c:
+            for i in range(0, len(unique_names), 500):
+                chunk = unique_names[i : i + 500]
+                placeholders = ",".join("?" for _ in chunk)
+                rows = c.execute(
+                    f"""
+                    SELECT name, translation_priority, arr_disabled
+                    FROM projects_index
+                    WHERE projects_root = ? AND name IN ({placeholders})
+                    """,
+                    [projects_root, *chunk],
+                ).fetchall()
+                for r in rows:
+                    result[r["name"]] = {
+                        "translation_priority": r["translation_priority"],
+                        "arr_disabled": bool(r["arr_disabled"]),
+                    }
+    except Exception as e:
+        logger.warning(f"metadata_index get_project_priorities failed: {e}")
+        return {}
+    return result
+
+
+def get_episodes_batch(
+    pairs: Sequence[Tuple[str, str]],
+) -> Dict[Tuple[str, str], Dict[str, Any]]:
+    """Batch-fetch ``(line_count, has_target, src_fp, translated_fp)`` from episodes_index
+    in chunks of 500 ``(project, episode)`` keys.
+
+    Missing pairs are omitted and unbackfilled ``line_count`` values are ``None`` so
+    callers can fall back to ``storage.load_episode_metadata()``.
+    """
+    unique_pairs = list(dict.fromkeys((p, ep) for p, ep in pairs if p and ep))
+    if not unique_pairs:
+        return {}
+    result: Dict[Tuple[str, str], Dict[str, Any]] = {}
+    try:
+        with _conn() as c:
+            for i in range(0, len(unique_pairs), 500):
+                chunk = unique_pairs[i : i + 500]
+                values_clause = ",".join("(?,?)" for _ in chunk)
+                params: List[str] = []
+                for proj, ep in chunk:
+                    params.append(proj)
+                    params.append(ep)
+                rows = c.execute(
+                    f"""
+                    SELECT project, episode, line_count, has_target, src_fp, translated_fp
+                    FROM episodes_index
+                    WHERE (project, episode) IN (VALUES {values_clause})
+                    """,
+                    params,
+                ).fetchall()
+                for r in rows:
+                    result[(r["project"], r["episode"])] = {
+                        "line_count": r["line_count"],
+                        "has_target": bool(r["has_target"]),
+                        "src_fp": r["src_fp"],
+                        "translated_fp": r["translated_fp"],
+                    }
+    except Exception as e:
+        logger.warning(f"metadata_index get_episodes_batch failed: {e}")
+        return {}
+    return result
+
+
 def count_episodes_by_projects(projects: List[str]) -> Dict[str, Tuple[int, int]]:
     """Batch-fetch (non_sibling_total, translated_count) for multiple projects from episodes_index."""
     if not projects:
@@ -1159,18 +1258,20 @@ def backfill() -> int:
                     1 if original_exists else 0,
                     1 if disabled else 0,
                     meta.get("arr_secondary_of"),
+                    _optional_int(meta.get("line_count")),
                 ))
                 if len(batch) >= 200:
                     with _conn() as c:
                         c.executemany(
                             """
-                            INSERT INTO episodes_index (project, episode, has_target, translated, src_fp, translated_fp, original_exists, disabled, arr_secondary_of)
-                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            INSERT INTO episodes_index (project, episode, has_target, translated, src_fp, translated_fp, original_exists, disabled, arr_secondary_of, line_count)
+                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                             ON CONFLICT(project, episode) DO UPDATE SET
                                 has_target=excluded.has_target, translated=excluded.translated,
                                 src_fp=excluded.src_fp, translated_fp=excluded.translated_fp,
                                 original_exists=excluded.original_exists, disabled=excluded.disabled,
-                                arr_secondary_of=excluded.arr_secondary_of
+                                arr_secondary_of=excluded.arr_secondary_of,
+                                line_count=COALESCE(excluded.line_count, episodes_index.line_count)
                             """,
                             batch,
                         )
@@ -1182,13 +1283,14 @@ def backfill() -> int:
             with _conn() as c:
                 c.executemany(
                     """
-                    INSERT INTO episodes_index (project, episode, has_target, translated, src_fp, translated_fp, original_exists, disabled, arr_secondary_of)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    INSERT INTO episodes_index (project, episode, has_target, translated, src_fp, translated_fp, original_exists, disabled, arr_secondary_of, line_count)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(project, episode) DO UPDATE SET
                         has_target=excluded.has_target, translated=excluded.translated,
                         src_fp=excluded.src_fp, translated_fp=excluded.translated_fp,
                         original_exists=excluded.original_exists, disabled=excluded.disabled,
-                        arr_secondary_of=excluded.arr_secondary_of
+                        arr_secondary_of=excluded.arr_secondary_of,
+                        line_count=COALESCE(excluded.line_count, episodes_index.line_count)
                     """,
                     batch,
                 )

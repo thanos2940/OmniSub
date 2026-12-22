@@ -1571,3 +1571,267 @@ class TestAgentTaskLookupContainment:
                 assert json.loads(outside_manifest.read_text(encoding="utf-8")) == original_payload
 
 
+# ===========================================================================
+# Batched metadata index lookups & single-transaction commits
+# ===========================================================================
+
+class TestBatchedQueueMetadataAndCommits:
+
+    def test_metadata_index_line_count_migration_upsert_backfill_and_chunking(self, tmp_path, monkeypatch):
+        from utils import metadata_index
+
+        db_path = tmp_path / "legacy_index.db"
+        monkeypatch.setattr(metadata_index, "DB_FILE", db_path)
+        metadata_index._close_thread_connection()
+
+        # Simulate a legacy database created before line_count existed.
+        import sqlite3
+        legacy = sqlite3.connect(db_path)
+        legacy.execute("""
+            CREATE TABLE episodes_index (
+                project TEXT NOT NULL,
+                episode TEXT NOT NULL,
+                has_target INTEGER DEFAULT 0,
+                translated INTEGER DEFAULT 0,
+                src_fp TEXT,
+                translated_fp TEXT,
+                original_exists INTEGER DEFAULT 0,
+                disabled INTEGER DEFAULT 0,
+                needs_review INTEGER DEFAULT 0,
+                arr_secondary_of TEXT,
+                PRIMARY KEY (project, episode)
+            )
+        """)
+        legacy.execute(
+            "INSERT INTO episodes_index (project, episode, has_target) VALUES (?, ?, ?)",
+            ("LegacyProj", "S01E01", 1),
+        )
+        legacy.commit()
+        legacy.close()
+
+        # _init() should ALTER TABLE to add nullable line_count, leaving legacy rows NULL.
+        metadata_index._init()
+        batch = metadata_index.get_episodes_batch([("LegacyProj", "S01E01")])
+        assert batch[("LegacyProj", "S01E01")]["line_count"] is None
+        assert batch[("LegacyProj", "S01E01")]["has_target"] is True
+
+        # upsert() stores line_count (including 0) and preserves it when omitted on partial update.
+        metadata_index.upsert("LegacyProj", "S01E02", {"line_count": 42, "arr_has_target": True}, True, False)
+        metadata_index.upsert("LegacyProj", "S01E03", {"line_count": 0}, True, False)
+        metadata_index.upsert("LegacyProj", "S01E02", {"arr_has_target": True}, True, False)
+        got = metadata_index.get_episodes_batch([("LegacyProj", "S01E02"), ("LegacyProj", "S01E03")])
+        assert got[("LegacyProj", "S01E02")]["line_count"] == 42
+        assert got[("LegacyProj", "S01E03")]["line_count"] == 0
+
+        # Chunking over >500 keys works cleanly for both batch helpers.
+        many_projects = [f"P{i}" for i in range(520)]
+        many_pairs = [(f"P{i}", "S01E01") for i in range(520)]
+        metadata_index.upsert_project("/root", "P519", {"translation_priority": "ignored", "arr_disabled": True})
+        metadata_index.upsert("P519", "S01E01", {"line_count": 17, "arr_has_target": False}, True, True)
+        proj_map = metadata_index.get_project_priorities("/root", many_projects)
+        ep_map = metadata_index.get_episodes_batch(many_pairs)
+        assert proj_map["P519"] == {"translation_priority": "ignored", "arr_disabled": True}
+        assert ep_map[("P519", "S01E01")]["line_count"] == 17
+
+        # Restore default DB connection state for subsequent tests.
+        metadata_index._close_thread_connection()
+
+    def test_metadata_index_backfill_populates_line_count(self):
+        from utils import metadata_index
+
+        storage.create_project("BackfillLineCountProj", {"show_name": "BackfillLineCountProj", "target_language": "Greek"})
+        storage.save_episode("BackfillLineCountProj", "S01E01", SRT_CUES, {"line_count": 77})
+        with metadata_index._conn() as c:
+            c.execute(
+                "UPDATE episodes_index SET line_count = NULL WHERE project=? AND episode=?",
+                ("BackfillLineCountProj", "S01E01"),
+            )
+            c.commit()
+        assert metadata_index.get_episodes_batch([("BackfillLineCountProj", "S01E01")])[("BackfillLineCountProj", "S01E01")]["line_count"] is None
+
+        metadata_index.backfill()
+        assert metadata_index.get_episodes_batch([("BackfillLineCountProj", "S01E01")])[("BackfillLineCountProj", "S01E01")]["line_count"] == 77
+
+    def test_list_pending_tasks_batches_indexed_lookups_and_respects_ignored_and_explicit_priorities(self, service):
+        from utils.translation_queue import PRIORITY_SYNC, PRIORITY_BACKLOG, PRIORITY_RUN_NOW
+
+        storage.create_project("BatchActiveProj", {"show_name": "BatchActiveProj", "target_language": "Greek", "translation_priority": "normal"})
+        storage.save_episode("BatchActiveProj", "S01E01", SRT_CUES, {"line_count": len(SRT_CUES)})
+        storage.create_project("BatchIgnoredProj", {"show_name": "BatchIgnoredProj", "target_language": "Greek", "translation_priority": "ignored", "arr_disabled": True})
+        storage.save_episode("BatchIgnoredProj", "S01E01", SRT_CUES, {"line_count": len(SRT_CUES)})
+
+        q = TranslationQueue()
+        id_active = q.enqueue("BatchActiveProj", "S01E01", priority=PRIORITY_SYNC, kind=KIND_TRANSLATION)
+        q.enqueue("BatchIgnoredProj", "S01E01", priority=PRIORITY_SYNC, kind=KIND_TRANSLATION, lang="es")
+        q.enqueue("BatchIgnoredProj", "S01E01", priority=PRIORITY_BACKLOG, kind=KIND_TRANSLATION, lang="fr")
+        id_manual = q.enqueue("BatchIgnoredProj", "S01E01", priority=PRIORITY_MANUAL, kind=KIND_TRANSLATION, lang="de")
+        id_run_now = q.enqueue("BatchIgnoredProj", "S01E01", priority=PRIORITY_RUN_NOW, kind=KIND_TRANSLATION, lang="it")
+        id_forced = q.enqueue("BatchIgnoredProj", "S01E01", priority=PRIORITY_SYNC, kind=KIND_TRANSLATION, lang="pt", options={"force": True})
+
+        with patch.object(storage, "load_project_metadata", wraps=storage.load_project_metadata) as spy_proj, \
+             patch.object(storage, "load_episode_metadata", wraps=storage.load_episode_metadata) as spy_ep:
+            pending = service.list_pending_tasks()
+
+        assert spy_proj.call_count == 0
+        assert spy_ep.call_count == 0
+        ids = [item["id"] for item in pending]
+        assert ids == [id_run_now, id_manual, id_active, id_forced]
+        assert all(item["total_cues"] == len(SRT_CUES) for item in pending)
+
+    def test_list_pending_tasks_null_line_count_and_unindexed_project_fallback(self, service):
+        from utils import metadata_index
+        from utils.storage_modules.atomic_io import _get_resolved_projects_dir
+
+        storage.create_project("BatchFallbackProj", {"show_name": "BatchFallbackProj", "target_language": "Greek"})
+        storage.save_episode("BatchFallbackProj", "S01E01", SRT_CUES, {"line_count": len(SRT_CUES)})
+
+        # Simulate unindexed project and migrated episode row with NULL line_count.
+        with metadata_index._conn() as c:
+            c.execute(
+                "DELETE FROM projects_index WHERE projects_root=? AND name=?",
+                (str(_get_resolved_projects_dir()), "BatchFallbackProj"),
+            )
+            c.execute(
+                "UPDATE episodes_index SET line_count = NULL WHERE project=? AND episode=?",
+                ("BatchFallbackProj", "S01E01"),
+            )
+            c.commit()
+
+        q = TranslationQueue()
+        q.enqueue("BatchFallbackProj", "S01E01", priority=PRIORITY_MANUAL, kind=KIND_TRANSLATION, lang="")
+        q.enqueue("BatchFallbackProj", "S01E01", priority=PRIORITY_MANUAL, kind=KIND_TRANSLATION, lang="es")
+
+        with patch.object(storage, "load_project_metadata", wraps=storage.load_project_metadata) as spy_proj, \
+             patch.object(storage, "load_episode_metadata", wraps=storage.load_episode_metadata) as spy_ep:
+            pending = service.list_pending_tasks()
+
+        assert len(pending) == 2
+        assert all(item["total_cues"] == len(SRT_CUES) for item in pending)
+        # Fallback reads are deduplicated per distinct project / episode.
+        assert spy_proj.call_count == 1
+        assert spy_ep.call_count == 1
+
+    def test_reconcile_queue_batches_primary_language_and_handles_stale_and_explicit(self, service):
+        storage.create_project("ReconcileBatchProj", {"show_name": "ReconcileBatchProj", "target_language": "Greek"})
+        storage.save_episode("ReconcileBatchProj", "S01E01", SRT_CUES, {
+            "arr_has_target": True,
+            "arr_sub_fingerprint": "fp_a",
+            "arr_translated_from_fingerprint": "fp_a",
+        })
+        storage.save_episode("ReconcileBatchProj", "S01E02", SRT_CUES, {
+            "arr_has_target": True,
+            "arr_sub_fingerprint": "fp_new",
+            "arr_translated_from_fingerprint": "fp_old",
+        })
+        storage.save_episode("ReconcileBatchProj", "S01E03", SRT_CUES, {
+            "arr_has_target": False,
+        })
+        storage.save_episode("ReconcileBatchProj", "S01E04", SRT_CUES, {
+            "arr_has_target": True,
+            "arr_sub_fingerprint": "fp_b",
+            "arr_translated_from_fingerprint": "fp_b",
+        })
+
+        id_done = _enqueue("ReconcileBatchProj", "S01E01")
+        id_stale = _enqueue("ReconcileBatchProj", "S01E02")
+        id_missing = _enqueue("ReconcileBatchProj", "S01E03")
+        id_mode = _enqueue("ReconcileBatchProj", "S01E04", mode="gaps")
+        id_force = _enqueue("ReconcileBatchProj", "S01E04", force=True)
+        id_orig = _enqueue("ReconcileBatchProj", "S01E04", translation_type="original")
+
+        with patch.object(storage, "load_episode_metadata", wraps=storage.load_episode_metadata) as spy_ep:
+            reconciled = service.reconcile_queue_with_storage()
+
+        assert reconciled == 1
+        assert spy_ep.call_count == 0
+        assert _row(id_done)["status"] == "completed"
+        for qid in (id_stale, id_missing, id_mode, id_force, id_orig):
+            assert _row(qid)["status"] == "pending"
+
+    def test_reconcile_queue_secondary_language_fallback_and_deduplication(self, service):
+        storage.create_project("ReconcileLangProj", {"show_name": "ReconcileLangProj", "target_language": "Greek"})
+        storage.save_episode("ReconcileLangProj", "S01E01", SRT_CUES, {
+            "arr_has_target": False,
+            "arr_sub_fingerprint": "fp_curr",
+            "arr_targets": {
+                "es": {"has_target": True, "translated_from_fingerprint": "fp_curr"},
+                "fr": {"has_target": True, "translated_from_fingerprint": "fp_stale"},
+            },
+        })
+
+        q = TranslationQueue()
+        id_es = q.enqueue("ReconcileLangProj", "S01E01", priority=PRIORITY_MANUAL, kind=KIND_TRANSLATION, lang="es")
+        id_fr = q.enqueue("ReconcileLangProj", "S01E01", priority=PRIORITY_MANUAL, kind=KIND_TRANSLATION, lang="fr")
+
+        with patch.object(storage, "load_episode_metadata", wraps=storage.load_episode_metadata) as spy_ep:
+            reconciled = service.reconcile_queue_with_storage()
+
+        assert reconciled == 1
+        assert spy_ep.call_count == 1
+        assert _row(id_es)["status"] == "completed"
+        assert _row(id_fr)["status"] == "pending"
+
+    def test_mark_tasks_completed_batch_single_transaction_jobs_and_rollback(self, service):
+        from utils.jobs_manager import jobs, JobStatus
+
+        storage.create_project("TxBatchProj", {"show_name": "TxBatchProj", "target_language": "Greek"})
+        items = []
+        created_job_ids = []
+        for idx in range(1, 6):
+            ep = f"S01E0{idx}"
+            qid = _enqueue("TxBatchProj", ep)
+            items.append(("TxBatchProj", ep, qid))
+            job_id = f"bg_{qid}"
+            jobs[job_id] = JobStatus(id=job_id, project_name="TxBatchProj", episode_name=ep, status="running")
+            created_job_ids.append(job_id)
+
+        traced_sql = []
+        q = TranslationQueue()
+        with q._conn() as conn:
+            conn.set_trace_callback(traced_sql.append)
+            try:
+                completed = service.mark_tasks_completed_batch(items)
+            finally:
+                conn.set_trace_callback(None)
+
+        try:
+            assert completed == 5
+            assert sum(1 for s in traced_sql if s.strip().upper() == "BEGIN IMMEDIATE") == 1
+            assert sum(1 for s in traced_sql if s.strip().upper() == "COMMIT") == 1
+            for _, _, qid in items:
+                assert _row(qid)["status"] == "completed"
+            for jid in created_job_ids:
+                assert jobs[jid].status == "completed"
+        finally:
+            for jid in created_job_ids:
+                jobs.pop(jid, None)
+
+        # Verify rollback on SQLite error leaves all rows untouched and closes transaction.
+        rb_id1 = _enqueue("TxBatchProj", "S02E01")
+        rb_id2 = _enqueue("TxBatchProj", "S02E02")
+        with q._conn() as conn:
+            conn.execute(
+                f"""
+                CREATE TEMP TRIGGER fail_second_batch_update
+                BEFORE UPDATE ON translation_queue
+                WHEN NEW.id = '{rb_id2}'
+                BEGIN
+                    SELECT RAISE(ABORT, 'simulated batch failure');
+                END
+                """
+            )
+            try:
+                with pytest.raises(Exception, match="simulated batch failure"):
+                    service.mark_tasks_completed_batch([
+                        ("TxBatchProj", "S02E01", rb_id1),
+                        ("TxBatchProj", "S02E02", rb_id2),
+                    ])
+                assert not conn.in_transaction
+            finally:
+                conn.execute("DROP TRIGGER IF EXISTS temp.fail_second_batch_update")
+
+        assert _row(rb_id1)["status"] == "pending"
+        assert _row(rb_id2)["status"] == "pending"
+
+
+

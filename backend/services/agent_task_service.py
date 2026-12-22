@@ -227,16 +227,53 @@ class AgentTaskService(WorkspacesMixin, SubmissionMixin, KnowledgeMixin, AuditMi
                 priority_rank=_agent_priority_rank,
                 limit=None,
             )
-        items = []
+        if not rows:
+            return []
+
+        from services.queue_service import skips_ignored
+        from utils import metadata_index
+        from utils.storage_modules.atomic_io import _get_resolved_projects_dir
+
+        projects_root = str(_get_resolved_projects_dir())
+        distinct_projects = list(dict.fromkeys(r["project_name"] for r in rows))
+        project_meta_map: Dict[str, Dict[str, Any]] = metadata_index.get_project_priorities(
+            projects_root, distinct_projects
+        )
+
+        kept = []
         for r in rows:
             opts = _options(r)
-            if _ignored_item(r, opts):
+            proj = r["project_name"]
+            proj_meta = project_meta_map.get(proj)
+            if proj_meta is None:
+                proj_meta = storage.load_project_metadata(proj) or {}
+                project_meta_map[proj] = proj_meta
+            if skips_ignored(proj_meta, r["priority"], opts):
                 continue  # cancelled when it would be claimed
+            kept.append((r, opts))
+
+        if not kept:
+            return []
+
+        distinct_episodes = list(dict.fromkeys((r["project_name"], r["episode_name"]) for r, _ in kept))
+        episode_index_map = metadata_index.get_episodes_batch(distinct_episodes)
+        episode_fallback_cache: Dict[tuple, Dict[str, Any]] = {}
+
+        items = []
+        for r, opts in kept:
+            proj = r["project_name"]
+            ep = r["episode_name"]
             item = {k: r[k] for k in ("id", "project_name", "episode_name", "priority", "status", "created_at", "lang")}
             item["engine"] = opts.get("engine") or "model"
             item["mode"] = opts.get("mode") or "gaps"
-            meta = storage.load_episode_metadata(r["project_name"], r["episode_name"]) or {}
-            item["total_cues"] = meta.get("line_count") or 0
+            ep_info = episode_index_map.get((proj, ep))
+            line_count = ep_info["line_count"] if ep_info is not None else None
+            if line_count is None:
+                key = (proj, ep)
+                if key not in episode_fallback_cache:
+                    episode_fallback_cache[key] = storage.load_episode_metadata(proj, ep) or {}
+                line_count = episode_fallback_cache[key].get("line_count") or 0
+            item["total_cues"] = line_count or 0
             items.append(item)
         return items
 
