@@ -21,6 +21,7 @@ from datetime import datetime, timedelta
 import numpy as np
 
 from utils.paths import TRANSLATION_MEMORY_DIR as TM_DIR
+from utils.text_normalize import strip_subtitle_markup
 
 logger = logging.getLogger(__name__)
 
@@ -40,8 +41,9 @@ def _similarity(hit: Dict) -> float:
 
 
 def _normalize_line(text: str) -> str:
-    """Canonical form for exact-match comparison and hashing: casefolded, alphanumeric tokens separated by single spaces."""
-    return " ".join("".join(ch if ch.isalnum() else " " for ch in (text or "").casefold()).split())
+    """Canonical form for exact-match comparison and hashing: strip subtitle markup, casefold, alphanumeric tokens separated by single spaces."""
+    stripped = strip_subtitle_markup(text or "")
+    return " ".join("".join(ch if ch.isalnum() else " " for ch in stripped.casefold()).split())
 
 
 def _same_line(a: str, b: str) -> bool:
@@ -430,6 +432,13 @@ def _legacy_text_hash(text: str) -> str:
     return hashlib.sha256((text or "").strip().lower().encode("utf-8")).hexdigest()[:16]
 
 
+def _legacy_pre_markup_text_hash(text: str) -> str:
+    """Legacy normalized hash computed before subtitle markup stripping."""
+    norm = " ".join("".join(ch if ch.isalnum() else " " for ch in (text or "").casefold()).split())
+    key = norm if norm else (text or "").strip().lower()
+    return hashlib.sha256(key.encode("utf-8")).hexdigest()[:16]
+
+
 def _text_hash(text: str) -> str:
     """Stable content hash for deduplication and normalized exact-match lookup.
 
@@ -439,6 +448,15 @@ def _text_hash(text: str) -> str:
     norm = _normalize_line(text)
     key = norm if norm else (text or "").strip().lower()
     return hashlib.sha256(key.encode("utf-8")).hexdigest()[:16]
+
+
+def _all_text_hashes(text: str) -> Tuple[str, ...]:
+    """Return current and legacy content hashes for ``text`` without duplicates."""
+    return tuple(dict.fromkeys((
+        _text_hash(text),
+        _legacy_pre_markup_text_hash(text),
+        _legacy_text_hash(text),
+    )))
 
 
 # ---------------------------------------------------------------------------
@@ -561,7 +579,10 @@ class TranslationMemory:
                 speaker_key = _normalize_speaker(row_char)
                 dedup_key = (norm_h, speaker_key)
                 dedup_pairs[dedup_key] = (s_clean, t_clean, row_char)
-                legacy_hashes_by_key.setdefault(dedup_key, set()).add(_legacy_text_hash(s_clean))
+                legacy_hashes_by_key.setdefault(dedup_key, set()).update((
+                    _legacy_pre_markup_text_hash(s_clean),
+                    _legacy_text_hash(s_clean),
+                ))
         candidates = [
             (norm_h, speaker_key, s_clean, t_clean, row_char)
             for (norm_h, speaker_key), (s_clean, t_clean, row_char) in dedup_pairs.items()
@@ -570,7 +591,7 @@ class TranslationMemory:
             return 0
 
         def _candidate_hashes_for(norm_h: str, speaker_key: str) -> List[str]:
-            return [norm_h, *sorted(legacy_hashes_by_key.get((norm_h, speaker_key), ()))]
+            return list(dict.fromkeys((norm_h, *sorted(legacy_hashes_by_key.get((norm_h, speaker_key), ())))))
 
         def _build_records(selected_candidates: List[Tuple[str, str, str, str, str]]) -> List[Dict]:
             sources = [c[2] for c in selected_candidates]
@@ -904,14 +925,17 @@ class TranslationMemory:
         Returns:
             ``{line_index: {"target": target_text, "is_user_edited": bool, "episode": str}}``
         """
-        # Filter out empty lines and lines exceeding max_words before executing lookups.
+        # Filter out empty lines and lines exceeding max_words (visible text) before executing lookups.
         eligible_indices: List[int] = []
         eligible_lines: List[str] = []
         for idx, line in enumerate(source_lines):
             src_clean = (line or "").strip()
             if not src_clean:
                 continue
-            if max_words is not None and len(src_clean.split()) > max_words:
+            visible_src = strip_subtitle_markup(src_clean).strip()
+            if not visible_src:
+                continue
+            if max_words is not None and len(visible_src.split()) > max_words:
                 continue
             eligible_indices.append(idx)
             eligible_lines.append(line)
@@ -935,8 +959,8 @@ class TranslationMemory:
             if table is None and global_table is None:
                 return {}
 
-            line_hash_pairs = [(_text_hash(line), _legacy_text_hash(line)) for line in eligible_lines]
-            unique_hashes = list(dict.fromkeys(h for pair in line_hash_pairs for h in pair))
+            line_hash_sets = [_all_text_hashes(line) for line in eligible_lines]
+            unique_hashes = list(dict.fromkeys(h for hs in line_hash_sets for h in hs))
 
             candidates_by_hash: Dict[str, List[Dict]] = {}
             scalar_ok = True
@@ -974,16 +998,21 @@ class TranslationMemory:
                     # Prefer user-edited rows, then local over global
                     rows.sort(key=rank_key, reverse=True)
 
-                for idx, src_line, (norm_h, legacy_h) in zip(eligible_indices, eligible_lines, line_hash_pairs):
-                    if norm_h == legacy_h:
-                        rows = candidates_by_hash.get(norm_h) or []
+                for idx, src_line, hashes in zip(eligible_indices, eligible_lines, line_hash_sets):
+                    if len(hashes) == 1:
+                        rows = candidates_by_hash.get(hashes[0]) or []
                     else:
-                        norm_rows = candidates_by_hash.get(norm_h) or []
-                        legacy_rows = candidates_by_hash.get(legacy_h) or []
-                        if norm_rows and legacy_rows:
-                            rows = sorted([*norm_rows, *legacy_rows], key=rank_key, reverse=True)
+                        matched_lists = [candidates_by_hash.get(h) for h in hashes if candidates_by_hash.get(h)]
+                        if len(matched_lists) == 1:
+                            rows = matched_lists[0]
+                        elif matched_lists:
+                            rows = sorted(
+                                [r for bucket in matched_lists for r in bucket],
+                                key=rank_key,
+                                reverse=True,
+                            )
                         else:
-                            rows = norm_rows or legacy_rows
+                            rows = []
                     if not rows:
                         continue
                     for cand in rows:
@@ -995,6 +1024,7 @@ class TranslationMemory:
                             if current_speaker.strip().lower() != stored_speaker.strip().lower():
                                 continue
                         exact[idx] = {
+                            "source": cand.get("source", ""),
                             "target": cand["target"],
                             "is_user_edited": bool(cand.get("is_user_edited", False)),
                             "episode": cand.get("episode", ""),
@@ -1023,6 +1053,7 @@ class TranslationMemory:
                     continue
 
             exact[orig_idx] = {
+                "source": best.get("source", ""),
                 "target": best["target"],
                 "is_user_edited": best["is_user_edited"],
                 "episode": best.get("episode", ""),
