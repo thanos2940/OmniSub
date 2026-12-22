@@ -46,8 +46,10 @@ import pysubs2
 _TAG_BLOCK_RE = re.compile(r"\{[^}]*\}")
 
 # Closed ASS override block(s) starting with one or more ``{`` followed by ``\``.
-# Plain non-override braces like ``a {b} c`` do not match because no ``\`` follows ``{``.
-_CLOSED_OVERRIDE_RE = re.compile(r"\{+\\[^}]*\}")
+# Plain non-override braces like ``a {b} c`` do not match because no ``\`` follows ``{``,
+# and matching stops at an intervening ``{`` so an unclosed override before a braced word
+# (e.g. ``{\i1Hello {world}``) does not swallow the text between them.
+_CLOSED_OVERRIDE_RE = re.compile(r"\{+\\[^}{]*\}")
 
 # Single ASS override command inside an unclosed ``{\...`` tail:
 #   * parenthesized tags: \pos(100,200), \fad(200,200), \t(0,500,\fscx120), or truncated at EOL
@@ -367,6 +369,21 @@ def _ass_text_to_plain(text: str) -> str:
     text = text.replace("\\N", "\n").replace("\\n", "\n")
     text = text.replace("\\h", " ")
     return text.strip()
+
+
+def strip_ass_overrides_to_plain_text(text: str) -> str:
+    """Strip closed and unclosed ASS overrides and convert ASS escapes to plain text.
+
+    Preserves visible words inside non-override curly braces (e.g. ``Keep {this} word``)
+    and strips unclosed override prefixes (e.g. ``{\\i1Hello {world}`` -> ``Hello world``)
+    before removing stray braces and converting ``\\N``, ``\\n``, and ``\\h`` escapes.
+    """
+    if not text:
+        return ""
+    clean_text = _CLOSED_OVERRIDE_RE.sub("", text)
+    clean_text = _strip_unclosed_override_tags(clean_text)
+    clean_text = clean_text.replace("{", "").replace("}", "")
+    return _ass_text_to_plain(clean_text)
 
 
 def _plain_to_ass_text(text: str) -> str:
@@ -1183,11 +1200,14 @@ def ass_text_to_dialogue_srt(ass_text: str) -> str:
     cues, seen = [], set()
     for r in rows:
         meta = r.get("_ass") or {}
-        if meta.get("kind") != "dialogue" or meta.get("translatable") is False:
+        if meta.get("kind") != "dialogue":
             continue
-        cue_text = r.get("original") or ""
-        cue_text = re.sub(r"\{[^}]*\}", "", cue_text)
-        cue_text = re.sub(r"\\[Nn]", "\n", cue_text).replace("\\h", " ").strip()
+        if meta.get("translatable") is False and meta.get("reason") != "empty":
+            continue
+        raw_source = meta.get("raw_text")
+        if raw_source is None:
+            raw_source = r.get("original") or ""
+        cue_text = strip_ass_overrides_to_plain_text(raw_source)
         if not cue_text:
             continue
         tc = r.get("timecode") or ""

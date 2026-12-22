@@ -460,17 +460,16 @@ def _ass_rows_to_srt(
     typesetting and have no place in a plain-text track); stacked layers with the same
     timing and text collapse to one cue.
     """
-    import re
-    from utils.ass_parser import _srt_timecode_to_ms
+    from utils.ass_parser import _srt_timecode_to_ms, strip_ass_overrides_to_plain_text
 
     cues, seen = [], set()
     for r in rows:
         meta = r.get("_ass") or {}
         if meta.get("kind") != "dialogue" or meta.get("translatable") is False:
             continue
-        text = get_entry_translation(r, tgt_lang, primary_lang_code=primary_lang_code)
-        text = re.sub(r"\{[^}]*\}", "", text)
-        text = re.sub(r"\\[Nn]", "\n", text).replace("\\h", " ").strip()
+        text = strip_ass_overrides_to_plain_text(
+            get_entry_translation(r, tgt_lang, primary_lang_code=primary_lang_code)
+        )
         if not text:
             continue
         start, end = _srt_timecode_to_ms(r.get("timecode", ""))
@@ -495,8 +494,7 @@ def _write_plain_srt_companion(rows: List[Dict], media_file: Path, tgt_lang: str
     Atomic, guarded against foreign files and registered like the main export.
     Returns the path written, else None.
     """
-    import re
-
+    from utils.ass_parser import strip_ass_overrides_to_plain_text
     from utils.language_codes import file_lang_tag
     gc = global_config if global_config is not None else (storage.load_global_config() or {})
     if primary_lang_code is None and project_name:
@@ -513,8 +511,7 @@ def _write_plain_srt_companion(rows: List[Dict], media_file: Path, tgt_lang: str
                 continue
             cleaned_row = copy.deepcopy(r)
             raw_text = get_entry_translation(cleaned_row, tgt_lang, primary_lang_code=primary_lang_code)
-            plain_text = re.sub(r"\{[^}]*\}", "", raw_text)
-            plain_text = re.sub(r"\\[Nn]", "\n", plain_text).replace("\\h", " ").strip()
+            plain_text = strip_ass_overrides_to_plain_text(raw_text)
             cleaned_row["translated"] = plain_text
             if plain_text:
                 cleaned_row.setdefault("translations", {})[tgt_lang] = plain_text
