@@ -176,6 +176,14 @@ def _build_merged_context_windows(
     return windows
 
 
+def _is_translatable_cue(entry: Dict) -> bool:
+    """Return False for ASS passthrough cues or blank/whitespace-only cues."""
+    ass_meta = entry.get("_ass")
+    if isinstance(ass_meta, dict) and ass_meta.get("translatable") is False:
+        return False
+    return bool((entry.get("original") or "").strip())
+
+
 def _build_translated_map(
     parsed_srt: List[Dict],
     lang_code: str,
@@ -184,9 +192,10 @@ def _build_translated_map(
     """Build a map of cue index -> existing translation for a single episode and language."""
     translated_map: Dict[int, str] = {}
     for i, entry in enumerate(parsed_srt):
-        if entry.get("_ass", {}).get("translatable") is False:
+        ass_meta = entry.get("_ass")
+        if isinstance(ass_meta, dict) and ass_meta.get("translatable") is False:
             translated_map[i] = entry.get("original", "")
-        elif not entry.get("original", "").strip():
+        elif not (entry.get("original") or "").strip():
             translated_map[i] = ""
         else:
             resolved = get_entry_translation(entry, lang_code, primary_lang_code=primary_code)
@@ -216,7 +225,10 @@ async def _translate_missing_lines_with_context(
     (no duplicated neighbors), structured JSON output via ``SceneTranslationResponse``
     when enabled, and ``parse_translations_from_text`` fallback when disabled.
     """
-    valid_indices = [i for i in sorted(set(line_indices)) if 0 <= i < len(parsed_srt)]
+    valid_indices = [
+        i for i in sorted(set(line_indices))
+        if 0 <= i < len(parsed_srt) and _is_translatable_cue(parsed_srt[i])
+    ]
     if not valid_indices:
         return {}
 
@@ -466,8 +478,7 @@ async def translate_project_missing_lines(job_id: str, project_name: str) -> Non
                 continue
             parsed_srt = ep_data["data"]
             for i, line in enumerate(parsed_srt):
-                original = line.get("original", "").strip()
-                if not original:
+                if not _is_translatable_cue(line):
                     continue
                 for code in lang_codes:
                     translated = get_entry_translation(

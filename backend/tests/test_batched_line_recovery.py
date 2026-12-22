@@ -465,3 +465,261 @@ async def test_atomic_runner_issues_at_most_one_batched_fallback_for_25_still_mi
         assert saved[idx]["translated"] == f"Επισκευή {idx + 1}"
         assert saved[idx]["needs_review"] is True
         assert "context fallback" in saved[idx]["review_issues"]
+
+
+@pytest.mark.asyncio
+async def test_translate_project_missing_lines_skips_ass_passthrough_only_episode(tmp_path, monkeypatch):
+    """Episodes with only translated dialogue and non-translatable ASS drawing/karaoke cues
+    must trigger zero model calls, zero exports, and leave passthrough cues untouched."""
+    projects_dir = tmp_path / "projects"
+    projects_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(storage, "PROJECTS_DIR", projects_dir)
+
+    export_calls = []
+    monkeypatch.setattr(
+        line_recovery,
+        "auto_export_translated_subtitle",
+        lambda *a, **k: export_calls.append((a, k)),
+    )
+
+    project_name = "AssPassthroughOnlyProj"
+    storage.create_project(project_name, {"show_name": project_name, "target_language": "Greek"})
+    cues = [
+        {
+            "index": 1,
+            "start": "00:00:01,000",
+            "end": "00:00:03,000",
+            "original": "Hello there.",
+            "translated": "Γεια σου.",
+            "translations": {"el": "Γεια σου."},
+            "_ass": {"kind": "dialogue", "translatable": True},
+        },
+        {
+            "index": 2,
+            "start": "00:00:03,000",
+            "end": "00:00:05,000",
+            "original": "m 0 0 l 100 0 100 100 0 100",
+            "translated": "",
+            "translations": {},
+            "_ass": {"kind": "drawing", "translatable": False},
+        },
+        {
+            "index": 3,
+            "start": "00:00:05,000",
+            "end": "00:00:08,000",
+            "original": "{\\k20}La {\\k20}la {\\k30}la",
+            "translated": "",
+            "translations": {},
+            "_ass": {"kind": "karaoke", "translatable": False},
+        },
+    ]
+    storage.save_episode(project_name, "S01E01", cues, {"translated": True})
+
+    generate_calls = []
+
+    async def fail_if_called(*args, **kwargs):
+        generate_calls.append((args, kwargs))
+        raise AssertionError("generate() should not be called for non-translatable ASS cues")
+
+    monkeypatch.setattr("adk_agents.llm_factory.generate", fail_if_called)
+
+    job_id = create_job("translate_missing", project_name=project_name)
+    await translate_project_missing_lines(job_id, project_name)
+
+    assert jobs[job_id].status == "completed"
+    assert jobs[job_id].message == "No missing lines found."
+    assert generate_calls == []
+    assert export_calls == []
+
+    saved = storage.load_episode(project_name, "S01E01")["data"]
+    assert saved[1]["translated"] == ""
+    assert saved[1]["translations"] == {}
+    assert "needs_review" not in saved[1]
+    assert saved[2]["translated"] == ""
+    assert saved[2]["translations"] == {}
+    assert "needs_review" not in saved[2]
+
+
+@pytest.mark.asyncio
+async def test_translate_project_missing_lines_mixed_ass_episode_only_recovers_dialogue(tmp_path, monkeypatch):
+    """In a mixed episode with a missing dialogue cue and neighboring non-translatable ASS cues,
+    only translatable missing cues (including _ass=None/non-dict) are recovered and flagged,
+    while neighboring passthrough cues remain untouched and appear safely in context windows."""
+    projects_dir = tmp_path / "projects"
+    projects_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(storage, "PROJECTS_DIR", projects_dir)
+
+    export_calls = []
+    monkeypatch.setattr(
+        line_recovery,
+        "auto_export_translated_subtitle",
+        lambda *a, **k: export_calls.append((a, k)),
+    )
+
+    project_name = "AssMixedProj"
+    storage.create_project(project_name, {"show_name": project_name, "target_language": "Greek"})
+    cues = [
+        {
+            "index": 1,
+            "start": "00:00:01,000",
+            "end": "00:00:02,000",
+            "original": "m 0 0 l 50 50",
+            "translated": "",
+            "translations": {},
+            "_ass": {"kind": "drawing", "translatable": False},
+        },
+        {
+            "index": 2,
+            "start": "00:00:02,000",
+            "end": "00:00:04,000",
+            "original": "Missing dialogue line.",
+            "translated": "",
+            "translations": {},
+            "_ass": {"kind": "dialogue", "translatable": True},
+        },
+        {
+            "index": 3,
+            "start": "00:00:04,000",
+            "end": "00:00:06,000",
+            "original": "{\\k30}Karaoke lyric",
+            "translated": "",
+            "translations": {},
+            "_ass": {"kind": "karaoke", "translatable": False},
+        },
+        {
+            "index": 4,
+            "start": "00:00:06,000",
+            "end": "00:00:08,000",
+            "original": "Dialogue with null ass metadata.",
+            "translated": "",
+            "translations": {},
+            "_ass": None,
+        },
+        {
+            "index": 5,
+            "start": "00:00:08,000",
+            "end": "00:00:10,000",
+            "original": "Dialogue with non-dict ass metadata.",
+            "translated": "",
+            "translations": {},
+            "_ass": "unexpected",
+        },
+    ]
+    storage.save_episode(project_name, "S01E01", cues, {"translated": True})
+
+    prompts_seen = []
+
+    async def fake_generate(model_name, prompt, **kwargs):
+        prompts_seen.append(prompt)
+        missing_nums = [
+            int(m) for m in re.findall(r"^\[(\d+)\]\s+EN:.*\|\s+Greek:\s+\[MISSING\]$", prompt, re.MULTILINE)
+        ]
+        assert missing_nums == [2, 4, 5]
+        # Neighboring passthrough cues appear in context with their original text preserved
+        assert "[1] EN: m 0 0 l 50 50 | Greek: m 0 0 l 50 50" in prompt
+        assert "[3] EN: {\\k30}Karaoke lyric | Greek: {\\k30}Karaoke lyric" in prompt
+        return json.dumps({
+            "lines": [
+                {"i": 2, "t": "Χαμένη γραμμή διαλόγου."},
+                {"i": 4, "t": "Διάλογος με κενό ass."},
+                {"i": 5, "t": "Διάλογος με μη-dict ass."},
+            ]
+        })
+
+    monkeypatch.setattr("adk_agents.llm_factory.generate", fake_generate)
+
+    job_id = create_job("translate_missing", project_name=project_name)
+    await translate_project_missing_lines(job_id, project_name)
+
+    assert jobs[job_id].status == "completed"
+    assert len(prompts_seen) == 1
+    assert len(export_calls) == 1
+
+    saved = storage.load_episode(project_name, "S01E01")["data"]
+    # Passthrough ASS cues untouched
+    assert saved[0]["translated"] == ""
+    assert saved[0]["translations"] == {}
+    assert "needs_review" not in saved[0]
+    assert saved[2]["translated"] == ""
+    assert saved[2]["translations"] == {}
+    assert "needs_review" not in saved[2]
+
+    # Translatable missing dialogue cues recovered and flagged
+    assert saved[1]["translations"]["el"] == "Χαμένη γραμμή διαλόγου."
+    assert saved[1]["translated"] == "Χαμένη γραμμή διαλόγου."
+    assert saved[1]["needs_review"] is True
+    assert saved[3]["translations"]["el"] == "Διάλογος με κενό ass."
+    assert saved[3]["needs_review"] is True
+    assert saved[4]["translations"]["el"] == "Διάλογος με μη-dict ass."
+    assert saved[4]["needs_review"] is True
+
+
+@pytest.mark.asyncio
+async def test_translate_missing_lines_with_context_filters_non_translatable_indices(monkeypatch):
+    """Direct callers passing non-translatable ASS or blank cue indices to
+    _translate_missing_lines_with_context must not send them to the model."""
+    parsed_srt = [
+        {
+            "index": 1,
+            "original": "m 0 0 l 10 10",
+            "translations": {},
+            "_ass": {"kind": "drawing", "translatable": False},
+        },
+        {
+            "index": 2,
+            "original": "   ",
+            "translations": {},
+        },
+        {
+            "index": 3,
+            "original": "Actual dialogue.",
+            "translations": {},
+        },
+    ]
+
+    generate_calls = []
+
+    async def fake_generate(model_name, prompt, **kwargs):
+        generate_calls.append(prompt)
+        missing_nums = [
+            int(m) for m in re.findall(r"^\[(\d+)\]\s+EN:.*\|\s+Greek:\s+\[MISSING\]$", prompt, re.MULTILINE)
+        ]
+        assert missing_nums == [3]
+        return json.dumps({"lines": [{"i": 3, "t": "Πραγματικός διάλογος."}]})
+
+    monkeypatch.setattr("adk_agents.llm_factory.generate", fake_generate)
+
+    # All non-translatable -> zero LLM calls
+    recovered_none = await _translate_missing_lines_with_context(
+        project_name="DirectFilterProj",
+        episode_name="S01E01",
+        line_indices=[0, 1],
+        parsed_srt=parsed_srt,
+        translated_map={0: "m 0 0 l 10 10", 1: ""},
+        target_lang_name="Greek",
+        target_lang_code="el",
+        model_name="gemini-2.5-flash",
+        rate_limiter=MagicMock(),
+        is_japanese=False,
+        primary_lang_code="el",
+    )
+    assert recovered_none == {}
+    assert generate_calls == []
+
+    # Mixed -> only index 2 (1-based cue 3) sent to model
+    recovered_mixed = await _translate_missing_lines_with_context(
+        project_name="DirectFilterProj",
+        episode_name="S01E01",
+        line_indices=[0, 1, 2],
+        parsed_srt=parsed_srt,
+        translated_map={0: "m 0 0 l 10 10", 1: ""},
+        target_lang_name="Greek",
+        target_lang_code="el",
+        model_name="gemini-2.5-flash",
+        rate_limiter=MagicMock(),
+        is_japanese=False,
+        primary_lang_code="el",
+    )
+    assert recovered_mixed == {2: "Πραγματικός διάλογος."}
+    assert len(generate_calls) == 1
+
