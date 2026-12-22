@@ -845,16 +845,51 @@ class ArrWatcher:
             logger.error(f"Autopilot could not ingest the {source} rename webhook: {e}", exc_info=True)
             return []
 
+    @classmethod
+    def _validate_webhook_path(
+        cls, cfg: Dict, raw_path: Any, *, field_name: str,
+    ) -> Tuple[Optional[str], Optional[str]]:
+        """Resolve *raw_path* and verify canonical containment within configured media roots."""
+        from utils.paths import configured_media_roots, validate_media_path_containment
+
+        if not isinstance(raw_path, str) or not raw_path.strip() or "\x00" in raw_path:
+            return None, f"Invalid '{field_name}': must be a non-empty path without null bytes."
+
+        allowed_roots = configured_media_roots(cfg, include_app_dirs=False)
+        resolved = cls._resolve_path(cfg, raw_path)
+        canonical, err = validate_media_path_containment(
+            resolved, allowed_roots, field_name=field_name,
+        )
+        if err:
+            return None, err
+        return str(canonical), None
+
     def _ingest_sonarr(self, event: str, payload: Dict, cfg: Dict, settings: AutopilotSettings) -> Optional[Dict]:
         series = payload.get("series") or {}
         episodes = payload.get("episodes") or []
         file = payload.get("episodeFile") or {}
         if not episodes or not file.get("path"):
             return None
+        if event not in ("Download", "EpisodeFileRenamed", "EpisodeFileDelete"):
+            return None
+
+        if series.get("path") not in (None, ""):
+            _, series_err = self._validate_webhook_path(cfg, series.get("path"), field_name="series.path")
+            if series_err:
+                logger.warning(f"Autopilot rejected Sonarr webhook ({event}): {series_err}")
+                return None
+
+        media_path, path_err = self._validate_webhook_path(cfg, file.get("path"), field_name="episodeFile.path")
+        if path_err or not media_path:
+            logger.warning(f"Autopilot rejected Sonarr webhook ({event}): {path_err}")
+            return None
+
         ep = _lowest_episode(episodes)
         if event == "Download":
-            fields = self._sonarr_fields(cfg, series, ep, ep.get("id"), series.get("id") or ep.get("seriesId"),
-                                         file.get("id"), file["path"])
+            fields = self._sonarr_fields(
+                cfg, series, ep, ep.get("id"), series.get("id") or ep.get("seriesId"),
+                file.get("id"), media_path, resolve_path=False,
+            )
             item, _ = self._upsert_detection_and_cancel(
                 **fields, detected_at=self.now(), grace_seconds=settings.grace_seconds)
             return item
@@ -869,9 +904,25 @@ class ArrWatcher:
         file = payload.get("movieFile") or {}
         if not file.get("path"):
             return None
-        movie["movieFile"] = file
+        if event not in ("Download", "MovieFileRenamed", "MovieFileDelete"):
+            return None
+
+        for movie_key in ("path", "folderPath"):
+            if movie.get(movie_key) not in (None, ""):
+                _, movie_err = self._validate_webhook_path(cfg, movie.get(movie_key), field_name=f"movie.{movie_key}")
+                if movie_err:
+                    logger.warning(f"Autopilot rejected Radarr webhook ({event}): {movie_err}")
+                    return None
+
+        media_path, path_err = self._validate_webhook_path(cfg, file.get("path"), field_name="movieFile.path")
+        if path_err or not media_path:
+            logger.warning(f"Autopilot rejected Radarr webhook ({event}): {path_err}")
+            return None
+
+        validated_file = {**file, "path": media_path}
+        movie["movieFile"] = validated_file
         if event == "Download":
-            fields = self._radarr_fields(cfg, movie, file)
+            fields = self._radarr_fields(cfg, movie, validated_file, resolve_path=False)
             item, _ = self._upsert_detection_and_cancel(
                 **fields, detected_at=self.now(), grace_seconds=settings.grace_seconds)
             return item
@@ -882,7 +933,11 @@ class ArrWatcher:
         return None
 
     def _webhook_rename(self, source: str, item_id, file: Dict, cfg: Dict) -> Optional[Dict]:
-        new_path = self._resolve_path(cfg, file.get("path"))
+        field_name = "episodeFile.path" if source == "sonarr" else "movieFile.path"
+        new_path, path_err = self._validate_webhook_path(cfg, file.get("path"), field_name=field_name)
+        if path_err or not new_path:
+            logger.warning(f"Autopilot rejected {source} rename webhook: {path_err}")
+            return None
         result = None
         for item in self.store.find_for_media(source, item_id):
             if item["arr_file_id"] == file.get("id"):
@@ -922,17 +977,40 @@ class ArrWatcher:
             return []
         if source == "sonarr":
             series = payload.get("series") or {}
+            if series.get("path") not in (None, ""):
+                _, series_err = self._validate_webhook_path(cfg, series.get("path"), field_name="series.path")
+                if series_err:
+                    logger.warning(f"Autopilot rejected Sonarr Rename webhook: {series_err}")
+                    return []
             parent_id = series.get("id")
             known = [i for i in self._items_matching(series.get("title"))
                      if i["source"] == "sonarr" and (parent_id is None or i["arr_parent_id"] == parent_id)]
         else:
-            movie_id = (payload.get("movie") or {}).get("id")
+            movie = payload.get("movie") or {}
+            for movie_key in ("path", "folderPath"):
+                if movie.get(movie_key) not in (None, ""):
+                    _, movie_err = self._validate_webhook_path(cfg, movie.get(movie_key), field_name=f"movie.{movie_key}")
+                    if movie_err:
+                        logger.warning(f"Autopilot rejected Radarr Rename webhook: {movie_err}")
+                        return []
+            movie_id = movie.get("id")
             known = self.store.find_for_media("radarr", movie_id) if movie_id is not None else []
         out = []
-        for f in files:
-            new_path = self._resolve_path(cfg, f["path"])
+        for idx, f in enumerate(files):
+            new_path, new_err = self._validate_webhook_path(cfg, f["path"], field_name=f"{key}[{idx}].path")
+            if new_err or not new_path:
+                logger.warning(f"Autopilot rejected {source} Rename entry: {new_err}")
+                continue
+            old_path = ""
+            if f.get("previousPath") not in (None, ""):
+                old_path_val, old_err = self._validate_webhook_path(
+                    cfg, f.get("previousPath"), field_name=f"{key}[{idx}].previousPath",
+                )
+                if old_err or not old_path_val:
+                    logger.warning(f"Autopilot rejected {source} Rename entry: {old_err}")
+                    continue
+                old_path = old_path_val
             matches = [i for i in known if f.get("id") is not None and i["arr_file_id"] == f.get("id")]
-            old_path = self._resolve_path(cfg, f.get("previousPath") or "")
             if not matches and old_path:
                 matches = [i for i in self._items_matching(old_path)
                            if i["source"] == source and i["media_path"] == old_path]

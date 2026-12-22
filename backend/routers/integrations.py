@@ -494,8 +494,23 @@ async def _autopilot_ingest(source: str, payload: Dict) -> Dict:
 _RENAMED_FILES = {"sonarr": ("series", "renamedEpisodeFiles"), "radarr": ("movie", "renamedMovieFiles")}
 
 
+async def _validate_webhook_paths(source: str, payload: Dict) -> None:
+    """Synchronously validate that all webhook filesystem paths stay within configured media roots."""
+    from utils.paths import validate_webhook_media_paths
+    cfg = storage.load_global_config() or {}
+    path_err = await asyncio.to_thread(validate_webhook_media_paths, source, payload, cfg)
+    if path_err:
+        label = source.capitalize()
+        logger.warning(f"{label} webhook path containment rejected: {path_err}")
+        raise HTTPException(
+            status_code=400,
+            detail={"error": f"Invalid {label} webhook path", "details": path_err},
+        )
+
+
 async def _rename_webhook(source: str, payload: Dict, background_tasks: BackgroundTasks, autopilot: bool) -> Dict:
     """Handle a ``Rename`` webhook: every renamed file, as the old single-file rename did one."""
+    await _validate_webhook_paths(source, payload)
     parent_key, list_key = _RENAMED_FILES[source]
     files = [f for f in payload.get(list_key) or [] if isinstance(f, dict) and f.get("path")]
     if not files:
@@ -549,6 +564,8 @@ async def sonarr_webhook(
         return {"status": "ignored", "eventType": event_type}
     if event_type == "Rename":
         return await _rename_webhook("sonarr", payload, background_tasks, autopilot)
+
+    await _validate_webhook_paths("sonarr", payload)
 
     # INT-P1-02: Extract deduplication keys (series_id, episode_file_id)
     series = payload.get("series") or {}
@@ -610,6 +627,8 @@ async def radarr_webhook(
         return {"status": "ignored", "eventType": event_type}
     if event_type == "Rename":
         return await _rename_webhook("radarr", payload, background_tasks, autopilot)
+
+    await _validate_webhook_paths("radarr", payload)
 
     # INT-P1-02: Extract deduplication keys (movie_id, movie_file_id)
     movie = payload.get("movie") or {}

@@ -410,9 +410,11 @@ async def test_adversarial_translation_reuse_across_720p_to_1080p_to_4k(test_pro
         "arr_has_target": True,
     })
 
+    from integrations.path_resolver import PathResolver
     engine = MediaSyncEngine(
         sonarr_config=SonarrConfig(base_url="http://localhost:8989", api_key="test", enabled=True),
         radarr_config=None,
+        resolver=PathResolver([{"remote": str(tmp_path), "local": str(tmp_path)}]),
     )
     engine.target_language = "Greek"
 
@@ -518,9 +520,11 @@ async def test_adversarial_movie_translation_reuse_in_radarr(test_project, tmp_p
     file_4k.write_text("video 4k")
     target_4k = movies_dir / "Inception.2010.2160p.UHD.el.srt"
 
+    from integrations.path_resolver import PathResolver
     engine = MediaSyncEngine(
         sonarr_config=None,
         radarr_config=RadarrConfig(base_url="http://localhost:7878", api_key="test", enabled=True),
+        resolver=PathResolver([{"remote": str(tmp_path), "local": str(tmp_path)}]),
     )
     engine.target_language = "Greek"
 

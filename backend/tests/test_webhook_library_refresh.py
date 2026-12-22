@@ -23,6 +23,10 @@ RADARR = {"eventType": "Download", "movie": {"id": 5, "title": "Dune", "year": 2
 def webhook_env(monkeypatch):
     storage.save_global_config({
         "webhook_secret": "s3cret", "autopilot_enabled": False,
+        "arr_path_mappings": [
+            {"remote": "/tv", "local": "/tv"},
+            {"remote": "/movies", "local": "/movies"},
+        ],
         # keys of the removed legacy mode, as an old config still has them
         "arr_auto_translate": "smart", "arr_non_anime_delay_minutes": 0,
     })
