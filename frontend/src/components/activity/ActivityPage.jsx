@@ -12,21 +12,19 @@ import QueueLogsModal from '../queue/QueueLogsModal';
 import AutopilotPanel from '../autopilot/AutopilotPanel';
 import { Card, ConfirmDialog, OverflowMenu, Page, PageHeader, Spinner, Tabs } from '../ui';
 import LiveWorkList from './LiveWorkList';
-import useRunnerStatus from './useRunnerStatus';
 import { useLiveWork } from './useLiveWork';
 
 const TAB_IDS = ['queue', 'history', 'autopilot'];
 
 export default function ActivityPage() {
     const toast = useToast();
-    const { activeJobs } = useJobs();
+    const { activeJobs, snapshot } = useJobs();
     const [searchParams, setSearchParams] = useSearchParams();
     const tab = TAB_IDS.includes(searchParams.get('tab')) ? searchParams.get('tab') : 'queue';
     const [confirm, setConfirm] = useState(null); // { title, message, confirmLabel, run }
     const [confirming, setConfirming] = useState(false);
-    const [showLog, setShowLog] = useState(false);
 
-    const runner = useRunnerStatus({ intervalMs: 3000, withLog: true, showLog });
+    const engine = snapshot?.translation_engine === 'model' ? 'model' : 'agent';
     const live = useLiveWork();
     const liveById = useMemo(() => Object.fromEntries(live.rows.map(r => [r.id, r])), [live.rows]);
     const {
@@ -93,12 +91,9 @@ export default function ActivityPage() {
 
             <div className="space-y-5">
                 <AgentRunnerPanel
-                    runner={runner}
                     queuePaused={queueData.paused}
                     onTogglePause={handlePauseResume}
                     toast={toast}
-                    showLog={showLog}
-                    onToggleLog={() => setShowLog(v => !v)}
                 />
 
                 {(live.jobs.length > 0 || live.finished.length > 0) && (
@@ -127,7 +122,7 @@ export default function ActivityPage() {
                             <QueueStats
                                 summary={queueData.summary || {}}
                                 rateLimits={queueData.rate_limits || {}}
-                                engine={runner.engine}
+                                engine={engine}
                                 onCheckDailyLimit={handleCheckDailyLimit}
                                 checkingLimit={checkingLimit}
                             />

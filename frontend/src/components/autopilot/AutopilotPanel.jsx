@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { memo, useState } from 'react';
 import { useToast } from '../../context/ToastContext';
 import { Card, Spinner } from '../ui';
 import useAutopilotStatus from './useAutopilotStatus';
@@ -9,7 +9,7 @@ import UpdateNotice from './UpdateNotice';
 import { ACTIVE_STATES } from './autopilotMeta';
 
 // The Autopilot tab of the Activity page.
-const AutopilotPanel = () => {
+const AutopilotPanel = memo(() => {
     const toast = useToast();
     const { status, unsupported, error, loading, refresh } = useAutopilotStatus(5000);
     const [state, setState] = useState('');
@@ -40,6 +40,8 @@ const AutopilotPanel = () => {
             <ItemsTable state={state} onStateChange={setState} toast={toast} onChanged={refresh} activeCount={activeCount} />
         </div>
     );
-};
+});
+
+AutopilotPanel.displayName = 'AutopilotPanel';
 
 export default AutopilotPanel;

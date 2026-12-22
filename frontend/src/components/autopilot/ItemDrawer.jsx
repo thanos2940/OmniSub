@@ -1,13 +1,14 @@
-import { useState, useEffect, useCallback, useRef } from 'react';
+import { memo, useState, useEffect, useCallback, useRef } from 'react';
 import { X, Play, RotateCcw, SkipForward } from 'lucide-react';
 import { api } from '../../api';
 import { usePoll } from '../../hooks/usePoll';
 import { Button, IconButton, Spinner } from '../ui';
 import {
-    ACTIVE_STATES, SOURCE_KIND_LABEL, asList, canCheckNow, canRetry, canSkip, errorText, fmtCountdown, fmtDateTime,
+    ACTIVE_STATES, SOURCE_KIND_LABEL, asList, canCheckNow, canRetry, canSkip, errorText, fmtDateTime,
     isMissingEndpoint, itemTitle, reasonText,
 } from './autopilotMeta';
 import StateChip from './StateChip';
+import WaitingCountdown from './WaitingCountdown';
 
 const ACTIVE_INTERVAL_MS = 5000;
 
@@ -18,15 +19,15 @@ const Row = ({ label, children }) => (
     </div>
 );
 
-const ItemDrawer = ({ itemId, toast, onClose, onChanged }) => {
+const ItemDrawer = memo(({ itemId, toast, onClose, onChanged }) => {
     const [item, setItem] = useState(null);
     const [error, setError] = useState('');
     const [notFound, setNotFound] = useState(false);
     const [busy, setBusy] = useState(false);
-    const [now, setNow] = useState(Date.now());
     const etagRef = useRef(null);
     const prevItemIdRef = useRef(itemId);
     const hasErrorRef = useRef(false);
+    const onCloseRef = useRef(onClose);
 
     const isActive = Boolean(item && ACTIVE_STATES.includes(item.state));
     const pollIntervalMs = isActive ? ACTIVE_INTERVAL_MS : null;
@@ -79,18 +80,15 @@ const ItemDrawer = ({ itemId, toast, onClose, onChanged }) => {
         refresh();
     }, [itemId, refresh]);
 
-    const isWaiting = item?.state === 'waiting';
     useEffect(() => {
-        if (!isWaiting) return undefined;
-        const t = setInterval(() => { if (!document.hidden) setNow(Date.now()); }, 1000);
-        return () => clearInterval(t);
-    }, [isWaiting]);
+        onCloseRef.current = onClose;
+    }, [onClose]);
 
     useEffect(() => {
-        const onKey = (e) => { if (e.key === 'Escape') onClose(); };
+        const onKey = (e) => { if (e.key === 'Escape') onCloseRef.current?.(); };
         window.addEventListener('keydown', onKey);
         return () => window.removeEventListener('keydown', onKey);
-    }, [onClose]);
+    }, []);
 
     const act = async (fn, okMsg) => {
         setBusy(true);
@@ -158,9 +156,7 @@ const ItemDrawer = ({ itemId, toast, onClose, onChanged }) => {
                             <Row label="Detected">{fmtDateTime(item.detected_at) || '-'}</Row>
                             <Row label="Due">
                                 {fmtDateTime(item.due_at) || '-'}
-                                {item.state === 'waiting' && fmtCountdown(item.due_at, now) && (
-                                    <span className="text-amber-600 dark:text-amber-400"> (in {fmtCountdown(item.due_at, now)})</span>
-                                )}
+                                {item.state === 'waiting' && <WaitingCountdown dueAt={item.due_at} variant="drawer" />}
                             </Row>
                             <Row label="Updated">{fmtDateTime(item.updated_at) || '-'}</Row>
                             <Row label="Attempts">{item.attempts ?? 0}{item.next_attempt_at ? `, next try ${fmtDateTime(item.next_attempt_at)}` : ''}</Row>
@@ -191,6 +187,8 @@ const ItemDrawer = ({ itemId, toast, onClose, onChanged }) => {
             </aside>
         </div>
     );
-};
+});
+
+ItemDrawer.displayName = 'ItemDrawer';
 
 export default ItemDrawer;
