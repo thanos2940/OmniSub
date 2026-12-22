@@ -7,7 +7,7 @@ import random
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import List, Dict, Optional, Sequence, Tuple, Union, Any
+from typing import List, Dict, Optional, Sequence, Set, Tuple, Union, Any
 
 from utils.paths import DB_FILE
 
@@ -1248,6 +1248,17 @@ class TranslationQueue:
                 (project_name, episode_name, KIND_EXPORT_RETRY),
             ).fetchone()
             return row is not None
+
+    def get_pending_export_retry_episodes(self, project_name: str) -> Set[str]:
+        """Return lowercased episode names with a pending, queued, or running export retry."""
+        with self._conn() as conn:
+            rows = conn.execute(
+                "SELECT DISTINCT episode_name FROM translation_queue "
+                "WHERE project_name = ? COLLATE NOCASE AND kind = ? "
+                "AND status IN ('pending', 'queued', 'running')",
+                (project_name, KIND_EXPORT_RETRY),
+            ).fetchall()
+            return {str(r["episode_name"]).lower() for r in rows if r["episode_name"] is not None}
 
     def has_other_active_project_items(
         self,

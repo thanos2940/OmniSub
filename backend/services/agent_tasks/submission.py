@@ -7,7 +7,7 @@ Moved here unchanged from that module; ``self`` is the service.
 import json
 import re
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Sequence, Set
 
 from utils import storage
 from utils.translation_queue import TranslationQueue, KIND_TRANSLATION
@@ -612,4 +612,78 @@ class SubmissionMixin:
                 if manifest and manifest.get("status") != "completed":
                     manifest.update(status="completed", completed_at=manifest.get("completed_at") or now)
                     self._write_manifest(folder, manifest)
+        return completed
+
+    def mark_tasks_completed(self, project_name: str, episode_names: Sequence[str]) -> int:
+        """Batch-complete active translation queue items for multiple episodes in one transaction.
+
+        Preserves the exact eligibility rules of ``mark_task_completed`` (skipping rows with
+        ``mode``, ``agent_task_id``, or ``force`` in ``options``) and scans in-memory jobs once.
+        """
+        unique_episodes = list(dict.fromkeys(ep for ep in episode_names if ep))
+        if not unique_episodes:
+            return 0
+
+        if getattr(self.mark_task_completed, "__func__", None) is not SubmissionMixin.mark_task_completed:
+            return sum(self.mark_task_completed(project_name, ep) for ep in unique_episodes)
+
+        q = TranslationQueue()
+        now = _now()
+        chunk_size = 500
+        status_placeholders = ",".join("?" * len(_ACTIVE))
+        eligible_ids: List[str] = []
+        completed_episodes: Set[str] = set()
+        completed = 0
+
+        with q._conn() as conn:
+            for i in range(0, len(unique_episodes), chunk_size):
+                ep_chunk = unique_episodes[i:i + chunk_size]
+                ep_placeholders = ",".join("?" * len(ep_chunk))
+                rows = conn.execute(
+                    f"SELECT id, episode_name, status, options FROM translation_queue "
+                    f"WHERE project_name = ? AND episode_name IN ({ep_placeholders}) "
+                    f"AND kind = ? AND status IN ({status_placeholders})",
+                    (project_name, *ep_chunk, KIND_TRANSLATION, *_ACTIVE),
+                ).fetchall()
+                for r in rows:
+                    opts = _options(r)
+                    if opts.get("mode") or opts.get("agent_task_id") or opts.get("force"):
+                        continue
+                    eligible_ids.append(r["id"])
+                    completed_episodes.add(r["episode_name"])
+
+            if eligible_ids:
+                if conn.in_transaction:
+                    conn.rollback()
+                conn.execute("BEGIN IMMEDIATE")
+                try:
+                    for i in range(0, len(eligible_ids), chunk_size):
+                        id_chunk = eligible_ids[i:i + chunk_size]
+                        id_placeholders = ",".join("?" * len(id_chunk))
+                        cur = conn.execute(
+                            f"UPDATE translation_queue SET status = 'completed', "
+                            f"completed_at = COALESCE(completed_at, ?) "
+                            f"WHERE id IN ({id_placeholders})",
+                            (now, *id_chunk),
+                        )
+                        completed += cur.rowcount
+                    conn.commit()
+                except Exception:
+                    if conn.in_transaction:
+                        conn.rollback()
+                    raise
+
+        if completed:
+            try:
+                from utils.jobs_manager import jobs, update_job
+                for j in list(jobs.values()):
+                    if (
+                        j.project_name == project_name
+                        and j.episode_name in completed_episodes
+                        and j.status in ("running", "pending")
+                    ):
+                        update_job(j.id, status="completed", progress=100.0, message="Translation completed.")
+            except Exception:
+                pass
+
         return completed

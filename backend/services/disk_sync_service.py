@@ -1193,6 +1193,16 @@ class DiskSyncService:
             logger.debug(f"Error querying active queue episodes for {project_name}: {e}")
             active_queue_episodes = set(episodes)
 
+        pending_export_retry_episodes: Optional[Set[str]] = None
+        try:
+            pending_export_retry_episodes = q.get_pending_export_retry_episodes(project_name)
+        except Exception as e:
+            logger.debug(f"Error querying pending export retry episodes for {project_name}: {e}")
+            pending_export_retry_episodes = None
+
+        episodes_to_complete: List[str] = []
+        episodes_to_requeue: List[str] = []
+
         for ep_name in episodes:
             ep_meta = episode_metadata.get(ep_name) or {}
             ep_dir = storage.episode_dir(project_name, ep_name)
@@ -1412,7 +1422,7 @@ class DiskSyncService:
                 # Complete queue items the file satisfies (explicit agent/user requests
                 # such as gap-filling are left alone — a file existing isn't their goal).
                 if ep_name in active_queue_episodes:
-                    queue_completed += agent_task_service.mark_task_completed(project_name, ep_name)
+                    episodes_to_complete.append(ep_name)
 
             else:
                 # Target DOES NOT exist on disk
@@ -1423,7 +1433,12 @@ class DiskSyncService:
                     or ep_meta.get("translation_status") == "completed"
                 )
 
-                if was_marked_translated and dir_healthy and not q.has_pending_export_retry(project_name, ep_name):
+                has_export_retry = (
+                    ep_name.lower() in pending_export_retry_episodes
+                    if pending_export_retry_episodes is not None
+                    else q.has_pending_export_retry(project_name, ep_name)
+                )
+                if was_marked_translated and dir_healthy and not has_export_retry:
                     logger.info(f"Target subtitle for {project_name} - {ep_name} was removed from disk.")
                     ep_meta["arr_has_target"] = False
                     ep_meta["arr_target_path"] = None
@@ -1433,29 +1448,67 @@ class DiskSyncService:
 
                     # Re-queue in translation queue if requested
                     if re_queue_removed:
-                        row = None
-                        with q._conn() as conn:
-                            row = conn.execute("""
-                                SELECT id, status FROM translation_queue
-                                WHERE project_name = ? AND episode_name = ? AND kind = ?
-                            """, (project_name, ep_name, KIND_TRANSLATION)).fetchone()
-
-                            if row:
-                                conn.execute("""
-                                    UPDATE translation_queue
-                                    SET status = 'pending', completed_at = NULL, last_error = NULL
-                                    WHERE id = ?
-                                """, (row["id"],))
-                                conn.commit()
-
-                        if row:
-                            queue_requeued += 1
-                        else:
-                            from services.queue_service import enqueue_translation
-                            enqueue_translation(project_name, ep_name, priority=PRIORITY_SYNC)
-                            queue_requeued += 1
+                        episodes_to_requeue.append(ep_name)
                 elif meta_changed:
                     storage.save_episode_metadata(project_name, ep_name, ep_meta, update_stats=False)
+
+        if episodes_to_complete:
+            queue_completed += agent_task_service.mark_tasks_completed(project_name, episodes_to_complete)
+
+        if episodes_to_requeue:
+            unique_requeue = list(dict.fromkeys(episodes_to_requeue))
+            chunk_size = 500
+            existing_by_ep: Dict[str, str] = {}
+            with q._conn() as conn:
+                for i in range(0, len(unique_requeue), chunk_size):
+                    ep_chunk = unique_requeue[i:i + chunk_size]
+                    ep_placeholders = ",".join("?" * len(ep_chunk))
+                    rows = conn.execute(
+                        f"SELECT id, episode_name FROM translation_queue "
+                        f"WHERE project_name = ? AND episode_name IN ({ep_placeholders}) AND kind = ?",
+                        (project_name, *ep_chunk, KIND_TRANSLATION),
+                    ).fetchall()
+                    for r in rows:
+                        existing_by_ep.setdefault(r["episode_name"], r["id"])
+
+                ids_to_reset = [existing_by_ep[ep] for ep in unique_requeue if ep in existing_by_ep]
+                if ids_to_reset:
+                    if conn.in_transaction:
+                        conn.rollback()
+                    conn.execute("BEGIN IMMEDIATE")
+                    try:
+                        for i in range(0, len(ids_to_reset), chunk_size):
+                            id_chunk = ids_to_reset[i:i + chunk_size]
+                            id_placeholders = ",".join("?" * len(id_chunk))
+                            conn.execute(
+                                f"UPDATE translation_queue "
+                                f"SET status = 'pending', completed_at = NULL, last_error = NULL "
+                                f"WHERE id IN ({id_placeholders})",
+                                tuple(id_chunk),
+                            )
+                        conn.commit()
+                    except Exception:
+                        if conn.in_transaction:
+                            conn.rollback()
+                        raise
+                    queue_requeued += len(ids_to_reset)
+
+            missing_episodes = [ep for ep in unique_requeue if ep not in existing_by_ep]
+            if missing_episodes:
+                from services.queue_service import enqueue_translations
+                enqueue_translations(
+                    [
+                        {
+                            "project_name": project_name,
+                            "episode_name": ep,
+                            "priority": PRIORITY_SYNC,
+                        }
+                        for ep in missing_episodes
+                    ],
+                    project_metadata={project_name: proj_meta},
+                    queue=q,
+                )
+                queue_requeued += len(missing_episodes)
 
         # 3. Discover untracked episodes on disk. All of an episode's files are looked at together: the video and
         # its source-language subtitle are both recorded whichever the folder lists first (a Linux listing put the
