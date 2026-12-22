@@ -550,19 +550,45 @@ These are the same rules the API translator follows.
                 m = self.find_matching_episode(matched_proj, ep_q)
                 if m and m not in target_eps:
                     target_eps.append(m)
+        elif include_translated:
+            target_eps = list(all_eps)
         else:
-            target_eps = [ep for ep in all_eps
-                          if include_translated or not (storage.load_episode_metadata(matched_proj, ep) or {}).get("translated")]
+            ep_index: Dict[tuple, Dict[str, Any]] = {}
+            if all_eps:
+                try:
+                    from utils import metadata_index
+                    if metadata_index.is_populated():
+                        ep_index = metadata_index.get_episodes_batch([(matched_proj, ep) for ep in all_eps])
+                except Exception:
+                    ep_index = {}
+            target_eps = []
+            for ep in all_eps:
+                ep_info = ep_index.get((matched_proj, ep))
+                if ep_info is not None:
+                    is_translated = bool(ep_info.get("translated"))
+                else:
+                    is_translated = bool((storage.load_episode_metadata(matched_proj, ep) or {}).get("translated"))
+                if not is_translated:
+                    target_eps.append(ep)
 
         if not target_eps:
             return {"success": True, "project_name": matched_proj, "enqueued_count": 0, "episodes": [], "queue_ids": [],
                     "message": f"No eligible untranslated episodes to enqueue for '{matched_proj}'."}
 
-        from services.queue_service import enqueue_translation
+        from services.queue_service import enqueue_translations
         opts = {"engine": "agent", "mode": "full" if full else "gaps"}
         if overwrite:
             opts["overwrite"] = True
-        enqueued = [qid for qid in (enqueue_translation(matched_proj, ep, priority, dict(opts)) for ep in target_eps) if qid]
+        items = [
+            {
+                "project_name": matched_proj,
+                "episode_name": ep,
+                "priority": priority,
+                "options": dict(opts),
+            }
+            for ep in target_eps
+        ]
+        enqueued = enqueue_translations(items)
         self._broadcast("queue_updated", {"reason": "agent_enqueue", "project_name": matched_proj, "count": len(enqueued)})
         return {
             "success": True,

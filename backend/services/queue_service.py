@@ -280,6 +280,7 @@ def _collect_missing_items_for_project(
     *,
     use_prebuilt_index: bool = False,
     index_missing: Optional[List[str]] = None,
+    index_episodes: Optional[Dict[Tuple[str, str], Dict[str, Any]]] = None,
 ) -> List[Dict[str, Any]]:
     """Collect queue item dicts for all untranslated, non-skipped episodes in ``project_name``."""
     model = resolve_model("translation", proj_meta)
@@ -311,7 +312,25 @@ def _collect_missing_items_for_project(
                     if not skip_marker.episode_skipped(ep_meta, cache=skip_cache):
                         missing.append(ep_name)
         else:
-            missing = [ep for ep in missing if not _skip_marked(project_name, ep, cache=skip_cache)]
+            if missing:
+                ep_map = index_episodes
+                if ep_map is None:
+                    try:
+                        from utils import metadata_index
+                        ep_map = metadata_index.get_episodes_batch([(project_name, ep) for ep in missing])
+                    except Exception:
+                        ep_map = {}
+                filtered_missing: List[str] = []
+                for ep in missing:
+                    ep_info = ep_map.get((project_name, ep))
+                    indexed_media_path = ep_info.get("media_path") if ep_info is not None else None
+                    if indexed_media_path is not None:
+                        skipped = skip_marker.is_skipped(indexed_media_path, cache=skip_cache)
+                    else:
+                        skipped = _skip_marked(project_name, ep, cache=skip_cache)
+                    if not skipped:
+                        filtered_missing.append(ep)
+                missing = filtered_missing
         return [
             {
                 "project_name": project_name,
@@ -377,14 +396,18 @@ def enqueue_missing_for_library(priority: int = PRIORITY_BACKLOG) -> Dict[str, L
 
     global_config = storage.load_global_config()
     index_by_project: Optional[Dict[str, List[str]]] = None
+    index_episodes: Optional[Dict[Tuple[str, str], Dict[str, Any]]] = None
     try:
         from utils import metadata_index
         if metadata_index.is_populated():
+            all_missing_pairs = metadata_index.list_untranslated(None)
             index_by_project = {}
-            for proj, ep in metadata_index.list_untranslated(None):
+            for proj, ep in all_missing_pairs:
                 index_by_project.setdefault(proj, []).append(ep)
+            index_episodes = metadata_index.get_episodes_batch(all_missing_pairs) if all_missing_pairs else {}
     except Exception:
         index_by_project = None
+        index_episodes = None
 
     skip_cache: Dict[str, bool] = {}
     project_meta_cache: Dict[str, Optional[Dict]] = {}
@@ -410,6 +433,7 @@ def enqueue_missing_for_library(priority: int = PRIORITY_BACKLOG) -> Dict[str, L
                 skip_cache,
                 use_prebuilt_index=True,
                 index_missing=proj_index_missing,
+                index_episodes=index_episodes,
             )
         )
 
