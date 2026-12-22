@@ -30,17 +30,19 @@ from services.prompt_assembler import (
     compile_bible,
 )
 from services.translation.atomic_runner import _translate_episode_atomic
+from services.translation.cue_dedup import (
+    fan_out_map,
+    is_translatable_cue as _shared_is_translatable_cue,
+    plan_episode_cues,
+)
 from services.translation.helpers import _pipeline_pause
 
 logger = logging.getLogger(__name__)
 
 
 def _is_translatable_cue(entry: Dict) -> bool:
-    """Return False for ASS passthrough cues or blank/whitespace-only cues."""
-    ass_meta = entry.get("_ass")
-    if isinstance(ass_meta, dict) and ass_meta.get("translatable") is False:
-        return False
-    return bool((entry.get("original") or "").strip())
+    """Return False for ASS passthrough, untranslatable text, or blank cues."""
+    return _shared_is_translatable_cue(entry)
 
 
 def _is_job_cancelled(job_id: str) -> bool:
@@ -588,13 +590,17 @@ async def _process_targeted_retranslation(job_id: str, project_name: str, affect
                         return
 
                     lines = scene.get("lines", [])
-                    translatable_indices: List[int] = []
-                    source_texts: List[str] = []
-                    for j, line in enumerate(lines):
-                        if not _is_translatable_cue(line):
-                            continue
-                        translatable_indices.append(scene["start_index"] + j)
-                        source_texts.append(line.get("original", ""))
+                    scene_dedup = plan_episode_cues(lines)
+                    translatable_indices: List[int] = [
+                        scene["start_index"] + local_i for local_i in scene_dedup.representatives
+                    ]
+                    source_texts: List[str] = [
+                        lines[local_i].get("original", "") for local_i in scene_dedup.representatives
+                    ]
+                    scene_followers_by_global: Dict[int, List[int]] = {
+                        scene["start_index"] + rep: [scene["start_index"] + f for f in flist]
+                        for rep, flist in scene_dedup.followers_by_rep.items()
+                    }
                     if not source_texts:
                         return
 
@@ -655,11 +661,13 @@ async def _process_targeted_retranslation(job_id: str, project_name: str, affect
                             global_idx = req.index_map[llm_idx]
                             if 0 <= global_idx < len(parsed_srt) and _is_translatable_cue(parsed_srt[global_idx]):
                                 new_text = item["text"]
-                                if parsed_srt[global_idx].get("translated") != new_text:
-                                    parsed_srt[global_idx]["translated"] = new_text
-                                    parsed_srt[global_idx].setdefault("translations", {})[target_lang_code] = new_text
-                                    parsed_srt[global_idx].pop("from_tm", None)
-                                    total_lines_updated += 1
+                                for target_idx in [global_idx, *scene_followers_by_global.get(global_idx, ())]:
+                                    if 0 <= target_idx < len(parsed_srt) and _is_translatable_cue(parsed_srt[target_idx]):
+                                        if parsed_srt[target_idx].get("translated") != new_text:
+                                            parsed_srt[target_idx]["translated"] = new_text
+                                            parsed_srt[target_idx].setdefault("translations", {})[target_lang_code] = new_text
+                                            parsed_srt[target_idx].pop("from_tm", None)
+                                            total_lines_updated += 1
 
             tasks = [_retranslate_scene_task(sc) for sc in affected_scenes]
             await asyncio.gather(*tasks)
@@ -773,7 +781,8 @@ async def _process_retranslation_for_comparison(
         profile_mgr = CharacterProfileManager(project_name)
         profiles_enabled = global_config.get("character_profiles_enabled", True)
 
-        translatable_indices = [i for i, entry in enumerate(parsed_srt) if _is_translatable_cue(entry)]
+        dedup_plan = plan_episode_cues(parsed_srt)
+        translatable_indices = dedup_plan.representatives
         episode_mode = global_config.get("episode_request_mode", "auto")
         whole_cap = global_config.get("whole_episode_max_cues", 1200)
         use_whole_episode = (
@@ -860,10 +869,13 @@ async def _process_retranslation_for_comparison(
             configured_max = global_config.get("max_lines_per_scene", 450)
             max_lines = max(10, min(configured_max, get_recommended_chunk_size(model_name)))
             use_macro = global_config.get("macro_chunking", True)
-            if use_macro and max_lines >= 100:
-                scenes = build_macro_chunks(parsed_srt, max_lines_per_chunk=max_lines, gap_threshold_ms=3000)
+            rep_cues = [parsed_srt[i] for i in translatable_indices]
+            if not rep_cues:
+                scenes = []
+            elif use_macro and max_lines >= 100:
+                scenes = build_macro_chunks(rep_cues, max_lines_per_chunk=max_lines, gap_threshold_ms=3000)
             else:
-                scenes = build_scene_ast(parsed_srt, gap_threshold_ms=3000, max_lines_per_scene=max_lines)
+                scenes = build_scene_ast(rep_cues, gap_threshold_ms=3000, max_lines_per_scene=max_lines)
 
             async def _translate_scene_task(scene: Dict, prev_lines: Optional[List[Dict]] = None):
                 async with semaphore:
@@ -871,13 +883,16 @@ async def _process_retranslation_for_comparison(
                         return
 
                     lines = scene.get("lines", [])
+                    start_idx = scene["start_index"]
                     scene_translatable_indices: List[int] = []
                     source_texts: List[str] = []
                     for j, line in enumerate(lines):
-                        if not _is_translatable_cue(line):
+                        rep_pos = start_idx + j
+                        if not (0 <= rep_pos < len(translatable_indices)):
                             continue
-                        scene_translatable_indices.append(scene["start_index"] + j)
-                        source_texts.append(line.get("original", ""))
+                        global_idx = translatable_indices[rep_pos]
+                        scene_translatable_indices.append(global_idx)
+                        source_texts.append(parsed_srt[global_idx].get("original", ""))
                     if not source_texts:
                         return
 
@@ -953,7 +968,20 @@ async def _process_retranslation_for_comparison(
                 update_job(job_id, status="cancelled", message="Cancelled by user")
                 return
 
+        fan_out_map(translated_map, dedup_plan.followers_by_rep)
+
         primary_code = to_code(project_meta.get("target_language") or "Greek")
+        if apply_in_place:
+            for idx in dedup_plan.passthrough_indices:
+                if 0 <= idx < len(parsed_srt):
+                    entry = parsed_srt[idx]
+                    orig_text = entry.get("original", "")
+                    set_entry_translation(
+                        entry,
+                        orig_text,
+                        target_lang_code=target_lang_code,
+                        primary_lang_code=primary_code,
+                    )
         for idx, new_text in translated_map.items():
             if 0 <= idx < len(parsed_srt) and _is_translatable_cue(parsed_srt[idx]):
                 entry = parsed_srt[idx]
