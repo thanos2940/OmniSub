@@ -450,16 +450,21 @@ def repair_reply(order: List[int], updates: Dict[int, str], sources: Dict[int, s
     res = realign(order, answers, src, gap, model, use_caps=use_caps)
     if not res["slipped"] or res["evidence"] < DROP_EVIDENCE:
         return updates, None
-    out = {n: u for n, u in updates.items() if (u or "").strip() and n not in res["slipped"] and n not in res["unsure"]}
+    unsure = set(res["unsure"])
+    out = {n: u for n, u in updates.items() if (u or "").strip() and n not in res["slipped"] and n not in unsure}
     first = min(res["slipped"], key=lambda n: pos[n])
-    dropped_ids = sorted(set(res["slipped"]) | set(res["unsure"]))
+    dropped_ids = sorted(set(res["slipped"]) | unsure)
     summary = {"from": first, "gap": gap, "moved": 0, "dropped": len(dropped_ids),
                "dropped_ids": dropped_ids, "evidence": res["evidence"]}
     if res["evidence"] < REALIGN_EVIDENCE:  # probably slipped, too little to go on: ask for those lines again
         return out, summary
     moved: Dict[int, str] = {}
     clash = set()
+    unsure_targets = set()
     for n, real in res["slipped"].items():
+        if n in unsure:
+            unsure_targets.add(real)
+            continue
         if real in moved or real in out:
             clash.add(real)
         else:
@@ -468,7 +473,7 @@ def repair_reply(order: List[int], updates: Dict[int, str], sources: Dict[int, s
         moved.pop(real, None)
         out.pop(real, None)
     out.update(moved)
-    dropped_ids = sorted((set(res["unsure"]) | clash) - set(out))
+    dropped_ids = sorted((unsure | unsure_targets | clash) - set(out))
     return out, dict(summary, moved=len(moved), dropped=len(dropped_ids), dropped_ids=dropped_ids)
 
 
