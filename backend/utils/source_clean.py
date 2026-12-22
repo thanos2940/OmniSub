@@ -3,6 +3,7 @@ Source Subtitle Cleaning Preprocess (Plan 25).
 """
 
 import bisect
+from collections import Counter
 import os
 import re
 import hashlib
@@ -975,12 +976,268 @@ def _align_hunt_szymanski(
     return matches
 
 
+_GAP_LCS_CELL_BUDGET = 100_000
+_LOCAL_FALLBACK_WINDOW = 256
+
+
+def _lcs_align_slice(
+    old_keys: List[str],
+    new_keys: List[str],
+    o_start: int,
+    o_end: int,
+    n_start: int,
+    n_end: int,
+) -> List[Tuple[int, int]]:
+    """Exact LCS alignment on old_keys[o_start:o_end] and new_keys[n_start:n_end]."""
+    rows = o_end - o_start
+    cols = n_end - n_start
+    if rows <= 0 or cols <= 0:
+        return []
+
+    dp = [[0] * (cols + 1) for _ in range(rows + 1)]
+    for i in range(1, rows + 1):
+        h_i = old_keys[o_start + i - 1]
+        row = dp[i]
+        prev_row = dp[i - 1]
+        for j in range(1, cols + 1):
+            if h_i == new_keys[n_start + j - 1]:
+                row[j] = prev_row[j - 1] + 1
+            else:
+                up = prev_row[j]
+                left = row[j - 1]
+                row[j] = up if up >= left else left
+
+    matched: List[Tuple[int, int]] = []
+    i, j = rows, cols
+    while i > 0 and j > 0:
+        if old_keys[o_start + i - 1] == new_keys[n_start + j - 1]:
+            matched.append((o_start + i - 1, n_start + j - 1))
+            i -= 1
+            j -= 1
+        elif dp[i - 1][j] >= dp[i][j - 1]:
+            i -= 1
+        else:
+            j -= 1
+    matched.reverse()
+    return matched
+
+
+def _find_unique_lis_anchors(
+    old_keys: List[str],
+    new_keys: List[str],
+    o_start: int,
+    o_end: int,
+    n_start: int,
+    n_end: int,
+) -> List[Tuple[int, int]]:
+    """Find unique-cue anchors in a slice and return their Longest Increasing Subsequence."""
+    old_counts = Counter(old_keys[o_start:o_end])
+    new_counts = Counter(new_keys[n_start:n_end])
+
+    old_unique_pos: Dict[str, int] = {}
+    for i in range(o_start, o_end):
+        key = old_keys[i]
+        if old_counts[key] == 1 and new_counts.get(key) == 1:
+            old_unique_pos[key] = i
+
+    if not old_unique_pos:
+        return []
+
+    anchor_pairs: List[Tuple[int, int]] = []
+    for j in range(n_start, n_end):
+        old_i = old_unique_pos.get(new_keys[j])
+        if old_i is not None:
+            anchor_pairs.append((old_i, j))
+
+    if not anchor_pairs:
+        return []
+
+    # O(U log U) patience-sorting LIS over old_i (new_j is already strictly increasing)
+    tails: List[int] = []
+    tail_indices: List[int] = []
+    prev_idx: List[int] = [-1] * len(anchor_pairs)
+
+    for idx, (old_i, _new_j) in enumerate(anchor_pairs):
+        pos = bisect.bisect_left(tails, old_i)
+        if pos == len(tails):
+            tails.append(old_i)
+            tail_indices.append(idx)
+        else:
+            tails[pos] = old_i
+            tail_indices[pos] = idx
+        if pos > 0:
+            prev_idx[idx] = tail_indices[pos - 1]
+
+    lis_anchors: List[Tuple[int, int]] = []
+    cur = tail_indices[-1]
+    while cur != -1:
+        lis_anchors.append(anchor_pairs[cur])
+        cur = prev_idx[cur]
+    lis_anchors.reverse()
+    return lis_anchors
+
+
+def _bounded_local_align_slice(
+    old_keys: List[str],
+    new_keys: List[str],
+    o_start: int,
+    o_end: int,
+    n_start: int,
+    n_end: int,
+    window: int = _LOCAL_FALLBACK_WINDOW,
+) -> List[Tuple[int, int]]:
+    """Monotonic O((N+M) log N) fallback for huge unanchored slices with heavy repetition."""
+    len_o = o_end - o_start
+    len_n = n_end - n_start
+    if len_o <= 0 or len_n <= 0:
+        return []
+
+    pos_by_key: Dict[str, List[int]] = {}
+    for i in range(o_start, o_end):
+        key = old_keys[i]
+        if key in pos_by_key:
+            pos_by_key[key].append(i)
+        else:
+            pos_by_key[key] = [i]
+
+    matched: List[Tuple[int, int]] = []
+    next_old = o_start
+    ratio_scale = len_o / len_n
+
+    for offset_j in range(len_n):
+        j = n_start + offset_j
+        positions = pos_by_key.get(new_keys[j])
+        if not positions:
+            continue
+
+        approx_i = o_start + int(offset_j * ratio_scale)
+        win_start = approx_i - window
+        if win_start < next_old:
+            win_start = next_old
+        win_end = approx_i + window + 1
+        if win_end > o_end:
+            win_end = o_end
+        if win_start >= win_end:
+            continue
+
+        idx = bisect.bisect_left(positions, win_start)
+        if idx < len(positions) and positions[idx] < win_end:
+            old_i = positions[idx]
+            matched.append((old_i, j))
+            next_old = old_i + 1
+            if next_old >= o_end:
+                break
+
+    return matched
+
+
+def _patience_align_large(
+    old_keys: List[str],
+    new_keys: List[str],
+    lcs_cell_budget: int = _GAP_LCS_CELL_BUDGET,
+) -> List[Tuple[int, int]]:
+    """Patience-style unique-anchor LIS alignment with bounded local LCS gap filling.
+
+    Maintains O(N + M) peak memory and produces strictly monotonic (old_i, new_j) pairs.
+    """
+    n = len(old_keys)
+    m = len(new_keys)
+    if n == 0 or m == 0:
+        return []
+
+    def _push_anchored_segments(
+        stack: List[Tuple],
+        o_s: int,
+        o_e: int,
+        n_s: int,
+        n_e: int,
+        anchors: List[Tuple[int, int]],
+    ) -> None:
+        # Push in reverse order so popping from stack visits segments left-to-right.
+        cur_o_end = o_e
+        cur_n_end = n_e
+        for a_o, a_n in reversed(anchors):
+            if a_o + 1 < cur_o_end and a_n + 1 < cur_n_end:
+                stack.append(("gap", a_o + 1, cur_o_end, a_n + 1, cur_n_end, True))
+            stack.append(("anchor", a_o, a_n))
+            cur_o_end = a_o
+            cur_n_end = a_n
+        if o_s < cur_o_end and n_s < cur_n_end:
+            stack.append(("gap", o_s, cur_o_end, n_s, cur_n_end, True))
+
+    matched: List[Tuple[int, int]] = []
+    stack: List[Tuple] = []
+
+    top_anchors = _find_unique_lis_anchors(old_keys, new_keys, 0, n, 0, m)
+    if top_anchors:
+        _push_anchored_segments(stack, 0, n, 0, m, top_anchors)
+    else:
+        stack.append(("gap", 0, n, 0, m, False))
+
+    while stack:
+        item = stack.pop()
+        kind = item[0]
+        if kind == "anchor":
+            matched.append((item[1], item[2]))
+            continue
+        if kind == "emit":
+            matched.extend(item[1])
+            continue
+
+        _, o_s, o_e, n_s, n_e, can_anchor = item
+        orig_o_s, orig_o_e, orig_n_s, orig_n_e = o_s, o_e, n_s, n_e
+
+        # Linear-time exact prefix peeling
+        while o_s < o_e and n_s < n_e and old_keys[o_s] == new_keys[n_s]:
+            matched.append((o_s, n_s))
+            o_s += 1
+            n_s += 1
+
+        # Linear-time exact suffix peeling
+        suffix: List[Tuple[int, int]] = []
+        while o_s < o_e and n_s < n_e and old_keys[o_e - 1] == new_keys[n_e - 1]:
+            o_e -= 1
+            n_e -= 1
+            suffix.append((o_e, n_e))
+
+        if suffix:
+            suffix.reverse()
+            stack.append(("emit", suffix))
+
+        rem_o = o_e - o_s
+        rem_n = n_e - n_s
+        if rem_o <= 0 or rem_n <= 0:
+            continue
+
+        if rem_o * rem_n <= lcs_cell_budget:
+            matched.extend(_lcs_align_slice(old_keys, new_keys, o_s, o_e, n_s, n_e))
+            continue
+
+        shrank = (
+            o_s != orig_o_s
+            or o_e != orig_o_e
+            or n_s != orig_n_s
+            or n_e != orig_n_e
+        )
+        sub_anchors = (
+            _find_unique_lis_anchors(old_keys, new_keys, o_s, o_e, n_s, n_e)
+            if (can_anchor or shrank)
+            else []
+        )
+        if sub_anchors:
+            _push_anchored_segments(stack, o_s, o_e, n_s, n_e, sub_anchors)
+        else:
+            matched.extend(_bounded_local_align_slice(old_keys, new_keys, o_s, o_e, n_s, n_e))
+
+    return matched
+
+
 def align_and_carry_translations(
     old_lines: List[Dict],
     new_lines: List[Dict],
     min_unchanged_ratio: float = 0.5
 ) -> Tuple[List[Dict], bool]:
-    """Align old and new lines by src_hash / normalized text using LCS or fast windowed matching.
+    """Align old and new lines by src_hash / normalized text using LCS or Patience anchor LIS.
     Carries over translations for unchanged lines.
     Returns: (new_lines_with_carried_translations, is_incremental)
     """
@@ -1013,9 +1270,13 @@ def align_and_carry_translations(
     old_hashes = [_get_hash(l[1]) for l in old_translatable]
     new_hashes = [_get_hash(l[1]) for l in new_translatable]
 
-    # If N * M > 4,000,000 (e.g. > 2000 x 2000), use fast windowed matching pass to prevent OOM
+    # If N * M > 4,000,000 (e.g. > 2000 x 2000), use Patience unique-anchor LIS + bounded gap LCS
     if n * m > 4_000_000:
-        matches = _align_windowed(old_translatable, new_translatable, old_hashes, new_hashes)
+        aligned_pairs = _patience_align_large(old_hashes, new_hashes)
+        matches = [
+            (old_translatable[old_i][0], new_translatable[new_j][0])
+            for old_i, new_j in aligned_pairs
+        ]
     else:
         matches = _align_hunt_szymanski(old_translatable, new_translatable, old_hashes, new_hashes)
 
