@@ -81,6 +81,15 @@ class RequestsMixin:
             if via_api and reply.failure:
                 self.log(f"Lane {lane + 1}: the Gemini API did not translate {len(piece['units'])} line(s) "
                          f"({reply.message[:200]}).", "warn")
+                if reply.failure != "blocked" and models:
+                    alt = self._other_family(piece["model"], exclude=(*piece.get("tried", ()), piece["model"]))
+                    if not alt:
+                        first = models[0]
+                        piece = {
+                            **{k: v for k, v in piece.items() if k not in ("system_instruction", "cache_name")},
+                            "model": first,
+                            "tried": tuple(m for m in (*piece.get("tried", ()), piece["model"]) if m != first),
+                        }
                 reply.failure = "blocked"  # what the API cannot do goes on like a refusal: another model family
             if reply.failure == "blocked":
                 kept = self._before_the_cut(reply.text, piece["units"])
@@ -141,6 +150,14 @@ class RequestsMixin:
     def _after_block(self, piece: Dict, models: List[str], lane: int) -> List[Dict]:
         """A provider's safety filter refused a whole answer because of one or a few lines."""
         units = piece["units"]
+
+        def _carried() -> Dict:
+            return {
+                k: piece[k]
+                for k in ("tried", "after_rescue", "system_instruction", "cache_name")
+                if k in piece
+            }
+
         if piece.get("after_rescue") and not piece.get("isolated"):
             alt = self._other_family(piece["model"], exclude=(*piece.get("tried", ()), piece["model"]))
             if alt:
@@ -156,11 +173,7 @@ class RequestsMixin:
             if risky and rest:
                 self.log(f"Lane {lane + 1}: setting aside {len(risky)} line(s) that often trip the filter; "
                          f"sending the other {len(rest)} on their own.", "warn")
-                carried = {
-                    k: piece[k]
-                    for k in ("tried", "after_rescue", "system_instruction", "cache_name")
-                    if k in piece
-                }
+                carried = _carried()
                 return [{"units": rest, "model": piece["model"], "tries": 1, "isolated": True, "first": piece["first"], **carried},
                         {"units": risky, "model": piece["model"], "tries": 1, "isolated": True, "first": False, **carried}]
         if len(units) <= SMALL_BLOCK:
@@ -176,11 +189,11 @@ class RequestsMixin:
             mid = len(units) // 2
             self.log(f"Lane {lane + 1}: splitting {len(units)} refused lines to find the one the filter objects to.",
                      "warn")
-            first = models[0] if models else piece["model"]
-            tried = tuple(m for m in (*piece.get("tried", ()), piece["model"]) if m != first)
-            return [{"units": units[:mid], "model": first, "tries": 1, "isolated": True, "tried": tried,
-                     "first": piece["first"]},
-                    {"units": units[mid:], "model": first, "tries": 1, "isolated": True, "tried": tried, "first": False}]
+            carried = _carried()
+            return [{"units": units[:mid], "model": piece["model"], "tries": 1, "isolated": True,
+                     "first": piece["first"], **carried},
+                    {"units": units[mid:], "model": piece["model"], "tries": 1, "isolated": True,
+                     "first": False, **carried}]
         return []
 
     def _api_call(

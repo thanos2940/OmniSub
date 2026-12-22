@@ -27,9 +27,21 @@ class ModelsMixin:
                 out.append(m)
         return out
 
+    def _probing_set(self) -> set:
+        """Return the lock-protected set of model keys currently probing quota (lazy init for __new__ instances)."""
+        probing = getattr(self, "_quota_probing", None)
+        if probing is None:
+            probing = set()
+            self._quota_probing = probing
+        return probing
+
     def _available(self, model: str) -> bool:
         with self.lock:
-            return self.pauses.get(model or "default", 0) <= time.time()
+            key = model or "default"
+            probing = getattr(self, "_quota_probing", None)
+            if probing and key in probing:
+                return False
+            return self.pauses.get(key, 0) <= time.time()
 
     def _pick(self, lane: Optional[int] = None) -> Tuple[Optional[str], float]:
         """The first usable model. With ``lane`` (about to start an episode): the provider's quota is
@@ -38,12 +50,16 @@ class ModelsMixin:
             self._check_quota()
         now = time.time()
         with self.lock:
+            probing = getattr(self, "_quota_probing", None)
             waits = []
             for m in self._models():
                 key = m or "default"
                 until = self.pauses.get(key, 0)
                 if until > now:
                     waits.append(until - now)
+                    continue
+                if probing and key in probing:
+                    waits.append(5.0)
                     continue
                 if key in self.recovering:
                     owner = self.recovering[key]
@@ -127,26 +143,32 @@ class ModelsMixin:
             return
         if kind == "quota":
             with self.lock:
-                if self.pauses.get(key, 0) > time.time():
-                    return  # another lane already reported this quota stop
+                probing = self._probing_set()
+                if self.pauses.get(key, 0) > time.time() or key in probing:
+                    return  # another lane already reported or is probing this quota stop
+                probing.add(key)
                 self.session["quota_hits"] += 1
                 streak = self.quota_streak.get(key, 0) + 1
                 self.quota_streak[key] = streak
-            members = [model]
-            if self.config["engine"] == "antigravity":  # ask when it refills, for the whole quota group
-                self.quota_status(force=True)
-                group, members = self._quota_group(model)
-                until = (agent_cli.exhausted_until(group) or agent_cli.exhausted_until(group, 0.10)) if group else None
-                if until and until > time.time():
-                    self._pause(model, until - time.time() + QUOTA_MARGIN,
-                                f"Quota reached — {group['name']} refills at the time Antigravity reports", group=members)
-                    return
-            if reply.wait is not None:
-                wait, how = reply.wait + QUOTA_MARGIN, "reset time from the error"
-            else:
-                wait, how = min(3600, 600 * 2 ** (streak - 1)), "no reset time given; backing off"
-            self._pause(model, wait, f"Quota reached ({how}): {reply.message[:160]}", group=members)
-            return
+            try:
+                members = [model]
+                if self.config["engine"] == "antigravity":  # ask when it refills, for the whole quota group
+                    self.quota_status(force=True)
+                    group, members = self._quota_group(model)
+                    until = (agent_cli.exhausted_until(group) or agent_cli.exhausted_until(group, 0.10)) if group else None
+                    if until and until > time.time():
+                        self._pause(model, until - time.time() + QUOTA_MARGIN,
+                                    f"Quota reached — {group['name']} refills at the time Antigravity reports", group=members)
+                        return
+                if reply.wait is not None:
+                    wait, how = reply.wait + QUOTA_MARGIN, "reset time from the error"
+                else:
+                    wait, how = min(3600, 600 * 2 ** (streak - 1)), "no reset time given; backing off"
+                self._pause(model, wait, f"Quota reached ({how}): {reply.message[:160]}", group=members)
+                return
+            finally:
+                with self.lock:
+                    self._probing_set().discard(key)
         if kind == "rate":
             self._pause(model, reply.wait + 5 if reply.wait is not None else 90, f"Rate limited: {reply.message[:160]}")
             return
