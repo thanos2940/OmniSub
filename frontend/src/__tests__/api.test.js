@@ -258,6 +258,25 @@ describe('api', () => {
         expect(config2).toEqual({ signal: controller.signal });
     });
 
+    it('measureConformanceBatch omits config when no signal is given and forwards { signal } when provided', async () => {
+        const items = [
+            { text: 'Hello world', timecode: '00:00:01,000 --> 00:00:03,000' },
+            { text: 'Second line', timecode: '00:00:04,000 --> 00:00:06,000' },
+        ];
+        await api.measureConformanceBatch('My Show', items);
+        const [url1, body1, config1] = axios.post.mock.calls[0];
+        expect(url1).toMatch(/\/projects\/My%20Show\/conformance\/measure-batch$/);
+        expect(body1).toEqual({ items });
+        expect(config1).toBeUndefined();
+
+        const controller = new AbortController();
+        await api.measureConformanceBatch('My Show', items, controller.signal);
+        const [url2, body2, config2] = axios.post.mock.calls[1];
+        expect(url2).toMatch(/\/projects\/My%20Show\/conformance\/measure-batch$/);
+        expect(body2).toEqual({ items });
+        expect(config2).toEqual({ signal: controller.signal });
+    });
+
     it('getUpdateStatus uses conditionalGet with optional signal and etag', async () => {
         const controller = new AbortController();
         await api.getUpdateStatus(controller.signal, 'W/"upd-42"');

@@ -457,6 +457,10 @@ class MeasureConformanceRequest(BaseModel):
     timecode: str
 
 
+class MeasureConformanceBatchRequest(BaseModel):
+    items: List[MeasureConformanceRequest]
+
+
 @router.get("/projects/{project_name}/feedback/suggestions")
 def get_feedback_suggestions(project_name: str, min_freq: int = 2):
     """Fetch glossary/reconciliation suggestions for the project."""
@@ -610,15 +614,9 @@ async def script_guard_repair(project_name: str, req: ScriptGuardRepairRequest,
     return {"job_id": job_id}
 
 
-@router.post("/projects/{project_name}/conformance/measure")
-async def measure_conformance(project_name: str, req: MeasureConformanceRequest):
-    """Measure a single translated subtitle line's conformance metrics and return issues."""
-    global_config = storage.load_global_config()
-    from utils.subtitle_conformance import measure_line, default_limits
-    limits = default_limits(global_config)
-    
-    metrics = measure_line(req.text, req.timecode)
-    
+def _evaluate_conformance(text: str, timecode: str, limits: Dict, measure_line_fn) -> Dict:
+    metrics = measure_line_fn(text, timecode)
+
     issues = []
     if metrics["cps"] > limits["max_cps"]:
         issues.append(f"reading speed {metrics['cps']} CPS > {limits['max_cps']}")
@@ -626,10 +624,37 @@ async def measure_conformance(project_name: str, req: MeasureConformanceRequest)
         issues.append(f"line {metrics['max_line_len']} > {limits['max_chars_per_line']} chars")
     if metrics["line_count"] > limits["max_lines"]:
         issues.append(f"{metrics['line_count']} > {limits['max_lines']} lines")
-        
+
     return {
         "metrics": metrics,
-        "limits": limits,
+        "limits": dict(limits),
         "is_conformant": len(issues) == 0,
-        "issues": issues
+        "issues": issues,
+    }
+
+
+@router.post("/projects/{project_name}/conformance/measure")
+async def measure_conformance(project_name: str, req: MeasureConformanceRequest):
+    """Measure a single translated subtitle line's conformance metrics and return issues."""
+    global_config = storage.load_global_config()
+    from utils.subtitle_conformance import measure_line, default_limits
+    limits = default_limits(global_config)
+    return _evaluate_conformance(req.text, req.timecode, limits, measure_line)
+
+
+@router.post("/projects/{project_name}/conformance/measure-batch")
+def measure_conformance_batch(project_name: str, req: MeasureConformanceBatchRequest):
+    """Measure conformance metrics for a batch of subtitle lines using one config load."""
+    if not req.items:
+        return {"results": []}
+
+    global_config = storage.load_global_config()
+    from utils.subtitle_conformance import measure_line, default_limits
+    limits = default_limits(global_config)
+
+    return {
+        "results": [
+            _evaluate_conformance(item.text, item.timecode, limits, measure_line)
+            for item in req.items
+        ]
     }

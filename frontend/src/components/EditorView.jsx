@@ -56,9 +56,17 @@ function isTranslatable(item) {
 // stable callbacks below, editing one line no longer re-renders the whole episode — big win
 // for long episodes where the old inline data.map() rebuilt every row on each keystroke.
 const SubtitleRow = React.memo(function SubtitleRow({
-    item, idx, isLoading, projectName, episodeName, selected, retranslating,
+    item, idx, isLoading, projectName, episodeName, selected, retranslating, initialConformance,
     onChangeTranslation, onResolved, onUpdateTm, onToggleSelect, onDeleteLine, onSave, onRetranslate
 }) {
+    const resolverLine = useMemo(
+        () => (item.needs_review ? { ...item, index: idx } : null),
+        [item, idx]
+    );
+    const handleResolverUpdateLineText = useCallback(
+        (lineIndex, newText) => onChangeTranslation(item.id != null ? item.id : lineIndex, newText),
+        [onChangeTranslation, item.id]
+    );
     const selectCell = (
         <div className="hidden sm:flex p-2 pt-4 border-r border-gray-100 dark:border-gray-700 flex-col items-center gap-1.5">
             <input
@@ -130,9 +138,10 @@ const SubtitleRow = React.memo(function SubtitleRow({
                         <ReviewLineResolver
                             projectName={projectName}
                             episodeName={episodeName}
-                            line={{ ...item, index: idx }}
-                            onResolved={(lineIndex, resolvedText) => onResolved(lineIndex, resolvedText)}
-                            onUpdateLineText={(lineIndex, newText) => onChangeTranslation(item.id, newText)}
+                            line={resolverLine}
+                            initialConformance={initialConformance}
+                            onResolved={onResolved}
+                            onUpdateLineText={handleResolverUpdateLineText}
                         />
                     </div>
                 </div>
@@ -479,6 +488,99 @@ const EditorView = React.memo(function EditorView({ data, glossary, onRetranslat
         return visibleRows.slice(0, visibleLimit);
     }, [visibleRows, visibleLimit]);
 
+    const hasBatchConformance = typeof api.measureConformanceBatch === 'function';
+    const [conformanceByRow, setConformanceByRow] = useState({});
+    const fetchedConformanceKeysRef = useRef(new Set());
+    const inFlightBatchesRef = useRef(new Set());
+    const batchRequestIdRef = useRef(0);
+
+    const abortInFlightBatches = useCallback(() => {
+        for (const active of inFlightBatchesRef.current) {
+            for (const key of active.keys) {
+                fetchedConformanceKeysRef.current.delete(key);
+            }
+            active.controller.abort();
+        }
+        inFlightBatchesRef.current.clear();
+    }, []);
+
+    useEffect(() => {
+        abortInFlightBatches();
+        batchRequestIdRef.current += 1;
+        fetchedConformanceKeysRef.current = new Set();
+        setConformanceByRow(prev => (Object.keys(prev).length === 0 ? prev : {}));
+    }, [projectName, episodeName, abortInFlightBatches]);
+
+    useEffect(() => {
+        return () => {
+            abortInFlightBatches();
+        };
+    }, [filterStatus, query, abortInFlightBatches]);
+
+    useEffect(() => {
+        if (!projectName || !hasBatchConformance) return;
+
+        const pendingRows = [];
+        for (let i = 0; i < renderedRows.length; i++) {
+            const { item, idx } = renderedRows[i];
+            if (!item.needs_review) continue;
+            const text = item.translated || '';
+            if (!text.trim()) continue;
+            const rowKey = item.id != null ? String(item.id) : `idx-${idx}`;
+            if (fetchedConformanceKeysRef.current.has(rowKey)) continue;
+            pendingRows.push({ rowKey, text, timecode: item.timecode || '' });
+        }
+
+        if (pendingRows.length === 0) return;
+
+        const reqId = ++batchRequestIdRef.current;
+        const controller = new AbortController();
+        const batchKeys = pendingRows.map(r => r.rowKey);
+        const batchEntry = { controller, keys: batchKeys };
+        inFlightBatchesRef.current.add(batchEntry);
+
+        for (const key of batchKeys) {
+            fetchedConformanceKeysRef.current.add(key);
+        }
+
+        const payload = pendingRows.map(({ text, timecode }) => ({ text, timecode }));
+        api.measureConformanceBatch(projectName, payload, controller.signal)
+            .then((res) => {
+                if (controller.signal.aborted || reqId !== batchRequestIdRef.current) {
+                    return;
+                }
+                const results = res?.data?.results;
+                if (!Array.isArray(results) || results.length === 0) return;
+                setConformanceByRow(prev => {
+                    let changed = false;
+                    const next = { ...prev };
+                    for (let i = 0; i < pendingRows.length && i < results.length; i++) {
+                        const result = results[i];
+                        if (result) {
+                            next[pendingRows[i].rowKey] = result;
+                            changed = true;
+                        }
+                    }
+                    return changed ? next : prev;
+                });
+            })
+            .catch((err) => {
+                if (
+                    controller.signal.aborted ||
+                    reqId !== batchRequestIdRef.current ||
+                    err?.name === 'CanceledError' ||
+                    err?.name === 'AbortError' ||
+                    err?.code === 'ERR_CANCELED'
+                ) {
+                    return;
+                }
+                console.error('Batch conformance check failed', err);
+            })
+            .finally(() => {
+                inFlightBatchesRef.current.delete(batchEntry);
+            });
+    }, [projectName, episodeName, filterStatus, query, renderedRows, hasBatchConformance]);
+
     const handleScroll = useCallback((e) => {
         const { scrollTop, scrollHeight, clientHeight } = e.currentTarget;
         if (scrollHeight - scrollTop - clientHeight < 600) {
@@ -685,25 +787,32 @@ const EditorView = React.memo(function EditorView({ data, glossary, onRetranslat
                                 No lines match the current search/filter.
                             </div>
                         ) : (
-                            renderedRows.map(({ item, idx }) => (
-                                <SubtitleRow
-                                    key={item.id}
-                                    item={item}
-                                    idx={idx}
-                                    isLoading={isLoading}
-                                    projectName={projectName}
-                                    episodeName={episodeName}
-                                    selected={selected.has(item.id)}
-                                    onChangeTranslation={handleTranslationChange}
-                                    onResolved={handleResolved}
-                                    onUpdateTm={handleUpdateTm}
-                                    onToggleSelect={handleToggleSelect}
-                                    onDeleteLine={handleDeleteLine}
-                                    onSave={onSave}
-                                    retranslating={retranslatingIdx === idx}
-                                    onRetranslate={onRetranslateLine ? handleRetranslate : undefined}
-                                />
-                            ))
+                            renderedRows.map(({ item, idx }) => {
+                                const rowKey = item.id != null ? String(item.id) : `idx-${idx}`;
+                                const rowInitialConformance = item.needs_review && hasBatchConformance
+                                    ? (conformanceByRow[rowKey] ?? null)
+                                    : undefined;
+                                return (
+                                    <SubtitleRow
+                                        key={item.id}
+                                        item={item}
+                                        idx={idx}
+                                        isLoading={isLoading}
+                                        projectName={projectName}
+                                        episodeName={episodeName}
+                                        selected={selected.has(item.id)}
+                                        initialConformance={rowInitialConformance}
+                                        onChangeTranslation={handleTranslationChange}
+                                        onResolved={handleResolved}
+                                        onUpdateTm={handleUpdateTm}
+                                        onToggleSelect={handleToggleSelect}
+                                        onDeleteLine={handleDeleteLine}
+                                        onSave={onSave}
+                                        retranslating={retranslatingIdx === idx}
+                                        onRetranslate={onRetranslateLine ? handleRetranslate : undefined}
+                                    />
+                                );
+                            })
                         )}
                     </div>
 
