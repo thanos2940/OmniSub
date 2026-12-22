@@ -21,6 +21,12 @@ from integrations.sonarr import SonarrConfig
 def proj(tmp_path, monkeypatch):
     monkeypatch.setattr(storage, "PROJECTS_DIR", tmp_path / "projects")
     storage.PROJECTS_DIR.mkdir(parents=True, exist_ok=True)
+    _real_load_cfg = storage.load_global_config
+    monkeypatch.setattr(
+        storage,
+        "load_global_config",
+        lambda: {**_real_load_cfg(), "arr_path_mappings": [{"remote": "/media", "local": str(tmp_path)}]},
+    )
     name = "Show"
     storage.create_project(name, {"show_name": name, "target_language": "Greek"})
     return name

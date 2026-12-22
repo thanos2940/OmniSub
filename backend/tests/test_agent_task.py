@@ -29,7 +29,13 @@ def client():
 
 
 @pytest.fixture
-def service(tmp_path):
+def service(tmp_path, monkeypatch):
+    _real_load_cfg = storage.load_global_config
+    monkeypatch.setattr(
+        storage,
+        "load_global_config",
+        lambda: {**_real_load_cfg(), "arr_path_mappings": [{"remote": "/media", "local": str(tmp_path)}]},
+    )
     return AgentTaskService(tasks_dir=tmp_path / "agent_tasks")
 
 

@@ -47,6 +47,7 @@ def setup_storage(tmp_path, monkeypatch):
         "strip_sdh": False,
         "preserve_italics": False,
         "incremental_retranslate_enabled": False,
+        "arr_path_mappings": [{"remote": "/media", "local": str(tmp_path)}],
     })
     return projects_dir
 
