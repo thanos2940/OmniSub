@@ -4,6 +4,7 @@ import threading
 import uuid
 import time
 import random
+from collections import OrderedDict
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -306,22 +307,43 @@ class TranslationQueue:
                     TranslationQueue._initialized_dbs.add(db_key)
 
     _thread_local = threading.local()
+    _MAX_CACHED_CONNS_PER_THREAD = 2
+
+    @classmethod
+    def _close_thread_connections(cls) -> None:
+        conns = getattr(cls._thread_local, "conns", None)
+        if not conns:
+            return
+        cls._thread_local.conns = OrderedDict()
+        for conn in conns.values():
+            try:
+                conn.close()
+            except Exception:
+                pass
 
     def _get_connection(self):
         conns = getattr(self._thread_local, "conns", None)
         if conns is None:
-            conns = {}
+            conns = OrderedDict()
             self._thread_local.conns = conns
         key = str(Path(self.db_path).resolve())
         conn = conns.get(key)
-        if conn is None:
-            conn = sqlite3.connect(self.db_path, timeout=30.0, isolation_level=None)
-            conn.row_factory = sqlite3.Row
+        if conn is not None:
+            conns.move_to_end(key)
+            return conn
+        while len(conns) >= self._MAX_CACHED_CONNS_PER_THREAD:
+            _, old_conn = conns.popitem(last=False)
             try:
-                conn.execute("PRAGMA busy_timeout=30000")
+                old_conn.close()
             except Exception:
                 pass
-            conns[key] = conn
+        conn = sqlite3.connect(self.db_path, timeout=30.0, isolation_level=None)
+        conn.row_factory = sqlite3.Row
+        try:
+            conn.execute("PRAGMA busy_timeout=30000")
+        except Exception:
+            pass
+        conns[key] = conn
         return conn
 
     @contextmanager

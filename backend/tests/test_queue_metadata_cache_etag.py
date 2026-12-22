@@ -518,3 +518,22 @@ class TestFastQueueEtag:
         assert r4.status_code == 200
         assert r4.headers["etag"] != etag3
         assert r4.json()["paused"] is True
+
+
+def test_translation_queue_bounds_thread_local_connections(tmp_path):
+    """Opening queues across many DB paths on one thread must evict and close old connections."""
+    TranslationQueue._close_thread_connections()
+    first_conn = None
+    for i in range(6):
+        q = TranslationQueue(db_path=tmp_path / f"queue_{i}.db")
+        conn = q._get_connection()
+        if i == 0:
+            first_conn = conn
+        conns = getattr(TranslationQueue._thread_local, "conns", {})
+        assert len(conns) <= TranslationQueue._MAX_CACHED_CONNS_PER_THREAD
+
+    # The earliest connection was evicted and closed so file descriptors do not accumulate.
+    assert first_conn is not None
+    with pytest.raises(Exception):
+        first_conn.execute("SELECT 1")
+
