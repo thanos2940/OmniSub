@@ -1,4 +1,4 @@
-﻿"""Unit tests for Plan 3 (pipeline-qc) fixes."""
+"""Unit tests for Plan 3 (pipeline-qc) fixes."""
 
 import json
 import math
@@ -50,6 +50,46 @@ def test_agent_runner_api_key_and_sensitive_split(monkeypatch, tmp_path):
     for part in split:
         assert part["tried"] == ("gemini-2.5-pro",)
         assert part["after_rescue"] is True
+
+
+def test_agent_runner_binary_split_preserves_cache_and_model():
+    from services.agent_runner import AgentRunner
+    import services.agent_workspace as aw
+    import threading
+
+    runner = AgentRunner.__new__(AgentRunner)
+    runner.lock = threading.RLock()
+    runner.pauses = {}
+    runner.config = {"model": "gemini-3.8-flash-low", "fallback_models": []}
+    runner.log = lambda *a, **kw: None
+
+    units = [
+        aw.Unit(id=i, kind="dialogue", text=f"Neutral line {i}.", cues=[i - 1])
+        for i in range(1, 5)
+    ]
+    piece = {
+        "units": units,
+        "model": "api:gemini-2.5-flash",
+        "tries": 1,
+        "isolated": False,
+        "first": True,
+        "tried": ("gemini-3.8-flash-low",),
+        "after_rescue": True,
+        "system_instruction": "Static show context",
+        "cache_name": "cachedContents/rescue-cache-42",
+    }
+    split = runner._after_block(piece, ["gemini-3.8-flash-low"], lane=0)
+    assert len(split) == 2
+    assert [len(p["units"]) for p in split] == [2, 2]
+    assert split[0]["first"] is True
+    assert split[1]["first"] is False
+    for part in split:
+        assert part["model"] == "api:gemini-2.5-flash"
+        assert part["cache_name"] == "cachedContents/rescue-cache-42"
+        assert part["system_instruction"] == "Static show context"
+        assert part["after_rescue"] is True
+        assert part["tried"] == ("gemini-3.8-flash-low",)
+        assert part["isolated"] is True
 
 
 def test_agent_runner_submit_threshold():

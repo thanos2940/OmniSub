@@ -16,6 +16,9 @@ from utils import storage
 from services import agent_cli, agent_prompts as ap, agent_workspace as aw
 from services.runner.common import API_PREFIX, SMALL_BLOCK, SENSITIVE
 
+# What a piece carries only for a direct Gemini API call; none of it applies to a CLI model.
+API_CALL_KEYS = ("system_instruction", "cache_name", "cache_state", "on_cache_invalidated")
+
 
 class RequestsMixin:
     def _ask(self, lane: int, model: str, build: Callable[..., str], units: List[aw.Unit], folder: Path, title: str,
@@ -92,6 +95,15 @@ class RequestsMixin:
             if via_api and reply.failure:
                 self.log(f"Lane {lane + 1}: the Gemini API did not translate {len(piece['units'])} line(s) "
                          f"({reply.message[:200]}).", "warn")
+                if reply.failure != "blocked" and models:
+                    alt = self._other_family(piece["model"], exclude=(*piece.get("tried", ()), piece["model"]))
+                    if not alt:
+                        first = models[0]
+                        piece = {
+                            **{k: v for k, v in piece.items() if k not in API_CALL_KEYS},
+                            "model": first,
+                            "tried": tuple(m for m in (*piece.get("tried", ()), piece["model"]) if m != first),
+                        }
                 reply.failure = "blocked"  # what the API cannot do goes on like a refusal: another model family
             if reply.failure == "blocked":
                 kept = self._before_the_cut(reply.text, piece["units"])
@@ -152,6 +164,18 @@ class RequestsMixin:
     def _after_block(self, piece: Dict, models: List[str], lane: int) -> List[Dict]:
         """A provider's safety filter refused a whole answer because of one or a few lines."""
         units = piece["units"]
+
+        def _carried() -> Dict:
+            carried = {
+                k: piece[k]
+                for k in ("tried", "after_rescue", *API_CALL_KEYS)
+                if k in piece
+            }
+            state = carried.get("cache_state")
+            if isinstance(state, dict) and not state.get("cache_name"):
+                carried.pop("cache_name", None)
+            return carried
+
         if piece.get("after_rescue") and not piece.get("isolated"):
             alt = self._other_family(piece["model"], exclude=(*piece.get("tried", ()), piece["model"]))
             if alt:
@@ -167,20 +191,7 @@ class RequestsMixin:
             if risky and rest:
                 self.log(f"Lane {lane + 1}: setting aside {len(risky)} line(s) that often trip the filter; "
                          f"sending the other {len(rest)} on their own.", "warn")
-                carried = {
-                    k: piece[k]
-                    for k in (
-                        "tried",
-                        "after_rescue",
-                        "system_instruction",
-                        "cache_name",
-                        "cache_state",
-                        "on_cache_invalidated",
-                    )
-                    if k in piece
-                }
-                if isinstance(carried.get("cache_state"), dict) and not carried["cache_state"].get("cache_name"):
-                    carried.pop("cache_name", None)
+                carried = _carried()
                 return [{"units": rest, "model": piece["model"], "tries": 1, "isolated": True, "first": piece["first"], **carried},
                         {"units": risky, "model": piece["model"], "tries": 1, "isolated": True, "first": False, **carried}]
         if len(units) <= SMALL_BLOCK:
@@ -196,21 +207,11 @@ class RequestsMixin:
             mid = len(units) // 2
             self.log(f"Lane {lane + 1}: splitting {len(units)} refused lines to find the one the filter objects to.",
                      "warn")
-            first = models[0] if models else piece["model"]
-            tried = tuple(m for m in (*piece.get("tried", ()), piece["model"]) if m != first)
-            api_carried: Dict[str, Any] = {}
-            if first.startswith(API_PREFIX):
-                api_carried = {
-                    k: piece[k]
-                    for k in ("system_instruction", "cache_name", "cache_state", "on_cache_invalidated")
-                    if k in piece
-                }
-                if isinstance(api_carried.get("cache_state"), dict) and not api_carried["cache_state"].get("cache_name"):
-                    api_carried.pop("cache_name", None)
-            return [{"units": units[:mid], "model": first, "tries": 1, "isolated": True, "tried": tried,
-                     "first": piece["first"], **api_carried},
-                    {"units": units[mid:], "model": first, "tries": 1, "isolated": True, "tried": tried, "first": False,
-                     **api_carried}]
+            carried = _carried()
+            return [{"units": units[:mid], "model": piece["model"], "tries": 1, "isolated": True,
+                     "first": piece["first"], **carried},
+                    {"units": units[mid:], "model": piece["model"], "tries": 1, "isolated": True,
+                     "first": False, **carried}]
         return []
 
     def _api_call(

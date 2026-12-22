@@ -307,6 +307,7 @@ class AgentRunner(ModelsMixin, ClaimsMixin, EpisodeMixin, ReviewMixin, RequestsM
             except (TypeError, ValueError):
                 continue
         self.quota_streak: Dict[str, int] = {}
+        self._quota_probing: set[str] = set()
         self.recovering: Dict[str, Optional[int]] = {k: None for k in self.pauses}
         self.quota: Optional[Dict] = None
         self.quota_lock = threading.Lock()
@@ -538,6 +539,7 @@ class AgentRunner(ModelsMixin, ClaimsMixin, EpisodeMixin, ReviewMixin, RequestsM
                 self._crash_run_failed = []
                 self.recovering = {}
                 self.quota_streak = {}
+                self._quota_probing = set()
                 if not resumed:  # a restart after an error keeps the count, so a bad episode is not retried for ever
                     self.failures = {}
                 self.gave_up = 0

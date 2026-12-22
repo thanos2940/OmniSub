@@ -1826,6 +1826,124 @@ class TestZeroProgressAndPartialPersistence:
         assert opts.get("partial_progress") is True
         assert opts.get("mode") == "gaps"
 
+    def test_concurrent_quota_failures_coalesce_single_probe_and_600s_pause(self, tmp_path, monkeypatch):
+        import threading
+
+        runner = _runner(tmp_path)
+        model = "gemini-3.8-flash-low"
+        runner.config["engine"] = "antigravity"
+        runner.config["model"] = model
+        runner.config["fallback_models"] = ["claude-sonnet-5-5-low"]
+
+        probe_calls = []
+        lock_free_during_probe = []
+
+        def slow_quota(exe):
+            probe_calls.append(exe)
+            # Verify self.lock is NOT held during the subprocess call by acquiring it from a separate thread.
+            acquired = []
+
+            def try_lock():
+                got = runner.lock.acquire(blocking=False)
+                if got:
+                    runner.lock.release()
+                acquired.append(got)
+
+            t = threading.Thread(target=try_lock)
+            t.start()
+            t.join(timeout=5)
+            lock_free_during_probe.append(acquired == [True])
+            time.sleep(0.15)
+            return None
+
+        monkeypatch.setattr(agent_cli, "antigravity_quota", slow_quota)
+
+        barrier = threading.Barrier(3)
+        errors = []
+
+        def worker(lane):
+            try:
+                barrier.wait(timeout=5)
+                runner._failure(
+                    agent_cli.Reply(failure="quota", message="RESOURCE_EXHAUSTED", wait=None),
+                    model,
+                    lane,
+                    "Show — S01E01",
+                )
+            except Exception as exc:
+                errors.append(exc)
+
+        threads = [threading.Thread(target=worker, args=(i,)) for i in range(3)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=10)
+
+        assert errors == []
+        assert len(probe_calls) == 1
+        assert lock_free_during_probe == [True]
+        assert runner.session["quota_hits"] == 1
+        assert runner.quota_streak[model] == 1
+        assert model not in runner._quota_probing
+        pause_remaining = runner.pauses[model] - time.time()
+        assert 580 <= pause_remaining <= 610
+
+    def test_pick_skips_model_while_quota_probing(self, tmp_path):
+        runner = _runner(tmp_path)
+        primary = "gemini-3.8-flash-low"
+        fallback = "claude-sonnet-5-5-low"
+        runner.config["model"] = primary
+        runner.config["fallback_models"] = [fallback]
+
+        with runner.lock:
+            runner._quota_probing.add(primary)
+
+        assert runner._available(primary) is False
+        picked, wait = runner._pick()
+        assert picked == fallback
+        assert wait == 0.0
+
+        runner.config["fallback_models"] = []
+        picked_none, short_wait = runner._pick()
+        assert picked_none is None
+        assert 0 < short_wait <= 10.0
+
+    def test_quota_probe_exception_clears_probing_guard_and_supports_bare_runner(self, tmp_path, monkeypatch):
+        import threading
+
+        runner = _runner(tmp_path)
+        model = "gemini-3.8-flash-low"
+        runner.config["engine"] = "antigravity"
+        runner.config["model"] = model
+
+        def boom(force=False):
+            raise RuntimeError("quota probe failed")
+
+        monkeypatch.setattr(runner, "quota_status", boom)
+
+        with pytest.raises(RuntimeError, match="quota probe failed"):
+            runner._failure(agent_cli.Reply(failure="quota", message="quota exhausted"), model, 0, "Show — S01E01")
+
+        assert model not in runner._quota_probing
+        assert runner._available(model) is True
+
+        # Backward compatibility for runner instances created with AgentRunner.__new__
+        bare = AgentRunner.__new__(AgentRunner)
+        bare.lock = threading.RLock()
+        bare.config = {"engine": "claude", "model": "m1", "fallback_models": []}
+        bare.pauses = {}
+        bare.recovering = {}
+        bare.quota_streak = {}
+        bare.session = {"quota_hits": 0}
+        bare.log = lambda *a, **k: None
+        bare._save = lambda: None
+
+        assert bare._pick() == ("m1", 0.0)
+        bare._failure(agent_cli.Reply(failure="quota", message="quota", wait=None), "m1", 0, "Show — S01E01")
+        assert bare.session["quota_hits"] == 1
+        assert "m1" not in bare._quota_probing
+        assert bare.pauses["m1"] > time.time()
+
 
 class TestSubmissionConcurrency:
     def test_distinct_show_submissions_overlap_during_tm_and_export(self, tmp_path, monkeypatch):
