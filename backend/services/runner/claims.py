@@ -38,7 +38,11 @@ class ClaimsMixin:
     def _runner_tasks(self) -> List[Dict]:
         """Episodes this runner claimed and has not submitted yet (they are resumed first)."""
         out = []
-        for t in self.service.list_active_tasks():
+        try:
+            active = self.service.list_active_tasks(include_progress=False)
+        except TypeError:
+            active = self.service.list_active_tasks()
+        for t in active:
             folder = Path(t["workspace_dir"]) if t.get("workspace_dir") else None
             if folder and self.service._read_manifest(folder).get("runner"):
                 out.append(t)

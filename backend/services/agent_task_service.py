@@ -23,9 +23,11 @@ Queue contract
 
 import json
 import re
+import threading
+from collections import OrderedDict
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Collection, Dict, List, Optional, Tuple
 
 from utils import storage
 from utils.paths import DATA_DIR
@@ -54,9 +56,19 @@ from services.agent_tasks.workspaces import WorkspacesMixin
 class AgentTaskService(WorkspacesMixin, SubmissionMixin, KnowledgeMixin, AuditMixin, LifecycleMixin):
     """Claims queue items for agents, builds their workspaces and ingests results."""
 
+    _PROGRESS_CACHE_MAX_ENTRIES = 256
+
     def __init__(self, tasks_dir: Optional[Path] = None):
         self.tasks_dir = Path(tasks_dir) if tasks_dir else AGENT_TASKS_DIR
         self.tasks_dir.mkdir(parents=True, exist_ok=True)
+        self._progress_cache_lock = threading.Lock()
+        self._progress_cache: OrderedDict[
+            str,
+            Tuple[
+                Tuple[Optional[Tuple[int, int]], Tuple[int, int], Tuple[int, int]],
+                Dict[str, Any],
+            ],
+        ] = OrderedDict()
 
     # ------------------------------------------------------------------ helpers
 
@@ -228,8 +240,54 @@ class AgentTaskService(WorkspacesMixin, SubmissionMixin, KnowledgeMixin, AuditMi
             items.append(item)
         return items
 
-    def list_active_tasks(self) -> List[Dict[str, Any]]:
-        """Items currently claimed by agents, with workspace progress."""
+    @staticmethod
+    def _stat_file(path: Path) -> Optional[Tuple[int, int]]:
+        try:
+            st = path.stat()
+            return (st.st_mtime_ns, st.st_size)
+        except OSError:
+            return None
+
+    @classmethod
+    def workspace_stat_signature(
+        cls, folder: Path
+    ) -> Optional[Tuple[Optional[Tuple[int, int]], Tuple[int, int], Tuple[int, int]]]:
+        """Return ``(manifest_stat, plan_stat, work_stat)`` as ``(st_mtime_ns, st_size)`` tuples.
+
+        Returns ``None`` if ``plan.json`` or ``translation.txt`` cannot be stated cleanly.
+        """
+        plan_stat = cls._stat_file(folder / aw.PLAN_FILE)
+        work_stat = cls._stat_file(folder / aw.WORK_FILE)
+        if plan_stat is None or work_stat is None:
+            return None
+        manifest_stat = cls._stat_file(folder / "manifest.json")
+        return (manifest_stat, plan_stat, work_stat)
+
+    @staticmethod
+    def _last_activity(folder: Path) -> Optional[str]:
+        """Return the UTC ISO timestamp of ``translation.txt`` via a single ``stat()``."""
+        try:
+            st = (folder / aw.WORK_FILE).stat()
+            return datetime.fromtimestamp(st.st_mtime, timezone.utc).isoformat()
+        except OSError:
+            return None
+
+    def _prune_progress_cache(self, active_folder_keys: Collection[str]) -> None:
+        with self._progress_cache_lock:
+            if not self._progress_cache:
+                return
+            stale = [k for k in self._progress_cache if k not in active_folder_keys]
+            for k in stale:
+                self._progress_cache.pop(k, None)
+
+    def list_active_tasks(
+        self,
+        *,
+        include_progress: bool = True,
+        skip_progress_task_ids: Optional[Collection[str]] = None,
+        include_last_activity: bool = False,
+    ) -> List[Dict[str, Any]]:
+        """Items currently claimed by agents, with optional workspace progress."""
         q = TranslationQueue()
         with q._conn() as conn:
             rows = conn.execute("""
@@ -239,7 +297,9 @@ class AgentTaskService(WorkspacesMixin, SubmissionMixin, KnowledgeMixin, AuditMi
                   AND COALESCE(json_extract(CASE WHEN json_valid(options) THEN options END, '$.agent_task_id'), '') != ''
                 ORDER BY started_at ASC
             """, (KIND_TRANSLATION,)).fetchall()
+        skip_ids = set(skip_progress_task_ids) if skip_progress_task_ids else None
         active = []
+        active_folder_keys = set()
         for r in rows:
             task_id = _options(r).get("agent_task_id")
             folder = self._find_task_folder(task_id)
@@ -252,27 +312,67 @@ class AgentTaskService(WorkspacesMixin, SubmissionMixin, KnowledgeMixin, AuditMi
                 "workspace_dir": str(folder) if folder else None,
             }
             if folder:
-                entry.update(self._progress(folder))
+                try:
+                    active_folder_keys.add(str(folder.resolve()))
+                except OSError:
+                    active_folder_keys.add(str(folder))
+                skip_progress = (not include_progress) or (skip_ids is not None and task_id in skip_ids)
+                if skip_progress:
+                    if include_last_activity:
+                        last_activity = self._last_activity(folder)
+                        if last_activity is not None:
+                            entry["last_activity"] = last_activity
+                else:
+                    entry.update(self._progress(folder))
             active.append(entry)
+        self._prune_progress_cache(active_folder_keys)
         return active
 
     def _progress(self, folder: Path) -> Dict[str, Any]:
         """How far the agent got: units whose work-file text is no longer the source."""
         try:
-            manifest = self._read_manifest(folder)
-            plan = json.loads((folder / aw.PLAN_FILE).read_text(encoding="utf-8"))
-            units = aw.units_from_plan(plan)
+            folder_key = str(folder.resolve())
+        except OSError:
+            folder_key = str(folder)
+        try:
+            plan_path = folder / aw.PLAN_FILE
             work = folder / aw.WORK_FILE
+            plan_st = plan_path.stat()
+            work_st = work.stat()
+        except OSError:
+            with self._progress_cache_lock:
+                self._progress_cache.pop(folder_key, None)
+            return {}
+        sig = (
+            self._stat_file(folder / "manifest.json"),
+            (plan_st.st_mtime_ns, plan_st.st_size),
+            (work_st.st_mtime_ns, work_st.st_size),
+        )
+        with self._progress_cache_lock:
+            cached = self._progress_cache.get(folder_key)
+            if cached is not None and cached[0] == sig:
+                self._progress_cache.move_to_end(folder_key)
+                return dict(cached[1])
+        try:
+            manifest = self._read_manifest(folder)
+            plan = json.loads(plan_path.read_text(encoding="utf-8"))
+            units = aw.units_from_plan(plan)
             parsed, _ = aw.parse_work_file(work.read_text(encoding="utf-8"))
             code = manifest.get("target_code") or to_code(manifest.get("target_language", "Greek"))
             done = sum(1 for u in units if not aw.looks_untranslated(u.text, parsed.get(u.id, ""), code))
-            return {
+            result = {
                 "units": len(units),
                 "units_done": done,
-                "last_activity": datetime.fromtimestamp(work.stat().st_mtime, timezone.utc).isoformat(),
+                "last_activity": datetime.fromtimestamp(work_st.st_mtime, timezone.utc).isoformat(),
             }
         except Exception:
             return {}
+        with self._progress_cache_lock:
+            self._progress_cache[folder_key] = (sig, result)
+            self._progress_cache.move_to_end(folder_key)
+            while len(self._progress_cache) > self._PROGRESS_CACHE_MAX_ENTRIES:
+                self._progress_cache.popitem(last=False)
+        return dict(result)
 
     # ------------------------------------------------------------------ claiming
 

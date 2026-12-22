@@ -99,14 +99,22 @@ def _queue_part(runner_info: Dict[str, Any], worker_alive: bool) -> List[Dict[st
             "WHERE status = 'running' ORDER BY started_at").fetchall()]
     if not rows:
         return []
-    try:
-        active_agent = {t["queue_id"]: t for t in agent_task_service.list_active_tasks()}
-    except Exception:
-        active_agent = {}
     lanes = {}
     for lane in runner_info.get("lanes") or []:
         if lane.get("task"):
             lanes[lane["task"]] = lane
+    skip_ids = {tid for tid, lane in lanes.items() if lane.get("units_total")}
+    try:
+        if skip_ids:
+            try:
+                active_list = agent_task_service.list_active_tasks(skip_progress_task_ids=skip_ids)
+            except TypeError:
+                active_list = agent_task_service.list_active_tasks()
+        else:
+            active_list = agent_task_service.list_active_tasks()
+        active_agent = {t["queue_id"]: t for t in active_list}
+    except Exception:
+        active_agent = {}
     runner_running = bool(runner_info.get("running"))
     preparing = set(runner_info.get("preparing") or [])
 
