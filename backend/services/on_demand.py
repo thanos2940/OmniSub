@@ -314,7 +314,7 @@ async def _movie_units(
     return movie, project_name, [unit]
 
 
-async def _series_units(engine, q: MediaQuery, *, require_selection: bool) -> Tuple[Dict, str, List[_Unit], List[Dict]]:
+async def _series_units(engine, q: MediaQuery, *, require_selection: bool) -> Tuple[Dict, str, List[_Unit], List[Dict], Optional[List[Dict]]]:
     from integrations.media_sync_engine import make_episode_name, make_project_name
     from integrations.sonarr import get_episode_files, get_episodes
     series = await _resolve_series(engine, q)
@@ -353,7 +353,7 @@ async def _series_units(engine, q: MediaQuery, *, require_selection: bool) -> Tu
             },
             raw_media_path=raw_path,
         ))
-    return series, make_project_name(series.get("title", "Unknown")), units, episodes
+    return series, make_project_name(series.get("title", "Unknown")), units, episodes, raw_files
 
 
 # ---------------------------------------------------------------------------
@@ -389,8 +389,26 @@ class _DirScanCache:
 
     def __init__(self, engine, lang_code: str):
         self._scanner = _scanner_for(engine, lang_code)
+        self._same_target_lang = (lang_code == engine.target_lang_code)
         self._cache: Dict[str, Tuple[Optional[dict], Optional[List[Path]]]] = {}
         self._locks: Dict[str, asyncio.Lock] = {}
+
+    def seed(self, parent_dir: str, dir_scan) -> None:
+        """Seed the cache with a DirectoryScanResult already collected during sync.
+
+        ``dir_scan.index`` is keyed to ``engine.scanner``'s target language, so it is
+        only reused when ``lang_code == engine.target_lang_code``. ``dir_scan.files`` is
+        language-independent and can always be reused when the directory is accessible.
+        """
+        if not parent_dir or dir_scan is None:
+            return
+        key = str(Path(parent_dir))
+        if not dir_scan.accessible:
+            self._cache[key] = (None, [])
+        elif self._same_target_lang:
+            self._cache[key] = (dir_scan.index, dir_scan.files)
+        else:
+            self._cache[key] = (None, dir_scan.files)
 
     def get_sync(self, media_path: str) -> Tuple[Optional[dict], Optional[List[Path]]]:
         if not media_path:
@@ -1115,7 +1133,7 @@ async def lookup(q: MediaQuery) -> Dict:
         item = {"title": movie.get("title"), "year": movie.get("year")}
         all_episodes = []
     else:
-        series, project_name, units, all_episodes = await _series_units(engine, q, require_selection=False)
+        series, project_name, units, all_episodes, _ = await _series_units(engine, q, require_selection=False)
         item = {"title": series.get("title"), "year": series.get("year")}
 
     project_meta = await loop.run_in_executor(None, storage.load_project_metadata, project_name)
@@ -1268,15 +1286,19 @@ async def create_request(q: MediaQuery, requested_by: Optional[str] = None,
         max_episodes = 30
 
     result = SyncResult()
+    dir_scans: Dict[str, Any] = {}
     existing = set(await loop.run_in_executor(None, storage.list_projects))
     try:
         if q.media_type == "movie":
             movie, project_name, units = await _movie_units(engine, q)
             title, year = movie.get("title") or project_name, movie.get("year")
             if units[0].has_file:
-                await engine._sync_movie(movie, project_name, result, storage, parse_srt, existing)
+                await engine._sync_movie(
+                    movie, project_name, result, storage, parse_srt, existing,
+                    dir_scans_out=dir_scans,
+                )
         else:
-            series, project_name, units, _ = await _series_units(engine, q, require_selection=True)
+            series, project_name, units, episodes, raw_files = await _series_units(engine, q, require_selection=True)
             title, year = series.get("title") or project_name, series.get("year")
             if len(units) > max_episodes:
                 raise OnDemandError(
@@ -1287,7 +1309,8 @@ async def create_request(q: MediaQuery, requested_by: Optional[str] = None,
             wanted = {u.episode_name for u in units if u.has_file}
             if wanted:
                 await engine._sync_series(
-                    series, project_name, result, storage, parse_srt, existing, episode_filter=wanted
+                    series, project_name, result, storage, parse_srt, existing, episode_filter=wanted,
+                    episodes=episodes, episode_files=raw_files, dir_scans_out=dir_scans,
                 )
     except OnDemandError:
         raise
@@ -1307,6 +1330,8 @@ async def create_request(q: MediaQuery, requested_by: Optional[str] = None,
 
     sem = asyncio.Semaphore(_PROBE_CONCURRENCY)
     dir_cache = _DirScanCache(engine, lang_code)
+    for parent_dir, dir_scan in dir_scans.items():
+        dir_cache.seed(parent_dir, dir_scan)
     entries = await asyncio.gather(*[
         _route_unit(engine, config, project_name, unit, lang_code, lang_key, translation_options, result, sem,
                     retranslate=q.retranslate, dir_cache=dir_cache)
@@ -1495,7 +1520,7 @@ async def shift_subtitles(q: MediaQuery, offset_ms: int) -> Dict:
     else:
         if q.season is None or len(q.episodes) != 1:
             raise OnDemandError(400, "episode_required", "A timing fix is for one episode: give season and episode.")
-        _, project_name, units, _ = await _series_units(engine, q, require_selection=True)
+        _, project_name, units, _, _ = await _series_units(engine, q, require_selection=True)
     unit = units[0]
     if not unit.has_file:
         raise OnDemandError(404, "not_downloaded", "This episode is not downloaded.")
@@ -1624,7 +1649,7 @@ async def translate_missing(project_name: str, priority: int = PRIORITY_BACKLOG,
                 unit.episode_name = project_name
         else:
             query = MediaQuery(media_type="series", sonarr_id=meta.get("arr_sonarr_id"), title=meta.get("show_name"))
-            series, _, units, _ = await _series_units(engine, query, require_selection=False)
+            series, _, units, episodes, raw_files = await _series_units(engine, query, require_selection=False)
         file_units = [u for u in units if u.has_file]
         if file_units:
             missing_names = await loop.run_in_executor(
@@ -1640,16 +1665,23 @@ async def translate_missing(project_name: str, priority: int = PRIORITY_BACKLOG,
         entries = []
         if pending:
             sync_result = SyncResult()
+            dir_scans: Dict[str, Any] = {}
             existing = (
                 set(scan_ctx.existing_projects)
                 if scan_ctx is not None
                 else set(await loop.run_in_executor(None, storage.list_projects))
             )
             if is_movie:
-                await engine._sync_movie(movie, project_name, sync_result, storage, parse_srt, existing)
+                await engine._sync_movie(
+                    movie, project_name, sync_result, storage, parse_srt, existing,
+                    dir_scans_out=dir_scans,
+                )
             else:
-                await engine._sync_series(series, project_name, sync_result, storage, parse_srt, existing,
-                                          episode_filter={u.episode_name for u in pending})
+                await engine._sync_series(
+                    series, project_name, sync_result, storage, parse_srt, existing,
+                    episode_filter={u.episode_name for u in pending},
+                    episodes=episodes, episode_files=raw_files, dir_scans_out=dir_scans,
+                )
             fresh = await loop.run_in_executor(None, storage.load_project_metadata, project_name) or meta
             lang_code, lang_name = _language(config, fresh.get("target_language"))
             lang_key = _lang_key(fresh, lang_code)
@@ -1658,6 +1690,8 @@ async def translate_missing(project_name: str, priority: int = PRIORITY_BACKLOG,
                        "target_language_name": lang_name, "ensure_context": True}
             sem = asyncio.Semaphore(_PROBE_CONCURRENCY)
             dir_cache = _DirScanCache(engine, lang_code)
+            for parent_dir, dir_scan in dir_scans.items():
+                dir_cache.seed(parent_dir, dir_scan)
             entries = await asyncio.gather(*[
                 _route_unit(engine, config, project_name, unit, lang_code, lang_key, options, sync_result, sem,
                             priority, dir_cache=dir_cache)
