@@ -290,6 +290,28 @@ def probe_into(
     return info
 
 
+def _media_in_dir_files(media_path: str, dir_files: Optional[Sequence]) -> bool:
+    """Confirm ``media_path`` is present in a pre-listed ``dir_files`` snapshot."""
+    if not dir_files or isinstance(dir_files, SortedSidecars):
+        return False
+    target = str(Path(media_path))
+    norm_target = os.path.normcase(target) if os.name == "nt" else None
+    for entry in dir_files:
+        if isinstance(entry, Path):
+            candidate = str(entry)
+        elif hasattr(entry, "path"):
+            candidate = entry.path
+        else:
+            candidate = str(entry)
+        if candidate == media_path or candidate == target:
+            return True
+        if norm_target is not None and os.path.normcase(os.path.normpath(candidate)) == norm_target:
+            return True
+        if os.path.normpath(candidate) == target:
+            return True
+    return False
+
+
 def inspect(media_path: str, target_code: str = "el", source_code: str = "en", probe: bool = True,
             engine=None, dir_index: Optional[dict] = None, force_probe: bool = False,
             dir_files: Optional[Sequence] = None) -> Dict:
@@ -315,7 +337,7 @@ def inspect(media_path: str, target_code: str = "el", source_code: str = "en", p
         "probe_failed": False, "probe_error": None,
         "scan": None, "tracks": None, "candidates": None,
     }
-    if not media_path or not Path(media_path).exists():
+    if not media_path or (not _media_in_dir_files(media_path, dir_files) and not Path(media_path).exists()):
         info["reason"] = "media_unreachable"
         return info
     info["reachable"] = True

@@ -378,10 +378,11 @@ async def test_series_units_fetches_episodes_and_files_concurrently_and_handles_
     monkeypatch.setattr("integrations.sonarr.get_episode_files", concurrent_get_episode_files)
 
     q = on_demand.MediaQuery(media_type="series", sonarr_id=7, title="Severance")
-    _, project_name, units, _ = await on_demand._series_units(engine, q, require_selection=False)
+    _, project_name, units, _, raw_files = await on_demand._series_units(engine, q, require_selection=False)
     assert project_name == "Severance"
     assert len(units) == 1
     assert units[0].raw_media_path == "/media/Severance/S01E01.mkv"
+    assert raw_files is None
 
     # Also verify empty episodes still raises OnDemandError(502, "arr_error", ...).
     monkeypatch.setattr("integrations.sonarr.get_episodes", AsyncMock(return_value=[]))

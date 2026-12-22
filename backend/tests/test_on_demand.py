@@ -1248,17 +1248,17 @@ async def test_on_demand_operations_scan_each_season_directory_once(od_env, monk
     assert after_add["episodes"][0]["state"] == "available"
     (season / "Severance.S01E01.el.srt").unlink()
 
-    # 3. create_request: 1 scan in _sync_series + 1 scan in _DirScanCache across all N episodes, 0 _list_dir_files
+    # 3. create_request: 1 scan in _sync_series reused by _DirScanCache across all N episodes, 0 _list_dir_files
     reset_counters()
     req = await on_demand.create_request(
         on_demand.MediaQuery(media_type="series", tvdb_id=371980, season=1, episodes=[1, 2, 3, 7, 8, 9, 10])
     )
     assert len(req["episodes"]) == 7
-    assert len(scan_dir_calls) == 2  # 1 in _sync_series + 1 in _DirScanCache
-    assert len(iterdir_calls) + len(scandir_calls) == 2
+    assert len(scan_dir_calls) == 1  # _sync_series scan reused by _DirScanCache
+    assert len(iterdir_calls) + len(scandir_calls) == 1
     assert list_dir_calls == []
 
-    # 4. translate_missing: 1 scan in _sync_series + 1 scan in _DirScanCache across pending episodes, 0 _list_dir_files
+    # 4. translate_missing: 1 scan in _sync_series reused by _DirScanCache across pending episodes, 0 _list_dir_files
     monkeypatch.setattr(
         "integrations.sonarr.get_series",
         AsyncMock(return_value={
@@ -1269,8 +1269,8 @@ async def test_on_demand_operations_scan_each_season_directory_once(od_env, monk
     reset_counters()
     report = await on_demand.translate_missing("Severance", include_imported=False)
     assert report["status"] == "success"
-    assert len(scan_dir_calls) == 2  # 1 in _sync_series + 1 in _DirScanCache
-    assert len(iterdir_calls) + len(scandir_calls) == 2
+    assert len(scan_dir_calls) == 1  # _sync_series scan reused by _DirScanCache
+    assert len(iterdir_calls) + len(scandir_calls) == 1
     assert list_dir_calls == []
 
 
@@ -1792,6 +1792,249 @@ def test_render_snapshot_omits_logs_when_include_logs_false_and_preserves_option
     )
     tr_row_full = snap_with_logs.find_item("Severance", "S01E01", "", KIND_TRANSLATION)
     assert tr_row_full is not None and tr_row_full["logs"] == persisted_logs
+
+
+@pytest.mark.asyncio
+async def test_single_pass_sonarr_dir_scan_and_zero_redundant_exists(od_env, monkeypatch):
+    """create_request and translate_missing perform 1x Sonarr fetch, 1x dir scan, and 0 redundant Path.exists()."""
+    from integrations import media_sync_engine, sonarr
+    from integrations.subtitle_scanner import SubtitleScannerService
+    from services import on_demand
+    from services.autopilot import media_inspect
+
+    season = od_env["season_dir"]
+    for ep_num in range(7, 11):
+        od_env["add_episode"](ep_num, tracks=[ENG_ASS_TRACK])
+
+    get_episodes_calls = []
+    get_episode_files_calls = []
+    scan_dir_calls = []
+    media_exists_calls = []
+
+    real_get_episodes = sonarr.get_episodes
+    real_get_episode_files = sonarr.get_episode_files
+    real_scan_directory = SubtitleScannerService.scan_directory
+    real_exists = Path.exists
+    real_inspect = media_inspect.inspect
+
+    async def tracked_get_episodes(*args, **kwargs):
+        get_episodes_calls.append(args)
+        return await real_get_episodes(*args, **kwargs)
+
+    async def tracked_get_episode_files(*args, **kwargs):
+        get_episode_files_calls.append(args)
+        return await real_get_episode_files(*args, **kwargs)
+
+    def tracked_scan_directory(self, dir_path):
+        scan_dir_calls.append(dir_path)
+        return real_scan_directory(self, dir_path)
+
+    in_inspect = False
+
+    def tracked_exists(self):
+        if in_inspect and str(self).startswith(str(season)):
+            media_exists_calls.append(str(self))
+        return real_exists(self)
+
+    def tracked_inspect(*args, **kwargs):
+        nonlocal in_inspect
+        in_inspect = True
+        try:
+            return real_inspect(*args, **kwargs)
+        finally:
+            in_inspect = False
+
+    monkeypatch.setattr(sonarr, "get_episodes", tracked_get_episodes)
+    monkeypatch.setattr(sonarr, "get_episode_files", tracked_get_episode_files)
+    monkeypatch.setattr(media_sync_engine, "get_episodes", tracked_get_episodes)
+    monkeypatch.setattr(media_sync_engine, "get_episode_files", tracked_get_episode_files)
+    monkeypatch.setattr(SubtitleScannerService, "scan_directory", tracked_scan_directory)
+    monkeypatch.setattr(Path, "exists", tracked_exists)
+    monkeypatch.setattr(media_inspect, "inspect", tracked_inspect)
+
+    def reset():
+        get_episodes_calls.clear()
+        get_episode_files_calls.clear()
+        scan_dir_calls.clear()
+        media_exists_calls.clear()
+
+    # 1. Series create_request
+    reset()
+    req = await on_demand.create_request(
+        on_demand.MediaQuery(media_type="series", tvdb_id=371980, season=1, episodes=[1, 2, 7, 8, 9])
+    )
+    assert len(req["episodes"]) == 5
+    assert len(get_episodes_calls) == 1
+    assert len(get_episode_files_calls) == 1
+    assert len(scan_dir_calls) == 1
+    assert media_exists_calls == []
+
+    # 2. Series translate_missing
+    monkeypatch.setattr(
+        "integrations.sonarr.get_series",
+        AsyncMock(return_value={
+            "id": 7, "title": "Severance", "year": 2022, "tvdbId": 371980,
+            "path": "/remote/Severance", "seriesType": "standard",
+        }),
+    )
+    reset()
+    report = await on_demand.translate_missing("Severance", include_imported=False)
+    assert report["status"] == "success"
+    assert len(get_episodes_calls) == 1
+    assert len(get_episode_files_calls) == 1
+    assert len(scan_dir_calls) == 1
+    assert media_exists_calls == []
+
+    # 3. Movie create_request: 1x scan_directory and 0 redundant Path.exists()
+    movie_dir = od_env["tmp"] / "media" / "Inception (2010)"
+    movie_dir.mkdir(parents=True, exist_ok=True)
+    (movie_dir / "Inception.mkv").write_bytes(b"video")
+    (movie_dir / "Inception.en.srt").write_text(SAMPLE_SRT, encoding="utf-8")
+    monkeypatch.setattr(
+        "integrations.radarr.find_movie_by_tmdb",
+        AsyncMock(return_value={
+            "id": 42, "title": "Inception", "year": 2010, "tmdbId": 27205,
+            "hasFile": True,
+            "movieFile": {"path": "/remote/Inception (2010)/Inception.mkv"},
+        }),
+    )
+
+    def tracked_exists_movie(self):
+        if in_inspect and str(self).startswith(str(movie_dir)):
+            media_exists_calls.append(str(self))
+        return real_exists(self)
+
+    monkeypatch.setattr(Path, "exists", tracked_exists_movie)
+    reset()
+    movie_req = await on_demand.create_request(
+        on_demand.MediaQuery(media_type="movie", tmdb_id=27205)
+    )
+    assert len(movie_req["episodes"]) == 1
+    assert len(scan_dir_calls) == 1
+    assert media_exists_calls == []
+
+
+@pytest.mark.asyncio
+async def test_non_default_target_language_skips_duplicate_scan_and_detects_sidecars(od_env, monkeypatch):
+    """Requesting a non-default language reuses dir_scan.files without rescanning and ignores default-lang index."""
+    from integrations.subtitle_scanner import SubtitleScannerService
+    from services import on_demand
+
+    season = od_env["season_dir"]
+    # S01E01 has English source + default Greek (.el.srt), NO French (.fr.srt)
+    (season / "Severance.S01E01.el.srt").write_text(SAMPLE_SRT, encoding="utf-8")
+    # S01E02 has French (.fr.srt) sidecar, NO Greek (.el.srt)
+    (season / "Severance.S01E02.fr.srt").write_text(SAMPLE_SRT, encoding="utf-8")
+
+    scan_dir_calls = []
+    real_scan_directory = SubtitleScannerService.scan_directory
+
+    def tracked_scan_directory(self, dir_path):
+        scan_dir_calls.append((self.target_lang_code, dir_path))
+        return real_scan_directory(self, dir_path)
+
+    monkeypatch.setattr(SubtitleScannerService, "scan_directory", tracked_scan_directory)
+
+    req = await on_demand.create_request(
+        on_demand.MediaQuery(media_type="series", tvdb_id=371980, season=1, episodes=[1, 2], language="fr")
+    )
+    assert len(scan_dir_calls) == 1
+    by_ep = {e["episode_name"]: e for e in req["episodes"]}
+    # S01E01 must NOT be falsely reported as available from the Greek (.el) index
+    assert by_ep["S01E01"]["state"] == "queued"
+    # S01E02 must detect the French (.fr.srt) sidecar in memory from dir_scan.files
+    assert by_ep["S01E02"]["state"] == "available"
+    assert by_ep["S01E02"]["detail"] == "Severance.S01E02.fr.srt"
+
+
+def test_media_inspect_dir_files_fast_path_and_exists_fallback(tmp_path, monkeypatch):
+    """media_inspect.inspect() skips Path.exists() when media_path is in dir_files and falls back otherwise."""
+    from services.autopilot import media_inspect
+
+    video_mkv = tmp_path / "Show.S01E01.mkv"
+    video_mkv.write_bytes(b"fake-mkv")
+    video_iso = tmp_path / "Show.S01E02.iso"  # unlisted video extension
+    video_iso.write_bytes(b"fake-iso")
+    missing_mkv = tmp_path / "Show.S01E03.mkv"
+
+    exists_calls = []
+    real_exists = Path.exists
+
+    def tracked_exists(self):
+        exists_calls.append(str(self))
+        return real_exists(self)
+
+    monkeypatch.setattr(Path, "exists", tracked_exists)
+
+    # 1. Present in dir_files -> 0 Path.exists() calls, reachable=True
+    exists_calls.clear()
+    info = media_inspect.inspect(str(video_mkv), "el", "en", probe=False, dir_files=[video_mkv])
+    assert info["reachable"] is True
+    assert exists_calls == []
+
+    # 2. Missing from dir_files (e.g. unlisted extension) but exists on disk -> falls back to Path.exists()
+    exists_calls.clear()
+    info_iso = media_inspect.inspect(str(video_iso), "el", "en", probe=False, dir_files=[video_mkv])
+    assert info_iso["reachable"] is True
+    assert exists_calls == [str(video_iso)]
+
+    # 3. Missing from dir_files and missing on disk -> falls back to Path.exists(), returns media_unreachable
+    exists_calls.clear()
+    info_missing = media_inspect.inspect(str(missing_mkv), "el", "en", probe=False, dir_files=[video_mkv])
+    assert info_missing["reachable"] is False
+    assert info_missing["reason"] == "media_unreachable"
+    assert exists_calls == [str(missing_mkv)]
+
+
+@pytest.mark.asyncio
+async def test_sync_series_prefetched_none_and_empty_files_preserve_int_p0_01(od_env, monkeypatch):
+    """Prefetched episode_files=None or [] skips Sonarr calls while preserving INT-P0-01 pruning safeguards."""
+    from integrations import media_sync_engine
+    from integrations.media_sync_engine import SyncResult
+    from services import on_demand
+    from utils import storage
+    from utils.srt_parser import parse_srt
+
+    config = storage.load_global_config()
+    engine = on_demand._engine(config)
+
+    series_data = {
+        "id": 7, "title": "Severance", "year": 2022, "tvdbId": 371980,
+        "path": "/remote/Severance", "seriesType": "standard",
+    }
+    episodes = [{
+        "id": 101, "seriesId": 7, "seasonNumber": 1, "episodeNumber": 1,
+        "title": "Ep 1", "hasFile": True, "episodeFileId": 201,
+    }]
+
+    # Seed project + episode so pruning would delete it if INT-P0-01 did not fire
+    storage.create_project("Severance", {"show_name": "Severance", "arr_source": True, "arr_sonarr_id": 7})
+    storage.save_original_subtitle("Severance", "S01E01", SAMPLE_SRT)
+    storage.save_episode_metadata("Severance", "S01E01", {"arr_source": True})
+
+    get_ep_mock = AsyncMock(side_effect=AssertionError("get_episodes should not be called"))
+    get_files_mock = AsyncMock(side_effect=AssertionError("get_episode_files should not be called"))
+    monkeypatch.setattr(media_sync_engine, "get_episodes", get_ep_mock)
+    monkeypatch.setattr(media_sync_engine, "get_episode_files", get_files_mock)
+
+    # Case A: prefetched episode_files=None (API error)
+    res_none = SyncResult()
+    await engine._sync_series(
+        series_data, "Severance", res_none, storage, parse_srt, {"Severance"},
+        episodes=episodes, episode_files=None,
+    )
+    assert any("returned an error" in w for w in res_none.warnings)
+    assert storage.original_subtitle_exists("Severance", "S01E01")
+
+    # Case B: prefetched episode_files=[] with hasFile=True (empty anomaly)
+    res_empty = SyncResult()
+    await engine._sync_series(
+        series_data, "Severance", res_empty, storage, parse_srt, {"Severance"},
+        episodes=episodes, episode_files=[],
+    )
+    assert any("returned 0 files" in w for w in res_empty.warnings)
+    assert storage.original_subtitle_exists("Severance", "S01E01")
+
 
 
 

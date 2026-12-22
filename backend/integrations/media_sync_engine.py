@@ -34,6 +34,10 @@ from utils.text_repair import decode_subtitle_bytes
 
 logger = logging.getLogger(__name__)
 
+# Sentinel distinguishing omitted prefetch arguments from an explicit None
+# (e.g. a prefetched None from get_episode_files that must still trigger INT-P0-01).
+_UNSET = object()
+
 
 # ---------------------------------------------------------------------------
 # Sanitization helpers
@@ -751,6 +755,10 @@ class MediaSyncEngine:
         episode_filter: Optional[set] = None,
         preloaded_meta: Optional[Dict] = None,
         inheritance_index: Optional[Dict[str, tuple]] = None,
+        *,
+        episodes: Any = _UNSET,
+        episode_files: Any = _UNSET,
+        dir_scans_out: Optional[Dict[str, Any]] = None,
     ) -> Optional[Dict]:
         """Create/update project and import episodes for one series.
 
@@ -861,11 +869,16 @@ class MediaSyncEngine:
         # the default for dual-format sibling creation below.
         prefer_ass = prefer_ass_for_project(project_meta)
 
-        # Fetch episodes and episode files concurrently (independent Sonarr API calls)
-        episodes, episode_files = await asyncio.gather(
-            get_episodes(self.sonarr, series_id),
-            get_episode_files(self.sonarr, series_id),
-        )
+        # Fetch episodes and episode files only when not prefetched by the caller
+        if episodes is _UNSET and episode_files is _UNSET:
+            episodes, episode_files = await asyncio.gather(
+                get_episodes(self.sonarr, series_id),
+                get_episode_files(self.sonarr, series_id),
+            )
+        elif episodes is _UNSET:
+            episodes = await get_episodes(self.sonarr, series_id)
+        elif episode_files is _UNSET:
+            episode_files = await get_episode_files(self.sonarr, series_id)
 
         # INT-P0-01: Detect Sonarr file API error or empty anomaly
         has_file_episodes = any(ep.get("hasFile") for ep in episodes)
@@ -1017,6 +1030,9 @@ class MediaSyncEngine:
                     "ep_title": item["ep_title"],
                 })
                 parent_dirs.add(str(Path(media_path).parent))
+
+        if dir_scans_out is not None and dir_scans:
+            dir_scans_out.update(dir_scans)
 
         for d_path in sorted(parent_dirs):
             d_scan = dir_scans.get(d_path)
@@ -1670,6 +1686,8 @@ class MediaSyncEngine:
         self, movie_data: Dict, project_name: str,
         result: SyncResult, storage, parse_srt, existing_projects_set: set,
         preloaded_meta: Optional[Dict] = None,
+        *,
+        dir_scans_out: Optional[Dict[str, Any]] = None,
     ) -> Optional[Dict]:
         """Create/update project and import subtitle for one movie."""
         loop = asyncio.get_running_loop()
@@ -1741,6 +1759,8 @@ class MediaSyncEngine:
         # Single-pass parent directory scan (accessibility + file list + stem index)
         parent_dir = str(Path(media_path).parent)
         dir_scan = await loop.run_in_executor(None, self.scanner.scan_directory, parent_dir)
+        if dir_scans_out is not None:
+            dir_scans_out[parent_dir] = dir_scan
         if not dir_scan.accessible:
             if parent_dir not in result.unreachable_paths:
                 result.unreachable_paths.append(parent_dir)
