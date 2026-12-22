@@ -185,11 +185,11 @@ class TestNotifier:
 
         posted = {}
 
-        def fake_post(url, json=None, timeout=None, follow_redirects=None):
-            posted.update(url=url, json=json, follow_redirects=follow_redirects)
+        def fake_post(self, url, json=None, **kw):
+            posted.update(url=url, json=json, follow_redirects=self.follow_redirects)
             return httpx.Response(204)
         monkeypatch.setattr(url_validation, "_resolve_host", lambda host, port: [ipaddress.IPv4Address("162.159.137.232")])
-        monkeypatch.setattr(discord_notifier.httpx, "post", fake_post)
+        monkeypatch.setattr(httpx.Client, "post", fake_post)
         webhook_url = "https://discord.com/api/webhooks/123456/token"
         n = AutopilotNotifier(config_provider=lambda: {"discord_webhook_url": webhook_url}, clock=Clock())
         assert n.engine_missing(2) is True

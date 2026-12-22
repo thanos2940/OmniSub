@@ -168,11 +168,16 @@ class FakeResponse:
 
 def test_json_and_text_notifications(monkeypatch):
     import ipaddress
+    import httpx
     from utils import url_validation
 
     sent = []
     monkeypatch.setattr(url_validation, "_resolve_host", lambda host, port: [ipaddress.IPv4Address("93.184.216.34")])
-    monkeypatch.setattr(notify_webhook.httpx, "post", lambda url, **kw: sent.append((url, kw)) or FakeResponse())
+    monkeypatch.setattr(
+        httpx.Client,
+        "post",
+        lambda self, url, **kw: sent.append((url, {**kw, "follow_redirects": self.follow_redirects})) or FakeResponse(),
+    )
     cfg = {"notify_webhook_url": "https://hooks.example/omnisub", "notify_webhook_format": "json"}
     assert notify_webhook.send_sync("translation_completed", "Done", "S01E01 is translated", {"show": "X"}, config=cfg)
     body = sent[-1][1]["json"]
@@ -190,11 +195,12 @@ def test_json_and_text_notifications(monkeypatch):
 
 def test_the_test_endpoint_sends_to_a_typed_url(monkeypatch, library):
     import ipaddress
+    import httpx
     from utils import url_validation
 
     sent = []
     monkeypatch.setattr(url_validation, "_resolve_host", lambda host, port: [ipaddress.IPv4Address("144.126.249.138")])
-    monkeypatch.setattr(notify_webhook.httpx, "post", lambda url, **kw: sent.append(url) or FakeResponse())
+    monkeypatch.setattr(httpx.Client, "post", lambda self, url, **kw: sent.append(url) or FakeResponse())
     client = TestClient(app)
     assert client.post("/api/settings/test-notification", json={}).status_code == 400
     assert client.post("/api/settings/test-notification", json={"url": "https://ntfy.sh/t", "format": "text"}).status_code == 200
@@ -213,16 +219,20 @@ def test_the_test_endpoint_sends_to_a_typed_url(monkeypatch, library):
     ],
 )
 def test_test_notification_rejects_disallowed_urls_without_opening_sockets(monkeypatch, library, bad_url):
+    import httpx
+
     called = []
-    monkeypatch.setattr(notify_webhook.httpx, "post", lambda *a, **kw: called.append((a, kw)) or FakeResponse())
+    monkeypatch.setattr(httpx.Client, "post", lambda *a, **kw: called.append((a, kw)) or FakeResponse())
     resp = TestClient(app).post("/api/settings/test-notification", json={"url": bad_url, "format": "json"})
     assert resp.status_code == 400
     assert called == []
 
 
 def test_test_notification_allows_local_and_lan_webhooks(monkeypatch, library):
+    import httpx
+
     sent = []
-    monkeypatch.setattr(notify_webhook.httpx, "post", lambda url, **kw: sent.append(url) or FakeResponse())
+    monkeypatch.setattr(httpx.Client, "post", lambda self, url, **kw: sent.append(url) or FakeResponse())
     client = TestClient(app)
     for ok_url in ("http://localhost:8080/notify", "http://192.168.1.50:8080/message"):
         resp = client.post("/api/settings/test-notification", json={"url": ok_url, "format": "json"})

@@ -18,7 +18,7 @@ from typing import List, Dict, Optional
 
 import httpx
 
-from utils.url_validation import validate_outbound_url
+from utils.url_validation import create_safe_async_http_client, validate_outbound_url
 
 logger = logging.getLogger(__name__)
 
@@ -36,7 +36,11 @@ RETRYABLE_EXCEPTIONS = (httpx.TransportError, ConnectionResetError)
 def get_client() -> httpx.AsyncClient:
     global _client
     if _client is None or _client.is_closed:
-        _client = httpx.AsyncClient(limits=HTTPX_LIMITS, timeout=30.0, follow_redirects=False)
+        _client = create_safe_async_http_client(
+            allow_private_lan=True,
+            limits=HTTPX_LIMITS,
+            timeout=30.0,
+        )
     return _client
 
 

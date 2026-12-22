@@ -9,7 +9,7 @@ from typing import Any, Dict, List, Optional
 import httpx
 
 from services.autopilot.plex import _norm, apply_local_to_remote, media_folder
-from utils.url_validation import validate_outbound_url
+from utils.url_validation import create_safe_http_client, validate_outbound_url
 
 logger = logging.getLogger(__name__)
 
@@ -47,11 +47,11 @@ class MediaServerClient:
                 allow_private_lan=True,
                 resolve_dns=(self._transport is None),
             )
-            with httpx.Client(
+            with create_safe_http_client(
+                allow_private_lan=True,
                 base_url=base_url,
                 timeout=self.timeout,
                 transport=self._transport,
-                follow_redirects=False,
             ) as client:
                 resp = client.request(method, path, json=json_body, headers=headers)
             if resp.status_code >= 400:

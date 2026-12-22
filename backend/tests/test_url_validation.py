@@ -4,6 +4,7 @@ import ipaddress
 import socket
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import httpcore
 import httpx
 import pytest
 from fastapi.testclient import TestClient
@@ -16,7 +17,13 @@ from services.autopilot import jellyfin as jellyfin_mod
 from services.autopilot import plex as plex_mod
 from utils import url_validation
 from utils.url_validation import (
+    SafeAsyncHTTPTransport,
+    SafeHTTPTransport,
     URLValidationError,
+    create_safe_async_http_client,
+    create_safe_discord_async_http_client,
+    create_safe_discord_http_client,
+    create_safe_http_client,
     validate_discord_webhook_url,
     validate_outbound_url,
 )
@@ -241,7 +248,7 @@ class TestRouterUrlValidation:
 class TestOutboundClientDefenseInDepth:
     def test_notify_webhook_sync_blocks_disallowed_url(self, monkeypatch):
         called = []
-        monkeypatch.setattr(notify_webhook.httpx, "post", lambda *a, **kw: called.append(a))
+        monkeypatch.setattr(httpx.Client, "post", lambda *a, **kw: called.append(a))
         assert notify_webhook.send_sync("test", "T", "M", url="http://169.254.169.254/hook") is False
         assert notify_webhook.send_sync("test", "T", "M", url="ftp://127.0.0.1/hook") is False
         assert called == []
@@ -258,7 +265,7 @@ class TestOutboundClientDefenseInDepth:
 
     def test_discord_send_embed_sync_blocks_non_discord_and_disallowed_urls(self, monkeypatch):
         called = []
-        monkeypatch.setattr(discord_notifier.httpx, "post", lambda *a, **kw: called.append(a))
+        monkeypatch.setattr(httpx.Client, "post", lambda *a, **kw: called.append(a))
         embed = discord_notifier.build_embed("Title", "Desc")
         assert discord_notifier.send_embed_sync("http://169.254.169.254/hook", embed) is False
         assert discord_notifier.send_embed_sync("https://evil.test/api/webhooks/1/2", embed) is False
@@ -310,3 +317,263 @@ class TestOutboundClientDefenseInDepth:
         assert jf_client.identity() is None
         assert jf_client.last_error
         assert called == []
+
+
+# ------------------------------------------------------------------ safe transport & DNS rebinding tests
+
+class _RecordingSyncStream(httpcore.NetworkStream):
+    def __init__(self, response_bytes: bytes, tls_hostnames: list, written: list):
+        self._buf = response_bytes
+        self._tls_hostnames = tls_hostnames
+        self._written = written
+
+    def read(self, max_bytes: int, timeout=None) -> bytes:
+        chunk, self._buf = self._buf[:max_bytes], self._buf[max_bytes:]
+        return chunk
+
+    def write(self, buffer: bytes, timeout=None) -> None:
+        self._written.append(buffer)
+
+    def close(self) -> None:
+        pass
+
+    def start_tls(self, ssl_context, server_hostname=None, timeout=None):
+        self._tls_hostnames.append(server_hostname)
+        return self
+
+
+class _RecordingSyncBackend(httpcore.NetworkBackend):
+    def __init__(self, response_bytes: bytes = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"):
+        self.connect_calls: list = []
+        self.tls_hostnames: list = []
+        self.written: list = []
+        self._response_bytes = response_bytes
+
+    def connect_tcp(self, host, port, timeout=None, local_address=None, socket_options=None):
+        self.connect_calls.append((host, port))
+        return _RecordingSyncStream(self._response_bytes, self.tls_hostnames, self.written)
+
+
+class _RecordingAsyncStream(httpcore.AsyncNetworkStream):
+    def __init__(self, response_bytes: bytes, tls_hostnames: list, written: list):
+        self._buf = response_bytes
+        self._tls_hostnames = tls_hostnames
+        self._written = written
+
+    async def read(self, max_bytes: int, timeout=None) -> bytes:
+        chunk, self._buf = self._buf[:max_bytes], self._buf[max_bytes:]
+        return chunk
+
+    async def write(self, buffer: bytes, timeout=None) -> None:
+        self._written.append(buffer)
+
+    async def aclose(self) -> None:
+        pass
+
+    async def start_tls(self, ssl_context, server_hostname=None, timeout=None):
+        self._tls_hostnames.append(server_hostname)
+        return self
+
+
+class _RecordingAsyncBackend(httpcore.AsyncNetworkBackend):
+    def __init__(self, response_bytes: bytes = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"):
+        self.connect_calls: list = []
+        self.tls_hostnames: list = []
+        self.written: list = []
+        self._response_bytes = response_bytes
+
+    async def connect_tcp(self, host, port, timeout=None, local_address=None, socket_options=None):
+        self.connect_calls.append((host, port))
+        return _RecordingAsyncStream(self._response_bytes, self.tls_hostnames, self.written)
+
+
+class TestSafeHttpTransportAndDnsRebinding:
+    def test_sync_safe_transport_pins_ip_and_preserves_host_and_sni(self, monkeypatch):
+        dns_calls = []
+
+        def fake_getaddrinfo(host, port, type=0):
+            dns_calls.append((host, port))
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("162.159.137.232", port))]
+
+        monkeypatch.setattr(url_validation.socket, "getaddrinfo", fake_getaddrinfo)
+        backend = _RecordingSyncBackend()
+        transport = SafeHTTPTransport(
+            allow_private_lan=False,
+            allowed_hosts=("discord.com",),
+            allowed_schemes=("https",),
+            network_backend=backend,
+        )
+        with create_safe_http_client(transport=transport) as client:
+            assert client.follow_redirects is False
+            resp = client.post("https://discord.com/api/webhooks/123/abc", json={"content": "hi"})
+
+        assert resp.status_code == 200
+        assert dns_calls == [("discord.com", 443)]
+        assert backend.connect_calls == [("162.159.137.232", 443)]
+        assert backend.tls_hostnames == ["discord.com"]
+        raw_http = b"".join(backend.written)
+        assert b"Host: discord.com\r\n" in raw_http
+
+    @pytest.mark.asyncio
+    async def test_async_safe_transport_pins_ip_and_preserves_host_and_sni(self, monkeypatch):
+        dns_calls = []
+
+        def fake_getaddrinfo(host, port, type=0):
+            dns_calls.append((host, port))
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))]
+
+        monkeypatch.setattr(url_validation.socket, "getaddrinfo", fake_getaddrinfo)
+        backend = _RecordingAsyncBackend()
+        transport = SafeAsyncHTTPTransport(
+            allow_private_lan=True,
+            network_backend=backend,
+        )
+        async with create_safe_async_http_client(transport=transport) as client:
+            assert client.follow_redirects is False
+            resp = await client.get("https://media.example.test:8443/api/v3/system/status")
+
+        assert resp.status_code == 200
+        assert dns_calls == [("media.example.test", 8443)]
+        assert backend.connect_calls == [("93.184.216.34", 8443)]
+        assert backend.tls_hostnames == ["media.example.test"]
+        raw_http = b"".join(backend.written)
+        assert b"Host: media.example.test:8443\r\n" in raw_http
+
+    @pytest.mark.parametrize(
+        "rebound_ip,family",
+        [
+            ("169.254.169.254", socket.AF_INET),
+            ("::ffff:169.254.169.254", socket.AF_INET6),
+            ("fe80::1", socket.AF_INET6),
+        ],
+    )
+    def test_sync_safe_transport_blocks_dns_rebinding(self, monkeypatch, rebound_ip, family):
+        # First lookup (pre-flight validate_outbound_url) returns a public IP;
+        # connect-time lookup flips to a blocked link-local / IPv4-mapped IPv6 address.
+        lookups = iter([
+            [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 80))],
+            [(family, socket.SOCK_STREAM, 6, "", (rebound_ip, 80, 0, 0) if family == socket.AF_INET6 else (rebound_ip, 80))],
+        ])
+        monkeypatch.setattr(url_validation.socket, "getaddrinfo", lambda host, port, type=0: next(lookups))
+
+        assert validate_outbound_url("http://rebind.test/hook", allow_private_lan=True) == "http://rebind.test/hook"
+
+        backend = _RecordingSyncBackend()
+        transport = SafeHTTPTransport(allow_private_lan=True, network_backend=backend)
+        with create_safe_http_client(transport=transport) as client:
+            with pytest.raises(URLValidationError):
+                client.post("http://rebind.test/hook", json={"ping": 1})
+
+        assert backend.connect_calls == []
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "rebound_ip,family",
+        [
+            ("169.254.169.254", socket.AF_INET),
+            ("::ffff:169.254.169.254", socket.AF_INET6),
+            ("fe80::1", socket.AF_INET6),
+        ],
+    )
+    async def test_async_safe_transport_blocks_dns_rebinding(self, monkeypatch, rebound_ip, family):
+        lookups = iter([
+            [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 80))],
+            [(family, socket.SOCK_STREAM, 6, "", (rebound_ip, 80, 0, 0) if family == socket.AF_INET6 else (rebound_ip, 80))],
+        ])
+        monkeypatch.setattr(url_validation.socket, "getaddrinfo", lambda host, port, type=0: next(lookups))
+
+        assert validate_outbound_url("http://rebind.test/api/v3/system/status", allow_private_lan=True) == (
+            "http://rebind.test/api/v3/system/status"
+        )
+
+        backend = _RecordingAsyncBackend()
+        transport = SafeAsyncHTTPTransport(allow_private_lan=True, network_backend=backend)
+        async with create_safe_async_http_client(transport=transport) as client:
+            with pytest.raises(URLValidationError):
+                await client.get("http://rebind.test/api/v3/system/status")
+
+        assert backend.connect_calls == []
+
+    def test_safe_client_factories_enforce_defaults(self):
+        with create_safe_http_client() as c_sync:
+            assert c_sync.follow_redirects is False
+            assert isinstance(c_sync._transport, SafeHTTPTransport)
+
+        with create_safe_discord_http_client() as c_discord:
+            assert c_discord.follow_redirects is False
+            assert isinstance(c_discord._transport, SafeHTTPTransport)
+            with pytest.raises(URLValidationError):
+                c_discord.post("http://discord.com/api/webhooks/1/2")
+            with pytest.raises(URLValidationError):
+                c_discord.post("https://evil.example/api/webhooks/1/2")
+
+        c_async = create_safe_async_http_client()
+        assert c_async.follow_redirects is False
+        assert isinstance(c_async._transport, SafeAsyncHTTPTransport)
+
+        c_discord_async = create_safe_discord_async_http_client()
+        assert c_discord_async.follow_redirects is False
+        assert isinstance(c_discord_async._transport, SafeAsyncHTTPTransport)
+
+    def test_endpoints_never_connect_to_rebound_link_local_ip(self, monkeypatch):
+        """Regression test for DNS rebinding across test-notification, sonarr/test, and radarr/test."""
+        connect_ips: list = []
+
+        def fake_sync_connect(self, host, port, timeout=None, local_address=None, socket_options=None):
+            connect_ips.append(host)
+            raise httpcore.ConnectError(f"blocked in test: {host}:{port}")
+
+        async def fake_async_connect(self, host, port, timeout=None, local_address=None, socket_options=None):
+            connect_ips.append(host)
+            raise httpcore.ConnectError(f"blocked in test: {host}:{port}")
+
+        monkeypatch.setattr(httpcore.SyncBackend, "connect_tcp", fake_sync_connect)
+        monkeypatch.setattr(httpcore.AnyIOBackend, "connect_tcp", fake_async_connect)
+
+        # Every call after the first validation lookup flips rebind.test -> 169.254.169.254.
+        state = {"count": 0}
+
+        def rebinding_getaddrinfo(host, port, type=0):
+            if host == "rebind.test":
+                state["count"] += 1
+                ip = "93.184.216.34" if state["count"] == 1 else "169.254.169.254"
+                return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, port))]
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", port))]
+
+        monkeypatch.setattr(socket, "getaddrinfo", rebinding_getaddrinfo)
+
+        client = TestClient(app)
+
+        # Control: direct link-local IP is rejected with 400.
+        ctrl = client.post(
+            "/api/settings/test-notification",
+            json={"url": "http://169.254.169.254:8080/latest/meta-data/"},
+        )
+        assert ctrl.status_code == 400
+
+        # Rebinding test-notification
+        state["count"] = 0
+        resp_notify = client.post(
+            "/api/settings/test-notification",
+            json={"url": "http://rebind.test:8080/latest/meta-data/"},
+        )
+        assert resp_notify.status_code != 200
+        assert "169.254.169.254" not in connect_ips
+
+        # Rebinding sonarr/test
+        state["count"] = 0
+        resp_sonarr = client.post(
+            "/integrations/sonarr/test",
+            json={"url": "http://rebind.test:8989", "api_key": "probe-key"},
+        )
+        assert resp_sonarr.json().get("connected") is False
+        assert "169.254.169.254" not in connect_ips
+
+        # Rebinding radarr/test
+        state["count"] = 0
+        resp_radarr = client.post(
+            "/integrations/radarr/test",
+            json={"url": "http://rebind.test:7878", "api_key": "probe-key"},
+        )
+        assert resp_radarr.json().get("connected") is False
+        assert "169.254.169.254" not in connect_ips
