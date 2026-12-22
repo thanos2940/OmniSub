@@ -7,6 +7,7 @@ unique lore items/jargon) not yet present in the project or parent universe glos
 
 import logging
 from typing import List, Dict, Optional
+from pydantic import BaseModel, Field
 
 from utils import storage
 from utils.llm_utils import loads_tolerant, strip_reasoning_blocks
@@ -15,6 +16,52 @@ from utils.language_codes import to_code
 from utils.work_origin import is_japanese_work
 
 logger = logging.getLogger(__name__)
+
+DEFAULT_GLOSSARY_HARVEST_MAX_TERMS = 150
+
+
+class HarvestedTerm(BaseModel):
+    term: str = Field(description="Canonical English source term as it appears or should be indexed")
+    translation: str = Field(description="Exact localized translation used or recommended in the target language")
+    type: str = Field(default="other", description="character|location|organization|object|technique|other")
+    gender: str = Field(default="n/a", description="masculine|feminine|neuter|n/a")
+    description: str = Field(default="", description="Brief context or role description (1 short sentence)")
+    context_snippet: str = Field(default="", description="Brief snippet showing how the term was used in the dialogue")
+    confidence: float = Field(default=0.9, description="Confidence score between 0.0 and 1.0")
+
+
+class HarvestedTermsResponse(BaseModel):
+    discovered_terms: List[HarvestedTerm] = Field(default_factory=list)
+
+
+def resolve_glossary_harvest_max_terms(global_config: Optional[Dict] = None) -> int:
+    """Resolve the automatic glossary harvest maturity cap (<= 0 disables cap)."""
+    if not isinstance(global_config, dict):
+        return DEFAULT_GLOSSARY_HARVEST_MAX_TERMS
+    raw = global_config.get("glossary_harvest_max_terms", DEFAULT_GLOSSARY_HARVEST_MAX_TERMS)
+    if raw is None:
+        return DEFAULT_GLOSSARY_HARVEST_MAX_TERMS
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        return DEFAULT_GLOSSARY_HARVEST_MAX_TERMS
+
+
+def count_glossary_terms(glossary: Optional[Dict]) -> int:
+    """Count unique non-empty normalized terms in a glossary dict."""
+    if not isinstance(glossary, dict):
+        return 0
+    terms = glossary.get("terms")
+    if not isinstance(terms, list):
+        return 0
+    seen = set()
+    for t in terms:
+        if not isinstance(t, dict):
+            continue
+        term_str = (t.get("term") or t.get("source") or "").lower().strip()
+        if term_str:
+            seen.add(term_str)
+    return len(seen)
 
 HARVEST_SYSTEM_INSTRUCTION = """You are an expert subtitle terminology and localization analyst.
 Your task is to analyze translated dialogue lines and extract key named entities and domain-specific terminology that should be added to the project's localization glossary.
@@ -65,6 +112,7 @@ async def harvest_terms_from_lines(
     model_name: Optional[str] = None,
     japanese_work: bool = False,
     project_metadata: Optional[Dict] = None,
+    max_existing_terms: Optional[int] = None,
 ) -> List[Dict]:
     """Extract key terms from paired source and translated dialogue lines. ``japanese_work``: the project
     is an anime or Japanese work, so romaji names get the Greek accent on their first syllable."""
@@ -75,9 +123,18 @@ async def harvest_terms_from_lines(
     existing_terms_set = set()
     if existing_glossary and "terms" in existing_glossary:
         for t in existing_glossary["terms"]:
+            if not isinstance(t, dict):
+                continue
             term_str = (t.get("term") or t.get("source") or "").lower().strip()
             if term_str:
                 existing_terms_set.add(term_str)
+
+    if max_existing_terms is not None and max_existing_terms > 0 and len(existing_terms_set) >= max_existing_terms:
+        logger.info(
+            f"Skipping term harvesting: existing glossary has {len(existing_terms_set)} term(s), "
+            f"meeting maturity cap ({max_existing_terms})."
+        )
+        return []
 
     # Format dialogue sample (limit to representative window if huge)
     sample_pairs = []
@@ -93,7 +150,8 @@ async def harvest_terms_from_lines(
         return []
 
     dialogue_block = "\n".join(sample_pairs)
-    existing_terms_summary = ", ".join(list(existing_terms_set)[:100]) or "(none)"
+    sorted_existing_terms = sorted(existing_terms_set)
+    existing_terms_summary = ", ".join(sorted_existing_terms) or "(none)"
 
     prompt = f"""Target Language: {target_language}
 
@@ -119,15 +177,18 @@ Analyze the dialogue above and extract all new named entities and key terms. Ret
         else:
             from adk_agents.llm_factory import generate
             from utils.model_resolver import resolve_model
+            from utils.structured_output import use_structured_output
 
             meta = project_metadata if isinstance(project_metadata, dict) else {"settings": {}}
             chosen_model = model_name or resolve_model("glossary", meta)
+            schema = HarvestedTermsResponse if use_structured_output(chosen_model) else None
 
             # Call via LLM seam (handles Gemini, LiteLLM local models, etc.)
             response_text = await generate(
                 model_name=chosen_model,
                 prompt=prompt,
                 system_instruction=HARVEST_SYSTEM_INSTRUCTION,
+                response_schema=schema,
                 role="glossary",
             )
 
@@ -173,11 +234,22 @@ async def harvest_terms_for_episode(
     project_name: str,
     episode_name: str,
     model_name: Optional[str] = None,
+    max_existing_terms: Optional[int] = None,
 ) -> List[Dict]:
     """Harvest terms from a specific episode in a project."""
     meta = storage.load_resolved_project_metadata(project_name)
     if not meta:
         return []
+
+    existing_glossary = meta.get("glossary", {"terms": []})
+    if max_existing_terms is not None and max_existing_terms > 0:
+        existing_count = count_glossary_terms(existing_glossary)
+        if existing_count >= max_existing_terms:
+            logger.info(
+                f"Skipping term harvesting for {project_name}/{episode_name}: "
+                f"existing glossary has {existing_count} term(s), meeting maturity cap ({max_existing_terms})."
+            )
+            return []
 
     episode_data = storage.load_episode_data(project_name, episode_name)
     if not episode_data:
@@ -204,8 +276,6 @@ async def harvest_terms_for_episode(
     if not source_lines:
         return []
 
-    existing_glossary = meta.get("glossary", {"terms": []})
-
     return await harvest_terms_from_lines(
         source_lines=source_lines,
         target_lines=target_lines,
@@ -214,4 +284,5 @@ async def harvest_terms_for_episode(
         model_name=model_name,
         japanese_work=is_japanese_work(meta),
         project_metadata=meta,
+        max_existing_terms=max_existing_terms,
     )
