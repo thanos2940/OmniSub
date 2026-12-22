@@ -73,6 +73,12 @@ BLOCKING_CALL_NAMES = {
     "unlink",
 }
 
+BLOCKING_QUALIFIED_CALL_NAMES = {
+    "blacklist.for_project",
+    "blacklist.add",
+    "blacklist.clear",
+}
+
 
 def _find_func_node(tree: ast.AST, func_name: str, class_name: str | None = None):
     if class_name:
@@ -96,6 +102,12 @@ def _call_name(call: ast.Call) -> str:
     return ""
 
 
+def _qualified_call_name(call: ast.Call) -> str:
+    if isinstance(call.func, ast.Attribute) and isinstance(call.func.value, ast.Name):
+        return f"{call.func.value.id}.{call.func.attr}"
+    return ""
+
+
 def _direct_blocking_calls(async_fn: ast.AsyncFunctionDef) -> list[str]:
     """Return any direct calls to known blocking helpers inside async_fn.
 
@@ -107,8 +119,11 @@ def _direct_blocking_calls(async_fn: ast.AsyncFunctionDef) -> list[str]:
     for node in ast.walk(async_fn):
         if isinstance(node, ast.Call):
             name = _call_name(node)
+            qual_name = _qualified_call_name(node)
             if name in BLOCKING_CALL_NAMES:
                 violations.append(f"{name} (line {node.lineno})")
+            elif qual_name in BLOCKING_QUALIFIED_CALL_NAMES:
+                violations.append(f"{qual_name} (line {node.lineno})")
     return violations
 
 
@@ -121,7 +136,12 @@ def test_ast_target_async_functions_have_await_and_no_direct_blocking_calls():
         ("routers/episodes.py", None, "merge_episode_translation"),
         ("routers/episodes.py", None, "upload_episode"),
         ("routers/episodes.py", None, "retranslate_single_line"),
+        ("routers/review.py", None, "resolve_review_item"),
         ("routers/review.py", None, "save_review_line"),
+        ("routers/blacklist.py", None, "get_blacklist"),
+        ("routers/blacklist.py", None, "add_blacklist"),
+        ("routers/blacklist.py", None, "blacklist_and_retry"),
+        ("routers/blacklist.py", None, "clear_blacklist"),
         ("routers/source_subs.py", None, "upload_source"),
         ("routers/dashboard.py", None, "get_dashboard"),
         ("routers/consistency.py", None, "get_consistency"),
@@ -561,7 +581,7 @@ SYNC_CONVERTED_ZERO_AWAIT_ROUTES = (
     ("queue.py", "continue_queue_item"),
 )
 
-# Explicit ratchet allowlist of the 64 remaining pre-existing zero-await `async def` route
+# Explicit ratchet allowlist of the 61 remaining pre-existing zero-await `async def` route
 # handlers across backend/routers/*.py. Do NOT add new entries here; only remove entries as
 # handlers are converted to synchronous `def` or given real `await` boundaries.
 ZERO_AWAIT_ROUTE_ALLOWLIST = frozenset({
@@ -570,9 +590,6 @@ ZERO_AWAIT_ROUTE_ALLOWLIST = frozenset({
     ("auth.py", "disable_auth"),
     ("auth.py", "set_local_bypass"),
     ("backup.py", "export_link"),
-    ("blacklist.py", "add_blacklist"),
-    ("blacklist.py", "clear_blacklist"),
-    ("blacklist.py", "get_blacklist"),
     ("characters.py", "delete_character_profile"),
     ("characters.py", "generate_character_profiles"),
     ("characters.py", "get_character_profiles"),
@@ -661,7 +678,7 @@ def _discover_zero_await_router_handlers() -> set[tuple[str, str]]:
 
 def test_ast_zero_await_router_handlers_ratchet():
     """Fail if any fixed or newly added router handler uses `async def` without `await`."""
-    assert len(ZERO_AWAIT_ROUTE_ALLOWLIST) == 64
+    assert len(ZERO_AWAIT_ROUTE_ALLOWLIST) == 61
 
     # Fixed routes must stay out of the allowlist and remain synchronous `def`.
     for filename, fn_name in SYNC_CONVERTED_ZERO_AWAIT_ROUTES:
@@ -1268,6 +1285,232 @@ async def test_auth_login_and_credentials_offload_pbkdf2_and_config_writes(monke
             assert max_health < 200.0, f"{label} max /api/health latency too high: {max_health:.2f}ms"
     finally:
         auth_router._login_failures.clear()
+
+
+# ---------------------------------------------------------------------------
+# 7. Review resolve & blacklist routes offloading, single-save, and heartbeat
+# ---------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_resolve_review_item_offloads_single_save_and_heartbeat_under_25ms(tmp_path, monkeypatch):
+    """resolve_review_item runs disk/TM I/O off the event loop, saves once on final approval,
+    keeps _export_tasks on the event loop, preserves 404/400 errors, and keeps 10ms heartbeat < 25ms."""
+    from fastapi import HTTPException
+    from routers import review as review_router
+
+    proj = "ResolveBenchShow"
+    ep = "S01E01"
+    storage.create_project(proj, {"show_name": proj, "target_language": "Greek"})
+    cues = [
+        {
+            "id": str(i + 1),
+            "timecode": f"00:00:{i % 60:02d},000 --> 00:00:{(i + 1) % 60:02d},000",
+            "original": f"Line {i + 1}",
+            "translated": f"Γραμμή {i + 1}",
+            "translations": {"el": f"Γραμμή {i + 1}"},
+            **({"needs_review": True, "review_issues": "check"} if i == 0 else {}),
+        }
+        for i in range(1000)
+    ]
+    storage.save_episode(proj, ep, cues, {"translated": True})
+
+    main_tid = threading.current_thread().ident
+    observed_threads: dict[str, list[int]] = {
+        "load_episode": [],
+        "record_edits": [],
+        "save_episode": [],
+        "auto_export": [],
+    }
+    save_calls: list[dict] = []
+
+    orig_load_ep = storage.load_episode
+    orig_save_ep = storage.save_episode
+
+    def spy_load_ep(project_name, episode_name, *args, **kwargs):
+        observed_threads["load_episode"].append(threading.current_thread().ident)
+        return orig_load_ep(project_name, episode_name, *args, **kwargs)
+
+    def slow_record_edits(project_name, episode_name, old_lines, new_lines, lang="el"):
+        observed_threads["record_edits"].append(threading.current_thread().ident)
+        time.sleep(0.08)
+
+    def spy_save_ep(project_name, episode_name, data, metadata, *args, **kwargs):
+        observed_threads["save_episode"].append(threading.current_thread().ident)
+        save_calls.append(dict(metadata))
+        return orig_save_ep(project_name, episode_name, data, metadata, *args, **kwargs)
+
+    def slow_auto_export(project_name, episode_name, lines, metadata, force=False):
+        observed_threads["auto_export"].append(threading.current_thread().ident)
+        time.sleep(0.08)
+        return str(tmp_path / f"{episode_name}.el.srt")
+
+    monkeypatch.setattr(storage, "load_episode", spy_load_ep)
+    monkeypatch.setattr("services.translation.helpers._record_user_edits", slow_record_edits)
+    monkeypatch.setattr(storage, "save_episode", spy_save_ep)
+    monkeypatch.setattr("services.translation.export_formatter.auto_export_translated_subtitle", slow_auto_export)
+
+    # Seed a pending debounce task to verify it is cancelled on the event-loop thread
+    dummy_task = asyncio.create_task(asyncio.sleep(60))
+    review_router._export_tasks[(proj, ep)] = dummy_task
+    try:
+        res, gaps_ms = await _measure_heartbeat_gaps_ms(
+            review_router.resolve_review_item(proj, ep, 0, "Νέα γραμμή"),
+            interval=0.01,
+        )
+    finally:
+        pending = review_router._export_tasks.pop((proj, ep), None)
+        if pending and not pending.done():
+            pending.cancel()
+        if not dummy_task.done():
+            dummy_task.cancel()
+
+    assert res["status"] == "resolved"
+    assert res["all_resolved"] is True
+    assert res["delivered"] is True
+    assert res["output_path"] == str(tmp_path / f"{ep}.el.srt")
+    assert dummy_task.cancelled()
+
+    # Single save on final approval with review_status already set to "approved"
+    assert len(save_calls) == 1, f"Expected 1 save_episode call on final approval, got {len(save_calls)}"
+    assert save_calls[0].get("review_status") == "approved"
+    assert (storage.load_episode_metadata(proj, ep) or {}).get("review_status") == "approved"
+
+    for fn_name, tids in observed_threads.items():
+        assert tids, f"Expected thread observation for {fn_name}"
+        assert main_tid not in tids, f"{fn_name} executed on the main event-loop thread!"
+
+    max_limit = 40.0 if os.name == "nt" else 25.0
+    max_gap = max(gaps_ms)
+    assert max_gap < max_limit, f"resolve_review_item max heartbeat gap too high: {max_gap:.2f}ms"
+
+    # Preserve HTTPException 404 and 400 raised inside _resolve_review_item_sync
+    with pytest.raises(HTTPException) as exc_404:
+        await review_router.resolve_review_item(proj, "MissingEp", 0)
+    assert exc_404.value.status_code == 404
+
+    with pytest.raises(HTTPException) as exc_400:
+        await review_router.resolve_review_item(proj, ep, 99999)
+    assert exc_400.value.status_code == 400
+
+
+@pytest.mark.asyncio
+async def test_blacklist_routes_offload_and_heartbeat_under_25ms(tmp_path, monkeypatch):
+    """blacklist_and_retry and sibling blacklist routes offload SQLite, episode I/O, and
+    subtitle export off the event loop, preserve export error handling, and keep heartbeat < 25ms."""
+    from routers import blacklist as bl_router
+    from routers.blacklist import BlacklistAdd
+    from utils import blacklist as bl_utils
+
+    proj = "BlacklistBenchShow"
+    ep = "S01E01"
+    storage.create_project(proj, {"show_name": proj, "target_language": "Greek"})
+    cues = [
+        {
+            "id": str(i + 1),
+            "timecode": f"00:00:{i % 60:02d},000 --> 00:00:{(i + 1) % 60:02d},000",
+            "original": f"Line {i + 1}",
+            "translated": f"Γραμμή {i + 1}",
+            "translations": {"el": f"Γραμμή {i + 1}"},
+            **({"needs_review": True, "review_issues": "check", "review_scores": {"x": 1}} if i == 0 else {}),
+        }
+        for i in range(1000)
+    ]
+    storage.save_episode(proj, ep, cues, {"translated": True})
+
+    main_tid = threading.current_thread().ident
+    observed_threads: dict[str, list[int]] = {
+        "bl_add": [],
+        "bl_for_project": [],
+        "bl_clear": [],
+        "load_episode": [],
+        "save_episode": [],
+        "auto_export": [],
+    }
+
+    orig_add = bl_utils.add
+    orig_for_project = bl_utils.for_project
+    orig_clear = bl_utils.clear
+    orig_load_ep = storage.load_episode
+    orig_save_ep = storage.save_episode
+
+    def spy_add(*args, **kwargs):
+        observed_threads["bl_add"].append(threading.current_thread().ident)
+        return orig_add(*args, **kwargs)
+
+    def spy_for_project(*args, **kwargs):
+        observed_threads["bl_for_project"].append(threading.current_thread().ident)
+        return orig_for_project(*args, **kwargs)
+
+    def spy_clear(*args, **kwargs):
+        observed_threads["bl_clear"].append(threading.current_thread().ident)
+        return orig_clear(*args, **kwargs)
+
+    def spy_load_ep(*args, **kwargs):
+        observed_threads["load_episode"].append(threading.current_thread().ident)
+        return orig_load_ep(*args, **kwargs)
+
+    def spy_save_ep(*args, **kwargs):
+        observed_threads["save_episode"].append(threading.current_thread().ident)
+        return orig_save_ep(*args, **kwargs)
+
+    def slow_auto_export(*args, **kwargs):
+        observed_threads["auto_export"].append(threading.current_thread().ident)
+        time.sleep(0.25)
+        return str(tmp_path / f"{ep}.el.srt")
+
+    async def fake_retranslate(project_name, episode_name, payload):
+        return {"status": "success", "translated": "Νέα μετάφραση"}
+
+    monkeypatch.setattr(bl_utils, "add", spy_add)
+    monkeypatch.setattr(bl_utils, "for_project", spy_for_project)
+    monkeypatch.setattr(bl_utils, "clear", spy_clear)
+    monkeypatch.setattr(storage, "load_episode", spy_load_ep)
+    monkeypatch.setattr(storage, "save_episode", spy_save_ep)
+    monkeypatch.setattr("services.translation_service.auto_export_translated_subtitle", slow_auto_export)
+    monkeypatch.setattr("routers.episodes.retranslate_single_line", fake_retranslate)
+
+    body = BlacklistAdd(line_index=0, bad_target="Γραμμή 1", reason="awkward", source_text="Line 1")
+    res, gaps_ms = await _measure_heartbeat_gaps_ms(
+        bl_router.blacklist_and_retry(proj, ep, body),
+        interval=0.01,
+    )
+    assert res == {"status": "success", "translated": "Νέα μετάφραση"}
+
+    # Review flags cleared on disk
+    reloaded = orig_load_ep(proj, ep)
+    assert "needs_review" not in reloaded["data"][0]
+    assert "review_issues" not in reloaded["data"][0]
+    assert "review_scores" not in reloaded["data"][0]
+
+    max_limit = 40.0 if os.name == "nt" else 25.0
+    max_gap = max(gaps_ms)
+    assert max_gap < max_limit, f"blacklist_and_retry max heartbeat gap too high: {max_gap:.2f}ms"
+
+    # Sibling routes: add_blacklist, get_blacklist, clear_blacklist
+    add_res = await bl_router.add_blacklist(proj, ep, BlacklistAdd(line_index=1, bad_target="Γραμμή 2", reason="r", source_text="Line 2"))
+    assert add_res == {"status": "success"}
+    get_res = await bl_router.get_blacklist(proj)
+    assert len(get_res["items"]) >= 2
+    clear_res = await bl_router.clear_blacklist(proj, ep)
+    assert clear_res["status"] == "success"
+    assert clear_res["removed"] >= 2
+
+    for fn_name, tids in observed_threads.items():
+        assert tids, f"Expected thread observation for {fn_name}"
+        assert main_tid not in tids, f"{fn_name} executed on the main event-loop thread!"
+
+    # Export exception must not fail blacklist_and_retry
+    reloaded["data"][0]["needs_review"] = True
+    orig_save_ep(proj, ep, reloaded["data"], {"translated": True})
+
+    def failing_export(*args, **kwargs):
+        raise RuntimeError("NAS offline")
+
+    monkeypatch.setattr("services.translation_service.auto_export_translated_subtitle", failing_export)
+    res_err = await bl_router.blacklist_and_retry(proj, ep, body)
+    assert res_err == {"status": "success", "translated": "Νέα μετάφραση"}
+    assert "needs_review" not in orig_load_ep(proj, ep)["data"][0]
+
 
 
 
