@@ -879,8 +879,8 @@ async def test_whole_episode_lean_pass_retains_599_of_600_and_repairs_omission_w
             })
         raise AssertionError(f"Unexpected generate call with role={role}")
 
-    async def spy_repair_pass(parsed_srt, tickets, target_lang_code, target_lang_name, primary_code, model_name, rate_limiter, glossary=None):
-        repair_calls.append({"tickets": list(tickets), "glossary": glossary})
+    async def spy_repair_pass(parsed_srt, tickets, target_lang_code, target_lang_name, primary_code, model_name, rate_limiter, glossary=None, vocab=None):
+        repair_calls.append({"tickets": list(tickets), "glossary": glossary, "vocab": vocab})
         for t in tickets:
             idx = t["index"]
             parsed_srt[idx].setdefault("translations", {})[target_lang_code] = f"Επισκευή {idx + 1}"

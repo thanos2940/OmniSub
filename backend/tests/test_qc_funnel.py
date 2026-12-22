@@ -938,5 +938,127 @@ def test_review_pipeline_accepts_everyday_word_suggestions_with_project_vocabula
     assert rows[1]["translated"] == "Η κολόνα κατέρρευσε."
 
 
+def test_build_repair_prompt_injects_matched_glossary_terms_and_omits_unmatched():
+    from utils.glossary_judgment import vocabulary
+    from utils.qc_funnel import build_repair_prompt_items
+
+    glossary = {
+        "terms": [
+            {"term": "Guild", "translation": "Συντεχνία"},
+            {"term": "Survey Corps", "translation": "Σώμα Αναγνώρισης"},
+            {"term": "Pillar", "translation": "Πυλώνας"},
+            {"term": "Citadel", "translation": "Ακρόπολη"},
+        ]
+    }
+    project_vocab = vocabulary(["the pillar fell", "behind the pillar", "a stone pillar"])
+
+    rows = [
+        {"original": "Welcome to the Guild and the Survey Corps.", "translated": "", "translations": {}},
+        {"original": "The pillar collapsed.", "translated": "", "translations": {}},
+        {"original": "Welcome to the Guild.", "translated": "Καλώς ήρθες στην ομάδα.", "translations": {"el": "Καλώς ήρθες στην ομάδα."}},
+    ]
+    missing_ticket = {"index": 0, "issues": ["translation missing — line was dropped or untranslated"]}
+    vocab_only_ticket = {"index": 1, "issues": ["translation missing — line was dropped or untranslated"]}
+    already_listed_ticket = {
+        "index": 2,
+        "issues": [
+            "missing glossary term 'Guild' -> render as 'Συντεχνία' (inflect case/article naturally for Greek syntax)"
+        ],
+    }
+    tickets = [missing_ticket, vocab_only_ticket, already_listed_ticket]
+
+    prompt = build_repair_prompt(
+        rows,
+        tickets,
+        "el",
+        "Greek",
+        glossary=glossary,
+        vocab=project_vocab,
+    )
+
+    # Matched terms for missing line 1 are injected
+    assert "'Guild' -> 'Συντεχνία'" in prompt
+    assert "'Survey Corps' -> 'Σώμα Αναγνώρισης'" in prompt
+    # Unmatched term and vocab-suppressed ambiguous term are omitted
+    assert "Citadel" not in prompt
+    assert "Ακρόπολη" not in prompt
+    assert "Pillar" not in prompt
+    assert "Πυλώνας" not in prompt
+    # Line 3 already listed 'Guild' in its issues, so no duplicate glossary instruction is appended
+    item3_block = prompt.split("3| EN: Welcome to the Guild.")[1]
+    assert item3_block.count("'Guild'") == 1
+    assert "use glossary term" not in item3_block
+    # Input tickets must not be mutated
+    assert missing_ticket["issues"] == ["translation missing — line was dropped or untranslated"]
+
+    # Direct build_repair_prompt_items call also supports glossary and vocab
+    direct_prompt = build_repair_prompt_items(
+        [{"source": "Welcome to the Guild.", "current": "", "issues": ["translation missing"]}],
+        "Greek",
+        glossary=glossary,
+        vocab=project_vocab,
+    )
+    assert "'Guild' -> 'Συντεχνία'" in direct_prompt
+    assert "Citadel" not in direct_prompt
+
+
+@pytest.mark.asyncio
+async def test_run_repair_pass_injects_glossary_and_accepts_compliant_missing_line_reply():
+    from utils.glossary_judgment import vocabulary
+
+    glossary = {
+        "terms": [
+            {"term": "Pillar", "translation": "Πυλώνας"},
+            {"term": "Survey Corps", "translation": "Σώμα Αναγνώρισης"},
+            {"term": "Will", "translation": "Γουίλ", "case_sensitive": True},
+            {"term": "Citadel", "translation": "Ακρόπολη"},
+        ]
+    }
+    project_vocab = vocabulary(["the pillar fell", "behind the pillar", "a stone pillar"])
+
+    rows = [
+        {"original": "Will joined the Survey Corps by the pillar.", "translated": "", "translations": {}},
+        {"original": "Just a regular sentence.", "translated": "", "translations": {}},
+    ]
+    tickets = [
+        {"index": 0, "issues": ["translation missing — line was dropped or untranslated"]},
+        {"index": 1, "issues": ["translation missing — line was dropped or untranslated"]},
+    ]
+    captured_prompts = []
+
+    async def fake_generate(model_name, prompt, **kwargs):
+        captured_prompts.append(prompt)
+        return (
+            "1| Ο Γουίλ μπήκε στο Σώμα Αναγνώρισης δίπλα στην κολόνα.\n"
+            "2| Απλώς μια κανονική πρόταση."
+        )
+
+    with patch("adk_agents.llm_factory.generate", fake_generate):
+        fixed = await run_repair_pass(
+            rows,
+            tickets,
+            "el",
+            "Greek",
+            "el",
+            "gemini-2.5-flash",
+            _NoLimiter(),
+            glossary=glossary,
+            vocab=project_vocab,
+        )
+
+    assert fixed == 2
+    assert len(captured_prompts) == 1
+    prompt = captured_prompts[0]
+    assert "'Survey Corps' -> 'Σώμα Αναγνώρισης'" in prompt
+    assert "'Will' -> 'Γουίλ'" in prompt
+    assert "Citadel" not in prompt
+    assert "Pillar" not in prompt
+    assert rows[0]["translations"]["el"] == "Ο Γουίλ μπήκε στο Σώμα Αναγνώρισης δίπλα στην κολόνα."
+    assert rows[1]["translations"]["el"] == "Απλώς μια κανονική πρόταση."
+    assert "needs_review" not in rows[0]
+    assert "needs_review" not in rows[1]
+
+
+
 
 

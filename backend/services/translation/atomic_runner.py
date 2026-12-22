@@ -885,6 +885,7 @@ async def _translate_episode_atomic(
                                     model_name=_repair_model,
                                     rate_limiter=failover_state["rate_limiter"],
                                     glossary=glossary,
+                                    vocab=_glossary_vocab,
                                 )
                                 for g in still_missing:
                                     repaired_val = (parsed_srt[g].get("translations") or {}).get(target_lang_code) or (
@@ -1464,6 +1465,8 @@ async def _translate_episode_atomic(
                     primary_code=primary_code,
                     model_name=_repair_model,
                     rate_limiter=failover_state["rate_limiter"],
+                    glossary=glossary,
+                    vocab=_glossary_vocab,
                 )
             except DailyLimitExhausted as dle:
                 if daily_limit_policy == "auto_fallback" and await _handle_daily_limit_failover(dle):
@@ -1476,6 +1479,8 @@ async def _translate_episode_atomic(
                             primary_code=primary_code,
                             model_name=failover_state["model_name"],
                             rate_limiter=failover_state["rate_limiter"],
+                            glossary=glossary,
+                            vocab=_glossary_vocab,
                         )
                     except Exception as re_err:
                         logger.warning(f"Batched missing line repair retry failed: {re_err}")
@@ -1547,6 +1552,8 @@ async def _translate_episode_atomic(
                         model_name=_ctx_model,
                         rate_limiter=failover_state["rate_limiter"],
                         is_japanese=_is_japanese,
+                        glossary=glossary,
+                        vocab=_glossary_vocab,
                     )
                     for i in batch_indices:
                         fallback_trans = (recovered_map.get(i) or "").strip()
