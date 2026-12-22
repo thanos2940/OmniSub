@@ -465,7 +465,6 @@ async def translate_episode(
                 SELECT id FROM translation_queue
                 WHERE project_name = ? COLLATE NOCASE AND episode_name = ? COLLATE NOCASE AND lang = ? AND kind = ?
                   AND status IN ('pending', 'running')
-                ORDER BY created_at ASC
                 LIMIT 1
                 """,
                 (project_name.strip(), episode_name.strip(), lang_param, KIND_TRANSLATION)
