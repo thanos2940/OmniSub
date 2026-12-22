@@ -784,4 +784,184 @@ def test_reconstruct_cleaned_srt_forwards_japanese_target_lang_and_splits_cleanl
     assert "This thirty-five character line fits" in direct_out
 
 
+# ------------------------- paired HTML tag balancing across split cue parts
+
+LONG_EN_3LINE = (
+    "It takes a lot more courage to get your bottom off the ground "
+    "and take a proper stance than most people ever realize"
+)
+
+LONG_EN_5LINE = (
+    "First we have to gather all of the evidence from the archive, "
+    "then we need to cross-check every single witness statement carefully, "
+    "and finally we must present our complete findings before the committee meets tomorrow morning"
+)
+
+
+def test_split_text_parts_balances_italic_and_nested_html_tags():
+    from utils.subtitle_conformance import split_text_parts
+
+    # Simple <i>...</i> across a 2-part split.
+    italic_parts = split_text_parts(f"<i>{LONG_EN_3LINE}</i>", 42, 2)
+    assert len(italic_parts) == 2
+    assert italic_parts[0].startswith("<i>") and italic_parts[0].endswith("</i>")
+    assert italic_parts[1].startswith("<i>") and italic_parts[1].endswith("</i>")
+    for p in italic_parts:
+        lines = p.split("\n")
+        assert 1 <= len(lines) <= 2
+        assert all(_visible_len(l) <= 42 for l in lines)
+
+    # Nested <i><b>...</b></i> closes in reverse order (</b></i>) and reopens in stack order (<i><b>).
+    nested_parts = split_text_parts(f"<i><b>{LONG_EN_3LINE}</b></i>", 42, 2)
+    assert len(nested_parts) == 2
+    assert nested_parts[0].startswith("<i><b>") and nested_parts[0].endswith("</b></i>")
+    assert nested_parts[1].startswith("<i><b>") and nested_parts[1].endswith("</b></i>")
+
+
+def test_split_text_parts_preserves_font_attributes_and_multipart_splits():
+    from utils.subtitle_conformance import split_text_parts
+
+    open_font = '<font color="#ffff00">'
+    font_parts = split_text_parts(f"{open_font}{LONG_EN_3LINE}</font>", 42, 2)
+    assert len(font_parts) == 2
+    assert font_parts[0].startswith(open_font) and font_parts[0].endswith("</font>")
+    assert font_parts[1].startswith(open_font) and font_parts[1].endswith("</font>")
+
+    # Multi-part split (3 parts): every part has balanced opening and closing tags.
+    multi_parts = split_text_parts(f"{open_font}<i>{LONG_EN_5LINE}</i></font>", 42, 2)
+    assert len(multi_parts) >= 3
+    for p in multi_parts:
+        assert p.startswith(f"{open_font}<i>")
+        assert p.endswith("</i></font>")
+        assert all(_visible_len(l) <= 42 for l in p.split("\n"))
+
+
+def test_split_text_parts_ignores_void_self_closing_ass_and_non_tag_brackets():
+    from utils.subtitle_conformance import split_text_parts
+
+    # Void/self-closing tags (<br/>, <br>, <hr>) are not pushed onto the tag stack.
+    with_void = (
+        "<i>First clause with <br/>break and <hr> divider that pushes this cue "
+        "far past the two line limit so it must split across two cues</i>"
+    )
+    void_parts = split_text_parts(with_void, 42, 2)
+    assert len(void_parts) == 2
+    for p in void_parts:
+        assert p.startswith("<i>") and p.endswith("</i>")
+        assert "</br>" not in p
+        assert "</hr>" not in p
+
+    # ASS override blocks ({...}) remain untouched (never treated as paired HTML tags).
+    ass_text = r"{\i1}" + LONG_EN_3LINE + r"{\i0}"
+    ass_parts = split_text_parts(ass_text, 42, 2)
+    assert len(ass_parts) == 2
+    assert ass_parts[0].startswith(r"{\i1}")
+    assert not ass_parts[0].endswith("</i>")
+    assert not ass_parts[1].startswith(r"{\i1}")
+    assert ass_parts[1].endswith(r"{\i0}")
+
+    # Non-tag angle brackets (< 5, <3) are ignored even when followed by real HTML tags.
+    brackets_text = (
+        "When x < 5 and score <3 we say <i>this long italic explanation still needs "
+        "to be split across two separate timed cues cleanly</i>"
+    )
+    bracket_parts = split_text_parts(brackets_text, 42, 2)
+    assert len(bracket_parts) == 2
+    assert bracket_parts[0].endswith("</i>")
+    assert bracket_parts[1].startswith("<i>") and bracket_parts[1].endswith("</i>")
+    assert "</5>" not in bracket_parts[0] and "</3>" not in bracket_parts[0]
+
+
+def test_split_text_parts_case_insensitive_orphan_and_unclosed_tag_edge_cases():
+    from utils.subtitle_conformance import split_text_parts
+
+    # Case-insensitive matching (<I> matched by </i>).
+    mixed_case = split_text_parts(f"<I>{LONG_EN_3LINE}</i>", 42, 2)
+    assert len(mixed_case) == 2
+    assert mixed_case[0].startswith("<I>") and mixed_case[0].endswith("</i>")
+    assert mixed_case[1].startswith("<I>") and mixed_case[1].endswith("</i>")
+
+    # Orphan closing tag is ignored safely without crashing or emitting bogus tags.
+    orphan_text = f"Orphan closing tag</b> followed by {LONG_EN_3LINE}"
+    orphan_parts = split_text_parts(orphan_text, 42, 2)
+    assert len(orphan_parts) == 2
+    assert not orphan_parts[0].endswith("</b>")
+    assert not orphan_parts[1].startswith("<b>")
+
+    # Unclosed input tag: internal boundary balances, final part does NOT get a synthetic closing tag.
+    unclosed_parts = split_text_parts(f"<i>{LONG_EN_3LINE}", 42, 2)
+    assert len(unclosed_parts) == 2
+    assert unclosed_parts[0].startswith("<i>") and unclosed_parts[0].endswith("</i>")
+    assert unclosed_parts[1].startswith("<i>") and not unclosed_parts[1].endswith("</i>")
+
+
+def test_split_text_parts_balances_cjk_formatted_cues():
+    from utils.subtitle_conformance import split_text_parts
+
+    cjk_parts = split_text_parts(f"<i>{JA_48}</i>", 16, 2, target_lang_code="ja")
+    assert len(cjk_parts) == 2
+    for p in cjk_parts:
+        assert p.startswith("<i>") and p.endswith("</i>")
+        lines = p.split("\n")
+        assert 1 <= len(lines) <= 2
+        assert all(_visible_len(l) <= 16 for l in lines)
+
+
+def test_autobalance_for_export_srt_balances_html_tags_and_preserves_weights(monkeypatch):
+    from utils.source_clean import _autobalance_for_export
+    from utils.srt_parser import timecode_to_ms
+
+    monkeypatch.setattr(storage, "load_global_config", lambda: {
+        "autobalance_export_lines": True,
+        "max_chars_per_line": 42,
+        "max_lines": 2,
+        "max_cps": 17.0,
+    })
+
+    plain_rows = [
+        {
+            "id": "1",
+            "timecode": "00:00:01,000 --> 00:00:07,000",
+            "original": "Long cue",
+            "translated": LONG_EN_3LINE,
+            "translations": {"en": LONG_EN_3LINE},
+        }
+    ]
+    tagged_text = f'<font color="#ffff00"><i>{LONG_EN_3LINE}</i></font>'
+    tagged_rows = [
+        {
+            "id": "1",
+            "timecode": "00:00:01,000 --> 00:00:07,000",
+            "original": "Long cue",
+            "translated": tagged_text,
+            "translations": {"en": tagged_text},
+        }
+    ]
+
+    _autobalance_for_export(plain_rows, "srt", target_lang_code="en")
+    _autobalance_for_export(tagged_rows, "srt", target_lang_code="en")
+
+    assert len(plain_rows) == 2
+    assert len(tagged_rows) == 2
+
+    # Timings (duration weights) are identical to the plain-text split.
+    assert [r["timecode"] for r in tagged_rows] == [r["timecode"] for r in plain_rows]
+    s1, e1 = (t.strip() for t in tagged_rows[0]["timecode"].split("-->"))
+    s2, e2 = (t.strip() for t in tagged_rows[1]["timecode"].split("-->"))
+    assert timecode_to_ms(s1) == 1000
+    assert e1 == s2
+    assert timecode_to_ms(e2) == 7000
+
+    # Each split cue has balanced tags and obeys line count & char limits.
+    for row in tagged_rows:
+        t = row["translated"]
+        assert t.startswith('<font color="#ffff00"><i>')
+        assert t.endswith("</i></font>")
+        assert row["translations"]["en"] == t
+        lines = t.split("\n")
+        assert 1 <= len(lines) <= 2
+        assert all(_visible_len(l) <= 42 for l in lines)
+
+
+
 
