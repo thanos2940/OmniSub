@@ -513,6 +513,7 @@ def export_ass(
     font_scale: float = 1.0,
     target_lang: Optional[str] = None,
     deleted_event_indices: Optional[set[int]] = None,
+    _preparsed: Any = None,
     **kwargs
 ) -> str:
     """Export ASS subtitle entries using reconstruct_subtitle with font remapping and scaling."""
@@ -524,6 +525,7 @@ def export_ass(
             font_scale=font_scale,
             target_lang_code=target_lang,
             deleted_event_indices=deleted_event_indices,
+            _preparsed=_preparsed,
         )
     from utils.subtitle_io import reconstruct_subtitle
     return reconstruct_subtitle(
@@ -532,6 +534,7 @@ def export_ass(
         original_content=original_content,
         font_scale=font_scale,
         target_lang_code=target_lang,
+        _preparsed=_preparsed,
         **kwargs
     )
 
@@ -661,7 +664,6 @@ def reconstruct_cleaned_srt(
             primary_lang_code=target_lang_code,
         )
 
-    parsed_raw = parse_subtitle(raw_content, fmt=fmt)
     clean_to_orig_str = metadata.get("clean_to_orig_map", {})
 
     # No map at all (episode imported before the map existed), or compacted ASS episode
@@ -671,7 +673,10 @@ def reconstruct_cleaned_srt(
         deleted_orig = {int(i) for i in metadata.get("deleted_orig_indexes") or []}
         deleted_ass_events = {int(i) for i in (metadata.get("deleted_ass_event_indexes") or [])}
         rows = _rows_from_cleaned()
+        preparsed_ass = None
         if deleted_orig and fmt in ("ass", "ssa"):
+            from utils.ass_parser import parse_ass_with_context
+            parsed_raw, preparsed_ass = parse_ass_with_context(raw_content)
             deleted_ass_idx = {
                 (parsed_raw[i].get("_ass") or {}).get("index")
                 for i in deleted_orig
@@ -689,6 +694,7 @@ def reconstruct_cleaned_srt(
                 font_scale=font_scale,
                 target_lang=target_lang_code,
                 deleted_event_indices=deleted_ass_events or None,
+                _preparsed=preparsed_ass,
             )
         return reconstruct_subtitle(
             rows,
@@ -698,6 +704,13 @@ def reconstruct_cleaned_srt(
             target_lang_code=target_lang_code,
             primary_lang_code=target_lang_code,
         )
+
+    preparsed_ass = None
+    if fmt in ("ass", "ssa"):
+        from utils.ass_parser import parse_ass_with_context
+        parsed_raw, preparsed_ass = parse_ass_with_context(raw_content)
+    else:
+        parsed_raw = parse_subtitle(raw_content, fmt=fmt)
 
     clean_to_orig = {int(k): normalize_orig_indexes(v) for k, v in clean_to_orig_str.items()}
 
@@ -787,6 +800,7 @@ def reconstruct_cleaned_srt(
             font_scale=font_scale,
             target_lang=target_lang_code,
             deleted_event_indices=deleted_ass_events or None,
+            _preparsed=preparsed_ass,
         )
 
     return reconstruct_subtitle(

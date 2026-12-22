@@ -11,7 +11,7 @@ works regardless of source format.
 
 from __future__ import annotations
 
-from typing import List, Dict, Optional
+from typing import Any, List, Dict, Optional
 
 from utils import srt_parser
 from utils import ass_parser
@@ -68,6 +68,7 @@ def reconstruct_subtitle(
     target_font: Optional[str] = None,
     target_lang_code: Optional[str] = None,
     primary_lang_code: Optional[str] = None,
+    _preparsed: Any = None,
 ) -> str:
     """Reconstruct a subtitle file from pipeline entries.
 
@@ -87,6 +88,7 @@ def reconstruct_subtitle(
             font_scale=font_scale,
             target_font=target_font,
             target_lang_code=target_lang_code,
+            _preparsed=_preparsed,
         )
     return srt_parser.reconstruct_srt(
         parsed_data,
