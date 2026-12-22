@@ -1181,8 +1181,10 @@ def test_run_once_shares_window_context_batches_writeback_and_records_lyrics(mon
     assert len(counts["save_project_metadata"]) == 1
     saved_proj, saved_lyrics = counts["save_project_metadata"][0]
     assert saved_proj == "ShowA"
-    assert saved_lyrics["Existing lyric"] == "Υπάρχων στίχος"
-    assert "Fly high" in saved_lyrics
+    assert "Existing lyric" not in saved_lyrics
+    assert saved_lyrics["el"]["existing lyric"] == "Υπάρχων στίχος"
+    assert "fly high" in saved_lyrics["el"]
+    assert "fly high" in saved_lyrics["fr"]
 
     # Window cache must be discarded after run_once returns: a second run_once reloads ShowB fresh.
     applied2 = asyncio.run(bt.run_once(cfg))
@@ -1263,7 +1265,7 @@ def test_run_once_flushes_lyrics_memory_after_local_100_percent_tm_completion(mo
     assert len(bt.queue.updated) == 1 and bt.queue.updated[0][1]["status"] == "completed"
     # Deferred flush ran even though no Gemini batch job was submitted
     assert len(saved_proj_meta) == 1
-    assert saved_proj_meta[0][1]["song_lyrics_memory"]["Sing along"] == "Τραγούδα μαζί"
+    assert saved_proj_meta[0][1]["song_lyrics_memory"]["el"]["sing along"] == "Τραγούδα μαζί"
     assert len(tm_adds) == 1
     assert tm_adds[0][0] == ["Sing along"]  # row 1 was from_tm so excluded
 

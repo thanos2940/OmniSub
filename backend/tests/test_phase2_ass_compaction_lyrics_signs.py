@@ -251,9 +251,10 @@ def test_song_lyrics_memory_record_and_apply():
     # Record into memory
     modified = ass_parser.record_song_lyrics_memory(ep1_cues, proj_meta, target_lang_code="el")
     assert modified is True
-    assert "Dedicate your hearts" in proj_meta["song_lyrics_memory"]
-    assert proj_meta["song_lyrics_memory"]["Dedicate your hearts"] == "Αφιερώστε τις καρδιές σας"
-    assert "Normal dialogue" not in proj_meta["song_lyrics_memory"]
+    assert "el" in proj_meta["song_lyrics_memory"]
+    assert "dedicate your hearts" in proj_meta["song_lyrics_memory"]["el"]
+    assert proj_meta["song_lyrics_memory"]["el"]["dedicate your hearts"] == "Αφιερώστε τις καρδιές σας"
+    assert "normal dialogue" not in proj_meta["song_lyrics_memory"]["el"]
 
     # Ep 2 has untranslated song lyrics
     ep2_cues = [

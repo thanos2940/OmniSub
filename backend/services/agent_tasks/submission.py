@@ -452,7 +452,7 @@ class SubmissionMixin:
             try:
                 from utils.ass_parser import record_song_lyrics_memory
                 pmeta = storage.load_project_metadata(project_name) or {}
-                if record_song_lyrics_memory(cues, pmeta, target_code):
+                if record_song_lyrics_memory(cues, pmeta, target_code, is_primary=is_primary):
                     storage.save_project_metadata(project_name, pmeta)
             except Exception as e:
                 logger.warning(f"Failed to record song lyrics memory: {e}")

@@ -308,11 +308,14 @@ async def _translate_episode_atomic(
     if translate_lyrics:
         try:
             from utils.ass_parser import apply_song_lyrics_memory
-            lyrics_filled = apply_song_lyrics_memory(parsed_srt, project_meta, target_lang_code)
+            is_primary_target = (target_lang_code == primary_code)
+            lyrics_filled = apply_song_lyrics_memory(
+                parsed_srt, project_meta, target_lang_code, is_primary=is_primary_target
+            )
             if lyrics_filled > 0:
                 for idx, entry in enumerate(parsed_srt):
                     if entry.get("from_lyrics_memory"):
-                        trans_text = (entry.get("translations") or {}).get(target_lang_code) or entry.get("translated") or ""
+                        trans_text = (entry.get("translations") or {}).get(target_lang_code) or ""
                         if idx not in translated_map and trans_text:
                             translated_map[idx] = trans_text
                 update_job(job_id, log=f"{episode_name}: Pre-filled {lyrics_filled} song lyric lines from lyrics memory.")
@@ -2094,10 +2097,16 @@ async def _translate_episode_atomic(
 
     # Record translated song lyrics to project metadata for reuse across episodes
     try:
-        from utils.ass_parser import record_song_lyrics_memory
-        if record_song_lyrics_memory(parsed_srt, project_meta, target_lang_code):
+        from utils.ass_parser import record_song_lyrics_memory, merge_song_lyrics_memory
+        is_primary_target = (target_lang_code == primary_code)
+        if record_song_lyrics_memory(parsed_srt, project_meta, target_lang_code, is_primary=is_primary_target):
             latest_pmeta = storage.load_project_metadata(project_name) or {}
-            latest_pmeta.setdefault("song_lyrics_memory", {}).update(project_meta.get("song_lyrics_memory", {}))
+            merge_song_lyrics_memory(
+                latest_pmeta,
+                project_meta.get("song_lyrics_memory"),
+                lang_codes=[target_lang_code],
+                primary_lang_code=target_lang_code if is_primary_target else None,
+            )
             storage.save_project_metadata(project_name, latest_pmeta)
             update_job(job_id, log=f"{episode_name}: Updated song lyrics memory in project metadata.")
     except Exception as e:
