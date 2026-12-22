@@ -272,10 +272,10 @@ async def process_translation_item(*args, **kwargs) -> None:
 
     if queue is None:
         from utils.translation_queue import TranslationQueue
-        queue = TranslationQueue()
+        queue = await asyncio.to_thread(TranslationQueue)
 
     if global_config is None:
-        global_config = storage.load_global_config()
+        global_config = await asyncio.to_thread(storage.load_global_config)
 
     item_id = item["id"]
     project_name = item["project_name"]
@@ -302,11 +302,11 @@ async def process_translation_item(*args, **kwargs) -> None:
 
     update_job(job_id, log=f"Starting background translation task for {episode_name}...")
 
-    def _is_task_cancelled() -> bool:
+    async def _is_task_cancelled() -> bool:
         if job_id in jobs and jobs[job_id].cancelled:
             return True
         try:
-            db_item = queue.get_item(item_id)
+            db_item = await asyncio.to_thread(queue.get_item, item_id)
             if db_item and db_item.get("status") == "cancelled":
                 if job_id in jobs:
                     jobs[job_id].cancelled = True
@@ -340,7 +340,7 @@ async def process_translation_item(*args, **kwargs) -> None:
         force_new = (translation_type == "original" or options.get("force", False) or options.get("mode") == "full")
         is_comparison = bool(options.get("comparison_mode") or translation_type == "comparison")
 
-        ep_meta = storage.load_episode_metadata(project_name, episode_name)
+        ep_meta = await asyncio.to_thread(storage.load_episode_metadata, project_name, episode_name)
         if not ep_meta:
             raise UnrecoverableTranslationError("Episode metadata not found in storage.")
 
@@ -349,18 +349,22 @@ async def process_translation_item(*args, **kwargs) -> None:
         from integrations.path_resolver import PathResolver
         path_resolver = PathResolver(global_config.get("arr_path_mappings", []))
         if media_path:
-            found_media = path_resolver.find_media_file(media_path, episode_name=episode_name)
+            found_media = await asyncio.to_thread(
+                path_resolver.find_media_file, media_path, episode_name=episode_name
+            )
             if found_media:
                 media_path = found_media
                 media_file = Path(found_media)
                 if ep_meta.get("arr_media_path") != found_media:
                     ep_meta["arr_media_path"] = found_media
-                    storage.save_episode_metadata(project_name, episode_name, ep_meta, update_stats=False)
+                    await asyncio.to_thread(
+                        storage.save_episode_metadata, project_name, episode_name, ep_meta, update_stats=False
+                    )
             else:
-                resolved = path_resolver.resolve(media_path)
+                resolved = await asyncio.to_thread(path_resolver.resolve, media_path)
                 media_file = Path(resolved) if resolved else None
 
-        project_meta = storage.load_project_metadata(project_name) or {}
+        project_meta = await asyncio.to_thread(storage.load_project_metadata, project_name) or {}
 
         req_lang_code = item.get("lang") or ""
         primary_code = get_lang_code(project_meta.get("target_language", "Greek"))
@@ -374,6 +378,9 @@ async def process_translation_item(*args, **kwargs) -> None:
         if is_stale:
             update_job(job_id, log=f"Source subtitle changed since last translation ({tgt_lang}) — re-translating instead of reusing the stale target.")
 
+        cached_scan_res = None
+        cached_scan_media_path = None
+
         # Zero-token check: If Bazarr or an external source already supplied the target subtitle on disk, skip translation
         if not force_new and not is_comparison:
             target_already_present = False
@@ -382,10 +389,14 @@ async def process_translation_item(*args, **kwargs) -> None:
                 src_lang = global_config.get("arr_source_language", "en")
                 scanner = SubtitleScannerService(source_lang_code=src_lang, target_lang_code=tgt_lang)
                 scan_res = await asyncio.to_thread(scanner.scan_media_file, media_path)
+                cached_scan_res = scan_res
+                cached_scan_media_path = media_path
                 if scan_res.has_target_sub and not is_stale:
                     target_already_present = True
                     found_target_path = scan_res.target_sub_path
-            elif not is_stale and storage.target_subtitle_exists(project_name, episode_name, lang_code=tgt_lang):
+            elif not is_stale and await asyncio.to_thread(
+                storage.target_subtitle_exists, project_name, episode_name, lang_code=tgt_lang
+            ):
                 target_already_present = True
                 found_target_path = str(storage.episode_dir(project_name, episode_name) / f"target.{tgt_lang}.srt")
 
@@ -393,7 +404,8 @@ async def process_translation_item(*args, **kwargs) -> None:
                 logger.info(f"Target subtitle already exists for {episode_name} at {found_target_path}. Skipping translation (0 tokens used).")
                 update_job(job_id, log=f"Target subtitle already exists at: {found_target_path} (from Bazarr or storage). Skipping translation.")
                 update_job(job_id, status="completed", progress=100.0, message="Translation completed (skipped: target exists).")
-                queue.update_status(
+                await asyncio.to_thread(
+                    queue.update_status,
                     item_id,
                     status="completed",
                     completed_at=datetime.now(timezone.utc).isoformat(),
@@ -401,7 +413,7 @@ async def process_translation_item(*args, **kwargs) -> None:
                 )
                 if found_target_path:
                     _record_target(ep_meta, is_primary_lang, tgt_lang, found_target_path, current_src_fp)
-                storage.save_episode_metadata(project_name, episode_name, ep_meta)
+                await asyncio.to_thread(storage.save_episode_metadata, project_name, episode_name, ep_meta)
                 return
 
         # Zero-token embedded target check: extract an embedded target-language text track off the event loop
@@ -427,8 +439,9 @@ async def process_translation_item(*args, **kwargs) -> None:
                 update_job(job_id, log=f"Extracted embedded {tgt_lang} subtitle to: {extracted_target_path} (0 AI tokens).")
                 update_job(job_id, status="completed", progress=100.0, message="Translation completed (extracted embedded target).")
                 _record_target(ep_meta, is_primary_lang, tgt_lang, extracted_target_path, current_src_fp)
-                storage.save_episode_metadata(project_name, episode_name, ep_meta)
-                queue.update_status(
+                await asyncio.to_thread(storage.save_episode_metadata, project_name, episode_name, ep_meta)
+                await asyncio.to_thread(
+                    queue.update_status,
                     item_id,
                     status="completed",
                     completed_at=datetime.now(timezone.utc).isoformat(),
@@ -437,19 +450,29 @@ async def process_translation_item(*args, **kwargs) -> None:
                 return
 
         # Auto-extract embedded track if episode has no source subtitle yet
-        has_sub = (ep_meta.get("has_source_sub", True) and ep_meta.get("line_count", 0) > 0) or storage.original_subtitle_exists(project_name, episode_name)
+        has_sub = (ep_meta.get("has_source_sub", True) and ep_meta.get("line_count", 0) > 0) or await asyncio.to_thread(
+            storage.original_subtitle_exists, project_name, episode_name
+        )
         extract_error = None
         if not has_sub:
             update_job(job_id, log=f"No source subtitle on disk for {episode_name}. Checking video files / auto-extracting embedded track...")
             from services.embedded_extractor import extract_embedded_for_episode
             try:
                 await extract_embedded_for_episode(project_name, episode_name, force=False, migrate_srt=True)
-                ep_meta = storage.load_episode_metadata(project_name, episode_name) or ep_meta
-                has_sub = (ep_meta.get("has_source_sub", True) and ep_meta.get("line_count", 0) > 0) or storage.original_subtitle_exists(project_name, episode_name)
+                ep_meta = await asyncio.to_thread(storage.load_episode_metadata, project_name, episode_name) or ep_meta
+                has_sub = (ep_meta.get("has_source_sub", True) and ep_meta.get("line_count", 0) > 0) or await asyncio.to_thread(
+                    storage.original_subtitle_exists, project_name, episode_name
+                )
                 if ep_meta.get("arr_media_path"):
                     media_path = ep_meta.get("arr_media_path")
-                    found_media = path_resolver.find_media_file(media_path, episode_name=episode_name)
-                    media_file = Path(found_media or path_resolver.resolve(media_path))
+                    found_media = await asyncio.to_thread(
+                        path_resolver.find_media_file, media_path, episode_name=episode_name
+                    )
+                    resolved_media = found_media or await asyncio.to_thread(path_resolver.resolve, media_path)
+                    media_file = Path(resolved_media) if resolved_media else None
+                    if media_path != cached_scan_media_path:
+                        cached_scan_res = None
+                        cached_scan_media_path = None
             except Exception as e:
                 extract_error = e
                 logger.warning(f"Could not auto-extract embedded track for {episode_name}: {e}")
@@ -484,7 +507,8 @@ async def process_translation_item(*args, **kwargs) -> None:
                 model_name=model_name,
                 comparison_key=comparison_key
             )
-            queue.update_status(
+            await asyncio.to_thread(
+                queue.update_status,
                 item_id,
                 status="completed",
                 completed_at=datetime.now(timezone.utc).isoformat(),
@@ -495,18 +519,18 @@ async def process_translation_item(*args, **kwargs) -> None:
         # 1. Handle "saved" translation reuse (re-export)
         if translation_type == "saved" and not is_stale:
             update_job(job_id, log="Checking for saved translation in storage...")
-            ep_data = storage.load_episode(project_name, episode_name)
+            ep_data = await asyncio.to_thread(storage.load_episode, project_name, episode_name)
             if ep_data and ep_data.get("data") and any(line.get("translations", {}).get(tgt_lang) or (is_primary_lang and line.get("translated")) for line in ep_data["data"]):
                 update_job(job_id, log="Found saved translation. Re-exporting to disk...")
                 from services.translation.export_formatter import auto_export_translated_subtitle
-                ep_meta = storage.load_episode_metadata(project_name, episode_name) or ep_meta
+                ep_meta = await asyncio.to_thread(storage.load_episode_metadata, project_name, episode_name) or ep_meta
                 export_kwargs = {"force": bool(options.get("overwrite"))}
                 if not is_primary_lang:
                     export_kwargs["lang_code"] = tgt_lang
                 exported_path = await asyncio.to_thread(auto_export_translated_subtitle, project_name, episode_name, ep_data["data"], ep_meta, **export_kwargs)
                 fallback_tgt = (ep_meta.get("arr_target_paths") or {}).get(tgt_lang) if not is_primary_lang else ep_meta.get("arr_target_path")
                 target_srt_path = Path(exported_path) if exported_path else (Path(fallback_tgt) if fallback_tgt else None)
-                write_success = bool(target_srt_path and target_srt_path.exists())
+                write_success = bool(target_srt_path and await asyncio.to_thread(target_srt_path.exists))
                 write_error_msg = ep_meta.get("translation_warning", "")
 
                 if not write_success:
@@ -515,7 +539,7 @@ async def process_translation_item(*args, **kwargs) -> None:
                             orig_filename = ep_meta.get("original_filename") or ""
                             ext = Path(orig_filename).suffix
                             if not ext:
-                                _, ext_sub = storage.load_original_subtitle(project_name, episode_name)
+                                _, ext_sub = await asyncio.to_thread(storage.load_original_subtitle, project_name, episode_name)
                                 ext = f".{ext_sub}" if ext_sub else ".srt"
                             from utils.language_codes import output_filename_from_original
                             target_filename = output_filename_from_original(f"{media_file.stem}{ext}", tgt_lang)
@@ -526,7 +550,8 @@ async def process_translation_item(*args, **kwargs) -> None:
                     update_job(job_id, log=f"Warning: Failed to re-export subtitle to unreachable path: {target_srt_path}. Queuing for export retry.")
                     try:
                         from services.queue_service import enqueue_export_retry
-                        enqueue_export_retry(
+                        await asyncio.to_thread(
+                            enqueue_export_retry,
                             project_name=project_name,
                             episode_name=episode_name,
                             target_path=str(target_srt_path),
@@ -547,7 +572,8 @@ async def process_translation_item(*args, **kwargs) -> None:
                 )
                 update_job(job_id, status="completed", progress=100.0, message=completion_msg)
                 
-                queue.update_status(
+                await asyncio.to_thread(
+                    queue.update_status,
                     item_id, 
                     status="completed", 
                     completed_at=datetime.now(timezone.utc).isoformat(),
@@ -559,7 +585,7 @@ async def process_translation_item(*args, **kwargs) -> None:
                     ep_meta.pop("translation_warning", None)
                 else:
                     ep_meta["translation_warning"] = f"Export scheduled for retry: {target_srt_path} ({write_error_msg})"
-                storage.save_episode_metadata(project_name, episode_name, ep_meta)
+                await asyncio.to_thread(storage.save_episode_metadata, project_name, episode_name, ep_meta)
                 return
             else:
                 update_job(job_id, log="No saved translation found. Performing a new translation.")
@@ -567,7 +593,7 @@ async def process_translation_item(*args, **kwargs) -> None:
         # 2. Handle "original" translation or force-retranslation resetting
         if force_new:
             update_job(job_id, log="Original translation requested. Clearing existing translations and checkpoint...")
-            ep_data = storage.load_episode(project_name, episode_name)
+            ep_data = await asyncio.to_thread(storage.load_episode, project_name, episode_name)
             if ep_data and ep_data.get("data"):
                 for line in ep_data["data"]:
                     line.pop("translated", None)
@@ -584,28 +610,35 @@ async def process_translation_item(*args, **kwargs) -> None:
                 ep_meta["translation_status"] = "pending"
                 ep_meta.pop("translation_failed", None)
                 ep_meta.pop("translation_error", None)
-                storage.save_episode(project_name, episode_name, ep_data["data"], ep_meta)
+                await asyncio.to_thread(storage.save_episode, project_name, episode_name, ep_data["data"], ep_meta)
             
             # Every language's resume file (checkpoint.json, checkpoint.<lang>.json).
-            for checkpoint_path in storage.episode_dir(project_name, episode_name).glob("checkpoint*.json"):
-                try:
-                    checkpoint_path.unlink()
-                except Exception:
-                    pass
+            def _clear_checkpoints() -> None:
+                for checkpoint_path in storage.episode_dir(project_name, episode_name).glob("checkpoint*.json"):
+                    try:
+                        checkpoint_path.unlink()
+                    except Exception:
+                        pass
+
+            await asyncio.to_thread(_clear_checkpoints)
 
         # 3. Check if target subtitle already exists on disk
-        if not force_new:
+        if not force_new and media_path:
             update_job(job_id, log="Checking if target subtitle already exists on disk...")
-            src_lang = global_config.get("arr_source_language", "en")
-            scanner = SubtitleScannerService(source_lang_code=src_lang, target_lang_code=tgt_lang)
-            scan_res = scanner.scan_media_file(media_path)
+            if cached_scan_res is not None and cached_scan_media_path == media_path:
+                scan_res = cached_scan_res
+            else:
+                src_lang = global_config.get("arr_source_language", "en")
+                scanner = SubtitleScannerService(source_lang_code=src_lang, target_lang_code=tgt_lang)
+                scan_res = await asyncio.to_thread(scanner.scan_media_file, media_path)
 
             if scan_res.has_target_sub and not is_stale:
                 logger.info(f"Target subtitle already exists for {episode_name}. Skipping.")
                 update_job(job_id, log=f"Target subtitle already exists at: {scan_res.target_sub_path}. Skipping translation.")
                 update_job(job_id, status="completed", progress=100.0, message="Translation completed (skipped: target exists).")
 
-                queue.update_status(
+                await asyncio.to_thread(
+                    queue.update_status,
                     item_id,
                     status="completed",
                     completed_at=datetime.now(timezone.utc).isoformat(),
@@ -613,7 +646,7 @@ async def process_translation_item(*args, **kwargs) -> None:
                 )
 
                 _record_target(ep_meta, is_primary_lang, tgt_lang, scan_res.target_sub_path, current_src_fp)
-                storage.save_episode_metadata(project_name, episode_name, ep_meta)
+                await asyncio.to_thread(storage.save_episode_metadata, project_name, episode_name, ep_meta)
                 return
 
         # 4. Resolve the model
@@ -654,7 +687,7 @@ async def process_translation_item(*args, **kwargs) -> None:
                     limiter = fb_limiter
                     is_exhausted = False
 
-        if is_exhausted and _hand_to_runner(queue, item_id, f"Daily limit of {model_name} used up"):
+        if is_exhausted and await asyncio.to_thread(_hand_to_runner, queue, item_id, f"Daily limit of {model_name} used up"):
             update_job(job_id, status="pending", message="The Gemini API's daily limit is used up: the agent CLI takes it.")
             return
 
@@ -664,7 +697,8 @@ async def process_translation_item(*args, **kwargs) -> None:
             update_job(job_id, log=f"Daily rate limit exhausted for model {model_name}. Pausing task{policy_suffix}.")
             update_job(job_id, status="paused", message=f"Paused: Daily API limit reached for model {model_name}.")
             
-            queue.update_status(
+            await asyncio.to_thread(
+                queue.update_status,
                 item_id,
                 status="paused_daily_limit",
                 error=f"Daily limit {limiter.daily_limit} exhausted.",
@@ -720,16 +754,18 @@ async def process_translation_item(*args, **kwargs) -> None:
         )
 
         if success:
-            if _is_task_cancelled():
-                queue.update_status(item_id, status="cancelled", logs=jobs[job_id].logs if job_id in jobs else None)
+            if await _is_task_cancelled():
+                await asyncio.to_thread(
+                    queue.update_status, item_id, status="cancelled", logs=jobs[job_id].logs if job_id in jobs else None
+                )
                 if job_id in jobs:
                     update_job(job_id, status="cancelled", message="Cancelled by user")
                 return
 
-            translated_data = storage.load_episode(project_name, episode_name)
+            translated_data = await asyncio.to_thread(storage.load_episode, project_name, episode_name)
             if translated_data and translated_data.get("data"):
                 from services.translation.export_formatter import auto_export_translated_subtitle
-                ep_meta = storage.load_episode_metadata(project_name, episode_name) or ep_meta
+                ep_meta = await asyncio.to_thread(storage.load_episode_metadata, project_name, episode_name) or ep_meta
                 # ``overwrite``: the person asked to replace a subtitle there that Omnisub did not write.
                 export_kwargs = {"force": bool(options.get("overwrite"))}
                 if not is_primary_lang:
@@ -737,7 +773,7 @@ async def process_translation_item(*args, **kwargs) -> None:
                 exported_path = await asyncio.to_thread(auto_export_translated_subtitle, project_name, episode_name, translated_data["data"], ep_meta, **export_kwargs)
                 fallback_tgt = (ep_meta.get("arr_target_paths") or {}).get(tgt_lang) if not is_primary_lang else ep_meta.get("arr_target_path")
                 target_srt_path = Path(exported_path) if exported_path else (Path(fallback_tgt) if fallback_tgt else None)
-                write_success = bool(target_srt_path and target_srt_path.exists())
+                write_success = bool(target_srt_path and await asyncio.to_thread(target_srt_path.exists))
                 write_error_msg = ep_meta.get("translation_warning", "")
 
                 if write_success:
@@ -750,7 +786,7 @@ async def process_translation_item(*args, **kwargs) -> None:
                             orig_filename = ep_meta.get("original_filename") or f"{episode_name}.srt"
                             ext = Path(orig_filename).suffix
                             if not ext:
-                                _, ext_sub = storage.load_original_subtitle(project_name, episode_name)
+                                _, ext_sub = await asyncio.to_thread(storage.load_original_subtitle, project_name, episode_name)
                                 ext = f".{ext_sub}" if ext_sub else ".srt"
                             from utils.language_codes import output_filename_from_original
                             target_filename = output_filename_from_original(f"{media_file.stem}{ext}", tgt_lang)
@@ -761,7 +797,8 @@ async def process_translation_item(*args, **kwargs) -> None:
                     update_job(job_id, log=f"Warning: Failed to write output subtitle to unreachable path: {target_srt_path}. Queuing for export retry.")
                     try:
                         from services.queue_service import enqueue_export_retry
-                        enqueue_export_retry(
+                        await asyncio.to_thread(
+                            enqueue_export_retry,
                             project_name=project_name,
                             episode_name=episode_name,
                             target_path=str(target_srt_path),
@@ -773,7 +810,7 @@ async def process_translation_item(*args, **kwargs) -> None:
                         logger.error(f"Failed to enqueue export retry: {q_err}")
                     ep_meta["translation_warning"] = f"Export scheduled for retry: {target_srt_path} ({write_error_msg})"
 
-                storage.save_episode_metadata(project_name, episode_name, ep_meta)
+                await asyncio.to_thread(storage.save_episode_metadata, project_name, episode_name, ep_meta)
 
                 # Enhance project glossary with newly discovered terms from this episode
                 new_terms = []
@@ -794,7 +831,7 @@ async def process_translation_item(*args, **kwargs) -> None:
                     except Exception as harvest_err:
                         logger.warning(f"Glossary auto-enhancement after {episode_name} failed (non-fatal): {harvest_err}")
 
-                if new_terms or _staged_glossary_path(project_name).exists():
+                if new_terms or await asyncio.to_thread(_staged_glossary_path(project_name).exists):
                     try:
                         batch_threshold = _resolve_glossary_stage_batch_threshold(global_config)
                         newly_staged, added_count, updated_glossary = await asyncio.to_thread(
@@ -828,7 +865,8 @@ async def process_translation_item(*args, **kwargs) -> None:
 
                 review_count = sum(1 for l in translated_data["data"] if l.get("needs_review"))
 
-                queue.update_status(
+                await asyncio.to_thread(
+                    queue.update_status,
                     item_id,
                     status="completed",
                     completed_at=datetime.now(timezone.utc).isoformat(),
@@ -850,19 +888,23 @@ async def process_translation_item(*args, **kwargs) -> None:
             raise ValueError(f"Translation failed: {reason}" if reason else "Translation failed to complete successfully.")
 
     except asyncio.CancelledError:
-        if _worker_stopping() and not _is_task_cancelled():
+        if _worker_stopping() and not await _is_task_cancelled():
             # The server is stopping (a restart, an update), nobody cancelled the episode: it is translated
             # again at the next start instead of ending up cancelled.
             logger.info(f"Task {item_id} interrupted by the shutdown; it continues at the next start.")
-            queue.update_status(item_id, status="pending", started_at=None, attempts=max(0, attempts - 1),
-                                logs=jobs[job_id].logs if job_id in jobs else None)
+            await asyncio.to_thread(
+                queue.update_status, item_id, status="pending", started_at=None, attempts=max(0, attempts - 1),
+                logs=jobs[job_id].logs if job_id in jobs else None
+            )
             if job_id in jobs:
                 update_job(job_id, status="pending", message="Interrupted by a restart; continues when Omnisub starts again.")
             return
         logger.info(f"Task {item_id} aborted via CancelledError.")
         if job_id in jobs:
             jobs[job_id].cancelled = True
-        queue.update_status(item_id, status="cancelled", logs=jobs[job_id].logs if job_id in jobs else None)
+        await asyncio.to_thread(
+            queue.update_status, item_id, status="cancelled", logs=jobs[job_id].logs if job_id in jobs else None
+        )
         if job_id in jobs:
             update_job(job_id, status="cancelled", message="Cancelled by user")
         return
@@ -874,7 +916,7 @@ async def process_translation_item(*args, **kwargs) -> None:
             "Daily limit" in str(e)
         )
 
-        if is_daily and _hand_to_runner(queue, item_id, f"Daily limit reached ({e})"):
+        if is_daily and await asyncio.to_thread(_hand_to_runner, queue, item_id, f"Daily limit reached ({e})"):
             if 'job_id' in locals() and job_id in jobs:
                 update_job(job_id, status="pending", message="The Gemini API's daily limit is used up: the agent CLI takes it.")
             return
@@ -883,7 +925,8 @@ async def process_translation_item(*args, **kwargs) -> None:
             logger.warning(f"Daily rate limit exhausted for task {item_id} ({project_name} - {episode_name}): {e}")
             job_logs = jobs[job_id].logs if 'job_id' in locals() and job_id in jobs else None
             
-            queue.update_status(
+            await asyncio.to_thread(
+                queue.update_status,
                 item_id, 
                 status="paused_daily_limit", 
                 error=str(e), 
@@ -893,11 +936,11 @@ async def process_translation_item(*args, **kwargs) -> None:
             if 'job_id' in locals() and job_id in jobs:
                 update_job(job_id, status="paused", message=f"Paused daily limit: {str(e)}")
             try:
-                ep_meta = storage.load_episode_metadata(project_name, episode_name) or {}
+                ep_meta = await asyncio.to_thread(storage.load_episode_metadata, project_name, episode_name) or {}
                 ep_meta["translation_failed"] = True
                 ep_meta["translation_error"] = f"Daily API limit reached: {str(e)}"
                 ep_meta["last_translation_attempt"] = datetime.now().isoformat()
-                storage.save_episode_metadata(project_name, episode_name, ep_meta)
+                await asyncio.to_thread(storage.save_episode_metadata, project_name, episode_name, ep_meta)
             except Exception as meta_err:
                 logger.error(f"Failed to update metadata: {meta_err}")
             await notifier.notify_daily_limit_reached(model_name if 'model_name' in locals() else 'default', getattr(limiter, 'daily_limit', 1500) if 'limiter' in locals() else 1500, episode_name, project_name)
@@ -919,8 +962,10 @@ async def process_translation_item(*args, **kwargs) -> None:
             logger.debug(tb)
         error_text = str(e) if permanent else f"{str(e)}\n\n{tb}"
 
-        if _is_task_cancelled():
-            queue.update_status(item_id, status="cancelled", logs=jobs[job_id].logs if job_id in jobs else None)
+        if await _is_task_cancelled():
+            await asyncio.to_thread(
+                queue.update_status, item_id, status="cancelled", logs=jobs[job_id].logs if job_id in jobs else None
+            )
             if job_id in jobs:
                 update_job(job_id, status="cancelled", message="Cancelled by user")
             return
@@ -932,15 +977,15 @@ async def process_translation_item(*args, **kwargs) -> None:
 
         delays = [300, 1800, 7200, 43200]
         if final_attempt:
-            queue.update_status(item_id, status="failed", error=error_text, logs=job_logs)
+            await asyncio.to_thread(queue.update_status, item_id, status="failed", error=error_text, logs=job_logs)
             if 'job_id' in locals() and job_id in jobs:
                 update_job(job_id, status="failed", message=f"Failed permanently: {str(e)}")
             try:
-                ep_meta = storage.load_episode_metadata(project_name, episode_name) or {}
+                ep_meta = await asyncio.to_thread(storage.load_episode_metadata, project_name, episode_name) or {}
                 ep_meta["translation_failed"] = True
                 ep_meta["translation_error"] = str(e)
                 ep_meta["last_translation_attempt"] = datetime.now().isoformat()
-                storage.save_episode_metadata(project_name, episode_name, ep_meta)
+                await asyncio.to_thread(storage.save_episode_metadata, project_name, episode_name, ep_meta)
             except Exception as meta_err:
                 logger.error(f"Failed to update metadata: {meta_err}")
             await notifier.notify_translation_failed(project_name, episode_name, str(e), attempts)
@@ -949,14 +994,16 @@ async def process_translation_item(*args, **kwargs) -> None:
             next_retry = datetime.now(timezone.utc).timestamp() + delay
             next_retry_str = datetime.fromtimestamp(next_retry, timezone.utc).isoformat()
             
-            queue.update_status(item_id, status="pending", error=error_text, next_retry_at=next_retry_str, logs=job_logs)
+            await asyncio.to_thread(
+                queue.update_status, item_id, status="pending", error=error_text, next_retry_at=next_retry_str, logs=job_logs
+            )
             if 'job_id' in locals() and job_id in jobs:
                 update_job(job_id, status="pending", message=f"Failed, retry at {next_retry_str}: {str(e)}")
             try:
-                ep_meta = storage.load_episode_metadata(project_name, episode_name) or {}
+                ep_meta = await asyncio.to_thread(storage.load_episode_metadata, project_name, episode_name) or {}
                 ep_meta["translation_failed"] = True
                 ep_meta["translation_error"] = str(e)
                 ep_meta["last_translation_attempt"] = datetime.now().isoformat()
-                storage.save_episode_metadata(project_name, episode_name, ep_meta)
+                await asyncio.to_thread(storage.save_episode_metadata, project_name, episode_name, ep_meta)
             except Exception as meta_err:
                 logger.error(f"Failed to update metadata: {meta_err}")

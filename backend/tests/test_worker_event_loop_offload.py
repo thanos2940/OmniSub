@@ -12,10 +12,13 @@ from unittest.mock import patch
 import pytest
 
 from integrations.media_sync_engine import MediaSyncEngine
+from integrations.path_resolver import PathResolver
+from integrations.subtitle_scanner import SubtitleScannerService
 from services import work_hold
 from services.background_worker import BackgroundTranslationWorker
 from services.worker.export_retry_worker import dispatch_export_retries
 from services.worker.extraction_worker import dispatch_extractions, process_extraction_item
+from services.worker.translation_item_worker import process_translation_item
 from utils import metadata_index, paths, storage
 from utils.translation_queue import (
     KIND_EXPORT_RETRY,
@@ -268,3 +271,171 @@ async def test_work_hold_before_and_during_export_retry_claim_starts_no_tasks(is
     row = queue.get_item(item_id)
     assert row["status"] == "pending"
     assert row["started_at"] is None
+
+
+@pytest.mark.asyncio
+async def test_process_translation_item_no_event_loop_stall_and_reuses_scan(
+    isolated_worker_env, monkeypatch
+):
+    """process_translation_item keeps event-loop stalls < 20ms under 100ms NAS latency
+    and a 150ms SQLite write lock, and calls scanner.scan_media_file only once."""
+    queue, db_file, tmp_path = isolated_worker_env
+    projects_dir = tmp_path / "projects"
+    projects_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(storage, "PROJECTS_DIR", projects_dir)
+
+    storage.create_project("TransNasShow", {"target_language": "Greek"})
+    media_dir = tmp_path / "nas_media"
+    media_dir.mkdir(parents=True, exist_ok=True)
+    media_file = media_dir / "TransNasShow - S01E01.mkv"
+    media_file.write_bytes(b"video-data")
+    target_srt = media_dir / "TransNasShow - S01E01.el.srt"
+
+    storage.save_original_subtitle(
+        "TransNasShow",
+        "S01E01",
+        "1\n00:00:01,000 --> 00:00:02,000\nHello NAS\n",
+    )
+    storage.save_episode(
+        "TransNasShow",
+        "S01E01",
+        [{"id": "1", "start": "00:00:01,000", "end": "00:00:02,000", "original": "Hello NAS"}],
+        {"arr_media_path": str(media_file), "has_source_sub": True, "line_count": 1},
+    )
+
+    item_id = queue.enqueue(
+        "TransNasShow",
+        "S01E01",
+        priority=1,
+        options={"enhance_glossary": False},
+    )
+    item = queue.claim_next()
+    assert item is not None
+
+    orig_find = PathResolver.find_media_file
+    orig_scan = SubtitleScannerService.scan_media_file
+    orig_exists = Path.exists
+    calls = {"find": 0, "scan": 0, "target_exists": 0}
+
+    def _slow_find(self, media_path, episode_name=None):
+        calls["find"] += 1
+        time.sleep(0.10)
+        return orig_find(self, media_path, episode_name=episode_name)
+
+    def _slow_scan(self, media_path):
+        calls["scan"] += 1
+        time.sleep(0.10)
+        return orig_scan(self, media_path)
+
+    def _slow_exists(self):
+        if self == target_srt:
+            calls["target_exists"] += 1
+            time.sleep(0.10)
+        return orig_exists(self)
+
+    lock_acquired = threading.Event()
+    lock_thread = None
+
+    def _hold_write_lock():
+        conn = sqlite3.connect(str(db_file), timeout=30.0)
+        conn.isolation_level = None
+        conn.execute("BEGIN EXCLUSIVE")
+        lock_acquired.set()
+        time.sleep(0.15)
+        conn.execute("COMMIT")
+        conn.close()
+
+    async def _fake_translate(**kwargs):
+        nonlocal lock_thread
+        lock_thread = threading.Thread(target=_hold_write_lock, daemon=True)
+        lock_thread.start()
+        assert lock_acquired.wait(timeout=5.0)
+        return True
+
+    def _fake_export(project_name, episode_name, data, ep_meta, **kwargs):
+        target_srt.write_text("1\n00:00:01,000 --> 00:00:02,000\nΓεια NAS\n", encoding="utf-8")
+        return str(target_srt)
+
+    async def _fake_context(*args, **kwargs):
+        return {}, ""
+
+    with patch.object(PathResolver, "find_media_file", _slow_find), \
+         patch.object(SubtitleScannerService, "scan_media_file", _slow_scan), \
+         patch.object(Path, "exists", _slow_exists), \
+         patch("services.worker.translation_item_worker.translate_episode_atomic", side_effect=_fake_translate), \
+         patch("services.worker.translation_item_worker.create_translation_pipeline", return_value=object()), \
+         patch("services.translation.export_formatter.auto_export_translated_subtitle", side_effect=_fake_export), \
+         patch("services.project_bootstrap.ensure_project_context", side_effect=_fake_context), \
+         patch("services.autopilot.media_inspect.should_bypass_embedded_target", return_value=True):
+        max_stall_ms = await _measure_max_stall_ms(
+            process_translation_item(queue, item, {"arr_source_language": "en"}),
+            tick_seconds=0.01,
+        )
+
+    if lock_thread is not None:
+        lock_thread.join(timeout=5.0)
+
+    assert calls["find"] == 1
+    assert calls["scan"] == 1, f"Expected scan_media_file to run once, got {calls['scan']}"
+    assert calls["target_exists"] == 1
+    assert max_stall_ms < 20.0, (
+        f"Event loop stalled for {max_stall_ms:.2f}ms under 100ms NAS latency and 150ms SQLite write lock"
+    )
+    assert queue.get_item(item_id)["status"] == "completed"
+
+
+@pytest.mark.asyncio
+async def test_process_translation_item_invalidates_scan_when_auto_extract_sets_media_path(
+    isolated_worker_env, monkeypatch
+):
+    """If auto-extraction populates media_path, the second check runs an offloaded scan on the new path."""
+    queue, _, tmp_path = isolated_worker_env
+    projects_dir = tmp_path / "projects"
+    projects_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(storage, "PROJECTS_DIR", projects_dir)
+
+    storage.create_project("AutoExtractScanShow", {"target_language": "Greek"})
+    media_dir = tmp_path / "nas_auto"
+    media_dir.mkdir(parents=True, exist_ok=True)
+    new_media_file = media_dir / "AutoExtractScanShow - S01E01.mkv"
+    new_media_file.write_bytes(b"video-data")
+    target_srt = media_dir / "AutoExtractScanShow - S01E01.el.srt"
+    target_srt.write_text("1\n00:00:01,000 --> 00:00:02,000\nΥπάρχει ήδη\n", encoding="utf-8")
+
+    # Episode starts with no media_path and no source sub
+    storage.save_episode(
+        "AutoExtractScanShow",
+        "S01E01",
+        [],
+        {"has_source_sub": False, "line_count": 0},
+    )
+
+    item_id = queue.enqueue("AutoExtractScanShow", "S01E01", priority=1)
+    item = queue.claim_next()
+    assert item is not None
+
+    scan_paths = []
+    orig_scan = SubtitleScannerService.scan_media_file
+
+    def _spy_scan(self, media_path):
+        scan_paths.append(media_path)
+        return orig_scan(self, media_path)
+
+    async def _fake_auto_extract(project_name, episode_name, **kwargs):
+        storage.save_original_subtitle(
+            project_name, episode_name, "1\n00:00:01,000 --> 00:00:02,000\nExtracted\n"
+        )
+        storage.save_episode(
+            project_name,
+            episode_name,
+            [{"id": "1", "start": "00:00:01,000", "end": "00:00:02,000", "original": "Extracted"}],
+            {"arr_media_path": str(new_media_file), "has_source_sub": True, "line_count": 1},
+        )
+
+    with patch.object(SubtitleScannerService, "scan_media_file", _spy_scan), \
+         patch("services.embedded_extractor.extract_embedded_for_episode", side_effect=_fake_auto_extract), \
+         patch("services.autopilot.media_inspect.should_bypass_embedded_target", return_value=True):
+        await process_translation_item(queue, item, {"arr_source_language": "en"})
+
+    assert scan_paths == [str(new_media_file)]
+    assert queue.get_item(item_id)["status"] == "completed"
