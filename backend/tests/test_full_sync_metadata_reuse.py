@@ -299,8 +299,8 @@ class TestFullSyncMetadataReuseAndCoalescing:
             res = await engine.full_sync()
 
         assert res.re_enabled_projects == 1
-        # 3 preloads + 1 reload in re_enable_project ONLY for SyncDisabledShow
-        assert mock_load.call_count == 4
+        # 3 preloads + 0 reloads in re_enable_project (reuses existing_project_meta)
+        assert mock_load.call_count == 3
         assert storage.load_project_metadata("SyncDisabledShow")["arr_disabled"] is False
         assert storage.load_project_metadata("UserIgnoredShow")["arr_disabled"] is True
         assert storage.load_project_metadata("UserIgnoredShow")["ignored_by_user"] is True
@@ -552,9 +552,9 @@ class TestSeriesSyncOptimizations:
 
         assert res.errors == []
         assert mock_secondary.call_count == 0
-        # Only Step 3 loads S01E01 metadata (no second load in _sync_secondary_formats)
+        # Batch prefetch loads episode sync state once per series (0 per-episode load_episode_metadata calls)
         ep_loads = [c.args for c in mock_load_ep.call_args_list if c.args == ("SingleFormatShow", "S01E01")]
-        assert len(ep_loads) == 1
+        assert len(ep_loads) == 0
 
     @pytest.mark.asyncio
     async def test_stale_arr_alt_formats_cleared_without_reloading_base_metadata(
@@ -612,9 +612,9 @@ class TestSeriesSyncOptimizations:
         assert mock_secondary.call_count == 1
         meta_after = storage.load_episode_metadata("DualDropShow", "S01E01")
         assert meta_after["arr_alt_formats"] == []
-        # Base episode metadata was loaded only once (Step 3), reused inside _sync_secondary_formats
+        # Batch prefetch loads episode sync state once per series and reuses it inside _sync_secondary_formats
         base_loads = [c.args for c in mock_load_ep.call_args_list if c.args == ("DualDropShow", "S01E01")]
-        assert len(base_loads) == 1
+        assert len(base_loads) == 0
 
     @pytest.mark.asyncio
     async def test_embedded_probes_reuse_project_meta_and_short_circuit_ignored(

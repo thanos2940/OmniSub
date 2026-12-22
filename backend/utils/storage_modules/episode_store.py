@@ -44,6 +44,12 @@ class _EpisodeMetadataCacheEntry(NamedTuple):
     has_orig: Optional[bool]
 
 
+class EpisodeSyncState(NamedTuple):
+    meta: Optional[Dict]
+    has_data: bool
+    has_original: bool
+
+
 _episode_metadata_cache: "OrderedDict[Tuple[str, str], _EpisodeMetadataCacheEntry]" = OrderedDict()
 _episode_metadata_cache_lock = threading.Lock()
 _metadata_version = 0
@@ -331,6 +337,43 @@ def list_episodes_with_metadata(project_name: str) -> List[Dict]:
         })
 
     _episodes_list_cache[project_name] = result
+    return result
+
+
+def load_episodes_sync_state(project_name: str) -> Dict[str, EpisodeSyncState]:
+    """Scan a project's episodes/ directory once and return per-episode sync state.
+
+    Returns a mapping of ``episode_name -> EpisodeSyncState(meta, has_data, has_original)``
+    where ``meta`` is the normalized episode metadata dict (or ``None`` if missing/corrupt),
+    ``has_data`` indicates whether ``data.json`` exists, and ``has_original`` indicates
+    whether an ``original.<ext>`` source subtitle file exists on disk.
+    """
+    proj_dir = _safe_project_dir(project_name)
+    episodes_dir = proj_dir / "episodes"
+    episodes_is_symlink = episodes_dir.is_symlink()
+
+    ep_entries: List[Tuple[str, str, bool]] = []
+    try:
+        with os.scandir(episodes_dir) as it:
+            for entry in it:
+                if entry.is_dir():
+                    ep_entries.append((entry.name, entry.path, entry.is_symlink()))
+    except (FileNotFoundError, NotADirectoryError):
+        return {}
+
+    result: Dict[str, EpisodeSyncState] = {}
+    for ep_name, ep_path, is_symlink in ep_entries:
+        safe_name(ep_name)
+        ep_dir = _safe_episode_dir(project_name, ep_name) if (is_symlink or episodes_is_symlink) else Path(ep_path)
+
+        meta, has_orig = _load_episode_metadata_from_dir(project_name, ep_name, ep_dir)
+        has_data = os.path.exists(os.path.join(ep_dir, "data.json"))
+        orig_exists = has_orig if has_orig is not None else _has_original_file(ep_dir, meta or {})
+        result[ep_name] = EpisodeSyncState(
+            meta=meta,
+            has_data=has_data,
+            has_original=bool(orig_exists),
+        )
     return result
 
 
