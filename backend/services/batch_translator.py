@@ -194,7 +194,7 @@ class BatchTranslator:
         if translate_lyrics:
             try:
                 from utils.ass_parser import apply_song_lyrics_memory
-                lyrics_filled = apply_song_lyrics_memory(rows, proj_meta, target_code)
+                lyrics_filled = apply_song_lyrics_memory(rows, proj_meta, target_code, is_primary=is_primary)
                 if lyrics_filled > 0:
                     logger.info(
                         f"Batch: {project}/{episode}: pre-filled {lyrics_filled} song lyric line(s) "
@@ -538,7 +538,7 @@ class BatchTranslator:
             try:
                 from utils.ass_parser import record_song_lyrics_memory
                 proj_meta = storage.load_project_metadata(project) or {}
-                if record_song_lyrics_memory(plan.rows, proj_meta, plan.target_code):
+                if record_song_lyrics_memory(plan.rows, proj_meta, plan.target_code, is_primary=plan.is_primary):
                     storage.save_project_metadata(project, proj_meta)
             except Exception as e:
                 logger.warning(f"Batch: failed to record song lyrics memory for {project}/{episode}: {e}")
@@ -644,7 +644,7 @@ class BatchTranslator:
 
         # 2. Batched song lyrics memory writeback: once per (project, target_code), saved once per project.
         try:
-            from utils.ass_parser import record_song_lyrics_memory
+            from utils.ass_parser import record_song_lyrics_memory, merge_song_lyrics_memory
         except Exception as exc:
             logger.warning(f"Batch: unable to import record_song_lyrics_memory (non-critical): {exc}")
             return
@@ -652,19 +652,32 @@ class BatchTranslator:
         for project, target_codes in projects_order.items():
             try:
                 cached_meta = window_ctx.project_meta.get(project) or {}
+                raw_cached = cached_meta.get("song_lyrics_memory") or {}
                 lyrics_meta = {
-                    "song_lyrics_memory": dict(cached_meta.get("song_lyrics_memory") or {})
+                    "song_lyrics_memory": {
+                        k: dict(v) if isinstance(v, dict) else v
+                        for k, v in raw_cached.items()
+                    }
+                    if isinstance(raw_cached, dict)
+                    else {}
                 }
-                modified = False
+                modified_langs: List[str] = []
+                primary_lang: Optional[str] = None
                 for target_code in target_codes:
                     group_plans = groups[(project, target_code)]
+                    is_primary = bool(group_plans[0].is_primary) if group_plans else True
                     combined_rows = [row for p in group_plans for row in p.rows]
-                    if record_song_lyrics_memory(combined_rows, lyrics_meta, target_code):
-                        modified = True
-                if modified:
+                    if record_song_lyrics_memory(combined_rows, lyrics_meta, target_code, is_primary=is_primary):
+                        modified_langs.append(target_code)
+                        if is_primary:
+                            primary_lang = target_code
+                if modified_langs:
                     latest_pmeta = storage.load_project_metadata(project) or {}
-                    latest_pmeta.setdefault("song_lyrics_memory", {}).update(
-                        lyrics_meta.get("song_lyrics_memory", {})
+                    merge_song_lyrics_memory(
+                        latest_pmeta,
+                        lyrics_meta.get("song_lyrics_memory"),
+                        lang_codes=modified_langs,
+                        primary_lang_code=primary_lang,
                     )
                     storage.save_project_metadata(project, latest_pmeta)
                     logger.info(f"Batch: updated song lyrics memory in project metadata for {project}.")

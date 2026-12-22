@@ -259,7 +259,7 @@ def build_workspace(
     full: bool = False,
 ) -> Tuple[List[Unit], Dict[str, int]]:
     """Pre-fills recurring lyrics from memory, then groups cues into translation units."""
-    apply_song_lyrics_memory(cues, project_meta, target_code)
+    apply_song_lyrics_memory(cues, project_meta, target_code, is_primary=is_primary)
     return build_units(cues, target_code, is_primary=is_primary, full=full, project_meta=project_meta)
 
 

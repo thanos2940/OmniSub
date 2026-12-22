@@ -38,9 +38,11 @@ from __future__ import annotations
 
 import copy as _copy
 import re
-from typing import List, Dict, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 import pysubs2
+
+from utils.translation_lookup import get_entry_translation, set_entry_translation
 
 # A single override block: ``{ ... }`` (non-greedy, never spans a closing brace).
 _TAG_BLOCK_RE = re.compile(r"\{[^}]*\}")
@@ -1107,38 +1109,90 @@ def _norm_lyric(text: str) -> str:
     return re.sub(r"\s+", " ", (text or "")).strip()
 
 
+def _lyric_key(text: str) -> str:
+    return _norm_lyric(text).casefold()
+
+
+def _is_lyric_entry(entry: Dict) -> bool:
+    meta = entry.get("_ass") if isinstance(entry.get("_ass"), dict) else {}
+    return (
+        meta.get("reason") == "lyrics"
+        or meta.get("kind") == "lyrics"
+        or bool(_SONG_STYLE_RE.search(meta.get("style") or ""))
+    )
+
+
+def _normalize_lyric_bucket(bucket: Dict[Any, Any]) -> Dict[str, str]:
+    normalized: Dict[str, str] = {}
+    for raw_k, raw_v in bucket.items():
+        if isinstance(raw_k, str) and isinstance(raw_v, str):
+            norm_k = _lyric_key(raw_k)
+            val = raw_v.strip()
+            if norm_k and val:
+                normalized[norm_k] = val
+    return normalized
+
+
+def _extract_legacy_flat_lyrics(raw_memory: Dict[Any, Any]) -> Dict[str, str]:
+    legacy: Dict[str, str] = {}
+    for raw_k, raw_v in raw_memory.items():
+        if isinstance(raw_k, str) and isinstance(raw_v, str):
+            norm_k = _lyric_key(raw_k)
+            val = raw_v.strip()
+            if norm_k and val:
+                legacy[norm_k] = val
+    return legacy
+
+
 def apply_song_lyrics_memory(
     entries: List[Dict],
     project_meta: Dict,
     target_lang_code: str = "el",
+    is_primary: bool = True,
 ) -> int:
     """Pre-fill recurring OP/ED lyrics across episodes from project lyrics memory."""
     if project_meta is None or not entries:
         return 0
-    memory = project_meta.get("song_lyrics_memory") or {}
-    if not memory:
+    raw_memory = project_meta.get("song_lyrics_memory")
+    if not isinstance(raw_memory, dict) or not raw_memory:
+        return 0
+
+    lang_code = (target_lang_code or "el").strip() or "el"
+    primary_lang_code = lang_code if is_primary else ""
+
+    lookup: Dict[str, str] = {}
+    if is_primary:
+        lookup.update(_extract_legacy_flat_lyrics(raw_memory))
+    lang_bucket = raw_memory.get(lang_code)
+    if isinstance(lang_bucket, dict):
+        lookup.update(_normalize_lyric_bucket(lang_bucket))
+    if not lookup:
         return 0
 
     applied = 0
     for entry in entries:
-        meta = entry.get("_ass") if isinstance(entry.get("_ass"), dict) else {}
-        is_lyric = (
-            meta.get("reason") == "lyrics"
-            or meta.get("kind") == "lyrics"
-            or bool(_SONG_STYLE_RE.search(meta.get("style") or ""))
-        )
-        if not is_lyric:
+        if not _is_lyric_entry(entry):
             continue
 
-        existing = (entry.get("translations") or {}).get(target_lang_code) or entry.get("translated") or ""
+        existing = get_entry_translation(
+            entry,
+            target_lang_code=lang_code,
+            primary_lang_code=primary_lang_code,
+        )
         if existing.strip():
             continue
 
-        orig = _norm_lyric(entry.get("original", ""))
-        translation = memory.get(orig) or memory.get(orig.casefold())
+        orig_key = _lyric_key(entry.get("original", ""))
+        if not orig_key:
+            continue
+        translation = lookup.get(orig_key)
         if translation:
-            entry["translated"] = translation
-            entry.setdefault("translations", {})[target_lang_code] = translation
+            set_entry_translation(
+                entry,
+                translation,
+                target_lang_code=lang_code,
+                primary_lang_code=primary_lang_code,
+            )
             entry["from_lyrics_memory"] = True
             applied += 1
 
@@ -1149,32 +1203,133 @@ def record_song_lyrics_memory(
     entries: List[Dict],
     project_meta: Dict,
     target_lang_code: str = "el",
+    is_primary: bool = True,
 ) -> bool:
-    """Store translated song lyrics in project metadata for reuse across episodes."""
+    """Store translated song lyrics in project metadata scoped by target language."""
     if project_meta is None or not entries:
         return False
 
-    memory = project_meta.setdefault("song_lyrics_memory", {})
+    lang_code = (target_lang_code or "el").strip() or "el"
+    primary_lang_code = lang_code if is_primary else ""
+
+    raw_memory = project_meta.get("song_lyrics_memory")
+    if not isinstance(raw_memory, dict):
+        raw_memory = {}
+        project_meta["song_lyrics_memory"] = raw_memory
+
+    existing_bucket = raw_memory.get(lang_code)
+    bucket = _normalize_lyric_bucket(existing_bucket) if isinstance(existing_bucket, dict) else {}
     modified = False
 
     for entry in entries:
-        meta = entry.get("_ass") if isinstance(entry.get("_ass"), dict) else {}
-        is_lyric = (
-            meta.get("reason") == "lyrics"
-            or meta.get("kind") == "lyrics"
-            or bool(_SONG_STYLE_RE.search(meta.get("style") or ""))
-        )
-        if not is_lyric:
+        if not _is_lyric_entry(entry):
             continue
 
-        trans = (entry.get("translations") or {}).get(target_lang_code) or entry.get("translated") or ""
-        orig = _norm_lyric(entry.get("original", ""))
-        if trans.strip() and orig:
-            if memory.get(orig) != trans.strip():
-                memory[orig] = trans.strip()
+        trans = get_entry_translation(
+            entry,
+            target_lang_code=lang_code,
+            primary_lang_code=primary_lang_code,
+        ).strip()
+        orig_key = _lyric_key(entry.get("original", ""))
+        if trans and orig_key:
+            if bucket.get(orig_key) != trans:
+                bucket[orig_key] = trans
                 modified = True
 
+    if modified:
+        if is_primary:
+            legacy_entries = _extract_legacy_flat_lyrics(raw_memory)
+            for legacy_k, legacy_v in legacy_entries.items():
+                bucket.setdefault(legacy_k, legacy_v)
+            for flat_k in [k for k, v in raw_memory.items() if isinstance(k, str) and isinstance(v, str)]:
+                del raw_memory[flat_k]
+        raw_memory[lang_code] = bucket
+
     return modified
+
+
+def merge_song_lyrics_memory(
+    target_meta: Dict,
+    source_memory: Optional[Dict],
+    *,
+    lang_codes: Optional[Iterable[str]] = None,
+    primary_lang_code: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Deep-merge per-language song lyrics maps into ``target_meta['song_lyrics_memory']``.
+
+    Preserves sibling language buckets and existing entries within merged buckets.
+    When ``primary_lang_code`` is provided, promotes legacy flat string entries
+    into that primary language bucket and removes stale top-level flat keys.
+    """
+    if target_meta is None:
+        return {}
+
+    target_mem = target_meta.get("song_lyrics_memory")
+    if not isinstance(target_mem, dict):
+        target_mem = {}
+        target_meta["song_lyrics_memory"] = target_mem
+
+    primary_code = (primary_lang_code or "").strip() or None
+
+    if primary_code:
+        legacy_target = _extract_legacy_flat_lyrics(target_mem)
+        if legacy_target:
+            existing_primary = target_mem.get(primary_code)
+            primary_bucket = (
+                _normalize_lyric_bucket(existing_primary)
+                if isinstance(existing_primary, dict)
+                else {}
+            )
+            for legacy_k, legacy_v in legacy_target.items():
+                primary_bucket.setdefault(legacy_k, legacy_v)
+            for flat_k in [k for k, v in target_mem.items() if isinstance(k, str) and isinstance(v, str)]:
+                del target_mem[flat_k]
+            target_mem[primary_code] = primary_bucket
+
+    if not isinstance(source_memory, dict) or not source_memory:
+        return target_mem
+
+    if lang_codes is not None:
+        codes_to_merge: List[str] = []
+        for raw_code in lang_codes:
+            code = (raw_code or "").strip()
+            if code and code not in codes_to_merge:
+                codes_to_merge.append(code)
+    else:
+        codes_to_merge = [
+            k for k, v in source_memory.items() if isinstance(k, str) and isinstance(v, dict)
+        ]
+
+    if primary_code and (lang_codes is None or primary_code in codes_to_merge):
+        legacy_source = _extract_legacy_flat_lyrics(source_memory)
+        if legacy_source:
+            existing_primary = target_mem.get(primary_code)
+            primary_bucket = (
+                _normalize_lyric_bucket(existing_primary)
+                if isinstance(existing_primary, dict)
+                else {}
+            )
+            for legacy_k, legacy_v in legacy_source.items():
+                primary_bucket.setdefault(legacy_k, legacy_v)
+            target_mem[primary_code] = primary_bucket
+
+    for code in codes_to_merge:
+        src_bucket = source_memory.get(code)
+        if not isinstance(src_bucket, dict):
+            continue
+        normalized_src = _normalize_lyric_bucket(src_bucket)
+        if not normalized_src:
+            continue
+        existing_dst = target_mem.get(code)
+        dst_bucket = (
+            _normalize_lyric_bucket(existing_dst)
+            if isinstance(existing_dst, dict)
+            else {}
+        )
+        dst_bucket.update(normalized_src)
+        target_mem[code] = dst_bucket
+
+    return target_mem
 
 
 def ass_text_to_dialogue_srt(ass_text: str) -> str:
