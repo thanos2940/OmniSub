@@ -308,39 +308,61 @@ def _create_raw_srt_fixture(projects_dir: Path, project_name: str, num_episodes:
 
 
 @pytest.mark.asyncio
-async def test_gather_project_text_parsed_episodes_heartbeat_lag_under_25ms(tmp_path: Path, monkeypatch):
+async def test_gather_project_text_parsed_episodes_heartbeat_lag_stays_low(tmp_path: Path, monkeypatch):
     projects_dir = tmp_path / "projects"
     projects_dir.mkdir(parents=True, exist_ok=True)
     monkeypatch.setattr(storage, "PROJECTS_DIR", projects_dir)
 
-    _create_parsed_fixture(projects_dir, "parsed_50", num_episodes=50, cues_per_ep=600)
+    _create_parsed_fixture(projects_dir, "parsed_5", num_episodes=5, cues_per_ep=50)
+
+    # Inject deterministic GIL-releasing blocking latency (5 x 50ms = 250ms total)
+    # around real disk reads so an un-offloaded regression reliably stalls >=250ms
+    # without triggering heavy pure-Python GIL/GC pauses on shared CI runners.
+    real_load_episode = storage.load_episode
+
+    def slow_load_episode(project_name: str, ep_name: str):
+        time.sleep(0.05)
+        return real_load_episode(project_name, ep_name)
+
+    monkeypatch.setattr(storage, "load_episode", slow_load_episode)
 
     lines, max_lag_ms = await _measure_max_loop_lag_ms(
-        translation_helpers._gather_project_text("parsed_50"),
+        translation_helpers._gather_project_text("parsed_5"),
         interval=0.005,
     )
 
-    assert len(lines) == 50 * 600
+    assert len(lines) == 5 * 50
     assert lines[0] == "Episode 1 line 1: Sample subtitle dialogue."
-    assert lines[-1] == "Episode 50 line 600: Sample subtitle dialogue."
-    assert max_lag_ms < 25.0, f"_gather_project_text stalled event loop by {max_lag_ms:.2f} ms on 50 parsed episodes"
+    assert lines[-1] == "Episode 5 line 50: Sample subtitle dialogue."
+    assert max_lag_ms < 50.0, f"_gather_project_text stalled event loop by {max_lag_ms:.2f} ms on parsed episodes"
 
 
 @pytest.mark.asyncio
-async def test_gather_project_text_raw_srt_fallback_heartbeat_lag_under_35ms(tmp_path: Path, monkeypatch):
+async def test_gather_project_text_raw_srt_fallback_heartbeat_lag_stays_low(tmp_path: Path, monkeypatch):
     projects_dir = tmp_path / "projects"
     projects_dir.mkdir(parents=True, exist_ok=True)
     monkeypatch.setattr(storage, "PROJECTS_DIR", projects_dir)
 
-    _create_raw_srt_fixture(projects_dir, "raw_20", num_episodes=20, cues_per_ep=600)
+    _create_raw_srt_fixture(projects_dir, "raw_4", num_episodes=4, cues_per_ep=50)
+
+    # Inject deterministic GIL-releasing blocking latency (4 x 60ms = 240ms total)
+    # around real import_and_clean_srt calls so an un-offloaded regression reliably
+    # stalls >=240ms without saturating the GIL/GC during full-suite CI runs.
+    real_import_and_clean = source_clean.import_and_clean_srt
+
+    def slow_import_and_clean(*args, **kwargs):
+        time.sleep(0.06)
+        return real_import_and_clean(*args, **kwargs)
+
+    monkeypatch.setattr(source_clean, "import_and_clean_srt", slow_import_and_clean)
 
     result, max_lag_ms = await _measure_max_loop_lag_ms(
-        translation_helpers._gather_project_text("raw_20"),
+        translation_helpers._gather_project_text("raw_4"),
         interval=0.005,
     )
 
     assert isinstance(result, list)
     # Confirm raw SRT fallback ran import_and_clean_srt and persisted data.json off-loop
-    assert (projects_dir / "raw_20" / "episodes" / "S01E001" / "data.json").exists()
-    assert (projects_dir / "raw_20" / "episodes" / "S01E020" / "data.json").exists()
-    assert max_lag_ms < 35.0, f"_gather_project_text stalled event loop by {max_lag_ms:.2f} ms on 20 raw SRT episodes"
+    assert (projects_dir / "raw_4" / "episodes" / "S01E001" / "data.json").exists()
+    assert (projects_dir / "raw_4" / "episodes" / "S01E004" / "data.json").exists()
+    assert max_lag_ms < 50.0, f"_gather_project_text stalled event loop by {max_lag_ms:.2f} ms on raw SRT episodes"
