@@ -938,5 +938,77 @@ def test_review_pipeline_accepts_everyday_word_suggestions_with_project_vocabula
     assert rows[1]["translated"] == "Η κολόνα κατέρρευσε."
 
 
+@pytest.mark.asyncio
+async def test_repair_pass_preserves_wrong_script_flags_when_rejected_candidate_adds_tag():
+    rows = [
+        {
+            **_line("Watch out ahead.", "Πρόσεχε μπροστά שלום."),
+            "needs_review": True,
+            "review_issues": "Wrong-script characters in translation",
+        }
+    ]
+    tickets = validate_lines(rows, "el")
+    assert len(tickets) == 1
+    assert any("wrong writing system" in issue for issue in tickets[0]["issues"])
+
+    async def bad_tag_generate(model_name, prompt, **kwargs):
+        return "1| <i>Πρόσεχε μπροστά.</i>"
+
+    with patch("adk_agents.llm_factory.generate", bad_tag_generate):
+        fixed = await run_repair_pass(
+            rows, tickets, "el", "Greek", "el", "gemini-2.5-flash", _NoLimiter()
+        )
+
+    assert fixed == 0
+    assert rows[0]["translated"] == "Πρόσεχε μπροστά שלום."
+    assert rows[0]["needs_review"] is True
+    assert "Wrong-script characters in translation" in rows[0]["review_issues"]
+    assert "wrong writing system" in rows[0]["review_issues"]
+    assert "inline formatting tags" not in rows[0]["review_issues"]
+
+
+@pytest.mark.asyncio
+async def test_repair_pass_preserves_cooccurring_glossary_flag_on_alignment_rejection():
+    glossary = {"terms": [{"term": "Guild", "translation": "Συντεχνία"}]}
+    rows = [
+        _line("Guild sector 1042 is clear.", "Ο τομέας 2089 δέχεται επίθεση."),
+        _line("Sector 2089 is under attack.", "Ο τομέας 3095 χρειάζεται ενισχύσεις."),
+        _line("Sector 3095 needs backup.", "Ο τομέας 4011 είναι ασφαλής."),
+        _line("Sector 4011 is secure.", "Ο τομέας 4011 είναι ασφαλής."),
+    ]
+    tickets = validate_lines(rows, "el", glossary=glossary)
+    row0_ticket = next(t for t in tickets if t["index"] == 0)
+    assert any("missing glossary term" in issue for issue in row0_ticket["issues"])
+    assert any("mis-aligned" in issue for issue in row0_ticket["issues"])
+
+    async def still_shifted_with_glossary(model_name, prompt, **kwargs):
+        lines = []
+        for n, t in enumerate(tickets, start=1):
+            if t["index"] == 0:
+                lines.append(f"{n}| Ο τομέας 2089 της Συντεχνίας δέχεται επίθεση.")
+            else:
+                lines.append(f"{n}| {rows[t['index']]['translated']}")
+        return "\n".join(lines)
+
+    with patch("adk_agents.llm_factory.generate", still_shifted_with_glossary):
+        fixed = await run_repair_pass(
+            rows,
+            tickets,
+            "el",
+            "Greek",
+            "el",
+            "gemini-2.5-flash",
+            _NoLimiter(),
+            glossary=glossary,
+        )
+
+    assert fixed == 0
+    assert rows[0]["translated"] == "Ο τομέας 2089 δέχεται επίθεση."
+    assert rows[0]["needs_review"] is True
+    assert "missing glossary term" in rows[0]["review_issues"]
+    assert "mis-aligned" in rows[0]["review_issues"]
+
+
+
 
 
