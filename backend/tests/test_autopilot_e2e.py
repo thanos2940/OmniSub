@@ -126,6 +126,7 @@ def env(tmp_path, monkeypatch):
         "autopilot_enabled": True, "autopilot_enabled_at": iso_utc(datetime.now(timezone.utc) - timedelta(days=1)),
         "autopilot_digest_hour": -1, "embedded_extraction_enabled": True, "arr_source_language": "en",
         "default_target_language": "Greek", "plex_refresh_enabled": True, "plex_token": "tok",
+        "arr_path_mappings": [{"remote": "/tv", "local": str(tmp_path / "tv")}],
     })
 
     transport = httpx.MockTransport(e.arr.handler)

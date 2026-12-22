@@ -23,6 +23,7 @@ def sample_project(tmp_path, monkeypatch):
     projects_dir = tmp_path / "projects"
     projects_dir.mkdir(parents=True, exist_ok=True)
     monkeypatch.setattr(storage, "PROJECTS_DIR", projects_dir)
+    storage.save_global_config({"arr_path_mappings": [{"remote": "/media", "local": str(tmp_path)}]})
 
     proj_name = "TestAnime"
     storage.create_project(proj_name, {

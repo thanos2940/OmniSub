@@ -149,6 +149,9 @@ async def probe_episode_embedded(project_name: str, episode_name: str, force_ref
 
     media_path = ep_meta.get("arr_media_path")
     if media_path:
+        from utils.media_roots import get_configured_media_roots, validate_runtime_path_in_roots
+
+        allowed_roots = get_configured_media_roots(global_config)
         resolver = PathResolver(global_config.get("arr_path_mappings", []))
         try:
             resolved_media = await asyncio.wait_for(
@@ -156,16 +159,29 @@ async def probe_episode_embedded(project_name: str, episode_name: str, force_ref
                 timeout=5.0,
             )
             if resolved_media:
-                media_path = resolved_media
-                if ep_meta.get("arr_media_path") != media_path:
-                    ep_meta["arr_media_path"] = media_path
-                    await asyncio.to_thread(
-                        storage.save_episode_metadata,
+                ok_root, safe_resolved, reason = validate_runtime_path_in_roots(
+                    resolved_media, allowed_roots, must_exist=True, expect_dir=False
+                )
+                if not ok_root or safe_resolved is None:
+                    logger.warning(
+                        "Blocked embedded probe for unsafe or out-of-root media path %r (%s/%s): %s",
+                        resolved_media,
                         project_name,
                         episode_name,
-                        ep_meta,
-                        update_stats=False,
+                        reason,
                     )
+                    media_path = None
+                else:
+                    media_path = str(safe_resolved)
+                    if ep_meta.get("arr_media_path") != media_path:
+                        ep_meta["arr_media_path"] = media_path
+                        await asyncio.to_thread(
+                            storage.save_episode_metadata,
+                            project_name,
+                            episode_name,
+                            ep_meta,
+                            update_stats=False,
+                        )
             else:
                 media_path = None
         except asyncio.TimeoutError:

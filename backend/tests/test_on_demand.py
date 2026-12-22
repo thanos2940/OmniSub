@@ -929,7 +929,7 @@ def _export(media, metadata, ext="srt", content="NEW"):
     rows = [{"original": "Hello", "translated": "Γεια", "translations": {"el": "Γεια"},
              "timecode": "00:00:01,000 --> 00:00:02,000"}]
     with patch("utils.storage.load_project_metadata", return_value={"target_language": "Greek"}), \
-         patch("utils.storage.load_global_config", return_value={"autopilot_protect_foreign_subs": True}), \
+         patch("utils.storage.load_global_config", return_value={"autopilot_protect_foreign_subs": True, "arr_path_mappings": [{"remote": "/media", "local": str(Path(media).parent)}]}), \
          patch("utils.storage.save_episode_metadata"), \
          patch("utils.storage.load_original_subtitle", return_value=("", "." + ext)), \
          patch("utils.source_clean.reconstruct_cleaned_srt", return_value=content):

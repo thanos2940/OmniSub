@@ -405,7 +405,7 @@ def test_auto_export_passes_in_memory_target_and_se_cue_count(
 
     # 1. Without SubtitleEdit: cue_count=len(export_rows) and no disk read by archive_subtitle.
     with patch("utils.storage.load_project_metadata", return_value={"target_language": "Greek"}), \
-         patch("utils.storage.load_global_config", return_value={"apply_subtitle_edit_fixes": False}), \
+         patch("utils.storage.load_global_config", return_value={"apply_subtitle_edit_fixes": False, "arr_path_mappings": [{"remote": "/media", "local": str(tmp_path)}]}), \
          patch("utils.storage.load_original_subtitle", return_value=("orig", ".srt")), \
          patch("utils.storage.save_episode_metadata"), \
          patch("utils.source_clean.reconstruct_cleaned_srt", return_value=raw_srt), \
@@ -422,7 +422,7 @@ def test_auto_export_passes_in_memory_target_and_se_cue_count(
 
     # 2. With SubtitleEdit splitting 2 rows into 3 cues: cue_count=None -> parsed in memory as 3.
     with patch("utils.storage.load_project_metadata", return_value={"target_language": "Greek"}), \
-         patch("utils.storage.load_global_config", return_value={"apply_subtitle_edit_fixes": True}), \
+         patch("utils.storage.load_global_config", return_value={"apply_subtitle_edit_fixes": True, "arr_path_mappings": [{"remote": "/media", "local": str(tmp_path)}]}), \
          patch("utils.storage.load_original_subtitle", return_value=("orig", ".srt")), \
          patch("utils.storage.save_episode_metadata"), \
          patch("utils.source_clean.reconstruct_cleaned_srt", return_value=raw_srt), \

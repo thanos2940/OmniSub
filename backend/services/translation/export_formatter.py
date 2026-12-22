@@ -643,98 +643,139 @@ def auto_export_translated_subtitle(project_name: str, episode_name: str, parsed
                 logger.warning(f"SubtitleEdit fixes failed at export for {project_name}/{episode_name}: {e}")
 
         from services.subtitle_timing import apply_export_offset
+        from utils.media_roots import get_configured_media_roots, validate_runtime_path_in_roots
+
         translated_srt_content = apply_export_offset(translated_srt_content, ext, metadata.get("timing_offset_ms"))
+        allowed_roots = get_configured_media_roots(gc)
 
         if media_file:
             from utils.language_codes import file_lang_tag
             lang_tag = file_lang_tag(tgt_lang, (gc or {}).get("subtitle_lang_style"))
             target_filename = f"{media_file.stem}.{lang_tag}.{ext}"
             target_srt_path = media_file.parent / target_filename
-            try:
-                if not target_srt_path.parent.exists():
-                    raise FileNotFoundError(f"Output directory does not exist or is unreachable: '{target_srt_path.parent}'.")
-                if _foreign_blocked(target_srt_path, metadata, protect, force):
-                    msg = (f"Not exported: '{target_srt_path.name}' already exists and was not written by Omnisub "
-                           f"(protected). Export manually to replace it.")
-                    logger.warning(f"{msg} [{project_name}/{episode_name}]")
-                    metadata["translation_warning"] = msg
-                    storage.save_episode_metadata(project_name, episode_name, metadata)
-                    main_written = False
-                else:
-                    _atomic_write_text(target_srt_path, translated_srt_content, "utf-8-sig")
-                    _register_written(target_srt_path, project_name, episode_name)
-                    logger.info(f"Auto-exported translated subtitle next to media: {target_srt_path}")
-                    prev_path = metadata.get("arr_target_path") if is_primary_lang else (metadata.get("arr_target_paths") or {}).get(tgt_lang)
-                    _remove_superseded_target(prev_path, target_srt_path, metadata,
-                                              source_is_srt=(original_ext or "").lstrip(".").lower() == "srt")
-                    main_written = True
-
-                if ext in ("ass", "ssa") and not _has_translated_srt_sibling(project_name, episode_name, tgt_lang):
-                    _write_plain_srt_companion(
-                        export_rows, media_file, tgt_lang, metadata, project_name, episode_name, protect, force,
-                        global_config=gc, primary_lang_code=primary_lang)
-
-                if main_written and replace:
-                    _remove_replaced_siblings(media_file, tgt_lang, keep={target_srt_path.name.lower(),
-                        f"{media_file.stem}.{lang_tag}.srt".lower()}
-                        if ext in ("ass", "ssa") else {target_srt_path.name.lower()})
-                    metadata.pop("replace_target_once", None)
-
-                if main_written:
-                    if is_primary_lang:
-                        metadata["arr_has_target"] = True
-                        metadata["arr_target_path"] = str(target_srt_path)
+            media_ok, _, media_reason = validate_runtime_path_in_roots(
+                media_file, allowed_roots, must_exist=False, expect_dir=False
+            )
+            target_ok, _, target_reason = validate_runtime_path_in_roots(
+                target_srt_path, allowed_roots, must_exist=False, expect_dir=False
+            )
+            if not media_ok or not target_ok:
+                logger.warning(
+                    "Blocked auto-export next to unsafe or out-of-root media path %r for %s/%s (%s)",
+                    str(media_file),
+                    project_name,
+                    episode_name,
+                    media_reason if not media_ok else target_reason,
+                )
+            else:
+                try:
+                    if not target_srt_path.parent.exists():
+                        raise FileNotFoundError(f"Output directory does not exist or is unreachable: '{target_srt_path.parent}'.")
+                    if _foreign_blocked(target_srt_path, metadata, protect, force):
+                        msg = (f"Not exported: '{target_srt_path.name}' already exists and was not written by Omnisub "
+                               f"(protected). Export manually to replace it.")
+                        logger.warning(f"{msg} [{project_name}/{episode_name}]")
+                        metadata["translation_warning"] = msg
+                        storage.save_episode_metadata(project_name, episode_name, metadata)
+                        main_written = False
                     else:
-                        metadata.setdefault("arr_target_paths", {})[tgt_lang] = str(target_srt_path)
-                    metadata.pop("translation_warning", None)
-                    storage.save_episode_metadata(project_name, episode_name, metadata)
-                    exported_path = str(target_srt_path)
+                        _atomic_write_text(target_srt_path, translated_srt_content, "utf-8-sig")
+                        _register_written(target_srt_path, project_name, episode_name)
+                        logger.info(f"Auto-exported translated subtitle next to media: {target_srt_path}")
+                        prev_path = metadata.get("arr_target_path") if is_primary_lang else (metadata.get("arr_target_paths") or {}).get(tgt_lang)
+                        _remove_superseded_target(prev_path, target_srt_path, metadata,
+                                                  source_is_srt=(original_ext or "").lstrip(".").lower() == "srt")
+                        main_written = True
+
+                    if ext in ("ass", "ssa") and not _has_translated_srt_sibling(project_name, episode_name, tgt_lang):
+                        _write_plain_srt_companion(
+                            export_rows, media_file, tgt_lang, metadata, project_name, episode_name, protect, force,
+                            global_config=gc, primary_lang_code=primary_lang)
+
+                    if main_written and replace:
+                        _remove_replaced_siblings(media_file, tgt_lang, keep={target_srt_path.name.lower(),
+                            f"{media_file.stem}.{lang_tag}.srt".lower()}
+                            if ext in ("ass", "ssa") else {target_srt_path.name.lower()})
+                        metadata.pop("replace_target_once", None)
+
+                    if main_written:
+                        if is_primary_lang:
+                            metadata["arr_has_target"] = True
+                            metadata["arr_target_path"] = str(target_srt_path)
+                        else:
+                            metadata.setdefault("arr_target_paths", {})[tgt_lang] = str(target_srt_path)
+                        metadata.pop("translation_warning", None)
+                        storage.save_episode_metadata(project_name, episode_name, metadata)
+                        exported_path = str(target_srt_path)
+                        try:
+                            from services import subtitle_archive
+                            subtitle_archive.archive_subtitle(
+                                project_name=project_name,
+                                episode_name=episode_name,
+                                lang=tgt_lang,
+                                target_path=target_srt_path,
+                                target_content=translated_srt_content,
+                                cue_count=None if se_applied else len(export_rows),
+                                source_content=original_content,
+                                source_ext=original_ext,
+                                proj_meta=proj_meta,
+                                ep_meta=metadata,
+                            )
+                        except Exception as arch_err:
+                            logger.debug(f"Subtitle archive skipped for {project_name}/{episode_name}: {arch_err}")
+                except (OSError, FileNotFoundError) as write_err:
+                    logger.error(f"Failed to auto-export subtitle to '{target_srt_path}': {write_err}")
                     try:
-                        from services import subtitle_archive
-                        subtitle_archive.archive_subtitle(
+                        from services.queue_service import enqueue_export_retry
+                        enqueue_export_retry(
                             project_name=project_name,
                             episode_name=episode_name,
+                            target_path=str(target_srt_path),
                             lang=tgt_lang,
-                            target_path=target_srt_path,
-                            target_content=translated_srt_content,
-                            cue_count=None if se_applied else len(export_rows),
-                            source_content=original_content,
-                            source_ext=original_ext,
-                            proj_meta=proj_meta,
-                            ep_meta=metadata,
+                            error=str(write_err),
                         )
-                    except Exception as arch_err:
-                        logger.debug(f"Subtitle archive skipped for {project_name}/{episode_name}: {arch_err}")
-            except (OSError, FileNotFoundError) as write_err:
-                logger.error(f"Failed to auto-export subtitle to '{target_srt_path}': {write_err}")
-                try:
-                    from services.queue_service import enqueue_export_retry
-                    enqueue_export_retry(
-                        project_name=project_name,
-                        episode_name=episode_name,
-                        target_path=str(target_srt_path),
-                        lang=tgt_lang,
-                        error=str(write_err),
-                    )
-                except Exception as q_err:
-                    logger.error(f"Failed to enqueue export retry from auto_export: {q_err}")
-                metadata["translation_warning"] = f"Export scheduled for retry: {target_srt_path} ({write_err})"
-                storage.save_episode_metadata(project_name, episode_name, metadata)
+                    except Exception as q_err:
+                        logger.error(f"Failed to enqueue export retry from auto_export: {q_err}")
+                    metadata["translation_warning"] = f"Export scheduled for retry: {target_srt_path} ({write_err})"
+                    storage.save_episode_metadata(project_name, episode_name, metadata)
             
         # 2. Export to settings-defined auto_export_dir if enabled
         project_settings = proj_meta.get("settings", {})
         if project_settings.get("auto_export_enabled") and project_settings.get("auto_export_dir"):
             export_dir = project_settings.get("auto_export_dir")
-            os.makedirs(export_dir, exist_ok=True)
-            
-            export_path = _auto_export_dir_path(export_dir, metadata.get("original_filename"),
-                                                f"{episode_name}.{ext}", tgt_lang)
-            if export_path is None:
-                logger.warning(f"Skipped auto-export for {project_name}/{episode_name}: the file name "
-                               f"{metadata.get('original_filename')!r} would land outside {export_dir!r}")
+            dir_ok, resolved_export_dir, dir_reason = validate_runtime_path_in_roots(
+                export_dir, allowed_roots, must_exist=False, expect_dir=True
+            )
+            if not dir_ok or resolved_export_dir is None:
+                logger.warning(
+                    "Blocked auto-export to unsafe or out-of-root directory %r for %s/%s (%s)",
+                    export_dir,
+                    project_name,
+                    episode_name,
+                    dir_reason,
+                )
             else:
-                _atomic_write_text(export_path, translated_srt_content, "utf-8")
-                logger.info(f"Auto-exported translated subtitle to dir: {export_path}")
+                os.makedirs(resolved_export_dir, exist_ok=True)
+                export_path = _auto_export_dir_path(str(resolved_export_dir), metadata.get("original_filename"),
+                                                    f"{episode_name}.{ext}", tgt_lang)
+                if export_path is None:
+                    logger.warning(f"Skipped auto-export for {project_name}/{episode_name}: the file name "
+                                   f"{metadata.get('original_filename')!r} would land outside {export_dir!r}")
+                else:
+                    out_ok, _, out_reason = validate_runtime_path_in_roots(
+                        export_path, allowed_roots, must_exist=False, expect_dir=False
+                    )
+                    if not out_ok:
+                        logger.warning(
+                            "Blocked auto-export file write to unsafe path %r for %s/%s (%s)",
+                            str(export_path),
+                            project_name,
+                            episode_name,
+                            out_reason,
+                        )
+                    else:
+                        _atomic_write_text(export_path, translated_srt_content, "utf-8")
+                        logger.info(f"Auto-exported translated subtitle to dir: {export_path}")
             
     except Exception as e:
         logger.error(f"Error auto-exporting translated subtitle for {project_name}/{episode_name}: {e}", exc_info=True)

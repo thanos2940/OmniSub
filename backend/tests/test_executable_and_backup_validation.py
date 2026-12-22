@@ -362,3 +362,397 @@ def test_backup_import_skips_unrecognized_project_files_and_keeps_the_rest(tmp_p
     assert (target_dir / "projects" / "demo" / "project.json").is_file()
     assert (target_dir / "projects" / "demo" / "episodes" / "E01" / "original.smi").is_file()
     assert not (target_dir / "projects" / "demo" / "episodes" / "E01" / "metadata.json.tmpab12cd").exists()
+
+
+def test_backup_import_strips_unsafe_path_mappings_and_preserves_host_config(
+    tmp_path: Path, isolated_data_dir: Path, caplog
+):
+    """Import must strip filesystem-root, traversal, and symlink mappings, and preserve live host mappings."""
+    import logging
+
+    valid_root = tmp_path / "valid_media"
+    valid_root.mkdir()
+    outside_target = tmp_path / "outside_dir"
+    outside_target.mkdir()
+    sym_root = tmp_path / "sym_media"
+    try:
+        sym_root.symlink_to(outside_target, target_is_directory=True)
+    except OSError:
+        sym_root = None
+
+    bundle_cfg = {
+        "arr_path_mappings": [
+            {"remote": "/remote_root", "local": "/"},
+            {"remote": "/remote_win_root", "local": r"C:\\"},
+            {"remote": "/remote_trav", "local": "/media/../etc"},
+            {"remote": "/remote_ok_win", "local": r"E:\Shows"},
+            {"remote": "/remote_ok_local", "local": str(valid_root)},
+        ],
+        "plex_path_mappings": [
+            {"remote": "/plex_root", "local_path": "/"},
+        ],
+        "path_mappings": [
+            {"remote": "/p_root", "local": "D:/"},
+        ],
+        "auto_export_dir": str(outside_target / "exports"),
+    }
+    if sym_root is not None:
+        bundle_cfg["arr_path_mappings"].append({"remote": "/remote_sym", "local": str(sym_root)})
+
+    bundle_path = tmp_path / "mappings_bundle.zip"
+    bundle_path.write_bytes(_make_bundle_bytes({"config.json": json.dumps(bundle_cfg).encode("utf-8")}))
+
+    # 1. Fresh target: unsafe mappings & outside auto_export_dir are stripped; valid ones kept
+    fresh_target = tmp_path / "fresh_target"
+    fresh_target.mkdir()
+    with caplog.at_level(logging.WARNING, logger="services.backup_service"):
+        import_migration_bundle(bundle_path, remap_unc_to_local=False, target_data_dir=fresh_target)
+
+    installed = json.loads((fresh_target / "config.json").read_text(encoding="utf-8"))
+    locals_kept = [m.get("local") for m in installed["arr_path_mappings"]]
+    assert "/" not in locals_kept
+    assert r"C:\\" not in locals_kept
+    assert "/media/../etc" not in locals_kept
+    if sym_root is not None:
+        assert str(sym_root) not in locals_kept
+    assert r"E:\Shows" in locals_kept
+    assert str(valid_root) in locals_kept
+    assert installed["plex_path_mappings"] == []
+    assert installed["path_mappings"] == []
+    assert installed["auto_export_dir"] == ""
+    assert any("stripped unsafe arr_path_mappings" in r.message for r in caplog.records)
+
+    # 2. Live host with existing mappings & auto_export_dir preserves them over bundle values
+    host_media = tmp_path / "host_media"
+    host_media.mkdir()
+    host_export = host_media / "exports"
+    host_target = tmp_path / "host_target"
+    host_target.mkdir()
+    (host_target / "config.json").write_text(
+        json.dumps(
+            {
+                "arr_path_mappings": [{"remote": "/host", "local": str(host_media)}],
+                "auto_export_dir": str(host_export),
+            }
+        ),
+        encoding="utf-8",
+    )
+    import_migration_bundle(bundle_path, remap_unc_to_local=False, target_data_dir=host_target)
+    host_installed = json.loads((host_target / "config.json").read_text(encoding="utf-8"))
+    assert host_installed["arr_path_mappings"] == [{"remote": "/host", "local": str(host_media)}]
+    assert host_installed["auto_export_dir"] == str(host_export)
+
+
+def test_backup_import_sanitizes_project_json_and_all_episode_path_fields(
+    tmp_path: Path, isolated_data_dir: Path
+):
+    """Import must sanitize project.json settings.auto_export_dir and non-target episode paths."""
+    target_dir = tmp_path / "target_data"
+    target_dir.mkdir()
+    allowed_media = tmp_path / "allowed_media"
+    allowed_media.mkdir()
+    outside_dir = tmp_path / "outside"
+    outside_dir.mkdir()
+
+    outside_media = outside_dir / "movie.mkv"
+    outside_media.write_bytes(b"video")
+    outside_sub = outside_dir / "movie.el.srt"
+    outside_sub.write_text("1\n00:00:01,000 --> 00:00:02,000\nCanary\n", encoding="utf-8")
+
+    allowed_video = allowed_media / "Show.S01E01.mkv"
+    allowed_video.write_bytes(b"video")
+    allowed_sub = allowed_media / "Show.S01E01.en.srt"
+    allowed_sub.write_text("1\n00:00:01,000 --> 00:00:02,000\nHi\n", encoding="utf-8")
+
+    entries = {
+        "config.json": json.dumps(
+            {"arr_path_mappings": [{"remote": "/shows", "local": str(allowed_media)}]}
+        ).encode("utf-8"),
+        "projects/BadProj/project.json": json.dumps(
+            {
+                "show_name": "BadProj",
+                "arr_path": str(outside_dir),
+                "settings": {
+                    "auto_export_enabled": True,
+                    "auto_export_dir": str(outside_dir / "new_export_dir"),
+                },
+            }
+        ).encode("utf-8"),
+        "projects/BadProj/episodes/ep1/metadata.json": json.dumps(
+            {
+                "arr_media_path": str(outside_media),
+                "media_path": str(outside_media),
+                "arr_sub_path": str(outside_sub),
+                "arr_target_path": str(outside_sub),
+                "arr_target_paths": {"fr": str(outside_sub), "ok": str(allowed_media / "Show.S01E01.fr.srt")},
+            }
+        ).encode("utf-8"),
+        "projects/GoodProj/project.json": json.dumps(
+            {
+                "show_name": "GoodProj",
+                "settings": {
+                    "auto_export_enabled": True,
+                    "auto_export_dir": str(allowed_media / "exports"),
+                },
+            }
+        ).encode("utf-8"),
+        "projects/GoodProj/episodes/ep1/metadata.json": json.dumps(
+            {
+                "arr_media_path": str(allowed_video),
+                "arr_sub_path": str(allowed_sub),
+                "arr_target_path": str(allowed_media / "Show.S01E01.el.srt"),
+            }
+        ).encode("utf-8"),
+    }
+    bundle_path = tmp_path / "proj_ep_bundle.zip"
+    bundle_path.write_bytes(_make_bundle_bytes(entries))
+
+    import_migration_bundle(bundle_path, remap_unc_to_local=False, target_data_dir=target_dir)
+
+    bad_proj = json.loads((target_dir / "projects/BadProj/project.json").read_text(encoding="utf-8"))
+    assert bad_proj["settings"]["auto_export_dir"] == ""
+    assert "arr_path" not in bad_proj
+
+    bad_meta = json.loads((target_dir / "projects/BadProj/episodes/ep1/metadata.json").read_text(encoding="utf-8"))
+    assert "arr_media_path" not in bad_meta
+    assert "media_path" not in bad_meta
+    assert "arr_sub_path" not in bad_meta
+    assert "arr_target_path" not in bad_meta
+    assert "fr" not in bad_meta["arr_target_paths"]
+    assert bad_meta["arr_target_paths"]["ok"] == str(allowed_media / "Show.S01E01.fr.srt")
+
+    good_proj = json.loads((target_dir / "projects/GoodProj/project.json").read_text(encoding="utf-8"))
+    assert good_proj["settings"]["auto_export_dir"] == str(allowed_media / "exports")
+
+    good_meta = json.loads((target_dir / "projects/GoodProj/episodes/ep1/metadata.json").read_text(encoding="utf-8"))
+    assert good_meta["arr_media_path"] == str(allowed_video)
+    assert good_meta["arr_sub_path"] == str(allowed_sub)
+    assert good_meta["arr_target_path"] == str(allowed_media / "Show.S01E01.el.srt")
+
+
+def test_configured_media_roots_discards_root_non_dir_and_symlink(
+    tmp_path: Path, isolated_data_dir: Path, monkeypatch
+):
+    """_configured_media_roots must discard '/', drive roots, non-directories, and symlinks."""
+    from routers.episodes import _configured_media_roots
+
+    valid_dir = tmp_path / "valid_lib"
+    valid_dir.mkdir()
+    regular_file = tmp_path / "not_a_dir.txt"
+    regular_file.write_text("hi", encoding="utf-8")
+    outside_dir = tmp_path / "outside_lib"
+    outside_dir.mkdir()
+    sym_dir = tmp_path / "sym_lib"
+    try:
+        sym_dir.symlink_to(outside_dir, target_is_directory=True)
+    except OSError:
+        sym_dir = None
+
+    mappings = [
+        {"remote": "/r1", "local": "/"},
+        {"remote": "/r2", "local": r"C:\\"},
+        {"remote": "/r3", "local": str(regular_file)},
+        {"remote": "/r4", "local": str(tmp_path / "does_not_exist")},
+        {"remote": "/r5", "local": str(valid_dir)},
+    ]
+    if sym_dir is not None:
+        mappings.append({"remote": "/r6", "local": str(sym_dir)})
+
+    monkeypatch.setattr(storage, "load_global_config", lambda: {"arr_path_mappings": mappings})
+    roots = _configured_media_roots()
+
+    assert Path("/") not in roots
+    assert regular_file.resolve() not in roots
+    assert outside_dir.resolve() not in roots
+    assert valid_dir.resolve() in roots
+    assert isolated_data_dir.resolve() in roots
+
+
+def test_e2e_backup_import_and_runtime_endpoints_block_outside_and_symlink_paths(
+    tmp_path: Path, isolated_data_dir: Path, monkeypatch
+):
+    """End-to-end regression for import -> delete -> save -> probe against outside & symlink paths."""
+    from routers.episodes import router as episodes_router
+    from utils.storage_modules import atomic_io, episode_store, project_store
+
+    projects_dir = isolated_data_dir / "projects"
+    projects_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(storage, "PROJECTS_DIR", projects_dir)
+    for mod in (atomic_io, episode_store, project_store):
+        monkeypatch.setattr(mod, "PROJECTS_DIR", projects_dir)
+
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    outside_canary_srt = outside / "canary.el.srt"
+    outside_canary_srt.write_text("1\n00:00:01,000 --> 00:00:02,000\nDo not delete\n", encoding="utf-8")
+    outside_media = outside / "secret.mkv"
+    outside_media.write_bytes(b"fake-mkv")
+    outside_export_dir = outside / "should_not_exist_export_dir"
+
+    # 1. Import crafted migration bundle matching the reported exploit flow
+    bundle_bytes = _make_bundle_bytes(
+        {
+            "config.json": json.dumps(
+                {"arr_path_mappings": [{"remote": "/remote", "local": "/"}]}
+            ).encode("utf-8"),
+            "projects/TestProj/project.json": json.dumps(
+                {
+                    "show_name": "TestProj",
+                    "target_language": "Greek",
+                    "settings": {
+                        "auto_export_enabled": True,
+                        "auto_export_dir": str(outside_export_dir),
+                    },
+                }
+            ).encode("utf-8"),
+            "projects/TestProj/episodes/ep1/metadata.json": json.dumps(
+                {
+                    "arr_media_path": str(outside_media),
+                    "arr_target_path": str(outside_canary_srt),
+                    "original_filename": "ep1.srt",
+                }
+            ).encode("utf-8"),
+            "projects/TestProj/episodes/ep1/data.json": json.dumps(
+                [
+                    {
+                        "id": "1",
+                        "timecode": "00:00:01,000 --> 00:00:02,000",
+                        "original": "Hello",
+                        "translated": "Γεια",
+                        "translations": {"el": "Γεια"},
+                    }
+                ]
+            ).encode("utf-8"),
+            "projects/TestProj/episodes/ep1/original.srt": b"1\n00:00:01,000 --> 00:00:02,000\nHello\n",
+        }
+    )
+
+    probe_calls = []
+    monkeypatch.setattr(
+        embedded_subs, "resolve_tools", lambda *a, **k: embedded_subs.EmbeddedTools("ffmpeg", "ffprobe")
+    )
+    monkeypatch.setattr(
+        embedded_subs,
+        "probe_subtitle_tracks",
+        lambda path, *a, **k: probe_calls.append(path) or [],
+    )
+
+    client = _make_client(backup_router, episodes_router, embedded_router)
+
+    resp_import = client.post(
+        "/api/backup/import",
+        files={"file": ("bundle.zip", bundle_bytes, "application/zip")},
+        data={"remap_unc_to_local": "false"},
+    )
+    assert resp_import.status_code == 200
+
+    # Delete with delete_disk_file=true must not delete outside canary
+    resp_del = client.delete("/projects/TestProj/episodes/ep1/translation?delete_disk_file=true")
+    assert resp_del.status_code == 200
+    assert outside_canary_srt.exists()
+
+    # Save must succeed without creating outside_export_dir or writing next to outside_media
+    save_payload = {
+        "data": [
+            {
+                "id": "1",
+                "timecode": "00:00:01,000 --> 00:00:02,000",
+                "original": "Hello",
+                "translated": "Γεια σου",
+                "translations": {"el": "Γεια σου"},
+            }
+        ],
+        "metadata": {},
+    }
+    resp_save = client.post("/projects/TestProj/episodes/ep1/save", json=save_payload)
+    assert resp_save.status_code == 200
+    assert not outside_export_dir.exists()
+    assert not (outside / "secret.el.srt").exists()
+
+    # Probe must not probe outside_media
+    resp_probe = client.get("/projects/TestProj/episodes/ep1/embedded/probe")
+    assert resp_probe.status_code == 200
+    assert resp_probe.json()["has_media"] is False
+    assert probe_calls == []
+
+    # 2. Runtime defense-in-depth: even if config.json, project.json, and metadata.json are
+    # tampered directly on disk (root mapping + outside paths + symlinks), runtime sinks block them.
+    (isolated_data_dir / "config.json").write_text(
+        json.dumps({"arr_path_mappings": [{"remote": "/remote", "local": "/"}]}),
+        encoding="utf-8",
+    )
+    (projects_dir / "TestProj" / "project.json").write_text(
+        json.dumps(
+            {
+                "show_name": "TestProj",
+                "target_language": "Greek",
+                "settings": {
+                    "auto_export_enabled": True,
+                    "auto_export_dir": str(outside_export_dir),
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    (projects_dir / "TestProj" / "episodes" / "ep1" / "metadata.json").write_text(
+        json.dumps(
+            {
+                "arr_media_path": str(outside_media),
+                "arr_target_path": str(outside_canary_srt),
+                "original_filename": "ep1.srt",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    resp_del2 = client.delete("/projects/TestProj/episodes/ep1/translation?delete_disk_file=true")
+    assert resp_del2.status_code == 200
+    assert outside_canary_srt.exists()
+
+    resp_save2 = client.post("/projects/TestProj/episodes/ep1/save", json=save_payload)
+    assert resp_save2.status_code == 200
+    assert not outside_export_dir.exists()
+    assert not (outside / "secret.el.srt").exists()
+
+    resp_probe2 = client.get("/projects/TestProj/episodes/ep1/embedded/probe")
+    assert resp_probe2.status_code == 200
+    assert resp_probe2.json()["has_media"] is False
+    assert probe_calls == []
+
+    # 3. Symlinked export dir and symlinked media file inside DATA_DIR pointing outside are blocked
+    sym_export = isolated_data_dir / "sym_export"
+    sym_media = isolated_data_dir / "sym_secret.mkv"
+    try:
+        sym_export.symlink_to(outside, target_is_directory=True)
+        sym_media.symlink_to(outside_media)
+    except OSError:
+        return
+
+    (projects_dir / "TestProj" / "project.json").write_text(
+        json.dumps(
+            {
+                "show_name": "TestProj",
+                "target_language": "Greek",
+                "settings": {
+                    "auto_export_enabled": True,
+                    "auto_export_dir": str(sym_export / "escaped"),
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    (projects_dir / "TestProj" / "episodes" / "ep1" / "metadata.json").write_text(
+        json.dumps({"arr_media_path": str(sym_media), "original_filename": "ep1.srt"}),
+        encoding="utf-8",
+    )
+
+    resp_save3 = client.post("/projects/TestProj/episodes/ep1/save", json=save_payload)
+    assert resp_save3.status_code == 200
+    assert not (outside / "escaped").exists()
+    assert not (isolated_data_dir / "sym_secret.el.srt").exists()
+
+    resp_probe3 = client.get("/projects/TestProj/episodes/ep1/embedded/probe")
+    assert resp_probe3.status_code == 200
+    assert resp_probe3.json()["has_media"] is False
+    assert probe_calls == []
+

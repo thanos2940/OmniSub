@@ -567,8 +567,9 @@ def import_migration_bundle(
         remapped_count = 0
         if remap_unc_to_local or path_replacements:
             remapped_count = _remap_staged_paths(staging, remap_unc_to_local, path_replacements)
-        _sanitize_staged_config(staging, target_dir)
-        _sanitize_staged_episode_metadata(staging)
+        sanitized_cfg = _sanitize_staged_config(staging, target_dir)
+        _sanitize_staged_project_metadata(staging, target_dir, sanitized_cfg)
+        _sanitize_staged_episode_metadata(staging, target_dir, sanitized_cfg)
         _install_staged(staging, target_dir, db_rels)
     finally:
         shutil.rmtree(staging, ignore_errors=True)
@@ -666,18 +667,101 @@ def keep_target_server_settings(cfg: dict, live_cfg: dict) -> None:
             cfg.pop(key, None)
 
 
-def _sanitize_staged_config(staging: Path, target_dir: Path) -> None:
+def _collect_import_allowed_roots(target_dir: Path, cfg: Optional[dict]) -> Tuple[List[Path], List[str]]:
+    """Return ``(resolved_local_roots, raw_root_strings)`` permitted during backup import."""
+    from utils.media_roots import MAPPING_CONFIG_KEYS, is_native_local_path, validate_mapping_root_path
+
+    local_roots: List[Path] = []
+    raw_roots: List[str] = []
+    seen_local = set()
+
+    for base in (target_dir, target_dir / "projects"):
+        try:
+            r = Path(base).resolve()
+        except OSError:
+            continue
+        if r == r.parent:
+            continue
+        k = str(r)
+        if k not in seen_local:
+            seen_local.add(k)
+            local_roots.append(r)
+            raw_roots.append(k)
+
+    if isinstance(cfg, dict):
+        for key in MAPPING_CONFIG_KEYS:
+            mappings = cfg.get(key)
+            if not isinstance(mappings, list):
+                continue
+            for entry in mappings:
+                if not isinstance(entry, dict):
+                    continue
+                for lk in ("local", "local_path"):
+                    val = entry.get(lk)
+                    if not isinstance(val, str) or not val.strip():
+                        continue
+                    ok, _ = validate_mapping_root_path(val, require_existing_dir=False)
+                    if not ok:
+                        continue
+                    raw_roots.append(val.strip())
+                    if is_native_local_path(val):
+                        try:
+                            r = Path(val.rstrip("/\\")).resolve()
+                            if r != r.parent and str(r) not in seen_local:
+                                seen_local.add(str(r))
+                                local_roots.append(r)
+                        except OSError:
+                            pass
+
+    return local_roots, raw_roots
+
+
+def _is_safe_imported_dir_path(
+    value: Any,
+    allowed_roots: List[Path],
+    allowed_raw_roots: List[str],
+    *,
+    require_contained: bool = True,
+) -> Tuple[bool, str]:
+    """Validate an imported directory path (e.g. ``auto_export_dir`` or project path)."""
+    from utils.media_roots import (
+        is_cross_platform_path_within_raw_roots,
+        is_native_local_path,
+        is_path_within_roots,
+        validate_mapping_root_path,
+        validate_runtime_path_in_roots,
+    )
+
+    ok, reason = validate_mapping_root_path(value, require_existing_dir=False)
+    if not ok:
+        return False, reason
+
+    if is_native_local_path(value):
+        if require_contained:
+            rt_ok, _, rt_reason = validate_runtime_path_in_roots(
+                value, allowed_roots, must_exist=False, expect_dir=True
+            )
+            if not rt_ok:
+                return False, rt_reason
+        else:
+            p = Path(value.rstrip("/\\"))
+            try:
+                if p.exists() or p.parent.exists():
+                    if not is_path_within_roots(p.resolve(), allowed_roots):
+                        return False, "resolves outside allowed roots"
+            except OSError as e:
+                return False, f"os error: {e}"
+    elif require_contained:
+        if not is_cross_platform_path_within_raw_roots(value, allowed_raw_roots):
+            return False, "outside configured media roots"
+
+    return True, ""
+
+
+def _sanitize_staged_config(staging: Path, target_dir: Path) -> dict:
     """Make the staged config.json safe to install on target_dir's server."""
-    staged = staging / "config.json"
-    if not staged.is_file():
-        return
-    try:
-        with open(staged, "r", encoding="utf-8") as f:
-            cfg = json.load(f)
-    except Exception as e:
-        raise ValueError(f"Could not parse config.json in the bundle: {e}")
-    if not isinstance(cfg, dict):
-        raise ValueError("config.json in the bundle is not a JSON object")
+    from utils.media_roots import MAPPING_CONFIG_KEYS, validate_mapping_root_path
+
     live_cfg: dict = {}
     live = target_dir / "config.json"
     if live.is_file():
@@ -688,18 +772,97 @@ def _sanitize_staged_config(staging: Path, target_dir: Path) -> None:
         except Exception as e:
             # Unreadable live config: refuse rather than install one with the bundle's credentials.
             raise ValueError(f"Could not read this server's config.json ({e}); fix it before importing.")
+
+    staged = staging / "config.json"
+    if not staged.is_file():
+        return live_cfg
+    try:
+        with open(staged, "r", encoding="utf-8") as f:
+            cfg = json.load(f)
+    except Exception as e:
+        raise ValueError(f"Could not parse config.json in the bundle: {e}")
+    if not isinstance(cfg, dict):
+        raise ValueError("config.json in the bundle is not a JSON object")
+
     _blank_invalid_executable_paths(cfg, data_dir=target_dir)
     keep_target_server_settings(cfg, live_cfg)
+
+    # Preserve host-local path mappings if already configured on this server; otherwise
+    # validate every imported mapping entry and strip unsafe roots (/, C:\, .., symlinks).
+    for key in MAPPING_CONFIG_KEYS:
+        live_val = live_cfg.get(key)
+        if isinstance(live_val, list) and len(live_val) > 0:
+            if cfg.get(key) != live_val:
+                logger.info("Migration import: preserved live host %s (%d entries)", key, len(live_val))
+            cfg[key] = live_val
+            continue
+
+        if key not in cfg:
+            continue
+        raw_mappings = cfg.get(key)
+        if not isinstance(raw_mappings, list):
+            logger.warning("Migration import: stripped non-list %s from config.json", key)
+            cfg[key] = []
+            continue
+
+        sanitized_entries = []
+        for idx, entry in enumerate(raw_mappings):
+            if not isinstance(entry, dict):
+                logger.warning("Migration import: stripped non-object %s[%d] from config.json", key, idx)
+                continue
+            entry_ok = True
+            for lk in ("local", "local_path"):
+                if lk in entry and entry[lk] is not None and entry[lk] != "":
+                    ok, reason = validate_mapping_root_path(entry[lk], require_existing_dir=False)
+                    if not ok:
+                        logger.warning(
+                            "Migration import: stripped unsafe %s[%d].%s=%r from config.json (%s)",
+                            key,
+                            idx,
+                            lk,
+                            entry[lk],
+                            reason,
+                        )
+                        entry_ok = False
+                        break
+            if entry_ok:
+                sanitized_entries.append(entry)
+        cfg[key] = sanitized_entries
+
+    allowed_roots, allowed_raw_roots = _collect_import_allowed_roots(target_dir, cfg)
+
+    auto_export_key = "auto_export_dir"
+    live_export_dir = live_cfg[auto_export_key] if auto_export_key in live_cfg else None
+    if isinstance(live_export_dir, str) and live_export_dir.strip():
+        if cfg.get(auto_export_key) != live_export_dir:
+            logger.info("Migration import: preserved live host auto_export_dir=%r", live_export_dir)
+        cfg[auto_export_key] = live_export_dir
+    elif auto_export_key in cfg and cfg[auto_export_key]:
+        val = cfg[auto_export_key]
+        ok, reason = _is_safe_imported_dir_path(val, allowed_roots, allowed_raw_roots, require_contained=True)
+        if not ok:
+            logger.warning("Migration import: blanked unsafe config.json auto_export_dir=%r (%s)", val, reason)
+            cfg[auto_export_key] = ""
+
     with open(staged, "w", encoding="utf-8") as f:
         json.dump(cfg, f, indent=2)
+    return cfg
 
 
 _UNC_ABSOLUTE_RE = re.compile(r"^(?:\\\\|//)[^\\/]+[\\/][^\\/]+")
 _DRIVE_ABSOLUTE_RE = re.compile(r"^[a-zA-Z]:[\\/]")
+_SOURCE_SUBTITLE_EXTENSIONS = paths.ALLOWED_SUBTITLE_EXTENSIONS | frozenset({".sub", ".smi", ".idx"})
 
 
-def _is_safe_subtitle_target_path(value: Any) -> Tuple[bool, str]:
-    """Check whether an imported episode metadata target path is a safe absolute subtitle path."""
+def _is_safe_imported_file_path(
+    value: Any,
+    *,
+    allowed_extensions: Optional[frozenset] = None,
+    allowed_roots: Optional[List[Path]] = None,
+) -> Tuple[bool, str]:
+    """Check whether an imported episode metadata file path is a safe absolute file path."""
+    from utils.media_roots import is_filesystem_root, is_native_local_path, is_path_within_roots
+
     if not isinstance(value, str):
         return False, "not a string"
     if not value or not value.strip():
@@ -714,6 +877,8 @@ def _is_safe_subtitle_target_path(value: Any) -> Tuple[bool, str]:
     is_drive_abs = bool(_DRIVE_ABSOLUTE_RE.match(value))
     if not (is_posix_abs or is_unc_abs or is_drive_abs):
         return False, "path is not absolute"
+    if is_filesystem_root(value):
+        return False, "points to a filesystem root"
 
     parts = [p for p in re.split(r"[\\/]+", value) if p]
     if any(part == ".." for part in parts):
@@ -722,27 +887,152 @@ def _is_safe_subtitle_target_path(value: Any) -> Tuple[bool, str]:
     filename = parts[-1] if parts else ""
     if not filename or filename in (".", ".."):
         return False, "invalid filename"
-    dot_idx = filename.rfind(".")
-    ext = filename[dot_idx:].lower() if dot_idx > 0 else ""
-    if ext not in paths.ALLOWED_SUBTITLE_EXTENSIONS:
-        return False, f"disallowed subtitle extension {ext!r}"
+    if allowed_extensions is not None:
+        dot_idx = filename.rfind(".")
+        ext = filename[dot_idx:].lower() if dot_idx > 0 else ""
+        if ext not in allowed_extensions:
+            return False, f"disallowed subtitle extension {ext!r}"
 
-    try:
-        if os.path.islink(value):
-            return False, "points to a local symlink"
-        if os.path.isdir(value):
-            return False, "points to a local directory"
-    except OSError:
-        pass
+    if is_native_local_path(value):
+        try:
+            if os.path.islink(value):
+                return False, "points to a local symlink"
+            if os.path.isdir(value):
+                return False, "points to a local directory"
+            if allowed_roots is not None:
+                p = Path(value)
+                if p.exists() or p.parent.exists():
+                    if not is_path_within_roots(p.resolve(), allowed_roots):
+                        return False, "resolves outside allowed roots"
+        except OSError:
+            pass
 
     return True, ""
 
 
-def _sanitize_staged_episode_metadata(staging: Path) -> None:
-    """Strip unsafe arr_target_path and arr_targets[*].target_path values from staged episode metadata."""
+def _is_safe_subtitle_target_path(value: Any, allowed_roots: Optional[List[Path]] = None) -> Tuple[bool, str]:
+    """Check whether an imported episode metadata target path is a safe absolute subtitle path."""
+    return _is_safe_imported_file_path(
+        value,
+        allowed_extensions=paths.ALLOWED_SUBTITLE_EXTENSIONS,
+        allowed_roots=allowed_roots,
+    )
+
+
+def _sanitize_staged_project_metadata(
+    staging: Path,
+    target_dir: Optional[Path] = None,
+    sanitized_cfg: Optional[dict] = None,
+) -> None:
+    """Validate and strip unsafe export/media paths from staged ``projects/*/project.json`` files."""
     projects_dir = staging / "projects"
     if not projects_dir.is_dir():
         return
+
+    base_dir = target_dir if target_dir is not None else paths.DATA_DIR
+    allowed_roots, allowed_raw_roots = _collect_import_allowed_roots(base_dir, sanitized_cfg)
+
+    for proj_dir in projects_dir.iterdir():
+        if not proj_dir.is_dir():
+            continue
+        proj_json = proj_dir / "project.json"
+        if not proj_json.is_file():
+            continue
+        try:
+            with open(proj_json, "r", encoding="utf-8") as f:
+                proj = json.load(f)
+        except Exception as e:
+            logger.warning("Migration import: could not parse %s (%s)", proj_json, e)
+            continue
+        if not isinstance(proj, dict):
+            continue
+
+        modified = False
+        rel_label = proj_json.relative_to(staging).as_posix()
+
+        for export_key in ("auto_export_dir", "export_dir"):
+            if export_key in proj and proj[export_key] not in (None, ""):
+                val = proj[export_key]
+                ok, reason = _is_safe_imported_dir_path(val, allowed_roots, allowed_raw_roots, require_contained=True)
+                if not ok:
+                    logger.warning(
+                        "Migration import: blanked %s=%r from %s (%s)",
+                        export_key,
+                        val,
+                        rel_label,
+                        reason,
+                    )
+                    proj[export_key] = ""
+                    modified = True
+
+        for path_key in ("arr_path", "media_path", "local_path"):
+            if path_key in proj and proj[path_key] not in (None, ""):
+                val = proj[path_key]
+                ok, reason = _is_safe_imported_dir_path(val, allowed_roots, allowed_raw_roots, require_contained=False)
+                if not ok:
+                    logger.warning(
+                        "Migration import: stripped %s=%r from %s (%s)",
+                        path_key,
+                        val,
+                        rel_label,
+                        reason,
+                    )
+                    proj.pop(path_key, None)
+                    modified = True
+
+        proj_settings = proj.get("settings")
+        if isinstance(proj_settings, dict):
+            for export_key in ("auto_export_dir", "export_dir"):
+                if export_key in proj_settings and proj_settings[export_key] not in (None, ""):
+                    val = proj_settings[export_key]
+                    ok, reason = _is_safe_imported_dir_path(
+                        val, allowed_roots, allowed_raw_roots, require_contained=True
+                    )
+                    if not ok:
+                        logger.warning(
+                            "Migration import: blanked settings.%s=%r from %s (%s)",
+                            export_key,
+                            val,
+                            rel_label,
+                            reason,
+                        )
+                        proj_settings[export_key] = ""
+                        modified = True
+
+            for path_key in ("arr_path", "media_path", "local_path"):
+                if path_key in proj_settings and proj_settings[path_key] not in (None, ""):
+                    val = proj_settings[path_key]
+                    ok, reason = _is_safe_imported_dir_path(
+                        val, allowed_roots, allowed_raw_roots, require_contained=False
+                    )
+                    if not ok:
+                        logger.warning(
+                            "Migration import: stripped settings.%s=%r from %s (%s)",
+                            path_key,
+                            val,
+                            rel_label,
+                            reason,
+                        )
+                        proj_settings.pop(path_key, None)
+                        modified = True
+
+        if modified:
+            with open(proj_json, "w", encoding="utf-8") as f:
+                json.dump(proj, f, indent=2)
+
+
+def _sanitize_staged_episode_metadata(
+    staging: Path,
+    target_dir: Optional[Path] = None,
+    sanitized_cfg: Optional[dict] = None,
+) -> None:
+    """Strip unsafe subtitle and media paths from staged episode metadata."""
+    projects_dir = staging / "projects"
+    if not projects_dir.is_dir():
+        return
+
+    base_dir = target_dir if target_dir is not None else paths.DATA_DIR
+    allowed_roots, _ = _collect_import_allowed_roots(base_dir, sanitized_cfg)
 
     for proj_dir in projects_dir.iterdir():
         if not proj_dir.is_dir():
@@ -771,7 +1061,7 @@ def _sanitize_staged_episode_metadata(staging: Path) -> None:
             if "arr_target_path" in meta:
                 val = meta["arr_target_path"]
                 if val is not None and val != "":
-                    ok, reason = _is_safe_subtitle_target_path(val)
+                    ok, reason = _is_safe_subtitle_target_path(val, allowed_roots=allowed_roots)
                     if not ok:
                         logger.warning(
                             "Migration import: stripped arr_target_path=%r from %s (%s)",
@@ -782,39 +1072,130 @@ def _sanitize_staged_episode_metadata(staging: Path) -> None:
                         meta.pop("arr_target_path", None)
                         modified = True
 
+            for media_key in ("arr_media_path", "media_path"):
+                if media_key in meta:
+                    val = meta[media_key]
+                    if val is not None and val != "":
+                        ok, reason = _is_safe_imported_file_path(
+                            val, allowed_extensions=None, allowed_roots=allowed_roots
+                        )
+                        if not ok:
+                            logger.warning(
+                                "Migration import: stripped %s=%r from %s (%s)",
+                                media_key,
+                                val,
+                                rel_label,
+                                reason,
+                            )
+                            meta.pop(media_key, None)
+                            modified = True
+
+            if "arr_sub_path" in meta:
+                val = meta["arr_sub_path"]
+                if val is not None and val != "":
+                    ok, reason = _is_safe_imported_file_path(
+                        val,
+                        allowed_extensions=_SOURCE_SUBTITLE_EXTENSIONS,
+                        allowed_roots=allowed_roots,
+                    )
+                    if not ok:
+                        logger.warning(
+                            "Migration import: stripped arr_sub_path=%r from %s (%s)",
+                            val,
+                            rel_label,
+                            reason,
+                        )
+                        meta.pop("arr_sub_path", None)
+                        modified = True
+
+            raw_target_paths = meta.get("arr_target_paths")
+            if isinstance(raw_target_paths, dict):
+                for lang_key in list(raw_target_paths.keys()):
+                    val = raw_target_paths[lang_key]
+                    if val is not None and val != "":
+                        ok, reason = _is_safe_subtitle_target_path(val, allowed_roots=allowed_roots)
+                        if not ok:
+                            logger.warning(
+                                "Migration import: stripped arr_target_paths[%r]=%r from %s (%s)",
+                                lang_key,
+                                val,
+                                rel_label,
+                                reason,
+                            )
+                            raw_target_paths.pop(lang_key, None)
+                            modified = True
+            elif isinstance(raw_target_paths, list):
+                cleaned_list = []
+                for idx, val in enumerate(raw_target_paths):
+                    if val is None or val == "":
+                        continue
+                    ok, reason = _is_safe_subtitle_target_path(val, allowed_roots=allowed_roots)
+                    if not ok:
+                        logger.warning(
+                            "Migration import: stripped arr_target_paths[%d]=%r from %s (%s)",
+                            idx,
+                            val,
+                            rel_label,
+                            reason,
+                        )
+                        modified = True
+                    else:
+                        cleaned_list.append(val)
+                if modified:
+                    meta["arr_target_paths"] = cleaned_list
+            elif "arr_target_paths" in meta and raw_target_paths is not None:
+                logger.warning(
+                    "Migration import: stripped invalid arr_target_paths from %s (not a dict or list)",
+                    rel_label,
+                )
+                meta.pop("arr_target_paths", None)
+                modified = True
+
             raw_targets = meta.get("arr_targets")
             if isinstance(raw_targets, dict):
                 for lang_key, entry in raw_targets.items():
-                    if isinstance(entry, dict) and "target_path" in entry:
-                        val = entry["target_path"]
-                        if val is not None and val != "":
-                            ok, reason = _is_safe_subtitle_target_path(val)
-                            if not ok:
-                                logger.warning(
-                                    "Migration import: stripped arr_targets[%r].target_path=%r from %s (%s)",
-                                    lang_key,
-                                    val,
-                                    rel_label,
-                                    reason,
-                                )
-                                entry.pop("target_path", None)
-                                modified = True
+                    if isinstance(entry, dict):
+                        for tk in ("target_path", "sub_path", "path"):
+                            if tk in entry:
+                                val = entry[tk]
+                                if val is not None and val != "":
+                                    exts = _SOURCE_SUBTITLE_EXTENSIONS if tk == "sub_path" else paths.ALLOWED_SUBTITLE_EXTENSIONS
+                                    ok, reason = _is_safe_imported_file_path(
+                                        val, allowed_extensions=exts, allowed_roots=allowed_roots
+                                    )
+                                    if not ok:
+                                        logger.warning(
+                                            "Migration import: stripped arr_targets[%r].%s=%r from %s (%s)",
+                                            lang_key,
+                                            tk,
+                                            val,
+                                            rel_label,
+                                            reason,
+                                        )
+                                        entry.pop(tk, None)
+                                        modified = True
             elif isinstance(raw_targets, list):
                 for idx, entry in enumerate(raw_targets):
-                    if isinstance(entry, dict) and "target_path" in entry:
-                        val = entry["target_path"]
-                        if val is not None and val != "":
-                            ok, reason = _is_safe_subtitle_target_path(val)
-                            if not ok:
-                                logger.warning(
-                                    "Migration import: stripped arr_targets[%d].target_path=%r from %s (%s)",
-                                    idx,
-                                    val,
-                                    rel_label,
-                                    reason,
-                                )
-                                entry.pop("target_path", None)
-                                modified = True
+                    if isinstance(entry, dict):
+                        for tk in ("target_path", "sub_path", "path"):
+                            if tk in entry:
+                                val = entry[tk]
+                                if val is not None and val != "":
+                                    exts = _SOURCE_SUBTITLE_EXTENSIONS if tk == "sub_path" else paths.ALLOWED_SUBTITLE_EXTENSIONS
+                                    ok, reason = _is_safe_imported_file_path(
+                                        val, allowed_extensions=exts, allowed_roots=allowed_roots
+                                    )
+                                    if not ok:
+                                        logger.warning(
+                                            "Migration import: stripped arr_targets[%d].%s=%r from %s (%s)",
+                                            idx,
+                                            tk,
+                                            val,
+                                            rel_label,
+                                            reason,
+                                        )
+                                        entry.pop(tk, None)
+                                        modified = True
 
             if modified:
                 with open(meta_path, "w", encoding="utf-8") as f:

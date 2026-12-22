@@ -22,7 +22,10 @@ def _rows(ass=False):
 
 
 def _export(media, metadata, *, ext="srt", cfg=None, force=False, rows=None):
-    config = {"autopilot_protect_foreign_subs": True}
+    config = {
+        "autopilot_protect_foreign_subs": True,
+        "arr_path_mappings": [{"remote": "/media", "local": str(Path(media).parent)}],
+    }
     config.update(cfg or {})
     with patch("utils.storage.load_project_metadata", return_value={"target_language": "Greek"}), \
          patch("utils.storage.load_global_config", return_value=config), \
@@ -213,7 +216,10 @@ class TestExportGuard:
 
 
 def _export_again(media, meta):
-    config = {"autopilot_protect_foreign_subs": True}
+    config = {
+        "autopilot_protect_foreign_subs": True,
+        "arr_path_mappings": [{"remote": "/media", "local": str(Path(media).parent)}],
+    }
     with patch("utils.storage.load_project_metadata", return_value={"target_language": "Greek"}), \
          patch("utils.storage.load_global_config", return_value=config), \
          patch("utils.storage.save_episode_metadata"), \
