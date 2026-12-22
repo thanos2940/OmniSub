@@ -309,6 +309,7 @@ async def test_project_translation(project_name: str, request: TestTranslationRe
 _SERVER_OWNED_PROJECT_KEYS = frozenset({
     "name", "episodes", "bootstrapped_at", "bootstrap_error", "bootstrap_error_at", "song_lyrics_memory",
     "priority_before_ignore",
+    "path", "media_path", "root_folder_path", "series_path", "folder",
 })
 _SERVER_OWNED_PROJECT_PREFIXES = ("arr_", "context_cache_", "bazarr_")
 _CLIENT_ARR_KEYS = frozenset({"arr_disabled"})
@@ -328,6 +329,25 @@ def _client_project_fields(data: Dict) -> Dict:
     if dropped:
         logging.getLogger(__name__).info("update_project: ignored server-owned fields %s", sorted(dropped))
     return kept
+
+
+def _validate_project_settings(settings_data: object) -> None:
+    """Reject ``settings.auto_export_dir`` values that resolve outside allowed roots."""
+    if not isinstance(settings_data, dict) or "auto_export_dir" not in settings_data:
+        return
+    raw_dir = settings_data.get("auto_export_dir")
+    if raw_dir is None:
+        return
+    if not isinstance(raw_dir, str):
+        raise HTTPException(status_code=400, detail="settings.auto_export_dir must be a string path.")
+    if not raw_dir.strip():
+        return
+    from utils.paths import resolve_contained_dir
+    if resolve_contained_dir(raw_dir) is None:
+        raise HTTPException(
+            status_code=400,
+            detail="settings.auto_export_dir must stay within DATA_DIR or a configured arr_path_mappings local root.",
+        )
 
 
 def _check_parent(project_name: str, parent: Optional[str]) -> None:
@@ -351,6 +371,8 @@ async def update_project(project_name: str, data: Dict, background_tasks: Backgr
     data = _client_project_fields(data)
     if "parent_project" in data:
         _check_parent(project_name, data.get("parent_project"))
+    if "settings" in data:
+        _validate_project_settings(data.get("settings"))
 
     old_glossary = metadata.get("glossary", {}).get("terms", [])
 

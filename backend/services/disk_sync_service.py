@@ -272,12 +272,22 @@ class DiskSyncService:
             resolver = PathResolver(gc.get("arr_path_mappings", []))
 
         # 1. Project-level path metadata
+        from utils.paths import get_allowed_project_roots, resolve_contained_dir
+        allowed_roots = get_allowed_project_roots(global_config=gc)
         for key in ("path", "media_path", "root_folder_path", "arr_path", "series_path", "folder"):
             p_val = proj_meta.get(key)
             if p_val:
                 try:
                     resolved_p_val = resolver.resolve(p_val)
                     p = Path(resolved_p_val) if resolved_p_val else Path(p_val)
+                    if key != "arr_path":
+                        contained = resolve_contained_dir(p, allowed_roots=allowed_roots)
+                        if contained is None:
+                            logger.warning(
+                                f"Skipping uncontained fallback project {key} directory {p_val!r} for {project_name}"
+                            )
+                            continue
+                        p = contained
                     if p.is_dir():
                         add_dir(p, known_exists=True)
                         # Look for season and media subdirectories
@@ -286,12 +296,23 @@ class DiskSyncService:
                                 if not sub_entry.is_dir() or sub_entry.name.startswith(".") or sub_entry.name in ("__pycache__", "node_modules"):
                                     continue
                                 sub = Path(sub_entry.path)
+                                if key != "arr_path":
+                                    contained_sub = resolve_contained_dir(sub, allowed_roots=allowed_roots)
+                                    if contained_sub is None:
+                                        continue
+                                    sub = contained_sub
                                 if SEASON_DIR_PATTERN.search(sub_entry.name) or re.search(r"season\s*\d+|specials", sub_entry.name, re.IGNORECASE):
                                     add_dir(sub, known_exists=True)
                                     with os.scandir(sub) as it2:
                                         for sub2_entry in it2:
                                             if sub2_entry.is_dir() and not sub2_entry.name.startswith("."):
-                                                add_dir(Path(sub2_entry.path), known_exists=True)
+                                                sub2 = Path(sub2_entry.path)
+                                                if key != "arr_path":
+                                                    contained_sub2 = resolve_contained_dir(sub2, allowed_roots=allowed_roots)
+                                                    if contained_sub2 is None:
+                                                        continue
+                                                    sub2 = contained_sub2
+                                                add_dir(sub2, known_exists=True)
                                 else:
                                     add_dir(sub, known_exists=True)
                 except Exception as e:

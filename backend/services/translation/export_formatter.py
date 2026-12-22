@@ -11,6 +11,7 @@ from typing import Any, List, Dict, Optional, Tuple
 
 from utils import storage
 from utils.language_codes import to_code, output_filename_from_original
+from utils.paths import get_allowed_project_roots, resolve_contained_dir
 from utils.subtitle_fixer import _run_se_cli, SubtitleEditUnavailable  # noqa: F401 — _run_se_cli: re-exported by translation_service
 from utils.translation_lookup import get_entry_translation
 import utils.source_clean as source_clean
@@ -191,6 +192,7 @@ def resolve_cross_share_media(
         proj_meta = storage.load_project_metadata(proj_name) if proj_name else None
 
     if proj_meta:
+        allowed_roots = get_allowed_project_roots(global_config=global_config)
         parent_dir_name = Path(media_path).parent.name
         for pkey in ("arr_path", "path", "media_path", "root_folder_path"):
             cand_folder = proj_meta.get(pkey)
@@ -205,6 +207,15 @@ def resolve_cross_share_media(
             if not resolved_folder:
                 continue
             rf_path = Path(resolved_folder)
+            if pkey != "arr_path":
+                contained = resolve_contained_dir(rf_path, allowed_roots=allowed_roots)
+                if contained is None:
+                    logger.warning(
+                        f"Skipped uncontained fallback project {pkey} directory {cand_folder!r} "
+                        f"during stale media resolution"
+                    )
+                    continue
+                rf_path = contained
 
             scanned = _scan_root_2level_cached(rf_path, dir_listing_cache, video_exts)
             if scanned is None:
@@ -725,16 +736,23 @@ def auto_export_translated_subtitle(project_name: str, episode_name: str, parsed
         project_settings = proj_meta.get("settings", {})
         if project_settings.get("auto_export_enabled") and project_settings.get("auto_export_dir"):
             export_dir = project_settings.get("auto_export_dir")
-            os.makedirs(export_dir, exist_ok=True)
-            
-            export_path = _auto_export_dir_path(export_dir, metadata.get("original_filename"),
-                                                f"{episode_name}.{ext}", tgt_lang)
-            if export_path is None:
-                logger.warning(f"Skipped auto-export for {project_name}/{episode_name}: the file name "
-                               f"{metadata.get('original_filename')!r} would land outside {export_dir!r}")
+            contained_export_dir = resolve_contained_dir(export_dir, global_config=gc)
+            if contained_export_dir is None:
+                logger.warning(
+                    f"Skipped auto-export for {project_name}/{episode_name}: "
+                    f"auto_export_dir {export_dir!r} is outside allowed roots"
+                )
             else:
-                _atomic_write_text(export_path, translated_srt_content, "utf-8")
-                logger.info(f"Auto-exported translated subtitle to dir: {export_path}")
+                os.makedirs(contained_export_dir, exist_ok=True)
+                
+                export_path = _auto_export_dir_path(str(contained_export_dir), metadata.get("original_filename"),
+                                                    f"{episode_name}.{ext}", tgt_lang)
+                if export_path is None:
+                    logger.warning(f"Skipped auto-export for {project_name}/{episode_name}: the file name "
+                                   f"{metadata.get('original_filename')!r} would land outside {contained_export_dir!r}")
+                else:
+                    _atomic_write_text(export_path, translated_srt_content, "utf-8")
+                    logger.info(f"Auto-exported translated subtitle to dir: {export_path}")
             
     except Exception as e:
         logger.error(f"Error auto-exporting translated subtitle for {project_name}/{episode_name}: {e}", exc_info=True)
