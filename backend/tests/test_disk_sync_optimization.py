@@ -875,3 +875,225 @@ class TestSubtitleIndexEquivalenceAndScaling:
             assert meta["arr_has_target"] is True
             assert meta["arr_target_path"] is not None
             assert meta["arr_sub_path"] is not None
+
+
+class TestDiskSyncBatchedQueueReconciliation:
+    """Verify per-episode SQLite queue reconciliation is batched into O(1) transactions
+    while preserving exact semantics for export_retry, mode, agent_task_id, and force rows.
+    """
+
+    @staticmethod
+    def _trace_sql(conn):
+        statements = []
+        write_txns = 0
+        in_explicit_tx = False
+
+        def _callback(sql: str):
+            nonlocal write_txns, in_explicit_tx
+            s = sql.strip()
+            if not s:
+                return
+            statements.append(s)
+            upper = s.upper()
+            if upper.startswith("BEGIN"):
+                in_explicit_tx = True
+            elif upper.startswith("COMMIT") or upper.startswith("END"):
+                if in_explicit_tx:
+                    write_txns += 1
+                    in_explicit_tx = False
+            elif upper.startswith("ROLLBACK"):
+                in_explicit_tx = False
+            elif not in_explicit_tx and upper.startswith(("INSERT", "UPDATE", "DELETE")):
+                write_txns += 1
+
+        conn.set_trace_callback(_callback)
+        return statements, lambda: write_txns
+
+    def test_batched_completion_and_requeue_bounded_sqlite_statements_and_semantics(self, tmp_path):
+        from utils.translation_queue import KIND_EXPORT_RETRY
+        from utils.jobs_manager import jobs, JobStatus
+
+        project = "BatchedQueueReconcileShow"
+        num_episodes = 40
+        media_dir = _make_completed_project(tmp_path, project, num_episodes=num_episodes)
+        q = TranslationQueue()
+
+        # 1..15: target subtitle exists on disk + active queue rows:
+        #   - 1..10: normal pending rows -> MUST be completed
+        #   - 11: options.mode='gap_fill' -> MUST remain pending
+        #   - 12: options.agent_task_id='task_xyz' -> MUST remain pending
+        #   - 13: options.force=True -> MUST remain pending
+        #   - 14..15: normal pending rows with in-memory running/pending jobs -> MUST complete jobs
+        normal_complete_eps = [f"S01E{i:02d}" for i in range(1, 11)] + ["S01E14", "S01E15"]
+        protected_ids = {}
+        for i in range(1, 16):
+            ep = f"S01E{i:02d}"
+            opts = None
+            if i == 11:
+                opts = {"mode": "gap_fill"}
+            elif i == 12:
+                opts = {"agent_task_id": "task_xyz"}
+            elif i == 13:
+                opts = {"force": True}
+            item_id = q.enqueue(project, ep, kind=KIND_TRANSLATION, options=opts)
+            if opts:
+                protected_ids[ep] = item_id
+
+        jobs["job_batch_14"] = JobStatus(
+            id="job_batch_14", status="running", progress=10.0, message="Working",
+            project_name=project, episode_name="S01E14",
+        )
+        jobs["job_batch_15"] = JobStatus(
+            id="job_batch_15", status="pending", progress=0.0, message="Queued",
+            project_name=project, episode_name="S01E15",
+        )
+        jobs["job_batch_11"] = JobStatus(
+            id="job_batch_11", status="running", progress=50.0, message="Gap filling",
+            project_name=project, episode_name="S01E11",
+        )
+
+        # 16..40: target subtitle removed from disk:
+        #   - 16..25: existing completed KIND_TRANSLATION rows -> MUST be reset to pending
+        #   - 26..35: no queue row -> MUST be enqueued via enqueue_translations
+        #   - 36..40: pending KIND_EXPORT_RETRY (mixed case on 36, 37) -> MUST NOT be marked removed or requeued
+        for i in range(16, 41):
+            ep = f"S01E{i:02d}"
+            (media_dir / f"{project} - {ep}.el.srt").unlink()
+
+        with q._conn() as conn:
+            for i in range(16, 26):
+                ep = f"S01E{i:02d}"
+                conn.execute(
+                    "INSERT INTO translation_queue "
+                    "(id, project_name, episode_name, status, kind, priority, created_at, completed_at, last_error) "
+                    "VALUES (?, ?, ?, 'completed', ?, 2, '2026-01-01T00:00:00Z', '2026-01-01T01:00:00Z', 'old err')",
+                    (f"existing_{ep}", project, ep, KIND_TRANSLATION),
+                )
+            for i in range(36, 41):
+                ep = f"s01e{i:02d}" if i in (36, 37) else f"S01E{i:02d}"
+                status = "queued" if i == 37 else ("running" if i == 38 else "pending")
+                conn.execute(
+                    "INSERT INTO translation_queue "
+                    "(id, project_name, episode_name, status, kind, priority, created_at) "
+                    "VALUES (?, ?, ?, ?, ?, 1, '2026-01-01T00:00:00Z')",
+                    (f"retry_{i}", project.lower() if i == 36 else project, ep, status, KIND_EXPORT_RETRY),
+                )
+            conn.commit()
+
+        service = DiskSyncService()
+        try:
+            with q._conn() as conn:
+                statements, get_write_txns = self._trace_sql(conn)
+                res = service.sync_project_disk(
+                    project,
+                    re_queue_removed=True,
+                    import_cues=False,
+                    auto_add_new_episodes=False,
+                    auto_rename_matching_media=False,
+                )
+                conn.set_trace_callback(None)
+        finally:
+            for jid in ("job_batch_14", "job_batch_15", "job_batch_11"):
+                jobs.pop(jid, None)
+
+        assert res["success"] is True
+        assert res["queue_completed"] == len(normal_complete_eps)  # 12
+        assert res["translations_removed"] == 20  # 16..35 (36..40 protected by export_retry)
+        assert res["queue_requeued"] == 20  # 10 reset + 10 newly enqueued
+
+        # Bounded SQLite writes: at most 3 write transactions (1 complete + 1 reset + 1 enqueue_many)
+        # instead of 12 + 10 + 10 = 32+ per-episode transactions.
+        write_txns = get_write_txns()
+        assert write_txns <= 3, f"Expected <= 3 SQLite write transactions, got {write_txns}: {statements}"
+        # Total SQLite statements should be bounded (pre-loop 2 SELECTs + mark_tasks_completed + reset + enqueue_many)
+        assert len(statements) <= 30, f"Expected bounded SQLite statements, got {len(statements)}: {statements}"
+
+        # Functional equivalence checks:
+        for ep in normal_complete_eps:
+            item = q.find_item(project, ep, "", KIND_TRANSLATION)
+            assert item is not None and item["status"] == "completed", f"{ep} should be completed"
+
+        for ep, item_id in protected_ids.items():
+            item = q.get_item(item_id)
+            assert item is not None and item["status"] == "pending", f"Protected {ep} should remain pending"
+
+        for i in range(16, 26):
+            ep = f"S01E{i:02d}"
+            item = q.get_item(f"existing_{ep}")
+            assert item["status"] == "pending"
+            assert item["completed_at"] is None
+            assert item["last_error"] is None
+
+        for i in range(26, 36):
+            ep = f"S01E{i:02d}"
+            item = q.find_item(project, ep, "", KIND_TRANSLATION)
+            assert item is not None and item["status"] == "pending", f"Missing {ep} should be enqueued"
+
+        for i in range(36, 41):
+            ep = f"S01E{i:02d}"
+            meta = storage.load_episode_metadata(project, ep)
+            assert meta["arr_has_target"] is True, f"{ep} with export_retry must not be marked removed"
+
+    def test_mark_tasks_completed_updates_in_memory_jobs_once(self, tmp_path):
+        from utils.jobs_manager import jobs, JobStatus
+
+        project = "BatchJobsShow"
+        _make_completed_project(tmp_path, project, num_episodes=4)
+        q = TranslationQueue()
+        for i in range(1, 4):
+            q.enqueue(project, f"S01E{i:02d}", kind=KIND_TRANSLATION)
+        # S01E04 has mode option -> must not complete queue row or job
+        q.enqueue(project, "S01E04", kind=KIND_TRANSLATION, options={"mode": "gap_fill"})
+
+        for i in range(1, 5):
+            jobs[f"bj_{i}"] = JobStatus(
+                id=f"bj_{i}",
+                status="running" if i % 2 else "pending",
+                progress=25.0,
+                message="Translating",
+                project_name=project,
+                episode_name=f"S01E{i:02d}",
+            )
+
+        try:
+            done = agent_task_service.mark_tasks_completed(
+                project, ["S01E01", "S01E02", "S01E03", "S01E04", "S01E01"]
+            )
+            assert done == 3
+            assert jobs["bj_1"].status == "completed"
+            assert jobs["bj_2"].status == "completed"
+            assert jobs["bj_3"].status == "completed"
+            assert jobs["bj_4"].status == "pending"
+        finally:
+            for i in range(1, 5):
+                jobs.pop(f"bj_{i}", None)
+
+    def test_pending_export_retry_preload_error_falls_back_safely(self, tmp_path, monkeypatch):
+        from utils.translation_queue import KIND_EXPORT_RETRY
+
+        project = "ExportRetryFallbackShow"
+        media_dir = _make_completed_project(tmp_path, project, num_episodes=2)
+        for i in (1, 2):
+            (media_dir / f"{project} - S01E{i:02d}.el.srt").unlink()
+
+        q = TranslationQueue()
+        with q._conn() as conn:
+            conn.execute(
+                "INSERT INTO translation_queue (id, project_name, episode_name, status, kind, priority, created_at) "
+                "VALUES ('fallback_retry_1', ?, 'S01E01', 'pending', ?, 1, '2026-01-01T00:00:00Z')",
+                (project, KIND_EXPORT_RETRY),
+            )
+            conn.commit()
+
+        def failing_preload(self, project_name):
+            raise RuntimeError("simulated preload failure")
+
+        monkeypatch.setattr(TranslationQueue, "get_pending_export_retry_episodes", failing_preload)
+        service = DiskSyncService()
+        res = service.sync_project_disk(project, re_queue_removed=True, import_cues=False, auto_add_new_episodes=False)
+        assert res["success"] is True
+        assert res["translations_removed"] == 1
+        assert res["queue_requeued"] == 1
+        assert storage.load_episode_metadata(project, "S01E01")["arr_has_target"] is True
+        assert storage.load_episode_metadata(project, "S01E02")["arr_has_target"] is False
+
