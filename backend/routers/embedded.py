@@ -733,42 +733,66 @@ async def batch_extract_embedded_endpoint(project_name: str, background_tasks: B
     return {"job_id": job_id}
 
 
+_OUTSIDE_MEDIA_ROOT_DETAIL = "Path is outside configured media roots."
+
+
 def _validate_media_probe_target_sync(media_path: str):
-    """Validate media_path with a single stat() call and resolve tools/config off the event loop."""
+    """Validate media_path extension and configured media root containment before stat()."""
+    from utils.media_paths import configured_media_roots, resolve_within_roots
     from utils.subtitle_naming import VIDEO_EXTS
 
-    p = Path(media_path)
-    try:
-        st = p.stat()
-    except OSError:
-        raise HTTPException(status_code=400, detail=f"File does not exist: {media_path}")
+    if "\x00" in media_path:
+        raise HTTPException(status_code=400, detail=_OUTSIDE_MEDIA_ROOT_DETAIL)
 
-    if not stat.S_ISREG(st.st_mode) or p.suffix.lower() not in VIDEO_EXTS:
+    p = Path(media_path)
+    if p.suffix.lower() not in VIDEO_EXTS:
         raise HTTPException(
             status_code=400,
-            detail=f"Not a video file (expected one of {', '.join(sorted(VIDEO_EXTS))}): {media_path}",
+            detail=f"Not a video file (expected one of {', '.join(sorted(VIDEO_EXTS))})",
         )
 
     tools, global_config = _get_tools_and_config()
+    allowed_roots = configured_media_roots(global_config=global_config)
+    resolved = resolve_within_roots(p, allowed_roots)
+    if resolved is None:
+        raise HTTPException(status_code=400, detail=_OUTSIDE_MEDIA_ROOT_DETAIL)
+
+    if resolved.suffix.lower() not in VIDEO_EXTS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Not a video file (expected one of {', '.join(sorted(VIDEO_EXTS))})",
+        )
+
+    try:
+        st = resolved.stat()
+    except OSError:
+        raise HTTPException(status_code=400, detail=f"File does not exist: {media_path}")
+
+    if not stat.S_ISREG(st.st_mode):
+        raise HTTPException(
+            status_code=400,
+            detail=f"Not a video file (expected one of {', '.join(sorted(VIDEO_EXTS))})",
+        )
+
     if not tools:
         raise HTTPException(status_code=400, detail="ffmpeg / ffprobe not found on system or settings.")
 
-    return p.name, st.st_size, tools, global_config
+    return str(resolved), resolved.name, st.st_size, tools, global_config
 
 
 @router.post("/api/settings/test-media-probe")
 async def test_media_probe_endpoint(request: ProbeMediaTestRequest):
-    """Diagnostic tool endpoint to test ffprobe on any arbitrary video file path from the settings UI."""
+    """Diagnostic tool endpoint to test ffprobe on a video file inside configured media roots."""
     media_path = (request.media_path or "").strip()
     if not media_path:
         raise HTTPException(status_code=400, detail="media_path is required")
 
-    media_filename, file_size_bytes, tools, global_config = await asyncio.to_thread(
+    resolved_path, media_filename, file_size_bytes, tools, global_config = await asyncio.to_thread(
         _validate_media_probe_target_sync, media_path
     )
 
     loop = asyncio.get_running_loop()
-    tracks = await loop.run_in_executor(None, embedded_subs.probe_subtitle_tracks, media_path, tools)
+    tracks = await loop.run_in_executor(None, embedded_subs.probe_subtitle_tracks, resolved_path, tools)
 
     source_lang = global_config.get("arr_source_language", "en")
     keywords = embedded_subs.parse_keywords(global_config.get("embedded_deprioritize_keywords"))

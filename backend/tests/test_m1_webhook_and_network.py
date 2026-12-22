@@ -263,6 +263,7 @@ async def test_arr_test_path_timeout_on_hanging_smb(monkeypatch):
 async def test_arr_test_path_timeout_does_not_block_event_loop_when_os_path_exists_hangs(monkeypatch):
     import os
     import threading
+    from pathlib import Path
     from routers.schemas import PathTestRequest
     from routers.integrations import arr_test_path
 
@@ -280,6 +281,8 @@ async def test_arr_test_path_timeout_does_not_block_event_loop_when_os_path_exis
         return False
 
     monkeypatch.setattr(os.path, "exists", hanging_exists)
+    monkeypatch.setattr("utils.media_paths.configured_media_roots", lambda **kw: [Path(r"\\OfflineNAS\tv")])
+    monkeypatch.setattr("utils.media_paths.resolve_within_roots", lambda candidate, roots: Path(candidate))
 
     # Shorten wait_for timeout for fast test execution while keeping real asyncio.TimeoutError path
     orig_wait_for = asyncio.wait_for

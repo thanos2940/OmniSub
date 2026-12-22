@@ -162,6 +162,11 @@ def test_test_media_probe_endpoint(client, tmp_path, monkeypatch):
     fake_tracks = [
         SubtitleTrack(index=1, codec="ass", language="eng", title="English", frames=120),
     ]
+    monkeypatch.setattr(
+        storage,
+        "load_global_config",
+        lambda: {"arr_path_mappings": [{"remote": "/media", "local": str(tmp_path)}]},
+    )
     monkeypatch.setattr(embedded_subs, "resolve_tools", lambda *a, **k: embedded_subs.EmbeddedTools("ffmpeg", "ffprobe"))
     monkeypatch.setattr(embedded_subs, "probe_subtitle_tracks", lambda *a, **k: fake_tracks)
 
@@ -399,6 +404,11 @@ def test_test_media_probe_endpoint_single_stat_and_errors(client, tmp_path, monk
     fake_tracks = [
         SubtitleTrack(index=1, codec="ass", language="eng", title="English", frames=120),
     ]
+    monkeypatch.setattr(
+        storage,
+        "load_global_config",
+        lambda: {"arr_path_mappings": [{"remote": "/media", "local": str(tmp_path)}]},
+    )
     monkeypatch.setattr(embedded_subs, "resolve_tools", lambda *a, **k: embedded_subs.EmbeddedTools("ffmpeg", "ffprobe"))
     monkeypatch.setattr(embedded_subs, "probe_subtitle_tracks", lambda *a, **k: fake_tracks)
 
@@ -455,6 +465,11 @@ async def test_probe_endpoints_offload_slow_nas_io(sample_project, tmp_path, mon
     fake_tracks = [
         SubtitleTrack(index=1, codec="ass", language="eng", title="English", frames=100),
     ]
+    monkeypatch.setattr(
+        storage,
+        "load_global_config",
+        lambda: {"arr_path_mappings": [{"remote": "/media", "local": str(tmp_path)}]},
+    )
     monkeypatch.setattr(embedded_subs, "resolve_tools", lambda *a, **k: embedded_subs.EmbeddedTools("ffmpeg", "ffprobe"))
     monkeypatch.setattr(embedded_subs, "probe_subtitle_tracks", lambda *a, **k: fake_tracks)
     monkeypatch.setattr(
