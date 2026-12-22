@@ -614,13 +614,8 @@ async def run_repair_pass(
         if residual:
             reconcile_review_flags(
                 parsed_srt[idx],
-                resolved_issues=t.get("issues") or [],
-                residual_issues=residual,
-                resolved_patterns=(
-                    FOREIGN_SCRIPT_NOTE_PATTERNS
-                    if _has_foreign_script_issue(t.get("issues") or [])
-                    else None
-                ),
+                resolved_issues=[],
+                residual_issues=t.get("issues") or [],
             )
             continue
 
@@ -666,8 +661,8 @@ async def run_repair_pass(
         if idx in alignment_candidate_indices and idx in residual_drift_by_idx:
             reconcile_review_flags(
                 parsed_srt[idx],
-                resolved_issues=t.get("issues") or [],
-                residual_issues=residual_drift_by_idx[idx],
+                resolved_issues=[],
+                residual_issues=t.get("issues") or [],
             )
             continue
 
