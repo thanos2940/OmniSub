@@ -155,7 +155,15 @@ def _init():
                     arr_tmdb_id TEXT,
                     arr_imdb_id TEXT,
                     arr_year INTEGER,
+                    arr_radarr_id TEXT,
                     PRIMARY KEY (projects_root, name)
+                )
+                """
+            )
+            c.execute(
+                """
+                CREATE TABLE IF NOT EXISTS projects_index_radarr_stale (
+                    projects_root TEXT PRIMARY KEY
                 )
                 """
             )
@@ -168,9 +176,19 @@ def _init():
                 c.execute("ALTER TABLE projects_index ADD COLUMN arr_imdb_id TEXT")
             if "arr_year" not in pcols:
                 c.execute("ALTER TABLE projects_index ADD COLUMN arr_year INTEGER")
+            if "arr_radarr_id" not in pcols:
+                c.execute("ALTER TABLE projects_index ADD COLUMN arr_radarr_id TEXT")
+                c.execute(
+                    "INSERT OR IGNORE INTO projects_index_radarr_stale (projects_root) "
+                    "SELECT DISTINCT projects_root FROM projects_index"
+                )
             c.execute(
                 "CREATE INDEX IF NOT EXISTS idx_pi_root_parent "
                 "ON projects_index(projects_root, parent_project, name)"
+            )
+            c.execute(
+                "CREATE INDEX IF NOT EXISTS idx_pi_root_radarr "
+                "ON projects_index(projects_root, arr_radarr_id, name)"
             )
             c.execute(
                 """
@@ -542,6 +560,13 @@ def _optional_int(value) -> Optional[int]:
         return None
 
 
+def _normalize_radarr_id(value) -> Optional[str]:
+    if value is None or isinstance(value, bool):
+        return None
+    text = str(value).strip()
+    return text if text else None
+
+
 def _project_summary_row(projects_root: str, name: str, meta: Dict) -> Tuple:
     """Build a projects_index parameter tuple from project metadata."""
     from utils.storage_modules.project_store import resolve_project_priority
@@ -570,6 +595,7 @@ def _project_summary_row(projects_root: str, name: str, meta: Dict) -> Tuple:
         _optional_str(meta.get("arr_tmdb_id")),
         _optional_str(meta.get("arr_imdb_id")),
         _optional_int(meta.get("arr_year")),
+        _normalize_radarr_id(meta.get("arr_radarr_id")),
     )
 
 
@@ -584,9 +610,9 @@ def upsert_project(projects_root: str, name: str, meta: Dict) -> None:
                     projects_root, name, show_name, type, arr_source, arr_media_type,
                     target_language, parent_project, arr_last_sync, translation_priority,
                     arr_disabled, arr_total_episodes, arr_translated_episodes,
-                    arr_tvdb_id, arr_tmdb_id, arr_imdb_id, arr_year
+                    arr_tvdb_id, arr_tmdb_id, arr_imdb_id, arr_year, arr_radarr_id
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(projects_root, name) DO UPDATE SET
                     show_name=excluded.show_name,
                     type=excluded.type,
@@ -602,7 +628,8 @@ def upsert_project(projects_root: str, name: str, meta: Dict) -> None:
                     arr_tvdb_id=excluded.arr_tvdb_id,
                     arr_tmdb_id=excluded.arr_tmdb_id,
                     arr_imdb_id=excluded.arr_imdb_id,
-                    arr_year=excluded.arr_year
+                    arr_year=excluded.arr_year,
+                    arr_radarr_id=excluded.arr_radarr_id
                 """,
                 row,
             )
@@ -636,12 +663,16 @@ def replace_projects_for_root(projects_root: str, rows: List[Tuple]) -> None:
                         projects_root, name, show_name, type, arr_source, arr_media_type,
                         target_language, parent_project, arr_last_sync, translation_priority,
                         arr_disabled, arr_total_episodes, arr_translated_episodes,
-                        arr_tvdb_id, arr_tmdb_id, arr_imdb_id, arr_year
+                        arr_tvdb_id, arr_tmdb_id, arr_imdb_id, arr_year, arr_radarr_id
                     )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     rows,
                 )
+            c.execute(
+                "DELETE FROM projects_index_radarr_stale WHERE projects_root=?",
+                (projects_root,),
+            )
             c.commit()
     except Exception as e:
         logger.debug(f"metadata_index replace_projects_for_root failed: {e}")
@@ -660,7 +691,8 @@ def list_projects_index(projects_root: str) -> Optional[List[Dict]]:
                        target_language, parent_project, arr_last_sync,
                        translation_priority, arr_disabled,
                        arr_total_episodes, arr_translated_episodes,
-                       arr_tvdb_id, arr_tmdb_id, arr_imdb_id, arr_year
+                       arr_tvdb_id, arr_tmdb_id, arr_imdb_id, arr_year,
+                       arr_radarr_id
                 FROM projects_index
                 WHERE projects_root = ?
                 """,
@@ -688,6 +720,7 @@ def list_projects_index(projects_root: str) -> Optional[List[Dict]]:
                 "arr_tmdb_id": r["arr_tmdb_id"],
                 "arr_imdb_id": r["arr_imdb_id"],
                 "arr_year": r["arr_year"],
+                "arr_radarr_id": r["arr_radarr_id"],
             })
         return out
     except Exception as e:
@@ -804,6 +837,48 @@ def list_playback_candidates(projects_root: str) -> Optional[List[Dict]]:
         return None
 
 
+def is_radarr_index_stale(projects_root: str) -> bool:
+    """Return True if projects_root has legacy projects_index rows created before
+    arr_radarr_id was added and has not yet been backfilled."""
+    try:
+        with _conn() as c:
+            row = c.execute(
+                "SELECT 1 FROM projects_index_radarr_stale WHERE projects_root = ? LIMIT 1",
+                (projects_root,),
+            ).fetchone()
+        return row is not None
+    except Exception as e:
+        logger.warning(f"metadata_index is_radarr_index_stale failed: {e}")
+        return True
+
+
+def find_project_by_radarr_id(projects_root: str, radarr_id) -> Optional[str]:
+    """Return the first project name matching arr_radarr_id for projects_root.
+
+    Uses the composite index idx_pi_root_radarr. Returns None when no row matches
+    or on SQLite error.
+    """
+    normalized = _normalize_radarr_id(radarr_id)
+    if normalized is None:
+        return None
+    try:
+        with _conn() as c:
+            row = c.execute(
+                """
+                SELECT name
+                FROM projects_index
+                WHERE projects_root = ? AND arr_radarr_id = ?
+                ORDER BY name
+                LIMIT 1
+                """,
+                (projects_root, normalized),
+            ).fetchone()
+        return row["name"] if row else None
+    except Exception as e:
+        logger.warning(f"metadata_index find_project_by_radarr_id failed for {radarr_id}: {e}")
+        return None
+
+
 def set_project_disabled(project: str, disabled: bool) -> int:
     try:
         with _conn() as c:
@@ -883,6 +958,12 @@ class MetadataIndex:
 
     def list_playback_candidates(self, projects_root: str) -> Optional[List[Dict]]:
         return list_playback_candidates(projects_root)
+
+    def is_radarr_index_stale(self, projects_root: str) -> bool:
+        return is_radarr_index_stale(projects_root)
+
+    def find_project_by_radarr_id(self, projects_root: str, radarr_id) -> Optional[str]:
+        return find_project_by_radarr_id(projects_root, radarr_id)
 
     def count_project_episodes(self, project: str) -> Optional[Tuple[int, int]]:
         return count_project_episodes(project)

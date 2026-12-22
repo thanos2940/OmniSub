@@ -2322,22 +2322,33 @@ class MediaSyncEngine:
 
     @staticmethod
     def _find_project_by_radarr_id(storage, radarr_id) -> Optional[str]:
-        """Scan existing projects for one already linked to this Radarr movie id.
+        """Find an existing project already linked to this Radarr movie id.
 
-        Used by single-movie paths (webhook) that don't have full_sync's
-        precomputed adoption map, so a legacy-named project is still adopted
-        rather than duplicated. A full project scan is fine here — this only
-        runs per webhook event, not in a per-movie sync loop.
+        Uses SQLite-backed ``storage.find_project_by_radarr_id`` when available,
+        falling back to a full project scan for test doubles or on lookup errors.
         """
-        if radarr_id is None:
+        if radarr_id is None or isinstance(radarr_id, bool):
             return None
+        target = str(radarr_id).strip()
+        if not target:
+            return None
+
+        finder = getattr(storage, "find_project_by_radarr_id", None)
+        if callable(finder):
+            try:
+                matched = finder(radarr_id)
+                if matched is None or isinstance(matched, str):
+                    return matched
+            except Exception as e:
+                logger.warning(f"Indexed radarr_id lookup failed for {radarr_id}, falling back to scan: {e}")
+
         try:
             for p_name in storage.list_projects():
                 meta = storage.load_project_metadata(p_name)
                 if not meta:
                     continue
                 rid = meta.get("arr_radarr_id")
-                if rid is not None and str(rid) == str(radarr_id):
+                if rid is not None and not isinstance(rid, bool) and str(rid).strip() == target:
                     return p_name
         except Exception as e:
             logger.warning(f"Failed to scan projects for radarr_id {radarr_id}: {e}")

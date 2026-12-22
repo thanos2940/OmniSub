@@ -4,10 +4,12 @@ SQLite-backed hierarchy and playback lookups on projects_index."""
 import json
 import shutil
 import sqlite3
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
 
+from integrations.media_sync_engine import MediaSyncEngine
 from routers import glossary_context
 from services import playback
 from utils import metadata_index, storage
@@ -437,3 +439,254 @@ def test_stale_or_missing_index_rows_trigger_automatic_disk_fallback(isolated_wo
     # Index is healed in SQLite
     projects_root = str(atomic_io._get_resolved_projects_dir())
     assert metadata_index.list_direct_children(projects_root, "ParentHub") == ["IndexedChild"]
+
+
+def test_radarr_id_legacy_migration_explain_plan_and_one_time_backfill(
+    tmp_path, monkeypatch
+):
+    """Upgrading a pre-arr_radarr_id DB adds the column & covering index and triggers
+    a one-time backfill on the first Radarr lookup without losing existing rows."""
+    projects_dir = tmp_path / "projects"
+    projects_dir.mkdir(parents=True, exist_ok=True)
+    db_file = tmp_path / "legacy_radarr.db"
+    monkeypatch.setattr(storage, "PROJECTS_DIR", projects_dir)
+    monkeypatch.setattr(metadata_index, "DB_FILE", db_file)
+
+    # Create a real movie project on disk before the upgrade
+    movie_dir = projects_dir / "LegacyMovie"
+    movie_dir.mkdir(parents=True)
+    (movie_dir / "project.json").write_text(
+        json.dumps(
+            {
+                "show_name": "Legacy Movie",
+                "type": "movie",
+                "arr_media_type": "movie",
+                "arr_radarr_id": 777,
+            }
+        ),
+        encoding="utf-8",
+    )
+    projects_root = str(atomic_io._get_resolved_projects_dir())
+
+    # Build a legacy 17-column projects_index (no arr_radarr_id column) containing LegacyMovie
+    with sqlite3.connect(db_file) as conn:
+        conn.execute(
+            """
+            CREATE TABLE projects_index (
+                projects_root TEXT NOT NULL,
+                name TEXT NOT NULL,
+                show_name TEXT,
+                type TEXT,
+                arr_source,
+                arr_media_type TEXT,
+                target_language TEXT,
+                parent_project TEXT,
+                arr_last_sync TEXT,
+                translation_priority TEXT,
+                arr_disabled INTEGER DEFAULT 0,
+                arr_total_episodes INTEGER,
+                arr_translated_episodes INTEGER,
+                arr_tvdb_id TEXT,
+                arr_tmdb_id TEXT,
+                arr_imdb_id TEXT,
+                arr_year INTEGER,
+                PRIMARY KEY (projects_root, name)
+            )
+            """
+        )
+        conn.execute(
+            """
+            INSERT INTO projects_index (
+                projects_root, name, show_name, type, arr_source, arr_media_type,
+                target_language, parent_project, arr_last_sync, translation_priority,
+                arr_disabled, arr_total_episodes, arr_translated_episodes,
+                arr_tvdb_id, arr_tmdb_id, arr_imdb_id, arr_year
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                projects_root,
+                "LegacyMovie",
+                "Legacy Movie",
+                "movie",
+                "radarr",
+                "movie",
+                "Greek",
+                None,
+                None,
+                "normal",
+                0,
+                1,
+                0,
+                None,
+                None,
+                None,
+                2020,
+            ),
+        )
+        conn.commit()
+
+    metadata_index._init()
+
+    with sqlite3.connect(db_file) as conn:
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(projects_index)")}
+        assert "arr_radarr_id" in cols
+
+        indexes = {r[1] for r in conn.execute("PRAGMA index_list(projects_index)")}
+        assert "idx_pi_root_radarr" in indexes
+
+        plan = " ".join(
+            str(r[3])
+            for r in conn.execute(
+                "EXPLAIN QUERY PLAN SELECT name FROM projects_index "
+                "WHERE projects_root = ? AND arr_radarr_id = ? ORDER BY name LIMIT 1",
+                (projects_root, "777"),
+            )
+        )
+        assert "idx_pi_root_radarr" in plan
+
+    # Root is marked stale after ALTER TABLE so the first lookup backfills rather than false-missing
+    assert metadata_index.is_radarr_index_stale(projects_root) is True
+    assert storage.find_project_by_radarr_id(777) == "LegacyMovie"
+    assert metadata_index.is_radarr_index_stale(projects_root) is False
+
+    # Subsequent hits and misses use SQLite with zero load_project_metadata calls
+    load_spy = MagicMock(side_effect=AssertionError("load_project_metadata must not be called"))
+    monkeypatch.setattr(project_store, "load_project_metadata", load_spy)
+    monkeypatch.setattr(storage, "load_project_metadata", load_spy)
+    assert storage.find_project_by_radarr_id(777) == "LegacyMovie"
+    assert storage.find_project_by_radarr_id("777") == "LegacyMovie"
+    assert storage.find_project_by_radarr_id(999999) is None
+    assert not load_spy.called
+
+
+def test_radarr_id_indexed_lookup_types_and_zero_project_json_reads(
+    isolated_workspace, monkeypatch
+):
+    """Integer/string ID normalization works identically and indexed hits/misses do zero file reads."""
+    storage.create_project(
+        "MovieIntId",
+        {"show_name": "Movie Int", "type": "movie", "arr_media_type": "movie", "arr_radarr_id": 42},
+    )
+    storage.create_project(
+        "MovieStrId",
+        {"show_name": "Movie Str", "type": "movie", "arr_media_type": "movie", "arr_radarr_id": " 108 "},
+    )
+    storage.create_project(
+        "MovieZeroId",
+        {"show_name": "Movie Zero", "type": "movie", "arr_media_type": "movie", "arr_radarr_id": 0},
+    )
+    for i in range(15):
+        storage.create_project(
+            f"UnrelatedShow{i:02d}",
+            {"show_name": f"Unrelated Show {i}", "type": "show", "arr_media_type": "series"},
+        )
+
+    # Confirm MetadataIndex class wrapper exposes find_project_by_radarr_id
+    projects_root = str(atomic_io._get_resolved_projects_dir())
+    idx = metadata_index.get_metadata_index()
+    assert idx.find_project_by_radarr_id(projects_root, 42) == "MovieIntId"
+    assert idx.find_project_by_radarr_id(projects_root, "42") == "MovieIntId"
+
+    with monkeypatch.context() as mp:
+        load_spy = MagicMock(side_effect=AssertionError("load_project_metadata must not be called"))
+        mp.setattr(project_store, "load_project_metadata", load_spy)
+        mp.setattr(storage, "load_project_metadata", load_spy)
+
+        assert MediaSyncEngine._find_project_by_radarr_id(storage, 42) == "MovieIntId"
+        assert MediaSyncEngine._find_project_by_radarr_id(storage, "42") == "MovieIntId"
+        assert MediaSyncEngine._find_project_by_radarr_id(storage, " 42 ") == "MovieIntId"
+        assert MediaSyncEngine._find_project_by_radarr_id(storage, 108) == "MovieStrId"
+        assert MediaSyncEngine._find_project_by_radarr_id(storage, "108") == "MovieStrId"
+        assert MediaSyncEngine._find_project_by_radarr_id(storage, 0) == "MovieZeroId"
+        assert MediaSyncEngine._find_project_by_radarr_id(storage, "0") == "MovieZeroId"
+        assert MediaSyncEngine._find_project_by_radarr_id(storage, 9999) is None
+        assert MediaSyncEngine._find_project_by_radarr_id(storage, None) is None
+        assert MediaSyncEngine._find_project_by_radarr_id(storage, "") is None
+        assert MediaSyncEngine._find_project_by_radarr_id(storage, True) is None
+        assert not load_spy.called
+
+    # Updating arr_radarr_id via update_project_metadata updates the index immediately
+    storage.update_project_metadata("MovieIntId", {"arr_radarr_id": 420})
+    with monkeypatch.context() as mp:
+        load_spy = MagicMock(side_effect=AssertionError("load_project_metadata must not be called"))
+        mp.setattr(project_store, "load_project_metadata", load_spy)
+        mp.setattr(storage, "load_project_metadata", load_spy)
+        assert MediaSyncEngine._find_project_by_radarr_id(storage, 42) is None
+        assert MediaSyncEngine._find_project_by_radarr_id(storage, 420) == "MovieIntId"
+        assert not load_spy.called
+
+
+def test_radarr_id_fallback_on_sqlite_error_and_disk_drift(isolated_workspace, monkeypatch):
+    """Falls back to disk on SQLite errors, unindexed directories, and deleted directories."""
+    _, projects_dir, _ = isolated_workspace
+    storage.create_project(
+        "IndexedMovie",
+        {"show_name": "Indexed Movie", "type": "movie", "arr_media_type": "movie", "arr_radarr_id": 501},
+    )
+
+    # 1. SQLite error triggers disk fallback
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            metadata_index,
+            "find_project_by_radarr_id",
+            MagicMock(side_effect=sqlite3.OperationalError("db locked")),
+        )
+        assert MediaSyncEngine._find_project_by_radarr_id(storage, 501) == "IndexedMovie"
+        assert MediaSyncEngine._find_project_by_radarr_id(storage, 999) is None
+
+    # 2. Manually added directory on disk (bypassing save_project_metadata) triggers backfill on miss
+    manual_dir = projects_dir / "ManualMovie"
+    manual_dir.mkdir(parents=True)
+    (manual_dir / "project.json").write_text(
+        json.dumps({"show_name": "Manual Movie", "type": "movie", "arr_radarr_id": 502}),
+        encoding="utf-8",
+    )
+    assert MediaSyncEngine._find_project_by_radarr_id(storage, 502) == "ManualMovie"
+
+    # After backfill, subsequent lookup uses SQLite with zero file reads
+    with monkeypatch.context() as mp:
+        load_spy = MagicMock(side_effect=AssertionError("index should be backfilled"))
+        mp.setattr(project_store, "load_project_metadata", load_spy)
+        mp.setattr(storage, "load_project_metadata", load_spy)
+        assert MediaSyncEngine._find_project_by_radarr_id(storage, 502) == "ManualMovie"
+        assert not load_spy.called
+
+    # 3. Manually deleted directory on disk (stale hit) does not return ghost project and heals index
+    shutil.rmtree(manual_dir)
+    assert MediaSyncEngine._find_project_by_radarr_id(storage, 502) is None
+    projects_root = str(atomic_io._get_resolved_projects_dir())
+    assert metadata_index.find_project_by_radarr_id(projects_root, 502) is None
+
+
+def test_media_sync_engine_find_project_by_radarr_id_test_double_fallback():
+    """MediaSyncEngine._find_project_by_radarr_id falls back cleanly for test doubles
+    lacking find_project_by_radarr_id, unconfigured MagicMocks, or failing indexed lookups."""
+    metas = {
+        "Alpha": {"arr_radarr_id": 10},
+        "Beta": {"arr_radarr_id": "20"},
+    }
+
+    # Test double without find_project_by_radarr_id
+    simple_storage = SimpleNamespace(
+        list_projects=lambda: list(metas.keys()),
+        load_project_metadata=lambda name: metas.get(name),
+    )
+    assert MediaSyncEngine._find_project_by_radarr_id(simple_storage, 20) == "Beta"
+    assert MediaSyncEngine._find_project_by_radarr_id(simple_storage, "10") == "Alpha"
+    assert MediaSyncEngine._find_project_by_radarr_id(simple_storage, 999) is None
+
+    # Unconfigured MagicMock storage (auto-created find_project_by_radarr_id returns a MagicMock)
+    mock_storage = MagicMock()
+    mock_storage.list_projects.return_value = list(metas.keys())
+    mock_storage.load_project_metadata.side_effect = lambda name: metas.get(name)
+    assert MediaSyncEngine._find_project_by_radarr_id(mock_storage, 10) == "Alpha"
+
+    # Storage whose find_project_by_radarr_id raises an error falls back to scan
+    failing_storage = SimpleNamespace(
+        find_project_by_radarr_id=MagicMock(side_effect=RuntimeError("boom")),
+        list_projects=lambda: list(metas.keys()),
+        load_project_metadata=lambda name: metas.get(name),
+    )
+    assert MediaSyncEngine._find_project_by_radarr_id(failing_storage, 20) == "Beta"
+
