@@ -25,6 +25,15 @@ logger = logging.getLogger(__name__)
 
 _UNSET = object()
 
+BATCH_EXTRACT_CONCURRENCY = 4
+
+
+def _get_batch_extract_concurrency() -> int:
+    try:
+        return max(1, int(BATCH_EXTRACT_CONCURRENCY))
+    except (TypeError, ValueError):
+        return 4
+
 
 def _norm_parent(path_value: Any) -> Path:
     return Path(os.path.normpath(str(path_value))).parent
@@ -248,11 +257,13 @@ async def extract_embedded_for_episode(
     if wrote_sidecar:
         if active_dir_files is not None:
             sidecar_str = str(sidecar)
-            if not any(str(f) == sidecar_str for f in active_dir_files):
-                active_dir_files.append(sidecar)
+            if any(str(f) == sidecar_str for f in active_dir_files):
+                files_snapshot = tuple(active_dir_files)
+            else:
+                files_snapshot = tuple(active_dir_files) + (sidecar,)
             scan = await loop.run_in_executor(
                 None,
-                functools.partial(scanner.scan_media_file, media_path, dir_files=active_dir_files),
+                functools.partial(scanner.scan_media_file, media_path, dir_files=files_snapshot),
             )
             if active_dir_index is not None:
                 stem = scanner._get_clean_stem(Path(media_path))
@@ -263,13 +274,14 @@ async def extract_embedded_for_episode(
                 stem = scanner._get_clean_stem(Path(media_path))
                 active_dir_index[stem] = scan
     elif active_dir_index is not None or active_dir_files is not None:
+        files_snapshot = tuple(active_dir_files) if active_dir_files is not None else None
         scan = await loop.run_in_executor(
             None,
             functools.partial(
                 scanner.scan_media_file,
                 media_path,
                 dir_index=active_dir_index,
-                dir_files=active_dir_files,
+                dir_files=files_snapshot,
             ),
         )
     else:
@@ -413,6 +425,8 @@ async def auto_extract_embedded_subs_for_episodes(
     scanner = SubtitleScannerService(source_lang_code=source_lang, target_lang_code=target_code, include_ass=True)
     dir_files_cache: Dict[str, List[Path]] = {}
     dir_index_cache: Dict[str, dict] = {}
+    dir_locks: Dict[str, asyncio.Lock] = {}
+    init_lock = asyncio.Lock()
     tools_resolved = False
     tools: Optional[embedded_subs.EmbeddedTools] = None
     path_resolver: Optional[Any] = None
@@ -426,12 +440,20 @@ async def auto_extract_embedded_subs_for_episodes(
             tools = embedded_subs.resolve_tools(global_cfg)
             tools_resolved = True
 
+    async def _ensure_batch_extraction_state_async() -> None:
+        if tools_resolved and path_resolver is not None:
+            return
+        async with init_lock:
+            if tools_resolved and path_resolver is not None:
+                return
+            await asyncio.to_thread(_ensure_batch_extraction_state)
+
     def _get_or_build_dir_index(media_dir: str) -> dict:
         if media_dir not in dir_index_cache:
             dir_path = Path(media_dir)
             files = [f for f in dir_path.iterdir() if f.is_file()] if dir_path.exists() else []
             dir_files_cache[media_dir] = files
-            dir_index_cache[media_dir] = scanner.scan_directory_index(media_dir, files=files)
+            dir_index_cache[media_dir] = scanner.scan_directory_index(media_dir, files=tuple(files))
         return dir_index_cache[media_dir]
 
     def _refresh_dir_index_entry(media_path_str: str, sidecar_path_str: Optional[str]) -> None:
@@ -444,179 +466,229 @@ async def auto_extract_embedded_subs_for_episodes(
         if any(str(f) == sidecar_path_str for f in files):
             return
         files.append(Path(sidecar_path_str))
+        files_snapshot = tuple(files)
         stem = scanner._get_clean_stem(Path(media_path_str))
-        dir_index_cache[media_dir][stem] = scanner.scan_media_file(media_path_str, dir_files=files)
+        dir_index_cache[media_dir][stem] = scanner.scan_media_file(media_path_str, dir_files=files_snapshot)
+
+    async def _scan_with_dir_cache(media_path_str: str):
+        media_dir = str(Path(media_path_str).parent)
+        lock = dir_locks.setdefault(media_dir, asyncio.Lock())
+        async with lock:
+            if media_dir not in dir_index_cache:
+                await loop.run_in_executor(None, _get_or_build_dir_index, media_dir)
+            dir_index = dir_index_cache[media_dir]
+            scan = await loop.run_in_executor(
+                None, functools.partial(scanner.scan_media_file, media_path_str, dir_index=dir_index)
+            )
+            return dir_index, tuple(dir_files_cache.get(media_dir, ())), scan
+
+    async def _refresh_dir_index_entry_async(media_path_str: str, sidecar_path_str: Optional[str]) -> None:
+        if not sidecar_path_str:
+            return
+        media_dir = str(Path(media_path_str).parent)
+        lock = dir_locks.setdefault(media_dir, asyncio.Lock())
+        async with lock:
+            await asyncio.to_thread(_refresh_dir_index_entry, media_path_str, sidecar_path_str)
+
+    sem = asyncio.Semaphore(_get_batch_extract_concurrency())
+    worker_tasks: List[asyncio.Task] = []
+    fatal_exc: Optional[BaseException] = None
+
+    async def _process_episode(ep_info: Dict[str, Any]) -> None:
+        nonlocal extracted_count, fatal_exc
+        if fatal_exc is not None:
+            return
+        try:
+            async with sem:
+                if fatal_exc is not None:
+                    return
+                ep_name = ep_info.get("name")
+                media_path, meta, should_skip = await asyncio.to_thread(
+                    _preflight_auto_extract_episode_sync,
+                    project_name,
+                    ep_info,
+                    prefer_ass,
+                    force,
+                )
+                if should_skip or fatal_exc is not None:
+                    return
+
+                dir_index, dir_files_snapshot, scan = await _scan_with_dir_cache(media_path)
+
+                imported = False
+
+                if prefer_ass:
+                    # For anime: check for external .ass first
+                    if scan.has_source_sub and scan.source_sub_path and Path(scan.source_sub_path).suffix.lower() in (".ass", ".ssa"):
+                        if progress_callback:
+                            progress_callback(f"Found external ASS subtitle for {ep_name} ({Path(scan.source_sub_path).name}). Importing...")
+                        try:
+                            content = await loop.run_in_executor(None, MediaSyncEngine._read_file, str(scan.source_sub_path))
+                            if not content:
+                                raise ValueError(f"External ASS file is empty or unreadable: {scan.source_sub_path}")
+                            fp = await asyncio.to_thread(MediaSyncEngine._fingerprint, scan.source_sub_path)
+                            await loop.run_in_executor(
+                                None,
+                                functools.partial(
+                                    import_and_clean_srt,
+                                    project_name=project_name,
+                                    episode_name=ep_name,
+                                    raw_srt_content=content,
+                                    filename=Path(scan.source_sub_path).name,
+                                    fingerprint=fp,
+                                    extra_metadata={"has_source_sub": True, "arr_source": True, "arr_sub_path": scan.source_sub_path, "arr_media_path": media_path, "original_format": "ass"},
+                                    global_config=global_cfg,
+                                    update_stats=False,
+                                ),
+                            )
+                            extracted_count += 1
+                            imported = True
+                            logger.info(f"Imported external ASS subtitle for {project_name}/{ep_name}")
+                        except Exception as e:
+                            logger.warning(f"Failed to read external ASS subtitle for {ep_name}: {e}")
+
+                    # If no external ASS, try extracting embedded ASS from container
+                    if not imported:
+                        if progress_callback:
+                            progress_callback(f"Checking video container for embedded ASS subtitle for {ep_name}...")
+                        try:
+                            await _ensure_batch_extraction_state_async()
+                            res = await extract_embedded_for_episode(
+                                project_name=project_name,
+                                episode_name=ep_name,
+                                force=force,
+                                migrate_srt=migrate_srt,
+                                proj_meta=proj_meta,
+                                ep_meta=dict(meta),
+                                global_config=global_cfg,
+                                tools=tools,
+                                path_resolver=path_resolver,
+                                scanner=scanner,
+                                dir_index=dir_index,
+                                dir_files=dir_files_snapshot,
+                                invalidate_cache=False,
+                                update_stats=False,
+                            )
+                            if isinstance(res, dict):
+                                await _refresh_dir_index_entry_async(media_path, res.get("sidecar_path"))
+                            extracted_count += 1
+                            imported = True
+                            logger.info(f"Auto-extracted embedded ASS subtitle for {project_name}/{ep_name}")
+                        except Exception as e:
+                            logger.debug(f"Embedded ASS extraction skipped/failed for {ep_name}: {e}")
+
+                    # If still not imported, check external SRT
+                    if not imported and scan.has_source_sub and scan.source_sub_path and Path(scan.source_sub_path).suffix.lower() == ".srt":
+                        if progress_callback:
+                            progress_callback(f"Found external SRT subtitle for {ep_name} ({Path(scan.source_sub_path).name}). Importing...")
+                        try:
+                            content = await loop.run_in_executor(None, MediaSyncEngine._read_file, str(scan.source_sub_path))
+                            if not content:
+                                raise ValueError(f"External SRT file is empty or unreadable: {scan.source_sub_path}")
+                            fp = await asyncio.to_thread(MediaSyncEngine._fingerprint, scan.source_sub_path)
+                            await loop.run_in_executor(
+                                None,
+                                functools.partial(
+                                    import_and_clean_srt,
+                                    project_name=project_name,
+                                    episode_name=ep_name,
+                                    raw_srt_content=content,
+                                    filename=Path(scan.source_sub_path).name,
+                                    fingerprint=fp,
+                                    extra_metadata={"has_source_sub": True, "arr_source": True, "arr_sub_path": scan.source_sub_path, "arr_media_path": media_path, "original_format": "srt"},
+                                    global_config=global_cfg,
+                                    update_stats=False,
+                                ),
+                            )
+                            extracted_count += 1
+                            imported = True
+                            logger.info(f"Imported external SRT subtitle for {project_name}/{ep_name}")
+                        except Exception as e:
+                            logger.warning(f"Failed to read external SRT subtitle for {ep_name}: {e}")
+
+                else:
+                    # General / standard: check external subtitles first (SRT or ASS)
+                    if scan.has_source_sub and scan.source_sub_path and await asyncio.to_thread(Path(scan.source_sub_path).exists):
+                        ext = Path(scan.source_sub_path).suffix.lower()
+                        if progress_callback:
+                            progress_callback(f"Found external {ext.upper()} subtitle for {ep_name}. Importing...")
+                        try:
+                            content = await loop.run_in_executor(None, MediaSyncEngine._read_file, str(scan.source_sub_path))
+                            if not content:
+                                raise ValueError(f"External subtitle file is empty or unreadable: {scan.source_sub_path}")
+                            fp = await asyncio.to_thread(MediaSyncEngine._fingerprint, scan.source_sub_path)
+                            await loop.run_in_executor(
+                                None,
+                                functools.partial(
+                                    import_and_clean_srt,
+                                    project_name=project_name,
+                                    episode_name=ep_name,
+                                    raw_srt_content=content,
+                                    filename=Path(scan.source_sub_path).name,
+                                    fingerprint=fp,
+                                    extra_metadata={"has_source_sub": True, "arr_source": True, "arr_sub_path": scan.source_sub_path, "arr_media_path": media_path, "original_format": ext.lstrip(".")},
+                                    global_config=global_cfg,
+                                    update_stats=False,
+                                ),
+                            )
+                            extracted_count += 1
+                            imported = True
+                            logger.info(f"Imported external subtitle for {project_name}/{ep_name}")
+                        except Exception as e:
+                            logger.warning(f"Failed to read external subtitle for {ep_name}: {e}")
+
+                    # If no external subtitle found, probe container for embedded subtitles
+                    if not imported:
+                        if progress_callback:
+                            progress_callback(f"Checking video container for embedded subtitles for {ep_name}...")
+                        try:
+                            await _ensure_batch_extraction_state_async()
+                            res = await extract_embedded_for_episode(
+                                project_name=project_name,
+                                episode_name=ep_name,
+                                force=force,
+                                migrate_srt=migrate_srt,
+                                proj_meta=proj_meta,
+                                ep_meta=dict(meta),
+                                global_config=global_cfg,
+                                tools=tools,
+                                path_resolver=path_resolver,
+                                scanner=scanner,
+                                dir_index=dir_index,
+                                dir_files=dir_files_snapshot,
+                                invalidate_cache=False,
+                                update_stats=False,
+                            )
+                            if isinstance(res, dict):
+                                await _refresh_dir_index_entry_async(media_path, res.get("sidecar_path"))
+                            extracted_count += 1
+                            imported = True
+                            logger.info(f"Auto-extracted embedded subtitle for {project_name}/{ep_name}")
+                        except Exception as e:
+                            logger.warning(f"Could not auto-extract embedded subtitle for {project_name}/{ep_name}: {e}")
+        except asyncio.CancelledError:
+            raise
+        except BaseException as exc:
+            if fatal_exc is None:
+                fatal_exc = exc
+            current = asyncio.current_task()
+            for t in worker_tasks:
+                if not t.done() and t is not current:
+                    t.cancel()
 
     try:
-        for idx, ep_info in enumerate(episodes_to_check):
-            ep_name = ep_info.get("name")
-            media_path, meta, should_skip = await asyncio.to_thread(
-                _preflight_auto_extract_episode_sync,
-                project_name,
-                ep_info,
-                prefer_ass,
-                force,
-            )
-            if should_skip:
-                continue
-
-            media_dir = str(Path(media_path).parent)
-            dir_index = await loop.run_in_executor(None, _get_or_build_dir_index, media_dir)
-            scan = await loop.run_in_executor(
-                None, functools.partial(scanner.scan_media_file, media_path, dir_index=dir_index)
-            )
-
-            imported = False
-
-            if prefer_ass:
-                # For anime: check for external .ass first
-                if scan.has_source_sub and scan.source_sub_path and Path(scan.source_sub_path).suffix.lower() in (".ass", ".ssa"):
-                    if progress_callback:
-                        progress_callback(f"Found external ASS subtitle for {ep_name} ({Path(scan.source_sub_path).name}). Importing...")
-                    try:
-                        content = await loop.run_in_executor(None, MediaSyncEngine._read_file, str(scan.source_sub_path))
-                        if not content:
-                            raise ValueError(f"External ASS file is empty or unreadable: {scan.source_sub_path}")
-                        fp = await asyncio.to_thread(MediaSyncEngine._fingerprint, scan.source_sub_path)
-                        await loop.run_in_executor(
-                            None,
-                            functools.partial(
-                                import_and_clean_srt,
-                                project_name=project_name,
-                                episode_name=ep_name,
-                                raw_srt_content=content,
-                                filename=Path(scan.source_sub_path).name,
-                                fingerprint=fp,
-                                extra_metadata={"has_source_sub": True, "arr_source": True, "arr_sub_path": scan.source_sub_path, "arr_media_path": media_path, "original_format": "ass"},
-                                global_config=global_cfg,
-                                update_stats=False,
-                            ),
-                        )
-                        extracted_count += 1
-                        imported = True
-                        logger.info(f"Imported external ASS subtitle for {project_name}/{ep_name}")
-                    except Exception as e:
-                        logger.warning(f"Failed to read external ASS subtitle for {ep_name}: {e}")
-
-                # If no external ASS, try extracting embedded ASS from container
-                if not imported:
-                    if progress_callback:
-                        progress_callback(f"Checking video container for embedded ASS subtitle for {ep_name}...")
-                    try:
-                        await asyncio.to_thread(_ensure_batch_extraction_state)
-                        res = await extract_embedded_for_episode(
-                            project_name=project_name,
-                            episode_name=ep_name,
-                            force=force,
-                            migrate_srt=migrate_srt,
-                            proj_meta=proj_meta,
-                            ep_meta=dict(meta),
-                            global_config=global_cfg,
-                            tools=tools,
-                            path_resolver=path_resolver,
-                            scanner=scanner,
-                            dir_index=dir_index,
-                            dir_files=dir_files_cache.get(media_dir),
-                            invalidate_cache=False,
-                            update_stats=False,
-                        )
-                        if isinstance(res, dict):
-                            await asyncio.to_thread(_refresh_dir_index_entry, media_path, res.get("sidecar_path"))
-                        extracted_count += 1
-                        imported = True
-                        logger.info(f"Auto-extracted embedded ASS subtitle for {project_name}/{ep_name}")
-                    except Exception as e:
-                        logger.debug(f"Embedded ASS extraction skipped/failed for {ep_name}: {e}")
-
-                # If still not imported, check external SRT
-                if not imported and scan.has_source_sub and scan.source_sub_path and Path(scan.source_sub_path).suffix.lower() == ".srt":
-                    if progress_callback:
-                        progress_callback(f"Found external SRT subtitle for {ep_name} ({Path(scan.source_sub_path).name}). Importing...")
-                    try:
-                        content = await loop.run_in_executor(None, MediaSyncEngine._read_file, str(scan.source_sub_path))
-                        if not content:
-                            raise ValueError(f"External SRT file is empty or unreadable: {scan.source_sub_path}")
-                        fp = await asyncio.to_thread(MediaSyncEngine._fingerprint, scan.source_sub_path)
-                        await loop.run_in_executor(
-                            None,
-                            functools.partial(
-                                import_and_clean_srt,
-                                project_name=project_name,
-                                episode_name=ep_name,
-                                raw_srt_content=content,
-                                filename=Path(scan.source_sub_path).name,
-                                fingerprint=fp,
-                                extra_metadata={"has_source_sub": True, "arr_source": True, "arr_sub_path": scan.source_sub_path, "arr_media_path": media_path, "original_format": "srt"},
-                                global_config=global_cfg,
-                                update_stats=False,
-                            ),
-                        )
-                        extracted_count += 1
-                        imported = True
-                        logger.info(f"Imported external SRT subtitle for {project_name}/{ep_name}")
-                    except Exception as e:
-                        logger.warning(f"Failed to read external SRT subtitle for {ep_name}: {e}")
-
-            else:
-                # General / standard: check external subtitles first (SRT or ASS)
-                if scan.has_source_sub and scan.source_sub_path and await asyncio.to_thread(Path(scan.source_sub_path).exists):
-                    ext = Path(scan.source_sub_path).suffix.lower()
-                    if progress_callback:
-                        progress_callback(f"Found external {ext.upper()} subtitle for {ep_name}. Importing...")
-                    try:
-                        content = await loop.run_in_executor(None, MediaSyncEngine._read_file, str(scan.source_sub_path))
-                        if not content:
-                            raise ValueError(f"External subtitle file is empty or unreadable: {scan.source_sub_path}")
-                        fp = await asyncio.to_thread(MediaSyncEngine._fingerprint, scan.source_sub_path)
-                        await loop.run_in_executor(
-                            None,
-                            functools.partial(
-                                import_and_clean_srt,
-                                project_name=project_name,
-                                episode_name=ep_name,
-                                raw_srt_content=content,
-                                filename=Path(scan.source_sub_path).name,
-                                fingerprint=fp,
-                                extra_metadata={"has_source_sub": True, "arr_source": True, "arr_sub_path": scan.source_sub_path, "arr_media_path": media_path, "original_format": ext.lstrip(".")},
-                                global_config=global_cfg,
-                                update_stats=False,
-                            ),
-                        )
-                        extracted_count += 1
-                        imported = True
-                        logger.info(f"Imported external subtitle for {project_name}/{ep_name}")
-                    except Exception as e:
-                        logger.warning(f"Failed to read external subtitle for {ep_name}: {e}")
-
-                # If no external subtitle found, probe container for embedded subtitles
-                if not imported:
-                    if progress_callback:
-                        progress_callback(f"Checking video container for embedded subtitles for {ep_name}...")
-                    try:
-                        await asyncio.to_thread(_ensure_batch_extraction_state)
-                        res = await extract_embedded_for_episode(
-                            project_name=project_name,
-                            episode_name=ep_name,
-                            force=force,
-                            migrate_srt=migrate_srt,
-                            proj_meta=proj_meta,
-                            ep_meta=dict(meta),
-                            global_config=global_cfg,
-                            tools=tools,
-                            path_resolver=path_resolver,
-                            scanner=scanner,
-                            dir_index=dir_index,
-                            dir_files=dir_files_cache.get(media_dir),
-                            invalidate_cache=False,
-                            update_stats=False,
-                        )
-                        if isinstance(res, dict):
-                            await asyncio.to_thread(_refresh_dir_index_entry, media_path, res.get("sidecar_path"))
-                        extracted_count += 1
-                        imported = True
-                        logger.info(f"Auto-extracted embedded subtitle for {project_name}/{ep_name}")
-                    except Exception as e:
-                        logger.warning(f"Could not auto-extract embedded subtitle for {project_name}/{ep_name}: {e}")
+        if episodes_to_check:
+            worker_tasks = [asyncio.create_task(_process_episode(ep_info)) for ep_info in episodes_to_check]
+            try:
+                await asyncio.gather(*worker_tasks, return_exceptions=True)
+            except asyncio.CancelledError:
+                for t in worker_tasks:
+                    if not t.done():
+                        t.cancel()
+                await asyncio.gather(*worker_tasks, return_exceptions=True)
+                raise
+            if fatal_exc is not None:
+                raise fatal_exc
     finally:
         if extracted_count > 0:
             storage._invalidate_episodes_list_cache(project_name)

@@ -22,6 +22,15 @@ from routers.schemas import ExtractEmbeddedRequest, BatchExtractEmbeddedRequest,
 router = APIRouter()
 logger = logging.getLogger(__name__)
 
+BATCH_EXTRACT_CONCURRENCY = 4
+
+
+def _get_batch_extract_concurrency() -> int:
+    try:
+        return max(1, int(BATCH_EXTRACT_CONCURRENCY))
+    except (TypeError, ValueError):
+        return 4
+
 
 def _get_tools_and_config():
     global_config = storage.load_global_config()
@@ -503,7 +512,8 @@ async def _extract_batch(job_id: str, project_name: str, episode_names: Optional
         extracted = 0
         skipped = 0
         failed = 0
-        results = []
+        completed_count = 0
+        indexed_results: List[tuple[int, dict]] = []
 
         loop = asyncio.get_running_loop()
 
@@ -511,36 +521,71 @@ async def _extract_batch(job_id: str, project_name: str, episode_names: Optional
         scanner = SubtitleScannerService(source_lang_code=source_lang, target_lang_code=tgt_code)
         dir_files_cache: Dict[str, List[Path]] = {}
         dir_index_cache: Dict[str, dict] = {}
+        dir_locks: Dict[str, asyncio.Lock] = {}
+
+        def _is_cancelled() -> bool:
+            return job_id in jobs and getattr(jobs[job_id], "cancelled", False)
 
         def _get_or_build_dir_index(media_dir: str) -> dict:
             if media_dir not in dir_index_cache:
                 dir_path = Path(media_dir)
                 files = [f for f in dir_path.iterdir() if f.is_file()] if dir_path.exists() else []
                 dir_files_cache[media_dir] = files
-                dir_index_cache[media_dir] = scanner.scan_directory_index(media_dir, files=files)
+                dir_index_cache[media_dir] = scanner.scan_directory_index(media_dir, files=tuple(files))
             return dir_index_cache[media_dir]
 
-        def _refresh_dir_index_entry(media_path_str: str, sidecar_path: Path) -> None:
+        def _refresh_dir_index_entry(media_path_str: str, sidecar_path: Path):
             media_dir = str(Path(media_path_str).parent)
-            if media_dir not in dir_index_cache:
-                return
             files = dir_files_cache.setdefault(media_dir, [])
             sidecar_str = str(sidecar_path)
             if not any(str(f) == sidecar_str for f in files):
                 files.append(sidecar_path)
-            stem = scanner._get_clean_stem(Path(media_path_str))
-            dir_index_cache[media_dir][stem] = scanner.scan_media_file(media_path_str, dir_files=files)
+            files_snapshot = tuple(files)
+            scan_result = scanner.scan_media_file(media_path_str, dir_files=files_snapshot)
+            if media_dir in dir_index_cache:
+                stem = scanner._get_clean_stem(Path(media_path_str))
+                dir_index_cache[media_dir][stem] = scan_result
+            return scan_result
 
-        try:
-            for idx, ep_name in enumerate(target_list):
-                if job_id in jobs and getattr(jobs[job_id], "cancelled", False):
-                    update_job(
-                        job_id,
-                        status="cancelled",
-                        message=f"Batch extraction cancelled by user after {extracted} episode(s).",
-                        log="[CANCELLED] Batch extraction cancelled by user.",
-                    )
-                    break
+        async def _scan_with_dir_cache(media_path_str: str, sidecar_path: Path, wrote_sidecar_flag: bool):
+            media_dir = str(Path(media_path_str).parent)
+            lock = dir_locks.setdefault(media_dir, asyncio.Lock())
+            async with lock:
+                if wrote_sidecar_flag and media_dir in dir_index_cache:
+                    await asyncio.to_thread(_refresh_dir_index_entry, media_path_str, sidecar_path)
+                dir_index = await loop.run_in_executor(None, _get_or_build_dir_index, media_dir)
+                return await loop.run_in_executor(
+                    None, functools.partial(scanner.scan_media_file, media_path_str, dir_index=dir_index)
+                )
+
+        sem = asyncio.Semaphore(_get_batch_extract_concurrency())
+        worker_tasks: List[asyncio.Task] = []
+        committing_tasks: set[asyncio.Task] = set()
+
+        def _cancel_non_committing_tasks() -> None:
+            for t in worker_tasks:
+                if not t.done() and t not in committing_tasks:
+                    t.cancel()
+
+        def _record_progress() -> None:
+            nonlocal completed_count
+            completed_count += 1
+            if not _is_cancelled() and total > 0:
+                progress_pct = (completed_count / total) * 100.0
+                update_job(
+                    job_id,
+                    progress=progress_pct,
+                    message=f"Processed {completed_count}/{total} episodes ({extracted} extracted)",
+                )
+
+        async def _process_episode(idx: int, ep_name: str) -> None:
+            nonlocal extracted, skipped, failed, queued_for_translation, runner_problem
+            if _is_cancelled():
+                return
+
+            async with sem:
+                if _is_cancelled():
+                    return
 
                 preflight_status, ep_meta, media_path, orig_fmt = await asyncio.to_thread(
                     _preflight_batch_episode_sync,
@@ -552,18 +597,23 @@ async def _extract_batch(job_id: str, project_name: str, episode_names: Optional
                     prefer_ass,
                     episode_meta_map,
                 )
+                if _is_cancelled():
+                    return
+
                 if preflight_status == "skip_no_meta":
                     skipped += 1
-                    continue
+                    _record_progress()
+                    return
                 if preflight_status == "skip_no_media":
                     update_job(job_id, log=f"[{ep_name}] Skipped: no reachable media file.")
                     skipped += 1
-                    continue
+                    _record_progress()
+                    return
                 if preflight_status == "skip_has_sub":
                     update_job(job_id, log=f"[{ep_name}] Skipped: already has a .{orig_fmt} source (extract again to replace it).")
                     skipped += 1
-                    continue
-
+                    _record_progress()
+                    return
 
                 # Probe media
                 try:
@@ -577,18 +627,23 @@ async def _extract_batch(job_id: str, project_name: str, episode_names: Optional
                             raise_on_failure=True,
                         ),
                     )
+                    if _is_cancelled():
+                        return
 
                     chosen_track = embedded_subs.select_track(tracks, source_lang, keywords, prefer_ass=prefer_ass,
                                                               prefer_format=prefer)
                     if not chosen_track:
                         update_job(job_id, log=f"[{ep_name}] No usable subtitle track found in {Path(media_path).name}.")
                         skipped += 1
-                        continue
+                        _record_progress()
+                        return
 
                     sidecar = embedded_subs.sidecar_path_for(media_path, source_lang, ext=chosen_track.output_format)
                     content = ""
                     wrote_sidecar = False
                     if not force and await asyncio.to_thread(sidecar.exists):
+                        if _is_cancelled():
+                            return
                         existing = await loop.run_in_executor(None, MediaSyncEngine._read_file, str(sidecar))
                         if existing and embedded_subs.looks_like_usable_sub(existing, ext=chosen_track.output_format):
                             content = existing
@@ -598,6 +653,8 @@ async def _extract_batch(job_id: str, project_name: str, episode_names: Optional
                             )
 
                     if not content:
+                        if _is_cancelled():
+                            return
                         update_job(
                             job_id,
                             log=f"[{ep_name}] Extracting stream #{chosen_track.index} [{chosen_track.output_format.upper()}] "
@@ -607,17 +664,21 @@ async def _extract_batch(job_id: str, project_name: str, episode_names: Optional
                         if not embedded_subs.looks_like_usable_sub(content, ext=chosen_track.output_format):
                             update_job(job_id, log=f"[{ep_name}] Extracted track had no dialogue events — skipped.")
                             skipped += 1
-                            continue
+                            _record_progress()
+                            return
+                        current = asyncio.current_task()
+                        if current is not None:
+                            committing_tasks.add(current)
+                        if _is_cancelled():
+                            _cancel_non_committing_tasks()
                         await loop.run_in_executor(None, embedded_subs.write_sidecar, sidecar, content)
                         wrote_sidecar = True
+                    else:
+                        current = asyncio.current_task()
+                        if current is not None:
+                            committing_tasks.add(current)
 
-                    media_dir = str(Path(media_path).parent)
-                    if wrote_sidecar and media_dir in dir_index_cache:
-                        await asyncio.to_thread(_refresh_dir_index_entry, media_path, sidecar)
-                    dir_index = await loop.run_in_executor(None, _get_or_build_dir_index, media_dir)
-                    scan = await loop.run_in_executor(
-                        None, functools.partial(scanner.scan_media_file, media_path, dir_index=dir_index)
-                    )
+                    scan = await _scan_with_dir_cache(media_path, sidecar, wrote_sidecar)
 
                     migrated_sibling = None
                     if migrate_srt and ep_meta:
@@ -670,11 +731,14 @@ async def _extract_batch(job_id: str, project_name: str, episode_names: Optional
                     res = await loop.run_in_executor(None, _do_batch_import)
 
                     extracted += 1
-                    results.append({"name": ep_name, "stream": chosen_track.index, "format": chosen_track.output_format,
-                                    "cues": res.get("line_count", 0)})
+                    indexed_results.append((
+                        idx,
+                        {"name": ep_name, "stream": chosen_track.index, "format": chosen_track.output_format,
+                         "cues": res.get("line_count", 0)},
+                    ))
                     update_job(job_id, log=f"[{ep_name}] ✓ Extracted {chosen_track.output_format.upper()} to {sidecar.name} "
                                            f"and imported {res.get('line_count', 0)} cues.")
-                    if translate_after and enqueue_translation(project_name, ep_name, PRIORITY_MANUAL, translate_options):
+                    if not _is_cancelled() and translate_after and enqueue_translation(project_name, ep_name, PRIORITY_MANUAL, translate_options):
                         queued_for_translation += 1
                         if engine_is_agent:
                             problem = await asyncio.to_thread(
@@ -683,27 +747,52 @@ async def _extract_batch(job_id: str, project_name: str, episode_names: Optional
                                 runner_problem = problem
                                 update_job(job_id, log=f"The runner could not be started ({problem}); start it in Activity.")
                 except Exception as e:
+                    if _is_cancelled():
+                        _cancel_non_committing_tasks()
+                        return
                     failed += 1
                     logger.error(f"Failed to extract embedded ASS for {project_name}/{ep_name}: {e}", exc_info=True)
                     update_job(job_id, log=f"[{ep_name}] ✗ Error: {e}")
 
-                progress_pct = ((idx + 1) / total) * 100.0
-                update_job(job_id, progress=progress_pct, message=f"Processed {idx + 1}/{total} episodes ({extracted} extracted)")
+                _record_progress()
 
-                if job_id in jobs and getattr(jobs[job_id], "cancelled", False):
-                    update_job(
-                        job_id,
-                        status="cancelled",
-                        message=f"Batch extraction cancelled by user after {extracted} episode(s).",
-                        log="[CANCELLED] Batch extraction cancelled by user.",
-                    )
-                    break
+                if _is_cancelled():
+                    _cancel_non_committing_tasks()
+
+        async def _cancel_watcher() -> None:
+            while True:
+                if _is_cancelled():
+                    _cancel_non_committing_tasks()
+                    return
+                await asyncio.sleep(0.02)
+
+        try:
+            if target_list:
+                worker_tasks = [
+                    asyncio.create_task(_process_episode(idx, ep_name))
+                    for idx, ep_name in enumerate(target_list)
+                ]
+                watcher_task = asyncio.create_task(_cancel_watcher())
+                try:
+                    await asyncio.gather(*worker_tasks, return_exceptions=True)
+                except asyncio.CancelledError:
+                    for t in worker_tasks:
+                        if not t.done():
+                            t.cancel()
+                    await asyncio.gather(*worker_tasks, return_exceptions=True)
+                    raise
+                finally:
+                    watcher_task.cancel()
+                    try:
+                        await watcher_task
+                    except asyncio.CancelledError:
+                        pass
         finally:
             storage._invalidate_episodes_list_cache(project_name)
             if extracted > 0:
                 await asyncio.to_thread(storage.update_project_stats_on_change, project_name)
 
-        if job_id in jobs and getattr(jobs[job_id], "cancelled", False):
+        if _is_cancelled():
             update_job(
                 job_id,
                 status="cancelled",
@@ -711,6 +800,8 @@ async def _extract_batch(job_id: str, project_name: str, episode_names: Optional
                 log="[CANCELLED] Batch extraction cancelled by user.",
             )
             return
+
+        results = [item for _, item in sorted(indexed_results, key=lambda pair: pair[0])]
 
         update_job(
             job_id,
