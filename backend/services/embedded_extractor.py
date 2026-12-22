@@ -345,7 +345,24 @@ def _preflight_auto_extract_episode_sync(
     force: bool,
 ):
     ep_name = ep_info.get("name")
-    meta = ep_info.get("metadata") or {}
+    meta = dict(ep_info.get("metadata") or {})
+
+    has_ass = bool(
+        meta.get("has_ass")
+        or (meta.get("original_format") or "").lower() in ("ass", "ssa")
+        or ep_info.get("has_ass")
+    )
+
+    # If it already has an ASS sub, or has sub and not anime, we're good —
+    # check local metadata before scanning ep_dir or stat'ing NAS media_path.
+    if (not prefer_ass or has_ass) and not force:
+        has_sub = (
+            meta.get("has_source_sub", True)
+            and (meta.get("line_count", 0) > 0 or ep_info.get("line_count", 0) > 0)
+        ) or storage.original_subtitle_exists(project_name, ep_name)
+        if has_sub:
+            return meta.get("arr_media_path") or ep_info.get("media_path"), meta, True
+
     media_path = meta.get("arr_media_path") or ep_info.get("media_path")
     if not media_path:
         ep_dir = storage.episode_dir(project_name, ep_name)
@@ -360,21 +377,6 @@ def _preflight_auto_extract_episode_sync(
 
     if not media_path or not Path(media_path).exists():
         return None, meta, True
-
-    has_sub = (
-        meta.get("has_source_sub", True)
-        and (meta.get("line_count", 0) > 0 or ep_info.get("line_count", 0) > 0)
-    ) or storage.original_subtitle_exists(project_name, ep_name)
-
-    has_ass = bool(
-        meta.get("has_ass")
-        or (meta.get("original_format") or "").lower() in ("ass", "ssa")
-        or ep_info.get("has_ass")
-    )
-
-    # If it already has an ASS sub, or has sub and not anime, we're good
-    if has_sub and (not prefer_ass or has_ass) and not force:
-        return media_path, meta, True
 
     return media_path, meta, False
 

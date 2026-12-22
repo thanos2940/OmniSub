@@ -368,11 +368,11 @@ def _load_batch_setup_sync(
 ):
     proj_meta = storage.load_project_metadata(project_name)
     if not proj_meta:
-        return None, None, None, None, None, None
+        return None, None, None, None, None, None, None
 
     tools, global_config = _get_tools_and_config()
     if not tools:
-        return proj_meta, None, global_config, None, None, None
+        return proj_meta, None, global_config, None, None, None, None
 
     translate_options = None
     if translate_after:
@@ -380,13 +380,18 @@ def _load_batch_setup_sync(
         translate_options = {k: v for k, v in translation_options_for(project_name).items() if v is not None}
 
     all_episodes = storage.list_episodes_with_metadata(project_name)
+    episode_meta_map: Dict[str, Optional[dict]] = {
+        e["name"]: e.get("metadata")
+        for e in all_episodes
+        if e.get("name")
+    }
     if episode_names is not None:
         target_list = [ep for ep in episode_names if ep]
     else:
         target_list = [e["name"] for e in all_episodes]
 
     path_resolver = PathResolver(global_config.get("arr_path_mappings", []))
-    return proj_meta, tools, global_config, target_list, path_resolver, translate_options
+    return proj_meta, tools, global_config, target_list, episode_meta_map, path_resolver, translate_options
 
 
 def _preflight_batch_episode_sync(
@@ -396,10 +401,24 @@ def _preflight_batch_episode_sync(
     force: bool,
     prefer: Optional[str],
     prefer_ass: bool,
+    episode_meta_map: Optional[Dict[str, Optional[dict]]] = None,
 ):
-    ep_meta = storage.load_episode_metadata(project_name, ep_name)
+    if episode_meta_map is not None and ep_name in episode_meta_map:
+        cached_meta = episode_meta_map[ep_name]
+        ep_meta = dict(cached_meta) if cached_meta else None
+    else:
+        ep_meta = storage.load_episode_metadata(project_name, ep_name)
     if not ep_meta:
         return "skip_no_meta", None, None, None
+
+    orig_fmt = (ep_meta.get("original_format") or ep_meta.get("original_extension") or "srt").lstrip(".").lower()
+    is_ass = orig_fmt in ("ass", "ssa")
+    if not force and _keeps_source(is_ass, prefer, prefer_ass):
+        has_actual_sub = (
+            ep_meta.get("has_source_sub", True) and ep_meta.get("line_count", 0) > 0
+        ) or storage.original_subtitle_exists(project_name, ep_name)
+        if has_actual_sub:
+            return "skip_has_sub", ep_meta, ep_meta.get("arr_media_path"), orig_fmt
 
     media_path = ep_meta.get("arr_media_path")
     if media_path:
@@ -419,14 +438,6 @@ def _preflight_batch_episode_sync(
     if not media_path or not Path(media_path).exists():
         return "skip_no_media", ep_meta, None, None
 
-    has_actual_sub = (
-        ep_meta.get("has_source_sub", True) and ep_meta.get("line_count", 0) > 0
-    ) or storage.original_subtitle_exists(project_name, ep_name)
-    orig_fmt = (ep_meta.get("original_format") or ep_meta.get("original_extension") or "srt").lstrip(".").lower()
-    is_ass = orig_fmt in ("ass", "ssa")
-    if has_actual_sub and not force and _keeps_source(is_ass, prefer, prefer_ass):
-        return "skip_has_sub", ep_meta, media_path, orig_fmt
-
     return "extract", ep_meta, media_path, orig_fmt
 
 
@@ -443,7 +454,7 @@ async def _extract_batch(job_id: str, project_name: str, episode_names: Optional
             return
 
         update_job(job_id, status="running", progress=0.0, message="Starting the subtitle extraction...")
-        proj_meta, tools, global_config, target_list, path_resolver, translate_options = await asyncio.to_thread(
+        proj_meta, tools, global_config, target_list, episode_meta_map, path_resolver, translate_options = await asyncio.to_thread(
             _load_batch_setup_sync, project_name, episode_names, translate_after
         )
         if not proj_meta:
@@ -504,171 +515,177 @@ async def _extract_batch(job_id: str, project_name: str, episode_names: Optional
             stem = scanner._get_clean_stem(Path(media_path_str))
             dir_index_cache[media_dir][stem] = scanner.scan_media_file(media_path_str, dir_files=files)
 
-        for idx, ep_name in enumerate(target_list):
-            if job_id in jobs and getattr(jobs[job_id], "cancelled", False):
-                update_job(
-                    job_id,
-                    status="cancelled",
-                    message=f"Batch extraction cancelled by user after {extracted} episode(s).",
-                    log="[CANCELLED] Batch extraction cancelled by user.",
+        try:
+            for idx, ep_name in enumerate(target_list):
+                if job_id in jobs and getattr(jobs[job_id], "cancelled", False):
+                    update_job(
+                        job_id,
+                        status="cancelled",
+                        message=f"Batch extraction cancelled by user after {extracted} episode(s).",
+                        log="[CANCELLED] Batch extraction cancelled by user.",
+                    )
+                    break
+
+                preflight_status, ep_meta, media_path, orig_fmt = await asyncio.to_thread(
+                    _preflight_batch_episode_sync,
+                    project_name,
+                    ep_name,
+                    path_resolver,
+                    force,
+                    prefer,
+                    prefer_ass,
+                    episode_meta_map,
                 )
-                break
-
-            preflight_status, ep_meta, media_path, orig_fmt = await asyncio.to_thread(
-                _preflight_batch_episode_sync,
-                project_name,
-                ep_name,
-                path_resolver,
-                force,
-                prefer,
-                prefer_ass,
-            )
-            if preflight_status == "skip_no_meta":
-                skipped += 1
-                continue
-            if preflight_status == "skip_no_media":
-                update_job(job_id, log=f"[{ep_name}] Skipped: no reachable media file.")
-                skipped += 1
-                continue
-            if preflight_status == "skip_has_sub":
-                update_job(job_id, log=f"[{ep_name}] Skipped: already has a .{orig_fmt} source (extract again to replace it).")
-                skipped += 1
-                continue
-
-
-            # Probe media
-            try:
-                tracks = await loop.run_in_executor(
-                    None,
-                    lambda mp=media_path: media_probe_cache.get_or_probe_tracks(
-                        mp,
-                        tools,
-                        config=global_config,
-                        force_refresh=force,
-                        raise_on_failure=True,
-                    ),
-                )
-
-                chosen_track = embedded_subs.select_track(tracks, source_lang, keywords, prefer_ass=prefer_ass,
-                                                          prefer_format=prefer)
-                if not chosen_track:
-                    update_job(job_id, log=f"[{ep_name}] No usable subtitle track found in {Path(media_path).name}.")
+                if preflight_status == "skip_no_meta":
+                    skipped += 1
+                    continue
+                if preflight_status == "skip_no_media":
+                    update_job(job_id, log=f"[{ep_name}] Skipped: no reachable media file.")
+                    skipped += 1
+                    continue
+                if preflight_status == "skip_has_sub":
+                    update_job(job_id, log=f"[{ep_name}] Skipped: already has a .{orig_fmt} source (extract again to replace it).")
                     skipped += 1
                     continue
 
-                sidecar = embedded_subs.sidecar_path_for(media_path, source_lang, ext=chosen_track.output_format)
-                content = ""
-                wrote_sidecar = False
-                if not force and await asyncio.to_thread(sidecar.exists):
-                    existing = await loop.run_in_executor(None, MediaSyncEngine._read_file, str(sidecar))
-                    if existing and embedded_subs.looks_like_usable_sub(existing, ext=chosen_track.output_format):
-                        content = existing
-                        update_job(
-                            job_id,
-                            log=f"[{ep_name}] Reusing existing sidecar {sidecar.name}.",
-                        )
 
-                if not content:
-                    update_job(
-                        job_id,
-                        log=f"[{ep_name}] Extracting stream #{chosen_track.index} [{chosen_track.output_format.upper()}] "
-                            f"({chosen_track.title or 'untitled'}, {chosen_track.frames or '?'} cues) from {Path(media_path).name}...",
+                # Probe media
+                try:
+                    tracks = await loop.run_in_executor(
+                        None,
+                        lambda mp=media_path: media_probe_cache.get_or_probe_tracks(
+                            mp,
+                            tools,
+                            config=global_config,
+                            force_refresh=force,
+                            raise_on_failure=True,
+                        ),
                     )
-                    content = await embedded_subs.extract_track(media_path, chosen_track, tools=tools, config=global_config)
-                    if not embedded_subs.looks_like_usable_sub(content, ext=chosen_track.output_format):
-                        update_job(job_id, log=f"[{ep_name}] Extracted track had no dialogue events — skipped.")
+
+                    chosen_track = embedded_subs.select_track(tracks, source_lang, keywords, prefer_ass=prefer_ass,
+                                                              prefer_format=prefer)
+                    if not chosen_track:
+                        update_job(job_id, log=f"[{ep_name}] No usable subtitle track found in {Path(media_path).name}.")
                         skipped += 1
                         continue
-                    await loop.run_in_executor(None, embedded_subs.write_sidecar, sidecar, content)
-                    wrote_sidecar = True
 
-                media_dir = str(Path(media_path).parent)
-                if wrote_sidecar and media_dir in dir_index_cache:
-                    await asyncio.to_thread(_refresh_dir_index_entry, media_path, sidecar)
-                dir_index = await loop.run_in_executor(None, _get_or_build_dir_index, media_dir)
-                scan = await loop.run_in_executor(
-                    None, functools.partial(scanner.scan_media_file, media_path, dir_index=dir_index)
-                )
+                    sidecar = embedded_subs.sidecar_path_for(media_path, source_lang, ext=chosen_track.output_format)
+                    content = ""
+                    wrote_sidecar = False
+                    if not force and await asyncio.to_thread(sidecar.exists):
+                        existing = await loop.run_in_executor(None, MediaSyncEngine._read_file, str(sidecar))
+                        if existing and embedded_subs.looks_like_usable_sub(existing, ext=chosen_track.output_format):
+                            content = existing
+                            update_job(
+                                job_id,
+                                log=f"[{ep_name}] Reusing existing sidecar {sidecar.name}.",
+                            )
 
-                migrated_sibling = None
-                if migrate_srt and ep_meta:
-                    migrated_sibling = await loop.run_in_executor(
-                        None, MediaSyncEngine._migrate_primary_format_flip,
-                        project_name, ep_name, scan, ep_meta,
-                    )
-                    if migrated_sibling:
-                        update_job(job_id, log=f"[{ep_name}] Preserved existing SRT translation at '{migrated_sibling}'.")
+                    if not content:
+                        update_job(
+                            job_id,
+                            log=f"[{ep_name}] Extracting stream #{chosen_track.index} [{chosen_track.output_format.upper()}] "
+                                f"({chosen_track.title or 'untitled'}, {chosen_track.frames or '?'} cues) from {Path(media_path).name}...",
+                        )
+                        content = await embedded_subs.extract_track(media_path, chosen_track, tools=tools, config=global_config)
+                        if not embedded_subs.looks_like_usable_sub(content, ext=chosen_track.output_format):
+                            update_job(job_id, log=f"[{ep_name}] Extracted track had no dialogue events — skipped.")
+                            skipped += 1
+                            continue
+                        await loop.run_in_executor(None, embedded_subs.write_sidecar, sidecar, content)
+                        wrote_sidecar = True
 
-                target_content = None
-                if scan.has_target_sub and scan.target_sub_path and not ep_meta.get("translated"):
-                    target_content = await loop.run_in_executor(None, MediaSyncEngine._read_file, scan.target_sub_path)
-
-                sidecar_fingerprint = await asyncio.to_thread(MediaSyncEngine._fingerprint, str(sidecar))
-                extra_metadata = {
-                    "arr_source": True,
-                    "arr_sub_path": str(sidecar),
-                    "arr_media_path": media_path,
-                    "arr_has_target": scan.has_target_sub,
-                    "arr_target_path": scan.target_sub_path if scan.has_target_sub else None,
-                    "embedded_extracted": True,
-                    "embedded_track": chosen_track.to_dict(),
-                    "embedded_track_candidates": embedded_subs.describe_candidates(tracks),
-                    "embedded_extracted_at": datetime.now(timezone.utc).isoformat(),
-                }
-
-                def _do_batch_import(pn=project_name, en=ep_name, cnt=content, fn=sidecar.name, fp=sidecar_fingerprint, tc=target_content, em=extra_metadata):
-                    return import_and_clean_srt(
-                        project_name=pn,
-                        episode_name=en,
-                        raw_srt_content=cnt,
-                        filename=fn,
-                        fingerprint=fp,
-                        target_srt_content=tc,
-                        extra_metadata=em,
+                    media_dir = str(Path(media_path).parent)
+                    if wrote_sidecar and media_dir in dir_index_cache:
+                        await asyncio.to_thread(_refresh_dir_index_entry, media_path, sidecar)
+                    dir_index = await loop.run_in_executor(None, _get_or_build_dir_index, media_dir)
+                    scan = await loop.run_in_executor(
+                        None, functools.partial(scanner.scan_media_file, media_path, dir_index=dir_index)
                     )
 
-                res = await loop.run_in_executor(None, _do_batch_import)
+                    migrated_sibling = None
+                    if migrate_srt and ep_meta:
+                        migrated_sibling = await loop.run_in_executor(
+                            None, MediaSyncEngine._migrate_primary_format_flip,
+                            project_name, ep_name, scan, ep_meta,
+                        )
+                        if migrated_sibling:
+                            update_job(job_id, log=f"[{ep_name}] Preserved existing SRT translation at '{migrated_sibling}'.")
 
-                extracted += 1
-                results.append({"name": ep_name, "stream": chosen_track.index, "format": chosen_track.output_format,
-                                "cues": res.get("line_count", 0)})
-                update_job(job_id, log=f"[{ep_name}] ✓ Extracted {chosen_track.output_format.upper()} to {sidecar.name} "
-                                       f"and imported {res.get('line_count', 0)} cues.")
-                if translate_after and enqueue_translation(project_name, ep_name, PRIORITY_MANUAL, translate_options):
-                    queued_for_translation += 1
-                    if engine_is_agent:
-                        problem = await asyncio.to_thread(
-                            agent_runner.ensure_running, f"Started for the episodes the extraction of {project_name} queues.")
-                        if problem and not runner_problem:
-                            runner_problem = problem
-                            update_job(job_id, log=f"The runner could not be started ({problem}); start it in Activity.")
-            except Exception as e:
-                failed += 1
-                logger.error(f"Failed to extract embedded ASS for {project_name}/{ep_name}: {e}", exc_info=True)
-                update_job(job_id, log=f"[{ep_name}] ✗ Error: {e}")
+                    target_content = None
+                    if scan.has_target_sub and scan.target_sub_path and not ep_meta.get("translated"):
+                        target_content = await loop.run_in_executor(None, MediaSyncEngine._read_file, scan.target_sub_path)
 
-            progress_pct = ((idx + 1) / total) * 100.0
-            update_job(job_id, progress=progress_pct, message=f"Processed {idx + 1}/{total} episodes ({extracted} extracted)")
+                    sidecar_fingerprint = await asyncio.to_thread(MediaSyncEngine._fingerprint, str(sidecar))
+                    extra_metadata = {
+                        "arr_source": True,
+                        "arr_sub_path": str(sidecar),
+                        "arr_media_path": media_path,
+                        "arr_has_target": scan.has_target_sub,
+                        "arr_target_path": scan.target_sub_path if scan.has_target_sub else None,
+                        "embedded_extracted": True,
+                        "embedded_track": chosen_track.to_dict(),
+                        "embedded_track_candidates": embedded_subs.describe_candidates(tracks),
+                        "embedded_extracted_at": datetime.now(timezone.utc).isoformat(),
+                    }
 
-            if job_id in jobs and getattr(jobs[job_id], "cancelled", False):
-                update_job(
-                    job_id,
-                    status="cancelled",
-                    message=f"Batch extraction cancelled by user after {extracted} episode(s).",
-                    log="[CANCELLED] Batch extraction cancelled by user.",
-                )
-                break
+                    def _do_batch_import(
+                        pn=project_name,
+                        en=ep_name,
+                        cnt=content,
+                        fn=sidecar.name,
+                        fp=sidecar_fingerprint,
+                        tc=target_content,
+                        em=extra_metadata,
+                        gc=global_config,
+                    ):
+                        return import_and_clean_srt(
+                            project_name=pn,
+                            episode_name=en,
+                            raw_srt_content=cnt,
+                            filename=fn,
+                            fingerprint=fp,
+                            target_srt_content=tc,
+                            extra_metadata=em,
+                            update_stats=False,
+                            global_config=gc,
+                        )
 
-        if job_id in jobs and getattr(jobs[job_id], "cancelled", False):
-            update_job(
-                job_id,
-                status="cancelled",
-                message=f"Batch extraction cancelled by user after {extracted} episode(s).",
-                log="[CANCELLED] Batch extraction cancelled by user.",
-            )
-            return
+                    res = await loop.run_in_executor(None, _do_batch_import)
 
-        storage._invalidate_episodes_list_cache(project_name)
+                    extracted += 1
+                    results.append({"name": ep_name, "stream": chosen_track.index, "format": chosen_track.output_format,
+                                    "cues": res.get("line_count", 0)})
+                    update_job(job_id, log=f"[{ep_name}] ✓ Extracted {chosen_track.output_format.upper()} to {sidecar.name} "
+                                           f"and imported {res.get('line_count', 0)} cues.")
+                    if translate_after and enqueue_translation(project_name, ep_name, PRIORITY_MANUAL, translate_options):
+                        queued_for_translation += 1
+                        if engine_is_agent:
+                            problem = await asyncio.to_thread(
+                                agent_runner.ensure_running, f"Started for the episodes the extraction of {project_name} queues.")
+                            if problem and not runner_problem:
+                                runner_problem = problem
+                                update_job(job_id, log=f"The runner could not be started ({problem}); start it in Activity.")
+                except Exception as e:
+                    failed += 1
+                    logger.error(f"Failed to extract embedded ASS for {project_name}/{ep_name}: {e}", exc_info=True)
+                    update_job(job_id, log=f"[{ep_name}] ✗ Error: {e}")
+
+                progress_pct = ((idx + 1) / total) * 100.0
+                update_job(job_id, progress=progress_pct, message=f"Processed {idx + 1}/{total} episodes ({extracted} extracted)")
+
+                if job_id in jobs and getattr(jobs[job_id], "cancelled", False):
+                    update_job(
+                        job_id,
+                        status="cancelled",
+                        message=f"Batch extraction cancelled by user after {extracted} episode(s).",
+                        log="[CANCELLED] Batch extraction cancelled by user.",
+                    )
+                    break
+        finally:
+            storage._invalidate_episodes_list_cache(project_name)
+            if extracted > 0:
+                await asyncio.to_thread(storage.update_project_stats_on_change, project_name)
 
         if job_id in jobs and getattr(jobs[job_id], "cancelled", False):
             update_job(
