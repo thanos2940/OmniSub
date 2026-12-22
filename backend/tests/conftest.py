@@ -60,6 +60,16 @@ def isolate_test_data_dir(monkeypatch, tmp_path):
 
 
 @pytest.fixture(autouse=True)
+def no_leaked_daily_quota():
+    """The per-model rate limiter is one per process: a model a test marks as out of daily quota
+    must not stay so for the next test, where model failover would then pick another model."""
+    yield
+    from utils.rate_limiter import per_model_rate_limiter
+    for model in list(per_model_rate_limiter.exhausted_models()):
+        per_model_rate_limiter.get_limiter(model).clear_daily_limit()
+
+
+@pytest.fixture(autouse=True)
 def no_real_plex_refresh():
     """Exports ask Plex for a rescan; a test that switches Plex on must never reach a real server.
 
