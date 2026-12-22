@@ -159,13 +159,16 @@ TARGET_ONLY_CONFIG_KEYS = (
 )
 
 
+_STREAM_CHUNK_SIZE = 65536
+
+
 def _compute_sha256_and_size(path: Path) -> Tuple[str, int]:
     """Compute sha256 hexdigest and size in bytes for a file on disk."""
     hasher = hashlib.sha256()
     size = 0
     with open(path, "rb") as f:
         while True:
-            chunk = f.read(65536)
+            chunk = f.read(_STREAM_CHUNK_SIZE)
             if not chunk:
                 break
             hasher.update(chunk)
@@ -266,6 +269,33 @@ def normalize_path_for_local_server(
     return result
 
 
+def _scan_projects(projects_dir: Path) -> Tuple[int, int, List[Tuple[Path, bool]]]:
+    """Walk projects/ once, returning (project_count, episode_count, files).
+
+    Counts direct project folders and ``<project>/episodes/<episode>`` subfolders while
+    pruning ``agent_workspace`` directories and excluding ``*.bak`` files. Each entry in
+    ``files`` is ``(path, is_source_subtitle)`` where ``is_source_subtitle`` marks an
+    episode's ``original.*`` / ``original_backup.*``, which a compact bundle leaves out.
+    """
+    project_count = 0
+    episode_count = 0
+    collected: List[Tuple[Path, bool]] = []
+    for root, dirs, files in os.walk(projects_dir):
+        here = Path(root)
+        if here == projects_dir:
+            project_count = len(dirs)
+        elif here.name == "episodes" and here.parent.parent == projects_dir:
+            episode_count += len(dirs)
+        dirs[:] = sorted(d for d in dirs if d != "agent_workspace")
+        in_episode = here.parent.name == "episodes" and here.parent.parent.parent == projects_dir
+        for f in sorted(files):
+            name = f.lower()
+            if name.endswith(".bak"):
+                continue
+            collected.append((here / f, in_episode and name.startswith(("original.", "original_backup."))))
+    return project_count, episode_count, collected
+
+
 def _project_files(projects_dir: Path):
     """Every file under projects/ that belongs in a bundle, as (path, is_source_subtitle).
 
@@ -274,15 +304,7 @@ def _project_files(projects_dir: Path):
     workspaces. ``is_source_subtitle`` marks an episode's ``original.*`` /
     ``original_backup.*``, which a compact bundle leaves out.
     """
-    for root, dirs, files in os.walk(projects_dir):
-        dirs[:] = sorted(d for d in dirs if d != "agent_workspace")
-        here = Path(root)
-        in_episode = here.parent.name == "episodes" and here.parent.parent.parent == projects_dir
-        for f in sorted(files):
-            name = f.lower()
-            if name.endswith(".bak"):
-                continue
-            yield here / f, in_episode and name.startswith(("original.", "original_backup."))
+    yield from _scan_projects(projects_dir)[2]
 
 
 def _format_size(size_bytes: int) -> str:
@@ -306,11 +328,10 @@ def get_backup_estimate(data_dir: Optional[Path] = None, include_tm: bool = Fals
     compact_bytes = 0
     full_bytes = 0
 
-    # Count projects and episodes
+    # Count projects and episodes in a single pass
     if projects_dir.is_dir():
-        project_count = sum(1 for p in projects_dir.iterdir() if p.is_dir())
-        episode_count = sum(1 for e in projects_dir.glob("*/episodes/*") if e.is_dir())
-        for fp, is_source in _project_files(projects_dir):
+        project_count, episode_count, project_files = _scan_projects(projects_dir)
+        for fp, is_source in project_files:
             sz = fp.stat().st_size
             full_bytes += sz
             if not is_source:
@@ -417,114 +438,177 @@ def create_migration_bundle(
                     rel_tm = fp.relative_to(base_dir).as_posix()
                     files_to_pack[rel_tm] = fp
 
-        # 4. Projects & Episodes
+        # 4. Projects & Episodes (single pass)
         project_count = 0
         episode_count = 0
         if projects_dir.is_dir():
-            project_count = sum(1 for p in projects_dir.iterdir() if p.is_dir())
-            episode_count = sum(1 for e in projects_dir.glob("*/episodes/*") if e.is_dir())
-            for fp, is_source in _project_files(projects_dir):
+            project_count, episode_count, project_files = _scan_projects(projects_dir)
+            for fp, is_source in project_files:
                 if is_source and mode == "compact":
                     continue
                 files_to_pack[fp.relative_to(base_dir).as_posix()] = fp
 
-        # Calculate manifest entries
+        # Stream each file once into the zip while computing its SHA-256 and byte size,
+        # then write manifest.json last.
         files_manifest: Dict[str, Dict[str, Any]] = {}
-        for zip_rel, disk_path in files_to_pack.items():
-            sha, sz = _compute_sha256_and_size(disk_path)
-            files_manifest[zip_rel] = {"size": sz, "sha256": sha}
-
-        manifest = {
-            "schema_version": 1,
-            "created_at": datetime.now(timezone.utc).isoformat(),
-            "hostname": socket.gethostname(),
-            "mode": mode,
-            "project_count": project_count,
-            "episode_count": episode_count,
-            "files": files_manifest,
-        }
-
-        # Write zip bundle
-        with zipfile.ZipFile(output_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-            zf.writestr("manifest.json", json.dumps(manifest, indent=2))
+        with zipfile.ZipFile(output_path, "w", compression=zipfile.ZIP_DEFLATED, allowZip64=True) as zf:
             for zip_rel, disk_path in files_to_pack.items():
-                zf.write(disk_path, arcname=zip_rel)
+                info = zipfile.ZipInfo.from_file(disk_path, arcname=zip_rel)
+                info.compress_type = zipfile.ZIP_DEFLATED
+                needs_zip64 = info.file_size >= zipfile.ZIP64_LIMIT
+                hasher = hashlib.sha256()
+                size = 0
+                with open(disk_path, "rb") as src_f, zf.open(info, "w", force_zip64=needs_zip64) as dst_f:
+                    while True:
+                        chunk = src_f.read(_STREAM_CHUNK_SIZE)
+                        if not chunk:
+                            break
+                        dst_f.write(chunk)
+                        hasher.update(chunk)
+                        size += len(chunk)
+                files_manifest[zip_rel] = {"size": size, "sha256": hasher.hexdigest()}
+
+            manifest = {
+                "schema_version": 1,
+                "created_at": datetime.now(timezone.utc).isoformat(),
+                "hostname": socket.gethostname(),
+                "mode": mode,
+                "project_count": project_count,
+                "episode_count": episode_count,
+                "files": files_manifest,
+            }
+            zf.writestr("manifest.json", json.dumps(manifest, indent=2))
 
         return output_path
     finally:
         shutil.rmtree(temp_dir, ignore_errors=True)
 
 
-def inspect_migration_bundle(zip_path: Path) -> dict:
-    """Validate zip & manifest.json, verify SHA-256 checksums of recorded entries."""
+def _open_bundle_zip(zip_path: Path) -> zipfile.ZipFile:
+    """Open a migration bundle zip archive, raising ValueError if missing or corrupt."""
     zip_path = Path(zip_path)
     if not zip_path.is_file():
         raise ValueError(f"Migration bundle file does not exist: {zip_path}")
-
     try:
-        zf = zipfile.ZipFile(zip_path, "r")
+        return zipfile.ZipFile(zip_path, "r")
     except Exception as e:
         raise ValueError(f"Corrupt or invalid zip archive: {e}")
 
-    with zf:
-        if len(zf.infolist()) > MAX_BUNDLE_MEMBERS:
-            raise ValueError(
-                f"Migration bundle has too many entries ({len(zf.infolist())}; the limit is {MAX_BUNDLE_MEMBERS})."
-            )
-        if "manifest.json" not in zf.namelist():
-            raise ValueError("Missing manifest.json in migration bundle")
-        if zf.getinfo("manifest.json").file_size > MAX_MANIFEST_BYTES:
-            raise ValueError(
-                f"manifest.json is larger than {MAX_MANIFEST_BYTES // (1024 * 1024)} MB; this is not an Omnisub bundle."
-            )
 
+def _load_and_validate_manifest(
+    zf: zipfile.ZipFile,
+) -> Tuple[dict, List[Tuple[str, str, dict, zipfile.ZipInfo]]]:
+    """Load manifest.json and validate all recorded bundle members against the allowlist."""
+    if len(zf.infolist()) > MAX_BUNDLE_MEMBERS:
+        raise ValueError(
+            f"Migration bundle has too many entries ({len(zf.infolist())}; the limit is {MAX_BUNDLE_MEMBERS})."
+        )
+    try:
+        manifest_info = zf.getinfo("manifest.json")
+    except KeyError:
+        raise ValueError("Missing manifest.json in migration bundle")
+    if manifest_info.file_size > MAX_MANIFEST_BYTES:
+        raise ValueError(
+            f"manifest.json is larger than {MAX_MANIFEST_BYTES // (1024 * 1024)} MB; this is not an Omnisub bundle."
+        )
+
+    try:
+        manifest_raw = zf.read("manifest.json").decode("utf-8")
+        manifest = json.loads(manifest_raw)
+    except Exception as e:
+        raise ValueError(f"Could not parse manifest.json: {e}")
+
+    if not isinstance(manifest, dict):
+        raise ValueError("manifest.json must be a JSON object")
+
+    files_meta = manifest.get("files", {})
+    if not isinstance(files_meta, dict):
+        raise ValueError("manifest.json 'files' must be a JSON object")
+
+    validated_entries: List[Tuple[str, str, dict, zipfile.ZipInfo]] = []
+    for zip_rel, expected in files_meta.items():
         try:
-            manifest_raw = zf.read("manifest.json").decode("utf-8")
-            manifest = json.loads(manifest_raw)
-        except Exception as e:
-            raise ValueError(f"Could not parse manifest.json: {e}")
+            normalized_rel = _validate_bundle_member(zip_rel)
+        except _SkippedProjectFile as skip:
+            logger.warning(f"Migration import: skipping {skip}")
+            continue
+        if not isinstance(expected, dict):
+            raise ValueError(f"Invalid manifest metadata for {zip_rel!r}")
+        try:
+            info = zf.getinfo(normalized_rel)
+        except KeyError:
+            raise ValueError(f"Bundle is missing file recorded in manifest: {zip_rel}")
+        _validate_zip_entry_info(info, normalized_rel)
+        validated_entries.append((zip_rel, normalized_rel, expected, info))
 
-        if not isinstance(manifest, dict):
-            raise ValueError("manifest.json must be a JSON object")
+    return manifest, validated_entries
 
-        files_meta = manifest.get("files", {})
-        if not isinstance(files_meta, dict):
-            raise ValueError("manifest.json 'files' must be a JSON object")
 
-        for zip_rel, expected in files_meta.items():
-            try:
-                normalized_rel = _validate_bundle_member(zip_rel)
-            except _SkippedProjectFile as skip:
-                logger.warning(f"Migration import: skipping {skip}")
-                continue
-            if not isinstance(expected, dict):
-                raise ValueError(f"Invalid manifest metadata for {zip_rel!r}")
-            try:
-                info = zf.getinfo(normalized_rel)
-            except KeyError:
-                raise ValueError(f"Bundle is missing file recorded in manifest: {zip_rel}")
-            _validate_zip_entry_info(info, normalized_rel)
+def _verify_entry_digest(zip_rel: str, expected: dict, actual_size: int, actual_sha: str) -> None:
+    """Verify an extracted or read entry's byte size and SHA-256 against manifest metadata."""
+    expected_sha = expected.get("sha256")
+    expected_sz = expected.get("size")
+    if expected_sz is not None and actual_size != expected_sz:
+        raise ValueError(f"Size mismatch for {zip_rel}: expected {expected_sz}, got {actual_size}")
+    if expected_sha and actual_sha.lower() != expected_sha.lower():
+        raise ValueError(
+            f"Checksum mismatch for {zip_rel}: expected {expected_sha}, got {actual_sha}"
+        )
 
+
+def _extract_and_verify_entries(
+    zf: zipfile.ZipFile,
+    entries: List[Tuple[str, str, dict, zipfile.ZipInfo]],
+    zip_path: Path,
+    staging: Path,
+) -> List[str]:
+    """Check expansion limits, then extract and SHA-256-verify each member into staging in one pass."""
+    staging_resolved = staging.resolve()
+    members = [normalized_rel for _, normalized_rel, _, _ in entries]
+    _check_expansion(zf, members, zip_path, staging)
+
+    db_rels: List[str] = []
+    for zip_rel, member, expected, info in entries:
+        _validate_zip_entry_info(info, member)
+        rel = member[len("databases/"):] if member.startswith("databases/") else member
+        dest = staging / rel
+        try:  # Zip Slip: every entry must land inside the staging folder
+            dest.resolve().relative_to(staging_resolved)
+        except ValueError:
+            raise ValueError(f"Path traversal detected in zip entry: {member}")
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        hasher = hashlib.sha256()
+        size = 0
+        with zf.open(member, "r") as src_f, open(dest, "wb") as dst_f:
+            while True:
+                chunk = src_f.read(_STREAM_CHUNK_SIZE)
+                if not chunk:
+                    break
+                dst_f.write(chunk)
+                hasher.update(chunk)
+                size += len(chunk)
+        _verify_entry_digest(zip_rel, expected, size, hasher.hexdigest())
+        if member.startswith("databases/"):
+            db_rels.append(rel)
+    return db_rels
+
+
+def inspect_migration_bundle(zip_path: Path) -> dict:
+    """Validate zip & manifest.json, verify SHA-256 checksums of recorded entries."""
+    zip_path = Path(zip_path)
+    with _open_bundle_zip(zip_path) as zf:
+        manifest, entries = _load_and_validate_manifest(zf)
+        for zip_rel, normalized_rel, expected, _ in entries:
             with zf.open(normalized_rel, "r") as f:
                 hasher = hashlib.sha256()
                 size = 0
                 while True:
-                    chunk = f.read(65536)
+                    chunk = f.read(_STREAM_CHUNK_SIZE)
                     if not chunk:
                         break
                     hasher.update(chunk)
                     size += len(chunk)
-
-            expected_sha = expected.get("sha256")
-            expected_sz = expected.get("size")
-            actual_sha = hasher.hexdigest()
-
-            if expected_sz is not None and size != expected_sz:
-                raise ValueError(f"Size mismatch for {zip_rel}: expected {expected_sz}, got {size}")
-            if expected_sha and actual_sha.lower() != expected_sha.lower():
-                raise ValueError(
-                    f"Checksum mismatch for {zip_rel}: expected {expected_sha}, got {actual_sha}"
-                )
+            _verify_entry_digest(zip_rel, expected, size, hasher.hexdigest())
 
         bundle_sha, _ = _compute_sha256_and_size(zip_path)
         return {
@@ -548,7 +632,8 @@ def import_migration_bundle(
 ) -> dict:
     """Import a migration bundle into target_data_dir.
 
-    The bundle is unpacked into a staging folder inside target_data_dir and its paths
+    The bundle is unpacked into a staging folder inside target_data_dir while verifying
+    each entry's size and SHA-256 checksum in a single decompression pass, and its paths
     are remapped there; the live data is only touched once all of that worked. Every
     database the bundle replaces is first snapshotted to ``<name>.pre_import.bak``,
     then restored through SQLite's backup API, so a database the running server holds
@@ -556,14 +641,15 @@ def import_migration_bundle(
     """
     target_dir = Path(target_data_dir) if target_data_dir else paths.DATA_DIR
     target_dir.mkdir(parents=True, exist_ok=True)
+    zip_path = Path(zip_path)
 
-    # 1. Verify bundle integrity first before touching target directory
-    bundle_info = inspect_migration_bundle(zip_path)
-    manifest = bundle_info.get("manifest", {})
-
-    staging = Path(tempfile.mkdtemp(prefix=".migration_import_", dir=target_dir))
+    staging: Optional[Path] = None
     try:
-        db_rels = _extract_bundle(zip_path, manifest, staging)
+        with _open_bundle_zip(zip_path) as zf:
+            manifest, entries = _load_and_validate_manifest(zf)
+            staging = Path(tempfile.mkdtemp(prefix=".migration_import_", dir=target_dir))
+            db_rels = _extract_and_verify_entries(zf, entries, zip_path, staging)
+
         remapped_count = 0
         if remap_unc_to_local or path_replacements:
             remapped_count = _remap_staged_paths(staging, remap_unc_to_local, path_replacements)
@@ -571,7 +657,8 @@ def import_migration_bundle(
         _sanitize_staged_episode_metadata(staging)
         _install_staged(staging, target_dir, db_rels)
     finally:
-        shutil.rmtree(staging, ignore_errors=True)
+        if staging is not None:
+            shutil.rmtree(staging, ignore_errors=True)
 
     # Count restored projects & episodes
     projects_restored = 0
