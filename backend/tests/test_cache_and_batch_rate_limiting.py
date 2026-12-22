@@ -19,6 +19,9 @@ from utils.cache_manager import (
 from utils.rate_limiter import DailyLimitExhausted, RateLimiter
 
 
+_CACHEABLE_SYS = "System instruction. " * 250
+
+
 def _make_meta(show_name: str = "RateLimitCacheShow") -> dict:
     return {
         "show_name": show_name,
@@ -101,7 +104,7 @@ async def test_get_or_create_cache_async_daily_exhausted_limiter_raises_without_
 
     with pytest.raises(DailyLimitExhausted):
         await get_or_create_cache_async(
-            meta, "gemini-2.5-flash", "sys", target_language="Greek", structured=True
+            meta, "gemini-2.5-flash", _CACHEABLE_SYS, target_language="Greek", structured=True
         )
 
     assert mock_client.caches.create.call_count == 0
@@ -121,7 +124,7 @@ def test_get_or_create_cache_sync_daily_exhausted_limiter_raises_without_cooldow
 
     with pytest.raises(DailyLimitExhausted):
         get_or_create_cache(
-            meta, "gemini-2.5-flash", "sys", target_language="Greek", structured=True
+            meta, "gemini-2.5-flash", _CACHEABLE_SYS, target_language="Greek", structured=True
         )
 
     assert mock_client.caches.create.call_count == 0
@@ -144,7 +147,7 @@ async def test_get_or_create_cache_async_daily_quota_429_from_create_latches_and
 
     with pytest.raises(DailyLimitExhausted):
         await get_or_create_cache_async(
-            meta, "gemini-2.5-flash", "sys", target_language="Greek", structured=True
+            meta, "gemini-2.5-flash", _CACHEABLE_SYS, target_language="Greek", structured=True
         )
 
     assert limiter._daily_exhausted is True
@@ -181,7 +184,7 @@ async def test_get_or_create_cache_async_429_sets_backoff_retries_and_reports_su
     slot_key = _make_slot_key("gemini-2.5-flash", "Greek", True)
 
     cache_name, updated = await get_or_create_cache_async(
-        meta, "gemini-2.5-flash", "sys", target_language="Greek", structured=True
+        meta, "gemini-2.5-flash", _CACHEABLE_SYS, target_language="Greek", structured=True
     )
 
     assert cache_name == "cachedContents/retried-async"
@@ -217,7 +220,7 @@ def test_get_or_create_cache_sync_429_sets_backoff_retries_and_reports_success(m
     slot_key = _make_slot_key("gemini-2.5-flash", "Greek", True)
 
     cache_name, updated = get_or_create_cache(
-        meta, "gemini-2.5-flash", "sys", target_language="Greek", structured=True
+        meta, "gemini-2.5-flash", _CACHEABLE_SYS, target_language="Greek", structured=True
     )
 
     assert cache_name == "cachedContents/retried-sync"
@@ -265,7 +268,7 @@ async def test_delete_remote_cache_best_effort_on_404_but_reports_429_backoff(mo
     }
 
     cache_name, _ = await get_or_create_cache_async(
-        meta, "gemini-2.5-flash", "sys", target_language="Greek", structured=True
+        meta, "gemini-2.5-flash", _CACHEABLE_SYS, target_language="Greek", structured=True
     )
 
     assert cache_name == "cachedContents/after-delete"
@@ -285,7 +288,7 @@ async def test_non_retryable_cache_error_still_records_non_retryable_cooldown(mo
     slot_key = _make_slot_key("gemini-2.5-flash", "Greek", True)
 
     cache_name, updated = await get_or_create_cache_async(
-        meta, "gemini-2.5-flash", "sys", target_language="Greek", structured=True
+        meta, "gemini-2.5-flash", _CACHEABLE_SYS, target_language="Greek", structured=True
     )
 
     assert cache_name is None

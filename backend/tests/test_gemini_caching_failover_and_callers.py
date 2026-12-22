@@ -622,10 +622,11 @@ def test_non_retryable_cache_error_enters_cooldown_and_proceeds_uncached(monkeyp
         "context_guide": "Short.",
     }
 
+    instruction = "System instruction. " * 250
     name1, meta1 = cache_manager.get_or_create_cache(
         metadata,
         "gemini-flash-lite-latest",
-        "Short system instruction",
+        instruction,
         target_language="Greek",
         structured=True,
     )
@@ -640,7 +641,7 @@ def test_non_retryable_cache_error_enters_cooldown_and_proceeds_uncached(monkeyp
     name2, _ = cache_manager.get_or_create_cache(
         meta1,
         "gemini-flash-lite-latest",
-        "Short system instruction",
+        instruction,
         target_language="Greek",
         structured=True,
     )

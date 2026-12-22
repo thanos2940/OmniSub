@@ -314,7 +314,7 @@ async def test_retranslation_stale_cache_invalidation_falls_back_to_uncached(mon
     async def fake_get_or_create_cache_async(meta, model_name, instruction, **kwargs):
         return "cachedContents/expired-1", {**meta, "context_cache_name": "cachedContents/expired-1"}
 
-    async def fake_persist_cache_metadata_async(project, meta):
+    async def fake_persist_cache_metadata_async(project, meta, **_kwargs):
         return None
 
     def fake_invalidate_cache_slot(meta, model_name, **kwargs):
