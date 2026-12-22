@@ -13,6 +13,7 @@ import { useProjectJob } from '../useProjectJob';
 import { errorText } from '../../../hooks/useTranslate';
 
 const JOB_TYPES = ['create_glossary', 'enhance_glossary'];
+const EMPTY_TERMS = [];
 
 const GlossaryTab = ({ project, projectName, engine, universe, onAiAction, onReload, toast }) => {
     const [isSaving, setIsSaving] = useState(false);
@@ -120,7 +121,7 @@ const GlossaryTab = ({ project, projectName, engine, universe, onAiAction, onRel
                     isOpen={!!reviewCandidates}
                     onClose={() => setReviewCandidates(null)}
                     newTerms={reviewCandidates}
-                    existingTerms={glossary.terms || []}
+                    existingTerms={glossary.terms || EMPTY_TERMS}
                     onConfirm={handleMergeCandidates}
                 />
             )}
