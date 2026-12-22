@@ -1,9 +1,10 @@
 import asyncio
 import logging
 from typing import Any, List, Dict, Optional
-from fastapi import APIRouter, HTTPException, BackgroundTasks
+from fastapi import APIRouter, HTTPException, BackgroundTasks, Request
 from pydantic import BaseModel
 from utils import storage
+from utils.http_etag import conditional_json_response
 from utils.token_helper import estimate_tokens, estimate_glossary_tokens, get_base_instruction_tokens
 from utils.model_resolver import resolve_model
 from utils.structured_output import use_structured_output
@@ -172,7 +173,7 @@ async def set_project_arr_disabled_endpoint(project_name: str, payload: ProjectA
 
 
 @router.get("/projects/{project_name}/token-summary")
-async def get_project_token_summary(project_name: str):
+async def get_project_token_summary(project_name: str, request: Request = None):
     metadata = storage.load_project_metadata(project_name)
     if not metadata:
         raise HTTPException(status_code=404, detail="Project not found")
@@ -190,17 +191,18 @@ async def get_project_token_summary(project_name: str):
         structured=structured,
     )
     
-    return {
+    payload = {
         "glossary_tokens": glossary_tokens,
         "context_tokens": context_tokens,
         "base_instruction_tokens": base_instructions,
         "total_static_tokens": glossary_tokens + context_tokens + base_instructions
     }
+    return conditional_json_response(request, payload)
 
 
 @router.get("/projects/{project_name}")
 @router.get("/api/projects/{project_name}")
-async def get_project(project_name: str):
+async def get_project(project_name: str, request: Request = None):
     metadata = storage.load_resolved_project_metadata(project_name)
     if not metadata:
         raise HTTPException(status_code=404, detail="Project not found")
@@ -218,7 +220,7 @@ async def get_project(project_name: str):
         metadata["universe"] = None
         metadata["is_universe"] = metadata.get("type") == "parent"
         metadata["universe_show_name"] = None
-    return metadata
+    return conditional_json_response(request, metadata)
 
 
 def _skip_marker_folder(metadata: dict):

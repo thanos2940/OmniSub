@@ -10,6 +10,7 @@ from typing import Any, List, Dict, Optional
 from fastapi import APIRouter, HTTPException, UploadFile, BackgroundTasks, Request, Response
 from fastapi.responses import StreamingResponse, JSONResponse
 from utils import storage
+from utils.http_etag import conditional_json_response
 from utils.executors import run_in_export_executor
 from utils.srt_parser import reconstruct_srt
 from utils.subtitle_fixer import _run_se_cli, SubtitleEditUnavailable
@@ -94,11 +95,12 @@ def _prepare_srt_content(project_name: str, episode_name: str, ep_data: Dict, gl
 # ---------------------------------------------------------------------------
 
 @router.get("/projects/{project_name}/episodes")
-async def list_episodes(project_name: str):
+async def list_episodes(project_name: str, request: Request = None):
     """List all episodes with metadata. Served from a per-project cache (invalidated on
     any episode save/delete); the cold build runs off the event loop."""
     import asyncio
-    return await asyncio.to_thread(storage.list_episodes_with_metadata, project_name)
+    payload = await asyncio.to_thread(storage.list_episodes_with_metadata, project_name)
+    return conditional_json_response(request, payload)
 
 
 def _etag_for(stat) -> str:

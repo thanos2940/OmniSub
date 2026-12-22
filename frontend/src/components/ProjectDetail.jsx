@@ -83,17 +83,35 @@ const ProjectDetail = () => {
     const reload = useCallback(() => loadData(true), [loadData]);
     const { active: queue, refresh: refreshQueue } = useEpisodeQueue(effectiveProjectName, reload);
 
+    const pendingRefreshRef = useRef(false);
+
     // Refresh when an agent submits a translation or a disk sync finishes.
     useEffect(() => {
+        pendingRefreshRef.current = false;
         const handleRefresh = (e) => {
             const detail = e?.detail || {};
-            if (!detail.project_name || detail.project_name.toLowerCase() === effectiveProjectName.toLowerCase()) loadData(true);
+            if (!detail.project_name || detail.project_name.toLowerCase() === effectiveProjectName.toLowerCase()) {
+                if (typeof document !== 'undefined' && document.hidden) {
+                    pendingRefreshRef.current = true;
+                    return;
+                }
+                loadData(true);
+            }
+        };
+        const handleVisibilityChange = () => {
+            if (typeof document !== 'undefined' && !document.hidden && pendingRefreshRef.current) {
+                pendingRefreshRef.current = false;
+                loadData(true);
+            }
         };
         window.addEventListener('omnisub:agent-submitted', handleRefresh);
         window.addEventListener('omnisub:sync-completed', handleRefresh);
+        document.addEventListener('visibilitychange', handleVisibilityChange);
         return () => {
+            pendingRefreshRef.current = false;
             window.removeEventListener('omnisub:agent-submitted', handleRefresh);
             window.removeEventListener('omnisub:sync-completed', handleRefresh);
+            document.removeEventListener('visibilitychange', handleVisibilityChange);
         };
     }, [effectiveProjectName, loadData]);
 
