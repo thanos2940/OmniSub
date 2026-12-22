@@ -180,9 +180,11 @@ async def test_reuse_existing_translation_on_sonarr_upgrade(proj, tmp_path, monk
     expected_target = media_dir / "Show.S01E01.1080p.WEB-DL.el.srt"
     assert not expected_target.exists()
 
+    from integrations.path_resolver import PathResolver
     engine = MediaSyncEngine(
         sonarr_config=SonarrConfig(base_url="http://localhost:8989", api_key="test", enabled=True),
         radarr_config=None,
+        resolver=PathResolver([{"remote": str(tmp_path), "local": str(tmp_path)}]),
     )
 
     payload = {

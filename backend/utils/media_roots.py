@@ -473,13 +473,9 @@ def validate_media_path_containment(
             return None, f"Invalid '{field_name}': must be a non-empty path without null bytes."
         if has_traversal_segment(path_str):
             return None, f"Invalid '{field_name}': must not contain '..'."
-        try:
-            canonical = Path(path_str).resolve(strict=False)
-            own_dirs = [Path(d).resolve() for d in
-                        (storage.PROJECTS_DIR, paths.TRANSLATION_MEMORY_DIR, paths.SUBTITLE_ARCHIVE_DIR)]
-        except OSError as exc:
-            return None, f"Invalid '{field_name}': could not resolve path ({exc})."
-        if is_path_within_roots(canonical, own_dirs):
+        # By name only: resolving would wait on a network share that is offline.
+        own_dirs = [Path(d) for d in (storage.PROJECTS_DIR, paths.TRANSLATION_MEMORY_DIR, paths.SUBTITLE_ARCHIVE_DIR)]
+        if is_path_within_roots(Path(path_str), own_dirs):
             return None, f"Path '{field_name}' points into Omnisub's own data folder."
         return Path(path_str), None
     if not allowed_roots:
@@ -567,9 +563,9 @@ def validate_webhook_media_paths(
     config: Optional[Dict[str, Any]] = None,
     resolver: Any = None,
 ) -> Optional[str]:
-    """Resolve and validate canonical media-root containment for all paths in a webhook payload.
+    """Validate all paths in a webhook payload (containment in the media roots in strict mode).
 
-    Returns ``None`` if all present path fields resolve inside configured media roots
+    Returns ``None`` if all present path fields are acceptable
     (or if no filesystem paths are present for the event), otherwise returns an error message.
     """
     path_fields = extract_webhook_path_fields(source, payload)
@@ -587,7 +583,9 @@ def validate_webhook_media_paths(
     for field_name, raw_path in path_fields:
         if not isinstance(raw_path, str) or not raw_path.strip() or "\x00" in raw_path:
             return f"Invalid '{field_name}': must be a non-empty path without null bytes."
-        resolved = resolver.resolve(raw_path)
+        resolved = resolver.resolve(raw_path) if allowed_roots is not None else (
+            resolver.map_prefix(raw_path) or raw_path
+        )
         _, err = validate_media_path_containment(resolved, allowed_roots, field_name=field_name)
         if err:
             return err

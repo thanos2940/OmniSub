@@ -363,7 +363,10 @@ def sonarr_payload(path, event="Download", file_id=77):
 
 
 def test_webhooks_feed_the_autopilot_when_it_is_on(env, monkeypatch):
-    storage.save_global_config({"webhook_secret": "s3cret"})
+    storage.save_global_config({
+        "webhook_secret": "s3cret",
+        "arr_path_mappings": [{"remote": str(env.media), "local": str(env.media)}],
+    })
     integrations_router._webhook_deduplicator.clear()
     legacy = []
 
@@ -401,7 +404,11 @@ def test_webhooks_feed_the_autopilot_when_it_is_on(env, monkeypatch):
 
 
 def test_webhooks_only_refresh_the_library_when_the_autopilot_is_off(env, monkeypatch):
-    storage.save_global_config({"webhook_secret": "s3cret", "autopilot_enabled": False})
+    storage.save_global_config({
+        "webhook_secret": "s3cret",
+        "autopilot_enabled": False,
+        "arr_path_mappings": [{"remote": str(env.media), "local": str(env.media)}],
+    })
     integrations_router._webhook_deduplicator.clear()
     legacy = []
 
@@ -415,7 +422,12 @@ def test_webhooks_only_refresh_the_library_when_the_autopilot_is_off(env, monkey
 
 
 def test_radarr_webhook_feeds_the_autopilot(env):
-    storage.save_global_config({"webhook_secret": "s3cret", "radarr_enabled": True, "radarr_api_key": "k"})
+    storage.save_global_config({
+        "webhook_secret": "s3cret",
+        "radarr_enabled": True,
+        "radarr_api_key": "k",
+        "arr_path_mappings": [{"remote": str(env.media), "local": str(env.media)}],
+    })
     integrations_router._webhook_deduplicator.clear()
     movie = env.media / "Dune.2021.mkv"
     movie.write_bytes(b"x")

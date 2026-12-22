@@ -34,7 +34,10 @@ def client(tmp_path, monkeypatch):
     data_dir.mkdir(parents=True, exist_ok=True)
     cfg_file = data_dir / "config.json"
     monkeypatch.setattr("utils.storage.CONFIG_FILE", cfg_file)
-    storage.save_global_config({"webhook_secret": "test-secret-42"})
+    storage.save_global_config({
+        "webhook_secret": "test-secret-42",
+        "arr_path_mappings": [{"remote": "/media", "local": "/media"}],
+    })
     _webhook_deduplicator.clear()
     return TestClient(app)
 

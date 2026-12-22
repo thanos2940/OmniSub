@@ -24,7 +24,7 @@ import time
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import Dict, List, Optional, Any
+from typing import Dict, List, Optional, Any, Tuple
 
 from .sonarr import SonarrConfig, get_all_series, get_episodes, get_episode_files
 from .radarr import RadarrConfig, get_all_movies
@@ -2137,6 +2137,31 @@ class MediaSyncEngine:
     # Webhook processing
     # ------------------------------------------------------------------
 
+    def _resolve_and_validate_webhook_path(
+        self, raw_path: Any, storage, *, field_name: str,
+    ) -> Tuple[Optional[str], Optional[str]]:
+        """Resolve *raw_path* and validate it (inside the mapped folders in strict mode)."""
+        from utils.media_roots import mapped_roots, validate_media_path_containment
+
+        if not isinstance(raw_path, str) or not raw_path.strip() or "\x00" in raw_path:
+            return None, f"Invalid '{field_name}': must be a non-empty path without null bytes."
+
+        global_config: Dict[str, Any] = {}
+        if storage is not None and hasattr(storage, "load_global_config"):
+            try:
+                global_config = storage.load_global_config() or {}
+            except Exception:
+                global_config = {}
+
+        allowed_roots = mapped_roots(global_config, extra_mappings=getattr(self.resolver, "mappings", None))
+        resolved = self.resolver.resolve(raw_path)
+        canonical, err = validate_media_path_containment(
+            resolved, allowed_roots, field_name=field_name,
+        )
+        if err:
+            return None, err
+        return (resolved if allowed_roots is None else str(canonical)), None
+
     async def process_sonarr_webhook(
         self, payload: Dict, storage, parse_srt,
     ) -> Optional[str]:
@@ -2160,7 +2185,28 @@ class MediaSyncEngine:
             return None
 
         loop = asyncio.get_running_loop()
-        media_path = await loop.run_in_executor(None, self.resolver.resolve, raw_media_path)
+        series_path = series.get("path")
+        if series_path not in (None, ""):
+            _, series_err = await loop.run_in_executor(
+                None,
+                lambda: self._resolve_and_validate_webhook_path(
+                    series_path, storage, field_name="series.path",
+                ),
+            )
+            if series_err:
+                logger.warning(f"Sonarr webhook rejected: {series_err}")
+                return None
+
+        media_path, path_err = await loop.run_in_executor(
+            None,
+            lambda: self._resolve_and_validate_webhook_path(
+                raw_media_path, storage, field_name="episodeFile.path",
+            ),
+        )
+        if path_err or not media_path:
+            logger.warning(f"Sonarr webhook rejected: {path_err}")
+            return None
+
         scan = await loop.run_in_executor(None, self.scanner.scan_media_file, media_path)
 
         project_name = make_project_name(series_title)
@@ -2268,7 +2314,29 @@ class MediaSyncEngine:
             return None
 
         loop = asyncio.get_running_loop()
-        media_path = await loop.run_in_executor(None, self.resolver.resolve, raw_media_path)
+        for movie_key in ("path", "folderPath"):
+            movie_dir = movie.get(movie_key)
+            if movie_dir not in (None, ""):
+                _, movie_err = await loop.run_in_executor(
+                    None,
+                    lambda k=movie_key, p=movie_dir: self._resolve_and_validate_webhook_path(
+                        p, storage, field_name=f"movie.{k}",
+                    ),
+                )
+                if movie_err:
+                    logger.warning(f"Radarr webhook rejected: {movie_err}")
+                    return None
+
+        media_path, path_err = await loop.run_in_executor(
+            None,
+            lambda: self._resolve_and_validate_webhook_path(
+                raw_media_path, storage, field_name="movieFile.path",
+            ),
+        )
+        if path_err or not media_path:
+            logger.warning(f"Radarr webhook rejected: {path_err}")
+            return None
+
         scan = await loop.run_in_executor(None, self.scanner.scan_media_file, media_path)
 
         radarr_id = movie.get("id")
