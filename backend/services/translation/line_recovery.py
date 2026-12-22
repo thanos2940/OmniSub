@@ -2,10 +2,12 @@
 Missing Line Recovery, Minority Term Reconciliation, and Project-Wide Gap Repair.
 """
 
+import asyncio
 import logging
 from typing import List, Dict, Optional
 
 from utils import storage
+from utils.executors import run_in_export_executor
 from utils.language_codes import to_code
 from utils.rate_limiter import RateLimiter, DailyLimitExhausted, translation_rate_limiter, active_model_var
 from utils.llm_utils import strip_reasoning_blocks, parse_translations_from_text
@@ -434,6 +436,46 @@ async def _translate_missing_line_with_context(
     return None
 
 
+def _scan_project_missing_lines(
+    project_name: str,
+    target_names: List[str],
+    primary_lang: str,
+    primary_code: str,
+    lang_codes: List[str],
+) -> List[Dict]:
+    """Scan all episodes in a project and return missing-line task descriptors."""
+    episodes = storage.list_episodes(project_name)
+    missing_tasks: List[Dict] = []
+    for ep_name in episodes:
+        ep_data = storage.load_episode(project_name, ep_name)
+        if not ep_data or "data" not in ep_data:
+            continue
+        parsed_srt = ep_data["data"]
+        for i, line in enumerate(parsed_srt):
+            original = line.get("original", "").strip()
+            if not original:
+                continue
+            for code in lang_codes:
+                translated = get_entry_translation(
+                    line,
+                    code,
+                    primary_lang_code=primary_code,
+                ).strip()
+                if not translated:
+                    lang_name = primary_lang
+                    for name in target_names:
+                        if to_code(name) == code:
+                            lang_name = name
+                            break
+                    missing_tasks.append({
+                        "episode_name": ep_name,
+                        "line_idx": i,
+                        "lang_code": code,
+                        "lang_name": lang_name,
+                    })
+    return missing_tasks
+
+
 async def translate_project_missing_lines(job_id: str, project_name: str) -> None:
     """Background task to scan all episodes in the project, find missing lines, and translate them with context."""
     from utils.language_codes import to_code
@@ -442,7 +484,7 @@ async def translate_project_missing_lines(job_id: str, project_name: str) -> Non
 
     try:
         update_job(job_id, status="running", progress=5.0, message="Scanning for missing lines...")
-        proj_meta = storage.load_project_metadata(project_name)
+        proj_meta = await asyncio.to_thread(storage.load_project_metadata, project_name)
         if not proj_meta:
             update_job(job_id, status="failed", message="Project not found")
             return
@@ -455,38 +497,17 @@ async def translate_project_missing_lines(job_id: str, project_name: str) -> Non
         if not lang_codes:
             lang_codes = [primary_code]
 
-        episodes = storage.list_episodes(project_name)
         model_name = resolve_model("translation", proj_meta)
         active_model_var.set(model_name)
 
-        missing_tasks = []
-        for ep_name in episodes:
-            ep_data = storage.load_episode(project_name, ep_name)
-            if not ep_data or "data" not in ep_data:
-                continue
-            parsed_srt = ep_data["data"]
-            for i, line in enumerate(parsed_srt):
-                original = line.get("original", "").strip()
-                if not original:
-                    continue
-                for code in lang_codes:
-                    translated = get_entry_translation(
-                        line,
-                        code,
-                        primary_lang_code=primary_code,
-                    ).strip()
-                    if not translated:
-                        lang_name = primary_lang
-                        for name in target_names:
-                            if to_code(name) == code:
-                                lang_name = name
-                                break
-                        missing_tasks.append({
-                            "episode_name": ep_name,
-                            "line_idx": i,
-                            "lang_code": code,
-                            "lang_name": lang_name
-                        })
+        missing_tasks = await asyncio.to_thread(
+            _scan_project_missing_lines,
+            project_name,
+            target_names,
+            primary_lang,
+            primary_code,
+            lang_codes,
+        )
 
         total_missing = len(missing_tasks)
         if total_missing == 0:
@@ -506,7 +527,7 @@ async def translate_project_missing_lines(job_id: str, project_name: str) -> Non
                 update_job(job_id, status="cancelled", message="Cancelled by user")
                 return
 
-            ep_data = storage.load_episode(project_name, ep_name)
+            ep_data = await asyncio.to_thread(storage.load_episode, project_name, ep_name)
             if not ep_data or "data" not in ep_data:
                 processed += len(ep_tasks)
                 continue
@@ -567,10 +588,10 @@ async def translate_project_missing_lines(job_id: str, project_name: str) -> Non
                     update_job(job_id, progress=progress, message=f"Translated {processed}/{total_missing} lines...")
 
             if ep_dirty:
-                metadata = storage.load_episode_metadata(project_name, ep_name) or {}
+                metadata = await asyncio.to_thread(storage.load_episode_metadata, project_name, ep_name) or {}
                 metadata["translated"] = True
-                storage.save_episode(project_name, ep_name, parsed_srt, metadata)
-                auto_export_translated_subtitle(project_name, ep_name, parsed_srt, metadata)
+                await asyncio.to_thread(storage.save_episode, project_name, ep_name, parsed_srt, metadata)
+                await run_in_export_executor(auto_export_translated_subtitle, project_name, ep_name, parsed_srt, metadata)
 
         update_job(job_id, status="completed", progress=100.0, message=f"Successfully fixed {fixed_count} missing line(s) out of {total_missing}.")
 

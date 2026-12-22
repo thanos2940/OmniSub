@@ -3,12 +3,14 @@ Batch Translation, Targeted Retranslation, and Comparison Workflows.
 """
 
 import asyncio
+import inspect
 import logging
 import re
 from datetime import datetime, timezone
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from utils import storage
+from utils.executors import run_in_export_executor
 from utils.language_codes import to_code
 from utils.translation_lookup import set_entry_translation
 from utils.srt_parser import build_scene_ast, build_macro_chunks, get_scene_context_hint
@@ -89,7 +91,7 @@ async def _setup_retranslation_bible_and_cache(
     """Compile the project bible once and optionally initialize explicit Gemini context caching."""
     resolved_meta = project_meta
     if project_name:
-        db_meta = storage.load_resolved_project_metadata(project_name)
+        db_meta = await asyncio.to_thread(storage.load_resolved_project_metadata, project_name)
         if db_meta:
             resolved_meta = db_meta
 
@@ -101,7 +103,8 @@ async def _setup_retranslation_bible_and_cache(
     }
 
     if use_context_cache:
-        bible = compile_bible(
+        bible = await asyncio.to_thread(
+            compile_bible,
             project_name,
             resolved_meta or {},
             model_name,
@@ -160,7 +163,8 @@ async def _setup_retranslation_bible_and_cache(
                     log=f"{log_prefix}: using Gemini context cache '{context_cache_name}' (model: {model_name})",
                 )
             else:
-                cache_state["bible"] = compile_bible(
+                cache_state["bible"] = await asyncio.to_thread(
+                    compile_bible,
                     project_name,
                     cache_state["project_meta"] or {},
                     model_name,
@@ -169,7 +173,8 @@ async def _setup_retranslation_bible_and_cache(
                 )
         except Exception as ce:
             update_job(job_id, log=f"{log_prefix}: Context cache setup skipped ({ce}); translating directly.")
-            cache_state["bible"] = compile_bible(
+            cache_state["bible"] = await asyncio.to_thread(
+                compile_bible,
                 project_name,
                 cache_state["project_meta"] or {},
                 model_name,
@@ -177,7 +182,8 @@ async def _setup_retranslation_bible_and_cache(
                 explicit_cache=False,
             )
     else:
-        cache_state["bible"] = compile_bible(
+        cache_state["bible"] = await asyncio.to_thread(
+            compile_bible,
             project_name,
             resolved_meta or {},
             model_name,
@@ -193,7 +199,8 @@ async def _setup_retranslation_bible_and_cache(
         if stale_name and current_cache and current_cache != stale_name:
             return
         cache_state["context_cache_name"] = None
-        cache_state["bible"] = compile_bible(
+        cache_state["bible"] = await asyncio.to_thread(
+            compile_bible,
             project_name,
             cache_state["project_meta"] or {},
             model_name,
@@ -478,15 +485,70 @@ async def _process_batch_translation(
         update_job(job_id, status="failed", message=f"Error: {str(e)}", log=str(e))
 
 
+def _scan_targeted_retranslation_episodes(
+    project_name: str,
+    episode_names: List[str],
+    pattern: re.Pattern,
+    max_lines: int,
+) -> List[Tuple[str, List[Dict], List[Dict]]]:
+    """Load and parse each episode once, returning (ep_name, parsed_srt, merged_scenes)."""
+    affected_episodes: List[Tuple[str, List[Dict], List[Dict]]] = []
+    for ep_name in episode_names:
+        ep_data = storage.load_episode(project_name, ep_name)
+        if not ep_data:
+            continue
+
+        parsed_srt = ep_data.get("data", [])
+        if not any(line.get("translated") for line in parsed_srt if _is_translatable_cue(line)):
+            continue
+
+        scenes = build_scene_ast(parsed_srt, gap_threshold_ms=3000, max_lines_per_scene=max_lines)
+        affected_scenes = []
+        for scene in scenes:
+            translatable_lines = [line for line in scene.get("lines", []) if _is_translatable_cue(line)]
+            if not any(line.get("translated") for line in translatable_lines):
+                continue
+            scene_text = " ".join(line.get("original", "") for line in translatable_lines)
+            if pattern.search(scene_text):
+                affected_scenes.append(scene)
+
+        if affected_scenes:
+            merged_scenes = _merge_adjacent_scenes(affected_scenes, max_lines)
+            affected_episodes.append((ep_name, parsed_srt, merged_scenes))
+    return affected_episodes
+
+
+async def _run_auto_export_fn(
+    export_fn: Callable,
+    project_name: str,
+    episode_name: str,
+    parsed_srt: List[Dict],
+    ep_meta: Dict,
+    *,
+    force: bool = True,
+) -> Any:
+    """Invoke auto_export_fn on the bounded export executor when sync, or await when async."""
+    if inspect.iscoroutinefunction(export_fn):
+        return await export_fn(project_name, episode_name, parsed_srt, ep_meta, force=force)
+    return await run_in_export_executor(
+        export_fn,
+        project_name,
+        episode_name,
+        parsed_srt,
+        ep_meta,
+        force=force,
+    )
+
+
 async def _process_targeted_retranslation(job_id: str, project_name: str, affected_terms: List[str], model: str) -> None:
     """Targeted retranslation of scenes containing edited glossary terms."""
     update_job(job_id, status="running", progress=0.0, message="Scanning for affected scenes...", log="Targeted retranslation started")
-    global_config = storage.load_global_config() or {}
+    global_config = await asyncio.to_thread(storage.load_global_config) or {}
     if not model:
         model = global_config.get("default_translation_model", "gemini-flash-lite-latest")
     active_model_var.set(model)
     try:
-        metadata = storage.load_project_metadata(project_name)
+        metadata = await asyncio.to_thread(storage.load_project_metadata, project_name)
         if not metadata:
             update_job(job_id, status="failed", message="Project not found")
             return
@@ -494,7 +556,7 @@ async def _process_targeted_retranslation(job_id: str, project_name: str, affect
         target_lang = metadata.get("target_language", "English")
         target_lang_code = to_code(target_lang)
 
-        episode_names = storage.list_translated_episodes(project_name)
+        episode_names = await asyncio.to_thread(storage.list_translated_episodes, project_name)
         if not episode_names:
             update_job(job_id, status="completed", progress=100.0, message="No episodes to process")
             return
@@ -514,29 +576,13 @@ async def _process_targeted_retranslation(job_id: str, project_name: str, affect
         max_lines = max(10, min(configured_max, get_recommended_chunk_size(model)))
 
         # Load and parse each episode once, caching parsed cues and merged affected scenes.
-        affected_episodes = []
-        for ep_name in episode_names:
-            ep_data = storage.load_episode(project_name, ep_name)
-            if not ep_data:
-                continue
-
-            parsed_srt = ep_data.get("data", [])
-            if not any(line.get("translated") for line in parsed_srt if _is_translatable_cue(line)):
-                continue
-
-            scenes = build_scene_ast(parsed_srt, gap_threshold_ms=3000, max_lines_per_scene=max_lines)
-            affected_scenes = []
-            for scene in scenes:
-                translatable_lines = [line for line in scene.get("lines", []) if _is_translatable_cue(line)]
-                if not any(line.get("translated") for line in translatable_lines):
-                    continue
-                scene_text = " ".join(line.get("original", "") for line in translatable_lines)
-                if pattern.search(scene_text):
-                    affected_scenes.append(scene)
-
-            if affected_scenes:
-                merged_scenes = _merge_adjacent_scenes(affected_scenes, max_lines)
-                affected_episodes.append((ep_name, parsed_srt, merged_scenes))
+        affected_episodes = await asyncio.to_thread(
+            _scan_targeted_retranslation_episodes,
+            project_name,
+            episode_names,
+            pattern,
+            max_lines,
+        )
 
         total = len(affected_episodes)
         if total == 0:
@@ -670,10 +716,10 @@ async def _process_targeted_retranslation(job_id: str, project_name: str, affect
 
             total_scenes_retranslated += len(affected_scenes)
 
-            metadata_ep = storage.load_episode_metadata(project_name, ep_name) or {}
-            storage.save_episode(project_name, ep_name, parsed_srt, metadata_ep)
+            metadata_ep = await asyncio.to_thread(storage.load_episode_metadata, project_name, ep_name) or {}
+            await asyncio.to_thread(storage.save_episode, project_name, ep_name, parsed_srt, metadata_ep)
             from services.translation.export_formatter import auto_export_translated_subtitle
-            auto_export_translated_subtitle(project_name, ep_name, parsed_srt, metadata_ep)
+            await run_in_export_executor(auto_export_translated_subtitle, project_name, ep_name, parsed_srt, metadata_ep)
 
             try:
                 from services.tm_policy import writeback_filtered_translations
@@ -738,19 +784,19 @@ async def _process_retranslation_for_comparison(
     except Exception:
         pass
     try:
-        project_meta = storage.load_project_metadata(project_name)
+        project_meta = await asyncio.to_thread(storage.load_project_metadata, project_name)
         if not project_meta:
             update_job(job_id, status="failed", message="Project not found")
             return
 
-        episode_data = storage.load_episode(project_name, episode_name)
+        episode_data = await asyncio.to_thread(storage.load_episode, project_name, episode_name)
         if not episode_data:
             update_job(job_id, status="failed", message=f"Episode {episode_name} not found")
             return
 
         parsed_srt = episode_data["data"]
         target_lang_code = to_code(target_lang)
-        global_config = storage.load_global_config() or {}
+        global_config = await asyncio.to_thread(storage.load_global_config) or {}
         concurrent_limit = global_config.get("concurrent_scenes", 3)
         semaphore = asyncio.Semaphore(concurrent_limit)
 
@@ -861,9 +907,19 @@ async def _process_retranslation_for_comparison(
             max_lines = max(10, min(configured_max, get_recommended_chunk_size(model_name)))
             use_macro = global_config.get("macro_chunking", True)
             if use_macro and max_lines >= 100:
-                scenes = build_macro_chunks(parsed_srt, max_lines_per_chunk=max_lines, gap_threshold_ms=3000)
+                scenes = await asyncio.to_thread(
+                    build_macro_chunks,
+                    parsed_srt,
+                    max_lines_per_chunk=max_lines,
+                    gap_threshold_ms=3000,
+                )
             else:
-                scenes = build_scene_ast(parsed_srt, gap_threshold_ms=3000, max_lines_per_scene=max_lines)
+                scenes = await asyncio.to_thread(
+                    build_scene_ast,
+                    parsed_srt,
+                    gap_threshold_ms=3000,
+                    max_lines_per_scene=max_lines,
+                )
 
             async def _translate_scene_task(scene: Dict, prev_lines: Optional[List[Dict]] = None):
                 async with semaphore:
@@ -978,16 +1034,16 @@ async def _process_retranslation_for_comparison(
                     )
                     entry["retranslated_text"] = new_text
 
-        ep_meta = storage.load_episode_metadata(project_name, episode_name) or {}
+        ep_meta = await asyncio.to_thread(storage.load_episode_metadata, project_name, episode_name) or {}
         if apply_in_place:
             ep_meta["translated"] = True
             ep_meta["translation_status"] = "completed"
             ep_meta["last_translated_at"] = datetime.now(timezone.utc).isoformat()
-        storage.save_episode(project_name, episode_name, parsed_srt, ep_meta)
+        await asyncio.to_thread(storage.save_episode, project_name, episode_name, parsed_srt, ep_meta)
 
         if apply_in_place and auto_export_fn is not None:
             try:
-                auto_export_fn(project_name, episode_name, parsed_srt, ep_meta, force=True)
+                await _run_auto_export_fn(auto_export_fn, project_name, episode_name, parsed_srt, ep_meta, force=True)
             except Exception as export_err:
                 logger.warning(f"Failed to auto-export after retranslation: {export_err}")
 
