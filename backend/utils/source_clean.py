@@ -798,6 +798,183 @@ def reconstruct_cleaned_srt(
     )
 
 
+def _align_windowed(
+    old_translatable: List[Tuple[int, Dict]],
+    new_translatable: List[Tuple[int, Dict]],
+    old_hashes: List[str],
+    new_hashes: List[str],
+) -> List[Tuple[int, int]]:
+    """Fast linear windowed matcher for very large or high-duplication cue lists."""
+    n = len(old_translatable)
+    m = len(new_translatable)
+    matches: List[Tuple[int, int]] = []
+    used_old = set()
+    last_matched_pos = 0
+    ratio_scale = n / m
+
+    old_texts = [(l[1].get("original") or "").strip() for l in old_translatable]
+    old_ass_indices = [(l[1].get("_ass") or {}).get("index") for l in old_translatable]
+    old_timecodes = [l[1].get("timecode") for l in old_translatable]
+
+    for j, (new_orig_idx, new_line) in enumerate(new_translatable):
+        new_h = new_hashes[j]
+        new_text = (new_line.get("original") or "").strip()
+        new_ass_idx = (new_line.get("_ass") or {}).get("index")
+        new_timecode = new_line.get("timecode")
+
+        approx_i = int(j * ratio_scale)
+        win_start = max(last_matched_pos, approx_i - 50)
+        win_end = min(n, approx_i + 51)
+
+        best_match = None
+        best_score = -1
+
+        for pos in range(win_start, win_end):
+            if pos in used_old:
+                continue
+            old_h = old_hashes[pos]
+            old_text = old_texts[pos]
+
+            if old_h == new_h or (new_text and old_text == new_text):
+                score = 10
+                # Proximity bonuses
+                if new_ass_idx is not None and old_ass_indices[pos] == new_ass_idx:
+                    score += 20
+                if new_timecode and old_timecodes[pos] == new_timecode:
+                    score += 15
+                # Distance penalty
+                dist = abs(pos - approx_i)
+                score -= dist * 0.1
+
+                if score > best_score:
+                    best_score = score
+                    best_match = (pos, old_translatable[pos][0], new_orig_idx)
+                    if score >= 45:
+                        break
+
+        if best_match:
+            pos, old_orig_idx, new_orig_idx = best_match
+            used_old.add(pos)
+            matches.append((old_orig_idx, new_orig_idx))
+            last_matched_pos = pos
+
+    return matches
+
+
+def _align_hunt_szymanski(
+    old_translatable: List[Tuple[int, Dict]],
+    new_translatable: List[Tuple[int, Dict]],
+    old_hashes: List[str],
+    new_hashes: List[str],
+    max_candidate_pairs: int = 1_000_000,
+) -> List[Tuple[int, int]]:
+    """Exact LCS via prefix/suffix trimming and Hunt-Szymanski patience tails.
+
+    Falls back to ``_align_windowed`` if the number of candidate hash pairs across
+    the untrimmed middle slice exceeds ``max_candidate_pairs``.
+    """
+    n = len(old_hashes)
+    m = len(new_hashes)
+
+    # 1. Trim common prefix
+    prefix = 0
+    limit = min(n, m)
+    while prefix < limit and old_hashes[prefix] == new_hashes[prefix]:
+        prefix += 1
+
+    # 2. Trim common suffix (without overlapping prefix)
+    old_end = n
+    new_end = m
+    while (
+        old_end > prefix
+        and new_end > prefix
+        and old_hashes[old_end - 1] == new_hashes[new_end - 1]
+    ):
+        old_end -= 1
+        new_end -= 1
+
+    # Fast path when one or both middle slices are empty
+    if prefix == old_end or prefix == new_end:
+        matches: List[Tuple[int, int]] = [
+            (old_translatable[i][0], new_translatable[i][0])
+            for i in range(prefix)
+        ]
+        for offset in range(n - old_end):
+            matches.append(
+                (old_translatable[old_end + offset][0], new_translatable[new_end + offset][0])
+            )
+        return matches
+
+    # 3. Index middle slice of new_hashes in descending position order
+    new_positions: Dict[str, List[int]] = {}
+    for j in range(new_end - 1, prefix - 1, -1):
+        h = new_hashes[j]
+        positions = new_positions.get(h)
+        if positions is None:
+            new_positions[h] = [j]
+        else:
+            positions.append(j)
+
+    # 4. Guard against worst-case O(n * m log m) on heavily duplicated filler lines
+    total_pairs = 0
+    for i in range(prefix, old_end):
+        positions = new_positions.get(old_hashes[i])
+        if positions is not None:
+            total_pairs += len(positions)
+            if total_pairs > max_candidate_pairs:
+                return _align_windowed(
+                    old_translatable, new_translatable, old_hashes, new_hashes
+                )
+
+    # 5. Hunt-Szymanski patience tails + predecessor reconstruction
+    tails: List[int] = []
+    tail_nodes: List[int] = []
+    node_old: List[int] = []
+    node_new: List[int] = []
+    node_prev: List[int] = []
+
+    bisect_left = bisect.bisect_left
+    for i in range(prefix, old_end):
+        positions = new_positions.get(old_hashes[i])
+        if positions is None:
+            continue
+        for j in positions:
+            k = bisect_left(tails, j)
+            if k < len(tails) and tails[k] == j:
+                continue
+            prev_node = tail_nodes[k - 1] if k > 0 else -1
+            node_idx = len(node_old)
+            node_old.append(i)
+            node_new.append(j)
+            node_prev.append(prev_node)
+            if k == len(tails):
+                tails.append(j)
+                tail_nodes.append(node_idx)
+            else:
+                tails[k] = j
+                tail_nodes[k] = node_idx
+
+    matches = [
+        (old_translatable[i][0], new_translatable[i][0])
+        for i in range(prefix)
+    ]
+    if tail_nodes:
+        middle_matches: List[Tuple[int, int]] = []
+        curr = tail_nodes[-1]
+        while curr != -1:
+            middle_matches.append(
+                (old_translatable[node_old[curr]][0], new_translatable[node_new[curr]][0])
+            )
+            curr = node_prev[curr]
+        middle_matches.reverse()
+        matches.extend(middle_matches)
+    for offset in range(n - old_end):
+        matches.append(
+            (old_translatable[old_end + offset][0], new_translatable[new_end + offset][0])
+        )
+    return matches
+
+
 def align_and_carry_translations(
     old_lines: List[Dict],
     new_lines: List[Dict],
@@ -833,85 +1010,14 @@ def align_and_carry_translations(
     if n == 0 or m == 0:
         return new_lines, False
 
-    matches = []
+    old_hashes = [_get_hash(l[1]) for l in old_translatable]
+    new_hashes = [_get_hash(l[1]) for l in new_translatable]
 
     # If N * M > 4,000,000 (e.g. > 2000 x 2000), use fast windowed matching pass to prevent OOM
     if n * m > 4_000_000:
-        used_old = set()
-        last_matched_pos = 0
-        ratio_scale = n / m
-
-        old_hashes = [_get_hash(l[1]) for l in old_translatable]
-        old_texts = [(l[1].get("original") or "").strip() for l in old_translatable]
-        old_ass_indices = [(l[1].get("_ass") or {}).get("index") for l in old_translatable]
-        old_timecodes = [l[1].get("timecode") for l in old_translatable]
-
-        for j, (new_orig_idx, new_line) in enumerate(new_translatable):
-            new_h = _get_hash(new_line)
-            new_text = (new_line.get("original") or "").strip()
-            new_ass_idx = (new_line.get("_ass") or {}).get("index")
-            new_timecode = new_line.get("timecode")
-
-            approx_i = int(j * ratio_scale)
-            win_start = max(last_matched_pos, approx_i - 50)
-            win_end = min(n, approx_i + 51)
-
-            best_match = None
-            best_score = -1
-
-            for pos in range(win_start, win_end):
-                if pos in used_old:
-                    continue
-                old_h = old_hashes[pos]
-                old_text = old_texts[pos]
-
-                if old_h == new_h or (new_text and old_text == new_text):
-                    score = 10
-                    # Proximity bonuses
-                    if new_ass_idx is not None and old_ass_indices[pos] == new_ass_idx:
-                        score += 20
-                    if new_timecode and old_timecodes[pos] == new_timecode:
-                        score += 15
-                    # Distance penalty
-                    dist = abs(pos - approx_i)
-                    score -= dist * 0.1
-
-                    if score > best_score:
-                        best_score = score
-                        best_match = (pos, old_translatable[pos][0], new_orig_idx)
-                        if score >= 45:
-                            break
-
-            if best_match:
-                pos, old_orig_idx, new_orig_idx = best_match
-                used_old.add(pos)
-                matches.append((old_orig_idx, new_orig_idx))
-                last_matched_pos = pos
+        matches = _align_windowed(old_translatable, new_translatable, old_hashes, new_hashes)
     else:
-        # Standard LCS DP on translatable cues
-        dp = [[0] * (m + 1) for _ in range(n + 1)]
-        old_hashes = [_get_hash(l[1]) for l in old_translatable]
-        new_hashes = [_get_hash(l[1]) for l in new_translatable]
-
-        for i in range(1, n + 1):
-            h_i = old_hashes[i - 1]
-            for j in range(1, m + 1):
-                if h_i == new_hashes[j - 1]:
-                    dp[i][j] = dp[i - 1][j - 1] + 1
-                else:
-                    dp[i][j] = max(dp[i - 1][j], dp[i][j - 1])
-
-        i, j = n, m
-        while i > 0 and j > 0:
-            if old_hashes[i - 1] == new_hashes[j - 1]:
-                matches.append((old_translatable[i - 1][0], new_translatable[j - 1][0]))
-                i -= 1
-                j -= 1
-            elif dp[i - 1][j] >= dp[i][j - 1]:
-                i -= 1
-            else:
-                j -= 1
-        matches.reverse()
+        matches = _align_hunt_szymanski(old_translatable, new_translatable, old_hashes, new_hashes)
 
     match_count = len(matches)
     ratio = match_count / m if m > 0 else 0.0
