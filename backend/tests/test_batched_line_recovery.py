@@ -723,3 +723,430 @@ async def test_translate_missing_lines_with_context_filters_non_translatable_ind
     assert recovered_mixed == {2: "Πραγματικός διάλογος."}
     assert len(generate_calls) == 1
 
+
+
+@pytest.mark.asyncio
+async def test_context_recovery_injects_matched_glossary_terms_preserving_structured_json(monkeypatch):
+    """_translate_missing_lines_with_context injects only batch-matched glossary terms
+    (respecting vocab) while keeping SceneTranslationResponse structured JSON parsing intact."""
+    from utils.glossary_judgment import vocabulary
+
+    parsed_srt = _make_episode(8, {3}, lang_code="el")
+    # Neighbor cue (index 2) mentions Citadel; missing cue (index 3) mentions Guild and pillar.
+    parsed_srt[2]["original"] = "The Citadel stands tall."
+    parsed_srt[3]["original"] = "Welcome to the Guild beside the pillar."
+    translated_map = {i: parsed_srt[i]["translations"]["el"] for i in range(8) if i != 3}
+
+    glossary = {
+        "terms": [
+            {"term": "Guild", "translation": "Συντεχνία"},
+            {"term": "Pillar", "translation": "Πυλώνας"},
+            {"term": "Citadel", "translation": "Ακρόπολη"},
+        ]
+    }
+    project_vocab = vocabulary(["the pillar fell", "behind the pillar", "a stone pillar"])
+
+    captured = []
+
+    async def fake_generate(model_name, prompt, **kwargs):
+        captured.append({"prompt": prompt, "kwargs": kwargs})
+        return json.dumps({
+            "lines": [{"i": 4, "t": "Καλώς ήρθες στη Συντεχνία δίπλα στην κολόνα."}]
+        })
+
+    monkeypatch.setattr("adk_agents.llm_factory.generate", fake_generate)
+
+    recovered = await _translate_missing_lines_with_context(
+        project_name="GlossaryCtxProj",
+        episode_name="S01E01",
+        line_indices=[3],
+        parsed_srt=parsed_srt,
+        translated_map=translated_map,
+        target_lang_name="Greek",
+        target_lang_code="el",
+        model_name="gemini-2.5-flash",
+        rate_limiter=MagicMock(),
+        is_japanese=False,
+        glossary=glossary,
+        vocab=project_vocab,
+    )
+
+    assert len(captured) == 1
+    prompt = captured[0]["prompt"]
+    assert captured[0]["kwargs"]["role"] == "repair"
+    assert captured[0]["kwargs"]["response_schema"] is SceneTranslationResponse
+    assert "Required glossary terms" in prompt
+    assert "'Guild' -> 'Συντεχνία'" in prompt
+    # Citadel only appears in a non-missing neighbor line; Pillar is suppressed by vocab.
+    assert "'Citadel'" not in prompt
+    assert "Ακρόπολη" not in prompt
+    assert "'Pillar'" not in prompt
+    assert "Πυλώνας" not in prompt
+    assert recovered == {3: "Καλώς ήρθες στη Συντεχνία δίπλα στην κολόνα."}
+
+
+@pytest.mark.asyncio
+async def test_context_recovery_injects_matched_glossary_terms_with_text_fallback(monkeypatch):
+    """When structured output is disabled, matched glossary terms are still injected
+    and numbered text fallback parsing remains intact."""
+    parsed_srt = _make_episode(6, {2}, lang_code="el")
+    parsed_srt[2]["original"] = "Report to the Guild immediately."
+    translated_map = {i: parsed_srt[i]["translations"]["el"] for i in range(6) if i != 2}
+    glossary = {
+        "terms": [
+            {"term": "Guild", "translation": "Συντεχνία"},
+            {"term": "Citadel", "translation": "Ακρόπολη"},
+        ]
+    }
+
+    monkeypatch.setattr("utils.structured_output.use_structured_output", lambda _m: False)
+
+    captured = []
+
+    async def text_generate(model_name, prompt, **kwargs):
+        captured.append({"prompt": prompt, "kwargs": kwargs})
+        return "3| Παρουσιάσου στη Συντεχνία αμέσως."
+
+    monkeypatch.setattr("adk_agents.llm_factory.generate", text_generate)
+
+    recovered = await _translate_missing_lines_with_context(
+        project_name="GlossaryTextProj",
+        episode_name="S01E01",
+        line_indices=[2],
+        parsed_srt=parsed_srt,
+        translated_map=translated_map,
+        target_lang_name="Greek",
+        target_lang_code="el",
+        model_name="gemini-2.5-flash",
+        rate_limiter=MagicMock(),
+        is_japanese=False,
+        glossary=glossary,
+    )
+
+    assert len(captured) == 1
+    assert captured[0]["kwargs"]["response_schema"] is None
+    assert "'Guild' -> 'Συντεχνία'" in captured[0]["prompt"]
+    assert "Ακρόπολη" not in captured[0]["prompt"]
+    assert recovered == {2: "Παρουσιάσου στη Συντεχνία αμέσως."}
+
+
+@pytest.mark.asyncio
+async def test_atomic_runner_stage1_repair_forwards_glossary_and_vocab_without_stage4_rerepair(tmp_path, monkeypatch):
+    """Stage 1 whole-episode missing-line repair forwards both glossary and _glossary_vocab,
+    injects matched glossary terms into the repair prompt, avoids scene fallback, and triggers
+    zero redundant Stage 4 glossary re-repairs."""
+    import asyncio
+    import utils.metadata_index as metadata_index
+    from utils.glossary_judgment import vocabulary
+    from utils.qc_funnel import run_repair_pass as real_run_repair_pass
+    from utils.rate_limiter import no_op_rate_limiter
+
+    projects_dir = tmp_path / "projects"
+    projects_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(storage, "PROJECTS_DIR", projects_dir)
+    monkeypatch.setattr(metadata_index, "upsert", lambda *a, **k: None)
+    monkeypatch.setattr(metadata_index, "count_translated", lambda *a, **k: None)
+    monkeypatch.setattr(metadata_index, "count_project_episodes", lambda *a, **k: None)
+    monkeypatch.setattr(metadata_index, "set_review_count", lambda *a, **k: None)
+    monkeypatch.setattr(
+        "services.translation.export_formatter.auto_export_translated_subtitle",
+        lambda *a, **k: None,
+    )
+
+    project_name = "Stage1GlossaryProj"
+    glossary = {
+        "terms": [
+            {"term": "Guild", "translation": "Συντεχνία"},
+            {"term": "Pillar", "translation": "Πυλώνας"},
+            {"term": "Citadel", "translation": "Ακρόπολη"},
+        ]
+    }
+    storage.create_project(
+        project_name,
+        {
+            "show_name": project_name,
+            "target_language": "Greek",
+            "settings": {"translation_model": "gemini-2.5-flash"},
+            "glossary": glossary,
+        },
+    )
+    project_vocab = vocabulary(["the pillar fell", "behind the pillar", "a stone pillar"])
+    monkeypatch.setattr("utils.glossary_judgment.project_vocabulary", lambda _p: project_vocab)
+
+    total_lines = 20
+    cues = [
+        {
+            "id": str(i + 1),
+            "timecode": f"00:00:{i:02d},000 --> 00:00:{i:02d},500",
+            "original": (
+                "Welcome to the Guild beside the pillar."
+                if i == 10
+                else f"Ordinary dialogue line {i + 1}."
+            ),
+            "translated": "",
+            "translations": {},
+        }
+        for i in range(total_lines)
+    ]
+    storage.save_episode(project_name, "E01", cues, {"arr_media_path": None})
+
+    repair_calls = []
+    generate_roles = []
+
+    async def spy_run_repair_pass(*args, **kwargs):
+        repair_calls.append({"args": args, "kwargs": kwargs})
+        return await real_run_repair_pass(*args, **kwargs)
+
+    async def scripted_generate(model_name, prompt, **kwargs):
+        role = kwargs.get("role")
+        generate_roles.append(role)
+        if role == "translation":
+            # Whole-episode pass drops cue 11 (index 10) -> 19/20 = 95% >= 90%
+            return json.dumps({
+                "lines": [
+                    {"i": i + 1, "t": f"Κανονικός διάλογος {i + 1}."}
+                    for i in range(total_lines)
+                    if i != 10
+                ]
+            })
+        if role == "repair":
+            # Stage 1 repair prompt must contain matched Guild term and omit Pillar/Citadel
+            assert "'Guild' -> 'Συντεχνία'" in prompt
+            assert "Πυλώνας" not in prompt
+            assert "Ακρόπολη" not in prompt
+            return "1| Καλώς ήρθες στη Συντεχνία δίπλα στην κολόνα."
+        raise AssertionError(f"Unexpected generate call with role={role}")
+
+    monkeypatch.setattr("adk_agents.llm_factory.generate", scripted_generate)
+    monkeypatch.setattr("utils.qc_funnel.run_repair_pass", spy_run_repair_pass)
+
+    job_id = create_job("batch_translate", project_name=project_name)
+    cfg = {
+        "tm_enabled": False,
+        "episode_summaries_enabled": False,
+        "intra_episode_reconcile_enabled": False,
+        "conformance_enabled": False,
+        "condense_enabled": False,
+        "enable_reviewer": False,
+        "character_profiles_enabled": False,
+        "glossary_enforce_enabled": False,
+        "repair_pass_enabled": True,
+        "new_terms_suggest_enabled": False,
+        "source_clean_enabled": False,
+        "context_cache_enabled": False,
+        "script_guard_enabled": False,
+        "episode_request_mode": "whole_episode",
+        "whole_episode_max_cues": 1200,
+        "max_lines_per_scene": 200,
+        "scene_lookahead_lines": 0,
+        "incremental_save_throttle_seconds": 0,
+        "sequential_scenes": False,
+        "translation_engine": "model",
+        "second_engine": "none",
+        "structured_output_enabled": True,
+    }
+    monkeypatch.setattr(storage, "load_global_config", lambda: cfg)
+
+    ok = await atomic_runner._translate_episode_atomic(
+        job_id=job_id,
+        project_name=project_name,
+        episode_name="E01",
+        target_lang="Greek",
+        shared_agent=None,
+        rate_limiter=no_op_rate_limiter,
+        semaphore=asyncio.Semaphore(2),
+        global_config=cfg,
+        total_episodes=1,
+        episode_idx=0,
+        start_progress=0.0,
+        model_name="gemini-2.5-flash",
+    )
+
+    assert ok is True
+    # Exactly 1 translation call (no scene fallback) and 1 repair call (no Stage 4 re-repair)
+    assert generate_roles == ["translation", "repair"]
+    assert len(repair_calls) == 1
+    assert repair_calls[0]["kwargs"]["vocab"] == project_vocab
+    assert [t["term"] for t in repair_calls[0]["kwargs"]["glossary"]["terms"]] == ["Guild", "Pillar", "Citadel"]
+
+    saved = storage.load_episode(project_name, "E01")["data"]
+    assert saved[10]["translations"]["el"] == "Καλώς ήρθες στη Συντεχνία δίπλα στην κολόνα."
+    assert not saved[10].get("needs_review")
+
+
+@pytest.mark.asyncio
+async def test_atomic_runner_stage3_repair_and_context_forward_glossary_and_vocab_without_stage4_rerepair(tmp_path, monkeypatch):
+    """Stage 3 run_repair_pass (including daily-limit failover retry) and
+    _translate_missing_lines_with_context forward glossary and _glossary_vocab and
+    avoid triggering redundant Stage 4 glossary re-repairs."""
+    import asyncio
+    import utils.metadata_index as metadata_index
+    from utils.glossary_judgment import vocabulary
+    from utils.qc_funnel import run_repair_pass as real_run_repair_pass
+    from utils.rate_limiter import no_op_rate_limiter
+
+    projects_dir = tmp_path / "projects"
+    projects_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(storage, "PROJECTS_DIR", projects_dir)
+    monkeypatch.setattr(metadata_index, "upsert", lambda *a, **k: None)
+    monkeypatch.setattr(metadata_index, "count_translated", lambda *a, **k: None)
+    monkeypatch.setattr(metadata_index, "count_project_episodes", lambda *a, **k: None)
+    monkeypatch.setattr(metadata_index, "set_review_count", lambda *a, **k: None)
+    monkeypatch.setattr(
+        "services.translation.export_formatter.auto_export_translated_subtitle",
+        lambda *a, **k: None,
+    )
+
+    project_name = "Stage3GlossaryProj"
+    glossary = {
+        "terms": [
+            {"term": "Guild", "translation": "Συντεχνία"},
+            {"term": "Survey Corps", "translation": "Σώμα Αναγνώρισης"},
+            {"term": "Pillar", "translation": "Πυλώνας"},
+            {"term": "Citadel", "translation": "Ακρόπολη"},
+        ]
+    }
+    storage.create_project(
+        project_name,
+        {
+            "show_name": project_name,
+            "target_language": "Greek",
+            "settings": {"translation_model": "gemini-flash-lite-latest"},
+            "glossary": glossary,
+        },
+    )
+    project_vocab = vocabulary(["the pillar fell", "behind the pillar", "a stone pillar"])
+    monkeypatch.setattr("utils.glossary_judgment.project_vocabulary", lambda _p: project_vocab)
+
+    total_lines = 20
+    cues = [
+        {
+            "id": str(i + 1),
+            "timecode": f"00:00:{i:02d},000 --> 00:00:{i:02d},500",
+            "original": (
+                "Welcome to the Guild beside the pillar."
+                if i == 5
+                else (
+                    "Join the Survey Corps today."
+                    if i == 12
+                    else f"Ordinary dialogue line {i + 1}."
+                )
+            ),
+            "translated": "",
+            "translations": {},
+        }
+        for i in range(total_lines)
+    ]
+    storage.save_episode(project_name, "E01", cues, {"arr_media_path": None})
+
+    repair_pass_calls = []
+    ctx_calls = []
+    stage3_repair_attempts = 0
+    real_ctx_recovery = line_recovery._translate_missing_lines_with_context
+
+    async def spy_run_repair_pass(*args, **kwargs):
+        nonlocal stage3_repair_attempts
+        repair_pass_calls.append({"args": args, "kwargs": kwargs})
+        stage3_repair_attempts += 1
+        if stage3_repair_attempts == 1:
+            # Trigger daily-limit failover retry in Stage 3
+            raise DailyLimitExhausted("gemini-flash-lite-latest", "daily quota")
+        return await real_run_repair_pass(*args, **kwargs)
+
+    async def spy_ctx_recovery(*args, **kwargs):
+        ctx_calls.append({"args": args, "kwargs": kwargs})
+        return await real_ctx_recovery(*args, **kwargs)
+
+    async def scripted_generate(model_name, prompt, **kwargs):
+        role = kwargs.get("role")
+        if role == "repair" and "[MISSING]" in prompt:
+            # Stage 3 context fallback for cue 13 (index 12)
+            assert "'Survey Corps' -> 'Σώμα Αναγνώρισης'" in prompt
+            assert "Ακρόπολη" not in prompt
+            return json.dumps({
+                "lines": [{"i": 13, "t": "Μπες στο Σώμα Αναγνώρισης σήμερα."}]
+            })
+        if role == "repair" and "ISSUES:" in prompt:
+            # Stage 3 run_repair_pass retry: returns line 1 (index 5) cleanly, omits line 2 (index 12)
+            assert "'Guild' -> 'Συντεχνία'" in prompt
+            assert "'Survey Corps' -> 'Σώμα Αναγνώρισης'" in prompt
+            assert "Πυλώνας" not in prompt
+            assert "Ακρόπολη" not in prompt
+            return "1| Καλώς ήρθες στη Συντεχνία δίπλα στην κολόνα."
+        if role == "repair":
+            # Stage 2 localized sub-chunk repair leaves both missing lines unrecovered
+            return ""
+        # Initial scene translation drops indices 5 and 12
+        return "\n".join(
+            f"{i + 1}| Κανονικός διάλογος {i + 1}."
+            for i in range(total_lines)
+            if i not in (5, 12)
+        )
+
+    monkeypatch.setattr("adk_agents.llm_factory.generate", scripted_generate)
+    monkeypatch.setattr("utils.qc_funnel.run_repair_pass", spy_run_repair_pass)
+    monkeypatch.setattr(atomic_runner, "_translate_missing_lines_with_context", spy_ctx_recovery)
+
+    job_id = create_job("batch_translate", project_name=project_name)
+    cfg = {
+        "tm_enabled": False,
+        "episode_summaries_enabled": False,
+        "intra_episode_reconcile_enabled": False,
+        "conformance_enabled": False,
+        "condense_enabled": False,
+        "enable_reviewer": False,
+        "character_profiles_enabled": False,
+        "glossary_enforce_enabled": False,
+        "repair_pass_enabled": True,
+        "new_terms_suggest_enabled": False,
+        "source_clean_enabled": False,
+        "context_cache_enabled": False,
+        "script_guard_enabled": False,
+        "episode_request_mode": "scenes",
+        "max_lines_per_scene": 200,
+        "whole_episode_max_cues": 1200,
+        "scene_lookahead_lines": 0,
+        "incremental_save_throttle_seconds": 0,
+        "sequential_scenes": False,
+        "translation_engine": "model",
+        "second_engine": "none",
+        "structured_output_enabled": True,
+        "daily_limit_policy": "auto_fallback",
+        "fallback_models": ["gemini-2.5-flash"],
+    }
+    monkeypatch.setattr(storage, "load_global_config", lambda: cfg)
+
+    ok = await atomic_runner._translate_episode_atomic(
+        job_id=job_id,
+        project_name=project_name,
+        episode_name="E01",
+        target_lang="Greek",
+        shared_agent=None,
+        rate_limiter=no_op_rate_limiter,
+        semaphore=asyncio.Semaphore(2),
+        global_config=cfg,
+        total_episodes=1,
+        episode_idx=0,
+        start_progress=0.0,
+        model_name="gemini-flash-lite-latest",
+    )
+
+    assert ok is True
+    # 2 run_repair_pass calls in Stage 3 (initial + daily-limit failover retry), 0 in Stage 4!
+    assert len(repair_pass_calls) == 2
+    for call in repair_pass_calls:
+        assert call["kwargs"]["vocab"] == project_vocab
+        assert [t["term"] for t in call["kwargs"]["glossary"]["terms"]] == [
+            "Guild", "Survey Corps", "Pillar", "Citadel"
+        ]
+    # 1 context fallback call in Stage 3 with glossary and vocab forwarded
+    assert len(ctx_calls) == 1
+    assert ctx_calls[0]["kwargs"]["vocab"] == project_vocab
+    assert [t["term"] for t in ctx_calls[0]["kwargs"]["glossary"]["terms"]] == [
+        "Guild", "Survey Corps", "Pillar", "Citadel"
+    ]
+
+    saved = storage.load_episode(project_name, "E01")["data"]
+    assert saved[5]["translations"]["el"] == "Καλώς ήρθες στη Συντεχνία δίπλα στην κολόνα."
+    assert saved[12]["translations"]["el"] == "Μπες στο Σώμα Αναγνώρισης σήμερα."
+

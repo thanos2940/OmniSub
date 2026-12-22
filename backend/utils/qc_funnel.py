@@ -416,7 +416,29 @@ def validate_lines(
     return tickets[:max_tickets]
 
 
-def build_repair_prompt_items(items: List[Dict], target_lang_name: str) -> str:
+def _issue_mentions_glossary_term(issues: Iterable[str], src_term: str, tgt_term: str) -> bool:
+    """Return True if any issue already instructs the model on ``src_term``."""
+    needle_single = f"'{src_term}'"
+    needle_double = f'"{src_term}"'
+    for issue in issues:
+        if not issue:
+            continue
+        if (needle_single in issue or needle_double in issue) and (
+            tgt_term in issue or "glossary" in issue.lower()
+        ):
+            return True
+    return False
+
+
+def build_repair_prompt_items(
+    items: List[Dict],
+    target_lang_name: str,
+    glossary: Optional[Dict] = None,
+    vocab: Optional[Set[str]] = None,
+    *,
+    _glossary_entries: Optional[List[Tuple[str, str]]] = None,
+    _glossary_index=None,
+) -> str:
     """One prompt fixing every item in ``items``.
 
     Each item is ``{"source": str, "current": str, "issues": [str, ...]}``. Item
@@ -424,12 +446,39 @@ def build_repair_prompt_items(items: List[Dict], target_lang_name: str) -> str:
     need no shared origin — the caller may gather them from one episode or from a
     whole project, and either way they cost a single request.
     """
+    glossary_entries = _glossary_entries
+    glossary_index = _glossary_index
+    if glossary_index is None and glossary and glossary.get("terms"):
+        glossary_entries, glossary_index = _build_glossary_index(
+            glossary,
+            target_lang_name,
+            vocab=vocab,
+        )
+
     blocks = []
     for n, item in enumerate(items, start=1):
+        source = item.get("source", "") or ""
+        issues = list(item.get("issues") or [])
+        if glossary_index is not None and glossary_entries and source:
+            matched_indices = glossary_index.match_source(source)
+            missing_guidance: List[Tuple[str, str]] = []
+            for term_idx in matched_indices:
+                src_term, tgt_term = glossary_entries[term_idx]
+                if not _issue_mentions_glossary_term(issues, src_term, tgt_term):
+                    missing_guidance.append((src_term, tgt_term))
+            if missing_guidance:
+                terms_str = ", ".join(
+                    f"'{src}' -> '{tgt}'" for src, tgt in missing_guidance
+                )
+                label = "terms" if len(missing_guidance) > 1 else "term"
+                issues.append(
+                    f"use glossary {label}: {terms_str} "
+                    f"(inflect naturally for {target_lang_name})"
+                )
         blocks.append(
-            f"{n}| EN: {item.get('source', '')}\n"
+            f"{n}| EN: {source}\n"
             f"   CURRENT: {item.get('current', '')}\n"
-            f"   ISSUES: {'; '.join(item.get('issues') or [])}"
+            f"   ISSUES: {'; '.join(issues)}"
         )
     listing = "\n".join(blocks)
     return (
@@ -447,6 +496,11 @@ def build_repair_prompt(
     target_lang_code: str,
     target_lang_name: str,
     primary_code: Optional[str] = None,
+    glossary: Optional[Dict] = None,
+    vocab: Optional[Set[str]] = None,
+    *,
+    _glossary_entries: Optional[List[Tuple[str, str]]] = None,
+    _glossary_index=None,
 ) -> str:
     """One prompt fixing every ticketed line of an episode."""
     items = []
@@ -461,7 +515,14 @@ def build_repair_prompt(
             ),
             "issues": t["issues"],
         })
-    return build_repair_prompt_items(items, target_lang_name)
+    return build_repair_prompt_items(
+        items,
+        target_lang_name,
+        glossary=glossary,
+        vocab=vocab,
+        _glossary_entries=_glossary_entries,
+        _glossary_index=_glossary_index,
+    )
 
 
 def _is_alignment_ticket(ticket: Dict) -> bool:
@@ -500,12 +561,18 @@ async def run_repair_pass(
     from adk_agents.llm_factory import generate
     from utils.llm_utils import parse_translations_from_text, strip_reasoning_blocks
 
+    glossary_entries, glossary_index = _build_glossary_index(glossary, target_lang_name, vocab=vocab)
+
     prompt = build_repair_prompt(
         parsed_srt,
         tickets,
         target_lang_code,
         target_lang_name,
         primary_code=primary_code,
+        glossary=glossary,
+        vocab=vocab,
+        _glossary_entries=glossary_entries,
+        _glossary_index=glossary_index,
     )
 
     response = await generate(
@@ -517,8 +584,6 @@ async def run_repair_pass(
     )
     parsed = parse_translations_from_text(strip_reasoning_blocks(response or ""))
     by_item = {p["index"]: p["text"] for p in parsed}
-
-    glossary_entries, glossary_index = _build_glossary_index(glossary, target_lang_name, vocab=vocab)
 
     candidates: Dict[int, Tuple[Dict, str]] = {}
     for n, t in enumerate(tickets, start=1):

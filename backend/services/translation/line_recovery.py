@@ -3,7 +3,7 @@ Missing Line Recovery, Minority Term Reconciliation, and Project-Wide Gap Repair
 """
 
 import logging
-from typing import List, Dict, Optional
+from typing import List, Dict, Optional, Set
 
 from utils import storage
 from utils.language_codes import to_code
@@ -217,6 +217,8 @@ async def _translate_missing_lines_with_context(
     is_japanese: Optional[bool] = None,
     batch_size: int = MISSING_LINE_BATCH_SIZE,
     primary_lang_code: Optional[str] = None,
+    glossary: Optional[Dict] = None,
+    vocab: Optional[Set[str]] = None,
 ) -> Dict[int, str]:
     """Translate missing subtitle lines in batches using merged context windows and structured JSON.
 
@@ -262,12 +264,40 @@ async def _translate_missing_lines_with_context(
             primary_lang_code=primary_lang_code,
         )
 
+    glossary_entries = []
+    glossary_index = None
+    if glossary and glossary.get("terms"):
+        from utils.qc_funnel import _build_glossary_index
+        glossary_entries, glossary_index = _build_glossary_index(
+            glossary,
+            target_lang_name,
+            vocab=vocab,
+        )
+
     recovered: Dict[int, str] = {}
 
     for start in range(0, len(valid_indices), effective_batch_size):
         chunk_indices = valid_indices[start:start + effective_batch_size]
         target_set = set(chunk_indices)
         windows = _build_merged_context_windows(parsed_srt, chunk_indices, radius=2)
+
+        glossary_section = ""
+        if glossary_index is not None and glossary_entries:
+            matched_term_indices: Set[int] = set()
+            for idx in chunk_indices:
+                orig_text = (parsed_srt[idx].get("original", "") or "").strip()
+                if orig_text:
+                    matched_term_indices.update(glossary_index.match_source(orig_text))
+            if matched_term_indices:
+                term_lines = [
+                    f"- '{glossary_entries[ti][0]}' -> '{glossary_entries[ti][1]}'"
+                    for ti in sorted(matched_term_indices)
+                ]
+                glossary_section = (
+                    f"Required glossary terms (inflect naturally for {target_lang_name}):\n"
+                    + "\n".join(term_lines)
+                    + "\n\n"
+                )
 
         window_blocks: List[str] = []
         for win_start, win_end in windows:
@@ -304,6 +334,7 @@ async def _translate_missing_lines_with_context(
             f"Translate each [MISSING] subtitle line below from English to {target_lang_name} "
             f"using the surrounding context lines for continuity, tone, and terminology. "
             f"Do not re-translate context lines.\n\n"
+            f"{glossary_section}"
             f"{context_section}\n\n"
             f"{format_instruction}"
         )
