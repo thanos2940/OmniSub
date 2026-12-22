@@ -58,11 +58,13 @@ from utils.storage_modules.project_store import (
 
 # 4. Episode Persistence, Loading, and Caching
 from utils.storage_modules.episode_store import (
+    EpisodeSyncState,
     episode_has_target,
     episode_translation_is_stale,
     list_episodes,
     list_translated_episodes,
     list_episodes_with_metadata,
+    load_episodes_sync_state,
     save_episode,
     save_episode_metadata,
     load_episode_metadata,
@@ -130,11 +132,13 @@ __all__ = [
     "save_project_metadata",
     "update_project_metadata",
     "delete_project",
+    "EpisodeSyncState",
     "episode_has_target",
     "episode_translation_is_stale",
     "list_episodes",
     "list_translated_episodes",
     "list_episodes_with_metadata",
+    "load_episodes_sync_state",
     "save_episode",
     "save_episode_metadata",
     "load_episode_metadata",

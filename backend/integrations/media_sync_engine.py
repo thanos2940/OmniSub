@@ -475,20 +475,22 @@ class MediaSyncEngine:
         # scheme is adopted (reused) instead of spawning a duplicate suffixed
         # project and orphaning the original's translations/glossary/TM.
         radarr_id_to_project: Dict[str, str] = {}
+        meta_sem = asyncio.Semaphore(16)
         async def load_meta(p_name):
-            try:
-                meta = await loop.run_in_executor(None, storage.load_project_metadata, p_name)
-            except Exception as e:
-                logger.warning(f"Failed to load metadata for project '{p_name}': {e}")
-                meta = None
-            if meta:
-                all_project_meta[p_name] = meta
-                if meta.get("arr_source"):
-                    existing_arr_projects.add(p_name)
-                    existing_project_meta[p_name] = meta
-                rid = meta.get("arr_radarr_id")
-                if rid is not None:
-                    radarr_id_to_project[str(rid)] = p_name
+            async with meta_sem:
+                try:
+                    meta = await loop.run_in_executor(None, storage.load_project_metadata, p_name)
+                except Exception as e:
+                    logger.warning(f"Failed to load metadata for project '{p_name}': {e}")
+                    meta = None
+                if meta:
+                    all_project_meta[p_name] = meta
+                    if meta.get("arr_source"):
+                        existing_arr_projects.add(p_name)
+                        existing_project_meta[p_name] = meta
+                    rid = meta.get("arr_radarr_id")
+                    if rid is not None:
+                        radarr_id_to_project[str(rid)] = p_name
         await asyncio.gather(*[load_meta(p) for p in existing_projects])
 
         # O(1) sibling glossary/context inheritance index built in sorted project order
@@ -508,12 +510,32 @@ class MediaSyncEngine:
                     meta.get("context_guide", ""),
                 )
 
-        # --- Sonarr sync ---
+        # --- Sonarr & Radarr sync (concurrent when both enabled) ---
+        sonarr_enabled = bool(self.sonarr and self.sonarr.enabled and self.sonarr.api_key)
+        radarr_enabled = bool(self.radarr and self.radarr.enabled and self.radarr.api_key)
+
+        sonarr_weight = 45.0 if (sonarr_enabled and radarr_enabled) else (85.0 if sonarr_enabled else 0.0)
+        radarr_weight = 40.0 if (sonarr_enabled and radarr_enabled) else (85.0 if radarr_enabled else 0.0)
+        sonarr_frac = 0.0
+        radarr_frac = 0.0
+        max_reported_pct = 0.0
+
+        def _report_sync_progress(msg: str):
+            nonlocal max_reported_pct
+            pct = 5.0 + sonarr_weight * sonarr_frac + radarr_weight * radarr_frac
+            pct = min(90.0, max(max_reported_pct, pct))
+            max_reported_pct = pct
+            _progress(pct, msg)
+
         sonarr_queried = False
         sonarr_failed = False
         all_series = []
-        if self.sonarr and self.sonarr.enabled and self.sonarr.api_key:
-            _progress(5.0, "Fetching series from Sonarr...")
+
+        async def _sync_sonarr_source():
+            nonlocal sonarr_queried, sonarr_failed, all_series, sonarr_frac
+            if not sonarr_enabled:
+                return
+            _report_sync_progress("Fetching series from Sonarr...")
             sonarr_queried = True
             try:
                 all_series = await get_all_series(self.sonarr)
@@ -523,50 +545,55 @@ class MediaSyncEngine:
                 result.errors.append(err)
                 all_series = []
                 sonarr_failed = True
+                sonarr_frac = 1.0
+                return
 
-            if not sonarr_failed:
-                total = len(all_series)
-                done = 0
-                
-                sem = asyncio.Semaphore(8)  # Concurrency limit for series syncing
+            total = len(all_series)
+            done = 0
 
-                async def sync_one_series(series):
-                    nonlocal done
-                    series_title = series.get("title", "Unknown")
-                    project_name = make_project_name(series_title)
-                    seen_project_names.add(project_name)
+            sem = asyncio.Semaphore(8)  # Concurrency limit for series syncing
 
-                    async with sem:
-                        try:
-                            sync_info = await self._sync_series(
-                                series,
-                                project_name,
-                                result,
-                                storage,
-                                parse_srt,
-                                existing_projects_set,
-                                preloaded_meta=all_project_meta.get(project_name),
-                                inheritance_index=inheritance_index,
-                            )
-                            if sync_info:
-                                result.synced_series.append(sync_info)
-                        except Exception as e:
-                            err = f"Error syncing series '{series_title}': {e}"
-                            logger.error(err, exc_info=True)
-                            result.errors.append(err)
+            async def sync_one_series(series):
+                nonlocal done, sonarr_frac
+                series_title = series.get("title", "Unknown")
+                project_name = make_project_name(series_title)
+                seen_project_names.add(project_name)
 
-                    done += 1
-                    pct = 5.0 + (done / max(total, 1)) * 45.0
-                    _progress(pct, f"Synced series: {series_title} ({done}/{total})")
+                async with sem:
+                    try:
+                        sync_info = await self._sync_series(
+                            series,
+                            project_name,
+                            result,
+                            storage,
+                            parse_srt,
+                            existing_projects_set,
+                            preloaded_meta=all_project_meta.get(project_name),
+                            inheritance_index=inheritance_index,
+                        )
+                        if sync_info:
+                            result.synced_series.append(sync_info)
+                    except Exception as e:
+                        err = f"Error syncing series '{series_title}': {e}"
+                        logger.error(err, exc_info=True)
+                        result.errors.append(err)
 
-                await asyncio.gather(*[sync_one_series(s) for s in all_series])
+                done += 1
+                sonarr_frac = done / max(total, 1)
+                _report_sync_progress(f"Synced series: {series_title} ({done}/{total})")
 
-        # --- Radarr sync ---
+            await asyncio.gather(*[sync_one_series(s) for s in all_series])
+            sonarr_frac = 1.0
+
         radarr_queried = False
         radarr_failed = False
         all_movies = []
-        if self.radarr and self.radarr.enabled and self.radarr.api_key:
-            _progress(52.0, "Fetching movies from Radarr...")
+
+        async def _sync_radarr_source():
+            nonlocal radarr_queried, radarr_failed, all_movies, radarr_frac
+            if not radarr_enabled:
+                return
+            _report_sync_progress("Fetching movies from Radarr...")
             radarr_queried = True
             try:
                 all_movies = await get_all_movies(self.radarr)
@@ -576,44 +603,48 @@ class MediaSyncEngine:
                 result.errors.append(err)
                 all_movies = []
                 radarr_failed = True
+                radarr_frac = 1.0
+                return
 
-            if not radarr_failed:
-                total = len(all_movies)
-                done = 0
+            total = len(all_movies)
+            done = 0
 
-                sem = asyncio.Semaphore(15)  # Concurrency limit for movie syncing (faster disk scans)
+            sem = asyncio.Semaphore(15)  # Concurrency limit for movie syncing (faster disk scans)
 
-                async def sync_one_movie(movie):
-                    nonlocal done
-                    movie_title = movie.get("title", "Unknown")
-                    radarr_id = movie.get("id")
-                    adopted_name = radarr_id_to_project.get(str(radarr_id)) if radarr_id is not None else None
-                    project_name = movie_project_name(movie, adopted=adopted_name)
-                    seen_project_names.add(project_name)
+            async def sync_one_movie(movie):
+                nonlocal done, radarr_frac
+                movie_title = movie.get("title", "Unknown")
+                radarr_id = movie.get("id")
+                adopted_name = radarr_id_to_project.get(str(radarr_id)) if radarr_id is not None else None
+                project_name = movie_project_name(movie, adopted=adopted_name)
+                seen_project_names.add(project_name)
 
-                    async with sem:
-                        try:
-                            sync_info = await self._sync_movie(
-                                movie,
-                                project_name,
-                                result,
-                                storage,
-                                parse_srt,
-                                existing_projects_set,
-                                preloaded_meta=all_project_meta.get(project_name),
-                            )
-                            if sync_info:
-                                result.synced_movies.append(sync_info)
-                        except Exception as e:
-                            err = f"Error syncing movie '{movie_title}': {e}"
-                            logger.error(err, exc_info=True)
-                            result.errors.append(err)
+                async with sem:
+                    try:
+                        sync_info = await self._sync_movie(
+                            movie,
+                            project_name,
+                            result,
+                            storage,
+                            parse_srt,
+                            existing_projects_set,
+                            preloaded_meta=all_project_meta.get(project_name),
+                        )
+                        if sync_info:
+                            result.synced_movies.append(sync_info)
+                    except Exception as e:
+                        err = f"Error syncing movie '{movie_title}': {e}"
+                        logger.error(err, exc_info=True)
+                        result.errors.append(err)
 
-                    done += 1
-                    pct = 52.0 + (done / max(total, 1)) * 38.0
-                    _progress(pct, f"Synced movie: {movie_title} ({done}/{total})")
+                done += 1
+                radarr_frac = done / max(total, 1)
+                _report_sync_progress(f"Synced movie: {movie_title} ({done}/{total})")
 
-                await asyncio.gather(*[sync_one_movie(m) for m in all_movies])
+            await asyncio.gather(*[sync_one_movie(m) for m in all_movies])
+            radarr_frac = 1.0
+
+        await asyncio.gather(_sync_sonarr_source(), _sync_radarr_source())
 
         # --- Disable removed projects ---
         _progress(92.0, "Checking for removed entries...")
@@ -684,29 +715,33 @@ class MediaSyncEngine:
 
         candidates_to_disable = series_to_disable + movies_to_disable + other_to_disable
 
-        async def disable_project(p_name):
-            try:
-                meta = await loop.run_in_executor(None, storage.load_project_metadata, p_name)
-            except Exception as e:
-                logger.warning(f"Failed to load metadata for project '{p_name}' during disable check: {e}")
-                meta = None
+        async def disable_project(p_name, meta=None):
+            if meta is None:
+                try:
+                    meta = await loop.run_in_executor(None, storage.load_project_metadata, p_name)
+                except Exception as e:
+                    logger.warning(f"Failed to load metadata for project '{p_name}' during disable check: {e}")
+                    meta = None
             if meta and not meta.get("arr_disabled"):
+                meta = dict(meta)
                 meta["arr_disabled"] = True
                 meta["arr_disabled_at"] = datetime.now().isoformat()
                 await loop.run_in_executor(None, storage.save_project_metadata, p_name, meta)
                 result.disabled_projects += 1
 
-        await asyncio.gather(*[disable_project(p) for p in candidates_to_disable])
+        await asyncio.gather(*[disable_project(p, existing_project_meta.get(p)) for p in candidates_to_disable])
 
         # --- Re-enable projects that reappeared ---
-        async def re_enable_project(p_name):
-            try:
-                meta = await loop.run_in_executor(None, storage.load_project_metadata, p_name)
-            except Exception as e:
-                logger.warning(f"Failed to load metadata for project '{p_name}' during re-enable check: {e}")
-                meta = None
+        async def re_enable_project(p_name, meta=None):
+            if meta is None:
+                try:
+                    meta = await loop.run_in_executor(None, storage.load_project_metadata, p_name)
+                except Exception as e:
+                    logger.warning(f"Failed to load metadata for project '{p_name}' during re-enable check: {e}")
+                    meta = None
             # A title the user set to Ignored stays ignored; only sync's own disables are undone.
             if meta and meta.get("arr_disabled") and not meta.get("ignored_by_user"):
+                meta = dict(meta)
                 meta["arr_disabled"] = False
                 meta.pop("arr_disabled_at", None)
                 await loop.run_in_executor(None, storage.save_project_metadata, p_name, meta)
@@ -718,7 +753,7 @@ class MediaSyncEngine:
             and existing_project_meta.get(p, {}).get("arr_disabled")
             and not existing_project_meta.get(p, {}).get("ignored_by_user")
         ]
-        await asyncio.gather(*[re_enable_project(p) for p in re_enable_candidates])
+        await asyncio.gather(*[re_enable_project(p, existing_project_meta.get(p)) for p in re_enable_candidates])
 
         _progress(98.0, "Finalizing sync...")
         logger.info(
@@ -1085,6 +1120,15 @@ class MediaSyncEngine:
             fingerprint_map = dict(zip(fp_paths, fp_values))
 
         logger.debug(f"Step 3: Processing {len(resolved_episodes)} resolved episodes...")
+        # Batch-prefetch existing episode metadata, data.json presence, and original.<ext>
+        # presence in one off-thread pass instead of issuing per-episode executor hops.
+        prefetched_ep_state: Optional[Dict] = None
+        batch_load_sync_state = getattr(storage, "load_episodes_sync_state", None)
+        if callable(batch_load_sync_state) and resolved_episodes:
+            candidate_state = await loop.run_in_executor(None, batch_load_sync_state, project_name)
+            if isinstance(candidate_state, dict):
+                prefetched_ep_state = candidate_state
+
         # Media files with no source sidecar — probed for embedded ASS after the loop
         # so the probes run concurrently instead of serialising this pass.
         embedded_candidates: List[Dict] = []
@@ -1126,7 +1170,13 @@ class MediaSyncEngine:
             if not scan.has_source_sub:
                 # Retain the episode so it is visible in the UI with 'No Subtitle' status and can be extracted
                 seen_episode_names.add(episode_name)
-                existing_meta = await loop.run_in_executor(None, storage.load_episode_metadata, project_name, episode_name)
+                if prefetched_ep_state is not None:
+                    ep_state = prefetched_ep_state.get(episode_name)
+                    existing_meta = ep_state.meta if ep_state is not None else None
+                    prefetched_has_orig = ep_state.has_original if ep_state is not None else False
+                else:
+                    existing_meta = await loop.run_in_executor(None, storage.load_episode_metadata, project_name, episode_name)
+                    prefetched_has_orig = None
                 if not existing_meta:
                     new_meta = {
                         "arr_source": True,
@@ -1175,7 +1225,10 @@ class MediaSyncEngine:
                             await loop.run_in_executor(None, self._mark_queue_item_completed, project_name, episode_name)
                         meta_changed = True
                     if existing_meta.get("has_source_sub") is not False and not existing_meta.get("line_count"):
-                        orig_exists = await loop.run_in_executor(None, storage.original_subtitle_exists, project_name, episode_name)
+                        if prefetched_has_orig is not None:
+                            orig_exists = prefetched_has_orig
+                        else:
+                            orig_exists = await loop.run_in_executor(None, storage.original_subtitle_exists, project_name, episode_name)
                         if not orig_exists:
                             existing_meta["has_source_sub"] = False
                             meta_changed = True
@@ -1198,15 +1251,23 @@ class MediaSyncEngine:
                 fingerprint = await loop.run_in_executor(
                     None, self._fingerprint, scan.source_sub_path, dir_entry
                 )
-            logger.debug(f"  [{episode_name}] Loading episode metadata...")
-            existing_meta = await loop.run_in_executor(None, storage.load_episode_metadata, project_name, episode_name)
-
+            if prefetched_ep_state is not None:
+                ep_state = prefetched_ep_state.get(episode_name)
+                existing_meta = ep_state.meta if ep_state is not None else None
+                data_file_exists = ep_state.has_data if ep_state is not None else False
+            else:
+                logger.debug(f"  [{episode_name}] Loading episode metadata...")
+                existing_meta = await loop.run_in_executor(None, storage.load_episode_metadata, project_name, episode_name)
+                data_file_exists = None
 
             should_import = True
             if existing_meta:
-                data_file = storage.episode_dir(project_name, episode_name) / "data.json"
                 old_fp = existing_meta.get("arr_sub_fingerprint")
-                data_file_exists = await loop.run_in_executor(None, data_file.exists)
+                if data_file_exists is None:
+                    data_file_exists = await loop.run_in_executor(
+                        None,
+                        lambda p=project_name, e=episode_name: (storage.episode_dir(p, e) / "data.json").exists(),
+                    )
                 if not data_file_exists or not existing_meta.get("arr_media_path"):
                     should_import = True
                 elif fingerprint is None:

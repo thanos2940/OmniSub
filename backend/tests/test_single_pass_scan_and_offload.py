@@ -400,7 +400,7 @@ async def test_async_sync_and_webhooks_offload_blocking_calls(
 
     real_mark = engine._mark_queue_item_completed
     real_reuse = engine._reuse_and_export_existing_translation
-    real_orig_exists = storage.original_subtitle_exists
+    real_load_sync_state = storage.load_episodes_sync_state
 
     def tracked_mark(*args, **kwargs):
         record("mark_queue")
@@ -410,15 +410,15 @@ async def test_async_sync_and_webhooks_offload_blocking_calls(
         record("reuse")
         return real_reuse(*args, **kwargs)
 
-    def tracked_orig_exists(*args, **kwargs):
-        record("original_subtitle_exists")
-        return real_orig_exists(*args, **kwargs)
+    def tracked_load_sync_state(*args, **kwargs):
+        record("load_episodes_sync_state")
+        return real_load_sync_state(*args, **kwargs)
 
     monkeypatch.setattr(engine, "_mark_queue_item_completed", tracked_mark)
     monkeypatch.setattr(engine, "_reuse_and_export_existing_translation", tracked_reuse)
-    monkeypatch.setattr(storage, "original_subtitle_exists", tracked_orig_exists)
+    monkeypatch.setattr(storage, "load_episodes_sync_state", tracked_load_sync_state)
 
-    # Seed S01E02 metadata so _reuse_and_export_existing_translation and original_subtitle_exists run
+    # Seed S01E02 metadata so _reuse_and_export_existing_translation and load_episodes_sync_state run
     storage.create_project("Show", {"show_name": "Show", "target_language": "Greek"})
     storage.save_episode("Show", "S01E02", [], {"arr_source": True, "has_source_sub": True, "line_count": 0})
 
@@ -473,11 +473,12 @@ async def test_async_sync_and_webhooks_offload_blocking_calls(
         parse_srt,
     )
 
-    for fn_name in ("resolve", "mark_queue", "reuse", "original_subtitle_exists"):
+    for fn_name in ("resolve", "mark_queue", "reuse", "load_episodes_sync_state"):
         assert fn_name in call_threads, f"Expected {fn_name} to be called"
         assert all(tid != loop_thread_id for tid in call_threads[fn_name]), (
             f"{fn_name} ran on the event loop thread! threads={call_threads[fn_name]}, loop={loop_thread_id}"
         )
+    assert storage.load_episode_metadata("Show", "S01E02")["has_source_sub"] is False
 
 
 # ---------------------------------------------------------------------------
