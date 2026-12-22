@@ -1195,6 +1195,7 @@ async def test_get_or_create_cache_async_valid_hit_avoids_thread_pool_hop(monkey
         model_name="gemini-2.5-flash",
         target_language="Greek",
         structured=True,
+        system_instruction="sys",
     )
     meta["context_cache_name"] = "cachedContents/fast_hit"
     meta["context_cache_fingerprint"] = fp
@@ -1289,7 +1290,12 @@ async def test_get_or_create_cache_async_offloads_sdk_and_persist_to_worker_thre
         "context_guide": "Guide",
     }
     fp = compute_fingerprint(
-        meta["glossary"], meta["context_guide"], model_name="gemini-2.5-flash", target_language="Greek", structured=True
+        meta["glossary"],
+        meta["context_guide"],
+        model_name="gemini-2.5-flash",
+        target_language="Greek",
+        structured=True,
+        system_instruction="sys",
     )
     meta["context_cache_name"] = "cachedContents/existing_no_expiry"
     meta["context_cache_fingerprint"] = fp

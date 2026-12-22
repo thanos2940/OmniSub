@@ -116,6 +116,7 @@ class TestCompileBibleAndFingerprint:
                 model_name="gemini-2.5-flash",
                 target_language="Greek",
                 structured=True,
+                system_instruction=bible.system_instruction,
             )
             assert "Σέιμπερ" in bible.system_instruction
             assert "Fate Stay Night universe context" in bible.system_instruction
@@ -157,6 +158,7 @@ class TestCompileBibleAndFingerprint:
                 metadata["glossary"],
                 metadata["context_guide"],
                 model_name="gemini-2.5-flash",
+                system_instruction="Instruction v2",
             )
 
     def test_compile_bible_target_language_override(self):

@@ -6,10 +6,11 @@ from that module; ``self`` is the runner.
 
 from __future__ import annotations
 
+import copy
 import os
 import time
 from pathlib import Path
-from typing import Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from utils import storage
 from services import agent_cli, agent_prompts as ap, agent_workspace as aw
@@ -44,19 +45,29 @@ class RequestsMixin:
             if via_api:
                 api_model = piece["model"][len(API_PREFIX):]
                 sys_inst = piece.get("system_instruction")
-                cache_name = piece.get("cache_name")
-                if sys_inst is not None or cache_name is not None:
+                cache_state = piece.get("cache_state")
+                if isinstance(cache_state, dict):
+                    cache_name = cache_state.get("cache_name")
+                else:
+                    cache_name = piece.get("cache_name")
+                on_cache_invalidated = piece.get("on_cache_invalidated") if cache_name else None
+                if sys_inst is not None or cache_name is not None or on_cache_invalidated is not None:
                     call_prompt = prompt
                     if sys_inst and call_prompt.startswith(sys_inst):
                         call_prompt = call_prompt[len(sys_inst):].lstrip("\n")
+                    api_kwargs: Dict[str, Any] = {
+                        "system_instruction": sys_inst,
+                        "cache_name": cache_name,
+                    }
+                    if on_cache_invalidated is not None:
+                        api_kwargs["on_cache_invalidated"] = on_cache_invalidated
                     try:
                         reply = self._api_call(
                             api_model,
                             call_prompt,
                             project,
                             episode,
-                            system_instruction=sys_inst,
-                            cache_name=cache_name,
+                            **api_kwargs,
                         )
                     except TypeError:
                         reply = self._api_call(api_model, prompt, project, episode)
@@ -158,9 +169,18 @@ class RequestsMixin:
                          f"sending the other {len(rest)} on their own.", "warn")
                 carried = {
                     k: piece[k]
-                    for k in ("tried", "after_rescue", "system_instruction", "cache_name")
+                    for k in (
+                        "tried",
+                        "after_rescue",
+                        "system_instruction",
+                        "cache_name",
+                        "cache_state",
+                        "on_cache_invalidated",
+                    )
                     if k in piece
                 }
+                if isinstance(carried.get("cache_state"), dict) and not carried["cache_state"].get("cache_name"):
+                    carried.pop("cache_name", None)
                 return [{"units": rest, "model": piece["model"], "tries": 1, "isolated": True, "first": piece["first"], **carried},
                         {"units": risky, "model": piece["model"], "tries": 1, "isolated": True, "first": False, **carried}]
         if len(units) <= SMALL_BLOCK:
@@ -178,9 +198,19 @@ class RequestsMixin:
                      "warn")
             first = models[0] if models else piece["model"]
             tried = tuple(m for m in (*piece.get("tried", ()), piece["model"]) if m != first)
+            api_carried: Dict[str, Any] = {}
+            if first.startswith(API_PREFIX):
+                api_carried = {
+                    k: piece[k]
+                    for k in ("system_instruction", "cache_name", "cache_state", "on_cache_invalidated")
+                    if k in piece
+                }
+                if isinstance(api_carried.get("cache_state"), dict) and not api_carried["cache_state"].get("cache_name"):
+                    api_carried.pop("cache_name", None)
             return [{"units": units[:mid], "model": first, "tries": 1, "isolated": True, "tried": tried,
-                     "first": piece["first"]},
-                    {"units": units[mid:], "model": first, "tries": 1, "isolated": True, "tried": tried, "first": False}]
+                     "first": piece["first"], **api_carried},
+                    {"units": units[mid:], "model": first, "tries": 1, "isolated": True, "tried": tried, "first": False,
+                     **api_carried}]
         return []
 
     def _api_call(
@@ -191,6 +221,7 @@ class RequestsMixin:
         episode: str,
         system_instruction: Optional[str] = None,
         cache_name: Optional[str] = None,
+        on_cache_invalidated: Optional[Callable[[str], Any]] = None,
     ) -> agent_cli.Reply:
         """One request to the Gemini API through Omnisub's model seam (rate limiter, usage and cost
         telemetry, the Gemini safety setting). No text back counts as a failure, with the reason."""
@@ -204,14 +235,19 @@ class RequestsMixin:
         started = time.time()
         token = telemetry.usage_ctx.set({"project": project, "episode": episode})
         try:
+            gen_kwargs: Dict[str, Any] = {
+                "system_instruction": system_instruction,
+                "cache_name": cache_name,
+                "role": "translation",
+                "on_blocked": blocked.append,
+            }
+            if on_cache_invalidated is not None:
+                gen_kwargs["on_cache_invalidated"] = on_cache_invalidated
             text = asyncio.run(
                 generate(
                     model,
                     prompt,
-                    system_instruction=system_instruction,
-                    cache_name=cache_name,
-                    role="translation",
-                    on_blocked=blocked.append,
+                    **gen_kwargs,
                 )
             )
         except Exception as exc:
@@ -254,6 +290,7 @@ class RequestsMixin:
                 structured=False,
                 japanese_work=is_japanese_work(project_meta),
                 ttl_seconds=global_config.get("context_cache_ttl_seconds"),
+                prompt_family="rescue",
             )
             if isinstance(updated_meta, dict):
                 try:
@@ -323,7 +360,42 @@ class RequestsMixin:
                 start_opts["system_instruction"] = static_inst
             cache_name = self._resolve_rescue_cache(project, api_model, static_inst)
             if cache_name:
+                cache_state: Dict[str, Optional[str]] = {"cache_name": cache_name}
+
+                def _on_rescue_cache_invalidated(stale_name: Optional[str] = None) -> None:
+                    current_name = cache_state.get("cache_name")
+                    if not current_name:
+                        return
+                    if stale_name and current_name != stale_name:
+                        return
+                    target_name = stale_name or current_name
+                    cache_state["cache_name"] = None
+                    start_opts.pop("cache_name", None)
+                    try:
+                        from utils.cache_manager import invalidate_cache_slot, persist_cache_metadata
+
+                        project_meta = (
+                            storage.load_resolved_project_metadata(project) if project else None
+                        )
+                        if not isinstance(project_meta, dict) and project:
+                            project_meta = storage.load_project_metadata(project)
+                        if isinstance(project_meta, dict):
+                            meta_copy = copy.deepcopy(project_meta)
+                            invalidate_cache_slot(
+                                meta_copy,
+                                api_model,
+                                target_language=meta_copy.get("target_language", ""),
+                                structured=False,
+                                stale_cache_name=target_name,
+                                prompt_family="rescue",
+                            )
+                            persist_cache_metadata(project, meta_copy)
+                    except Exception:
+                        pass
+
                 start_opts["cache_name"] = cache_name
+                start_opts["cache_state"] = cache_state
+                start_opts["on_cache_invalidated"] = _on_rescue_cache_invalidated
         for k, chunk in enumerate(parts):
             part = "refused lines" + (f", part {k + 1} of {len(parts)}" if len(parts) > 1 else "")
             ok = self._chunk(lane, target, folder, title, ctx, units, by_id, chunk, code, needs, current, part=part,
