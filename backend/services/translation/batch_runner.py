@@ -10,6 +10,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from utils import storage
 from utils.language_codes import to_code
+from utils.work_origin import is_japanese_work
 from utils.translation_lookup import set_entry_translation
 from utils.srt_parser import build_scene_ast, build_macro_chunks, get_scene_context_hint
 from utils.llm_utils import strip_reasoning_blocks
@@ -237,9 +238,16 @@ async def _generate_retranslation_request(
     temperature: Optional[float],
     top_k: Optional[int],
     top_p: Optional[float],
+    build_request: Optional[Callable[[], Any]] = None,
 ) -> str:
     """Issue a retranslation request through llm_factory.generate with stale-cache fallback."""
     from adk_agents import llm_factory
+
+    if callable(req) and build_request is None:
+        build_request = req
+        req = build_request()
+    elif req is None and build_request is not None:
+        req = build_request()
 
     try:
         return await llm_factory.generate(
@@ -260,16 +268,22 @@ async def _generate_retranslation_request(
 
         if cache_state["context_cache_name"] and is_stale_cache_error(exc):
             await on_cache_invalidated(cache_state["context_cache_name"])
+            retry_req = build_request() if build_request is not None else req
+            retry_system_instruction = (
+                retry_req.system_instruction
+                if build_request is not None
+                else cache_state["bible"].system_instruction + (req.request_rules or "")
+            )
             return await llm_factory.generate(
                 model_name=model_name,
-                prompt=req.prompt,
-                system_instruction=cache_state["bible"].system_instruction + (req.request_rules or ""),
+                prompt=retry_req.prompt,
+                system_instruction=retry_system_instruction,
                 temperature=temperature,
                 top_k=top_k,
                 top_p=top_p,
-                response_schema=req.response_schema,
+                response_schema=retry_req.response_schema,
                 cache_name=None,
-                request_rules=req.request_rules,
+                request_rules=retry_req.request_rules,
                 role="translation",
             )
         raise
@@ -338,6 +352,7 @@ async def _process_batch_translation(
             temperature=storage.get_project_setting(metadata, "temperature"),
             top_k=storage.get_project_setting(metadata, "top_k"),
             top_p=storage.get_project_setting(metadata, "top_p"),
+            japanese_work=is_japanese_work(metadata),
         )
 
         valid_episode_names = []
@@ -416,6 +431,7 @@ async def _process_batch_translation(
                     temperature=storage.get_project_setting(metadata, "temperature"),
                     top_k=storage.get_project_setting(metadata, "top_k"),
                     top_p=storage.get_project_setting(metadata, "top_p"),
+                    japanese_work=is_japanese_work(metadata),
                 )
 
         if is_simple_pipeline:
@@ -439,6 +455,7 @@ async def _process_batch_translation(
                 temperature=storage.get_project_setting(metadata, "temperature"),
                 top_k=storage.get_project_setting(metadata, "top_k"),
                 top_p=storage.get_project_setting(metadata, "top_p"),
+                japanese_work=is_japanese_work(metadata),
             )
             update_job(job_id, message="Step 2/2: Translating episodes...", progress=10.0)
 
@@ -609,14 +626,6 @@ async def _process_targeted_retranslation(job_id: str, project_name: str, affect
                     if not source_texts:
                         return
 
-                    priority_block = _build_priority_block(
-                        glossary,
-                        source_texts,
-                        glossary_vocab,
-                        has_active_cache=bool(cache_state["context_cache_name"]),
-                        matcher=glossary_matcher,
-                    )
-
                     character_block = ""
                     if profiles_enabled:
                         try:
@@ -626,13 +635,23 @@ async def _process_targeted_retranslation(job_id: str, project_name: str, affect
                         except Exception:
                             pass
 
-                    req = assemble_scene_request(
-                        cache_state["bible"],
-                        source_texts,
-                        translatable_indices,
-                        priority_block=priority_block,
-                        character_block=character_block,
-                    )
+                    def _build_scene_req():
+                        priority_block = _build_priority_block(
+                            glossary,
+                            source_texts,
+                            glossary_vocab,
+                            has_active_cache=bool(cache_state["context_cache_name"]),
+                            matcher=glossary_matcher,
+                        )
+                        return assemble_scene_request(
+                            cache_state["bible"],
+                            source_texts,
+                            translatable_indices,
+                            priority_block=priority_block,
+                            character_block=character_block,
+                        )
+
+                    req = _build_scene_req()
 
                     resp_text = await _generate_retranslation_request(
                         req,
@@ -642,6 +661,7 @@ async def _process_targeted_retranslation(job_id: str, project_name: str, affect
                         temperature=temperature,
                         top_k=top_k,
                         top_p=top_p,
+                        build_request=_build_scene_req,
                     )
                     if _is_job_cancelled(job_id):
                         return
@@ -809,14 +829,6 @@ async def _process_retranslation_for_comparison(
             whole_lines = [parsed_srt[i] for i in translatable_indices]
             whole_sources = [line.get("original", "") for line in whole_lines]
 
-            priority_block = _build_priority_block(
-                glossary,
-                whole_sources,
-                glossary_vocab,
-                has_active_cache=bool(cache_state["context_cache_name"]),
-                matcher=glossary_matcher,
-            )
-
             character_block = ""
             if profiles_enabled:
                 try:
@@ -826,14 +838,24 @@ async def _process_retranslation_for_comparison(
                 except Exception:
                     pass
 
-            req = assemble_episode_request(
-                cache_state["bible"],
-                whole_lines,
-                translatable_indices,
-                character_context=character_block,
-                priority_glossary=priority_block,
-                collect_new_terms=False,
-            )
+            def _build_episode_req():
+                priority_block = _build_priority_block(
+                    glossary,
+                    whole_sources,
+                    glossary_vocab,
+                    has_active_cache=bool(cache_state["context_cache_name"]),
+                    matcher=glossary_matcher,
+                )
+                return assemble_episode_request(
+                    cache_state["bible"],
+                    whole_lines,
+                    translatable_indices,
+                    character_context=character_block,
+                    priority_glossary=priority_block,
+                    collect_new_terms=False,
+                )
+
+            req = _build_episode_req()
 
             resp_text = await _generate_retranslation_request(
                 req,
@@ -843,6 +865,7 @@ async def _process_retranslation_for_comparison(
                 temperature=temperature,
                 top_k=top_k,
                 top_p=top_p,
+                build_request=_build_episode_req,
             )
 
             if _is_job_cancelled(job_id):
@@ -900,13 +923,6 @@ async def _process_retranslation_for_comparison(
                         return
 
                     context_hint = get_scene_context_hint(prev_lines) if prev_lines else ""
-                    priority_block = _build_priority_block(
-                        glossary,
-                        source_texts,
-                        glossary_vocab,
-                        has_active_cache=bool(cache_state["context_cache_name"]),
-                        matcher=glossary_matcher,
-                    )
 
                     character_block = ""
                     if profiles_enabled:
@@ -917,14 +933,24 @@ async def _process_retranslation_for_comparison(
                         except Exception:
                             pass
 
-                    req = assemble_scene_request(
-                        cache_state["bible"],
-                        source_texts,
-                        scene_translatable_indices,
-                        context_hint=context_hint,
-                        priority_block=priority_block,
-                        character_block=character_block,
-                    )
+                    def _build_cmp_scene_req():
+                        priority_block = _build_priority_block(
+                            glossary,
+                            source_texts,
+                            glossary_vocab,
+                            has_active_cache=bool(cache_state["context_cache_name"]),
+                            matcher=glossary_matcher,
+                        )
+                        return assemble_scene_request(
+                            cache_state["bible"],
+                            source_texts,
+                            scene_translatable_indices,
+                            context_hint=context_hint,
+                            priority_block=priority_block,
+                            character_block=character_block,
+                        )
+
+                    req = _build_cmp_scene_req()
 
                     resp_text = await _generate_retranslation_request(
                         req,
@@ -934,6 +960,7 @@ async def _process_retranslation_for_comparison(
                         temperature=temperature,
                         top_k=top_k,
                         top_p=top_p,
+                        build_request=_build_cmp_scene_req,
                     )
                     if _is_job_cancelled(job_id):
                         return

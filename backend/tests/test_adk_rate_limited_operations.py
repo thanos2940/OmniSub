@@ -454,6 +454,7 @@ async def test_pipeline_scan_episode_uses_rate_limited_helper(monkeypatch):
 @pytest.mark.asyncio
 async def test_episodes_retranslate_single_line_uses_rate_limited_helper(monkeypatch, tmp_path):
     from routers import episodes
+    from services import cached_translator
 
     limiters, requested = _patch_limiter_and_sleep(monkeypatch)
     monkeypatch.setattr(episodes, "validate_llm_access", lambda: None)
@@ -471,15 +472,20 @@ async def test_episodes_retranslate_single_line_uses_rate_limited_helper(monkeyp
         "load_project_metadata",
         lambda p: {"target_language": "Greek", "glossary": {"terms": []}},
     )
+    monkeypatch.setattr(episodes.storage, "load_resolved_project_metadata", lambda p: None)
     monkeypatch.setattr(episodes.storage, "load_episode_metadata", lambda p, e: {})
     monkeypatch.setattr(episodes.storage, "save_episode", lambda *a, **kw: None)
-    monkeypatch.setattr("adk_agents.create_translation_pipeline", lambda **kw: object())
 
-    script = [
-        google.api_core.exceptions.ResourceExhausted("429 per minute; retry after 1s"),
-        ['<line index="1">Γεια σου κόσμε</line>'],
-    ]
-    created_sessions, _ = _patch_session_factory(monkeypatch, script)
+    attempts = []
+
+    class _FakeModels:
+        def generate_content(self, **kwargs):
+            attempts.append(kwargs)
+            if len(attempts) == 1:
+                raise google.api_core.exceptions.ResourceExhausted("429 per minute; retry after 1s")
+            return SimpleNamespace(text='{"lines": [{"i": 1, "t": "Γεια σου κόσμε"}]}', usage_metadata=None)
+
+    monkeypatch.setattr(cached_translator, "_get_client", lambda api_key=None: SimpleNamespace(models=_FakeModels()))
 
     resp = await episodes.retranslate_single_line(
         "My Show",
@@ -493,7 +499,7 @@ async def test_episodes_retranslate_single_line_uses_rate_limited_helper(monkeyp
     assert requested == ["gemini-2.5-flash"]
     assert limiters["gemini-2.5-flash"].acquire_calls == 2
     assert len(limiters["gemini-2.5-flash"].rate_limit_delays) == 1
-    assert len({s[0] for s in created_sessions}) == 2
+    assert len(attempts) == 2
 
 
 @pytest.mark.asyncio

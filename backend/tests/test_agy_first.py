@@ -235,10 +235,10 @@ class TestRetranslateLine:
         from routers.episodes import retranslate_single_line
         storage.save_global_config({"translation_engine": "model"})
 
-        def gemini_path(**kwargs):
+        async def gemini_path(**kwargs):
             raise RuntimeError("gemini path")
 
-        monkeypatch.setattr("adk_agents.create_translation_pipeline", gemini_path)
+        monkeypatch.setattr("adk_agents.llm_factory.generate", gemini_path)
         name = _line_show()
         with pytest.raises(RuntimeError, match="gemini path"):
             await retranslate_single_line(name, "S01E01", {"line_index": 1})
