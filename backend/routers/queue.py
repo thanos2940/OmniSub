@@ -11,7 +11,7 @@ from pydantic import BaseModel
 from typing import Dict, List, Optional, Tuple
 
 from utils.http_etag import conditional_json_response, etag_matches, make_weak_etag
-from utils.translation_queue import TranslationQueue, get_queue_state_version
+from utils.translation_queue import KIND_TRANSLATION, TranslationQueue, get_queue_state_version
 from utils.rate_limiter import per_model_rate_limiter
 
 router = APIRouter()
@@ -93,6 +93,7 @@ def _compute_fast_queue_etag(
     - ``can_short_circuit`` is True when ``etag`` can safely short-circuit HTTP 304
       before running ``_queue_status``.
     """
+    from services.agent_task_service import AgentTaskService, agent_task_service
     from utils import storage
     from utils.jobs_manager import jobs
     from utils.storage_modules import episode_store
@@ -103,28 +104,37 @@ def _compute_fast_queue_etag(
     if not active_only and storage.load_episode_metadata is not episode_store.load_episode_metadata:
         return None, False, db_path
 
+    if getattr(agent_task_service.list_active_tasks, "__func__", None) is not AgentTaskService.list_active_tasks:
+        return None, False, db_path
+
     # Check running rows (O(1) via partial index idx_tq_running_started when idle).
     try:
         with queue._conn() as conn:
             running_rows = conn.execute(
-                "SELECT id, options FROM translation_queue WHERE status = 'running'"
+                "SELECT id, kind, options FROM translation_queue WHERE status = 'running'"
             ).fetchall()
     except Exception:
         return None, False, db_path
 
     running_state = []
+    agent_state = []
     for row in running_rows:
+        row_id = row["id"]
         opts = row["options"]
-        if isinstance(opts, str) and "agent_task_id" in opts:
+        if row["kind"] == KIND_TRANSLATION and isinstance(opts, str) and "agent_task_id" in opts:
             try:
                 parsed_opts = _json.loads(opts)
             except Exception:
                 parsed_opts = {}
-            if isinstance(parsed_opts, dict) and parsed_opts.get("agent_task_id"):
-                # Active external agent tasks derive progress from workspace files; fall back
-                # to full payload hashing so work-file progress updates stay exact.
-                return None, False, db_path
-        row_id = row["id"]
+            task_id = parsed_opts.get("agent_task_id") if isinstance(parsed_opts, dict) else None
+            if task_id:
+                folder = agent_task_service._find_task_folder(task_id)
+                if folder is None:
+                    return None, False, db_path
+                sig = agent_task_service.workspace_stat_signature(folder)
+                if sig is None:
+                    return None, False, db_path
+                agent_state.append((row_id, task_id, str(folder), sig))
         job = jobs.get(f"bg_{row_id}")
         if job is not None:
             scenes = job.scene_status or {}
@@ -141,6 +151,7 @@ def _compute_fast_queue_etag(
         else:
             running_state.append((row_id, None))
     running_state.sort(key=lambda item: item[0])
+    agent_state.sort(key=lambda item: item[0])
 
     lane_state = []
     try:
@@ -178,6 +189,7 @@ def _compute_fast_queue_etag(
         "wal_stat": _stat_path(db_path + "-wal"),
         "queue_ver": get_queue_state_version(),
         "running": running_state,
+        "agent_tasks": agent_state,
         "lanes": lane_state,
     }
 
@@ -257,14 +269,8 @@ def _queue_status(project: Optional[str], active_only: bool = False):
     # Embedded-subtitle extractions run on their own lane and are listed
     # separately so the translation queue keeps its existing shape.
     extractions = queue.get_extractions(limit=limit if project else 50, project=project, active_only=active_only)
-    # Agent-routed items: tag them, and give claimed ones the agent's live progress
-    # (measured from its work file, since no in-process job tracks an external agent).
-    try:
-        active_agent = {t["queue_id"]: t for t in agent_task_service.list_active_tasks()}
-    except Exception:
-        active_agent = {}
     # A runner lane counts an episode's lines as its parts come back (and says what it does: translating, fixing,
-    # reviewing); the work file it measures above changes only between parts, so a one-part episode read 0% until
+    # reviewing); the work file it measures changes only between parts, so a one-part episode read 0% until
     # it was submitted while the runner panel showed it done and under review.
     lanes = {}
     try:
@@ -275,6 +281,24 @@ def _queue_status(project: Optional[str], active_only: bool = False):
                 lanes = {v["task"]: dict(v) for v in runner.lanes.values() if v.get("task")}
     except Exception:
         lanes = {}
+    # Agent-routed items: tag them, and give claimed ones the agent's live progress
+    # (measured from its work file when no runner lane supplies units_total; runner-owned
+    # tasks skip full work-file parsing and stat translation.txt only for last_activity).
+    skip_ids = {tid for tid, lane in lanes.items() if lane.get("units_total")}
+    try:
+        if skip_ids:
+            try:
+                active_list = agent_task_service.list_active_tasks(
+                    skip_progress_task_ids=skip_ids,
+                    include_last_activity=True,
+                )
+            except TypeError:
+                active_list = agent_task_service.list_active_tasks()
+        else:
+            active_list = agent_task_service.list_active_tasks()
+        active_agent = {t["queue_id"]: t for t in active_list}
+    except Exception:
+        active_agent = {}
     import json as _json
     for it in items:
         if "options" in it:
