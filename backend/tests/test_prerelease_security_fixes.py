@@ -243,7 +243,11 @@ def test_failure_table_is_pruned(clock):
 
 def test_media_probe_requires_a_video_file(tmp_path, monkeypatch):
     import routers.embedded as embedded
-    monkeypatch.setattr(embedded, "_get_tools_and_config", lambda: (None, {}))
+    monkeypatch.setattr(
+        embedded,
+        "_get_tools_and_config",
+        lambda: (None, {"arr_path_mappings": [{"remote": "/media", "local": str(tmp_path)}]}),
+    )
     client = _client(embedded.router)
     text = tmp_path / "secrets.txt"
     text.write_text("x")
@@ -258,6 +262,130 @@ def test_media_probe_requires_a_video_file(tmp_path, monkeypatch):
     assert resp.status_code == 400 and "ffmpeg" in resp.json()["detail"]  # passed the check, no tools
 
 
+def test_media_probe_enforces_configured_media_roots_without_existence_leak(tmp_path, monkeypatch):
+    import routers.embedded as embedded
+
+    media_root = tmp_path / "media"
+    media_root.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+
+    existing_txt = outside / "canary.txt"
+    existing_txt.write_text("secret", encoding="utf-8")
+    missing_txt = outside / "missing.txt"
+
+    existing_mkv = outside / "secret.mkv"
+    existing_mkv.write_bytes(b"\0")
+    missing_mkv = outside / "missing.mkv"
+
+    monkeypatch.setattr(
+        embedded,
+        "_get_tools_and_config",
+        lambda: (None, {"strict_media_roots": True, "arr_path_mappings": [{"remote": "/media", "local": str(media_root)}]}),
+    )
+    client = _client(embedded.router)
+
+    # Non-video files outside media roots return identical generic errors whether existing or missing
+    r_txt_exists = client.post("/api/settings/test-media-probe", json={"media_path": str(existing_txt)})
+    r_txt_missing = client.post("/api/settings/test-media-probe", json={"media_path": str(missing_txt)})
+    assert r_txt_exists.status_code == 400
+    assert r_txt_missing.status_code == 400
+    assert r_txt_exists.json()["detail"] == r_txt_missing.json()["detail"]
+
+    # Video files outside media roots return identical generic errors whether existing or missing
+    r_mkv_exists = client.post("/api/settings/test-media-probe", json={"media_path": str(existing_mkv)})
+    r_mkv_missing = client.post("/api/settings/test-media-probe", json={"media_path": str(missing_mkv)})
+    assert r_mkv_exists.status_code == 400
+    assert r_mkv_missing.status_code == 400
+    assert r_mkv_exists.json()["detail"] == r_mkv_missing.json()["detail"]
+    assert "outside configured media roots" in r_mkv_exists.json()["detail"].lower()
+
+    # Symlink inside media root pointing outside the root is rejected
+    escape_link = media_root / "escape.mkv"
+    try:
+        escape_link.symlink_to(existing_mkv)
+    except OSError:
+        pytest.skip("Symlinks not supported in this environment")
+    r_link = client.post("/api/settings/test-media-probe", json={"media_path": str(escape_link)})
+    assert r_link.status_code == 400
+    assert "outside configured media roots" in r_link.json()["detail"].lower()
+
+
+def test_arr_test_path_enforces_configured_media_roots(tmp_path, mock_config):
+    from routers.integrations import router as integrations_router
+
+    media_root = tmp_path / "media"
+    media_root.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+
+    inside_file = media_root / "Show.S01E01.mkv"
+    inside_file.write_bytes(b"\0")
+    outside_existing = outside / "canary.txt"
+    outside_existing.write_text("secret", encoding="utf-8")
+    outside_missing = outside / "missing.txt"
+
+    storage.save_global_config({
+        "strict_media_roots": True,
+        "arr_path_mappings": [{"remote": "/remote/tv", "local": str(media_root)}],
+    })
+    client = _client(integrations_router)
+
+    # Valid path inside configured media root succeeds
+    r_ok = client.post(
+        "/integrations/arr/test-path",
+        json={
+            "remote_path": "/remote/tv/Show.S01E01.mkv",
+            "path_mappings": [{"remote": "/remote/tv", "local": str(media_root)}],
+        },
+    )
+    assert r_ok.status_code == 200
+    body_ok = r_ok.json()
+    assert body_ok["exists"] is True
+    assert body_ok["is_file"] is True
+    assert body_ok["readable"] is True
+
+    # Outside existing vs missing paths return identical HTTP 400 without probing
+    r_out_exists = client.post(
+        "/integrations/arr/test-path",
+        json={"remote_path": str(outside_existing), "path_mappings": []},
+    )
+    r_out_missing = client.post(
+        "/integrations/arr/test-path",
+        json={"remote_path": str(outside_missing), "path_mappings": []},
+    )
+    assert r_out_exists.status_code == 400
+    assert r_out_missing.status_code == 400
+    assert r_out_exists.json()["detail"] == r_out_missing.json()["detail"]
+
+    # Caller-supplied path_mappings cannot bypass server-configured media roots
+    r_forged = client.post(
+        "/integrations/arr/test-path",
+        json={
+            "remote_path": "/forged/canary.txt",
+            "path_mappings": [{"remote": "/forged", "local": str(outside)}],
+        },
+    )
+    assert r_forged.status_code == 400
+    assert r_forged.json()["detail"] == r_out_exists.json()["detail"]
+
+    # Symlink inside media root pointing outside is rejected
+    escape_link = media_root / "escape.txt"
+    try:
+        escape_link.symlink_to(outside_existing)
+    except OSError:
+        pytest.skip("Symlinks not supported in this environment")
+    r_link = client.post(
+        "/integrations/arr/test-path",
+        json={
+            "remote_path": "/remote/tv/escape.txt",
+            "path_mappings": [{"remote": "/remote/tv", "local": str(media_root)}],
+        },
+    )
+    assert r_link.status_code == 400
+    assert r_link.json()["detail"] == r_out_exists.json()["detail"]
+
+
 def test_deleting_the_gemini_key_keeps_every_other_setting(mock_config):
     """DELETE /api/config/api-key used to rewrite config.json in place, outside the config lock, with the
     schema defaults baked in. It must remove its own key only."""
@@ -269,3 +397,20 @@ def test_deleting_the_gemini_key_keeps_every_other_setting(mock_config):
     assert "api_key_obfuscated" not in raw
     assert raw["sonarr_url"] == "http://sonarr.lan:8989"
     assert "default_target_language" not in raw   # defaults are not written into the file
+
+
+def test_path_test_accepts_unmapped_and_unsaved_paths_by_default(tmp_path, mock_config):
+    """Without strict_media_roots, the path test answers for any path and for mappings not saved yet."""
+    from routers.integrations import router as integrations_router
+
+    video = tmp_path / "Show.S01E01.mkv"
+    video.write_bytes(b"\0")
+    storage.save_global_config({"arr_path_mappings": []})
+    client = _client(integrations_router)
+    for remote, mappings in (
+        (str(video), []),
+        ("/remote/Show.S01E01.mkv", [{"remote": "/remote", "local": str(tmp_path)}]),
+    ):
+        r = client.post("/integrations/arr/test-path", json={"remote_path": remote, "path_mappings": mappings})
+        assert r.status_code == 200
+        assert r.json()["exists"] is True

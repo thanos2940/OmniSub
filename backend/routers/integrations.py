@@ -6,7 +6,6 @@ import time
 import threading
 from datetime import datetime
 from typing import List, Dict, Optional, Any, Tuple
-from pathlib import Path
 
 from fastapi import APIRouter, HTTPException, BackgroundTasks, Header, Query, Request
 
@@ -229,17 +228,33 @@ async def emby_test(request: Optional[MediaServerTestRequest] = None):
     return res
 
 
+_OUTSIDE_MEDIA_ROOT_DETAIL = "Path is outside configured media roots. Save your path mappings before testing."
+
+
 def _probe_path_sync(resolver: PathResolver, remote_path: str):
     """Synchronous filesystem probing offloaded to worker thread (INT-P1-01)."""
+    from utils.media_roots import mapped_roots, resolve_within_roots
+
+    allowed_roots = mapped_roots()  # None: no restriction (strict_media_roots off)
+    candidate = resolver.map_prefix(remote_path)
+    if candidate is None:
+        candidate = remote_path
+
+    if resolve_within_roots(candidate, allowed_roots) is None:
+        raise HTTPException(status_code=400, detail=_OUTSIDE_MEDIA_ROOT_DETAIL)
+
     resolved = resolver.resolve(remote_path)
-    exists = resolver.is_reachable(resolved)
+    canonical = resolve_within_roots(resolved, allowed_roots)
+    if canonical is None:
+        raise HTTPException(status_code=400, detail=_OUTSIDE_MEDIA_ROOT_DETAIL)
+
+    exists = resolver.is_reachable(str(canonical))
     is_file = False
     readable = False
     if exists:
         try:
-            p_obj = Path(resolved)
-            is_file = p_obj.is_file()
-            readable = os.access(resolved, os.R_OK)
+            is_file = canonical.is_file()
+            readable = os.access(canonical, os.R_OK)
         except Exception:
             pass
     return resolved, exists, is_file, readable

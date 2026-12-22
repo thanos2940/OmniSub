@@ -320,7 +320,9 @@ function PathMappingsCard({ settings, onChange }) {
                     onChange={(v) => onChange('strict_media_roots', v)}
                 />
                 <Divider />
-                <Field label="Try a path" htmlFor="path-test" hint="Uses the mappings above, including ones you have not saved yet.">
+                <Field label="Try a path" htmlFor="path-test" hint={settings.strict_media_roots
+                    ? 'Only paths inside your saved mappings can be tested.'
+                    : 'Uses the mappings above, including ones you have not saved yet.'}>
                     <div className="flex flex-col gap-2 sm:flex-row">
                         <input id="path-test" className={cx(INPUT, 'font-mono text-xs sm:flex-1')} value={remote} onChange={(e) => setRemote(e.target.value)} placeholder="A path as Sonarr or Radarr report it" />
                         <Button icon={Play} onClick={test} loading={testing} disabled={!remote.trim()}>Test</Button>

@@ -79,11 +79,11 @@ def configured_media_roots(
     return resolved_roots
 
 
-def webhook_roots(
+def mapped_roots(
     global_config: Optional[dict] = None,
     extra_mappings: Optional[List[Dict[str, Any]]] = None,
 ) -> Optional[List[Path]]:
-    """The folders a webhook path must stay inside, or ``None`` for no restriction (strict mode off)."""
+    """The mapped folders a path from outside (webhook, path test) must stay inside, or ``None`` for no restriction (strict mode off)."""
     if not strict_media_roots(global_config):
         return None
     return configured_media_roots(global_config, extra_mappings=extra_mappings)
@@ -582,7 +582,7 @@ def validate_webhook_media_paths(
         resolver = PathResolver(cfg.get("arr_path_mappings", []))
 
     extra_mappings = getattr(resolver, "mappings", None)
-    allowed_roots = webhook_roots(cfg, extra_mappings)
+    allowed_roots = mapped_roots(cfg, extra_mappings)
 
     for field_name, raw_path in path_fields:
         if not isinstance(raw_path, str) or not raw_path.strip() or "\x00" in raw_path:

@@ -509,13 +509,9 @@ def _configured_media_roots() -> List["Path"]:
 
 
 def _is_path_within_roots(resolved_path: "Path", allowed_roots: List["Path"]) -> bool:
-    for root in allowed_roots:
-        try:
-            if resolved_path.is_relative_to(root):
-                return True
-        except (ValueError, OSError):
-            continue
-    return False
+    from utils.media_roots import is_path_within_roots
+
+    return is_path_within_roots(resolved_path, allowed_roots)
 
 
 def _validate_deletable_subtitle_path(
