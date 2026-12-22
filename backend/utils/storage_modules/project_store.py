@@ -498,6 +498,60 @@ def list_playback_project_candidates(require_provider_fields: bool = False) -> L
     ]
 
 
+def find_project_by_radarr_id(radarr_id) -> Optional[str]:
+    """Find the project name linked to radarr_id via SQLite projects_index.
+
+    On an indexed hit, confirms the matched directory still has project.json on disk.
+    On a miss, verifies index completeness and migration freshness, falling back to
+    a disk scan + backfill if rows are missing, stale, or SQLite fails.
+    """
+    if radarr_id is None or isinstance(radarr_id, bool):
+        return None
+    target = str(radarr_id).strip()
+    if not target:
+        return None
+
+    root = _get_resolved_projects_dir()
+    projects_root = str(root)
+
+    matched: Optional[str] = None
+    lookup_failed = False
+    try:
+        from utils import metadata_index
+        matched = metadata_index.find_project_by_radarr_id(projects_root, target)
+    except Exception:
+        lookup_failed = True
+
+    if not lookup_failed and matched:
+        try:
+            if (_safe_project_dir(matched, resolved_root=root) / "project.json").exists():
+                return matched
+        except Exception:
+            pass
+
+    disk_dirs = _scan_disk_project_dirs(root)
+    if not lookup_failed and not matched:
+        indexed_names: Optional[Set[str]] = None
+        radarr_stale = True
+        try:
+            from utils import metadata_index
+            indexed_names = metadata_index.list_project_names_index(projects_root)
+            radarr_stale = metadata_index.is_radarr_index_stale(projects_root)
+        except Exception:
+            indexed_names = None
+            radarr_stale = True
+
+        if not radarr_stale and _is_projects_index_complete(disk_dirs, indexed_names):
+            return None
+
+    loaded = _load_all_projects_and_backfill(projects_root, disk_dirs)
+    for p_name, meta in loaded:
+        rid = meta.get("arr_radarr_id")
+        if rid is not None and not isinstance(rid, bool) and str(rid).strip() == target:
+            return p_name
+    return None
+
+
 def save_project_metadata(project_name: str, metadata: Dict) -> None:
     """Save project metadata to JSON file under project lock atomically."""
     from utils.storage_modules.stats_and_index import (
