@@ -45,12 +45,15 @@ BLOCKING_CALL_NAMES = {
     "load_episode",
     "load_episode_metadata",
     "load_project_metadata",
+    "load_resolved_project_metadata",
     "load_global_config",
     "list_episodes",
+    "list_translated_episodes",
     "get_arr_library",
     "save_episode",
     "save_episode_metadata",
     "auto_export_translated_subtitle",
+    "auto_export_fn",
     "_prepare_srt_content",
     "fix_subtitles_with_se",
     "_run_se_cli",
@@ -147,6 +150,10 @@ def test_ast_target_async_functions_have_await_and_no_direct_blocking_calls():
         ("routers/consistency.py", None, "get_consistency"),
         ("services/worker/export_retry_worker.py", None, "process_export_retry_item"),
         ("services/batch_translator.py", "BatchTranslator", "run_once"),
+        ("services/translation/line_recovery.py", None, "translate_project_missing_lines"),
+        ("services/translation/batch_runner.py", None, "_process_targeted_retranslation"),
+        ("services/translation/batch_runner.py", None, "_process_retranslation_for_comparison"),
+        ("services/translation/batch_runner.py", None, "_setup_retranslation_bible_and_cache"),
     ]
 
     for rel_path, cls_name, fn_name in targets:
@@ -1512,5 +1519,291 @@ async def test_blacklist_routes_offload_and_heartbeat_under_25ms(tmp_path, monke
     assert "needs_review" not in orig_load_ep(proj, ep)["data"][0]
 
 
+# ---------------------------------------------------------------------------
+# 7. Recovery & retranslation offloading and 10ms heartbeat tests
+# ---------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_translate_project_missing_lines_heartbeat_and_export_executor(tmp_path, monkeypatch):
+    """translate_project_missing_lines offloads scans/saves to threads and exports to omnisub-export."""
+    import json
+    from services.translation import line_recovery
+    from utils.jobs_manager import create_job, jobs
+
+    proj = "RecoveryHeartbeatShow"
+    storage.create_project(proj, {"show_name": proj, "target_language": "Greek"})
+
+    for ep_idx in range(1, 11):
+        ep_name = f"S01E{ep_idx:02d}"
+        cues = [
+            {
+                "index": 1,
+                "start": "00:00:01,000",
+                "end": "00:00:02,000",
+                "timecode": "00:00:01,000 --> 00:00:02,000",
+                "original": f"Hello from episode {ep_idx}",
+                "translated": f"Γεια από επεισόδιο {ep_idx}",
+                "translations": {"el": f"Γεια από επεισόδιο {ep_idx}"},
+            },
+            {
+                "index": 2,
+                "start": "00:00:03,000",
+                "end": "00:00:04,000",
+                "timecode": "00:00:03,000 --> 00:00:04,000",
+                "original": f"Missing cue in episode {ep_idx}",
+                "translated": "" if ep_idx == 1 else f"Μετάφραση {ep_idx}",
+                "translations": {} if ep_idx == 1 else {"el": f"Μετάφραση {ep_idx}"},
+            },
+        ]
+        storage.save_episode(proj, ep_name, cues, {"translated": True})
+
+    main_tid = threading.current_thread().ident
+    storage_threads: list[int] = []
+    export_threads: list[tuple[int, str]] = []
+
+    orig_load_ep = storage.load_episode
+    orig_save_ep = storage.save_episode
+
+    def spy_load_ep(project_name, ep_name, *args, **kwargs):
+        if project_name == proj:
+            storage_threads.append(threading.current_thread().ident)
+        return orig_load_ep(project_name, ep_name, *args, **kwargs)
+
+    def spy_save_ep(project_name, ep_name, *args, **kwargs):
+        if project_name == proj:
+            storage_threads.append(threading.current_thread().ident)
+        return orig_save_ep(project_name, ep_name, *args, **kwargs)
+
+    def slow_export(project_name, ep_name, parsed_srt, metadata, *args, **kwargs):
+        export_threads.append((threading.current_thread().ident, threading.current_thread().name))
+        time.sleep(0.25)
+        return str(tmp_path / f"{ep_name}.el.srt")
+
+    async def fake_generate(model_name, prompt, **kwargs):
+        return json.dumps({"lines": [{"i": 2, "t": "Ανακτημένη γραμμή"}]})
+
+    monkeypatch.setattr(storage, "load_episode", spy_load_ep)
+    monkeypatch.setattr(storage, "save_episode", spy_save_ep)
+    monkeypatch.setattr(line_recovery, "auto_export_translated_subtitle", slow_export)
+    monkeypatch.setattr("adk_agents.llm_factory.generate", fake_generate)
+
+    job_id = create_job("translate_missing", project_name=proj)
+    _, gaps_ms = await _measure_heartbeat_gaps_ms(
+        line_recovery.translate_project_missing_lines(job_id, proj),
+        interval=0.01,
+    )
+
+    assert jobs[job_id].status == "completed"
+    assert storage_threads and all(tid != main_tid for tid in storage_threads)
+    assert len(export_threads) == 1
+    assert export_threads[0][0] != main_tid
+    assert export_threads[0][1].startswith("omnisub-export")
+
+    assert gaps_ms, "Expected heartbeat samples during missing-line recovery"
+    median_gap = statistics.median(gaps_ms)
+    p95_gap = _percentile(gaps_ms, 95)
+    assert median_gap < 25.0, f"Median heartbeat gap too high: {median_gap:.2f}ms"
+    p95_limit = 40.0 if os.name == "nt" else 25.0
+    assert p95_gap < p95_limit, f"p95 heartbeat gap too high: {p95_gap:.2f}ms"
 
 
+@pytest.mark.asyncio
+async def test_targeted_retranslation_heartbeat_and_export_executor(tmp_path, monkeypatch):
+    """_process_targeted_retranslation offloads episode scans/saves and exports to omnisub-export."""
+    from services.translation import batch_runner
+    from utils.jobs_manager import create_job, jobs
+
+    proj = "TargetedHeartbeatShow"
+    storage.create_project(
+        proj,
+        {
+            "show_name": proj,
+            "target_language": "Greek",
+            "glossary": {"terms": [{"term": "Starship", "translation": "Αστρόπλοιο"}]},
+        },
+    )
+
+    for ep_idx in range(1, 11):
+        ep_name = f"S01E{ep_idx:02d}"
+        text = "Launch the Starship now." if ep_idx == 1 else f"Ordinary line {ep_idx}."
+        cues = [
+            {
+                "index": 1,
+                "id": "1",
+                "timecode": "00:00:01,000 --> 00:00:02,000",
+                "original": text,
+                "translated": "Παλιά μετάφραση",
+                "translations": {"el": "Παλιά μετάφραση"},
+            }
+        ]
+        storage.save_episode(proj, ep_name, cues, {"translated": True})
+
+    main_tid = threading.current_thread().ident
+    storage_threads: list[int] = []
+    export_threads: list[tuple[int, str]] = []
+
+    orig_list_translated = storage.list_translated_episodes
+    orig_load_ep = storage.load_episode
+    orig_save_ep = storage.save_episode
+
+    def spy_list_translated(project_name, *args, **kwargs):
+        if project_name == proj:
+            storage_threads.append(threading.current_thread().ident)
+        return orig_list_translated(project_name, *args, **kwargs)
+
+    def spy_load_ep(project_name, ep_name, *args, **kwargs):
+        if project_name == proj:
+            storage_threads.append(threading.current_thread().ident)
+        return orig_load_ep(project_name, ep_name, *args, **kwargs)
+
+    def spy_save_ep(project_name, ep_name, *args, **kwargs):
+        if project_name == proj:
+            storage_threads.append(threading.current_thread().ident)
+        return orig_save_ep(project_name, ep_name, *args, **kwargs)
+
+    def slow_export(project_name, ep_name, parsed_srt, metadata, *args, **kwargs):
+        export_threads.append((threading.current_thread().ident, threading.current_thread().name))
+        time.sleep(0.25)
+        return str(tmp_path / f"{ep_name}.el.srt")
+
+    async def fake_generate(**kwargs):
+        return '[{"index": 1, "text": "Εκτοξεύστε το Αστρόπλοιο τώρα."}]'
+
+    monkeypatch.setattr(storage, "load_global_config", lambda: {"context_cache_enabled": False})
+    monkeypatch.setattr(storage, "list_translated_episodes", spy_list_translated)
+    monkeypatch.setattr(storage, "load_episode", spy_load_ep)
+    monkeypatch.setattr(storage, "save_episode", spy_save_ep)
+    monkeypatch.setattr("services.translation.export_formatter.auto_export_translated_subtitle", slow_export)
+    monkeypatch.setattr("adk_agents.llm_factory.generate", fake_generate)
+
+    job_id = create_job("targeted_retranslation", project_name=proj)
+    _, gaps_ms = await _measure_heartbeat_gaps_ms(
+        batch_runner._process_targeted_retranslation(job_id, proj, ["Starship"], "gemini-2.5-flash"),
+        interval=0.01,
+    )
+
+    assert jobs[job_id].status == "completed"
+    assert storage_threads and all(tid != main_tid for tid in storage_threads)
+    assert len(export_threads) == 1
+    assert export_threads[0][0] != main_tid
+    assert export_threads[0][1].startswith("omnisub-export")
+
+    assert gaps_ms, "Expected heartbeat samples during targeted retranslation"
+    median_gap = statistics.median(gaps_ms)
+    p95_gap = _percentile(gaps_ms, 95)
+    assert median_gap < 25.0, f"Median heartbeat gap too high: {median_gap:.2f}ms"
+    p95_limit = 40.0 if os.name == "nt" else 25.0
+    assert p95_gap < p95_limit, f"p95 heartbeat gap too high: {p95_gap:.2f}ms"
+
+
+@pytest.mark.asyncio
+async def test_retranslation_for_comparison_heartbeat_sync_and_async_export(tmp_path, monkeypatch):
+    """_process_retranslation_for_comparison offloads I/O and routes sync auto_export_fn to omnisub-export while supporting async callbacks."""
+    from services.translation import batch_runner
+    from utils.jobs_manager import create_job, jobs
+
+    proj = "ComparisonHeartbeatShow"
+    ep = "S01E01"
+    storage.create_project(proj, {"show_name": proj, "target_language": "Greek", "glossary": {"terms": []}})
+    storage.save_episode(
+        proj,
+        ep,
+        [
+            {
+                "index": 1,
+                "id": "1",
+                "timecode": "00:00:01,000 --> 00:00:02,000",
+                "original": "Good morning.",
+                "translated": "Καλημέρα.",
+                "translations": {"el": "Καλημέρα."},
+            }
+        ],
+        {"translated": True},
+    )
+
+    main_tid = threading.current_thread().ident
+    storage_threads: list[int] = []
+    sync_export_threads: list[tuple[int, str]] = []
+    async_export_calls: list[tuple[str, str, bool]] = []
+
+    orig_load_ep = storage.load_episode
+    orig_save_ep = storage.save_episode
+    orig_load_resolved = storage.load_resolved_project_metadata
+
+    def spy_load_ep(project_name, episode_name, *args, **kwargs):
+        if project_name == proj:
+            storage_threads.append(threading.current_thread().ident)
+        return orig_load_ep(project_name, episode_name, *args, **kwargs)
+
+    def spy_save_ep(project_name, episode_name, *args, **kwargs):
+        if project_name == proj:
+            storage_threads.append(threading.current_thread().ident)
+        return orig_save_ep(project_name, episode_name, *args, **kwargs)
+
+    def spy_load_resolved(project_name, *args, **kwargs):
+        if project_name == proj:
+            storage_threads.append(threading.current_thread().ident)
+        return orig_load_resolved(project_name, *args, **kwargs)
+
+    def slow_sync_export(project_name, episode_name, parsed_srt, ep_meta, force=True):
+        sync_export_threads.append((threading.current_thread().ident, threading.current_thread().name))
+        time.sleep(0.25)
+        return str(tmp_path / f"{episode_name}.el.srt")
+
+    async def async_export_cb(project_name, episode_name, parsed_srt, ep_meta, force=True):
+        await asyncio.sleep(0.01)
+        async_export_calls.append((project_name, episode_name, force))
+        return str(tmp_path / f"{episode_name}.async.el.srt")
+
+    async def fake_generate(**kwargs):
+        return '[{"index": 1, "text": "Καλημέρα σας."}]'
+
+    monkeypatch.setattr(storage, "load_global_config", lambda: {"context_cache_enabled": False})
+    monkeypatch.setattr(storage, "load_episode", spy_load_ep)
+    monkeypatch.setattr(storage, "save_episode", spy_save_ep)
+    monkeypatch.setattr(storage, "load_resolved_project_metadata", spy_load_resolved)
+    monkeypatch.setattr("adk_agents.llm_factory.generate", fake_generate)
+
+    # 1. Sync auto_export_fn with 250ms delay -> runs on omnisub-export thread, keeps heartbeat < 25ms
+    job_sync = create_job("comparison_sync", project_name=proj)
+    _, gaps_ms = await _measure_heartbeat_gaps_ms(
+        batch_runner._process_retranslation_for_comparison(
+            job_id=job_sync,
+            project_name=proj,
+            episode_name=ep,
+            target_lang="Greek",
+            model_name="gemini-2.5-flash",
+            comparison_key="cmp_sync",
+            apply_in_place=True,
+            auto_export_fn=slow_sync_export,
+        ),
+        interval=0.01,
+    )
+
+    assert jobs[job_sync].status == "completed"
+    assert storage_threads and all(tid != main_tid for tid in storage_threads)
+    assert len(sync_export_threads) == 1
+    assert sync_export_threads[0][0] != main_tid
+    assert sync_export_threads[0][1].startswith("omnisub-export")
+
+    assert gaps_ms, "Expected heartbeat samples during comparison retranslation"
+    median_gap = statistics.median(gaps_ms)
+    p95_gap = _percentile(gaps_ms, 95)
+    assert median_gap < 25.0, f"Median heartbeat gap too high: {median_gap:.2f}ms"
+    p95_limit = 40.0 if os.name == "nt" else 25.0
+    assert p95_gap < p95_limit, f"p95 heartbeat gap too high: {p95_gap:.2f}ms"
+
+    # 2. Async auto_export_fn callback -> awaited directly
+    job_async = create_job("comparison_async", project_name=proj)
+    await batch_runner._process_retranslation_for_comparison(
+        job_id=job_async,
+        project_name=proj,
+        episode_name=ep,
+        target_lang="Greek",
+        model_name="gemini-2.5-flash",
+        comparison_key="cmp_async",
+        apply_in_place=True,
+        auto_export_fn=async_export_cb,
+    )
+    assert jobs[job_async].status == "completed"
+    assert async_export_calls == [(proj, ep, True)]
