@@ -461,7 +461,7 @@ def _autobalance_for_export(
             return
         from utils.subtitle_conformance import (
             default_limits, autobalance_rows, split_text_parts, is_dash_dialogue,
-            _get_row_text,
+            _get_row_text, split_visual_lines, _visible_text,
         )
         limits = default_limits(gc, target_lang_code=target_lang_code)
         max_lines = limits["max_lines"]
@@ -482,7 +482,7 @@ def _autobalance_for_export(
             t = _get_row_text(r, target_lang_code)
             if (
                 eligible(r) and t.strip() and not is_dash_dialogue(t)
-                and len([l for l in t.split("\n") if l.strip()]) > max_lines
+                and len([l for l in split_visual_lines(t) if _visible_text(l).strip()]) > max_lines
             ):
                 dur = _get_end_ms(r.get("timecode", "")) - _get_start_ms(r.get("timecode", ""))
                 parts = split_text_parts(
