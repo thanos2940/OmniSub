@@ -503,8 +503,15 @@ def save_episode(
             projects_root, project_name, episode_name, _count_normalized_lines(data)
         )
         invalidate_project_line_frequencies_cache(project_name, projects_root=projects_root)
+        from utils.project_scan_cache import invalidate_project_scan_cache
+        invalidate_project_scan_cache(project_name, projects_root=projects_root)
     except Exception:
         invalidate_project_line_frequencies_cache(project_name)
+        try:
+            from utils.project_scan_cache import invalidate_project_scan_cache
+            invalidate_project_scan_cache(project_name)
+        except Exception:
+            pass
 
     if update_stats:
         update_project_stats_on_change(project_name)
@@ -767,8 +774,15 @@ def delete_episode(project_name: str, episode_name: str) -> bool:
             metadata_index.remove(project_name, episode_name)
             metadata_index.remove_episode_line_counts(projects_root, project_name, episode_name)
             invalidate_project_line_frequencies_cache(project_name, projects_root=projects_root)
+            from utils.project_scan_cache import invalidate_project_scan_cache
+            invalidate_project_scan_cache(project_name, projects_root=projects_root)
         except Exception:
             invalidate_project_line_frequencies_cache(project_name)
+            try:
+                from utils.project_scan_cache import invalidate_project_scan_cache
+                invalidate_project_scan_cache(project_name)
+            except Exception:
+                pass
         update_project_stats_on_change(project_name)
         return True
     return False
@@ -810,8 +824,15 @@ def rename_episode(project_name: str, old_name: str, new_name: str) -> bool:
         metadata_index.remove(project_name, old_name)
         metadata_index.rename_episode_line_counts(projects_root, project_name, old_name, new_name)
         invalidate_project_line_frequencies_cache(project_name, projects_root=projects_root)
+        from utils.project_scan_cache import invalidate_project_scan_cache
+        invalidate_project_scan_cache(project_name, projects_root=projects_root)
     except Exception:
         invalidate_project_line_frequencies_cache(project_name)
+        try:
+            from utils.project_scan_cache import invalidate_project_scan_cache
+            invalidate_project_scan_cache(project_name)
+        except Exception:
+            pass
     _index_episode(project_name, new_name, load_episode_metadata(project_name, new_name) or {}, ep_dir=new_dir)
     update_project_stats_on_change(project_name)
     return True

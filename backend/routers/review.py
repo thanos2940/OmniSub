@@ -3,12 +3,21 @@ import copy
 import logging
 from typing import Dict, List, Optional, Tuple
 
-from fastapi import APIRouter, BackgroundTasks, HTTPException, Request
+from fastapi import APIRouter, BackgroundTasks, HTTPException, Request, Response
 
 from utils import storage
-from utils.http_etag import conditional_json_response, make_weak_etag
+from utils.http_etag import conditional_json_response, etag_matches, make_weak_etag
 from utils.jobs_manager import create_job
 from utils.language_codes import to_code
+from utils.project_scan_cache import (
+    collect_episode_data_stats,
+    compute_fingerprint,
+    get_scan_cache_entry,
+    make_scan_etag,
+    project_json_stat,
+    put_scan_cache_entry,
+    resolved_projects_root,
+)
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
@@ -552,29 +561,47 @@ class ScriptGuardRepairRequest(BaseModel):
     chunk_size: Optional[int] = None
 
 
-@router.get("/projects/{project_name}/script-guard/scan")
-async def script_guard_scan(project_name: str):
-    """Report wrong-alphabet contamination in a project's stored translations.
-
-    Read-only preview for the "Fix Text" action: how much is repairable for free,
-    how many lines need the model, and how many requests that will take. Nothing is
-    written — :func:`repair_project_scripts` does the writing.
-    """
+def _script_guard_scan_cached(
+    project_name: str,
+    if_none_match: Optional[str],
+) -> Tuple[Optional[Dict], str, bool]:
     from services.script_repair_service import DEFAULT_CHUNK_SIZE, collect_project_issues
 
     proj_meta = storage.load_project_metadata(project_name)
     if not proj_meta:
         raise HTTPException(status_code=404, detail="Project not found")
     target_code = to_code(proj_meta.get("target_language", "Greek"))
+    episodes = storage.list_episodes(project_name)
+    projects_root = resolved_projects_root()
 
-    found = await asyncio.to_thread(collect_project_issues, project_name, target_code)
+    def _fingerprint() -> str:
+        return compute_fingerprint(
+            {
+                "project_stat": project_json_stat(project_name),
+                "meta_version": storage.get_metadata_cache_version(),
+                "target_code": target_code,
+                "episodes": collect_episode_data_stats(project_name, episodes),
+            }
+        )
+
+    fingerprint = _fingerprint()
+    etag = make_scan_etag("script-guard", fingerprint)
+    if if_none_match and etag_matches(if_none_match, etag):
+        return None, etag, True
+
+    cached = get_scan_cache_entry(projects_root, project_name, "script_guard_scan", (), fingerprint)
+    if cached is not None:
+        cached_payload, cached_etag = cached
+        return cached_payload, cached_etag, False
+
+    found = collect_project_issues(project_name, target_code)
     tickets = found["tickets"]
 
     per_episode: Dict[str, Dict[str, int]] = {}
     for t in tickets:
         per_episode.setdefault(t["episode"], {"episode": t["episode"], "flagged": 0})["flagged"] += 1
 
-    return {
+    payload = {
         "project": project_name,
         "chars_fixed": found["chars_fixed"],          # repairable deterministically
         "lines_flagged": len(tickets),                 # need one batched model call
@@ -586,6 +613,28 @@ async def script_guard_scan(project_name: str):
             for t in tickets[:8]
         ],
     }
+
+    post_fingerprint = _fingerprint()
+    post_etag = make_scan_etag("script-guard", post_fingerprint)
+    put_scan_cache_entry(projects_root, project_name, "script_guard_scan", (), post_fingerprint, post_etag, payload)
+    return payload, post_etag, False
+
+
+@router.get("/projects/{project_name}/script-guard/scan")
+async def script_guard_scan(project_name: str, request: Request = None):
+    """Report wrong-alphabet contamination in a project's stored translations.
+
+    Read-only preview for the "Fix Text" action: how much is repairable for free,
+    how many lines need the model, and how many requests that will take. Nothing is
+    written — :func:`repair_project_scripts` does the writing.
+    """
+    if_none_match = request.headers.get("if-none-match") if request is not None else None
+    payload, etag, not_modified = await asyncio.to_thread(
+        _script_guard_scan_cached, project_name, if_none_match
+    )
+    if not_modified and request is not None:
+        return Response(status_code=304, headers={"ETag": etag})
+    return conditional_json_response(request, payload, etag=etag)
 
 
 @router.post("/projects/{project_name}/script-guard/repair")
