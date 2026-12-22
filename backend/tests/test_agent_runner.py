@@ -242,6 +242,40 @@ class TestReplies:
         assert around[3] == ([("line 1", "γραμμή 1"), ("line 2", "γραμμή 2")], [("line 4", "γραμμή 4")])
         assert around[5] == ([("line 2", "γραμμή 2"), ("line 4", "γραμμή 4")], [("line 6", "γραμμή 6")])
 
+    def test_model_aware_default_chunk_lines_and_480_line_split(self, tmp_path, monkeypatch):
+        from adk_agents import llm_factory
+
+        assert agent_runner.recommended_chunk_lines("gemini-3.8-flash-low") == 450
+        assert agent_runner.recommended_chunk_lines("api:gemini-2.5-flash") == 450
+        assert agent_runner.recommended_chunk_lines("gemini-3.8-pro") == 300
+        assert agent_runner.recommended_chunk_lines("claude-sonnet-5-5-low") == 300
+        assert agent_runner.recommended_chunk_lines("ollama/llama3") == 70
+
+        monkeypatch.setattr(llm_factory, "get_recommended_chunk_size", lambda _m: 10)
+        assert agent_runner.recommended_chunk_lines("tiny-model") == 40
+        monkeypatch.setattr(llm_factory, "get_recommended_chunk_size", lambda _m: 999)
+        assert agent_runner.recommended_chunk_lines("huge-model") == 600
+        monkeypatch.undo()
+
+        # 480-line episode with scene breaks every 80 lines
+        units = []
+        t = 0
+        for i in range(1, 481):
+            t += 10000 if (i > 1 and (i - 1) % 80 == 0) else 500
+            units.append(aw.Unit(id=i, kind="dialogue", text=f"Line {i}", start_ms=t, end_ms=t + 1000))
+            t += 1000
+
+        runner = _runner(tmp_path)
+        assert runner.config["model"] == "gemini-3.8-flash-low"
+        assert runner.config["chunk_lines"] is None
+        assert runner._chunk_lines("gemini-3.8-flash-low") == 450
+        assert [len(c) for c in runner._chunks(units, runner._chunk_lines("gemini-3.8-flash-low"))] == [320, 160]
+
+        # Explicit chunk_lines overrides the model default
+        runner.config["chunk_lines"] = 250
+        assert runner._chunk_lines("gemini-3.8-flash-low") == 250
+        assert [len(c) for c in runner._chunks(units, runner._chunk_lines("gemini-3.8-flash-low"))] == [160, 160, 160]
+
     def test_failures_are_classified(self):
         assert agent_cli.classify_failure('AGY_ERROR: {"status": "RESOURCE_EXHAUSTED", "error_code": 429, '
                                           '"message": "quota exhausted"}') == "quota"
@@ -1197,6 +1231,99 @@ class TestReview:
                 assert runner.session["quota_hits"] >= 1
         else:
             assert runner.status == "error"
+
+    def test_filtered_review_context_deduplicates_excludes_targets_and_covers_past_index_80(self):
+        units = [
+            aw.Unit(id=i, kind="dialogue", text=f"English line {i}", start_ms=i * 2000, end_ms=i * 2000 + 1500)
+            for i in range(1, 481)
+        ]
+        cur = {u.id: f"Ελληνική γραμμή {u.id}" for u in units}
+
+        def needs(u, c):
+            return not c.get(u.id)
+
+        # 20 clusters of 6 consecutive lines = 120 selected lines across a 480-line episode
+        selected = []
+        for cluster_start in range(10, 470, 23):
+            selected.extend(units[cluster_start:cluster_start + 6])
+        assert len(selected) == 120
+        selected_ids = {u.id for u in selected}
+
+        around = AgentRunner._review_around_done(units, selected, cur, needs)
+        around_ids = [uid for uid, _, _ in around]
+
+        # Strict chronological order, zero duplicates, zero target IDs
+        assert around_ids == sorted(around_ids)
+        assert len(around_ids) == len(set(around_ids))
+        assert not (set(around_ids) & selected_ids)
+
+        # Selected lines past index 80 (e.g. last cluster) still receive immediate neighbor context
+        last_cluster_first = selected[-6].id
+        last_cluster_last = selected[-1].id
+        assert (last_cluster_first - 1) in around_ids
+        assert (last_cluster_last + 1) in around_ids
+
+        static = ap.static_part("Greek", "Show guide.", "Style rules.")
+        prompt = ap.review_prompt(
+            static, title="Show — S01E01", glossary_lines=[], glossary_note="",
+            characters="", units=selected, current=cur, around=around,
+        )
+        assert prompt.startswith(static)
+        marker = "## Around these lines (already translated, for context only — do not review or answer these)\n"
+        assert marker in prompt
+        ctx_section = prompt.split(marker, 1)[1].split("\n\n## ", 1)[0]
+        assert "Around " not in ctx_section
+        assert not re.search(r"^- \(\d+:", ctx_section, re.M)
+
+        emitted_lines = [line for line in ctx_section.splitlines() if line.strip()]
+        assert len(emitted_lines) == len(set(emitted_lines))
+        emitted_ids = [int(m.group(1)) for line in emitted_lines for m in [re.match(r"^- (\d+): ", line)] if m]
+        assert emitted_ids == around_ids
+        assert not (set(emitted_ids) & selected_ids)
+
+        # Review output parsing contract stays unchanged
+        parsed = ap.parse_review(f"{selected[0].id}| Διόρθωση ## wrong tense\n{selected[1].id}?| Πρόταση ## unclear",
+                                 allowed=selected_ids)
+        assert parsed["fixes"] == {selected[0].id: ("Διόρθωση", "wrong tense")}
+        assert parsed["flags"] == {selected[1].id: ("Πρόταση", "unclear")}
+
+    def test_filtered_review_context_respects_unique_neighbor_budget(self):
+        units = [
+            aw.Unit(id=i, kind="dialogue", text=f"Line {i}", start_ms=i * 2000, end_ms=i * 2000 + 1000)
+            for i in range(1, 501)
+        ]
+        cur = {u.id: f"Γραμμή {u.id}" for u in units}
+        # Sparse selection (every 5th line = 100 selected lines -> up to 300 unique neighbors)
+        selected = [u for u in units if u.id % 5 == 3]
+        around_small = AgentRunner._review_around_done(units, selected, cur, lambda u, c: False, max_lines=30)
+        assert len(around_small) == 30
+        around_default = AgentRunner._review_around_done(units, selected, cur, lambda u, c: False)
+        assert len(around_default) == agent_runner.MAX_REVIEW_AROUND_LINES
+
+    def test_default_flash_runner_translates_480_line_episode_in_two_chunks(self, tmp_path):
+        cues = []
+        t = 1000
+        for i in range(1, 481):
+            if i > 1 and (i - 1) % 80 == 0:
+                t += 10000  # scene break every 80 lines
+            a, b = t, t + 1500
+            cues.append({
+                "index": i,
+                "start": f"00:{a // 60000:02d}:{a // 1000 % 60:02d},{a % 1000:03d}",
+                "end": f"00:{b // 60000:02d}:{b // 1000 % 60:02d},{b % 1000:03d}",
+                "original": f"Dialogue line {i}.",
+            })
+            t = b + 300
+        storage.create_project("Chunk Show", {"show_name": "Chunk Show", "target_language": "Greek"})
+        storage.save_episode("Chunk Show", "S01E01", cues)
+        TranslationQueue().enqueue(project_name="Chunk Show", episode_name="S01E01",
+                                   priority=PRIORITY_MANUAL, kind=KIND_TRANSLATION)
+        runner = _run(tmp_path, review="off")
+        assert runner.status == "done"
+        prompts = _prompts(tmp_path)
+        assert len(prompts) == 2
+        counts = [int(re.search(r"## Lines to translate \((\d+)\)", p).group(1)) for p in prompts]
+        assert counts == [320, 160]
 
 
 class TestWaitingForExtractions:

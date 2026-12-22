@@ -19,6 +19,7 @@ from services.runner.common import (
     AROUND_BEFORE,
     AROUND_AFTER,
     MAX_AROUND,
+    MAX_REVIEW_AROUND_LINES,
     GUIDE_GROWTH_EVERY,
     CONTEXT_CACHE_SECONDS,
 )
@@ -161,6 +162,46 @@ class ContextMixin:
             if before or after:
                 out[u.id] = (before, after)
         return out
+
+    @staticmethod
+    def _review_around_done(
+        units: List[aw.Unit],
+        todo: List[aw.Unit],
+        cur: Dict[int, str],
+        needs,
+        *,
+        max_lines: int = MAX_REVIEW_AROUND_LINES,
+    ) -> ap.ReviewContext:
+        """Deduplicated, chronological translated dialogue neighbors for a filtered review part.
+
+        Excludes any unit already in ``todo`` (already printed in ``## The translation to check``)
+        and caps the total number of unique neighbor lines at ``max_lines`` rather than cutting off
+        after the first ``MAX_AROUND`` target lines.
+        """
+        if not todo or max_lines <= 0:
+            return []
+        dialogue = [u for u in units if u.kind == "dialogue"]
+        pos = {u.id: i for i, u in enumerate(dialogue)}
+        excluded = {u.id for u in todo}
+        picked: Dict[int, aw.Unit] = {}
+        for u in todo:
+            if len(picked) >= max_lines:
+                break
+            i = pos.get(u.id)
+            if i is None:
+                continue
+            before = [d for d in dialogue[max(0, i - 6):i] if not needs(d, cur)][-AROUND_BEFORE:]
+            after = [d for d in dialogue[i + 1:i + 6] if not needs(d, cur)][:AROUND_AFTER]
+            for d in (*before, *after):
+                if d.id in excluded:
+                    continue
+                idx = pos[d.id]
+                if idx in picked:
+                    continue
+                if len(picked) >= max_lines:
+                    break
+                picked[idx] = d
+        return [(d.id, d.text, cur[d.id]) for _, d in sorted(picked.items())]
 
     @staticmethod
     def _summary(folder: Path) -> str:

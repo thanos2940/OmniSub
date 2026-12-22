@@ -25,7 +25,7 @@ from pathlib import Path
 from typing import Dict, List
 
 from services import agent_cli, agent_prompts as ap, agent_workspace as aw
-from services.runner.common import API_PREFIX, _human
+from services.runner.common import API_PREFIX, _human, resolve_chunk_lines
 from utils.language_profiles import get_profile
 from utils.review_pipeline import _visible_text
 
@@ -148,7 +148,7 @@ class ReviewMixin:
             self.log(f"Lane {lane + 1}: skipped review of {title} (no high-risk candidate lines).")
             return True
         filtered = len(selected) < len(done)
-        parts = self._chunks(selected, int(self.config["chunk_lines"] or 250))
+        parts = self._chunks(selected, resolve_chunk_lines(self.config, model))
         found = {"fixes": [], "flags": []}
         started = time.time()
         for k, part_units in enumerate(parts):
@@ -157,7 +157,7 @@ class ReviewMixin:
             part = f"part {k + 1} of {len(parts)}" if len(parts) > 1 else ""
             cur = current()
             self._lane_set(lane, state=f"reviewing {len(part_units)} line(s){f' ({part})' if part else ''}")
-            around = self._around_done(units, part_units, cur, needs) if filtered else None
+            around = self._review_around_done(units, part_units, cur, needs) if filtered else None
             prompt = ap.review_prompt(
                 ctx["static"], title=title, part=part,
                 glossary_lines=brief_lines(ctx["matcher"].find_all([u.text for u in part_units])),
