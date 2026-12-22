@@ -50,6 +50,11 @@ from services.tm_policy import (
     writeback_batch_translations,
     writeback_filtered_translations,
 )
+from services.translation.cue_dedup import (
+    fan_out_row_translation,
+    is_passthrough_cue,
+    plan_episode_cues,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -74,10 +79,11 @@ class _WindowContext:
 class _ItemPlan:
     """Per-episode reassembly state."""
     __slots__ = ("item", "rows", "target_code", "is_primary", "n_scenes",
-                 "scenes_applied", "bible_fp", "model", "tm", "tm_enabled")
+                 "scenes_applied", "bible_fp", "model", "tm", "tm_enabled",
+                 "followers_by_rep")
 
     def __init__(self, item, rows, target_code, is_primary, n_scenes, bible_fp="", model="",
-                 tm=None, tm_enabled=True):
+                 tm=None, tm_enabled=True, followers_by_rep=None):
         self.item = item
         self.rows = rows
         self.target_code = target_code
@@ -88,6 +94,7 @@ class _ItemPlan:
         self.model = model
         self.tm = tm
         self.tm_enabled = tm_enabled
+        self.followers_by_rep = followers_by_rep or {}
 
 
 def _has_translation(row: Dict, target_code: str, is_primary: bool) -> bool:
@@ -153,13 +160,12 @@ class BatchTranslator:
             if ctx is not None:
                 ctx.bibles[bible_key] = bible
 
-        # ASS/SSA passthrough events (karaoke timing, vector drawings) are never
-        # translated. Seed their raw text as the "translation" — same as the live worker
-        # (translation_service pre-fills translated_map for these) — so gap detection
-        # doesn't flag them and the editor/export stay consistent. _apply_scene skips
-        # overwriting them, and reconstruct_ass emits their original markup regardless.
+        # ASS/SSA passthrough events (karaoke timing, vector drawings) and untranslatable
+        # text (filler, symbol-only, single-letter ASCII signs) are never translated.
+        # Seed their raw text as the "translation" — same as the live worker — so gap
+        # detection doesn't flag them and the editor/export stay consistent.
         for r in rows:
-            if r.get("_ass", {}).get("translatable") is False:
+            if is_passthrough_cue(r):
                 if is_primary:
                     r["translated"] = r.get("original", "")
                 r.setdefault("translations", {})[target_code] = r.get("original", "")
@@ -212,16 +218,17 @@ class BatchTranslator:
         tm_sim_threshold = float(config.get("tm_similarity_threshold", 0.80))
         tm_exact_threshold = float(config.get("tm_exact_match_threshold", 0.95))
 
-        untranslated_indices: List[int] = []
-        for idx, row in enumerate(rows):
-            orig = row.get("original") or ""
-            if not orig.strip():
-                continue
-            if row.get("_ass", {}).get("translatable") is False:
-                continue
-            if _has_translation(row, target_code, is_primary):
-                continue
-            untranslated_indices.append(idx)
+        already_filled = {
+            idx for idx, row in enumerate(rows)
+            if _has_translation(row, target_code, is_primary)
+        }
+        dedup_plan = plan_episode_cues(rows, skip_indices=already_filled)
+        for idx in dedup_plan.passthrough_indices:
+            orig_text = rows[idx].get("original", "")
+            if is_primary:
+                rows[idx]["translated"] = orig_text
+            rows[idx].setdefault("translations", {})[target_code] = orig_text
+        untranslated_indices: List[int] = dedup_plan.representatives
 
         # Whole-episode single-call planning vs macro-chunk / scene planning (parity with live worker).
         episode_mode = config.get("episode_request_mode", "auto")
@@ -397,6 +404,7 @@ class BatchTranslator:
         plan = _ItemPlan(
             item, rows, target_code, is_primary, len(reqs), bible.fingerprint,
             model=model, tm=tm, tm_enabled=tm_enabled,
+            followers_by_rep=dedup_plan.followers_by_rep,
         )
         return plan, reqs
 
@@ -464,6 +472,14 @@ class BatchTranslator:
                         plan.rows[gi]["translated"] = p["text"]
                     tr = plan.rows[gi].setdefault("translations", {})
                     tr[plan.target_code] = p["text"]
+                    fan_out_row_translation(
+                        plan.rows,
+                        gi,
+                        p["text"],
+                        plan.followers_by_rep,
+                        target_code=plan.target_code,
+                        is_primary=plan.is_primary,
+                    )
         # D7: harvest new-term suggestions if the model emitted any.
         if project:
             try:

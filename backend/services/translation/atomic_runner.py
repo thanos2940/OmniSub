@@ -50,6 +50,11 @@ from adk_agents.translator_agent import (
 from adk_config import get_ephemeral_session_service
 from google.adk.runners import types as adk_types, Runner as _Runner
 
+from services.translation.cue_dedup import (
+    fan_out_row_translation,
+    is_passthrough_cue,
+    plan_episode_cues,
+)
 from services.translation.line_recovery import (
     _retranslate_minority_lines,
     _translate_missing_line_with_context,
@@ -235,8 +240,12 @@ async def _translate_episode_atomic(
     translated_map = {}
 
     for i, entry in enumerate(parsed_srt):
-        if entry.get("_ass", {}).get("translatable") is False:
-            translated_map[i] = entry.get("original", "")
+        if is_passthrough_cue(entry):
+            orig_text = entry.get("original", "")
+            translated_map[i] = orig_text
+            entry.setdefault("translations", {})[target_lang_code] = orig_text
+            if target_lang_code == primary_code:
+                entry["translated"] = orig_text
         elif not entry.get("original", "").strip():
             translated_map[i] = ""
         else:
@@ -321,10 +330,17 @@ async def _translate_episode_atomic(
     if model_max < configured_max:
         update_job(job_id, log=f"{episode_name}: capping scene size at {max_lines} lines for model '{effective_model}' (configured {configured_max}).")
 
-    _untranslated = [
-        i for i in range(len(parsed_srt))
-        if i not in translated_map and parsed_srt[i].get("original", "").strip()
-    ]
+    dedup_plan = plan_episode_cues(parsed_srt, skip_indices=translated_map.keys())
+    for idx in dedup_plan.passthrough_indices:
+        orig_text = parsed_srt[idx].get("original", "")
+        translated_map[idx] = orig_text
+        parsed_srt[idx].setdefault("translations", {})[target_lang_code] = orig_text
+        if target_lang_code == primary_code:
+            parsed_srt[idx]["translated"] = orig_text
+    for idx in dedup_plan.blank_indices:
+        translated_map[idx] = ""
+
+    _untranslated = dedup_plan.representatives
     untranslated_cues = [parsed_srt[i] for i in _untranslated]
 
     use_macro = global_config.get("macro_chunking", True)
@@ -892,9 +908,19 @@ async def _translate_episode_atomic(
                         parsed_srt[global_idx].setdefault("translations", {})[target_lang_code] = item["text"]
                         if target_lang_code == primary_code:
                             parsed_srt[global_idx]["translated"] = item["text"]
+                        fan_out_row_translation(
+                            parsed_srt,
+                            global_idx,
+                            item["text"],
+                            dedup_plan.followers_by_rep,
+                            target_code=target_lang_code,
+                            is_primary=(target_lang_code == primary_code),
+                            translated_map=translated_map,
+                        )
                         if blacklist_map.get(global_idx) and item["text"].strip() in {b.strip() for b in blacklist_map[global_idx]}:
-                            parsed_srt[global_idx]["needs_review"] = True
-                            parsed_srt[global_idx]["review_issues"] = "Reproduced a blacklisted translation"
+                            for flagged_idx in dedup_plan.group_for(global_idx):
+                                parsed_srt[flagged_idx]["needs_review"] = True
+                                parsed_srt[flagged_idx]["review_issues"] = "Reproduced a blacklisted translation"
                 if _attempt == 0 and remaining:
                     got = sum(1 for g in remaining if g in translated_map)
                     if got / len(remaining) >= 0.90:
@@ -922,6 +948,15 @@ async def _translate_episode_atomic(
                                     )
                                     if repaired_val and str(repaired_val).strip():
                                         translated_map[g] = repaired_val
+                                        fan_out_row_translation(
+                                            parsed_srt,
+                                            g,
+                                            repaired_val,
+                                            dedup_plan.followers_by_rep,
+                                            target_code=target_lang_code,
+                                            is_primary=(target_lang_code == primary_code),
+                                            translated_map=translated_map,
+                                        )
                             except Exception as _rep_err:
                                 logger.warning(f"Whole-episode missing-line repair failed: {_rep_err}")
                         break
@@ -1213,10 +1248,20 @@ async def _translate_episode_atomic(
                         parsed_srt[global_idx]["translations"][target_lang_code] = translated_text
                         if target_lang_code == primary_code:
                             parsed_srt[global_idx]["translated"] = translated_text
+                        fan_out_row_translation(
+                            parsed_srt,
+                            global_idx,
+                            translated_text,
+                            dedup_plan.followers_by_rep,
+                            target_code=target_lang_code,
+                            is_primary=(target_lang_code == primary_code),
+                            translated_map=translated_map,
+                        )
                         scene_mapped.add(global_idx)
                         if blacklist_map.get(global_idx) and translated_text.strip() in {b.strip() for b in blacklist_map[global_idx]}:
-                            parsed_srt[global_idx]["needs_review"] = True
-                            parsed_srt[global_idx]["review_issues"] = "Reproduced a blacklisted translation"
+                            for flagged_idx in dedup_plan.group_for(global_idx):
+                                parsed_srt[flagged_idx]["needs_review"] = True
+                                parsed_srt[flagged_idx]["review_issues"] = "Reproduced a blacklisted translation"
 
                 missing_in_scene = len(global_indices_to_translate) - len(scene_mapped)
                 if missing_in_scene > 0:
@@ -1337,6 +1382,15 @@ async def _translate_episode_atomic(
                                         parsed_srt[g_idx]["translations"][target_lang_code] = repaired_txt
                                         if target_lang_code == primary_code:
                                             parsed_srt[g_idx]["translated"] = repaired_txt
+                                        fan_out_row_translation(
+                                            parsed_srt,
+                                            g_idx,
+                                            repaired_txt,
+                                            dedup_plan.followers_by_rep,
+                                            target_code=target_lang_code,
+                                            is_primary=(target_lang_code == primary_code),
+                                            translated_map=translated_map,
+                                        )
                                         if g_idx not in scene_mapped:
                                             scene_mapped.add(g_idx)
                                             repaired_count += 1
@@ -1468,6 +1522,22 @@ async def _translate_episode_atomic(
     if _is_cancelled():
         return False
 
+    # Ensure any translated representatives are fanned out before missing-line checks.
+    for _rep_idx in dedup_plan.followers_by_rep:
+        _rep_txt = translated_map.get(_rep_idx, "")
+        if str(_rep_txt).strip():
+            fan_out_row_translation(
+                parsed_srt,
+                _rep_idx,
+                _rep_txt,
+                dedup_plan.followers_by_rep,
+                target_code=target_lang_code,
+                is_primary=(target_lang_code == primary_code),
+                translated_map=translated_map,
+            )
+
+    _follower_set = dedup_plan.all_followers
+
     # Identify all translatable cues that lack a valid translation
     missing_indices = [
         i for i in range(len(parsed_srt))
@@ -1482,7 +1552,7 @@ async def _translate_episode_atomic(
         missing_tickets = [
             {"index": i, "issues": ["translation missing — line was dropped or untranslated"]}
             for i in missing_indices
-            if parsed_srt[i].get("original", "").strip()
+            if i not in _follower_set and parsed_srt[i].get("original", "").strip()
         ]
 
         repair_pass_enabled = global_config.get("repair_pass_enabled", True)
@@ -1532,12 +1602,22 @@ async def _translate_episode_atomic(
                 translated_map[i] = repaired_text
                 parsed_srt[i]["needs_review"] = True
                 parsed_srt[i]["review_issues"] = "Translation missing — API failure (Fixed via batched repair)"
+                fan_out_row_translation(
+                    parsed_srt,
+                    i,
+                    repaired_text,
+                    dedup_plan.followers_by_rep,
+                    target_code=target_lang_code,
+                    is_primary=(target_lang_code == primary_code),
+                    translated_map=translated_map,
+                )
                 update_job(job_id, log=f"Fixed missing translation at line {i + 1}: '{repaired_text}'")
 
         # Second pass: for lines still missing that have original text, run batched context-aware fallback
         still_missing = [
             i for i in missing_indices
-            if (i not in translated_map or not str(translated_map.get(i, "")).strip())
+            if i not in _follower_set
+            and (i not in translated_map or not str(translated_map.get(i, "")).strip())
             and parsed_srt[i].get("original", "").strip()
         ]
         if still_missing and repair_pass_enabled:
@@ -1568,6 +1648,15 @@ async def _translate_episode_atomic(
                                 parsed_srt[i]["translated"] = fallback_trans
                             parsed_srt[i]["needs_review"] = True
                             parsed_srt[i]["review_issues"] = "Translation missing — API failure (Fixed via context fallback)"
+                            fan_out_row_translation(
+                                parsed_srt,
+                                i,
+                                fallback_trans,
+                                dedup_plan.followers_by_rep,
+                                target_code=target_lang_code,
+                                is_primary=(target_lang_code == primary_code),
+                                translated_map=translated_map,
+                            )
                             update_job(job_id, log=f"Fixed missing translation at line {i + 1} via context fallback: '{fallback_trans}'")
                     except DailyLimitExhausted:
                         raise
@@ -1598,6 +1687,15 @@ async def _translate_episode_atomic(
                                 parsed_srt[i]["translated"] = fallback_trans
                             parsed_srt[i]["needs_review"] = True
                             parsed_srt[i]["review_issues"] = "Translation missing — API failure (Fixed via context fallback)"
+                            fan_out_row_translation(
+                                parsed_srt,
+                                i,
+                                fallback_trans,
+                                dedup_plan.followers_by_rep,
+                                target_code=target_lang_code,
+                                is_primary=(target_lang_code == primary_code),
+                                translated_map=translated_map,
+                            )
                             update_job(job_id, log=f"Fixed missing translation at line {i + 1} via context fallback: '{fallback_trans}'")
                 except DailyLimitExhausted:
                     raise
@@ -1608,7 +1706,9 @@ async def _translate_episode_atomic(
         # the API is the first engine and the CLI the second (services/engine_policy.py).
         cli_todo = [
             i for i in range(len(parsed_srt))
-            if parsed_srt[i].get("original", "").strip() and not str(translated_map.get(i, "")).strip()
+            if i not in _follower_set
+            and parsed_srt[i].get("original", "").strip()
+            and not str(translated_map.get(i, "")).strip()
         ]
         if cli_todo and not _is_cancelled():
             try:
@@ -1624,6 +1724,15 @@ async def _translate_episode_atomic(
                         parsed_srt[i].setdefault("translations", {})[target_lang_code] = text
                         if target_lang_code == primary_code:
                             parsed_srt[i]["translated"] = text
+                        fan_out_row_translation(
+                            parsed_srt,
+                            i,
+                            text,
+                            dedup_plan.followers_by_rep,
+                            target_code=target_lang_code,
+                            is_primary=(target_lang_code == primary_code),
+                            translated_map=translated_map,
+                        )
                         if str(parsed_srt[i].get("review_issues") or "").startswith("Translation missing"):
                             parsed_srt[i].pop("needs_review", None)
                             parsed_srt[i].pop("review_issues", None)
