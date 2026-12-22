@@ -127,3 +127,92 @@ def test_repair_reply_exposes_dropped_ids_for_unsure_and_clashed_targets(monkeyp
     assert fixed[4] == reply[5]
     assert 2 not in fixed and 3 not in fixed
 
+
+def test_repair_reply_skips_unsure_slipped_cues_and_records_dropped_targets(monkeypatch):
+    order = list(range(1, 17))
+    sources = {n: LINES[n - 1] for n in order}
+    reply = {n: GOOD[n - 1] for n in order[:-2]}  # gap=2 (two lines skipped)
+    # Multi-skip: cues 5..13 shifted by +1 (12 moves onto 13, 13 is unsure targeting 14), cue 14 shifted by +2 onto 16
+    slipped = {**{n: n + 1 for n in range(5, 14)}, 14: 16}
+    monkeypatch.setattr(
+        la,
+        "realign",
+        lambda *a, **k: {
+            "slipped": slipped,
+            "unsure": [4, 13],
+            "evidence": 35.0,
+        },
+    )
+
+    fixed, summary = la.repair_reply(order, reply, sources, 0, "el")
+    assert summary is not None
+    assert summary["moved"] == len(slipped) - 1
+    assert summary["dropped"] == 2
+    assert summary["dropped_ids"] == [4, 14]
+    assert fixed[13] == reply[12]
+    assert fixed[16] == reply[14]
+    assert 4 not in fixed
+    assert 14 not in fixed
+
+
+def test_repair_reply_unsure_slipped_cue_does_not_clash_with_confident_slot(monkeypatch):
+    order = list(range(1, 8))
+    sources = {n: LINES[n - 1] for n in order}
+    reply = {n: GOOD[n - 1] for n in order}
+    # gap=-2 (extra=2): cue 5 is unsure and targets 4 (already occupied by confident out[4]),
+    # cue 6 moves confidently onto 5, cue 7 moves confidently onto 6.
+    monkeypatch.setattr(
+        la,
+        "realign",
+        lambda *a, **k: {
+            "slipped": {5: 4, 6: 5, 7: 6},
+            "unsure": [5],
+            "evidence": 30.0,
+        },
+    )
+
+    fixed, summary = la.repair_reply(order, reply, sources, 2, "el")
+    assert summary is not None
+    assert summary["moved"] == 2
+    assert summary["dropped"] == 0
+    assert summary["dropped_ids"] == []
+    assert fixed[4] == reply[4]
+    assert fixed[5] == reply[6]
+    assert fixed[6] == reply[7]
+
+
+def test_repair_reply_two_skip_end_to_end_skips_overlapping_unsure_cue():
+    order = list(range(1, len(LINES) + 1))
+    sources = {n: LINES[n - 1] for n in order}
+    reply = {}
+    src_idx = 0
+    for n in order:
+        while src_idx + 1 in (5, 15):
+            src_idx += 1
+        if src_idx >= len(GOOD):
+            break
+        reply[n] = GOOD[src_idx]
+        src_idx += 1
+    # Make boundary cues before the two skips ambiguous so realign flags an unsure cue that also slipped
+    reply[4] = "Ελ: Εντάξει."
+    reply[13] = "Ελ: Ανοίξτε."
+
+    model = la.default_model()
+    src_sig = {n: la.signature(sources[n]) for n in order}
+    ans_sig = {n: la.signature(reply[n], True, True) for n in reply}
+    res = la.realign(order, ans_sig, src_sig, 2, model)
+    overlap = set(res["slipped"]) & set(res["unsure"])
+    assert overlap, "expected two-skip dialogue to produce overlap between slipped and unsure"
+    assert res["evidence"] >= la.REALIGN_EVIDENCE
+
+    fixed, summary = la.repair_reply(order, reply, sources, 0, "el", model=model)
+    assert summary is not None
+    for n in overlap:
+        target = res["slipped"][n]
+        assert target not in fixed
+        assert target in summary["dropped_ids"]
+        assert fixed.get(target) != reply[n]
+    assert summary["dropped"] == len(summary["dropped_ids"])
+    assert summary["moved"] == len(res["slipped"]) - len(overlap)
+
+
