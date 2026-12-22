@@ -21,8 +21,19 @@ vi.mock('../api', () => ({
     },
 }));
 
+let resolverRenderCount = 0;
+vi.mock('../components/ReviewLineResolver', async (importOriginal) => {
+    const mod = await importOriginal();
+    const Actual = mod.default;
+    const TrackedReviewLineResolver = (props) => {
+        resolverRenderCount += 1;
+        return Actual(props);
+    };
+    return { ...mod, default: TrackedReviewLineResolver };
+});
+
 import { api } from '../api';
-import ReviewQueuePanel, { ReviewQueueRow, getRowKey } from '../components/ReviewQueuePanel';
+import ReviewQueuePanel, { ReviewQueueRow, getRowKey, INITIAL_VISIBLE_COUNT } from '../components/ReviewQueuePanel';
 import ReviewLineResolver from '../components/ReviewLineResolver';
 
 const makeItem = (idx, overrides = {}) => ({
@@ -134,10 +145,14 @@ describe('ReviewQueueRow memoization', () => {
         expect(renderSpy).toHaveBeenCalledTimes(2);
         renderSpy.mockClear();
 
-        // Editing the active row's textarea only re-renders that 1 row
+        // Typing in the active row's textarea keeps drafts in a ref (0 row re-renders),
+        // then blurring commits the edited draft to queue state (1 row re-render).
         const row1 = document.getElementById(`queue-item-${getRowKey(items[1], 'ShowA')}`);
         const textarea = row1.querySelector('textarea');
         fireEvent.change(textarea, { target: { value: 'Edited line 1' } });
+        expect(renderSpy).toHaveBeenCalledTimes(0);
+
+        fireEvent.blur(textarea);
         expect(renderSpy).toHaveBeenCalledTimes(1);
     });
 
@@ -233,7 +248,7 @@ describe('ReviewQueuePanel', () => {
         vi.restoreAllMocks();
     });
 
-    it('binds window keydown listener once on mount and retains surviving DOM nodes on resolve (200-item queue)', async () => {
+    it('binds window keydown listener once on mount, retains surviving DOM nodes on resolve, and expands slice on scroll (200-item queue)', async () => {
         const items = Array.from({ length: 200 }, (_, i) => makeItem(i));
         api.getReviewQueue.mockResolvedValue({ data: { items } });
 
@@ -247,8 +262,9 @@ describe('ReviewQueuePanel', () => {
         );
 
         await waitFor(() => {
-            expect(document.getElementById(`queue-item-${getRowKey(items[199], 'ShowA')}`)).toBeInTheDocument();
+            expect(document.getElementById(`queue-item-${getRowKey(items[INITIAL_VISIBLE_COUNT - 1], 'ShowA')}`)).toBeInTheDocument();
         });
+        expect(document.getElementById(`queue-item-${getRowKey(items[INITIAL_VISIBLE_COUNT], 'ShowA')}`)).not.toBeInTheDocument();
 
         const keydownAddsAfterMount = addSpy.mock.calls.filter(([ev]) => ev === 'keydown').length;
         const keydownRemovesAfterMount = removeSpy.mock.calls.filter(([ev]) => ev === 'keydown').length;
@@ -273,9 +289,9 @@ describe('ReviewQueuePanel', () => {
         expect(addSpy.mock.calls.filter(([ev]) => ev === 'keydown').length).toBe(1);
         expect(removeSpy.mock.calls.filter(([ev]) => ev === 'keydown').length).toBe(0);
 
-        // Capture DOM references for surviving rows 1..199 before resolving row 0
+        // Capture DOM references for surviving mounted rows 1..INITIAL_VISIBLE_COUNT-1 before resolving row 0
         const survivingBefore = [];
-        for (let i = 1; i < 200; i++) {
+        for (let i = 1; i < INITIAL_VISIBLE_COUNT; i++) {
             survivingBefore.push(document.getElementById(`queue-item-${getRowKey(items[i], 'ShowA')}`));
         }
 
@@ -286,8 +302,25 @@ describe('ReviewQueuePanel', () => {
             expect(document.getElementById(`queue-item-${getRowKey(items[0], 'ShowA')}`)).not.toBeInTheDocument();
         });
 
-        // Every surviving row keeps its exact DOM node (no unmount/remount) and stable id
-        for (let i = 1; i < 200; i++) {
+        // Every surviving mounted row keeps its exact DOM node (no unmount/remount) and stable id
+        for (let i = 1; i < INITIAL_VISIBLE_COUNT; i++) {
+            expect(document.getElementById(`queue-item-${getRowKey(items[i], 'ShowA')}`)).toBe(survivingBefore[i - 1]);
+        }
+
+        // Scrolling near the bottom of the list container automatically expands the visible slice
+        const scrollContainer = container.querySelector('.max-h-\\[600px\\]');
+        expect(scrollContainer).toBeInTheDocument();
+        Object.defineProperty(scrollContainer, 'scrollHeight', { value: 2000, configurable: true });
+        Object.defineProperty(scrollContainer, 'clientHeight', { value: 600, configurable: true });
+        Object.defineProperty(scrollContainer, 'scrollTop', { value: 1300, configurable: true });
+        fireEvent.scroll(scrollContainer);
+
+        await waitFor(() => {
+            expect(document.getElementById(`queue-item-${getRowKey(items[INITIAL_VISIBLE_COUNT + 10], 'ShowA')}`)).toBeInTheDocument();
+        });
+
+        // Previously mounted rows still retain their exact DOM nodes after slice expansion
+        for (let i = 1; i < INITIAL_VISIBLE_COUNT; i++) {
             expect(document.getElementById(`queue-item-${getRowKey(items[i], 'ShowA')}`)).toBe(survivingBefore[i - 1]);
         }
 
@@ -401,6 +434,176 @@ describe('ReviewQueuePanel', () => {
             expect(document.getElementById(`queue-item-${keys[1]}`)).not.toBeInTheDocument();
         });
         expect(document.getElementById(`queue-item-${keys[0]}`).querySelector('textarea')).toBeInTheDocument();
+    });
+
+    it('mounts only the initial slice for a 300-item global /review queue', async () => {
+        const items = Array.from({ length: 300 }, (_, i) =>
+            makeItem(i, { project_name: `Show${i % 5}`, episode: `S01E${String((i % 12) + 1).padStart(2, '0')}` })
+        );
+        api.getGlobalReviewQueue.mockResolvedValue({ data: { items } });
+
+        const { container } = render(
+            <MemoryRouter initialEntries={['/review']}>
+                <ReviewQueuePanel />
+            </MemoryRouter>
+        );
+
+        await waitFor(() => {
+            expect(container.querySelector('textarea')).toBeInTheDocument();
+        });
+
+        const mountedRows = container.querySelectorAll('[id^="queue-item-"]');
+        expect(mountedRows).toHaveLength(INITIAL_VISIBLE_COUNT);
+        expect(INITIAL_VISIBLE_COUNT).toBeLessThanOrEqual(40);
+        expect(screen.getByText('300')).toBeInTheDocument();
+    });
+
+    it('triggers 0 ReviewQueuePanel renders, 0 ReviewQueueRow renders, and 1 ReviewLineResolver render per keystroke across 10 characters', async () => {
+        const items = Array.from({ length: 300 }, (_, i) =>
+            makeItem(i, { project_name: `Show${i % 5}` })
+        );
+        api.getGlobalReviewQueue.mockResolvedValue({ data: { items } });
+
+        let panelRenderCount = 0;
+        const TrackedPanel = (props) => {
+            panelRenderCount += 1;
+            return ReviewQueuePanel(props);
+        };
+        const rowSpy = vi.spyOn(ReviewQueueRow, 'type');
+
+        const { container } = render(
+            <MemoryRouter initialEntries={['/review']}>
+                <TrackedPanel />
+            </MemoryRouter>
+        );
+
+        await waitFor(() => {
+            expect(container.querySelector('textarea')).toBeInTheDocument();
+        });
+
+        panelRenderCount = 0;
+        resolverRenderCount = 0;
+        rowSpy.mockClear();
+
+        const textarea = container.querySelector('textarea');
+        let text = textarea.value;
+        for (let i = 0; i < 10; i++) {
+            text += String(i);
+            fireEvent.change(textarea, { target: { value: text } });
+        }
+
+        expect(panelRenderCount).toBe(0);
+        expect(rowSpy).toHaveBeenCalledTimes(0);
+        expect(resolverRenderCount).toBe(10);
+        expect(textarea.value).toBe(`Translated line 00123456789`);
+    });
+
+    it('submits edited draft text on Ctrl+Enter, inactive row Resolve after blur/switch, and blacklist shortcut', async () => {
+        const items = [
+            makeItem(0, { translated: 'Initial 0' }),
+            makeItem(1, { translated: 'Initial 1' }),
+            makeItem(2, { translated: 'Initial 2' }),
+        ];
+        api.getReviewQueue.mockResolvedValue({ data: { items } });
+
+        const { container } = render(
+            <MemoryRouter>
+                <ReviewQueuePanel projectName="ShowA" />
+            </MemoryRouter>
+        );
+
+        const keys = items.map(item => getRowKey(item, 'ShowA'));
+        await waitFor(() => {
+            expect(container.querySelector('textarea')).toBeInTheDocument();
+        });
+
+        // 1) Edit item 0 without blurring, then switch to item 1 and resolve item 0 via its inactive Resolve button
+        const row0Textarea = document.getElementById(`queue-item-${keys[0]}`).querySelector('textarea');
+        fireEvent.change(row0Textarea, { target: { value: 'Draft edited 0' } });
+        fireEvent.click(document.getElementById(`queue-item-${keys[1]}`));
+
+        // Draft was flushed to queue state on row switch so inactive row 0 shows the updated text
+        expect(document.getElementById(`queue-item-${keys[0]}`)).toHaveTextContent('Draft edited 0');
+
+        const row0ResolveBtn = document.getElementById(`queue-item-${keys[0]}`).querySelector('button');
+        fireEvent.click(row0ResolveBtn);
+        await waitFor(() => {
+            expect(api.resolveReviewItem).toHaveBeenCalledWith('ShowA', 'S01E01', 0, 'Draft edited 0');
+        });
+
+        // 2) Edit item 1, blur, and resolve via window Ctrl+Enter
+        const row1Textarea = document.getElementById(`queue-item-${keys[1]}`).querySelector('textarea');
+        fireEvent.change(row1Textarea, { target: { value: 'Draft edited 1' } });
+        fireEvent.blur(row1Textarea);
+        fireEvent.keyDown(window, { key: 'Enter', ctrlKey: true });
+        await waitFor(() => {
+            expect(api.resolveReviewItem).toHaveBeenCalledWith('ShowA', 'S01E01', 1, 'Draft edited 1');
+        });
+
+        // 3) Edit item 2 without blurring and blacklist via 'b' -> sends draft text as bad_target
+        const row2Textarea = document.getElementById(`queue-item-${keys[2]}`).querySelector('textarea');
+        fireEvent.change(row2Textarea, { target: { value: 'Draft bad 2' } });
+        fireEvent.keyDown(window, { key: 'b' });
+        await waitFor(() => {
+            expect(api.blacklistAndRetry).toHaveBeenCalledWith('ShowA', 'S01E01', expect.objectContaining({
+                line_index: 2,
+                bad_target: 'Draft bad 2',
+            }));
+        });
+    });
+
+    it('expands the rendered slice on j, k, and Skip past the initial limit and scrolls the active row into view', async () => {
+        const items = Array.from({ length: 100 }, (_, i) => makeItem(i));
+        api.getReviewQueue.mockResolvedValue({ data: { items } });
+
+        const { container } = render(
+            <MemoryRouter>
+                <ReviewQueuePanel projectName="ShowA" />
+            </MemoryRouter>
+        );
+
+        const keys = items.map(item => getRowKey(item, 'ShowA'));
+        await waitFor(() => {
+            expect(document.getElementById(`queue-item-${keys[INITIAL_VISIBLE_COUNT - 1]}`)).toBeInTheDocument();
+        });
+        expect(document.getElementById(`queue-item-${keys[INITIAL_VISIBLE_COUNT]}`)).not.toBeInTheDocument();
+
+        // Navigate to the last initially mounted row (index 39), then press 'j' to cross into index 40
+        for (let i = 0; i < INITIAL_VISIBLE_COUNT - 1; i++) {
+            fireEvent.keyDown(window, { key: 'j' });
+        }
+        expect(document.getElementById(`queue-item-${keys[INITIAL_VISIBLE_COUNT - 1]}`).querySelector('textarea')).toBeInTheDocument();
+        Element.prototype.scrollIntoView.mockClear();
+
+        fireEvent.keyDown(window, { key: 'j' });
+        await waitFor(() => {
+            expect(document.getElementById(`queue-item-${keys[INITIAL_VISIBLE_COUNT]}`)).toBeInTheDocument();
+        });
+        expect(document.getElementById(`queue-item-${keys[INITIAL_VISIBLE_COUNT]}`).querySelector('textarea')).toBeInTheDocument();
+        expect(Element.prototype.scrollIntoView).toHaveBeenCalled();
+
+        // Navigate back with 'k' and verify active row scrolls into view
+        Element.prototype.scrollIntoView.mockClear();
+        fireEvent.keyDown(window, { key: 'k' });
+        expect(document.getElementById(`queue-item-${keys[INITIAL_VISIBLE_COUNT - 1]}`).querySelector('textarea')).toBeInTheDocument();
+        expect(Element.prototype.scrollIntoView).toHaveBeenCalled();
+
+        // Navigate to the end of the expanded slice (index 79) and click Skip to expand again into index 80
+        const currentExpandedLimit = container.querySelectorAll('[id^="queue-item-"]').length;
+        for (let i = INITIAL_VISIBLE_COUNT - 1; i < currentExpandedLimit - 1; i++) {
+            fireEvent.keyDown(window, { key: 'j' });
+        }
+        expect(document.getElementById(`queue-item-${keys[currentExpandedLimit]}`)).not.toBeInTheDocument();
+        Element.prototype.scrollIntoView.mockClear();
+
+        const skipBtn = screen.getByRole('button', { name: 'Skip' });
+        fireEvent.click(skipBtn);
+
+        await waitFor(() => {
+            expect(document.getElementById(`queue-item-${keys[currentExpandedLimit]}`)).toBeInTheDocument();
+        });
+        expect(document.getElementById(`queue-item-${keys[currentExpandedLimit]}`).querySelector('textarea')).toBeInTheDocument();
+        expect(Element.prototype.scrollIntoView).toHaveBeenCalled();
     });
 });
 

@@ -11,6 +11,7 @@ const ReviewLineResolver = ({
     line,
     onResolved,
     onUpdateLineText,
+    onDraftChange,
     onSkip
 }) => {
     const [text, setText] = useState(line.translated || '');
@@ -19,15 +20,46 @@ const ReviewLineResolver = ({
     const [promoting, setPromoting] = useState(false);
     const [blacklisting, setBlacklisting] = useState(false);
     const requestIdRef = useRef(0);
+    const lastUserTextRef = useRef(null);
+    const prevLineRef = useRef({
+        index: line.index,
+        episode: line.episode,
+        translated: line.translated || '',
+    });
     const toast = useToast();
     const { confirm, prompt } = useDialogs();
 
     useEffect(() => {
-        // Reset when switching lines OR when an external update changes the incoming
-        // translation. This won't clobber active edits: the textarea's onChange echoes
-        // every keystroke back to the parent via onUpdateLineText, so line.translated
-        // already tracks local text and setText becomes a no-op for user-driven changes.
-        setText(line.translated || '');
+        // Reset only when switching lines OR when an external update changes the
+        // incoming translation, skipping mount no-ops and echo updates from user edits.
+        const incoming = line.translated || '';
+        const prev = prevLineRef.current;
+        const lineChanged = prev.index !== line.index || prev.episode !== line.episode;
+        const translatedChanged = prev.translated !== incoming;
+
+        prevLineRef.current = {
+            index: line.index,
+            episode: line.episode,
+            translated: incoming,
+        };
+
+        if (!lineChanged && !translatedChanged) {
+            return;
+        }
+
+        if (lineChanged) {
+            lastUserTextRef.current = null;
+            setText(incoming);
+            return;
+        }
+
+        if (lastUserTextRef.current !== null && incoming === lastUserTextRef.current) {
+            lastUserTextRef.current = null;
+            return;
+        }
+
+        lastUserTextRef.current = null;
+        setText(incoming);
     }, [line.index, line.episode, line.translated]);
 
     useEffect(() => {
@@ -186,9 +218,18 @@ const ReviewLineResolver = ({
                         <textarea
                             value={text}
                             onChange={(e) => {
-                                setText(e.target.value);
-                                if (onUpdateLineText) {
-                                    onUpdateLineText(line.index, e.target.value);
+                                const nextText = e.target.value;
+                                lastUserTextRef.current = nextText;
+                                setText(nextText);
+                                if (onDraftChange) {
+                                    onDraftChange(line.index, nextText);
+                                } else if (onUpdateLineText) {
+                                    onUpdateLineText(line.index, nextText);
+                                }
+                            }}
+                            onBlur={() => {
+                                if (onDraftChange && onUpdateLineText) {
+                                    onUpdateLineText(line.index, text);
                                 }
                             }}
                             onKeyDown={(e) => {
