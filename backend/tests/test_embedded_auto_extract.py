@@ -220,7 +220,7 @@ async def test_embedded_extraction_offloads_nas_io_from_event_loop(isolate_test_
     )
     assert skipped_count == 0
     assert main_stats == 0, f"auto_extract (skip) ran {main_stats} NAS os.stat calls on main thread"
-    assert worker_stats > 0
+    assert worker_stats == 0, f"auto_extract (skip) should not stat NAS media, got {worker_stats}"
     assert max_stall < delay_ms, f"auto_extract (skip) stalled event loop for {max_stall:.1f}ms (>= {delay_ms}ms)"
 
     # 4. _extract_batch (extract path)
@@ -246,6 +246,450 @@ async def test_embedded_extraction_offloads_nas_io_from_event_loop(isolate_test_
     assert jobs[job_skip].status == "completed"
     assert jobs[job_skip].result["skipped"] == len(ep_names)
     assert main_stats == 0, f"_extract_batch (skip) ran {main_stats} NAS os.stat calls on main thread"
-    assert worker_stats > 0
+    assert worker_stats == 0, f"_extract_batch (skip) should not stat NAS media, got {worker_stats}"
     assert max_stall < delay_ms, f"_extract_batch (skip) stalled event loop for {max_stall:.1f}ms (>= {delay_ms}ms)"
+    jobs.clear()
+
+
+@pytest.mark.asyncio
+async def test_batch_extract_skip_all_avoids_nas_and_metadata_reloads(isolate_test_data_dir, tmp_path, monkeypatch):
+    """Skipping 100 episodes in _extract_batch triggers 0 NAS os.stat/Path.exists/find_media_file calls
+    and 0 per-episode storage.load_episode_metadata calls, while falling back for unknown episode names."""
+    from integrations.path_resolver import PathResolver
+
+    test_db = isolate_test_data_dir / "omnisub_test.db"
+    monkeypatch.setattr("utils.translation_queue.DB_FILE", test_db)
+    monkeypatch.setattr("utils.jobs_manager.DB_FILE", test_db)
+    jobs.clear()
+
+    nas_dir = tmp_path / "nas" / "SkipBatchShow"
+    nas_dir.mkdir(parents=True)
+    nas_prefix = os.path.normcase(os.path.normpath(str(nas_dir)))
+
+    project_name = "SkipBatchShow"
+    storage.create_project(
+        project_name,
+        {
+            "show_name": "Skip Batch Show",
+            "target_language": "Greek",
+            "type": "show",
+            "series_type": "anime",
+            "settings": {"prefer_ass_format": "auto"},
+        },
+    )
+
+    dummy_cues = [{"id": "1", "timecode": "00:00:01,000 --> 00:00:02,000", "original": "Hello", "translated": ""}]
+    for i in range(1, 101):
+        ep = f"S01E{i:03d}"
+        mkv = nas_dir / f"SkipBatchShow.{ep}.mkv"
+        mkv.write_bytes(b"mkv")
+        storage.save_episode(
+            project_name,
+            ep,
+            dummy_cues,
+            metadata={
+                "arr_media_path": str(mkv),
+                "has_source_sub": True,
+                "line_count": 1,
+                "original_format": "ass",
+            },
+            update_stats=False,
+        )
+
+    monkeypatch.setattr(embedded_subs, "resolve_tools", lambda *a, **k: embedded_subs.EmbeddedTools("ffmpeg", "ffprobe"))
+
+    real_stat = os.stat
+    real_exists = Path.exists
+    real_find = PathResolver.find_media_file
+    real_load_ep_meta = storage.load_episode_metadata
+    real_update_stats = storage.update_project_stats_on_change
+
+    nas_stat_calls = 0
+    nas_exists_calls = 0
+    find_calls = 0
+    load_meta_calls = []
+    stats_calls = 0
+
+    def spy_stat(path, *args, **kwargs):
+        nonlocal nas_stat_calls
+        try:
+            p_str = os.fspath(path)
+        except TypeError:
+            p_str = ""
+        if isinstance(p_str, str) and os.path.normcase(os.path.normpath(p_str)).startswith(nas_prefix):
+            nas_stat_calls += 1
+        return real_stat(path, *args, **kwargs)
+
+    def spy_exists(self: Path) -> bool:
+        nonlocal nas_exists_calls
+        if os.path.normcase(os.path.normpath(str(self))).startswith(nas_prefix):
+            nas_exists_calls += 1
+        return real_exists(self)
+
+    def spy_find(self, *args, **kwargs):
+        nonlocal find_calls
+        find_calls += 1
+        return real_find(self, *args, **kwargs)
+
+    def spy_load_ep_meta(pn, en):
+        load_meta_calls.append((pn, en))
+        return real_load_ep_meta(pn, en)
+
+    def spy_update_stats(pn):
+        nonlocal stats_calls
+        stats_calls += 1
+        return real_update_stats(pn)
+
+    monkeypatch.setattr(Path, "exists", spy_exists)
+    monkeypatch.setattr(PathResolver, "find_media_file", spy_find)
+    monkeypatch.setattr(storage, "load_episode_metadata", spy_load_ep_meta)
+    monkeypatch.setattr(storage, "update_project_stats_on_change", spy_update_stats)
+
+    job_id = create_job("batch_extract_embedded", project_name=project_name)
+    with patch("os.stat", side_effect=spy_stat):
+        await _extract_batch(job_id, project_name, None, force=False, migrate_srt=False, prefer=None, translate_after=False)
+
+    assert jobs[job_id].status == "completed"
+    assert jobs[job_id].result["skipped"] == 100
+    assert jobs[job_id].result["extracted"] == 0
+    assert nas_stat_calls == 0
+    assert nas_exists_calls == 0
+    assert find_calls == 0
+    assert load_meta_calls == []
+    assert stats_calls == 0
+
+    # Explicit episode absent from preloaded map falls back to storage.load_episode_metadata
+    job_fallback = create_job("batch_extract_embedded", project_name=project_name)
+    with patch("os.stat", side_effect=spy_stat):
+        await _extract_batch(
+            job_fallback, project_name, ["S01E999"], force=False, migrate_srt=False, prefer=None, translate_after=False
+        )
+
+    assert jobs[job_fallback].status == "completed"
+    assert jobs[job_fallback].result["skipped"] == 1
+    assert load_meta_calls == [(project_name, "S01E999")]
+    jobs.clear()
+
+
+@pytest.mark.asyncio
+async def test_auto_extract_skip_all_avoids_nas_and_ep_dir_iterdir(isolate_test_data_dir, tmp_path, monkeypatch):
+    """Skipping episodes in auto_extract_embedded_subs_for_episodes performs 0 NAS os.stat/Path.exists
+    calls and 0 ep_dir.iterdir() scans."""
+    nas_dir = tmp_path / "nas" / "AutoSkipShow"
+    nas_dir.mkdir(parents=True)
+    nas_prefix = os.path.normcase(os.path.normpath(str(nas_dir)))
+
+    project_name = "AutoSkipShow"
+    storage.create_project(
+        project_name,
+        {
+            "show_name": "Auto Skip Show",
+            "target_language": "Greek",
+            "type": "show",
+            "series_type": "anime",
+            "settings": {"prefer_ass_format": "auto"},
+        },
+    )
+
+    dummy_cues = [{"id": "1", "timecode": "00:00:01,000 --> 00:00:02,000", "original": "Hello", "translated": ""}]
+    for i in range(1, 21):
+        ep = f"S01E{i:02d}"
+        meta = {
+            "has_source_sub": True,
+            "line_count": 1,
+            "original_format": "ass",
+            "has_ass": True,
+        }
+        if i <= 10:
+            mkv = nas_dir / f"AutoSkipShow.{ep}.mkv"
+            mkv.write_bytes(b"mkv")
+            meta["arr_media_path"] = str(mkv)
+        # Episodes 11..20 intentionally omit arr_media_path to verify ep_dir.iterdir() is not called.
+        storage.save_episode(project_name, ep, dummy_cues, metadata=meta, update_stats=False)
+
+    # Warm episodes list cache so only preflight I/O is measured
+    storage.list_episodes_with_metadata(project_name)
+
+    real_stat = os.stat
+    real_exists = Path.exists
+    real_iterdir = Path.iterdir
+    episodes_root = os.path.normcase(os.path.normpath(str(storage.PROJECTS_DIR / project_name / "episodes")))
+
+    nas_stat_calls = 0
+    nas_exists_calls = 0
+    ep_iterdir_calls = 0
+
+    def spy_stat(path, *args, **kwargs):
+        nonlocal nas_stat_calls
+        try:
+            p_str = os.fspath(path)
+        except TypeError:
+            p_str = ""
+        if isinstance(p_str, str) and os.path.normcase(os.path.normpath(p_str)).startswith(nas_prefix):
+            nas_stat_calls += 1
+        return real_stat(path, *args, **kwargs)
+
+    def spy_exists(self: Path) -> bool:
+        nonlocal nas_exists_calls
+        if os.path.normcase(os.path.normpath(str(self))).startswith(nas_prefix):
+            nas_exists_calls += 1
+        return real_exists(self)
+
+    def spy_iterdir(self: Path):
+        nonlocal ep_iterdir_calls
+        if os.path.normcase(os.path.normpath(str(self))).startswith(episodes_root):
+            ep_iterdir_calls += 1
+        return real_iterdir(self)
+
+    monkeypatch.setattr(Path, "exists", spy_exists)
+    monkeypatch.setattr(Path, "iterdir", spy_iterdir)
+
+    with patch("os.stat", side_effect=spy_stat):
+        extracted = await auto_extract_embedded_subs_for_episodes(project_name)
+
+    assert extracted == 0
+    assert nas_stat_calls == 0
+    assert nas_exists_calls == 0
+    assert ep_iterdir_calls == 0
+
+
+@pytest.mark.asyncio
+async def test_batch_extract_fresh_defers_stats_and_reuses_global_config(isolate_test_data_dir, tmp_path, monkeypatch):
+    """Fresh batch extraction passes update_stats=False and global_config to import_and_clean_srt,
+    loads global_config only once during setup, and updates project stats once at batch end."""
+    import routers.embedded as embedded_router
+
+    test_db = isolate_test_data_dir / "omnisub_test.db"
+    monkeypatch.setattr("utils.translation_queue.DB_FILE", test_db)
+    monkeypatch.setattr("utils.jobs_manager.DB_FILE", test_db)
+    jobs.clear()
+
+    nas_dir = tmp_path / "nas" / "FreshBatchShow"
+    nas_dir.mkdir(parents=True)
+
+    project_name = "FreshBatchShow"
+    storage.create_project(
+        project_name,
+        {
+            "show_name": "Fresh Batch Show",
+            "target_language": "Greek",
+            "type": "show",
+            "series_type": "anime",
+            "settings": {"prefer_ass_format": "auto"},
+        },
+    )
+
+    ep_names = [f"S01E{i:02d}" for i in range(1, 6)]
+    for ep in ep_names:
+        mkv = nas_dir / f"FreshBatchShow.{ep}.mkv"
+        mkv.write_bytes(b"mkv")
+        storage.save_episode(
+            project_name,
+            ep,
+            [],
+            metadata={"arr_media_path": str(mkv), "has_source_sub": False, "line_count": 0},
+            update_stats=False,
+        )
+
+    fake_tracks = [SubtitleTrack(index=2, codec="ass", language="eng", title="English", frames=10)]
+
+    async def fake_extract(*args, **kwargs):
+        return _SAMPLE_ASS
+
+    monkeypatch.setattr(embedded_subs, "resolve_tools", lambda *a, **k: embedded_subs.EmbeddedTools("ffmpeg", "ffprobe"))
+    monkeypatch.setattr(media_probe_cache, "get_or_probe_tracks", lambda *a, **k: fake_tracks)
+    monkeypatch.setattr(embedded_subs, "extract_track", fake_extract)
+
+    real_import = embedded_router.import_and_clean_srt
+    real_load_cfg = storage.load_global_config
+    real_update_stats = storage.update_project_stats_on_change
+
+    import_kwargs_seen = []
+    load_cfg_calls = 0
+    stats_calls = 0
+
+    def spy_import(*args, **kwargs):
+        import_kwargs_seen.append((kwargs.get("update_stats"), kwargs.get("global_config") is not None))
+        return real_import(*args, **kwargs)
+
+    def spy_load_cfg():
+        nonlocal load_cfg_calls
+        load_cfg_calls += 1
+        return real_load_cfg()
+
+    def spy_update_stats(pn):
+        nonlocal stats_calls
+        stats_calls += 1
+        return real_update_stats(pn)
+
+    monkeypatch.setattr(embedded_router, "import_and_clean_srt", spy_import)
+    monkeypatch.setattr(storage, "load_global_config", spy_load_cfg)
+    monkeypatch.setattr(storage, "update_project_stats_on_change", spy_update_stats)
+
+    job_id = create_job("batch_extract_embedded", project_name=project_name)
+    await _extract_batch(job_id, project_name, None, force=False, migrate_srt=False, prefer=None, translate_after=False)
+
+    assert jobs[job_id].status == "completed"
+    assert jobs[job_id].result["extracted"] == 5
+    assert import_kwargs_seen == [(False, True)] * 5
+    assert load_cfg_calls == 1, f"Expected 1 global_config load (setup only), got {load_cfg_calls}"
+    assert stats_calls == 1, f"Expected 1 deferred stats update, got {stats_calls}"
+    proj_meta = storage.load_project_metadata(project_name)
+    assert proj_meta["arr_total_episodes"] == 5
+    jobs.clear()
+
+
+@pytest.mark.asyncio
+async def test_batch_extract_cancelled_mid_batch_still_updates_stats_once(isolate_test_data_dir, tmp_path, monkeypatch):
+    """When _extract_batch is cancelled after extracting at least one episode, its finally block
+    still invalidates the episodes cache and calls update_project_stats_on_change once."""
+    test_db = isolate_test_data_dir / "omnisub_test.db"
+    monkeypatch.setattr("utils.translation_queue.DB_FILE", test_db)
+    monkeypatch.setattr("utils.jobs_manager.DB_FILE", test_db)
+    jobs.clear()
+
+    nas_dir = tmp_path / "nas" / "CancelStatsShow"
+    nas_dir.mkdir(parents=True)
+
+    project_name = "CancelStatsShow"
+    storage.create_project(
+        project_name,
+        {
+            "show_name": "Cancel Stats Show",
+            "target_language": "Greek",
+            "type": "show",
+            "series_type": "anime",
+            "settings": {"prefer_ass_format": "auto"},
+        },
+    )
+
+    ep_names = ["S01E01", "S01E02", "S01E03"]
+    for ep in ep_names:
+        mkv = nas_dir / f"CancelStatsShow.{ep}.mkv"
+        mkv.write_bytes(b"mkv")
+        storage.save_episode(
+            project_name,
+            ep,
+            [],
+            metadata={"arr_media_path": str(mkv), "has_source_sub": False, "line_count": 0},
+            update_stats=False,
+        )
+
+    fake_tracks = [SubtitleTrack(index=2, codec="ass", language="eng", title="English", frames=10)]
+    job_id = create_job("batch_extract_embedded", project_name=project_name)
+    extract_calls = 0
+
+    async def fake_extract(*args, **kwargs):
+        nonlocal extract_calls
+        extract_calls += 1
+        if extract_calls == 1:
+            jobs[job_id].cancelled = True
+            jobs[job_id].status = "cancelled"
+        return _SAMPLE_ASS
+
+    monkeypatch.setattr(embedded_subs, "resolve_tools", lambda *a, **k: embedded_subs.EmbeddedTools("ffmpeg", "ffprobe"))
+    monkeypatch.setattr(media_probe_cache, "get_or_probe_tracks", lambda *a, **k: fake_tracks)
+    monkeypatch.setattr(embedded_subs, "extract_track", fake_extract)
+
+    real_update_stats = storage.update_project_stats_on_change
+    real_invalidate = storage._invalidate_episodes_list_cache
+    stats_calls = 0
+    invalidate_calls = 0
+
+    def spy_update_stats(pn):
+        nonlocal stats_calls
+        stats_calls += 1
+        return real_update_stats(pn)
+
+    def spy_invalidate(pn):
+        nonlocal invalidate_calls
+        invalidate_calls += 1
+        return real_invalidate(pn)
+
+    monkeypatch.setattr(storage, "update_project_stats_on_change", spy_update_stats)
+    monkeypatch.setattr(storage, "_invalidate_episodes_list_cache", spy_invalidate)
+
+    await _extract_batch(job_id, project_name, ep_names, force=False, migrate_srt=False, prefer=None, translate_after=False)
+
+    assert extract_calls == 1
+    assert jobs[job_id].status == "cancelled"
+    assert stats_calls == 1
+    assert invalidate_calls >= 1
+    jobs.clear()
+
+
+@pytest.mark.asyncio
+async def test_batch_extract_preserves_dual_format_force_and_path_resolver_healing(isolate_test_data_dir, tmp_path, monkeypatch):
+    """Non-skipped episodes (e.g. SRT in anime project with prefer=None, or force=True) still heal
+    stale arr_media_path via PathResolver and extract, while prefer='srt' skips SRT without touching NAS."""
+    test_db = isolate_test_data_dir / "omnisub_test.db"
+    monkeypatch.setattr("utils.translation_queue.DB_FILE", test_db)
+    monkeypatch.setattr("utils.jobs_manager.DB_FILE", test_db)
+    jobs.clear()
+
+    real_dir = tmp_path / "real_nas" / "HealShow"
+    real_dir.mkdir(parents=True)
+    real_mkv = real_dir / "HealShow.S01E01.mkv"
+    real_mkv.write_bytes(b"mkv")
+
+    remote_prefix = "/remote_nas"
+    stale_path = f"{remote_prefix}/HealShow/HealShow.S01E01.mkv"
+
+    cfg = storage.load_global_config()
+    cfg["arr_path_mappings"] = [{"remote": remote_prefix, "local": str(tmp_path / "real_nas")}]
+    storage.save_global_config(cfg)
+
+    project_name = "HealShow"
+    storage.create_project(
+        project_name,
+        {
+            "show_name": "Heal Show",
+            "target_language": "Greek",
+            "type": "show",
+            "series_type": "anime",
+            "settings": {"prefer_ass_format": "auto"},
+        },
+    )
+    storage.save_episode(
+        project_name,
+        "S01E01",
+        [{"id": "1", "timecode": "00:00:01,000 --> 00:00:02,000", "original": "Old SRT", "translated": ""}],
+        metadata={
+            "arr_media_path": stale_path,
+            "has_source_sub": True,
+            "line_count": 1,
+            "original_format": "srt",
+        },
+    )
+
+    fake_tracks = [SubtitleTrack(index=2, codec="ass", language="eng", title="English", frames=10)]
+
+    async def fake_extract(*args, **kwargs):
+        return _SAMPLE_ASS
+
+    monkeypatch.setattr(embedded_subs, "resolve_tools", lambda *a, **k: embedded_subs.EmbeddedTools("ffmpeg", "ffprobe"))
+    monkeypatch.setattr(media_probe_cache, "get_or_probe_tracks", lambda *a, **k: fake_tracks)
+    monkeypatch.setattr(embedded_subs, "extract_track", fake_extract)
+
+    # 1. prefer='srt' keeps existing SRT without touching NAS or healing path
+    job_srt = create_job("batch_extract_embedded", project_name=project_name)
+    await _extract_batch(job_srt, project_name, ["S01E01"], force=False, migrate_srt=False, prefer="srt", translate_after=False)
+    assert jobs[job_srt].status == "completed"
+    assert jobs[job_srt].result["skipped"] == 1
+    assert storage.load_episode_metadata(project_name, "S01E01")["arr_media_path"] == stale_path
+
+    # 2. prefer=None on anime project replaces SRT with ASS and heals arr_media_path via PathResolver
+    job_ass = create_job("batch_extract_embedded", project_name=project_name)
+    await _extract_batch(job_ass, project_name, ["S01E01"], force=False, migrate_srt=False, prefer=None, translate_after=False)
+    assert jobs[job_ass].status == "completed"
+    assert jobs[job_ass].result["extracted"] == 1
+    healed_meta = storage.load_episode_metadata(project_name, "S01E01")
+    assert Path(healed_meta["arr_media_path"]) == real_mkv
+    assert healed_meta["original_format"] == "ass"
+
+    # 3. force=True re-extracts even when episode already has ASS
+    job_force = create_job("batch_extract_embedded", project_name=project_name)
+    await _extract_batch(job_force, project_name, ["S01E01"], force=True, migrate_srt=False, prefer=None, translate_after=False)
+    assert jobs[job_force].status == "completed"
+    assert jobs[job_force].result["extracted"] == 1
     jobs.clear()
