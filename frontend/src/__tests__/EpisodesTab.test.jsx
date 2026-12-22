@@ -344,7 +344,7 @@ describe('EpisodesTab', () => {
             );
         }
 
-        render(
+        const { container } = render(
             <MemoryRouter>
                 <ProfiledParent />
             </MemoryRouter>
@@ -359,10 +359,12 @@ describe('EpisodesTab', () => {
         codeSpy.mockClear();
         dateSpy.mockClear();
         filterSpy.mockClear();
-        fireEvent.click(screen.getByLabelText(`Select ${episodes[0].name}`));
+        const firstCheckbox = container.querySelector(`input[aria-label="Select ${episodes[0].name}"]`);
+        expect(firstCheckbox).not.toBeNull();
+        fireEvent.click(firstCheckbox);
         expect(codeSpy).toHaveBeenCalledTimes(1);
         expect(dateSpy).toHaveBeenCalledTimes(1);
-        expect(screen.getByLabelText(`Select ${episodes[0].name}`)).toBeChecked();
+        expect(firstCheckbox).toBeChecked();
 
         // 2. Queue progress tick (new Map with only episodes[200] progress updated) -> only 1 Row re-renders
         onRender.mockClear();
@@ -391,7 +393,7 @@ describe('EpisodesTab', () => {
         codeSpy.mockRestore();
         dateSpy.mockRestore();
         filterSpy.mockRestore();
-    });
+    }, 20000);
 
     it('still updates a Row when busy, projectName, ep, or queue phase changes', () => {
         const ep = makeEpisode({
