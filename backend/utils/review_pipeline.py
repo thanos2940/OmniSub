@@ -15,10 +15,11 @@ gender mismatches, untranslated words, and overly long lines.
 import re
 import json
 import logging
-from typing import Iterable, List, Dict, Optional
+from typing import Iterable, List, Dict, Optional, Tuple
 from dataclasses import dataclass, field, asdict
 
 from utils.language_profiles import get_profile
+from utils.llm_utils import strip_reasoning_blocks
 from utils.qc_funnel import (
     _ASS_ESCAPE_RE,
     _TAG_RE,
@@ -35,6 +36,59 @@ logger = logging.getLogger(__name__)
 
 _WHITESPACE_RE = re.compile(r"\s+")
 _NON_LETTER_RE = re.compile(r"[0-9\s\W]")
+_FENCED_BLOCK_RE = re.compile(r"```(?:[a-zA-Z0-9_-]+)?\s*(.*?)\s*```", re.DOTALL)
+
+
+def _scan_json_arrays(text: str, decoder: json.JSONDecoder) -> Tuple[Optional[List], bool]:
+    """Scan ``text`` for JSON arrays using ``raw_decode``.
+
+    Returns ``(dict_list, saw_empty_list)`` where ``dict_list`` is the first
+    decoded JSON list containing at least one ``dict`` entry, or ``None`` if
+    none was found.
+    """
+    saw_empty_list = False
+    pos = 0
+    length = len(text)
+    while pos < length:
+        start = text.find("[", pos)
+        if start == -1:
+            break
+        try:
+            decoded, end = decoder.raw_decode(text, start)
+        except json.JSONDecodeError:
+            pos = start + 1
+            continue
+        if isinstance(decoded, list):
+            if any(isinstance(item, dict) for item in decoded):
+                return decoded, saw_empty_list
+            if not decoded:
+                saw_empty_list = True
+        pos = end
+    return None, saw_empty_list
+
+
+def _extract_review_json_array(text: str) -> Optional[List]:
+    """Extract the review JSON array from cleaned LLM output.
+
+    Inspects fenced code blocks first, then scans the full text, selecting the
+    first valid JSON list that contains dict entries. Returns ``[]`` if only an
+    empty JSON array was decoded, or ``None`` if no valid JSON array exists.
+    """
+    decoder = json.JSONDecoder()
+    saw_empty_list = False
+
+    for match in _FENCED_BLOCK_RE.finditer(text):
+        candidate, block_empty = _scan_json_arrays(match.group(1), decoder)
+        if candidate is not None:
+            return candidate
+        saw_empty_list = saw_empty_list or block_empty
+
+    candidate, full_empty = _scan_json_arrays(text, decoder)
+    if candidate is not None:
+        return candidate
+    if saw_empty_list or full_empty:
+        return []
+    return None
 
 
 def _compile_person_pattern(glossary: Optional[Dict]) -> Optional[re.Pattern]:
@@ -296,24 +350,17 @@ def _parse_review_response(
     dropped rather than mapped to cue 0.
     Lines with avg score < retranslation_threshold get needs_retranslation=True.
     """
-    # Strip any markdown fencing the LLM might have added
-    cleaned = response.strip()
-    cleaned = re.sub(r'^```(?:json)?\s*', '', cleaned)
-    cleaned = re.sub(r'\s*```$', '', cleaned)
-
-    # Find the JSON array
-    json_match = re.search(r'\[.*\]', cleaned, re.DOTALL)
-    if not json_match:
-        logger.warning("Reviewer response contained no JSON array")
+    # Strip reasoning blocks emitted by thinking models before scanning for JSON
+    cleaned = strip_reasoning_blocks(response or "").strip()
+    if not cleaned:
         return []
 
-    try:
-        items = json.loads(json_match.group())
-    except json.JSONDecodeError as e:
-        logger.warning(f"Failed to parse reviewer JSON: {e}")
+    # Decode the review JSON array from fenced blocks or raw text
+    items = _extract_review_json_array(cleaned)
+    if items is None:
+        logger.warning("Reviewer response contained no valid JSON array")
         return []
-
-    if not isinstance(items, list):
+    if not items:
         return []
 
     allowed_set = set(allowed_indices) if allowed_indices is not None else None
