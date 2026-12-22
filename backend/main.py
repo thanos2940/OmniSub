@@ -718,6 +718,10 @@ def _redeem_ws_ticket(ticket: str) -> bool:
     return expires is not None and expires > time.monotonic()
 
 
+_WS_IDLE_TIMEOUT_SECONDS = 90.0
+_WS_PONG_TIMEOUT_SECONDS = 2.0
+
+
 @app.websocket("/api/ws")
 @app.websocket("/ws")
 async def websocket_endpoint(websocket: WebSocket):
@@ -736,12 +740,28 @@ async def websocket_endpoint(websocket: WebSocket):
     await broadcaster.connect(websocket)
     try:
         while True:
-            data = await websocket.receive_text()
+            data = await asyncio.wait_for(
+                websocket.receive_text(),
+                timeout=_WS_IDLE_TIMEOUT_SECONDS,
+            )
             if data == "ping":
-                await websocket.send_text("pong")
+                await asyncio.wait_for(
+                    websocket.send_text("pong"),
+                    timeout=_WS_PONG_TIMEOUT_SECONDS,
+                )
+    except (asyncio.TimeoutError, TimeoutError):
+        try:
+            await asyncio.wait_for(
+                websocket.close(code=1001),
+                timeout=_WS_PONG_TIMEOUT_SECONDS,
+            )
+        except Exception:
+            pass
     except WebSocketDisconnect:
-        broadcaster.disconnect(websocket)
+        pass
     except Exception:
+        pass
+    finally:
         broadcaster.disconnect(websocket)
 
 

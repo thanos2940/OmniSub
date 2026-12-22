@@ -7,24 +7,41 @@ disk sync status, etc.) to all connected browser clients.
 """
 
 import asyncio
+from collections import deque
+import inspect
 import logging
 import threading
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Deque, Dict, List, Optional
 from fastapi import WebSocket
 
 logger = logging.getLogger("omnisub.events")
 
+DEFAULT_SEND_TIMEOUT = 2.0
+DEFAULT_MAX_PENDING_BROADCASTS = 256
+
+
 class EventBroadcaster:
     """Manages WebSocket clients, event buffering, and real-time broadcasts."""
 
-    def __init__(self, max_history: int = 100):
+    def __init__(
+        self,
+        max_history: int = 100,
+        send_timeout: float = DEFAULT_SEND_TIMEOUT,
+        max_pending_broadcasts: int = DEFAULT_MAX_PENDING_BROADCASTS,
+    ):
         self.active_connections: List[WebSocket] = []
         self._history: List[Dict[str, Any]] = []
         self._max_history = max_history
+        self._send_timeout = send_timeout
+        self._max_pending_broadcasts = max(1, max_pending_broadcasts)
         self._lock = threading.Lock()
         self._counter = 0
         self._main_loop: Optional[asyncio.AbstractEventLoop] = None
+        self._pending_broadcasts: Deque[Dict[str, Any]] = deque(maxlen=self._max_pending_broadcasts)
+        self._drain_task: Optional[asyncio.Task] = None
+        self._drain_scheduled: bool = False
+        self._drain_loop: Optional[asyncio.AbstractEventLoop] = None
 
     def set_event_loop(self, loop: asyncio.AbstractEventLoop) -> None:
         """Register the application's primary asyncio event loop."""
@@ -54,17 +71,43 @@ class EventBroadcaster:
                 self.active_connections.remove(websocket)
         logger.debug(f"WebSocket client disconnected. Active connections: {len(self.active_connections)}")
 
+    async def _close_best_effort(self, websocket: WebSocket) -> None:
+        """Attempt to close an evicted WebSocket connection without blocking."""
+        close_fn = getattr(websocket, "close", None)
+        if not callable(close_fn):
+            return
+        try:
+            res = close_fn()
+            if inspect.isawaitable(res):
+                await asyncio.wait_for(res, timeout=min(self._send_timeout, 0.5))
+        except Exception:
+            pass
+
     async def broadcast_async(self, message: Dict[str, Any]) -> None:
-        """Broadcast a message to all active WebSocket connections asynchronously."""
+        """Broadcast a message to all active WebSocket connections concurrently with send timeouts."""
         with self._lock:
             connections = list(self.active_connections)
 
-        dead_connections = []
-        for ws in connections:
-            try:
-                await ws.send_json(message)
-            except Exception as e:
-                logger.debug(f"Error sending to WebSocket client: {e}")
+        if not connections:
+            return
+
+        async def _send_one(ws: WebSocket) -> None:
+            await asyncio.wait_for(ws.send_json(message), timeout=self._send_timeout)
+
+        results = await asyncio.gather(
+            *(_send_one(ws) for ws in connections),
+            return_exceptions=True,
+        )
+
+        dead_connections: List[WebSocket] = []
+        for ws, result in zip(connections, results):
+            if isinstance(result, BaseException):
+                if isinstance(result, asyncio.CancelledError):
+                    raise result
+                if isinstance(result, (asyncio.TimeoutError, TimeoutError)):
+                    logger.debug(f"WebSocket send timed out after {self._send_timeout}s; evicting client")
+                else:
+                    logger.debug(f"Error sending to WebSocket client: {result}")
                 dead_connections.append(ws)
 
         if dead_connections:
@@ -72,6 +115,59 @@ class EventBroadcaster:
                 for d in dead_connections:
                     if d in self.active_connections:
                         self.active_connections.remove(d)
+            await asyncio.gather(
+                *(self._close_best_effort(ws) for ws in dead_connections),
+                return_exceptions=True,
+            )
+
+    def _ensure_drain_task(self, loop: asyncio.AbstractEventLoop) -> None:
+        """Start the single active drain task on ``loop`` if pending broadcasts exist."""
+        if loop.is_closed() or not loop.is_running():
+            with self._lock:
+                if self._drain_loop is loop:
+                    self._drain_scheduled = False
+                    self._drain_task = None
+                    self._drain_loop = None
+            return
+
+        with self._lock:
+            if (
+                self._drain_task is not None
+                and not self._drain_task.done()
+                and self._drain_task.get_loop() is loop
+            ):
+                return
+            if not self._pending_broadcasts:
+                self._drain_scheduled = False
+                self._drain_loop = None
+                return
+            self._drain_loop = loop
+            self._drain_task = loop.create_task(self._drain_broadcasts())
+
+    async def _drain_broadcasts(self) -> None:
+        """Drain queued WebSocket broadcast payloads in FIFO order using a single task."""
+        try:
+            while True:
+                with self._lock:
+                    if not self._pending_broadcasts:
+                        self._drain_task = None
+                        self._drain_scheduled = False
+                        self._drain_loop = None
+                        return
+                    message = self._pending_broadcasts.popleft()
+                try:
+                    await self.broadcast_async(message)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as e:
+                    logger.debug(f"Error draining broadcast message: {e}")
+        finally:
+            current = asyncio.current_task()
+            with self._lock:
+                if self._drain_task is current:
+                    self._drain_task = None
+                    self._drain_scheduled = False
+                    self._drain_loop = None
 
     def broadcast_event(self, event_type: str, data: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         """Broadcast an event to all WebSocket clients and buffer in history.
@@ -96,23 +192,53 @@ class EventBroadcaster:
             if len(self._history) > self._max_history:
                 self._history.pop(0)
 
-        # Broadcast via asyncio event loop
-        scheduled = False
+        # Resolve target running event loop (current loop or registered main loop)
+        target_loop: Optional[asyncio.AbstractEventLoop] = None
+        from_other_thread = False
         try:
             loop = asyncio.get_running_loop()
-            if loop.is_running():
-                loop.create_task(self.broadcast_async(payload))
-                scheduled = True
+            if loop.is_running() and not loop.is_closed():
+                target_loop = loop
         except RuntimeError:
             pass
 
-        # If called from a thread without an event loop, schedule onto main loop
-        if not scheduled and self._main_loop is not None:
-            try:
-                if self._main_loop.is_running():
-                    asyncio.run_coroutine_threadsafe(self.broadcast_async(payload), self._main_loop)
-            except Exception as e:
-                logger.debug(f"Failed to schedule broadcast on main event loop: {e}")
+        if target_loop is None and self._main_loop is not None:
+            main_loop = self._main_loop
+            if main_loop.is_running() and not main_loop.is_closed():
+                target_loop = main_loop
+                from_other_thread = True
+
+        if target_loop is not None:
+            should_schedule = False
+            with self._lock:
+                self._pending_broadcasts.append(payload)
+                task_active = (
+                    self._drain_task is not None
+                    and not self._drain_task.done()
+                    and self._drain_task.get_loop() is target_loop
+                )
+                scheduled_on_same_loop = (
+                    self._drain_scheduled and self._drain_loop is target_loop
+                )
+                if not task_active and not scheduled_on_same_loop:
+                    self._drain_scheduled = True
+                    self._drain_loop = target_loop
+                    should_schedule = True
+
+            if should_schedule:
+                try:
+                    if from_other_thread:
+                        target_loop.call_soon_threadsafe(self._ensure_drain_task, target_loop)
+                    else:
+                        self._ensure_drain_task(target_loop)
+                except Exception as e:
+                    with self._lock:
+                        if self._drain_loop is target_loop and (
+                            self._drain_task is None or self._drain_task.done()
+                        ):
+                            self._drain_scheduled = False
+                            self._drain_loop = None
+                    logger.debug(f"Failed to schedule broadcast on event loop: {e}")
 
         return payload
 
