@@ -447,42 +447,43 @@ class SubmissionMixin:
         if tm_wb.error:
             logger.warning(f"Failed to harvest Translation Memory: {tm_wb.error}")
 
-        # Song lyrics memory: store translated lyrics for reuse across episodes
-        try:
-            from utils.ass_parser import record_song_lyrics_memory
-            pmeta = storage.load_project_metadata(project_name) or {}
-            if record_song_lyrics_memory(cues, pmeta, target_code):
-                storage.save_project_metadata(project_name, pmeta)
-        except Exception as e:
-            logger.warning(f"Failed to record song lyrics memory: {e}")
-
-        # Context guide
-        context_guide_updated = False
-        guide = context_guide or self._extract_context_guide(
-            (folder / aw.GUIDE_FILE).read_text(encoding="utf-8") if (folder / aw.GUIDE_FILE).is_file() else "", project_name)
-        if guide:
-            context_guide_updated = self.save_context_guide(project_name, guide)
-
-        # Glossary
-        terms_raw = new_terms
-        if not terms_raw and (folder / aw.TERMS_FILE).is_file():
+        with storage.get_project_lock(project_name):
+            # Song lyrics memory: store translated lyrics for reuse across episodes
             try:
-                terms_raw = json.loads((folder / aw.TERMS_FILE).read_text(encoding="utf-8") or "[]")
+                from utils.ass_parser import record_song_lyrics_memory
+                pmeta = storage.load_project_metadata(project_name) or {}
+                if record_song_lyrics_memory(cues, pmeta, target_code):
+                    storage.save_project_metadata(project_name, pmeta)
             except Exception as e:
-                logger.warning(f"Could not parse {aw.TERMS_FILE} in {folder}: {e}")
-        terms = self._merge_terms(project_name, terms_raw, target_code) if terms_raw else {"added": 0, "updated": 0, "conflicts": []}
+                logger.warning(f"Failed to record song lyrics memory: {e}")
 
-        # Episode summary
-        summary_saved = False
-        summary = (episode_summary or "").strip()
-        if not summary and (folder / aw.SUMMARY_FILE).is_file():
-            summary = (folder / aw.SUMMARY_FILE).read_text(encoding="utf-8").strip()
-        if summary:
-            try:
-                EpisodeSummaryManager(project_name).save_summary(episode_name, summary)
-                summary_saved = True
-            except Exception as e:
-                logger.warning(f"Failed to save episode summary: {e}")
+            # Context guide
+            context_guide_updated = False
+            guide = context_guide or self._extract_context_guide(
+                (folder / aw.GUIDE_FILE).read_text(encoding="utf-8") if (folder / aw.GUIDE_FILE).is_file() else "", project_name)
+            if guide:
+                context_guide_updated = self.save_context_guide(project_name, guide)
+
+            # Glossary
+            terms_raw = new_terms
+            if not terms_raw and (folder / aw.TERMS_FILE).is_file():
+                try:
+                    terms_raw = json.loads((folder / aw.TERMS_FILE).read_text(encoding="utf-8") or "[]")
+                except Exception as e:
+                    logger.warning(f"Could not parse {aw.TERMS_FILE} in {folder}: {e}")
+            terms = self._merge_terms(project_name, terms_raw, target_code) if terms_raw else {"added": 0, "updated": 0, "conflicts": []}
+
+            # Episode summary
+            summary_saved = False
+            summary = (episode_summary or "").strip()
+            if not summary and (folder / aw.SUMMARY_FILE).is_file():
+                summary = (folder / aw.SUMMARY_FILE).read_text(encoding="utf-8").strip()
+            if summary:
+                try:
+                    EpisodeSummaryManager(project_name).save_summary(episode_name, summary)
+                    summary_saved = True
+                except Exception as e:
+                    logger.warning(f"Failed to save episode summary: {e}")
 
         # Export (primary language: next to the video, named after the current video file)
         exported_path = None

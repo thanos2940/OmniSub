@@ -264,7 +264,6 @@ class AgentRunner(ModelsMixin, ClaimsMixin, EpisodeMixin, ReviewMixin, RequestsM
         self._state_dir = Path(state_dir) if state_dir else None
         self.lock = threading.RLock()
         self.claim_lock = threading.Lock()       # one claim at a time (per-show limits stay exact)
-        self.submit_lock = threading.Lock()      # submits write project metadata: one at a time
         self.stop_event = threading.Event()
         self.draining = threading.Event()        # graceful stop: finish the episodes in hand, take no new ones
         self.wake_gen = 0                        # bumped by nudge(): idle lanes look at the queue right away
