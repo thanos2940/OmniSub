@@ -1,25 +1,29 @@
-import { useRef } from 'react';
+import { memo, useRef } from 'react';
 import { Download, FileJson, FileSpreadsheet } from 'lucide-react';
 import { saveBlob } from '../../api';
 import { ensureUids, stripUids } from './useGlossaryState';
 
-const GlossaryImportExport = ({
+const GlossaryImportExport = memo(function GlossaryImportExport({
     glossary,
     terms,
+    getTerms,
+    termsRef,
     setTerms,
     suppressedTerms,
     projectName,
     isInternalUpdateRef,
     dirtyRef,
     toast,
-}) => {
+}) {
     const fileInputRef = useRef(null);
     const csvInputRef = useRef(null);
+
+    const resolveTerms = () => (getTerms ? getTerms() : (termsRef ? termsRef.current : (terms || [])));
 
     const handleExportJSON = () => {
         const dataStr = JSON.stringify({
             ...glossary,
-            terms: stripUids(terms),
+            terms: stripUids(resolveTerms()),
             suppressed_terms: suppressedTerms
         }, null, 2);
         saveBlob(new Blob([dataStr], { type: "application/json" }), `glossary_${projectName || glossary?.show_name || 'export'}.json`);
@@ -27,7 +31,7 @@ const GlossaryImportExport = ({
 
     const handleExportCSV = () => {
         const headers = ["term", "translation", "type", "gender", "case_sensitive", "keep_original", "description"];
-        const rows = terms.map(t => [
+        const rows = resolveTerms().map(t => [
             `"${(t.term || '').replace(/"/g, '""')}"`,
             `"${(t.translation || '').replace(/"/g, '""')}"`,
             `"${(t.type || 'other').replace(/"/g, '""')}"`,
@@ -155,6 +159,7 @@ const GlossaryImportExport = ({
             </div>
         </div>
     );
-};
+});
 
+export { GlossaryImportExport };
 export default GlossaryImportExport;

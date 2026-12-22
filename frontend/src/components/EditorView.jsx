@@ -741,7 +741,7 @@ const EditorView = React.memo(function EditorView({ data, glossary, onRetranslat
                 subtitle="Names and terms, and how this show translates them."
                 width="full"
                 className="h-[calc(100dvh-2rem)]"
-                bodyClassName="p-0 bg-gray-50 dark:bg-gray-900/50"
+                bodyClassName="p-0 bg-gray-50 dark:bg-gray-900/50 flex flex-col overflow-hidden"
             >
                 <GlossaryEditor
                     glossary={glossary}

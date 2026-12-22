@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useCallback, useRef, useState } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { Save, Sparkles, EyeOff, Globe, RotateCcw, Trash2 } from 'lucide-react';
 import { Button, Notice } from './ui';
@@ -24,9 +24,11 @@ const GlossaryEditor = ({
     const toast = useToast();
     const [showSuppressed, setShowSuppressed] = useState(false);
     const [harvestModalOpen, setHarvestModalOpen] = useState(false);
+    const tableRef = useRef(null);
 
     const {
         terms,
+        getTerms,
         setTerms,
         suppressedTerms,
         selectedTerms,
@@ -74,6 +76,11 @@ const GlossaryEditor = ({
         toast,
     });
 
+    const handleAddTermAndScroll = useCallback(() => {
+        handleAddTerm();
+        tableRef.current?.scrollToTop();
+    }, [handleAddTerm]);
+
     // The edits count as saved only once onSave resolves to anything but false, so a failed save
     // followed by a refetch does not lose them.
     const handleSave = async () => {
@@ -88,7 +95,7 @@ const GlossaryEditor = ({
     };
 
     return (
-        <div className={embedded ? 'flex flex-col' : 'flex flex-col overflow-hidden rounded-xl border border-gray-200 bg-white dark:border-gray-750 dark:bg-gray-850'}>
+        <div className={embedded ? 'flex flex-col' : 'flex h-full min-h-0 flex-col overflow-hidden rounded-xl border border-gray-200 bg-white dark:border-gray-750 dark:bg-gray-850'}>
             {/* Top Toolbar with Actions */}
             <div className="flex flex-wrap items-center justify-between gap-3 border-b border-gray-100 p-3 dark:border-gray-750 sm:px-4">
                 <div className="flex items-center gap-2 flex-wrap">
@@ -99,7 +106,7 @@ const GlossaryEditor = ({
 
                     <GlossaryImportExport
                         glossary={glossary}
-                        terms={terms}
+                        getTerms={getTerms}
                         setTerms={setTerms}
                         suppressedTerms={suppressedTerms}
                         projectName={projectName}
@@ -138,7 +145,7 @@ const GlossaryEditor = ({
                 suppressedCount={suppressedTerms.length}
                 showSuppressed={showSuppressed}
                 setShowSuppressed={setShowSuppressed}
-                onAddTerm={handleAddTerm}
+                onAddTerm={handleAddTermAndScroll}
                 readOnly={readOnly}
             />
 
@@ -245,6 +252,7 @@ const GlossaryEditor = ({
 
             {/* Glossary Table */}
             <GlossaryTable
+                ref={tableRef}
                 filteredTerms={filteredTerms}
                 selectedTerms={selectedTerms}
                 toggleSelectTerm={toggleSelectTerm}
@@ -262,6 +270,7 @@ const GlossaryEditor = ({
                 readOnly={readOnly}
                 allTypes={allTypes}
                 totalTerms={terms.length}
+                embedded={embedded}
             />
 
             {/* Term Harvester Modal */}

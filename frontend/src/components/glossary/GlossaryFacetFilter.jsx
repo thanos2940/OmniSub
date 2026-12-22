@@ -1,7 +1,8 @@
+import { memo } from 'react';
 import { Search, Plus, EyeOff } from 'lucide-react';
 import { SOURCE_FILTERS } from './useGlossaryState';
 
-const GlossaryFacetFilter = ({
+const GlossaryFacetFilter = memo(function GlossaryFacetFilter({
     searchFilter,
     setSearchFilter,
     sourceFilter,
@@ -18,7 +19,7 @@ const GlossaryFacetFilter = ({
     setShowSuppressed,
     onAddTerm,
     readOnly = false,
-}) => {
+}) {
     return (
         <div className="space-y-2.5">
             {/* Search & Source Filter Tabs */}
@@ -120,6 +121,7 @@ const GlossaryFacetFilter = ({
             </div>
         </div>
     );
-};
+});
 
+export { GlossaryFacetFilter };
 export default GlossaryFacetFilter;
