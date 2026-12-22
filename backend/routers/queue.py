@@ -173,13 +173,6 @@ def _compute_fast_queue_etag(
         lane_state = []
 
     project_key = (project or "").strip().lower()
-    scope = (db_path, project_key)
-    tracked_keys: Optional[Tuple[Tuple[str, str], ...]] = None
-    if not active_only:
-        with _completed_keys_lock:
-            tracked_keys = _completed_keys_by_scope.get(scope)
-        if tracked_keys is not None:
-            episode_store.check_metadata_files_unchanged(tracked_keys)
 
     token_payload: Dict[str, object] = {
         "project": project_key,
@@ -194,8 +187,14 @@ def _compute_fast_queue_etag(
     }
 
     if not active_only:
+        from utils import metadata_index
         from utils.concurrency_controller import concurrency_manager
         global_config = storage.load_global_config()
+        meta_db_path = metadata_index._resolve_db_path(metadata_index.DB_FILE)
+        if meta_db_path != db_path:
+            token_payload["meta_db_path"] = meta_db_path
+            token_payload["meta_db_stat"] = _stat_path(meta_db_path)
+            token_payload["meta_wal_stat"] = _stat_path(meta_db_path + "-wal")
         token_payload["meta_ver"] = episode_store.get_metadata_cache_version()
         token_payload["config"] = (
             global_config.get("queue_worker_paused", False),
@@ -207,8 +206,63 @@ def _compute_fast_queue_etag(
 
     canonical = _json.dumps(token_payload, sort_keys=True, separators=(",", ":"), default=str)
     digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:32]
-    can_short_circuit = bool(active_only) or (tracked_keys is not None)
-    return make_weak_etag(digest), can_short_circuit, db_path
+    return make_weak_etag(digest), True, db_path
+
+
+def _refresh_completed_episode_counts(project: Optional[str]) -> None:
+    """Refresh indexed counts for tracked completed episodes from disk (explicit reconcile=true)."""
+    from utils import metadata_index, storage
+    from utils.storage_modules import episode_store
+    from utils.storage_modules.stats_and_index import _index_episode
+
+    if storage.load_episode_metadata is not episode_store.load_episode_metadata:
+        return
+
+    queue = TranslationQueue()
+    db_path = str(Path(queue.db_path).resolve())
+    project_key = (project or "").strip().lower()
+    scope = (db_path, project_key)
+
+    with _completed_keys_lock:
+        tracked_keys = _completed_keys_by_scope.get(scope)
+
+    if tracked_keys is None:
+        limit = 1000 if project else 100
+        items = queue.get_all(limit=limit, include_all_kinds=True, project=project, active_only=False)
+        tracked_keys = tuple(
+            (it["project_name"], it["episode_name"])
+            for it in items
+            if it.get("status") == "completed" and it.get("project_name") and it.get("episode_name")
+        )
+
+    unique_keys = list(dict.fromkeys(tracked_keys))
+    if not unique_keys:
+        return
+
+    episode_store.check_metadata_files_unchanged(unique_keys)
+    indexed = metadata_index.get_episode_counts_batch(unique_keys)
+    any_changed = False
+    for proj, ep in unique_keys:
+        ep_meta = storage.load_episode_metadata(proj, ep)
+        if ep_meta is None:
+            if (proj, ep) in indexed:
+                metadata_index.remove(proj, ep)
+                any_changed = True
+            continue
+        disk_auto = int(ep_meta.get("auto_repaired_count") or 0)
+        has_review = "needs_review_count" in ep_meta and ep_meta.get("needs_review_count") is not None
+        disk_review = int(ep_meta.get("needs_review_count") or 0) if has_review else None
+        idx_row = indexed.get((proj, ep))
+        if (
+            idx_row is None
+            or idx_row[0] != disk_auto
+            or (disk_review is not None and idx_row[1] != disk_review)
+        ):
+            _index_episode(proj, ep, ep_meta)
+            any_changed = True
+
+    if any_changed:
+        episode_store.bump_metadata_cache_version()
 
 
 @router.get("/api/queue")
@@ -233,6 +287,8 @@ async def get_queue_status(
             await asyncio.to_thread(agent_task_service.housekeeping)
             if reconcile:
                 await asyncio.to_thread(agent_task_service.reconcile_queue_with_storage)
+                if not active_only:
+                    await asyncio.to_thread(_refresh_completed_episode_counts, project)
         except Exception:
             pass
 
@@ -324,6 +380,23 @@ def _queue_status(project: Optional[str], active_only: bool = False):
     # Enrich running items with live progress from the in-memory job registry
     # (the worker tracks per-scene status under the "bg_<id>" job), so the queue UI
     # can show a real progress bar instead of just "running".
+    from utils import metadata_index
+    from utils.storage_modules import episode_store
+
+    use_index_counts = (
+        not active_only
+        and storage.load_episode_metadata is episode_store.load_episode_metadata
+    )
+    indexed_counts: Dict[Tuple[str, str], Tuple[Optional[int], int]] = {}
+    if use_index_counts:
+        completed_keys = [
+            (it.get("project_name"), it.get("episode_name"))
+            for it in items
+            if it.get("status") == "completed" and it.get("project_name") and it.get("episode_name")
+        ]
+        if completed_keys:
+            indexed_counts = metadata_index.get_episode_counts_batch(completed_keys)
+
     for it in items:
         if it.get("status") == "running":
             job = jobs.get(f"bg_{it['id']}")
@@ -337,10 +410,17 @@ def _queue_status(project: Optional[str], active_only: bool = False):
                 it["cues_total"] = job.cues_total
                 it["eta_seconds"] = job.eta_seconds
         elif not active_only and it.get("status") == "completed":
-            ep_meta = storage.load_episode_metadata(it.get("project_name"), it.get("episode_name")) or {}
-            it["auto_repaired_count"] = ep_meta.get("auto_repaired_count", 0)
-            if not it.get("review_count"):
-                it["review_count"] = ep_meta.get("needs_review_count", 0)
+            key = (it.get("project_name"), it.get("episode_name"))
+            counts = indexed_counts.get(key) if use_index_counts else None
+            if counts is not None and counts[0] is not None:
+                it["auto_repaired_count"] = counts[0]
+                if not it.get("review_count"):
+                    it["review_count"] = counts[1]
+            else:
+                ep_meta = storage.load_episode_metadata(key[0], key[1]) or {}
+                it["auto_repaired_count"] = ep_meta.get("auto_repaired_count", 0)
+                if not it.get("review_count"):
+                    it["review_count"] = ep_meta.get("needs_review_count", 0)
 
     if active_only:
         return {
