@@ -1914,76 +1914,76 @@ async def _translate_episode_atomic(
     # Intra-episode consistency reconciliation
     is_whole_episode_single_call = bool(use_whole_episode and scene_chunks_translated == 0)
     if global_config.get("intra_episode_reconcile_enabled", True):
-        try:
-            from utils.consistency import (
-                _select_ledger_candidates,
-                build_intra_episode_ledger,
-                extract_verified_glossary_terms,
+        strict_audit = bool(global_config.get("intra_episode_reconcile_strict", False))
+        if is_whole_episode_single_call and not strict_audit:
+            update_job(
+                job_id,
+                log=f"{episode_name}: skipping intra-episode consistency ledger (whole-episode single-call run).",
             )
-            strict_audit = bool(global_config.get("intra_episode_reconcile_strict", False))
-            reconcile_min_freq = global_config.get("reconcile_min_freq", 2)
-            reconcile_max_terms = global_config.get("reconcile_max_terms", 15)
-            excluded_terms = None if strict_audit else extract_verified_glossary_terms(project_meta)
-            ledger_candidates = _select_ledger_candidates(
-                parsed_srt=parsed_srt,
-                reconcile_min_freq=reconcile_min_freq,
-                reconcile_max_terms=reconcile_max_terms,
-                excluded_terms=excluded_terms,
-            )
-            if not ledger_candidates:
-                if is_whole_episode_single_call and not strict_audit:
-                    update_job(
-                        job_id,
-                        log=f"{episode_name}: skipping intra-episode consistency ledger (whole-episode single-call run; no unverified repeated terms).",
-                    )
-                    qc_stages["consistency_ledger"] = "skipped (whole-episode, no unverified candidates)"
-                else:
+            qc_stages["consistency_ledger"] = "skipped (whole-episode single-call)"
+        else:
+            try:
+                from utils.consistency import (
+                    _select_ledger_candidates,
+                    build_intra_episode_ledger,
+                    extract_verified_glossary_terms,
+                )
+                reconcile_min_freq = global_config.get("reconcile_min_freq", 2)
+                reconcile_max_terms = global_config.get("reconcile_max_terms", 15)
+                excluded_terms = None if strict_audit else extract_verified_glossary_terms(project_meta)
+                ledger_candidates = _select_ledger_candidates(
+                    parsed_srt=parsed_srt,
+                    reconcile_min_freq=reconcile_min_freq,
+                    reconcile_max_terms=reconcile_max_terms,
+                    excluded_terms=excluded_terms,
+                )
+                if not ledger_candidates:
                     update_job(
                         job_id,
                         log=f"{episode_name}: skipping intra-episode consistency ledger (no unverified repeated terms).",
                     )
                     qc_stages["consistency_ledger"] = "skipped (no unverified candidates)"
-            else:
-                update_job(job_id, log=f"Running intra-episode consistency reconciliation for {episode_name}...")
-                drift_findings = await build_intra_episode_ledger(
-                    project_name=project_name,
-                    parsed_srt=parsed_srt,
-                    target_lang_code=target_lang_code,
-                    target_lang_name=target_lang,
-                    reconcile_min_freq=reconcile_min_freq,
-                    reconcile_max_terms=reconcile_max_terms,
-                    reconcile_max_occurrences_per_term=global_config.get("reconcile_max_occurrences_per_term", 12),
-                    reconcile_prompt_token_budget=global_config.get("reconcile_prompt_token_budget", 4000),
-                    project_meta=project_meta,
-                    exclude_glossary_terms=not strict_audit,
-                    preselected_candidates=ledger_candidates,
-                )
-                if drift_findings:
-                    total_minority = sum(len(d["minority_lines"]) for d in drift_findings)
-                    max_reconcile = global_config.get("reconcile_max_lines", 30)
-                    if total_minority <= max_reconcile:
-                        update_job(job_id, log=f"Found {len(drift_findings)} drifting terms affecting {total_minority} line(s). Re-translating...")
-                        retranslated_count = await _retranslate_minority_lines(
-                            project_name=project_name,
-                            parsed_srt=parsed_srt,
-                            drift_findings=drift_findings,
-                            target_lang_code=target_lang_code,
-                            target_lang_name=target_lang,
-                            job_id=job_id,
-                            rate_limiter=rate_limiter
-                        )
-                        if retranslated_count > 0:
-                            update_job(job_id, log=f"Reconciled {retranslated_count} lines successfully.")
-                        qc_stages["consistency_ledger"] = f"ok ({len(drift_findings)} terms, {retranslated_count} reconciled)"
-                    else:
-                        update_job(job_id, log=f"Drift affects {total_minority} lines (exceeds cap of {max_reconcile}), skipping auto-reconciliation.")
-                        qc_stages["consistency_ledger"] = f"ok (cap exceeded: {total_minority}>{max_reconcile})"
                 else:
-                    update_job(job_id, log="No intra-episode consistency drift detected.")
-                    qc_stages["consistency_ledger"] = "ok (0 drift)"
-        except Exception as e:
-            qc_stages["consistency_ledger"] = f"failed: {e}"
-            update_job(job_id, log=f"Intra-episode reconciliation failed (non-critical): {e}")
+                    update_job(job_id, log=f"Running intra-episode consistency reconciliation for {episode_name}...")
+                    drift_findings = await build_intra_episode_ledger(
+                        project_name=project_name,
+                        parsed_srt=parsed_srt,
+                        target_lang_code=target_lang_code,
+                        target_lang_name=target_lang,
+                        reconcile_min_freq=reconcile_min_freq,
+                        reconcile_max_terms=reconcile_max_terms,
+                        reconcile_max_occurrences_per_term=global_config.get("reconcile_max_occurrences_per_term", 12),
+                        reconcile_prompt_token_budget=global_config.get("reconcile_prompt_token_budget", 4000),
+                        project_meta=project_meta,
+                        exclude_glossary_terms=not strict_audit,
+                        preselected_candidates=ledger_candidates,
+                    )
+                    if drift_findings:
+                        total_minority = sum(len(d["minority_lines"]) for d in drift_findings)
+                        max_reconcile = global_config.get("reconcile_max_lines", 30)
+                        if total_minority <= max_reconcile:
+                            update_job(job_id, log=f"Found {len(drift_findings)} drifting terms affecting {total_minority} line(s). Re-translating...")
+                            retranslated_count = await _retranslate_minority_lines(
+                                project_name=project_name,
+                                parsed_srt=parsed_srt,
+                                drift_findings=drift_findings,
+                                target_lang_code=target_lang_code,
+                                target_lang_name=target_lang,
+                                job_id=job_id,
+                                rate_limiter=rate_limiter
+                            )
+                            if retranslated_count > 0:
+                                update_job(job_id, log=f"Reconciled {retranslated_count} lines successfully.")
+                            qc_stages["consistency_ledger"] = f"ok ({len(drift_findings)} terms, {retranslated_count} reconciled)"
+                        else:
+                            update_job(job_id, log=f"Drift affects {total_minority} lines (exceeds cap of {max_reconcile}), skipping auto-reconciliation.")
+                            qc_stages["consistency_ledger"] = f"ok (cap exceeded: {total_minority}>{max_reconcile})"
+                    else:
+                        update_job(job_id, log="No intra-episode consistency drift detected.")
+                        qc_stages["consistency_ledger"] = "ok (0 drift)"
+            except Exception as e:
+                qc_stages["consistency_ledger"] = f"failed: {e}"
+                update_job(job_id, log=f"Intra-episode reconciliation failed (non-critical): {e}")
     else:
         qc_stages["consistency_ledger"] = "skipped (disabled)"
         update_job(job_id, log=f"{episode_name}: skipping intra-episode consistency ledger (disabled in settings).")

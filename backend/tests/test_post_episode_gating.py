@@ -98,14 +98,20 @@ class RoleTrackingFakeLLM:
 
 
 @pytest.mark.asyncio
-async def test_single_episode_whole_mode_skips_summary_and_consistency_when_no_unverified_terms(
+async def test_single_episode_whole_mode_skips_summary_and_consistency_with_repeated_nouns(
     tmp_path, monkeypatch
 ):
     originals = [
         "Call the Hashira.",
         "The Hashira arrived.",
         "Trust the Hashira.",
-    ] + ["I don't know what we're gonna do."] * 25
+        "Catch the morning train.",
+        "The train leaves at dawn.",
+        "Take him to the hospital.",
+        "The hospital is two blocks away.",
+        "Ask the doctor for help.",
+        "The doctor checked his pulse.",
+    ] + ["I don't know what we're gonna do."] * 19
     job_id = _setup_project(
         tmp_path,
         monkeypatch,
@@ -116,6 +122,11 @@ async def test_single_episode_whole_mode_skips_summary_and_consistency_when_no_u
     monkeypatch.setattr("adk_agents.llm_factory.generate", fake_llm)
     summary_spy = AsyncMock(return_value="Should not be called")
     monkeypatch.setattr("adk_agents.operations.generate_episode_summary_adk", summary_spy)
+
+    def _fail_if_called(*args, **kwargs):
+        raise AssertionError("_select_ledger_candidates should not be called on whole-episode single-call runs")
+
+    monkeypatch.setattr("utils.consistency._select_ledger_candidates", _fail_if_called)
 
     cfg = {**BASE_CONFIG, "episode_request_mode": "whole"}
     ok = await translation_service._translate_episode_atomic(
@@ -139,12 +150,74 @@ async def test_single_episode_whole_mode_skips_summary_and_consistency_when_no_u
     summary_spy.assert_not_awaited()
 
     logs = "\n".join(jobs[job_id].logs)
-    assert "skipping intra-episode consistency ledger" in logs
+    assert "skipping intra-episode consistency ledger (whole-episode single-call run)" in logs
     assert "no cross-episode context needed" in logs
 
     meta = storage.load_episode_metadata("TP", "Movie")
-    assert meta["qc_stages"]["consistency_ledger"] == "skipped (whole-episode, no unverified candidates)"
+    assert meta["qc_stages"]["consistency_ledger"] == "skipped (whole-episode single-call)"
     assert meta["qc_stages"]["episode_summary"] == "skipped (single-episode project)"
+
+
+@pytest.mark.asyncio
+async def test_whole_mode_fallback_to_scenes_runs_consistency_ledger(tmp_path, monkeypatch):
+    originals = [
+        "Call the Hashira.",
+        "The Hashira arrived.",
+        "Catch the morning train.",
+        "The train leaves at dawn.",
+        "Take him to the hospital.",
+        "The hospital is two blocks away.",
+        "Ask the doctor for help.",
+        "The doctor checked his pulse.",
+    ] + ["I don't know what we're gonna do."] * 16
+    job_id = _setup_project(
+        tmp_path,
+        monkeypatch,
+        episodes={"Movie": _make_rows(originals)},
+        glossary_terms=[{"term": "Hashira", "translation": "Χασίρα"}],
+    )
+
+    class FailWholeThenSucceedLLM(RoleTrackingFakeLLM):
+        def __init__(self):
+            super().__init__()
+            self._failed_first_translation = False
+
+        async def __call__(self, model_name, prompt, **kwargs):
+            role = kwargs.get("role", "other")
+            if role == "translation" and not self._failed_first_translation:
+                self._failed_first_translation = True
+                raise RuntimeError("simulated whole-episode failure")
+            return await super().__call__(model_name, prompt, **kwargs)
+
+    fake_llm = FailWholeThenSucceedLLM()
+    monkeypatch.setattr("adk_agents.llm_factory.generate", fake_llm)
+
+    cfg = {**BASE_CONFIG, "episode_request_mode": "whole", "max_lines_per_scene": 10}
+    ok = await translation_service._translate_episode_atomic(
+        job_id=job_id,
+        project_name="TP",
+        episode_name="Movie",
+        target_lang="Greek",
+        shared_agent=None,
+        rate_limiter=no_op_rate_limiter,
+        semaphore=asyncio.Semaphore(2),
+        global_config=cfg,
+        total_episodes=1,
+        episode_idx=0,
+        start_progress=0.0,
+        model_name="gemini-2.5-flash",
+    )
+
+    assert ok is True
+    consistency_calls = [c for c in fake_llm.calls if c["role"] == "consistency"]
+    assert len(consistency_calls) == 1
+    assert 'Term: "train"' in consistency_calls[0]["prompt"]
+    assert 'Term: "hospital"' in consistency_calls[0]["prompt"]
+    assert 'Term: "doctor"' in consistency_calls[0]["prompt"]
+    assert 'Term: "hashira"' not in consistency_calls[0]["prompt"]
+
+    meta = storage.load_episode_metadata("TP", "Movie")
+    assert meta["qc_stages"]["consistency_ledger"] == "ok (0 drift)"
 
 
 @pytest.mark.asyncio
