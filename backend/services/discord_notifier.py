@@ -4,7 +4,11 @@ import logging
 from typing import Dict, Optional
 from datetime import datetime, timezone
 
-from utils.url_validation import validate_discord_webhook_url
+from utils.url_validation import (
+    create_safe_discord_async_http_client,
+    create_safe_discord_http_client,
+    validate_discord_webhook_url,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -56,7 +60,7 @@ class DiscordNotifier:
 
         try:
             validated_url = await asyncio.to_thread(validate_discord_webhook_url, self.webhook_url)
-            async with httpx.AsyncClient(timeout=10.0, follow_redirects=False) as client:
+            async with create_safe_discord_async_http_client(timeout=10.0) as client:
                 response = await client.post(validated_url, json={"embeds": [embed]})
                 if response.status_code >= 400:
                     logger.error(f"Discord webhook failed with status {response.status_code}: {response.text}")
@@ -81,7 +85,8 @@ def send_embed_sync(webhook_url: Optional[str], embed: Dict, timeout: float = 10
         return False
     try:
         validated_url = validate_discord_webhook_url(webhook_url)
-        response = httpx.post(validated_url, json={"embeds": [embed]}, timeout=timeout, follow_redirects=False)
+        with create_safe_discord_http_client(timeout=timeout) as client:
+            response = client.post(validated_url, json={"embeds": [embed]})
         if response.status_code >= 400:
             logger.error(f"Discord webhook failed with status {response.status_code}: {response.text}")
             return False
