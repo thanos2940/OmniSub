@@ -6,7 +6,7 @@ Measures translated lines against configurable limits, can re-wrap over-long lin
 """
 
 import re
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
 from utils.language_profiles import get_profile
 from utils.srt_parser import timecode_to_ms
@@ -15,6 +15,13 @@ from utils.translation_lookup import get_entry_translation, set_entry_translatio
 _TAG_RE = re.compile(r"(<[^>]+>|\{[^}]+\})")
 _VISUAL_LINE_BREAK_RE = re.compile(r"\r?\n|\\[Nn]")
 _CLOSING_HTML_TAG_RE = re.compile(r"^(?:</[^>]+>)+$")
+_VOID_HTML_TAGS = frozenset({
+    "area", "base", "br", "col", "embed", "hr", "img", "input",
+    "link", "meta", "param", "source", "track", "wbr",
+})
+_BALANCE_TOKEN_RE = re.compile(
+    r"\{[^}]+\}|<(/?)([A-Za-z][A-Za-z0-9]*)(?:\s[^<>]*?)?\s*(/?)>"
+)
 
 
 def split_visual_lines(text: str) -> List[str]:
@@ -319,6 +326,53 @@ def is_dash_dialogue(text: str) -> bool:
     return sum(1 for l in split_visual_lines(text or "") if _DASH_LINE_RE.match(_visible_text(l))) >= 2
 
 
+def _balance_html_tags_across_parts(parts: List[str]) -> List[str]:
+    """Close open paired HTML tags at each split boundary and reopen them on the next part.
+
+    Preserves exact original opening tags (including attributes like ``<font color="#ffff00">``),
+    ignores void/self-closing HTML tags, ASS ``{...}`` override blocks, non-tag angle brackets,
+    and orphan closing tags, and never appends synthetic closing tags after the final part.
+    """
+    if len(parts) < 2:
+        return parts
+
+    balanced: List[str] = []
+    open_stack: List[Tuple[str, str]] = []
+    last_idx = len(parts) - 1
+
+    for idx, part in enumerate(parts):
+        prefix = "".join(open_tag for _, open_tag in open_stack)
+
+        for match in _BALANCE_TOKEN_RE.finditer(part):
+            tag_name = match.group(2)
+            if not tag_name:
+                # ASS {...} override block — leave untouched.
+                continue
+            is_closing = bool(match.group(1))
+            is_self_closing = bool(match.group(3))
+            name_lower = tag_name.lower()
+
+            if is_self_closing or name_lower in _VOID_HTML_TAGS:
+                continue
+
+            if is_closing:
+                for stack_idx in range(len(open_stack) - 1, -1, -1):
+                    if open_stack[stack_idx][0] == name_lower:
+                        open_stack.pop(stack_idx)
+                        break
+            else:
+                open_stack.append((name_lower, match.group(0)))
+
+        suffix = (
+            "".join(f"</{name}>" for name, _ in reversed(open_stack))
+            if idx < last_idx
+            else ""
+        )
+        balanced.append(f"{prefix}{part}{suffix}")
+
+    return balanced
+
+
 def split_text_parts(
     text: str,
     max_chars: int,
@@ -344,10 +398,11 @@ def split_text_parts(
     if parts_n >= len(units):
         return [wrapped]
     parts = _balanced_split(units, parts_n, _visible_len(flat), sep=sep)
-    return [
+    wrapped_parts = [
         wrap_text(p, max_chars, max_lines, target_lang_code=target_lang_code, line_break=break_sep)
         for p in parts
     ]
+    return _balance_html_tags_across_parts(wrapped_parts)
 
 
 def autobalance_rows(
