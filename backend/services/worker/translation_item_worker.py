@@ -148,6 +148,11 @@ def _resolve_glossary_stage_batch_threshold(global_config: Optional[Dict[str, An
         return DEFAULT_GLOSSARY_STAGE_BATCH_THRESHOLD
 
 
+def _resolve_glossary_harvest_max_terms(global_config: Optional[Dict[str, Any]]) -> int:
+    from services.term_harvester import resolve_glossary_harvest_max_terms
+    return resolve_glossary_harvest_max_terms(global_config)
+
+
 def _stage_and_maybe_flush_glossary_terms(
     *,
     project_name: str,
@@ -814,7 +819,10 @@ async def process_translation_item(*args, **kwargs) -> None:
 
                 # Enhance project glossary with newly discovered terms from this episode
                 new_terms = []
-                if options.get("enhance_glossary", True):
+                enhance_glossary_enabled = bool(options.get("enhance_glossary", True))
+                raw_suggest = global_config.get("new_terms_suggest_enabled", True) if isinstance(global_config, dict) else True
+                new_terms_suggest_enabled = True if raw_suggest is None else bool(raw_suggest)
+                if enhance_glossary_enabled and new_terms_suggest_enabled:
                     try:
                         job_obj = jobs.get(job_id)
                         job_result = (job_obj.result or {}) if job_obj else {}
@@ -825,11 +833,32 @@ async def process_translation_item(*args, **kwargs) -> None:
                                 log=f"Using {len(new_terms)} in-band term(s) from {episode_name}; skipping post-episode harvest call.",
                             )
                         else:
-                            from services.term_harvester import harvest_terms_for_episode
-                            update_job(job_id, log=f"Harvesting newly discovered terms from {episode_name} to enhance project glossary...")
-                            new_terms = await harvest_terms_for_episode(project_name, episode_name)
+                            from services.term_harvester import count_glossary_terms, harvest_terms_for_episode
+                            harvest_max_terms = _resolve_glossary_harvest_max_terms(global_config)
+                            resolved_meta = storage.load_resolved_project_metadata(project_name)
+                            current_glossary = (
+                                resolved_meta.get("glossary")
+                                if isinstance(resolved_meta, dict)
+                                else (glossary if isinstance(glossary, dict) else (project_meta or {}).get("glossary"))
+                            )
+                            existing_term_count = count_glossary_terms(current_glossary)
+                            if harvest_max_terms > 0 and existing_term_count >= harvest_max_terms:
+                                skip_msg = (
+                                    f"Skipping post-episode term harvesting for {episode_name}: "
+                                    f"project glossary has {existing_term_count} term(s), "
+                                    f"meeting maturity cap ({harvest_max_terms})."
+                                )
+                                update_job(job_id, log=skip_msg)
+                                logger.info(skip_msg)
+                            else:
+                                update_job(job_id, log=f"Harvesting newly discovered terms from {episode_name} to enhance project glossary...")
+                                new_terms = await harvest_terms_for_episode(project_name, episode_name)
                     except Exception as harvest_err:
                         logger.warning(f"Glossary auto-enhancement after {episode_name} failed (non-fatal): {harvest_err}")
+                elif enhance_glossary_enabled and not new_terms_suggest_enabled:
+                    skip_msg = f"Skipping post-episode term harvesting for {episode_name}: new_terms_suggest_enabled is disabled."
+                    update_job(job_id, log=skip_msg)
+                    logger.info(skip_msg)
 
                 if new_terms or await asyncio.to_thread(_staged_glossary_path(project_name).exists):
                     try:

@@ -253,6 +253,7 @@ class SettingsRequest(BaseModel):
     # D7 — glossary growth piggybacked on translation responses.
     new_terms_suggest_enabled: Optional[bool] = True
     glossary_stage_batch_threshold: Optional[int] = 25
+    glossary_harvest_max_terms: Optional[int] = 150
     # D8 — cost controls.
     daily_budget_usd: Optional[float] = 0.0  # 0 = no cap
     # D12 — local lane: sequential scene order (quality over latency).

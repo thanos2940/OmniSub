@@ -304,7 +304,8 @@ async def _process_batch_translation(
     model: str, enhance_glossary_flag: bool, is_simple_pipeline: bool = False,
     context_model: Optional[str] = None,
     glossary_model: Optional[str] = None,
-    force: bool = False
+    force: bool = False,
+    live_cartographer: bool = False,
 ) -> None:
     """Process batch translation across multiple episodes with optional auto-pipeline steps."""
     update_job(job_id, status="running", progress=0.0, message="Starting translation...", log="Job started")
@@ -333,7 +334,7 @@ async def _process_batch_translation(
             context_guide=context_guide,
             cartographer_model=model,
             translator_model=model,
-            skip_glossary_step=not enhance_glossary_flag,
+            skip_glossary_step=not live_cartographer,
             temperature=storage.get_project_setting(metadata, "temperature"),
             top_k=storage.get_project_setting(metadata, "top_k"),
             top_p=storage.get_project_setting(metadata, "top_p"),
@@ -411,7 +412,7 @@ async def _process_batch_translation(
                     context_guide=context_guide,
                     cartographer_model=model,
                     translator_model=model,
-                    skip_glossary_step=True if is_simple_pipeline else not enhance_glossary_flag,
+                    skip_glossary_step=True if is_simple_pipeline else not live_cartographer,
                     temperature=storage.get_project_setting(metadata, "temperature"),
                     top_k=storage.get_project_setting(metadata, "top_k"),
                     top_p=storage.get_project_setting(metadata, "top_p"),
