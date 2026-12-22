@@ -972,6 +972,7 @@ def test_run_once_shares_window_context_batches_writeback_and_records_lyrics(mon
         "compile_bible": [],
         "tm_init": [],
         "project_vocabulary": [],
+        "matcher_init": 0,
         "save_episode": [],
         "get_project_line_frequencies": [],
         "tm_add_translations": [],
@@ -1031,6 +1032,14 @@ def test_run_once_shares_window_context_batches_writeback_and_records_lyrics(mon
         return {"hero", "villain"}
 
     monkeypatch.setattr(gj_mod, "project_vocabulary", fake_project_vocab)
+
+    orig_matcher_init = gj_mod.Matcher.__init__
+
+    def spy_matcher_init(self, *args, **kwargs):
+        counts["matcher_init"] += 1
+        return orig_matcher_init(self, *args, **kwargs)
+
+    monkeypatch.setattr(gj_mod.Matcher, "__init__", spy_matcher_init)
 
     class SpyTM:
         def __init__(self, project, lang_code=None):
@@ -1144,8 +1153,9 @@ def test_run_once_shares_window_context_batches_writeback_and_records_lyrics(mon
     assert len(counts["compile_bible"]) == 3
     # - TranslationMemory init: (ShowA, el), (ShowA, fr), (ShowB, el) -> 3 (not 4)
     assert counts["tm_init"] == [("ShowA", "el"), ("ShowA", "fr"), ("ShowB", "el")]
-    # - project_vocabulary: once per project (ShowA, ShowB) -> 2 (not 4)
+    # - project_vocabulary & Matcher: once per project (ShowA, ShowB) -> 2 (not 4)
     assert counts["project_vocabulary"] == ["ShowA", "ShowB"]
+    assert counts["matcher_init"] == 2
     # - load_project_metadata during planning: ShowA once, ShowB once (+1 reload for ShowA lyrics save)
     assert counts["load_project_metadata"].count("ShowB") == 1
     assert counts["load_project_metadata"].count("ShowA") == 2  # 1 plan + 1 save merge
@@ -1180,6 +1190,7 @@ def test_run_once_shares_window_context_batches_writeback_and_records_lyrics(mon
     assert counts["compile_bible"].count(("ShowB", "Greek", "gemini-flash-lite-latest")) == 2
     assert counts["tm_init"].count(("ShowB", "el")) == 2
     assert counts["project_vocabulary"].count("ShowB") == 2
+    assert counts["matcher_init"] == 3
 
 
 def test_run_once_flushes_lyrics_memory_after_local_100_percent_tm_completion(monkeypatch):

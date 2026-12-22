@@ -33,6 +33,7 @@ from utils.rate_limiter import RateLimiter, DailyLimitExhausted, active_model_va
 from utils.api_call_wrapper import rate_limited_call
 from utils.translation_memory import (
     TranslationMemory,
+    build_glossary_matcher,
     filter_glossary_for_chunk,
     build_priority_glossary_block,
     sample_lines_for_few_shot,
@@ -672,6 +673,11 @@ async def _translate_episode_atomic(
             _glossary_vocab = project_vocabulary(project_name)
         except Exception:
             _glossary_vocab = None
+    _glossary_matcher = (
+        build_glossary_matcher(glossary, vocab=_glossary_vocab)
+        if len((glossary or {}).get("terms") or []) > SYSTEM_GLOSSARY_LIMIT
+        else None
+    )
 
     bible = None
     in_band_terms_collected = False
@@ -712,7 +718,12 @@ async def _translate_episode_atomic(
                 # own terms must come with the request.
                 if len((glossary or {}).get("terms") or []) > SYSTEM_GLOSSARY_LIMIT:
                     _whole_sources = [parsed_srt[i].get("original", "") for i in remaining]
-                    _whole_filtered = filter_glossary_for_chunk(glossary, _whole_sources, vocab=_glossary_vocab)
+                    _whole_filtered = filter_glossary_for_chunk(
+                        glossary,
+                        _whole_sources,
+                        vocab=_glossary_vocab,
+                        matcher=_glossary_matcher,
+                    )
                     if _whole_filtered.get("terms"):
                         if use_context_cache and failover_state["context_cache_name"]:
                             from utils.translation_memory import build_priority_glossary_reminder_block
@@ -980,7 +991,12 @@ async def _translate_episode_atomic(
 
             filtered_glossary = None
             if len((glossary or {}).get("terms") or []) > SYSTEM_GLOSSARY_LIMIT:
-                filtered_glossary = filter_glossary_for_chunk(glossary, source_texts, vocab=_glossary_vocab)
+                filtered_glossary = filter_glossary_for_chunk(
+                    glossary,
+                    source_texts,
+                    vocab=_glossary_vocab,
+                    matcher=_glossary_matcher,
+                )
 
             def _scene_priority_block(cache_active: bool) -> str:
                 if not filtered_glossary or not filtered_glossary.get("terms"):
