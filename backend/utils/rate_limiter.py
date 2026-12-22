@@ -426,6 +426,18 @@ class RateLimiter:
                 "remaining_daily": remaining_daily,
             }
 
+    def update_limits(self, requests_per_minute: int, daily_limit: int) -> None:
+        """Update RPM and daily limits in place while preserving active backoff and daily state."""
+        with self._lock:
+            now = time.time()
+            self.requests_per_minute = requests_per_minute
+            self.daily_limit = daily_limit
+            ceiling = float(requests_per_minute)
+            if now < self._backoff_until:
+                self._tokens = max(0.0, min(self._tokens, min(1.0, ceiling)))
+            else:
+                self._tokens = min(self._tokens, ceiling)
+
     def get_stats(self) -> Dict:
         now = time.time()
         with self._lock:
@@ -529,52 +541,118 @@ class PerModelRateLimiter:
             self._deferred_timer = None
         self.save_state(force=True)
 
-    def load_config_and_state(self):
-        with self._lock:
+    @staticmethod
+    def _normalize_rate_limits(raw_rate_limits: Optional[Dict[str, Dict]]) -> Dict[str, Dict]:
+        normalized = {
+            model: dict(limits) if isinstance(limits, dict) else {}
+            for model, limits in (raw_rate_limits or {}).items()
+        }
+        if "default" not in normalized:
+            normalized["default"] = {"rpm": 15, "rpd": 1500}
+        return normalized
+
+    @staticmethod
+    def _apply_persisted_state(limiter: RateLimiter, m_state: Dict, rpm: int, now: float) -> None:
+        with limiter._lock:
+            limiter._daily_count = m_state.get("daily_count", 0)
+            limiter._daily_reset = m_state.get("daily_reset", now + 86400)
+            limiter._daily_exhausted = m_state.get("daily_exhausted", False)
+            # Exhaustion is API-429-driven, not count-driven.
+            # Only the daily-reset boundary clears it on load, so a key that
+            # hit its real quota stays latched across restarts.
+            if limiter._daily_exhausted and now >= limiter._daily_reset:
+                limiter._daily_exhausted = False
+                limiter._daily_count = 0
+                limiter._daily_reset = _calculate_next_daily_reset(now)
+            limiter._backoff_until = m_state.get("backoff_until", 0.0)
+            limiter._tokens = m_state.get("tokens", float(rpm))
+            if limiter._backoff_until > now:
+                limiter._tokens = max(0.0, min(limiter._tokens, min(1.0, float(rpm))))
+            else:
+                limiter._tokens = min(limiter._tokens, float(rpm))
+            limiter._last_refill = m_state.get("last_refill", now)
+            limiter._last_refill = max(limiter._last_refill, limiter._backoff_until)
+            limiter._next_daily_probe = 0.0 if not limiter._daily_exhausted else m_state.get("next_daily_probe", 0.0)
+
+    def reload_config(self, rate_limits: Optional[Dict[str, Dict]] = None) -> None:
+        """Reload RPM/RPD config in place without reading STATE_FILE or replacing existing limiters."""
+        if rate_limits is None:
             from utils.storage import load_global_config
             cfg = load_global_config()
-            self._config = cfg.get("rate_limits", {})
+            raw_rate_limits = cfg.get("rate_limits", {})
+        else:
+            raw_rate_limits = rate_limits
 
-            # Default config if not present
-            if "default" not in self._config:
-                self._config["default"] = {"rpm": 15, "rpd": 1500}
+        new_config = self._normalize_rate_limits(raw_rate_limits)
+        default_limits = new_config["default"]
+        default_rpm = default_limits.get("rpm", 15)
+        default_rpd = default_limits.get("rpd", 1500)
 
-            # Load state
-            state = {}
-            if self.STATE_FILE.exists():
-                try:
-                    state = json.loads(self.STATE_FILE.read_text(encoding='utf-8'))
-                except Exception as e:
-                    logger.error(f"Failed to load rate limiter state: {e}")
-
-            # Initialize rate limiters from config, applying saved state if valid
-            for model, limits in self._config.items():
+        with self._lock:
+            self._config = new_config
+            for model, limits in new_config.items():
                 rpm = limits.get("rpm", 15)
                 rpd = limits.get("rpd", 1500)
-                limiter = RateLimiter(requests_per_minute=rpm, daily_limit=rpd, on_change=self.save_state, model_name=model)
+                limiter = self._limiters.get(model)
+                if limiter is None:
+                    self._limiters[model] = RateLimiter(
+                        requests_per_minute=rpm,
+                        daily_limit=rpd,
+                        on_change=self.save_state,
+                        model_name=model,
+                    )
+                else:
+                    limiter.update_limits(rpm, rpd)
+
+            for model, limiter in self._limiters.items():
+                if model not in new_config:
+                    limiter.update_limits(default_rpm, default_rpd)
+
+    def load_config_and_state(self):
+        # Read config and persisted state from disk before acquiring DualLock.
+        from utils.storage import load_global_config
+        cfg = load_global_config()
+        new_config = self._normalize_rate_limits(cfg.get("rate_limits", {}))
+
+        state = {}
+        if self.STATE_FILE.exists():
+            try:
+                state = json.loads(self.STATE_FILE.read_text(encoding='utf-8'))
+            except Exception as e:
+                logger.error(f"Failed to load rate limiter state: {e}")
+
+        default_limits = new_config["default"]
+        default_rpm = default_limits.get("rpm", 15)
+        default_rpd = default_limits.get("rpd", 1500)
+
+        with self._lock:
+            self._config = new_config
+            now = time.time()
+
+            # Initialize or update rate limiters from config in place, applying saved state if valid.
+            for model, limits in new_config.items():
+                rpm = limits.get("rpm", 15)
+                rpd = limits.get("rpd", 1500)
+                limiter = self._limiters.get(model)
+                if limiter is None:
+                    limiter = RateLimiter(
+                        requests_per_minute=rpm,
+                        daily_limit=rpd,
+                        on_change=self.save_state,
+                        model_name=model,
+                    )
+                    self._limiters[model] = limiter
+                else:
+                    limiter.update_limits(rpm, rpd)
 
                 if model in state:
-                    m_state = state[model]
-                    now = time.time()
-                    limiter._daily_count = m_state.get("daily_count", 0)
-                    limiter._daily_reset = m_state.get("daily_reset", now + 86400)
-                    limiter._daily_exhausted = m_state.get("daily_exhausted", False)
-                    # Exhaustion is API-429-driven, not count-driven.
-                    # Only the daily-reset boundary clears it on load, so a key that
-                    # hit its real quota stays latched across restarts.
-                    if limiter._daily_exhausted and now >= limiter._daily_reset:
-                        limiter._daily_exhausted = False
-                        limiter._daily_count = 0
-                        limiter._daily_reset = _calculate_next_daily_reset(now)
-                    limiter._backoff_until = m_state.get("backoff_until", 0.0)
-                    limiter._tokens = m_state.get("tokens", float(rpm))
-                    if limiter._backoff_until > now:
-                        limiter._tokens = max(0.0, min(limiter._tokens, 1.0))
-                    limiter._last_refill = m_state.get("last_refill", now)
-                    limiter._last_refill = max(limiter._last_refill, limiter._backoff_until)
-                    limiter._next_daily_probe = 0.0 if not limiter._daily_exhausted else m_state.get("next_daily_probe", 0.0)
+                    self._apply_persisted_state(limiter, state[model], rpm, now)
 
-                self._limiters[model] = limiter
+            for model, limiter in self._limiters.items():
+                if model not in new_config:
+                    limiter.update_limits(default_rpm, default_rpd)
+                    if model in state:
+                        self._apply_persisted_state(limiter, state[model], default_rpm, now)
 
     def save_state(self, force: bool = False, sync: bool = False):
         """Persist limiter state, debounced. Pass ``force=True`` to write immediately."""
