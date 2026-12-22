@@ -1827,3 +1827,205 @@ class TestZeroProgressAndPartialPersistence:
         assert opts.get("mode") == "gaps"
 
 
+class TestSubmissionConcurrency:
+    def test_distinct_show_submissions_overlap_during_tm_and_export(self, tmp_path, monkeypatch):
+        import threading
+        from services.agent_tasks import submission as submission_mod
+
+        _show("ShowAlpha", ("S01E01",))
+        _show("ShowBeta", ("S01E01",))
+
+        def fast_model(engine, exe, model, prompt, *a, **k):
+            return agent_cli.Reply(text=_api_answers(prompt), seconds=0.01, tokens_in=20, tokens_out=40)
+
+        monkeypatch.setattr(agent_cli, "call_model", fast_model)
+
+        tm_barrier = threading.Barrier(2, timeout=10)
+        export_barrier = threading.Barrier(2, timeout=10)
+        tm_shows = []
+        export_shows = []
+        rec_lock = threading.Lock()
+
+        def fake_tm_writeback(cues, *, project_name, **kwargs):
+            with rec_lock:
+                tm_shows.append(project_name)
+            tm_barrier.wait()
+            return SimpleNamespace(stored_count=0, error=None)
+
+        monkeypatch.setattr(submission_mod, "writeback_filtered_translations", fake_tm_writeback)
+
+        service = AgentTaskService(tasks_dir=tmp_path / "agent_tasks")
+
+        def fake_export(project_name, episode_name, cues, overwrite=False):
+            with rec_lock:
+                export_shows.append(project_name)
+            export_barrier.wait()
+            return str(tmp_path / f"{project_name}_{episode_name}.el.srt")
+
+        monkeypatch.setattr(service, "_export", fake_export)
+
+        runner = AgentRunner(service=service, exe_override={"antigravity": FAKE}, state_dir=tmp_path / "state")
+        assert not hasattr(runner, "submit_lock")
+        runner.start({"lanes": 2, "review": "off"})
+        _join(runner, timeout=30)
+
+        assert runner.session["episodes"] == 2
+        assert set(tm_shows) == {"ShowAlpha", "ShowBeta"}
+        assert set(export_shows) == {"ShowAlpha", "ShowBeta"}
+        assert all(t == f"Ελ: {s}" for s, t in _greek("ShowAlpha", "S01E01"))
+        assert all(t == f"Ελ: {s}" for s, t in _greek("ShowBeta", "S01E01"))
+
+    def test_same_show_concurrent_submissions_preserve_metadata_and_summaries(self, tmp_path, monkeypatch):
+        import threading
+        from utils.episode_summaries import EpisodeSummaryManager
+
+        project = "SharedShow"
+        _show(project, ("S01E01", "S01E02"))
+
+        service = AgentTaskService(tasks_dir=tmp_path / "agent_tasks")
+        t1 = service.claim()
+        t2 = service.claim()
+        assert t1["success"] and t2["success"]
+
+        for task in (t1, t2):
+            folder = Path(task["workspace_dir"])
+            plan = json.loads((folder / aw.PLAN_FILE).read_text(encoding="utf-8"))
+            units = aw.units_from_plan(plan)
+            answers = {u.id: f"Ελ: {u.text}" for u in units}
+            work = folder / aw.WORK_FILE
+            work.write_text(aw.write_answers(work.read_text(encoding="utf-8"), answers), encoding="utf-8")
+
+        # Slow down read-modify-write windows so unlocked concurrent writers would drop updates.
+        orig_load_all = EpisodeSummaryManager.load_all
+        orig_load_meta = storage.load_project_metadata
+
+        def slow_load_all(self):
+            res = orig_load_all(self)
+            time.sleep(0.03)
+            return res
+
+        def slow_load_meta(name):
+            res = orig_load_meta(name)
+            if name == project:
+                time.sleep(0.02)
+            return res
+
+        monkeypatch.setattr(EpisodeSummaryManager, "load_all", slow_load_all)
+        monkeypatch.setattr(storage, "load_project_metadata", slow_load_meta)
+
+        start_barrier = threading.Barrier(2, timeout=10)
+        results = {}
+        errors = []
+
+        def submit_one(key, task_id, *, guide, terms, summary):
+            try:
+                start_barrier.wait()
+                results[key] = service.submit_task_result(
+                    task_id,
+                    context_guide=guide,
+                    new_terms=terms,
+                    episode_summary=summary,
+                )
+            except Exception as exc:
+                errors.append(exc)
+
+        th1 = threading.Thread(
+            target=submit_one,
+            args=("e1", t1["task_id"]),
+            kwargs={
+                "guide": "SharedShow takes place at the coastal station with Inspector Johnny.",
+                "terms": [{"term": "Inspector Johnny", "translation": "Επιθεωρητής Τζόνι", "category": "character"}],
+                "summary": "Johnny disappears from the coastal station late at night.",
+            },
+        )
+        th2 = threading.Thread(
+            target=submit_one,
+            args=("e2", t2["task_id"]),
+            kwargs={
+                "guide": None,
+                "terms": [{"term": "Harbor Precinct", "translation": "Λιμενικό Τμήμα", "category": "place"}],
+                "summary": "The team searches the Harbor Precinct for clues at dawn.",
+            },
+        )
+        th1.start()
+        th2.start()
+        th1.join(timeout=30)
+        th2.join(timeout=30)
+
+        assert not errors
+        assert results["e1"]["success"] and results["e2"]["success"]
+
+        meta = orig_load_meta(project) or {}
+        assert "Inspector Johnny" in (meta.get("context_guide") or "")
+        saved_terms = {t.get("term"): t.get("translation") for t in (meta.get("glossary") or {}).get("terms", [])}
+        assert saved_terms.get("Inspector Johnny") == "Επιθεωρητής Τζόνι"
+        assert saved_terms.get("Harbor Precinct") == "Λιμενικό Τμήμα"
+
+        summaries = EpisodeSummaryManager(project).load_all()
+        assert summaries.get("S01E01") == "Johnny disappears from the coastal station late at night."
+        assert summaries.get("S01E02") == "The team searches the Harbor Precinct for clues at dawn."
+
+    def test_multi_lane_distinct_show_submission_scales_near_o1(self, tmp_path, monkeypatch):
+        import threading
+        from services.agent_tasks import submission as submission_mod
+
+        shows = [f"BenchShow{i}" for i in range(4)]
+        for name in shows:
+            _show(name, ("S01E01",))
+
+        def fast_model(engine, exe, model, prompt, *a, **k):
+            return agent_cli.Reply(text=_api_answers(prompt), seconds=0.01, tokens_in=20, tokens_out=40)
+
+        monkeypatch.setattr(agent_cli, "call_model", fast_model)
+
+        io_delay = 0.12  # 0.24s per submission (TM + export); serialized 4-lane would be >= 0.96s
+        state = {"active": 0, "peak": 0, "first_enter": None, "last_exit": None}
+        state_lock = threading.Lock()
+
+        def enter_io():
+            now = time.monotonic()
+            with state_lock:
+                state["active"] += 1
+                state["peak"] = max(state["peak"], state["active"])
+                if state["first_enter"] is None:
+                    state["first_enter"] = now
+
+        def exit_io():
+            now = time.monotonic()
+            with state_lock:
+                state["active"] -= 1
+                state["last_exit"] = now
+
+        def slow_tm_writeback(cues, **kwargs):
+            enter_io()
+            try:
+                time.sleep(io_delay)
+            finally:
+                exit_io()
+            return SimpleNamespace(stored_count=0, error=None)
+
+        monkeypatch.setattr(submission_mod, "writeback_filtered_translations", slow_tm_writeback)
+
+        service = AgentTaskService(tasks_dir=tmp_path / "agent_tasks")
+
+        def slow_export(project_name, episode_name, cues, overwrite=False):
+            enter_io()
+            try:
+                time.sleep(io_delay)
+            finally:
+                exit_io()
+            return str(tmp_path / f"{project_name}_{episode_name}.el.srt")
+
+        monkeypatch.setattr(service, "_export", slow_export)
+
+        runner = AgentRunner(service=service, exe_override={"antigravity": FAKE}, state_dir=tmp_path / "state")
+        runner.start({"lanes": 4, "review": "off"})
+        _join(runner, timeout=30)
+
+        assert runner.session["episodes"] == 4
+        assert state["peak"] >= 3
+        wall = state["last_exit"] - state["first_enter"]
+        # 4 lanes overlapping 0.24s of I/O should finish well under the 0.96s serialized floor.
+        assert wall < 0.72, f"Expected near-O(1) submission overlap across 4 shows, got {wall:.3f}s (peak={state['peak']})"
+
+

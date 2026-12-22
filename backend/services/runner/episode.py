@@ -56,13 +56,8 @@ class EpisodeMixin:
             left = [u for u in units if needs(u, cur)]
         done = len(units) - len(left)
         if done > 0 and folder is not None and hasattr(self.service, "persist_partial_progress"):
-            lock = getattr(self, "submit_lock", None)
             try:
-                if lock is not None:
-                    with lock:
-                        saved = self.service.persist_partial_progress(task_id)
-                else:
-                    saved = self.service.persist_partial_progress(task_id)
+                saved = self.service.persist_partial_progress(task_id)
             except Exception as exc:
                 logger.warning(f"Could not persist partial progress for {task_id}: {exc}")
                 saved = None
@@ -201,7 +196,8 @@ class EpisodeMixin:
 
         started = time.time()
         try:
-            res = pb.bootstrap_project(project, ask, service=self.service, force=forced, write_lock=self.submit_lock)
+            res = pb.bootstrap_project(project, ask, service=self.service, force=forced,
+                                       write_lock=storage.get_project_lock(project))
         except Exception as exc:
             res = {"status": "failed", "message": f"{type(exc).__name__}: {exc}", "terms": 0, "guide": False}
         finally:
@@ -227,7 +223,7 @@ class EpisodeMixin:
         asked = path.is_file()
         try:
             additions = [l for l in path.read_text(encoding="utf-8").splitlines() if l.strip()] if asked else []
-            with self.submit_lock:
+            with storage.get_project_lock(project):
                 added = self.service.append_guide_additions(project, additions) if additions else 0
                 meta = storage.load_project_metadata(project) or {}
                 meta["guide_growth_episodes"] = 0 if asked else int(meta.get("guide_growth_episodes") or 0) + 1
@@ -486,8 +482,7 @@ class EpisodeMixin:
             work = folder / aw.WORK_FILE
             work.write_text(aw.write_answers(work.read_text(encoding="utf-8"), {u.id: "" for u in left}, clear=True),
                             encoding="utf-8")
-        with self.submit_lock:
-            res = self.service.submit_task_result(task_id, force=bool(left))
+        res = self.service.submit_task_result(task_id, force=bool(left))
         if not res.get("success"):
             self.log(f"Lane {lane + 1}: {title} could not be submitted: {res.get('message') or res.get('status')}",
                      "error")
