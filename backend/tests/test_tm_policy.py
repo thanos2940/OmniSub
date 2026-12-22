@@ -203,3 +203,109 @@ def test_writeback_filtered_translations_respects_disable_and_handles_errors(mon
     assert r3.enabled is True
     assert r3.stored_count == 0
     assert r3.error and "embedder crash" in r3.error
+
+
+def test_prefill_exact_matches_transfers_outer_wrappers_and_skips_midline_differences():
+    class StubTM:
+        def get_exact_matches(self, source_lines, **kwargs):
+            return {
+                0: {"source": "Yeah.", "target": "Ναι."},
+                1: {"source": "<i>Yeah.</i>", "target": "<i>Ναι.</i>"},
+                2: {"source": "Yeah.", "target": "Ναι."},
+                3: {"source": "{\\an8}Yeah.", "target": "{\\an8}Ναι."},
+                4: {"source": "<i>Yeah.</i>", "target": "<i>Ναι.</i>"},
+                5: {"source": "Yeah.", "target": "Ναι."},
+                6: {"source": "I really mean it.", "target": "Το εννοώ πραγματικά."},
+                7: {"source": "I <i>really</i> mean it.", "target": "Το εννοώ <i>πραγματικά</i>."},
+                8: {"source": "A and B.", "target": "Α και Β."},
+                9: {"source": "Hello world.", "target": "Γεια κόσμε."},
+                10: {"source": "I <i>really</i> mean it.", "target": "Το εννοώ <i>πραγματικά</i>."},
+                11: {"source": "Hello\\Nworld.", "target": "Γεια\\Nκόσμε."},
+            }
+
+    cues = [
+        {"original": "<i>Yeah.</i>"},
+        {"original": "Yeah."},
+        {"original": "{\\an8}Yeah."},
+        {"original": "Yeah."},
+        {"original": '<font color="#FFFF00">Yeah.</font>'},
+        {"original": "{\\an8}<i>Yeah.</i>"},
+        {"original": "I <i>really</i> mean it."},
+        {"original": "I really mean it."},
+        {"original": "<i>A</i> and <i>B</i>."},
+        {"original": "Hello\\Nworld."},
+        {"original": "I <i>really</i> mean it!"},
+        {"original": "<i>Hello\\Nworld.</i>"},
+    ]
+
+    res = prefill_exact_matches(
+        cues,
+        project_name="MarkupShow",
+        target_code="el",
+        is_primary=True,
+        config={"tm_enabled": True},
+        tm=StubTM(),
+    )
+    assert res.error is None
+    assert res.prefilled_indices == [0, 1, 2, 3, 4, 5, 10, 11]
+
+    # Outer wrappers transferred / stripped cleanly
+    assert cues[0]["translated"] == "<i>Ναι.</i>"
+    assert cues[1]["translated"] == "Ναι."
+    assert cues[2]["translated"] == "{\\an8}Ναι."
+    assert cues[3]["translated"] == "Ναι."
+    assert cues[4]["translated"] == '<font color="#FFFF00">Ναι.</font>'
+    assert cues[5]["translated"] == "{\\an8}<i>Ναι.</i>"
+
+    # Differing mid-line inline markup and \N escapes skipped for LLM fallback
+    for skipped_idx in (6, 7, 8, 9):
+        assert not cues[skipped_idx].get("from_tm")
+        assert not cues[skipped_idx].get("translated")
+
+    # Identical mid-line markup reused; identical \N with added outer <i> transferred
+    assert cues[10]["translated"] == "Το εννοώ <i>πραγματικά</i>."
+    assert cues[11]["translated"] == "<i>Γεια\\Nκόσμε.</i>"
+
+
+def test_filter_writeback_pairs_counts_visible_words_and_merges_tagged_frequencies(monkeypatch):
+    from utils import storage
+
+    monkeypatch.setattr(
+        storage,
+        "get_project_line_frequencies",
+        lambda project: {
+            "Previously on our favorite show.": 1,
+            "<i>Previously on our favorite show.</i>": 1,
+        },
+    )
+
+    cues = [
+        # 2 visible words with attribute-heavy tag (4 raw whitespace tokens) -> INCLUDE
+        {
+            "original": '<font color="#FFFF00" size="24">Yes, sir.</font>',
+            "translated": '<font color="#FFFF00" size="24">Μάλιστα, κύριε.</font>',
+            "translations": {"el": '<font color="#FFFF00" size="24">Μάλιστα, κύριε.</font>'},
+        },
+        # Plain + italicized frequencies merge to 2 -> INCLUDE
+        {
+            "original": "<i>Previously on our favorite show.</i>",
+            "translated": "<i>Προηγουμένως στη σειρά.</i>",
+            "translations": {"el": "<i>Προηγουμένως στη σειρά.</i>"},
+        },
+        # Markup-only cue (0 visible words) -> EXCLUDE
+        {
+            "original": "<i></i>",
+            "translated": "<i></i>",
+            "translations": {"el": "<i></i>"},
+        },
+    ]
+
+    sources, targets = filter_writeback_pairs(
+        cues, project_name="TagFreqShow", target_code="el", is_primary=True
+    )
+    assert sources == [
+        '<font color="#FFFF00" size="24">Yes, sir.</font>',
+        "<i>Previously on our favorite show.</i>",
+    ]
+    assert len(targets) == 2
+

@@ -25,6 +25,8 @@ logger = logging.getLogger(__name__)
 _thread_local = threading.local()
 _init_lock = threading.Lock()
 _init_gen = 0
+# Bump whenever _normalize_line changes so stale episode_line_counts re-index automatically.
+LINE_NORMALIZER_VERSION = 2
 
 
 @functools.lru_cache(maxsize=64)
@@ -215,10 +217,14 @@ def _init():
                     projects_root TEXT NOT NULL,
                     project TEXT NOT NULL,
                     episode TEXT NOT NULL,
+                    norm_version INTEGER NOT NULL DEFAULT 1,
                     PRIMARY KEY (projects_root, project, episode)
                 )
                 """
             )
+            el_cols = [r[1] for r in c.execute("PRAGMA table_info(episode_line_index_state)")]
+            if "norm_version" not in el_cols:
+                c.execute("ALTER TABLE episode_line_index_state ADD COLUMN norm_version INTEGER NOT NULL DEFAULT 1")
             c.commit()
     except Exception as e:
         logger.warning(f"metadata_index init failed: {e}")
@@ -404,10 +410,10 @@ def upsert_episode_line_counts(
                 )
             c.execute(
                 """
-                INSERT OR REPLACE INTO episode_line_index_state (projects_root, project, episode)
-                VALUES (?, ?, ?)
+                INSERT OR REPLACE INTO episode_line_index_state (projects_root, project, episode, norm_version)
+                VALUES (?, ?, ?, ?)
                 """,
-                (projects_root, project, episode),
+                (projects_root, project, episode, LINE_NORMALIZER_VERSION),
             )
             c.commit()
         return True
@@ -432,7 +438,7 @@ def upsert_many_episode_line_counts(
             for norm_line, cnt in (counts or {}).items()
             if norm_line and int(cnt or 0) > 0
         ]
-        state_rows = [(projects_root, project, episode) for episode in episodes]
+        state_rows = [(projects_root, project, episode, LINE_NORMALIZER_VERSION) for episode in episodes]
         with _conn() as c:
             for start in range(0, len(episodes), 500):
                 chunk = episodes[start : start + 500]
@@ -452,8 +458,8 @@ def upsert_many_episode_line_counts(
                 )
             c.executemany(
                 """
-                INSERT OR REPLACE INTO episode_line_index_state (projects_root, project, episode)
-                VALUES (?, ?, ?)
+                INSERT OR REPLACE INTO episode_line_index_state (projects_root, project, episode, norm_version)
+                VALUES (?, ?, ?, ?)
                 """,
                 state_rows,
             )
@@ -514,15 +520,19 @@ def rename_episode_line_counts(
 
 
 def list_indexed_line_episodes(projects_root: str, project: str) -> Optional[Set[str]]:
-    """Return the set of episodes whose line counts are indexed for (projects_root, project).
+    """Return the set of episodes whose line counts are indexed at the current normalizer version.
 
     Returns None on SQLite error so callers can fall back to an on-disk scan.
     """
     try:
         with _conn() as c:
             rows = c.execute(
-                "SELECT episode FROM episode_line_index_state WHERE projects_root=? AND project=?",
-                (projects_root, project),
+                """
+                SELECT episode
+                FROM episode_line_index_state
+                WHERE projects_root=? AND project=? AND norm_version=?
+                """,
+                (projects_root, project, LINE_NORMALIZER_VERSION),
             ).fetchall()
             return {r["episode"] for r in rows}
     except Exception as e:
@@ -539,12 +549,16 @@ def get_project_line_frequencies(projects_root: str, project: str) -> Optional[D
         with _conn() as c:
             rows = c.execute(
                 """
-                SELECT norm_line, SUM(cnt) AS total
-                FROM episode_line_counts
-                WHERE projects_root=? AND project=?
-                GROUP BY norm_line
+                SELECT c.norm_line, SUM(c.cnt) AS total
+                FROM episode_line_counts c
+                INNER JOIN episode_line_index_state s
+                    ON s.projects_root = c.projects_root
+                   AND s.project = c.project
+                   AND s.episode = c.episode
+                WHERE c.projects_root=? AND c.project=? AND s.norm_version=?
+                GROUP BY c.norm_line
                 """,
-                (projects_root, project),
+                (projects_root, project, LINE_NORMALIZER_VERSION),
             ).fetchall()
             return {r["norm_line"]: int(r["total"]) for r in rows}
     except Exception as e:

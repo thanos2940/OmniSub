@@ -385,3 +385,112 @@ def test_speaker_writeback_dedup_user_edit_protection_and_speaker_gated_prefill(
     assert not ep2_cues[2].get("translated")
     assert ep2_cues[3]["translated"] == "Περίμενε λίγο!"
     assert ep2_cues[3]["from_tm"] is True
+
+
+def test_sqlite_line_index_merges_plain_and_tagged_and_reindexes_stale_v1_rows(
+    isolated_tm_and_index, monkeypatch
+):
+    """Plain and tagged copies merge under one normalized key, and stale v1 index rows re-index automatically."""
+    import sqlite3
+
+    _tmp_path, db_file, _tm_dir = isolated_tm_and_index
+    storage.create_project("MarkupFreqShow", {"target_language": "Greek"})
+
+    ep1_cues = [
+        {
+            "id": "1",
+            "original": "Previously on our favorite show.",
+            "translated": "Προηγουμένως στη σειρά μας.",
+            "translations": {"el": "Προηγουμένως στη σειρά μας."},
+        }
+    ]
+    ep2_cues = [
+        {
+            "id": "1",
+            "original": "<i>Previously on our favorite show.</i>",
+            "translated": "<i>Προηγουμένως στη σειρά μας.</i>",
+            "translations": {"el": "<i>Προηγουμένως στη σειρά μας.</i>"},
+        }
+    ]
+    ep3_cues = [
+        {
+            "id": "1",
+            "original": "{\\an8}Previously on\\Nour favorite show!",
+            "translated": "{\\an8}Προηγουμένως\\Nστη σειρά μας!",
+            "translations": {"el": "{\\an8}Προηγουμένως\\Nστη σειρά μας!"},
+        }
+    ]
+
+    storage.save_episode("MarkupFreqShow", "S01E01", ep1_cues, update_stats=False)
+    storage.save_episode("MarkupFreqShow", "S01E02", ep2_cues, update_stats=False)
+    storage.save_episode("MarkupFreqShow", "S01E03", ep3_cues, update_stats=False)
+
+    norm = _normalize_line("Previously on our favorite show.")
+    assert norm == "previously on our favorite show"
+    freqs = storage.get_project_line_frequencies("MarkupFreqShow")
+    assert freqs[norm] == 3
+
+    sources, _targets = filter_writeback_pairs(
+        ep1_cues, project_name="MarkupFreqShow", target_code="el", is_primary=True
+    )
+    assert sources == ["Previously on our favorite show."]
+
+    # Simulate a pre-fix v1 SQLite database (no norm_version column, tagged keys split across rows)
+    metadata_index._close_thread_connection()
+    projects_root = str(stats_and_index._get_resolved_projects_dir())
+    with sqlite3.connect(db_file) as conn:
+        conn.execute("DROP TABLE episode_line_index_state")
+        conn.execute(
+            """
+            CREATE TABLE episode_line_index_state (
+                projects_root TEXT NOT NULL,
+                project TEXT NOT NULL,
+                episode TEXT NOT NULL,
+                PRIMARY KEY (projects_root, project, episode)
+            )
+            """
+        )
+        conn.execute("DELETE FROM episode_line_counts")
+        conn.executemany(
+            "INSERT INTO episode_line_counts (projects_root, project, episode, norm_line, cnt) VALUES (?, ?, ?, ?, ?)",
+            [
+                (projects_root, "MarkupFreqShow", "S01E01", "previously on our favorite show", 1),
+                (projects_root, "MarkupFreqShow", "S01E02", "i previously on our favorite show i", 1),
+                (projects_root, "MarkupFreqShow", "S01E03", "an8 previously on n our favorite show", 1),
+            ],
+        )
+        conn.executemany(
+            "INSERT INTO episode_line_index_state (projects_root, project, episode) VALUES (?, ?, ?)",
+            [
+                (projects_root, "MarkupFreqShow", "S01E01"),
+                (projects_root, "MarkupFreqShow", "S01E02"),
+                (projects_root, "MarkupFreqShow", "S01E03"),
+            ],
+        )
+        conn.commit()
+
+    # Re-run _init() to migrate the v1 schema (adds norm_version DEFAULT 1)
+    metadata_index._init()
+    stats_and_index.invalidate_project_line_frequencies_cache("MarkupFreqShow")
+
+    disk_reads = []
+    orig_scan = stats_and_index._scan_episode_line_counts_from_disk
+
+    def spy_scan(project_name, episode_name):
+        disk_reads.append(episode_name)
+        return orig_scan(project_name, episode_name)
+
+    monkeypatch.setattr(stats_and_index, "_scan_episode_line_counts_from_disk", spy_scan)
+
+    # First lookup after upgrade automatically re-indexes all 3 stale v1 episodes
+    reindexed_freqs = storage.get_project_line_frequencies("MarkupFreqShow")
+    assert set(disk_reads) == {"S01E01", "S01E02", "S01E03"}
+    assert reindexed_freqs == {norm: 3}
+    assert "i previously on our favorite show i" not in reindexed_freqs
+
+    # Subsequent lookup (even with in-memory cache cleared) requires zero disk reads
+    disk_reads.clear()
+    stats_and_index.invalidate_project_line_frequencies_cache("MarkupFreqShow")
+    assert storage.get_project_line_frequencies("MarkupFreqShow") == {norm: 3}
+    assert disk_reads == []
+

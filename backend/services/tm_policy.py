@@ -14,13 +14,139 @@ from __future__ import annotations
 
 import inspect
 import logging
+import re
 from dataclasses import dataclass, field
 from typing import Any, Dict, Iterable, List, Optional, Set, Tuple, Type, Union
 
 from utils import storage
+from utils.text_normalize import (
+    _LEADING_ASS_PREFIX_RE,
+    _OUTER_HTML_WRAP_RE,
+    _SUBTITLE_MARKUP_RE,
+    strip_subtitle_markup,
+)
 from services import agent_workspace as aw
 
 logger = logging.getLogger(__name__)
+
+_HTML_TAG_RE = re.compile(r"</?[a-zA-Z][^>]*>")
+
+
+def _is_single_outer_html_wrap(tag_name: str, inner: str) -> bool:
+    """Return True only when ``<tag_name>inner</tag_name>`` is a single whole-line wrapper."""
+    tag_pat = re.compile(rf"<(/?){re.escape(tag_name)}(?:\s+[^>]*)?>", re.IGNORECASE)
+    depth = 0
+    for match in tag_pat.finditer(inner):
+        if match.group(1):
+            depth -= 1
+            if depth < 0:
+                return False
+        else:
+            depth += 1
+    return depth == 0
+
+
+def _split_outer_wrappers(text: str) -> Tuple[str, str, str]:
+    """Peel leading ASS override blocks and whole-line outer HTML tags.
+
+    Returns ``(prefix, inner, suffix)`` so whole-line wrappers can be transferred
+    cleanly without touching mid-line inline markup.
+    """
+    prefix_parts: List[str] = []
+    suffix_parts: List[str] = []
+    current = (text or "").strip()
+
+    while current:
+        ass_match = _LEADING_ASS_PREFIX_RE.match(current)
+        if ass_match:
+            prefix_parts.append(ass_match.group(1))
+            current = current[ass_match.end():].lstrip()
+            continue
+
+        html_match = _OUTER_HTML_WRAP_RE.match(current)
+        if html_match:
+            tag_name = html_match.group(1)
+            inner = html_match.group(2)
+            if not _is_single_outer_html_wrap(tag_name, inner):
+                break
+            close_len = len(tag_name) + 3
+            open_len = len(current) - len(inner) - close_len
+            prefix_parts.append(current[:open_len])
+            suffix_parts.append(current[len(current) - close_len:])
+            current = inner
+            continue
+
+        break
+
+    return "".join(prefix_parts), current, "".join(reversed(suffix_parts))
+
+
+def _markup_signature(text: str) -> Tuple[Tuple[str, str], ...]:
+    """Sequence of normalized text and raw markup tokens for mid-line comparison."""
+    from utils.translation_memory import _normalize_line
+
+    parts: List[Tuple[str, str]] = []
+    pos = 0
+    raw = text or ""
+    for match in _SUBTITLE_MARKUP_RE.finditer(raw):
+        if match.start() > pos:
+            norm = _normalize_line(raw[pos:match.start()])
+            if norm:
+                parts.append(("text", norm))
+        parts.append(("tag", match.group(0)))
+        pos = match.end()
+    if pos < len(raw):
+        norm = _normalize_line(raw[pos:])
+        if norm:
+            parts.append(("text", norm))
+    return tuple(parts)
+
+
+def _adapt_tm_target_markup(
+    cue_source: str,
+    tm_source: Optional[str],
+    tm_target: str,
+) -> Optional[str]:
+    """Transfer whole-line outer HTML/ASS wrappers from ``cue_source`` onto ``tm_target``.
+
+    Returns the adapted translation text, or ``None`` when exact prefill should be
+    skipped because mid-line inline markup or ASS line-break escapes differ.
+    """
+    cue_prefix, cue_inner, cue_suffix = _split_outer_wrappers(cue_source)
+    tgt_prefix, tgt_inner, tgt_suffix = _split_outer_wrappers(tm_target)
+
+    if not tgt_inner.strip():
+        return None
+
+    cue_has_inner_markup = bool(_SUBTITLE_MARKUP_RE.search(cue_inner))
+    tgt_has_inner_markup = bool(_SUBTITLE_MARKUP_RE.search(tgt_inner))
+
+    if tm_source is None:
+        if cue_has_inner_markup or tgt_has_inner_markup:
+            if not cue_prefix and not cue_suffix and not tgt_prefix and not tgt_suffix and not cue_has_inner_markup:
+                return tm_target
+            return None
+        return f"{cue_prefix}{tgt_inner}{cue_suffix}"
+
+    src_prefix, src_inner, src_suffix = _split_outer_wrappers(tm_source)
+    src_has_inner_markup = bool(_SUBTITLE_MARKUP_RE.search(src_inner))
+
+    if cue_has_inner_markup or src_has_inner_markup:
+        if _markup_signature(cue_inner) != _markup_signature(src_inner):
+            return None
+        if (cue_prefix, cue_suffix) == (src_prefix, src_suffix):
+            return tm_target
+        if tgt_has_inner_markup and _HTML_TAG_RE.search(tgt_inner) and (cue_prefix or cue_suffix):
+            return None
+        return f"{cue_prefix}{tgt_inner}{cue_suffix}"
+
+    if (cue_prefix, cue_suffix) == (src_prefix, src_suffix):
+        return tm_target
+
+    if tgt_has_inner_markup:
+        return None
+
+    return f"{cue_prefix}{tgt_inner}{cue_suffix}"
 
 
 @dataclass
@@ -156,9 +282,17 @@ def prefill_exact_matches(
             trans_text = match_info.get("target") if isinstance(match_info, dict) else match_info
             if not trans_text or not str(trans_text).strip():
                 continue
-            cue.setdefault("translations", {})[target_code] = trans_text
+            tm_source = match_info.get("source") if isinstance(match_info, dict) else None
+            adapted_text = _adapt_tm_target_markup(
+                str(cue.get("original") or ""),
+                tm_source,
+                str(trans_text),
+            )
+            if not adapted_text or not adapted_text.strip():
+                continue
+            cue.setdefault("translations", {})[target_code] = adapted_text
             if is_primary:
-                cue["translated"] = trans_text
+                cue["translated"] = adapted_text
             cue["from_tm"] = True
             prefilled_indices.append(idx)
 
@@ -234,8 +368,9 @@ def filter_writeback_pairs(
             continue
 
         normalized_src = _normalize_line(src_clean)
-        word_count = len(src_clean.split())
-        if (normalized_src and normalized_src in duplicate_lines) or word_count <= 3:
+        visible_src = strip_subtitle_markup(src_clean).strip()
+        word_count = len(visible_src.split())
+        if (normalized_src and normalized_src in duplicate_lines) or (0 < word_count <= 3):
             filtered_sources.append(str(src))
             filtered_targets.append(str(tgt))
             filtered_speakers.append(_cue_speaker(cue))

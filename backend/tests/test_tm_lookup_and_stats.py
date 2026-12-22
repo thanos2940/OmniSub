@@ -857,4 +857,154 @@ def test_build_few_shot_block_ranks_verified_and_deduplicates_normalized_variant
     )
 
 
+def test_normalize_line_strips_html_ass_and_escapes_for_parity():
+    from utils.translation_memory import _normalize_line, _text_hash
+
+    variants = [
+        "Hello world!",
+        "<i>Hello world!</i>",
+        '<font color="#FFFFFF" size="20">Hello world!</font>',
+        "{\\an8}Hello world!",
+        "{\\an8\\pos(320,40)}Hello\\Nworld!",
+        "<i>Hello\\nworld!</i>",
+    ]
+    norms = {_normalize_line(v) for v in variants}
+    hashes = {_text_hash(v) for v in variants}
+    assert norms == {"hello world"}
+    assert len(hashes) == 1
+
+
+def test_punctuation_only_tagged_cues_do_not_collide_or_reuse(tm_dir, monkeypatch):
+    from utils.translation_memory import _normalize_line, _text_hash
+
+    assert _normalize_line("<i>...</i>") == ""
+    assert _normalize_line("<i>?!</i>") == ""
+    assert _normalize_line("{\\an8}...") == ""
+    assert _same_line("<i>...</i>", "<i>?!</i>") is False
+    assert _same_line("<i>...</i>", "<i>...</i>") is False
+    assert _text_hash("<i>...</i>") != _text_hash("<i>?!</i>")
+
+    tm = TranslationMemory("TaggedPunctShow", lang_code="el")
+    added = tm.add_translations(["<i>...</i>", "<i>?!</i>"], ["<i>...</i>", "<i>?!</i>"], episode_name="S01E01")
+    assert added == 2
+
+    monkeypatch.setattr(
+        tm,
+        "_get_embedder",
+        lambda: (_ for _ in ()).throw(AssertionError("embedder should not be called")),
+    )
+    assert tm.get_exact_matches(["<i>...</i>", "<i>?!</i>"]) == {}
+
+
+def test_get_exact_matches_counts_visible_words_after_stripping_markup(tm_dir, monkeypatch):
+    tm = TranslationMemory("VisibleWordShow", lang_code="el")
+    tm.add_translations(
+        ["Hello world.", "One two three."],
+        ["Γεια κόσμε.", "Ένα δύο τρία."],
+        episode_name="S01E01",
+    )
+
+    monkeypatch.setattr(
+        tm,
+        "_get_embedder",
+        lambda: (_ for _ in ()).throw(AssertionError("embedder should not be called")),
+    )
+    exact = tm.get_exact_matches(
+        [
+            '<font color="#ff0000" size="20">Hello world.</font>',
+            "{\\an8\\pos(320,40)}Hello\\Nworld!",
+            "<i>One two three.</i>",
+            "<i></i>",
+        ],
+        max_words=2,
+    )
+    assert 0 in exact and exact[0]["target"] == "Γεια κόσμε." and exact[0]["source"] == "Hello world."
+    assert 1 in exact and exact[1]["target"] == "Γεια κόσμε."
+    assert 2 not in exact  # 3 visible words > max_words=2
+    assert 3 not in exact  # 0 visible words
+
+
+def test_legacy_pre_markup_strip_hash_rows_remain_readable_protected_and_converge(tm_dir, monkeypatch):
+    from utils.translation_memory import _legacy_pre_markup_text_hash, _text_hash
+
+    tm = TranslationMemory("LegacyMarkupShow", lang_code="el")
+    embedder = tm._get_embedder()
+    vectors = embedder.encode(["<i>Hold on.</i>", "{\\an8}Good morning."])
+
+    legacy_h1 = _legacy_pre_markup_text_hash("<i>Hold on.</i>")
+    legacy_h2 = _legacy_pre_markup_text_hash("{\\an8}Good morning.")
+    assert legacy_h1 != _text_hash("<i>Hold on.</i>")
+    assert legacy_h2 != _text_hash("{\\an8}Good morning.")
+
+    db = tm._get_db()
+    db.create_table(
+        tm.TABLE_NAME,
+        data=[
+            {
+                "source_hash": legacy_h1,
+                "source": "<i>Hold on.</i>",
+                "target": "<i>Κρατήσου.</i>",
+                "vector": vectors[0].tolist(),
+                "episode": "S01E01",
+                "character": "",
+                "is_user_edited": True,
+                "timestamp": "2026-01-01T00:00:00",
+            },
+            {
+                "source_hash": legacy_h2,
+                "source": "{\\an8}Good morning.",
+                "target": "{\\an8}Καλημέρα (παλιό).",
+                "vector": vectors[1].tolist(),
+                "episode": "S01E01",
+                "character": "",
+                "is_user_edited": False,
+                "timestamp": "2026-01-01T00:00:00",
+            },
+        ],
+    )
+
+    # Scalar fast path reads both legacy pre-markup-strip rows without calling _get_embedder
+    with monkeypatch.context() as m:
+        m.setattr(
+            tm,
+            "_get_embedder",
+            lambda: (_ for _ in ()).throw(AssertionError("embedder should not be called")),
+        )
+        exact = tm.get_exact_matches(["<i>Hold on.</i>", "{\\an8}Good morning."])
+        assert exact[0]["target"] == "<i>Κρατήσου.</i>"
+        assert exact[0]["source"] == "<i>Hold on.</i>"
+        assert exact[0]["is_user_edited"] is True
+        assert exact[1]["target"] == "{\\an8}Καλημέρα (παλιό)."
+        assert exact[1]["is_user_edited"] is False
+
+    # Automatic write preserves legacy user-edited row and converges legacy auto row
+    added = tm.add_translations(
+        ["<i>Hold on.</i>", "{\\an8}Good morning."],
+        ["<i>Περίμενε.</i>", "{\\an8}Καλημέρα (νέο)."],
+        episode_name="S01E02",
+        is_user_edited=False,
+    )
+    assert added == 1
+    stats = tm.get_stats()
+    assert stats["total_records"] == 2
+    assert stats["user_edited_count"] == 1
+
+    exact_after_auto = tm.get_exact_matches(["<i>Hold on.</i>", "Good morning!"])
+    assert exact_after_auto[0]["target"] == "<i>Κρατήσου.</i>"
+    assert exact_after_auto[0]["is_user_edited"] is True
+    assert exact_after_auto[1]["target"] == "{\\an8}Καλημέρα (νέο)."
+    assert exact_after_auto[1]["is_user_edited"] is False
+
+    # User edit replaces legacy user-edited row cleanly with a single normalized-hash row
+    tm.add_translations(["<i>Hold on.</i>"], ["<i>Στάσου.</i>"], episode_name="S01E03", is_user_edited=True)
+    stats_after_edit = tm.get_stats()
+    assert stats_after_edit["total_records"] == 2
+    assert stats_after_edit["user_edited_count"] == 1
+
+    exact_after_edit = tm.get_exact_matches(["Hold on.", "<i>Hold on!</i>"])
+    assert exact_after_edit[0]["target"] == "<i>Στάσου.</i>"
+    assert exact_after_edit[1]["target"] == "<i>Στάσου.</i>"
+
+
+
 
