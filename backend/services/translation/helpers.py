@@ -155,8 +155,8 @@ async def _resume_pipeline(job_id: str, project_name: str) -> None:
         event.set()
 
 
-async def _gather_project_text(project_name: str, episode_names: List[str] = None) -> List[str]:
-    """Gather all subtitle text from specified or all episodes."""
+def _gather_project_text_sync(project_name: str, episode_names: List[str] = None) -> List[str]:
+    """Synchronously gather all subtitle text from specified or all episodes."""
     if not project_name or not str(project_name).strip():
         return []
     if episode_names:
@@ -185,5 +185,12 @@ async def _gather_project_text(project_name: str, episode_names: List[str] = Non
             logger.warning(f"Failed to load episode '{ep_name}' in _gather_project_text: {e}")
 
     return all_text
+
+
+async def _gather_project_text(project_name: str, episode_names: List[str] = None) -> List[str]:
+    """Gather all subtitle text from specified or all episodes."""
+    if not project_name or not str(project_name).strip():
+        return []
+    return await asyncio.to_thread(_gather_project_text_sync, project_name, episode_names)
 
 
