@@ -1,4 +1,4 @@
-import React, { useState, useRef, useEffect, useCallback, useMemo } from 'react';
+import React, { useState, useRef, useEffect, useLayoutEffect, useCallback, useMemo, useDeferredValue } from 'react';
 import { motion } from 'framer-motion';
 import { Download, Book, X, Save, Trash2, Search, FolderOutput, ArrowUp, ArrowDown, RotateCcw, Loader2, RefreshCw, Check } from 'lucide-react';
 import GlossaryEditor from './GlossaryEditor';
@@ -7,6 +7,7 @@ import { api } from '../api';
 import { useToast } from '../context/ToastContext';
 import { Button, Modal } from './ui';
 import { useDialogs } from '../context/DialogContext';
+import { useVirtualList } from '../hooks/useVirtualList';
 
 function getDurationSeconds(timecode) {
     if (!timecode || !timecode.includes('-->')) return 0;
@@ -57,8 +58,17 @@ function isTranslatable(item) {
 // for long episodes where the old inline data.map() rebuilt every row on each keystroke.
 const SubtitleRow = React.memo(function SubtitleRow({
     item, idx, isLoading, projectName, episodeName, selected, retranslating,
-    onChangeTranslation, onResolved, onUpdateTm, onToggleSelect, onDeleteLine, onSave, onRetranslate
+    onChangeTranslation, onResolved, onUpdateTm, onToggleSelect, onDeleteLine, onSave, onRetranslate,
+    registerRow, registerTextarea, onFocusNextCue
 }) {
+    const rowKey = item.id ?? idx;
+    const rowRef = useCallback((el) => {
+        registerRow?.(rowKey, el);
+    }, [registerRow, rowKey]);
+
+    const textareaRef = useCallback((el) => {
+        registerTextarea?.(idx, el);
+    }, [registerTextarea, idx]);
     const selectCell = (
         <div className="hidden sm:flex p-2 pt-4 border-r border-gray-100 dark:border-gray-700 flex-col items-center gap-1.5">
             <input
@@ -117,7 +127,11 @@ const SubtitleRow = React.memo(function SubtitleRow({
     const isCplWarning = maxCpl > 42;
 
     return (
-        <div className={`hover:bg-gray-50/50 dark:hover:bg-gray-700/30 transition-colors group ${selected ? 'bg-indigo-50/40 dark:bg-indigo-900/20' : ''}`}>
+        <div
+            ref={rowRef}
+            data-cue-idx={idx}
+            className={`hover:bg-gray-50/50 dark:hover:bg-gray-700/30 transition-colors group ${selected ? 'bg-indigo-50/40 dark:bg-indigo-900/20' : ''}`}
+        >
             {item.needs_review ? (
                 <div className="grid grid-cols-1 sm:grid-cols-[44px_100px_1fr_1fr] divide-y sm:divide-y-0 sm:divide-x divide-gray-100 dark:divide-gray-700">
                     {mobileHeader}
@@ -132,7 +146,7 @@ const SubtitleRow = React.memo(function SubtitleRow({
                             episodeName={episodeName}
                             line={{ ...item, index: idx }}
                             onResolved={(lineIndex, resolvedText) => onResolved(lineIndex, resolvedText)}
-                            onUpdateLineText={(lineIndex, newText) => onChangeTranslation(item.id, newText)}
+                            onUpdateLineText={(lineIndex, newText) => onChangeTranslation(item.id, newText, idx)}
                         />
                     </div>
                 </div>
@@ -151,17 +165,15 @@ const SubtitleRow = React.memo(function SubtitleRow({
                     </div>
                     <div className={`p-0 transition-colors relative ${item.tm_user_edited ? 'bg-amber-50/30 group-hover:bg-amber-50/50' : 'bg-indigo-50/10 group-hover:bg-indigo-50/30'}`}>
                         <textarea
+                            ref={textareaRef}
+                            data-cue-idx={idx}
                             value={isPassthrough ? (item.original || '') : (item.translated || '')}
-                            onChange={(e) => onChangeTranslation(item.id, e.target.value)}
+                            onChange={(e) => onChangeTranslation(item.id, e.target.value, idx)}
                             onKeyDown={(e) => {
                                 if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
                                     e.preventDefault();
                                     if (onSave) onSave();
-                                    const textareas = document.querySelectorAll('textarea');
-                                    const currentIdx = Array.from(textareas).indexOf(e.target);
-                                    if (currentIdx !== -1 && textareas[currentIdx + 1]) {
-                                        textareas[currentIdx + 1].focus();
-                                    }
+                                    onFocusNextCue?.(idx);
                                 }
                             }}
                             placeholder={isPassthrough ? "Effect / karaoke — not translated" : (isLoading ? "Translating..." : "Not translated")}
@@ -187,7 +199,7 @@ const SubtitleRow = React.memo(function SubtitleRow({
                                     type="checkbox"
                                     id={`update-tm-${item.id}`}
                                     checked={item.update_tm !== false}
-                                    onChange={(e) => onUpdateTm(item.id, e.target.checked)}
+                                    onChange={(e) => onUpdateTm(item.id, e.target.checked, idx)}
                                     className="w-3.5 h-3.5 rounded border-amber-300 text-amber-600 focus:ring-amber-500 cursor-pointer"
                                 />
                                 <label htmlFor={`update-tm-${item.id}`} className="cursor-pointer">
@@ -245,7 +257,7 @@ const SubtitleRow = React.memo(function SubtitleRow({
                             {item.previous_translated && item.previous_translated !== item.translated && (
                                 <button
                                     type="button"
-                                    onClick={() => onChangeTranslation(item.id, item.previous_translated)}
+                                    onClick={() => onChangeTranslation(item.id, item.previous_translated, idx)}
                                     className="pointer-events-auto flex items-center gap-1 px-2 py-0.5 rounded text-[10px] font-bold bg-amber-100 hover:bg-amber-200 dark:bg-amber-900/50 dark:hover:bg-amber-900/70 text-amber-800 dark:text-amber-200 border border-amber-300 dark:border-amber-700 transition-colors shadow-sm cursor-pointer"
                                     title={`Previous: ${item.previous_translated}`}
                                 >
@@ -268,30 +280,47 @@ const SubtitleRow = React.memo(function SubtitleRow({
     );
 });
 
-const EditorView = React.memo(function EditorView({ data, glossary, onRetranslateLine, onUpdateGlossary, onDataUpdate, onSave, isLoading, project, projectName, episodeName, activeLanguage, onDeleteLines, onExportToPath, hasMediaPath, dirty, onUpdateTermsInScenes }) {
+const EditorView = React.memo(function EditorView({ data, glossary, onRetranslateLine, onUpdateGlossary, onDataUpdate, onPatchCue, onSave, isLoading, project, projectName, episodeName, activeLanguage, onDeleteLines, onExportToPath, hasMediaPath, dirty, onUpdateTermsInScenes }) {
     const { confirm } = useDialogs();
     const [showGlossary, setShowGlossary] = useState(false);
     const [selected, setSelected] = useState(new Set());
     const [filterStatus, setFilterStatus] = useState('all'); // all, untranslated, review, edited
     const [searchQuery, setSearchQuery] = useState('');
+    const deferredSearchQuery = useDeferredValue(searchQuery);
     const [retranslatingIdx, setRetranslatingIdx] = useState(null);
     const retranslatingIdxRef = useRef(null);
     const selectAllRef = useRef(null);
+    const textareaRefs = useRef(new Map());
+    const pendingFocusCueIdxRef = useRef(null);
 
     // Always-fresh ref to data so the callbacks below can stay stable (no `data` dep),
     // which is what lets SubtitleRow's React.memo skip unchanged rows.
     const dataRef = useRef(data);
     dataRef.current = data;
 
-    const handleTranslationChange = useCallback((id, newText) => {
+    const handleTranslationChange = useCallback((id, newText, knownIdx) => {
+        if (onPatchCue) {
+            const cur = dataRef.current;
+            const targetIdx = (typeof knownIdx === 'number' && cur[knownIdx] && (cur[knownIdx].id != null ? cur[knownIdx].id === id : knownIdx === id))
+                ? knownIdx
+                : cur.findIndex((item, idx) => (item.id != null ? item.id === id : idx === id));
+            if (targetIdx !== -1) {
+                onPatchCue(targetIdx, { translated: newText, is_edited: true, review_note: undefined });
+            }
+            return;
+        }
         if (onDataUpdate) {
             onDataUpdate(dataRef.current.map((item, idx) =>
                 (item.id != null ? item.id === id : idx === id) ? { ...item, translated: newText, is_edited: true, review_note: undefined } : item
             ));
         }
-    }, [onDataUpdate]);
+    }, [onPatchCue, onDataUpdate]);
 
     const handleResolved = useCallback((lineIndex, resolvedText) => {
+        if (onPatchCue) {
+            onPatchCue(lineIndex, { translated: resolvedText, needs_review: false, review_issues: null });
+            return;
+        }
         if (onDataUpdate) {
             onDataUpdate(dataRef.current.map((it, i) =>
                 i === lineIndex
@@ -299,7 +328,7 @@ const EditorView = React.memo(function EditorView({ data, glossary, onRetranslat
                     : it
             ));
         }
-    }, [onDataUpdate]);
+    }, [onPatchCue, onDataUpdate]);
 
     // One line at a time: the server rewrites the episode file on each, so they must not overlap.
     const handleRetranslate = useCallback(async (idx) => {
@@ -316,11 +345,21 @@ const EditorView = React.memo(function EditorView({ data, glossary, onRetranslat
         }
     }, [onRetranslateLine]);
 
-    const handleUpdateTm = useCallback((id, checked) => {
+    const handleUpdateTm = useCallback((id, checked, knownIdx) => {
+        if (onPatchCue) {
+            const cur = dataRef.current;
+            const targetIdx = (typeof knownIdx === 'number' && cur[knownIdx] && cur[knownIdx].id === id)
+                ? knownIdx
+                : cur.findIndex(it => it.id === id);
+            if (targetIdx !== -1) {
+                onPatchCue(targetIdx, { update_tm: checked });
+            }
+            return;
+        }
         if (onDataUpdate) {
             onDataUpdate(dataRef.current.map(it => it.id === id ? { ...it, update_tm: checked } : it));
         }
-    }, [onDataUpdate]);
+    }, [onPatchCue, onDataUpdate]);
 
     const handleToggleSelect = useCallback((id) => {
         setSelected(prev => {
@@ -414,7 +453,7 @@ const EditorView = React.memo(function EditorView({ data, glossary, onRetranslat
 
     // Search + status filtering and status counts in a single pass. Each visible row keeps
     // its true index into `data` so deletions and the review resolver still target the right line.
-    const query = searchQuery.trim().toLowerCase();
+    const query = deferredSearchQuery.trim().toLowerCase();
     const { visibleRows, counts } = useMemo(() => {
         const rows = [];
         let untranslated = 0;
@@ -457,34 +496,93 @@ const EditorView = React.memo(function EditorView({ data, glossary, onRetranslat
         };
     }, [data, filterStatus, query]);
 
-    const [visibleLimit, setVisibleLimit] = useState(300);
+    const visibleRowsRef = useRef(visibleRows);
+    visibleRowsRef.current = visibleRows;
 
-    // Reset visible limit on filter or query change
-    useEffect(() => {
-        setVisibleLimit(300);
-    }, [filterStatus, searchQuery]);
+    const getVirtualItemKey = useCallback((index) => {
+        const row = visibleRows[index];
+        return row ? (row.item.id ?? row.idx) : index;
+    }, [visibleRows]);
 
-    // Automatically expand visibleLimit if a selected item is beyond current limit
-    useEffect(() => {
-        if (selected.size > 0) {
-            const firstSelectedIdx = visibleRows.findIndex(({ item }) => selected.has(item.id));
-            if (firstSelectedIdx >= visibleLimit) {
-                setVisibleLimit(Math.min(visibleRows.length, firstSelectedIdx + 100));
+    const {
+        scrollContainerRef,
+        listContainerRef,
+        startIndex,
+        endIndex,
+        topSpacerHeight,
+        bottomSpacerHeight,
+        handleScroll,
+        registerRow,
+        scrollToIndex,
+        resetScroll,
+    } = useVirtualList({
+        count: visibleRows.length,
+        getItemKey: getVirtualItemKey,
+        estimateSize: 96,
+        overscan: 10,
+        fallbackCount: 60,
+    });
+
+    const renderedRows = useMemo(
+        () => visibleRows.slice(startIndex, endIndex),
+        [visibleRows, startIndex, endIndex]
+    );
+
+    const registerTextarea = useCallback((cueIdx, el) => {
+        if (el) {
+            textareaRefs.current.set(cueIdx, el);
+        } else {
+            textareaRefs.current.delete(cueIdx);
+        }
+    }, []);
+
+    const handleFocusNextCue = useCallback((currentDataIdx) => {
+        const rows = visibleRowsRef.current;
+        const currentVisiblePos = rows.findIndex((row) => row.idx === currentDataIdx);
+        if (currentVisiblePos === -1) return;
+
+        for (let i = currentVisiblePos + 1; i < rows.length; i++) {
+            const candidate = rows[i];
+            if (candidate.item.needs_review) continue;
+            if (candidate.item._ass && candidate.item._ass.translatable === false) continue;
+            if (candidate.idx === retranslatingIdxRef.current) continue;
+
+            const mounted = textareaRefs.current.get(candidate.idx);
+            if (mounted && !mounted.disabled) {
+                pendingFocusCueIdxRef.current = null;
+                mounted.focus();
+            } else {
+                pendingFocusCueIdxRef.current = candidate.idx;
+                scrollToIndex(i, { align: 'auto' });
             }
+            return;
         }
-    }, [selected, visibleRows, visibleLimit]);
+    }, [scrollToIndex]);
 
-    const renderedRows = useMemo(() => {
-        if (visibleRows.length <= 300) return visibleRows;
-        return visibleRows.slice(0, visibleLimit);
-    }, [visibleRows, visibleLimit]);
-
-    const handleScroll = useCallback((e) => {
-        const { scrollTop, scrollHeight, clientHeight } = e.currentTarget;
-        if (scrollHeight - scrollTop - clientHeight < 600) {
-            setVisibleLimit(prev => (prev < visibleRows.length ? Math.min(prev + 200, visibleRows.length) : prev));
+    useLayoutEffect(() => {
+        const targetIdx = pendingFocusCueIdxRef.current;
+        if (targetIdx === null) return;
+        const mounted = textareaRefs.current.get(targetIdx);
+        if (mounted && !mounted.disabled) {
+            pendingFocusCueIdxRef.current = null;
+            mounted.focus();
         }
-    }, [visibleRows.length]);
+    }, [startIndex, endIndex, visibleRows]);
+
+    const handleSearchChange = useCallback((e) => {
+        setSearchQuery(e.target.value);
+        resetScroll();
+    }, [resetScroll]);
+
+    const handleClearSearch = useCallback(() => {
+        setSearchQuery('');
+        resetScroll();
+    }, [resetScroll]);
+
+    const handleFilterStatusChange = useCallback((status) => {
+        setFilterStatus(status);
+        resetScroll();
+    }, [resetScroll]);
 
     const { allVisibleSelected, someVisibleSelected } = useMemo(() => {
         if (visibleRows.length === 0 || selected.size === 0) {
@@ -580,11 +678,11 @@ const EditorView = React.memo(function EditorView({ data, glossary, onRetranslat
                         type="text"
                         placeholder="Search original or translated text..."
                         value={searchQuery}
-                        onChange={(e) => setSearchQuery(e.target.value)}
+                        onChange={handleSearchChange}
                         className="w-full pl-9 pr-8 py-1.5 text-sm bg-gray-50 dark:bg-gray-700 border border-gray-200 dark:border-gray-600 text-gray-900 dark:text-gray-100 rounded-lg focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:bg-white dark:focus:bg-gray-800"
                     />
                     {searchQuery && (
-                        <button onClick={() => setSearchQuery('')} className="absolute right-2 top-2 text-icon-muted hover:text-gray-600 dark:hover:text-gray-300">
+                        <button onClick={handleClearSearch} className="absolute right-2 top-2 text-icon-muted hover:text-gray-600 dark:hover:text-gray-300">
                             <X size={14} />
                         </button>
                     )}
@@ -598,7 +696,7 @@ const EditorView = React.memo(function EditorView({ data, glossary, onRetranslat
                     ].map(btn => (
                         <button
                             key={btn.id}
-                            onClick={() => setFilterStatus(btn.id)}
+                            onClick={() => handleFilterStatusChange(btn.id)}
                             className={`px-2.5 py-1 text-xs font-medium rounded-lg border transition-all ${
                                 filterStatus === btn.id
                                     ? 'bg-indigo-600 border-indigo-600 text-white'
@@ -655,7 +753,7 @@ const EditorView = React.memo(function EditorView({ data, glossary, onRetranslat
             </div>
 
             {/* Main Content - Side by Side Grid */}
-            <div className="flex-1 overflow-y-auto p-2 sm:p-6" onScroll={handleScroll}>
+            <div ref={scrollContainerRef} className="flex-1 overflow-y-auto p-2 sm:p-6" onScroll={handleScroll}>
                 <div className="max-w-7xl mx-auto bg-white dark:bg-gray-800 rounded-xl shadow-sm border border-gray-200 dark:border-gray-700 overflow-hidden">
                     {/* Table Header */}
                     <div className="hidden sm:grid sm:grid-cols-[44px_100px_1fr_1fr] bg-gray-50 dark:bg-gray-900/50 border-b border-gray-200 dark:border-gray-700 font-semibold text-gray-500 dark:text-gray-400 text-sm sticky top-0 z-10">
@@ -677,7 +775,7 @@ const EditorView = React.memo(function EditorView({ data, glossary, onRetranslat
 
                     {/* Table Body */}
                     <div
-                        className="divide-y divide-gray-100 dark:divide-gray-700"
+                        ref={listContainerRef}
                         data-retranslating={retranslatingIdx !== null ? 'true' : undefined}
                     >
                         {visibleRows.length === 0 ? (
@@ -685,50 +783,40 @@ const EditorView = React.memo(function EditorView({ data, glossary, onRetranslat
                                 No lines match the current search/filter.
                             </div>
                         ) : (
-                            renderedRows.map(({ item, idx }) => (
-                                <SubtitleRow
-                                    key={item.id}
-                                    item={item}
-                                    idx={idx}
-                                    isLoading={isLoading}
-                                    projectName={projectName}
-                                    episodeName={episodeName}
-                                    selected={selected.has(item.id)}
-                                    onChangeTranslation={handleTranslationChange}
-                                    onResolved={handleResolved}
-                                    onUpdateTm={handleUpdateTm}
-                                    onToggleSelect={handleToggleSelect}
-                                    onDeleteLine={handleDeleteLine}
-                                    onSave={onSave}
-                                    retranslating={retranslatingIdx === idx}
-                                    onRetranslate={onRetranslateLine ? handleRetranslate : undefined}
-                                />
-                            ))
+                            <>
+                                {topSpacerHeight > 0 && (
+                                    <div aria-hidden="true" data-virtual-spacer="top" style={{ height: topSpacerHeight }} />
+                                )}
+                                <div className="divide-y divide-gray-100 dark:divide-gray-700">
+                                    {renderedRows.map(({ item, idx }) => (
+                                        <SubtitleRow
+                                            key={item.id ?? idx}
+                                            item={item}
+                                            idx={idx}
+                                            isLoading={isLoading}
+                                            projectName={projectName}
+                                            episodeName={episodeName}
+                                            selected={selected.has(item.id)}
+                                            onChangeTranslation={handleTranslationChange}
+                                            onResolved={handleResolved}
+                                            onUpdateTm={handleUpdateTm}
+                                            onToggleSelect={handleToggleSelect}
+                                            onDeleteLine={handleDeleteLine}
+                                            onSave={onSave}
+                                            retranslating={retranslatingIdx === idx}
+                                            onRetranslate={onRetranslateLine ? handleRetranslate : undefined}
+                                            registerRow={registerRow}
+                                            registerTextarea={registerTextarea}
+                                            onFocusNextCue={handleFocusNextCue}
+                                        />
+                                    ))}
+                                </div>
+                                {bottomSpacerHeight > 0 && (
+                                    <div aria-hidden="true" data-virtual-spacer="bottom" style={{ height: bottomSpacerHeight }} />
+                                )}
+                            </>
                         )}
                     </div>
-
-                    {/* Windowed pagination / expansion bar */}
-                    {renderedRows.length < visibleRows.length && (
-                        <div className="p-4 bg-slate-50 dark:bg-gray-900 border-t border-gray-200 dark:border-gray-700 flex flex-col sm:flex-row items-center justify-between gap-3 text-xs text-muted">
-                            <span>Showing {renderedRows.length} of {visibleRows.length} cues</span>
-                            <div className="flex items-center gap-2">
-                                <button
-                                    type="button"
-                                    onClick={() => setVisibleLimit(prev => Math.min(prev + 300, visibleRows.length))}
-                                    className="px-3 py-1.5 bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-700 hover:bg-gray-50 dark:hover:bg-gray-700 rounded-lg font-medium text-gray-700 dark:text-gray-300 transition-colors shadow-sm"
-                                >
-                                    Load More (+300)
-                                </button>
-                                <button
-                                    type="button"
-                                    onClick={() => setVisibleLimit(visibleRows.length)}
-                                    className="px-3 py-1.5 bg-indigo-50 dark:bg-indigo-900/30 border border-indigo-200 dark:border-indigo-800 hover:bg-indigo-100 dark:hover:bg-indigo-900/50 rounded-lg font-bold text-indigo-600 dark:text-indigo-400 transition-colors shadow-sm"
-                                >
-                                    Show All ({visibleRows.length})
-                                </button>
-                            </div>
-                        </div>
-                    )}
                 </div>
             </div>
 

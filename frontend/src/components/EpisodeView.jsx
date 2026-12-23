@@ -68,7 +68,7 @@ const EpisodeJobMonitor = ({
     return null;
 };
 
-const EpisodeJobHeader = ({
+const EpisodeJobHeader = React.memo(function EpisodeJobHeader({
     projectName,
     episodeName,
     project,
@@ -89,7 +89,7 @@ const EpisodeJobHeader = ({
     onSetConfirm,
     onApplyFixes,
     onOpenHarvestModal,
-}) => {
+}) {
     const { activeJobs } = useJobs();
 
     const activeJob = Object.values(activeJobs).find(job =>
@@ -187,7 +187,7 @@ const EpisodeJobHeader = ({
             )}
         </div>
     );
-};
+});
 
 const EpisodeView = () => {
     const { projectName, episodeName } = useParams();
@@ -205,7 +205,7 @@ const EpisodeView = () => {
     const [harvestModalOpen, setHarvestModalOpen] = useState(false);
     const [confirm, setConfirm] = useState(null); // 'retranslate' | 'clear'
     const dirtyRef = React.useRef(false);
-    useEffect(() => { dirtyRef.current = dirty; }, [dirty]);
+    dirtyRef.current = dirty;
     const loadingRef = React.useRef(true);
     loadingRef.current = loading;
     const handledJobsRef = React.useRef(new Set());
@@ -233,8 +233,11 @@ const EpisodeView = () => {
     const [selectedLang, setSelectedLang] = useState('');
 
     const primaryLang = project?.target_language || "English";
-    const extraLangs = project?.target_languages || [];
-    const targetLanguages = Array.from(new Set([primaryLang, ...extraLangs])).filter(Boolean);
+    const extraLangs = project?.target_languages;
+    const targetLanguages = useMemo(
+        () => Array.from(new Set([primaryLang, ...(extraLangs || [])])).filter(Boolean),
+        [primaryLang, extraLangs]
+    );
 
     useEffect(() => {
         if (primaryLang) {
@@ -347,6 +350,47 @@ const EpisodeView = () => {
         setDirty(true);
     }, []);
 
+    const handlePatchCue = useCallback((cueIndex, patch) => {
+        if (typeof cueIndex !== 'number' || cueIndex < 0 || !patch) return;
+        const { activeLangCode, primaryLangCode } = liveRef.current;
+        editGenRef.current += 1;
+        setData(prev => {
+            if (!prev || cueIndex >= prev.length) return prev;
+            const item = prev[cueIndex];
+            if (!item) return prev;
+
+            const hasTranslatedPatch = Object.prototype.hasOwnProperty.call(patch, 'translated');
+            const currentTranslated = item.translations?.[activeLangCode] || (activeLangCode === primaryLangCode ? item.translated : '') || '';
+            const nextTranslated = hasTranslatedPatch ? (patch.translated ?? '') : currentTranslated;
+
+            const mapped = { ...item };
+            let changed = false;
+
+            if (hasTranslatedPatch && nextTranslated !== currentTranslated) {
+                mapped.translations = { ...(item.translations || {}), [activeLangCode]: nextTranslated };
+                if (activeLangCode === primaryLangCode) {
+                    mapped.translated = nextTranslated;
+                }
+                changed = true;
+            }
+
+            const patchKeys = ['is_edited', 'review_note', 'update_tm', 'needs_review', 'review_issues', 'review_scores', 'previous_translated'];
+            for (let i = 0; i < patchKeys.length; i++) {
+                const key = patchKeys[i];
+                if (Object.prototype.hasOwnProperty.call(patch, key) && item[key] !== patch[key]) {
+                    mapped[key] = patch[key];
+                    changed = true;
+                }
+            }
+
+            if (!changed) return prev;
+            const next = prev.slice();
+            next[cueIndex] = mapped;
+            return next;
+        });
+        setDirty(true);
+    }, []);
+
     // Guard page unload when unsaved changes exist
     useEffect(() => {
         const handleBeforeUnload = (e) => {
@@ -359,16 +403,16 @@ const EpisodeView = () => {
         return () => window.removeEventListener('beforeunload', handleBeforeUnload);
     }, [dirty]);
 
-    const handleSwitchEpisode = async (targetEp) => {
+    const handleSwitchEpisode = useCallback(async (targetEp) => {
         if (!targetEp || targetEp === episodeName) return;
-        if (dirty && !(await ask({
+        if (dirtyRef.current && !(await ask({
             title: 'Discard your changes?', message: `The edits in ${episodeName} are not saved yet.`,
             confirmLabel: 'Discard and switch', cancelLabel: 'Keep editing', danger: true,
         }))) {
             return;
         }
         navigate(`/project/${encodeURIComponent(projectName)}/episode/${encodeURIComponent(targetEp)}`);
-    };
+    }, [episodeName, projectName, ask, navigate]);
 
     // silent: no full-page spinner. authoritative (default: !silent): the answer replaces the editor even
     // if the user typed meanwhile and clears "unsaved changes" (an explicit reload, after a delete or a
@@ -585,31 +629,36 @@ const EpisodeView = () => {
         }
     }, [projectName, episodeName, addJobStable, toast]);
 
-    const startTranslate = async (retranslate) => {
+    const startTranslate = useCallback(async (retranslate) => {
         const result = await translate([episodeName], { retranslate });
         if (result) refreshQueue();
-    };
+    }, [translate, episodeName, refreshQueue]);
 
-    const handleApplyFixes = async (track) => {
+    const handleOpenHarvestModal = useCallback(() => {
+        setHarvestModalOpen(true);
+    }, []);
+
+    const handleApplyFixes = useCallback(async (track) => {
+        const currentSelectedLang = liveRef.current.selectedLang;
         const isSource = track === 'source';
-        const label = isSource ? 'source' : `${selectedLang} translation`;
+        const label = isSource ? 'source' : `${currentSelectedLang} translation`;
         const msg = isSource
             ? 'SubtitleEdit fixes common errors and splits long lines in the English source, then Omnisub reads it back. '
             + 'Long lines may become two; translations of unchanged lines are kept and split lines are flagged for review. '
             + 'Best done before translating.'
-            : `SubtitleEdit fixes common errors and splits long lines in the ${selectedLang} translation, then Omnisub reads it `
+            : `SubtitleEdit fixes common errors and splits long lines in the ${currentSelectedLang} translation, then Omnisub reads it `
             + 'back and writes the subtitle file again. Best done as a last polish after translating.';
         const ok = await ask({
             title: `Apply SubtitleEdit fixes to the ${isSource ? 'source' : 'translation'}?`,
             message: msg,
-            detail: dirty ? <p className="font-medium text-amber-700 dark:text-amber-400">Your unsaved edits are discarded when the fixed file is read back.</p> : null,
+            detail: dirtyRef.current ? <p className="font-medium text-amber-700 dark:text-amber-400">Your unsaved edits are discarded when the fixed file is read back.</p> : null,
             confirmLabel: 'Apply fixes',
         });
         if (!ok) return;
 
         setProcessing(true);
         try {
-            const res = await api.applyCommonFixes(projectName, episodeName, track, isSource ? null : selectedLang);
+            const res = await api.applyCommonFixes(projectName, episodeName, track, isSource ? null : currentSelectedLang);
             const s = res.data?.stats || {};
             const delta = (s.after ?? 0) - (s.before ?? 0);
             const deltaMsg = delta === 0
@@ -628,7 +677,7 @@ const EpisodeView = () => {
         } finally {
             setProcessing(false);
         }
-    };
+    }, [projectName, episodeName, ask, toast, loadData]);
 
     const handleClear = async (deleteDiskFile) => {
         setConfirm(null);
@@ -815,7 +864,7 @@ const EpisodeView = () => {
                     onStartTranslate={startTranslate}
                     onSetConfirm={setConfirm}
                     onApplyFixes={handleApplyFixes}
-                    onOpenHarvestModal={() => setHarvestModalOpen(true)}
+                    onOpenHarvestModal={handleOpenHarvestModal}
                 />
 
             {/* Editor */}
@@ -828,6 +877,7 @@ const EpisodeView = () => {
                     episodeName={episodeName}
                     activeLanguage={selectedLang || primaryLang}
                     onDataUpdate={handleEditorDataUpdate}
+                    onPatchCue={handlePatchCue}
                     onSave={handleSave}
                     onUpdateGlossary={handleUpdateGlossary}
                     onDeleteLines={handleDeleteLines}
