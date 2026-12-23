@@ -11,7 +11,7 @@ import json
 import logging
 import re
 import time
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import List, Dict, Optional, Any
 from uuid import uuid4
 
@@ -97,6 +97,18 @@ def _build_checkpoint(translated_map: Dict[int, str], parsed_srt: List[Dict]) ->
         for k, v in translated_map.items()
         if 0 <= k < len(parsed_srt)
     }
+
+
+def _snapshot_parsed_srt(parsed_srt: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Create a lightweight isolated snapshot of cue dicts for off-loop incremental saves."""
+    snapshot: List[Dict[str, Any]] = []
+    for cue in parsed_srt:
+        cue_copy = dict(cue)
+        translations = cue_copy.get("translations")
+        if isinstance(translations, dict):
+            cue_copy["translations"] = dict(translations)
+        snapshot.append(cue_copy)
+    return snapshot
 
 
 def _filter_checkpoint(checkpoint_data: Any, parsed_srt: List[Dict]):
@@ -428,6 +440,9 @@ async def _translate_episode_atomic(
         "lock": asyncio.Lock(),
         "failover_count": 0,
         "stale_cache_recreated": False,
+        "epoch": 0,
+        "cache_refresh_future": None,
+        "cache_refresh_epoch": None,
     }
 
     async def _create_or_reuse_cache(
@@ -435,6 +450,7 @@ async def _translate_episode_atomic(
         *,
         reject_cache_name: Optional[str] = None,
         raise_daily_limit: bool = False,
+        expected_epoch: Optional[int] = None,
     ) -> Optional[str]:
         """Resolve or create a Gemini explicit context cache for target_model, persisting changed metadata."""
         nonlocal project_meta
@@ -478,6 +494,9 @@ async def _translate_episode_atomic(
             else:
                 resolved_cache_name = cache_info
 
+            if expected_epoch is not None and failover_state["epoch"] != expected_epoch:
+                return None
+
             if reject_cache_name and resolved_cache_name == reject_cache_name:
                 return None
             if resolved_cache_name:
@@ -510,6 +529,12 @@ async def _translate_episode_atomic(
         if daily_limit_policy != "auto_fallback":
             return False
 
+        wait_future: Optional[asyncio.Future] = None
+        refresh_future: Optional[asyncio.Future] = None
+        captured_epoch: Optional[int] = None
+        previous_cache_name: Optional[str] = None
+        fallback_model: Optional[str] = None
+
         async with failover_state["lock"]:
             current_model = failover_state["model_name"]
             # Concurrency guard: If a concurrent task already failed over from the model
@@ -519,147 +544,237 @@ async def _translate_episode_atomic(
                     f"{episode_name}: Concurrency race avoided — task failed on '{failed_model}', "
                     f"but active model already failed over to '{current_model}'. Reusing fallback model."
                 )
-                return True
+                in_flight = failover_state["cache_refresh_future"]
+                if (
+                    in_flight is not None
+                    and not in_flight.done()
+                    and failover_state["cache_refresh_epoch"] == failover_state["epoch"]
+                ):
+                    wait_future = in_flight
+            else:
+                limiter = per_model_rate_limiter.get_limiter(current_model)
+                limiter.trigger_daily_limit()
 
-            limiter = per_model_rate_limiter.get_limiter(current_model)
-            limiter.trigger_daily_limit()
-
-            fallback_model = resolve_model(
-                "translation",
-                project_meta,
-                check_exhaustion=True,
-                daily_limit_policy="auto_fallback"
-            )
-
-            fb_limiter = per_model_rate_limiter.get_limiter(fallback_model)
-            fb_is_exhausted = (
-                (hasattr(fb_limiter, "is_daily_limit_exhausted") and fb_limiter.is_daily_limit_exhausted()) or
-                fb_limiter.maybe_reset_daily()
-            )
-
-            if not fallback_model or fallback_model == current_model or fb_is_exhausted:
-                logger.warning(
-                    f"{episode_name}: Mid-run failover impossible — primary model '{current_model}' exhausted and fallback '{fallback_model}' unavailable."
+                fallback_model = resolve_model(
+                    "translation",
+                    project_meta,
+                    check_exhaustion=True,
+                    daily_limit_policy="auto_fallback"
                 )
-                return False
 
-            failover_msg = (
-                f"Primary model '{current_model}' encountered daily quota exhaustion (429). "
-                f"Mid-run dynamic failover to '{fallback_model}' (policy: {daily_limit_policy})."
-            )
-            logger.info(f"{episode_name}: {failover_msg}")
-            update_job(job_id, log=f"{episode_name}: {failover_msg}")
+                fb_limiter = per_model_rate_limiter.get_limiter(fallback_model)
+                fb_is_exhausted = (
+                    (hasattr(fb_limiter, "is_daily_limit_exhausted") and fb_limiter.is_daily_limit_exhausted()) or
+                    fb_limiter.maybe_reset_daily()
+                )
 
-            previous_cache_name = failover_state["context_cache_name"]
-            failover_state["model_name"] = fallback_model
-            failover_state["rate_limiter"] = fb_limiter
-            failover_state["cache_model"] = fallback_model
-            failover_state["context_cache_name"] = None
-            failover_state["full_cache_instruction"] = None
-            failover_state["stale_cache_recreated"] = False
-            failover_state["failover_count"] += 1
-            active_model_var.set(fallback_model)
+                if not fallback_model or fallback_model == current_model or fb_is_exhausted:
+                    logger.warning(
+                        f"{episode_name}: Mid-run failover impossible — primary model '{current_model}' exhausted and fallback '{fallback_model}' unavailable."
+                    )
+                    return False
 
-            try:
-                from adk_agents.translation_pipeline import create_translation_pipeline
-                failover_state["shared_agent"] = create_translation_pipeline(
-                    project_name=project_name,
+                failover_msg = (
+                    f"Primary model '{current_model}' encountered daily quota exhaustion (429). "
+                    f"Mid-run dynamic failover to '{fallback_model}' (policy: {daily_limit_policy})."
+                )
+                logger.info(f"{episode_name}: {failover_msg}")
+                update_job(job_id, log=f"{episode_name}: {failover_msg}")
+
+                previous_cache_name = failover_state["context_cache_name"]
+                failover_state["model_name"] = fallback_model
+                failover_state["rate_limiter"] = fb_limiter
+                failover_state["cache_model"] = fallback_model
+                failover_state["context_cache_name"] = None
+                failover_state["full_cache_instruction"] = None
+                failover_state["stale_cache_recreated"] = False
+                failover_state["failover_count"] += 1
+                failover_state["epoch"] += 1
+                captured_epoch = failover_state["epoch"]
+                active_model_var.set(fallback_model)
+
+                try:
+                    from adk_agents.translation_pipeline import create_translation_pipeline
+                    failover_state["shared_agent"] = create_translation_pipeline(
+                        project_name=project_name,
+                        target_language=target_lang,
+                        glossary=glossary,
+                        context_guide=context_guide,
+                        cartographer_model=fallback_model,
+                        translator_model=fallback_model,
+                        skip_glossary_step=True,
+                        temperature=global_config.get("temperature"),
+                        top_k=global_config.get("top_k"),
+                        top_p=global_config.get("top_p"),
+                        japanese_work=japanese_work,
+                    )
+                except Exception as pipe_err:
+                    logger.warning(f"Could not re-create shared_agent for fallback model {fallback_model}: {pipe_err}")
+                    failover_state["shared_agent"] = None
+
+                failover_state["cached_system_instruction"] = _resolve_translator_instruction(
+                    failover_state["shared_agent"],
                     target_language=target_lang,
                     glossary=glossary,
                     context_guide=context_guide,
-                    cartographer_model=fallback_model,
-                    translator_model=fallback_model,
-                    skip_glossary_step=True,
-                    temperature=global_config.get("temperature"),
-                    top_k=global_config.get("top_k"),
-                    top_p=global_config.get("top_p"),
+                    model_name=fallback_model,
                     japanese_work=japanese_work,
                 )
-            except Exception as pipe_err:
-                logger.warning(f"Could not re-create shared_agent for fallback model {fallback_model}: {pipe_err}")
-                failover_state["shared_agent"] = None
 
-            failover_state["cached_system_instruction"] = _resolve_translator_instruction(
-                failover_state["shared_agent"],
-                target_language=target_lang,
-                glossary=glossary,
-                context_guide=context_guide,
-                model_name=fallback_model,
-                japanese_work=japanese_work,
-            )
+                if use_context_cache:
+                    refresh_future = asyncio.get_running_loop().create_future()
+                    failover_state["cache_refresh_future"] = refresh_future
+                    failover_state["cache_refresh_epoch"] = captured_epoch
+                else:
+                    failover_state["cache_refresh_future"] = None
+                    failover_state["cache_refresh_epoch"] = None
 
-            if use_context_cache:
+        if wait_future is not None:
+            await asyncio.shield(wait_future)
+            return True
+
+        if refresh_future is not None and fallback_model is not None and captured_epoch is not None:
+            recreated_cache: Optional[str] = None
+            try:
                 recreated_cache = await _create_or_reuse_cache(
                     fallback_model,
                     reject_cache_name=previous_cache_name,
+                    expected_epoch=captured_epoch,
                 )
-                if recreated_cache:
-                    failover_state["context_cache_name"] = recreated_cache
-                    update_job(
-                        job_id,
-                        log=f"{episode_name}: using Gemini context cache '{recreated_cache}' after failover (model: {fallback_model})",
-                    )
+                async with failover_state["lock"]:
+                    if failover_state["epoch"] == captured_epoch and recreated_cache:
+                        failover_state["context_cache_name"] = recreated_cache
+                        update_job(
+                            job_id,
+                            log=f"{episode_name}: using Gemini context cache '{recreated_cache}' after failover (model: {fallback_model})",
+                        )
+            finally:
+                if failover_state["cache_refresh_future"] is refresh_future:
+                    failover_state["cache_refresh_future"] = None
+                    failover_state["cache_refresh_epoch"] = None
+                if not refresh_future.done():
+                    refresh_future.set_result(recreated_cache)
 
-            return True
+        return True
 
     async def _handle_stale_cache(stale_name: Optional[str] = None) -> None:
         """Clear stale context cache handle from episode state and persisted metadata, then attempt one recreation."""
         nonlocal project_meta
+        wait_future: Optional[asyncio.Future] = None
+        refresh_future: Optional[asyncio.Future] = None
+        captured_epoch: Optional[int] = None
+        captured_cache_model: Optional[str] = None
+        target_name: Optional[str] = None
+        slot_key: Optional[str] = None
+        meta_snapshot_for_persist: Optional[Dict[str, Any]] = None
+        should_recreate = False
+
         async with failover_state["lock"]:
             current_cache = failover_state["context_cache_name"]
             target_name = stale_name or current_cache
-            if not current_cache and not target_name:
-                return
             if stale_name and current_cache and current_cache != stale_name:
                 return
-            failover_state["context_cache_name"] = None
-            try:
-                from utils.cache_manager import (
-                    _make_slot_key,
-                    invalidate_cache_slot,
-                    persist_cache_metadata_async,
-                )
-                from utils.structured_output import use_structured_output
-
-                if isinstance(project_meta, dict):
-                    cache_structured = use_structured_output(failover_state["cache_model"])
-                    invalidate_cache_slot(
-                        project_meta,
-                        failover_state["cache_model"],
-                        target_language=target_lang,
-                        structured=cache_structured,
-                        stale_cache_name=target_name,
-                    )
-                    slot_key = _make_slot_key(
-                        failover_state["cache_model"],
-                        target_lang,
-                        cache_structured,
-                    )
-                    await persist_cache_metadata_async(project_name, project_meta, slot_key=slot_key)
-            except Exception as inv_err:
-                logger.warning(f"{episode_name}: Failed to persist invalidated cache slot: {inv_err}")
-
-            if use_context_cache and not failover_state["stale_cache_recreated"]:
-                failover_state["stale_cache_recreated"] = True
-                recreated_cache = await _create_or_reuse_cache(
-                    failover_state["cache_model"],
-                    reject_cache_name=target_name,
-                )
-                if recreated_cache:
-                    failover_state["context_cache_name"] = recreated_cache
-                    update_job(
-                        job_id,
-                        log=(
-                            f"{episode_name}: context cache '{target_name}' expired or missing; "
-                            f"recreated cache '{recreated_cache}' (model: {failover_state['cache_model']})."
-                        ),
-                    )
+            in_flight = failover_state["cache_refresh_future"]
+            if (
+                in_flight is not None
+                and not in_flight.done()
+                and failover_state["cache_refresh_epoch"] == failover_state["epoch"]
+            ):
+                wait_future = in_flight
+            else:
+                if not current_cache and not target_name:
                     return
+                failover_state["context_cache_name"] = None
+                failover_state["full_cache_instruction"] = None
+                captured_epoch = failover_state["epoch"]
+                captured_cache_model = failover_state["cache_model"]
 
-            update_job(
-                job_id,
-                log=f"{episode_name}: context cache '{target_name}' expired or missing; falling back to uncached requests.",
-            )
+                try:
+                    from utils.cache_manager import (
+                        _make_slot_key,
+                        invalidate_cache_slot,
+                    )
+                    from utils.structured_output import use_structured_output
+
+                    if isinstance(project_meta, dict):
+                        cache_structured = use_structured_output(captured_cache_model)
+                        invalidate_cache_slot(
+                            project_meta,
+                            captured_cache_model,
+                            target_language=target_lang,
+                            structured=cache_structured,
+                            stale_cache_name=target_name,
+                        )
+                        slot_key = _make_slot_key(
+                            captured_cache_model,
+                            target_lang,
+                            cache_structured,
+                        )
+                        meta_snapshot_for_persist = dict(project_meta)
+                except Exception as inv_err:
+                    logger.warning(f"{episode_name}: Failed to prepare invalidated cache slot: {inv_err}")
+
+                if use_context_cache and not failover_state["stale_cache_recreated"]:
+                    failover_state["stale_cache_recreated"] = True
+                    should_recreate = True
+
+                refresh_future = asyncio.get_running_loop().create_future()
+                failover_state["cache_refresh_future"] = refresh_future
+                failover_state["cache_refresh_epoch"] = captured_epoch
+
+        if wait_future is not None:
+            await asyncio.shield(wait_future)
+            return
+
+        if refresh_future is None or captured_epoch is None or captured_cache_model is None:
+            return
+
+        recreated_cache: Optional[str] = None
+        try:
+            if slot_key is not None and meta_snapshot_for_persist is not None:
+                try:
+                    from utils.cache_manager import persist_cache_metadata_async
+                    await persist_cache_metadata_async(
+                        project_name, meta_snapshot_for_persist, slot_key=slot_key
+                    )
+                except Exception as inv_err:
+                    logger.warning(f"{episode_name}: Failed to persist invalidated cache slot: {inv_err}")
+
+            if should_recreate:
+                recreated_cache = await _create_or_reuse_cache(
+                    captured_cache_model,
+                    reject_cache_name=target_name,
+                    expected_epoch=captured_epoch,
+                )
+                async with failover_state["lock"]:
+                    if failover_state["epoch"] != captured_epoch:
+                        logger.debug(
+                            f"{episode_name}: Discarding stale cache recreation for epoch {captured_epoch} "
+                            f"(active epoch is now {failover_state['epoch']})."
+                        )
+                        return
+                    if recreated_cache:
+                        failover_state["context_cache_name"] = recreated_cache
+                        update_job(
+                            job_id,
+                            log=(
+                                f"{episode_name}: context cache '{target_name}' expired or missing; "
+                                f"recreated cache '{recreated_cache}' (model: {captured_cache_model})."
+                            ),
+                        )
+                        return
+
+            if failover_state["epoch"] == captured_epoch:
+                update_job(
+                    job_id,
+                    log=f"{episode_name}: context cache '{target_name}' expired or missing; falling back to uncached requests.",
+                )
+        finally:
+            if failover_state["cache_refresh_future"] is refresh_future:
+                failover_state["cache_refresh_future"] = None
+                failover_state["cache_refresh_epoch"] = None
+            if not refresh_future.done():
+                refresh_future.set_result(recreated_cache)
 
     if use_context_cache and _untranslated:
         failover_state["cached_system_instruction"] = cached_system_instruction
@@ -800,7 +915,9 @@ async def _translate_episode_atomic(
             blacklist_map = {}
             try:
                 from utils import blacklist as _bl
-                blacklist_map = _bl.for_lines(project_name, episode_name, list(whole_local_to_global.values()))
+                blacklist_map = await asyncio.to_thread(
+                    _bl.for_lines, project_name, episode_name, list(whole_local_to_global.values())
+                )
                 if blacklist_map:
                     negative_block = _bl.build_negative_block(blacklist_map, whole_local_to_global)
             except Exception:
@@ -1010,6 +1127,7 @@ async def _translate_episode_atomic(
                 break
 
     scene_chunks_translated = 0
+    daily_limit_abort = asyncio.Event()
 
     async def _translate_scene_task(
         scene: Dict,
@@ -1020,20 +1138,48 @@ async def _translate_episode_atomic(
         scene_label = f"Scene {scene['scene_id']}"
         update_job(job_id, scene_status={scene_label: "pending"})
 
+        if daily_limit_abort.is_set() or await _is_cancelled():
+            return
+
+        lines = scene.get("lines", [])
+        if not lines:
+            update_job(job_id, scene_status={scene_label: "completed"})
+            return
+
+        scene_global_indices = scene.get("global_indices")
+        if scene_global_indices is None:
+            scene_global_indices = [scene["start_index"] + j for j in range(len(lines))]
+
+        candidate_global_indices = [
+            (scene_global_indices[j] if j < len(scene_global_indices) else (scene["start_index"] + j))
+            for j in range(len(lines))
+            if (scene_global_indices[j] if j < len(scene_global_indices) else (scene["start_index"] + j)) not in translated_map
+        ]
+        if not candidate_global_indices:
+            update_job(job_id, scene_status={scene_label: "completed"})
+            completed_count = len([s for s in jobs[job_id].scene_status.items() if s[1] == "completed" and s[0].startswith("Scene")])
+            progress = start_progress + ((completed_count / max(1, total_scenes)) * (100.0 / total_episodes))
+            update_job(job_id, progress=progress)
+            return
+
+        # Offload SQLite blacklist lookup before acquiring the LLM concurrency semaphore.
+        blacklist_map: Dict[int, List[str]] = {}
+        try:
+            from utils import blacklist as _bl
+            blacklist_map = await asyncio.to_thread(
+                _bl.for_lines, project_name, episode_name, list(candidate_global_indices)
+            )
+        except Exception:
+            pass
+
+        sent_prompt = {"text": ""}
+        response_text_clean = ""
+
         async with semaphore:
-            if await _is_cancelled():
+            if daily_limit_abort.is_set() or await _is_cancelled():
                 return
 
             update_job(job_id, scene_status={scene_label: "running"})
-
-            lines = scene.get("lines", [])
-            if not lines:
-                update_job(job_id, scene_status={scene_label: "completed"})
-                return
-
-            scene_global_indices = scene.get("global_indices")
-            if scene_global_indices is None:
-                scene_global_indices = [scene["start_index"] + j for j in range(len(lines))]
 
             lines_to_translate = []
             global_indices_to_translate = []
@@ -1105,14 +1251,12 @@ async def _translate_episode_atomic(
                 for k, g_idx in enumerate(global_indices_to_translate)
             }
             negative_block = ""
-            blacklist_map = {}
-            try:
-                from utils import blacklist as _bl
-                blacklist_map = _bl.for_lines(project_name, episode_name, list(scene_local_to_global.values()))
-                if blacklist_map:
+            if blacklist_map:
+                try:
+                    from utils import blacklist as _bl
                     negative_block = _bl.build_negative_block(blacklist_map, scene_local_to_global)
-            except Exception:
-                pass
+                except Exception:
+                    pass
 
             first_global_idx = global_indices_to_translate[0]
             last_global_idx = global_indices_to_translate[-1]
@@ -1125,7 +1269,6 @@ async def _translate_episode_atomic(
 
             # The prompt is built inside the retried call below; the job's debug view
             # reads it after the call returns, from out here.
-            sent_prompt = {"text": ""}
 
             async def _perform_translation():
                 active_cache_name = failover_state["context_cache_name"]
@@ -1197,7 +1340,7 @@ async def _translate_episode_atomic(
 
             response_text = ""
             for attempt_idx in range(2):
-                if await _is_cancelled():
+                if daily_limit_abort.is_set() or await _is_cancelled():
                     return
                 attempt_model = failover_state["model_name"]
                 use_direct_generate = not failover_state["shared_agent"] or use_context_cache
@@ -1215,6 +1358,7 @@ async def _translate_episode_atomic(
                         did_failover = await _handle_daily_limit_failover(dle, failed_model=attempt_model)
                         if did_failover:
                             continue
+                    daily_limit_abort.set()
                     update_job(job_id, scene_status={scene_label: "failed"})
                     raise
                 except Exception as e:
@@ -1229,7 +1373,7 @@ async def _translate_episode_atomic(
                     update_job(job_id, scene_status={scene_label: "failed"}, log=log_msg)
                     raise
 
-            if await _is_cancelled():
+            if daily_limit_abort.is_set() or await _is_cancelled():
                 return
 
             try:
@@ -1443,45 +1587,8 @@ async def _translate_episode_atomic(
                             parsed_srt[g_idx]["needs_review"] = True
                             parsed_srt[g_idx]["review_issues"] = "Translation missing — dropped line unrepaired"
 
-                async with _save_lock:
-                    # Snapshot on the loop: other scene tasks keep mutating these while
-                    # the thread writes.
-                    cp_snapshot = _build_checkpoint(translated_map, parsed_srt)
-                    try:
-                        await asyncio.to_thread(write_json_atomic, checkpoint_path, cp_snapshot)
-                    except Exception as e:
-                        logger.error(f"Failed to write checkpoint for {episode_name}: {e}")
-
-                    _now = time.time()
-                    if (_now - _last_incremental_save["t"]) >= _incr_throttle:
-                        _last_incremental_save["t"] = _now
-                        srt_snapshot = copy.deepcopy(parsed_srt)
-
-                        def _incremental_save():
-                            metadata = storage.load_episode_metadata(project_name, episode_name) or {}
-                            storage.save_episode(project_name, episode_name, srt_snapshot, metadata, update_stats=False)
-
-                        try:
-                            await asyncio.to_thread(_incremental_save)
-                        except Exception as e:
-                            logger.error(f"Failed to perform incremental save for {episode_name}: {e}")
-
-                update_job(job_id, scene_status={scene_label: "completed"})
-
-                completed_count = len([s for s in jobs[job_id].scene_status.items() if s[1] == "completed" and s[0].startswith("Scene")])
-                progress = start_progress + ((completed_count / max(1, total_scenes)) * (100.0 / total_episodes))
-                update_job(
-                    job_id,
-                    progress=progress,
-                    scenes_done=completed_count,
-                    scenes_total=total_scenes,
-                    cues_translated=len([k for k, v in translated_map.items() if str(v).strip()]),
-                    cues_total=len(parsed_srt),
-                    ai_response=response_text_clean[:10000] if response_text_clean else None,
-                    prompt=sent_prompt["text"][:5000] or None,
-                )
-
             except DailyLimitExhausted:
+                daily_limit_abort.set()
                 update_job(job_id, scene_status={scene_label: "failed"})
                 raise
             except Exception as e:
@@ -1489,12 +1596,57 @@ async def _translate_episode_atomic(
                 update_job(job_id, scene_status={scene_label: "failed"}, log=log_msg)
                 raise
 
+        # Release semaphore before checkpointing, incremental episode persistence, and job status updates.
+        try:
+            async with _save_lock:
+                # Snapshot on the loop: other scene tasks keep mutating these while
+                # the thread writes.
+                cp_snapshot = _build_checkpoint(translated_map, parsed_srt)
+                try:
+                    await asyncio.to_thread(write_json_atomic, checkpoint_path, cp_snapshot)
+                except Exception as e:
+                    logger.error(f"Failed to write checkpoint for {episode_name}: {e}")
+
+                _now = time.time()
+                if (_now - _last_incremental_save["t"]) >= _incr_throttle:
+                    _last_incremental_save["t"] = _now
+                    srt_snapshot = _snapshot_parsed_srt(parsed_srt)
+
+                    def _incremental_save():
+                        metadata = storage.load_episode_metadata(project_name, episode_name) or {}
+                        storage.save_episode(project_name, episode_name, srt_snapshot, metadata, update_stats=False)
+
+                    try:
+                        await asyncio.to_thread(_incremental_save)
+                    except Exception as e:
+                        logger.error(f"Failed to perform incremental save for {episode_name}: {e}")
+
+            update_job(job_id, scene_status={scene_label: "completed"})
+
+            completed_count = len([s for s in jobs[job_id].scene_status.items() if s[1] == "completed" and s[0].startswith("Scene")])
+            progress = start_progress + ((completed_count / max(1, total_scenes)) * (100.0 / total_episodes))
+            update_job(
+                job_id,
+                progress=progress,
+                scenes_done=completed_count,
+                scenes_total=total_scenes,
+                cues_translated=len([k for k, v in translated_map.items() if str(v).strip()]),
+                cues_total=len(parsed_srt),
+                ai_response=response_text_clean[:10000] if response_text_clean else None,
+                prompt=sent_prompt["text"][:5000] or None,
+            )
+        except Exception as e:
+            log_msg = f"Scene {scene['scene_id']} post-processing failed: {str(e)}"
+            update_job(job_id, scene_status={scene_label: "failed"}, log=log_msg)
+            raise
+
     if scenes:
         update_job(job_id, scene_status={f"Scene {s['scene_id']}": "pending" for s in scenes})
 
         sequential = global_config.get("sequential_scenes", False)
 
         for outer_attempt in range(2):
+            daily_limit_abort.clear()
             results = []
             if sequential:
                 hit_daily = None
@@ -1517,14 +1669,44 @@ async def _translate_episode_atomic(
                     raise hit_daily
                 break
             else:
-                tasks = [_translate_scene_task(scene) for scene in scenes]
+                scene_tasks = [asyncio.create_task(_translate_scene_task(scene)) for scene in scenes]
+                pending = set(scene_tasks)
+                daily_err: Optional[DailyLimitExhausted] = None
+                try:
+                    while pending:
+                        done, pending = await asyncio.wait(
+                            pending, return_when=asyncio.FIRST_COMPLETED
+                        )
+                        for task in done:
+                            if task.cancelled():
+                                results.append(asyncio.CancelledError())
+                                continue
+                            exc = task.exception()
+                            if exc is not None:
+                                results.append(exc)
+                                if isinstance(exc, DailyLimitExhausted) and daily_err is None:
+                                    daily_err = exc
+                            else:
+                                results.append(task.result())
 
-                results = await asyncio.gather(*tasks, return_exceptions=True)
+                        if daily_err is not None and pending:
+                            daily_limit_abort.set()
+                            for p_task in pending:
+                                p_task.cancel()
+                            await asyncio.gather(*pending, return_exceptions=True)
+                            pending.clear()
+                            break
+                except BaseException:
+                    for p_task in pending:
+                        if not p_task.done():
+                            p_task.cancel()
+                    if pending:
+                        await asyncio.gather(*pending, return_exceptions=True)
+                    raise
 
                 if await _is_cancelled():
                     return False
 
-                daily_err = next((r for r in results if isinstance(r, DailyLimitExhausted)), None)
                 if daily_err is not None:
                     if outer_attempt == 0 and daily_limit_policy == "auto_fallback":
                         if await _handle_daily_limit_failover(daily_err):
