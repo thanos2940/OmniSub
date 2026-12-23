@@ -949,6 +949,7 @@ async def retranslate_single_line(
         from utils.model_resolver import resolve_model
         from utils.structured_output import parse_structured, use_structured_output
         from utils.telemetry import usage_ctx
+        from utils.text_normalize import sanitize_translation_text
         from utils.translation_memory import (
             build_priority_glossary_block,
             build_priority_glossary_reminder_block,
@@ -1058,12 +1059,24 @@ async def retranslate_single_line(
         finally:
             usage_ctx.reset(usage_token)
 
+        source_text = entry.get("original", "")
         clean_resp = strip_reasoning_blocks(resp_text or "")
-        parsed = parse_structured(clean_resp, expected_count=1)
+        parsed = parse_structured(
+            clean_resp,
+            expected_count=1,
+            source_lines=[source_text],
+            target_lang=target_lang_name,
+            target_lang_code=lang_code,
+        )
         if parsed and len(parsed) > 0:
             new_text = parsed[0]["text"]
         else:
-            new_text = clean_resp.strip()
+            new_text = sanitize_translation_text(
+                clean_resp.strip(),
+                source_text=source_text or None,
+                target_lang=target_lang_name,
+                target_lang_code=lang_code,
+            )
 
     old_translated = entry.get("translated", "")
     if old_translated and old_translated != new_text:

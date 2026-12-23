@@ -163,3 +163,87 @@ async def test_save_episode_etag_conflict_409(mock_env):
     assert resp_data["status"] == "success"
     assert "etag" in resp_data
     assert "ETag" in success_resp.headers
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "target_language,lang_code,original,llm_response,expected",
+    [
+        # Structured JSON responses
+        ("Greek", "el", "How are you?", '{"lines": [{"i": 1, "t": "Πώς είσαι?"}]}', "Πώς είσαι;"),
+        ("Greek", "el", "Route A -> Route B", '{"lines": [{"i": 1, "t": "Route A -> Διαδρομή Β"}]}', "Route A -> Διαδρομή Β"),
+        ("Spanish", "es", "Hello world", '{"lines": [{"i": 1, "t": "ES: Hola mundo"}]}', "Hola mundo"),
+        ("Spanish", "es", "Sector 7", '{"lines": [{"i": 1, "t": "EL: sector 7"}]}', "EL: sector 7"),
+        # Plain-text fallback when parse_structured returns empty
+        ("Greek", "el", "How are you?", "Πώς είσαι?", "Πώς είσαι;"),
+        ("Greek", "el", "Route A -> Route B", "Route A -> Διαδρομή Β", "Route A -> Διαδρομή Β"),
+        ("Spanish", "es", "Hello world", "ES: Hola mundo", "Hola mundo"),
+        ("Spanish", "es", "Sector 7", "EL: sector 7", "EL: sector 7"),
+    ],
+)
+async def test_retranslate_single_line_sanitizes_with_source_and_language_context(
+    tmp_path, monkeypatch, target_language, lang_code, original, llm_response, expected
+):
+    """Single-line retranslation passes source_lines, target_lang, and target_lang_code to
+    parse_structured and sanitizes the plain-text fallback when structured parsing returns empty."""
+    import json
+    from routers.episodes import retranslate_single_line
+    from utils import paths
+
+    proj_dir = tmp_path / "projects"
+    proj_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(storage, "PROJECTS_DIR", proj_dir)
+
+    data_dir = tmp_path / "data"
+    data_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(paths, "DATA_DIR", data_dir)
+    monkeypatch.setattr(
+        storage,
+        "load_global_config",
+        lambda: {"translation_engine": "model", "context_cache_enabled": False},
+    )
+
+    proj = f"SanitizeProj_{lang_code}"
+    ep = "S01E01"
+    storage.create_project(proj, {
+        "show_name": "Sanitize Show",
+        "target_language": target_language,
+        "target_languages": [target_language],
+        "glossary": {"terms": []},
+        "settings": {"temperature": 0.3},
+    })
+    initial_data = [
+        {
+            "index": 1,
+            "id": "cue-1",
+            "timecode": "00:00:01,000 --> 00:00:03,000",
+            "original": original,
+            "translated": "Old translation",
+            "translations": {lang_code: "Old translation"},
+        }
+    ]
+    storage.save_episode(proj, ep, initial_data)
+    storage.save_episode_metadata(proj, ep, {
+        "has_source_sub": True,
+        "line_count": 1,
+        "translated": True,
+    })
+
+    async def fake_generate(**kwargs):
+        return llm_response
+
+    monkeypatch.setattr("adk_agents.llm_factory.generate", fake_generate)
+    monkeypatch.setattr(
+        "services.translation_service.auto_export_translated_subtitle",
+        lambda *a, **k: None,
+    )
+
+    resp = await retranslate_single_line(proj, ep, {"line_index": 0})
+    body = json.loads(resp.body.decode("utf-8"))
+    assert body["status"] == "success"
+    assert body["translated"] == expected
+
+    loaded = storage.load_episode(proj, ep)["data"]
+    assert loaded[0]["translated"] == expected
+    assert loaded[0]["translations"][lang_code] == expected
+
