@@ -11,7 +11,7 @@ import json
 import logging
 import re
 import time
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import List, Dict, Optional, Any
 from uuid import uuid4
 
@@ -306,6 +306,7 @@ async def _translate_episode_atomic(
         disable_tm=disable_tm,
         tm_cls=TranslationMemory,
         skip_indices=set(translated_map.keys()),
+        episode_name=episode_name,
     )
     tm_enabled = prefill_res.enabled
     tm = prefill_res.tm

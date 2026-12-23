@@ -221,6 +221,139 @@ def _resolve_tm_cls(tm_cls: Optional[Type[Any]] = None) -> Type[Any]:
     return TranslationMemory
 
 
+def _projects_root() -> str:
+    from utils.storage_modules.atomic_io import _get_resolved_projects_dir
+
+    return str(_get_resolved_projects_dir())
+
+
+def _stage_single_occurrence_rows(
+    project_name: str,
+    target_code: str,
+    episode_name: str,
+    staged_rows: List[Tuple[str, str, str, str, str]],
+) -> int:
+    """Best-effort staging of clean >3-word single-occurrence lines into SQLite."""
+    if not project_name or not target_code or not episode_name:
+        return 0
+    try:
+        from utils import metadata_index
+
+        return metadata_index.upsert_staged_tm_lines(
+            _projects_root(),
+            project_name,
+            target_code,
+            episode_name,
+            staged_rows,
+        )
+    except Exception as exc:
+        logger.debug(
+            f"TM staging skipped for {project_name}/{episode_name} ({target_code}): {exc}"
+        )
+        return 0
+
+
+def _promote_staged_matches(
+    cues: List[Dict[str, Any]],
+    *,
+    project_name: str,
+    target_code: str,
+    is_primary: bool,
+    tm_instance: Any,
+    skip: Set[int],
+    episode_name: Optional[str] = None,
+) -> int:
+    """Promote staged SQLite lines from other episodes into LanceDB before exact-match lookup.
+
+    Best-effort and non-fatal: any SQLite or promotion error is swallowed so prefill
+    always proceeds cleanly.
+    """
+    if tm_instance is None or not project_name or not target_code:
+        return 0
+    if not hasattr(tm_instance, "add_translations"):
+        return 0
+
+    try:
+        from utils import metadata_index
+        from utils.translation_memory import _normalize_line
+
+        norm_lines: List[str] = []
+        seen_norms: Set[str] = set()
+        for idx, cue in enumerate(cues):
+            if idx in skip:
+                continue
+            if _is_passthrough(cue):
+                continue
+            if _has_translation(cue, target_code, is_primary):
+                continue
+            src_clean = str(cue.get("original") or "").strip()
+            if not src_clean:
+                continue
+            norm = _normalize_line(src_clean)
+            if norm and norm not in seen_norms:
+                seen_norms.add(norm)
+                norm_lines.append(norm)
+
+        if not norm_lines:
+            return 0
+
+        projects_root = _projects_root()
+        matched = metadata_index.find_staged_tm_lines(
+            projects_root,
+            project_name,
+            target_code,
+            norm_lines,
+            exclude_episode=episode_name,
+        )
+        if not matched:
+            return 0
+
+        by_episode: Dict[str, List[Dict[str, Any]]] = {}
+        for row in matched:
+            by_episode.setdefault(str(row.get("episode") or ""), []).append(row)
+
+        accepts_chars = _accepts_characters_kwarg(tm_instance.add_translations)
+        promoted_total = 0
+        for src_episode, group_rows in by_episode.items():
+            sources = [str(r["source"]) for r in group_rows]
+            targets = [str(r["target"]) for r in group_rows]
+            speakers = [str(r.get("character") or "") for r in group_rows]
+            keys = [(str(r["norm_line"]), str(r.get("norm_speaker") or "")) for r in group_rows]
+            try:
+                if accepts_chars:
+                    added = tm_instance.add_translations(
+                        sources,
+                        targets,
+                        src_episode or (episode_name or ""),
+                        characters=speakers,
+                    )
+                else:
+                    added = tm_instance.add_translations(
+                        sources,
+                        targets,
+                        src_episode or (episode_name or ""),
+                    )
+                added_count = int(added) if added is not None else len(sources)
+                embedder_unavailable = (
+                    added_count == 0
+                    and callable(getattr(tm_instance, "_get_embedder", None))
+                    and tm_instance._get_embedder() is None
+                )
+                if not embedder_unavailable:
+                    metadata_index.remove_staged_tm_lines(
+                        projects_root, project_name, target_code, keys
+                    )
+                promoted_total += added_count
+            except Exception as exc:
+                logger.debug(
+                    f"TM staged promotion failed for {project_name}/{src_episode} ({target_code}): {exc}"
+                )
+        return promoted_total
+    except Exception as exc:
+        logger.debug(f"TM staged promotion skipped for {project_name} ({target_code}): {exc}")
+        return 0
+
+
 def prefill_exact_matches(
     cues: List[Dict[str, Any]],
     *,
@@ -232,6 +365,7 @@ def prefill_exact_matches(
     tm: Any = None,
     tm_cls: Optional[Type[Any]] = None,
     skip_indices: Optional[Iterable[int]] = None,
+    episode_name: Optional[str] = None,
 ) -> TMPrefillResult:
     """Pre-fill exact TM matches onto ``cues`` in place.
 
@@ -250,6 +384,16 @@ def prefill_exact_matches(
         if tm_instance is None:
             cls = _resolve_tm_cls(tm_cls)
             tm_instance = cls(project_name, lang_code=target_code)
+
+        _promote_staged_matches(
+            cues,
+            project_name=project_name,
+            target_code=target_code,
+            is_primary=is_primary,
+            tm_instance=tm_instance,
+            skip=skip,
+            episode_name=episode_name,
+        )
 
         tm_threshold = float(cfg.get("tm_exact_match_threshold", 0.95))
         max_words = cfg.get("tm_exact_reuse_max_words", None)
@@ -313,23 +457,23 @@ def prefill_exact_matches(
         )
 
 
-def filter_writeback_pairs(
+def _partition_writeback_pairs(
     cues: List[Dict[str, Any]],
     *,
     project_name: str,
     target_code: str,
     is_primary: bool = True,
     frequencies: Optional[Dict[str, int]] = None,
-    include_speakers: bool = False,
-) -> Union[Tuple[List[str], List[str]], Tuple[List[str], List[str], List[str]]]:
-    """Return eligible pairs for TM writeback (with optional per-cue speakers).
+) -> Tuple[List[str], List[str], List[str], List[Tuple[str, str, str, str, str]]]:
+    """Partition clean translated cues into LanceDB writeback pairs and SQLite staging rows.
 
-    Retains only translated pairs where ``normalized_src in duplicate_lines``
-    (project frequency >= 2, normalized via ``_normalize_line``) or
-    ``word_count <= 3``. Excludes cues marked ``from_tm``, ASS passthrough,
-    ``needs_review``, or untranslated.
+    LanceDB writeback retains pairs where ``normalized_src in duplicate_lines``
+    (project frequency >= 2) or ``0 < word_count <= 3``. Clean translated pairs
+    skipped *only* by the frequency gate (``word_count > 3`` and not in
+    ``duplicate_lines``) are returned as ``(norm_line, norm_speaker, src, tgt, speaker)``
+    tuples for SQLite staging.
     """
-    from utils.translation_memory import _normalize_line
+    from utils.translation_memory import _normalize_line, _normalize_speaker
 
     freq_map = (
         frequencies
@@ -350,6 +494,7 @@ def filter_writeback_pairs(
     filtered_sources: List[str] = []
     filtered_targets: List[str] = []
     filtered_speakers: List[str] = []
+    staged_rows: List[Tuple[str, str, str, str, str]] = []
     for cue in cues:
         if cue.get("from_tm"):
             continue
@@ -370,11 +515,42 @@ def filter_writeback_pairs(
         normalized_src = _normalize_line(src_clean)
         visible_src = strip_subtitle_markup(src_clean).strip()
         word_count = len(visible_src.split())
+        speaker = _cue_speaker(cue)
         if (normalized_src and normalized_src in duplicate_lines) or (0 < word_count <= 3):
             filtered_sources.append(str(src))
             filtered_targets.append(str(tgt))
-            filtered_speakers.append(_cue_speaker(cue))
+            filtered_speakers.append(speaker)
+        elif normalized_src and word_count > 3:
+            staged_rows.append(
+                (normalized_src, _normalize_speaker(speaker), str(src), str(tgt), speaker)
+            )
 
+    return filtered_sources, filtered_targets, filtered_speakers, staged_rows
+
+
+def filter_writeback_pairs(
+    cues: List[Dict[str, Any]],
+    *,
+    project_name: str,
+    target_code: str,
+    is_primary: bool = True,
+    frequencies: Optional[Dict[str, int]] = None,
+    include_speakers: bool = False,
+) -> Union[Tuple[List[str], List[str]], Tuple[List[str], List[str], List[str]]]:
+    """Return eligible pairs for TM writeback (with optional per-cue speakers).
+
+    Retains only translated pairs where ``normalized_src in duplicate_lines``
+    (project frequency >= 2, normalized via ``_normalize_line``) or
+    ``word_count <= 3``. Excludes cues marked ``from_tm``, ASS passthrough,
+    ``needs_review``, or untranslated.
+    """
+    filtered_sources, filtered_targets, filtered_speakers, _staged = _partition_writeback_pairs(
+        cues,
+        project_name=project_name,
+        target_code=target_code,
+        is_primary=is_primary,
+        frequencies=frequencies,
+    )
     if include_speakers:
         return filtered_sources, filtered_targets, filtered_speakers
     return filtered_sources, filtered_targets
@@ -403,13 +579,15 @@ def writeback_filtered_translations(
         return TMWritebackResult(enabled=False, total_cues=total_cues)
 
     try:
-        filtered_sources, filtered_targets, filtered_speakers = filter_writeback_pairs(
-            cues,
-            project_name=project_name,
-            target_code=target_code,
-            is_primary=is_primary,
-            include_speakers=True,
+        filtered_sources, filtered_targets, filtered_speakers, staged_rows = (
+            _partition_writeback_pairs(
+                cues,
+                project_name=project_name,
+                target_code=target_code,
+                is_primary=is_primary,
+            )
         )
+        _stage_single_occurrence_rows(project_name, target_code, episode_name, staged_rows)
         if not filtered_sources:
             return TMWritebackResult(
                 enabled=True,
@@ -490,14 +668,16 @@ def writeback_batch_translations(
         for episode_name, cues, is_primary in episode_batches:
             if not cues:
                 continue
-            filtered_sources, filtered_targets, filtered_speakers = filter_writeback_pairs(
-                cues,
-                project_name=project_name,
-                target_code=target_code,
-                is_primary=is_primary,
-                frequencies=freq_map,
-                include_speakers=True,
+            filtered_sources, filtered_targets, filtered_speakers, staged_rows = (
+                _partition_writeback_pairs(
+                    cues,
+                    project_name=project_name,
+                    target_code=target_code,
+                    is_primary=is_primary,
+                    frequencies=freq_map,
+                )
             )
+            _stage_single_occurrence_rows(project_name, target_code, episode_name, staged_rows)
             if filtered_sources:
                 combined_sources.extend(filtered_sources)
                 combined_targets.extend(filtered_targets)

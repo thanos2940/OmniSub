@@ -267,6 +267,7 @@ class WorkspacesMixin:
                 is_primary=is_primary,
                 config=storage.load_global_config() or {},
                 disable_tm=disable_tm,
+                episode_name=episode_name,
             )
             tm_prefilled_count = tm_res.count
             if tm_res.error:

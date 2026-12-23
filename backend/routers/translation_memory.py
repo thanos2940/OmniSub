@@ -67,6 +67,11 @@ async def tm_clear(project_name: str):
         def clear_all():
             for tm in _memories(project_name):
                 tm.clear()
+            from utils import metadata_index
+            from utils.storage_modules.atomic_io import _get_resolved_projects_dir
+            metadata_index.clear_staged_tm_lines(
+                str(_get_resolved_projects_dir()), project_name
+            )
         await asyncio.to_thread(clear_all)
         return {"status": "cleared"}
     except Exception as e:

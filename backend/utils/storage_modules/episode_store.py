@@ -786,6 +786,7 @@ def delete_episode(project_name: str, episode_name: str) -> bool:
             projects_root = str(_get_resolved_projects_dir())
             metadata_index.remove(project_name, episode_name)
             metadata_index.remove_episode_line_counts(projects_root, project_name, episode_name)
+            metadata_index.remove_staged_tm_lines_for_episode(projects_root, project_name, episode_name)
             invalidate_project_line_frequencies_cache(project_name, projects_root=projects_root)
             from utils.project_scan_cache import invalidate_project_scan_cache
             invalidate_project_scan_cache(project_name, projects_root=projects_root)
@@ -836,6 +837,7 @@ def rename_episode(project_name: str, old_name: str, new_name: str) -> bool:
         projects_root = str(_get_resolved_projects_dir())
         metadata_index.remove(project_name, old_name)
         metadata_index.rename_episode_line_counts(projects_root, project_name, old_name, new_name)
+        metadata_index.rename_staged_tm_lines_episode(projects_root, project_name, old_name, new_name)
         invalidate_project_line_frequencies_cache(project_name, projects_root=projects_root)
         from utils.project_scan_cache import invalidate_project_scan_cache
         invalidate_project_scan_cache(project_name, projects_root=projects_root)
