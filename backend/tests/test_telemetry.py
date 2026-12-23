@@ -12,7 +12,7 @@ import utils.telemetry as tel
 def temp_db(monkeypatch):
     db = Path(tempfile.mkdtemp()) / "telem.db"
     monkeypatch.setattr(tel, "DB_FILE", db)
-    monkeypatch.setattr(tel, "_schema_ready", False)
+    monkeypatch.setattr(tel, "_schema_ready_for_db", None)
     yield
 
 
