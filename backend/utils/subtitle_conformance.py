@@ -12,15 +12,17 @@ from utils.language_profiles import get_profile
 from utils.srt_parser import timecode_to_ms
 from utils.translation_lookup import get_entry_translation, set_entry_translation
 
-_TAG_RE = re.compile(r"(<[^>]+>|\{[^}]+\})")
+_TAG_RE = re.compile(
+    r"(</?[A-Za-z][A-Za-z0-9]*(?:[ \t][^<>\r\n]*?)?[ \t]*/?>|\{\\[^}\r\n]*\})"
+)
 _VISUAL_LINE_BREAK_RE = re.compile(r"\r?\n|\\[Nn]")
-_CLOSING_HTML_TAG_RE = re.compile(r"^(?:</[^>]+>)+$")
+_CLOSING_HTML_TAG_RE = re.compile(r"^(?:</[A-Za-z][A-Za-z0-9]*[ \t]*>)+$")
 _VOID_HTML_TAGS = frozenset({
     "area", "base", "br", "col", "embed", "hr", "img", "input",
     "link", "meta", "param", "source", "track", "wbr",
 })
 _BALANCE_TOKEN_RE = re.compile(
-    r"\{[^}]+\}|<(/?)([A-Za-z][A-Za-z0-9]*)(?:\s[^<>]*?)?\s*(/?)>"
+    r"\{\\[^}\r\n]*\}|<(/?)([A-Za-z][A-Za-z0-9]*)(?:[ \t][^<>\r\n]*?)?[ \t]*(/?)>"
 )
 
 
