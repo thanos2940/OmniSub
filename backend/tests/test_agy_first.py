@@ -142,7 +142,7 @@ class TestComplete:
 
     def test_calls_are_counted_in_the_usage_table(self, agy, monkeypatch):
         seen = []
-        monkeypatch.setattr(agy, "_usage", lambda model, lane, project, episode, reply: seen.append((lane, episode)))
+        monkeypatch.setattr(agy, "_usage", lambda model, lane, project, episode, reply, **kw: seen.append((lane, episode)))
         agy_llm.complete(LINE_PROMPT, purpose="my_purpose", project="P")
         assert seen == [(-1, "my_purpose")]
 
