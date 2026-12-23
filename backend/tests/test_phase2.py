@@ -38,6 +38,31 @@ def test_parse_structured_tolerant_trailing_comma():
     assert result[0]["index"] == 1
 
 
+def test_parse_structured_preserves_commas_in_strings_with_trailing_comma():
+    # Real trailing comma plus ', ]' and ', }' inside string values
+    text = '{"lines": [{"i": 1, "t": "Wait, ] really?"}, {"i": 2, "t": "Hello, } world"},]}'
+    result = parse_structured(text)
+    assert [(r["index"], r["text"]) for r in result] == [
+        (1, "Wait, ] really?"),
+        (2, "Hello, } world"),
+    ]
+
+
+def test_parse_structured_extracts_balanced_json_with_prose_braces():
+    # Leading prose with {...} before a JSON array
+    leading = 'Notes {context}: [{"i": 1, "t": "First"}, {"i": 2, "t": "Second"}]'
+    assert [(r["index"], r["text"]) for r in parse_structured(leading)] == [
+        (1, "First"),
+        (2, "Second"),
+    ]
+
+    # Trailing prose with {...} after a JSON object
+    trailing = '{"lines": [{"i": 1, "t": "Only line"}]} Extra {metadata}'
+    assert [(r["index"], r["text"]) for r in parse_structured(trailing)] == [
+        (1, "Only line"),
+    ]
+
+
 def test_parse_structured_fallback_to_text():
     # If the JSON is completely broken, fall back to numbered parsing
     text = """
