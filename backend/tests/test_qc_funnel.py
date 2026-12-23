@@ -1251,6 +1251,70 @@ def test_validate_line_and_lines_do_not_match_sentence_initial_words_to_uppercas
     assert any("missing glossary term 'Will'" in issue for issue in issues_will)
 
 
+def test_normalize_post_repair_text_scrubs_confusables_and_preserves_markup_and_bidi():
+    # Greek visual-twin Latin 'v' (U+0076) is deterministically rewritten to Greek 'ν'
+    scrubbed = normalize_post_repair_text("Δεv ξέρω τι έγινε.", "el")
+    assert scrubbed == "Δεν ξέρω τι έγινε."
+    assert validate_line("I don't know what happened.", scrubbed, "el") == []
+
+    # Greek punctuation normalization and subtitle markup remain intact
+    styled = normalize_post_repair_text(r"{\an8}<i>Δεv</i>\Nξέρω τι έγινε?", "el")
+    assert styled == r"{\an8}<i>Δεν</i>\Nξέρω τι έγινε;"
+    assert validate_line(r"{\an8}<i>I don't</i>\Nknow what happened?", styled, "el") == []
+
+    # Non-Greek LTR targets normalize NFD combining marks and strip zero-width artifacts
+    assert normalize_post_repair_text("Cafe\u0301\u200b\ufeff con leche", "es") == "Café con leche"
+
+    # RTL targets normalize NFD combining marks and strip zero-width chars while preserving BiDi marks
+    rtl_input = "\u200fمرحبا\u200b بالعالم\u200e\u202b!\u202c"
+    assert normalize_post_repair_text(rtl_input, "ar") == "\u200fمرحبا بالعالم\u200e\u202b!\u202c"
+
+    # Unmapped foreign-script fragments remain unrewritten and still fail validate_line
+    for src, bad in (
+        ("Can you hear me?", "Με ακούsheτε;"),
+        ("Major!", "Ταγματάρχה!"),
+    ):
+        unchanged = normalize_post_repair_text(bad, "el")
+        assert unchanged == bad
+        assert validate_line(src, unchanged, "el")
+
+
+@pytest.mark.asyncio
+async def test_repair_pass_accepts_visual_twin_reply_and_rejects_unmapped_foreign_fragment():
+    rows = [
+        _line("I don't know what happened.", "Ταγματάρχה!"),
+        _line("Can you hear me?", "Ταγματάρχה;"),
+    ]
+    tickets = validate_lines(rows, "el")
+    assert [t["index"] for t in tickets] == [0, 1]
+
+    async def fake_generate(model_name, prompt, **kwargs):
+        return "1| Δεv ξέρω τι έγινε.\n2| Με ακούsheτε;"
+
+    class _NoLimiter:
+        async def acquire(self):
+            return
+
+    with patch("adk_agents.llm_factory.generate", fake_generate):
+        fixed = await run_repair_pass(
+            rows,
+            tickets,
+            "el",
+            "Greek",
+            "el",
+            "gemini-2.5-flash",
+            _NoLimiter(),
+        )
+
+    assert fixed == 1
+    assert rows[0]["translations"]["el"] == "Δεν ξέρω τι έγινε."
+    assert rows[0]["translated"] == "Δεν ξέρω τι έγινε."
+    assert not rows[0].get("needs_review")
+    assert rows[1]["translated"] == "Ταγματάρχה;"
+    assert rows[1]["needs_review"] is True
+
+
+
 
 
 

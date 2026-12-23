@@ -584,4 +584,32 @@ async def test_repair_project_scripts_passes_target_lang_code_and_handles_fenced
     assert "All lines fixed" not in ep[1]["translated"]
 
 
+@pytest.mark.asyncio
+async def test_repair_project_scripts_accepts_visual_twin_reply_and_rejects_unmapped_fragment(project):
+    _seed(project, {
+        "S01E01": [
+            ("I don't know what happened.", "Δεν ξέρω τι έγινה."),
+            ("Can you hear me?", "Με ακούσετה;"),
+        ]
+    })
+
+    # Line 1 reply has Latin 'v' (U+0076) visual twin; line 2 reply has unmapped 'she' fragment.
+    recorder = _Recorder(reply="1| Δεv ξέρω τι έγινε.\n2| Με ακούsheτε;")
+    with patch("adk_agents.llm_factory.generate", recorder):
+        from utils.jobs_manager import create_job
+        job_id = create_job("script_repair", project_name=project)
+        await srs.repair_project_scripts(job_id, project, model="fake-model", export=False)
+
+    result = jobs[job_id].result
+    assert result["lines_repaired"] == 1
+    assert result["lines_flagged"] == 1
+    ep = storage.load_episode(project, "S01E01")["data"]
+    assert ep[0]["translated"] == "Δεν ξέρω τι έγινε."
+    assert ep[0]["translations"]["el"] == "Δεν ξέρω τι έγινε."
+    assert not ep[0].get("needs_review")
+    assert ep[1]["translated"] == "Με ακούσετה;"
+    assert ep[1]["needs_review"] is True
+
+
+
 
