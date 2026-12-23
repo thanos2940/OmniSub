@@ -43,6 +43,39 @@ class TestLinesAreSafe:
         assert shift_greek_accent_to_first_syllable("Κιοτο") == "Κιότο"
         assert shift_greek_accent_to_first_syllable("Κιοτζούρο") == "Κιότζουρο"
 
+    @pytest.mark.parametrize("raw,expected", [
+        ("<i>Ταντζίρο</i>", "<i>Τάντζιρο</i>"),
+        ("{\\an8}Ταντζίρο!", "{\\an8}Τάντζιρο!"),
+        (r"Πρώτη γραμμή\NΤαντζίρο", r"Πρώτη γραμμή\NΤάντζιρο"),
+        (r"Ταντζίρο\nΝεζούκο\hΖενίτσου", r"Τάντζιρο\nΝέζουκο\hΖένιτσου"),
+        ("Ταντζίρο…", "Τάντζιρο…"),
+        ("«Ταντζίρο»", "«Τάντζιρο»"),
+        ("(Ταντζίρο)", "(Τάντζιρο)"),
+        ("Ταντζίρο: έλα!", "Τάντζιρο: έλα!"),
+        ("—Ταντζίρο—Νεζούκο", "—Τάντζιρο—Νέζουκο"),
+        ("Ταντζίρο–Νεζούκο", "Τάντζιρο–Νέζουκο"),
+        ("“Ταντζίρο” και ‘Νεζούκο’", "“Τάντζιρο” και ‘Νέζουκο’"),
+        ("<i>ΤΑΝΤΖΊΡΟ</i>", "<i>ΤΑΝΤΖΙΡΟ</i>"),
+    ])
+    def test_known_japanese_names_with_markup_and_punctuation(self, raw, expected):
+        assert fix_japanese_name_greek_tonos(raw) == expected
+
+    def test_tonos_markup_edge_cases_and_standalone_word_count(self):
+        # Greek inside HTML attributes and ASS override blocks must stay untouched.
+        assert fix_japanese_name_greek_tonos('<font face="Ταντζίρο">Νεζούκο</font>') == '<font face="Ταντζίρο">Νέζουκο</font>'
+        assert fix_japanese_name_greek_tonos(r"{\fn Ταντζίρο}Νεζούκο") == r"{\fn Ταντζίρο}Νέζουκο"
+
+        # Unclosed tags/braces fall through safely without crashing.
+        assert fix_japanese_name_greek_tonos("<unclosed Ταντζίρο!") == "<unclosed Τάντζιρο!"
+        assert fix_japanese_name_greek_tonos(r"{\an8 Ταντζίρο!") == r"{\an8 Τάντζιρο!"
+
+        # Words split across mid-word inline tags keep markup intact and are not stripped/reordered.
+        assert fix_japanese_name_greek_tonos("Ταν<i>τζίρο</i>") == "Ταν<i>τζίρο</i>"
+        assert fix_japanese_name_greek_tonos(r"Ταν{\i1}τζίρο{\i0}") == r"Ταν{\i1}τζίρο{\i0}"
+
+        # Markup tags must not inflate the standalone word count when guess=True.
+        assert fix_japanese_name_greek_tonos('<font color="#fff"><i>κιμέτσου</i></font>', guess=True) == '<font color="#fff"><i>κίμετσου</i></font>'
+
 
 class TestGlossaryTerms:
     @pytest.mark.parametrize("source,translation", [
@@ -58,6 +91,18 @@ class TestGlossaryTerms:
         ("Nichirin Blade", "Σπαθί Νιτσιρίν", "Σπαθί Νίτσιριν"),
         ("Mount Sagiri", "Όρος Σαγκίρι", "Όρος Σάγκιρι"),
         ("Kyojuro Rengoku", "Κιοτζούρο Ρενγκόκου", "Κιότζουρο Ρένγκοκου"),
+        ("Hashira", "«Χασίρα»", "«Χάσιρα»"),
+        ("Hashira", "(Χασίρα)", "(Χάσιρα)"),
+        ("Hashira", "“Χασίρα”", "“Χάσιρα”"),
+        ("Hashira", "‘Χασίρα’", "‘Χάσιρα’"),
+        ("Hashira", "Χασίρα…", "Χάσιρα…"),
+        ("Hashira", "Χασίρα: Δύναμη", "Χάσιρα: Δύναμη"),
+        ("Hashira", "—Χασίρα–Σπαθί", "—Χάσιρα–Σπαθί"),
+        ("Hashira", "<i>Χασίρα</i>", "<i>Χάσιρα</i>"),
+        ("Hashira", r"{\an8}Χασίρα", r"{\an8}Χάσιρα"),
+        ("Hashira", r"Τίτλος\NΧασίρα", r"Τίτλος\NΧάσιρα"),
+        ("Hashira", '<font face="Χασίρα">Χασίρα</font>', '<font face="Χασίρα">Χάσιρα</font>'),
+        ("Hashira", r"{\fn Χασίρα}Χασίρα", r"{\fn Χασίρα}Χάσιρα"),
     ])
     def test_in_a_japanese_work_romaji_names_get_the_first_syllable(self, source, translation, expected):
         assert normalize_japanese_term(source, translation, japanese_work=True) == expected
@@ -314,6 +359,28 @@ class TestAccentRepair:
         # Words split across mid-word inline tags keep markup intact and are not stripped/reordered.
         assert repair_line("Πέ<i>ριμενε</i>", ev)[0] == "Πέ<i>ριμενε</i>"
         assert repair_line("Πέ{\\i1}ριμενε{\\i0}", ev)[0] == "Πέ{\\i1}ριμενε{\\i0}"
+
+    def test_colons_dashes_and_curly_quotes_split_for_evidence_and_repair(self):
+        from utils.accent_repair import collect_evidence, repair_line
+
+        ev = collect_evidence([
+            "Είπε: περίμενε—λίγο ακόμα.",
+            "Και “περίμενε”–είπε ‘σοβαρά’ τώρα.",
+            "Μιλάω: σοβαρά, πίστεψέ με.",
+        ])
+        assert ev["περιμενε"]["περίμενε"] == 2
+        assert ev["σοβαρα"]["σοβαρά"] == 2
+
+        for raw, expected in (
+            ("Πέριμενε: έρχομαι.", "Περίμενε: έρχομαι."),
+            ("—Πέριμενε—", "—Περίμενε—"),
+            ("–Σόβαρα–", "–Σοβαρά–"),
+            ("“Πέριμενε”", "“Περίμενε”"),
+            ("‘Σόβαρα’", "‘Σοβαρά’"),
+            ("Είναι: σάραντα—χρονών.", "Είναι: σαράντα—χρονών."),
+            ("“Σάραντα”–‘σάραντα’", "“Σαράντα”–‘σαράντα’"),
+        ):
+            assert repair_line(raw, ev)[0] == expected
 
 
 class TestThreeSyllableRule:

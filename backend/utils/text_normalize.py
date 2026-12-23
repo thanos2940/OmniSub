@@ -69,6 +69,29 @@ def stem_greek(word: str) -> str:
 
 # Inline HTML tags, ASS override blocks ({\an8...}), and case-sensitive ASS escapes (\N, \n, \h).
 _SUBTITLE_MARKUP_RE = re.compile(r"</?[a-zA-Z][^>]*>|\{\\[^}]*\}|\\[Nnh]")
+_GREEK_TOKEN_SPLIT_RE = re.compile(r"(\s+|[.,;:!?\"'“”‘’\-—–…«»()\[\]<>{}\\/])")
+
+
+def _tokenize_preserving_markup(text: str) -> List[Tuple[str, bool]]:
+    """Split text into ordered ``(token, is_markup)`` pairs.
+
+    Subtitle markup (HTML tags, ASS override blocks, and ASS escapes) is isolated
+    as intact ``(markup, True)`` tokens; plain-text spans are split on whitespace
+    and Greek/subtitle punctuation into ``(token, False)`` tokens.
+    """
+    if not text:
+        return []
+    tokens: List[Tuple[str, bool]] = []
+    pos = 0
+    for match in _SUBTITLE_MARKUP_RE.finditer(text):
+        start, end = match.span()
+        if start > pos:
+            tokens.extend((t, False) for t in _GREEK_TOKEN_SPLIT_RE.split(text[pos:start]) if t)
+        tokens.append((match.group(0), True))
+        pos = end
+    if pos < len(text):
+        tokens.extend((t, False) for t in _GREEK_TOKEN_SPLIT_RE.split(text[pos:]) if t)
+    return tokens
 
 
 def strip_subtitle_markup(text: str) -> str:
@@ -291,12 +314,12 @@ def fix_japanese_name_greek_tonos(name: str, guess: bool = False) -> str:
     if not name or not isinstance(name, str):
         return name
 
-    tokens = re.split(r'(\s+|[.,;!?"\'-])', name)
+    tokens = _tokenize_preserving_markup(name)
     out_tokens = []
-    is_standalone_term = len([t for t in tokens if t and any(c.isalpha() for c in t)]) <= 2
+    is_standalone_term = len([t for t, is_markup in tokens if not is_markup and t and any(c.isalpha() for c in t)]) <= 2
 
-    for token in tokens:
-        if not token or not any(c.isalpha() for c in token):
+    for token, is_markup in tokens:
+        if is_markup or not token or not any(c.isalpha() for c in token):
             out_tokens.append(token)
             continue
 
@@ -405,8 +428,8 @@ def normalize_japanese_term(source: str, translation: str, japanese_work: bool) 
     if not romaji:
         return fixed
     out = []
-    for token in re.split(r"(\s+|[.,;!?\"'-])", fixed):
-        if token and any(c.isalpha() for c in token) and _GREEK_LETTER.search(token) and _transliterates(token, romaji):
+    for token, is_markup in _tokenize_preserving_markup(fixed):
+        if not is_markup and token and any(c.isalpha() for c in token) and _GREEK_LETTER.search(token) and _transliterates(token, romaji):
             shifted = shift_greek_accent_to_first_syllable("".join(_ACCENT_TO_PLAIN.get(c, c) for c in token.lower()))
             if token.isupper():
                 token = "".join(_ACCENT_TO_PLAIN.get(c, c) for c in token)
