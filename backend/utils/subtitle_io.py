@@ -87,6 +87,7 @@ def reconstruct_subtitle(
             font_scale=font_scale,
             target_font=target_font,
             target_lang_code=target_lang_code,
+            primary_lang_code=primary_lang_code,
         )
     return srt_parser.reconstruct_srt(
         parsed_data,

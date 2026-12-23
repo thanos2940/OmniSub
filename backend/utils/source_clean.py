@@ -513,6 +513,7 @@ def export_ass(
     font_scale: float = 1.0,
     target_lang: Optional[str] = None,
     deleted_event_indices: Optional[set[int]] = None,
+    primary_lang_code: Optional[str] = None,
     **kwargs
 ) -> str:
     """Export ASS subtitle entries using reconstruct_subtitle with font remapping and scaling."""
@@ -524,6 +525,7 @@ def export_ass(
             font_scale=font_scale,
             target_lang_code=target_lang,
             deleted_event_indices=deleted_event_indices,
+            primary_lang_code=primary_lang_code,
         )
     from utils.subtitle_io import reconstruct_subtitle
     return reconstruct_subtitle(
@@ -532,6 +534,7 @@ def export_ass(
         original_content=original_content,
         font_scale=font_scale,
         target_lang_code=target_lang,
+        primary_lang_code=primary_lang_code,
         **kwargs
     )
 
