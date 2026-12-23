@@ -18,6 +18,7 @@ import logging
 from typing import Iterable, List, Dict, Optional, Tuple
 from dataclasses import dataclass, field, asdict
 
+from utils.character_profiles import PERSON_TYPES
 from utils.language_profiles import get_profile
 from utils.llm_utils import strip_reasoning_blocks
 from utils.qc_funnel import (
@@ -91,16 +92,22 @@ def _extract_review_json_array(text: str) -> Optional[List]:
     return None
 
 
+def _is_person_term(term_entry: Dict) -> bool:
+    """Return True when a glossary entry's normalized type is a person/character type."""
+    term_type = term_entry.get("type") if isinstance(term_entry, dict) else None
+    return isinstance(term_type, str) and term_type.strip().lower() in PERSON_TYPES
+
+
 def _compile_person_pattern(glossary: Optional[Dict]) -> Optional[re.Pattern]:
-    """Compile a single case-insensitive alternation regex for person glossary terms.
+    """Compile a single case-insensitive alternation regex for person/character glossary terms.
 
     Deduplicates terms case-insensitively, escapes them, and sorts longest-first so
     shorter prefixes do not shadow longer names. Returns ``None`` when no person
-    terms exist.
+    or character terms exist.
     """
     unique_terms: Dict[str, str] = {}
     for t in ((glossary or {}).get("terms") or []):
-        if t.get("type") == "person":
+        if _is_person_term(t):
             term = (t.get("term") or "").strip()
             if term:
                 unique_terms.setdefault(term.casefold(), term)

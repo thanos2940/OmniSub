@@ -1,10 +1,13 @@
 import json
 import logging
 
+from adk_agents.reviewer_agent import _build_glossary_ref
 from utils.review_pipeline import (
     ReviewResult,
+    _compile_person_pattern,
     _parse_review_response,
     apply_review_results,
+    select_lines_for_review,
 )
 
 
@@ -196,4 +199,115 @@ def test_apply_review_results_accepts_visual_twin_suggestion_and_rejects_unmappe
     assert parsed_srt[1]["needs_review"] is True
     assert parsed_srt[2]["translated"] == "Ταγματάρχη!"
     assert parsed_srt[2]["needs_review"] is True
+
+
+def test_compile_person_pattern_accepts_character_person_mixed_and_case_variants():
+    glossary = {
+        "terms": [
+            {"term": "Tanjiro", "translation": "Τάντζιρο", "type": "character"},
+            {"term": "tanjiro", "translation": "Τάντζιρο", "type": "person"},
+            {"term": "Tanjiro Kamado", "translation": "Τάντζιρο Καμάντο", "type": "Character"},
+            {"term": "Nezuko", "translation": "Νέζουκο", "type": "  PERSON  "},
+            {"term": "Tokyo", "translation": "Τόκιο", "type": "location"},
+            {"term": "MissingType", "translation": "Χωρίς τύπο"},
+            {"term": "NoneType", "translation": "Κενός τύπος", "type": None},
+            {"term": "IntType", "translation": "Αριθμός", "type": 42},
+            {"term": "ListType", "translation": "Λίστα", "type": ["character"]},
+        ]
+    }
+
+    pattern = _compile_person_pattern(glossary)
+    assert pattern is not None
+
+    # Longest-first alternation matches full character name instead of shorter prefix
+    match = pattern.search("We saw Tanjiro Kamado and Nezuko arrive.")
+    assert match is not None
+    assert match.group(0) == "Tanjiro Kamado"
+    assert pattern.search("Nezuko stayed calm.") is not None
+    assert pattern.search("Tokyo MissingType NoneType IntType ListType") is None
+
+
+def test_compile_person_pattern_returns_none_for_missing_or_invalid_types_only():
+    glossary = {
+        "terms": [
+            {"term": "Mount Sagiri", "translation": "Όρος Σαγκίρι", "type": "location"},
+            {"term": "NoType", "translation": "Χωρίς τύπο"},
+            {"term": "NullType", "translation": "Κενό", "type": None},
+            {"term": "NumericType", "translation": "Αριθμός", "type": 123},
+        ]
+    }
+    assert _compile_person_pattern(glossary) is None
+
+
+def test_select_lines_for_review_selects_character_and_person_glossary_terms():
+    rows = [
+        {"original": "The mountain road is quiet.", "translated": "Ο ορεινός δρόμος είναι ήσυχος."},
+        {"original": "Tanjiro walked toward the village.", "translated": "Ο Τάντζιρο περπάτησε προς το χωριό."},
+        {"original": "Nezuko waited inside the cabin.", "translated": "Η Νέζουκο περίμενε μέσα στην καλύβα."},
+        {"original": "Zenitsu watched the lantern.", "translated": "Ο Ζένιτσου κοίταζε το φανάρι."},
+        {"original": "The wind blew over Mount Sagiri.", "translated": "Ο άνεμος φυσούσε στο Όρος Σαγκίρι."},
+    ]
+    glossary = {
+        "terms": [
+            {"term": "Tanjiro", "translation": "Τάντζιρο", "type": "character"},
+            {"term": "Nezuko", "translation": "Νέζουκο", "type": "CHARACTER"},
+            {"term": "Zenitsu", "translation": "Ζένιτσου", "type": "person"},
+            {"term": "Mount Sagiri", "translation": "Όρος Σαγκίρι", "type": "location"},
+            {"term": "village", "translation": "χωριό"},
+            {"term": "cabin", "translation": "καλύβα", "type": None},
+            {"term": "lantern", "translation": "φανάρι", "type": 99},
+        ]
+    }
+
+    selected = select_lines_for_review(rows, glossary, max_review_pct=1.0, target_lang_code="el")
+    assert set(selected) == {1, 2, 3}
+
+
+def test_build_glossary_ref_prioritizes_character_and_person_over_30_plus_other_terms():
+    location_terms = [
+        {"term": f"Location{i}", "translation": f"Τοποθεσία{i}", "type": "location"}
+        for i in range(32)
+    ]
+    glossary = {
+        "terms": [
+            *location_terms,
+            {"term": "MissingTypeTerm", "translation": "Χωρίς τύπο"},
+            {"term": "NoneTypeTerm", "translation": "Κενό", "type": None},
+            {"term": "NonStringTypeTerm", "translation": "Μη συμβολοσειρά", "type": 123},
+            {"term": "Tanjiro", "translation": "Τάντζιρο", "type": "character", "gender": "masculine"},
+            {"term": "Nezuko", "translation": "Νέζουκο", "type": "Character", "gender": "feminine"},
+            {"term": "Inosuke", "translation": "Ινόσουκε", "type": "person", "gender": "masculine"},
+        ]
+    }
+
+    ref = _build_glossary_ref(glossary, max_terms=30)
+    lines = ref.splitlines()
+
+    assert len(lines) == 30
+    assert lines[0] == "- Tanjiro -> Τάντζιρο (character, masculine)"
+    assert lines[1] == "- Nezuko -> Νέζουκο (Character, feminine)"
+    assert lines[2] == "- Inosuke -> Ινόσουκε (person, masculine)"
+    assert "Tanjiro" in ref
+    assert "Nezuko" in ref
+    assert "Inosuke" in ref
+
+
+def test_build_glossary_ref_handles_missing_none_and_non_string_types_safely():
+    glossary = {
+        "terms": [
+            {"term": "Mystery", "translation": "Μυστήριο"},
+            {"term": "NullMeta", "translation": "Κενό", "type": None},
+            {"term": "NumericMeta", "translation": "Αριθμός", "type": 404},
+            {"term": "Hero", "translation": "Ήρωας", "type": "  CHARACTER  "},
+        ]
+    }
+
+    ref = _build_glossary_ref(glossary, max_terms=30)
+    lines = ref.splitlines()
+
+    assert lines[0] == "- Hero -> Ήρωας (CHARACTER)"
+    assert "- Mystery -> Μυστήριο" in lines
+    assert "- NullMeta -> Κενό" in lines
+    assert "- NumericMeta -> Αριθμός" in lines
+
 
