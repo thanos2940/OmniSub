@@ -827,3 +827,82 @@ class TestLibraryEtag:
             storage.invalidate_arr_library_cache()
 
 
+# ---------------------------------------------------------------------------
+# GET /api/events and GET /api/events/poll
+# ---------------------------------------------------------------------------
+
+class TestEventsPollEtag:
+
+    @pytest.mark.parametrize("path", ["/api/events", "/api/events/poll"])
+    def test_emits_weak_etag_304_without_scanning_history_and_invalidates_on_broadcast(
+        self, client, monkeypatch, path
+    ):
+        from utils import event_broadcaster
+        from utils.event_broadcaster import EventBroadcaster
+
+        eb = EventBroadcaster()
+        eb.broadcast_event("queue_updated", {"reason": "seed"})
+        monkeypatch.setattr(event_broadcaster, "broadcaster", eb)
+
+        # 1. Initial GET returns 200 with weak ETag and expected payload
+        first = client.get(f"{path}?since=0&limit=50")
+        assert first.status_code == 200
+        etag1 = first.headers.get("etag")
+        assert etag1 == f'W/"events-0-50-{eb.latest_id}"'
+        body1 = first.json()
+        assert body1["latest_id"] == 1
+        assert len(body1["events"]) == 1
+        assert body1["events"][0]["type"] == "queue_updated"
+
+        # 2. Matching If-None-Match short-circuits to 304 without scanning _history
+        def fail_scan(*args, **kwargs):
+            raise AssertionError("_history should not be scanned on HTTP 304")
+
+        with monkeypatch.context() as mp:
+            mp.setattr(eb, "get_events", fail_scan)
+            mp.setattr(eb, "get_events_snapshot", fail_scan)
+            second = client.get(f"{path}?since=0&limit=50", headers={"If-None-Match": etag1})
+            assert second.status_code == 304
+            assert not second.content
+            assert second.headers.get("etag") == etag1
+
+        # 3. Query parameter (since / limit) isolation produces distinct ETags and 200 responses
+        diff_since = client.get(f"{path}?since=1&limit=50", headers={"If-None-Match": etag1})
+        assert diff_since.status_code == 200
+        assert diff_since.headers.get("etag") == f'W/"events-1-50-{eb.latest_id}"'
+        assert diff_since.headers.get("etag") != etag1
+        assert diff_since.json()["events"] == []
+
+        diff_limit = client.get(f"{path}?since=0&limit=10", headers={"If-None-Match": etag1})
+        assert diff_limit.status_code == 200
+        assert diff_limit.headers.get("etag") == f'W/"events-0-10-{eb.latest_id}"'
+        assert diff_limit.headers.get("etag") != etag1
+
+        # 4. Broadcasting a new event invalidates the previous ETag
+        eb.broadcast_event("sync_completed", {"added": 2})
+        after_broadcast = client.get(f"{path}?since=0&limit=50", headers={"If-None-Match": etag1})
+        assert after_broadcast.status_code == 200
+        etag2 = after_broadcast.headers.get("etag")
+        assert etag2 == f'W/"events-0-50-{eb.latest_id}"'
+        assert etag2 != etag1
+        body2 = after_broadcast.json()
+        assert body2["latest_id"] == 2
+        assert [e["type"] for e in body2["events"]] == ["queue_updated", "sync_completed"]
+
+    @pytest.mark.asyncio
+    async def test_direct_python_call_without_request_returns_plain_dict(self, monkeypatch):
+        import main as main_module
+        from utils import event_broadcaster
+        from utils.event_broadcaster import EventBroadcaster
+
+        eb = EventBroadcaster()
+        eb.broadcast_event("job_updated", {"id": "j1", "status": "completed"})
+        monkeypatch.setattr(event_broadcaster, "broadcaster", eb)
+
+        result = await main_module.poll_events(since=0, limit=50)
+        assert isinstance(result, dict)
+        assert result["latest_id"] == 1
+        assert len(result["events"]) == 1
+        assert result["events"][0]["type"] == "job_updated"
+
+

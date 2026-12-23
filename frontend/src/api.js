@@ -406,7 +406,10 @@ export const api = {
         { params: activeOnly ? { reconcile, project, active_only: true } : { reconcile, project }, signal, etag },
     ),
     syncDisk: (options = {}) => axios.post(`${API_URL}/api/sync/disk`, null, { params: options, ...LONG_CALL }),
-    getEvents: (since = 0) => axios.get(`${API_URL}/api/events/poll`, { params: { since } }),
+    getEvents: (since = 0, signal = undefined, etag = null) => conditionalGet(
+        `${API_URL}/api/events/poll`,
+        { params: { since }, signal, etag },
+    ),
     retryQueueItem: (itemId) => axios.post(`${API_URL}/api/queue/${itemId}/retry`),
     cancelQueueItem: (itemId) => axios.post(`${API_URL}/api/queue/${itemId}/cancel`),
     postponeQueueItem: (itemId) => apiClient.post(`/queue/${encodeURIComponent(itemId)}/postpone`),

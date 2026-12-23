@@ -13,7 +13,7 @@ from typing import Dict, Optional, Tuple
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, Request, Response, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from dotenv import load_dotenv
@@ -767,13 +767,25 @@ async def websocket_endpoint(websocket: WebSocket):
 
 @app.get("/api/events")
 @app.get("/api/events/poll")
-async def poll_events(since: int = 0, limit: int = 50):
+async def poll_events(since: int = 0, limit: int = 50, request: Request = None):
     """Event stream polling fallback for clients unable to maintain WebSockets."""
     from utils.event_broadcaster import broadcaster
-    return {
-        "events": broadcaster.get_events(since_id=since, limit=limit),
-        "latest_id": broadcaster.latest_id,
+    from utils.http_etag import conditional_json_response, etag_matches, make_weak_etag
+
+    if request is not None:
+        if_none_match = request.headers.get("if-none-match")
+        if if_none_match:
+            current_etag = make_weak_etag(f"events-{since}-{limit}-{broadcaster.latest_id}")
+            if etag_matches(if_none_match, current_etag):
+                return Response(status_code=304, headers={"ETag": current_etag})
+
+    events, latest_id = broadcaster.get_events_snapshot(since_id=since, limit=limit)
+    payload = {
+        "events": events,
+        "latest_id": latest_id,
     }
+    etag = make_weak_etag(f"events-{since}-{limit}-{latest_id}")
+    return conditional_json_response(request, payload, etag=etag)
 
 
 @app.post("/api/sync/disk")

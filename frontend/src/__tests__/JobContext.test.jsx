@@ -52,6 +52,8 @@ describe('JobContext', () => {
         localStorage.clear();
         api.getJob.mockReset();
         api.getActivity.mockReset();
+        api.getEvents.mockReset();
+        api.getEvents.mockResolvedValue({ data: { events: [], latest_id: 0 } });
     });
     afterEach(() => {
         Object.defineProperty(document, 'hidden', { configurable: true, value: false });
@@ -697,5 +699,174 @@ describe('JobContext', () => {
         expect(latestActions).toBe(initialActions);
         expect(selectorRenders).toBe(initialSelectorRenders + 1);
         expect(latestPaused).toBe(true);
+    });
+
+    it('keeps event fallback strictly single-flight with peak concurrency 1 and no duplicate cursors on slow responses', async () => {
+        serveSnapshots([emptySnapshot()]);
+
+        let inFlight = 0;
+        let peakConcurrent = 0;
+        let overlappingStarts = 0;
+        const sinceArgs = [];
+        const signals = [];
+
+        api.getEvents.mockImplementation((since, signal) => {
+            sinceArgs.push(since);
+            signals.push(signal);
+            if (inFlight > 0) overlappingStarts += 1;
+            inFlight += 1;
+            peakConcurrent = Math.max(peakConcurrent, inFlight);
+
+            return new Promise((resolve) => {
+                setTimeout(() => {
+                    inFlight -= 1;
+                    const nextId = since === 0 ? 42 : since + 1;
+                    resolve({
+                        status: 200,
+                        headers: { etag: `W/"events-${since}-50-${nextId}"` },
+                        data: { events: [], latest_id: nextId },
+                    });
+                }, 15000);
+            });
+        });
+
+        renderHook(() => useJobs(), { wrapper });
+        await tick(0);
+        // No immediate call at t=0
+        expect(api.getEvents).toHaveBeenCalledTimes(0);
+
+        // 30-second window with 15s slow responses:
+        // t=6s starts call #1 (since=0), resolves at t=21s (sets lastEventId=42),
+        // t=27s starts call #2 (since=42), still in flight at t=30s.
+        await tick(30000);
+
+        expect(peakConcurrent).toBe(1);
+        expect(overlappingStarts).toBe(0);
+        expect(sinceArgs).toEqual([0, 42]);
+        expect(signals.every(s => s instanceof AbortSignal)).toBe(true);
+    });
+
+    it('backs off event fallback 2x up to 60000ms on errors and resets on success or visibility restore', async () => {
+        serveSnapshots([emptySnapshot()]);
+        api.getEvents.mockRejectedValue(Object.assign(new Error('503'), { response: { status: 503 } }));
+
+        renderHook(() => useJobs(), { wrapper });
+        await tick(0);
+
+        // Initial attempt at 6000ms -> fails (errors=1)
+        await tick(5999);
+        expect(api.getEvents).toHaveBeenCalledTimes(0);
+        await tick(1);
+        expect(api.getEvents).toHaveBeenCalledTimes(1);
+
+        // Exponential backoff: 12s, 24s, 48s, 60s, 60s
+        const backoffDelays = [12000, 24000, 48000, 60000, 60000];
+        for (let i = 0; i < backoffDelays.length; i += 1) {
+            const delay = backoffDelays[i];
+            const prevCalls = api.getEvents.mock.calls.length;
+            await tick(delay - 1);
+            expect(api.getEvents).toHaveBeenCalledTimes(prevCalls);
+            await tick(1);
+            expect(api.getEvents).toHaveBeenCalledTimes(prevCalls + 1);
+        }
+
+        // Next call succeeds -> resets backoff to 6000ms
+        api.getEvents.mockResolvedValueOnce({
+            status: 200,
+            headers: { etag: 'W/"events-0-50-0"' },
+            data: { events: [], latest_id: 0 },
+        });
+        await tick(60000);
+        const afterSuccessCalls = api.getEvents.mock.calls.length;
+
+        // Next call happens at 6000ms (and fails again -> errors=1, would wait 12000ms)
+        await tick(5999);
+        expect(api.getEvents).toHaveBeenCalledTimes(afterSuccessCalls);
+        await tick(1);
+        expect(api.getEvents).toHaveBeenCalledTimes(afterSuccessCalls + 1);
+
+        // Hide and restore visibility -> resets backoff to 6000ms
+        Object.defineProperty(document, 'hidden', { configurable: true, value: true });
+        document.dispatchEvent(new Event('visibilitychange'));
+        await tick(30000);
+        expect(api.getEvents).toHaveBeenCalledTimes(afterSuccessCalls + 1);
+
+        Object.defineProperty(document, 'hidden', { configurable: true, value: false });
+        document.dispatchEvent(new Event('visibilitychange'));
+        await tick(5999);
+        expect(api.getEvents).toHaveBeenCalledTimes(afterSuccessCalls + 1);
+        await tick(1);
+        expect(api.getEvents).toHaveBeenCalledTimes(afterSuccessCalls + 2);
+    });
+
+    it('aborts in-flight event fallback on unmount, WebSocket open, and tab hide, with zero timers while WS is open', async () => {
+        class MockWebSocket {
+            static CONNECTING = 0;
+            static OPEN = 1;
+            static CLOSED = 3;
+            static instances = [];
+            constructor(url) {
+                this.url = url;
+                this.readyState = MockWebSocket.CONNECTING;
+                MockWebSocket.instances.push(this);
+            }
+            open() {
+                this.readyState = MockWebSocket.OPEN;
+                this.onopen?.();
+            }
+            send() {}
+            close() {
+                this.readyState = MockWebSocket.CLOSED;
+                this.onclose?.();
+            }
+        }
+        vi.stubGlobal('WebSocket', MockWebSocket);
+        serveSnapshots([emptySnapshot()]);
+
+        const capturedSignals = [];
+        api.getEvents.mockImplementation((_since, signal) => {
+            capturedSignals.push(signal);
+            return new Promise((_resolve, reject) => {
+                signal?.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')));
+            });
+        });
+
+        // 1. Hung CONNECTING socket -> fallback fires at 6s, then WS opens and aborts it
+        const hook = renderHook(() => useJobs(), { wrapper });
+        await tick(6000);
+        expect(api.getEvents).toHaveBeenCalledTimes(1);
+        expect(capturedSignals[0]).toBeInstanceOf(AbortSignal);
+        expect(capturedSignals[0].aborted).toBe(false);
+
+        act(() => { MockWebSocket.instances[0].open(); });
+        await tick(0);
+        expect(capturedSignals[0].aborted).toBe(true);
+
+        // While WS is open, no fallback polls fire over 60s
+        await tick(60000);
+        expect(api.getEvents).toHaveBeenCalledTimes(1);
+
+        // 2. Closing WS re-arms fallback; hiding tab aborts in-flight poll
+        act(() => { MockWebSocket.instances[0].close(); });
+        await tick(6000);
+        expect(api.getEvents).toHaveBeenCalledTimes(2);
+        expect(capturedSignals[1].aborted).toBe(false);
+
+        Object.defineProperty(document, 'hidden', { configurable: true, value: true });
+        document.dispatchEvent(new Event('visibilitychange'));
+        await tick(0);
+        expect(capturedSignals[1].aborted).toBe(true);
+
+        // 3. Restoring visibility re-arms fallback; unmounting aborts in-flight poll
+        Object.defineProperty(document, 'hidden', { configurable: true, value: false });
+        document.dispatchEvent(new Event('visibilitychange'));
+        await tick(6000);
+        expect(api.getEvents).toHaveBeenCalledTimes(3);
+        expect(capturedSignals[2].aborted).toBe(false);
+
+        hook.unmount();
+        expect(capturedSignals[2].aborted).toBe(true);
+        await tick(60000);
+        expect(api.getEvents).toHaveBeenCalledTimes(3);
     });
 });

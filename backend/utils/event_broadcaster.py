@@ -12,7 +12,7 @@ import inspect
 import logging
 import threading
 import time
-from typing import Any, Deque, Dict, List, Optional
+from typing import Any, Deque, Dict, List, Optional, Tuple
 from fastapi import WebSocket
 
 logger = logging.getLogger("omnisub.events")
@@ -247,6 +247,13 @@ class EventBroadcaster:
         with self._lock:
             filtered = [e for e in self._history if e["id"] > since_id]
             return filtered[-limit:]
+
+    def get_events_snapshot(self, since_id: int = 0, limit: int = 50) -> Tuple[List[Dict[str, Any]], int]:
+        """Atomically retrieve recent events newer than since_id and the current latest_id."""
+        with self._lock:
+            filtered = [e for e in self._history if e["id"] > since_id]
+            events = filtered[-limit:] if limit > 0 else []
+            return events, self._counter
 
 
 broadcaster = EventBroadcaster()
