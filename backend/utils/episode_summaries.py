@@ -53,21 +53,20 @@ class EpisodeSummaryManager:
 
     def save_summary(self, episode_name: str, summary: str) -> None:
         """Persist a single episode's summary (upsert)."""
-        all_summaries = self.load_all()
-        all_summaries[episode_name] = summary.strip()
-        self._file.parent.mkdir(parents=True, exist_ok=True)
-        with open(self._file, "w", encoding="utf-8") as f:
-            json.dump(all_summaries, f, indent=2, ensure_ascii=False)
+        with storage.get_project_lock(self._project):
+            all_summaries = self.load_all()
+            all_summaries[episode_name] = summary.strip()
+            storage.write_json_atomic(self._file, all_summaries)
 
     def delete_summary(self, episode_name: str) -> bool:
         """Delete a single episode's summary. Returns True if it existed."""
-        all_summaries = self.load_all()
-        if episode_name not in all_summaries:
-            return False
-        del all_summaries[episode_name]
-        with open(self._file, "w", encoding="utf-8") as f:
-            json.dump(all_summaries, f, indent=2, ensure_ascii=False)
-        return True
+        with storage.get_project_lock(self._project):
+            all_summaries = self.load_all()
+            if episode_name not in all_summaries:
+                return False
+            del all_summaries[episode_name]
+            storage.write_json_atomic(self._file, all_summaries)
+            return True
 
     def get_summary(self, episode_name: str) -> Optional[str]:
         """Get a single episode's summary, or None if not found."""
