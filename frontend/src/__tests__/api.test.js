@@ -381,4 +381,20 @@ describe('api', () => {
         expect(config2.headers).toEqual({ 'If-None-Match': 'W/"events-42-50-42"' });
         expect(config2.validateStatus(304)).toBe(true);
     });
+
+    it('getLibraryAudit uses conditionalGet with optional signal and etag', async () => {
+        const controller = new AbortController();
+        await api.getLibraryAudit(controller.signal, 'W/"library-audit-v1"');
+        const [url, config] = axios.get.mock.calls[0];
+        expect(url).toMatch(/\/api\/agent\/library-audit$/);
+        expect(config.signal).toBe(controller.signal);
+        expect(config.headers).toEqual({ 'If-None-Match': 'W/"library-audit-v1"' });
+        expect(config.validateStatus(304)).toBe(true);
+
+        await api.getLibraryAudit();
+        const [url2, config2] = axios.get.mock.calls[1];
+        expect(url2).toMatch(/\/api\/agent\/library-audit$/);
+        expect(config2.headers).toEqual({});
+        expect(config2.validateStatus(304)).toBe(true);
+    });
 });

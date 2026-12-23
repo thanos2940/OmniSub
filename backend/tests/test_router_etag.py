@@ -906,3 +906,65 @@ class TestEventsPollEtag:
         assert result["events"][0]["type"] == "job_updated"
 
 
+# ---------------------------------------------------------------------------
+# GET /api/agent/library-audit
+# ---------------------------------------------------------------------------
+
+class TestLibraryAuditEtag:
+
+    def test_emits_weak_etag_304_stale_and_disk_reset(self, client):
+        import json
+        from services import library_audit_job
+        from utils import paths
+
+        library_audit_job.wait(30)
+        library_audit_job.reset()
+        state_file = paths.DATA_DIR / library_audit_job.STATE_FILE
+        if state_file.exists():
+            state_file.unlink()
+
+        try:
+            # 1. Idle GET returns 200 with weak ETag
+            first = client.get("/api/agent/library-audit")
+            assert first.status_code == 200
+            idle_etag = first.headers.get("etag")
+            assert idle_etag and idle_etag.startswith('W/"')
+            assert first.json()["status"] == "idle"
+
+            # 2. Matching If-None-Match returns 304 with empty body
+            second = client.get("/api/agent/library-audit", headers={"If-None-Match": idle_etag})
+            assert second.status_code == 304
+            assert not second.content
+            assert second.headers.get("etag") == idle_etag
+
+            # 3. Stale ETag refreshes cleanly with 200
+            stale = client.get("/api/agent/library-audit", headers={"If-None-Match": 'W/"stale-audit"'})
+            assert stale.status_code == 200
+            assert stale.headers.get("etag") == idle_etag
+
+            # 4. Disk-backed finished state produces a distinct ETag and serves 304 on match
+            saved = {
+                "status": "done",
+                "started_at": "2026-10-01T10:00:00+00:00",
+                "finished_at": "2026-10-01T10:01:00+00:00",
+                "options": {"repair": False, "requeue": False, "misplaced": True},
+                "progress": {"done": 1, "total": 1, "project": "Show"},
+                "result": {"success": True, "projects": [], "totals": {"projects": 1}},
+                "error": None,
+            }
+            state_file.write_text(json.dumps(saved), encoding="utf-8")
+            disk_resp = client.get("/api/agent/library-audit", headers={"If-None-Match": idle_etag})
+            assert disk_resp.status_code == 200
+            disk_etag = disk_resp.headers.get("etag")
+            assert disk_etag and disk_etag != idle_etag
+            assert disk_resp.json()["status"] == "done"
+
+            disk_304 = client.get("/api/agent/library-audit", headers={"If-None-Match": disk_etag})
+            assert disk_304.status_code == 304
+            assert not disk_304.content
+        finally:
+            library_audit_job.reset()
+            if state_file.exists():
+                state_file.unlink()
+
+

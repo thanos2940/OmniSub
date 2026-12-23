@@ -176,9 +176,13 @@ async def start_library_audit(payload: Optional[LibraryAuditRequest] = None):
 
 
 @router.get("/library-audit")
-async def library_audit_state():
+async def library_audit_state(request: Request = None):
     """The library audit: running with its progress, or the last finished run (kept across restarts)."""
-    return await asyncio.to_thread(library_audit_job.get_state)
+    if request is None:
+        return await asyncio.to_thread(library_audit_job.get_state)
+    if_none_match = request.headers.get("if-none-match")
+    state, etag = await asyncio.to_thread(library_audit_job.get_state_if_modified, if_none_match)
+    return conditional_json_response(request, state, etag=etag)
 
 
 @router.post("/tasks/sync")
