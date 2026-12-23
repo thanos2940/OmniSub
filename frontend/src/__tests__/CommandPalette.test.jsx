@@ -41,7 +41,10 @@ vi.mock('../api', () => ({
 import { api } from '../api';
 import CommandPalette from '../components/CommandPalette';
 import {
+    fetchLibraryProjects,
+    getCachedLibraryProjects,
     invalidateLibraryCache,
+    seedLibraryCache,
     DEFAULT_LIBRARY_CACHE_TTL_MS,
 } from '../utils/libraryCache';
 
@@ -420,5 +423,40 @@ describe('CommandPalette search capping, row memoization, and batched selection 
         // Pressing Enter with clamped selection selects the last remaining item ('Show 2')
         fireEvent.keyDown(reopenedInput, { key: 'Enter' });
         expect(screen.getByTestId('location')).toHaveTextContent('/project/show-2');
+    });
+
+    it('reuses cache primed via seedLibraryCache without issuing a duplicate api.getLibrary call', async () => {
+        seedLibraryCache(SAMPLE_LIBRARY);
+
+        renderPalette();
+        fireEvent.keyDown(window, { key: 'k', ctrlKey: true });
+
+        expect(screen.getByText('Frieren')).toBeInTheDocument();
+        expect(screen.getByText('Spirited Away')).toBeInTheDocument();
+        expect(api.getLibrary).not.toHaveBeenCalled();
+    });
+
+    it('prevents an older in-flight fetchLibraryProjects response from overwriting newer seedLibraryCache data', async () => {
+        const staleFetch = deferred();
+        api.getLibrary.mockReturnValueOnce(staleFetch.promise);
+
+        const fetchPromise = fetchLibraryProjects();
+
+        seedLibraryCache({
+            universes: [],
+            series: [
+                { name: 'fresh-show', show_name: 'Fresh Show', type: 'series', target_language: 'Greek', episode_count: 10 },
+            ],
+            movies: [],
+            other: [],
+            ignored: [],
+        });
+
+        staleFetch.resolve({ data: SAMPLE_LIBRARY });
+        await fetchPromise;
+
+        const cached = getCachedLibraryProjects();
+        expect(cached.isFresh).toBe(true);
+        expect(cached.projects.map((p) => p.name)).toEqual(['fresh-show']);
     });
 });

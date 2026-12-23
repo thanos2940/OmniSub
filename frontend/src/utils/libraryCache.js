@@ -52,6 +52,16 @@ export function fetchLibraryProjects({ force = false, ttlMs = DEFAULT_LIBRARY_CA
     return promise;
 }
 
+export function seedLibraryCache(data) {
+    if (!data || typeof data !== 'object') return [];
+    const flattened = flattenLibraryProjects(data);
+    cachedProjects = flattened;
+    cachedAt = Date.now();
+    inflightPromise = null;
+    requestSeq += 1;
+    return flattened;
+}
+
 export function invalidateLibraryCache() {
     cachedProjects = null;
     cachedAt = 0;
