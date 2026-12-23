@@ -1,6 +1,7 @@
 import asyncio
 import inspect
 import logging
+import weakref
 from datetime import datetime
 from uuid import uuid4
 from typing import AbstractSet, Any, List, Dict, Optional, Sequence, Tuple
@@ -23,17 +24,26 @@ if not hasattr(JobStatus, "target_episodes"):
     )
 _batch_target_episodes: Dict[str, List[str]] = {}
 _pipeline_thread_lock = threading.Lock()
-_pipeline_async_locks: Dict[asyncio.AbstractEventLoop, asyncio.Lock] = {}
+_episode_enqueue_lock = threading.Lock()
+_pipeline_async_locks: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, Dict[str, asyncio.Lock]]" = (
+    weakref.WeakKeyDictionary()
+)
 
-def _get_pipeline_async_lock() -> asyncio.Lock:
+
+def _get_pipeline_async_lock(project_name: Optional[str] = None) -> asyncio.Lock:
     try:
         loop = asyncio.get_running_loop()
     except RuntimeError:
         return asyncio.Lock()
-    lock = _pipeline_async_locks.get(loop)
+    project_key = (project_name or "").strip().casefold()
+    loop_locks = _pipeline_async_locks.get(loop)
+    if loop_locks is None:
+        loop_locks = {}
+        _pipeline_async_locks[loop] = loop_locks
+    lock = loop_locks.get(project_key)
     if lock is None:
         lock = asyncio.Lock()
-        _pipeline_async_locks[loop] = lock
+        loop_locks[project_key] = lock
     return lock
 
 from services.translation_service import (
@@ -421,12 +431,11 @@ async def _monitor_batch_queue_progress(job_id: str, item_ids: List[str]):
     )
 
 
-@router.post("/projects/{project_name}/episodes/{episode_name}/translate")
-async def translate_episode(
+def _translate_episode_sync(
     project_name: str,
     episode_name: str,
-    request: TranslateRequest
-):
+    request: TranslateRequest,
+) -> Dict[str, Any]:
     validate_api_key()
     metadata = storage.load_project_metadata(project_name) or {}
     global_config = storage.load_global_config()
@@ -458,7 +467,7 @@ async def translate_episode(
     # Deduplicate against translation_queue for identical project/episode/lang in pending or running state
     from utils.translation_queue import TranslationQueue, KIND_TRANSLATION
     tq = TranslationQueue()
-    with _pipeline_thread_lock:
+    with _episode_enqueue_lock:
         with tq._conn() as conn:
             cursor = conn.execute(
                 """
@@ -473,13 +482,28 @@ async def translate_episode(
             if row:
                 existing_item_id = row["id"]
                 job_key = f"bg_{existing_item_id}"
-                if job_key not in jobs or not getattr(jobs[job_key], "cancelled", False):
+                existing_job = jobs.get(job_key)
+                if existing_job is None or not getattr(existing_job, "cancelled", False):
                     return {"job_id": job_key, "item_id": existing_item_id}
 
         from services.queue_service import enqueue_translation, PRIORITY_MANUAL
         item_id = enqueue_translation(project_name, episode_name, PRIORITY_MANUAL, options, lang=lang_param)
         
         return {"job_id": f"bg_{item_id}", "item_id": item_id}
+
+
+@router.post("/projects/{project_name}/episodes/{episode_name}/translate")
+async def translate_episode(
+    project_name: str,
+    episode_name: str,
+    request: TranslateRequest
+):
+    return await asyncio.to_thread(
+        _translate_episode_sync,
+        project_name,
+        episode_name,
+        request,
+    )
 
 
 
@@ -512,7 +536,7 @@ async def batch_translate(
     req_episodes = sorted(list({str(e).strip() for e in (request.episode_names or []) if e and str(e).strip()}))
     req_episodes_folded = {e.casefold() for e in req_episodes}
 
-    async with _get_pipeline_async_lock():
+    async with _get_pipeline_async_lock(project_name):
         with _pipeline_thread_lock:
             # Deduplicate: check if identical batch translation is already in flight for this project
             for existing_id, existing_job in list(jobs.items()):
@@ -726,7 +750,7 @@ async def start_pipeline(
     if not metadata:
         raise HTTPException(status_code=404, detail="Project not found")
 
-    async with _get_pipeline_async_lock():
+    async with _get_pipeline_async_lock(project_name):
         with _pipeline_thread_lock:
             # Deduplicate concurrent pipeline runs for this project
             for existing_id, existing_job in list(jobs.items()):
@@ -790,7 +814,7 @@ async def start_auto_translate(
     if not metadata:
         raise HTTPException(status_code=404, detail="Project not found")
 
-    async with _get_pipeline_async_lock():
+    async with _get_pipeline_async_lock(project_name):
         with _pipeline_thread_lock:
             # Deduplicate: check if an active auto_translate or simple_pipeline job is already in flight
             for existing_id, existing_job in list(jobs.items()):
@@ -840,7 +864,7 @@ async def start_simple_pipeline(
 ):
     validate_api_key()
 
-    async with _get_pipeline_async_lock():
+    async with _get_pipeline_async_lock(project_name):
         with _pipeline_thread_lock:
             # Re-use existing active or paused pipeline job if one is already running
             for existing_id, existing_job in list(jobs.items()):
