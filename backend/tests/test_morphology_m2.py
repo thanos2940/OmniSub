@@ -824,3 +824,150 @@ class TestGlossaryTermIndex:
             assert corrected[5] == "Μπες στο Συντεχνία."
 
 
+# ==============================================================================
+# SECTION 5: Greek Language Code & Alias Normalization Regression Tests
+# ==============================================================================
+
+GREEK_LANG_VARIANTS = ["Greek", "el", "ell", "gre", "el-GR", "Ελληνικά"]
+NON_GREEK_AND_EMPTY_LANGS = ["en", "fr", "", None]
+
+
+class TestGreekLanguageNormalization:
+
+    @pytest.fixture(autouse=True)
+    def mock_global_config(self):
+        with patch("utils.storage.load_global_config", return_value={
+            "morphology_normalization": True,
+            "morphology_stemming": True,
+        }):
+            yield
+
+    @pytest.mark.parametrize("lang", GREEK_LANG_VARIANTS)
+    def test_contains_term_normalizes_greek_variants(self, lang):
+        """contains_term enables Greek stemming for all Greek names and ISO codes."""
+        assert contains_term("Είδα τον Πέτρο χθες.", "Πέτρος", lang=lang) is True
+        assert contains_term("Η εκτέλεση του προγράμματος.", "πρόγραμμα", lang=lang) is True
+
+    @pytest.mark.parametrize("lang", NON_GREEK_AND_EMPTY_LANGS)
+    def test_contains_term_non_greek_and_empty_inputs(self, lang):
+        """Non-Greek codes and empty/None inputs do not apply Greek stemming or raise."""
+        assert contains_term("Είδα τον Πέτρο χθες.", "Πέτρος", lang=lang) is False
+        assert contains_term("I saw Peter yesterday.", "Peter", lang=lang) is True
+
+    @pytest.mark.parametrize("lang", GREEK_LANG_VARIANTS)
+    def test_glossary_term_index_target_stemming_normalizes_greek_variants(self, lang):
+        """GlossaryTermIndex enables Greek target stemming for all Greek names and ISO codes."""
+        index = GlossaryTermIndex(
+            [("Peter", "Πέτρος"), ("program", "πρόγραμμα")],
+            source_lang="English",
+            target_lang=lang,
+        )
+        assert index._use_target_stemming is True
+        prepared = index.prepare_target("Είδα τον Πέτρο με του προγράμματος.")
+        assert index.target_contains(prepared, 0) is True
+        assert index.target_contains(prepared, 1) is True
+
+    @pytest.mark.parametrize("lang", GREEK_LANG_VARIANTS)
+    def test_glossary_term_index_source_final_sigma_folding_normalizes_greek_variants(self, lang):
+        """GlossaryTermIndex enables Greek source final-sigma folding for all Greek names and ISO codes."""
+        index_ci = GlossaryTermIndex(
+            [("Πέτρος", "Peter")],
+            source_lang=lang,
+            target_lang="English",
+            case_sensitive=[False],
+        )
+        assert index_ci._is_greek_source is True
+        assert index_ci.match_source("Ο Πέτρος ήρθε.") == [0]
+        assert index_ci.match_source("Ο ΠΕΤΡΟΣ ήρθε.") == [0]
+
+        index_cs = GlossaryTermIndex(
+            [("Πέτρος", "Peter")],
+            source_lang=lang,
+            target_lang="English",
+            case_sensitive=[True],
+        )
+        assert index_cs._is_greek_source is True
+        assert index_cs.match_source("Ο Πέτρος ήρθε.") == [0]
+        assert index_cs.match_source("Ο ΠΕΤΡΟΣ ήρθε.") == [0]
+        assert index_cs.match_source("Ο πέτρος ήρθε.") == []
+
+    @pytest.mark.parametrize("lang", NON_GREEK_AND_EMPTY_LANGS)
+    def test_glossary_term_index_non_greek_and_empty_inputs(self, lang):
+        """Non-Greek codes and empty/None inputs disable Greek stemming/folding safely."""
+        index = GlossaryTermIndex(
+            [("Peter", "Πέτρος")],
+            source_lang=lang,
+            target_lang=lang,
+        )
+        assert index._use_target_stemming is False
+        assert index._is_greek_source is False
+        assert index.match_source("I saw Peter yesterday.") == [0]
+        prepared_inflected = index.prepare_target("Είδα τον Πέτρο χθες.")
+        prepared_exact = index.prepare_target("Ο Πέτρος ήρθε.")
+        assert index.target_contains(prepared_inflected, 0) is False
+        assert index.target_contains(prepared_exact, 0) is True
+
+    @pytest.mark.parametrize("lang", GREEK_LANG_VARIANTS)
+    def test_enforce_glossary_oblique_guard_normalizes_greek_variants(self, lang):
+        """enforce_glossary applies the Greek oblique-case guard for all Greek names and ISO codes."""
+        glossary = {
+            "terms": [
+                {"term": "Peter", "translation": "Πέτρος", "type": "person"},
+            ]
+        }
+        src = ["I saw Peter yesterday."]
+        trans = ["Είδα τον Peter χθες."]
+
+        corrected, count = enforce_glossary(trans, glossary, src, target_lang=lang)
+        assert count == 0
+        assert corrected == ["Είδα τον Peter χθες."]
+
+    @pytest.mark.parametrize("lang", NON_GREEK_AND_EMPTY_LANGS)
+    def test_enforce_glossary_non_greek_and_empty_inputs(self, lang):
+        """Non-Greek codes and empty/None inputs skip Greek oblique guard without raising."""
+        glossary = {
+            "terms": [
+                {"term": "Peter", "translation": "Πέτρος", "type": "person"},
+            ]
+        }
+        src = ["I saw Peter yesterday."]
+        trans = ["Είδα τον Peter χθες."]
+
+        corrected, count = enforce_glossary(trans, glossary, src, target_lang=lang)
+        assert count == 1
+        assert corrected == ["Είδα τον Πέτρος χθες."]
+
+    @pytest.mark.parametrize("lang", GREEK_LANG_VARIANTS)
+    def test_detect_glossary_violations_normalizes_greek_variants(self, lang):
+        """detect_glossary_violations recognizes inflected Greek forms for all Greek names and ISO codes."""
+        glossary = {
+            "terms": [
+                {"term": "Peter", "translation": "Πέτρος", "type": "person"},
+            ]
+        }
+        src = ["I saw Peter yesterday."]
+        inflected_trans = ["Είδα τον Πέτρο χθες."]
+        leaked_trans = ["Είδα τον Peter χθες."]
+
+        assert detect_glossary_violations(src, inflected_trans, glossary, target_lang=lang) == []
+        violations = detect_glossary_violations(src, leaked_trans, glossary, target_lang=lang)
+        assert len(violations) == 1
+        assert violations[0]["term"] == "Peter"
+
+    @pytest.mark.parametrize("lang", NON_GREEK_AND_EMPTY_LANGS)
+    def test_detect_glossary_violations_non_greek_and_empty_inputs(self, lang):
+        """Non-Greek codes and empty/None inputs do not stem Greek inflections and do not raise."""
+        glossary = {
+            "terms": [
+                {"term": "Peter", "translation": "Πέτρος", "type": "person"},
+            ]
+        }
+        src = ["I saw Peter yesterday."]
+        inflected_trans = ["Είδα τον Πέτρο χθες."]
+
+        violations = detect_glossary_violations(src, inflected_trans, glossary, target_lang=lang)
+        assert len(violations) == 1
+        assert violations[0]["term"] == "Peter"
+
+
+

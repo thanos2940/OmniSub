@@ -15,6 +15,8 @@ Usage:
 import re
 from typing import Dict, List, Tuple
 
+from utils.language_codes import to_code
+
 
 _OBLIQUE_GREEK_MARKERS = {
     # Masculine oblique
@@ -190,7 +192,7 @@ def enforce_glossary(
 
     lines = list(translated_lines)
     correction_count = 0
-    is_greek_target = target_lang.lower() == "greek"
+    is_greek_target = to_code(target_lang) == "el"
 
     for i, (src_line, trans_line) in enumerate(zip(source_lines, lines)):
         if not src_line or not trans_line:
