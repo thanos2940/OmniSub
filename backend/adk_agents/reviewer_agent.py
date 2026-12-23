@@ -15,22 +15,30 @@ Scoring dimensions:
 from google.adk.agents import Agent
 from .llm_factory import create_model
 from typing import Dict, List, Optional
+from utils.cache_manager import glossary_term_sort_key
 
 
 def _build_glossary_ref(glossary: Dict, max_terms: int = 30) -> str:
     """Build a compact glossary reference for the reviewer.
 
     Only includes the most relevant terms (person names first,
-    then other types) to stay within token budget.
+    then other types) in canonical sort order to stay within token budget
+    and maximize prompt prefix stability.
     """
     if not glossary or not glossary.get("terms"):
         return "(none)"
 
     terms = glossary["terms"]
 
-    # Prioritize person names — highest mistranslation risk
-    persons = [t for t in terms if t.get("type") == "person"]
-    others = [t for t in terms if t.get("type") != "person"]
+    # Prioritize person names — highest mistranslation risk — in canonical order
+    persons = sorted(
+        (t for t in terms if t.get("type") == "person"),
+        key=glossary_term_sort_key,
+    )
+    others = sorted(
+        (t for t in terms if t.get("type") != "person"),
+        key=glossary_term_sort_key,
+    )
     ordered = persons + others
 
     lines = []
@@ -51,27 +59,19 @@ def _build_glossary_ref(glossary: Dict, max_terms: int = 30) -> str:
     return "\n".join(lines)
 
 
-def create_reviewer_agent(
-    model_name: str = "gemini-flash-lite-latest",
+def build_reviewer_instruction(
     target_language: str = "Greek",
-    glossary: Dict = None,
-    temperature: Optional[float] = None,
-) -> Agent:
-    """Create a Reviewer Agent that scores translation quality.
+    glossary: Optional[Dict] = None,
+    *,
+    include_glossary: bool = True,
+) -> str:
+    """Build the reviewer scoring rubric and JSON output rules.
 
-    Uses a low temperature for consistent, deterministic scoring.
-    Designed to run on Flash (cheap, fast) rather than Pro.
+    When ``include_glossary`` is False (e.g., when reusing a cached project bible
+    via ``request_rules``), omits the inline glossary block while keeping all
+    reviewer scoring criteria and JSON output requirements.
     """
-    glossary_ref = _build_glossary_ref(glossary)
-
-    return Agent(
-        name="ReviewerAgent",
-        model=create_model(
-            model_name,
-            temperature=temperature,
-            role="review",
-        ),
-        instruction=f"""You are a {target_language} subtitle translation quality reviewer.
+    base = f"""You are a {target_language} subtitle translation quality reviewer.
 
 For each source/translation pair you receive, score on these dimensions (0.0 to 1.0):
 - glossary: Does it use the correct glossary terms declined into the grammatically correct case (Nominative, Genitive, Accusative, Vocative) with agreeing articles (ο/του/τον, η/της/την, το/του/το)? (1.0 = perfect inflected match; < 0.70 = raw nominative lemma forced into an inflected clause)
@@ -94,10 +94,36 @@ Rules:
 - Prioritize spoken Demotic Greek naturalness: penalize word-for-word calques of English idioms and phrasal verbs.
 - Be strict about gender and number correctness -- {target_language} requires matching gender/case for articles, adjectives, and verb forms.
 - Japanese names in Greek (anime and other Japanese works only): the accent (τόνος) goes on the first syllable (e.g. Tanjiro -> Τάντζιρο, NOT Ταντζίρο; Zenitsu -> Ζένιτσου; Nezuko -> Νέζουκο), and on the third syllable from the end in names of four or more syllables (Inosuke -> Ινόσουκε).
-- Flag untranslated words left in the source language unless they are marked [KEEP] in the glossary.
+- Flag untranslated words left in the source language unless they are marked [KEEP] in the glossary."""
+    if not include_glossary:
+        return base
+    glossary_ref = _build_glossary_ref(glossary)
+    return f"{base}\n\nGlossary reference:\n{glossary_ref}"
 
-Glossary reference:
-{glossary_ref}""",
+
+def create_reviewer_agent(
+    model_name: str = "gemini-flash-lite-latest",
+    target_language: str = "Greek",
+    glossary: Dict = None,
+    temperature: Optional[float] = None,
+) -> Agent:
+    """Create a Reviewer Agent that scores translation quality.
+
+    Uses a low temperature for consistent, deterministic scoring.
+    Designed to run on Flash (cheap, fast) rather than Pro.
+    """
+    return Agent(
+        name="ReviewerAgent",
+        model=create_model(
+            model_name,
+            temperature=temperature,
+            role="review",
+        ),
+        instruction=build_reviewer_instruction(
+            target_language=target_language,
+            glossary=glossary,
+            include_glossary=True,
+        ),
         tools=[],
         output_key="review_result",
     )

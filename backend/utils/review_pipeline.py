@@ -15,7 +15,7 @@ gender mismatches, untranslated words, and overly long lines.
 import re
 import json
 import logging
-from typing import Iterable, List, Dict, Optional, Tuple
+from typing import Any, Callable, Iterable, List, Dict, Optional, Tuple
 from dataclasses import dataclass, field, asdict
 
 from utils.language_profiles import get_profile
@@ -261,6 +261,8 @@ async def run_review(
     rate_limiter=None,
     target_lang_code: Optional[str] = None,
     primary_code: Optional[str] = None,
+    cache_name: Optional[str] = None,
+    on_cache_invalidated: Optional[Callable[[str], Any]] = None,
 ) -> List[ReviewResult]:
     """Send selected lines to the Reviewer Agent and parse results.
 
@@ -272,11 +274,17 @@ async def run_review(
         model_name: Model to use for review (typically Flash for cost).
         retranslation_threshold: Average score below this → needs_retranslation.
         rate_limiter: Optional RateLimiter instance for API call wrapping.
+        cache_name: Optional active Gemini context cache handle to reuse.
+        on_cache_invalidated: Optional callback invoked when ``cache_name`` is stale.
 
     Returns:
         List of ReviewResult objects for lines that have issues.
     """
-    from adk_agents.reviewer_agent import create_reviewer_agent, build_review_prompt
+    from adk_agents.reviewer_agent import (
+        build_review_prompt,
+        build_reviewer_instruction,
+        create_reviewer_agent,
+    )
     from adk_agents.operations import run_adk_agent_rate_limited
 
     if not line_indices:
@@ -307,22 +315,46 @@ async def run_review(
     from utils.rate_limiter import active_model_var
     active_model_var.set(model_name)
 
-    agent = create_reviewer_agent(
-        model_name=model_name,
-        target_language=target_language,
-        glossary=glossary,
-    )
-
-
     prompt = build_review_prompt(line_pairs, target_language)
 
-    response = await run_adk_agent_rate_limited(
-        agent,
-        prompt,
-        model_name=model_name,
-        prefix="review",
-        rate_limiter=rate_limiter,
-    )
+    if cache_name:
+        from adk_agents.llm_factory import generate
+
+        fallback_sys_inst = build_reviewer_instruction(
+            target_language=target_language,
+            glossary=glossary,
+            include_glossary=True,
+        )
+        review_rules = build_reviewer_instruction(
+            target_language=target_language,
+            glossary=None,
+            include_glossary=False,
+        )
+        gen_kwargs: Dict[str, Any] = {
+            "model_name": model_name,
+            "prompt": prompt,
+            "system_instruction": fallback_sys_inst,
+            "cache_name": cache_name,
+            "request_rules": review_rules,
+            "role": "review",
+        }
+        if on_cache_invalidated is not None:
+            gen_kwargs["on_cache_invalidated"] = on_cache_invalidated
+        response = await generate(**gen_kwargs)
+    else:
+        agent = create_reviewer_agent(
+            model_name=model_name,
+            target_language=target_language,
+            glossary=glossary,
+        )
+
+        response = await run_adk_agent_rate_limited(
+            agent,
+            prompt,
+            model_name=model_name,
+            prefix="review",
+            rate_limiter=rate_limiter,
+        )
 
     # Parse the JSON response, restricting to requested indices
     results = _parse_review_response(

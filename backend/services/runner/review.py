@@ -22,7 +22,7 @@ import json
 import re
 import time
 from pathlib import Path
-from typing import Dict, List
+from typing import Any, Callable, Dict, List, Optional
 
 from services import agent_cli, agent_prompts as ap, agent_workspace as aw
 from services.runner.common import API_PREFIX, _human, resolve_chunk_lines
@@ -151,6 +151,21 @@ class ReviewMixin:
         parts = self._chunks(selected, resolve_chunk_lines(self.config, model))
         found = {"fixes": [], "flags": []}
         started = time.time()
+        via_api = model.startswith(API_PREFIX)
+        review_sys_inst: Optional[str] = None
+        review_cache_state: Optional[Dict[str, Optional[str]]] = None
+        on_review_cache_invalidated: Optional[Callable[[Optional[str]], None]] = None
+        if via_api:
+            api_model = model[len(API_PREFIX):]
+            review_sys_inst = (ctx.get("static") or "").strip() or None
+            cache_name = self._resolve_rescue_cache(project, api_model, review_sys_inst)
+            if cache_name:
+                review_cache_state = {"cache_name": cache_name}
+                on_review_cache_invalidated = self._make_rescue_cache_invalidator(
+                    project,
+                    api_model,
+                    review_cache_state,
+                )
         for k, part_units in enumerate(parts):
             if self.stop_event.is_set() or not self._still_mine(folder, lane, title):
                 return False
@@ -164,7 +179,20 @@ class ReviewMixin:
                 glossary_note=GLOSSARY_INSTRUCTION,
                 characters=self._characters(project, ctx["glossary"], [u.text for u in part_units]),
                 units=part_units, current=cur, around=around)
-            reply = self._review_request(lane, model, prompt, project, episode)
+            if via_api:
+                active_cache = review_cache_state.get("cache_name") if review_cache_state is not None else None
+                reply = self._review_request(
+                    lane,
+                    model,
+                    prompt,
+                    project,
+                    episode,
+                    system_instruction=review_sys_inst,
+                    cache_name=active_cache,
+                    on_cache_invalidated=on_review_cache_invalidated if active_cache else None,
+                )
+            else:
+                reply = self._review_request(lane, model, prompt, project, episode)
             tokens[0] += reply.tokens_in
             tokens[1] += reply.tokens_out
             if reply.failure == "stopped":
@@ -213,11 +241,39 @@ class ReviewMixin:
                  "ok" if not found["flags"] else "info")
         return True
 
-    def _review_request(self, lane: int, model: str, prompt: str, project: str, episode: str) -> agent_cli.Reply:
+    def _review_request(
+        self,
+        lane: int,
+        model: str,
+        prompt: str,
+        project: str,
+        episode: str,
+        system_instruction: Optional[str] = None,
+        cache_name: Optional[str] = None,
+        on_cache_invalidated: Optional[Callable[[str], Any]] = None,
+    ) -> agent_cli.Reply:
         """One review request on the lane's model (a model named ``api:<model>`` through the Gemini API)."""
         self._touch_pid()
         if model.startswith(API_PREFIX):
-            reply = self._api_call(model[len(API_PREFIX):], prompt, project, episode)
+            api_model = model[len(API_PREFIX):]
+            call_prompt = prompt
+            if system_instruction:
+                if call_prompt.startswith(system_instruction):
+                    call_prompt = call_prompt[len(system_instruction):].lstrip("\n")
+                elif call_prompt.lstrip().startswith(system_instruction):
+                    stripped_prompt = call_prompt.lstrip()
+                    call_prompt = stripped_prompt[len(system_instruction):].lstrip("\n")
+            api_kwargs: Dict[str, Any] = {
+                "system_instruction": system_instruction,
+                "cache_name": cache_name,
+                "role": "review",
+            }
+            if on_cache_invalidated is not None:
+                api_kwargs["on_cache_invalidated"] = on_cache_invalidated
+            try:
+                reply = self._api_call(api_model, call_prompt, project, episode, **api_kwargs)
+            except TypeError:
+                reply = self._api_call(api_model, prompt, project, episode)
         else:
             reply = agent_cli.call_model(self.config["engine"], self._exe(), model, prompt, agent_cli.call_dir(),
                                          self.stop_event, on_proc=lambda p: self.procs.__setitem__(lane, p))

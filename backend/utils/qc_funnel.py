@@ -15,7 +15,7 @@ validators that previously existed only as ideas.
 
 import logging
 import re
-from typing import Dict, Iterable, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
 
 from utils import script_guard
 from utils.language_profiles import get_profile, is_likely_english
@@ -549,6 +549,8 @@ async def run_repair_pass(
     rate_limiter,
     glossary: Optional[Dict] = None,
     vocab: Optional[Set[str]] = None,
+    cache_name: Optional[str] = None,
+    on_cache_invalidated: Optional[Callable[[str], Any]] = None,
 ) -> int:
     """Apply one batched LLM repair call for all tickets. Returns lines fixed.
 
@@ -577,13 +579,23 @@ async def run_repair_pass(
         _glossary_index=glossary_index,
     )
 
-    response = await generate(
-        model_name=model_name,
-        prompt=prompt,
-        system_instruction=f"You are a meticulous {target_lang_name} subtitle corrector.",
-        temperature=0.2,
-        role="repair",
-    )
+    repair_sys_inst = f"You are a meticulous {target_lang_name} subtitle corrector."
+    gen_kwargs: Dict[str, Any] = {
+        "model_name": model_name,
+        "prompt": prompt,
+        "system_instruction": repair_sys_inst,
+        "temperature": 0.2,
+        "role": "repair",
+    }
+    if cache_name:
+        gen_kwargs["cache_name"] = cache_name
+        gen_kwargs["request_rules"] = (
+            f"{repair_sys_inst} Follow the repair instructions and numbered output format in this request."
+        )
+        if on_cache_invalidated is not None:
+            gen_kwargs["on_cache_invalidated"] = on_cache_invalidated
+
+    response = await generate(**gen_kwargs)
     source_lines = [parsed_srt[t["index"]].get("original") or "" for t in tickets]
     parsed = parse_translations_from_text(
         strip_reasoning_blocks(response or ""),

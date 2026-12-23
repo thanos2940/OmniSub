@@ -3,8 +3,9 @@ Missing Line Recovery, Minority Term Reconciliation, and Project-Wide Gap Repair
 """
 
 import asyncio
+import inspect
 import logging
-from typing import List, Dict, Optional, Set
+from typing import Any, Callable, List, Dict, Optional, Set
 
 from utils import storage
 from utils.executors import run_in_export_executor
@@ -27,6 +28,8 @@ async def _retranslate_minority_lines(
     target_lang_name: str,
     job_id: str,
     rate_limiter: RateLimiter,
+    cache_name: Optional[str] = None,
+    on_cache_invalidated: Optional[Callable[[str], Any]] = None,
 ) -> int:
     """Re-translate drifting lines to the canonical term renderings.
 
@@ -76,13 +79,23 @@ async def _retranslate_minority_lines(
 
     from adk_agents.llm_factory import generate
 
-    try:
-        response_text = await generate(
-            model_name=model_name,
-            prompt=prompt,
-            system_instruction=f"You are a {target_lang_name} subtitle term-consistency enforcer.",
-            role="reconciliation",
+    reconcile_sys_inst = f"You are a {target_lang_name} subtitle term-consistency enforcer."
+    gen_kwargs: Dict[str, Any] = {
+        "model_name": model_name,
+        "prompt": prompt,
+        "system_instruction": reconcile_sys_inst,
+        "role": "reconciliation",
+    }
+    if cache_name:
+        gen_kwargs["cache_name"] = cache_name
+        gen_kwargs["request_rules"] = (
+            f"{reconcile_sys_inst} Follow the reconciliation instructions and numbered output format in this request."
         )
+        if on_cache_invalidated is not None:
+            gen_kwargs["on_cache_invalidated"] = on_cache_invalidated
+
+    try:
+        response_text = await generate(**gen_kwargs)
     except DailyLimitExhausted:
         raise
     except Exception as e:
@@ -224,6 +237,8 @@ async def _translate_missing_lines_with_context(
     primary_lang_code: Optional[str] = None,
     glossary: Optional[Dict] = None,
     vocab: Optional[Set[str]] = None,
+    cache_name: Optional[str] = None,
+    on_cache_invalidated: Optional[Callable[[str], Any]] = None,
 ) -> Dict[int, str]:
     """Translate missing subtitle lines in batches using merged context windows and structured JSON.
 
@@ -261,6 +276,16 @@ async def _translate_missing_lines_with_context(
         primary_lang_code = to_code(proj_meta.get("target_language", "Greek"))
 
     recovered: Dict[int, str] = {}
+    active_cache_name = cache_name
+
+    async def _handle_batch_cache_invalidated(stale_name: str) -> None:
+        nonlocal active_cache_name
+        if not stale_name or active_cache_name == stale_name:
+            active_cache_name = None
+        if on_cache_invalidated is not None:
+            cb_res = on_cache_invalidated(stale_name)
+            if inspect.isawaitable(cb_res):
+                await cb_res
 
     def get_trans(idx: int) -> str:
         if idx in recovered:
@@ -349,17 +374,26 @@ async def _translate_missing_lines_with_context(
             f"{format_instruction}"
         )
 
-        try:
-            response_text = await generate(
-                model_name=model_name,
-                prompt=prompt,
-                system_instruction=(
-                    f"You are a {target_lang_name} subtitle translator repairing missing lines "
-                    f"using surrounding dialogue context."
-                ),
-                response_schema=SceneTranslationResponse if structured else None,
-                role="repair",
+        repair_sys_inst = (
+            f"You are a {target_lang_name} subtitle translator repairing missing lines "
+            f"using surrounding dialogue context."
+        )
+        gen_kwargs: Dict[str, Any] = {
+            "model_name": model_name,
+            "prompt": prompt,
+            "system_instruction": repair_sys_inst,
+            "response_schema": SceneTranslationResponse if structured else None,
+            "role": "repair",
+        }
+        if active_cache_name:
+            gen_kwargs["cache_name"] = active_cache_name
+            gen_kwargs["request_rules"] = (
+                f"{repair_sys_inst} Follow the missing-line recovery instructions and output format in this request."
             )
+            gen_kwargs["on_cache_invalidated"] = _handle_batch_cache_invalidated
+
+        try:
+            response_text = await generate(**gen_kwargs)
         except DailyLimitExhausted:
             raise
         except Exception as e:

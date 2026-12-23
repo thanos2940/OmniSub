@@ -17,6 +17,8 @@ _DEFAULT_ROLE_MODELS = {
     "consistency": "gemini-flash-lite-latest",
 }
 
+_TRANSLATION_INHERITING_ROLES = frozenset({"repair", "reconciliation", "review"})
+
 _LOGGED_FAILOVERS: set = set()
 
 
@@ -121,6 +123,8 @@ def resolve_model(
         else:
             cloud_key = f"{role}_model"
             model = storage.get_project_setting(metadata, cloud_key)
+            if (not model or not isinstance(model, str)) and role in _TRANSLATION_INHERITING_ROLES:
+                model = storage.get_project_setting(metadata, "translation_model")
             if not model or not isinstance(model, str):
                 model = _DEFAULT_ROLE_MODELS.get(role, "gemini-flash-lite-latest")
 
