@@ -256,3 +256,53 @@ async def test_failed_episode_carries_the_model_api_error_as_its_reason(tmp_path
     reason = (jobs[job_id].result or {}).get("failure_reason", "")
     assert "6 of 6 lines could not be translated" in reason
     assert "API key not valid" in reason
+
+
+@pytest.mark.asyncio
+async def test_translate_episode_records_utc_started_iso_telemetry(tmp_path, monkeypatch):
+    """Regression: atomic_runner.py must import timezone so _translate_episode_atomic
+    captures and passes a timezone-aware UTC ISO started_iso to telemetry."""
+    from datetime import datetime, timedelta
+    import utils.telemetry as telemetry
+
+    job_id = _setup(tmp_path, monkeypatch, n_lines=4)
+    fake = FakeLLM()
+    monkeypatch.setattr("adk_agents.llm_factory.generate", fake)
+
+    recorded = []
+    monkeypatch.setattr(telemetry, "record_episode_run", lambda **kwargs: recorded.append(kwargs))
+
+    ok = await _run(job_id, "gemini-2.5-flash", {**BASE_CONFIG, "episode_request_mode": "whole"})
+
+    assert ok is True
+    assert len(recorded) == 1
+    started_iso = recorded[0]["started_iso"]
+    assert isinstance(started_iso, str) and started_iso
+    parsed = datetime.fromisoformat(started_iso)
+    assert parsed.tzinfo is not None
+    assert parsed.utcoffset() == timedelta(0)
+    assert recorded[0]["project"] == "TP"
+    assert recorded[0]["episode"] == "E01"
+    assert recorded[0]["engine"] == "api"
+
+
+@pytest.mark.asyncio
+async def test_translate_episode_telemetry_failure_is_non_fatal(tmp_path, monkeypatch):
+    """Telemetry recording errors must never fail an otherwise successful episode translation."""
+    import utils.telemetry as telemetry
+
+    job_id = _setup(tmp_path, monkeypatch, n_lines=4)
+    fake = FakeLLM()
+    monkeypatch.setattr("adk_agents.llm_factory.generate", fake)
+
+    def _boom(**kwargs):
+        raise RuntimeError("sqlite locked")
+
+    monkeypatch.setattr(telemetry, "record_episode_run", _boom)
+
+    ok = await _run(job_id, "gemini-2.5-flash", {**BASE_CONFIG, "episode_request_mode": "whole"})
+
+    assert ok is True
+    data = storage.load_episode("TP", "E01")["data"]
+    assert all(l["translations"]["el"].startswith("ΜΕΤ") for l in data)
+
