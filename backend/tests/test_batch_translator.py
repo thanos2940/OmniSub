@@ -918,7 +918,8 @@ def test_plan_item_applies_song_lyrics_memory_when_enabled(monkeypatch):
     assert "Wait for me!" in reqs[0].prompt
     assert "Never give up the dream" in reqs[0].prompt
 
-    # When translate_lyrics is disabled in project settings, lyrics memory is skipped.
+    # When translate_lyrics is disabled in project settings, lyrics memory is skipped,
+    # the lyric cue passes through with authored text, and is excluded from LLM dispatch.
     rows_disabled = _timed_rows(["Fly high into the sky", "Wait for me!"])
     rows_disabled[0]["_ass"] = {"kind": "lyrics", "style": "OP_Romaji", "translatable": True}
     proj_meta_disabled = {
@@ -929,9 +930,11 @@ def test_plan_item_applies_song_lyrics_memory_when_enabled(monkeypatch):
     }
     _setup_plan_item_mocks(monkeypatch, rows_disabled, proj_meta=proj_meta_disabled)
     plan_off, reqs_off = bt._plan_item(item, {"tm_enabled": False})
-    assert plan_off.rows[0]["translated"] == ""
+    assert plan_off.rows[0]["translated"] == "Fly high into the sky"
+    assert plan_off.rows[0]["translations"]["el"] == "Fly high into the sky"
     assert not plan_off.rows[0].get("from_lyrics_memory")
-    assert reqs_off[0].index_map == [0, 1]
+    assert reqs_off[0].index_map == [1]
+    assert "Fly high into the sky" not in reqs_off[0].prompt
 
 
 def test_run_once_shares_window_context_batches_writeback_and_records_lyrics(monkeypatch):

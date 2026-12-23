@@ -11,7 +11,7 @@ import json
 import logging
 import re
 import time
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import List, Dict, Optional, Any
 from uuid import uuid4
 
@@ -54,6 +54,7 @@ from services.translation.cue_dedup import (
     fan_out_row_translation,
     is_passthrough_cue,
     plan_episode_cues,
+    resolve_translate_lyrics,
 )
 from services.translation.line_recovery import (
     _retranslate_minority_lines,
@@ -245,9 +246,10 @@ async def _translate_episode_atomic(
 
     parsed_srt = episode_data["data"]
     translated_map = {}
+    translate_lyrics = resolve_translate_lyrics(project_meta)
 
     for i, entry in enumerate(parsed_srt):
-        if is_passthrough_cue(entry):
+        if is_passthrough_cue(entry, translate_lyrics=translate_lyrics):
             orig_text = entry.get("original", "")
             translated_map[i] = orig_text
             entry.setdefault("translations", {})[target_lang_code] = orig_text
@@ -318,7 +320,6 @@ async def _translate_episode_atomic(
         update_job(job_id, log=f"{episode_name}: Pre-filled {tm_exact_count} exact matches from Translation Memory.")
 
     # Pre-fill song lyrics from song_lyrics_memory if translate_lyrics is enabled
-    translate_lyrics = project_meta.get("settings", {}).get("translate_lyrics", project_meta.get("translate_lyrics", True))
     if translate_lyrics:
         try:
             from utils.ass_parser import apply_song_lyrics_memory
@@ -347,7 +348,11 @@ async def _translate_episode_atomic(
     if model_max < configured_max:
         update_job(job_id, log=f"{episode_name}: capping scene size at {max_lines} lines for model '{effective_model}' (configured {configured_max}).")
 
-    dedup_plan = plan_episode_cues(parsed_srt, skip_indices=translated_map.keys())
+    dedup_plan = plan_episode_cues(
+        parsed_srt,
+        skip_indices=translated_map.keys(),
+        translate_lyrics=translate_lyrics,
+    )
     for idx in dedup_plan.passthrough_indices:
         orig_text = parsed_srt[idx].get("original", "")
         translated_map[idx] = orig_text
@@ -1709,6 +1714,7 @@ async def _translate_episode_atomic(
                         is_japanese=_is_japanese,
                         glossary=glossary,
                         vocab=_glossary_vocab,
+                        translate_lyrics=translate_lyrics,
                     )
                     for i in still_missing:
                         fallback_trans = (recovered_map.get(i) or "").strip()
@@ -2120,27 +2126,28 @@ async def _translate_episode_atomic(
             update_job(job_id, log=f"{episode_name}: No common/duplicate lines to store in Translation Memory")
 
     # Record translated song lyrics to project metadata for reuse across episodes
-    try:
-        from utils.ass_parser import record_song_lyrics_memory, merge_song_lyrics_memory
-        is_primary_target = (target_lang_code == primary_code)
-        if record_song_lyrics_memory(parsed_srt, project_meta, target_lang_code, is_primary=is_primary_target):
-            recorded_lyrics_memory = copy.deepcopy(project_meta.get("song_lyrics_memory"))
+    if translate_lyrics:
+        try:
+            from utils.ass_parser import record_song_lyrics_memory, merge_song_lyrics_memory
+            is_primary_target = (target_lang_code == primary_code)
+            if record_song_lyrics_memory(parsed_srt, project_meta, target_lang_code, is_primary=is_primary_target):
+                recorded_lyrics_memory = copy.deepcopy(project_meta.get("song_lyrics_memory"))
 
-            def _persist_song_lyrics_memory() -> None:
-                with storage.get_project_lock(project_name):
-                    latest_pmeta = storage.load_project_metadata(project_name) or {}
-                    merge_song_lyrics_memory(
-                        latest_pmeta,
-                        recorded_lyrics_memory,
-                        lang_codes=[target_lang_code],
-                        primary_lang_code=target_lang_code if is_primary_target else None,
-                    )
-                    storage.save_project_metadata(project_name, latest_pmeta)
+                def _persist_song_lyrics_memory() -> None:
+                    with storage.get_project_lock(project_name):
+                        latest_pmeta = storage.load_project_metadata(project_name) or {}
+                        merge_song_lyrics_memory(
+                            latest_pmeta,
+                            recorded_lyrics_memory,
+                            lang_codes=[target_lang_code],
+                            primary_lang_code=target_lang_code if is_primary_target else None,
+                        )
+                        storage.save_project_metadata(project_name, latest_pmeta)
 
-            await asyncio.to_thread(_persist_song_lyrics_memory)
-            update_job(job_id, log=f"{episode_name}: Updated song lyrics memory in project metadata.")
-    except Exception as e:
-        logger.warning(f"Failed to record song lyrics memory for {episode_name}: {e}")
+                await asyncio.to_thread(_persist_song_lyrics_memory)
+                update_job(job_id, log=f"{episode_name}: Updated song lyrics memory in project metadata.")
+        except Exception as e:
+            logger.warning(f"Failed to record song lyrics memory for {episode_name}: {e}")
 
     if global_config.get("episode_summaries_enabled", True):
         try:

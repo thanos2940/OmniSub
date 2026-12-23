@@ -13,7 +13,11 @@ from utils.rate_limiter import RateLimiter, DailyLimitExhausted, translation_rat
 from utils.llm_utils import strip_reasoning_blocks, parse_translations_from_text
 from utils.jobs_manager import update_job, jobs
 from utils.translation_lookup import get_entry_translation
-from services.translation.cue_dedup import is_translatable_cue as _shared_is_translatable_cue
+from services.translation.cue_dedup import (
+    is_song_cue,
+    is_translatable_cue as _shared_is_translatable_cue,
+    resolve_translate_lyrics,
+)
 from services.translation.export_formatter import auto_export_translated_subtitle
 
 logger = logging.getLogger(__name__)
@@ -184,21 +188,24 @@ def _build_merged_context_windows(
     return windows
 
 
-def _is_translatable_cue(entry: Dict) -> bool:
+def _is_translatable_cue(entry: Dict, translate_lyrics: bool = True) -> bool:
     """Delegate cue translatability checks to the shared cue_dedup filter."""
-    return _shared_is_translatable_cue(entry)
+    return _shared_is_translatable_cue(entry, translate_lyrics=translate_lyrics)
 
 
 def _build_translated_map(
     parsed_srt: List[Dict],
     lang_code: str,
     primary_code: str,
+    translate_lyrics: bool = True,
 ) -> Dict[int, str]:
     """Build a map of cue index -> existing translation for a single episode and language."""
     translated_map: Dict[int, str] = {}
     for i, entry in enumerate(parsed_srt):
         ass_meta = entry.get("_ass")
-        if isinstance(ass_meta, dict) and ass_meta.get("translatable") is False:
+        if (isinstance(ass_meta, dict) and ass_meta.get("translatable") is False) or (
+            not translate_lyrics and is_song_cue(entry)
+        ):
             translated_map[i] = entry.get("original", "")
         elif not (entry.get("original") or "").strip():
             translated_map[i] = ""
@@ -224,6 +231,7 @@ async def _translate_missing_lines_with_context(
     primary_lang_code: Optional[str] = None,
     glossary: Optional[Dict] = None,
     vocab: Optional[Set[str]] = None,
+    translate_lyrics: Optional[bool] = None,
 ) -> Dict[int, str]:
     """Translate missing subtitle lines in batches using merged context windows and structured JSON.
 
@@ -232,9 +240,14 @@ async def _translate_missing_lines_with_context(
     (no duplicated neighbors), structured JSON output via ``SceneTranslationResponse``
     when enabled, and ``parse_translations_from_text`` fallback when disabled.
     """
+    loaded_proj_meta: Optional[Dict] = None
+    if translate_lyrics is None:
+        loaded_proj_meta = storage.load_project_metadata(project_name) or {}
+        translate_lyrics = resolve_translate_lyrics(loaded_proj_meta)
+
     valid_indices = [
         i for i in sorted(set(line_indices))
-        if 0 <= i < len(parsed_srt) and _is_translatable_cue(parsed_srt[i])
+        if 0 <= i < len(parsed_srt) and _is_translatable_cue(parsed_srt[i], translate_lyrics=translate_lyrics)
     ]
     if not valid_indices:
         return {}
@@ -243,7 +256,9 @@ async def _translate_missing_lines_with_context(
     if _is_greek_target(target_lang_name, target_lang_code):
         if is_japanese is None:
             from utils.work_origin import is_japanese_work
-            is_japanese = is_japanese_work(storage.load_project_metadata(project_name) or {})
+            if loaded_proj_meta is None:
+                loaded_proj_meta = storage.load_project_metadata(project_name) or {}
+            is_japanese = is_japanese_work(loaded_proj_meta)
         apply_greek_tonos = bool(is_japanese)
 
     from adk_agents.llm_factory import generate
@@ -257,8 +272,9 @@ async def _translate_missing_lines_with_context(
     effective_batch_size = max(1, int(batch_size or MISSING_LINE_BATCH_SIZE))
 
     if primary_lang_code is None:
-        proj_meta = storage.load_project_metadata(project_name) or {}
-        primary_lang_code = to_code(proj_meta.get("target_language", "Greek"))
+        if loaded_proj_meta is None:
+            loaded_proj_meta = storage.load_project_metadata(project_name) or {}
+        primary_lang_code = to_code(loaded_proj_meta.get("target_language", "Greek"))
 
     recovered: Dict[int, str] = {}
 
@@ -513,6 +529,7 @@ def _scan_project_missing_lines(
     primary_lang: str,
     primary_code: str,
     lang_codes: List[str],
+    translate_lyrics: bool = True,
 ) -> List[Dict]:
     """Scan all episodes in a project and return missing-line task descriptors."""
     episodes = storage.list_episodes(project_name)
@@ -523,7 +540,7 @@ def _scan_project_missing_lines(
             continue
         parsed_srt = ep_data["data"]
         for i, line in enumerate(parsed_srt):
-            if not _is_translatable_cue(line):
+            if not _is_translatable_cue(line, translate_lyrics=translate_lyrics):
                 continue
             for code in lang_codes:
                 translated = get_entry_translation(
@@ -560,6 +577,7 @@ async def translate_project_missing_lines(job_id: str, project_name: str) -> Non
             return
 
         is_japanese = is_japanese_work(proj_meta)
+        translate_lyrics = resolve_translate_lyrics(proj_meta)
         target_names = storage.project_target_languages(proj_meta)
         primary_lang = proj_meta.get("target_language", "Greek")
         primary_code = to_code(primary_lang)
@@ -577,6 +595,7 @@ async def translate_project_missing_lines(job_id: str, project_name: str) -> Non
             primary_lang,
             primary_code,
             lang_codes,
+            translate_lyrics,
         )
 
         total_missing = len(missing_tasks)
@@ -610,7 +629,12 @@ async def translate_project_missing_lines(job_id: str, project_name: str) -> Non
             ep_dirty = False
             for lang_code, lang_tasks in tasks_by_lang.items():
                 lang_name = lang_tasks[0]["lang_name"]
-                translated_map = _build_translated_map(parsed_srt, lang_code, primary_code)
+                translated_map = _build_translated_map(
+                    parsed_srt,
+                    lang_code,
+                    primary_code,
+                    translate_lyrics=translate_lyrics,
+                )
 
                 for batch_start in range(0, len(lang_tasks), MISSING_LINE_BATCH_SIZE):
                     if jobs[job_id].cancelled:
@@ -636,6 +660,7 @@ async def translate_project_missing_lines(job_id: str, project_name: str) -> Non
                             rate_limiter=translation_rate_limiter,
                             is_japanese=is_japanese,
                             primary_lang_code=primary_code,
+                            translate_lyrics=translate_lyrics,
                         )
 
                         for line_idx, fallback_trans in recovered.items():

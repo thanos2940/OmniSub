@@ -43,6 +43,25 @@ def _cue_times(cue: Dict) -> Tuple[int, int]:
     return _srt_timecode_to_ms(tc)
 
 
+def resolve_translate_lyrics(project_meta: Optional[Dict]) -> bool:
+    """Return whether song lyrics should be translated for a project (default True).
+
+    Uses the same fallback order as ``services.agent_workspace.build_units``:
+    ``project_meta["settings"]["translate_lyrics"]`` -> ``project_meta["translate_lyrics"]`` -> ``True``.
+    """
+    if not isinstance(project_meta, dict):
+        return True
+    settings = project_meta.get("settings")
+    if isinstance(settings, dict) and "translate_lyrics" in settings:
+        val = settings.get("translate_lyrics")
+        if val is not None:
+            return bool(val)
+    val = project_meta.get("translate_lyrics")
+    if val is not None:
+        return bool(val)
+    return True
+
+
 def is_song_cue(cue: Dict) -> bool:
     """Return True if an ASS cue represents song lyrics (OP/ED/insert)."""
     meta = cue.get("_ass") if isinstance(cue.get("_ass"), dict) else None
@@ -55,7 +74,7 @@ def is_song_cue(cue: Dict) -> bool:
     )
 
 
-def is_passthrough_cue(cue: Dict) -> bool:
+def is_passthrough_cue(cue: Dict, translate_lyrics: bool = True) -> bool:
     """Return True if a non-blank cue must pass through with authored text."""
     meta = cue.get("_ass") if isinstance(cue.get("_ass"), dict) else {}
     if meta.get("translatable") is False:
@@ -63,13 +82,17 @@ def is_passthrough_cue(cue: Dict) -> bool:
     orig = (cue.get("original") or "").strip()
     if not orig:
         return False
+    if not translate_lyrics and is_song_cue(cue):
+        return True
     return is_untranslatable_text(orig, kind=meta.get("kind"))
 
 
-def is_translatable_cue(cue: Dict) -> bool:
+def is_translatable_cue(cue: Dict, translate_lyrics: bool = True) -> bool:
     """Return True if a cue has translatable text suitable for LLM dispatch."""
     meta = cue.get("_ass") if isinstance(cue.get("_ass"), dict) else {}
     if meta.get("translatable") is False:
+        return False
+    if not translate_lyrics and is_song_cue(cue):
         return False
     orig = (cue.get("original") or "").strip()
     if not orig:
@@ -113,12 +136,17 @@ def plan_episode_cues(
     cues: List[Dict],
     *,
     skip_indices: Optional[Iterable[int]] = None,
+    translate_lyrics: bool = True,
 ) -> CueDedupPlan:
     """Filter untranslatable cues and group duplicate cues into canonical representatives.
 
     Indices in ``skip_indices`` (for example cues already pre-filled from checkpoints,
     Translation Memory exact matches, or ``song_lyrics_memory``) are left untouched
     and excluded from representatives, followers, and passthrough lists.
+
+    When ``translate_lyrics`` is ``False``, non-blank cues matched by ``is_song_cue``
+    are routed into ``passthrough_indices`` instead of ``representatives`` or
+    ``followers_by_rep``.
 
     Representative indices are returned in strictly ascending chronological order.
     """
@@ -143,6 +171,10 @@ def plan_episode_cues(
 
         if not stripped:
             blank_indices.append(i)
+            continue
+
+        if not translate_lyrics and is_song_cue(cue):
+            passthrough_indices.append(i)
             continue
 
         if is_untranslatable_text(stripped, kind=meta.get("kind")):
