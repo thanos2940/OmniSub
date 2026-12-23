@@ -1580,7 +1580,7 @@ async def test_translate_project_missing_lines_heartbeat_and_export_executor(tmp
         return str(tmp_path / f"{ep_name}.el.srt")
 
     async def fake_generate(model_name, prompt, **kwargs):
-        return json.dumps({"lines": [{"i": 2, "t": "Ανακτημένη γραμμή"}]})
+        return json.dumps({"lines": [{"i": 1, "t": "Ανακτημένη γραμμή"}]})
 
     monkeypatch.setattr(storage, "load_episode", spy_load_ep)
     monkeypatch.setattr(storage, "save_episode", spy_save_ep)

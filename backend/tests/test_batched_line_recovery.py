@@ -72,22 +72,28 @@ async def test_50_missing_lines_trigger_two_repair_calls_without_duplicate_neigh
 
     async def fake_generate(model_name, prompt, **kwargs):
         generate_calls.append({"model_name": model_name, "prompt": prompt, "kwargs": kwargs})
-        # Extract every [N] cue marker in prompt and verify uniqueness (no duplicated neighbors)
-        cue_nums = [int(m) for m in re.findall(r"^\[(\d+)\]\s+EN:", prompt, re.MULTILINE)]
-        assert len(cue_nums) == len(set(cue_nums)), f"Duplicated context lines in prompt: {cue_nums}"
+        # Extract every English line number in prompt and verify uniqueness (no duplicated neighbors)
+        line_nums = [int(m) for m in re.findall(r"^\[(?:TARGET \d+|CONTEXT)\]\s+EN: English line (\d+)\b", prompt, re.MULTILINE)]
+        assert len(line_nums) == len(set(line_nums)), f"Duplicated context lines in prompt: {line_nums}"
 
-        missing_nums = [
-            int(m) for m in re.findall(r"^\[(\d+)\]\s+EN:.*\|\s+Greek:\s+\[MISSING\]$", prompt, re.MULTILINE)
+        targets = [
+            (int(t_num), int(ep_num))
+            for t_num, ep_num in re.findall(
+                r"^\[TARGET (\d+)\]\s+EN: English line (\d+)\s*\|\s*Greek:\s*\[MISSING\]$",
+                prompt,
+                re.MULTILINE,
+            )
         ]
-        assert len(missing_nums) == MISSING_LINE_BATCH_SIZE
-        # Verify +/-2 neighbors of first and last missing cues in batch are present
-        assert (missing_nums[0] - 2) in cue_nums
-        assert (missing_nums[0] - 1) in cue_nums
-        assert (missing_nums[-1] + 1) in cue_nums
-        assert (missing_nums[-1] + 2) in cue_nums
+        assert [t for t, _ in targets] == list(range(1, MISSING_LINE_BATCH_SIZE + 1))
+        missing_ep_nums = [ep for _, ep in targets]
+        # Verify +/-2 neighbors of first and last missing cues in batch are present as read-only context
+        assert (missing_ep_nums[0] - 2) in line_nums
+        assert (missing_ep_nums[0] - 1) in line_nums
+        assert (missing_ep_nums[-1] + 1) in line_nums
+        assert (missing_ep_nums[-1] + 2) in line_nums
 
         return json.dumps({
-            "lines": [{"i": n, "t": f"Μετάφραση {n}"} for n in missing_nums]
+            "lines": [{"i": t_num, "t": f"Μετάφραση {ep_num}"} for t_num, ep_num in targets]
         })
 
     monkeypatch.setattr("adk_agents.llm_factory.generate", fake_generate)
@@ -163,11 +169,16 @@ async def test_metadata_loaded_once_and_translated_map_built_once_for_greek_job(
 
     async def fake_generate(model_name, prompt, **kwargs):
         prompts_seen.append(prompt)
-        missing_nums = [
-            int(m) for m in re.findall(r"^\[(\d+)\]\s+EN:.*\|\s+Greek:\s+\[MISSING\]$", prompt, re.MULTILINE)
+        targets = [
+            (int(t_num), int(ep_num))
+            for t_num, ep_num in re.findall(
+                r"^\[TARGET (\d+)\]\s+EN: English line (\d+)\s*\|\s*Greek:\s*\[MISSING\]$",
+                prompt,
+                re.MULTILINE,
+            )
         ]
         return json.dumps({
-            "lines": [{"i": n, "t": f"Σακουρα γραμμή {n}"} for n in missing_nums]
+            "lines": [{"i": t_num, "t": f"Σακουρα γραμμή {ep_num}"} for t_num, ep_num in targets]
         })
 
     monkeypatch.setattr("adk_agents.llm_factory.generate", fake_generate)
@@ -182,7 +193,7 @@ async def test_metadata_loaded_once_and_translated_map_built_once_for_greek_job(
     assert len(tonos_calls) == 30
 
     # Batch 2 must see Batch 1's recovered translation for cue 27 in its earlier context!
-    assert "[27] EN: English line 27 | Greek: Σάκουρα γραμμή 27" in prompts_seen[1]
+    assert "[CONTEXT] EN: English line 27 | Greek: Σάκουρα γραμμή 27" in prompts_seen[1]
 
     saved = storage.load_episode(project_name, "S01E01")["data"]
     assert saved[2]["translations"]["el"] == "Σάκουρα γραμμή 3"
@@ -198,11 +209,11 @@ async def test_partial_structured_json_response_applies_returned_and_leaves_omit
     async def partial_generate(model_name, prompt, **kwargs):
         assert kwargs["role"] == "repair"
         assert kwargs["response_schema"] is SceneTranslationResponse
-        # Omit index 5 (1-based cue 6)
+        # Omit target 2 (episode index 5, 1-based cue 6)
         return json.dumps({
             "lines": [
-                {"i": 3, "t": "Κείμενο 3"},
-                {"i": 9, "t": "Κείμενο 9"},
+                {"i": 1, "t": "Κείμενο 3"},
+                {"i": 3, "t": "Κείμενο 9"},
             ]
         })
 
@@ -240,7 +251,7 @@ async def test_structured_output_disabled_falls_back_to_numbered_text_parsing(mo
 
     async def text_generate(model_name, prompt, **kwargs):
         captured_kwargs.update(kwargs)
-        return "2| Hola línea 2\n5| Hola línea 5"
+        return "1| Hola línea 2\n2| Hola línea 5"
 
     monkeypatch.setattr("adk_agents.llm_factory.generate", text_generate)
 
@@ -309,7 +320,7 @@ async def test_translate_project_missing_lines_checks_cancellation_before_each_b
         # User cancels while batch 1 is executing
         jobs[job_id].cancelled = True
         missing_nums = [
-            int(m) for m in re.findall(r"^\[(\d+)\]\s+EN:.*\|\s+Greek:\s+\[MISSING\]$", prompt, re.MULTILINE)
+            int(m) for m in re.findall(r"^\[TARGET (\d+)\]\s+EN:.*\|\s+Greek:\s+\[MISSING\]$", prompt, re.MULTILINE)
         ]
         return json.dumps({"lines": [{"i": n, "t": f"Γραμμή {n}"} for n in missing_nums]})
 
@@ -371,15 +382,20 @@ async def test_atomic_runner_issues_at_most_one_batched_fallback_for_25_still_mi
         role = kwargs.get("role")
         if role == "repair" and "[MISSING]" in prompt:
             repair_context_calls.append({"prompt": prompt, "kwargs": kwargs})
-            missing_nums = [
-                int(m) for m in re.findall(r"^\[(\d+)\]\s+EN:.*\|\s+Greek:\s+\[MISSING\]$", prompt, re.MULTILINE)
+            targets = [
+                (int(t_num), int(ep_num))
+                for t_num, ep_num in re.findall(
+                    r"^\[TARGET (\d+)\]\s+EN: Line (\d+)\s*\|\s*Greek:\s*\[MISSING\]$",
+                    prompt,
+                    re.MULTILINE,
+                )
             ]
-            # Return 23 of the 25 lines, intentionally omitting cues 11 and 12 (indices 10 and 11)
+            # Return 23 of the 25 lines, intentionally omitting targets 1 and 2 (cues 11 and 12, indices 10 and 11)
             return json.dumps({
                 "lines": [
-                    {"i": n, "t": f"Επισκευή {n}"}
-                    for n in missing_nums
-                    if n not in (11, 12)
+                    {"i": t_num, "t": f"Επισκευή {ep_num}"}
+                    for t_num, ep_num in targets
+                    if ep_num not in (11, 12)
                 ]
             })
         if role == "repair":
@@ -611,18 +627,18 @@ async def test_translate_project_missing_lines_mixed_ass_episode_only_recovers_d
 
     async def fake_generate(model_name, prompt, **kwargs):
         prompts_seen.append(prompt)
-        missing_nums = [
-            int(m) for m in re.findall(r"^\[(\d+)\]\s+EN:.*\|\s+Greek:\s+\[MISSING\]$", prompt, re.MULTILINE)
+        target_nums = [
+            int(m) for m in re.findall(r"^\[TARGET (\d+)\]\s+EN:.*\|\s+Greek:\s+\[MISSING\]$", prompt, re.MULTILINE)
         ]
-        assert missing_nums == [2, 4, 5]
-        # Neighboring passthrough cues appear in context with their original text preserved
-        assert "[1] EN: m 0 0 l 50 50 | Greek: m 0 0 l 50 50" in prompt
-        assert "[3] EN: {\\k30}Karaoke lyric | Greek: {\\k30}Karaoke lyric" in prompt
+        assert target_nums == [1, 2, 3]
+        # Neighboring passthrough cues appear in read-only context with their original text preserved
+        assert "[CONTEXT] EN: m 0 0 l 50 50 | Greek: m 0 0 l 50 50" in prompt
+        assert "[CONTEXT] EN: {\\k30}Karaoke lyric | Greek: {\\k30}Karaoke lyric" in prompt
         return json.dumps({
             "lines": [
-                {"i": 2, "t": "Χαμένη γραμμή διαλόγου."},
-                {"i": 4, "t": "Διάλογος με κενό ass."},
-                {"i": 5, "t": "Διάλογος με μη-dict ass."},
+                {"i": 1, "t": "Χαμένη γραμμή διαλόγου."},
+                {"i": 2, "t": "Διάλογος με κενό ass."},
+                {"i": 3, "t": "Διάλογος με μη-dict ass."},
             ]
         })
 
@@ -681,11 +697,12 @@ async def test_translate_missing_lines_with_context_filters_non_translatable_ind
 
     async def fake_generate(model_name, prompt, **kwargs):
         generate_calls.append(prompt)
-        missing_nums = [
-            int(m) for m in re.findall(r"^\[(\d+)\]\s+EN:.*\|\s+Greek:\s+\[MISSING\]$", prompt, re.MULTILINE)
+        target_nums = [
+            int(m) for m in re.findall(r"^\[TARGET (\d+)\]\s+EN:.*\|\s+Greek:\s+\[MISSING\]$", prompt, re.MULTILINE)
         ]
-        assert missing_nums == [3]
-        return json.dumps({"lines": [{"i": 3, "t": "Πραγματικός διάλογος."}]})
+        assert target_nums == [1]
+        assert "[TARGET 1] EN: Actual dialogue. | Greek: [MISSING]" in prompt
+        return json.dumps({"lines": [{"i": 1, "t": "Πραγματικός διάλογος."}]})
 
     monkeypatch.setattr("adk_agents.llm_factory.generate", fake_generate)
 
@@ -751,7 +768,7 @@ async def test_context_recovery_injects_matched_glossary_terms_preserving_struct
     async def fake_generate(model_name, prompt, **kwargs):
         captured.append({"prompt": prompt, "kwargs": kwargs})
         return json.dumps({
-            "lines": [{"i": 4, "t": "Καλώς ήρθες στη Συντεχνία δίπλα στην κολόνα."}]
+            "lines": [{"i": 1, "t": "Καλώς ήρθες στη Συντεχνία δίπλα στην κολόνα."}]
         })
 
     monkeypatch.setattr("adk_agents.llm_factory.generate", fake_generate)
@@ -805,7 +822,7 @@ async def test_context_recovery_injects_matched_glossary_terms_with_text_fallbac
 
     async def text_generate(model_name, prompt, **kwargs):
         captured.append({"prompt": prompt, "kwargs": kwargs})
-        return "3| Παρουσιάσου στη Συντεχνία αμέσως."
+        return "1| Παρουσιάσου στη Συντεχνία αμέσως."
 
     monkeypatch.setattr("adk_agents.llm_factory.generate", text_generate)
 
@@ -1060,11 +1077,11 @@ async def test_atomic_runner_stage3_repair_and_context_forward_glossary_and_voca
     async def scripted_generate(model_name, prompt, **kwargs):
         role = kwargs.get("role")
         if role == "repair" and "[MISSING]" in prompt:
-            # Stage 3 context fallback for cue 13 (index 12)
+            # Stage 3 context fallback for cue 13 (index 12 -> sequential target 1)
             assert "'Survey Corps' -> 'Σώμα Αναγνώρισης'" in prompt
             assert "Ακρόπολη" not in prompt
             return json.dumps({
-                "lines": [{"i": 13, "t": "Μπες στο Σώμα Αναγνώρισης σήμερα."}]
+                "lines": [{"i": 1, "t": "Μπες στο Σώμα Αναγνώρισης σήμερα."}]
             })
         if role == "repair" and "ISSUES:" in prompt:
             # Stage 3 run_repair_pass retry: returns line 1 (index 5) cleanly, omits line 2 (index 12)
@@ -1149,4 +1166,261 @@ async def test_atomic_runner_stage3_repair_and_context_forward_glossary_and_voca
     saved = storage.load_episode(project_name, "E01")["data"]
     assert saved[5]["translations"]["el"] == "Καλώς ήρθες στη Συντεχνία δίπλα στην κολόνα."
     assert saved[12]["translations"]["el"] == "Μπες στο Σώμα Αναγνώρισης σήμερα."
+
+
+@pytest.mark.asyncio
+async def test_sparse_missing_cues_map_sequential_batch_indices_without_collision(monkeypatch):
+    """Sparse episode cues [0, 2, 4] are labelled [TARGET 1..3] with read-only [CONTEXT]
+    neighbors, mapping a sequential 1, 2, 3 response accurately to indices 0, 2, 4 while
+    ignoring out-of-range and duplicate indices (both structured JSON and text fallback)."""
+    parsed_srt = _make_episode(6, {0, 2, 4}, lang_code="el")
+    translated_map = {i: parsed_srt[i]["translations"]["el"] for i in range(6) if i not in {0, 2, 4}}
+
+    prompts_seen = []
+
+    async def structured_generate(model_name, prompt, **kwargs):
+        prompts_seen.append(prompt)
+        # Sequential target markers 1..3 and read-only context markers without competing cue numbers
+        assert "[TARGET 1] EN: English line 1 | Greek: [MISSING]" in prompt
+        assert "[CONTEXT] EN: English line 2 | Greek: Existing el 2" in prompt
+        assert "[TARGET 2] EN: English line 3 | Greek: [MISSING]" in prompt
+        assert "[CONTEXT] EN: English line 4 | Greek: Existing el 4" in prompt
+        assert "[TARGET 3] EN: English line 5 | Greek: [MISSING]" in prompt
+        assert "[CONTEXT] EN: English line 6 | Greek: Existing el 6" in prompt
+        assert not re.search(r"^\[\d+\]\s+EN:", prompt, re.MULTILINE)
+        # Include out-of-range indices (0, 4) and a duplicate index (2) to verify they are ignored
+        return json.dumps({
+            "lines": [
+                {"i": 0, "t": "Out of range low"},
+                {"i": 1, "t": "Ανάκτηση 1"},
+                {"i": 2, "t": "Ανάκτηση 3"},
+                {"i": 2, "t": "Διπλότυπη 3"},
+                {"i": 3, "t": "Ανάκτηση 5"},
+                {"i": 4, "t": "Out of range high"},
+            ]
+        })
+
+    monkeypatch.setattr("adk_agents.llm_factory.generate", structured_generate)
+
+    recovered = await _translate_missing_lines_with_context(
+        project_name="SparseProj",
+        episode_name="S01E01",
+        line_indices=[0, 2, 4],
+        parsed_srt=parsed_srt,
+        translated_map=translated_map,
+        target_lang_name="Greek",
+        target_lang_code="el",
+        model_name="gemini-2.5-flash",
+        rate_limiter=MagicMock(),
+        is_japanese=False,
+        primary_lang_code="el",
+    )
+
+    assert len(prompts_seen) == 1
+    assert recovered == {0: "Ανάκτηση 1", 2: "Ανάκτηση 3", 4: "Ανάκτηση 5"}
+
+    # Verify numbered text fallback mode also maps sequential 1, 2, 3 -> [0, 2, 4]
+    monkeypatch.setattr("utils.structured_output.use_structured_output", lambda _m: False)
+
+    async def text_generate(model_name, prompt, **kwargs):
+        return "0| Εκτός ορίων χαμηλό\n1| Κείμενο 1\n2| Κείμενο 3\n3| Κείμενο 5\n5| Εκτός ορίων"
+
+    monkeypatch.setattr("adk_agents.llm_factory.generate", text_generate)
+
+    recovered_text = await _translate_missing_lines_with_context(
+        project_name="SparseProj",
+        episode_name="S01E01",
+        line_indices=[0, 2, 4],
+        parsed_srt=parsed_srt,
+        translated_map=translated_map,
+        target_lang_name="Greek",
+        target_lang_code="el",
+        model_name="gemini-2.5-flash",
+        rate_limiter=MagicMock(),
+        is_japanese=False,
+        primary_lang_code="el",
+    )
+    assert recovered_text == {0: "Κείμενο 1", 2: "Κείμενο 3", 4: "Κείμενο 5"}
+
+
+@pytest.mark.asyncio
+async def test_atomic_runner_dispatches_all_30_still_missing_cues_in_two_chunks(tmp_path, monkeypatch):
+    """atomic_runner dispatches all 30 still_missing cues to _translate_missing_lines_with_context
+    in two chunks (25 + 5) instead of dropping 5 cues past index 25."""
+    import asyncio
+    import utils.metadata_index as metadata_index
+    from utils.rate_limiter import no_op_rate_limiter
+
+    projects_dir = tmp_path / "projects"
+    projects_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(storage, "PROJECTS_DIR", projects_dir)
+    monkeypatch.setattr(metadata_index, "upsert", lambda *a, **k: None)
+    monkeypatch.setattr(metadata_index, "count_translated", lambda *a, **k: None)
+    monkeypatch.setattr(metadata_index, "count_project_episodes", lambda *a, **k: None)
+    monkeypatch.setattr(metadata_index, "set_review_count", lambda *a, **k: None)
+    monkeypatch.setattr(
+        "services.translation.export_formatter.auto_export_translated_subtitle",
+        lambda *a, **k: None,
+    )
+
+    project_name = "AtomicBatch30Proj"
+    storage.create_project(
+        project_name,
+        {
+            "show_name": project_name,
+            "target_language": "Greek",
+            "settings": {"translation_model": "gemini-flash-lite-latest"},
+        },
+    )
+    # 200 lines; initial translation drops 30 lines (indices 10..39, 15% < 20% threshold).
+    total_lines = 200
+    dropped_indices = set(range(10, 40))
+    cues = [
+        {
+            "id": str(i + 1),
+            "timecode": f"00:{i // 60:02d}:{i % 60:02d},000 --> 00:{i // 60:02d}:{i % 60:02d},500",
+            "original": f"Line {i + 1}",
+            "translated": "",
+            "translations": {},
+        }
+        for i in range(total_lines)
+    ]
+    storage.save_episode(project_name, "E01", cues, {"arr_media_path": None})
+
+    repair_chunk_sizes = []
+
+    async def scripted_generate(model_name, prompt, **kwargs):
+        role = kwargs.get("role")
+        if role == "repair" and "[MISSING]" in prompt:
+            targets = [
+                (int(t_num), int(ep_num))
+                for t_num, ep_num in re.findall(
+                    r"^\[TARGET (\d+)\]\s+EN: Line (\d+)\s*\|\s*Greek:\s*\[MISSING\]$",
+                    prompt,
+                    re.MULTILINE,
+                )
+            ]
+            repair_chunk_sizes.append(len(targets))
+            return json.dumps({
+                "lines": [
+                    {"i": t_num, "t": f"Επισκευή {ep_num}"}
+                    for t_num, ep_num in targets
+                ]
+            })
+        if role == "repair":
+            return ""
+        return "\n".join(
+            f"{i + 1}| Αρχική {i + 1}"
+            for i in range(total_lines)
+            if i not in dropped_indices
+        )
+
+    async def noop_repair_pass(**kwargs):
+        return 0
+
+    cli_calls = []
+
+    async def fake_cli_translate(proj, ep, parsed_srt, indices, lang_code, is_primary):
+        cli_calls.append(list(indices))
+        return {idx: f"CLI {idx + 1}" for idx in indices}
+
+    monkeypatch.setattr("adk_agents.llm_factory.generate", scripted_generate)
+    monkeypatch.setattr("utils.qc_funnel.run_repair_pass", noop_repair_pass)
+    monkeypatch.setattr(agy_llm, "cli_ready", lambda: True)
+    monkeypatch.setattr(agy_llm, "atranslate_lines", fake_cli_translate)
+
+    job_id = create_job("batch_translate", project_name=project_name)
+    cfg = {
+        "tm_enabled": False,
+        "episode_summaries_enabled": False,
+        "intra_episode_reconcile_enabled": False,
+        "conformance_enabled": False,
+        "condense_enabled": False,
+        "enable_reviewer": False,
+        "character_profiles_enabled": False,
+        "glossary_enforce_enabled": False,
+        "repair_pass_enabled": True,
+        "new_terms_suggest_enabled": False,
+        "source_clean_enabled": False,
+        "context_cache_enabled": False,
+        "script_guard_enabled": False,
+        "episode_request_mode": "scenes",
+        "max_lines_per_scene": 250,
+        "whole_episode_max_cues": 1200,
+        "scene_lookahead_lines": 0,
+        "incremental_save_throttle_seconds": 0,
+        "sequential_scenes": False,
+        "translation_engine": "model",
+        "second_engine": "refused",
+        "structured_output_enabled": True,
+    }
+    monkeypatch.setattr(storage, "load_global_config", lambda: cfg)
+
+    ok = await atomic_runner._translate_episode_atomic(
+        job_id=job_id,
+        project_name=project_name,
+        episode_name="E01",
+        target_lang="Greek",
+        shared_agent=None,
+        rate_limiter=no_op_rate_limiter,
+        semaphore=asyncio.Semaphore(2),
+        global_config=cfg,
+        total_episodes=1,
+        episode_idx=0,
+        start_progress=0.0,
+        model_name="gemini-flash-lite-latest",
+    )
+
+    assert ok is True
+    # All 30 still_missing cues dispatched in two chunks: 25 + 5
+    assert repair_chunk_sizes == [25, 5]
+    assert cli_calls == []
+
+    saved = storage.load_episode(project_name, "E01")["data"]
+    for idx in sorted(dropped_indices):
+        assert saved[idx]["translations"]["el"] == f"Επισκευή {idx + 1}"
+        assert saved[idx]["translated"] == f"Επισκευή {idx + 1}"
+
+
+@pytest.mark.asyncio
+async def test_is_translatable_cue_excludes_symbols_and_numbers_matching_cue_dedup(monkeypatch):
+    """line_recovery._is_translatable_cue delegates to cue_dedup.is_translatable_cue,
+    excluding symbol-only and number-only cues from recovery dispatch."""
+    from services.translation import cue_dedup
+
+    untranslatable_samples = ["♪", "...", "—", "123", "♪ ~ ♪"]
+    for sample in untranslatable_samples:
+        cue = {"original": sample, "translations": {}}
+        assert cue_dedup.is_translatable_cue(cue) is False
+        assert line_recovery._is_translatable_cue(cue) is False
+
+    dialogue_cue = {"original": "Hello there!", "translations": {}}
+    assert cue_dedup.is_translatable_cue(dialogue_cue) is True
+    assert line_recovery._is_translatable_cue(dialogue_cue) is True
+
+    parsed_srt = [{"index": i + 1, "original": s, "translations": {}} for i, s in enumerate(untranslatable_samples)]
+    generate_calls = []
+
+    async def fail_if_called(*args, **kwargs):
+        generate_calls.append((args, kwargs))
+        raise AssertionError("generate() must not be called for symbol/number-only cues")
+
+    monkeypatch.setattr("adk_agents.llm_factory.generate", fail_if_called)
+
+    recovered = await _translate_missing_lines_with_context(
+        project_name="SymbolFilterProj",
+        episode_name="S01E01",
+        line_indices=list(range(len(parsed_srt))),
+        parsed_srt=parsed_srt,
+        translated_map={},
+        target_lang_name="Greek",
+        target_lang_code="el",
+        model_name="gemini-2.5-flash",
+        rate_limiter=MagicMock(),
+        is_japanese=False,
+        primary_lang_code="el",
+    )
+    assert recovered == {}
+    assert generate_calls == []
+
 

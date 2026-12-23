@@ -286,3 +286,85 @@ def test_a_title_asked_for_by_hand_is_queued_at_manual_priority(env):
     queue = env["queue"]
     assert queue.find_item("Severance", "S01E01", "", KIND_TRANSLATION)["priority"] == PRIORITY_MANUAL
     assert queue.find_item("Severance", "S01E02", "", KIND_EXTRACTION)["priority"] == PRIORITY_MANUAL
+
+
+@pytest.mark.asyncio
+async def test_translate_project_missing_lines_sparse_cues_30_plus_and_symbol_filtering(tmp_path, monkeypatch):
+    """Regression test for translate_project_missing_lines covering:
+    - sparse missing cues [0, 2, 4] mapped accurately via sequential batch indices 1..3,
+    - 30+ missing cues chunked across multiple batches without dropping cues past 25,
+    - symbol-only and number-only cues ('♪', '...', '—', '123', '♪ ~ ♪') excluded consistently."""
+    import re
+    from services.translation import cue_dedup, line_recovery
+    from utils.jobs_manager import create_job, jobs
+
+    projects_dir = tmp_path / "projects"
+    projects_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(storage, "PROJECTS_DIR", projects_dir)
+    monkeypatch.setattr(line_recovery, "auto_export_translated_subtitle", lambda *a, **k: None)
+
+    project_name = "RecoveryRegressionProj"
+    storage.create_project(project_name, {"show_name": project_name, "target_language": "Greek"})
+
+    # Episode 1: sparse missing dialogue cues at indices [0, 2, 4] + untranslatable symbol/number cues
+    symbol_texts = ["♪", "...", "—", "123", "♪ ~ ♪"]
+    ep1_cues = [
+        {"index": 1, "original": "Sparse cue 1", "translated": "", "translations": {}},
+        {"index": 2, "original": "Existing cue 2", "translated": "Υπάρχουσα 2", "translations": {"el": "Υπάρχουσα 2"}},
+        {"index": 3, "original": "Sparse cue 3", "translated": "", "translations": {}},
+        {"index": 4, "original": "Existing cue 4", "translated": "Υπάρχουσα 4", "translations": {"el": "Υπάρχουσα 4"}},
+        {"index": 5, "original": "Sparse cue 5", "translated": "", "translations": {}},
+        {"index": 6, "original": "Existing cue 6", "translated": "Υπάρχουσα 6", "translations": {"el": "Υπάρχουσα 6"}},
+    ]
+    for offset, sym in enumerate(symbol_texts, start=7):
+        cue = {"index": offset, "original": sym, "translated": "", "translations": {}}
+        assert line_recovery._is_translatable_cue(cue) is False
+        assert line_recovery._is_translatable_cue(cue) == cue_dedup.is_translatable_cue(cue)
+        ep1_cues.append(cue)
+    storage.save_episode(project_name, "S01E01", ep1_cues, {"translated": True})
+
+    # Episode 2: 30 missing cues -> must recover all 30 across 2 chunks (25 + 5)
+    ep2_cues = [
+        {"index": i + 1, "original": f"Bulk line {i + 1}", "translated": "", "translations": {}}
+        for i in range(30)
+    ]
+    storage.save_episode(project_name, "S01E02", ep2_cues, {"translated": True})
+
+    batch_sizes = []
+
+    async def fake_generate(model_name, prompt, **kwargs):
+        targets = re.findall(
+            r"^\[TARGET (\d+)\]\s+EN: ([^\n|]+?)\s*\|\s*Greek:\s*\[MISSING\]$",
+            prompt,
+            re.MULTILINE,
+        )
+        batch_sizes.append(len(targets))
+        return json.dumps({
+            "lines": [
+                {"i": int(t_num), "t": f"Μετάφραση {src.strip()}"}
+                for t_num, src in targets
+            ]
+        })
+
+    monkeypatch.setattr("adk_agents.llm_factory.generate", fake_generate)
+
+    job_id = create_job("translate_missing", project_name=project_name)
+    await line_recovery.translate_project_missing_lines(job_id, project_name)
+
+    assert jobs[job_id].status == "completed"
+    # S01E01 has 3 sparse dialogue targets (0 symbol/number cues); S01E02 has 30 targets (25 + 5)
+    assert sorted(batch_sizes) == [3, 5, 25]
+
+    saved_ep1 = storage.load_episode(project_name, "S01E01")["data"]
+    assert saved_ep1[0]["translations"]["el"] == "Μετάφραση Sparse cue 1"
+    assert saved_ep1[2]["translations"]["el"] == "Μετάφραση Sparse cue 3"
+    assert saved_ep1[4]["translations"]["el"] == "Μετάφραση Sparse cue 5"
+    for idx in range(6, 6 + len(symbol_texts)):
+        assert saved_ep1[idx]["translations"] == {}
+        assert saved_ep1[idx]["translated"] == ""
+
+    saved_ep2 = storage.load_episode(project_name, "S01E02")["data"]
+    assert len(saved_ep2) == 30
+    for i in range(30):
+        assert saved_ep2[i]["translations"]["el"] == f"Μετάφραση Bulk line {i + 1}"
+

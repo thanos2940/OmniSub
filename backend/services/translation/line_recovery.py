@@ -13,6 +13,7 @@ from utils.rate_limiter import RateLimiter, DailyLimitExhausted, translation_rat
 from utils.llm_utils import strip_reasoning_blocks, parse_translations_from_text
 from utils.jobs_manager import update_job, jobs
 from utils.translation_lookup import get_entry_translation
+from services.translation.cue_dedup import is_translatable_cue as _shared_is_translatable_cue
 from services.translation.export_formatter import auto_export_translated_subtitle
 
 logger = logging.getLogger(__name__)
@@ -179,11 +180,8 @@ def _build_merged_context_windows(
 
 
 def _is_translatable_cue(entry: Dict) -> bool:
-    """Return False for ASS passthrough cues or blank/whitespace-only cues."""
-    ass_meta = entry.get("_ass")
-    if isinstance(ass_meta, dict) and ass_meta.get("translatable") is False:
-        return False
-    return bool((entry.get("original") or "").strip())
+    """Delegate cue translatability checks to the shared cue_dedup filter."""
+    return _shared_is_translatable_cue(entry)
 
 
 def _build_translated_map(
@@ -257,7 +255,11 @@ async def _translate_missing_lines_with_context(
         proj_meta = storage.load_project_metadata(project_name) or {}
         primary_lang_code = to_code(proj_meta.get("target_language", "Greek"))
 
+    recovered: Dict[int, str] = {}
+
     def get_trans(idx: int) -> str:
+        if idx in recovered:
+            return recovered[idx]
         if idx in translated_map:
             return translated_map[idx]
         return get_entry_translation(
@@ -276,11 +278,9 @@ async def _translate_missing_lines_with_context(
             vocab=vocab,
         )
 
-    recovered: Dict[int, str] = {}
-
     for start in range(0, len(valid_indices), effective_batch_size):
         chunk_indices = valid_indices[start:start + effective_batch_size]
-        target_set = set(chunk_indices)
+        target_index_map = {idx: pos for pos, idx in enumerate(chunk_indices, start=1)}
         windows = _build_merged_context_windows(parsed_srt, chunk_indices, radius=2)
 
         glossary_section = ""
@@ -306,36 +306,39 @@ async def _translate_missing_lines_with_context(
             lines_in_window: List[str] = []
             for idx in range(win_start, win_end + 1):
                 orig = (parsed_srt[idx].get("original", "") or "").replace("\n", " ")
-                if idx in target_set:
-                    lines_in_window.append(f"[{idx + 1}] EN: {orig} | {target_lang_name}: [MISSING]")
+                target_num = target_index_map.get(idx)
+                if target_num is not None:
+                    lines_in_window.append(f"[TARGET {target_num}] EN: {orig} | {target_lang_name}: [MISSING]")
                 else:
                     existing = (get_trans(idx) or "").replace("\n", " ")
-                    lines_in_window.append(f"[{idx + 1}] EN: {orig} | {target_lang_name}: {existing}")
+                    lines_in_window.append(f"[CONTEXT] EN: {orig} | {target_lang_name}: {existing}")
             window_blocks.append("\n".join(lines_in_window))
 
         context_section = "\n---\n".join(window_blocks)
-        missing_nums = ", ".join(str(idx + 1) for idx in chunk_indices)
+        target_count = len(chunk_indices)
+        target_range = f"1..{target_count}" if target_count > 1 else "1"
 
         if structured:
             format_instruction = (
-                f'Return ONLY a JSON object with the shape {{"lines": [{{"i": <line_number>, "t": "<translation>"}}]}} '
-                f"containing one entry for each [MISSING] line number ({missing_nums}), "
-                f"using the exact 1-based line numbers shown in brackets. Do not include context lines."
+                f'Return ONLY a JSON object with the shape {{"lines": [{{"i": <target_number>, "t": "<translation>"}}]}} '
+                f"containing one entry for each [TARGET N] [MISSING] line ({target_range}), "
+                f"using the sequential 1-based target numbers shown in [TARGET N]. Do not include [CONTEXT] lines."
             )
         else:
-            example_first = chunk_indices[0] + 1
-            example_second = chunk_indices[1] + 1 if len(chunk_indices) > 1 else example_first + 1
+            if target_count > 1:
+                example_lines = "1| translated line one\n2| translated line two"
+            else:
+                example_lines = "1| translated line one"
             format_instruction = (
-                f"Output ONLY numbered translations for each [MISSING] line ({missing_nums}) "
-                f"using its exact 1-based line number, one per line:\n"
-                f"{example_first}| translated line one\n"
-                f"{example_second}| translated line two"
+                f"Output ONLY numbered translations for each [TARGET N] [MISSING] line ({target_range}) "
+                f"using its sequential 1-based target number, one per line:\n"
+                f"{example_lines}"
             )
 
         prompt = (
-            f"Translate each [MISSING] subtitle line below from English to {target_lang_name} "
-            f"using the surrounding context lines for continuity, tone, and terminology. "
-            f"Do not re-translate context lines.\n\n"
+            f"Translate each [TARGET N] [MISSING] subtitle line below from English to {target_lang_name} "
+            f"using the surrounding [CONTEXT] lines for continuity, tone, and terminology. "
+            f"Do not re-translate [CONTEXT] lines.\n\n"
             f"{glossary_section}"
             f"{context_section}\n\n"
             f"{format_instruction}"
@@ -369,14 +372,19 @@ async def _translate_missing_lines_with_context(
         else:
             parsed = parse_translations_from_text(strip_reasoning_blocks(response_text))
 
-        by_cue_num: Dict[int, str] = {}
+        by_batch_num: Dict[int, str] = {}
         for item in parsed:
-            cue_num = item.get("index")
-            if isinstance(cue_num, int) and cue_num not in by_cue_num:
-                by_cue_num[cue_num] = item.get("text") or ""
+            batch_num = item.get("index")
+            if (
+                isinstance(batch_num, int)
+                and not isinstance(batch_num, bool)
+                and 1 <= batch_num <= target_count
+                and batch_num not in by_batch_num
+            ):
+                by_batch_num[batch_num] = item.get("text") or ""
 
-        for idx in chunk_indices:
-            raw_trans = (by_cue_num.get(idx + 1) or "").strip()
+        for batch_num, idx in enumerate(chunk_indices, start=1):
+            raw_trans = (by_batch_num.get(batch_num) or "").strip()
             if not raw_trans:
                 continue
             cleaned = _postprocess_recovered_translation(
