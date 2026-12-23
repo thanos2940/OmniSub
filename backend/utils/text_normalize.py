@@ -735,8 +735,52 @@ class GlossaryTermIndex:
  
 _SHORT_CODE_LABEL_RE = re.compile(r"^[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,4})?$")
 _LEADING_ASS_PREFIX_RE = re.compile(r"^((?:\{\\[^{}]+\})+)")
+_OUTER_HTML_WRAP_RE = re.compile(r'^<([a-zA-Z0-9]+)(?:\s+[^>]*)?>(.*)</\1>$', re.DOTALL)
 _SOURCE_SHORT_CODE_LABELS = ("EN", "SRC", "ORIG")
 _SOURCE_PROSE_LABELS = ("English", "Source", "Original")
+
+
+def _strip_outer_html_and_ass(text: str) -> Tuple[str, str, str, str]:
+    """Strip a single outer HTML wrapper (when not closed internally) and leading ASS override tags.
+
+    Returns ``(inner_text, tag_prefix, tag_suffix, ass_prefix)``.
+    """
+    s = text.strip()
+    tag_prefix = ""
+    tag_suffix = ""
+    html_wrap = _OUTER_HTML_WRAP_RE.match(s)
+    if html_wrap:
+        tag_name = html_wrap.group(1)
+        # Only treat as outer wrap if not closed inside (e.g. not <i>A</i>\n<i>B</i> or <i>A</i> -> <i>B</i>)
+        if f"</{tag_name}>" not in html_wrap.group(2):
+            tag_prefix = s[:html_wrap.start(2)]
+            tag_suffix = s[html_wrap.end(2):]
+            s = html_wrap.group(2).strip()
+
+    ass_prefix = ""
+    pos_m = _LEADING_ASS_PREFIX_RE.match(s)
+    if pos_m:
+        ass_prefix = pos_m.group(1)
+        s = s[pos_m.end():].lstrip()
+
+    return s, tag_prefix, tag_suffix, ass_prefix
+
+
+def _reattach_outer_html_and_ass(
+    text: str,
+    tag_prefix: str,
+    tag_suffix: str,
+    ass_prefix: str,
+) -> str:
+    """Re-attach leading ASS prefix first and outer HTML wrapper second (inverse of stripping)."""
+    s = text
+    if ass_prefix:
+        if not s.startswith("{\\"):
+            s = f"{ass_prefix}{s}"
+    if tag_prefix and tag_suffix:
+        if not s.startswith(tag_prefix) and not s.endswith(tag_suffix):
+            s = f"{tag_prefix}{s}{tag_suffix}"
+    return s
 
 
 def _build_label_token_pattern(
@@ -784,7 +828,7 @@ def _source_guards_labeled_pair(
     """Return True when source text matches the candidate or itself contains a labeled pair."""
     if not src_text:
         return False
-    src_clean = _LEADING_ASS_PREFIX_RE.sub("", src_text.strip()).strip()
+    src_clean, _, _, _ = _strip_outer_html_and_ass(src_text)
     if not src_clean:
         return False
     if _norm_segment_for_compare(src_clean) == _norm_segment_for_compare(candidate_text):
@@ -794,7 +838,6 @@ def _source_guards_labeled_pair(
 
 _WHITESPACE_RE = re.compile(r"\s+")
 _SRT_TIMECODE_RE = re.compile(r'^\s*\d{2}:\d{2}:\d{2}[,\.]\d{3}\s*-->\s*\d{2}:\d{2}:\d{2}[,\.]\d{3}')
-_OUTER_HTML_WRAP_RE = re.compile(r'^<([a-zA-Z0-9]+)(?:\s+[^>]*)?>(.*)</\1>$', re.DOTALL)
 _ARROW_DELIMITER_RE = re.compile(r'(?<!\d{2}:\d{2}:\d{2})\s*(?:->|=>|→)\s*(?!\d{2}:\d{2}:\d{2})')
 _SOURCE_SEP_RE = re.compile(r'^(?:\s*(?:->|=>|→)\s*|\s+[:=/|\-]\s+)(.*)$')
 _LEADING_COLON_EQ_RE = re.compile(r'^[:=]+\s*')
@@ -977,11 +1020,17 @@ def sanitize_translation_text(
     step_g_expected_script = lang_patterns.step_g_expected_script
 
     # 1. Block-level labeled pairs (e.g. EN: ... \n EL: ...)
-    m = lang_patterns.labeled_block_pattern.search(val)
-    if m and not _source_guards_labeled_pair(source_text, val, lang_patterns.labeled_block_pattern):
+    block_inner, block_tag_prefix, block_tag_suffix, block_ass_prefix = _strip_outer_html_and_ass(val)
+    m = lang_patterns.labeled_block_pattern.search(block_inner)
+    if m and not _source_guards_labeled_pair(source_text, block_inner, lang_patterns.labeled_block_pattern):
         target_cand = m.group(2).strip()
         if target_cand:
-            val = target_cand
+            val = _reattach_outer_html_and_ass(
+                target_cand,
+                block_tag_prefix,
+                block_tag_suffix,
+                block_ass_prefix,
+            )
 
     def _sanitize_line(line: str, s_line: Optional[str] = None) -> str:
         s = line.strip()
@@ -1005,24 +1054,8 @@ def sanitize_translation_text(
                 s = inner.strip()
                 break
 
-        # B. Outer HTML tag wrapping
-        tag_prefix = ""
-        tag_suffix = ""
-        html_wrap = _OUTER_HTML_WRAP_RE.match(s)
-        if html_wrap:
-            tag_name = html_wrap.group(1)
-            # Only treat as outer wrap if not closed inside (e.g. not <i>A</i> -> <i>B</i>)
-            if f"</{tag_name}>" not in html_wrap.group(2):
-                tag_prefix = s[:html_wrap.start(2)]
-                tag_suffix = s[html_wrap.end(2):]
-                s = html_wrap.group(2).strip()
-
-        # C. ASS override tag prefix (one or more contiguous valid blocks)
-        ass_prefix = ""
-        pos_m = _LEADING_ASS_PREFIX_RE.match(s)
-        if pos_m:
-            ass_prefix = pos_m.group(1)
-            s = s[pos_m.end():].lstrip()
+        # B & C. Outer HTML tag wrapping, then ASS override tag prefix (one or more contiguous valid blocks)
+        s, tag_prefix, tag_suffix, ass_prefix = _strip_outer_html_and_ass(s)
 
         s_line_clean = s_line.strip() if s_line else ""
         if s_line_clean:
@@ -1146,13 +1179,8 @@ def sanitize_translation_text(
                 if q_open not in inner and q_close not in inner:
                     s = inner.strip()
 
-        # J. Re-attach outer HTML or ASS tag if needed
-        if tag_prefix and tag_suffix:
-            if not s.startswith(tag_prefix) and not s.endswith(tag_suffix):
-                s = f"{tag_prefix}{s}{tag_suffix}"
-        if ass_prefix:
-            if not s.startswith("{\\"):
-                s = f"{ass_prefix}{s}"
+        # J. Re-attach ASS prefix first and outer HTML wrapper second (inverse of Steps B/C)
+        s = _reattach_outer_html_and_ass(s, tag_prefix, tag_suffix, ass_prefix)
 
         return s
 

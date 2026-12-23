@@ -847,6 +847,70 @@ class TestSourceSeparatorWhitespaceBoundaries:
         ) == expected
 
 
+class TestTagNestingAndMarkedUpLabeledBlocks:
+    """Regression tests for outer-HTML/inner-ASS tag nesting and markup-prefixed multiline labeled blocks."""
+
+    @pytest.mark.parametrize("text, source_text, target_lang, target_lang_code, expected", [
+        # Outer HTML + inner ASS arrow leak without reordering or duplicating ASS prefix
+        (r"<i>{\an8}Hello -> {\an8}Γεια</i>", r"<i>{\an8}Hello</i>", "Greek", "el", r"<i>{\an8}Γεια</i>"),
+        # Clean line with outer HTML + inner ASS preserves original nesting
+        (r"<i>{\an8}Γεια</i>", r"<i>{\an8}Hello</i>", "Greek", "el", r"<i>{\an8}Γεια</i>"),
+        # Multiline labeled block wrapped in outer HTML
+        ("<i>EN: Hello\nEL: Γεια</i>", "<i>Hello</i>", "Greek", "el", "<i>Γεια</i>"),
+        # Multiline labeled block prefixed with ASS override tag
+        (r"{\an8}EN: Hello" + "\nEL: Γεια", r"{\an8}Hello", "Greek", "el", r"{\an8}Γεια"),
+        # Multiline labeled block with both outer HTML and inner ASS override tag
+        (r"<i>{\an8}EN: Hello" + "\nEL: Γεια</i>", r"<i>{\an8}Hello</i>", "Greek", "el", r"<i>{\an8}Γεια</i>"),
+        # Target line already carries ASS prefix: do not duplicate on re-attachment
+        (r"{\an8}EN: Hello" + "\n" + r"EL: {\an8}Γεια", r"{\an8}Hello", "Greek", "el", r"{\an8}Γεια"),
+        (r"<i>{\an8}EN: Hello" + "\n" + r"EL: {\an8}Γεια</i>", r"<i>{\an8}Hello</i>", "Greek", "el", r"<i>{\an8}Γεια</i>"),
+        # Mid-block closing HTML tags must not be treated as a single outer wrapper
+        ("<i>A</i>\n<i>B</i>", "<i>A</i>\n<i>B</i>", "Greek", "el", "<i>A</i>\n<i>B</i>"),
+        # Legitimate source-guarded labeled pairs wrapped in HTML/ASS stay intact
+        (
+            "<i>Source: άγνωστο.\nTarget: κλειδωμένο.</i>",
+            "<i>Source: unknown.\nTarget: locked.</i>",
+            "Greek",
+            "el",
+            "<i>Source: άγνωστο.\nTarget: κλειδωμένο.</i>",
+        ),
+        (
+            r"<i>{\an8}Source: άγνωστο." + "\nTarget: κλειδωμένο.</i>",
+            r"<i>{\an8}Source: unknown." + "\nTarget: locked.</i>",
+            "Greek",
+            "el",
+            r"<i>{\an8}Source: άγνωστο." + "\nTarget: κλειδωμένο.</i>",
+        ),
+    ])
+    def test_tag_nesting_and_labeled_blocks(
+        self, text, source_text, target_lang, target_lang_code, expected
+    ):
+        assert sanitize_translation_text(
+            text,
+            source_text=source_text,
+            target_lang=target_lang,
+            target_lang_code=target_lang_code,
+        ) == expected
+
+    @pytest.mark.parametrize("raw_output, source_text", [
+        (r"<i>{\an8}Hello -> {\an8}Γεια</i>", r"<i>{\an8}Hello</i>"),
+        (r"<i>{\an8}Γεια</i>", r"<i>{\an8}Hello</i>"),
+        ("<i>EN: Hello\nEL: Γεια</i>", "<i>Hello</i>"),
+        (r"{\an8}EN: Hello" + "\nEL: Γεια", r"{\an8}Hello"),
+        (r"<i>{\an8}EN: Hello" + "\nEL: Γεια</i>", r"<i>{\an8}Hello</i>"),
+    ])
+    def test_sanitized_marked_up_outputs_pass_validate_line(self, raw_output, source_text):
+        from utils.qc_funnel import validate_line
+
+        sanitized = sanitize_translation_text(
+            raw_output,
+            source_text=source_text,
+            target_lang="Greek",
+            target_lang_code="el",
+        )
+        assert validate_line(source_text, sanitized, "el") == []
+
+
 
 
 
