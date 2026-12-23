@@ -120,3 +120,87 @@ def test_balance_block_preserves_ass_dialogue_and_ass_linebreaks():
     assert len(parts) == 2
     assert all(len(p) <= 42 for p in parts)
 
+
+def test_balance_block_wraps_japanese_at_16_cpl_without_spaces():
+    ja_34 = "これは非常に長い日本語の字幕テキストであり、十六文字を超えています。"
+    assert len(ja_34) == 34
+
+    out = sf._balance_block(ja_34, max_chars=16, max_lines=2, target_lang_code="ja")
+    assert "\n" in out
+    assert " " not in out
+    parts = out.split("\n")
+    assert all(len(p) <= 16 for p in parts)
+    assert "".join(parts) == ja_34
+
+
+def test_balance_block_preserves_cjk_dialogue_cue():
+    dialogue = "- こんにちは、お元気ですか？\n- はい、とても元気ですよ。"
+    assert sf._balance_block(dialogue, max_chars=16, max_lines=2, target_lang_code="ja") == dialogue
+
+
+def test_balance_srt_preserves_wrapped_japanese_cues_with_language_limits():
+    wrapped_ja = "これはすでに適切に改行さ\nれた日本語の字幕であり、\n長い文章になっています。"
+    expected_flat = wrapped_ja.replace("\n", "")
+    assert len(expected_flat) == 36
+
+    srt = f"1\n00:00:01,000 --> 00:00:05,000\n{wrapped_ja}\n"
+    with patch("utils.subtitle_fixer.load_global_config", return_value={}):
+        out = sf._balance_srt(srt, target_lang_code="ja")
+
+    from utils.srt_parser import parse_srt
+    cues = parse_srt(out)
+    assert len(cues) == 1
+    text = cues[0]["original"]
+    assert "\n" in text
+    assert " " not in text
+    parts = text.split("\n")
+    assert all(len(p) <= 16 for p in parts)
+    assert "".join(parts) == expected_flat
+
+
+def test_run_se_cli_forwards_target_lang_code_for_japanese_balancing(tmp_path):
+    ja_34 = "これは非常に長い日本語の字幕テキストであり、十六文字を超えています。"
+
+    def fake_run(cmd, *a, **k):
+        outdir = next(c.split(":", 1)[1] for c in cmd if c.startswith("/outputfolder:"))
+        Path(outdir, "input.srt").write_text(
+            f"1\n00:00:01,000 --> 00:00:05,000\n{ja_34}\n",
+            encoding="utf-8",
+        )
+
+        class _R:
+            returncode = 0
+            stdout = ""
+            stderr = ""
+        return _R()
+
+    with patch("utils.subtitle_fixer._se_executable", return_value=str(tmp_path / "SE.exe")), \
+         patch("utils.subtitle_fixer.subprocess.run", side_effect=fake_run), \
+         patch("utils.subtitle_fixer.load_global_config", return_value={}):
+        result = sf._run_se_cli(
+            f"1\n00:00:01,000 --> 00:00:05,000\n{ja_34}\n",
+            target_lang_code="ja",
+        )
+
+    from utils.srt_parser import parse_srt
+    cues = parse_srt(result)
+    assert len(cues) == 1
+    text = cues[0]["original"]
+    assert "\n" in text
+    assert " " not in text
+    assert all(len(p) <= 16 for p in text.split("\n"))
+    assert "".join(text.split("\n")) == ja_34
+
+
+def test_balance_block_preserves_latin_two_line_balancing_with_lang_code():
+    long_line = "The quick brown fox jumps over the lazy dog near the river bank today"
+    out_default = sf._balance_block(long_line, max_chars=42, max_lines=2)
+    out_en = sf._balance_block(long_line, max_chars=42, max_lines=2, target_lang_code="en")
+    assert out_en == out_default
+    parts = out_en.split("\n")
+    assert len(parts) == 2
+    assert all(len(p) <= 42 for p in parts)
+    assert abs(len(parts[0]) - len(parts[1])) <= 8
+    assert " ".join(parts) == long_line
+
+

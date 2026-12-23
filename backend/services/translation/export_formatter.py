@@ -645,7 +645,9 @@ def auto_export_translated_subtitle(project_name: str, episode_name: str, parsed
             try:
                 import services.translation_service as ts
                 se_fn = getattr(ts, "_run_se_cli", subtitle_fixer._run_se_cli)
-                translated_srt_content = se_fn(translated_srt_content)
+                translated_srt_content = subtitle_fixer._call_se_cli(
+                    se_fn, translated_srt_content, tgt_lang
+                )
                 se_applied = True
             except SubtitleEditUnavailable:
                 pass
