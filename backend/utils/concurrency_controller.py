@@ -142,9 +142,9 @@ def compute_global_inflight_cap(
     if rpm is None:
         rate_limits_cfg = cfg.get("rate_limits")
         if isinstance(rate_limits_cfg, dict):
-            model_cfg = rate_limits_cfg.get(model_key) or rate_limits_cfg.get("default")
-            if isinstance(model_cfg, dict) and model_cfg.get("rpm"):
-                rpm = int(model_cfg["rpm"])
+            model_limits = rate_limits_cfg.get(model_key) or rate_limits_cfg.get("default")
+            if isinstance(model_limits, dict) and model_limits.get("rpm"):
+                rpm = int(model_limits["rpm"])
     if rpm is None:
         try:
             from utils.rate_limiter import per_model_rate_limiter
@@ -155,18 +155,7 @@ def compute_global_inflight_cap(
     effective_rpm = max(1, int(rpm))
     concurrency_cap = max(1, int(cfg.get("concurrency_max") or concurrency_manager.c_max or 6))
     rpm_cap = max(1, effective_rpm // 2)
-    cap = max(1, min(concurrency_cap, rpm_cap))
-
-    explicit_cap = cfg.get("max_inflight_requests")
-    if explicit_cap is not None:
-        try:
-            explicit_val = int(explicit_cap)
-            if explicit_val > 0:
-                cap = max(1, min(cap, explicit_val))
-        except (TypeError, ValueError):
-            pass
-
-    return cap
+    return max(1, min(concurrency_cap, rpm_cap))
 
 
 def get_model_inflight_semaphore(
