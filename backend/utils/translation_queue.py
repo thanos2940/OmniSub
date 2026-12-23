@@ -445,6 +445,10 @@ class TranslationQueue:
                 "ON translation_queue (kind, status, priority, created_at)"
             )
             conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_tq_status_priority_created "
+                "ON translation_queue (status, priority, created_at)"
+            )
+            conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_tq_running_started "
                 "ON translation_queue (started_at) WHERE status = 'running'"
             )
@@ -1370,12 +1374,8 @@ class TranslationQueue:
                 kinds = types_list
             elif not include_all_kinds:
                 kinds = [KIND_TRANSLATION]
-            elif project:
-                kinds = None
             else:
-                kinds = [r[0] for r in conn.execute("SELECT DISTINCT kind FROM translation_queue").fetchall()]
-                if not kinds:
-                    return []
+                kinds = None
 
             items: List[Dict] = []
 
@@ -1384,25 +1384,40 @@ class TranslationQueue:
                 if remaining <= 0:
                     break
 
-                # For single-status, non-project queries with known kinds, walk
-                # idx_tq_kind_status_priority_created by (kind, status, priority)
-                # in reverse created_at order so large historical buckets (e.g.
-                # 10,000+ completed rows) avoid temp-sorting the entire bucket.
-                if len(grp) == 1 and kinds and not project:
+                # For single-status, non-project queries, walk
+                # idx_tq_kind_status_priority_created (when filtered by kind) or
+                # idx_tq_status_priority_created (when querying all kinds) by
+                # priority in reverse created_at order so large historical buckets
+                # (e.g. 10,000+ completed rows) avoid temp-sorting the entire bucket.
+                if len(grp) == 1 and not project:
                     st = grp[0]
-                    k_ph = ",".join("?" for _ in kinds)
-                    prio_rows = conn.execute(
-                        f"SELECT DISTINCT priority FROM translation_queue "
-                        f"WHERE kind IN ({k_ph}) AND status = ?",
-                        [*kinds, st],
-                    ).fetchall()
+                    if kinds:
+                        k_ph = ",".join("?" for _ in kinds)
+                        prio_rows = conn.execute(
+                            f"SELECT DISTINCT priority FROM translation_queue "
+                            f"WHERE kind IN ({k_ph}) AND status = ?",
+                            [*kinds, st],
+                        ).fetchall()
+                    else:
+                        prio_rows = conn.execute(
+                            "SELECT DISTINCT priority FROM translation_queue "
+                            "WHERE status = ?",
+                            (st,),
+                        ).fetchall()
                     if not prio_rows:
                         continue
                     for prio in sorted((r[0] for r in prio_rows), key=_prio_rank):
                         remaining = limit - len(items)
                         if remaining <= 0:
                             break
-                        if len(kinds) == 1:
+                        if not kinds:
+                            rows = conn.execute(
+                                f"SELECT {select_sql} FROM translation_queue "
+                                "WHERE status = ? AND priority = ? "
+                                "ORDER BY created_at DESC LIMIT ?",
+                                (st, prio, remaining),
+                            ).fetchall()
+                        elif len(kinds) == 1:
                             rows = conn.execute(
                                 f"SELECT {select_sql} FROM translation_queue "
                                 "WHERE kind = ? AND status = ? AND priority = ? "

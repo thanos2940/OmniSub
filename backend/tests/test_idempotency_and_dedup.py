@@ -181,6 +181,34 @@ class TestTranslateEpisodeDedup:
         item = queue.get_item(item_id_1)
         assert item["status"] == "pending"
 
+    def test_translate_episode_case_insensitive_deduplication(self, client, project_with_episodes):
+        proj_name = project_with_episodes
+        ep_name = "S01E01"
+
+        resp1 = client.post(f"/projects/{proj_name}/episodes/{ep_name}/translate", json={})
+        assert resp1.status_code == 200
+        data1 = resp1.json()
+
+        # Different casing while pending must return the existing item without creating a duplicate
+        resp2 = client.post(f"/projects/{proj_name.lower()}/episodes/{ep_name.lower()}/translate", json={})
+        assert resp2.status_code == 200
+        assert resp2.json() == data1
+
+        # Different casing while running must also deduplicate
+        queue = TranslationQueue()
+        queue.update_status(data1["item_id"], status="running")
+        resp3 = client.post(f"/projects/{proj_name.upper()}/episodes/{ep_name.lower()}/translate", json={})
+        assert resp3.status_code == 200
+        assert resp3.json() == data1
+
+        with queue._conn() as conn:
+            count = conn.execute(
+                "SELECT COUNT(*) FROM translation_queue "
+                "WHERE project_name = ? COLLATE NOCASE AND episode_name = ? COLLATE NOCASE AND lang = '' AND kind = ?",
+                (proj_name, ep_name, KIND_TRANSLATION),
+            ).fetchone()[0]
+        assert count == 1
+
 
 class TestBatchTranslateDedup:
     """Test batch translation deduplication by project and target_episodes set match."""
