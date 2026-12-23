@@ -1508,6 +1508,199 @@ class TestSlipFixRounds:
         assert len(prompts) == 2
         assert all(t == f"Ελ: {s}" for s, t in _greek())
 
+    @staticmethod
+    def _save_mixed_episode(specs):
+        cues = []
+        t = 1000
+        for idx, (kind, text) in enumerate(specs, 1):
+            a, b = t, t + 1800
+            cue = {
+                "index": idx,
+                "start": f"00:{a // 60000:02d}:{a // 1000 % 60:02d},{a % 1000:03d}",
+                "end": f"00:{b // 60000:02d}:{b // 1000 % 60:02d},{b % 1000:03d}",
+                "original": text,
+            }
+            if kind == "sign":
+                cue["_ass"] = {"kind": "sign", "translatable": True}
+            cues.append(cue)
+            t = b + 300
+        storage.create_project("Runner Show", {"show_name": "Runner Show", "target_language": "Greek"})
+        storage.save_episode("Runner Show", "S01E01", cues)
+        TranslationQueue().enqueue(
+            project_name="Runner Show",
+            episode_name="S01E01",
+            priority=PRIORITY_MANUAL,
+            kind=KIND_TRANSLATION,
+        )
+
+    @staticmethod
+    def _parse_prompt_sections(prompt):
+        dialogue_rows, sign_rows = [], []
+        inside = False
+        in_signs = False
+        for line in prompt.splitlines():
+            if line.startswith("## "):
+                inside = line.startswith("## Lines to translate") or line.startswith("## Lines to fix")
+                in_signs = False
+                continue
+            if not inside:
+                continue
+            if line.startswith("# On-screen text"):
+                in_signs = True
+                continue
+            m = re.match(r"^(\d+)\| (.*)$", line)
+            if m:
+                row = (int(m.group(1)), m.group(2))
+                (sign_rows if in_signs else dialogue_rows).append(row)
+        return dialogue_rows, sign_rows
+
+    def test_mixed_chunk_cross_section_slip_recovers_in_prompt_order(self, tmp_path, monkeypatch):
+        specs = [
+            ("dialogue", "Where were you last night?"),
+            ("sign", "{\\an8}CHAPTER 1"),
+            ("dialogue", "I was at the station, waiting for Johnny."),
+            ("dialogue", "He never came!"),
+            ("sign", "{\\an8}TOKYO CENTRAL STATION — PLATFORM 9"),
+            ("dialogue", "Did he answer your 3 calls?"),
+            ("dialogue", "No."),
+            ("dialogue", "Your friend Johnny Walker is in the hospital on Route 66."),
+            ("sign", "{\\an8}CITY HOSPITAL"),
+            ("dialogue", "Is he alive?"),
+        ]
+        prompts = []
+        skipped_id = []
+
+        def fake_call(engine, exe, model, prompt, *a, **k):
+            prompts.append(prompt)
+            if len(prompts) == 1:
+                dialogue_rows, sign_rows = self._parse_prompt_sections(prompt)
+                rows = dialogue_rows + sign_rows
+                skipped_id.append(rows[1][0])
+                out = [f"{rows[0][0]}| Ελ: {rows[0][1]}"]
+                for pos in range(1, len(rows) - 1):
+                    out.append(f"{rows[pos][0]}| Ελ: {rows[pos + 1][1]}")
+                return agent_cli.Reply(text="\n".join(out), seconds=0.01)
+            return agent_cli.Reply(text=_api_answers(prompt), seconds=0.01)
+
+        monkeypatch.setattr(agent_cli, "call_model", fake_call)
+        self._save_mixed_episode(specs)
+        runner = _run(tmp_path)
+
+        assert all(t == f"Ελ: {s}" for s, t in _greek())
+        assert f"lost its place at line {skipped_id[0]}" in _log(runner)
+        assert len(prompts) == 2 and "## Lines to fix" in prompts[1]
+        assert f"{skipped_id[0]}| " in prompts[1] and "not translated yet" in prompts[1]
+
+    def test_mixed_chunk_dialogue_only_slip_repairs_dialogue_and_keeps_signs_intact(self, tmp_path, monkeypatch):
+        specs = [
+            ("dialogue", "Where were you last night?"),
+            ("sign", "{\\an8}CHAPTER 1"),
+            ("dialogue", "I was at the station, waiting for Johnny."),
+            ("dialogue", "He never came!"),
+            ("sign", "{\\an8}TOKYO CENTRAL STATION — PLATFORM 9"),
+            ("dialogue", "Did he answer your 3 calls?"),
+            ("dialogue", "No."),
+            ("dialogue", "Your friend Johnny Walker is in the hospital on Route 66."),
+            ("sign", "{\\an8}CITY HOSPITAL"),
+            ("dialogue", "Is he alive?"),
+        ]
+        prompts = []
+        skipped_id = []
+
+        def fake_call(engine, exe, model, prompt, *a, **k):
+            prompts.append(prompt)
+            if len(prompts) == 1:
+                dialogue_rows, sign_rows = self._parse_prompt_sections(prompt)
+                skipped_id.append(dialogue_rows[1][0])
+                out = [f"{dialogue_rows[0][0]}| Ελ: {dialogue_rows[0][1]}"]
+                for pos in range(1, len(dialogue_rows) - 1):
+                    out.append(f"{dialogue_rows[pos][0]}| Ελ: {dialogue_rows[pos + 1][1]}")
+                for uid, text in sign_rows:
+                    out.append(f"{uid}| Ελ: {text}")
+                return agent_cli.Reply(text="\n".join(out), seconds=0.01)
+            return agent_cli.Reply(text=_api_answers(prompt), seconds=0.01)
+
+        monkeypatch.setattr(agent_cli, "call_model", fake_call)
+        self._save_mixed_episode(specs)
+        runner = _run(tmp_path)
+
+        assert all(t == f"Ελ: {s}" for s, t in _greek())
+        assert f"lost its place at line {skipped_id[0]}" in _log(runner)
+        assert len(prompts) == 2 and "## Lines to fix" in prompts[1]
+        assert f"{skipped_id[0]}| " in prompts[1] and "not translated yet" in prompts[1]
+        # Intact signs were untouched and never re-asked in the fix round
+        assert "# On-screen text" not in prompts[1]
+
+    def test_mixed_chunk_sign_only_slip_repairs_signs_and_keeps_dialogue_intact(self, tmp_path, monkeypatch):
+        specs = [
+            ("dialogue", "Where were you last night?"),
+            ("sign", "{\\an8}CHAPTER 1: THE ARRIVAL"),
+            ("dialogue", "I was at the station, waiting for Johnny."),
+            ("sign", "{\\an8}9:00 PM"),
+            ("dialogue", "He never came!"),
+            ("sign", "{\\an8}TOKYO CENTRAL STATION — PLATFORM 9 EXPRESS!"),
+            ("dialogue", "Did he answer your 3 calls?"),
+            ("sign", "{\\an8}EXIT 4"),
+            ("sign", "{\\an8}EMERGENCY ENTRANCE — ROUTE 66 GENERAL HOSPITAL"),
+            ("sign", "{\\an8}ROOM 302?"),
+            ("sign", "{\\an8}RESTRICTED AREA: STAFF ONLY!"),
+        ]
+        prompts = []
+        skipped_id = []
+        dialogue_ids_seen = []
+
+        def fake_call(engine, exe, model, prompt, *a, **k):
+            prompts.append(prompt)
+            if len(prompts) == 1:
+                dialogue_rows, sign_rows = self._parse_prompt_sections(prompt)
+                dialogue_ids_seen.extend(uid for uid, _ in dialogue_rows)
+                skipped_id.append(sign_rows[1][0])
+                out = [f"{uid}| Ελ: {text}" for uid, text in dialogue_rows]
+                out.append(f"{sign_rows[0][0]}| Ελ: {sign_rows[0][1]}")
+                for pos in range(1, len(sign_rows) - 1):
+                    out.append(f"{sign_rows[pos][0]}| Ελ: {sign_rows[pos + 1][1]}")
+                return agent_cli.Reply(text="\n".join(out), seconds=0.01)
+            return agent_cli.Reply(text=_api_answers(prompt), seconds=0.01)
+
+        monkeypatch.setattr(agent_cli, "call_model", fake_call)
+        self._save_mixed_episode(specs)
+        runner = _run(tmp_path)
+
+        assert all(t == f"Ελ: {s}" for s, t in _greek())
+        assert f"lost its place at line {skipped_id[0]}" in _log(runner)
+        assert len(prompts) == 2 and "## Lines to fix" in prompts[1]
+        assert f"{skipped_id[0]}| " in prompts[1] and "not translated yet" in prompts[1]
+        for uid in dialogue_ids_seen:
+            assert f"\n{uid}| " not in prompts[1]
+
+    def test_mixed_chunk_clean_reply_logs_no_slip(self, tmp_path, monkeypatch):
+        specs = [
+            ("dialogue", "Where were you last night?"),
+            ("sign", "{\\an8}CHAPTER 1"),
+            ("dialogue", "I was at the station, waiting for Johnny."),
+            ("dialogue", "He never came!"),
+            ("sign", "{\\an8}TOKYO CENTRAL STATION — PLATFORM 9"),
+            ("dialogue", "Did he answer your 3 calls?"),
+            ("dialogue", "No."),
+            ("dialogue", "Your friend Johnny Walker is in the hospital on Route 66."),
+            ("sign", "{\\an8}CITY HOSPITAL"),
+            ("dialogue", "Is he alive?"),
+        ]
+        prompts = []
+
+        def fake_call(engine, exe, model, prompt, *a, **k):
+            prompts.append(prompt)
+            return agent_cli.Reply(text=_api_answers(prompt), seconds=0.01)
+
+        monkeypatch.setattr(agent_cli, "call_model", fake_call)
+        self._save_mixed_episode(specs)
+        runner = _run(tmp_path)
+
+        assert all(t == f"Ελ: {s}" for s, t in _greek())
+        assert "lost its place" not in _log(runner)
+        assert len(prompts) == 1
+
+
 
 class TestZeroProgressAndPartialPersistence:
     """Zero-progress early abort, fix-round early exit, pre-review coverage gating, and partial persistence."""
