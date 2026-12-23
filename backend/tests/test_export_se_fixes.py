@@ -39,8 +39,8 @@ def test_se_fixes_apply_to_file_but_not_editor_data(tmp_path):
          patch("services.translation_service._run_se_cli", return_value=fixed) as se:
         ts.auto_export_translated_subtitle("proj", "S01E10", parsed, metadata)
 
-    # SE was applied to the reconstructed file content...
-    se.assert_called_once_with("RAW_SRT")
+    # SE was applied to the reconstructed file content with target_lang_code forwarded...
+    se.assert_called_once_with("RAW_SRT", target_lang_code="el")
     written = (media.parent / "Show.S01E10.el.srt").read_text(encoding="utf-8-sig")
     assert written == fixed
     # ...but the editor data was NOT re-segmented: still exactly 2 rows, text intact.
@@ -275,5 +275,88 @@ def test_prepare_srt_content_skips_se_for_ass_and_ssa():
             )
         assert out == "RAW_ASS"
         mock_se.assert_not_called()
+
+
+def test_auto_export_forwards_target_lang_to_se_and_preserves_japanese_wrapping(tmp_path):
+    """auto_export_translated_subtitle forwards tgt_lang to _run_se_cli so Japanese
+    wrapping stays within 16 CPL without inserted spaces, while staying compatible
+    with single-argument monkeypatched SE callables."""
+    from utils import subtitle_fixer as sf
+    from utils.srt_parser import parse_srt
+
+    media = tmp_path / "Show.S01E10.mkv"
+    media.write_text("x", encoding="utf-8")
+    ja_36 = "これはすでに適切に改行された日本語の字幕であり、長い文章になっています。"
+    assert len(ja_36) == 36
+    parsed = [{
+        "id": "1",
+        "timecode": "00:00:01,000 --> 00:00:05,000",
+        "original": "A long Japanese subtitle line.",
+        "translated": ja_36,
+        "translations": {"ja": ja_36},
+    }]
+    metadata = {"arr_media_path": str(media)}
+    captured = {}
+
+    def fake_se(srt_content, target_lang_code=None):
+        captured["lang"] = target_lang_code
+        return sf._balance_srt(srt_content, target_lang_code=target_lang_code)
+
+    wrapped_srt = "1\n00:00:01,000 --> 00:00:05,000\nこれはすでに適切に改行さ\nれた日本語の字幕であり、\n長い文章になっています。\n"
+    cfg = {
+        "apply_subtitle_edit_fixes": True,
+        "conformance_enabled": True,
+        "arr_path_mappings": [{"remote": "/media", "local": str(tmp_path)}],
+    }
+
+    with patch("utils.storage.load_project_metadata", return_value={"target_language": "Japanese"}), \
+         patch("utils.storage.load_global_config", return_value=cfg), \
+         patch("utils.subtitle_fixer.load_global_config", return_value={}), \
+         patch("utils.storage.save_episode_metadata"), \
+         patch("utils.source_clean.reconstruct_cleaned_srt", return_value=wrapped_srt), \
+         patch("services.translation_service._run_se_cli", side_effect=fake_se):
+        ts.auto_export_translated_subtitle("proj", "S01E10", parsed, metadata, force=True)
+
+    assert captured["lang"] == "ja"
+    written = (media.parent / "Show.S01E10.ja.srt").read_text(encoding="utf-8-sig")
+    cues = parse_srt(written)
+    assert len(cues) == 1
+    text = cues[0]["original"]
+    assert "\n" in text
+    assert " " not in text
+    assert all(len(line) <= 16 for line in text.split("\n"))
+    assert "".join(text.split("\n")) == ja_36
+
+    # Single-argument monkeypatched callable still works without TypeError.
+    legacy_calls = []
+
+    def legacy_one_arg_se(srt_content):
+        legacy_calls.append(srt_content)
+        return srt_content
+
+    with patch("utils.storage.load_project_metadata", return_value={"target_language": "Japanese"}), \
+         patch("utils.storage.load_global_config", return_value=cfg), \
+         patch("utils.storage.save_episode_metadata"), \
+         patch("utils.source_clean.reconstruct_cleaned_srt", return_value=wrapped_srt), \
+         patch("services.translation_service._run_se_cli", new=legacy_one_arg_se):
+        ts.auto_export_translated_subtitle("proj", "S01E10", parsed, metadata, force=True)
+
+    assert legacy_calls == [wrapped_srt]
+
+
+def test_prepare_srt_content_forwards_target_lang_to_se():
+    from routers import episodes
+
+    ep_data = {"data": [{"id": "1", "timecode": "00:00:01,000 --> 00:00:03,000", "original": "Hi", "translated": "こんにちは"}]}
+    with patch("utils.storage.load_episode_metadata", return_value={"original_extension": ".srt"}), \
+         patch("utils.source_clean.reconstruct_cleaned_srt", return_value="RAW_JA"), \
+         patch.object(episodes, "_run_se_cli", return_value="FIXED_JA") as mock_se:
+        out = episodes._prepare_srt_content(
+            "proj", "E01", ep_data, {"apply_subtitle_edit_fixes": True}, "ja"
+        )
+
+    assert out == "FIXED_JA"
+    mock_se.assert_called_once_with("RAW_JA", target_lang_code="ja")
+
 
 

@@ -12,7 +12,7 @@ from fastapi.responses import StreamingResponse, JSONResponse
 from utils import storage
 from utils.executors import run_in_export_executor
 from utils.srt_parser import reconstruct_srt
-from utils.subtitle_fixer import _run_se_cli, SubtitleEditUnavailable
+from utils.subtitle_fixer import _call_se_cli, _run_se_cli, SubtitleEditUnavailable
 from utils.jobs_manager import create_job
 from services.translation_service import _record_user_edits, auto_export_translated_subtitle
 from routers.schemas import SaveEpisodeRequest, TranslateRequest, MergeTranslationRequest, BatchDownloadRequest, DeleteLinesRequest, ApplyFixesRequest, BatchApplyFixesRequest
@@ -81,7 +81,7 @@ def _prepare_srt_content(project_name: str, episode_name: str, ep_data: Dict, gl
     srt_content = reconstruct_cleaned_srt(project_name, episode_name, lines, target_lang_code)
     if global_config.get("apply_subtitle_edit_fixes") and orig_ext not in ("ass", "ssa"):
         try:
-            srt_content = _run_se_cli(srt_content)
+            srt_content = _call_se_cli(_run_se_cli, srt_content, target_lang_code)
         except SubtitleEditUnavailable:
             pass  # non-critical; fall back to unprocessed
         except Exception:

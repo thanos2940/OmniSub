@@ -1,5 +1,6 @@
 import bisect
 import copy
+import inspect
 import subprocess
 import sys
 import os
@@ -44,20 +45,28 @@ def _looks_like_dialogue(text: str) -> bool:
     return sum(1 for l in lines if l[:1] in ("-", "—", "–")) >= 2
 
 
-def _balance_block(text: str, max_chars: int, max_lines: int) -> str:
+def _balance_block(
+    text: str,
+    max_chars: int,
+    max_lines: int,
+    target_lang_code: Optional[str] = None,
+) -> str:
     """Auto-balance one cue's text across up to ``max_lines`` lines. Short lines and
     dialogue cues are returned unchanged.
 
     For the common two-line case this picks the word boundary that minimises the
     longer line (then the line-length difference) — a true balance, unlike a greedy
-    fill which overflows the last line. Falls back to the shared greedy wrapper for
-    the rare >2-line case.
+    fill which overflows the last line. Non-space-delimited scripts (such as CJK
+    and Thai) and the rare >2-line case delegate to ``subtitle_conformance.wrap_text``
+    so character-unit wrapping and language limits are preserved without inserting
+    spaces.
     """
     if not text or not text.strip():
         return text
     if _looks_like_dialogue(text):
         return text
 
+    from utils.language_profiles import get_profile
     from utils.subtitle_conformance import (
         _detect_line_break,
         _visible_len,
@@ -67,6 +76,18 @@ def _balance_block(text: str, max_chars: int, max_lines: int) -> str:
     )
 
     line_break = _detect_line_break(text)
+    profile = get_profile(target_lang_code) if target_lang_code else None
+    if profile and not profile.space_delimited:
+        if max_lines <= 1:
+            return "".join(l.strip() for l in split_visual_lines(text))
+        return wrap_text(
+            text,
+            max_chars,
+            max_lines,
+            target_lang_code=target_lang_code,
+            line_break=line_break,
+        )
+
     words = tokenize_tag_aware_words(" ".join(split_visual_lines(text)))
     if not words:
         return text.strip()
@@ -89,22 +110,33 @@ def _balance_block(text: str, max_chars: int, max_lines: int) -> str:
                 best = (cost, f"{l1}{line_break}{l2}")
         return best[1]
 
-    return wrap_text(text, max_chars, max_lines)
+    return wrap_text(
+        text,
+        max_chars,
+        max_lines,
+        target_lang_code=target_lang_code,
+        line_break=line_break,
+    )
 
 
-def _balance_srt(srt_content: str) -> str:
+def _balance_srt(srt_content: str, target_lang_code: Optional[str] = None) -> str:
     """Apply dialogue-aware auto-balancing to every cue of an SRT string and
     re-serialize. Cue count and timecodes are preserved (balancing only inserts
     line breaks within a cue)."""
     from utils.subtitle_conformance import default_limits
-    limits = default_limits(load_global_config())
+    limits = default_limits(load_global_config(), target_lang_code=target_lang_code)
     cues = parse_srt(srt_content)
     if not cues:
         return srt_content
     parts = []
     for i, c in enumerate(cues, start=1):
         # parse_srt stores the cue text in 'original'.
-        txt = _balance_block(c.get("original", "") or "", limits["max_chars_per_line"], limits["max_lines"])
+        txt = _balance_block(
+            c.get("original", "") or "",
+            limits["max_chars_per_line"],
+            limits["max_lines"],
+            target_lang_code=target_lang_code,
+        )
         parts.append(f"{i}\n{c.get('timecode', '')}\n{txt}")
     return "\n\n".join(parts) + "\n"
 
@@ -149,7 +181,7 @@ def fix_subtitles_with_se(parsed_data: List[Dict], target_lang_code: Optional[st
     srt_content = reconstruct_srt(parsed_data, target_lang_code=target_lang_code)
 
     try:
-        fixed_content = _run_se_cli(srt_content)
+        fixed_content = _call_se_cli(_run_se_cli, srt_content, target_lang_code)
     except SubtitleEditUnavailable:
         return parsed_data
     except subprocess.TimeoutExpired:
@@ -201,7 +233,37 @@ def _se_executable(config: Optional[Dict] = None) -> Optional[str]:
     return str(resolved) if resolved is not None else None
 
 
-def _run_se_cli(srt_content: str) -> str:
+def _accepts_target_lang_code(fn) -> bool:
+    """Return True when ``fn`` accepts a ``target_lang_code`` keyword argument.
+
+    Inspects ``fn.side_effect`` when ``fn`` is a mock wrapping a custom callable so
+    single-argument monkeypatched callables remain backward compatible.
+    """
+    target = getattr(fn, "side_effect", None)
+    check_fn = target if callable(target) else fn
+    try:
+        sig = inspect.signature(check_fn)
+    except (TypeError, ValueError):
+        return False
+    for name, param in sig.parameters.items():
+        if param.kind == inspect.Parameter.VAR_KEYWORD:
+            return True
+        if name == "target_lang_code" and param.kind in (
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY,
+        ):
+            return True
+    return False
+
+
+def _call_se_cli(se_fn, srt_content: str, target_lang_code: Optional[str] = None) -> str:
+    """Invoke ``se_fn`` forwarding ``target_lang_code`` when supported."""
+    if _accepts_target_lang_code(se_fn):
+        return se_fn(srt_content, target_lang_code=target_lang_code)
+    return se_fn(srt_content)
+
+
+def _run_se_cli(srt_content: str, target_lang_code: Optional[str] = None) -> str:
     """Run SubtitleEdit 'Fix common errors' on ``srt_content``, auto-balance long
     lines in-house, and return the re-read/fixed SRT text.
 
@@ -270,7 +332,10 @@ def _run_se_cli(srt_content: str) -> str:
                 "SubtitleEdit produced no output file "
                 f"(stdout={result.stdout!r} stderr={result.stderr!r})."
             )
-        return _balance_srt(out_file.read_text(encoding="utf-8-sig"))
+        return _balance_srt(
+            out_file.read_text(encoding="utf-8-sig"),
+            target_lang_code=target_lang_code,
+        )
 
 
 def _tc_ms_range(timecode: str):
@@ -566,7 +631,8 @@ def apply_common_fixes(parsed_data: List[Dict], track: str, lang_code: str, prim
     srt_in = "\n\n".join(f"{i + 1}\n{tc}\n{txt}" for i, (tc, txt) in enumerate(in_cues)) + "\n"
 
     # 2. Run SubtitleEdit, re-read the (possibly re-segmented) output.
-    fixed_content = _run_se_cli(srt_in)
+    se_lang_code = None if is_source else lang_code
+    fixed_content = _call_se_cli(_run_se_cli, srt_in, se_lang_code)
     fixed = parse_srt(fixed_content)
     if not fixed:
         raise RuntimeError("SubtitleEdit output could not be parsed into cues.")

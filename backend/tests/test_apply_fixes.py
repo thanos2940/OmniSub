@@ -533,3 +533,46 @@ def test_apply_common_fixes_3000_cues_equivalence_and_performance():
     # Catch quadratic regression (old quadratic scan took > 6s on 3,000 cues)
     assert elapsed < 3.0, f"apply_common_fixes on 3,000 cues took {elapsed:.3f}s (expected < 3.0s)"
 
+
+def test_apply_common_fixes_forwards_target_lang_code_for_target_track_only():
+    ja_text = "これは非常に長い日本語の字幕テキストであり、十六文字を超えています。"
+    rows = [{
+        "id": "1",
+        "timecode": "00:00:01,000 --> 00:00:05,000",
+        "original": "A long English source line.",
+        "translated": ja_text,
+        "translations": {"ja": ja_text},
+    }]
+    se_out = f"1\n00:00:01,000 --> 00:00:05,000\n{ja_text}\n"
+
+    with patch.object(subtitle_fixer, "_run_se_cli", return_value=se_out) as mock_se:
+        apply_common_fixes(rows, "target", "ja", "ja")
+    assert mock_se.call_count == 1
+    assert mock_se.call_args.kwargs == {"target_lang_code": "ja"}
+
+    src_out = "1\n00:00:01,000 --> 00:00:05,000\nA long English source line.\n"
+    with patch.object(subtitle_fixer, "_run_se_cli", return_value=src_out) as mock_se_src:
+        apply_common_fixes(rows, "source", "ja", "ja")
+    assert mock_se_src.call_count == 1
+    assert mock_se_src.call_args.kwargs == {"target_lang_code": None}
+
+
+def test_fix_subtitles_with_se_forwards_target_lang_code():
+    ja_text = "これは非常に長い日本語の字幕テキストであり、十六文字を超えています。"
+    rows = [{
+        "id": "1",
+        "timecode": "00:00:01,000 --> 00:00:05,000",
+        "original": "A long English source line.",
+        "translated": ja_text,
+        "translations": {"ja": ja_text},
+    }]
+    se_out = f"1\n00:00:01,000 --> 00:00:05,000\n{ja_text}\n"
+
+    with patch.object(subtitle_fixer, "_se_executable", return_value="/fake/SE"), \
+         patch.object(subtitle_fixer, "_run_se_cli", return_value=se_out) as mock_se:
+        subtitle_fixer.fix_subtitles_with_se(rows, target_lang_code="ja")
+
+    assert mock_se.call_count == 1
+    assert mock_se.call_args.kwargs == {"target_lang_code": "ja"}
+
+
