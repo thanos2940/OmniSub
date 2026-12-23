@@ -1,14 +1,15 @@
-import { useState, useEffect, useCallback, useRef } from 'react';
+import { memo, useState, useEffect, useCallback, useRef } from 'react';
 import { Search, Play, RotateCcw, SkipForward, ChevronLeft, ChevronRight, Film, Tv, Clock } from 'lucide-react';
 import { api } from '../../api';
 import { usePoll } from '../../hooks/usePoll';
 import { Button, Card, EmptyState, INPUT, Spinner } from '../ui';
 import {
     ACTIVE_STATES, STATE_ORDER, STATE_LABEL, SOURCE_KIND_LABEL, baseName, canCheckNow, canRetry,
-    canSkip, errorText, fmtAgo, fmtCountdown, isMissingEndpoint, itemTitle, lastEvent, reasonText,
+    canSkip, errorText, fmtAgo, isMissingEndpoint, itemTitle, lastEvent, reasonText,
 } from './autopilotMeta';
 import ItemDrawer from './ItemDrawer';
 import StateChip from './StateChip';
+import WaitingCountdown from './WaitingCountdown';
 
 const PAGE = 25;
 const ACTIVE_INTERVAL_MS = 5000;
@@ -34,6 +35,49 @@ const raceWithAbort = (promise, signal) => {
     });
 };
 
+const ItemRow = memo(({ item, busy, onSelect, onCheckNow, onRetry, onSkip }) => {
+    const Kind = item.kind === 'movie' ? Film : Tv;
+    const sourceLabel = SOURCE_KIND_LABEL[item.source_kind] || item.source_kind || '';
+    return (
+        <li
+            onClick={() => onSelect(item.id)}
+            className="flex cursor-pointer flex-wrap items-center gap-x-4 gap-y-2 px-4 py-3 hover:bg-gray-50 dark:hover:bg-gray-800/50 sm:px-5"
+        >
+            <Kind size={16} className="shrink-0 text-icon-muted" aria-hidden="true" />
+            <div className="min-w-0 flex-1 basis-56">
+                <div className="truncate text-sm font-semibold text-gray-900 dark:text-white" title={item.media_path}>{itemTitle(item)}</div>
+                <div className="truncate text-xs text-gray-500 dark:text-gray-400">{baseName(item.media_path)}</div>
+            </div>
+            <div className="shrink-0 basis-36">
+                <StateChip state={item.state} />
+                {item.state === 'waiting' && <WaitingCountdown dueAt={item.due_at} />}
+                {item.state === 'failed' && item.attempts > 0 && (
+                    <div className="mt-1 text-xs text-muted">after {item.attempts} attempt{item.attempts === 1 ? '' : 's'}</div>
+                )}
+            </div>
+            <div className="min-w-0 flex-1 basis-56 text-xs text-gray-500 dark:text-gray-400">
+                <div className="line-clamp-2" title={lastEvent(item)}>{lastEvent(item) || (item.reason ? reasonText(item.reason) : '')}</div>
+                <div className="mt-0.5">
+                    {sourceLabel}{sourceLabel && item.updated_at ? ' · ' : ''}{fmtAgo(item.updated_at)}
+                </div>
+            </div>
+            <div className="flex shrink-0 gap-1.5">
+                {canCheckNow(item.state) && (
+                    <Button size="sm" icon={Play} loading={busy} title="Do not wait, check this file now" onClick={(e) => onCheckNow(e, item)}>Check now</Button>
+                )}
+                {canRetry(item.state) && (
+                    <Button size="sm" icon={RotateCcw} loading={busy} title="Run this item again from the start" onClick={(e) => onRetry(e, item)}>Retry</Button>
+                )}
+                {canSkip(item.state) && (
+                    <Button size="sm" variant="ghost" icon={SkipForward} disabled={busy} title="Leave this file alone" onClick={(e) => onSkip(e, item)}>Skip</Button>
+                )}
+            </div>
+        </li>
+    );
+});
+
+ItemRow.displayName = 'ItemRow';
+
 const ItemsTable = ({ state, onStateChange, toast, onChanged, refreshKey, activeCount = 0, hasActive }) => {
     const [items, setItems] = useState([]);
     const [total, setTotal] = useState(0);
@@ -45,7 +89,6 @@ const ItemsTable = ({ state, onStateChange, toast, onChanged, refreshKey, active
     const [unsupported, setUnsupported] = useState(false);
     const [busyId, setBusyId] = useState('');
     const [openId, setOpenId] = useState(null);
-    const [now, setNow] = useState(Date.now());
     const etagRef = useRef(null);
     const inFlightCtrlRef = useRef(null);
     const mountedRef = useRef(false);
@@ -53,9 +96,11 @@ const ItemsTable = ({ state, onStateChange, toast, onChanged, refreshKey, active
     const loadingRef = useRef(true);
 
     useEffect(() => {
-        const t = setTimeout(() => { setDebounced(query.trim()); setOffset(0); }, 300);
+        const next = query.trim();
+        if (next === debounced) return undefined;
+        const t = setTimeout(() => { setDebounced(next); setOffset(0); }, 300);
         return () => clearTimeout(t);
-    }, [query]);
+    }, [query, debounced]);
 
     useEffect(() => { setOffset(0); }, [state]);
 
@@ -140,14 +185,7 @@ const ItemsTable = ({ state, onStateChange, toast, onChanged, refreshKey, active
         refresh();
     }, [state, debounced, offset, refreshKey, refresh]);
 
-    const hasWaiting = items.some(i => i.state === 'waiting');
-    useEffect(() => {
-        if (!hasWaiting) return undefined;
-        const t = setInterval(() => { if (!document.hidden) setNow(Date.now()); }, 1000);
-        return () => clearInterval(t);
-    }, [hasWaiting]);
-
-    const act = async (e, item, fn, okMsg) => {
+    const act = useCallback(async (e, item, fn, okMsg) => {
         e.stopPropagation();
         setBusyId(item.id);
         try {
@@ -160,7 +198,17 @@ const ItemsTable = ({ state, onStateChange, toast, onChanged, refreshKey, active
         } finally {
             setBusyId('');
         }
-    };
+    }, [toast, refresh, onChanged]);
+
+    const handleSelect = useCallback((id) => setOpenId(id), []);
+    const handleCheckNow = useCallback((e, item) => act(e, item, api.autopilotItemNow, 'Checking now.'), [act]);
+    const handleRetry = useCallback((e, item) => act(e, item, api.retryAutopilotItem, 'Queued for another try.'), [act]);
+    const handleSkip = useCallback((e, item) => act(e, item, api.skipAutopilotItem, 'Skipped.'), [act]);
+    const handleCloseDrawer = useCallback(() => setOpenId(null), []);
+    const handleDrawerChanged = useCallback(() => {
+        refresh();
+        if (onChanged) onChanged();
+    }, [refresh, onChanged]);
 
     const pages = Math.max(1, Math.ceil(total / PAGE));
     const page = Math.floor(offset / PAGE) + 1;
@@ -201,52 +249,17 @@ const ItemsTable = ({ state, onStateChange, toast, onChanged, refreshKey, active
                 />
             ) : (
                 <ul className="divide-y divide-gray-100 dark:divide-gray-750">
-                    {items.map(it => {
-                        const countdown = it.state === 'waiting' ? fmtCountdown(it.due_at, now) : null;
-                        const busy = busyId === it.id;
-                        const Kind = it.kind === 'movie' ? Film : Tv;
-                        return (
-                            <li
-                                key={it.id}
-                                onClick={() => setOpenId(it.id)}
-                                className="flex cursor-pointer flex-wrap items-center gap-x-4 gap-y-2 px-4 py-3 hover:bg-gray-50 dark:hover:bg-gray-800/50 sm:px-5"
-                            >
-                                <Kind size={16} className="shrink-0 text-icon-muted" aria-hidden="true" />
-                                <div className="min-w-0 flex-1 basis-56">
-                                    <div className="truncate text-sm font-semibold text-gray-900 dark:text-white" title={it.media_path}>{itemTitle(it)}</div>
-                                    <div className="truncate text-xs text-gray-500 dark:text-gray-400">{baseName(it.media_path)}</div>
-                                </div>
-                                <div className="shrink-0 basis-36">
-                                    <StateChip state={it.state} />
-                                    {countdown && (
-                                        <div className="mt-1 text-xs tabular-nums text-amber-600 dark:text-amber-400">
-                                            {countdown === 'now' ? 'checks any moment' : `checks in ${countdown}`}
-                                        </div>
-                                    )}
-                                    {it.state === 'failed' && it.attempts > 0 && (
-                                        <div className="mt-1 text-xs text-muted">after {it.attempts} attempt{it.attempts === 1 ? '' : 's'}</div>
-                                    )}
-                                </div>
-                                <div className="min-w-0 flex-1 basis-56 text-xs text-gray-500 dark:text-gray-400">
-                                    <div className="line-clamp-2" title={lastEvent(it)}>{lastEvent(it) || (it.reason ? reasonText(it.reason) : '')}</div>
-                                    <div className="mt-0.5">
-                                        {SOURCE_KIND_LABEL[it.source_kind] || it.source_kind || ''}{(SOURCE_KIND_LABEL[it.source_kind] || it.source_kind) && it.updated_at ? ' · ' : ''}{fmtAgo(it.updated_at, now)}
-                                    </div>
-                                </div>
-                                <div className="flex shrink-0 gap-1.5">
-                                    {canCheckNow(it.state) && (
-                                        <Button size="sm" icon={Play} loading={busy} title="Do not wait, check this file now" onClick={(e) => act(e, it, api.autopilotItemNow, 'Checking now.')}>Check now</Button>
-                                    )}
-                                    {canRetry(it.state) && (
-                                        <Button size="sm" icon={RotateCcw} loading={busy} title="Run this item again from the start" onClick={(e) => act(e, it, api.retryAutopilotItem, 'Queued for another try.')}>Retry</Button>
-                                    )}
-                                    {canSkip(it.state) && (
-                                        <Button size="sm" variant="ghost" icon={SkipForward} disabled={busy} title="Leave this file alone" onClick={(e) => act(e, it, api.skipAutopilotItem, 'Skipped.')}>Skip</Button>
-                                    )}
-                                </div>
-                            </li>
-                        );
-                    })}
+                    {items.map(it => (
+                        <ItemRow
+                            key={it.id}
+                            item={it}
+                            busy={busyId === it.id}
+                            onSelect={handleSelect}
+                            onCheckNow={handleCheckNow}
+                            onRetry={handleRetry}
+                            onSkip={handleSkip}
+                        />
+                    ))}
                 </ul>
             )}
 
@@ -262,8 +275,8 @@ const ItemsTable = ({ state, onStateChange, toast, onChanged, refreshKey, active
 
             {openId && (
                 <ItemDrawer
-                    itemId={openId} toast={toast} onClose={() => setOpenId(null)}
-                    onChanged={() => { refresh(); if (onChanged) onChanged(); }}
+                    itemId={openId} toast={toast} onClose={handleCloseDrawer}
+                    onChanged={handleDrawerChanged}
                 />
             )}
         </Card>

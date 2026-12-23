@@ -1,9 +1,9 @@
-import { useState, useEffect, useRef } from 'react';
+import { useState, useEffect, useRef, useCallback } from 'react';
 import { Link } from 'react-router-dom';
 import { Activity, AlertTriangle, Clock, Gauge, Loader2, Pause, Play, RefreshCw, ScrollText, Settings } from 'lucide-react';
 import { api } from '../../api';
 import { Button, Card, OverflowMenu, ProgressBar, Stat, StatusChip } from '../ui';
-import { describeRunner, ENGINE_LABEL } from '../activity/useRunnerStatus';
+import useRunnerStatus, { describeRunner, ENGINE_LABEL } from '../activity/useRunnerStatus';
 import { fmtMinutes, fmtRate, fmtTime } from '../activity/runnerFormat';
 import { workLabel } from '../../utils/formatters';
 
@@ -25,15 +25,18 @@ const SECOND_ROLE = {
 // Gemini worker, the first engine on top and the second below it while it may take episodes
 // (services/engine_policy.py). Their settings live in Settings > Translation.
 export default function AgentRunnerPanel(props) {
-    const { engine, engines } = props.runner;
+    const [showLog, setShowLog] = useState(false);
+    const runner = useRunnerStatus({ intervalMs: 3000, withLog: true, showLog });
+    const toggleLog = useCallback(() => setShowLog(v => !v), []);
+    const { engine, engines } = runner;
     const second = engines?.second_engine;
     const shown = (e) => e === engine || ((second === 'standby' || second === 'both') && engines?.engines?.[e]?.role === 'second');
     const order = engine === 'model' ? ['model', 'agent'] : ['agent', 'model'];
     return (
         <div className="space-y-4">
             {order.filter(shown).map(e => (e === 'model'
-                ? <GeminiSection key="model" {...props} role={e === engine ? null : SECOND_ROLE[second]} />
-                : <RunnerSection key="agent" {...props} role={e === engine ? null : SECOND_ROLE[second]} />))}
+                ? <GeminiSection key="model" {...props} runner={runner} role={e === engine ? null : SECOND_ROLE[second]} />
+                : <RunnerSection key="agent" {...props} runner={runner} showLog={showLog} onToggleLog={toggleLog} role={e === engine ? null : SECOND_ROLE[second]} />))}
         </div>
     );
 }
