@@ -367,10 +367,25 @@ async def _translate_missing_lines_with_context(
         if not response_text:
             continue
 
+        chunk_source_map = {
+            pos: parsed_srt[idx].get("original", "")
+            for pos, idx in enumerate(chunk_indices, start=1)
+        }
         if structured:
-            parsed = parse_structured(response_text, expected_count=0)
+            parsed = parse_structured(
+                response_text,
+                expected_count=0,
+                source_lines=chunk_source_map,
+                target_lang=target_lang_name,
+                target_lang_code=target_lang_code,
+            )
         else:
-            parsed = parse_translations_from_text(strip_reasoning_blocks(response_text))
+            parsed = parse_translations_from_text(
+                strip_reasoning_blocks(response_text),
+                source_lines=chunk_source_map,
+                target_lang=target_lang_name,
+                target_lang_code=target_lang_code,
+            )
 
         by_batch_num: Dict[int, str] = {}
         for item in parsed:

@@ -78,15 +78,16 @@ class _WindowContext:
 
 class _ItemPlan:
     """Per-episode reassembly state."""
-    __slots__ = ("item", "rows", "target_code", "is_primary", "n_scenes",
+    __slots__ = ("item", "rows", "target_code", "target_name", "is_primary", "n_scenes",
                  "scenes_applied", "bible_fp", "model", "tm", "tm_enabled",
                  "followers_by_rep")
 
     def __init__(self, item, rows, target_code, is_primary, n_scenes, bible_fp="", model="",
-                 tm=None, tm_enabled=True, followers_by_rep=None):
+                 tm=None, tm_enabled=True, followers_by_rep=None, target_name=""):
         self.item = item
         self.rows = rows
         self.target_code = target_code
+        self.target_name = target_name
         self.is_primary = is_primary
         self.n_scenes = n_scenes
         self.scenes_applied = 0
@@ -405,6 +406,7 @@ class BatchTranslator:
             item, rows, target_code, is_primary, len(reqs), bible.fingerprint,
             model=model, tm=tm, tm_enabled=tm_enabled,
             followers_by_rep=dedup_plan.followers_by_rep,
+            target_name=target_name,
         )
         return plan, reqs
 
@@ -440,7 +442,17 @@ class BatchTranslator:
     def _apply_scene(plan: "_ItemPlan", req: "TranslationRequest", text: str,
                      project: Optional[str] = None) -> None:
         """Parse one scene response and write its lines into the episode rows."""
-        parsed = parse_structured(text or "", expected_count=req.expected_count)
+        source_texts = [
+            plan.rows[gi].get("original", "") if 0 <= gi < len(plan.rows) else ""
+            for gi in req.index_map
+        ]
+        parsed = parse_structured(
+            text or "",
+            expected_count=req.expected_count,
+            source_lines=source_texts,
+            target_lang=plan.target_name or None,
+            target_lang_code=plan.target_code or None,
+        )
         if req.expected_count > 0 and len(parsed) > req.expected_count:
             ep_name = (plan.item or {}).get("episode_name", "<unknown>")
             logger.warning(
@@ -450,10 +462,6 @@ class BatchTranslator:
             )
         if getattr(req, "verify_echo", False) and parsed:
             from utils.alignment_audit import filter_by_source_echo
-            source_texts = [
-                plan.rows[gi].get("original", "") if 0 <= gi < len(plan.rows) else ""
-                for gi in req.index_map
-            ]
             parsed, dropped_echo = filter_by_source_echo(parsed, source_texts)
             if dropped_echo:
                 logger.info(

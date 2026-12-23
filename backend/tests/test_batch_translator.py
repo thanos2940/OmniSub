@@ -1407,5 +1407,88 @@ def test_run_once_keeps_episodes_saved_and_completed_when_deferred_writeback_rai
     assert all(kwargs["status"] == "completed" for _, kwargs in bt.queue.updated)
 
 
+def test_plan_item_stores_target_name_on_item_plan(monkeypatch):
+    """_plan_item resolves and stores target_name on _ItemPlan for primary and secondary languages."""
+    import json
+    rows = _timed_rows(["Hello", "How are you?"])
+    _setup_plan_item_mocks(monkeypatch, rows, proj_meta={"target_language": "Greek", "glossary": {"terms": []}})
+
+    bt = BatchTranslator()
+    plan_el, _ = bt._plan_item(
+        {"id": "p1", "project_name": "ShowA", "episode_name": "E01"},
+        {"tm_enabled": False},
+    )
+    assert plan_el is not None
+    assert plan_el.target_code == "el"
+    assert plan_el.target_name == "Greek"
+
+    plan_es, _ = bt._plan_item(
+        {
+            "id": "p2",
+            "project_name": "ShowA",
+            "episode_name": "E01",
+            "lang": "es",
+            "options": json.dumps({"target_language_name": "Spanish"}),
+        },
+        {"tm_enabled": False},
+    )
+    assert plan_es is not None
+    assert plan_es.target_code == "es"
+    assert plan_es.target_name == "Spanish"
+
+
+def test_apply_scene_threads_source_and_language_context_into_parser():
+    """BatchTranslator._apply_scene passes source_lines, target_lang, and target_lang_code
+    to parse_structured so Greek/non-Greek sanitization rules and source-arrow guards work."""
+    import json
+
+    # 1. Greek target: '?' converts to ';' and legitimate source arrow stays intact
+    greek_rows = _timed_rows(["How are you?", "Route A -> Route B"])
+    greek_plan = _ItemPlan(
+        item={"id": "g1", "project_name": "TP", "episode_name": "E01"},
+        rows=greek_rows,
+        target_code="el",
+        target_name="Greek",
+        is_primary=True,
+        n_scenes=1,
+    )
+    greek_req = _req(0, 2)
+    greek_resp = json.dumps({
+        "lines": [
+            {"i": 1, "t": "Πώς είσαι?"},
+            {"i": 2, "t": "Route A -> Διαδρομή Β"},
+        ]
+    })
+    BatchTranslator._apply_scene(greek_plan, greek_req, greek_resp)
+    assert greek_rows[0]["translated"] == "Πώς είσαι;"
+    assert greek_rows[0]["translations"]["el"] == "Πώς είσαι;"
+    assert greek_rows[1]["translated"] == "Route A -> Διαδρομή Β"
+    assert greek_rows[1]["translations"]["el"] == "Route A -> Διαδρομή Β"
+
+    # 2. Spanish target: 'ES:' prefix is stripped, while 'EL:' is preserved
+    spanish_rows = _timed_rows(["Hello world", "Sector 7"])
+    spanish_plan = _ItemPlan(
+        item={"id": "s1", "project_name": "TP", "episode_name": "E01", "lang": "es"},
+        rows=spanish_rows,
+        target_code="es",
+        target_name="Spanish",
+        is_primary=True,
+        n_scenes=1,
+    )
+    spanish_req = _req(0, 2)
+    spanish_resp = json.dumps({
+        "lines": [
+            {"i": 1, "t": "ES: Hola mundo"},
+            {"i": 2, "t": "EL: sector 7"},
+        ]
+    })
+    BatchTranslator._apply_scene(spanish_plan, spanish_req, spanish_resp)
+    assert spanish_rows[0]["translated"] == "Hola mundo"
+    assert spanish_rows[0]["translations"]["es"] == "Hola mundo"
+    assert spanish_rows[1]["translated"] == "EL: sector 7"
+    assert spanish_rows[1]["translations"]["es"] == "EL: sector 7"
+
+
+
 
 

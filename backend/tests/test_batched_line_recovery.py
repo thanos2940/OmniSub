@@ -1424,3 +1424,83 @@ async def test_is_translatable_cue_excludes_symbols_and_numbers_matching_cue_ded
     assert generate_calls == []
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("structured_mode", [True, False])
+async def test_missing_line_recovery_threads_source_map_and_language_context(monkeypatch, structured_mode):
+    """_translate_missing_lines_with_context passes a sequential 1-based batch source map and target language
+    to both parse_structured and parse_translations_from_text across all four sanitization cases."""
+    monkeypatch.setattr("utils.structured_output.use_structured_output", lambda _m: structured_mode)
+
+    # 1. Greek target: '?' converts to ';' and legitimate source arrow 'Route A -> Διαδρομή Β' is preserved
+    greek_srt = _make_episode(8, {1, 4}, lang_code="el")
+    greek_srt[1]["original"] = "How are you?"
+    greek_srt[4]["original"] = "Route A -> Route B"
+    greek_tmap = {i: greek_srt[i]["translations"]["el"] for i in range(8) if i not in {1, 4}}
+
+    async def fake_greek_generate(model_name, prompt, **kwargs):
+        if structured_mode:
+            return json.dumps({
+                "lines": [
+                    {"i": 1, "t": "Πώς είσαι?"},
+                    {"i": 2, "t": "Route A -> Διαδρομή Β"},
+                ]
+            })
+        return "1| Πώς είσαι?\n2| Route A -> Διαδρομή Β"
+
+    monkeypatch.setattr("adk_agents.llm_factory.generate", fake_greek_generate)
+
+    recovered_el = await _translate_missing_lines_with_context(
+        project_name="SanitizeGreekProj",
+        episode_name="S01E01",
+        line_indices=[1, 4],
+        parsed_srt=greek_srt,
+        translated_map=greek_tmap,
+        target_lang_name="Greek",
+        target_lang_code="el",
+        model_name="gemini-2.5-flash",
+        rate_limiter=MagicMock(),
+        is_japanese=False,
+        primary_lang_code="el",
+    )
+    assert recovered_el == {
+        1: "Πώς είσαι;",
+        4: "Route A -> Διαδρομή Β",
+    }
+
+    # 2. Spanish target: 'ES:' prefix is stripped, while 'EL:' is preserved
+    spanish_srt = _make_episode(8, {2, 6}, lang_code="es")
+    spanish_srt[2]["original"] = "Hello world"
+    spanish_srt[6]["original"] = "Sector 7"
+    spanish_tmap = {i: spanish_srt[i]["translations"]["es"] for i in range(8) if i not in {2, 6}}
+
+    async def fake_spanish_generate(model_name, prompt, **kwargs):
+        if structured_mode:
+            return json.dumps({
+                "lines": [
+                    {"i": 1, "t": "ES: Hola mundo"},
+                    {"i": 2, "t": "EL: sector 7"},
+                ]
+            })
+        return "1| ES: Hola mundo\n2| EL: sector 7"
+
+    monkeypatch.setattr("adk_agents.llm_factory.generate", fake_spanish_generate)
+
+    recovered_es = await _translate_missing_lines_with_context(
+        project_name="SanitizeSpanishProj",
+        episode_name="S01E01",
+        line_indices=[2, 6],
+        parsed_srt=spanish_srt,
+        translated_map=spanish_tmap,
+        target_lang_name="Spanish",
+        target_lang_code="es",
+        model_name="gemini-2.5-flash",
+        rate_limiter=MagicMock(),
+        is_japanese=False,
+        primary_lang_code="es",
+    )
+    assert recovered_es == {
+        2: "Hola mundo",
+        6: "EL: sector 7",
+    }
+
+
