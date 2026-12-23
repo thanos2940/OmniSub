@@ -262,14 +262,19 @@ def foreign_issues(original: str, translated: str, target_lang_code: str) -> Lis
         )
 
     if non_latin_scripts:
-        # In non-space-delimited scripts (ja, zh, th, …) and agglutinative Korean,
-        # native text attaches directly to valid source Latin acronyms/terms without spaces.
-        allow_attached_source_latin = (not profile.space_delimited) or profile.iso639_1 == "ko"
-        src_latin_tokens = (
-            {unicodedata.normalize("NFKC", run).casefold() for run in _LATIN_RUN_RE.findall(src)}
-            if allow_attached_source_latin
-            else set()
+        # In non-space-delimited scripts (ja, zh, th, …), agglutinative Korean, and
+        # RTL scripts with proclitic prefixes (ar, he, …), native text attaches
+        # directly to valid source Latin acronyms/terms without spaces.
+        allow_attached_source_latin = (
+            (not profile.space_delimited) or profile.iso639_1 == "ko" or profile.rtl
         )
+        src_latin_tokens: Set[str] = set()
+        if allow_attached_source_latin:
+            for run in _LATIN_RUN_RE.findall(src):
+                norm_run = unicodedata.normalize("NFKC", run)
+                src_latin_tokens.add(norm_run.casefold())
+                if len(norm_run) >= 3 and norm_run.endswith("s") and norm_run[:-1].isupper():
+                    src_latin_tokens.add(norm_run[:-1].casefold())
 
         # Latin spliced into a target-script word (ακούsheτε) — only where the word is
         # mostly target-script, so real Latin names and acronyms are not flagged.
