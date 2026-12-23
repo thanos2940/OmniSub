@@ -1152,9 +1152,11 @@ def test_run_once_shares_window_context_batches_writeback_and_records_lyrics(mon
     # - compile_bible: (ShowA, Greek, model), (ShowA, French, model), (ShowB, Greek, model) -> 3 (not 4)
     assert len(counts["compile_bible"]) == 3
     # - TranslationMemory init: (ShowA, el), (ShowA, fr), (ShowB, el) -> 3 (not 4)
-    assert counts["tm_init"] == [("ShowA", "el"), ("ShowA", "fr"), ("ShowB", "el")]
+    assert len(counts["tm_init"]) == 3
+    assert set(counts["tm_init"]) == {("ShowA", "el"), ("ShowA", "fr"), ("ShowB", "el")}
     # - project_vocabulary & Matcher: once per project (ShowA, ShowB) -> 2 (not 4)
-    assert counts["project_vocabulary"] == ["ShowA", "ShowB"]
+    assert len(counts["project_vocabulary"]) == 2
+    assert set(counts["project_vocabulary"]) == {"ShowA", "ShowB"}
     assert counts["matcher_init"] == 2
     # - load_project_metadata during planning: ShowA once, ShowB once (+1 reload for ShowA lyrics save)
     assert counts["load_project_metadata"].count("ShowB") == 1
@@ -1487,6 +1489,421 @@ def test_apply_scene_threads_source_and_language_context_into_parser():
     assert spanish_rows[0]["translations"]["es"] == "Hola mundo"
     assert spanish_rows[1]["translated"] == "EL: sector 7"
     assert spanish_rows[1]["translations"]["es"] == "EL: sector 7"
+
+
+def _make_poll_test_bt(monkeypatch, fake_batches, model="gemini-2.5-flash"):
+    import asyncio
+    from types import SimpleNamespace
+    from utils.rate_limiter import RateLimiter
+
+    limiter = RateLimiter(requests_per_minute=60, daily_limit=1500, model_name=model, notify_concurrency=False)
+    monkeypatch.setattr("utils.rate_limiter.batch_per_model_rate_limiter.get_limiter", lambda m: limiter)
+
+    class FakeQueue:
+        def __init__(self):
+            self.updated = []
+            self.repended = []
+
+        def claim_backlog_window(self, n):
+            return [{"id": "b1", "project_name": "ShowA", "episode_name": "E01", "attempts": 1}]
+
+        def repend(self, item_id):
+            self.repended.append(item_id)
+
+        def update_status(self, item_id, **kwargs):
+            self.updated.append((item_id, kwargs))
+
+    bt = BatchTranslator()
+    bt.queue = FakeQueue()
+    plan = _ItemPlan(
+        item={"id": "b1", "project_name": "ShowA", "episode_name": "E01", "attempts": 1},
+        rows=[{"original": "Hello", "translated": "", "translations": {}}],
+        target_code="el",
+        is_primary=True,
+        n_scenes=1,
+        model=model,
+    )
+    req = TranslationRequest(
+        system_instruction="SYS",
+        prompt="1| Hello",
+        response_schema=None,
+        expected_count=1,
+        structured=False,
+        index_map=[0],
+    )
+
+    async def fast_sleep(_):
+        return None
+
+    class FakeClient:
+        def __init__(self):
+            self.batches = fake_batches
+
+    import google.genai as real_genai
+    monkeypatch.setattr(real_genai, "Client", FakeClient)
+    monkeypatch.setattr(bt, "_over_budget", lambda cfg: False)
+    monkeypatch.setattr(bt, "_plan_item", lambda it, cfg: (plan, [req]))
+    monkeypatch.setattr(bt, "_write_target", lambda p, s: 0)
+    monkeypatch.setattr("services.engine_policy.takes_queue", lambda engine, cfg: True)
+    monkeypatch.setattr("services.batch_translator.asyncio.sleep", fast_sleep)
+    return bt
+
+
+def test_poll_consecutive_errors_hit_cap_and_repend(monkeypatch):
+    """Persistent retryable poll errors hit batch_poll_max_consecutive_errors and re-pend immediately."""
+    import asyncio
+    from types import SimpleNamespace
+
+    get_calls = {"n": 0}
+
+    class FakeBatches:
+        def create(self, model, src):
+            return SimpleNamespace(name="batches/poll-cap")
+
+        def get(self, name):
+            get_calls["n"] += 1
+            raise RuntimeError("503 Service Unavailable")
+
+    bt = _make_poll_test_bt(monkeypatch, FakeBatches())
+    applied = asyncio.run(
+        bt.run_once({
+            "batch_api_enabled": True,
+            "queue_worker_paused": False,
+            "batch_poll_max_consecutive_errors": 3,
+        })
+    )
+
+    assert applied == 0
+    assert get_calls["n"] == 3
+    assert bt.queue.repended == ["b1"]
+    assert bt.queue.updated == []
+
+
+def test_poll_transient_error_resets_counter_on_valid_status(monkeypatch):
+    """A valid batches.get response resets the consecutive error counter so the job completes."""
+    import asyncio
+    from types import SimpleNamespace
+
+    get_calls = {"n": 0}
+
+    class FakeBatches:
+        def create(self, model, src):
+            return SimpleNamespace(name="batches/poll-reset")
+
+        def get(self, name):
+            get_calls["n"] += 1
+            if get_calls["n"] in (1, 2, 4, 5):
+                raise RuntimeError("503 Service Unavailable")
+            if get_calls["n"] == 3:
+                return SimpleNamespace(name=name, state="JOB_STATE_RUNNING")
+            return SimpleNamespace(
+                name=name,
+                state="JOB_STATE_SUCCEEDED",
+                dest=SimpleNamespace(
+                    inlined_responses=[
+                        SimpleNamespace(response=SimpleNamespace(text="1| Γεια"))
+                    ]
+                ),
+            )
+
+    bt = _make_poll_test_bt(monkeypatch, FakeBatches())
+    applied = asyncio.run(
+        bt.run_once({
+            "batch_api_enabled": True,
+            "queue_worker_paused": False,
+            "batch_poll_max_consecutive_errors": 3,
+        })
+    )
+
+    assert applied == 1
+    assert get_calls["n"] == 6
+    assert bt.queue.repended == []
+    assert len(bt.queue.updated) == 1
+    assert bt.queue.updated[0][1]["status"] == "completed"
+
+
+def test_poll_non_retryable_4xx_exits_immediately_and_repends(monkeypatch):
+    """Non-retryable 4xx poll errors (400, 401, 403, 404) exit on the first failure and re-pend."""
+    import asyncio
+    from types import SimpleNamespace
+
+    class CodedError(RuntimeError):
+        def __init__(self, code, msg):
+            super().__init__(msg)
+            self.code = code
+
+    errors = [
+        CodedError(400, "Invalid argument"),
+        RuntimeError("401 UNAUTHENTICATED: API key invalid"),
+        RuntimeError("403 PERMISSION_DENIED: forbidden"),
+        RuntimeError("404 NOT_FOUND: batch job missing"),
+    ]
+
+    for exc in errors:
+        get_calls = {"n": 0}
+
+        class FakeBatches:
+            def create(self, model, src):
+                return SimpleNamespace(name="batches/poll-4xx")
+
+            def get(self, name):
+                get_calls["n"] += 1
+                raise exc
+
+        bt = _make_poll_test_bt(monkeypatch, FakeBatches())
+        applied = asyncio.run(
+            bt.run_once({
+                "batch_api_enabled": True,
+                "queue_worker_paused": False,
+                "batch_poll_max_consecutive_errors": 5,
+            })
+        )
+
+        assert applied == 0
+        assert get_calls["n"] == 1
+        assert bt.queue.repended == ["b1"]
+
+
+def test_poll_wall_clock_timeout_exits_and_repends(monkeypatch):
+    """Exceeding batch_max_wait_seconds exits the poll loop and re-pends claimed items."""
+    import asyncio
+    from types import SimpleNamespace
+    from services import batch_translator as bt_mod
+
+    get_calls = {"n": 0}
+    clock = {"now": 1000.0}
+
+    def fake_monotonic():
+        return clock["now"]
+
+    async def advancing_sleep(seconds):
+        clock["now"] += seconds
+
+    class FakeBatches:
+        def create(self, model, src):
+            return SimpleNamespace(name="batches/poll-timeout")
+
+        def get(self, name):
+            get_calls["n"] += 1
+            return SimpleNamespace(name=name, state="JOB_STATE_RUNNING")
+
+    bt = _make_poll_test_bt(monkeypatch, FakeBatches())
+    monkeypatch.setattr(bt_mod.time, "monotonic", fake_monotonic)
+    monkeypatch.setattr(bt_mod.asyncio, "sleep", advancing_sleep)
+
+    applied = asyncio.run(
+        bt.run_once({
+            "batch_api_enabled": True,
+            "queue_worker_paused": False,
+            "batch_poll_seconds": 30,
+            "batch_max_wait_seconds": 60,
+        })
+    )
+
+    assert applied == 0
+    assert get_calls["n"] == 2
+    assert bt.queue.repended == ["b1"]
+
+
+def test_concurrent_planning_and_finalization_bounded_threadsafe_and_deterministic(monkeypatch):
+    """Planning and finalization run with bounded concurrency, preserve deterministic request order,
+    and protect _WindowContext caches so shared resources load once per key."""
+    import asyncio
+    import threading
+    import time
+    from types import SimpleNamespace
+    import utils.glossary_judgment as gj_mod
+    import utils.translation_memory as tm_mod
+    from services import batch_translator as bt_mod
+    from services.prompt_assembler import Bible
+    from utils.rate_limiter import RateLimiter
+
+    limiter = RateLimiter(requests_per_minute=60, daily_limit=1500, model_name="gemini-2.5-flash", notify_concurrency=False)
+    monkeypatch.setattr("utils.rate_limiter.batch_per_model_rate_limiter.get_limiter", lambda m: limiter)
+
+    items = [
+        {"id": "i1", "project_name": "ShowA", "episode_name": "E01"},
+        {"id": "i2", "project_name": "ShowA", "episode_name": "E02"},
+        {"id": "i3", "project_name": "ShowB", "episode_name": "E01"},
+        {"id": "i4", "project_name": "ShowB", "episode_name": "E02"},
+    ]
+    episodes = {
+        ("ShowA", "E01"): _timed_rows(["Alpha one"]),
+        ("ShowA", "E02"): _timed_rows(["Alpha two"]),
+        ("ShowB", "E01"): _timed_rows(["Beta one"]),
+        ("ShowB", "E02"): _timed_rows(["Beta two"]),
+    }
+
+    state_lock = threading.Lock()
+    plan_active = {"cur": 0, "max": 0}
+    write_active = {"cur": 0, "max": 0}
+    load_counts = {"meta": [], "bible": [], "tm": [], "vocab": [], "freqs": [], "tm_adds": []}
+
+    def fake_load_episode(p, e):
+        with state_lock:
+            plan_active["cur"] += 1
+            plan_active["max"] = max(plan_active["max"], plan_active["cur"])
+        try:
+            # Make earlier items slower than later items to verify deterministic output ordering.
+            time.sleep(0.05 if p == "ShowA" else 0.01)
+            return {"data": [dict(r, translations=dict(r["translations"])) for r in episodes[(p, e)]]}
+        finally:
+            with state_lock:
+                plan_active["cur"] -= 1
+
+    def fake_load_proj_meta(project):
+        time.sleep(0.02)
+        with state_lock:
+            load_counts["meta"].append(project)
+        return {"target_language": "Greek", "glossary": {"terms": [{"source": "Hero", "target": "Ήρωας"}]}}
+
+    def fake_compile_bible(project, proj_meta, model, target_language=None, explicit_cache=False):
+        time.sleep(0.02)
+        with state_lock:
+            load_counts["bible"].append((project, target_language, model))
+        return Bible(
+            project_name=project,
+            target_language=target_language or "Greek",
+            system_instruction="SYS",
+            fingerprint=f"fp-{project}",
+            glossary=proj_meta.get("glossary", {"terms": []}),
+            structured=False,
+            model_name=model,
+            glossary_in_system=False,
+        )
+
+    def fake_project_vocab(project):
+        time.sleep(0.02)
+        with state_lock:
+            load_counts["vocab"].append(project)
+        return {"hero"}
+
+    class ThreadSafeSpyTM:
+        def __init__(self, project, lang_code=None):
+            time.sleep(0.02)
+            self.project = project
+            self.lang_code = lang_code
+            with state_lock:
+                load_counts["tm"].append((project, lang_code))
+
+        def get_exact_matches(self, source_lines, **kwargs):
+            return {}
+
+        def build_few_shot_block(self, *a, **kw):
+            return ""
+
+        def add_translations(self, sources, targets, episode_name, characters=None):
+            with state_lock:
+                load_counts["tm_adds"].append((self.project, self.lang_code, list(sources)))
+            return len(sources)
+
+    def fake_save_episode(project, episode, rows, meta):
+        with state_lock:
+            write_active["cur"] += 1
+            write_active["max"] = max(write_active["max"], write_active["cur"])
+        try:
+            time.sleep(0.04)
+        finally:
+            with state_lock:
+                write_active["cur"] -= 1
+
+    monkeypatch.setattr(bt_mod.storage, "load_episode", fake_load_episode)
+    monkeypatch.setattr(bt_mod.storage, "load_project_metadata", fake_load_proj_meta)
+    monkeypatch.setattr(bt_mod.storage, "load_episode_metadata", lambda p, e: {})
+    monkeypatch.setattr(bt_mod.storage, "save_episode", fake_save_episode)
+    monkeypatch.setattr(
+        bt_mod.storage,
+        "get_project_line_frequencies",
+        lambda p: (load_counts["freqs"].append(p), {})[1],
+    )
+    monkeypatch.setattr(bt_mod, "compile_bible", fake_compile_bible)
+    monkeypatch.setattr(gj_mod, "project_vocabulary", fake_project_vocab)
+    monkeypatch.setattr(tm_mod, "TranslationMemory", ThreadSafeSpyTM)
+
+    class FakeQueue:
+        def __init__(self):
+            self.updated = []
+            self.repended = []
+
+        def claim_backlog_window(self, n):
+            return list(items)
+
+        def repend(self, item_id):
+            self.repended.append(item_id)
+
+        def update_status(self, item_id, **kwargs):
+            self.updated.append((item_id, kwargs))
+
+    submitted_prompts = []
+
+    class FakeBatches:
+        def create(self, model, src):
+            for req in src:
+                submitted_prompts.append(req.contents[0].parts[0].text)
+            return SimpleNamespace(name="batches/concurrent")
+
+        def get(self, name):
+            return SimpleNamespace(
+                name=name,
+                state="JOB_STATE_SUCCEEDED",
+                dest=SimpleNamespace(
+                    inlined_responses=[
+                        SimpleNamespace(response=SimpleNamespace(text="1| Άλφα ένα")),
+                        SimpleNamespace(response=SimpleNamespace(text="1| Άλφα δύο")),
+                        SimpleNamespace(response=SimpleNamespace(text="1| Βήτα ένα")),
+                        SimpleNamespace(response=SimpleNamespace(text="1| Βήτα δύο")),
+                    ]
+                ),
+            )
+
+    class FakeClient:
+        def __init__(self):
+            self.batches = FakeBatches()
+
+    import google.genai as real_genai
+    monkeypatch.setattr(real_genai, "Client", FakeClient)
+
+    async def fast_sleep(_):
+        return None
+
+    bt = BatchTranslator()
+    bt.queue = FakeQueue()
+    monkeypatch.setattr(bt, "_over_budget", lambda cfg: False)
+    monkeypatch.setattr("services.engine_policy.takes_queue", lambda engine, cfg: True)
+    monkeypatch.setattr("services.batch_translator.asyncio.sleep", fast_sleep)
+
+    applied = asyncio.run(
+        bt.run_once({
+            "batch_api_enabled": True,
+            "queue_worker_paused": False,
+            "tm_enabled": True,
+            "default_translation_model": "gemini-2.5-flash",
+            "batch_io_concurrency": 2,
+        })
+    )
+
+    assert applied == 4
+    assert bt.queue.repended == []
+    # Bounded concurrency respected (never exceeded cap of 2, and actually ran concurrently).
+    assert 2 == plan_active["max"]
+    assert 2 == write_active["max"]
+    # Request order strictly matches `items` order despite ShowA taking longer than ShowB.
+    assert len(submitted_prompts) == 4
+    assert "Alpha one" in submitted_prompts[0]
+    assert "Alpha two" in submitted_prompts[1]
+    assert "Beta one" in submitted_prompts[2]
+    assert "Beta two" in submitted_prompts[3]
+    # Queue completion updates applied in deterministic order.
+    assert [item_id for item_id, _ in bt.queue.updated] == ["i1", "i2", "i3", "i4"]
+    # _WindowContext caches loaded strictly once per key across concurrent threads.
+    assert len(load_counts["meta"]) == 2 and set(load_counts["meta"]) == {"ShowA", "ShowB"}
+    assert len(load_counts["bible"]) == 2
+    assert len(load_counts["tm"]) == 2
+    assert len(load_counts["vocab"]) == 2
+    # Deferred TM writebacks flushed once per (project, target_code) group.
+    assert load_counts["freqs"] == ["ShowA", "ShowB"]
+    assert len(load_counts["tm_adds"]) == 2
+
 
 
 

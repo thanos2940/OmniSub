@@ -21,7 +21,7 @@ from dotenv import load_dotenv
 load_dotenv(dotenv_path=Path(__file__).parent.parent / '.env')
 
 from utils import storage
-from utils.rate_limiter import per_model_rate_limiter
+from utils.rate_limiter import batch_per_model_rate_limiter, per_model_rate_limiter
 from utils.auth import generate_api_key, generate_webhook_secret
 from utils.spa import install_spa
 from utils.url_base import UrlBaseMiddleware, safe_url_base
@@ -166,9 +166,13 @@ async def _maintenance_loop():
                 telemetry.prune(max_age_days=90)
             except Exception:
                 pass
-            # Flush any debounced rate-limiter state to disk.
+            # Flush any debounced rate-limiter state to disk without blocking the event loop.
             try:
-                per_model_rate_limiter.flush()
+                await asyncio.to_thread(per_model_rate_limiter.flush)
+            except Exception:
+                pass
+            try:
+                await asyncio.to_thread(batch_per_model_rate_limiter.flush)
             except Exception:
                 pass
             # A runner that stopped on an error is started again after a while (agent_runner.recover).
@@ -459,6 +463,10 @@ async def lifespan(app: FastAPI):
     # Persist any debounced rate-limiter state before exit.
     try:
         per_model_rate_limiter.flush()
+    except Exception:
+        pass
+    try:
+        batch_per_model_rate_limiter.flush()
     except Exception:
         pass
 
@@ -843,5 +851,6 @@ if __name__ == "__main__":
     # Sync rate limiter with config on startup
     conf = storage.load_global_config()
     per_model_rate_limiter.load_config_and_state()
+    batch_per_model_rate_limiter.load_config_and_state()
     
     uvicorn.run(app, host="0.0.0.0", port=int(os.environ.get("PORT") or 2945))

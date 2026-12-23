@@ -17,6 +17,7 @@ CONFIG_FILE = DATA_DIR / "config.json"
 DB_FILE = DATA_DIR / "omnisub.db"
 SESSIONS_DB_FILE = DATA_DIR / "omnisub_sessions.db"
 RATE_LIMITER_STATE_FILE = DATA_DIR / "rate_limiter_state.json"
+BATCH_RATE_LIMITER_STATE_FILE = DATA_DIR / "batch_rate_limiter_state.json"
 TRANSLATION_MEMORY_DIR = DATA_DIR / "translation_memory"
 SUBTITLE_ARCHIVE_DIR = DATA_DIR / "subtitle_archive"
 

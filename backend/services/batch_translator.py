@@ -20,8 +20,11 @@ strand the backlog.
 
 import asyncio
 import logging
+import re
+import threading
+import time
 from datetime import datetime, timezone
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional
 
 from utils.translation_queue import TranslationQueue
 from utils import storage
@@ -63,9 +66,18 @@ class _WindowContext:
     """Window-scoped cache and deferred writeback collector for one ``run_once`` pass.
 
     Discarded when ``run_once`` returns so metadata, glossary, or bible edits
-    take effect on the next run.
+    take effect on the next run. Thread-safe for concurrent ``_plan_item`` calls.
     """
-    __slots__ = ("project_meta", "tms", "vocabularies", "glossary_matchers", "bibles", "completed_plans")
+    __slots__ = (
+        "project_meta",
+        "tms",
+        "vocabularies",
+        "glossary_matchers",
+        "bibles",
+        "completed_plans",
+        "lock",
+        "_key_locks",
+    )
 
     def __init__(self):
         self.project_meta: Dict[str, Dict] = {}
@@ -74,6 +86,31 @@ class _WindowContext:
         self.glossary_matchers: Dict[str, object] = {}   # project -> Matcher (may be None)
         self.bibles: Dict[tuple, object] = {}            # (project, target_code, model) -> Bible
         self.completed_plans: List["_ItemPlan"] = []
+        self.lock = threading.RLock()
+        self._key_locks: Dict[tuple, threading.RLock] = {}
+
+    def get_key_lock(self, namespace: str, key) -> threading.RLock:
+        full_key = (namespace, key)
+        with self.lock:
+            klock = self._key_locks.get(full_key)
+            if klock is None:
+                klock = threading.RLock()
+                self._key_locks[full_key] = klock
+            return klock
+
+    def get_or_load(self, namespace: str, cache: Dict, key, loader):
+        with self.lock:
+            if key in cache:
+                return cache[key]
+        klock = self.get_key_lock(namespace, key)
+        with klock:
+            with self.lock:
+                if key in cache:
+                    return cache[key]
+            val = loader()
+            with self.lock:
+                cache[key] = val
+            return val
 
 
 class _ItemPlan:
@@ -126,12 +163,15 @@ class BatchTranslator:
         rows = data["data"]
 
         ctx = self._window_ctx
-        if ctx is not None and project in ctx.project_meta:
-            proj_meta = ctx.project_meta[project]
+        if ctx is not None:
+            proj_meta = ctx.get_or_load(
+                "project_meta",
+                ctx.project_meta,
+                project,
+                lambda: storage.load_project_metadata(project) or {},
+            )
         else:
             proj_meta = storage.load_project_metadata(project) or {}
-            if ctx is not None:
-                ctx.project_meta[project] = proj_meta
 
         import json
         options = {}
@@ -152,14 +192,19 @@ class BatchTranslator:
             or config.get("default_translation_model", "gemini-flash-lite-latest")
 
         bible_key = (project, target_code, model)
-        if ctx is not None and bible_key in ctx.bibles:
-            bible = ctx.bibles[bible_key]
+        if ctx is not None:
+            bible = ctx.get_or_load(
+                "bible",
+                ctx.bibles,
+                bible_key,
+                lambda: compile_bible(
+                    project, proj_meta, model, target_language=target_name, explicit_cache=False
+                ),
+            )
         else:
             bible = compile_bible(
                 project, proj_meta, model, target_language=target_name, explicit_cache=False
             )
-            if ctx is not None:
-                ctx.bibles[bible_key] = bible
 
         # ASS/SSA passthrough events (karaoke timing, vector drawings) and untranslatable
         # text (filler, symbol-only, single-letter ASCII signs) are never translated.
@@ -173,20 +218,59 @@ class BatchTranslator:
 
         # TranslationMemory exact-match pre-filling (shared lane policy).
         tm_key = (project, target_code)
-        cached_tm = ctx.tms.get(tm_key) if ctx is not None else None
-        prefill_res = prefill_exact_matches(
-            rows,
-            project_name=project,
-            target_code=target_code,
-            is_primary=is_primary,
-            config=config,
-            disable_tm=bool(options.get("disable_tm", False)),
-            tm=cached_tm,
-        )
+        disable_tm = bool(options.get("disable_tm", False))
+        if ctx is not None:
+            with ctx.lock:
+                cached_tm = ctx.tms.get(tm_key)
+            if cached_tm is None:
+                with ctx.get_key_lock("tm", tm_key):
+                    with ctx.lock:
+                        cached_tm = ctx.tms.get(tm_key)
+                    if cached_tm is None:
+                        prefill_res = prefill_exact_matches(
+                            rows,
+                            project_name=project,
+                            target_code=target_code,
+                            is_primary=is_primary,
+                            config=config,
+                            disable_tm=disable_tm,
+                            tm=None,
+                        )
+                        if prefill_res.tm is not None:
+                            with ctx.lock:
+                                ctx.tms[tm_key] = prefill_res.tm
+                    else:
+                        prefill_res = prefill_exact_matches(
+                            rows,
+                            project_name=project,
+                            target_code=target_code,
+                            is_primary=is_primary,
+                            config=config,
+                            disable_tm=disable_tm,
+                            tm=cached_tm,
+                        )
+            else:
+                prefill_res = prefill_exact_matches(
+                    rows,
+                    project_name=project,
+                    target_code=target_code,
+                    is_primary=is_primary,
+                    config=config,
+                    disable_tm=disable_tm,
+                    tm=cached_tm,
+                )
+        else:
+            prefill_res = prefill_exact_matches(
+                rows,
+                project_name=project,
+                target_code=target_code,
+                is_primary=is_primary,
+                config=config,
+                disable_tm=disable_tm,
+                tm=None,
+            )
         tm_enabled = prefill_res.enabled
         tm = prefill_res.tm
-        if ctx is not None and tm is not None and tm_key not in ctx.tms:
-            ctx.tms[tm_key] = tm
         if prefill_res.error:
             logger.warning(f"Batch: TM exact match check failed for {project}/{episode}: {prefill_res.error}")
         elif prefill_res.count > 0:
@@ -301,22 +385,24 @@ class BatchTranslator:
         glossary_vocab = None
         glossary_matcher = None
         if not bible.glossary_in_system and (bible.glossary or {}).get("terms"):
-            if ctx is not None and project in ctx.vocabularies:
-                glossary_vocab = ctx.vocabularies[project]
-            else:
+            def _load_vocab():
                 try:
                     from utils.glossary_judgment import project_vocabulary
-                    glossary_vocab = project_vocabulary(bible.project_name)
+                    return project_vocabulary(bible.project_name)
                 except Exception:
-                    glossary_vocab = None
-                if ctx is not None:
-                    ctx.vocabularies[project] = glossary_vocab
-            if ctx is not None and project in ctx.glossary_matchers:
-                glossary_matcher = ctx.glossary_matchers[project]
+                    return None
+
+            if ctx is not None:
+                glossary_vocab = ctx.get_or_load("vocab", ctx.vocabularies, project, _load_vocab)
+                glossary_matcher = ctx.get_or_load(
+                    "matcher",
+                    ctx.glossary_matchers,
+                    project,
+                    lambda: build_glossary_matcher(bible.glossary, vocab=glossary_vocab),
+                )
             else:
+                glossary_vocab = _load_vocab()
                 glossary_matcher = build_glossary_matcher(bible.glossary, vocab=glossary_vocab)
-                if ctx is not None:
-                    ctx.glossary_matchers[project] = glossary_matcher
 
         reqs: List[TranslationRequest] = []
         if use_whole_episode:
@@ -775,13 +861,68 @@ class BatchTranslator:
         for k in item_ids:
             self.queue.repend(k)
 
-    def _pause_daily_limit_items(self, plans: Dict[str, _ItemPlan], error: str) -> None:
+    def _defer_daily_limit_items(
+        self,
+        plans: Dict[str, _ItemPlan],
+        error: str,
+        reset_time: Optional[float] = None,
+    ) -> None:
+        """Release batch-quota-exhausted items back to pending with a retry timestamp.
+
+        Avoids placing batch-only quota hits into ``paused_daily_limit``, which is
+        managed by the live lane's ``recover_daily_limits`` probe.
+        """
+        now = time.time()
+        if isinstance(reset_time, (int, float)) and reset_time > now:
+            retry_ts = float(reset_time)
+        else:
+            retry_ts = now + 300.0
+        next_retry_at = datetime.fromtimestamp(retry_ts, tz=timezone.utc).isoformat()
         for item_id, plan in plans.items():
             attempts = plan.item.get("attempts")
-            kwargs: Dict = {"status": "paused_daily_limit", "error": error}
+            kwargs: Dict = {
+                "status": "pending",
+                "started_at": None,
+                "next_retry_at": next_retry_at,
+                "error": error,
+            }
             if isinstance(attempts, int):
                 kwargs["attempts"] = max(0, attempts - 1)
             self.queue.update_status(item_id, **kwargs)
+
+    @staticmethod
+    def _is_non_retryable_poll_error(exc: Exception) -> bool:
+        """Return True for terminal 4xx poll errors (400, 401, 403, 404, etc.).
+
+        408 (Request Timeout) and 429 (Too Many Requests) are treated as retryable.
+        """
+        for attr in ("code", "status_code"):
+            code = getattr(exc, attr, None)
+            if isinstance(code, int):
+                return 400 <= code < 500 and code not in (408, 429)
+
+        msg = str(exc).lower()
+        if any(
+            marker in msg
+            for marker in ("429", "resource_exhausted", "too many requests", "quota exceeded", "408", "request timeout")
+        ):
+            return False
+        if any(
+            marker in msg
+            for marker in (
+                "invalid_argument",
+                "failed_precondition",
+                "unauthenticated",
+                "permission_denied",
+                "not_found",
+                "bad request",
+                "unauthorized",
+                "forbidden",
+                "not found",
+            )
+        ):
+            return True
+        return bool(re.search(r"(?:^|\b(?:http|status|code|error)\s*[:=]?\s*)(400|401|403|404)\b", msg))
 
     def _apply_inlined_responses(
         self,
@@ -814,7 +955,7 @@ class BatchTranslator:
     # -- driver -------------------------------------------------------------
 
     async def run_once(self, config: Dict) -> int:
-        from utils.executors import run_in_export_executor
+        from utils.executors import DEFAULT_EXPORT_MAX_WORKERS, run_in_export_executor
 
         if not config.get("batch_api_enabled", False):
             return 0
@@ -838,157 +979,251 @@ class BatchTranslator:
         logger.info(f"Batch: claimed {len(items)} backlog item(s) for batch submission.")
 
         default_model = config.get("default_translation_model", "gemini-flash-lite-latest")
+        raw_io_conc = config.get("batch_io_concurrency", DEFAULT_EXPORT_MAX_WORKERS)
+        io_concurrency = max(1, int(raw_io_conc if raw_io_conc is not None else DEFAULT_EXPORT_MAX_WORKERS))
 
         window_ctx = _WindowContext()
         self._window_ctx = window_ctx
         try:
-            plans: Dict[str, _ItemPlan] = {}
-            ordered: List = []  # (item_id, TranslationRequest)
-            src = []
-            local_applied = 0
-            for it in items:
-                try:
-                    plan, reqs = await asyncio.to_thread(self._plan_item, it, config)
-                except Exception as e:
-                    logger.warning(f"Batch: planning failed for {it['id']}: {e}")
-                    plan, reqs = None, []
-                if not plan:
-                    await asyncio.to_thread(self.queue.repend, it["id"])
-                    continue
-                if not reqs:
-                    # 100% TM-hit (or already-translated) episode: finalize and complete locally
-                    # without calling Gemini or re-pending into a loop.
+            plan_sem = asyncio.Semaphore(io_concurrency)
+
+            async def _plan_one(it: Dict):
+                async with plan_sem:
                     try:
-                        stats = await asyncio.to_thread(self._finalize_item, plan)
-                        if not stats["ok"]:
-                            logger.info(
-                                f"Batch: item {it['id']} had {stats['gap_count']} gap line(s) (>20%); re-pending."
+                        plan, reqs = await asyncio.to_thread(self._plan_item, it, config)
+                    except Exception as e:
+                        logger.warning(f"Batch: planning failed for {it['id']}: {e}")
+                        plan, reqs = None, []
+                    if not plan:
+                        await asyncio.to_thread(self.queue.repend, it["id"])
+                        return ("repended", it, None, [])
+                    if not reqs:
+                        # 100% TM-hit (or already-translated) episode: finalize and complete locally
+                        # without calling Gemini or re-pending into a loop.
+                        try:
+                            stats = await asyncio.to_thread(self._finalize_item, plan)
+                            if not stats["ok"]:
+                                logger.info(
+                                    f"Batch: item {it['id']} had {stats['gap_count']} gap line(s) (>20%); re-pending."
+                                )
+                                await asyncio.to_thread(self.queue.repend, it["id"])
+                                return ("repended", it, None, [])
+                            review_count = await run_in_export_executor(self._write_target, plan, stats)
+                            await asyncio.to_thread(
+                                self.queue.update_status,
+                                it["id"],
+                                status="completed",
+                                completed_at=datetime.now(timezone.utc).isoformat(),
+                                review_count=review_count,
                             )
+                            return ("local_completed", it, plan, [])
+                        except Exception as e:
+                            logger.warning(f"Batch: local completion failed for {it['id']}: {e}")
                             await asyncio.to_thread(self.queue.repend, it["id"])
-                            continue
-                        review_count = await run_in_export_executor(self._write_target, plan, stats)
+                            return ("repended", it, None, [])
+                    return ("planned", it, plan, reqs)
+
+            planned_results = await asyncio.gather(*(_plan_one(it) for it in items))
+
+            # Group planned items by resolved model in deterministic `items` order so
+            # Gemini inline batch responses remain strictly index-aligned and one
+            # model's batch quota exhaustion does not block other models.
+            model_groups: Dict[str, Dict[str, Any]] = {}
+            local_applied = 0
+            total_remote_plans = 0
+            for status, it, plan, reqs in planned_results:
+                if status == "local_completed" and plan is not None:
+                    window_ctx.completed_plans.append(plan)
+                    local_applied += 1
+                    continue
+                if status != "planned" or plan is None:
+                    continue
+                effective_model = plan.model or default_model
+                group = model_groups.get(effective_model)
+                if group is None:
+                    group = {"plans": {}, "ordered": [], "src": []}
+                    model_groups[effective_model] = group
+                group["plans"][it["id"]] = plan
+                total_remote_plans += 1
+                for req in reqs:
+                    group["ordered"].append((it["id"], req))
+                    group["src"].append(self._to_inline_request(req, effective_model))
+
+            if not model_groups:
+                return local_applied
+
+            from utils.api_call_wrapper import rate_limited_call
+            from utils.rate_limiter import DailyLimitExhausted, batch_per_model_rate_limiter
+
+            poll = max(30, int(config.get("batch_poll_seconds", 120) or 120))
+            raw_max_err = config.get("batch_poll_max_consecutive_errors", 5)
+            max_consecutive_errors = max(1, int(raw_max_err if raw_max_err is not None else 5))
+            raw_max_wait = config.get("batch_max_wait_seconds", 7200)
+            max_wait_seconds = (
+                float(raw_max_wait)
+                if (raw_max_wait is not None and float(raw_max_wait) > 0)
+                else 7200.0
+            )
+
+            applied = 0
+            submitted_any_group = False
+            last_daily_exhausted: Optional[DailyLimitExhausted] = None
+
+            for submit_model, group in model_groups.items():
+                model_plans: Dict[str, _ItemPlan] = group["plans"]
+                ordered: List = group["ordered"]
+                src: List = group["src"]
+                limiter = batch_per_model_rate_limiter.get_limiter(submit_model)
+
+                try:
+                    job = await rate_limited_call(
+                        lambda m=submit_model, s=src: asyncio.to_thread(
+                            client.batches.create, model=m, src=s
+                        ),
+                        rate_limiter=limiter,
+                    )
+                    name = getattr(job, "name", None)
+                    submitted_any_group = True
+                except DailyLimitExhausted as e:
+                    logger.warning(
+                        f"Batch submit halted by batch daily quota exhaustion for model {submit_model} ({e}); "
+                        f"deferring {len(model_plans)} item(s) until batch quota resets."
+                    )
+                    await asyncio.to_thread(
+                        self._defer_daily_limit_items,
+                        model_plans,
+                        str(e),
+                        e.reset_time,
+                    )
+                    last_daily_exhausted = e
+                    continue
+                except Exception as e:
+                    err = str(e)
+                    if "FAILED_PRECONDITION" in err or "Precondition check failed" in err:
+                        logger.error(
+                            "Batch API unavailable: FAILED_PRECONDITION — the Gemini Batch API "
+                            "requires a Google Cloud project with billing enabled (not a simple API key). "
+                            "Disable batch_api_enabled in Settings or upgrade to a Cloud project key. "
+                            f"Re-pending {len(model_plans)} item(s) for the live worker."
+                        )
+                    else:
+                        logger.error(f"Batch submit failed for {submit_model} ({e}); re-pending {len(model_plans)} item(s).")
+                    await asyncio.to_thread(self._repend_items, list(model_plans))
+                    continue
+
+                # Poll (bounded by consecutive error cap, wall-clock timeout, non-retryable 4xx, and 240-iter safety cap).
+                # Deliberately NOT routed through any rate limiter so status polls never consume daily counts.
+                poll_started = time.monotonic()
+                consecutive_errors = 0
+                completed_job = None
+                for _ in range(240):
+                    elapsed = time.monotonic() - poll_started
+                    if elapsed >= max_wait_seconds:
+                        logger.error(
+                            f"Batch {name} exceeded max wait ({max_wait_seconds:.0f}s); "
+                            f"re-pending {len(model_plans)} item(s)."
+                        )
+                        await asyncio.to_thread(self._repend_items, list(model_plans))
+                        break
+                    await asyncio.sleep(min(poll, max_wait_seconds - elapsed))
+                    try:
+                        job = await asyncio.to_thread(client.batches.get, name=name)
+                    except Exception as e:
+                        if self._is_non_retryable_poll_error(e):
+                            logger.error(
+                                f"Batch {name} hit non-retryable poll error ({e}); "
+                                f"re-pending {len(model_plans)} item(s)."
+                            )
+                            await asyncio.to_thread(self._repend_items, list(model_plans))
+                            break
+                        consecutive_errors += 1
+                        if consecutive_errors >= max_consecutive_errors:
+                            logger.error(
+                                f"Batch {name} hit {consecutive_errors} consecutive poll error(s) "
+                                f"(cap={max_consecutive_errors}, last={e}); re-pending {len(model_plans)} item(s)."
+                            )
+                            await asyncio.to_thread(self._repend_items, list(model_plans))
+                            break
+                        logger.warning(
+                            f"Batch poll error ({consecutive_errors}/{max_consecutive_errors}) ({e}); will retry."
+                        )
+                        continue
+                    consecutive_errors = 0
+                    state = str(getattr(job, "state", "")).upper()
+                    if any(s in state for s in ("SUCCEEDED", "COMPLETED", "DONE")):
+                        completed_job = job
+                        break
+                    if any(s in state for s in ("FAILED", "CANCELLED", "EXPIRED", "ERROR")):
+                        logger.error(f"Batch {name} state {state}; re-pending.")
+                        await asyncio.to_thread(self._repend_items, list(model_plans))
+                        break
+                else:
+                    await asyncio.to_thread(self._repend_items, list(model_plans))
+
+                if completed_job is None:
+                    continue
+
+                # Extract inline responses (ordered, index-aligned to `ordered`).
+                dest = getattr(completed_job, "dest", None)
+                inlined = getattr(dest, "inlined_responses", None) if dest else None
+                if inlined is None:
+                    inlined = getattr(completed_job, "inlined_responses", None) or []
+                inlined = list(inlined)
+
+                if len(inlined) != len(ordered):
+                    logger.warning(
+                        f"Batch: response count {len(inlined)} != request count {len(ordered)}; "
+                        "re-pending all (cannot safely correlate by order)."
+                    )
+                    await asyncio.to_thread(self._repend_items, list(model_plans))
+                    continue
+
+                await asyncio.to_thread(self._apply_inlined_responses, ordered, inlined, model_plans, submit_model)
+
+                # Finalize & export each item with bounded concurrency; update queue status in deterministic order.
+                finalize_sem = asyncio.Semaphore(io_concurrency)
+
+                async def _finalize_one(item_id: str, plan: _ItemPlan):
+                    async with finalize_sem:
+                        try:
+                            if plan.scenes_applied < plan.n_scenes:
+                                return ("repend", item_id, plan, None)
+                            stats = await asyncio.to_thread(self._finalize_item, plan)
+                            if not stats["ok"]:
+                                logger.info(
+                                    f"Batch: item {item_id} had {stats['gap_count']} gap line(s) (>20%); re-pending."
+                                )
+                                await asyncio.to_thread(self._save_partial_translations, plan)
+                                return ("repend", item_id, plan, None)
+                            # Reuse the stats we just computed — avoids a second (non-idempotent)
+                            # finalize pass that would double-append drift notes to review_issues.
+                            review_count = await run_in_export_executor(self._write_target, plan, stats)
+                            return ("completed", item_id, plan, review_count)
+                        except Exception as e:
+                            logger.warning(f"Batch: finalization failed for {item_id}: {e}; re-pending.")
+                            return ("repend", item_id, plan, None)
+
+                finalized_results = await asyncio.gather(
+                    *(_finalize_one(item_id, plan) for item_id, plan in model_plans.items())
+                )
+                for outcome, item_id, plan, review_count in finalized_results:
+                    if outcome == "completed":
                         await asyncio.to_thread(
                             self.queue.update_status,
-                            it["id"],
+                            item_id,
                             status="completed",
                             completed_at=datetime.now(timezone.utc).isoformat(),
                             review_count=review_count,
                         )
                         window_ctx.completed_plans.append(plan)
-                        local_applied += 1
-                    except Exception as e:
-                        logger.warning(f"Batch: local completion failed for {it['id']}: {e}")
-                        await asyncio.to_thread(self.queue.repend, it["id"])
-                    continue
-                plans[it["id"]] = plan
-                # Each request rides on its own project-resolved model (honoring per-project
-                # overrides), not the global default. The per-request InlinedRequest model
-                # is authoritative; the top-level batch model is just a default.
-                for req in reqs:
-                    ordered.append((it["id"], req))
-                    src.append(self._to_inline_request(req, plan.model or default_model))
+                        applied += 1
+                    else:
+                        await asyncio.to_thread(self.queue.repend, item_id)
 
-            if not src:
-                return local_applied
+            if not submitted_any_group and last_daily_exhausted is not None:
+                raise last_daily_exhausted
 
-            # Top-level batch default; each InlinedRequest carries its own model anyway.
-            submit_model = next((p.model for p in plans.values() if p.model), default_model)
-
-            from utils.api_call_wrapper import rate_limited_call
-            from utils.rate_limiter import DailyLimitExhausted, per_model_rate_limiter
-
-            limiter = per_model_rate_limiter.get_limiter(submit_model)
-
-            try:
-                job = await rate_limited_call(
-                    lambda: asyncio.to_thread(client.batches.create, model=submit_model, src=src),
-                    rate_limiter=limiter,
-                )
-                name = getattr(job, "name", None)
-            except DailyLimitExhausted as e:
-                logger.warning(
-                    f"Batch submit halted by daily quota exhaustion for model {submit_model} ({e}); "
-                    f"pausing {len(plans)} item(s) until daily quota resets."
-                )
-                await asyncio.to_thread(self._pause_daily_limit_items, plans, str(e))
-                raise
-            except Exception as e:
-                err = str(e)
-                if "FAILED_PRECONDITION" in err or "Precondition check failed" in err:
-                    logger.error(
-                        "Batch API unavailable: FAILED_PRECONDITION — the Gemini Batch API "
-                        "requires a Google Cloud project with billing enabled (not a simple API key). "
-                        "Disable batch_api_enabled in Settings or upgrade to a Cloud project key. "
-                        f"Re-pending {len(plans)} item(s) for the live worker."
-                    )
-                else:
-                    logger.error(f"Batch submit failed ({e}); re-pending {len(plans)} item(s).")
-                await asyncio.to_thread(self._repend_items, list(plans))
-                return local_applied
-
-            # Poll (bounded). On terminal failure, re-pend everything.
-            poll = max(30, config.get("batch_poll_seconds", 120))
-            for _ in range(240):  # safety cap
-                await asyncio.sleep(poll)
-                try:
-                    job = await asyncio.to_thread(client.batches.get, name=name)
-                except Exception as e:
-                    logger.warning(f"Batch poll error ({e}); will retry.")
-                    continue
-                state = str(getattr(job, "state", "")).upper()
-                if any(s in state for s in ("SUCCEEDED", "COMPLETED", "DONE")):
-                    break
-                if any(s in state for s in ("FAILED", "CANCELLED", "EXPIRED", "ERROR")):
-                    logger.error(f"Batch {name} state {state}; re-pending.")
-                    await asyncio.to_thread(self._repend_items, list(plans))
-                    return local_applied
-            else:
-                await asyncio.to_thread(self._repend_items, list(plans))
-                return local_applied
-
-            # Extract inline responses (ordered, index-aligned to `ordered`).
-            dest = getattr(job, "dest", None)
-            inlined = getattr(dest, "inlined_responses", None) if dest else None
-            if inlined is None:
-                inlined = getattr(job, "inlined_responses", None) or []
-            inlined = list(inlined)
-
-            if len(inlined) != len(ordered):
-                logger.warning(
-                    f"Batch: response count {len(inlined)} != request count {len(ordered)}; "
-                    "re-pending all (cannot safely correlate by order)."
-                )
-                await asyncio.to_thread(self._repend_items, list(plans))
-                return local_applied
-
-            await asyncio.to_thread(self._apply_inlined_responses, ordered, inlined, plans, submit_model)
-
-            # Finalize each item: write if all scenes applied and gaps acceptable, else re-pend.
-            applied = 0
-            for item_id, plan in plans.items():
-                if plan.scenes_applied < plan.n_scenes:
-                    await asyncio.to_thread(self.queue.repend, item_id)
-                    continue
-                stats = await asyncio.to_thread(self._finalize_item, plan)
-                if not stats["ok"]:
-                    logger.info(f"Batch: item {item_id} had {stats['gap_count']} gap line(s) (>20%); re-pending.")
-                    await asyncio.to_thread(self._save_partial_translations, plan)
-                    await asyncio.to_thread(self.queue.repend, item_id)
-                    continue
-                # Reuse the stats we just computed — avoids a second (non-idempotent)
-                # finalize pass that would double-append drift notes to review_issues.
-                review_count = await run_in_export_executor(self._write_target, plan, stats)
-                await asyncio.to_thread(
-                    self.queue.update_status,
-                    item_id,
-                    status="completed",
-                    completed_at=datetime.now(timezone.utc).isoformat(),
-                    review_count=review_count,
-                )
-                window_ctx.completed_plans.append(plan)
-                applied += 1
-
-            logger.info(f"Batch: applied {local_applied + applied}/{local_applied + len(plans)} item(s).")
+            logger.info(f"Batch: applied {local_applied + applied}/{local_applied + total_remote_plans} item(s).")
             return local_applied + applied
         finally:
             try:
