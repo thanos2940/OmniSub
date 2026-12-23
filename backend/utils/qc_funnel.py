@@ -229,7 +229,7 @@ def validate_line(
     profile = get_profile(target_lang_code)
     check_latin = profile is not None and "LATIN" not in profile.scripts
     is_english_target = profile is not None and profile.iso639_1 == "en"
-    is_latin_target = not check_latin and not is_english_target
+    is_latin_target = profile is not None and not check_latin and not is_english_target
     target_lang_name = "Greek" if _is_greek_code(target_lang_code) else target_lang_code
 
     glossary_entries = _glossary_entries

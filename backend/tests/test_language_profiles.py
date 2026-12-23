@@ -40,6 +40,9 @@ def test_profiles_cover_70_plus_and_regional_variants():
     assert get_profile("zh_hant").code == "zh-Hant"
     assert get_profile("el-GR").code == "el"
     assert get_profile("Greek").code == "el"
+    assert get_profile("grk") is PROFILES["el"]
+    assert get_profile("GRK") is PROFILES["el"]
+    assert PROFILES["el"].iso639_2 == ("ell", "gre")
     assert get_profile("zz-unknown") is None
 
 

@@ -197,3 +197,28 @@ def test_apply_review_results_accepts_visual_twin_suggestion_and_rejects_unmappe
     assert parsed_srt[2]["translated"] == "Ταγματάρχη!"
     assert parsed_srt[2]["needs_review"] is True
 
+
+def test_apply_review_results_accepts_english_suggestion_when_lang_codes_omitted():
+    parsed_srt = [
+        {
+            "original": "We must leave before nightfall.",
+            "translated": "We must go before dark.",
+        },
+    ]
+    results = [
+        ReviewResult(
+            line_index=0,
+            scores={"accuracy": 0.5},
+            avg_score=0.5,
+            issues="More natural phrasing",
+            suggestion="We have to go before it gets dark.",
+            needs_retranslation=True,
+        ),
+    ]
+
+    stats = apply_review_results(parsed_srt, results, lang_code=None, primary_code=None)
+
+    assert stats["retranslated"] == 1
+    assert stats["rejected"] == 0
+    assert parsed_srt[0]["translated"] == "We have to go before it gets dark."
+

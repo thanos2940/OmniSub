@@ -727,12 +727,19 @@ def test_looks_truncated_handles_trailing_ass_newline_escape():
 
 def test_validate_line_skips_english_check_for_english_locale_profiles():
     english_line = "We have to go before it gets dark."
-    for code in ("en", "en-US", "en_GB", "eng"):
+    for code in ("en", "en-US", "en_GB", "eng", "", "xx", "tlh"):
         assert validate_line(english_line, english_line, code) == []
 
-    # Unknown non-English codes retain the Latin-target fallback.
-    unknown_issues = validate_line(english_line, english_line, "xx")
-    assert any("untranslated" in issue for issue in unknown_issues)
+    # Known non-English Latin targets still catch untranslated English text.
+    for code in ("es", "fr"):
+        issues = validate_line(english_line, english_line, code)
+        assert any("untranslated" in issue for issue in issues)
+
+
+def test_validate_line_grk_alias_catches_untranslated_latin_lines():
+    issues = validate_line("Hello world", "Hello world", "grk")
+    assert any("untranslated" in issue for issue in issues)
+    assert validate_line("Hello world", "Γεια σου κόσμε", "grk") == []
 
 
 def test_greek_locale_profiles_enable_normalization_and_glossary_stemming():

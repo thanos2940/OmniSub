@@ -519,6 +519,8 @@ for _p in _PROFILE_LIST:
         _BY_NAME_LOWER[_n.lower()] = _p
     for _c2 in _p.iso639_2:
         _BY_CODE_LOWER.setdefault(_c2.lower(), _p)
+# Legacy Greek alias accepted across subtitle/QC helpers without altering iso639_2 filename tags.
+_BY_CODE_LOWER["grk"] = PROFILES["el"]
 
 
 def all_base_profiles() -> List[LanguageProfile]:
