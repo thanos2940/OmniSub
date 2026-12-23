@@ -1629,14 +1629,14 @@ async def _translate_episode_atomic(
             and parsed_srt[i].get("original", "").strip()
         ]
         if still_missing and repair_pass_enabled:
-            batch_indices = still_missing[:25]
-            update_job(job_id, log=f"Episode {episode_name}: {len(still_missing)} lines still missing after batched repair; attempting batched context fallback ({len(batch_indices)} lines)...")
             from utils.model_resolver import resolve_model as _rm
             _ctx_model = _rm("reconciliation", project_meta) or failover_state["cache_model"]
             _is_japanese = is_japanese_work(project_meta)
             if _translate_missing_line_with_context is not _DEFAULT_SINGLE_LINE_RECOVERY:
                 # Preserve compatibility when tests monkeypatch the legacy single-line symbol directly.
-                for i in batch_indices:
+                legacy_batch_indices = still_missing[:25]
+                update_job(job_id, log=f"Episode {episode_name}: {len(still_missing)} lines still missing after batched repair; attempting context fallback ({len(legacy_batch_indices)} lines)...")
+                for i in legacy_batch_indices:
                     try:
                         fallback_trans = await _translate_missing_line_with_context(
                             project_name=project_name,
@@ -1671,11 +1671,12 @@ async def _translate_episode_atomic(
                     except Exception as fb_err:
                         logger.warning(f"Context fallback failed for line {i + 1}: {fb_err}")
             else:
+                update_job(job_id, log=f"Episode {episode_name}: {len(still_missing)} lines still missing after batched repair; attempting batched context fallback ({len(still_missing)} lines)...")
                 try:
                     recovered_map = await _translate_missing_lines_with_context(
                         project_name=project_name,
                         episode_name=episode_name,
-                        line_indices=batch_indices,
+                        line_indices=still_missing,
                         parsed_srt=parsed_srt,
                         translated_map=translated_map,
                         target_lang_name=target_lang,
@@ -1686,7 +1687,7 @@ async def _translate_episode_atomic(
                         glossary=glossary,
                         vocab=_glossary_vocab,
                     )
-                    for i in batch_indices:
+                    for i in still_missing:
                         fallback_trans = (recovered_map.get(i) or "").strip()
                         if fallback_trans:
                             translated_map[i] = fallback_trans
@@ -1708,7 +1709,7 @@ async def _translate_episode_atomic(
                 except DailyLimitExhausted:
                     raise
                 except Exception as fb_err:
-                    logger.warning(f"Batched context fallback failed for {len(batch_indices)} lines: {fb_err}")
+                    logger.warning(f"Batched context fallback failed for {len(still_missing)} lines: {fb_err}")
 
         # Lines the Gemini API still could not translate (a safety block, a dropped line) go to the agent CLI when
         # the API is the first engine and the CLI the second (services/engine_policy.py).
