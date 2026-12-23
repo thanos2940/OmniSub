@@ -36,7 +36,9 @@ per-entry metadata.
 
 from __future__ import annotations
 
+from bisect import bisect_left, bisect_right
 import copy as _copy
+from dataclasses import dataclass
 import re
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
@@ -452,23 +454,29 @@ def _classify(style: str, raw_text: str, effect: str = "") -> str:
     return "dialogue"
 
 
-def parse_ass(
+@dataclass
+class _PreparsedAss:
+    """Internal handoff carrying a parsed SSAFile and its single-pass classifications."""
+
+    subs: pysubs2.SSAFile
+    # event index -> (kind, prefix, suffix, visible, inline_tags) for non-comment events
+    event_meta: Dict[int, Tuple[str, str, str, str, List[str]]]
+    fragmented_styles: set
+
+
+def parse_ass_with_context(
     content: str,
     include_passthrough: bool = True,
     translate_lyrics: bool = True,
-) -> List[Dict]:
-    """Parse .ass/.ssa content into pipeline-compatible subtitle entries.
-
-    Entries are sorted by start time and assigned sequential string ids, exactly
-    like ``parse_srt`` output. Each entry carries a private ``_ass`` block with
-    everything ``reconstruct_ass`` needs to rebuild that event.
-    """
+) -> Tuple[List[Dict], Optional[_PreparsedAss]]:
+    """Parse .ass/.ssa content once, returning entries and a reusable ``_PreparsedAss``."""
     if not content:
-        return []
+        return [], None
 
     subs = pysubs2.SSAFile.from_string(content)
 
     raw_entries: List[Dict] = []
+    event_meta: Dict[int, Tuple[str, str, str, str, List[str]]] = {}
     for idx, ev in enumerate(subs.events):
         # Comments stay in the file but are never offered for translation.
         if ev.is_comment:
@@ -477,6 +485,7 @@ def parse_ass(
         raw_text = ev.text or ""
         kind = _classify(ev.style or "", raw_text, getattr(ev, "effect", "") or "")
         prefix, suffix, visible, inline_tags = _split_tags(raw_text)
+        event_meta[idx] = (kind, prefix, suffix, visible, inline_tags)
 
         reason = kind
         if kind == "drawing":
@@ -526,7 +535,14 @@ def parse_ass(
     # then renumber so ids match display order — the reconstruction mapping uses
     # the stored event index, so reordering entries is safe.
     raw_entries.sort(key=lambda e: (e["_ass"]["start_ms"], e["_ass"]["index"]))
-    demote_fragmented_styles(raw_entries)
+    fragmented_styles = find_fragmented_styles(raw_entries)
+    if fragmented_styles:
+        for e in raw_entries:
+            meta = e.get("_ass") or {}
+            if meta.get("translatable") is not False and (meta.get("style") or "") in fragmented_styles:
+                meta["kind"] = "karaoke"
+                meta["translatable"] = False
+                e["needs_review"] = False
 
     if not include_passthrough:
         raw_entries = [e for e in raw_entries if e["_ass"].get("translatable", True)]
@@ -534,7 +550,31 @@ def parse_ass(
     for i, entry in enumerate(raw_entries, start=1):
         entry["id"] = str(i)
 
-    return raw_entries
+    preparsed = _PreparsedAss(
+        subs=subs,
+        event_meta=event_meta,
+        fragmented_styles=fragmented_styles,
+    )
+    return raw_entries, preparsed
+
+
+def parse_ass(
+    content: str,
+    include_passthrough: bool = True,
+    translate_lyrics: bool = True,
+) -> List[Dict]:
+    """Parse .ass/.ssa content into pipeline-compatible subtitle entries.
+
+    Entries are sorted by start time and assigned sequential string ids, exactly
+    like ``parse_srt`` output. Each entry carries a private ``_ass`` block with
+    everything ``reconstruct_ass`` needs to rebuild that event.
+    """
+    entries, _ = parse_ass_with_context(
+        content,
+        include_passthrough=include_passthrough,
+        translate_lyrics=translate_lyrics,
+    )
+    return entries
 
 
 def find_fragmented_styles(entries: List[Dict]) -> set:
@@ -594,36 +634,114 @@ def find_fragmented_styles(entries: List[Dict]) -> set:
     return fragmented
 
 
-def _find_fragmented_styles_in_subs(subs: pysubs2.SSAFile) -> set:
-    """Compute fragmented style names directly from a parsed SSAFile.
+def _classify_ssa_events(
+    subs: pysubs2.SSAFile,
+) -> Tuple[Dict[int, Tuple[str, str, str, str, List[str]]], set]:
+    """Single-pass event classification and fragmented style detection over ``subs.events``.
 
-    Mirrors ``parse_ass`` filtering (comments, karaoke, drawings, and empty
-    visible text are excluded) and delegates to ``find_fragmented_styles``.
+    Invokes ``_classify`` once per non-comment event and skips ``_split_tags`` for
+    karaoke/drawing events whose visible text is never needed during reconstruction.
     """
-    entries: List[Dict] = []
-    for ev in subs.events:
+    event_meta: Dict[int, Tuple[str, str, str, str, List[str]]] = {}
+    frag_candidates: List[Dict] = []
+    for idx, ev in enumerate(subs.events):
         if ev.is_comment:
             continue
         raw_text = ev.text or ""
         style = ev.style or ""
         kind = _classify(style, raw_text, getattr(ev, "effect", "") or "")
         if kind in ("karaoke", "drawing"):
+            event_meta[idx] = (kind, "", "", "", [])
             continue
-        prefix, _, visible, _ = _split_tags(raw_text)
-        if not visible.strip():
-            continue
-        entries.append({
-            "original": visible,
-            "_ass": {
-                "style": style,
-                "kind": kind,
-                "translatable": True,
-                "raw_text": raw_text,
-                "prefix_tags": prefix,
-                "start_ms": int(ev.start),
-            },
-        })
-    return find_fragmented_styles(entries)
+        prefix, suffix, visible, inline_tags = _split_tags(raw_text)
+        event_meta[idx] = (kind, prefix, suffix, visible, inline_tags)
+        if visible.strip():
+            frag_candidates.append({
+                "original": visible,
+                "_ass": {
+                    "style": style,
+                    "kind": kind,
+                    "translatable": True,
+                    "raw_text": raw_text,
+                    "prefix_tags": prefix,
+                    "start_ms": int(ev.start),
+                },
+            })
+    return event_meta, find_fragmented_styles(frag_candidates)
+
+
+def _find_fragmented_styles_in_subs(subs: pysubs2.SSAFile) -> set:
+    """Compute fragmented style names directly from a parsed SSAFile.
+
+    Mirrors ``parse_ass`` filtering (comments, karaoke, drawings, and empty
+    visible text are excluded) and delegates to ``find_fragmented_styles``.
+    """
+    _, fragmented_styles = _classify_ssa_events(subs)
+    return fragmented_styles
+
+
+def _find_best_slot_indexed(
+    tc_start: int,
+    tc_end: int,
+    slot_starts: List[int],
+    slot_ends: List[int],
+    prefix_max_end: List[int],
+    slot_event_indices: List[int],
+    used_slots: set[int],
+) -> int:
+    """Return the index into sorted ``translatable_slots`` minimizing
+    ``(-overlap, abs(tc_start - slot_start), used_flag, s_pos)``.
+
+    Uses binary search over ``slot_starts`` and ``prefix_max_end`` to avoid an
+    O(M) scan per cue while preserving exact tie-breaking semantics.
+    """
+    best_slot_idx = -1
+    best_key = None
+
+    if tc_start < tc_end:
+        hi = bisect_left(slot_starts, tc_end)
+        lo = bisect_right(prefix_max_end, tc_start)
+        for s_pos in range(lo, hi):
+            s_end = slot_ends[s_pos]
+            if s_end <= tc_start:
+                continue
+            s_start = slot_starts[s_pos]
+            overlap = (tc_end if tc_end < s_end else s_end) - (tc_start if tc_start > s_start else s_start)
+            if overlap <= 0:
+                continue
+            key = (
+                -overlap,
+                abs(tc_start - s_start),
+                1 if slot_event_indices[s_pos] in used_slots else 0,
+                s_pos,
+            )
+            if best_key is None or key < best_key:
+                best_key = key
+                best_slot_idx = s_pos
+
+    if best_slot_idx != -1:
+        return best_slot_idx
+
+    # Zero overlap for every slot: minimize (abs(tc_start - slot_start), used_flag, s_pos).
+    n_slots = len(slot_starts)
+    p = bisect_left(slot_starts, tc_start)
+    d_left = tc_start - slot_starts[p - 1] if p > 0 else None
+    d_right = slot_starts[p] - tc_start if p < n_slots else None
+
+    if d_right is None or (d_left is not None and d_left < d_right):
+        cand_lo = bisect_left(slot_starts, slot_starts[p - 1])
+        cand_hi = p
+    elif d_left is None or d_right < d_left:
+        cand_lo = p
+        cand_hi = bisect_right(slot_starts, slot_starts[p])
+    else:
+        cand_lo = bisect_left(slot_starts, slot_starts[p - 1])
+        cand_hi = bisect_right(slot_starts, slot_starts[p])
+
+    for s_pos in range(cand_lo, cand_hi):
+        if slot_event_indices[s_pos] not in used_slots:
+            return s_pos
+    return cand_lo
 
 
 def refresh_passthrough(entries: List[Dict]) -> int:
@@ -738,6 +856,7 @@ def reconstruct_ass(
     target_lang_code: Optional[str] = None,
     deleted_event_indices: Optional[set[int]] = None,
     primary_lang_code: Optional[str] = None,
+    _preparsed: Optional[_PreparsedAss] = None,
 ) -> str:
     """Rebuild an .ass file, re-injecting translations into translatable events.
 
@@ -760,8 +879,14 @@ def reconstruct_ass(
     """
     chosen_font = _ass_target_font(target_lang_code, target_font)
 
-    if original_content:
-        subs = pysubs2.SSAFile.from_string(original_content)
+    if original_content or _preparsed is not None:
+        if _preparsed is not None:
+            subs = _preparsed.subs
+            event_meta = _preparsed.event_meta
+            fragmented_styles = _preparsed.fragmented_styles
+        else:
+            subs = pysubs2.SSAFile.from_string(original_content)
+            event_meta, fragmented_styles = _classify_ssa_events(subs)
 
         # --- Scale style font sizes for the target language ---------------
         if font_scale != 1.0:
@@ -773,8 +898,6 @@ def reconstruct_ass(
             for style in subs.styles.values():
                 style.fontname = chosen_font
                 style.encoding = 1
-
-        fragmented_styles = _find_fragmented_styles_in_subs(subs)
 
         deleted_event_indices: set[int] = {int(i) for i in (deleted_event_indices or ())}
         for e in parsed_data:
@@ -833,8 +956,7 @@ def reconstruct_ass(
                     continue
                 if ev.is_comment:
                     continue
-                kind = _classify(ev.style or "", ev.text or "", getattr(ev, "effect", "") or "")
-                prefix, suffix, visible, inline_tags = _split_tags(ev.text or "")
+                kind, prefix, suffix, visible, inline_tags = event_meta[idx]
                 translatable = (
                     kind not in ("karaoke", "drawing")
                     and bool(visible.strip())
@@ -859,6 +981,16 @@ def reconstruct_ass(
                     else:
                         slot_entries.setdefault(slot_idx, []).append(entry)
             else:
+                slot_starts = [int(item[1].start) for item in translatable_slots]
+                slot_ends = [int(item[1].end) for item in translatable_slots]
+                slot_event_indices = [item[0] for item in translatable_slots]
+                prefix_max_end: List[int] = []
+                running_max = -1
+                for s_end in slot_ends:
+                    if not prefix_max_end or s_end > running_max:
+                        running_max = s_end
+                    prefix_max_end.append(running_max)
+
                 used_slots: set[int] = set()
                 for row_pos, entry in enumerate(parsed_data):
                     if entry.get("deleted") is True:
@@ -866,18 +998,18 @@ def reconstruct_ass(
                     tc_pair = _parse_srt_timecode_ms(entry.get("timecode", ""))
                     if tc_pair is not None:
                         tc_start, tc_end = tc_pair
-                        best_slot_idx = min(
-                            range(len(translatable_slots)),
-                            key=lambda s_pos: (
-                                -max(0, min(tc_end, int(translatable_slots[s_pos][1].end)) - max(tc_start, int(translatable_slots[s_pos][1].start))),
-                                abs(tc_start - int(translatable_slots[s_pos][1].start)),
-                                1 if translatable_slots[s_pos][0] in used_slots else 0,
-                                s_pos,
-                            ),
+                        best_slot_idx = _find_best_slot_indexed(
+                            tc_start,
+                            tc_end,
+                            slot_starts,
+                            slot_ends,
+                            prefix_max_end,
+                            slot_event_indices,
+                            used_slots,
                         )
-                        slot_idx = translatable_slots[best_slot_idx][0]
+                        slot_idx = slot_event_indices[best_slot_idx]
                     else:
-                        slot_idx = translatable_slots[min(row_pos, len(translatable_slots) - 1)][0]
+                        slot_idx = slot_event_indices[min(row_pos, len(translatable_slots) - 1)]
                     used_slots.add(slot_idx)
                     slot_entries.setdefault(slot_idx, []).append(entry)
 
@@ -955,11 +1087,13 @@ def reconstruct_ass(
                 continue
             entries = by_index.get(idx)
             if not entries:
+                if ev.is_comment or not can_prune:
+                    kept_events.append(ev)  # comment or non-pruning pass — leave untouched
+                    continue
                 # Check why it's not in by_index: passthrough events (drawing, karaoke,
                 # empty, fragmented styles, or non-translated lyrics) are omitted from
                 # zero-duplication storage.
-                kind = _classify(ev.style or "", ev.text or "", getattr(ev, "effect", "") or "")
-                _, _, visible, _ = _split_tags(ev.text or "")
+                kind, _, _, visible, _ = event_meta[idx]
                 is_passthrough = (
                     kind in ("karaoke", "drawing")
                     or not visible.strip()
@@ -968,8 +1102,8 @@ def reconstruct_ass(
                     or (ev.style or "") in fragmented_styles
                 )
 
-                if is_passthrough or ev.is_comment or not can_prune:
-                    kept_events.append(ev)  # passthrough / comment — leave untouched
+                if is_passthrough:
+                    kept_events.append(ev)  # passthrough — leave untouched
                     continue
 
                 continue  # translatable dialogue/sign/lyrics deleted in editor — drop
