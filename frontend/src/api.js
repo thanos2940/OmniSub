@@ -457,6 +457,12 @@ export const api = {
             { text, timecode },
             signal ? { signal } : undefined
         ),
+    measureConformanceBatch: (project, items, signal = undefined) =>
+        axios.post(
+            `${API_URL}/projects/${encodeURIComponent(project)}/conformance/measure-batch`,
+            { items },
+            signal ? { signal } : undefined
+        ),
     blacklistAndRetry: (project, episode, data) => axios.post(`${API_URL}/projects/${encodeURIComponent(project)}/episodes/${encodeURIComponent(episode)}/blacklist-retry`, data, LONG_CALL),
 
     // Embedded ASS Subtitle Lookup & Extraction

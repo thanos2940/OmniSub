@@ -1,26 +1,37 @@
-import { useState, useEffect, useRef } from 'react';
+import { useState, useEffect, useRef, memo } from 'react';
 import { Check, Save, Sparkles, AlertTriangle, Ban } from 'lucide-react';
 import { api } from '../api';
 import { useToast } from '../context/ToastContext';
 import { useDialogs } from '../context/DialogContext';
 import { ConformanceMetric } from './ui';
 
-const ReviewLineResolver = ({
+const ReviewLineResolver = memo(function ReviewLineResolver({
     projectName,
     episodeName,
     line,
     onResolved,
     onUpdateLineText,
-    onSkip
-}) => {
+    onSkip,
+    initialConformance,
+}) {
+    const hasInitialConformanceProp = initialConformance !== undefined;
     const [text, setText] = useState(line.translated || '');
-    const [conformance, setConformance] = useState(null);
-    const [, setMeasuring] = useState(false);
+    const [localConformance, setLocalConformance] = useState(null);
     const [promoting, setPromoting] = useState(false);
     const [blacklisting, setBlacklisting] = useState(false);
     const requestIdRef = useRef(0);
+    const userEditedRef = useRef(false);
+    const initialTextRef = useRef(line.translated || '');
+    const latestTranslatedRef = useRef(line.translated || '');
+    latestTranslatedRef.current = line.translated || '';
     const toast = useToast();
     const { confirm, prompt } = useDialogs();
+
+    useEffect(() => {
+        userEditedRef.current = false;
+        initialTextRef.current = latestTranslatedRef.current;
+        setLocalConformance(null);
+    }, [line.index, line.episode, projectName]);
 
     useEffect(() => {
         // Reset when switching lines OR when an external update changes the incoming
@@ -34,18 +45,20 @@ const ReviewLineResolver = ({
         const reqId = ++requestIdRef.current;
 
         if (!text.trim()) {
-            setConformance(null);
-            setMeasuring(false);
+            setLocalConformance(null);
+            return undefined;
+        }
+
+        if (hasInitialConformanceProp && !userEditedRef.current && text === initialTextRef.current) {
             return undefined;
         }
 
         const controller = new AbortController();
         const delayDebounce = setTimeout(async () => {
-            setMeasuring(true);
             try {
                 const res = await api.measureConformance(projectName, text, line.timecode, controller.signal);
                 if (controller.signal.aborted || reqId !== requestIdRef.current) return;
-                setConformance(res.data);
+                setLocalConformance(res.data);
             } catch (err) {
                 if (
                     controller.signal.aborted ||
@@ -57,10 +70,6 @@ const ReviewLineResolver = ({
                     return;
                 }
                 console.error("Conformance check failed", err);
-            } finally {
-                if (!controller.signal.aborted && reqId === requestIdRef.current) {
-                    setMeasuring(false);
-                }
             }
         }, 300);
 
@@ -68,7 +77,13 @@ const ReviewLineResolver = ({
             clearTimeout(delayDebounce);
             controller.abort();
         };
-    }, [text, projectName, line.timecode]);
+    }, [text, projectName, line.timecode, hasInitialConformanceProp]);
+
+    const conformance = !text.trim()
+        ? null
+        : (hasInitialConformanceProp && !userEditedRef.current && text === initialTextRef.current)
+            ? initialConformance
+            : localConformance;
 
     const [saving, setSaving] = useState(false);
     const [resolving, setResolving] = useState(false);
@@ -186,9 +201,16 @@ const ReviewLineResolver = ({
                         <textarea
                             value={text}
                             onChange={(e) => {
-                                setText(e.target.value);
+                                const nextValue = e.target.value;
+                                if (!userEditedRef.current) {
+                                    userEditedRef.current = true;
+                                    if (initialConformance) {
+                                        setLocalConformance(initialConformance);
+                                    }
+                                }
+                                setText(nextValue);
                                 if (onUpdateLineText) {
-                                    onUpdateLineText(line.index, e.target.value);
+                                    onUpdateLineText(line.index, nextValue);
                                 }
                             }}
                             onKeyDown={(e) => {
@@ -297,6 +319,6 @@ const ReviewLineResolver = ({
             </div>
         </div>
     );
-};
+});
 
 export default ReviewLineResolver;
