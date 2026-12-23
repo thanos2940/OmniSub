@@ -26,6 +26,9 @@ const buildLightweightUniverse = (projData) => {
     };
 };
 
+const EMPTY_ETAGS = () => ({ project: null, tokenSummary: null, episodes: null, universe: null });
+const getHeaderEtag = (res) => res?.headers?.etag ?? res?.headers?.ETag ?? null;
+
 export const useProjectDetail = ({ projectName, addJob, activeJobs, toast }) => {
     const { confirm } = useDialogs();
     const [project, setProject] = useState(null);
@@ -42,6 +45,9 @@ export const useProjectDetail = ({ projectName, addJob, activeJobs, toast }) => 
     const abortControllerRef = useRef(null);
     const inFlightRef = useRef(null);
     const lastSilentCompletedRef = useRef(0);
+    const etagsRef = useRef(EMPTY_ETAGS());
+    const projectTypeRef = useRef(null);
+    const isUniverseRef = useRef(false);
     const aiActionInFlightRef = useRef({});
     const isBatchExtractingRef = useRef(false);
     const isBatchDownloadingRef = useRef(false);
@@ -67,6 +73,7 @@ export const useProjectDetail = ({ projectName, addJob, activeJobs, toast }) => 
         } else {
             abortControllerRef.current?.abort();
             abortControllerRef.current = null;
+            etagsRef.current = EMPTY_ETAGS();
         }
 
         const controller = typeof AbortController === 'function' ? new AbortController() : null;
@@ -82,15 +89,19 @@ export const useProjectDetail = ({ projectName, addJob, activeJobs, toast }) => 
         const entry = { gen, promise: null };
         inFlightRef.current = entry;
 
+        const projEtag = silent ? etagsRef.current.project : null;
+        const tokenEtag = silent ? etagsRef.current.tokenSummary : null;
+        const epEtag = silent ? etagsRef.current.episodes : null;
+
         const run = (async () => {
             try {
                 const [projRes, tokenRes, epRes] = await Promise.all([
-                    api.getProject(projectName, signal),
-                    api.getProjectTokenSummary(projectName, signal).catch((err) => {
+                    api.getProject(projectName, signal, projEtag),
+                    api.getProjectTokenSummary(projectName, signal, tokenEtag).catch((err) => {
                         if (isCanceledError(err, signal)) throw err;
                         return { data: null };
                     }),
-                    api.getEpisodes(projectName, signal).catch((err) => {
+                    api.getEpisodes(projectName, signal, epEtag).catch((err) => {
                         if (isCanceledError(err, signal)) throw err;
                         return { data: [] };
                     }),
@@ -98,26 +109,72 @@ export const useProjectDetail = ({ projectName, addJob, activeJobs, toast }) => 
 
                 if (!isMounted.current || signal?.aborted || gen !== loadGenRef.current) return;
 
-                const projData = projRes.data;
-                const isUni = Boolean(projData?.is_universe || projData?.type === 'parent');
-                let uniData = buildLightweightUniverse(projData);
+                const projUnchanged = projRes?.status === 304;
+                if (projUnchanged) {
+                    const nextProjEtag = getHeaderEtag(projRes);
+                    if (nextProjEtag) etagsRef.current.project = nextProjEtag;
+                } else {
+                    const projData = projRes.data;
+                    etagsRef.current.project = getHeaderEtag(projRes);
+                    projectTypeRef.current = projData?.type ?? null;
+                    isUniverseRef.current = Boolean(projData?.is_universe || projData?.type === 'parent');
+                }
+
+                const isUni = isUniverseRef.current;
+                let uniRes = null;
 
                 if (isUni) {
-                    const uniRes = await api.getUniverse(projectName, signal).catch((err) => {
+                    const uniEtag = silent ? etagsRef.current.universe : null;
+                    uniRes = await api.getUniverse(projectName, signal, uniEtag).catch((err) => {
                         if (isCanceledError(err, signal)) throw err;
                         return { data: null };
                     });
                     if (!isMounted.current || signal?.aborted || gen !== loadGenRef.current) return;
-                    if (uniRes.data) {
-                        uniData = uniRes.data;
-                    }
+                } else {
+                    etagsRef.current.universe = null;
                 }
 
-                setProject(projData);
-                setTokenSummary(tokenRes.data);
-                setUniverse(uniData);
-                setSubprojects(uniData?.is_universe ? (uniData.members || []) : []);
-                if (projData.type !== 'parent') setEpisodes(epRes.data || []);
+                if (!projUnchanged) {
+                    setProject(projRes.data);
+                }
+
+                if (tokenRes?.status === 304) {
+                    const nextTokenEtag = getHeaderEtag(tokenRes);
+                    if (nextTokenEtag) etagsRef.current.tokenSummary = nextTokenEtag;
+                } else {
+                    etagsRef.current.tokenSummary = getHeaderEtag(tokenRes);
+                    setTokenSummary(tokenRes.data);
+                }
+
+                if (isUni) {
+                    if (uniRes?.status === 304) {
+                        const nextUniEtag = getHeaderEtag(uniRes);
+                        if (nextUniEtag) etagsRef.current.universe = nextUniEtag;
+                    } else {
+                        etagsRef.current.universe = getHeaderEtag(uniRes);
+                        if (uniRes?.data) {
+                            setUniverse(uniRes.data);
+                            setSubprojects(uniRes.data.is_universe ? (uniRes.data.members || []) : []);
+                        } else if (!projUnchanged) {
+                            const fallbackUni = buildLightweightUniverse(projRes.data);
+                            setUniverse(fallbackUni);
+                            setSubprojects(fallbackUni?.is_universe ? (fallbackUni.members || []) : []);
+                        }
+                    }
+                } else if (!projUnchanged) {
+                    const lightUni = buildLightweightUniverse(projRes.data);
+                    setUniverse(lightUni);
+                    setSubprojects([]);
+                }
+
+                if (epRes?.status === 304) {
+                    const nextEpEtag = getHeaderEtag(epRes);
+                    if (nextEpEtag) etagsRef.current.episodes = nextEpEtag;
+                } else {
+                    etagsRef.current.episodes = getHeaderEtag(epRes);
+                    if (projectTypeRef.current !== 'parent') setEpisodes(epRes.data || []);
+                }
+
                 if (silent) {
                     lastSilentCompletedRef.current = Date.now();
                 }
@@ -146,6 +203,9 @@ export const useProjectDetail = ({ projectName, addJob, activeJobs, toast }) => 
 
     useEffect(() => {
         lastSilentCompletedRef.current = 0;
+        etagsRef.current = EMPTY_ETAGS();
+        projectTypeRef.current = null;
+        isUniverseRef.current = false;
         loadData(false);
         return () => {
             loadGenRef.current += 1;

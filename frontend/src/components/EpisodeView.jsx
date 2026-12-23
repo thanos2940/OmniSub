@@ -517,22 +517,39 @@ const EpisodeView = () => {
         await loadData(true, { signal, rethrow: true });
     }, [loadData]);
 
+    const pendingEventRefreshRef = React.useRef(false);
+
     // Live update on agent task submission or disk sync completion
     useEffect(() => {
+        pendingEventRefreshRef.current = false;
         const handleRefresh = (e) => {
             const detail = e?.detail || {};
             if (
                 (!detail.project_name || detail.project_name.toLowerCase() === projectName.toLowerCase()) &&
                 (!detail.episode_name || detail.episode_name.toLowerCase() === episodeName.toLowerCase())
             ) {
+                if (dirtyRef.current) return;
+                if (typeof document !== 'undefined' && document.hidden) {
+                    pendingEventRefreshRef.current = true;
+                    return;
+                }
+                loadData(true);
+            }
+        };
+        const handleVisibilityChange = () => {
+            if (typeof document !== 'undefined' && !document.hidden && pendingEventRefreshRef.current) {
+                pendingEventRefreshRef.current = false;
                 if (!dirtyRef.current) loadData(true);
             }
         };
         window.addEventListener('omnisub:agent-submitted', handleRefresh);
         window.addEventListener('omnisub:sync-completed', handleRefresh);
+        document.addEventListener('visibilitychange', handleVisibilityChange);
         return () => {
+            pendingEventRefreshRef.current = false;
             window.removeEventListener('omnisub:agent-submitted', handleRefresh);
             window.removeEventListener('omnisub:sync-completed', handleRefresh);
+            document.removeEventListener('visibilitychange', handleVisibilityChange);
         };
     }, [projectName, episodeName, loadData]);
 

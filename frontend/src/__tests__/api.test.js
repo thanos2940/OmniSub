@@ -24,7 +24,11 @@ describe('api', () => {
         const controller = new AbortController();
         await api.getProject('Show', controller.signal);
         expect(axios.get.mock.calls[0][0]).toMatch(/\/projects\/Show$/);
-        expect(axios.get.mock.calls[0][1]).toEqual({ signal: controller.signal });
+        expect(axios.get.mock.calls[0][1]).toMatchObject({
+            headers: {},
+            signal: controller.signal,
+        });
+        expect(axios.get.mock.calls[0][1].validateStatus(304)).toBe(true);
 
         await api.getEpisode('Show', 'S01E01', 'W/"e1"', controller.signal);
         expect(axios.get.mock.calls[1][0]).toMatch(/\/projects\/Show\/episodes\/S01E01$/);
@@ -272,5 +276,51 @@ describe('api', () => {
         expect(url2).toMatch(/\/api\/system\/updates\/status$/);
         expect(config2.headers).toEqual({});
         expect(config2.validateStatus(304)).toBe(true);
+    });
+
+    it('project detail getters forward optional etag via conditionalGet and allow status 304', async () => {
+        const controller = new AbortController();
+
+        await api.getProject('Show', controller.signal, 'W/"proj-1"');
+        expect(axios.get.mock.calls[0][0]).toMatch(/\/projects\/Show$/);
+        expect(axios.get.mock.calls[0][1]).toMatchObject({
+            headers: { 'If-None-Match': 'W/"proj-1"' },
+            signal: controller.signal,
+        });
+        expect(axios.get.mock.calls[0][1].validateStatus(304)).toBe(true);
+
+        await api.getProjectTokenSummary('Show', controller.signal, 'W/"tok-1"');
+        expect(axios.get.mock.calls[1][0]).toMatch(/\/projects\/Show\/token-summary$/);
+        expect(axios.get.mock.calls[1][1]).toMatchObject({
+            headers: { 'If-None-Match': 'W/"tok-1"' },
+            signal: controller.signal,
+        });
+        expect(axios.get.mock.calls[1][1].validateStatus(304)).toBe(true);
+
+        await api.getEpisodes('Show', controller.signal, 'W/"eps-1"');
+        expect(axios.get.mock.calls[2][0]).toMatch(/\/projects\/Show\/episodes$/);
+        expect(axios.get.mock.calls[2][1]).toMatchObject({
+            headers: { 'If-None-Match': 'W/"eps-1"' },
+            signal: controller.signal,
+        });
+        expect(axios.get.mock.calls[2][1].validateStatus(304)).toBe(true);
+
+        await api.getUniverse('Show', controller.signal, 'W/"uni-1"');
+        expect(axios.get.mock.calls[3][0]).toMatch(/\/api\/projects\/Show\/universe$/);
+        expect(axios.get.mock.calls[3][1]).toMatchObject({
+            headers: { 'If-None-Match': 'W/"uni-1"' },
+            signal: controller.signal,
+        });
+        expect(axios.get.mock.calls[3][1].validateStatus(304)).toBe(true);
+
+        // Preserve backwards compatibility with options object { lightweight: true }
+        await api.getUniverse('Show', controller.signal, { lightweight: true, etag: 'W/"uni-light"' });
+        expect(axios.get.mock.calls[4][0]).toMatch(/\/api\/projects\/Show\/universe$/);
+        expect(axios.get.mock.calls[4][1]).toMatchObject({
+            headers: { 'If-None-Match': 'W/"uni-light"' },
+            params: { lightweight: true },
+            signal: controller.signal,
+        });
+        expect(axios.get.mock.calls[4][1].validateStatus(304)).toBe(true);
     });
 });

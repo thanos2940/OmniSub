@@ -213,4 +213,106 @@ describe('useProjectDetail', () => {
         expect(errSpy).not.toHaveBeenCalled();
         errSpy.mockRestore();
     });
+
+    it('forwards cached ETags on silent reloads, skips state updates on 304, and resets ETags on authoritative reload or project switch', async () => {
+        const projObj = { name: 'Show', type: 'show' };
+        const tokenObj = { total_static_tokens: 150 };
+        const epsArr = [{ name: 'S01E01', translated: false }];
+
+        api.getProject.mockResolvedValueOnce({ status: 200, headers: { etag: 'W/"p1"' }, data: projObj });
+        api.getProjectTokenSummary.mockResolvedValueOnce({ status: 200, headers: { etag: 'W/"t1"' }, data: tokenObj });
+        api.getEpisodes.mockResolvedValueOnce({ status: 200, headers: { etag: 'W/"e1"' }, data: epsArr });
+
+        const { result, rerender } = renderHook(
+            ({ projectName }) => useProjectDetail({ projectName, activeJobs: {} }),
+            { initialProps: { projectName: 'Show' } },
+        );
+        await flush();
+
+        // Initial load sends null ETags
+        expect(api.getProject.mock.calls[0][2]).toBeNull();
+        expect(api.getProjectTokenSummary.mock.calls[0][2]).toBeNull();
+        expect(api.getEpisodes.mock.calls[0][2]).toBeNull();
+        expect(result.current.project).toBe(projObj);
+        expect(result.current.tokenSummary).toBe(tokenObj);
+        expect(result.current.episodes).toBe(epsArr);
+        const initialUniverse = result.current.universe;
+
+        // Silent reload passes stored ETags and preserves exact state references on 304
+        api.getProject.mockResolvedValueOnce({ status: 304, headers: { etag: 'W/"p1"' }, data: '' });
+        api.getProjectTokenSummary.mockResolvedValueOnce({ status: 304, headers: { etag: 'W/"t1"' }, data: '' });
+        api.getEpisodes.mockResolvedValueOnce({ status: 304, headers: { etag: 'W/"e1"' }, data: '' });
+
+        await act(async () => { await result.current.loadData(true); });
+        await flush();
+
+        expect(api.getProject.mock.calls[1][2]).toBe('W/"p1"');
+        expect(api.getProjectTokenSummary.mock.calls[1][2]).toBe('W/"t1"');
+        expect(api.getEpisodes.mock.calls[1][2]).toBe('W/"e1"');
+        expect(result.current.project).toBe(projObj);
+        expect(result.current.tokenSummary).toBe(tokenObj);
+        expect(result.current.episodes).toBe(epsArr);
+        expect(result.current.universe).toBe(initialUniverse);
+
+        // Authoritative loadData(false) resets ETags and sends null
+        const projObj2 = { name: 'Show', type: 'show', translation_priority: 'high' };
+        api.getProject.mockResolvedValueOnce({ status: 200, headers: { etag: 'W/"p2"' }, data: projObj2 });
+        api.getProjectTokenSummary.mockResolvedValueOnce({ status: 200, headers: { etag: 'W/"t2"' }, data: tokenObj });
+        api.getEpisodes.mockResolvedValueOnce({ status: 200, headers: { etag: 'W/"e2"' }, data: epsArr });
+
+        await act(async () => { await result.current.loadData(false); });
+        await flush();
+
+        expect(api.getProject.mock.calls[2][2]).toBeNull();
+        expect(api.getProjectTokenSummary.mock.calls[2][2]).toBeNull();
+        expect(api.getEpisodes.mock.calls[2][2]).toBeNull();
+        expect(result.current.project).toBe(projObj2);
+
+        // Switching projectName resets ETags and sends null
+        api.getProject.mockResolvedValueOnce({ status: 200, headers: { etag: 'W/"pB"' }, data: { name: 'OtherShow', type: 'show' } });
+        api.getProjectTokenSummary.mockResolvedValueOnce({ status: 200, headers: { etag: 'W/"tB"' }, data: null });
+        api.getEpisodes.mockResolvedValueOnce({ status: 200, headers: { etag: 'W/"eB"' }, data: [] });
+
+        rerender({ projectName: 'OtherShow' });
+        await flush();
+
+        expect(api.getProject.mock.calls[3][0]).toBe('OtherShow');
+        expect(api.getProject.mock.calls[3][2]).toBeNull();
+        expect(api.getProjectTokenSummary.mock.calls[3][2]).toBeNull();
+        expect(api.getEpisodes.mock.calls[3][2]).toBeNull();
+    });
+
+    it('preserves parent type gating and universe ETag handling when getProject returns 304', async () => {
+        const parentProj = { name: 'Franchise', type: 'parent', is_universe: true };
+        const uniOverview = { name: 'Franchise', universe: 'Franchise', is_universe: true, members: [{ name: 'S1' }] };
+
+        api.getProject.mockResolvedValueOnce({ status: 200, headers: { etag: 'W/"up1"' }, data: parentProj });
+        api.getProjectTokenSummary.mockResolvedValueOnce({ status: 200, headers: { etag: 'W/"ut1"' }, data: null });
+        api.getEpisodes.mockResolvedValueOnce({ status: 200, headers: { etag: 'W/"ue1"' }, data: [] });
+        api.getUniverse.mockResolvedValueOnce({ status: 200, headers: { etag: 'W/"uu1"' }, data: uniOverview });
+
+        const { result } = renderHook(() => useProjectDetail({ projectName: 'Franchise', activeJobs: {} }));
+        await flush();
+
+        expect(result.current.project).toBe(parentProj);
+        expect(result.current.universe).toBe(uniOverview);
+        expect(result.current.subprojects).toBe(uniOverview.members);
+        expect(result.current.episodes).toEqual([]);
+
+        // Silent reload: getProject 304, getUniverse 304, getEpisodes 200 -> parent gating still skips setEpisodes
+        api.getProject.mockResolvedValueOnce({ status: 304, headers: { etag: 'W/"up1"' }, data: '' });
+        api.getProjectTokenSummary.mockResolvedValueOnce({ status: 304, headers: { etag: 'W/"ut1"' }, data: '' });
+        api.getEpisodes.mockResolvedValueOnce({ status: 200, headers: { etag: 'W/"ue2"' }, data: [{ name: 'Unexpected' }] });
+        api.getUniverse.mockResolvedValueOnce({ status: 304, headers: { etag: 'W/"uu1"' }, data: '' });
+
+        await act(async () => { await result.current.loadData(true); });
+        await flush();
+
+        expect(api.getUniverse).toHaveBeenCalledTimes(2);
+        expect(api.getUniverse.mock.calls[1][2]).toBe('W/"uu1"');
+        expect(result.current.project).toBe(parentProj);
+        expect(result.current.universe).toBe(uniOverview);
+        expect(result.current.subprojects).toBe(uniOverview.members);
+        expect(result.current.episodes).toEqual([]);
+    });
 });

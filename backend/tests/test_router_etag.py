@@ -517,3 +517,204 @@ class TestSystemUpdateStatusSubprocessAndEventLoop:
         assert svc.get_current_version_info()["commit_hash"] == "3" * 40
         assert len(calls) > 0
 
+
+# ---------------------------------------------------------------------------
+# Project detail endpoints:
+#   - GET /projects/{project_name} and /api/projects/{project_name}
+#   - GET /projects/{project_name}/token-summary
+#   - GET /projects/{project_name}/episodes
+#   - GET /api/projects/{project_name}/universe
+# ---------------------------------------------------------------------------
+
+class TestProjectDetailEtag:
+
+    @pytest.mark.parametrize("path", ["/projects/EtagShow", "/api/projects/EtagShow"])
+    def test_get_project_etag_304_invalidation_and_aliases(self, client, monkeypatch, path):
+        from routers import projects as projects_router
+        from services import universe as uv
+        from utils import storage
+
+        meta_state = {
+            "name": "EtagShow",
+            "type": "show",
+            "target_language": "English",
+            "translation_priority": "normal",
+            "glossary": {"terms": []},
+        }
+        skip_state = {"folder": None}
+
+        monkeypatch.setattr(storage, "load_resolved_project_metadata", lambda name: dict(meta_state) if name == "EtagShow" else None)
+        monkeypatch.setattr(projects_router, "_skip_marker_folder", lambda m: skip_state["folder"])
+        monkeypatch.setattr(uv, "membership", lambda name: {"universe": None, "is_universe": False, "universe_show_name": None})
+
+        first = client.get(path)
+        assert first.status_code == 200
+        etag1 = first.headers.get("etag")
+        assert etag1 and etag1.startswith('W/"')
+        assert first.json()["name"] == "EtagShow"
+        assert first.json()["skip_marker_folder"] is None
+
+        second = client.get(path, headers={"If-None-Match": etag1})
+        assert second.status_code == 304
+        assert not second.content
+        assert second.headers.get("etag") == etag1
+
+        stale = client.get(path, headers={"If-None-Match": 'W/"stale-project"'})
+        assert stale.status_code == 200
+        assert stale.headers.get("etag") == etag1
+
+        # Disk skip-marker change invalidates ETag
+        skip_state["folder"] = "/media/shows/EtagShow"
+        marker_resp = client.get(path, headers={"If-None-Match": etag1})
+        assert marker_resp.status_code == 200
+        etag2 = marker_resp.headers.get("etag")
+        assert etag2 and etag2 != etag1
+        assert marker_resp.json()["skip_marker_folder"] == "/media/shows/EtagShow"
+
+        # Metadata mutation invalidates ETag
+        meta_state["translation_priority"] = "high"
+        mutated = client.get(path, headers={"If-None-Match": etag2})
+        assert mutated.status_code == 200
+        assert mutated.headers.get("etag") != etag2
+        assert mutated.json()["translation_priority"] == "high"
+
+    def test_get_project_token_summary_etag_304_and_invalidation(self, client, monkeypatch):
+        from utils import storage
+
+        meta_state = {
+            "name": "EtagShow",
+            "target_language": "English",
+            "context_guide": "Initial context",
+            "glossary": {"terms": [{"original": "A", "translation": "B"}]},
+        }
+        monkeypatch.setattr(storage, "load_project_metadata", lambda name: dict(meta_state) if name == "EtagShow" else None)
+
+        first = client.get("/projects/EtagShow/token-summary")
+        assert first.status_code == 200
+        etag1 = first.headers.get("etag")
+        assert etag1 and etag1.startswith('W/"')
+        assert "total_static_tokens" in first.json()
+
+        second = client.get("/projects/EtagShow/token-summary", headers={"If-None-Match": etag1})
+        assert second.status_code == 304
+        assert not second.content
+        assert second.headers.get("etag") == etag1
+
+        stale = client.get("/projects/EtagShow/token-summary", headers={"If-None-Match": 'W/"stale-tokens"'})
+        assert stale.status_code == 200
+
+        meta_state["context_guide"] = "Much longer updated context guide with new details"
+        mutated = client.get("/projects/EtagShow/token-summary", headers={"If-None-Match": etag1})
+        assert mutated.status_code == 200
+        assert mutated.headers.get("etag") != etag1
+
+    def test_list_episodes_etag_304_and_invalidation(self, client, monkeypatch):
+        from utils import storage
+
+        episodes_state = [
+            {"name": "S01E01", "translated": False, "line_count": 100},
+            {"name": "S01E02", "translated": True, "line_count": 120},
+        ]
+        monkeypatch.setattr(storage, "list_episodes_with_metadata", lambda name: [dict(e) for e in episodes_state])
+
+        first = client.get("/projects/EtagShow/episodes")
+        assert first.status_code == 200
+        etag1 = first.headers.get("etag")
+        assert etag1 and etag1.startswith('W/"')
+        assert len(first.json()) == 2
+
+        second = client.get("/projects/EtagShow/episodes", headers={"If-None-Match": etag1})
+        assert second.status_code == 304
+        assert not second.content
+        assert second.headers.get("etag") == etag1
+
+        stale = client.get("/projects/EtagShow/episodes", headers={"If-None-Match": 'W/"stale-episodes"'})
+        assert stale.status_code == 200
+        assert len(stale.json()) == 2
+
+        episodes_state[0]["translated"] = True
+        mutated = client.get("/projects/EtagShow/episodes", headers={"If-None-Match": etag1})
+        assert mutated.status_code == 200
+        assert mutated.headers.get("etag") != etag1
+        assert mutated.json()[0]["translated"] is True
+
+    def test_universe_overview_etag_304_and_invalidation(self, client, monkeypatch):
+        from services import universe as uv
+
+        overview_state = {
+            "name": "EtagUni",
+            "universe": "EtagUni",
+            "is_universe": True,
+            "members": [{"name": "SpinOff"}],
+            "candidates": [],
+            "conflicts": [],
+        }
+        membership_state = {
+            "name": "EtagUni",
+            "universe": "EtagUni",
+            "is_universe": True,
+            "universe_show_name": "EtagUni",
+        }
+        monkeypatch.setattr(uv, "overview", lambda name: dict(overview_state))
+        monkeypatch.setattr(uv, "membership", lambda name: dict(membership_state))
+
+        first = client.get("/api/projects/EtagUni/universe")
+        assert first.status_code == 200
+        etag1 = first.headers.get("etag")
+        assert etag1 and etag1.startswith('W/"')
+        assert first.json()["members"] == [{"name": "SpinOff"}]
+
+        second = client.get("/api/projects/EtagUni/universe", headers={"If-None-Match": etag1})
+        assert second.status_code == 304
+        assert not second.content
+        assert second.headers.get("etag") == etag1
+
+        # lightweight=true returns a distinct payload & ETag
+        light = client.get("/api/projects/EtagUni/universe?lightweight=true", headers={"If-None-Match": etag1})
+        assert light.status_code == 200
+        light_etag = light.headers.get("etag")
+        assert light_etag and light_etag != etag1
+        light_304 = client.get("/api/projects/EtagUni/universe?lightweight=true", headers={"If-None-Match": light_etag})
+        assert light_304.status_code == 304
+        assert not light_304.content
+
+        # Stale ETag refreshes cleanly
+        stale = client.get("/api/projects/EtagUni/universe", headers={"If-None-Match": 'W/"stale-uni"'})
+        assert stale.status_code == 200
+
+        # Mutation invalidates ETag
+        overview_state["members"] = [{"name": "SpinOff"}, {"name": "Sequel"}]
+        mutated = client.get("/api/projects/EtagUni/universe", headers={"If-None-Match": etag1})
+        assert mutated.status_code == 200
+        assert mutated.headers.get("etag") != etag1
+        assert len(mutated.json()["members"]) == 2
+
+    @pytest.mark.asyncio
+    async def test_direct_python_calls_without_request_return_raw_payloads(self, monkeypatch):
+        from routers import episodes as episodes_router
+        from routers import projects as projects_router
+        from routers import universes as universes_router
+        from services import universe as uv
+        from utils import storage
+
+        meta = {"name": "DirectShow", "type": "show", "target_language": "English", "glossary": {"terms": []}, "context_guide": ""}
+        monkeypatch.setattr(storage, "load_resolved_project_metadata", lambda name: dict(meta))
+        monkeypatch.setattr(storage, "load_project_metadata", lambda name: dict(meta))
+        monkeypatch.setattr(projects_router, "_skip_marker_folder", lambda m: None)
+        monkeypatch.setattr(storage, "list_episodes_with_metadata", lambda name: [{"name": "S01E01"}])
+        monkeypatch.setattr(uv, "membership", lambda name: {"universe": None, "is_universe": False, "universe_show_name": None})
+        monkeypatch.setattr(uv, "overview", lambda name: {"name": name, "universe": None, "is_universe": False, "members": []})
+
+        proj = await projects_router.get_project("DirectShow")
+        assert isinstance(proj, dict) and proj["name"] == "DirectShow"
+
+        tok = await projects_router.get_project_token_summary("DirectShow")
+        assert isinstance(tok, dict) and "total_static_tokens" in tok
+
+        eps = await episodes_router.list_episodes("DirectShow")
+        assert isinstance(eps, list) and eps == [{"name": "S01E01"}]
+
+        uni = await universes_router.universe_overview("DirectShow")
+        assert isinstance(uni, dict) and uni["name"] == "DirectShow"
+
+

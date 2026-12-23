@@ -3,10 +3,11 @@
 import asyncio
 from typing import Dict, List, Optional
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel
 
 from services import universe as uv
+from utils.http_etag import conditional_json_response
 
 router = APIRouter()
 
@@ -46,10 +47,11 @@ async def create_universe(request: CreateUniverseRequest):
 
 
 @router.get("/api/projects/{project_name}/universe")
-async def universe_overview(project_name: str, lightweight: bool = False):
+async def universe_overview(project_name: str, lightweight: bool = False, request: Request = None):
     """The universe a project belongs to (or is): its shows, the terms worth sharing and the conflicts."""
     fn = uv.membership if lightweight else uv.overview
-    return await asyncio.to_thread(_run, fn, project_name)
+    payload = await asyncio.to_thread(_run, fn, project_name)
+    return conditional_json_response(request, payload)
 
 
 @router.post("/api/projects/{project_name}/universe/members")

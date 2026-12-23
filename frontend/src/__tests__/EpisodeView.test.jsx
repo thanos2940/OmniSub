@@ -428,4 +428,62 @@ describe('EpisodeView loads', () => {
         expect(signals[1].aborted).toBe(true);
         expect(errSpy).not.toHaveBeenCalled();
     });
+
+    it('defers omnisub:agent-submitted and omnisub:sync-completed refreshes while hidden and coalesces on visibilitychange', async () => {
+        api.getEpisode
+            .mockResolvedValueOnce(episode('v1', 'e1'))
+            .mockResolvedValueOnce(episode('v2', 'e2'));
+
+        renderAt('/project/Show/episode/E1');
+        await flush();
+        expect(api.getEpisode).toHaveBeenCalledTimes(1);
+
+        // Hide the tab and dispatch multiple matching events -> zero GET requests while hidden.
+        Object.defineProperty(document, 'hidden', { configurable: true, value: true });
+        act(() => {
+            window.dispatchEvent(new CustomEvent('omnisub:agent-submitted', { detail: { project_name: 'Show', episode_name: 'E1' } }));
+            window.dispatchEvent(new CustomEvent('omnisub:sync-completed', { detail: { project_name: 'Show' } }));
+            window.dispatchEvent(new CustomEvent('omnisub:agent-submitted', { detail: { project_name: 'Show', episode_name: 'E1' } }));
+        });
+        await flush();
+        expect(api.getEpisode).toHaveBeenCalledTimes(1);
+
+        // Becoming visible triggers exactly one coalesced refresh.
+        Object.defineProperty(document, 'hidden', { configurable: true, value: false });
+        act(() => {
+            document.dispatchEvent(new Event('visibilitychange'));
+        });
+        await flush();
+        expect(api.getEpisode).toHaveBeenCalledTimes(2);
+        expect(screen.getByLabelText('line 0')).toHaveValue('v2');
+
+        // Another visibilitychange with no pending events does not refetch.
+        act(() => {
+            document.dispatchEvent(new Event('visibilitychange'));
+        });
+        await flush();
+        expect(api.getEpisode).toHaveBeenCalledTimes(2);
+    });
+
+    it('does not trigger deferred refresh on visibilitychange when editor has unsaved edits', async () => {
+        api.getEpisode.mockResolvedValue(episode('v1', 'e1'));
+
+        renderAt('/project/Show/episode/E1');
+        await flush();
+        expect(api.getEpisode).toHaveBeenCalledTimes(1);
+
+        // Mark dirty, hide tab, emit events, then return to visible -> still no reload.
+        fireEvent.change(screen.getByLabelText('line 0'), { target: { value: 'local edit' } });
+        Object.defineProperty(document, 'hidden', { configurable: true, value: true });
+        act(() => {
+            window.dispatchEvent(new CustomEvent('omnisub:agent-submitted', { detail: { project_name: 'Show', episode_name: 'E1' } }));
+        });
+        Object.defineProperty(document, 'hidden', { configurable: true, value: false });
+        act(() => {
+            document.dispatchEvent(new Event('visibilitychange'));
+        });
+        await flush();
+        expect(api.getEpisode).toHaveBeenCalledTimes(1);
+        expect(screen.getByLabelText('line 0')).toHaveValue('local edit');
+    });
 });
