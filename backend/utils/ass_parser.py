@@ -719,6 +719,7 @@ def reconstruct_ass(
     target_font: Optional[str] = None,
     target_lang_code: Optional[str] = None,
     deleted_event_indices: Optional[set[int]] = None,
+    primary_lang_code: Optional[str] = None,
 ) -> str:
     """Rebuild an .ass file, re-injecting translations into translatable events.
 
@@ -734,6 +735,10 @@ def reconstruct_ass(
     ``target_lang_code`` / ``target_font`` remaps style font families to a font
     with full Unicode coverage (e.g. Arial for Greek), fixing missing characters
     like 'π' and 'μ' in players.
+
+    ``primary_lang_code`` scopes legacy ``entry["translated"]`` fallbacks via
+    ``get_entry_translation`` so secondary-language exports never leak
+    primary-language text.
     """
     chosen_font = _ass_target_font(target_lang_code, target_font)
 
@@ -785,7 +790,13 @@ def reconstruct_ass(
         # rebuild with plain rows) we can't tell deletions from never-surfaced events,
         # so every event is preserved as before.
         has_any_translation = any(
-            bool((e.get("translations", {}) or {}).get(target_lang_code) or e.get("translated"))
+            bool(
+                get_entry_translation(
+                    e,
+                    target_lang_code=target_lang_code,
+                    primary_lang_code=primary_lang_code,
+                )
+            )
             for e in parsed_data
             if not e.get("deleted")
         )
@@ -872,9 +883,11 @@ def reconstruct_ass(
                     tc_pair = _parse_srt_timecode_ms(entry.get("timecode", ""))
                     if tc_pair is not None:
                         target.start, target.end = tc_pair
-                    text = entry.get("translated") or ""
-                    if target_lang_code:
-                        text = (entry.get("translations", {}) or {}).get(target_lang_code) or text
+                    text = get_entry_translation(
+                        entry,
+                        target_lang_code=target_lang_code,
+                        primary_lang_code=primary_lang_code,
+                    )
                     if text and not is_untranslatable_text(visible):
                         prefix = _reconcile_prefix_tags(raw_prefix, raw_inline_tags)
                         suffix = _sanitize_tag_blocks(raw_suffix)
@@ -890,9 +903,11 @@ def reconstruct_ass(
             if orphan_entries:
                 fallback_style = "Default" if "Default" in subs.styles else (next(iter(subs.styles), "Default"))
                 for entry in orphan_entries:
-                    text = entry.get("translated") or ""
-                    if target_lang_code:
-                        text = (entry.get("translations", {}) or {}).get(target_lang_code) or text
+                    text = get_entry_translation(
+                        entry,
+                        target_lang_code=target_lang_code,
+                        primary_lang_code=primary_lang_code,
+                    )
                     if not text:
                         text = entry.get("original") or ""
                     tc_pair = _parse_srt_timecode_ms(entry.get("timecode", ""))
@@ -957,9 +972,11 @@ def reconstruct_ass(
                 if meta.get("translatable"):
                     text = ""
                     if has_any_translation:
-                        text = entry.get("translated") or ""
-                        if target_lang_code:
-                            text = (entry.get("translations", {}) or {}).get(target_lang_code) or text
+                        text = get_entry_translation(
+                            entry,
+                            target_lang_code=target_lang_code,
+                            primary_lang_code=primary_lang_code,
+                        )
                     # An event nobody translated keeps its authored text — blanking it
                     # would silently delete signs and info cards from the output.
                     if text and not is_untranslatable_text(entry.get("original", ""), kind=meta.get("kind")):
@@ -1011,9 +1028,11 @@ def reconstruct_ass(
         meta = entry.get("_ass", {}) or {}
         text = ""
         if meta.get("translatable", True):
-            text = entry.get("translated") or ""
-            if target_lang_code:
-                text = (entry.get("translations", {}) or {}).get(target_lang_code) or text
+            text = get_entry_translation(
+                entry,
+                target_lang_code=target_lang_code,
+                primary_lang_code=primary_lang_code,
+            )
         if meta.get("translatable", True) and (text or "raw_text" not in meta):
             prefix = _reconcile_prefix_tags(
                 meta.get("prefix_tags", ""),

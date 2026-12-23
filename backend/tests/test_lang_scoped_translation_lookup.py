@@ -998,3 +998,302 @@ class TestComparisonRetranslationSecondaryLang:
         assert saved[0]["translated"] == "Νέο ελληνικό"
         assert saved[0]["previous_translated"] == "Παλιό ελληνικό"
 
+
+# ---------------------------------------------------------------------------
+# 11. ASS reconstruction language scoping across all branches and wrappers
+# ---------------------------------------------------------------------------
+
+
+class TestAssReconstructionSecondaryLang:
+    SAMPLE_ASS = (
+        "[Script Info]\n"
+        "Title: Test\n"
+        "ScriptType: v4.00+\n"
+        "PlayResX: 1920\n"
+        "PlayResY: 1080\n\n"
+        "[V4+ Styles]\n"
+        "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, "
+        "Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, "
+        "Alignment, MarginL, MarginR, MarginV, Encoding\n"
+        "Style: Default,Arial,48,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,2,10,10,10,1\n"
+        "Style: Sign,Arial,48,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,2,10,10,10,1\n\n"
+        "[Events]\n"
+        "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+        "Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,{\\i1}Hello world{\\i0}\n"
+        "Dialogue: 0,0:00:04.00,0:00:06.00,Default,,0,0,0,,Goodbye world\n"
+        "Dialogue: 0,0:00:07.00,0:00:09.00,Sign,,0,0,0,,{\\pos(960,120)}CHAPTER 1\n"
+    )
+
+    def _indexed_entries(self):
+        from utils.ass_parser import parse_ass
+
+        entries = parse_ass(self.SAMPLE_ASS)
+        entries[0]["translated"] = "Γεια σου κόσμε"
+        entries[0]["translations"] = {"el": "Γεια σου κόσμε", "es": "Hola mundo"}
+        entries[1]["translated"] = "Αντίο κόσμε"
+        entries[1]["translations"] = {"el": "Αντίο κόσμε"}
+        entries[2]["translated"] = "ΚΕΦΑΛΑΙΟ 1"
+        entries[2]["translations"] = {"el": "ΚΕΦΑΛΑΙΟ 1"}
+        return entries
+
+    def test_reconstruct_subtitle_ass_scopes_secondary_language_and_preserves_authored_events(self):
+        entries = self._indexed_entries()
+
+        out = subtitle_io.reconstruct_subtitle(
+            entries,
+            fmt="ass",
+            original_content=self.SAMPLE_ASS,
+            target_lang_code="es",
+            primary_lang_code="el",
+        )
+
+        assert "{\\i1}Hola mundo{\\i0}" in out
+        assert "Γεια σου κόσμε" not in out
+        assert "Αντίο κόσμε" not in out
+        assert "ΚΕΦΑΛΑΙΟ 1" not in out
+        # Untranslated cue and sign keep their authored ASS text rather than leaking primary Greek
+        assert "Goodbye world" in out
+        assert "{\\pos(960,120)}CHAPTER 1" in out
+
+    def test_reconstruct_ass_indexed_all_untranslated_secondary_does_not_leak_primary(self):
+        from utils.ass_parser import parse_ass, reconstruct_ass
+
+        entries = parse_ass(self.SAMPLE_ASS)
+        entries[0]["translated"] = "Γεια σου κόσμε"
+        entries[0]["translations"] = {"el": "Γεια σου κόσμε"}
+        entries[1]["translated"] = "Αντίο κόσμε"
+        entries[1]["translations"] = {"el": "Αντίο κόσμε"}
+
+        out = reconstruct_ass(
+            entries,
+            original_content=self.SAMPLE_ASS,
+            target_lang_code="es",
+            primary_lang_code="el",
+        )
+
+        assert "Γεια σου κόσμε" not in out
+        assert "Αντίο κόσμε" not in out
+        assert "{\\i1}Hello world{\\i0}" in out
+        assert "Goodbye world" in out
+
+    def test_reconstruct_ass_indexless_slots_never_leak_primary(self):
+        from utils.ass_parser import reconstruct_ass
+
+        plain_rows = [
+            {
+                "id": "1",
+                "timecode": "00:00:01,000 --> 00:00:03,000",
+                "original": "Hello world",
+                "translated": "Γεια σου κόσμε",
+                "translations": {"el": "Γεια σου κόσμε", "es": "Hola mundo"},
+            },
+            {
+                "id": "2",
+                "timecode": "00:00:04,000 --> 00:00:06,000",
+                "original": "Goodbye world",
+                "translated": "Αντίο κόσμε",
+                "translations": {"el": "Αντίο κόσμε"},
+            },
+            {
+                "id": "3",
+                "timecode": "00:00:07,000 --> 00:00:09,000",
+                "original": "CHAPTER 1",
+                "translated": "ΚΕΦΑΛΑΙΟ 1",
+                "translations": {"el": "ΚΕΦΑΛΑΙΟ 1"},
+            },
+        ]
+
+        out = reconstruct_ass(
+            plain_rows,
+            original_content=self.SAMPLE_ASS,
+            target_lang_code="es",
+            primary_lang_code="el",
+        )
+
+        assert "{\\i1}Hola mundo{\\i0}" in out
+        assert "Γεια σου κόσμε" not in out
+        assert "Αντίο κόσμε" not in out
+        assert "ΚΕΦΑΛΑΙΟ 1" not in out
+        assert "Goodbye world" in out
+        assert "{\\pos(960,120)}CHAPTER 1" in out
+
+    def test_reconstruct_ass_orphan_entries_never_leak_primary(self):
+        from utils.ass_parser import reconstruct_ass
+
+        comment_only_ass = (
+            "[Script Info]\nTitle: Comments Only\nScriptType: v4.00+\n\n"
+            "[V4+ Styles]\nFormat: Name, Fontname, Fontsize\nStyle: Default,Arial,20\n\n"
+            "[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+            "Comment: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,Note\n"
+        )
+        plain_rows = [
+            {
+                "id": "1",
+                "timecode": "00:00:01,000 --> 00:00:03,000",
+                "original": "Hello world",
+                "translated": "Γεια σου κόσμε",
+                "translations": {"el": "Γεια σου κόσμε", "es": "Hola mundo"},
+            },
+            {
+                "id": "2",
+                "timecode": "00:00:04,000 --> 00:00:06,000",
+                "original": "Goodbye world",
+                "translated": "Αντίο κόσμε",
+                "translations": {"el": "Αντίο κόσμε"},
+            },
+        ]
+
+        out = reconstruct_ass(
+            plain_rows,
+            original_content=comment_only_ass,
+            target_lang_code="es",
+            primary_lang_code="el",
+        )
+
+        assert "Hola mundo" in out
+        assert "Γεια σου κόσμε" not in out
+        assert "Αντίο κόσμε" not in out
+        assert "Goodbye world" in out
+
+    def test_reconstruct_ass_no_original_fallback_never_leaks_primary(self):
+        from utils.ass_parser import reconstruct_ass
+
+        entries = [
+            {
+                "id": "1",
+                "timecode": "00:00:01,000 --> 00:00:03,000",
+                "original": "Hello world",
+                "translated": "Γεια σου κόσμε",
+                "translations": {"el": "Γεια σου κόσμε", "es": "Hola mundo"},
+                "_ass": {
+                    "kind": "dialogue",
+                    "translatable": True,
+                    "style": "Default",
+                    "start_ms": 1000,
+                    "end_ms": 3000,
+                    "raw_text": "Hello world",
+                },
+            },
+            {
+                "id": "2",
+                "timecode": "00:00:04,000 --> 00:00:06,000",
+                "original": "Goodbye world",
+                "translated": "Αντίο κόσμε",
+                "translations": {"el": "Αντίο κόσμε"},
+                "_ass": {
+                    "kind": "dialogue",
+                    "translatable": True,
+                    "style": "Default",
+                    "start_ms": 4000,
+                    "end_ms": 6000,
+                    "raw_text": "{\\pos(100,100)}Goodbye world",
+                },
+            },
+            {
+                "id": "3",
+                "timecode": "00:00:07,000 --> 00:00:09,000",
+                "original": "No raw text cue",
+                "translated": "Χωρίς raw text",
+                "translations": {"el": "Χωρίς raw text"},
+                "_ass": {
+                    "kind": "dialogue",
+                    "translatable": True,
+                    "style": "Default",
+                    "start_ms": 7000,
+                    "end_ms": 9000,
+                },
+            },
+        ]
+
+        out = reconstruct_ass(
+            entries,
+            original_content=None,
+            target_lang_code="es",
+            primary_lang_code="el",
+        )
+
+        assert "Hola mundo" in out
+        assert "Γεια σου κόσμε" not in out
+        assert "Αντίο κόσμε" not in out
+        assert "Χωρίς raw text" not in out
+        assert "{\\pos(100,100)}Goodbye world" in out
+
+    def test_reconstruct_ass_primary_language_fallback_and_legacy_rows(self):
+        from utils.ass_parser import parse_ass, reconstruct_ass
+
+        # Primary language falls back to entry["translated"] when translations[primary] is absent
+        entries = parse_ass(self.SAMPLE_ASS)
+        entries[0]["translated"] = "Γεια σου κόσμε"
+        entries[0]["translations"] = {}
+        entries[1]["translated"] = "Αντίο κόσμε"
+        entries[1]["translations"] = {"el": "Αντίο κόσμε"}
+
+        out_primary = reconstruct_ass(
+            entries,
+            original_content=self.SAMPLE_ASS,
+            target_lang_code="el",
+            primary_lang_code="el",
+        )
+        assert "{\\i1}Γεια σου κόσμε{\\i0}" in out_primary
+        assert "Αντίο κόσμε" in out_primary
+
+        # Legacy single-language rows without translations dict
+        legacy_entries = parse_ass(self.SAMPLE_ASS)
+        legacy_entries[0]["translated"] = "Γεια σου κόσμε"
+        legacy_entries[1]["translated"] = "Αντίο κόσμε"
+
+        # Without target_lang_code: legacy callers keep working
+        out_unscoped = reconstruct_ass(legacy_entries, original_content=self.SAMPLE_ASS)
+        assert "{\\i1}Γεια σου κόσμε{\\i0}" in out_unscoped
+        assert "Αντίο κόσμε" in out_unscoped
+
+        # With primary_lang_code matching target_lang_code: emits legacy primary
+        out_legacy_el = reconstruct_ass(
+            legacy_entries,
+            original_content=self.SAMPLE_ASS,
+            target_lang_code="el",
+            primary_lang_code="el",
+        )
+        assert "{\\i1}Γεια σου κόσμε{\\i0}" in out_legacy_el
+        assert "Αντίο κόσμε" in out_legacy_el
+
+        # With secondary target_lang_code != primary_lang_code: never leaks legacy primary
+        out_legacy_es = reconstruct_ass(
+            legacy_entries,
+            original_content=self.SAMPLE_ASS,
+            target_lang_code="es",
+            primary_lang_code="el",
+        )
+        assert "Γεια σου κόσμε" not in out_legacy_es
+        assert "Αντίο κόσμε" not in out_legacy_es
+        assert "{\\i1}Hello world{\\i0}" in out_legacy_es
+
+    def test_source_clean_export_ass_forwards_primary_lang_code(self):
+        from utils.ass_parser import parse_ass
+
+        # Legacy entries without translations dict: primary_lang_code="el" must block "es" fallback
+        legacy_entries = parse_ass(self.SAMPLE_ASS)
+        legacy_entries[0]["translated"] = "Γεια σου κόσμε"
+        legacy_entries[1]["translated"] = "Αντίο κόσμε"
+
+        out_without_deleted = source_clean.export_ass(
+            legacy_entries,
+            original_content=self.SAMPLE_ASS,
+            target_lang="es",
+            primary_lang_code="el",
+        )
+        assert "Γεια σου κόσμε" not in out_without_deleted
+        assert "Αντίο κόσμε" not in out_without_deleted
+
+        out_with_deleted = source_clean.export_ass(
+            legacy_entries,
+            original_content=self.SAMPLE_ASS,
+            target_lang="es",
+            deleted_event_indices={2},
+            primary_lang_code="el",
+        )
+        assert "Γεια σου κόσμε" not in out_with_deleted
+        assert "Αντίο κόσμε" not in out_with_deleted
+        assert "CHAPTER 1" not in out_with_deleted
+
+
