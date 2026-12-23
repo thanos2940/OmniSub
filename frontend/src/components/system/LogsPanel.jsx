@@ -1,8 +1,9 @@
-import { useState, useEffect, useCallback, useRef, useMemo } from 'react';
+import { useState, useEffect, useCallback, useRef, useMemo, useDeferredValue } from 'react';
 import { Download, RefreshCw, ScrollText, Search } from 'lucide-react';
 import { api, saveBlob } from '../../api';
 import { useToast } from '../../context/ToastContext';
 import { usePoll } from '../../hooks/usePoll';
+import VirtualizedLogList from '../common/VirtualizedLogList';
 import { Button, Card, EmptyState, Field, INPUT, Spinner, Toggle } from '../ui';
 import { formatBytes } from './systemFormat';
 
@@ -142,11 +143,21 @@ export default function LogsPanel() {
         refresh();
     }, [refresh]);
 
+    const rawLines = data?.lines;
+    const indexedLines = useMemo(() => {
+        if (!rawLines || rawLines.length === 0) return [];
+        return rawLines.map((text) => ({
+            text,
+            lower: text.toLowerCase(),
+            className: lineClass(text),
+        }));
+    }, [rawLines]);
+
+    const deferredFilter = useDeferredValue(filter);
     const shown = useMemo(() => {
-        const all = data?.lines || [];
-        const q = filter.trim().toLowerCase();
-        return q ? all.filter(l => l.toLowerCase().includes(q)) : all;
-    }, [data, filter]);
+        const q = deferredFilter.trim().toLowerCase();
+        return q ? indexedLines.filter((item) => item.lower.includes(q)) : indexedLines;
+    }, [indexedLines, deferredFilter]);
 
     // Newest lines are at the bottom; follow them while the reader is at the bottom.
     useEffect(() => {
@@ -212,19 +223,16 @@ export default function LogsPanel() {
                 {missing ? (
                     <p className="rounded-lg bg-gray-50 p-4 text-sm text-gray-600 dark:bg-gray-900 dark:text-gray-300">This log has not been written yet.</p>
                 ) : (
-                    <div
+                    <VirtualizedLogList
                         ref={box}
+                        items={shown}
+                        wrap={wrap}
                         onScroll={onScroll}
                         className="h-[60vh] select-text overflow-auto rounded-lg border border-gray-200 bg-gray-50 p-3 font-mono text-xs leading-relaxed dark:border-gray-750 dark:bg-gray-950"
                         role="log"
                         aria-label="Log lines"
-                    >
-                        {shown.length === 0 ? (
-                            <span className="text-muted">{data ? 'No line matches the filter.' : 'Loading...'}</span>
-                        ) : shown.map((line, i) => (
-                            <div key={i} className={`${wrap ? 'whitespace-pre-wrap break-words' : 'whitespace-pre'} ${lineClass(line)}`}>{line}</div>
-                        ))}
-                    </div>
+                        emptyState={<span className="text-muted">{data ? 'No line matches the filter.' : 'Loading...'}</span>}
+                    />
                 )}
                 {data && <p className="text-xs text-gray-500 dark:text-gray-400">Showing {shown.length} of the last {data.lines.length} lines.</p>}
             </div>

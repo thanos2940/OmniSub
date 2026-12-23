@@ -1,4 +1,4 @@
-import { useState, useMemo } from 'react';
+import { useCallback, useMemo, useRef, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import { AlertCircle, Ban, FolderSync, History, Plane, ListTodo, Sparkles, Trash2, XCircle } from 'lucide-react';
 import { useJobs } from '../../context/JobContext';
@@ -16,6 +16,16 @@ import useRunnerStatus from './useRunnerStatus';
 import { useLiveWork } from './useLiveWork';
 
 const TAB_IDS = ['queue', 'history', 'autopilot'];
+const EMPTY_LINES = [];
+
+const linesEqual = (a, b) => {
+    if (a === b) return true;
+    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i += 1) {
+        if (a[i] !== b[i]) return false;
+    }
+    return true;
+};
 
 export default function ActivityPage() {
     const toast = useToast();
@@ -39,11 +49,25 @@ export default function ActivityPage() {
     const queueCount = useMemo(() => items.filter(i => isQueueStatus(i.status)).length, [items]);
     const historyCount = items.length - queueCount;
 
+    const prevLogsRef = useRef(null);
     const logs = useMemo(() => {
-        if (!selectedJobLogs) return null;
+        if (!selectedJobLogs) {
+            prevLogsRef.current = null;
+            return null;
+        }
         const live = Object.values(activeJobs || {}).find(j => j.id === `bg_${selectedJobLogs.itemId}`);
-        return { title: selectedJobLogs.title, lines: live ? (live.logs || []) : (selectedJobLogs.logs || []) };
+        const nextTitle = selectedJobLogs.title;
+        const nextLines = live ? (live.logs || EMPTY_LINES) : (selectedJobLogs.logs || EMPTY_LINES);
+        const prev = prevLogsRef.current;
+        if (prev && prev.title === nextTitle && linesEqual(prev.lines, nextLines)) {
+            return prev;
+        }
+        const next = { title: nextTitle, lines: nextLines };
+        prevLogsRef.current = next;
+        return next;
     }, [selectedJobLogs, activeJobs]);
+
+    const closeSelectedJobLogs = useCallback(() => setSelectedJobLogs(null), [setSelectedJobLogs]);
 
     const setTab = (id) => setSearchParams(id === 'queue' ? {} : { tab: id }, { replace: true });
 
@@ -160,7 +184,7 @@ export default function ActivityPage() {
                 {tab === 'autopilot' && <AutopilotPanel />}
             </div>
 
-            <QueueLogsModal logs={logs} onClose={() => setSelectedJobLogs(null)} />
+            <QueueLogsModal logs={logs} onClose={closeSelectedJobLogs} />
             <QueueLogsModal logs={live.logs} onClose={live.closeLogs} />
 
             <ConfirmDialog
