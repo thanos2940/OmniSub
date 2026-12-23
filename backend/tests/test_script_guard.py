@@ -308,6 +308,16 @@ def test_cjk_marks_and_mixed_cyrillic_latin_still_fail_negative_cases(lang, bad,
     ("ja", "Call the FBI!", "fbiに連絡して。"),
     ("ja", "The ai system is ready.", "AIシステムは準備完了です。"),
     ("ko", "The ai system is ready.", "AI로부터는 아직 응답이 없습니다."),
+    # Pluralized uppercase acronyms in source matched in singular form
+    ("ja", "Talk to the NPCs first.", "まずNPCに話しかけて。"),
+    ("ja", "I bought some CDs today.", "今日CDを買った。"),
+    ("zh", "Only VIPs may enter.", "只有VIP才能进入。"),
+    ("zh-Hans", "Only VIPs may enter.", "他是VIP客人。"),
+    # RTL proclitic prefixes attached directly to source Latin acronyms
+    ("ar", "Watch TV tonight.", "وبالTV الليلة."),
+    ("ar", "Only VIPs may enter.", "وبالVIP فقط."),
+    ("he", "Watch TV tonight.", "וכשהTV דולקת בלילה."),
+    ("he", "Talk to the NPCs first.", "וכשהNPC מדבר איתך."),
 ])
 def test_attached_source_latin_terms_are_accepted_in_non_space_and_korean(lang, original, translated):
     assert foreign_issues(original, translated, lang) == []
@@ -320,13 +330,23 @@ def test_attached_source_latin_terms_are_accepted_in_non_space_and_korean(lang, 
     ("zh", "Open the file now.", "现在打开这个XYZ文件。"),
     ("th", "Call the police!", "โทรหาXYZเดี๋ยวนี้เลย"),
     ("ko", "Open the file now.", "지금 XYZ파일부터 열어주세요."),
+    ("ar", "Watch TV tonight.", "وبالXYZ الليلة."),
+    ("he", "Watch TV tonight.", "וכשהXYZ דולקת בלילה."),
     # Mixed clause: one source-present Latin term + one hallucinated Latin term
     ("ja", "The FBI arrived.", "FBIとXYZが今日ここに来た。"),
+    ("ja", "The NPCs arrived.", "NPCとXYZが今日ここに来た。"),
     ("zh", "The FBI arrived.", "FBI和XYZ今天都已经到达了。"),
+    ("ar", "Watch TV tonight.", "وبالTVوالXYZ الليلة."),
     # Substring of a longer source word is not a standalone source token
     ("ja", "The artificial system is ready.", "artシステムは準備完了です。"),
+    # Non-acronym English plurals must not be stemmed
+    ("ja", "The cats are sleeping.", "catが寝ている。"),
+    ("ja", "Cats are sleeping.", "Catが寝ている。"),
+    ("ja", "Is this ready?", "Iが準備完了です。"),
+    ("ja", "ALL SYSTEMS GO", "SYSTEMは正常に動作します。"),
     # Space-delimited Greek must still flag mid-word Latin splices even if 'she' is in source
     ("el", "Can she hear us?", "Με ακούsheτε;"),
+    ("el", "The NPCs arrived.", "Οι ήρωεςNPCsήρθαν."),
 ])
 def test_unallowed_or_spliced_latin_spans_are_still_flagged(lang, original, translated):
     issues = foreign_issues(original, translated, lang)
