@@ -379,4 +379,113 @@ def test_ass_text_to_dialogue_srt_brace_safety_and_filtering():
     assert srt == expected
 
 
+def test_tokenize_unclosed_override_before_later_braces_preserves_visible_text():
+    """Unclosed override tags must never swallow visible text before a later brace block,
+    while pure nested override prefixes still normalize into one balanced tag token."""
+    assert ass_parser._tokenize("{\\i1Hello world{\\i0}") == [
+        ("text", "Hello world"),
+        ("tag", "{\\i0}"),
+    ]
+    assert ass_parser._tokenize("{\\i1Hello {\\i0}world") == [
+        ("text", "Hello "),
+        ("tag", "{\\i0}"),
+        ("text", "world"),
+    ]
+    assert ass_parser._tokenize("{\\i1Hello {world}") == [
+        ("text", "Hello world"),
+    ]
+    assert ass_parser._tokenize("{\\pos(100,200)Warning {\\c&H0000FF&}Danger") == [
+        ("text", "Warning "),
+        ("tag", "{\\c&H0000FF&}"),
+        ("text", "Danger"),
+    ]
+    # Unclosed override in the middle between two closed overrides
+    assert ass_parser._tokenize("{\\an8}Hello {\\i1world{\\i0}") == [
+        ("tag", "{\\an8}"),
+        ("text", "Hello world"),
+        ("tag", "{\\i0}"),
+    ]
+    # Pure nested override prefixes with no intervening visible text stay a single tag token
+    assert ass_parser._tokenize("{{\\i1}First line{\\i0}") == [
+        ("tag", "{\\i1}"),
+        ("text", "First line"),
+        ("tag", "{\\i0}"),
+    ]
+    assert ass_parser._tokenize("{\\an8{\\i1}Second line") == [
+        ("tag", "{\\an8\\i1}"),
+        ("text", "Second line"),
+    ]
+    assert ass_parser._tokenize("{\\r{\\i1}Reset italic") == [
+        ("tag", "{\\r\\i1}"),
+        ("text", "Reset italic"),
+    ]
+
+
+def test_parse_and_reconstruct_unclosed_override_before_later_brace_blocks():
+    """Malformed ASS cues with an unclosed override before a later '{...}' block must
+    stay translatable with intact visible text, accurate inline tag detection, and
+    balanced braces after reconstruction."""
+    sample_ass = (
+        _ASS_HEADER
+        + "Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,{\\i1Hello world{\\i0}\n"
+        + "Dialogue: 0,0:00:04.00,0:00:06.00,Default,,0,0,0,,{\\i1Hello {\\i0}world\n"
+        + "Dialogue: 0,0:00:07.00,0:00:09.00,Default,,0,0,0,,{\\i1Hello {world}\n"
+        + "Dialogue: 0,0:00:10.00,0:00:12.00,Sign,,0,0,0,,{\\pos(100,200)Warning {\\c&H0000FF&}Danger\n"
+    )
+
+    entries = parse_ass(sample_ass)
+    assert len(entries) == 4
+
+    assert [e["original"] for e in entries] == [
+        "Hello world",
+        "Hello world",
+        "Hello world",
+        "Warning Danger",
+    ]
+    assert [e["_ass"]["translatable"] for e in entries] == [True, True, True, True]
+    assert [e["_ass"]["reason"] for e in entries] == ["dialogue", "dialogue", "dialogue", "sign"]
+    assert [e["_ass"]["prefix_tags"] for e in entries] == ["", "", "", ""]
+    assert [e["_ass"]["suffix_tags"] for e in entries] == ["{\\i0}", "", "", ""]
+    assert [e["_ass"]["inline_tags_dropped"] for e in entries] == [
+        [],
+        ["{\\i0}"],
+        [],
+        ["{\\c&H0000FF&}"],
+    ]
+    assert [e["needs_review"] for e in entries] == [False, True, False, True]
+
+    translations = [
+        "Γεια σου κόσμε",
+        "Γεια σου κόσμε",
+        "Γεια σου κόσμε",
+        "Προειδοποίηση Κίνδυνος",
+    ]
+    for entry, tr in zip(entries, translations):
+        entry["translated"] = tr
+
+    # Indexed reconstruction with original_content
+    out_indexed = reconstruct_ass(entries, original_content=sample_ass)
+    texts_indexed = _dialogue_texts(out_indexed)
+    assert texts_indexed == [
+        "Γεια σου κόσμε{\\i0}",
+        "Γεια σου κόσμε",
+        "Γεια σου κόσμε",
+        "Προειδοποίηση Κίνδυνος",
+    ]
+    for t in texts_indexed:
+        _assert_balanced_ass_braces(t)
+
+    # Plain-row reconstruction with original_content
+    plain_rows = [
+        {"id": e["id"], "timecode": e["timecode"], "original": e["original"], "translated": e["translated"]}
+        for e in entries
+    ]
+    out_plain = reconstruct_ass(plain_rows, original_content=sample_ass)
+    texts_plain = _dialogue_texts(out_plain)
+    assert texts_plain == texts_indexed
+    for t in texts_plain:
+        _assert_balanced_ass_braces(t)
+
+
+
 
