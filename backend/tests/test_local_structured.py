@@ -2,7 +2,14 @@ import json
 import logging
 import pytest
 from unittest.mock import patch
-from utils.structured_output import use_structured_output, use_source_echo, parse_structured, SceneTranslationResponse
+from utils.llm_utils import strip_reasoning_blocks
+from utils.structured_output import (
+    use_structured_output,
+    use_source_echo,
+    parse_structured,
+    parse_new_terms,
+    SceneTranslationResponse,
+)
 
 
 def test_use_structured_output_enabled_by_default():
@@ -152,4 +159,136 @@ def test_parse_structured_all_invalid_indices_falls_back():
         ]
     })
     assert parse_structured(payload) == []
+
+
+@pytest.mark.parametrize(
+    "header,payload",
+    [
+        (
+            "Thinking Process:",
+            '{"lines": [{"i": 1, "t": "Γεια σας"}, {"i": 2, "t": "Κόσμε"}], '
+            '"new_terms": [{"term": "Anya", "translation": "Άνια", "type": "person"}]}',
+        ),
+        (
+            "Internal Reasoning:",
+            '[{"i": 1, "t": "Γεια σας"}, {"i": 2, "t": "Κόσμε"}]',
+        ),
+        (
+            "Chain of Thought:",
+            '{\n  "lines": [\n    {"i": 1, "t": "Γεια σας"},\n    {"i": 2, "t": "Κόσμε"}\n  ],\n'
+            '  "new_terms": [\n    {"term": "Anya", "translation": "Άνια", "type": "person"}\n  ]\n}',
+        ),
+        (
+            "Thinking Process:",
+            '```json\n{\n  "lines": [{"i": 1, "t": "Γεια σας"}, {"i": 2, "t": "Κόσμε"}],\n'
+            '  "new_terms": [{"term": "Anya", "translation": "Άνια", "type": "person"}]\n}\n```',
+        ),
+    ],
+)
+def test_strip_reasoning_blocks_preserves_json_and_fenced_payloads(header, payload):
+    """Prose reasoning headers must stop stripping at raw JSON objects, arrays, pretty JSON, and fenced JSON."""
+    raw = f"{header}\nAnalyze context and keep natural Greek dialogue.\n\n{payload}"
+
+    stripped = strip_reasoning_blocks(raw)
+    assert stripped == payload
+
+    parsed = parse_structured(raw)
+    assert [(r["index"], r["text"]) for r in parsed] == [
+        (1, "Γεια σας"),
+        (2, "Κόσμε"),
+    ]
+
+    if '"new_terms"' in payload:
+        assert parse_new_terms(raw) == [
+            {"term": "Anya", "translation": "Άνια", "type": "person"}
+        ]
+
+
+def test_strip_reasoning_blocks_supports_tilde_fence_and_indented_json():
+    """Tilde fences and indented JSON payloads also stop prose reasoning stripping."""
+    tilde_raw = (
+        "Internal Reasoning:\n"
+        "Check register.\n"
+        "~~~json\n"
+        '{"lines": [{"i": 1, "t": "Καλημέρα"}]}\n'
+        "~~~"
+    )
+    assert strip_reasoning_blocks(tilde_raw).startswith("~~~json")
+    parsed = parse_structured(tilde_raw)
+    assert [(r["index"], r["text"]) for r in parsed] == [(1, "Καλημέρα")]
+
+    indented_raw = (
+        "Chain of Thought:\n"
+        "Translate concisely.\n"
+        '  {"lines": [{"i": 1, "t": "Καληνύχτα"}]}'
+    )
+    assert strip_reasoning_blocks(indented_raw) == '{"lines": [{"i": 1, "t": "Καληνύχτα"}]}'
+    assert [(r["index"], r["text"]) for r in parse_structured(indented_raw)] == [(1, "Καληνύχτα")]
+
+
+def test_strip_reasoning_blocks_ignores_bracketed_notes_and_inline_braces_in_prose():
+    """Bracketed notes and inline braces/brackets inside reasoning prose must not stop stripping early."""
+    raw = (
+        "Thinking Process:\n"
+        "The speaker mentions {\"placeholder\": 1} and [inline note] mid-line.\n"
+        "[Note: keep informal Greek register]\n"
+        "[True that this is sarcastic]\n"
+        "Now output the final JSON:\n"
+        '{"lines": [{"i": 1, "t": "Εντάξει"}], "new_terms": [{"term": "Eden", "translation": "Έντεν", "type": "location"}]}'
+    )
+    stripped = strip_reasoning_blocks(raw)
+    assert stripped.startswith('{"lines":')
+    assert "[Note:" not in stripped
+    assert "[True that" not in stripped
+    assert [(r["index"], r["text"]) for r in parse_structured(raw)] == [(1, "Εντάξει")]
+    assert parse_new_terms(raw) == [
+        {"term": "Eden", "translation": "Έντεν", "type": "location"}
+    ]
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        "{}",
+        "[]",
+        '["alpha", "beta"]',
+        "[1, 2, 3]",
+        "[-1, 0]",
+        "[true, false]",
+        "[null]",
+    ],
+)
+def test_strip_reasoning_blocks_stops_at_empty_and_primitive_json_containers(payload):
+    """Empty JSON objects/arrays and primitive JSON arrays stop prose reasoning stripping."""
+    raw = f"Thinking Process:\nNo items to change.\n{payload}"
+    assert strip_reasoning_blocks(raw) == payload
+
+
+def test_strip_reasoning_blocks_preserves_numbered_subtitles_and_xml_tags():
+    """Existing numbered plain-text responses and XML/tag reasoning stripping remain intact."""
+    numbered_raw = (
+        "Thinking Process:\n"
+        "Keep it natural.\n"
+        "1| Γεια σας\n"
+        "2| Κόσμε"
+    )
+    assert strip_reasoning_blocks(numbered_raw) == "1| Γεια σας\n2| Κόσμε"
+    assert [(r["index"], r["text"]) for r in parse_structured(numbered_raw)] == [
+        (1, "Γεια σας"),
+        (2, "Κόσμε"),
+    ]
+
+    xml_raw = (
+        "<think>Reasoning with {\"inline\": true}</think>\n"
+        '{"lines": [{"i": 1, "t": "Έτοιμο"}]}'
+    )
+    assert strip_reasoning_blocks(xml_raw) == '{"lines": [{"i": 1, "t": "Έτοιμο"}]}'
+    assert [(r["index"], r["text"]) for r in parse_structured(xml_raw)] == [(1, "Έτοιμο")]
+
+    cutoff_raw = '{"lines": [{"i": 1, "t": "Έτοιμο"}]}\n<think>cut off mid-thought'
+    assert strip_reasoning_blocks(cutoff_raw) == '{"lines": [{"i": 1, "t": "Έτοιμο"}]}'
+
+    only_prose = "Thinking Process:\nStill thinking with no output."
+    assert strip_reasoning_blocks(only_prose) == ""
+
 

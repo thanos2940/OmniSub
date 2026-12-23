@@ -70,9 +70,11 @@ def strip_reasoning_blocks(text: str) -> str:
     text = re.sub(r'<\|channel>thought.*?<channel\|>', '', text, flags=re.DOTALL | re.IGNORECASE)
     text = re.sub(r'\[REASONING\].*?\[/REASONING\]', '', text, flags=re.DOTALL | re.IGNORECASE)
 
-    # Markdown "Thinking Process:" header block — strip until the next heading or a line starting with a number (subtitle marker)
+    # Markdown "Thinking Process:" header block — strip until a numbered subtitle marker,
+    # a markdown code fence, or a structured JSON object/array start.
     text = re.sub(
-        r'(?:^|\n)(?:Thinking Process|Internal Reasoning|Chain of Thought)\s*:.*?(?=\n(?:\d+[:.|])|\Z)',
+        r'(?:^|\n)(?:Thinking Process|Internal Reasoning|Chain of Thought)\s*:.*?'
+        r'(?=\n[ \t]*(?:\d+[:.|]|`{3,}|~{3,}|\{\s*["}]|\[\s*(?:[{"\]]|-?\d|(?-i:true|false|null)(?=\s*[,\]])))|\Z)',
         '', text, flags=re.DOTALL | re.IGNORECASE
     )
 
