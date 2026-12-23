@@ -87,6 +87,16 @@ async def generate_cached(model: str, user_prompt: str, cache_name=None,
 
     client = _get_client(api_key)
 
+    effective_model = model
+    if cache_name:
+        try:
+            from utils.cache_manager import get_cache_bound_model
+            bound_model = get_cache_bound_model(cache_name)
+            if bound_model:
+                effective_model = bound_model
+        except Exception:
+            pass
+
     # Merge configs
     # Sampling the caller does not set is left to the model (Google's defaults).
     kwargs = {} if temperature is None else {"temperature": temperature}
@@ -104,11 +114,11 @@ async def generate_cached(model: str, user_prompt: str, cache_name=None,
         kwargs["response_schema"] = response_schema
 
     # Thinking budget (D2): 0 disables thinking where the model allows it; None = model default.
-    thinking = thinking_config(model, thinking_budget)
+    thinking = thinking_config(effective_model, thinking_budget)
     if thinking is not None:
         kwargs["thinking_config"] = thinking
 
-    settings = None if safety_refused(model) else safety_settings()
+    settings = None if safety_refused(effective_model) else safety_settings()
     if settings:
         kwargs["safety_settings"] = settings
 
@@ -121,7 +131,7 @@ async def generate_cached(model: str, user_prompt: str, cache_name=None,
 
     async def _do_call():
         return await asyncio.to_thread(
-            client.models.generate_content, model=model, contents=effective_prompt, config=cfg
+            client.models.generate_content, model=effective_model, contents=effective_prompt, config=cfg
         )
 
     # A model that refuses a setting Omnisub adds (an alias that moved to a newer model, a model that only works
@@ -145,6 +155,7 @@ async def generate_cached(model: str, user_prompt: str, cache_name=None,
                 cfg.cached_content = None
                 cfg.system_instruction = system_instruction or None
                 effective_prompt = user_prompt
+                effective_model = model
                 if meta is not None:
                     meta["cache_invalidated"] = stale_name
                 if on_cache_invalidated:
@@ -155,7 +166,7 @@ async def generate_cached(model: str, user_prompt: str, cache_name=None,
                     except Exception as cb_err:
                         logger.debug(f"on_cache_invalidated callback error: {cb_err}")
                 continue
-            if attempt == 3 or not relax_rejected_config(model, cfg, exc):
+            if attempt == 3 or not relax_rejected_config(effective_model, cfg, exc):
                 raise
 
     # Telemetry (D8) — never let it break the call.
@@ -165,8 +176,16 @@ async def generate_cached(model: str, user_prompt: str, cache_name=None,
     except Exception:
         pass
 
+    model_version = getattr(resp, "model_version", None)
+    if model_version:
+        try:
+            from utils.cache_manager import record_model_alias_version
+            record_model_alias_version(model, model_version)
+        except Exception:
+            pass
+
     if meta is not None:
-        meta["model_version"] = getattr(resp, "model_version", None)
+        meta["model_version"] = model_version
         meta["thinking"] = cfg.thinking_config.thinking_budget if cfg.thinking_config is not None else None
     text = getattr(resp, "text", "") or ""
     if not text.strip():

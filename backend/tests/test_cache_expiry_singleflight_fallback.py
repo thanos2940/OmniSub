@@ -953,3 +953,619 @@ async def test_atomic_runner_scene_mode_concurrent_stale_cache_65_term_glossary(
         assert "Term64|Όρος64" in sys_inst
         assert "Priority glossary for this scene" not in sys_inst
 
+
+# ============================================================================
+# 8. Sliding-window TTL renewal (sync & async) and failure handling
+# ============================================================================
+
+
+@pytest.mark.asyncio
+async def test_sliding_window_ttl_renewal_below_half_ttl_updates_and_persists(monkeypatch):
+    """Cache hit with remaining TTL < half of effective_ttl invokes caches.update, persists new expire_time, and does not recreate."""
+    from utils.cache_manager import get_or_create_cache
+
+    project_name = "SlidingWindowRenewShow"
+    model_name = "gemini-2.5-flash"
+    glossary = {"terms": [{"term": "Hero", "translation": "Ήρωας"}]}
+    context_guide = "Long multi-episode series guide."
+    instruction = "Full system instruction. " * 250
+    fp = compute_fingerprint(
+        glossary,
+        context_guide,
+        model_name=model_name,
+        target_language="Greek",
+        structured=True,
+        japanese_work=False,
+        system_instruction=instruction,
+    )
+    slot_key = _make_slot_key(model_name, "Greek", True)
+    # 1000s left: above 300s margin, below half of 3600s (1800s) -> must renew
+    expiring_soon = (datetime.now(timezone.utc) + timedelta(seconds=1000)).isoformat()
+    renewed_dt = datetime.now(timezone.utc) + timedelta(seconds=3600)
+
+    storage.create_project(
+        project_name,
+        {
+            "show_name": project_name,
+            "target_language": "Greek",
+            "glossary": glossary,
+            "context_guide": context_guide,
+            "context_cache_name": "cachedContents/active-1",
+            "context_cache_fingerprint": fp,
+            "context_cache_expiry": expiring_soon,
+            "context_cache_slots": {
+                slot_key: {
+                    "name": "cachedContents/active-1",
+                    "fingerprint": fp,
+                    "expiry": expiring_soon,
+                    "last_used": datetime.now(timezone.utc).isoformat(),
+                    "failed_fingerprint": None,
+                    "retry_after": None,
+                    "non_retryable": False,
+                    "last_error": None,
+                }
+            },
+        },
+    )
+
+    update_calls = []
+    mock_client = MagicMock()
+
+    def fake_update(name, config):
+        update_calls.append((name, config.ttl))
+        return SimpleNamespace(name=name, expire_time=renewed_dt)
+
+    mock_client.caches.update.side_effect = fake_update
+    monkeypatch.setattr("utils.cache_manager._get_client", lambda: mock_client)
+
+    class _NoopLimiter:
+        def acquire_sync(self):
+            return None
+
+        async def acquire(self):
+            return None
+
+    monkeypatch.setattr("utils.rate_limiter.per_model_rate_limiter.get_limiter", lambda m: _NoopLimiter())
+
+    # Async path renews and persists to disk
+    meta_async = storage.load_project_metadata(project_name)
+    cache_name, updated = await get_or_create_cache_async(
+        meta_async,
+        model_name,
+        instruction,
+        target_language="Greek",
+        structured=True,
+        japanese_work=False,
+        ttl_seconds=3600,
+        project_name=project_name,
+    )
+    assert cache_name == "cachedContents/active-1"
+    assert update_calls == [("cachedContents/active-1", "3600s")]
+    assert mock_client.caches.create.call_count == 0
+    assert updated["context_cache_expiry"] == renewed_dt.isoformat()
+    assert updated["context_cache_slots"][slot_key]["expiry"] == renewed_dt.isoformat()
+
+    persisted = storage.load_project_metadata(project_name)
+    assert persisted["context_cache_expiry"] == renewed_dt.isoformat()
+    assert persisted["context_cache_slots"][slot_key]["expiry"] == renewed_dt.isoformat()
+
+    # Sync path also renews when remaining < half TTL
+    update_calls.clear()
+    meta_sync = {
+        "show_name": project_name,
+        "target_language": "Greek",
+        "glossary": glossary,
+        "context_guide": context_guide,
+        "context_cache_name": "cachedContents/active-sync",
+        "context_cache_fingerprint": fp,
+        "context_cache_expiry": expiring_soon,
+    }
+    sync_name, sync_updated = get_or_create_cache(
+        meta_sync,
+        model_name,
+        instruction,
+        target_language="Greek",
+        structured=True,
+        japanese_work=False,
+        ttl_seconds=3600,
+    )
+    assert sync_name == "cachedContents/active-sync"
+    assert update_calls == [("cachedContents/active-sync", "3600s")]
+    assert mock_client.caches.create.call_count == 0
+    assert sync_updated["context_cache_expiry"] == renewed_dt.isoformat()
+
+
+@pytest.mark.asyncio
+async def test_sliding_window_ttl_renewal_skipped_when_remaining_above_half_ttl(monkeypatch):
+    """Cache hit with remaining TTL >= half of effective_ttl does not invoke caches.update."""
+    from utils.cache_manager import get_or_create_cache
+
+    model_name = "gemini-2.5-flash"
+    glossary = {"terms": [{"term": "Hero", "translation": "Ήρωας"}]}
+    context_guide = "Plenty of TTL left."
+    instruction = "Full system instruction. " * 250
+    fp = compute_fingerprint(
+        glossary,
+        context_guide,
+        model_name=model_name,
+        target_language="Greek",
+        structured=True,
+        japanese_work=False,
+        system_instruction=instruction,
+    )
+    # 2400s left (> 1800s half of 3600s) -> must NOT renew
+    plenty_left = (datetime.now(timezone.utc) + timedelta(seconds=2400)).isoformat()
+
+    mock_client = MagicMock()
+    monkeypatch.setattr("utils.cache_manager._get_client", lambda: mock_client)
+    monkeypatch.setattr("utils.rate_limiter.per_model_rate_limiter.get_limiter", lambda m: MagicMock())
+
+    meta = {
+        "show_name": "NoRenewShow",
+        "target_language": "Greek",
+        "glossary": glossary,
+        "context_guide": context_guide,
+        "context_cache_name": "cachedContents/plenty-left",
+        "context_cache_fingerprint": fp,
+        "context_cache_expiry": plenty_left,
+    }
+    c_sync, _ = get_or_create_cache(
+        meta,
+        model_name,
+        instruction,
+        target_language="Greek",
+        structured=True,
+        japanese_work=False,
+        ttl_seconds=3600,
+    )
+    assert c_sync == "cachedContents/plenty-left"
+    assert mock_client.caches.update.call_count == 0
+    assert mock_client.caches.create.call_count == 0
+
+    c_async, _ = await get_or_create_cache_async(
+        meta,
+        model_name,
+        instruction,
+        target_language="Greek",
+        structured=True,
+        japanese_work=False,
+        ttl_seconds=3600,
+    )
+    assert c_async == "cachedContents/plenty-left"
+    assert mock_client.caches.update.call_count == 0
+    assert mock_client.caches.create.call_count == 0
+
+
+@pytest.mark.asyncio
+async def test_sliding_window_ttl_renewal_handles_stale_transient_and_daily_limit_errors(monkeypatch, caplog):
+    """404/400 on caches.update recreates cache; transient error logs WARNING and keeps existing handle; DailyLimitExhausted propagates."""
+    import logging
+    from utils.rate_limiter import DailyLimitExhausted
+
+    model_name = "gemini-2.5-flash"
+    glossary = {"terms": [{"term": "Hero", "translation": "Ήρωας"}]}
+    context_guide = "Renewal failure handling."
+    instruction = "Full system instruction. " * 250
+    fp = compute_fingerprint(
+        glossary,
+        context_guide,
+        model_name=model_name,
+        target_language="Greek",
+        structured=True,
+        japanese_work=False,
+        system_instruction=instruction,
+    )
+    expiring_soon = (datetime.now(timezone.utc) + timedelta(seconds=900)).isoformat()
+
+    class _NoopLimiter:
+        async def acquire(self):
+            return None
+
+    monkeypatch.setattr("utils.rate_limiter.per_model_rate_limiter.get_limiter", lambda m: _NoopLimiter())
+
+    # 1) Stale 404 -> falls through to caches.create
+    mock_client = MagicMock()
+    mock_client.caches.update.side_effect = RuntimeError("404 NOT_FOUND: CachedContent not found")
+    mock_client.caches.create.return_value = SimpleNamespace(
+        name="cachedContents/recreated-after-404",
+        expire_time=datetime.now(timezone.utc) + timedelta(hours=1),
+    )
+    monkeypatch.setattr("utils.cache_manager._get_client", lambda: mock_client)
+
+    meta_stale = {
+        "show_name": "RenewStaleShow",
+        "target_language": "Greek",
+        "glossary": glossary,
+        "context_guide": context_guide,
+        "context_cache_name": "cachedContents/gone-remotely",
+        "context_cache_fingerprint": fp,
+        "context_cache_expiry": expiring_soon,
+    }
+    c_recreated, _ = await get_or_create_cache_async(
+        meta_stale,
+        model_name,
+        instruction,
+        target_language="Greek",
+        structured=True,
+        japanese_work=False,
+        ttl_seconds=3600,
+    )
+    assert c_recreated == "cachedContents/recreated-after-404"
+    assert mock_client.caches.update.call_count == 1
+    assert mock_client.caches.create.call_count == 1
+
+    # 2) Transient 503 -> logs WARNING and keeps using existing non-expired handle
+    mock_client2 = MagicMock()
+    mock_client2.caches.update.side_effect = RuntimeError("503 UNAVAILABLE: backend timeout")
+    monkeypatch.setattr("utils.cache_manager._get_client", lambda: mock_client2)
+
+    async def passthrough_rate_limited_call(fn, rate_limiter=None):
+        return await fn()
+
+    monkeypatch.setattr("utils.api_call_wrapper.rate_limited_call", passthrough_rate_limited_call)
+
+    meta_transient = {
+        "show_name": "RenewTransientShow",
+        "target_language": "Greek",
+        "glossary": glossary,
+        "context_guide": context_guide,
+        "context_cache_name": "cachedContents/still-usable",
+        "context_cache_fingerprint": fp,
+        "context_cache_expiry": expiring_soon,
+    }
+    with caplog.at_level(logging.WARNING, logger="utils.cache_manager"):
+        c_kept, _ = await get_or_create_cache_async(
+            meta_transient,
+            model_name,
+            instruction,
+            target_language="Greek",
+            structured=True,
+            japanese_work=False,
+            ttl_seconds=3600,
+        )
+    assert c_kept == "cachedContents/still-usable"
+    assert mock_client2.caches.create.call_count == 0
+    assert any("Failed to renew TTL" in rec.message for rec in caplog.records if rec.levelno == logging.WARNING)
+
+    # 3) DailyLimitExhausted propagates
+    mock_client3 = MagicMock()
+    mock_client3.caches.update.side_effect = DailyLimitExhausted(100, 100)
+    monkeypatch.setattr("utils.cache_manager._get_client", lambda: mock_client3)
+
+    meta_daily = {
+        "show_name": "RenewDailyShow",
+        "target_language": "Greek",
+        "glossary": glossary,
+        "context_guide": context_guide,
+        "context_cache_name": "cachedContents/daily-limit",
+        "context_cache_fingerprint": fp,
+        "context_cache_expiry": expiring_soon,
+    }
+    with pytest.raises(DailyLimitExhausted):
+        await get_or_create_cache_async(
+            meta_daily,
+            model_name,
+            instruction,
+            target_language="Greek",
+            structured=True,
+            japanese_work=False,
+            ttl_seconds=3600,
+        )
+
+
+# ============================================================================
+# 9. Unversioned -latest alias resolution and generate_cached model binding
+# ============================================================================
+
+
+@pytest.mark.asyncio
+async def test_unversioned_alias_resolves_for_caches_create_and_binds_generate_cached(monkeypatch):
+    """gemini-flash-lite-latest resolves via models.get for caches.create and generate_cached sends the matching versioned model."""
+    from services.cached_translator import generate_cached
+    from utils.cache_manager import (
+        clear_model_alias_cache,
+        get_cache_bound_model,
+        get_cached_model_alias_version,
+    )
+
+    clear_model_alias_cache()
+    forget_refusals()
+    try:
+        alias = "gemini-flash-lite-latest"
+        concrete = "gemini-2.5-flash-lite-001"
+        instruction = "Full system instruction. " * 250
+
+        created_models = []
+        generated_calls = []
+        telemetry_models = []
+
+        mock_cache_client = MagicMock()
+        mock_cache_client.models.get.return_value = SimpleNamespace(name=f"models/{concrete}")
+
+        def fake_create(model, config):
+            created_models.append(model)
+            return SimpleNamespace(
+                name="cachedContents/alias-bound-1",
+                model=f"models/{model}",
+                expire_time=datetime.now(timezone.utc) + timedelta(hours=1),
+            )
+
+        mock_cache_client.caches.create.side_effect = fake_create
+        monkeypatch.setattr("utils.cache_manager._get_client", lambda: mock_cache_client)
+
+        class _NoopLimiter:
+            async def acquire(self):
+                return None
+
+        monkeypatch.setattr("utils.rate_limiter.per_model_rate_limiter.get_limiter", lambda m: _NoopLimiter())
+
+        meta = {
+            "show_name": "AliasResolveShow",
+            "target_language": "Greek",
+            "glossary": {"terms": [{"term": "Hero", "translation": "Ήρωας"}]},
+            "context_guide": "Alias test guide.",
+        }
+        cache_name, updated = await get_or_create_cache_async(
+            meta,
+            alias,
+            instruction,
+            target_language="Greek",
+            structured=True,
+        )
+
+        assert cache_name == "cachedContents/alias-bound-1"
+        assert created_models == [concrete]
+        assert mock_cache_client.models.get.call_count == 1
+        assert get_cached_model_alias_version(alias) == concrete
+        assert get_cache_bound_model(cache_name) == concrete
+        slot_key = _make_slot_key(alias, "Greek", True)
+        assert updated["context_cache_slots"][slot_key]["resolved_model"] == concrete
+
+        # Now invoke generate_cached with the unversioned alias + cache_name
+        class _FakeModels:
+            def generate_content(self, model, contents, config):
+                generated_calls.append({"model": model, "cached_content": config.cached_content})
+                return SimpleNamespace(text='{"lines": [{"i": 1, "t": "Γεια"}]}', model_version=concrete)
+
+        monkeypatch.setattr(
+            "services.cached_translator._get_client",
+            lambda api_key=None: SimpleNamespace(models=_FakeModels()),
+        )
+
+        async def passthrough_rl(fn, rate_limiter=None):
+            return await fn()
+
+        monkeypatch.setattr("utils.api_call_wrapper.rate_limited_call", passthrough_rl)
+        monkeypatch.setattr("utils.telemetry.record_usage", lambda m, r, u: telemetry_models.append(m))
+
+        text = await generate_cached(
+            model=alias,
+            user_prompt="1| Hello",
+            cache_name=cache_name,
+            system_instruction=instruction,
+            role="translation",
+        )
+        assert text == '{"lines": [{"i": 1, "t": "Γεια"}]}'
+        assert generated_calls == [{"model": concrete, "cached_content": cache_name}]
+        # Telemetry stays attributed to the configured alias
+        assert telemetry_models == [alias]
+
+        # Also verify resp.model_version populates the alias map for another alias without models.get
+        flash_alias = "gemini-flash-latest"
+        flash_concrete = "gemini-2.5-flash-001"
+
+        class _FakeFlashModels:
+            def generate_content(self, model, contents, config):
+                return SimpleNamespace(text="ok", model_version=flash_concrete)
+
+        monkeypatch.setattr(
+            "services.cached_translator._get_client",
+            lambda api_key=None: SimpleNamespace(models=_FakeFlashModels()),
+        )
+        await generate_cached(model=flash_alias, user_prompt="hi", system_instruction="sys", role="translation")
+        assert get_cached_model_alias_version(flash_alias) == flash_concrete
+
+        mock_cache_client.models.get.reset_mock()
+        created_models.clear()
+        meta2 = {
+            "show_name": "FlashAliasFromRespShow",
+            "target_language": "Greek",
+            "glossary": {"terms": []},
+            "context_guide": "Guide.",
+        }
+        c2, _ = await get_or_create_cache_async(
+            meta2,
+            flash_alias,
+            instruction,
+            target_language="Greek",
+            structured=True,
+        )
+        assert c2 == "cachedContents/alias-bound-1"
+        assert created_models == [flash_concrete]
+        assert mock_cache_client.models.get.call_count == 0
+    finally:
+        clear_model_alias_cache()
+
+
+# ============================================================================
+# 10. Prompt-too-small separation, WARNING disablement logs, and borderline token gate
+# ============================================================================
+
+
+@pytest.mark.asyncio
+async def test_too_small_error_does_not_mark_model_unsupported_and_emits_deduped_warning(monkeypatch, caplog):
+    """A too-small/min_total_token_count error never blacklists the model and emits a deduplicated WARNING."""
+    import logging
+    from utils.cache_manager import (
+        _unsupported_cache_models,
+        clear_unsupported_cache_models,
+        is_model_cache_supported,
+    )
+
+    clear_unsupported_cache_models()
+    try:
+        model_name = "gemini-2.5-flash"
+        instruction = "Large instruction. " * 400
+        mock_client = MagicMock()
+        # Even if message contains both 'too small' and 'not supported', it must NOT blacklist the model
+        mock_client.caches.create.side_effect = RuntimeError(
+            "400 INVALID_ARGUMENT: Cached content is too small, not supported (min_total_token_count=1024)"
+        )
+        monkeypatch.setattr("utils.cache_manager._get_client", lambda: mock_client)
+
+        class _NoopLimiter:
+            async def acquire(self):
+                return None
+
+        monkeypatch.setattr("utils.rate_limiter.per_model_rate_limiter.get_limiter", lambda m: _NoopLimiter())
+
+        meta = {
+            "show_name": "TooSmallWarnShow",
+            "target_language": "Greek",
+            "glossary": {"terms": []},
+            "context_guide": "Short.",
+        }
+        with caplog.at_level(logging.WARNING, logger="utils.cache_manager"):
+            c1, meta = await get_or_create_cache_async(
+                meta, model_name, instruction, target_language="Greek", structured=True
+            )
+            # Clear slot cooldown on a second project with identical prompt/fingerprint to test dedup
+            meta_dup = {
+                "show_name": "TooSmallWarnShow2",
+                "target_language": "Greek",
+                "glossary": {"terms": []},
+                "context_guide": "Short.",
+            }
+            c2, _ = await get_or_create_cache_async(
+                meta_dup, model_name, instruction, target_language="Greek", structured=True
+            )
+
+        assert c1 is None and c2 is None
+        assert is_model_cache_supported(model_name) is True
+        assert model_name not in _unsupported_cache_models
+
+        warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+        assert len(warnings) == 1
+        assert model_name in warnings[0].message
+        assert _make_slot_key(model_name, "Greek", True) in warnings[0].message
+        assert "min_total_token_count" in warnings[0].message
+    finally:
+        clear_unsupported_cache_models()
+
+
+@pytest.mark.asyncio
+async def test_model_unsupported_error_emits_warning_log(monkeypatch, caplog):
+    """A model-unsupported error adds the model to _unsupported_cache_models and emits a WARNING log."""
+    import logging
+    from utils.cache_manager import (
+        _unsupported_cache_models,
+        clear_unsupported_cache_models,
+        is_model_cache_supported,
+    )
+
+    clear_unsupported_cache_models()
+    try:
+        model_name = "gemini-experimental-unsupported"
+        instruction = "Large instruction. " * 400
+        mock_client = MagicMock()
+        mock_client.caches.create.side_effect = RuntimeError(
+            "400 INVALID_ARGUMENT: Context caching is not supported for this model"
+        )
+        monkeypatch.setattr("utils.cache_manager._get_client", lambda: mock_client)
+
+        class _NoopLimiter:
+            async def acquire(self):
+                return None
+
+        monkeypatch.setattr("utils.rate_limiter.per_model_rate_limiter.get_limiter", lambda m: _NoopLimiter())
+
+        meta = {
+            "show_name": "UnsupportedWarnShow",
+            "target_language": "Greek",
+            "glossary": {"terms": []},
+            "context_guide": "Guide.",
+        }
+        with caplog.at_level(logging.WARNING, logger="utils.cache_manager"):
+            c1, _ = await get_or_create_cache_async(
+                meta, model_name, instruction, target_language="Greek", structured=True
+            )
+        assert c1 is None
+        assert is_model_cache_supported(model_name) is False
+        assert model_name in _unsupported_cache_models
+
+        warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+        assert len(warnings) == 1
+        assert model_name in warnings[0].message
+        assert _make_slot_key(model_name, "Greek", True) in warnings[0].message
+        assert "not supported" in warnings[0].message
+    finally:
+        clear_unsupported_cache_models()
+
+
+@pytest.mark.asyncio
+async def test_borderline_spanish_and_french_instructions_checked_with_count_tokens(monkeypatch):
+    """Borderline Spanish (854 est) and French (852 est) instructions use count_tokens before skipping."""
+    from adk_agents.translator_agent import build_translator_instruction
+    from utils.cache_manager import clear_token_count_cache
+
+    clear_token_count_cache()
+    try:
+        model_name = "gemini-2.5-flash"
+        es_instruction = build_translator_instruction(
+            target_language="Spanish", glossary=None, context_guide="", structured=True
+        )
+        fr_instruction = build_translator_instruction(
+            target_language="French", glossary=None, context_guide="", structured=True
+        )
+
+        class _NoopLimiter:
+            async def acquire(self):
+                return None
+
+        monkeypatch.setattr("utils.rate_limiter.per_model_rate_limiter.get_limiter", lambda m: _NoopLimiter())
+
+        # Case 1: count_tokens reports 1100 (>= 1024) -> Spanish creates cache instead of being skipped
+        mock_client = MagicMock()
+        mock_client.models.count_tokens.return_value = SimpleNamespace(total_tokens=1100)
+        mock_client.caches.create.return_value = SimpleNamespace(
+            name="cachedContents/es-eligible",
+            expire_time=datetime.now(timezone.utc) + timedelta(hours=1),
+        )
+        monkeypatch.setattr("utils.cache_manager._get_client", lambda: mock_client)
+
+        meta_es = {
+            "show_name": "BorderlineEsShow",
+            "target_language": "Spanish",
+            "glossary": {"terms": []},
+            "context_guide": "",
+        }
+        c_es, _ = await get_or_create_cache_async(
+            meta_es, model_name, es_instruction, target_language="Spanish", structured=True
+        )
+        assert c_es == "cachedContents/es-eligible"
+        assert mock_client.models.count_tokens.call_count == 1
+        assert mock_client.caches.create.call_count == 1
+
+        # Case 2: count_tokens reports 900 (< 1024) -> French skips cleanly without latching cooldown
+        mock_client2 = MagicMock()
+        mock_client2.models.count_tokens.return_value = SimpleNamespace(total_tokens=900)
+        monkeypatch.setattr("utils.cache_manager._get_client", lambda: mock_client2)
+
+        meta_fr = {
+            "show_name": "BorderlineFrShow",
+            "target_language": "French",
+            "glossary": {"terms": []},
+            "context_guide": "",
+        }
+        c_fr, updated_fr = await get_or_create_cache_async(
+            meta_fr, model_name, fr_instruction, target_language="French", structured=True
+        )
+        assert c_fr is None
+        assert mock_client2.models.count_tokens.call_count == 1
+        assert mock_client2.caches.create.call_count == 0
+        # No 24-hour failure cooldown latched
+        assert updated_fr.get("context_cache_slots", {}) == {}
+    finally:
+        clear_token_count_cache()
+
+

@@ -50,6 +50,11 @@ _LEGACY_CACHE_METADATA_KEYS = (
 DEFAULT_MAX_CACHE_SLOTS = 8
 DEFAULT_MIN_CACHE_TOKENS = 900
 PRO_MIN_CACHE_TOKENS = 1800
+DEFAULT_API_MIN_CACHE_TOKENS = 1024
+PRO_API_MIN_CACHE_TOKENS = 2048
+_BORDERLINE_FLOOR_RATIO = 0.75
+_MAX_CACHE_HANDLE_MODELS = 512
+_MAX_TOKEN_COUNT_CACHE = 512
 DEFAULT_CACHE_TTL_SECONDS = 3600
 MIN_CACHE_TTL_SECONDS = 60
 MAX_CACHE_TTL_SECONDS = 86400
@@ -59,6 +64,15 @@ NON_RETRYABLE_COOLDOWN_SECONDS = 86400
 REMOTE_DELETE_MAX_WORKERS = 6
 REMOTE_DELETE_TIMEOUT_SECONDS = 10.0
 _BACKGROUND_DELETE_GRACE_SECONDS = 0.005
+
+_TOKEN_TOO_SMALL_ERROR_MARKERS = (
+    "too small",
+    "min_total_token_count",
+    "minimum token",
+    "minimum cacheable",
+    "below minimum",
+    "too few tokens",
+)
 
 _MODEL_UNSUPPORTED_ERROR_MARKERS = (
     "not supported",
@@ -116,6 +130,14 @@ _client_lock = threading.Lock()
 _client_cache: Dict[Tuple[str, Any], Any] = {}
 _unsupported_models_lock = threading.Lock()
 _unsupported_cache_models: Set[str] = set()
+_alias_version_lock = threading.Lock()
+_alias_version_map: Dict[str, str] = {}
+_cache_handle_models_lock = threading.Lock()
+_cache_handle_models: Dict[str, str] = {}
+_disablement_warnings_lock = threading.Lock()
+_emitted_disablement_warnings: Set[Tuple[str, str, str]] = set()
+_token_count_lock = threading.Lock()
+_token_count_cache: Dict[Tuple[str, str], int] = {}
 _slot_locks_by_loop: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, Dict[Tuple[str, str], asyncio.Lock]]" = (
     weakref.WeakKeyDictionary()
 )
@@ -294,6 +316,111 @@ def clear_unsupported_cache_models() -> None:
     """Clear the process-level unsupported-model refusal set (for tests)."""
     with _unsupported_models_lock:
         _unsupported_cache_models.clear()
+    clear_disablement_warnings()
+
+
+def clear_disablement_warnings() -> None:
+    """Clear deduplicated cache disablement warning records (for tests)."""
+    with _disablement_warnings_lock:
+        _emitted_disablement_warnings.clear()
+
+
+def clear_model_alias_cache() -> None:
+    """Clear in-memory model alias resolution and cache-to-model binding maps (for tests)."""
+    with _alias_version_lock:
+        _alias_version_map.clear()
+    with _cache_handle_models_lock:
+        _cache_handle_models.clear()
+
+
+def clear_token_count_cache() -> None:
+    """Clear in-memory borderline token count cache (for tests)."""
+    with _token_count_lock:
+        _token_count_cache.clear()
+
+
+def is_unversioned_model_alias(model_name: Optional[str]) -> bool:
+    """Return True when ``model_name`` is an unversioned ``-latest`` Gemini alias."""
+    key = _normalize_model_key(model_name)
+    return bool(key) and key.endswith("-latest")
+
+
+def record_model_alias_version(alias: Optional[str], model_version: Optional[str]) -> None:
+    """Record a concrete versioned model ID observed for an unversioned ``-latest`` alias."""
+    alias_key = _normalize_model_key(alias)
+    version_key = _normalize_model_key(model_version)
+    if not alias_key or not alias_key.endswith("-latest"):
+        return
+    if not version_key or version_key.endswith("-latest") or version_key == alias_key:
+        return
+    with _alias_version_lock:
+        _alias_version_map[alias_key] = version_key
+
+
+def get_cached_model_alias_version(model_name: Optional[str]) -> Optional[str]:
+    """Return the cached concrete versioned model ID for a ``-latest`` alias, or None."""
+    key = _normalize_model_key(model_name)
+    if not key or not key.endswith("-latest"):
+        return None
+    with _alias_version_lock:
+        return _alias_version_map.get(key)
+
+
+def register_cache_model(cache_name: Optional[str], resolved_model: Optional[str]) -> None:
+    """Bind a CachedContent resource name to the concrete model ID it was created for."""
+    if not cache_name or not resolved_model:
+        return
+    model_key = _normalize_model_key(resolved_model)
+    if not model_key:
+        return
+    with _cache_handle_models_lock:
+        if len(_cache_handle_models) >= _MAX_CACHE_HANDLE_MODELS and cache_name not in _cache_handle_models:
+            # Evict oldest inserted entry to keep memory bounded
+            _cache_handle_models.pop(next(iter(_cache_handle_models)), None)
+        _cache_handle_models[cache_name] = model_key
+
+
+def get_cache_bound_model(cache_name: Optional[str]) -> Optional[str]:
+    """Return the concrete model ID bound to ``cache_name``, or None if unknown."""
+    if not cache_name:
+        return None
+    with _cache_handle_models_lock:
+        return _cache_handle_models.get(cache_name)
+
+
+def _extract_versioned_model_from_info(alias: str, model_info: Any) -> Optional[str]:
+    """Extract a concrete versioned Gemini model ID from a ``client.models.get`` response."""
+    alias_key = _normalize_model_key(alias)
+    if model_info is None:
+        return None
+    for attr in ("name", "model_version", "base_model_id"):
+        raw = getattr(model_info, attr, None)
+        if isinstance(raw, str):
+            candidate = _normalize_model_key(raw)
+            if candidate and not candidate.endswith("-latest") and candidate != alias_key:
+                return candidate
+    raw_version = getattr(model_info, "version", None)
+    if isinstance(raw_version, str):
+        candidate = _normalize_model_key(raw_version)
+        if candidate.startswith("gemini-") and not candidate.endswith("-latest") and candidate != alias_key:
+            return candidate
+    return None
+
+
+def _resolve_model_alias_remote(alias: str) -> Optional[str]:
+    """Resolve an unversioned ``-latest`` alias via ``client.models.get`` and cache the result."""
+    if not is_unversioned_model_alias(alias):
+        return alias
+    cached = get_cached_model_alias_version(alias)
+    if cached:
+        return cached
+    client = _get_client()
+    model_info = client.models.get(model=alias)
+    resolved = _extract_versioned_model_from_info(alias, model_info)
+    if resolved:
+        record_model_alias_version(alias, resolved)
+        return resolved
+    return None
 
 
 def get_min_cache_tokens(model_name: Optional[str]) -> int:
@@ -304,8 +431,43 @@ def get_min_cache_tokens(model_name: Optional[str]) -> int:
     return DEFAULT_MIN_CACHE_TOKENS
 
 
+def _get_api_min_cache_tokens(model_name: Optional[str]) -> int:
+    """Return Gemini's documented minimum cacheable token count for exact token-count checks."""
+    key = _normalize_model_key(model_name)
+    if "pro" in key and "flash" not in key:
+        return PRO_API_MIN_CACHE_TOKENS
+    return DEFAULT_API_MIN_CACHE_TOKENS
+
+
+def _estimate_calibrated_tokens(text: str) -> int:
+    """Calibrated local token estimate for structured multilingual instructions when count_tokens is unavailable."""
+    if not text:
+        return 0
+    return max(len(text) // 4, int(len(text) / 3.2))
+
+
+def _count_remote_tokens(model_name: str, system_instruction: str) -> Optional[int]:
+    """Count exact tokens via ``client.models.count_tokens``; returns None if unavailable or non-int."""
+    client = _get_client()
+    resp = client.models.count_tokens(model=model_name, contents=system_instruction)
+    total = getattr(resp, "total_tokens", None)
+    if isinstance(total, int) and not isinstance(total, bool) and total > 0:
+        return total
+    return None
+
+
+def _is_token_too_small_cache_error(exc: Exception) -> bool:
+    """True when a caches.create error indicates the payload is below minimum cacheable token count."""
+    msg = str(exc).lower()
+    if any(marker in msg for marker in _TRANSIENT_ERROR_MARKERS):
+        return False
+    return any(marker in msg for marker in _TOKEN_TOO_SMALL_ERROR_MARKERS)
+
+
 def _is_model_unsupported_cache_error(exc: Exception) -> bool:
     """True when a caches.create error indicates the model itself does not support explicit caching."""
+    if _is_token_too_small_cache_error(exc):
+        return False
     msg = str(exc).lower()
     if any(marker in msg for marker in _TRANSIENT_ERROR_MARKERS):
         return False
@@ -313,6 +475,60 @@ def _is_model_unsupported_cache_error(exc: Exception) -> bool:
         return True
     code = getattr(exc, "code", None) or getattr(exc, "status_code", None)
     return code == 501
+
+
+def _is_stale_cache_update_error(exc: Exception) -> bool:
+    """True when caches.update fails because the remote handle expired or is missing (404/400)."""
+    if _is_rate_limit_error(exc):
+        return False
+    msg = str(exc).lower()
+    if any(marker in msg for marker in _TRANSIENT_ERROR_MARKERS):
+        return False
+    try:
+        from utils.gemini_models import is_stale_cache_error
+        if is_stale_cache_error(exc):
+            return True
+    except Exception:
+        pass
+    code = getattr(exc, "code", None) or getattr(exc, "status_code", None)
+    if code in (400, 404):
+        return True
+    return (
+        "404" in msg
+        or "not_found" in msg
+        or "not found" in msg
+        or "400" in msg
+        or "invalid_argument" in msg
+        or "invalid argument" in msg
+        or "expired" in msg
+    )
+
+
+def _log_cache_disablement_warning(
+    model_name: str,
+    slot_key: str,
+    fingerprint: str,
+    reason: Any,
+    *,
+    model_unsupported: bool,
+) -> None:
+    """Emit a deduplicated WARNING when a model is marked unsupported or a slot enters non-retryable cooldown."""
+    warn_key = (_normalize_model_key(model_name), slot_key, fingerprint or "")
+    with _disablement_warnings_lock:
+        if warn_key in _emitted_disablement_warnings:
+            return
+        _emitted_disablement_warnings.add(warn_key)
+    reason_text = str(reason)[:300]
+    if model_unsupported:
+        logger.warning(
+            f"Disabling Gemini context caching for unsupported model '{model_name}' "
+            f"(slot: {slot_key}, fingerprint: {fingerprint}): {reason_text}"
+        )
+    else:
+        logger.warning(
+            f"Context cache disabled for slot '{slot_key}' on model '{model_name}' "
+            f"(fingerprint: {fingerprint}, non-retryable cooldown): {reason_text}"
+        )
 
 
 def _is_non_retryable_cache_error(exc: Exception) -> bool:
@@ -935,12 +1151,14 @@ def _touch_slot(slots: Dict[str, Dict[str, Any]], slot_key: str, slot: Dict[str,
 
 
 # The steps get_or_create_cache and get_or_create_cache_async share. The generator holds every rule (slots,
-# legacy migration, negative-cache cooldowns, LRU eviction); what talks to Gemini is yielded as a request,
-# which the sync driver runs through rate_limited_call_sync and the async driver runs through rate_limited_call
-# (off the event loop):
-#   ("get", name)     -> client.caches.get(name=name); a failure is thrown back into the generator
-#   ("delete", name)  -> best-effort remote delete (rate-limited); DailyLimitExhausted is thrown back
-#   ("create", None)  -> client.caches.create(...); the cache is sent back, a failure is thrown back
+# legacy migration, negative-cache cooldowns, LRU eviction, sliding-window TTL renewal); what talks to Gemini
+# is yielded as a request, which the sync driver runs through rate_limited_call_sync and the async driver
+# runs through rate_limited_call (off the event loop):
+#   ("get", name)            -> client.caches.get(name=name); a failure is thrown back into the generator
+#   ("update", name)         -> client.caches.update(name=name, ttl=...); updated cache sent back, failure thrown
+#   ("delete", name)         -> best-effort remote delete (rate-limited); DailyLimitExhausted is thrown back
+#   ("count_tokens", model)  -> client.models.count_tokens(...); int total_tokens sent back, failure thrown
+#   ("create", None)         -> client.caches.create(...) (resolving -latest aliases via models.get if needed)
 _CacheRequest = Tuple[str, Optional[str]]
 
 
@@ -999,6 +1217,9 @@ def get_active_cache_name(
     effective_ttl = _resolve_cache_ttl_seconds(ttl_seconds)
     margin = timedelta(seconds=_resolve_expiry_margin_seconds(effective_ttl, expiry_margin_seconds))
     if expiry_dt > datetime.now(timezone.utc) + margin:
+        if isinstance(slot, dict) and slot.get("resolved_model"):
+            register_cache_model(stored_name, slot["resolved_model"])
+            record_model_alias_version(model_name, slot["resolved_model"])
         return stored_name
     return None
 
@@ -1014,21 +1235,38 @@ def _has_valid_in_memory_cache(
     system_instruction: Optional[str] = None,
     prompt_family: Optional[str] = None,
 ) -> bool:
-    """True when metadata already holds a matching, non-expiring handle for this slot."""
-    return (
-        get_active_cache_name(
-            metadata,
-            model_name,
-            target_language=target_language,
-            structured=structured,
-            ttl_seconds=ttl_seconds,
-            expiry_margin_seconds=expiry_margin_seconds,
-            japanese_work=japanese_work,
-            system_instruction=system_instruction,
-            prompt_family=prompt_family,
-        )
-        is not None
+    """True when metadata already holds a matching, non-expiring handle outside the TTL renewal window."""
+    active_name = get_active_cache_name(
+        metadata,
+        model_name,
+        target_language=target_language,
+        structured=structured,
+        ttl_seconds=ttl_seconds,
+        expiry_margin_seconds=expiry_margin_seconds,
+        japanese_work=japanese_work,
+        system_instruction=system_instruction,
+        prompt_family=prompt_family,
     )
+    if active_name is None:
+        return False
+    effective_target_language = (
+        target_language if target_language is not None else metadata.get("target_language", "")
+    )
+    family = _normalize_prompt_family(prompt_family)
+    slot_key = _make_slot_key(model_name, effective_target_language, structured, prompt_family=family)
+    slots = metadata.get("context_cache_slots")
+    slot = slots.get(slot_key) if isinstance(slots, dict) else None
+    stored_expiry = (
+        slot.get("expiry")
+        if isinstance(slot, dict)
+        else (metadata.get("context_cache_expiry") if family is None else None)
+    )
+    expiry_dt = _parse_utc_datetime(stored_expiry)
+    if expiry_dt is None:
+        return False
+    effective_ttl = _resolve_cache_ttl_seconds(ttl_seconds)
+    renewal_window = timedelta(seconds=effective_ttl / 2.0)
+    return (expiry_dt - datetime.now(timezone.utc)) >= renewal_window
 
 
 def _cache_steps(
@@ -1112,10 +1350,61 @@ def _cache_steps(
         expiry_dt = _parse_utc_datetime(stored_expiry)
         if expiry_dt is not None:
             if expiry_dt > now + margin:
-                _touch_slot(slots, slot_key, slot, now_iso)
-                _sync_legacy_cache_keys(metadata, stored_name, stored_fingerprint, stored_expiry)
-                logger.debug(f"Reusing valid cache: {stored_name} (slot: {slot_key})")
-                return stored_name, metadata
+                renewal_window = timedelta(seconds=effective_ttl / 2.0)
+                remaining = expiry_dt - now
+                if remaining < renewal_window:
+                    from utils.rate_limiter import DailyLimitExhausted
+                    try:
+                        updated_cache = yield ("update", stored_name)
+                        if hasattr(updated_cache, "expire_time") and updated_cache.expire_time:
+                            new_expiry = (
+                                updated_cache.expire_time.isoformat()
+                                if hasattr(updated_cache.expire_time, "isoformat")
+                                else str(updated_cache.expire_time)
+                            )
+                        else:
+                            new_expiry = (datetime.now(timezone.utc) + timedelta(seconds=effective_ttl)).isoformat()
+                        slot["expiry"] = new_expiry
+                        stored_expiry = new_expiry
+                        _touch_slot(slots, slot_key, slot, now_iso)
+                        _sync_legacy_cache_keys(metadata, stored_name, stored_fingerprint, stored_expiry)
+                        if slot.get("resolved_model"):
+                            register_cache_model(stored_name, slot["resolved_model"])
+                            record_model_alias_version(model_name, slot["resolved_model"])
+                        logger.debug(
+                            f"Renewed valid cache TTL: {stored_name} (slot: {slot_key}, new expiry: {stored_expiry})"
+                        )
+                        return stored_name, metadata
+                    except DailyLimitExhausted:
+                        raise
+                    except Exception as update_err:
+                        if _is_stale_cache_update_error(update_err):
+                            logger.debug(
+                                f"Cache TTL renewal failed with stale-cache error for '{stored_name}' "
+                                f"(slot: {slot_key}): {update_err}; recreating cache"
+                            )
+                            slot["name"] = None
+                            slot["expiry"] = None
+                            stored_name = None
+                        else:
+                            logger.warning(
+                                f"Failed to renew TTL for context cache '{stored_name}' "
+                                f"(slot: {slot_key}): {update_err}; continuing with existing handle"
+                            )
+                            _touch_slot(slots, slot_key, slot, now_iso)
+                            _sync_legacy_cache_keys(metadata, stored_name, stored_fingerprint, stored_expiry)
+                            if slot.get("resolved_model"):
+                                register_cache_model(stored_name, slot["resolved_model"])
+                                record_model_alias_version(model_name, slot["resolved_model"])
+                            return stored_name, metadata
+                else:
+                    _touch_slot(slots, slot_key, slot, now_iso)
+                    _sync_legacy_cache_keys(metadata, stored_name, stored_fingerprint, stored_expiry)
+                    if slot.get("resolved_model"):
+                        register_cache_model(stored_name, slot["resolved_model"])
+                        record_model_alias_version(model_name, slot["resolved_model"])
+                    logger.debug(f"Reusing valid cache: {stored_name} (slot: {slot_key})")
+                    return stored_name, metadata
         else:
             # No parseable expiry — verify the cache still exists remotely
             from utils.rate_limiter import DailyLimitExhausted
@@ -1123,6 +1412,9 @@ def _cache_steps(
                 yield ("get", stored_name)
                 _touch_slot(slots, slot_key, slot, now_iso)
                 _sync_legacy_cache_keys(metadata, stored_name, stored_fingerprint, stored_expiry)
+                if slot.get("resolved_model"):
+                    register_cache_model(stored_name, slot["resolved_model"])
+                    record_model_alias_version(model_name, slot["resolved_model"])
                 logger.debug(f"Reusing valid cache (no expiry check): {stored_name} (slot: {slot_key})")
                 return stored_name, metadata
             except DailyLimitExhausted:
@@ -1146,17 +1438,64 @@ def _cache_steps(
             )
             return None, metadata
 
-    # 2b. Pre-flight token-size gate before acquiring any rate-limiter slot or creating a cache
+    # 2b. Pre-flight token-size gate before creating a cache
     if system_instruction is not None:
         from utils.token_helper import estimate_tokens
 
         token_floor = get_min_cache_tokens(model_name) if min_tokens is None else max(0, int(min_tokens))
         estimated = estimate_tokens(system_instruction)
         if estimated < token_floor:
-            logger.debug(
-                f"Skipping context cache for slot '{slot_key}': estimated {estimated} tokens < floor {token_floor}"
-            )
-            return None, metadata
+            if min_tokens is not None:
+                logger.debug(
+                    f"Skipping context cache for slot '{slot_key}': estimated {estimated} tokens < floor {token_floor}"
+                )
+                return None, metadata
+            borderline_floor = int(token_floor * _BORDERLINE_FLOOR_RATIO)
+            if estimated < borderline_floor:
+                logger.debug(
+                    f"Skipping context cache for slot '{slot_key}': estimated {estimated} tokens < floor {token_floor}"
+                )
+                return None, metadata
+            # Borderline instruction (e.g. Spanish/French base or English + modest glossary):
+            # verify with accurate token count (cached) or calibrated fallback before skipping.
+            from utils.rate_limiter import DailyLimitExhausted
+
+            count_model = get_cached_model_alias_version(model_name) or model_name
+            instr_hash = hashlib.sha256(system_instruction.encode("utf-8")).hexdigest()
+            count_cache_key = (_normalize_model_key(count_model), instr_hash)
+            with _token_count_lock:
+                exact_tokens = _token_count_cache.get(count_cache_key)
+            if exact_tokens is None:
+                try:
+                    counted = yield ("count_tokens", count_model)
+                    if isinstance(counted, int) and not isinstance(counted, bool) and counted > 0:
+                        exact_tokens = counted
+                        with _token_count_lock:
+                            if len(_token_count_cache) >= _MAX_TOKEN_COUNT_CACHE:
+                                _token_count_cache.pop(next(iter(_token_count_cache)), None)
+                            _token_count_cache[count_cache_key] = exact_tokens
+                except DailyLimitExhausted:
+                    raise
+                except Exception as count_err:
+                    logger.debug(
+                        f"Borderline token count failed for slot '{slot_key}' ({count_err}); "
+                        f"using calibrated estimate"
+                    )
+            if exact_tokens is not None:
+                api_min_tokens = _get_api_min_cache_tokens(model_name)
+                if exact_tokens < api_min_tokens:
+                    logger.debug(
+                        f"Skipping context cache for slot '{slot_key}': exact {exact_tokens} tokens < {api_min_tokens}"
+                    )
+                    return None, metadata
+            else:
+                calibrated = _estimate_calibrated_tokens(system_instruction)
+                if calibrated < token_floor:
+                    logger.debug(
+                        f"Skipping context cache for slot '{slot_key}': "
+                        f"calibrated {calibrated} tokens < floor {token_floor}"
+                    )
+                    return None, metadata
 
     # 3. Fingerprint mismatch or cache expired/missing — delete ONLY this slot's remote cache
     if stored_name:
@@ -1165,10 +1504,20 @@ def _cache_steps(
             slot["name"] = None
             slot["expiry"] = None
 
-    # 4. Create new cache with rate limiter pacing
+    # 4. Create new cache with rate limiter pacing (resolving unversioned -latest aliases)
     from utils.rate_limiter import DailyLimitExhausted
     try:
         cache = yield ("create", None)
+
+        resolved_model = get_cached_model_alias_version(model_name) or model_name
+        # Prefer concrete model returned by caches.create if available
+        cache_model_raw = getattr(cache, "model", None)
+        if isinstance(cache_model_raw, str):
+            cache_model_key = _normalize_model_key(cache_model_raw)
+            if cache_model_key and not cache_model_key.endswith("-latest"):
+                resolved_model = cache_model_key
+                if is_unversioned_model_alias(model_name):
+                    record_model_alias_version(model_name, resolved_model)
 
         # Parse expiry from cache response
         cache_expiry = None
@@ -1180,26 +1529,42 @@ def _cache_steps(
             "name": cache.name,
             "fingerprint": current_fingerprint,
             "expiry": cache_expiry,
+            "resolved_model": resolved_model,
             "last_used": datetime.now(timezone.utc).isoformat(),
             "failed_fingerprint": None,
             "retry_after": None,
             "non_retryable": False,
             "last_error": None,
         }
+        register_cache_model(cache.name, resolved_model)
         for evicted_name in _evict_lru_slots(slots, slot_key, max_slots):
             yield ("delete", evicted_name)
         _sync_legacy_cache_keys(metadata, cache.name, current_fingerprint, cache_expiry)
-        logger.debug(f"Created new cache: {cache.name} (slot: {slot_key}, fingerprint: {current_fingerprint})")
+        logger.debug(
+            f"Created new cache: {cache.name} (slot: {slot_key}, model: {resolved_model}, "
+            f"fingerprint: {current_fingerprint})"
+        )
         return cache.name, metadata
 
     except DailyLimitExhausted:
         raise
 
     except Exception as e:
-        logger.debug(f"Failed to create cache for slot '{slot_key}' (will proceed without): {e}")
-        if _is_model_unsupported_cache_error(e):
+        token_too_small = _is_token_too_small_cache_error(e)
+        model_unsupported = (not token_too_small) and _is_model_unsupported_cache_error(e)
+        if model_unsupported:
             mark_model_cache_unsupported(model_name)
-        non_retryable = _is_non_retryable_cache_error(e)
+        non_retryable = token_too_small or model_unsupported or _is_non_retryable_cache_error(e)
+        if model_unsupported or non_retryable:
+            _log_cache_disablement_warning(
+                model_name,
+                slot_key,
+                current_fingerprint,
+                e,
+                model_unsupported=model_unsupported,
+            )
+        else:
+            logger.debug(f"Failed to create cache for slot '{slot_key}' (will proceed without): {e}")
         cooldown_secs = (
             NON_RETRYABLE_COOLDOWN_SECONDS if non_retryable else TRANSIENT_FAILURE_COOLDOWN_SECONDS
         )
@@ -1230,12 +1595,40 @@ def _create_remote_cache(
     ttl_seconds: Optional[int] = None,
 ) -> Any:
     effective_ttl = _resolve_cache_ttl_seconds(ttl_seconds)
+    effective_model = model_name
+    if is_unversioned_model_alias(model_name):
+        cached_version = get_cached_model_alias_version(model_name)
+        if cached_version:
+            effective_model = cached_version
+        else:
+            try:
+                resolved = _resolve_model_alias_remote(model_name)
+                if resolved:
+                    effective_model = resolved
+            except Exception as resolve_err:
+                if _is_rate_limit_error(resolve_err):
+                    raise
+                logger.debug(f"Could not resolve model alias '{model_name}': {resolve_err}")
     client = _get_client()
     return client.caches.create(
-        model=model_name,
+        model=effective_model,
         config=genai_types.CreateCachedContentConfig(
             display_name=f"omnisub_{metadata.get('show_name', 'project')}",
             system_instruction=system_instruction,
+            ttl=f"{effective_ttl}s",
+        ),
+    )
+
+
+def _update_remote_cache(
+    cache_name: str,
+    ttl_seconds: Optional[int] = None,
+) -> Any:
+    effective_ttl = _resolve_cache_ttl_seconds(ttl_seconds)
+    client = _get_client()
+    return client.caches.update(
+        name=cache_name,
+        config=genai_types.UpdateCachedContentConfig(
             ttl=f"{effective_ttl}s",
         ),
     )
@@ -1315,6 +1708,17 @@ def get_or_create_cache(
             limiter = per_model_rate_limiter.get_limiter(model_name)
             if op == "get":
                 reply = rate_limited_call_sync(lambda arg=arg: _get_remote_cache(arg), limiter)
+            elif op == "update":
+                reply = rate_limited_call_sync(
+                    lambda arg=arg: _update_remote_cache(arg, ttl_seconds=effective_ttl),
+                    limiter,
+                )
+            elif op == "count_tokens":
+                count_model = arg or model_name
+                reply = rate_limited_call_sync(
+                    lambda m=count_model: _count_remote_tokens(m, system_instruction),
+                    limiter,
+                )
             elif op == "delete":
                 try:
                     rate_limited_call_sync(lambda arg=arg: _delete_remote_cache(arg), limiter)
@@ -1324,7 +1728,9 @@ def get_or_create_cache(
                     logger.debug(f"Could not delete cache '{arg}': {del_err}")
             elif op == "create":
                 reply = rate_limited_call_sync(
-                    lambda: _create_remote_cache(metadata, model_name, system_instruction, ttl_seconds=effective_ttl),
+                    lambda: _create_remote_cache(
+                        metadata, model_name, system_instruction, ttl_seconds=effective_ttl
+                    ),
                     limiter,
                 )
         except Exception as e:
@@ -1470,6 +1876,18 @@ async def get_or_create_cache_async(
                 if op == "get":
                     reply = await rate_limited_call(
                         lambda arg=arg: asyncio.to_thread(_get_remote_cache, arg),
+                        limiter,
+                    )
+                elif op == "update":
+                    reply = await rate_limited_call(
+                        lambda arg=arg: asyncio.to_thread(_update_remote_cache, arg, effective_ttl),
+                        limiter,
+                    )
+                    mutated_remote = True
+                elif op == "count_tokens":
+                    count_model = arg or model_name
+                    reply = await rate_limited_call(
+                        lambda m=count_model: asyncio.to_thread(_count_remote_tokens, m, system_instruction),
                         limiter,
                     )
                 elif op == "delete":
