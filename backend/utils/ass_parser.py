@@ -64,12 +64,20 @@ _ASS_SINGLE_CMD = (
     r"|[a-zA-Z]+\([0-9,.\-+a-zA-Z\\&]*$"
     r"|[1-4]?(?:c|a|alpha)&H[0-9A-Fa-f]*&?"
     r"|[a-zA-Z]+-?\d+(?:\.\d+)?"
-    r"|[a-zA-Z]+(?=[\\\s]|$)"
+    r"|[a-zA-Z]+(?=[\\{\s]|$)"
     r"|(?=$)"
     r")"
 )
 _UNCLOSED_OVERRIDE_RE = re.compile(
     rf"\{{+(?:{_ASS_SINGLE_CMD})(?:\{{*{_ASS_SINGLE_CMD})*"
+)
+
+# Closed ASS override block for tokenization, optionally preceded by pure nested
+# unclosed override prefixes with no intervening visible text (e.g. ``{{\i1}``,
+# ``{\an8{\i1}``, ``{\pos(960,540){\i1}``). Stops at intervening ``{`` when
+# visible text sits between an unclosed override and a later closed block.
+_TOKEN_TAG_RE = re.compile(
+    rf"(?:{_UNCLOSED_OVERRIDE_RE.pattern})?\{{+\\[^}}{{]*\}}"
 )
 
 # Karaoke timing tags: \k, \K, \kf, \ko (followed by a duration digit).
@@ -317,19 +325,29 @@ def _strip_unclosed_override_tags(text: str) -> str:
     return _UNCLOSED_OVERRIDE_RE.sub("", text)
 
 
+def _clean_text_segment(segment: str) -> str:
+    """Strip unclosed override prefixes and stray braces from a non-tag text segment."""
+    cleaned = _strip_unclosed_override_tags(segment)
+    if "{" in cleaned or "}" in cleaned:
+        cleaned = cleaned.replace("{", "").replace("}", "")
+    return cleaned
+
+
 def _tokenize(text: str) -> List[Tuple[str, str]]:
     """Split a Text field into ordered ('tag'|'text', value) tokens."""
     tokens: List[Tuple[str, str]] = []
     pos = 0
-    for m in _TAG_BLOCK_RE.finditer(text):
+    for m in _TOKEN_TAG_RE.finditer(text):
         if m.start() > pos:
-            tokens.append(("text", text[pos:m.start()]))
+            gap = _clean_text_segment(text[pos:m.start()])
+            if gap:
+                tokens.append(("text", gap))
         inner = m.group(0)[1:-1].replace("{", "").replace("}", "")
         if inner:
             tokens.append(("tag", f"{{{inner}}}"))
         pos = m.end()
     if pos < len(text):
-        tail = _strip_unclosed_override_tags(text[pos:])
+        tail = _clean_text_segment(text[pos:])
         if tail:
             tokens.append(("text", tail))
     return tokens
