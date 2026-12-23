@@ -3,12 +3,10 @@ Structured JSON output schema and parsing logic for translator agent (Plan 18).
 """
 
 from collections import Counter
-import json
-import re
 import logging
 from typing import List, Dict, Any, Optional
 from pydantic import BaseModel, Field
-from utils.llm_utils import strip_reasoning_blocks, parse_translations_from_text
+from utils.llm_utils import loads_tolerant, strip_reasoning_blocks, parse_translations_from_text
 from utils.text_normalize import sanitize_translation_text
 
 logger = logging.getLogger("omnisub.structured_output")
@@ -157,28 +155,11 @@ def parse_structured(
         return []
 
     clean_text = strip_reasoning_blocks(text)
-    
-    # Extract JSON content
-    json_candidate = clean_text.strip()
-    if json_candidate.startswith("```json"):
-        json_candidate = json_candidate[7:]
-    elif json_candidate.startswith("```"):
-        json_candidate = json_candidate[3:]
-    if json_candidate.endswith("```"):
-        json_candidate = json_candidate[:-3]
-    json_candidate = json_candidate.strip()
-
-    # Find the outermost braces/brackets if any
-    match = re.search(r'(\{.*\})|(\[.*\])', json_candidate, re.DOTALL)
-    if match:
-        json_candidate = match.group(0)
 
     try:
-        from utils.llm_utils import loads_tolerant
-        json_candidate_clean = re.sub(r',\s*([\]}])', r'\1', json_candidate)
-        parsed = loads_tolerant(json_candidate_clean)
+        parsed = loads_tolerant(clean_text)
         if parsed is None:
-            parsed = json.loads(json_candidate_clean)
+            logger.warning("Failed to parse structured JSON, falling back to text parsing: no valid JSON found")
         
         lines_data = []
         if isinstance(parsed, dict):

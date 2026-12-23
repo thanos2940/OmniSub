@@ -292,3 +292,76 @@ def test_strip_reasoning_blocks_preserves_numbered_subtitles_and_xml_tags():
     assert strip_reasoning_blocks(only_prose) == ""
 
 
+def test_parse_structured_preserves_commas_before_brackets_in_strings():
+    """Valid JSON strings containing ', ]' or ', }' must not be mutated."""
+    from utils.llm_utils import loads_tolerant
+
+    payload = json.dumps({
+        "lines": [
+            {"i": 1, "t": "Wait, ] really?"},
+            {"i": 2, "t": "Hello, } world"},
+            {"i": 3, "t": 'Wait, " ] " } really?'},
+        ]
+    })
+    decoded = loads_tolerant(payload)
+    assert decoded["lines"][0]["t"] == "Wait, ] really?"
+    assert decoded["lines"][1]["t"] == "Hello, } world"
+    assert decoded["lines"][2]["t"] == 'Wait, " ] " } really?'
+
+    res = parse_structured(payload)
+    assert [(r["index"], r["text"]) for r in res] == [
+        (1, "Wait, ] really?"),
+        (2, "Hello, } world"),
+        (3, 'Wait, " ] " } really?'),
+    ]
+
+
+def test_parse_structured_repairs_trailing_comma_without_mutating_strings():
+    """Real trailing commas are repaired while ', ]' and ', }' inside strings stay intact."""
+    from utils.llm_utils import loads_tolerant
+
+    payload = (
+        '{"lines": ['
+        '{"i": 1, "t": "Wait, ] really?"}, '
+        '{"i": 2, "t": "Hello, } world",}, '
+        '{"i": 3, "t": "Escaped \\" , ] \\" and slash \\\\"},'
+        '],}'
+    )
+    decoded = loads_tolerant(payload)
+    assert decoded["lines"][0]["t"] == "Wait, ] really?"
+    assert decoded["lines"][1]["t"] == "Hello, } world"
+    assert decoded["lines"][2]["t"] == 'Escaped " , ] " and slash \\'
+
+    res = parse_structured(payload)
+    assert [(r["index"], r["text"]) for r in res] == [
+        (1, "Wait, ] really?"),
+        (2, "Hello, } world"),
+        (3, 'Escaped " , ] " and slash \\'),
+    ]
+
+
+def test_parse_structured_handles_prose_with_braces_around_json():
+    """Prose with balanced or unmatched braces before/after JSON must not break extraction."""
+    from utils.llm_utils import extract_json_text, loads_tolerant
+
+    # Balanced {note} before a JSON array
+    prefixed_array = 'Here is the translation {note}: [{"i": 1, "t": "Line one"}, {"i": 2, "t": "Line two"}]'
+    assert extract_json_text(prefixed_array) == '[{"i": 1, "t": "Line one"}, {"i": 2, "t": "Line two"}]'
+    assert loads_tolerant(prefixed_array) == [{"i": 1, "t": "Line one"}, {"i": 2, "t": "Line two"}]
+    res_array = parse_structured(prefixed_array)
+    assert [(r["index"], r["text"]) for r in res_array] == [(1, "Line one"), (2, "Line two")]
+
+    # Unmatched '{' in prose before a JSON object
+    unmatched_prefix = 'Note { draft output: {"lines": [{"i": 1, "t": "Recovered"}]}'
+    assert loads_tolerant(unmatched_prefix) == {"lines": [{"i": 1, "t": "Recovered"}]}
+    res_unmatched = parse_structured(unmatched_prefix)
+    assert [(r["index"], r["text"]) for r in res_unmatched] == [(1, "Recovered")]
+
+    # Trailing prose containing {...} after a JSON object
+    trailing_prose = '{"lines": [{"i": 1, "t": "Done"}]} Hope this helps {extra}!'
+    assert extract_json_text(trailing_prose) == '{"lines": [{"i": 1, "t": "Done"}]}'
+    assert loads_tolerant(trailing_prose) == {"lines": [{"i": 1, "t": "Done"}]}
+    res_trailing = parse_structured(trailing_prose)
+    assert [(r["index"], r["text"]) for r in res_trailing] == [(1, "Done")]
+
+

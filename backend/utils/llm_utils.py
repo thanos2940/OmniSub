@@ -4,46 +4,170 @@ LLM Utilities - Shared helpers for LLM response processing.
 
 import json
 import re
-from typing import Any, List, Dict, Optional
+from typing import Any, Dict, Iterator, List, Optional, Tuple
 
-# Outermost JSON object or array, across newlines.
-_JSON_SPAN_RE = re.compile(r'(\{.*\})|(\[.*\])', re.DOTALL)
 # Opening or closing markdown code fence line (triple+ backticks or tildes).
 _MARKDOWN_FENCE_RE = re.compile(r'^(?:`{3,}[^`]*|~{3,}[^~]*)$')
+
+
+def _strip_markdown_fences(text: str) -> str:
+    """Strip optional outer markdown code fences (```json ... ``` or ``` ... ```)."""
+    candidate = text.strip()
+    if candidate.startswith("```"):
+        m = re.match(r'^`{3,}(?:[a-zA-Z0-9_-]+)?\s*', candidate)
+        if m:
+            candidate = candidate[m.end():]
+    if candidate.endswith("```"):
+        candidate = re.sub(r'\s*`{3,}$', '', candidate)
+    return candidate.strip()
+
+
+def _strip_trailing_commas(text: str) -> str:
+    """Remove trailing commas before `]` or `}` outside JSON string literals."""
+    out: List[str] = []
+    in_string = False
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if in_string:
+            out.append(ch)
+            if ch == '\\' and i + 1 < n:
+                out.append(text[i + 1])
+                i += 2
+                continue
+            if ch == '"':
+                in_string = False
+            i += 1
+            continue
+
+        if ch == '"':
+            in_string = True
+            out.append(ch)
+            i += 1
+            continue
+
+        if ch == ',':
+            j = i + 1
+            while j < n and text[j] in ' \t\r\n':
+                j += 1
+            if j < n and text[j] in '}]':
+                i += 1
+                continue
+
+        out.append(ch)
+        i += 1
+    return ''.join(out)
+
+
+def _find_balanced_json_span(text: str, start: int) -> Optional[str]:
+    """Return the balanced `{...}` or `[...]` span starting at `start`, or None."""
+    opener = text[start]
+    if opener == '{':
+        stack = ['}']
+    elif opener == '[':
+        stack = [']']
+    else:
+        return None
+
+    in_string = False
+    i = start + 1
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if in_string:
+            if ch == '\\' and i + 1 < n:
+                i += 2
+                continue
+            if ch == '"':
+                in_string = False
+            i += 1
+            continue
+
+        if ch == '"':
+            in_string = True
+        elif ch == '{':
+            stack.append('}')
+        elif ch == '[':
+            stack.append(']')
+        elif ch in '}]':
+            if not stack or stack[-1] != ch:
+                return None
+            stack.pop()
+            if not stack:
+                return text[start:i + 1]
+        i += 1
+    return None
+
+
+def _iter_balanced_json_spans(text: str) -> Iterator[str]:
+    """Yield balanced `{...}` and `[...]` candidate spans in left-to-right order."""
+    n = len(text)
+    i = 0
+    while i < n:
+        ch = text[i]
+        if ch in '{[':
+            span = _find_balanced_json_span(text, i)
+            if span is not None:
+                yield span
+        i += 1
+
+
+def _parse_json_candidate(span: str) -> Tuple[bool, Any]:
+    """Try strict json.loads first, falling back to string-safe trailing-comma repair."""
+    try:
+        return True, json.loads(span)
+    except (json.JSONDecodeError, ValueError):
+        cleaned = _strip_trailing_commas(span)
+        if cleaned != span:
+            try:
+                return True, json.loads(cleaned)
+            except (json.JSONDecodeError, ValueError):
+                pass
+        return False, None
 
 
 def extract_json_text(text: str) -> str:
     """Return the most likely JSON substring from a model response.
 
-    Strips ```json / ``` fences and isolates the outermost {...} or [...] span.
-    Shared by the structured-output parser and the inline JSON consumers so the
-    fence/brace handling lives in exactly one place.
+    Strips ```json / ``` fences and scans candidate `{` and `[` positions for
+    the first parseable balanced JSON object or array span. Shared by the
+    structured-output parser and inline JSON consumers so fence and delimiter
+    handling lives in one place.
     """
     if not text:
         return ""
-    candidate = text.strip()
-    if candidate.startswith("```json"):
-        candidate = candidate[7:]
-    elif candidate.startswith("```"):
-        candidate = candidate[3:]
-    if candidate.endswith("```"):
-        candidate = candidate[:-3]
-    candidate = candidate.strip()
-    m = _JSON_SPAN_RE.search(candidate)
-    if m:
-        candidate = m.group(0)
-    return candidate
+    candidate = _strip_markdown_fences(text)
+    if not candidate:
+        return ""
+    first_span: Optional[str] = None
+    for span in _iter_balanced_json_spans(candidate):
+        if first_span is None:
+            first_span = span
+        ok, _ = _parse_json_candidate(span)
+        if ok:
+            return span
+    return first_span if first_span is not None else candidate
 
 
 def loads_tolerant(text: str) -> Optional[Any]:
-    """Best-effort JSON parse: isolate the JSON span, drop trailing commas, parse.
+    """Best-effort JSON parse: isolate balanced JSON spans, repair trailing commas only on failure.
+
+    Attempts strict ``json.loads`` on each balanced ``{...}`` or ``[...]`` span
+    first so valid JSON strings are never mutated, and falls back to string-safe
+    trailing-comma removal only when strict parsing fails.
 
     Returns the decoded object, or None if nothing parseable was found.
     """
-    candidate = extract_json_text(text)
+    if not text:
+        return None
+    candidate = _strip_markdown_fences(text)
     if not candidate:
         return None
-    candidate = re.sub(r',\s*([\]}])', r'\1', candidate)  # tolerate trailing commas
+    for span in _iter_balanced_json_spans(candidate):
+        ok, parsed = _parse_json_candidate(span)
+        if ok:
+            return parsed
     try:
         return json.loads(candidate)
     except Exception:
