@@ -46,6 +46,21 @@ def _normalize_line(text: str) -> str:
     return " ".join("".join(ch if ch.isalnum() else " " for ch in stripped.casefold()).split())
 
 
+def _clean_for_embedding(text: str) -> str:
+    """Strip subtitle markup and collapse whitespace before vector encoding.
+
+    Preserves letter case and punctuation so semantic embeddings reflect
+    sentence structure. Falls back to ``(text or "").strip()`` when stripping
+    markup leaves no visible characters so ``embedder.encode`` never receives
+    empty text for non-empty input.
+    """
+    raw = (text or "").strip()
+    if not raw:
+        return ""
+    cleaned = " ".join(strip_subtitle_markup(raw).split())
+    return cleaned if cleaned else raw
+
+
 def _same_line(a: str, b: str) -> bool:
     """The same subtitle line, give or take case, spacing and punctuation: what exact reuse may copy."""
     norm_a = _normalize_line(a)
@@ -403,7 +418,7 @@ def encode_texts_cached(embedder, texts: List[str]) -> np.ndarray:
                 if h not in uncached_indices_by_hash:
                     uncached_indices_by_hash[h] = [i]
                     uncached_hashes.append(h)
-                    uncached_texts.append(t)
+                    uncached_texts.append(_clean_for_embedding(t))
                 else:
                     uncached_indices_by_hash[h].append(i)
 
@@ -809,12 +824,21 @@ class TranslationMemory:
         if embedder is None:
             return {}
 
-        # Filter empties and deduplicate identical non-empty source strings before querying.
+        # Filter empties/markup-only cues and deduplicate variants by normalized hash before querying.
         unique_groups: Dict[str, List[int]] = {}
+        unique_hashes: List[str] = []
+        unique_texts: List[str] = []
         for i, line in enumerate(source_lines):
-            stripped = (line or "").strip()
-            if stripped:
-                unique_groups.setdefault(stripped, []).append(i)
+            cleaned = " ".join(strip_subtitle_markup(line or "").split())
+            if not cleaned:
+                continue
+            h = _text_hash(cleaned)
+            if h not in unique_groups:
+                unique_groups[h] = [i]
+                unique_hashes.append(h)
+                unique_texts.append(cleaned)
+            else:
+                unique_groups[h].append(i)
         if not unique_groups:
             return {}
 
@@ -828,8 +852,6 @@ class TranslationMemory:
 
         if table is None and global_table is None:
             return {}
-
-        unique_texts = list(unique_groups.keys())
 
         # Batch embed unique lines with RAM caching
         embeddings = encode_texts_cached(embedder, unique_texts)
@@ -895,8 +917,8 @@ class TranslationMemory:
             # Re-sort by boosted score descending
             matches.sort(key=lambda m: -m["score"])
             capped = matches[:top_k]
-            text_key = unique_texts[u_idx]
-            for orig_idx in unique_groups[text_key]:
+            hash_key = unique_hashes[u_idx]
+            for orig_idx in unique_groups[hash_key]:
                 results[orig_idx] = [dict(m) for m in capped]
 
         return results
