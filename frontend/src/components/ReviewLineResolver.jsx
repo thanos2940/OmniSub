@@ -11,6 +11,7 @@ const ReviewLineResolver = memo(function ReviewLineResolver({
     line,
     onResolved,
     onUpdateLineText,
+    onDraftChange,
     onSkip,
     initialConformance,
 }) {
@@ -24,6 +25,12 @@ const ReviewLineResolver = memo(function ReviewLineResolver({
     const initialTextRef = useRef(line.translated || '');
     const latestTranslatedRef = useRef(line.translated || '');
     latestTranslatedRef.current = line.translated || '';
+    const lastUserTextRef = useRef(null);
+    const prevLineRef = useRef({
+        index: line.index,
+        episode: line.episode,
+        translated: line.translated || '',
+    });
     const toast = useToast();
     const { confirm, prompt } = useDialogs();
 
@@ -34,11 +41,36 @@ const ReviewLineResolver = memo(function ReviewLineResolver({
     }, [line.index, line.episode, projectName]);
 
     useEffect(() => {
-        // Reset when switching lines OR when an external update changes the incoming
-        // translation. This won't clobber active edits: the textarea's onChange echoes
-        // every keystroke back to the parent via onUpdateLineText, so line.translated
-        // already tracks local text and setText becomes a no-op for user-driven changes.
-        setText(line.translated || '');
+        // Reset only when switching lines OR when an external update changes the
+        // incoming translation, skipping mount no-ops and echo updates from user edits.
+        const incoming = line.translated || '';
+        const prev = prevLineRef.current;
+        const lineChanged = prev.index !== line.index || prev.episode !== line.episode;
+        const translatedChanged = prev.translated !== incoming;
+
+        prevLineRef.current = {
+            index: line.index,
+            episode: line.episode,
+            translated: incoming,
+        };
+
+        if (!lineChanged && !translatedChanged) {
+            return;
+        }
+
+        if (lineChanged) {
+            lastUserTextRef.current = null;
+            setText(incoming);
+            return;
+        }
+
+        if (lastUserTextRef.current !== null && incoming === lastUserTextRef.current) {
+            lastUserTextRef.current = null;
+            return;
+        }
+
+        lastUserTextRef.current = null;
+        setText(incoming);
     }, [line.index, line.episode, line.translated]);
 
     useEffect(() => {
@@ -201,16 +233,24 @@ const ReviewLineResolver = memo(function ReviewLineResolver({
                         <textarea
                             value={text}
                             onChange={(e) => {
-                                const nextValue = e.target.value;
+                                const nextText = e.target.value;
                                 if (!userEditedRef.current) {
                                     userEditedRef.current = true;
                                     if (initialConformance) {
                                         setLocalConformance(initialConformance);
                                     }
                                 }
-                                setText(nextValue);
-                                if (onUpdateLineText) {
-                                    onUpdateLineText(line.index, nextValue);
+                                lastUserTextRef.current = nextText;
+                                setText(nextText);
+                                if (onDraftChange) {
+                                    onDraftChange(line.index, nextText);
+                                } else if (onUpdateLineText) {
+                                    onUpdateLineText(line.index, nextText);
+                                }
+                            }}
+                            onBlur={() => {
+                                if (onDraftChange && onUpdateLineText) {
+                                    onUpdateLineText(line.index, text);
                                 }
                             }}
                             onKeyDown={(e) => {

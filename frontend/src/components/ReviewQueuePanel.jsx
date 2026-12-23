@@ -7,6 +7,10 @@ import { useDialogs } from '../context/DialogContext';
 import ReviewLineResolver from './ReviewLineResolver';
 import { Spinner } from './ui';
 
+export const INITIAL_VISIBLE_COUNT = 40;
+export const VISIBLE_BATCH_SIZE = 40;
+const SCROLL_LOAD_THRESHOLD_PX = 200;
+
 export const getRowKey = (item, effectiveProject) =>
     `${item.project_name || effectiveProject || ''}-${item.episode}-${item.index}`;
 
@@ -50,6 +54,7 @@ export const ReviewQueueRow = memo(function ReviewQueueRow({
     onResolve,
     onResolved,
     onUpdateLineText,
+    onDraftChange,
     onSkip,
 }) {
     return (
@@ -96,6 +101,7 @@ export const ReviewQueueRow = memo(function ReviewQueueRow({
                         line={item}
                         onResolved={() => onResolved(resolvedProject, item.episode, item.index)}
                         onUpdateLineText={(lineIdx, newTxt) => onUpdateLineText(item.episode, lineIdx, newTxt, resolvedProject)}
+                        onDraftChange={onDraftChange ? (_lineIdx, newTxt) => onDraftChange(rowKey, newTxt) : undefined}
                         onSkip={onSkip}
                     />
                 </div>
@@ -127,7 +133,10 @@ const ReviewQueuePanel = ({ projectName }) => {
     const [resolvingId, setResolvingId] = useState(null);
     const [resolvingAll, setResolvingAll] = useState(false);
     const [activeKey, setActiveKey] = useState(null);
+    const [visibleCount, setVisibleCount] = useState(INITIAL_VISIBLE_COUNT);
     const [suggestions, setSuggestions] = useState([]);
+    const draftsRef = useRef(new Map());
+    const lastScrolledKeyRef = useRef(null);
     const toast = useToast();
     const { confirm } = useDialogs();
 
@@ -149,6 +158,7 @@ const ReviewQueuePanel = ({ projectName }) => {
                 ? await api.getReviewQueue(effectiveProject, activeEpisodeFilter)
                 : await api.getGlobalReviewQueue(activeEpisodeFilter ? { episode: activeEpisodeFilter } : {});
             const items = res.data?.items || [];
+            draftsRef.current.clear();
             setQueue(items);
             const initialDisplayed = activeEpisodeFilter
                 ? items.filter(item => item.episode === activeEpisodeFilter)
@@ -172,6 +182,7 @@ const ReviewQueuePanel = ({ projectName }) => {
     };
 
     useEffect(() => {
+        setVisibleCount(INITIAL_VISIBLE_COUNT);
         loadQueue();
         loadSuggestions();
     }, [effectiveProject, activeEpisodeFilter]);
@@ -189,24 +200,68 @@ const ReviewQueuePanel = ({ projectName }) => {
         return getRowKey(displayedQueue[0], effectiveProject);
     }, [displayedQueue, activeKey, effectiveProject]);
 
+    const activeIndex = useMemo(() => {
+        if (effectiveActiveKey == null) return -1;
+        return displayedQueue.findIndex(item => getRowKey(item, effectiveProject) === effectiveActiveKey);
+    }, [displayedQueue, effectiveActiveKey, effectiveProject]);
+
+    useEffect(() => {
+        if (activeIndex >= visibleCount) {
+            setVisibleCount(prev => Math.max(prev, Math.min(displayedQueue.length, activeIndex + VISIBLE_BATCH_SIZE)));
+        }
+    }, [activeIndex, visibleCount, displayedQueue.length]);
+
+    const visibleQueue = useMemo(() => {
+        return displayedQueue.slice(0, visibleCount);
+    }, [displayedQueue, visibleCount]);
+
     const queueRef = useRef(queue);
     queueRef.current = queue;
 
     const displayedQueueRef = useRef(displayedQueue);
     displayedQueueRef.current = displayedQueue;
 
+    const visibleCountRef = useRef(visibleCount);
+    visibleCountRef.current = visibleCount;
+
     const latestRef = useRef({
         displayedQueue,
         activeKey: effectiveActiveKey,
         effectiveProject,
         handleResolve: null,
+        flushDraft: null,
         toast,
         confirm,
     });
 
-    const handleSelect = useCallback((rowKey) => {
-        setActiveKey(rowKey);
+    const handleDraftChange = useCallback((rowKey, newText) => {
+        draftsRef.current.set(rowKey, newText);
     }, []);
+
+    const flushDraft = useCallback((rowKey) => {
+        if (!rowKey || !draftsRef.current.has(rowKey)) return;
+        const draftText = draftsRef.current.get(rowKey);
+        draftsRef.current.delete(rowKey);
+        const curEffectiveProject = latestRef.current.effectiveProject;
+        setQueue(prev => {
+            let changed = false;
+            const next = prev.map(item => {
+                if (getRowKey(item, curEffectiveProject) !== rowKey) return item;
+                if ((item.translated || '') === draftText) return item;
+                changed = true;
+                return { ...item, translated: draftText };
+            });
+            return changed ? next : prev;
+        });
+    }, []);
+
+    const handleSelect = useCallback((rowKey) => {
+        const prevActiveKey = latestRef.current.activeKey;
+        if (prevActiveKey && prevActiveKey !== rowKey) {
+            flushDraft(prevActiveKey);
+        }
+        setActiveKey(rowKey);
+    }, [flushDraft]);
 
     const handleResolve = useCallback(async (itemProjectName, episode, index) => {
         const { effectiveProject: curProject, toast: curToast } = latestRef.current;
@@ -214,13 +269,15 @@ const ReviewQueuePanel = ({ projectName }) => {
         const removedKey = getRowKey({ project_name: itemProjectName, episode, index }, curProject);
         setResolvingId(removedKey);
         try {
+            const draftText = draftsRef.current.get(removedKey);
             const activeItem = queueRef.current.find(item =>
                 (item.project_name || curProject) === targetProj &&
                 item.episode === episode &&
                 item.index === index
             );
-            const text = activeItem ? activeItem.translated : "";
+            const text = draftText !== undefined ? draftText : (activeItem ? activeItem.translated : "");
             await api.resolveReviewItem(targetProj, episode, index, text);
+            draftsRef.current.delete(removedKey);
             curToast.success("Item resolved");
 
             // Remove from queue
@@ -243,6 +300,7 @@ const ReviewQueuePanel = ({ projectName }) => {
     const handleItemResolved = useCallback((resolvedProject, episode, index) => {
         const { effectiveProject: curProject } = latestRef.current;
         const removedKey = getRowKey({ project_name: resolvedProject, episode, index }, curProject);
+        draftsRef.current.delete(removedKey);
         const currentDisplayed = displayedQueueRef.current;
         setQueue(prev => prev.filter(it => !(
             (it.project_name || curProject) === resolvedProject &&
@@ -255,13 +313,36 @@ const ReviewQueuePanel = ({ projectName }) => {
     const handleSkip = useCallback(() => {
         const items = displayedQueueRef.current;
         const curEffectiveProject = latestRef.current.effectiveProject;
+        const curActiveKey = latestRef.current.activeKey;
         if (items.length === 0) return;
+
+        const currentIdx = items.findIndex(item => getRowKey(item, curEffectiveProject) === curActiveKey);
+        const baseIdx = currentIdx === -1 ? 0 : currentIdx;
+        const nextIdx = Math.min(items.length - 1, baseIdx + 1);
+        const nextKey = getRowKey(items[nextIdx], curEffectiveProject);
+
+        if (curActiveKey && nextKey !== curActiveKey) {
+            flushDraft(curActiveKey);
+        }
+        if (nextIdx >= visibleCountRef.current) {
+            setVisibleCount(prev => Math.max(prev, Math.min(items.length, nextIdx + VISIBLE_BATCH_SIZE)));
+        }
         setActiveKey(prev => {
-            const currentIdx = items.findIndex(item => getRowKey(item, curEffectiveProject) === prev);
-            const baseIdx = currentIdx === -1 ? 0 : currentIdx;
-            const nextIdx = Math.min(items.length - 1, baseIdx + 1);
-            return getRowKey(items[nextIdx], curEffectiveProject);
+            const idx = items.findIndex(item => getRowKey(item, curEffectiveProject) === prev);
+            const bIdx = idx === -1 ? 0 : idx;
+            const nIdx = Math.min(items.length - 1, bIdx + 1);
+            return getRowKey(items[nIdx], curEffectiveProject);
         });
+    }, [flushDraft]);
+
+    const handleListScroll = useCallback((e) => {
+        const { scrollTop, scrollHeight, clientHeight } = e.currentTarget;
+        if (scrollHeight - scrollTop - clientHeight < SCROLL_LOAD_THRESHOLD_PX) {
+            setVisibleCount(prev => {
+                const total = displayedQueueRef.current.length;
+                return prev < total ? Math.min(prev + VISIBLE_BATCH_SIZE, total) : prev;
+            });
+        }
     }, []);
 
     latestRef.current = {
@@ -269,6 +350,7 @@ const ReviewQueuePanel = ({ projectName }) => {
         activeKey: effectiveActiveKey,
         effectiveProject,
         handleResolve,
+        flushDraft,
         toast,
         confirm,
     };
@@ -281,6 +363,7 @@ const ReviewQueuePanel = ({ projectName }) => {
                 activeKey: curActiveKey,
                 effectiveProject: curEffectiveProject,
                 handleResolve: curHandleResolve,
+                flushDraft: curFlushDraft,
                 toast: curToast,
                 confirm: curConfirm,
             } = latestRef.current;
@@ -295,23 +378,47 @@ const ReviewQueuePanel = ({ projectName }) => {
 
             if (e.key === 'j') {
                 e.preventDefault();
+                const currentIdx = curDisplayedQueue.findIndex(
+                    item => getRowKey(item, curEffectiveProject) === curActiveKey
+                );
+                const baseIdx = currentIdx === -1 ? 0 : currentIdx;
+                const nextIdx = Math.min(curDisplayedQueue.length - 1, baseIdx + 1);
+                const nextKey = getRowKey(curDisplayedQueue[nextIdx], curEffectiveProject);
+                if (curActiveKey && nextKey !== curActiveKey) {
+                    curFlushDraft(curActiveKey);
+                }
+                if (nextIdx >= visibleCountRef.current) {
+                    setVisibleCount(prev => Math.max(prev, Math.min(curDisplayedQueue.length, nextIdx + VISIBLE_BATCH_SIZE)));
+                }
                 setActiveKey(prev => {
-                    const currentIdx = curDisplayedQueue.findIndex(
+                    const idx = curDisplayedQueue.findIndex(
                         item => getRowKey(item, curEffectiveProject) === prev
                     );
-                    const baseIdx = currentIdx === -1 ? 0 : currentIdx;
-                    const nextIdx = Math.min(curDisplayedQueue.length - 1, baseIdx + 1);
-                    return getRowKey(curDisplayedQueue[nextIdx], curEffectiveProject);
+                    const bIdx = idx === -1 ? 0 : idx;
+                    const nIdx = Math.min(curDisplayedQueue.length - 1, bIdx + 1);
+                    return getRowKey(curDisplayedQueue[nIdx], curEffectiveProject);
                 });
             } else if (e.key === 'k') {
                 e.preventDefault();
+                const currentIdx = curDisplayedQueue.findIndex(
+                    item => getRowKey(item, curEffectiveProject) === curActiveKey
+                );
+                const baseIdx = currentIdx === -1 ? 0 : currentIdx;
+                const nextIdx = Math.max(0, baseIdx - 1);
+                const nextKey = getRowKey(curDisplayedQueue[nextIdx], curEffectiveProject);
+                if (curActiveKey && nextKey !== curActiveKey) {
+                    curFlushDraft(curActiveKey);
+                }
+                if (nextIdx >= visibleCountRef.current) {
+                    setVisibleCount(prev => Math.max(prev, Math.min(curDisplayedQueue.length, nextIdx + VISIBLE_BATCH_SIZE)));
+                }
                 setActiveKey(prev => {
-                    const currentIdx = curDisplayedQueue.findIndex(
+                    const idx = curDisplayedQueue.findIndex(
                         item => getRowKey(item, curEffectiveProject) === prev
                     );
-                    const baseIdx = currentIdx === -1 ? 0 : currentIdx;
-                    const nextIdx = Math.max(0, baseIdx - 1);
-                    return getRowKey(curDisplayedQueue[nextIdx], curEffectiveProject);
+                    const bIdx = idx === -1 ? 0 : idx;
+                    const nIdx = Math.max(0, bIdx - 1);
+                    return getRowKey(curDisplayedQueue[nIdx], curEffectiveProject);
                 });
             } else if (e.key === 'Enter' && e.ctrlKey) {
                 e.preventDefault();
@@ -335,12 +442,15 @@ const ReviewQueuePanel = ({ projectName }) => {
                         if (ok) {
                             const targetProj = activeItem.project_name || curEffectiveProject;
                             const removedKey = getRowKey(activeItem, curEffectiveProject);
+                            const draftText = draftsRef.current.get(removedKey);
+                            const badTarget = draftText !== undefined ? draftText : activeItem.translated;
                             api.blacklistAndRetry(targetProj, activeItem.episode, {
                                 line_index: activeItem.index,
-                                bad_target: activeItem.translated,
+                                bad_target: badTarget,
                                 source_text: activeItem.original,
                                 reason: "Keyboard shortcut blacklist"
                             }).then(() => {
+                                draftsRef.current.delete(removedKey);
                                 curToast.success("Rejected: the line is translated again.");
                                 const currentDisplayed = displayedQueueRef.current;
                                 const nextProject = latestRef.current.effectiveProject;
@@ -365,12 +475,17 @@ const ReviewQueuePanel = ({ projectName }) => {
     }, []);
 
     useEffect(() => {
-        if (effectiveActiveKey == null) return;
+        if (effectiveActiveKey == null) {
+            lastScrolledKeyRef.current = null;
+            return;
+        }
+        if (lastScrolledKeyRef.current === effectiveActiveKey) return;
         const activeElement = document.getElementById(`queue-item-${effectiveActiveKey}`);
         if (activeElement) {
+            lastScrolledKeyRef.current = effectiveActiveKey;
             activeElement.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
         }
-    }, [effectiveActiveKey]);
+    }, [effectiveActiveKey, visibleCount]);
 
     const handleResolveAll = async () => {
         if (!effectiveProject) return;
@@ -382,6 +497,7 @@ const ReviewQueuePanel = ({ projectName }) => {
         try {
             await api.resolveAllReviewItems(effectiveProject);
             toast.success("All items resolved");
+            draftsRef.current.clear();
             setQueue([]);
             setActiveKey(null);
         } catch (err) {
@@ -404,12 +520,30 @@ const ReviewQueuePanel = ({ projectName }) => {
             newText = arg2;
         }
 
-        setQueue(prev => prev.map(item => {
-            const matchesIndex = item.index === lineIndex;
-            const matchesEp = !episodeName || item.episode === episodeName;
-            const matchesProj = !targetProjectName || !item.project_name || item.project_name === targetProjectName;
-            return (matchesIndex && matchesEp && matchesProj) ? { ...item, translated: newText } : item;
-        }));
+        const curEffectiveProject = latestRef.current.effectiveProject;
+        if (episodeName != null) {
+            const key = getRowKey(
+                { project_name: targetProjectName, episode: episodeName, index: lineIndex },
+                curEffectiveProject
+            );
+            draftsRef.current.delete(key);
+        }
+
+        setQueue(prev => {
+            let changed = false;
+            const next = prev.map(item => {
+                const matchesIndex = item.index === lineIndex;
+                const matchesEp = !episodeName || item.episode === episodeName;
+                const matchesProj = !targetProjectName || !item.project_name || item.project_name === targetProjectName;
+                if (matchesIndex && matchesEp && matchesProj) {
+                    if ((item.translated || '') === newText) return item;
+                    changed = true;
+                    return { ...item, translated: newText };
+                }
+                return item;
+            });
+            return changed ? next : prev;
+        });
     }, []);
 
     const handleAcceptSuggestion = async (sug) => {
@@ -511,8 +645,11 @@ const ReviewQueuePanel = ({ projectName }) => {
                             </p>
                         </div>
                     ) : (
-                        <div className="divide-y divide-gray-100 dark:divide-gray-700 max-h-[600px] overflow-y-auto">
-                            {displayedQueue.map((item) => {
+                        <div
+                            onScroll={handleListScroll}
+                            className="divide-y divide-gray-100 dark:divide-gray-700 max-h-[600px] overflow-y-auto"
+                        >
+                            {visibleQueue.map((item) => {
                                 const resolvedProject = item.project_name || effectiveProject;
                                 const rowKey = getRowKey(item, effectiveProject);
                                 return (
@@ -528,6 +665,7 @@ const ReviewQueuePanel = ({ projectName }) => {
                                         onResolve={handleResolve}
                                         onResolved={handleItemResolved}
                                         onUpdateLineText={handleLocalLineUpdate}
+                                        onDraftChange={handleDraftChange}
                                         onSkip={handleSkip}
                                     />
                                 );
