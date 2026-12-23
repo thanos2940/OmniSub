@@ -15,6 +15,8 @@ Scoring dimensions:
 from google.adk.agents import Agent
 from .llm_factory import create_model
 from typing import Dict, List, Optional
+from utils.translation_rules import _is_greek
+from utils.structured_output import ReviewResponse, use_structured_output
 
 
 def _build_glossary_ref(glossary: Dict, max_terms: int = 30) -> str:
@@ -51,6 +53,62 @@ def _build_glossary_ref(glossary: Dict, max_terms: int = 30) -> str:
     return "\n".join(lines)
 
 
+def _build_reviewer_instruction(
+    target_language: str,
+    glossary_ref: str,
+    structured: bool,
+) -> str:
+    """Build reviewer system instructions with Greek rules gated to Greek targets."""
+    is_greek = _is_greek(target_language)
+
+    if is_greek:
+        dimensions = """- glossary: Does it use the correct glossary terms declined into the grammatically correct case (Nominative, Genitive, Accusative, Vocative) with agreeing articles (ο/του/τον, η/της/την, το/του/το)? (1.0 = perfect inflected match; < 0.70 = raw nominative lemma forced into an inflected clause)
+- naturalness: Does it read like natural spoken Modern Greek (δημοτική)? Are English conversational idioms ("fair enough", "give me a break", "come on", "you know", "cut it out", "my bad", etc.) adapted into natural spoken Greek idioms rather than literal calques? (1.0 = fluent native demotic Greek; < 0.80 = stiff machine translation / literal calque)
+- gender: Are gendered forms (articles, adjectives, participles, verb forms) grammatically aligned with the speaker and referent? (1.0 = all correct)
+- length: Is it an appropriate length and reading speed for subtitle display (CPS <= 17, CPL <= 42, <= 2 lines)? (1.0 = good CPS/CPL)
+- tone: Does the formality/register match the source dialogue and character voice (e.g., formal πληθυντικός ευγενείας vs familiar ενικός)? (1.0 = perfect match)"""
+        lang_rules = f"""- The "suggestion" field must contain a complete corrected translation in natural Demotic Greek, not just a note.
+- Enforce Greek morphology: do NOT accept raw nominative glossary lemmas in inflected positions. Words must decline naturally according to their syntactic role in the sentence.
+- Prioritize spoken Demotic Greek naturalness: penalize word-for-word calques of English idioms and phrasal verbs.
+- Be strict about gender and number correctness -- {target_language} requires matching gender/case for articles, adjectives, and verb forms.
+- Japanese names in Greek (anime and other Japanese works only): the accent (τόνος) goes on the first syllable (e.g. Tanjiro -> Τάντζιρο, NOT Ταντζίρο; Zenitsu -> Ζένιτσου; Nezuko -> Νέζουκο), and on the third syllable from the end in names of four or more syllables (Inosuke -> Ινόσουκε)."""
+    else:
+        dimensions = f"""- glossary: Does it use the correct glossary terms with proper grammatical agreement in {target_language}? (1.0 = accurate match; < 0.70 = wrong or ungrammatical glossary term)
+- naturalness: Does it read like natural spoken {target_language} rather than stiff or literal translation? (1.0 = fluent native dialogue; < 0.80 = literal calque or awkward phrasing)
+- gender: Are gendered/inflected forms grammatically aligned with the speaker and referent? (1.0 = all correct)
+- length: Is it an appropriate length and reading speed for subtitle display (CPS <= 17, CPL <= 42, <= 2 lines)? (1.0 = good CPS/CPL)
+- tone: Does the formality/register match the source dialogue and character voice? (1.0 = perfect match)"""
+        lang_rules = f"""- The "suggestion" field must contain a complete corrected translation in natural {target_language}, not just a note.
+- Be strict about grammatical agreement, idiomatic naturalness, and register in {target_language}."""
+
+    if structured:
+        output_format = 'Return a JSON object `{"items": [...]}` matching the response schema (use `{"items": []}` if all lines pass).'
+        empty_rule = '- If everything looks good, return `{"items": []}`.'
+    else:
+        output_format = """Output ONLY a JSON array -- no commentary, no markdown fencing, no extra text:
+[
+  {"index": 1, "scores": {"glossary": 0.9, "naturalness": 0.8, "gender": 1.0, "length": 0.7, "tone": 0.9}, "issues": "brief description of the problem", "suggestion": "corrected translation"}
+]"""
+        empty_rule = "- If everything looks good, output an empty array: []"
+
+    return f"""You are a {target_language} subtitle translation quality reviewer.
+
+For each source/translation pair you receive, score on these dimensions (0.0 to 1.0):
+{dimensions}
+
+{output_format}
+
+Rules:
+- Only include entries where ANY score is below 0.85.
+- If all scores are >= 0.85 for a line, omit it entirely.
+{empty_rule}
+{lang_rules}
+- Flag untranslated words left in the source language unless they are marked [KEEP] in the glossary.
+
+Glossary reference:
+{glossary_ref}"""
+
+
 def create_reviewer_agent(
     model_name: str = "gemini-flash-lite-latest",
     target_language: str = "Greek",
@@ -63,41 +121,22 @@ def create_reviewer_agent(
     Designed to run on Flash (cheap, fast) rather than Pro.
     """
     glossary_ref = _build_glossary_ref(glossary)
+    structured = use_structured_output(model_name)
+    instruction = _build_reviewer_instruction(
+        target_language=target_language,
+        glossary_ref=glossary_ref,
+        structured=structured,
+    )
 
     return Agent(
         name="ReviewerAgent",
         model=create_model(
             model_name,
             temperature=temperature,
+            response_schema=ReviewResponse if structured else None,
             role="review",
         ),
-        instruction=f"""You are a {target_language} subtitle translation quality reviewer.
-
-For each source/translation pair you receive, score on these dimensions (0.0 to 1.0):
-- glossary: Does it use the correct glossary terms declined into the grammatically correct case (Nominative, Genitive, Accusative, Vocative) with agreeing articles (ο/του/τον, η/της/την, το/του/το)? (1.0 = perfect inflected match; < 0.70 = raw nominative lemma forced into an inflected clause)
-- naturalness: Does it read like natural spoken Modern Greek (δημοτική)? Are English conversational idioms ("fair enough", "give me a break", "come on", "you know", "cut it out", "my bad", etc.) adapted into natural spoken Greek idioms rather than literal calques? (1.0 = fluent native demotic Greek; < 0.80 = stiff machine translation / literal calque)
-- gender: Are gendered forms (articles, adjectives, participles, verb forms) grammatically aligned with the speaker and referent? (1.0 = all correct)
-- length: Is it an appropriate length and reading speed for subtitle display (CPS <= 17, CPL <= 42, <= 2 lines)? (1.0 = good CPS/CPL)
-- tone: Does the formality/register match the source dialogue and character voice (e.g., formal πληθυντικός ευγενείας vs familiar ενικός)? (1.0 = perfect match)
-
-Output ONLY a JSON array -- no commentary, no markdown fencing, no extra text:
-[
-  {{"index": 1, "scores": {{"glossary": 0.9, "naturalness": 0.8, "gender": 1.0, "length": 0.7, "tone": 0.9}}, "issues": "brief description of the problem", "suggestion": "corrected translation"}}
-]
-
-Rules:
-- Only include entries where ANY score is below 0.85.
-- If all scores are >= 0.85 for a line, omit it entirely.
-- If everything looks good, output an empty array: []
-- The "suggestion" field must contain a complete corrected translation in natural Demotic Greek, not just a note.
-- Enforce Greek morphology: do NOT accept raw nominative glossary lemmas in inflected positions. Words must decline naturally according to their syntactic role in the sentence.
-- Prioritize spoken Demotic Greek naturalness: penalize word-for-word calques of English idioms and phrasal verbs.
-- Be strict about gender and number correctness -- {target_language} requires matching gender/case for articles, adjectives, and verb forms.
-- Japanese names in Greek (anime and other Japanese works only): the accent (τόνος) goes on the first syllable (e.g. Tanjiro -> Τάντζιρο, NOT Ταντζίρο; Zenitsu -> Ζένιτσου; Nezuko -> Νέζουκο), and on the third syllable from the end in names of four or more syllables (Inosuke -> Ινόσουκε).
-- Flag untranslated words left in the source language unless they are marked [KEEP] in the glossary.
-
-Glossary reference:
-{glossary_ref}""",
+        instruction=instruction,
         tools=[],
         output_key="review_result",
     )

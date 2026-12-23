@@ -271,7 +271,7 @@ class TestLLMFactory:
         assert resolve_thinking_budget("scan") == 0
         assert resolve_thinking_budget("glossary") == 0
         assert resolve_thinking_budget("context") is None
-        assert resolve_thinking_budget("review") is None
+        assert resolve_thinking_budget("review") == 0
         assert resolve_thinking_budget("research") is None
         assert resolve_thinking_budget(None) is None
         assert resolve_thinking_budget("unknown_role") is None

@@ -37,7 +37,7 @@ def test_thinking_budget_defaults(monkeypatch):
     assert resolve_thinking_budget("repair") == 0
     assert resolve_thinking_budget("summary") == 0
     assert resolve_thinking_budget("glossary") == 0
-    assert resolve_thinking_budget("review") is None
+    assert resolve_thinking_budget("review") == 0
     assert resolve_thinking_budget(None) is None
 
     # Global config override still applies to glossary role
