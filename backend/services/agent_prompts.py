@@ -95,12 +95,18 @@ def static_part(target_name: str, guide: str, style_guide: str) -> str:
     return "\n\n".join(out)
 
 
+def split_prompt_sections(units: Sequence[aw.Unit]) -> Tuple[List[aw.Unit], List[aw.Unit]]:
+    """Split units into ``(dialogue, signs)`` in the exact order emitted by ``_line_block``."""
+    dialogue = [u for u in units if u.kind == "dialogue"]
+    signs = [u for u in units if u.kind != "dialogue"]
+    return dialogue, signs
+
+
 def _line_block(units: List[aw.Unit], current: Optional[Dict[int, str]] = None,
                 problems: Optional[Dict[int, str]] = None) -> List[str]:
     """The lines, with a blank line at scene changes; on-screen text in its own section."""
     out: List[str] = []
-    dialogue = [u for u in units if u.kind == "dialogue"]
-    signs = [u for u in units if u.kind != "dialogue"]
+    dialogue, signs = split_prompt_sections(units)
     prev_end = None
     for u in dialogue:
         if prev_end is not None and u.start_ms - prev_end > aw.SCENE_GAP_MS:

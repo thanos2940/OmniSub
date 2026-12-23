@@ -10,7 +10,7 @@ import json
 import math
 import time
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Sequence, Set, Tuple
 
 from utils import storage
 from utils.translation_queue import TranslationQueue
@@ -244,7 +244,6 @@ class EpisodeMixin:
         episode's set-aside lines (left out here); ``start``: flags for the first request (see ``_ask``);
         ``extras``: ask for the summary/guide; ``around_done``: show the translated lines around each."""
         from utils.glossary_judgment import GLOSSARY_INSTRUCTION, brief_lines
-        from utils.line_alignment import repair_reply
         work = folder / aw.WORK_FILE
         fix_rounds = int(self.config["fix_rounds"] or 0)
         problems: Dict[int, str] = {}
@@ -325,18 +324,15 @@ class EpisodeMixin:
                 todo = [u for u in todo if u.id not in aside]  # the request was refused: its lines wait for the end
                 if not todo:
                     return True
-                answers, slip = repair_reply([u.id for u in todo], result["answers"], {u.id: u.text for u in todo},
-                                             result["extra"], code)
-                if slip:
+                answers, slips, dropped = self._repair_reply_in_prompt_order(todo, result["answers"],
+                                                                             result["extra"], code)
+                for slip in slips:
                     self._log_slip(lane, slip)
-                    dropped = set(slip.get("dropped_ids") or ()) | {
-                        n for n, v in result["answers"].items() if (v or "").strip() and n not in answers
-                    }
-                    if dropped:
-                        work.write_text(
-                            aw.write_answers(work.read_text(encoding="utf-8"), {n: "" for n in dropped}, clear=True),
-                            encoding="utf-8",
-                        )
+                if dropped:
+                    work.write_text(
+                        aw.write_answers(work.read_text(encoding="utf-8"), {n: "" for n in dropped}, clear=True),
+                        encoding="utf-8",
+                    )
                 if answers:
                     work.write_text(aw.write_answers(work.read_text(encoding="utf-8"), answers), encoding="utf-8")
                 self._keep_extras(folder, result, ctx)
@@ -427,6 +423,54 @@ class EpisodeMixin:
             self.log(f"Lane {lane + 1}: {len(problems)} line(s) still need work after {fix_rounds + 1} round(s) — "
                      f"they stay untranslated for now (the audit finds them later).", "warn")
         return True
+
+    @staticmethod
+    def _repair_reply_in_prompt_order(
+        todo: Sequence[aw.Unit],
+        raw_answers: Dict[int, str],
+        extra: int,
+        target_code: str,
+    ) -> Tuple[Dict[int, str], List[Dict], Set[int]]:
+        """Run ``repair_reply`` in the exact dialogue-then-signs prompt order; on mixed chunks where the full
+        pass finds no slip, check the dialogue and sign sections independently without double-counting ``extra``."""
+        from utils.line_alignment import repair_reply
+
+        dialogue_units, sign_units = ap.split_prompt_sections(todo)
+        dialogue_ids = [u.id for u in dialogue_units]
+        sign_ids = [u.id for u in sign_units]
+        prompt_order = dialogue_ids + sign_ids
+        sources = {u.id: u.text for u in todo}
+
+        answers, slip = repair_reply(prompt_order, raw_answers, sources, extra, target_code)
+        if slip:
+            dropped = set(slip.get("dropped_ids") or ()) | {
+                n for n, v in raw_answers.items() if (v or "").strip() and n not in answers
+            }
+            return answers, [slip], dropped
+
+        if not (dialogue_ids and sign_ids):
+            return answers, [], set()
+
+        merged = dict(raw_answers)
+        slips: List[Dict] = []
+        dropped: Set[int] = set()
+        remaining_extra = extra
+        for section_ids in (dialogue_ids, sign_ids):
+            section_answers = {n: raw_answers[n] for n in section_ids if n in raw_answers}
+            sec_repaired, sec_slip = repair_reply(
+                section_ids, section_answers, sources, remaining_extra, target_code
+            )
+            if sec_slip:
+                if sec_slip["gap"] < 0:
+                    remaining_extra = max(0, remaining_extra + sec_slip["gap"])
+                for n in section_ids:
+                    merged.pop(n, None)
+                merged.update(sec_repaired)
+                slips.append(sec_slip)
+                dropped |= set(sec_slip.get("dropped_ids") or ()) | {
+                    n for n in section_ids if (raw_answers.get(n) or "").strip() and n not in sec_repaired
+                }
+        return merged, slips, dropped
 
     def _log_slip(self, lane: int, slip: Dict) -> None:
         gap = slip["gap"]
