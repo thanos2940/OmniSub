@@ -1132,6 +1132,12 @@ def _lyric_key(text: str) -> str:
 
 def _is_lyric_entry(entry: Dict) -> bool:
     meta = entry.get("_ass") if isinstance(entry.get("_ass"), dict) else {}
+    if meta.get("translatable") is False:
+        return False
+    if meta.get("kind") in ("karaoke", "drawing"):
+        return False
+    if meta.get("reason") in ("karaoke", "drawing", "empty"):
+        return False
     return (
         meta.get("reason") == "lyrics"
         or meta.get("kind") == "lyrics"
