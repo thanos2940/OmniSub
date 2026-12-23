@@ -1,9 +1,9 @@
-import { useState, useEffect, useRef, useCallback } from 'react';
+import { memo, useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import { Film, Sparkles, Edit2, Trash2, Check, RefreshCw, Loader2 } from 'lucide-react';
 import { api } from '../api';
 import { useToast } from '../context/ToastContext';
 import { useDialogs } from '../context/DialogContext';
-import { useJobs } from '../context/JobContext';
+import { useJobActions, useJobStore } from '../context/JobContext';
 import { Button, Card, EmptyState, INPUT } from './ui';
 import { errorText } from '../hooks/useTranslate';
 
@@ -21,7 +21,8 @@ const EpisodeSummariesPanel = ({ projectName, projectSettings, embedded = false 
 
     const toast = useToast();
     const { confirm } = useDialogs();
-    const { activeJobs, addJob } = useJobs();
+    const { addJob } = useJobActions();
+    const jobStore = useJobStore();
     const isMounted = useRef(true);
 
     useEffect(() => {
@@ -52,27 +53,31 @@ const EpisodeSummariesPanel = ({ projectName, projectSettings, embedded = false 
         loadSummaries();
     }, [loadSummaries]);
 
-    // Track active summary generation job through JobContext
+    // Track active summary generation job through JobContext only while a job ID is active
     useEffect(() => {
-        if (!generatingJobId) return;
-        const job = activeJobs[generatingJobId];
-        if (!job) return;
+        if (!generatingJobId || !jobStore) return undefined;
+        const checkJob = () => {
+            const job = jobStore.getSnapshot()?.activeJobs?.[generatingJobId];
+            if (!job) return;
 
-        if (job.status === 'completed') {
-            if (isMounted.current) {
-                toast.success(`Summary for ${generatingEp || 'episode'} ready.`);
-                loadSummaries();
-                setGeneratingJobId(null);
-                setGeneratingEp(null);
+            if (job.status === 'completed') {
+                if (isMounted.current) {
+                    toast.success(`Summary for ${generatingEp || 'episode'} ready.`);
+                    loadSummaries();
+                    setGeneratingJobId(null);
+                    setGeneratingEp(null);
+                }
+            } else if (job.status === 'failed' || job.status === 'cancelled') {
+                if (isMounted.current) {
+                    toast.error(`Summary generation failed: ${job.message || 'Error'}`);
+                    setGeneratingJobId(null);
+                    setGeneratingEp(null);
+                }
             }
-        } else if (job.status === 'failed' || job.status === 'cancelled') {
-            if (isMounted.current) {
-                toast.error(`Summary generation failed: ${job.message || 'Error'}`);
-                setGeneratingJobId(null);
-                setGeneratingEp(null);
-            }
-        }
-    }, [activeJobs, generatingJobId, generatingEp, loadSummaries, toast]);
+        };
+        checkJob();
+        return jobStore.subscribe(checkJob);
+    }, [jobStore, generatingJobId, generatingEp, loadSummaries, toast]);
 
     const openAdding = async () => {
         setAdding(true);
@@ -155,7 +160,7 @@ const EpisodeSummariesPanel = ({ projectName, projectSettings, embedded = false 
         setEditContent(content || '');
     };
 
-    const epsList = Object.keys(summaries).sort();
+    const epsList = useMemo(() => Object.keys(summaries).sort(), [summaries]);
 
     const addForm = adding && (
         <form className="flex flex-wrap items-center gap-2" onSubmit={(e) => { e.preventDefault(); handleGenerate(newEpisode); }}>
@@ -232,4 +237,4 @@ const EpisodeSummariesPanel = ({ projectName, projectSettings, embedded = false 
     );
 };
 
-export default EpisodeSummariesPanel;
+export default memo(EpisodeSummariesPanel);

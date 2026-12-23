@@ -3,7 +3,7 @@
 // Gemini worker path. Also: the engine setting, and the live queue state of a project's episodes.
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { api } from '../api';
-import { useOptionalJobs, useWsConnected } from '../context/JobContext';
+import { useOptionalJobSelector, useWsConnected } from '../context/JobContext';
 import { formatErrorMessage } from '../context/ToastContext';
 import { usePoll } from './usePoll';
 
@@ -14,10 +14,13 @@ const plural = (n, one, many) => `${n} ${n === 1 ? one : many}`;
 
 // 'agent' | 'model' (null while the setting is loading).
 export function useTranslationEngine() {
-    const jobs = useOptionalJobs();
-    const hasSnapshotSlot = jobs !== null && 'snapshot' in jobs;
-    const snapshotEngine = jobs?.snapshot?.translation_engine;
-    const needsFallback = !hasSnapshotSlot || (jobs.snapshot !== null && !snapshotEngine);
+    const engineFromStore = useOptionalJobSelector((state) => {
+        if (state.snapshot === null) return 'loading';
+        const engine = state.snapshot?.translation_engine;
+        if (!engine) return 'fallback';
+        return engine === 'model' ? 'model' : 'agent';
+    }, 'fallback');
+    const needsFallback = engineFromStore === 'fallback';
     const [fallbackEngine, setFallbackEngine] = useState(null);
 
     useEffect(() => {
@@ -29,7 +32,7 @@ export function useTranslationEngine() {
         return () => { alive = false; };
     }, [needsFallback]);
 
-    if (snapshotEngine) return snapshotEngine === 'model' ? 'model' : 'agent';
+    if (engineFromStore === 'model' || engineFromStore === 'agent') return engineFromStore;
     return needsFallback ? fallbackEngine : null;
 }
 

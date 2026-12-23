@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { memo, useCallback, useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { Loader2, Sparkles } from 'lucide-react';
 import { api } from '../../../api';
@@ -20,7 +20,8 @@ const GlossaryTab = ({ project, projectName, engine, universe, onAiAction, onRel
     const [reviewCandidates, setReviewCandidates] = useState(null);
 
     const agent = engine !== 'model';
-    const glossary = project?.glossary || { show_name: projectName, terms: [] };
+    const fallbackGlossary = useMemo(() => ({ show_name: projectName, terms: [] }), [projectName]);
+    const glossary = project?.glossary || fallbackGlossary;
     const parentProject = project?.parent_project || null;
     // The project metadata key the backend stores (suppress-terms-batch, PUT /projects/{name}).
     const suppressedTerms = project?.suppressed_terms || NO_SUPPRESSED_TERMS;
@@ -43,7 +44,7 @@ const GlossaryTab = ({ project, projectName, engine, universe, onAiAction, onRel
         onFailed: (job) => toast?.error?.(job.message || 'The glossary job failed.'),
     });
 
-    const handleSaveGlossary = async (newGlossary, globalSave = false, newSuppressed = null) => {
+    const handleSaveGlossary = useCallback(async (newGlossary, globalSave = false, newSuppressed = null) => {
         setIsSaving(true);
         try {
             await api.updateGlossary(projectName, newGlossary, globalSave, newSuppressed !== null ? newSuppressed : suppressedTerms);
@@ -57,7 +58,7 @@ const GlossaryTab = ({ project, projectName, engine, universe, onAiAction, onRel
         } finally {
             setIsSaving(false);
         }
-    };
+    }, [projectName, suppressedTerms, toast, onReload]);
 
     const startBuild = () => onAiAction('create_glossary', model);
     const startEnhance = () => onAiAction('enhance_glossary', model, { data: glossary, enableResearch: !agent });
@@ -129,4 +130,4 @@ const GlossaryTab = ({ project, projectName, engine, universe, onAiAction, onRel
     );
 };
 
-export default GlossaryTab;
+export default memo(GlossaryTab);

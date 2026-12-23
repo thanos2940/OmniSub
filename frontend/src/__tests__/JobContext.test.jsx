@@ -12,7 +12,7 @@ vi.mock('../api', () => ({
 }));
 
 import { api } from '../api';
-import { JobProvider, useJobs, useWsConnected, STARTED_KEY } from '../context/JobContext';
+import { JobProvider, useJobs, useJobActions, useJobSelector, useWsConnected, STARTED_KEY } from '../context/JobContext';
 
 const emptySnapshot = (over = {}) => ({
     ts: 1,
@@ -633,5 +633,69 @@ describe('JobContext', () => {
         expect(wsConsumer.result.current).toBe(false);
         expect(latestWs).toBe(false);
         expect(latestJobs.wsConnected).toBe(false);
+    });
+
+    it('keeps useJobActions referentially stable and re-renders useJobSelector only when the selected slice changes', async () => {
+        serveSnapshots([
+            emptySnapshot({
+                ts: 1,
+                runner: { status: 'running', running: true, paused: false, message: '', lanes: [], config: {} },
+                jobs: [job({ id: 'other-1', project: 'OtherShow', progress: 10 })],
+            }),
+            emptySnapshot({
+                ts: 2,
+                runner: { status: 'running', running: true, paused: false, message: '', lanes: [], config: {} },
+                jobs: [job({ id: 'other-1', project: 'OtherShow', progress: 50 })],
+            }),
+            emptySnapshot({
+                ts: 3,
+                runner: { status: 'paused', running: true, paused: true, message: '', lanes: [], config: {} },
+                jobs: [job({ id: 'other-1', project: 'OtherShow', progress: 90 })],
+            }),
+        ]);
+
+        let actionsRenders = 0;
+        let selectorRenders = 0;
+        let latestActions = null;
+        let latestPaused = null;
+
+        const ActionsConsumer = () => {
+            actionsRenders += 1;
+            latestActions = useJobActions();
+            return null;
+        };
+
+        const PausedSelectorConsumer = () => {
+            selectorRenders += 1;
+            latestPaused = useJobSelector(s => Boolean(s.snapshot?.runner?.paused));
+            return null;
+        };
+
+        render(
+            <JobProvider>
+                <ActionsConsumer />
+                <PausedSelectorConsumer />
+            </JobProvider>,
+        );
+        await tick(0);
+
+        const initialActions = latestActions;
+        const initialActionsRenders = actionsRenders;
+        const initialSelectorRenders = selectorRenders;
+        expect(latestPaused).toBe(false);
+
+        // Unrelated job progress update (10% -> 50%): neither ActionsConsumer nor PausedSelectorConsumer re-renders
+        await tick(5000);
+        expect(actionsRenders).toBe(initialActionsRenders);
+        expect(selectorRenders).toBe(initialSelectorRenders);
+        expect(latestActions).toBe(initialActions);
+        expect(latestPaused).toBe(false);
+
+        // Selected slice changes (paused: false -> true): only PausedSelectorConsumer re-renders
+        await tick(5000);
+        expect(actionsRenders).toBe(initialActionsRenders);
+        expect(latestActions).toBe(initialActions);
+        expect(selectorRenders).toBe(initialSelectorRenders + 1);
+        expect(latestPaused).toBe(true);
     });
 });

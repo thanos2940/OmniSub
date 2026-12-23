@@ -1,3 +1,4 @@
+import { memo } from 'react';
 import TMStatsPanel from '../../TMStatsPanel';
 import ReviewQueuePanel from '../../ReviewQueuePanel';
 
@@ -10,4 +11,4 @@ const HistoryTab = ({ projectName }) => {
     );
 };
 
-export default HistoryTab;
+export default memo(HistoryTab);

@@ -1,35 +1,60 @@
 import { useEffect, useRef } from 'react';
-import { useJobs } from '../../context/JobContext';
+import { useJobActions, useJobSelector, useJobStore } from '../../context/JobContext';
 
 const belongsTo = (job, projectName) =>
     !!job && (job.project_name === projectName || job.id?.includes(projectName) || job.description?.includes(projectName)
         || job.metadata?.projectId === projectName);
 
+const sameRunningJob = (a, b) => {
+    if (a === b) return true;
+    if (!a || !b) return false;
+    return a.id === b.id
+        && a.type === b.type
+        && a.status === b.status
+        && a.progress === b.progress
+        && a.message === b.message;
+};
+
 // Follows the background jobs of one kind for this project: returns the one running now and calls
 // onCompleted(job) / onFailed(job) once per finished job (a completed job is removed from the tracker).
 export function useProjectJob(types, projectName, { onCompleted, onFailed } = {}) {
-    const { activeJobs, removeJob } = useJobs();
+    const { removeJob } = useJobActions();
+    const jobStore = useJobStore();
     const handled = useRef(new Set());
     const callbacks = useRef({});
     callbacks.current = { onCompleted, onFailed };
     const typeKey = types.join('|');
 
-    const mine = Object.values(activeJobs || {}).filter(j => j && types.includes(j.type) && belongsTo(j, projectName));
-    const running = mine.find(j => j.status === 'running' || j.status === 'pending') || null;
+    const running = useJobSelector((state) => {
+        const allowedTypes = typeKey.split('|');
+        const jobs = state.activeJobs || {};
+        for (const job of Object.values(jobs)) {
+            if (!job || !allowedTypes.includes(job.type) || !belongsTo(job, projectName)) continue;
+            if (job.status === 'running' || job.status === 'pending') return job;
+        }
+        return null;
+    }, sameRunningJob);
 
     useEffect(() => {
-        Object.values(activeJobs || {}).forEach(job => {
-            if (!job || !typeKey.split('|').includes(job.type) || !belongsTo(job, projectName) || handled.current.has(job.id)) return;
-            if (job.status === 'completed') {
-                handled.current.add(job.id);
-                callbacks.current.onCompleted?.(job);
-                removeJob?.(job.id);
-            } else if (job.status === 'failed') {
-                handled.current.add(job.id);
-                callbacks.current.onFailed?.(job);
-            }
-        });
-    }, [activeJobs, projectName, removeJob, typeKey]);
+        if (!jobStore) return undefined;
+        const allowedTypes = typeKey.split('|');
+        const checkFinished = () => {
+            const jobs = jobStore.getSnapshot()?.activeJobs || {};
+            Object.values(jobs).forEach(job => {
+                if (!job || !allowedTypes.includes(job.type) || !belongsTo(job, projectName) || handled.current.has(job.id)) return;
+                if (job.status === 'completed') {
+                    handled.current.add(job.id);
+                    callbacks.current.onCompleted?.(job);
+                    removeJob?.(job.id);
+                } else if (job.status === 'failed') {
+                    handled.current.add(job.id);
+                    callbacks.current.onFailed?.(job);
+                }
+            });
+        };
+        checkFinished();
+        return jobStore.subscribe(checkFinished);
+    }, [jobStore, projectName, removeJob, typeKey]);
 
     return running;
 }

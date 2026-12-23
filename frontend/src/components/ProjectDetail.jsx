@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useParams, useSearchParams } from 'react-router-dom';
 import { AlertCircle, EyeOff, Languages, Layers, Loader2, PauseCircle, RefreshCw, Settings as SettingsIcon } from 'lucide-react';
 import { useToast } from '../context/ToastContext';
-import { useJobs } from '../context/JobContext';
+import { useJobActions, useJobSelector } from '../context/JobContext';
 import { useProjectDetail } from '../hooks/useProjectDetail';
 import { useEpisodeSelection } from '../hooks/useEpisodeSelection';
 import { errorText, useEpisodeQueue, useTranslate, useTranslationEngine } from '../hooks/useTranslate';
@@ -39,7 +39,7 @@ const ProjectDetail = () => {
     const { projectName, name } = useParams();
     const effectiveProjectName = projectName || name;
     const toast = useToast();
-    const { addJob, activeJobs, snapshot } = useJobs();
+    const { addJob } = useJobActions();
     const [searchParams, setSearchParams] = useSearchParams();
     const requestedTab = searchParams.get('tab');
     const activeTab = TAB_IDS.includes(requestedTab) ? requestedTab : 'episodes';
@@ -62,7 +62,7 @@ const ProjectDetail = () => {
         project, episodes, subprojects, universe, tokenSummary, loading, error, loadData,
         handleSaveSettings, handleUpload, handleDeleteEpisode, handleBatchExtractEmbedded, handleBatchDelete, handleAiAction,
         handleBatchDownload, handleBatchExportToPath,
-    } = useProjectDetail({ projectName: effectiveProjectName, addJob, activeJobs, toast });
+    } = useProjectDetail({ projectName: effectiveProjectName, addJob, toast });
 
     const engine = useTranslationEngine();
     const selection = useEpisodeSelection(episodes);
@@ -118,6 +118,11 @@ const ProjectDetail = () => {
     // The "Queued …" strip describes work in the queue: once the last of this show's episodes has left it (translated,
     // cancelled, failed), it no longer says anything true, so it goes.
     const queuedCount = queue.size;
+    const runnerPaused = useJobSelector((state) => {
+        if (engine !== 'agent' || queuedCount === 0) return false;
+        const runner = state.snapshot?.runner;
+        return Boolean(runner?.paused || runner?.status === 'paused');
+    });
     const hadQueue = useRef(false);
     useEffect(() => {
         if (queuedCount > 0) hadQueue.current = true;
@@ -238,8 +243,6 @@ const ProjectDetail = () => {
     // The universe this title is part of (not the one it is): linked in the breadcrumb and the subtitle.
     const memberOf = !isUniverse ? (universe?.universe ?? project?.universe ?? null) : null;
     const ignored = currentPriority === 'ignored';
-    const runner = snapshot?.runner;
-    const runnerPaused = engine === 'agent' && queuedCount > 0 && (runner?.paused || runner?.status === 'paused');
     const subtitle = [
         typeLabel(project),
         project.target_language || 'Default language',
@@ -350,52 +353,74 @@ const ProjectDetail = () => {
             )}
             {activeTab === 'history' && <HistoryTab projectName={effectiveProjectName} />}
 
-            <ProjectSettingsModal
-                isOpen={settingsOpen} onClose={() => setSettingsOpen(false)}
-                project={project} settings={project.settings} onSave={handleSaveSettings} tokenSummary={tokenSummary}
-                episodes={episodes} onReload={reload} toast={toast}
-            />
-            <SyncOptionsModal isOpen={syncOpen} onClose={() => setSyncOpen(false)} projectName={effectiveProjectName} onSuccess={loadData} toast={toast} />
-            <ApplyFixesModal
-                isOpen={fixesModal.open} onClose={() => setFixesModal({ open: false, episodeName: null })}
-                projectName={effectiveProjectName} episodeName={fixesModal.episodeName} isBatch={false}
-                selectedEpisodes={[]} onSuccess={loadData} toast={toast}
-            />
-            <CheckMissingModal
-                isOpen={checkMissingModal.open} onClose={() => setCheckMissingModal({ open: false, episodeName: null })}
-                projectName={effectiveProjectName} episodeName={checkMissingModal.episodeName} onSuccess={loadData} toast={toast}
-            />
-            <ScriptFixModal
-                isOpen={scriptFixModal.open} onClose={() => setScriptFixModal({ open: false, episodeName: null })}
-                projectName={effectiveProjectName} episodeName={scriptFixModal.episodeName} onSuccess={loadData} toast={toast}
-            />
-            <TranslateDialog
-                open={!!translateDialog} names={translateDialog?.names} defaultMode={translateDialog?.mode}
-                onCancel={() => setTranslateDialog(null)} onConfirm={confirmTranslate}
-            />
-            <ExtractDialog open={!!extractDialog} names={extractDialog?.names} onCancel={() => setExtractDialog(null)} onConfirm={confirmExtract} />
-            <TermHarvestModal
-                isOpen={!!termsFor} onClose={() => setTermsFor(null)} projectName={effectiveProjectName}
-                parentProjectName={project.parent_project} episodeNames={termsFor} onSaved={reload}
-            />
-            <ApplyFixesModal
-                isOpen={!!batchFixes} onClose={() => setBatchFixes(null)}
-                projectName={effectiveProjectName} episodeName={null} isBatch
-                selectedEpisodes={batchFixes || []} onSuccess={loadData} toast={toast}
-            />
-            <EmbeddedTracksModal
-                isOpen={tracksModal.open} onClose={() => setTracksModal({ open: false, episodeName: null })}
-                projectName={effectiveProjectName} episodeName={tracksModal.episodeName} onSuccess={loadData} toast={toast}
-            />
+            {settingsOpen && (
+                <ProjectSettingsModal
+                    isOpen onClose={() => setSettingsOpen(false)}
+                    project={project} settings={project.settings} onSave={handleSaveSettings} tokenSummary={tokenSummary}
+                    episodes={episodes} onReload={reload} toast={toast}
+                />
+            )}
+            {syncOpen && (
+                <SyncOptionsModal isOpen onClose={() => setSyncOpen(false)} projectName={effectiveProjectName} onSuccess={loadData} toast={toast} />
+            )}
+            {fixesModal.open && (
+                <ApplyFixesModal
+                    isOpen onClose={() => setFixesModal({ open: false, episodeName: null })}
+                    projectName={effectiveProjectName} episodeName={fixesModal.episodeName} isBatch={false}
+                    selectedEpisodes={[]} onSuccess={loadData} toast={toast}
+                />
+            )}
+            {checkMissingModal.open && (
+                <CheckMissingModal
+                    isOpen onClose={() => setCheckMissingModal({ open: false, episodeName: null })}
+                    projectName={effectiveProjectName} episodeName={checkMissingModal.episodeName} onSuccess={loadData} toast={toast}
+                />
+            )}
+            {scriptFixModal.open && (
+                <ScriptFixModal
+                    isOpen onClose={() => setScriptFixModal({ open: false, episodeName: null })}
+                    projectName={effectiveProjectName} episodeName={scriptFixModal.episodeName} onSuccess={loadData} toast={toast}
+                />
+            )}
+            {translateDialog && (
+                <TranslateDialog
+                    open names={translateDialog.names} defaultMode={translateDialog.mode}
+                    onCancel={() => setTranslateDialog(null)} onConfirm={confirmTranslate}
+                />
+            )}
+            {extractDialog && (
+                <ExtractDialog open names={extractDialog.names} onCancel={() => setExtractDialog(null)} onConfirm={confirmExtract} />
+            )}
+            {termsFor && (
+                <TermHarvestModal
+                    isOpen onClose={() => setTermsFor(null)} projectName={effectiveProjectName}
+                    parentProjectName={project.parent_project} episodeNames={termsFor} onSaved={reload}
+                />
+            )}
+            {batchFixes && (
+                <ApplyFixesModal
+                    isOpen onClose={() => setBatchFixes(null)}
+                    projectName={effectiveProjectName} episodeName={null} isBatch
+                    selectedEpisodes={batchFixes} onSuccess={loadData} toast={toast}
+                />
+            )}
+            {tracksModal.open && (
+                <EmbeddedTracksModal
+                    isOpen onClose={() => setTracksModal({ open: false, episodeName: null })}
+                    projectName={effectiveProjectName} episodeName={tracksModal.episodeName} onSuccess={loadData} toast={toast}
+                />
+            )}
 
-            <ConfirmDialog
-                open={!!deleteTarget} busy={deleting} danger confirmLabel="Delete translation"
-                title={deleteTarget?.length === 1 ? `Delete the translation of ${deleteTarget[0]}?` : `Delete the translation of ${deleteTarget?.length} episodes?`}
-                checkbox={{ label: 'Also delete the translated subtitle file next to the video' }}
-                onCancel={() => setDeleteTarget(null)} onConfirm={confirmDelete}
-            >
-                <p>The translation stored in Omnisub is removed. The source subtitle stays, so the episode can be translated again.</p>
-            </ConfirmDialog>
+            {deleteTarget && (
+                <ConfirmDialog
+                    open busy={deleting} danger confirmLabel="Delete translation"
+                    title={deleteTarget.length === 1 ? `Delete the translation of ${deleteTarget[0]}?` : `Delete the translation of ${deleteTarget.length} episodes?`}
+                    checkbox={{ label: 'Also delete the translated subtitle file next to the video' }}
+                    onCancel={() => setDeleteTarget(null)} onConfirm={confirmDelete}
+                >
+                    <p>The translation stored in Omnisub is removed. The source subtitle stays, so the episode can be translated again.</p>
+                </ConfirmDialog>
+            )}
         </Page>
     );
 };
