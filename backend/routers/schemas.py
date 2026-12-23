@@ -153,6 +153,9 @@ class SettingsRequest(BaseModel):
     batch_api_enabled: Optional[bool] = False
     batch_window_size: Optional[int] = 200
     batch_poll_seconds: Optional[int] = 120
+    batch_cache_ttl_seconds: Optional[int] = 14400
+    batch_cache_expiry_margin_seconds: Optional[int] = 3600
+    batch_cache_min_items: Optional[int] = 2
     # --- Context caching (Plan 02) ---
     context_cache_enabled: Optional[bool] = True
     context_cache_ttl_seconds: Optional[int] = 3600

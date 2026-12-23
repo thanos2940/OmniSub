@@ -19,9 +19,10 @@ strand the backlog.
 """
 
 import asyncio
+import json
 import logging
 from datetime import datetime, timezone
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Set, Tuple
 
 from utils.translation_queue import TranslationQueue
 from utils import storage
@@ -39,6 +40,7 @@ from utils.translation_memory import (
     sample_lines_for_few_shot,
 )
 from adk_agents.llm_factory import get_recommended_chunk_size, resolve_thinking_budget
+from adk_agents.translator_agent import SYSTEM_GLOSSARY_LIMIT
 from services.prompt_assembler import (
     compile_bible,
     assemble_episode_request,
@@ -58,6 +60,71 @@ from services.translation.cue_dedup import (
 
 logger = logging.getLogger(__name__)
 
+# Batch API jobs typically take minutes to hours, so explicit caches used by the
+# batch lane need a longer TTL floor and expiry safety margin than live calls.
+DEFAULT_BATCH_CACHE_TTL_SECONDS = 14400
+DEFAULT_BATCH_CACHE_EXPIRY_MARGIN_SECONDS = 3600
+DEFAULT_BATCH_CACHE_MIN_ITEMS = 2
+
+
+def _parse_int_setting(value, default: int) -> int:
+    if value is None or isinstance(value, bool):
+        return default
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _resolve_batch_cache_ttl(config: Dict) -> int:
+    """Resolve batch explicit cache TTL floor, clamped within cache_manager bounds."""
+    from utils.cache_manager import (
+        DEFAULT_CACHE_TTL_SECONDS,
+        MAX_CACHE_TTL_SECONDS,
+        MIN_CACHE_TTL_SECONDS,
+    )
+    base_ttl = _parse_int_setting(config.get("context_cache_ttl_seconds"), DEFAULT_CACHE_TTL_SECONDS)
+    batch_floor = _parse_int_setting(config.get("batch_cache_ttl_seconds"), DEFAULT_BATCH_CACHE_TTL_SECONDS)
+    return max(MIN_CACHE_TTL_SECONDS, min(MAX_CACHE_TTL_SECONDS, max(base_ttl, batch_floor)))
+
+
+def _resolve_batch_cache_expiry_margin(config: Dict, ttl_seconds: int) -> int:
+    """Resolve minimum remaining expiry margin for batch explicit caches (clamped to ttl // 2)."""
+    margin = _parse_int_setting(
+        config.get("batch_cache_expiry_margin_seconds"),
+        DEFAULT_BATCH_CACHE_EXPIRY_MARGIN_SECONDS,
+    )
+    max_margin = max(0, int(ttl_seconds) // 2)
+    return max(0, min(margin, max_margin))
+
+
+def _resolve_batch_cache_min_items(config: Dict) -> int:
+    """Minimum queued items per (project, target_code, model) group to create a cold batch cache."""
+    return max(1, _parse_int_setting(config.get("batch_cache_min_items"), DEFAULT_BATCH_CACHE_MIN_ITEMS))
+
+
+def _resolve_item_routing(item: Dict, proj_meta: Dict, config: Dict) -> Tuple[Dict, str, str, bool, str]:
+    """Resolve (options, target_code, target_name, is_primary, model) for one queue item."""
+    options = {}
+    if item.get("options"):
+        try:
+            options = json.loads(item["options"])
+        except Exception:
+            options = {}
+
+    req_lang = item.get("lang") or ""
+    primary_code = to_code(proj_meta.get("target_language", "Greek"))
+    is_primary = (req_lang == "" or req_lang == primary_code)
+    target_code = primary_code if is_primary else req_lang
+    target_name = options.get("target_language_name") or proj_meta.get("target_language", "Greek")
+
+    model = (
+        options.get("model")
+        or resolve_model("translation", proj_meta)
+        or config.get("default_translation_model", "gemini-flash-lite-latest")
+    )
+    return options, target_code, target_name, is_primary, model
+
 
 class _WindowContext:
     """Window-scoped cache and deferred writeback collector for one ``run_once`` pass.
@@ -65,7 +132,16 @@ class _WindowContext:
     Discarded when ``run_once`` returns so metadata, glossary, or bible edits
     take effect on the next run.
     """
-    __slots__ = ("project_meta", "tms", "vocabularies", "glossary_matchers", "bibles", "completed_plans")
+    __slots__ = (
+        "project_meta",
+        "tms",
+        "vocabularies",
+        "glossary_matchers",
+        "bibles",
+        "caches",
+        "cache_group_info",
+        "completed_plans",
+    )
 
     def __init__(self):
         self.project_meta: Dict[str, Dict] = {}
@@ -73,6 +149,8 @@ class _WindowContext:
         self.vocabularies: Dict[str, object] = {}        # project -> vocab (may be None)
         self.glossary_matchers: Dict[str, object] = {}   # project -> Matcher (may be None)
         self.bibles: Dict[tuple, object] = {}            # (project, target_code, model) -> Bible
+        self.caches: Dict[tuple, Optional[str]] = {}     # (project, target_code, model) -> cache_name
+        self.cache_group_info: Dict[tuple, Tuple[str, bool]] = {}  # key -> (target_name, structured)
         self.completed_plans: List["_ItemPlan"] = []
 
 
@@ -113,7 +191,7 @@ class BatchTranslator:
 
     # -- planning -----------------------------------------------------------
 
-    def _plan_item(self, item: Dict, config: Dict):
+    def _plan_item(self, item: Dict, config: Dict, *, explicit_cache: Optional[bool] = None):
         """Build the per-scene requests + reassembly plan for one queue item.
 
         Returns ``(plan, [TranslationRequest])`` or ``(None, [])`` if the episode
@@ -133,30 +211,18 @@ class BatchTranslator:
             if ctx is not None:
                 ctx.project_meta[project] = proj_meta
 
-        import json
-        options = {}
-        if item.get("options"):
-            try:
-                options = json.loads(item["options"])
-            except Exception:
-                options = {}
-
         # Target language (honor the item's lang for multi-language projects).
-        req_lang = item.get("lang") or ""
-        primary_code = to_code(proj_meta.get("target_language", "Greek"))
-        is_primary = (req_lang == "" or req_lang == primary_code)
-        target_code = primary_code if is_primary else req_lang
-        target_name = options.get("target_language_name") or proj_meta.get("target_language", "Greek")
-
-        model = options.get("model") or resolve_model("translation", proj_meta) \
-            or config.get("default_translation_model", "gemini-flash-lite-latest")
+        options, target_code, target_name, is_primary, model = _resolve_item_routing(
+            item, proj_meta, config
+        )
 
         bible_key = (project, target_code, model)
-        if ctx is not None and bible_key in ctx.bibles:
+        if explicit_cache is None and ctx is not None and bible_key in ctx.bibles:
             bible = ctx.bibles[bible_key]
         else:
+            use_explicit = bool(explicit_cache) if explicit_cache is not None else False
             bible = compile_bible(
-                project, proj_meta, model, target_language=target_name, explicit_cache=False
+                project, proj_meta, model, target_language=target_name, explicit_cache=use_explicit
             )
             if ctx is not None:
                 ctx.bibles[bible_key] = bible
@@ -411,14 +477,26 @@ class BatchTranslator:
         return plan, reqs
 
     @staticmethod
-    def _to_inline_request(req: "TranslationRequest", model: str):
+    def _to_inline_request(
+        req: "TranslationRequest",
+        model: str,
+        cache_name: Optional[str] = None,
+    ):
         """Render one scene request into a typed InlinedRequest (per-request config
-        carries the system instruction, schema, thinking budget and safety thresholds)."""
+        carries either an explicit cached_content handle or inline system_instruction,
+        plus schema, thinking budget and safety thresholds)."""
         from google.genai import types
         from utils.gemini_safety import safety_settings
-        cfg_kwargs = {
-            "system_instruction": req.system_instruction,
-        }
+        cfg_kwargs = {}
+        effective_prompt = req.prompt
+        if cache_name:
+            cfg_kwargs["cached_content"] = cache_name
+            request_rules = getattr(req, "request_rules", "") or ""
+            if request_rules.strip():
+                from services.cached_translator import _inject_request_rules
+                effective_prompt = _inject_request_rules(req.prompt, request_rules)
+        else:
+            cfg_kwargs["system_instruction"] = req.system_instruction
         from utils.gemini_models import safety_refused
         settings = None if safety_refused(model) else safety_settings()
         if settings:
@@ -432,7 +510,7 @@ class BatchTranslator:
             cfg_kwargs["thinking_config"] = thinking
         return types.InlinedRequest(
             model=model,
-            contents=[{"role": "user", "parts": [{"text": req.prompt}]}],
+            contents=[{"role": "user", "parts": [{"text": effective_prompt}]}],
             config=types.GenerateContentConfig(**cfg_kwargs),
         )
 
@@ -811,6 +889,220 @@ class BatchTranslator:
                 logger.warning(f"Batch apply failed for {item_id}: {e}")
                 plan.scenes_applied += 1  # count it so the item can finalize/repend
 
+    # -- explicit context caching --------------------------------------------
+
+    async def _resolve_window_caches(
+        self,
+        items: List[Dict],
+        config: Dict,
+        window_ctx: _WindowContext,
+    ) -> None:
+        """Resolve per-(project, target_code, model) explicit Gemini context caches once per window.
+
+        Reuses warm caches when remaining TTL exceeds the batch expiry margin. Creates new
+        long-TTL caches only for groups meeting the token floor and minimum item threshold
+        (avoiding storage fees on single-item projects unless configured via batch_cache_min_items).
+        """
+        if not config.get("context_cache_enabled", True):
+            return
+
+        from utils.cache_manager import (
+            _CACHE_METADATA_KEYS,
+            get_active_cache_name,
+            get_min_cache_tokens,
+            get_or_create_cache_async,
+            is_model_cache_supported,
+        )
+        from utils.token_helper import estimate_tokens
+        from utils.work_origin import is_japanese_work
+
+        batch_ttl = _resolve_batch_cache_ttl(config)
+        batch_margin = _resolve_batch_cache_expiry_margin(config, batch_ttl)
+        min_items = _resolve_batch_cache_min_items(config)
+
+        # Count items per (project, target_code, model) group while populating window_ctx.project_meta.
+        group_counts: Dict[tuple, int] = {}
+        group_target_names: Dict[tuple, str] = {}
+        for it in items:
+            project = it.get("project_name") or ""
+            if not project:
+                continue
+            if project not in window_ctx.project_meta:
+                try:
+                    window_ctx.project_meta[project] = (
+                        await asyncio.to_thread(storage.load_project_metadata, project) or {}
+                    )
+                except Exception as e:
+                    logger.warning(f"Batch: failed loading project metadata for {project}: {e}")
+                    window_ctx.project_meta[project] = {}
+            proj_meta = window_ctx.project_meta[project]
+            _, target_code, target_name, _, model = _resolve_item_routing(it, proj_meta, config)
+            group_key = (project, target_code, model)
+            group_counts[group_key] = group_counts.get(group_key, 0) + 1
+            group_target_names.setdefault(group_key, target_name)
+
+        for group_key, count in group_counts.items():
+            project, target_code, model = group_key
+            target_name = group_target_names[group_key]
+            proj_meta = window_ctx.project_meta.get(project) or {}
+
+            if not is_model_cache_supported(model):
+                window_ctx.caches[group_key] = None
+                continue
+
+            has_warm_meta = bool(
+                proj_meta.get("context_cache_name") or proj_meta.get("context_cache_slots")
+            )
+            if count < min_items and not has_warm_meta:
+                # Single-request project with no warm cache: skip explicit cache creation
+                # so storage fees do not outweigh token savings; _plan_item compiles uncached.
+                window_ctx.caches[group_key] = None
+                continue
+
+            try:
+                bible_cached = await asyncio.to_thread(
+                    compile_bible,
+                    project,
+                    proj_meta,
+                    model,
+                    target_language=target_name,
+                    explicit_cache=True,
+                )
+            except Exception as e:
+                logger.warning(f"Batch: explicit cache bible compilation failed for {group_key}: {e}")
+                window_ctx.caches[group_key] = None
+                continue
+
+            japanese_work = is_japanese_work(proj_meta)
+            warm_name = get_active_cache_name(
+                proj_meta,
+                model,
+                target_language=target_name,
+                structured=bible_cached.structured,
+                ttl_seconds=batch_ttl,
+                expiry_margin_seconds=batch_margin,
+                japanese_work=japanese_work,
+                system_instruction=bible_cached.system_instruction,
+            )
+            meets_token_floor = (
+                estimate_tokens(bible_cached.system_instruction) >= get_min_cache_tokens(model)
+            )
+
+            resolved_cache_name: Optional[str] = None
+            if warm_name is not None or (count >= min_items and meets_token_floor):
+                try:
+                    cache_meta_copy = dict(proj_meta)
+                    cache_info = await get_or_create_cache_async(
+                        cache_meta_copy,
+                        model,
+                        bible_cached.system_instruction,
+                        target_language=target_name,
+                        structured=bible_cached.structured,
+                        japanese_work=japanese_work,
+                        ttl_seconds=batch_ttl,
+                        expiry_margin_seconds=batch_margin,
+                        project_name=project,
+                    )
+                    updated_cache_meta = None
+                    if isinstance(cache_info, tuple):
+                        resolved_cache_name = cache_info[0]
+                        if len(cache_info) > 1 and isinstance(cache_info[1], dict):
+                            updated_cache_meta = cache_info[1]
+                    elif isinstance(cache_info, dict):
+                        resolved_cache_name = (
+                            cache_info.get("name") or cache_info.get("context_cache_name")
+                        )
+                        updated_cache_meta = cache_info
+                    else:
+                        resolved_cache_name = cache_info
+
+                    if updated_cache_meta is not None:
+                        merged_meta = dict(proj_meta)
+                        for key in _CACHE_METADATA_KEYS:
+                            if key in updated_cache_meta:
+                                merged_meta[key] = updated_cache_meta[key]
+                        window_ctx.project_meta[project] = merged_meta
+                        proj_meta = merged_meta
+                except Exception as ce:
+                    logger.warning(
+                        f"Batch: context cache setup skipped for {project} ({target_code}, {model}): {ce}"
+                    )
+                    resolved_cache_name = None
+
+            if resolved_cache_name:
+                window_ctx.caches[group_key] = resolved_cache_name
+                window_ctx.bibles[group_key] = bible_cached
+                window_ctx.cache_group_info[group_key] = (target_name, bible_cached.structured)
+                logger.info(
+                    f"Batch: using Gemini context cache '{resolved_cache_name}' for "
+                    f"{project} ({target_code}, {model}, {count} item(s), ttl={batch_ttl}s)."
+                )
+            else:
+                window_ctx.caches[group_key] = None
+                terms = (bible_cached.glossary or {}).get("terms") or []
+                if not bible_cached.glossary_in_system or len(terms) <= SYSTEM_GLOSSARY_LIMIT:
+                    window_ctx.bibles[group_key] = bible_cached
+                else:
+                    window_ctx.bibles[group_key] = await asyncio.to_thread(
+                        compile_bible,
+                        project,
+                        proj_meta,
+                        model,
+                        target_language=target_name,
+                        explicit_cache=False,
+                    )
+
+    @staticmethod
+    async def _invalidate_stale_batch_caches(
+        window_ctx: _WindowContext,
+        attached_groups: Dict[tuple, str],
+        error_text: str,
+    ) -> Set[tuple]:
+        """Invalidate stale explicit cache slots referenced by a Gemini error (or all attached slots)."""
+        from utils.cache_manager import (
+            _make_slot_key,
+            invalidate_cache_slot,
+            persist_cache_metadata_async,
+        )
+
+        err_lower = (error_text or "").lower()
+        matched = {
+            gkey: cname
+            for gkey, cname in attached_groups.items()
+            if cname and cname.lower() in err_lower
+        }
+        targets = matched or dict(attached_groups)
+        invalidated: Set[tuple] = set()
+
+        for gkey, cname in targets.items():
+            project, _target_code, model = gkey
+            target_name, structured = window_ctx.cache_group_info.get(gkey, ("", None))
+            window_ctx.caches[gkey] = None
+            invalidated.add(gkey)
+            try:
+                meta_ref = window_ctx.project_meta.get(project)
+                if not isinstance(meta_ref, dict):
+                    meta_ref = await asyncio.to_thread(storage.load_project_metadata, project) or {}
+                    window_ctx.project_meta[project] = meta_ref
+                invalidate_cache_slot(
+                    meta_ref,
+                    model,
+                    target_language=target_name or None,
+                    structured=structured,
+                    stale_cache_name=cname,
+                )
+                slot_key = _make_slot_key(
+                    model,
+                    target_name or meta_ref.get("target_language", ""),
+                    structured,
+                )
+                await persist_cache_metadata_async(project, meta_ref, slot_key=slot_key)
+            except Exception as inv_err:
+                logger.warning(
+                    f"Batch: failed to persist invalidated cache slot for {project} ({cname}): {inv_err}"
+                )
+        return invalidated
+
     # -- driver -------------------------------------------------------------
 
     async def run_once(self, config: Dict) -> int:
@@ -842,9 +1134,13 @@ class BatchTranslator:
         window_ctx = _WindowContext()
         self._window_ctx = window_ctx
         try:
+            # Resolve explicit context caches per (project, target_code, model) once per window
+            # before planning so eligible groups compile with explicit_cache=True.
+            await self._resolve_window_caches(items, config, window_ctx)
+
             plans: Dict[str, _ItemPlan] = {}
-            ordered: List = []  # (item_id, TranslationRequest)
-            src = []
+            planned_entries: List[Tuple[tuple, int, str, TranslationRequest, str, Optional[str]]] = []
+            seq_counter = 0
             local_applied = 0
             for it in items:
                 try:
@@ -881,29 +1177,74 @@ class BatchTranslator:
                         await asyncio.to_thread(self.queue.repend, it["id"])
                     continue
                 plans[it["id"]] = plan
+                req_model = plan.model or default_model
+                group_key = (plan.item["project_name"], plan.target_code, req_model)
+                cache_name = window_ctx.caches.get(group_key)
                 # Each request rides on its own project-resolved model (honoring per-project
                 # overrides), not the global default. The per-request InlinedRequest model
                 # is authoritative; the top-level batch model is just a default.
                 for req in reqs:
-                    ordered.append((it["id"], req))
-                    src.append(self._to_inline_request(req, plan.model or default_model))
+                    planned_entries.append((group_key, seq_counter, it["id"], req, req_model, cache_name))
+                    seq_counter += 1
 
-            if not src:
+            if not planned_entries:
                 return local_applied
+
+            # Group and sort planned entries contiguously by (project, target_code, model) while
+            # preserving original relative order within each group. This maximizes implicit prefix
+            # cache locality on uncached fallbacks while keeping ordered and src strictly aligned.
+            planned_entries.sort(key=lambda entry: (entry[0], entry[1]))
+
+            ordered: List = []  # (item_id, TranslationRequest)
+            src = []
+            attached_groups: Dict[tuple, str] = {}
+            for group_key, _seq, item_id, req, req_model, cache_name in planned_entries:
+                ordered.append((item_id, req))
+                if cache_name:
+                    attached_groups[group_key] = cache_name
+                    src.append(self._to_inline_request(req, req_model, cache_name=cache_name))
+                else:
+                    src.append(self._to_inline_request(req, req_model))
 
             # Top-level batch default; each InlinedRequest carries its own model anyway.
             submit_model = next((p.model for p in plans.values() if p.model), default_model)
 
             from utils.api_call_wrapper import rate_limited_call
+            from utils.gemini_models import is_stale_cache_error
             from utils.rate_limiter import DailyLimitExhausted, per_model_rate_limiter
 
             limiter = per_model_rate_limiter.get_limiter(submit_model)
 
+            def _build_create_call(payload_src):
+                return lambda: asyncio.to_thread(client.batches.create, model=submit_model, src=payload_src)
+
             try:
-                job = await rate_limited_call(
-                    lambda: asyncio.to_thread(client.batches.create, model=submit_model, src=src),
-                    rate_limiter=limiter,
-                )
+                try:
+                    job = await rate_limited_call(_build_create_call(src), rate_limiter=limiter)
+                except Exception as first_exc:
+                    if attached_groups and is_stale_cache_error(first_exc):
+                        logger.warning(
+                            f"Batch submit rejected due to stale Gemini context cache "
+                            f"({str(first_exc)[:160]}); invalidating cache slot(s) and retrying uncached."
+                        )
+                        invalidated = await self._invalidate_stale_batch_caches(
+                            window_ctx, attached_groups, str(first_exc)
+                        )
+                        for gkey in invalidated:
+                            attached_groups.pop(gkey, None)
+                        fallback_src = []
+                        for group_key, _seq, _item_id, req, req_model, cache_name in planned_entries:
+                            effective_cache = None if group_key in invalidated else cache_name
+                            if effective_cache:
+                                fallback_src.append(
+                                    self._to_inline_request(req, req_model, cache_name=effective_cache)
+                                )
+                            else:
+                                fallback_src.append(self._to_inline_request(req, req_model))
+                        src = fallback_src
+                        job = await rate_limited_call(_build_create_call(src), rate_limiter=limiter)
+                    else:
+                        raise
                 name = getattr(job, "name", None)
             except DailyLimitExhausted as e:
                 logger.warning(
@@ -939,6 +1280,15 @@ class BatchTranslator:
                 if any(s in state for s in ("SUCCEEDED", "COMPLETED", "DONE")):
                     break
                 if any(s in state for s in ("FAILED", "CANCELLED", "EXPIRED", "ERROR")):
+                    job_err = getattr(job, "error", None)
+                    if attached_groups and job_err and is_stale_cache_error(Exception(str(job_err))):
+                        logger.warning(
+                            f"Batch {name} failed with stale cache error ({str(job_err)[:160]}); "
+                            "invalidating cache slot(s) before re-pending."
+                        )
+                        await self._invalidate_stale_batch_caches(
+                            window_ctx, attached_groups, str(job_err)
+                        )
                     logger.error(f"Batch {name} state {state}; re-pending.")
                     await asyncio.to_thread(self._repend_items, list(plans))
                     return local_applied
