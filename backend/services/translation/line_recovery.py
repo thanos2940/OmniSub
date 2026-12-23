@@ -566,6 +566,7 @@ async def translate_project_missing_lines(job_id: str, project_name: str) -> Non
         lang_codes = [to_code(name) for name in target_names]
         if not lang_codes:
             lang_codes = [primary_code]
+        glossary = proj_meta.get("glossary") or {}
 
         model_name = resolve_model("translation", proj_meta)
         active_model_var.set(model_name)
@@ -583,6 +584,14 @@ async def translate_project_missing_lines(job_id: str, project_name: str) -> Non
         if total_missing == 0:
             update_job(job_id, status="completed", progress=100.0, message="No missing lines found.")
             return
+
+        vocab = None
+        if isinstance(glossary, dict) and glossary.get("terms"):
+            try:
+                from utils.glossary_judgment import project_vocabulary
+                vocab = await asyncio.to_thread(project_vocabulary, project_name)
+            except Exception:
+                vocab = None
 
         update_job(job_id, progress=10.0, message=f"Found {total_missing} missing lines. Starting context-aware translation...")
 
@@ -636,6 +645,8 @@ async def translate_project_missing_lines(job_id: str, project_name: str) -> Non
                             rate_limiter=translation_rate_limiter,
                             is_japanese=is_japanese,
                             primary_lang_code=primary_code,
+                            glossary=glossary,
+                            vocab=vocab,
                         )
 
                         for line_idx, fallback_trans in recovered.items():

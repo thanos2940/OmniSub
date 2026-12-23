@@ -1563,4 +1563,192 @@ async def test_retranslate_minority_lines_requests_inflection_and_skips_noops(mo
     assert "Line 2 reconciled:" in job_logs[0]
 
 
+@pytest.mark.asyncio
+async def test_translate_project_missing_lines_passes_glossary_and_vocab_without_extra_metadata_reads(tmp_path, monkeypatch):
+    """translate_project_missing_lines reads glossary from proj_meta, loads vocab once per job,
+    injects matched glossary terms (suppressing everyday words via vocab), and calls
+    storage.load_project_metadata exactly once."""
+    from utils.glossary_judgment import vocabulary
+
+    projects_dir = tmp_path / "projects"
+    projects_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(storage, "PROJECTS_DIR", projects_dir)
+    monkeypatch.setattr(line_recovery, "auto_export_translated_subtitle", lambda *a, **k: None)
+
+    project_name = "RecoveryGlossaryProj"
+    glossary = {
+        "terms": [
+            {"term": "Guild", "translation": "Συντεχνία"},
+            {"term": "Pillar", "translation": "Πυλώνας"},
+            {"term": "Citadel", "translation": "Ακρόπολη"},
+        ]
+    }
+    storage.create_project(
+        project_name,
+        {
+            "show_name": project_name,
+            "target_language": "Greek",
+            "glossary": glossary,
+        },
+    )
+
+    # 30 missing lines (2 batches) in S01E01 so we verify vocab & metadata are loaded once across batches.
+    missing_indices = set(range(2, 32))
+    cues = _make_episode(35, missing_indices, lang_code="el")
+    cues[1]["original"] = "The Citadel stands tall."  # translated neighbor only
+    cues[2]["original"] = "Welcome to the Guild beside the pillar."  # batch 1 missing cue
+    cues[30]["original"] = "Return to the Guild before dawn."  # batch 2 missing cue
+    storage.save_episode(project_name, "S01E01", cues, {"translated": True})
+
+    real_load_meta = storage.load_project_metadata
+    meta_calls = 0
+
+    def counting_load_meta(proj):
+        nonlocal meta_calls
+        meta_calls += 1
+        return real_load_meta(proj)
+
+    monkeypatch.setattr(storage, "load_project_metadata", counting_load_meta)
+
+    project_vocab = vocabulary(["the pillar fell", "behind the pillar", "a stone pillar"])
+    vocab_calls = 0
+
+    def counting_vocab(proj):
+        nonlocal vocab_calls
+        vocab_calls += 1
+        assert proj == project_name
+        return project_vocab
+
+    monkeypatch.setattr("utils.glossary_judgment.project_vocabulary", counting_vocab)
+
+    prompts_seen = []
+
+    async def fake_generate(model_name, prompt, **kwargs):
+        prompts_seen.append(prompt)
+        targets = [
+            int(t_num)
+            for t_num in re.findall(r"^\[TARGET (\d+)\]\s+EN:.*\|\s+Greek:\s+\[MISSING\]$", prompt, re.MULTILINE)
+        ]
+        return json.dumps({
+            "lines": [{"i": t_num, "t": f"Ανάκτηση {t_num}"} for t_num in targets]
+        })
+
+    monkeypatch.setattr("adk_agents.llm_factory.generate", fake_generate)
+
+    job_id = create_job("translate_missing", project_name=project_name)
+    await translate_project_missing_lines(job_id, project_name)
+
+    assert jobs[job_id].status == "completed"
+    assert meta_calls == 1
+    assert vocab_calls == 1
+    assert len(prompts_seen) == 2
+
+    # Both batches have a missing line mentioning Guild; Citadel is neighbor-only and Pillar is suppressed by vocab.
+    for prompt in prompts_seen:
+        assert "Required glossary terms" in prompt
+        assert "'Guild' -> 'Συντεχνία'" in prompt
+        assert "'Citadel'" not in prompt
+        assert "Ακρόπολη" not in prompt
+        assert "'Pillar'" not in prompt
+        assert "Πυλώνας" not in prompt
+
+
+@pytest.mark.asyncio
+async def test_translate_project_missing_lines_falls_back_to_vocab_none_on_vocab_error(tmp_path, monkeypatch):
+    """If project_vocabulary raises an error, translate_project_missing_lines falls back to vocab=None
+    and still injects matching glossary terms without extra metadata reads."""
+    projects_dir = tmp_path / "projects"
+    projects_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(storage, "PROJECTS_DIR", projects_dir)
+    monkeypatch.setattr(line_recovery, "auto_export_translated_subtitle", lambda *a, **k: None)
+
+    project_name = "RecoveryVocabErrProj"
+    storage.create_project(
+        project_name,
+        {
+            "show_name": project_name,
+            "target_language": "Greek",
+            "glossary": {
+                "terms": [
+                    {"term": "Guild", "translation": "Συντεχνία"},
+                    {"term": "Citadel", "translation": "Ακρόπολη"},
+                ]
+            },
+        },
+    )
+    cues = _make_episode(6, {2}, lang_code="el")
+    cues[2]["original"] = "Report to the Guild immediately."
+    storage.save_episode(project_name, "S01E01", cues, {"translated": True})
+
+    real_load_meta = storage.load_project_metadata
+    meta_calls = 0
+
+    def counting_load_meta(proj):
+        nonlocal meta_calls
+        meta_calls += 1
+        return real_load_meta(proj)
+
+    monkeypatch.setattr(storage, "load_project_metadata", counting_load_meta)
+
+    def broken_vocab(_proj):
+        raise RuntimeError("vocab cache unreadable")
+
+    monkeypatch.setattr("utils.glossary_judgment.project_vocabulary", broken_vocab)
+
+    prompts_seen = []
+
+    async def fake_generate(model_name, prompt, **kwargs):
+        prompts_seen.append(prompt)
+        return json.dumps({"lines": [{"i": 1, "t": "Παρουσιάσου στη Συντεχνία αμέσως."}]})
+
+    monkeypatch.setattr("adk_agents.llm_factory.generate", fake_generate)
+
+    job_id = create_job("translate_missing", project_name=project_name)
+    await translate_project_missing_lines(job_id, project_name)
+
+    assert jobs[job_id].status == "completed"
+    assert meta_calls == 1
+    assert len(prompts_seen) == 1
+    assert "'Guild' -> 'Συντεχνία'" in prompts_seen[0]
+    assert "'Citadel'" not in prompts_seen[0]
+
+
+@pytest.mark.asyncio
+async def test_translate_project_missing_lines_skips_vocab_when_glossary_empty(tmp_path, monkeypatch):
+    """When proj_meta has no glossary terms, project_vocabulary is not called."""
+    projects_dir = tmp_path / "projects"
+    projects_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(storage, "PROJECTS_DIR", projects_dir)
+    monkeypatch.setattr(line_recovery, "auto_export_translated_subtitle", lambda *a, **k: None)
+
+    project_name = "RecoveryNoGlossaryProj"
+    storage.create_project(
+        project_name,
+        {
+            "show_name": project_name,
+            "target_language": "Greek",
+            "glossary": {"terms": []},
+        },
+    )
+    cues = _make_episode(6, {2}, lang_code="el")
+    storage.save_episode(project_name, "S01E01", cues, {"translated": True})
+
+    def fail_if_called(_proj):
+        raise AssertionError("project_vocabulary should not be called when glossary has no terms")
+
+    monkeypatch.setattr("utils.glossary_judgment.project_vocabulary", fail_if_called)
+
+    async def fake_generate(model_name, prompt, **kwargs):
+        assert "Required glossary terms" not in prompt
+        return json.dumps({"lines": [{"i": 1, "t": "Μετάφραση 3"}]})
+
+    monkeypatch.setattr("adk_agents.llm_factory.generate", fake_generate)
+
+    job_id = create_job("translate_missing", project_name=project_name)
+    await translate_project_missing_lines(job_id, project_name)
+
+    assert jobs[job_id].status == "completed"
+
+
+
 
