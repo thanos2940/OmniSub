@@ -31,6 +31,8 @@ vi.mock('../context/ToastContext', () => ({
 
 vi.mock('../context/JobContext', () => ({
     useJobs: () => ({ addJob: vi.fn(), activeJobs: {}, snapshot: {} }),
+    useJobActions: () => ({ addJob: vi.fn() }),
+    useJobSelector: (selector) => selector({ activeJobs: {}, snapshot: {} }),
 }));
 
 vi.mock('../hooks/useEpisodeSelection', () => ({

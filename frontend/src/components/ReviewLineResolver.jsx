@@ -34,7 +34,12 @@ const ReviewLineResolver = memo(function ReviewLineResolver({
     const toast = useToast();
     const { confirm, prompt } = useDialogs();
 
+    const isFirstResetRef = useRef(true);
     useEffect(() => {
+        if (isFirstResetRef.current) {
+            isFirstResetRef.current = false;
+            return;
+        }
         userEditedRef.current = false;
         initialTextRef.current = latestTranslatedRef.current;
         setLocalConformance(null);

@@ -24,7 +24,7 @@ vi.mock('../api', () => ({
 let resolverRenderCount = 0;
 vi.mock('../components/ReviewLineResolver', async (importOriginal) => {
     const mod = await importOriginal();
-    const Actual = mod.default;
+    const Actual = mod.default?.type || mod.default;
     const TrackedReviewLineResolver = (props) => {
         resolverRenderCount += 1;
         return Actual(props);

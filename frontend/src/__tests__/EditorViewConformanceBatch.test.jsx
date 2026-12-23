@@ -131,7 +131,8 @@ describe('EditorView batched conformance and memoized ReviewLineResolver benchma
         });
 
         expect(api.measureConformanceBatch).toHaveBeenCalledTimes(1);
-        expect(api.measureConformanceBatch.mock.calls[0][1]).toHaveLength(100);
+        // EditorView virtualizes the initial JSDOM viewport to 60 rows, so all 60 mounted flagged cues batch in 1 call.
+        expect(api.measureConformanceBatch.mock.calls[0][1]).toHaveLength(60);
         expect(api.measureConformance).not.toHaveBeenCalled();
     });
 
