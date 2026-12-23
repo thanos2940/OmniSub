@@ -160,6 +160,12 @@ _NEW_TERMS_RULE = (
     "{\"term\", \"translation\", \"type\"} using the rendering you chose. Empty array if none."
 )
 
+_EPISODE_SUMMARY_RULE = (
+    "\nAdditionally, output a top-level \"episode_summary\" string in plain English: "
+    "2-3 sentences (max 50 words) summarizing key events, character developments, and "
+    "new terminology introduced in this episode. Do NOT transcribe dialogue — summarize what happened."
+)
+
 _SOURCE_ECHO_RULE = (
     "\nEach line object MUST also include an \"s\" field: copy the first 3-4 words of "
     "the SOURCE line at that index VERBATIM from the input. It is used only to verify "
@@ -192,6 +198,7 @@ def assemble_episode_request(
     context_hint: str = "",
     lookahead_hint: str = "",
     collect_new_terms: bool = False,
+    collect_summary: bool = False,
     force_echo: bool = False,
 ) -> TranslationRequest:
     """Whole-episode request (D1): all untranslated lines in one numbered list.
@@ -220,17 +227,25 @@ def assemble_episode_request(
     if bible.structured:
         echo = force_echo or use_source_echo(bible.model_name)
         if echo:
-            # The verified schema carries the source echo and an optional new_terms
-            # array, so it covers both the collect and no-collect cases.
+            # The verified schema carries the source echo and optional new_terms /
+            # episode_summary fields, so it covers both the collect and no-collect cases.
             schema = VerifiedEpisodeTranslationResponse
             rules_parts.append(_SOURCE_ECHO_RULE)
             verify_echo = True
             if collect_new_terms:
                 rules_parts.append(_NEW_TERMS_RULE)
+            if collect_summary:
+                rules_parts.append(_EPISODE_SUMMARY_RULE)
         else:
-            schema = EpisodeTranslationResponse if collect_new_terms else SceneTranslationResponse
+            schema = (
+                EpisodeTranslationResponse
+                if (collect_new_terms or collect_summary)
+                else SceneTranslationResponse
+            )
             if collect_new_terms:
                 rules_parts.append(_NEW_TERMS_RULE)
+            if collect_summary:
+                rules_parts.append(_EPISODE_SUMMARY_RULE)
     request_rules = "".join(rules_parts)
     if request_rules:
         system_instruction = system_instruction + request_rules
