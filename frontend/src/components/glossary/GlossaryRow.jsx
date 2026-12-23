@@ -25,7 +25,9 @@ const GlossaryRow = memo(function GlossaryRow({
 
     return (
         <>
-            <tr className={`transition-colors ${
+            <tr
+                data-row-uid={term._uid}
+                className={`transition-colors ${
                 isSelected
                     ? 'bg-indigo-50/40 dark:bg-indigo-950/20'
                     : term.upstream_modified
@@ -219,7 +221,7 @@ const GlossaryRow = memo(function GlossaryRow({
 
             {/* Upstream Diff Accordion Row */}
             {isModifiedDiffOpen && parentDef && (
-                <tr className="bg-amber-50/60 dark:bg-amber-950/30 border-b border-amber-200 dark:border-amber-900/60">
+                <tr data-row-uid={term._uid} data-diff-row="true" className="bg-amber-50/60 dark:bg-amber-950/30 border-b border-amber-200 dark:border-amber-900/60">
                     <td colSpan={readOnly ? 6 : 7} className="p-4">
                         <div className="flex flex-col md:flex-row items-start md:items-center justify-between gap-4">
                             <div className="space-y-1">

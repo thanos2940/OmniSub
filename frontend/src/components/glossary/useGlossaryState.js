@@ -1,7 +1,9 @@
-import { useState, useRef, useEffect, useCallback, useMemo } from 'react';
+import { useState, useRef, useEffect, useCallback, useMemo, useDeferredValue } from 'react';
 import { TERM_TYPES, normalizeType, typeLabel } from './termKinds';
 import { api } from '../../api';
 import { useDialogs } from '../../context/DialogContext';
+
+const FACET_FIELDS = new Set(['type', 'upstream_modified', 'inherited', 'is_override']);
 
 let _uidCounter = 0;
 export const ensureUids = (arr) => (arr || []).map(t => (t && t._uid != null) ? t : { ...t, _uid: `t${Date.now()}_${_uidCounter++}` });
@@ -81,6 +83,26 @@ export const useGlossaryState = ({
     const [terms, setTerms] = useState(() => ensureUids(glossary?.terms || []));
     const termsRef = useRef(terms);
     termsRef.current = terms;
+    const uidIndexMapRef = useRef(new Map());
+    const skipFacetForTermsRef = useRef(null);
+    const cachedFacetsRef = useRef(null);
+    const pinnedEditUidsRef = useRef(new Set());
+    const lastFilterKeyRef = useRef('');
+    const getTerms = useCallback(() => termsRef.current, []);
+
+    const findIndexByUid = useCallback((list, uid) => {
+        let idx = uidIndexMapRef.current.get(uid);
+        if (idx !== undefined && idx < list.length && list[idx]?._uid === uid) {
+            return idx;
+        }
+        const rebuilt = new Map();
+        for (let i = 0; i < list.length; i++) {
+            rebuilt.set(list[i]._uid, i);
+        }
+        uidIndexMapRef.current = rebuilt;
+        idx = rebuilt.get(uid);
+        return idx === undefined ? -1 : idx;
+    }, []);
     const { confirm } = useDialogs();
     const [suppressedTerms, setSuppressedTerms] = useState(() => initialSuppressed || []);
     const [selectedTerms, setSelectedTerms] = useState(new Set());
@@ -192,15 +214,19 @@ export const useGlossaryState = ({
     const handleTermChange = useCallback((uid, field, value) => {
         if (readOnly) return;
         setTerms(prev => {
-            const idx = prev.findIndex(t => t._uid === uid);
+            const idx = findIndexByUid(prev, uid);
             if (idx === -1) return prev;
             isInternalUpdateRef.current = true;
             dirtyRef.current = true;
-            const next = [...prev];
+            pinnedEditUidsRef.current.add(uid);
+            const next = prev.slice();
             next[idx] = { ...next[idx], [field]: value };
+            if (!FACET_FIELDS.has(field)) {
+                skipFacetForTermsRef.current = next;
+            }
             return next;
         });
-    }, [readOnly]);
+    }, [readOnly, findIndexByUid]);
 
     // Asked first, then removed by _uid (the position may have moved while the question was open).
     const handleRemoveTerm = useCallback(async (uid) => {
@@ -240,7 +266,7 @@ export const useGlossaryState = ({
 
     const handleRevertToUniverse = useCallback((uid) => {
         setTerms(prev => {
-            const idx = prev.findIndex(t => t._uid === uid);
+            const idx = findIndexByUid(prev, uid);
             if (idx === -1) return prev;
             const targetTerm = prev[idx];
             if (!targetTerm || !targetTerm.term) return prev;
@@ -249,7 +275,7 @@ export const useGlossaryState = ({
 
             isInternalUpdateRef.current = true;
             dirtyRef.current = true;
-            const next = [...prev];
+            const next = prev.slice();
             next[idx] = {
                 ...next[idx],
                 translation: parentDef.translation || '',
@@ -264,11 +290,11 @@ export const useGlossaryState = ({
             if (toast?.info) toast.info(`Reverted "${targetTerm.term}" to universe standard.`);
             return next;
         });
-    }, [toast]);
+    }, [toast, findIndexByUid]);
 
     const handleAdoptUpstream = useCallback((uid) => {
         setTerms(prev => {
-            const idx = prev.findIndex(t => t._uid === uid);
+            const idx = findIndexByUid(prev, uid);
             if (idx === -1) return prev;
             const targetTerm = prev[idx];
             if (!targetTerm || !targetTerm.parent_term) return prev;
@@ -276,7 +302,7 @@ export const useGlossaryState = ({
 
             isInternalUpdateRef.current = true;
             dirtyRef.current = true;
-            const next = [...prev];
+            const next = prev.slice();
             next[idx] = {
                 ...next[idx],
                 translation: parentDef.translation || targetTerm.translation,
@@ -290,17 +316,17 @@ export const useGlossaryState = ({
             if (toast?.success) toast.success(`Adopted upstream definition for "${targetTerm.term}".`);
             return next;
         });
-    }, [toast]);
+    }, [toast, findIndexByUid]);
 
     const handleSilenceUpstreamDiff = useCallback((uid) => {
         setTerms(prev => {
-            const idx = prev.findIndex(t => t._uid === uid);
+            const idx = findIndexByUid(prev, uid);
             if (idx === -1) return prev;
-            const next = [...prev];
+            const next = prev.slice();
             next[idx] = { ...next[idx], upstream_modified: false };
             return next;
         });
-    }, []);
+    }, [findIndexByUid]);
 
     const handleInlinePromote = useCallback(async (term) => {
         if (!projectName || !parentProject) {
@@ -366,8 +392,12 @@ export const useGlossaryState = ({
     }, []);
 
     // Derived types & counts in a single memoized pass, keeping allTypes referentially stable when types don't change.
+    // Skips scanning when handleTermChange only edited non-facet fields (e.g. term, translation, description, sense).
     const prevAllTypesRef = useRef(null);
     const { allTypes, upstreamModifiedCount, inheritedCount, overrideCount } = useMemo(() => {
+        if (cachedFacetsRef.current && skipFacetForTermsRef.current === terms) {
+            return cachedFacetsRef.current;
+        }
         const typeSet = new Set(TERM_TYPES);
         let upstreamModified = 0;
         let inherited = 0;
@@ -383,21 +413,36 @@ export const useGlossaryState = ({
         const prevTypes = prevAllTypesRef.current;
         const stableAllTypes = (prevTypes && sameList(prevTypes, nextTypes)) ? prevTypes : nextTypes;
         prevAllTypesRef.current = stableAllTypes;
-        return {
+        const result = {
             allTypes: stableAllTypes,
             upstreamModifiedCount: upstreamModified,
             inheritedCount: inherited,
             overrideCount: override,
         };
+        cachedFacetsRef.current = result;
+        return result;
     }, [terms]);
+
+    // Defer search filtering so typing in the search box stays synchronous while row filtering runs at lower priority.
+    const deferredSearchFilter = useDeferredValue(searchFilter);
 
     // Filter computation
     const filteredTerms = useMemo(() => {
-        const q = searchFilter.toLowerCase();
+        const filterKey = `${deferredSearchFilter}\0${sourceFilter}\0${typeFilter}`;
+        if (filterKey !== lastFilterKeyRef.current) {
+            pinnedEditUidsRef.current.clear();
+            lastFilterKeyRef.current = filterKey;
+        }
+        const pinnedUids = pinnedEditUidsRef.current;
+        const q = deferredSearchFilter.toLowerCase();
         const normalizedTypeFilter = typeFilter === 'All' ? null : normalizeType(typeFilter);
         const result = [];
         for (let index = 0; index < terms.length; index++) {
             const term = terms[index];
+            if (pinnedUids.has(term._uid)) {
+                result.push({ term, index });
+                continue;
+            }
             const matchesSearch = !q ||
                 (term.term && term.term.toLowerCase().includes(q)) ||
                 (term.translation && term.translation.toLowerCase().includes(q)) ||
@@ -414,11 +459,11 @@ export const useGlossaryState = ({
             result.push({ term, index });
         }
         return result;
-    }, [terms, searchFilter, sourceFilter, typeFilter]);
+    }, [terms, deferredSearchFilter, sourceFilter, typeFilter]);
 
     const toggleSelectAllFiltered = useCallback(() => {
         const visibleUids = filteredTerms.map(t => t.term._uid);
-        const allSelected = visibleUids.length > 0 && visibleUids.every(uid => selectedTerms.has(uid));
+        const allSelected = visibleUids.length > 0 && selectedTerms.size >= visibleUids.length && visibleUids.every(uid => selectedTerms.has(uid));
         setSelectedTerms(prev => {
             const next = new Set(prev);
             if (allSelected) {
@@ -532,6 +577,8 @@ export const useGlossaryState = ({
 
     return {
         terms,
+        termsRef,
+        getTerms,
         setTerms,
         suppressedTerms,
         setSuppressedTerms,
