@@ -57,6 +57,8 @@ def isolate_test_data_dir(monkeypatch, tmp_path):
 
     yield test_data_dir
     metadata_index._close_thread_connection()
+    from utils.translation_queue import TranslationQueue
+    TranslationQueue._close_thread_connections()
 
 
 @pytest.fixture(autouse=True)

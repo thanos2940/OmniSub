@@ -124,6 +124,7 @@ def _init():
                     disabled INTEGER DEFAULT 0,
                     arr_secondary_of TEXT,
                     line_count INTEGER,
+                    auto_repaired_count INTEGER,
                     PRIMARY KEY (project, episode)
                 )
                 """
@@ -137,6 +138,8 @@ def _init():
                 c.execute("ALTER TABLE episodes_index ADD COLUMN arr_secondary_of TEXT")
             if "line_count" not in cols:
                 c.execute("ALTER TABLE episodes_index ADD COLUMN line_count INTEGER")
+            if "auto_repaired_count" not in cols:
+                c.execute("ALTER TABLE episodes_index ADD COLUMN auto_repaired_count INTEGER")
             c.execute("CREATE INDEX IF NOT EXISTS idx_ei_review ON episodes_index(disabled, needs_review, project, episode)")
             c.execute("CREATE INDEX IF NOT EXISTS idx_ei_translated ON episodes_index(disabled, translated, project, episode)")
             c.execute("CREATE INDEX IF NOT EXISTS idx_ei_project_untranslated ON episodes_index(project, disabled, original_exists, has_target, episode)")
@@ -287,61 +290,50 @@ def upsert(
     review_count: Optional[int] = None,
 ) -> None:
     try:
+        meta = meta or {}
         line_count = _optional_int(meta.get("line_count"))
+        auto_repaired_count = _optional_int(meta.get("auto_repaired_count"))
+        effective_review: Optional[int]
+        if review_count is not None:
+            effective_review = int(review_count)
+        elif "needs_review_count" in meta and meta.get("needs_review_count") is not None:
+            effective_review = _optional_int(meta.get("needs_review_count"))
+        else:
+            effective_review = None
         with _conn() as c:
-            if review_count is not None:
-                c.execute(
-                    """
-                    INSERT INTO episodes_index (project, episode, has_target, translated, src_fp, translated_fp, original_exists, disabled, needs_review, arr_secondary_of, line_count)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    ON CONFLICT(project, episode) DO UPDATE SET
-                        has_target=excluded.has_target, translated=excluded.translated,
-                        src_fp=excluded.src_fp, translated_fp=excluded.translated_fp,
-                        original_exists=excluded.original_exists, disabled=excluded.disabled,
-                        needs_review=excluded.needs_review,
-                        arr_secondary_of=excluded.arr_secondary_of,
-                        line_count=COALESCE(excluded.line_count, episodes_index.line_count)
-                    """,
-                    (
-                        project, episode,
-                        1 if meta.get("arr_has_target") else 0,
-                        1 if meta.get("translated") else 0,
-                        meta.get("arr_sub_fingerprint"),
-                        meta.get("arr_translated_from_fingerprint"),
-                        1 if original_exists else 0,
-                        1 if disabled else 0,
-                        int(review_count),
-                        meta.get("arr_secondary_of"),
-                        line_count,
-                    ),
+            c.execute(
+                """
+                INSERT INTO episodes_index (
+                    project, episode, has_target, translated, src_fp, translated_fp,
+                    original_exists, disabled, needs_review, arr_secondary_of, line_count,
+                    auto_repaired_count
                 )
-            else:
-                # When review_count is not provided (e.g. metadata-only save), leave
-                # needs_review untouched on conflict so we never clobber the real count.
-                c.execute(
-                    """
-                    INSERT INTO episodes_index (project, episode, has_target, translated, src_fp, translated_fp, original_exists, disabled, needs_review, arr_secondary_of, line_count)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, COALESCE(?, 0), ?, ?)
-                    ON CONFLICT(project, episode) DO UPDATE SET
-                        has_target=excluded.has_target, translated=excluded.translated,
-                        src_fp=excluded.src_fp, translated_fp=excluded.translated_fp,
-                        original_exists=excluded.original_exists, disabled=excluded.disabled,
-                        arr_secondary_of=excluded.arr_secondary_of,
-                        line_count=COALESCE(excluded.line_count, episodes_index.line_count)
-                    """,
-                    (
-                        project, episode,
-                        1 if meta.get("arr_has_target") else 0,
-                        1 if meta.get("translated") else 0,
-                        meta.get("arr_sub_fingerprint"),
-                        meta.get("arr_translated_from_fingerprint"),
-                        1 if original_exists else 0,
-                        1 if disabled else 0,
-                        meta.get("needs_review_count"),
-                        meta.get("arr_secondary_of"),
-                        line_count,
-                    ),
-                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, COALESCE(?, 0), ?, ?, COALESCE(?, 0))
+                ON CONFLICT(project, episode) DO UPDATE SET
+                    has_target=excluded.has_target, translated=excluded.translated,
+                    src_fp=excluded.src_fp, translated_fp=excluded.translated_fp,
+                    original_exists=excluded.original_exists, disabled=excluded.disabled,
+                    needs_review=CASE WHEN ? IS NOT NULL THEN excluded.needs_review ELSE episodes_index.needs_review END,
+                    arr_secondary_of=excluded.arr_secondary_of,
+                    line_count=COALESCE(excluded.line_count, episodes_index.line_count),
+                    auto_repaired_count=CASE WHEN ? IS NOT NULL THEN excluded.auto_repaired_count ELSE episodes_index.auto_repaired_count END
+                """,
+                (
+                    project, episode,
+                    1 if meta.get("arr_has_target") else 0,
+                    1 if meta.get("translated") else 0,
+                    meta.get("arr_sub_fingerprint"),
+                    meta.get("arr_translated_from_fingerprint"),
+                    1 if original_exists else 0,
+                    1 if disabled else 0,
+                    effective_review,
+                    meta.get("arr_secondary_of"),
+                    line_count,
+                    auto_repaired_count,
+                    effective_review,
+                    auto_repaired_count,
+                ),
+            )
             c.commit()
     except Exception as e:
         logger.debug(f"metadata_index upsert failed for {project}/{episode}: {e}")
@@ -997,6 +989,14 @@ class MetadataIndex:
     ) -> Dict[Tuple[str, str], Dict[str, Any]]:
         return get_episodes_batch(pairs)
 
+    def get_episode_counts_batch(
+        self,
+        pairs: Sequence[Tuple[str, str]],
+        *,
+        project: Optional[str] = None,
+    ) -> Dict[Tuple[str, str], Tuple[Optional[int], int]]:
+        return get_episode_counts_batch(pairs, project=project)
+
     def count_project_episodes(self, project: str) -> Optional[Tuple[int, int]]:
         return count_project_episodes(project)
 
@@ -1197,6 +1197,69 @@ def get_episodes_batch(
     return result
 
 
+def get_episode_counts_batch(
+    pairs: Sequence[Tuple[str, str]],
+    *,
+    project: Optional[str] = None,
+) -> Dict[Tuple[str, str], Tuple[Optional[int], int]]:
+    """Batch-fetch ``(auto_repaired_count, needs_review)`` from episodes_index.
+
+    Uses a single ``WHERE project = ?`` query when all requested pairs belong to
+    one project (or when ``project`` is provided alone), and falls back to chunks
+    of 500 ``(project, episode)`` keys for multi-project lookups.
+
+    Missing pairs are omitted and unbackfilled ``auto_repaired_count`` values are
+    ``None`` so callers can fall back cleanly to ``storage.load_episode_metadata``.
+    """
+    unique_pairs = list(dict.fromkeys((p, ep) for p, ep in (pairs or ()) if p and ep))
+    if not unique_pairs and not project:
+        return {}
+    result: Dict[Tuple[str, str], Tuple[Optional[int], int]] = {}
+    try:
+        with _conn() as c:
+            unique_projects = {p for p, _ in unique_pairs}
+            if len(unique_projects) == 1 or (not unique_pairs and project):
+                target_project = next(iter(unique_projects)) if unique_projects else project
+                pair_set = set(unique_pairs) if unique_pairs else None
+                rows = c.execute(
+                    """
+                    SELECT project, episode, auto_repaired_count, needs_review
+                    FROM episodes_index
+                    WHERE project = ?
+                    """,
+                    (target_project,),
+                ).fetchall()
+                for r in rows:
+                    key = (r["project"], r["episode"])
+                    if pair_set is None or key in pair_set:
+                        result[key] = (r["auto_repaired_count"], int(r["needs_review"] or 0))
+            else:
+                for i in range(0, len(unique_pairs), 500):
+                    chunk = unique_pairs[i : i + 500]
+                    values_clause = ",".join("(?,?)" for _ in chunk)
+                    params: List[str] = []
+                    for proj, ep in chunk:
+                        params.append(proj)
+                        params.append(ep)
+                    rows = c.execute(
+                        f"""
+                        SELECT project, episode, auto_repaired_count, needs_review
+                        FROM episodes_index
+                        WHERE (project, episode) IN (VALUES {values_clause})
+                        """,
+                        params,
+                    ).fetchall()
+                    for r in rows:
+                        result[(r["project"], r["episode"])] = (
+                            r["auto_repaired_count"],
+                            int(r["needs_review"] or 0),
+                        )
+    except Exception as e:
+        logger.warning(f"metadata_index get_episode_counts_batch failed: {e}")
+        return {}
+    return result
+
+
 def count_episodes_by_projects(projects: List[str]) -> Dict[str, Tuple[int, int]]:
     """Batch-fetch (non_sibling_total, translated_count) for multiple projects from episodes_index."""
     if not projects:
@@ -1296,6 +1359,14 @@ def backfill() -> int:
             for ep in storage.list_episodes(p):
                 meta = storage.load_episode_metadata(p, ep) or {}
                 original_exists = _has_original_file(storage.episode_dir(p, ep), meta)
+                needs_review_val = (
+                    _optional_int(meta.get("needs_review_count"))
+                    if "needs_review_count" in meta and meta.get("needs_review_count") is not None
+                    else None
+                )
+                auto_repaired_val = _optional_int(meta.get("auto_repaired_count"))
+                if auto_repaired_val is None:
+                    auto_repaired_val = 0
                 batch.append((
                     p, ep,
                     1 if meta.get("arr_has_target") else 0,
@@ -1304,21 +1375,30 @@ def backfill() -> int:
                     meta.get("arr_translated_from_fingerprint"),
                     1 if original_exists else 0,
                     1 if disabled else 0,
+                    needs_review_val,
                     meta.get("arr_secondary_of"),
                     _optional_int(meta.get("line_count")),
+                    auto_repaired_val,
+                    needs_review_val,
                 ))
                 if len(batch) >= 200:
                     with _conn() as c:
                         c.executemany(
                             """
-                            INSERT INTO episodes_index (project, episode, has_target, translated, src_fp, translated_fp, original_exists, disabled, arr_secondary_of, line_count)
-                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            INSERT INTO episodes_index (
+                                project, episode, has_target, translated, src_fp, translated_fp,
+                                original_exists, disabled, needs_review, arr_secondary_of, line_count,
+                                auto_repaired_count
+                            )
+                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, COALESCE(?, 0), ?, ?, ?)
                             ON CONFLICT(project, episode) DO UPDATE SET
                                 has_target=excluded.has_target, translated=excluded.translated,
                                 src_fp=excluded.src_fp, translated_fp=excluded.translated_fp,
                                 original_exists=excluded.original_exists, disabled=excluded.disabled,
+                                needs_review=CASE WHEN ? IS NOT NULL THEN excluded.needs_review ELSE episodes_index.needs_review END,
                                 arr_secondary_of=excluded.arr_secondary_of,
-                                line_count=COALESCE(excluded.line_count, episodes_index.line_count)
+                                line_count=COALESCE(excluded.line_count, episodes_index.line_count),
+                                auto_repaired_count=excluded.auto_repaired_count
                             """,
                             batch,
                         )
@@ -1330,14 +1410,20 @@ def backfill() -> int:
             with _conn() as c:
                 c.executemany(
                     """
-                    INSERT INTO episodes_index (project, episode, has_target, translated, src_fp, translated_fp, original_exists, disabled, arr_secondary_of, line_count)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    INSERT INTO episodes_index (
+                        project, episode, has_target, translated, src_fp, translated_fp,
+                        original_exists, disabled, needs_review, arr_secondary_of, line_count,
+                        auto_repaired_count
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, COALESCE(?, 0), ?, ?, ?)
                     ON CONFLICT(project, episode) DO UPDATE SET
                         has_target=excluded.has_target, translated=excluded.translated,
                         src_fp=excluded.src_fp, translated_fp=excluded.translated_fp,
                         original_exists=excluded.original_exists, disabled=excluded.disabled,
+                        needs_review=CASE WHEN ? IS NOT NULL THEN excluded.needs_review ELSE episodes_index.needs_review END,
                         arr_secondary_of=excluded.arr_secondary_of,
-                        line_count=COALESCE(excluded.line_count, episodes_index.line_count)
+                        line_count=COALESCE(excluded.line_count, episodes_index.line_count),
+                        auto_repaired_count=excluded.auto_repaired_count
                     """,
                     batch,
                 )

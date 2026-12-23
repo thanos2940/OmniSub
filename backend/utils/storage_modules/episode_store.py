@@ -61,6 +61,14 @@ def get_metadata_cache_version() -> int:
         return _metadata_version
 
 
+def bump_metadata_cache_version() -> int:
+    """Increment and return the monotonic metadata mutation counter."""
+    global _metadata_version
+    with _episode_metadata_cache_lock:
+        _metadata_version += 1
+        return _metadata_version
+
+
 def _stat_metadata_file(path: Path) -> Optional[Tuple[int, int, int]]:
     """Return (st_mtime_ns, st_size, st_ino) for metadata.json, or None if unavailable."""
     try:
@@ -488,10 +496,15 @@ def save_episode(
     # Index first, THEN recompute stats — so the indexed COUNT in
     # update_project_stats_on_change reflects this episode's new state.
     idx_meta = metadata if metadata is not None else (load_episode_metadata(project_name, episode_name) or {})
+    effective_auto_repaired = (
+        metadata.get("auto_repaired_count", auto_repaired_count)
+        if metadata is not None
+        else max(idx_meta.get("auto_repaired_count") or 0, auto_repaired_count)
+    )
     idx_meta = {
         **idx_meta,
         "needs_review_count": review_count,
-        "auto_repaired_count": auto_repaired_count,
+        "auto_repaired_count": effective_auto_repaired,
         "has_translated_cues": has_translated_cues,
     }
     _index_episode(project_name, episode_name, idx_meta, ep_dir=ep_dir, review_count=review_count)

@@ -220,14 +220,14 @@ class TestFastQueueEtag:
 
         opened = _track_metadata_opens(monkeypatch)
 
-        # Warm-up poll (HTTP 200): reads each metadata.json once.
+        # Cold-cache poll (HTTP 200): served from SQLite episodes_index with zero metadata.json opens.
         first = client.get("/api/queue")
         assert first.status_code == 200
         etag = first.headers.get("etag")
         assert etag and etag.startswith('W/"')
         body = first.json()
         assert len(body["items"]) == 100
-        assert len(opened) == 100
+        assert len(opened) == 0
 
         # Repeat HTTP 200 poll (no If-None-Match): zero metadata.json opens.
         opened.clear()
@@ -264,7 +264,7 @@ class TestFastQueueEtag:
         not_modified = client.get("/api/queue", headers={"If-None-Match": etag1})
         assert not_modified.status_code == 304
 
-        # Modify metadata.json directly on disk.
+        # Modify metadata.json directly on disk (bypassing storage helpers).
         meta_path = storage.episode_dir("OutOfBandShow", "S01E000") / "metadata.json"
         old_stat = os.stat(meta_path)
         meta_path.write_text(
@@ -274,12 +274,209 @@ class TestFastQueueEtag:
         new_mtime_ns = old_stat.st_mtime_ns + 1_000_000_000
         os.utime(meta_path, ns=(new_mtime_ns, new_mtime_ns))
 
-        refreshed = client.get("/api/queue", headers={"If-None-Match": etag1})
+        # Normal poll stays O(1) without per-episode os.stat (returns 304).
+        steady = client.get("/api/queue", headers={"If-None-Match": etag1})
+        assert steady.status_code == 304
+
+        # Explicit reconcile=true refreshes indexed counts from disk and invalidates ETag.
+        refreshed = client.get("/api/queue", params={"reconcile": "true"}, headers={"If-None-Match": etag1})
         assert refreshed.status_code == 200
         assert refreshed.headers["etag"] != etag1
         item = next(it for it in refreshed.json()["items"] if it["episode_name"] == "S01E000")
         assert item["auto_repaired_count"] == 11
         assert item["review_count"] == 9
+
+    @pytest.mark.parametrize("count", [100, 1000])
+    def test_batched_sqlite_counts_and_zero_per_episode_stats_on_304(self, queue, client, monkeypatch, count):
+        from utils import metadata_index
+
+        proj = f"ScaleShow_{count}"
+        self._seed_completed_queue(queue, count, project=proj)
+
+        with episode_store._episode_metadata_cache_lock:
+            episode_store._episode_metadata_cache.clear()
+
+        opened = _track_metadata_opens(monkeypatch)
+        batch_calls = []
+        real_batch = metadata_index.get_episode_counts_batch
+
+        def spy_batch(*args, **kwargs):
+            batch_calls.append((args, kwargs))
+            return real_batch(*args, **kwargs)
+
+        monkeypatch.setattr(metadata_index, "get_episode_counts_batch", spy_batch)
+
+        resp = client.get("/api/queue", params={"project": proj})
+        assert resp.status_code == 200
+        body = resp.json()
+        assert len(body["items"]) == count
+        assert len(batch_calls) == 1
+        assert len(opened) == 0
+
+        items_by_ep = {it["episode_name"]: it for it in body["items"]}
+        assert items_by_ep["S01E000"]["auto_repaired_count"] == 0
+        assert items_by_ep["S01E000"]["review_count"] == 0
+        assert items_by_ep["S01E002"]["auto_repaired_count"] == 2
+        assert items_by_ep["S01E001"]["review_count"] == 1
+
+        etag = resp.headers["etag"]
+
+        # Track os.stat calls during conditional 304 poll: zero per-episode stats allowed.
+        real_stat = os.stat
+        episode_stats = []
+        projects_prefix = str(storage.PROJECTS_DIR.resolve())
+
+        def spy_stat(path, *args, **kwargs):
+            path_str = os.fspath(path) if isinstance(path, (str, bytes, os.PathLike)) else ""
+            if isinstance(path_str, bytes):
+                path_str = path_str.decode("utf-8", errors="ignore")
+            if path_str.endswith("metadata.json") or path_str.startswith(projects_prefix):
+                episode_stats.append(path_str)
+            return real_stat(path, *args, **kwargs)
+
+        monkeypatch.setattr(os, "stat", spy_stat)
+        batch_calls.clear()
+
+        resp_304 = client.get("/api/queue", params={"project": proj}, headers={"If-None-Match": etag})
+        assert resp_304.status_code == 304
+        assert episode_stats == []
+        assert batch_calls == []
+        assert opened == []
+
+    def test_save_episode_and_save_episode_metadata_invalidate_etag_and_update_counts(self, queue, client):
+        self._seed_completed_queue(queue, 2, project="SaveUpdateShow")
+
+        r1 = client.get("/api/queue", params={"project": "SaveUpdateShow"})
+        assert r1.status_code == 200
+        etag1 = r1.headers["etag"]
+        ep0 = next(it for it in r1.json()["items"] if it["episode_name"] == "S01E000")
+        assert ep0["auto_repaired_count"] == 0
+        assert ep0["review_count"] == 0
+
+        # 1. save_episode_metadata updates both counts and invalidates fast ETag.
+        storage.save_episode_metadata(
+            "SaveUpdateShow",
+            "S01E000",
+            {"line_count": 100, "auto_repaired_count": 4, "needs_review_count": 7},
+            update_stats=False,
+        )
+        r2 = client.get("/api/queue", params={"project": "SaveUpdateShow"}, headers={"If-None-Match": etag1})
+        assert r2.status_code == 200
+        etag2 = r2.headers["etag"]
+        assert etag2 != etag1
+        ep0_v2 = next(it for it in r2.json()["items"] if it["episode_name"] == "S01E000")
+        assert ep0_v2["auto_repaired_count"] == 4
+        assert ep0_v2["review_count"] == 7
+
+        # 2. save_episode updates counts and invalidates fast ETag.
+        storage.save_episode(
+            "SaveUpdateShow",
+            "S01E001",
+            [
+                {"id": "1", "original": "a", "translated": "b", "needs_review": True, "auto_repaired": True},
+                {"id": "2", "original": "c", "translated": "d", "needs_review": True, "repaired": True},
+                {"id": "3", "original": "e", "translated": "f", "auto_repaired": True},
+            ],
+            metadata={"line_count": 3},
+            update_stats=False,
+        )
+        r3 = client.get("/api/queue", params={"project": "SaveUpdateShow"}, headers={"If-None-Match": etag2})
+        assert r3.status_code == 200
+        assert r3.headers["etag"] != etag2
+        ep1_v3 = next(it for it in r3.json()["items"] if it["episode_name"] == "S01E001")
+        assert ep1_v3["auto_repaired_count"] == 3
+        assert ep1_v3["review_count"] == 2
+
+    def test_unindexed_and_legacy_null_rows_fallback_and_preserve_review_count_precedence(self, queue, client, monkeypatch):
+        from utils import metadata_index
+
+        proj = "FallbackShow"
+        self._seed_completed_queue(queue, 3, project=proj)
+
+        # S01E000: indexed cleanly, with non-zero review_count on the queue row itself (must not be overwritten).
+        with queue._conn() as conn:
+            conn.execute(
+                "UPDATE translation_queue SET review_count = 42 WHERE project_name = ? AND episode_name = ?",
+                (proj, "S01E000"),
+            )
+            conn.commit()
+        storage.save_episode_metadata(
+            proj, "S01E000", {"line_count": 100, "auto_repaired_count": 5, "needs_review_count": 9}, update_stats=False
+        )
+
+        # S01E001: legacy row with NULL auto_repaired_count in episodes_index -> must fall back to disk.
+        storage.save_episode_metadata(
+            proj, "S01E001", {"line_count": 100, "auto_repaired_count": 8, "needs_review_count": 6}, update_stats=False
+        )
+        with metadata_index._conn() as c:
+            c.execute(
+                "UPDATE episodes_index SET auto_repaired_count = NULL WHERE project = ? AND episode = ?",
+                (proj, "S01E001"),
+            )
+            c.commit()
+
+        # S01E002: missing from episodes_index completely -> must fall back to disk.
+        storage.save_episode_metadata(
+            proj, "S01E002", {"line_count": 100, "auto_repaired_count": 12, "needs_review_count": 3}, update_stats=False
+        )
+        metadata_index.remove(proj, "S01E002")
+
+        with episode_store._episode_metadata_cache_lock:
+            episode_store._episode_metadata_cache.clear()
+        opened = _track_metadata_opens(monkeypatch)
+
+        resp = client.get("/api/queue", params={"project": proj})
+        assert resp.status_code == 200
+        items_by_ep = {it["episode_name"]: it for it in resp.json()["items"]}
+
+        # Indexed row did not open metadata.json and preserved non-zero queue review_count.
+        assert items_by_ep["S01E000"]["auto_repaired_count"] == 5
+        assert items_by_ep["S01E000"]["review_count"] == 42
+
+        # Legacy NULL and unindexed rows fell back cleanly to metadata.json.
+        assert items_by_ep["S01E001"]["auto_repaired_count"] == 8
+        assert items_by_ep["S01E001"]["review_count"] == 6
+        assert items_by_ep["S01E002"]["auto_repaired_count"] == 12
+        assert items_by_ep["S01E002"]["review_count"] == 3
+        assert len(opened) == 2
+
+    def test_backfill_populates_auto_repaired_count_and_needs_review(self):
+        from utils import metadata_index
+
+        storage.save_project_metadata("BackfillShow", {"show_name": "BackfillShow"})
+        storage.save_episode_metadata(
+            "BackfillShow",
+            "S01E01",
+            {"line_count": 50, "auto_repaired_count": 6, "needs_review_count": 4},
+            update_stats=False,
+        )
+        storage.save_episode_metadata(
+            "BackfillShow",
+            "S01E02",
+            {"line_count": 50},
+            update_stats=False,
+        )
+        # Simulate legacy/stale index rows before backfill.
+        with metadata_index._conn() as c:
+            c.execute(
+                "UPDATE episodes_index SET auto_repaired_count = NULL, needs_review = 0 "
+                "WHERE project = 'BackfillShow' AND episode = 'S01E01'"
+            )
+            c.execute(
+                "UPDATE episodes_index SET auto_repaired_count = NULL, needs_review = 3 "
+                "WHERE project = 'BackfillShow' AND episode = 'S01E02'"
+            )
+            c.commit()
+
+        assert metadata_index.backfill() >= 2
+
+        counts = metadata_index.get_episode_counts_batch(
+            [("BackfillShow", "S01E01"), ("BackfillShow", "S01E02")]
+        )
+        assert counts[("BackfillShow", "S01E01")] == (6, 4)
+        # S01E02 had no needs_review_count key in metadata.json, so existing needs_review=3 is preserved
+        # while auto_repaired_count is backfilled to 0.
+        assert counts[("BackfillShow", "S01E02")] == (0, 3)
 
     def test_fast_etag_updates_on_config_and_running_job_progress(self, queue, client, monkeypatch):
         item_id = queue.enqueue("LiveShow", "S01E01", priority=PRIORITY_MANUAL, kind=KIND_TRANSLATION)
@@ -321,3 +518,22 @@ class TestFastQueueEtag:
         assert r4.status_code == 200
         assert r4.headers["etag"] != etag3
         assert r4.json()["paused"] is True
+
+
+def test_translation_queue_bounds_thread_local_connections(tmp_path):
+    """Opening queues across many DB paths on one thread must evict and close old connections."""
+    TranslationQueue._close_thread_connections()
+    first_conn = None
+    for i in range(6):
+        q = TranslationQueue(db_path=tmp_path / f"queue_{i}.db")
+        conn = q._get_connection()
+        if i == 0:
+            first_conn = conn
+        conns = getattr(TranslationQueue._thread_local, "conns", {})
+        assert len(conns) <= TranslationQueue._MAX_CACHED_CONNS_PER_THREAD
+
+    # The earliest connection was evicted and closed so file descriptors do not accumulate.
+    assert first_conn is not None
+    with pytest.raises(Exception):
+        first_conn.execute("SELECT 1")
+
