@@ -1,9 +1,19 @@
 import asyncio
 import logging
 from typing import Any, List, Dict, Optional
-from fastapi import APIRouter, HTTPException, BackgroundTasks
+from fastapi import APIRouter, HTTPException, BackgroundTasks, Request, Response
 from pydantic import BaseModel
 from utils import storage
+from utils.http_etag import conditional_json_response, etag_matches
+from utils.project_scan_cache import (
+    collect_episode_data_stats,
+    compute_fingerprint,
+    get_scan_cache_entry,
+    make_scan_etag,
+    project_json_stat,
+    put_scan_cache_entry,
+    resolved_projects_root,
+)
 from utils.token_helper import estimate_tokens, estimate_glossary_tokens, get_base_instruction_tokens
 from utils.model_resolver import resolve_model
 from utils.structured_output import use_structured_output
@@ -883,7 +893,7 @@ async def rename_project_subtitles_endpoint(project_name: str, apply: bool = Tru
 
 
 @router.get("/projects/{project_name}/check-missing")
-def check_missing_translations(project_name: str, episode: Optional[str] = None):
+def check_missing_translations(project_name: str, episode: Optional[str] = None, request: Request = None):
     """Scan all episodes in a project for missing translations of non-empty source lines. With ``episode``, only that
     one, and it is reported even when nothing is missing, with ``total_lines`` (its non-empty source lines)."""
     proj_meta = storage.load_project_metadata(project_name)
@@ -900,9 +910,32 @@ def check_missing_translations(project_name: str, episode: Optional[str] = None)
     if not lang_codes:
         lang_codes = [primary_code]
 
-    results = []
     episodes = [episode] if episode else storage.list_episodes(project_name)
+    projects_root = resolved_projects_root()
+    params_key = (episode,)
 
+    def _fingerprint() -> str:
+        return compute_fingerprint(
+            {
+                "project_stat": project_json_stat(project_name),
+                "primary_code": primary_code,
+                "lang_codes": lang_codes,
+                "episode": episode,
+                "episodes": collect_episode_data_stats(project_name, episodes),
+            }
+        )
+
+    fingerprint = _fingerprint()
+    etag = make_scan_etag("check-missing", fingerprint)
+    if request is not None and etag_matches(request.headers.get("if-none-match"), etag):
+        return Response(status_code=304, headers={"ETag": etag})
+
+    cached = get_scan_cache_entry(projects_root, project_name, "check_missing", params_key, fingerprint)
+    if cached is not None:
+        cached_payload, cached_etag = cached
+        return conditional_json_response(request, cached_payload, etag=cached_etag)
+
+    results = []
     for ep_name in episodes:
         ep_data = storage.load_episode(project_name, ep_name)
         if not ep_data or "data" not in ep_data:
@@ -936,7 +969,11 @@ def check_missing_translations(project_name: str, episode: Optional[str] = None)
                 "lines": missing_lines,
             })
 
-    return {"project": project_name, "results": results, "total_missing": sum(r["missing_count"] for r in results)}
+    payload = {"project": project_name, "results": results, "total_missing": sum(r["missing_count"] for r in results)}
+    post_fingerprint = _fingerprint()
+    post_etag = make_scan_etag("check-missing", post_fingerprint)
+    put_scan_cache_entry(projects_root, project_name, "check_missing", params_key, post_fingerprint, post_etag, payload)
+    return conditional_json_response(request, payload, etag=post_etag)
 
 
 def _queue_episodes_with_gaps(job_id: str, project_name: str) -> None:

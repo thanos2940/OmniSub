@@ -607,26 +607,87 @@ def estimate_batch(project_name: str, request: BatchTranslateRequest):
             filtered_episodes.append(ep_name)
     episodes = filtered_episodes
 
+    from utils.project_scan_cache import (
+        get_episode_estimate,
+        put_episode_estimate,
+        resolved_projects_root,
+        stat_file,
+    )
+    from utils.storage_modules.atomic_io import _safe_project_dir, safe_name
+
+    projects_root = resolved_projects_root()
+    try:
+        episodes_dir = _safe_project_dir(project_name) / "episodes"
+    except ValueError:
+        episodes_dir = None
+
     total_calls = 0
     total_in_tokens = 0
     total_out_tokens = 0
     total_lines = 0
     for ep_name in episodes:
-        data = storage.load_episode(project_name, ep_name)
-        if not data or not data.get("data"):
-            continue
-        rows = data["data"]
-        n_lines = len(rows)
-        src_chars = sum(len(r.get("original", "")) for r in rows)
+        data_path = None
+        stat_sig = None
+        if episodes_dir is not None:
+            try:
+                data_path = episodes_dir / safe_name(ep_name) / "data.json"
+                stat_sig = stat_file(data_path)
+            except ValueError:
+                data_path = None
+                stat_sig = None
+
+        cached_est = (
+            get_episode_estimate(projects_root, project_name, ep_name, max_lines, stat_sig)
+            if stat_sig is not None
+            else None
+        )
+
+        n_lines = 0
+        src_chars = 0
+        calls = 0
+        resolved_from_cache = False
+
+        if cached_est is not None:
+            if cached_est.n_lines == 0:
+                continue
+            n_lines = cached_est.n_lines
+            src_chars = cached_est.src_chars
+            use_whole = mode != "scenes" and (mode == "whole" or n_lines <= whole_cap)
+            if use_whole:
+                calls = 1
+                resolved_from_cache = True
+            elif cached_est.scene_count is not None:
+                calls = cached_est.scene_count
+                resolved_from_cache = True
+
+        if not resolved_from_cache:
+            data = storage.load_episode(project_name, ep_name)
+            if not data or not data.get("data"):
+                if data is not None and data_path is not None:
+                    post_stat = stat_file(data_path)
+                    if post_stat is not None:
+                        put_episode_estimate(projects_root, project_name, ep_name, max_lines, post_stat, 0, 0, 0)
+                continue
+            rows = data["data"]
+            n_lines = len(rows)
+            src_chars = sum(len(r.get("original", "")) for r in rows)
+            use_whole = mode != "scenes" and (mode == "whole" or n_lines <= whole_cap)
+            if use_whole:
+                calls = 1
+                scene_count = None
+            else:
+                scene_count = max(1, len(build_scene_ast(rows, max_lines_per_scene=max_lines)))
+                calls = scene_count
+            if data_path is not None:
+                post_stat = stat_file(data_path)
+                if post_stat is not None:
+                    put_episode_estimate(
+                        projects_root, project_name, ep_name, max_lines, post_stat, n_lines, src_chars, scene_count
+                    )
+
         src_tokens = max(1, src_chars // 4)
         out_tokens = int(src_tokens * 1.15) + n_lines * 4  # target slightly longer + JSON overhead
         total_lines += n_lines
-
-        use_whole = mode != "scenes" and (mode == "whole" or n_lines <= whole_cap)
-        if use_whole:
-            calls = 1
-        else:
-            calls = max(1, len(build_scene_ast(rows, max_lines_per_scene=max_lines)))
         total_calls += calls
         total_in_tokens += calls * bible_tokens + src_tokens
         total_out_tokens += out_tokens
