@@ -137,6 +137,11 @@ def _is_generic_400(exc: BaseException) -> bool:
     return _GENERIC_400 in str(exc).lower()
 
 
+def is_recoverable_config_400(exc: BaseException) -> bool:
+    """True for a 400 that callers may recover from via ``relax_rejected_config``."""
+    return is_thinking_rejection(exc) or _is_generic_400(exc)
+
+
 def safety_refused(model: Optional[str]) -> bool:
     """True once the API has refused the safety thresholds for this model."""
     with _lock:

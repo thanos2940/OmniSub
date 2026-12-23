@@ -64,8 +64,11 @@ async def _retranslate_minority_lines(
 
     prompt = (
         f"Re-translate each {target_lang_name} subtitle line below so it uses the "
-        f"REQUIRED term rendering(s) EXACTLY, while staying faithful to the EN source "
-        f"and natural in {target_lang_name}. Keep each translation on a single line.\n\n"
+        f"REQUIRED term rendering(s) consistently, while inflecting them naturally for "
+        f"grammatical case, gender, number, and articles in {target_lang_name} (do NOT "
+        f"paste a nominative lemma or article verbatim where grammar requires another case). "
+        f"Stay faithful to the EN source and keep each translation on a single line. "
+        f"If CURRENT already uses the required term(s) with proper grammar, return CURRENT unchanged.\n\n"
         f"{listing}\n\n"
         f"Output ONLY numbered corrected lines, one per item:\n"
         f"1| corrected line one\n2| corrected line two"
@@ -112,6 +115,8 @@ async def _retranslate_minority_lines(
             target_lang_code,
             primary_lang_code=primary_code,
         )
+        if new_trans == curr:
+            continue
         parsed_srt[idx].setdefault("translations", {})[target_lang_code] = new_trans
         if target_lang_code == primary_code:
             parsed_srt[idx]["translated"] = new_trans

@@ -253,7 +253,11 @@ async def rate_limited_call(
                 continue
 
             # Other errors (400, 401, 500 etc) should fail immediately
-            logger.error(f"Non-retryable error in rate_limited_call: {e_name}: {e}")
+            from utils.gemini_models import is_recoverable_config_400
+            if is_recoverable_config_400(e):
+                logger.debug(f"Recoverable config 400 in rate_limited_call: {e_name}: {e}")
+            else:
+                logger.error(f"Non-retryable error in rate_limited_call: {e_name}: {e}")
             raise
 
     if last_exception:
@@ -367,7 +371,11 @@ def rate_limited_call_sync(
                 time.sleep(min(base_delay * (2 ** attempt), max_delay))
                 continue
 
-            logger.error(f"Non-retryable error in rate_limited_call_sync: {e_name}: {e}")
+            from utils.gemini_models import is_recoverable_config_400
+            if is_recoverable_config_400(e):
+                logger.debug(f"Recoverable config 400 in rate_limited_call_sync: {e_name}: {e}")
+            else:
+                logger.error(f"Non-retryable error in rate_limited_call_sync: {e_name}: {e}")
             raise
 
     if last_exception:

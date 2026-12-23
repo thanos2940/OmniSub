@@ -208,3 +208,10 @@ def test_gemini3_falls_back_to_thinking_level_minimal_before_none():
     assert cfg.thinking_config is None
     assert gemini_models.refused("gemini-3-flash-preview")
     assert gemini_models.thinking_config("gemini-3-flash-preview", 0) is None
+
+
+def test_is_recoverable_config_400_classifies_thinking_and_generic_400():
+    assert gemini_models.is_recoverable_config_400(_rejection()) is True
+    assert gemini_models.is_recoverable_config_400(_rejection("Request contains an invalid argument.")) is True
+    assert gemini_models.is_recoverable_config_400(_rejection("API key not valid.")) is False
+

@@ -1504,3 +1504,63 @@ async def test_missing_line_recovery_threads_source_map_and_language_context(mon
     }
 
 
+@pytest.mark.asyncio
+async def test_retranslate_minority_lines_requests_inflection_and_skips_noops(monkeypatch):
+    """Reconciliation prompt asks for natural grammatical inflection (not verbatim nominative paste)
+    and skips writing/counting lines whose returned text is identical to CURRENT."""
+    from services.translation.line_recovery import _retranslate_minority_lines
+
+    parsed_srt = [
+        {
+            "id": "1",
+            "original": "There are still Anomaly crystals at the hospital.",
+            "translated": "Υπάρχουν ακόμα κρύσταλλοι της Ανωμαλίας στο νοσοκομείο.",
+            "translations": {"el": "Υπάρχουν ακόμα κρύσταλλοι της Ανωμαλίας στο νοσοκομείο."},
+        },
+        {
+            "id": "2",
+            "original": "If you knew the Faceless Queen, you'd understand!",
+            "translated": "Αν γνώριζες τη Βασίλισσα χωρίς Πρόσωπο, θα καταλάβαινες!",
+            "translations": {"el": "Αν γνώριζες τη Βασίλισσα χωρίς Πρόσωπο, θα καταλάβαινες!"},
+        },
+    ]
+    drift_findings = [
+        {"term": "Anomaly", "canonical": "Ανωμαλία", "minority_lines": [{"index": 0}]},
+        {"term": "Faceless Queen", "canonical": "Η Βασίλισσα των Απροσώπων", "minority_lines": [{"index": 1}]},
+    ]
+
+    captured_prompts = []
+    job_logs = []
+
+    async def fake_generate(model_name, prompt, **kwargs):
+        captured_prompts.append(prompt)
+        return (
+            "1| Υπάρχουν ακόμα κρύσταλλοι της Ανωμαλίας στο νοσοκομείο.\n"
+            "2| Αν γνώριζες τη Βασίλισσα των Απροσώπων, θα καταλάβαινες!"
+        )
+
+    monkeypatch.setattr("adk_agents.llm_factory.generate", fake_generate)
+    monkeypatch.setattr("utils.storage.load_project_metadata", lambda _p: {"target_language": "Greek"})
+    monkeypatch.setattr("services.translation.line_recovery.update_job", lambda _j, log="": job_logs.append(log))
+
+    count = await _retranslate_minority_lines(
+        project_name="Avatar Seven Havens",
+        parsed_srt=parsed_srt,
+        drift_findings=drift_findings,
+        target_lang_code="el",
+        target_lang_name="Greek",
+        job_id="job-reconcile-test",
+        rate_limiter=MagicMock(),
+    )
+
+    assert len(captured_prompts) == 1
+    assert "inflecting them naturally" in captured_prompts[0]
+    assert "EXACTLY" not in captured_prompts[0]
+    # Line 1 was unchanged (no-op) so only line 2 counts and logs as reconciled
+    assert count == 1
+    assert parsed_srt[1]["translated"] == "Αν γνώριζες τη Βασίλισσα των Απροσώπων, θα καταλάβαινες!"
+    assert len(job_logs) == 1
+    assert "Line 2 reconciled:" in job_logs[0]
+
+
+
