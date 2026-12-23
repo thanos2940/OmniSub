@@ -151,7 +151,10 @@ def _scan_review_queue(
     return flagged
 
 
-def _seed_review_index() -> int:
+_REVIEW_SEED_BATCH_SIZE = 100
+
+
+def _seed_review_index(batch_size: int = _REVIEW_SEED_BATCH_SIZE) -> int:
     """One-time scan to seed needs_review counts for episodes that existed before the
     index tracked them. Loads each translated episode's data.json once and records its
     flag count. After this, the review scan never needs a full-library walk again.
@@ -161,19 +164,26 @@ def _seed_review_index() -> int:
     import time
     from utils import metadata_index
     seeded = 0
+    batch: List[Tuple[str, str, int]] = []
+    chunk_limit = max(1, int(batch_size or _REVIEW_SEED_BATCH_SIZE))
     for proj, ep_name in metadata_index.list_translated(None):
         try:
             data = storage.load_episode(proj, ep_name)
             if data:
                 cnt = sum(1 for l in data["data"] if l.get("needs_review"))
-                metadata_index.set_review_count(proj, ep_name, cnt)
+                batch.append((proj, ep_name, cnt))
         except Exception:
             pass
         seeded += 1
+        if len(batch) >= chunk_limit:
+            metadata_index.set_review_counts_batch(batch)
+            batch.clear()
         # Gentle: pause frequently so the bulk read leaves disk headroom for live
         # request handlers. Makes the one-time seed take longer but never starves the app.
         if seeded % 3 == 0:
             time.sleep(0.1)
+    if batch:
+        metadata_index.set_review_counts_batch(batch)
     return seeded
 
 
