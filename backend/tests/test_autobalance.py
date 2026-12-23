@@ -1122,5 +1122,151 @@ def test_reconstruct_cleaned_srt_ass_export_splits_multiline_backslash_n_dialogu
     assert dlg_data[0]["translated"] == FIVE_LINE_ASS_HARD
 
 
+# ------------------------------ apply_wrapping max_lines enforcement
+
+def test_apply_wrapping_rewraps_three_short_srt_and_ass_lines():
+    from utils.subtitle_conformance import apply_wrapping, measure, split_visual_lines
+
+    srt_three_lines = "First short line\nSecond short line\nThird short line"
+    ass_three_lines = r"First short line\NSecond short line\NThird short line"
+
+    srt_rows = [_row(srt_three_lines)]
+    assert measure(srt_rows, LIMITS)["count"] == 1
+    assert apply_wrapping(srt_rows, LIMITS) == 1
+    srt_out_lines = split_visual_lines(srt_rows[0]["translated"])
+    assert 1 <= len(srt_out_lines) <= 2
+    assert all(_visible_len(l) <= 42 for l in srt_out_lines)
+    assert measure(srt_rows, LIMITS)["count"] == 0
+
+    ass_rows = [_row(ass_three_lines)]
+    assert measure(ass_rows, LIMITS)["count"] == 1
+    assert apply_wrapping(ass_rows, LIMITS) == 1
+    ass_out = ass_rows[0]["translated"]
+    assert "\n" not in ass_out
+    assert "\\N" in ass_out
+    ass_out_lines = split_visual_lines(ass_out)
+    assert 1 <= len(ass_out_lines) <= 2
+    assert all(_visible_len(l) <= 42 for l in ass_out_lines)
+    assert measure(ass_rows, LIMITS)["count"] == 0
+
+
+def test_apply_wrapping_max_lines_preserves_compliant_tag_only_and_dash_dialogue():
+    from utils.subtitle_conformance import apply_wrapping, measure
+
+    compliant_one = "Short single line"
+    compliant_two = "First compliant line\nSecond compliant line"
+    tag_only_ass = r"{\an8}\NFirst normal line\NSecond normal line"
+    srt_dash_three = "- First speaker\n- Second speaker\n- First speaker again"
+    ass_dash_three = r"- First speaker\N- Second speaker\N- First speaker again"
+
+    rows = [
+        _row(compliant_one),
+        _row(compliant_two),
+        _row(tag_only_ass),
+        _row(srt_dash_three),
+        _row(ass_dash_three),
+    ]
+    assert apply_wrapping(rows, LIMITS) == 0
+    assert rows[0]["translated"] == compliant_one
+    assert rows[1]["translated"] == compliant_two
+    assert rows[2]["translated"] == tag_only_ass
+    assert rows[3]["translated"] == srt_dash_three
+    assert rows[4]["translated"] == ass_dash_three
+
+    # Tag-only line does not trigger a line-count violation in measure either.
+    assert measure([rows[2]], LIMITS)["count"] == 0
+
+
+def test_apply_wrapping_balances_unfit_three_line_cue_and_measure_still_flags():
+    from utils.subtitle_conformance import apply_wrapping, measure, split_visual_lines
+
+    # ~105 chars split across 3 lines <= 42 chars each: cannot fit in 2x42,
+    # so wrap_text still emits 3 balanced lines within max_chars and measure flags 3 > 2 lines.
+    unfit_three = (
+        "This first line is thirty-five chars\n"
+        "This second line is thirty-six chars\n"
+        "This third line is thirty-four chars"
+    )
+    rows = [{"timecode": "00:00:01,000 --> 00:00:10,000", "original": "src", "translated": unfit_three}]
+    apply_wrapping(rows, LIMITS)
+    out_lines = split_visual_lines(rows[0]["translated"])
+    assert len(out_lines) == 3
+    assert all(_visible_len(l) <= 42 for l in out_lines)
+
+    res = measure(rows, LIMITS)
+    assert res["count"] == 1
+    assert any("lines" in issue for issue in res["violations"][0]["issues"])
+
+
+def test_apply_output_conformance_collapses_three_short_srt_and_ass_lines():
+    from services.translation.export_formatter import _apply_output_conformance
+    from utils.subtitle_conformance import split_visual_lines
+
+    srt_three = "First short line\nSecond short line\nThird short line"
+    ass_three = r"First short line\NSecond short line\NThird short line"
+    compliant = "First compliant line\nSecond compliant line"
+    tag_only = r"{\an8}\NFirst normal line\NSecond normal line"
+    dash_three = "- First speaker\n- Second speaker\n- First speaker again"
+
+    rows = [
+        {
+            "timecode": "00:00:01,000 --> 00:00:05,000",
+            "original": "Three short SRT lines.",
+            "translated": srt_three,
+            "translations": {"el": srt_three},
+        },
+        {
+            "timecode": "00:00:06,000 --> 00:00:10,000",
+            "original": "Three short ASS lines.",
+            "translated": ass_three,
+            "translations": {"el": ass_three},
+        },
+        {
+            "timecode": "00:00:11,000 --> 00:00:15,000",
+            "original": "Two compliant lines.",
+            "translated": compliant,
+            "translations": {"el": compliant},
+        },
+        {
+            "timecode": "00:00:16,000 --> 00:00:20,000",
+            "original": "Tag only plus two lines.",
+            "translated": tag_only,
+            "translations": {"el": tag_only},
+        },
+        {
+            "timecode": "00:00:21,000 --> 00:00:25,000",
+            "original": "Three dash lines.",
+            "translated": dash_three,
+            "translations": {"el": dash_three},
+        },
+    ]
+
+    _apply_output_conformance(rows, "el", {"max_chars_per_line": 42, "max_lines": 2, "max_cps": 17.0})
+
+    # SRT three-line cue collapsed to <= 2 lines.
+    srt_lines = split_visual_lines(rows[0]["translated"])
+    assert 1 <= len(srt_lines) <= 2
+    assert all(_visible_len(l) <= 42 for l in srt_lines)
+    assert rows[0]["translations"]["el"] == rows[0]["translated"]
+
+    # ASS three-line cue collapsed to <= 2 lines preserving \N.
+    ass_out = rows[1]["translated"]
+    assert "\n" not in ass_out
+    assert "\\N" in ass_out
+    ass_lines = split_visual_lines(ass_out)
+    assert 1 <= len(ass_lines) <= 2
+    assert all(_visible_len(l) <= 42 for l in ass_lines)
+    assert rows[1]["translations"]["el"] == ass_out
+
+    # Compliant, tag-only, and dash-dialogue cues preserved untouched.
+    assert rows[2]["translated"] == compliant
+    assert rows[2]["translations"]["el"] == compliant
+    assert rows[3]["translated"] == tag_only
+    assert rows[3]["translations"]["el"] == tag_only
+    assert rows[4]["translated"] == dash_three
+    assert rows[4]["translations"]["el"] == dash_three
+
+
+
 
 
