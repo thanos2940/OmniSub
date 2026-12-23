@@ -222,3 +222,12 @@ async def get_log(name: str = "omnisub", lines: int = system_info.DEFAULT_LINES,
         return conditional_json_response(request, body, etag=etag)
     except FileNotFoundError:
         raise HTTPException(status_code=404, detail=f"The log '{name}' has not been written yet.")
+
+
+@router.get("/api/system/metrics")
+async def get_release_metrics(days: int = 30):
+    """Per-release, per-engine (Gemini API & agy) efficiency, cost, quality, and quota metrics."""
+    from utils import telemetry
+    clamped_days = max(1, min(365, int(days)))
+    return await asyncio.to_thread(telemetry.release_metrics, clamped_days)
+

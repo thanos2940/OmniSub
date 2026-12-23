@@ -231,6 +231,9 @@ async def _translate_episode_atomic(
     except Exception:
         pass
 
+    _telemetry_started_mono = time.monotonic()
+    _telemetry_started_iso = datetime.now(timezone.utc).isoformat()
+
     episode_data = await asyncio.to_thread(storage.load_episode, project_name, episode_name)
     if not episode_data:
         update_job(job_id, log=f"Episode {episode_name} not found, skipping.")
@@ -2218,5 +2221,47 @@ async def _translate_episode_atomic(
         job_res["in_band_terms_collected"] = in_band_terms_collected
         job_res["in_band_new_terms"] = in_band_new_terms
         update_job(job_id, result=job_res)
+
+    try:
+        import re as _tel_re
+        from utils import telemetry as _telemetry
+
+        def _parse_pair(stage_val: str, pat: str) -> tuple[int, int]:
+            m = _tel_re.search(pat, str(stage_val or ""))
+            return (int(m.group(1)), int(m.group(2))) if m else (0, 0)
+
+        _rep_fixed, _rep_att = _parse_pair(qc_stages.get("repair"), r"(\d+)/(\d+)")
+        _drift_terms, _lines_rec = _parse_pair(qc_stages.get("consistency_ledger"), r"(\d+)\s+terms?,\s*(\d+)\s+reconciled")
+        _rev_corr, _rev_flag = _parse_pair(qc_stages.get("review"), r"(\d+)\s+corrected,\s*(\d+)\s+flagged")
+        _needs_rev_final = sum(1 for _e in parsed_srt if isinstance(_e, dict) and _e.get("needs_review"))
+        _translated_final = sum(
+            1 for _e in parsed_srt
+            if isinstance(_e, dict) and (
+                (_e.get("translations") or {}).get(target_lang_code)
+                or (_e.get("translated") if target_lang_code == primary_code else "")
+            )
+        )
+        await asyncio.to_thread(
+            _telemetry.record_episode_run,
+            project=project_name,
+            episode=episode_name,
+            engine="api",
+            model=str(active_model_var.get() or model_name or ""),
+            line_count=len(parsed_srt),
+            translated_lines=_translated_final,
+            tm_prefilled_lines=int(locals().get("tm_exact_count") or 0),
+            duration_sec=time.monotonic() - _telemetry_started_mono,
+            started_iso=_telemetry_started_iso,
+            repair_attempted=_rep_att,
+            repair_fixed=_rep_fixed,
+            drift_terms=_drift_terms,
+            lines_reconciled=_lines_rec,
+            review_corrected=_rev_corr,
+            review_flagged=_rev_flag,
+            needs_review_final=_needs_rev_final,
+            qc_summary=qc_stages,
+        )
+    except Exception as e:
+        logger.debug(f"{episode_name}: failed to record episode_runs telemetry: {e}")
 
     return True

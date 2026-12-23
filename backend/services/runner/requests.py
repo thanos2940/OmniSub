@@ -23,7 +23,7 @@ API_CALL_KEYS = ("system_instruction", "cache_name", "cache_state", "on_cache_in
 class RequestsMixin:
     def _ask(self, lane: int, model: str, build: Callable[..., str], units: List[aw.Unit], folder: Path, title: str,
              project: str, episode: str, tokens: List[int], refused: Optional[set] = None,
-             start: Optional[Dict] = None) -> Optional[Dict]:
+             start: Optional[Dict] = None, role: str = "agent_translate") -> Optional[Dict]:
         """One round: send the request. When a safety filter refuses it, its lines go into ``refused``
         (the episode's set-aside lines, sent on their own at the end) or, without that, the refusal is
         narrowed down (retry once, set the lines that usually trip it aside, try another model family,
@@ -86,8 +86,9 @@ class RequestsMixin:
                 self.session["tokens_out"] += reply.tokens_out
             tokens[0] += reply.tokens_in
             tokens[1] += reply.tokens_out
-            if not via_api:  # API calls record their own usage and cost
-                self._usage(piece["model"], lane, project, episode, reply)
+            if not via_api and reply.failure:  # failed CLI calls record usage immediately (0 returned)
+                self._usage(piece["model"], lane, project, episode, reply, role=role,
+                            lines_sent=len(piece["units"]), lines_returned=0)
             if reply.failure == "stopped":
                 return None
             if reply.failure and not self._still_mine(folder, lane, title):
@@ -131,6 +132,9 @@ class RequestsMixin:
             ids = {u.id for u in piece["units"]}
             parsed = ap.parse_reply(reply.text, allowed=ids,
                                     two_line={u.id for u in piece["units"] if "\n" in u.text.strip()})
+            if not via_api:
+                self._usage(piece["model"], lane, project, episode, reply, role=role,
+                            lines_sent=len(piece["units"]), lines_returned=len(parsed["answers"]))
             if parsed["answers"]:
                 with self.lock:
                     self.consecutive_errors = 0

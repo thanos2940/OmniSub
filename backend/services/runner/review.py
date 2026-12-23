@@ -222,7 +222,7 @@ class ReviewMixin:
             reply = agent_cli.call_model(self.config["engine"], self._exe(), model, prompt, agent_cli.call_dir(),
                                          self.stop_event, on_proc=lambda p: self.procs.__setitem__(lane, p))
             self.procs.pop(lane, None)
-            self._usage(model, lane, project, episode, reply)
+            self._usage(model, lane, project, episode, reply, role="agent_review")
         with self.lock:
             self.session["calls"] += 1
             self.session["tokens_in"] += reply.tokens_in

@@ -90,6 +90,16 @@ class ModelsMixin:
         self._save()
         until = datetime.now() + timedelta(seconds=seconds)
         self.log(f"{why} — {', '.join(keys)} paused until {until:%H:%M} ({_human(seconds)}).", "warn")
+        try:
+            from utils import telemetry
+            telemetry.record_agy_quota_event(
+                "pause",
+                model=",".join(keys),
+                pause_seconds=seconds,
+                reason=why,
+            )
+        except Exception:
+            pass
 
     def _recovered(self, model: str) -> None:
         with self.lock:
@@ -108,6 +118,24 @@ class ModelsMixin:
                     self.quota_unsupported = True
                     self.log("Antigravity has no /quota report in this version; quota is tracked from errors only.", "warn")
                 self.quota = {"groups": groups or [], "fetched": time.time()}  # failures are cached too
+                if groups:
+                    try:
+                        from utils import telemetry
+                        for g in groups:
+                            if not isinstance(g, dict):
+                                continue
+                            pct = g.get("pct")
+                            if pct is None:
+                                pct = g.get("remaining_pct")
+                            if pct is None:
+                                pct = g.get("remaining")
+                            telemetry.record_agy_quota_event(
+                                "probe",
+                                group_name=str(g.get("name") or g.get("group") or g.get("label") or ""),
+                                quota_pct=pct,
+                            )
+                    except Exception:
+                        pass
             return self.quota if self.quota and self.quota["groups"] else None
 
     def _quota_group(self, model: str) -> Tuple[Optional[Dict], List[str]]:

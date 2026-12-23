@@ -438,15 +438,34 @@ class AgentRunner(ModelsMixin, ClaimsMixin, EpisodeMixin, ReviewMixin, RequestsM
         except Exception:
             pass
 
-    def _usage(self, model: str, lane: int, project: str, episode: str, reply: agent_cli.Reply) -> None:
+    def _usage(
+        self,
+        model: str,
+        lane: int,
+        project: str,
+        episode: str,
+        reply: agent_cli.Reply,
+        *,
+        role: str = "agent_translate",
+        lines_sent: int = 0,
+        lines_returned: int = 0,
+    ) -> None:
         """Calls and tokens go to Omnisub's usage table (no cost: the agent CLIs run on a subscription)."""
         try:
             from utils import telemetry
             token = telemetry.usage_ctx.set({"project": project, "episode": episode})
             try:
-                telemetry.record_usage(f"{self.config['engine']}:{model or 'default'}", "agent_runner",
-                                       {"prompt_tokens": reply.tokens_in, "output_tokens": reply.tokens_out},
-                                       lane=f"runner-{lane + 1}" if lane >= 0 else "one-off", cost_usd=0.0)
+                telemetry.record_usage(
+                    f"{self.config['engine']}:{model or 'default'}",
+                    role or "agent_translate",
+                    {"prompt_tokens": reply.tokens_in, "output_tokens": reply.tokens_out},
+                    lane=f"runner-{lane + 1}" if lane >= 0 else "one-off",
+                    cost_usd=0.0,
+                    duration_ms=int((getattr(reply, "seconds", 0.0) or 0.0) * 1000),
+                    lines_sent=lines_sent,
+                    lines_returned=lines_returned,
+                    status=getattr(reply, "failure", None) or "ok",
+                )
             finally:
                 telemetry.usage_ctx.reset(token)
         except Exception:
@@ -458,7 +477,8 @@ class AgentRunner(ModelsMixin, ClaimsMixin, EpisodeMixin, ReviewMixin, RequestsM
             self.session["calls"] += 1
             self.session["tokens_in"] += reply.tokens_in
             self.session["tokens_out"] += reply.tokens_out
-        self._usage(model, -1, project, purpose, reply)
+        clean_purpose = (purpose or "one_off").strip().lower().replace(" ", "_")
+        self._usage(model, -1, project, purpose, reply, role=f"agent_{clean_purpose}")
 
     def _lane_set(self, lane: int, **changes) -> None:
         with self.lock:

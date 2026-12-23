@@ -90,6 +90,11 @@ def _record_user_edits(
     if feedback_items:
         from utils.review_feedback import record_feedback_batch
         record_feedback_batch(feedback_items)
+        try:
+            from utils import telemetry
+            telemetry.record_user_edit(project_name, episode_name, len(feedback_items))
+        except Exception:
+            pass
 
 
 def _select_golden_ratio_files(episodes: List[str]) -> List[str]:

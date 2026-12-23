@@ -126,7 +126,9 @@ class EpisodeMixin:
                  f"{f' in {len(chunks)} parts' if len(chunks) > 1 else ''}, {model or 'default model'}"
                  f"{'' if whole else ' (filling in an already translated episode)'}.")
         started = time.time()
+        started_iso = _now_iso()
         tokens = [0, 0]
+        run_counters = {"fix_rounds": 0}
         # Lines the filter refuses are set aside here and sent on their own at the end, when there is
         # somewhere to send them (else a refusal is narrowed down on the spot, as before).
         refused: Optional[set] = set() if self._rescue_target(project, model) else None
@@ -137,7 +139,7 @@ class EpisodeMixin:
             part = f"part {k + 1} of {len(chunks)}" if len(chunks) > 1 else ""
             ok = self._chunk(lane, model, folder, title, ctx, units, by_id, chunk, code, needs, current,
                              part=part, first_part=k == 0, last=k == len(chunks) - 1, tokens=tokens,
-                             project=project, episode=episode, refused=refused)
+                             project=project, episode=episode, refused=refused, run_counters=run_counters)
             if ok == CHUNK_ZERO_PROGRESS:
                 aborted = True
                 break
@@ -164,7 +166,8 @@ class EpisodeMixin:
         if not self._review(lane, model, folder, title, ctx, units, code, needs, current, tokens=tokens,
                             project=project, episode=episode):
             return  # stopped or cancelled during the review: the episode stays claimed and resumes later
-        self._submit(lane, task, folder, units, current, needs, started, tokens, whole=whole)
+        self._submit(lane, task, folder, units, current, needs, started, tokens, whole=whole,
+                     started_iso=started_iso, fix_rounds=run_counters["fix_rounds"])
 
     def _context_requested(self, task: Dict) -> bool:
         """The queue item asks for the show's context to be built first (``options.ensure_context``)."""
@@ -239,7 +242,7 @@ class EpisodeMixin:
                by_id: Dict[int, aw.Unit], chunk: List[aw.Unit], code: str, needs, current, *, part: str,
                first_part: bool, last: bool, tokens: List[int], project: str, episode: str,
                refused: Optional[set] = None, start: Optional[Dict] = None, extras: bool = True,
-               around_done: bool = False, _split_depth: int = 0):
+               around_done: bool = False, _split_depth: int = 0, run_counters: Optional[Dict] = None):
         """Translate one chunk, then fix rounds for what came back missing or wrong. ``refused``: the
         episode's set-aside lines (left out here); ``start``: flags for the first request (see ``_ask``);
         ``extras``: ask for the summary/guide; ``around_done``: show the translated lines around each."""
@@ -317,8 +320,11 @@ class EpisodeMixin:
                 )
                 prev_cur = current()
                 refused_before = len(aside)
+                if round_no > 0 and run_counters is not None:
+                    run_counters["fix_rounds"] += 1
                 result = self._ask(lane, active_model, build, todo, folder, title, project, episode, tokens,
-                                   refused=refused, start=start)
+                                   refused=refused, start=start,
+                                   role="agent_translate" if round_no == 0 else "agent_fix_round")
                 if result is None:
                     return False
                 todo = [u for u in todo if u.id not in aside]  # the request was refused: its lines wait for the end
@@ -511,7 +517,8 @@ class EpisodeMixin:
             path.write_text(json.dumps(existing, ensure_ascii=False, indent=1), encoding="utf-8")
 
     def _submit(self, lane: int, task: Dict, folder: Path, units: List[aw.Unit], current, needs, started: float,
-                tokens: List[int], whole: bool = True) -> None:
+                tokens: List[int], whole: bool = True, started_iso: Optional[str] = None,
+                fix_rounds: int = 0) -> None:
         """Submit through the normal agent path. Lines that never came back stay untranslated (they
         export as authored and the audit re-queues them); an episode that is mostly untranslated goes
         back to the queue instead."""
@@ -549,5 +556,24 @@ class EpisodeMixin:
         notes.append("exported" if res.get("exported_path") else (res.get("export_note") or "not exported"))
         self.log(f"Lane {lane + 1}: submitted {title} — {done}/{len(units)} lines in {_human(time.time() - started)} "
                  f"({tokens[0]:,} tokens in / {tokens[1]:,} out); {', '.join(notes)}.", "ok")
+        try:
+            from utils import telemetry
+            telemetry.record_episode_run(
+                project=task["project_name"],
+                episode=task["episode_name"],
+                engine="agent_runner",
+                model=f"{self.config['engine']}:{self.config.get('model') or 'default'}",
+                line_count=len(units),
+                translated_lines=done,
+                duration_sec=time.time() - started,
+                started_iso=started_iso,
+                prompt_tokens=tokens[0],
+                output_tokens=tokens[1],
+                cost_usd=0.0,
+                fix_rounds=fix_rounds,
+                needs_review_final=int(res.get("needs_review_count") or 0),
+            )
+        except Exception:
+            pass
         self._event("agent_runner_submitted", {"task_id": task_id, "project_name": task["project_name"],
                                                "episode_name": task["episode_name"]})  # not a status change
