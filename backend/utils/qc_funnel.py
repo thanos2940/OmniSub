@@ -17,6 +17,7 @@ import logging
 import re
 from typing import Dict, Iterable, List, Optional, Set, Tuple
 
+from utils import script_guard
 from utils.language_profiles import get_profile, is_likely_english
 from utils.text_normalize import greek_question_marks
 from utils.translation_lookup import get_entry_translation, set_entry_translation
@@ -53,11 +54,12 @@ def _is_greek_code(target_lang_code: Optional[str]) -> bool:
 
 
 def normalize_post_repair_text(text: str, target_lang_code: str) -> str:
-    """Normalize target-language punctuation on a model repair reply before validation."""
+    """Scrub confusables/invisible artifacts and normalize target-language punctuation before validation."""
     if not text:
         return text
+    text, _ = script_guard.normalize_confusables(text, target_lang_code)
     if _is_greek_code(target_lang_code):
-        return greek_question_marks(text)
+        text = greek_question_marks(text)
     return text
 
 

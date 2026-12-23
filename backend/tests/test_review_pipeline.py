@@ -1,7 +1,11 @@
 import json
 import logging
 
-from utils.review_pipeline import _parse_review_response
+from utils.review_pipeline import (
+    ReviewResult,
+    _parse_review_response,
+    apply_review_results,
+)
 
 
 def _sample_item(index=1, accuracy=0.4, issues="Wrong term", suggestion="Σωστή απόδοση"):
@@ -135,3 +139,61 @@ def test_parse_review_response_preserves_index_and_threshold_validation():
     assert results[1].line_index == 1
     assert results[1].avg_score == 0.75
     assert results[1].needs_retranslation is False
+
+
+def test_apply_review_results_accepts_visual_twin_suggestion_and_rejects_unmapped_fragment():
+    parsed_srt = [
+        {
+            "original": "I don't know what happened.",
+            "translated": "Δεν ξέρω τι συνέβη.",
+            "translations": {"el": "Δεν ξέρω τι συνέβη."},
+        },
+        {
+            "original": "Can you hear me?",
+            "translated": "Με ακούς;",
+            "translations": {"el": "Με ακούς;"},
+        },
+        {
+            "original": "Major!",
+            "translated": "Ταγματάρχη!",
+            "translations": {"el": "Ταγματάρχη!"},
+        },
+    ]
+    results = [
+        ReviewResult(
+            line_index=0,
+            scores={"accuracy": 0.4},
+            avg_score=0.4,
+            issues="Awkward verb choice",
+            suggestion="Δεv ξέρω τι έγινε.",  # Latin 'v' visual twin
+            needs_retranslation=True,
+        ),
+        ReviewResult(
+            line_index=1,
+            scores={"accuracy": 0.4},
+            avg_score=0.4,
+            issues="Plural needed",
+            suggestion="Με ακούsheτε;",  # unmapped Latin fragment
+            needs_retranslation=True,
+        ),
+        ReviewResult(
+            line_index=2,
+            scores={"accuracy": 0.4},
+            avg_score=0.4,
+            issues="Tone",
+            suggestion="Ταγματάρχה!",  # stray Hebrew character
+            needs_retranslation=True,
+        ),
+    ]
+
+    stats = apply_review_results(parsed_srt, results, lang_code="el", primary_code="el")
+
+    assert stats["retranslated"] == 1
+    assert stats["rejected"] == 2
+    assert parsed_srt[0]["translated"] == "Δεν ξέρω τι έγινε."
+    assert parsed_srt[0]["translations"]["el"] == "Δεν ξέρω τι έγινε."
+    assert parsed_srt[1]["translated"] == "Με ακούς;"
+    assert parsed_srt[1]["needs_review"] is True
+    assert parsed_srt[2]["translated"] == "Ταγματάρχη!"
+    assert parsed_srt[2]["needs_review"] is True
+
