@@ -20,8 +20,10 @@ Storage:
 import json
 import logging
 import re
+import threading
 from dataclasses import dataclass, field, asdict, replace
-from typing import Dict, List, Optional
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple
 
 from utils import storage
 
@@ -84,6 +86,129 @@ class CharacterProfile:
 class MainCast(list):
     """The main characters ``get_profiles_for_chunk`` falls back to when no name occurs in the lines: the
     prompt must not present them as the speakers of the scene."""
+
+
+_FileSig = Tuple[bool, int, int]
+
+
+@dataclass(frozen=True)
+class _ResolvedProfileIndex:
+    """Cached resolved profiles and precomputed matching/fallback structures for a project."""
+    signatures: Tuple[Tuple[Path, _FileSig], ...]
+    profiles: Dict[str, CharacterProfile]
+    pattern: Optional[re.Pattern]
+    contained_names: Dict[str, Tuple[str, ...]]
+    ranked_fallback: Tuple[CharacterProfile, ...]
+
+
+_RESOLVED_CACHE_LOCK = threading.Lock()
+_RESOLVED_CACHE: Dict[str, _ResolvedProfileIndex] = {}
+
+
+def _file_signature(path: Path) -> _FileSig:
+    """Return ``(exists, st_mtime_ns, st_size)`` for ``path``."""
+    try:
+        st = path.stat()
+        return (True, st.st_mtime_ns, st.st_size)
+    except OSError:
+        return (False, 0, 0)
+
+
+def _is_entry_valid(entry: _ResolvedProfileIndex) -> bool:
+    """Return True if every tracked file in the inheritance chain still matches its signature."""
+    return all(_file_signature(path) == sig for path, sig in entry.signatures)
+
+
+def _invalidate_cache_for_file(path: Path) -> None:
+    """Evict all cache entries keyed by or tracking ``path`` (handles coarse mtime filesystems)."""
+    target = path.resolve()
+    target_key = str(target)
+    with _RESOLVED_CACHE_LOCK:
+        stale_keys = [
+            key for key, entry in _RESOLVED_CACHE.items()
+            if key == target_key or any(tracked_path == target for tracked_path, _ in entry.signatures)
+        ]
+        for key in stale_keys:
+            _RESOLVED_CACHE.pop(key, None)
+
+
+def _rank_profile(p: CharacterProfile) -> int:
+    score = 0
+    if p.gender in ("masculine", "feminine"):
+        score += 2
+    if p.speech_patterns:
+        score += 2
+    if p.established_phrases:
+        score += len(p.established_phrases)
+    if p.verbal_tics:
+        score += len(p.verbal_tics)
+    if p.formality in ("formal", "mixed"):
+        score += 1
+    return score
+
+
+def _compile_name_matcher(
+    profiles: Dict[str, CharacterProfile],
+) -> Tuple[Optional[re.Pattern], Dict[str, Tuple[str, ...]]]:
+    """Compile one longest-first whole-word regex and a whole-word sub-name containment map."""
+    names = sorted((n for n in profiles if n), key=lambda s: (-len(s), s))
+    if not names:
+        return None, {}
+
+    pattern = re.compile(r"(?<!\w)(?:" + "|".join(re.escape(n) for n in names) + r")(?!\w)")
+    contained_names: Dict[str, Tuple[str, ...]] = {}
+    for idx, outer in enumerate(names):
+        outer_len = len(outer)
+        sub_matches = []
+        for inner in names[idx + 1:]:
+            if len(inner) < outer_len and inner in outer and re.search(
+                rf"(?<!\w){re.escape(inner)}(?!\w)", outer
+            ):
+                sub_matches.append(inner)
+        if sub_matches:
+            contained_names[outer] = tuple(sub_matches)
+    return pattern, contained_names
+
+
+def _build_resolved_index(
+    profiles: Dict[str, CharacterProfile],
+    signatures: Tuple[Tuple[Path, _FileSig], ...] = (),
+) -> _ResolvedProfileIndex:
+    pattern, contained_names = _compile_name_matcher(profiles)
+    ranked_fallback = tuple(sorted(profiles.values(), key=_rank_profile, reverse=True))
+    return _ResolvedProfileIndex(
+        signatures=signatures,
+        profiles=profiles,
+        pattern=pattern,
+        contained_names=contained_names,
+        ranked_fallback=ranked_fallback,
+    )
+
+
+def _match_profiles_from_index(
+    entry: _ResolvedProfileIndex,
+    source_lines: List[str],
+    fallback_to_main_cast: bool,
+    max_fallback: int,
+) -> List[CharacterProfile]:
+    if not entry.profiles:
+        return []
+
+    if entry.pattern is not None:
+        source_text = " ".join(source_lines)
+        found = set(entry.pattern.findall(source_text))
+        if found:
+            matched_names = set(found)
+            for name in found:
+                sub = entry.contained_names.get(name)
+                if sub:
+                    matched_names.update(sub)
+            return [entry.profiles[name] for name in sorted(matched_names)]
+
+    if fallback_to_main_cast and entry.ranked_fallback:
+        return MainCast(entry.ranked_fallback[:max_fallback])
+
+    return []
 
 
 class CharacterProfileManager:
@@ -166,8 +291,30 @@ class CharacterProfileManager:
         base.overridden_fields = list(overridden)
         return base
 
-    def load_all_resolved(self, _seen: Optional[set] = None) -> Dict[str, CharacterProfile]:
-        """Load child profiles merged with parent profiles if parent_project is defined."""
+    def _uses_default_load_all(self) -> bool:
+        if "load_all" in self.__dict__:
+            return False
+        return type(self).load_all is _DEFAULT_LOAD_ALL
+
+    def _uses_default_load_all_resolved(self) -> bool:
+        if "load_all_resolved" in self.__dict__:
+            return False
+        return type(self).load_all_resolved is _DEFAULT_LOAD_ALL_RESOLVED
+
+    def _resolve_uncached(
+        self,
+        _seen: Optional[set] = None,
+        _tracked_sigs: Optional[Dict[Path, _FileSig]] = None,
+    ) -> Dict[str, CharacterProfile]:
+        """Resolve child + parent profiles directly from disk while collecting tracked file signatures."""
+        if _tracked_sigs is not None:
+            char_path = self._file.resolve()
+            meta_path = (self._file.parent / "project.json").resolve()
+            if char_path not in _tracked_sigs:
+                _tracked_sigs[char_path] = _file_signature(char_path)
+            if meta_path not in _tracked_sigs:
+                _tracked_sigs[meta_path] = _file_signature(meta_path)
+
         local_profiles = self.load_all()
         for p in local_profiles.values():
             p.inherited = False
@@ -190,7 +337,7 @@ class CharacterProfileManager:
 
         if parent_name and inherit_chars:
             parent_mgr = CharacterProfileManager(parent_name)
-            parent_profiles = parent_mgr.load_all_resolved(_seen=_seen)
+            parent_profiles = parent_mgr._resolve_uncached(_seen=_seen, _tracked_sigs=_tracked_sigs)
 
             merged = {}
             for name, profile in parent_profiles.items():
@@ -212,6 +359,27 @@ class CharacterProfileManager:
 
         return local_profiles
 
+    def _get_resolved_index(self) -> _ResolvedProfileIndex:
+        """Return a validated module-cached index for this project, rebuilding on miss or change."""
+        cache_key = str(self._file.resolve())
+        with _RESOLVED_CACHE_LOCK:
+            entry = _RESOLVED_CACHE.get(cache_key)
+        if entry is not None and _is_entry_valid(entry):
+            return entry
+
+        tracked_sigs: Dict[Path, _FileSig] = {}
+        profiles = self._resolve_uncached(_seen=None, _tracked_sigs=tracked_sigs)
+        new_entry = _build_resolved_index(profiles, signatures=tuple(tracked_sigs.items()))
+        with _RESOLVED_CACHE_LOCK:
+            _RESOLVED_CACHE[cache_key] = new_entry
+        return new_entry
+
+    def load_all_resolved(self, _seen: Optional[set] = None) -> Dict[str, CharacterProfile]:
+        """Load child profiles merged with parent profiles if parent_project is defined."""
+        if _seen is not None or not self._uses_default_load_all():
+            return self._resolve_uncached(_seen=_seen, _tracked_sigs=None)
+        return dict(self._get_resolved_index().profiles)
+
     def save_all(self, profiles: Dict[str, CharacterProfile]):
         """Save all character profiles."""
         self._file.parent.mkdir(parents=True, exist_ok=True)
@@ -228,8 +396,8 @@ class CharacterProfileManager:
             if not d.get("overridden_fields"):
                 d.pop("overridden_fields", None)
             raw[name] = d
-        with open(self._file, "w", encoding="utf-8") as f:
-            json.dump(raw, f, indent=2, ensure_ascii=False)
+        storage.write_json_atomic(self._file, raw)
+        _invalidate_cache_for_file(self._file)
 
     def get_profile(self, name: str) -> Optional[CharacterProfile]:
         """Get a single character's profile."""
@@ -298,60 +466,27 @@ class CharacterProfileManager:
         main cast profiles as a baseline fallback when character names are not explicitly mentioned.
 
         Detection strategy:
-        1. Get all person names from glossary and profile manager
-        2. Check if each person's name appears in any source line
-        3. If matching characters found: return matching profiles
+        1. Load resolved character profiles (from the mtime-validated module cache)
+        2. Match profile names as whole words in a single compiled regex pass
+        3. Expand any contained shorter profile names and return matches sorted by name
         4. Fallback: If no characters matched in dialogue cues and fallback_to_main_cast is True,
            return top primary / main cast profiles so the model has baseline gender,
            formality (formal πληθυντικός vs familiar ενικός), and voice traits.
         """
-        profiles = self.load_all_resolved()
-        if not profiles:
-            return []
+        if not self._uses_default_load_all_resolved() or not self._uses_default_load_all():
+            profiles = self.load_all_resolved()
+            if not profiles:
+                return []
+            entry = _build_resolved_index(profiles)
+        else:
+            entry = self._get_resolved_index()
 
-        glossary = glossary or {}
-
-        # Build set of person names from glossary
-        person_names = set()
-        for term in glossary.get("terms", []):
-            if term.get("type") in PERSON_TYPES:
-                person_names.add(term.get("term", ""))
-
-        # Also include all profile names (they might not all be in the glossary)
-        person_names.update(profiles.keys())
-
-        # Check which names appear in source text, as whole words ("Ren" is not in "current")
-        source_text = " ".join(source_lines)
-        matching = []
-        for name in sorted(n for n in person_names if n):
-            if name in profiles and name in source_text and re.search(
-                    rf"(?<!\w){re.escape(name)}(?!\w)", source_text):
-                matching.append(profiles[name])
-
-        if matching:
-            return matching
-
-        if fallback_to_main_cast and profiles:
-            # Baseline fallback: select top main cast profiles.
-            candidates = list(profiles.values())
-            def _rank(p: CharacterProfile) -> int:
-                score = 0
-                if p.gender in ("masculine", "feminine"):
-                    score += 2
-                if p.speech_patterns:
-                    score += 2
-                if p.established_phrases:
-                    score += len(p.established_phrases)
-                if p.verbal_tics:
-                    score += len(p.verbal_tics)
-                if p.formality in ("formal", "mixed"):
-                    score += 1
-                return score
-
-            ranked = sorted(candidates, key=_rank, reverse=True)
-            return MainCast(ranked[:max_fallback])
-
-        return []
+        return _match_profiles_from_index(
+            entry,
+            source_lines,
+            fallback_to_main_cast=fallback_to_main_cast,
+            max_fallback=max_fallback,
+        )
 
     def build_profile_context(self, profiles: List[CharacterProfile], is_fallback: Optional[bool] = None) -> str:
         """Format relevant profiles as a compact prompt section.
@@ -400,3 +535,7 @@ class CharacterProfileManager:
     def get_all_as_dicts(self) -> Dict[str, Dict]:
         """Return all profiles as plain dicts (for API responses)."""
         return {name: p.to_dict() for name, p in self.load_all_resolved().items()}
+
+
+_DEFAULT_LOAD_ALL = CharacterProfileManager.load_all
+_DEFAULT_LOAD_ALL_RESOLVED = CharacterProfileManager.load_all_resolved
