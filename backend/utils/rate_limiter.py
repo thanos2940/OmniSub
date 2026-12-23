@@ -1,4 +1,5 @@
 import asyncio
+import random
 import time
 import json
 import logging
@@ -77,11 +78,13 @@ class RateLimiter:
         daily_limit: int = 1500,
         on_change: Optional[Callable[[], None]] = None,
         model_name: str = "default",
+        backoff_jitter: float = 0.0,
     ):
         self.requests_per_minute = requests_per_minute
         self.daily_limit = daily_limit
         self.on_change = on_change
         self.model_name = model_name
+        self.backoff_jitter = max(0.0, float(backoff_jitter))
 
         self._tokens = float(requests_per_minute)
         self._last_refill = time.time()
@@ -101,6 +104,12 @@ class RateLimiter:
             now = time.time()
         with self._lock:
             return now >= self._daily_reset
+
+    def _backoff_wake_jitter(self) -> float:
+        """Return optional positive wake jitter to stagger concurrent post-backoff waiters."""
+        if self.backoff_jitter <= 0.0:
+            return 0.0
+        return random.uniform(0.0, self.backoff_jitter)
 
     def _rollback_reservation(self, reservation_epoch: int, reserved_delta: float) -> None:
         """Refund an unconsumed future _last_refill reservation if still in the same backoff epoch."""
@@ -190,7 +199,7 @@ class RateLimiter:
 
                 # If backing off from an RPM limit, sleep outside the lock without claiming a token
                 if backoff_wait > 0.0:
-                    await asyncio.sleep(backoff_wait)
+                    await asyncio.sleep(backoff_wait + self._backoff_wake_jitter())
                     continue
 
                 # Sleep outside the lock for normal token refill pacing, then re-check state
@@ -268,7 +277,7 @@ class RateLimiter:
                     break
 
                 if backoff_wait > 0.0:
-                    time.sleep(backoff_wait)
+                    time.sleep(backoff_wait + self._backoff_wake_jitter())
                     continue
 
                 if wait_time > 0.0:
@@ -287,24 +296,41 @@ class RateLimiter:
         except Exception:
             pass
 
-    def report_rate_limit(self, retry_after: float = None):
-        """Called when a 429 is received."""
+    def report_rate_limit(self, retry_after: float = None, observed_epoch: Optional[int] = None):
+        """Called when a 429 is received.
+
+        When ``observed_epoch`` is supplied and is older than ``self._backoff_epoch``,
+        this 429 belongs to a burst that has already been penalized: extend
+        ``_backoff_until`` monotonically and align ``_last_refill``, but skip
+        re-halving ``_tokens`` and skip re-halving adaptive concurrency.
+        """
         now = time.time()
         delay = max(0.0, retry_after) if retry_after is not None else 60.0
         changed = False
+        notify_concurrency = False
         with self._lock:
-            self._backoff_until = max(self._backoff_until, now + delay)
-            self._backoff_epoch += 1
-            self._last_refill = self._backoff_until
-            # Halve and clamp tokens to at most 1.0 so post-backoff wakes
-            # dispatch at most one immediate request before RPM pacing resumes
-            self._tokens = max(0.0, min(self._tokens * 0.5, 1.0))
+            new_backoff_until = max(self._backoff_until, now + delay)
+            is_stale = observed_epoch is not None and observed_epoch < self._backoff_epoch
+            if is_stale:
+                if new_backoff_until > self._backoff_until or self._last_refill != new_backoff_until:
+                    self._backoff_until = new_backoff_until
+                    self._last_refill = self._backoff_until
+                    changed = True
+            else:
+                self._backoff_until = new_backoff_until
+                self._backoff_epoch += 1
+                self._last_refill = self._backoff_until
+                # Halve and clamp tokens to at most 1.0 so post-backoff wakes
+                # dispatch at most one immediate request before RPM pacing resumes
+                self._tokens = max(0.0, min(self._tokens * 0.5, 1.0))
+                notify_concurrency = True
+                changed = True
+        if notify_concurrency:
             try:
                 from utils.concurrency_controller import concurrency_manager
                 concurrency_manager.on_rate_limited(self.model_name)
             except Exception:
                 pass
-            changed = True
         if changed and self.on_change:
             self.on_change()
 
@@ -475,7 +501,7 @@ class NoOpRateLimiter:
     def report_success(self) -> None:
         return
 
-    def report_rate_limit(self, retry_after: float = None):
+    def report_rate_limit(self, retry_after: float = None, observed_epoch: Optional[int] = None):
         return
 
     def trigger_daily_limit(self, reset_time: float = None):
@@ -520,13 +546,14 @@ class PerModelRateLimiter:
     # at most one write per interval; flush() forces a pending write.
     _SAVE_MIN_INTERVAL = 2.0
 
-    def __init__(self):
+    def __init__(self, backoff_jitter: float = 0.5):
         self._limiters: Dict[str, RateLimiter] = {}
         self._config = {}
         self._last_save = 0.0
         self._save_pending = False
         self._deferred_timer: Optional[asyncio.TimerHandle] = None
         self._lock = DualLock()
+        self.backoff_jitter = max(0.0, float(backoff_jitter))
         self.load_config_and_state()
 
     def _write_state_to_disk(self, payload: str):
@@ -600,6 +627,7 @@ class PerModelRateLimiter:
                         daily_limit=rpd,
                         on_change=self.save_state,
                         model_name=model,
+                        backoff_jitter=self.backoff_jitter,
                     )
                 else:
                     limiter.update_limits(rpm, rpd)
@@ -640,6 +668,7 @@ class PerModelRateLimiter:
                         daily_limit=rpd,
                         on_change=self.save_state,
                         model_name=model,
+                        backoff_jitter=self.backoff_jitter,
                     )
                     self._limiters[model] = limiter
                 else:
@@ -727,6 +756,7 @@ class PerModelRateLimiter:
                     daily_limit=rpd,
                     on_change=self.save_state,
                     model_name=model_key,
+                    backoff_jitter=self.backoff_jitter,
                 )
                 created = True
             limiter = self._limiters[model_key]
@@ -777,6 +807,14 @@ class ProxyRateLimiter:
         return self.current_limiter._daily_count
 
     @property
+    def _daily_reset(self) -> Optional[float]:
+        return getattr(self.current_limiter, "_daily_reset", None)
+
+    @property
+    def _backoff_epoch(self) -> Optional[int]:
+        return getattr(self.current_limiter, "_backoff_epoch", None)
+
+    @property
     def _daily_exhausted(self) -> bool:
         return self.current_limiter._daily_exhausted
 
@@ -793,8 +831,11 @@ class ProxyRateLimiter:
     def report_success(self) -> None:
         self.current_limiter.report_success()
 
-    def report_rate_limit(self, retry_after: float = None):
-        self.current_limiter.report_rate_limit(retry_after)
+    def report_rate_limit(self, retry_after: float = None, observed_epoch: Optional[int] = None):
+        if observed_epoch is None:
+            self.current_limiter.report_rate_limit(retry_after)
+        else:
+            self.current_limiter.report_rate_limit(retry_after, observed_epoch=observed_epoch)
 
     def trigger_daily_limit(self, reset_time: float = None):
         self.current_limiter.trigger_daily_limit(reset_time)

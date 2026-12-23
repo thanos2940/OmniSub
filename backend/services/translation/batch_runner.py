@@ -348,8 +348,8 @@ async def _process_batch_translation(
         context_guide = metadata.get("context_guide", "")
 
         global_config = await asyncio.to_thread(storage.load_global_config)
-        concurrent_limit = global_config.get("concurrent_scenes", 3)
-        semaphore = asyncio.Semaphore(concurrent_limit)
+        from utils.concurrency_controller import build_scene_semaphore
+        semaphore = build_scene_semaphore(model, global_config=global_config)
 
         shared_agent = create_translation_pipeline(
             project_name=project_name,
@@ -636,8 +636,8 @@ async def _process_targeted_retranslation(job_id: str, project_name: str, affect
 
         pattern = re.compile(r'\b(' + '|'.join(escaped_terms) + r')\b', re.IGNORECASE)
 
-        concurrent_limit = global_config.get("concurrent_scenes", 3)
-        semaphore = asyncio.Semaphore(concurrent_limit)
+        from utils.concurrency_controller import build_scene_semaphore
+        semaphore = build_scene_semaphore(model, global_config=global_config)
 
         from adk_agents.llm_factory import get_recommended_chunk_size
         configured_max = global_config.get("max_lines_per_scene", 450)
@@ -880,8 +880,8 @@ async def _process_retranslation_for_comparison(
         parsed_srt = episode_data["data"]
         target_lang_code = to_code(target_lang)
         global_config = await asyncio.to_thread(storage.load_global_config) or {}
-        concurrent_limit = global_config.get("concurrent_scenes", 3)
-        semaphore = asyncio.Semaphore(concurrent_limit)
+        from utils.concurrency_controller import build_scene_semaphore
+        semaphore = build_scene_semaphore(model_name, global_config=global_config)
 
         cache_state, handle_stale_cache = await _setup_retranslation_bible_and_cache(
             job_id=job_id,

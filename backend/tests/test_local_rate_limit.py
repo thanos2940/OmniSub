@@ -1146,6 +1146,226 @@ def test_acquire_sync_cancellation_rollback_and_backoff_epochs(monkeypatch):
     assert limiter._daily_count == 3
 
 
+@pytest.mark.asyncio
+async def test_concurrent_429_burst_deduplicates_concurrency_and_token_penalties(monkeypatch):
+    """Three concurrent rate_limited_call tasks hitting 429 from one burst halve concurrency once and clamp tokens once."""
+    import google.api_core.exceptions
+    import utils.rate_limiter as rl_mod
+    from utils.api_call_wrapper import rate_limited_call
+
+    now = [8000.0]
+    monkeypatch.setattr(rl_mod.time, "time", lambda: now[0])
+
+    model = "test-burst-dedup-model"
+    prev_state = (concurrency_manager.enabled, concurrency_manager.base, concurrency_manager.c_max)
+    prev_ctrl = concurrency_manager._controllers.pop(model, None)
+
+    try:
+        concurrency_manager.set_defaults(enabled=True, base=6, c_max=6)
+        assert concurrency_manager.current(model) == 6
+
+        limiter = RateLimiter(requests_per_minute=15, daily_limit=1500, model_name=model)
+        pml = PerModelRateLimiter(backoff_jitter=0.0)
+        pml._limiters[model] = limiter
+        proxy = ProxyRateLimiter(pml)
+
+        entered = 0
+        all_entered = asyncio.Event()
+
+        async def make_429_call(retry_after_secs: int):
+            async def call():
+                nonlocal entered
+                entered += 1
+                if entered == 3:
+                    all_entered.set()
+                await all_entered.wait()
+                raise google.api_core.exceptions.TooManyRequests(
+                    f"429 rpm exceeded, retry in {retry_after_secs}s"
+                )
+
+            with pytest.raises(google.api_core.exceptions.TooManyRequests):
+                await rate_limited_call(call, rate_limiter=proxy, max_retries=0, base_delay=2.0)
+
+        token = active_model_var.set(model)
+        try:
+            await asyncio.gather(
+                make_429_call(10),
+                make_429_call(15),
+                make_429_call(12),
+            )
+        finally:
+            active_model_var.reset(token)
+
+        # Concurrency halved ONCE (6 -> 3), not collapsed to 1
+        assert concurrency_manager.current(model) == 3
+        # Tokens clamped ONCE (1.0), not re-halved to 0.5 / 0.25
+        assert limiter._tokens == pytest.approx(1.0)
+        # Single backoff epoch increment for the burst
+        assert limiter._backoff_epoch == 1
+        # Backoff window monotonically extended to max retry_after (15s) and _last_refill aligned
+        assert limiter._backoff_until == pytest.approx(8015.0)
+        assert limiter._last_refill == pytest.approx(8015.0)
+    finally:
+        concurrency_manager.set_defaults(*prev_state)
+        concurrency_manager._controllers.pop(model, None)
+        if prev_ctrl is not None:
+            concurrency_manager._controllers[model] = prev_ctrl
+
+
+def test_report_rate_limit_does_not_hold_rate_limiter_lock(monkeypatch):
+    """RateLimiter.report_rate_limit must invoke concurrency_manager.on_rate_limited outside RateLimiter._lock."""
+    import threading
+
+    limiter = RateLimiter(requests_per_minute=1000, daily_limit=1500, model_name="test-429-no-lock-nesting")
+    lock_free_from_other_thread = []
+
+    def check_lock(_model):
+        acquired = []
+
+        def probe():
+            got = limiter._lock.acquire(blocking=False)
+            acquired.append(got)
+            if got:
+                limiter._lock.release()
+
+        t = threading.Thread(target=probe)
+        t.start()
+        t.join()
+        lock_free_from_other_thread.append(acquired[0])
+
+    monkeypatch.setattr(concurrency_manager, "on_rate_limited", check_lock)
+    limiter.report_rate_limit(retry_after=5.0)
+    assert lock_free_from_other_thread == [True]
+
+
+@pytest.mark.asyncio
+async def test_rate_limiter_backoff_wake_jitter_async_and_sync(monkeypatch):
+    """Optional positive wake jitter staggers backoff sleeps when enabled while staying exact at 0.0."""
+    import utils.rate_limiter as rl_mod
+
+    now = [9000.0]
+    monkeypatch.setattr(rl_mod.time, "time", lambda: now[0])
+    monkeypatch.setattr(rl_mod.random, "uniform", lambda a, b: (a + b) * 0.5)
+
+    async_sleeps = []
+
+    async def fake_async_sleep(duration):
+        async_sleeps.append(duration)
+        now[0] += duration
+
+    sync_sleeps = []
+
+    def fake_sync_sleep(duration):
+        sync_sleeps.append(duration)
+        now[0] += duration
+
+    monkeypatch.setattr(rl_mod.asyncio, "sleep", fake_async_sleep)
+    monkeypatch.setattr(rl_mod.time, "sleep", fake_sync_sleep)
+
+    # Async with positive backoff_jitter
+    limiter_async = RateLimiter(requests_per_minute=15, daily_limit=1500, backoff_jitter=0.5)
+    limiter_async.report_rate_limit(retry_after=10.0)
+    await limiter_async.acquire()
+    assert async_sleeps == [pytest.approx(10.25)]
+
+    # Sync with positive backoff_jitter
+    limiter_sync = RateLimiter(requests_per_minute=15, daily_limit=1500, backoff_jitter=0.4)
+    limiter_sync.report_rate_limit(retry_after=10.0)
+    limiter_sync.acquire_sync()
+    assert sync_sleeps == [pytest.approx(10.2)]
+
+    # Deterministic default (backoff_jitter=0.0) stays exact
+    async_sleeps.clear()
+    limiter_exact = RateLimiter(requests_per_minute=15, daily_limit=1500)
+    limiter_exact.report_rate_limit(retry_after=10.0)
+    await limiter_exact.acquire()
+    assert async_sleeps == [pytest.approx(10.0)]
+
+
+@pytest.mark.asyncio
+async def test_global_inflight_semaphore_caps_multi_episode_concurrency():
+    """Multiple concurrent episodes with concurrent_scenes=3 never exceed the shared global in-flight cap."""
+    from utils.concurrency_controller import build_scene_semaphore, compute_global_inflight_cap
+
+    model = "test-global-cap-model"
+    cfg = {"concurrent_scenes": 3, "concurrency_max": 5}
+    assert compute_global_inflight_cap(model, global_config=cfg, rpm=15) == 5
+    # Low RPM tightens cap below concurrency_max
+    assert compute_global_inflight_cap(model, global_config={"concurrency_max": 10}, rpm=6) == 3
+
+    global_inflight = 0
+    global_max = 0
+    ep_max_seen = []
+
+    async def run_episode(ep_idx: int):
+        nonlocal global_inflight, global_max
+        sem = build_scene_semaphore(model, global_config=cfg, rpm=15)
+        ep_inflight = 0
+        ep_max = 0
+
+        async def run_scene():
+            nonlocal global_inflight, global_max, ep_inflight, ep_max
+            async with sem:
+                global_inflight += 1
+                ep_inflight += 1
+                global_max = max(global_max, global_inflight)
+                ep_max = max(ep_max, ep_inflight)
+                await asyncio.sleep(0.01)
+                ep_inflight -= 1
+                global_inflight -= 1
+
+        await asyncio.gather(*(run_scene() for _ in range(4)))
+        ep_max_seen.append(ep_max)
+
+    # 6 episodes * 3 scenes = 18 potential concurrent calls, capped at 5 globally
+    await asyncio.gather(*(run_episode(i) for i in range(6)))
+
+    assert global_max <= 5
+    assert global_max == 5
+    assert all(m <= 3 for m in ep_max_seen)
+
+
+@pytest.mark.asyncio
+async def test_proxy_rate_limiter_exposes_daily_reset_and_populates_exception():
+    """ProxyRateLimiter._daily_reset delegates to current_limiter and populates DailyLimitExhausted.reset_time."""
+    import google.api_core.exceptions
+    from utils.api_call_wrapper import rate_limited_call, rate_limited_call_sync
+
+    model = "test-proxy-daily-reset-model"
+    limiter = RateLimiter(requests_per_minute=15, daily_limit=1500, model_name=model)
+    pml = PerModelRateLimiter(backoff_jitter=0.0)
+    pml._limiters[model] = limiter
+    proxy = ProxyRateLimiter(pml)
+
+    token = active_model_var.set(model)
+    try:
+        assert proxy._daily_reset == limiter._daily_reset
+
+        async def daily_429_async():
+            raise google.api_core.exceptions.ResourceExhausted(
+                "Quota exceeded for metric: GenerateRequestsPerDayPerProjectPerModel"
+            )
+
+        with pytest.raises(DailyLimitExhausted) as exc_async:
+            await rate_limited_call(daily_429_async, rate_limiter=proxy, max_retries=1)
+        assert exc_async.value.reset_time is not None
+        assert exc_async.value.reset_time == pytest.approx(limiter._daily_reset)
+
+        # Reset latch and test sync path as well
+        limiter.clear_daily_limit()
+
+        def daily_429_sync():
+            raise RuntimeError("429 RESOURCE_EXHAUSTED requests per day limit reached")
+
+        with pytest.raises(DailyLimitExhausted) as exc_sync:
+            rate_limited_call_sync(daily_429_sync, rate_limiter=proxy, max_retries=1)
+        assert exc_sync.value.reset_time is not None
+        assert exc_sync.value.reset_time == pytest.approx(limiter._daily_reset)
+    finally:
+        active_model_var.reset(token)
+
+
+
 
 
 
