@@ -600,3 +600,142 @@ def test_agent_submission_secondary_records_lyrics_without_reading_primary_trans
     }
     # Cue 2 had only Greek in entry['translated'] and no French -> must NOT be recorded under 'fr'
     assert "untranslated secondary lyric" not in pmeta_store["song_lyrics_memory"]["fr"]
+
+
+# ---------------------------------------------------------------------------
+# 5. Passthrough ASS cue exclusion tests (karaoke, drawing, romaji, empty, translate_lyrics=False)
+# ---------------------------------------------------------------------------
+
+_SAMPLE_OP_WITH_PASSTHROUGH_ASS = """[Script Info]
+Title: OP Passthrough Test
+ScriptType: v4.00+
+PlayResX: 1920
+PlayResY: 1080
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: OP,Arial,48,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,0,2,10,10,10,1
+Style: OP-Romaji,Arial,48,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,0,2,10,10,10,1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:01.00,0:00:04.00,OP,,0,0,0,,Dedicate your hearts
+Dialogue: 0,0:00:01.00,0:00:04.00,OP-Romaji,,0,0,0,,Shinzou wo sasageyo
+Dialogue: 0,0:00:05.00,0:00:08.00,OP,,0,0,0,,{\\k20}Shi{\\k20}nzou {\\k20}wo
+Dialogue: 0,0:00:09.00,0:00:12.00,OP,,0,0,0,,{\\p1}m 0 0 l 100 0 100 100{\\p0}
+Dialogue: 0,0:00:13.00,0:00:15.00,OP,,0,0,0,,{\\pos(100,200)}
+"""
+
+
+def test_passthrough_ass_cues_excluded_from_record_and_apply_song_lyrics_memory():
+    """OP-Romaji, \\k karaoke, \\p1 drawings, and empty cues under song styles are never recorded or replayed."""
+    ep1_cues = ass_parser.parse_ass(_SAMPLE_OP_WITH_PASSTHROUGH_ASS, include_passthrough=True, translate_lyrics=True)
+    assert len(ep1_cues) == 5
+
+    # Simulate translation runner: translatable lyric gets translated; passthrough rows copy original text.
+    for entry in ep1_cues:
+        if entry["_ass"]["translatable"]:
+            entry["translated"] = "Αφιερώστε τις καρδιές σας"
+            entry["translations"] = {"el": "Αφιερώστε τις καρδιές σας"}
+        else:
+            entry["translated"] = entry["original"]
+            entry["translations"] = {"el": entry["original"]}
+
+    proj_meta = {}
+    modified = ass_parser.record_song_lyrics_memory(ep1_cues, proj_meta, target_lang_code="el", is_primary=True)
+    assert modified is True
+    assert proj_meta["song_lyrics_memory"] == {
+        "el": {"dedicate your hearts": "Αφιερώστε τις καρδιές σας"}
+    }
+
+    # Even if stale polluted keys exist in project memory, apply_song_lyrics_memory must skip all passthrough cues.
+    polluted_meta = {
+        "song_lyrics_memory": {
+            "el": {
+                "dedicate your hearts": "Αφιερώστε τις καρδιές σας",
+                "shinzou wo sasageyo": "Shinzou wo sasageyo",
+                "shinzou wo": "Shinzou wo",
+                "m 0 0 l 100 0 100 100": "m 0 0 l 100 0 100 100",
+            }
+        }
+    }
+    ep2_cues = ass_parser.parse_ass(_SAMPLE_OP_WITH_PASSTHROUGH_ASS, include_passthrough=True, translate_lyrics=True)
+    applied = ass_parser.apply_song_lyrics_memory(ep2_cues, polluted_meta, target_lang_code="el", is_primary=True)
+    assert applied == 1
+
+    translatable_cues = [e for e in ep2_cues if e["_ass"]["translatable"]]
+    passthrough_cues = [e for e in ep2_cues if not e["_ass"]["translatable"]]
+    assert len(translatable_cues) == 1
+    assert translatable_cues[0]["translated"] == "Αφιερώστε τις καρδιές σας"
+    assert translatable_cues[0]["from_lyrics_memory"] is True
+    for cue in passthrough_cues:
+        assert cue["translated"] == ""
+        assert not cue.get("from_lyrics_memory")
+
+
+def test_translate_lyrics_false_cues_excluded_from_lyrics_memory():
+    """Lyrics parsed with translate_lyrics=False carry translatable=False and are skipped by record and apply."""
+    ep1_cues = ass_parser.parse_ass(_SAMPLE_OP_WITH_PASSTHROUGH_ASS, include_passthrough=True, translate_lyrics=False)
+    lyric_cue = next(e for e in ep1_cues if e["original"] == "Dedicate your hearts")
+    assert lyric_cue["_ass"]["kind"] == "lyrics"
+    assert lyric_cue["_ass"]["reason"] == "lyrics"
+    assert lyric_cue["_ass"]["translatable"] is False
+
+    # Even if passthrough seeding copied original text, record must skip it.
+    for entry in ep1_cues:
+        entry["translated"] = entry["original"]
+        entry["translations"] = {"el": entry["original"]}
+
+    proj_meta = {}
+    assert ass_parser.record_song_lyrics_memory(ep1_cues, proj_meta, target_lang_code="el", is_primary=True) is False
+    assert "el" not in proj_meta.get("song_lyrics_memory", {})
+
+    # Apply must also skip translate_lyrics=False cues even when memory has a match.
+    ep2_cues = ass_parser.parse_ass(_SAMPLE_OP_WITH_PASSTHROUGH_ASS, include_passthrough=True, translate_lyrics=False)
+    existing_meta = {
+        "song_lyrics_memory": {
+            "el": {"dedicate your hearts": "Αφιερώστε τις καρδιές σας"}
+        }
+    }
+    applied = ass_parser.apply_song_lyrics_memory(ep2_cues, existing_meta, target_lang_code="el", is_primary=True)
+    assert applied == 0
+    for entry in ep2_cues:
+        assert entry["translated"] == ""
+        assert not entry.get("from_lyrics_memory")
+
+
+def test_synthetic_ass_entries_without_translatable_key_respect_kind_and_reason_guards():
+    """Legacy/synthetic _ass dicts without 'translatable' match lyrics but still reject karaoke, drawing, and empty."""
+    cues = [
+        {
+            "original": "Dedicate your hearts",
+            "translated": "Αφιερώστε τις καρδιές σας",
+            "translations": {"el": "Αφιερώστε τις καρδιές σας"},
+            "_ass": {"kind": "lyrics", "style": "OP"},
+        },
+        {
+            "original": "Shinzou wo",
+            "translated": "Shinzou wo",
+            "translations": {"el": "Shinzou wo"},
+            "_ass": {"kind": "karaoke", "style": "OP"},
+        },
+        {
+            "original": "m 0 0 l 10 10",
+            "translated": "m 0 0 l 10 10",
+            "translations": {"el": "m 0 0 l 10 10"},
+            "_ass": {"kind": "drawing", "style": "OP"},
+        },
+        {
+            "original": "Empty song cue",
+            "translated": "Empty song cue",
+            "translations": {"el": "Empty song cue"},
+            "_ass": {"kind": "lyrics", "reason": "empty", "style": "OP"},
+        },
+    ]
+
+    proj_meta = {}
+    assert ass_parser.record_song_lyrics_memory(cues, proj_meta, target_lang_code="el", is_primary=True) is True
+    assert proj_meta["song_lyrics_memory"] == {
+        "el": {"dedicate your hearts": "Αφιερώστε τις καρδιές σας"}
+    }
+
