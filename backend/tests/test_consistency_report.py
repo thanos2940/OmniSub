@@ -396,3 +396,135 @@ class TestConsistencyBuildReport:
         assert indexed_report == baseline_report
         assert indexed_report["count"] > 0
         assert indexed_elapsed < baseline_elapsed
+
+    def test_respects_case_sensitive_keep_original_and_sense_flags(self):
+        meta = {
+            "target_language": "Greek",
+            "glossary": {
+                "terms": [
+                    {"term": "May", "translation": "Μέι", "case_sensitive": True},
+                    {"term": "SHIELD", "translation": "ΑΣΠΙΔΑ", "keep_original": True},
+                    {"term": "bank", "translation": "όχθη", "sense": "river"},
+                    {"term": "blank_sense", "translation": "κενό", "sense": "   "},
+                ]
+            },
+        }
+        episodes = {
+            "ep01": {
+                "data": [
+                    # Lowercase "may" must NOT match case-sensitive "May"
+                    {"original": "We may leave tomorrow.", "translated": "Ίσως φύγουμε αύριο."},
+                    # Exact-case "May" MUST match and detect drift
+                    {"original": "May called us back.", "translated": "Η Μάγια μας κάλεσε πίσω."},
+                    # keep_original term must be skipped even though translation differs
+                    {"original": "SHIELD is watching.", "translated": "Η SHIELD παρακολουθεί."},
+                    # sense-scoped term must be skipped
+                    {"original": "Meet me at the bank.", "translated": "Συνάντησέ με στην τράπεζα."},
+                    # whitespace-only sense is treated as empty and checked normally
+                    {"original": "Check blank_sense here.", "translated": "Έλεγξε κάτι εδώ."},
+                ]
+            }
+        }
+
+        report = _run_build_report(meta, episodes)
+        assert report["count"] == 2
+        by_term = {entry["term"]: entry for entry in report["terms"]}
+        assert set(by_term.keys()) == {"May", "blank_sense"}
+        assert by_term["May"]["occurrences"] == 1
+        assert by_term["May"]["drift_count"] == 1
+        assert by_term["May"]["drift"][0]["line_index"] == 1
+        assert by_term["blank_sense"]["occurrences"] == 1
+        assert by_term["blank_sense"]["drift_count"] == 1
+
+    def test_omitted_case_sensitive_defaults_to_case_insensitive(self):
+        meta = {
+            "target_language": "Greek",
+            "glossary": {
+                "terms": [
+                    {"term": "May", "translation": "Μέι"},
+                ]
+            },
+        }
+        episodes = {
+            "ep01": {
+                "data": [
+                    {"original": "We may leave tomorrow.", "translated": "Ίσως φύγουμε αύριο."},
+                ]
+            }
+        }
+
+        report = _run_build_report(meta, episodes)
+        assert report["count"] == 1
+        assert report["terms"][0]["term"] == "May"
+        assert report["terms"][0]["drift_count"] == 1
+
+    def test_reads_translations_map_and_falls_back_to_legacy_translated(self):
+        meta = {
+            "target_language": "Greek",
+            "glossary": {
+                "terms": [
+                    {"term": "Dragon", "translation": "Δράκος"},
+                    {"term": "Phoenix", "translation": "Φοίνικας"},
+                ]
+            },
+        }
+        episodes = {
+            "ep01": {
+                "data": [
+                    # Primary translated is empty, but translations["el"] has a drift
+                    {
+                        "original": "The Dragon flew away.",
+                        "translated": "",
+                        "translations": {"el": "Το θηρίο πέταξε μακριά."},
+                    },
+                    # translations["el"] takes precedence over legacy translated (adherent in el)
+                    {
+                        "original": "The Dragon returned.",
+                        "translated": "Το θηρίο επέστρεψε.",
+                        "translations": {"el": "Ο Δράκος επέστρεψε."},
+                    },
+                    # Only another language populated -> skipped for Greek
+                    {
+                        "original": "The Dragon slept.",
+                        "translated": "",
+                        "translations": {"fr": "Le dragon dormait."},
+                    },
+                    # Legacy line without translations dict -> falls back to translated
+                    {
+                        "original": "The Phoenix rose.",
+                        "translated": "Το πουλί σηκώθηκε.",
+                    },
+                ]
+            }
+        }
+
+        report = _run_build_report(meta, episodes)
+        by_term = {entry["term"]: entry for entry in report["terms"]}
+        assert set(by_term.keys()) == {"Dragon", "Phoenix"}
+
+        dragon = by_term["Dragon"]
+        assert dragon["occurrences"] == 2
+        assert dragon["with_canonical"] == 1
+        assert dragon["drift_count"] == 1
+        assert dragon["drift"] == [
+            {
+                "episode": "ep01",
+                "line_index": 0,
+                "source": "The Dragon flew away.",
+                "target": "Το θηρίο πέταξε μακριά.",
+            }
+        ]
+
+        phoenix = by_term["Phoenix"]
+        assert phoenix["occurrences"] == 1
+        assert phoenix["with_canonical"] == 0
+        assert phoenix["drift_count"] == 1
+        assert phoenix["drift"] == [
+            {
+                "episode": "ep01",
+                "line_index": 3,
+                "source": "The Phoenix rose.",
+                "target": "Το πουλί σηκώθηκε.",
+            }
+        ]
+
