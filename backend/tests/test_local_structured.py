@@ -90,6 +90,48 @@ def test_parse_structured_duplicate_plus_omitted_preserves_duplicate_index(caplo
     assert any("Duplicate line indices detected" in rec.message and "2" in rec.message for rec in caplog.records)
 
 
+def test_parse_structured_pipe_fallback_preserves_duplicate_indices_and_warns(caplog):
+    """Pipe fallback with duplicate indices must preserve all items and log duplicate-index warning."""
+    raw_pipe = (
+        "1| One.\n"
+        "2| Two A.\n"
+        "2| Two B.\n"
+    )
+    with caplog.at_level(logging.WARNING, logger="omnisub.structured_output"):
+        res = parse_structured(raw_pipe, expected_count=3)
+
+    assert res == [
+        {"index": 1, "text": "One."},
+        {"index": 2, "text": "Two A."},
+        {"index": 2, "text": "Two B."},
+    ]
+    assert any("Duplicate line indices detected" in rec.message and "2" in rec.message for rec in caplog.records)
+
+
+def test_parse_structured_pipe_fallback_duplicate_n_plus_1_preserves_continuations_and_warns(caplog):
+    """Fenced pipe fallback with N+1 duplicate indices preserves continuations and logs duplicate warning."""
+    raw_pipe = (
+        "```text\n"
+        "1| Wait,\n"
+        "2| First two.\n"
+        "2| Duplicate two.\n"
+        "Continuation on duplicate.\n"
+        "3| Done.\n"
+        "```\n"
+        "Trailing note after fence."
+    )
+    with caplog.at_level(logging.WARNING, logger="omnisub.structured_output"):
+        res = parse_structured(raw_pipe, expected_count=3)
+
+    assert res == [
+        {"index": 1, "text": "Wait,"},
+        {"index": 2, "text": "First two."},
+        {"index": 2, "text": "Duplicate two.\nContinuation on duplicate."},
+        {"index": 3, "text": "Done."},
+    ]
+    assert any("Duplicate line indices detected" in rec.message and "2" in rec.message for rec in caplog.records)
+
+
 def test_parse_structured_preserves_recap_without_source_echo():
     """Recap subtitles must not be wiped when source echo is omitted or blank."""
     payload = json.dumps({
