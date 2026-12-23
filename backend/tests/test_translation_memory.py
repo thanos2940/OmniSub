@@ -763,3 +763,68 @@ def test_add_translations_migrates_legacy_hash_auto_row_once_then_skips(tmp_path
     assert encode_calls == []
 
 
+def test_encode_texts_cached_strips_subtitle_markup_before_encoding(monkeypatch):
+    import utils.translation_memory as tmod
+
+    monkeypatch.setattr(tmod, "_EMBEDDING_VECTOR_CACHE", OrderedDict())
+
+    encoded_inputs = []
+
+    class _TextDependentEmbedder:
+        def encode(self, texts, **kwargs):
+            encoded_inputs.append(list(texts))
+            # Encode deterministic vectors that depend on the exact text received
+            return np.array(
+                [[float(len(t)), float(sum(ord(c) for c in t)), 0.0, 0.0] for t in texts],
+                dtype=np.float32,
+            )
+
+    embedder = _TextDependentEmbedder()
+
+    # Marked-up line first: must send markup-stripped text to embedder (preserving casing/punctuation)
+    marked_vecs = encode_texts_cached(
+        embedder,
+        [
+            "{\\an8\\pos(320,50)}Hello world",
+            "<i>Wait!</i>",
+            "Line one\\NLine two.",
+        ],
+    )
+    assert encoded_inputs == [["Hello world", "Wait!", "Line one Line two."]]
+
+    # Plain variants must hit cache and receive identical clean vectors with zero extra encode calls
+    plain_vecs = encode_texts_cached(
+        embedder,
+        [
+            "Hello world",
+            "Wait!",
+            "Line one Line two.",
+        ],
+    )
+    assert len(encoded_inputs) == 1
+    assert np.array_equal(marked_vecs, plain_vecs)
+
+    # Fresh cache encoding plain text directly must match the vector cached via marked-up input
+    tmod._EMBEDDING_VECTOR_CACHE.clear()
+    fresh_plain_vecs = encode_texts_cached(embedder, ["Hello world"])
+    assert np.array_equal(marked_vecs[0], fresh_plain_vecs[0])
+
+
+def test_encode_texts_cached_falls_back_when_markup_stripping_is_empty(monkeypatch):
+    import utils.translation_memory as tmod
+
+    monkeypatch.setattr(tmod, "_EMBEDDING_VECTOR_CACHE", OrderedDict())
+
+    encoded_inputs = []
+
+    class _RecordingEmbedder:
+        def encode(self, texts, **kwargs):
+            encoded_inputs.append(list(texts))
+            return np.array([[1.0, 0.0, 0.0, 0.0] for _ in texts], dtype=np.float32)
+
+    vecs = encode_texts_cached(_RecordingEmbedder(), ["  {\\an8}  ", "<i>...</i>"])
+    assert encoded_inputs == [["{\\an8}", "..."]]
+    assert vecs.shape == (2, 4)
+
+
+

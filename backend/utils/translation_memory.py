@@ -378,6 +378,16 @@ def get_embedder(model_name: str = "all-MiniLM-L6-v2"):
     return _EMBEDDER_CACHE[model_name]
 
 
+def _clean_for_embedding(text: str) -> str:
+    """Strip subtitle markup and collapse whitespace before embedding.
+
+    Preserves letter casing and punctuation for ``all-MiniLM-L6-v2``, falling back
+    to the stripped raw text only when stripping markup leaves an empty string.
+    """
+    cleaned = " ".join(strip_subtitle_markup(text or "").split())
+    return cleaned if cleaned else (text or "").strip()
+
+
 def encode_texts_cached(embedder, texts: List[str]) -> np.ndarray:
     """Encode texts into normalized embedding vectors with bounded LRU RAM caching.
 
@@ -403,7 +413,7 @@ def encode_texts_cached(embedder, texts: List[str]) -> np.ndarray:
                 if h not in uncached_indices_by_hash:
                     uncached_indices_by_hash[h] = [i]
                     uncached_hashes.append(h)
-                    uncached_texts.append(t)
+                    uncached_texts.append(_clean_for_embedding(t))
                 else:
                     uncached_indices_by_hash[h].append(i)
 

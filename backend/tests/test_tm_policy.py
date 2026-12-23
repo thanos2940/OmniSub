@@ -309,3 +309,61 @@ def test_filter_writeback_pairs_counts_visible_words_and_merges_tagged_frequenci
     ]
     assert len(targets) == 2
 
+
+def test_adapt_tm_target_markup_peels_paired_trailing_ass_tags_bidirectionally():
+    from services.tm_policy import _adapt_tm_target_markup
+
+    # Plain -> ASS paired closing/reset tags
+    assert _adapt_tm_target_markup("{\\i1}I'm sorry.{\\i0}", "I'm sorry.", "Συγγνώμη.") == "{\\i1}Συγγνώμη.{\\i0}"
+    assert _adapt_tm_target_markup("{\\b1}Wait!{\\b0}", "Wait!", "Περίμενε!") == "{\\b1}Περίμενε!{\\b0}"
+    assert _adapt_tm_target_markup("{\\u1}Title{\\u0}", "Title", "Τίτλος") == "{\\u1}Τίτλος{\\u0}"
+    assert _adapt_tm_target_markup("{\\s1}Old{\\s0}", "Old", "Παλιό") == "{\\s1}Παλιό{\\s0}"
+    assert _adapt_tm_target_markup("{\\i1}I'm sorry.{\\r}", "I'm sorry.", "Συγγνώμη.") == "{\\i1}Συγγνώμη.{\\r}"
+    assert (
+        _adapt_tm_target_markup("{\\i1}I'm sorry.{\\rDefault}", "I'm sorry.", "Συγγνώμη.")
+        == "{\\i1}Συγγνώμη.{\\rDefault}"
+    )
+
+    # ASS paired closing/reset tags -> Plain
+    assert _adapt_tm_target_markup("I'm sorry.", "{\\i1}I'm sorry.{\\i0}", "{\\i1}Συγγνώμη.{\\i0}") == "Συγγνώμη."
+    assert _adapt_tm_target_markup("Wait!", "{\\b1}Wait!{\\b0}", "{\\b1}Περίμενε!{\\b0}") == "Περίμενε!"
+    assert _adapt_tm_target_markup("I'm sorry.", "{\\i1}I'm sorry.{\\r}", "{\\i1}Συγγνώμη.{\\r}") == "Συγγνώμη."
+
+    # Cross-format ASS <-> HTML
+    assert (
+        _adapt_tm_target_markup("{\\i1}I'm sorry.{\\i0}", "<i>I'm sorry.</i>", "<i>Συγγνώμη.</i>")
+        == "{\\i1}Συγγνώμη.{\\i0}"
+    )
+    assert (
+        _adapt_tm_target_markup("<i>I'm sorry.</i>", "{\\i1}I'm sorry.{\\i0}", "{\\i1}Συγγνώμη.{\\i0}")
+        == "<i>Συγγνώμη.</i>"
+    )
+
+    # Nested ASS + HTML wrappers in both orders
+    assert (
+        _adapt_tm_target_markup("<i>{\\i1}Hello{\\i0}</i>", "Hello", "Γεια")
+        == "<i>{\\i1}Γεια{\\i0}</i>"
+    )
+    assert (
+        _adapt_tm_target_markup("{\\i1}<i>Hello</i>{\\i0}", "Hello", "Γεια")
+        == "{\\i1}<i>Γεια</i>{\\i0}"
+    )
+    assert (
+        _adapt_tm_target_markup("Hello", "<i>{\\i1}Hello{\\i0}</i>", "<i>{\\i1}Γεια{\\i0}</i>")
+        == "Γεια"
+    )
+    assert (
+        _adapt_tm_target_markup("Hello", "{\\i1}<i>Hello</i>{\\i0}", "{\\i1}<i>Γεια</i>{\\i0}")
+        == "Γεια"
+    )
+
+    # Mid-line ASS spans must NOT be treated as whole-line wrappers against plain TM entries
+    assert _adapt_tm_target_markup("{\\i1}A{\\i0} and {\\i1}B{\\i0}", "A and B", "Α και Β") is None
+    assert _adapt_tm_target_markup("A and B", "{\\i1}A{\\i0} and {\\i1}B{\\i0}", "{\\i1}Α{\\i0} και {\\i1}Β{\\i0}") is None
+
+    # Stray trailing closing tag without a leading ASS block must NOT be peeled or transferred
+    assert _adapt_tm_target_markup("Hello{\\i0}", "Hello", "Γεια") is None
+    assert _adapt_tm_target_markup("Hello", "Hello{\\i0}", "Γεια{\\i0}") is None
+    assert _adapt_tm_target_markup("<i>Hello{\\i0}</i>", "Hello", "Γεια") is None
+
+
