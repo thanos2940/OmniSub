@@ -47,17 +47,7 @@ class ProjectArrDisabledRequest(BaseModel):
 
 
 def _get_projects_list():
-    names = storage.list_projects()
-    result = []
-    for name in names:
-        meta = storage.load_project_metadata(name)
-        if meta:
-            meta["name"] = name
-            prio = getattr(storage, "resolve_project_priority", lambda m: m.get("translation_priority", "normal"))(meta)
-            meta["translation_priority"] = prio
-            meta["arr_disabled"] = (prio == "ignored")
-            result.append(meta)
-    return result
+    return storage.list_project_summaries()
 
 
 @router.get("/projects")

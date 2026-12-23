@@ -34,6 +34,23 @@ _project_disabled_cache: Dict[str, Tuple[Tuple[int, int], bool]] = {}
 # What a Library row shows of a project's metadata (get_library); the rest (glossary, guide, settings) stays out.
 LIBRARY_FIELDS = ("show_name", "type", "arr_source", "arr_media_type", "target_language", "parent_project",
                   "arr_last_sync")
+# Indexed summary fields projected for list_project_summaries and get_arr_library (matches projects_index columns).
+PROJECT_SUMMARY_FIELDS = (
+    "show_name",
+    "type",
+    "arr_source",
+    "arr_media_type",
+    "target_language",
+    "parent_project",
+    "arr_last_sync",
+    "arr_total_episodes",
+    "arr_translated_episodes",
+    "arr_tvdb_id",
+    "arr_tmdb_id",
+    "arr_imdb_id",
+    "arr_year",
+    "arr_radarr_id",
+)
 _LIBRARY_GROUPS = ("series", "movies", "universes", "other", "ignored")
 
 
@@ -248,6 +265,17 @@ def _title_counts(
     )
 
 
+def _build_project_summary(p_name: str, meta: Dict) -> Dict:
+    from utils.storage_modules.project_store import resolve_project_priority
+    prio = resolve_project_priority(meta)
+    return {
+        "name": p_name,
+        **{k: meta[k] for k in PROJECT_SUMMARY_FIELDS if meta.get(k) is not None},
+        "translation_priority": prio,
+        "arr_disabled": prio == "ignored",
+    }
+
+
 def _build_arr_library_entry(
     p_name: str,
     meta: Dict,
@@ -258,8 +286,8 @@ def _build_arr_library_entry(
     prio = resolve_project_priority(meta)
     is_disabled = (prio == "ignored")
     entry = {
-        **meta,
         "name": p_name,
+        **{k: meta[k] for k in PROJECT_SUMMARY_FIELDS if meta.get(k) is not None},
         "translation_priority": prio,
         "arr_disabled": is_disabled,
         "episode_count": episode_count,
@@ -282,9 +310,9 @@ def _finalize_arr_library(series: list, movies: list, disabled: list) -> Dict:
             if ts and (last_sync is None or ts > last_sync):
                 last_sync = ts
     return {
-        "series": sorted(series, key=lambda x: x.get("show_name", "")),
-        "movies": sorted(movies, key=lambda x: x.get("show_name", "")),
-        "disabled": sorted(disabled, key=lambda x: x.get("show_name", "")),
+        "series": sorted(series, key=lambda x: x.get("show_name") or ""),
+        "movies": sorted(movies, key=lambda x: x.get("show_name") or ""),
+        "disabled": sorted(disabled, key=lambda x: x.get("show_name") or ""),
         "last_sync": last_sync,
         "totals": {
             "series": len(series),
@@ -447,67 +475,14 @@ def refresh_library_cache_for_project(project_name: str) -> None:
         remove_project_from_library_cache(project_name)
 
 
-def get_arr_library() -> Dict:
-    """Return structured library data for Sonarr/Radarr-synced projects.
+def _load_project_summary_rows(root: Path, projects_root: str) -> List[Dict]:
+    """Load projected project summary dicts from SQLite ``projects_index``.
 
-    Groups projects by type (series / movie) and disabled status.
-    Reads from local project metadata — does NOT contact Sonarr/Radarr.
+    Validates the index against project directories on disk; if the index is
+    empty, mismatched, or unavailable, falls back to scanning ``project.json``
+    files on disk and backfilling ``projects_index`` via
+    ``replace_projects_for_root``.
     """
-    global _arr_library_cache, _arr_library_cache_root
-    root = _get_resolved_projects_dir()
-    projects_root = str(root)
-    with _cache_lock:
-        if _arr_library_cache is not None and _arr_library_cache_root == projects_root:
-            return _arr_library_cache
-
-    from utils.storage_modules.project_store import load_project_metadata
-    root.mkdir(parents=True, exist_ok=True)
-    disk_names = sorted(e.name for e in os.scandir(root) if e.is_dir())
-
-    loaded: List[Tuple[str, Dict]] = []
-    need_counts: List[str] = []
-    for p_name in disk_names:
-        meta = load_project_metadata(p_name)
-        if not meta or not meta.get("arr_source"):
-            continue
-        loaded.append((p_name, meta))
-        if meta.get("arr_total_episodes") is None or meta.get("arr_translated_episodes") is None:
-            need_counts.append(p_name)
-
-    batch_counts: Dict[str, Tuple[int, int]] = {}
-    if need_counts:
-        try:
-            from utils import metadata_index
-            batch_counts = metadata_index.count_episodes_by_projects(need_counts)
-        except Exception:
-            batch_counts = {}
-
-    arr_groups: Dict[str, list] = {"series": [], "movies": [], "disabled": []}
-    for p_name, meta in loaded:
-        group, entry = _build_arr_library_entry(p_name, meta, indexed_counts=batch_counts.get(p_name))
-        arr_groups[group].append(entry)
-
-    result_dict = _finalize_arr_library(arr_groups["series"], arr_groups["movies"], arr_groups["disabled"])
-    with _cache_lock:
-        _arr_library_cache = result_dict
-        _arr_library_cache_root = projects_root
-    return result_dict
-
-
-def get_library() -> Dict:
-    """Every project as the Library page lists it: ``series`` and ``movies`` (synced from Sonarr/Radarr), ``other``
-    (projects of your own) and ``ignored``. An entry holds only what a row shows (``LIBRARY_FIELDS``, priority,
-    episode and translated counts), not the glossary, guide and settings of the full metadata, so the page
-    loads in one small answer however large the glossaries grow. Reads from the SQLite ``projects_index``
-    table on cold cache misses and falls back to scanning ``project.json`` files if the index is empty,
-    mismatched, or unavailable."""
-    global _library_cache, _library_cache_root
-    root = _get_resolved_projects_dir()
-    projects_root = str(root)
-    with _cache_lock:
-        if _library_cache is not None and _library_cache_root == projects_root:
-            return _library_cache
-
     root.mkdir(parents=True, exist_ok=True)
     disk_dirs: Dict[str, str] = {}
     with os.scandir(root) as it:
@@ -543,62 +518,121 @@ def get_library() -> Dict:
                 for p in disk_dirs.values()
             )
 
-    groups: Dict[str, list] = {g: [] for g in _LIBRARY_GROUPS}
-
     if use_index and indexed_rows is not None:
-        need_counts = [
-            r["name"] for r in indexed_rows
-            if r.get("arr_total_episodes") is None or r.get("arr_translated_episodes") is None
-        ]
-        batch_counts: Dict[str, Tuple[int, int]] = {}
-        if need_counts:
-            try:
-                from utils import metadata_index
-                batch_counts = metadata_index.count_episodes_by_projects(need_counts)
-            except Exception:
-                batch_counts = {}
-        for row in indexed_rows:
-            group, entry = _build_library_entry(
-                row["name"], row, indexed_counts=batch_counts.get(row["name"])
-            )
-            groups[group].append(entry)
-    else:
-        from utils.storage_modules.project_store import load_project_metadata
-        loaded: List[Tuple[str, Dict]] = []
-        need_counts = []
-        for p_name in sorted(disk_dirs.keys()):
-            meta = load_project_metadata(p_name)
-            if not meta:
-                continue
-            loaded.append((p_name, meta))
-            if meta.get("arr_total_episodes") is None or meta.get("arr_translated_episodes") is None:
-                need_counts.append(p_name)
+        return sorted(indexed_rows, key=lambda r: r["name"])
 
-        batch_counts = {}
-        if need_counts:
-            try:
-                from utils import metadata_index
-                batch_counts = metadata_index.count_episodes_by_projects(need_counts)
-            except Exception:
-                batch_counts = {}
-
-        project_rows = []
-        for p_name, meta in loaded:
-            group, entry = _build_library_entry(
-                p_name, meta, indexed_counts=batch_counts.get(p_name)
-            )
-            groups[group].append(entry)
-            try:
-                from utils import metadata_index
-                project_rows.append(metadata_index._project_summary_row(projects_root, p_name, meta))
-            except Exception:
-                pass
-
+    from utils.storage_modules.project_store import load_project_metadata
+    summaries: List[Dict] = []
+    project_rows = []
+    for p_name in sorted(disk_dirs.keys()):
+        meta = load_project_metadata(p_name)
+        if not meta:
+            continue
+        summaries.append(_build_project_summary(p_name, meta))
         try:
             from utils import metadata_index
-            metadata_index.replace_projects_for_root(projects_root, project_rows)
+            project_rows.append(metadata_index._project_summary_row(projects_root, p_name, meta))
         except Exception:
             pass
+
+    try:
+        from utils import metadata_index
+        metadata_index.replace_projects_for_root(projects_root, project_rows)
+    except Exception:
+        pass
+
+    return summaries
+
+
+def list_project_summaries() -> List[Dict]:
+    """Return projected project summary dicts backed by SQLite ``projects_index``.
+
+    Excludes large metadata blobs (``glossary``, ``context_guide``,
+    ``song_lyrics_memory``, ``context_cache_slots``, ``settings``) and falls back
+    to scanning ``project.json`` files with index backfill if needed.
+    """
+    root = _get_resolved_projects_dir()
+    projects_root = str(root)
+    rows = _load_project_summary_rows(root, projects_root)
+    return [_build_project_summary(row["name"], row) for row in rows]
+
+
+def get_arr_library() -> Dict:
+    """Return structured library data for Sonarr/Radarr-synced projects.
+
+    Groups projects by type (series / movie) and disabled status using projected
+    summary fields from SQLite ``projects_index`` (falling back to scanning
+    ``project.json`` files and backfilling the index when needed).
+    Reads from local project metadata — does NOT contact Sonarr/Radarr.
+    """
+    global _arr_library_cache, _arr_library_cache_root
+    root = _get_resolved_projects_dir()
+    projects_root = str(root)
+    with _cache_lock:
+        if _arr_library_cache is not None and _arr_library_cache_root == projects_root:
+            return _arr_library_cache
+
+    rows = _load_project_summary_rows(root, projects_root)
+    arr_rows = [r for r in rows if r.get("arr_source")]
+    need_counts = [
+        r["name"] for r in arr_rows
+        if r.get("arr_total_episodes") is None or r.get("arr_translated_episodes") is None
+    ]
+
+    batch_counts: Dict[str, Tuple[int, int]] = {}
+    if need_counts:
+        try:
+            from utils import metadata_index
+            batch_counts = metadata_index.count_episodes_by_projects(need_counts)
+        except Exception:
+            batch_counts = {}
+
+    arr_groups: Dict[str, list] = {"series": [], "movies": [], "disabled": []}
+    for row in arr_rows:
+        p_name = row["name"]
+        group, entry = _build_arr_library_entry(p_name, row, indexed_counts=batch_counts.get(p_name))
+        arr_groups[group].append(entry)
+
+    result_dict = _finalize_arr_library(arr_groups["series"], arr_groups["movies"], arr_groups["disabled"])
+    with _cache_lock:
+        _arr_library_cache = result_dict
+        _arr_library_cache_root = projects_root
+    return result_dict
+
+
+def get_library() -> Dict:
+    """Every project as the Library page lists it: ``series`` and ``movies`` (synced from Sonarr/Radarr), ``other``
+    (projects of your own) and ``ignored``. An entry holds only what a row shows (``LIBRARY_FIELDS``, priority,
+    episode and translated counts), not the glossary, guide and settings of the full metadata, so the page
+    loads in one small answer however large the glossaries grow. Reads from the SQLite ``projects_index``
+    table on cold cache misses and falls back to scanning ``project.json`` files if the index is empty,
+    mismatched, or unavailable."""
+    global _library_cache, _library_cache_root
+    root = _get_resolved_projects_dir()
+    projects_root = str(root)
+    with _cache_lock:
+        if _library_cache is not None and _library_cache_root == projects_root:
+            return _library_cache
+
+    rows = _load_project_summary_rows(root, projects_root)
+    need_counts = [
+        r["name"] for r in rows
+        if r.get("arr_total_episodes") is None or r.get("arr_translated_episodes") is None
+    ]
+    batch_counts: Dict[str, Tuple[int, int]] = {}
+    if need_counts:
+        try:
+            from utils import metadata_index
+            batch_counts = metadata_index.count_episodes_by_projects(need_counts)
+        except Exception:
+            batch_counts = {}
+
+    groups: Dict[str, list] = {g: [] for g in _LIBRARY_GROUPS}
+    for row in rows:
+        group, entry = _build_library_entry(
+            row["name"], row, indexed_counts=batch_counts.get(row["name"])
+        )
+        groups[group].append(entry)
 
     result = _finalize_library(groups)
     with _cache_lock:
