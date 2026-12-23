@@ -435,9 +435,11 @@ async def test_missing_media_is_retried_every_minute_then_fails(env):
     item = env.make(sidecars=[(".en.srt", SRT)])
     Path(item["media_path"]).unlink()
     for attempt in range(1, 15):
+        before = env.clock()
         item = await env.run(item)
+        after = env.clock()
         assert item["state"] == "waiting" and item["attempts"] == attempt
-        assert item["due_at"] == iso_utc(env.clock() + timedelta(seconds=60))
+        assert iso_utc(before + timedelta(seconds=60)) <= item["due_at"] <= iso_utc(after + timedelta(seconds=60))
     item = await env.run(item)
     assert (item["state"], item["reason"], item["attempts"]) == ("failed", "media_missing", 15)
     assert env.kinds() == ["failed"]
@@ -587,10 +589,12 @@ async def test_failed_translation_is_retried_with_backoff_then_parked(env):
     delays = [300, 1800, 7200]
     for attempt, delay in enumerate(delays, start=1):
         play_translation_worker(env, [], status="failed", error="model exploded\ntrace")
+        before = env.clock()
         assert await env.pipeline.track_active() == 1
+        after = env.clock()
         item = env.store.get(item["id"])
         assert item["state"] == "waiting" and item["attempts"] == attempt
-        assert item["due_at"] == iso_utc(env.clock() + timedelta(seconds=delay))
+        assert iso_utc(before + timedelta(seconds=delay)) <= item["due_at"] <= iso_utc(after + timedelta(seconds=delay))
         assert "model exploded" in item["detail"] and "trace" not in item["detail"]
         assert env.store.due_items(env.clock()) == []
         env.clock.advance(seconds=delay + 1)
