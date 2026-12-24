@@ -827,4 +827,53 @@ def test_encode_texts_cached_falls_back_when_markup_stripping_is_empty(monkeypat
     assert vecs.shape == (2, 4)
 
 
+def test_encode_texts_cached_strips_subtitle_markup_and_avoids_cache_aliasing(monkeypatch):
+    import utils.translation_memory as tmod
 
+    monkeypatch.setattr(tmod, "_EMBEDDING_VECTOR_CACHE", OrderedDict())
+
+    calls = []
+
+    class _RecordingEmbedder:
+        def encode(self, texts, **kwargs):
+            calls.append(list(texts))
+            # Encode a deterministic vector sensitive to whether tags leaked through
+            vecs = []
+            for t in texts:
+                has_tag = 1.0 if ("<" in t or "{\\" in t or "\\N" in t) else 0.0
+                vecs.append([float(len(t)), has_tag, 1.0, 0.0])
+            return np.array(vecs, dtype=np.float32)
+
+    embedder = _RecordingEmbedder()
+
+    # Tagged line first -> embedder sees clean text, and subsequent clean line hits cache
+    vecs_tagged = encode_texts_cached(embedder, ["<i>Hello world!</i>"])
+    assert calls == [["Hello world!"]]
+    assert vecs_tagged[0][1] == 0.0
+
+    vecs_clean = encode_texts_cached(embedder, ["Hello world!"])
+    assert len(calls) == 1  # served from cache with clean vector
+    assert np.array_equal(vecs_tagged[0], vecs_clean[0])
+
+    # HTML + ASS override + ASS escapes in one batch collapse to a single clean encode call
+    tmod._EMBEDDING_VECTOR_CACHE.clear()
+    calls.clear()
+    vecs_batch = encode_texts_cached(
+        embedder,
+        [
+            '<font color="#FFFFFF">Good\\Nmorning!</font>',
+            "{\\an8\\pos(320,40)}Good\\hmorning!",
+            "Good   morning!",
+        ],
+    )
+    assert calls == [["Good morning!"]]
+    assert vecs_batch.shape == (3, 4)
+    assert np.array_equal(vecs_batch[0], vecs_batch[1])
+    assert np.array_equal(vecs_batch[0], vecs_batch[2])
+
+    # Markup-only input falls back to raw stripped text so embedder.encode never gets ""
+    tmod._EMBEDDING_VECTOR_CACHE.clear()
+    calls.clear()
+    vecs_markup_only = encode_texts_cached(embedder, ["<i></i>", "{\\an8}"])
+    assert calls == [["<i></i>", "{\\an8}"]]
+    assert vecs_markup_only.shape == (2, 4)

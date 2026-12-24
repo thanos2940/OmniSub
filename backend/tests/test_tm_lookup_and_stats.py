@@ -1006,5 +1006,116 @@ def test_legacy_pre_markup_strip_hash_rows_remain_readable_protected_and_converg
     assert exact_after_edit[1]["target"] == "<i>Στάσου.</i>"
 
 
+def test_add_translations_embeds_clean_text_while_storing_raw_source(tm_dir, monkeypatch):
+    encode_calls = []
+
+    class _RecordingEmbedder:
+        def encode(self, texts, **kwargs):
+            encode_calls.append(list(texts))
+            return np.array([[1.0, 0.0, 0.0, 0.0] for _ in texts], dtype=np.float32)
+
+    monkeypatch.setattr(tm_module, "_EMBEDDING_VECTOR_CACHE", OrderedDict())
+    tm = TranslationMemory("CleanEmbedShow", lang_code="el")
+    monkeypatch.setattr(tm, "_get_embedder", lambda: _RecordingEmbedder())
+
+    added = tm.add_translations(
+        ["<i>Hello world!</i>", "{\\an8\\pos(320,40)}Stay\\Nback!"],
+        ["<i>Γεια κόσμε!</i>", "{\\an8\\pos(320,40)}Μείνε\\Nπίσω!"],
+        episode_name="S01E01",
+    )
+    assert added == 2
+    assert encode_calls == [["Hello world!", "Stay back!"]]
+
+    rows = tm._get_table().to_arrow().to_pylist()
+    assert {r["source"] for r in rows} == {
+        "<i>Hello world!</i>",
+        "{\\an8\\pos(320,40)}Stay\\Nback!",
+    }
+
+
+def test_search_deduplicates_markup_variants_and_skips_tag_only_cues(tm_dir, monkeypatch):
+    encode_calls = []
+    vectors = {
+        "Hello world!": np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32),
+        "...": np.array([0.0, 1.0, 0.0, 0.0], dtype=np.float32),
+        "?!": np.array([0.0, 0.0, 1.0, 0.0], dtype=np.float32),
+    }
+
+    class _ControlledEmbedder:
+        def encode(self, texts, **kwargs):
+            encode_calls.append(list(texts))
+            return np.stack([vectors[t] for t in texts]).astype(np.float32)
+
+    monkeypatch.setattr(TranslationMemory, "_get_embedder", lambda self: _ControlledEmbedder())
+    monkeypatch.setattr(tm_module, "_EMBEDDING_VECTOR_CACHE", OrderedDict())
+    tm_module._GLOBAL_TM_CACHE.clear()
+
+    tm = TranslationMemory("MarkupSearchShow", lang_code="el")
+    tm.add_translations(
+        ["<i>Hello world!</i>", "...", "?!"],
+        ["Γεια κόσμε!", "...", ";!"],
+        episode_name="S01E01",
+    )
+
+    search_batch_sizes = []
+    orig_search_table_vectors = tm_module._search_table_vectors
+
+    def _spy_search_table_vectors(table, embeddings, top_k, label):
+        search_batch_sizes.append(len(np.asarray(embeddings)))
+        return orig_search_table_vectors(table, embeddings, top_k, label)
+
+    monkeypatch.setattr(tm_module, "_search_table_vectors", _spy_search_table_vectors)
+
+    # Markup variants collapse into 1 embedding + 1 LanceDB vector query; tag-only cues are skipped.
+    tm_module._EMBEDDING_VECTOR_CACHE.clear()
+    encode_calls.clear()
+    search_batch_sizes.clear()
+
+    results = tm.search(
+        [
+            "<i>Hello world!</i>",
+            "{\\an8\\pos(320,40)}Hello\\Nworld!",
+            "<i></i>",
+            "{\\an8}",
+            "Hello world!",
+            "   ",
+        ],
+        top_k=2,
+        similarity_threshold=0.80,
+    )
+    assert encode_calls == [["Hello world!"]]
+    assert search_batch_sizes == [1]
+    assert set(results.keys()) == {0, 1, 4}
+    for idx in (0, 1, 4):
+        assert results[idx][0]["target"] == "Γεια κόσμε!"
+    # Fanned-out results must be independent copies
+    results[0][0]["target"] = "mutated"
+    assert results[1][0]["target"] == "Γεια κόσμε!"
+
+    # Punctuation-only tagged cues remain distinct via _text_hash fallback
+    tm_module._EMBEDDING_VECTOR_CACHE.clear()
+    encode_calls.clear()
+    search_batch_sizes.clear()
+
+    punct_results = tm.search(
+        ["<i>...</i>", "<i>?!</i>", "..."],
+        top_k=1,
+        similarity_threshold=0.80,
+    )
+    assert encode_calls == [["...", "?!"]]
+    assert search_batch_sizes == [2]
+    assert punct_results[0][0]["target"] == "..."
+    assert punct_results[1][0]["target"] == ";!"
+    assert punct_results[2][0]["target"] == "..."
+
+    # Purely tag-only input returns empty without embedding or querying LanceDB
+    encode_calls.clear()
+    search_batch_sizes.clear()
+    assert tm.search(["<i></i>", "{\\an8}", ""], top_k=2, similarity_threshold=0.80) == {}
+    assert encode_calls == []
+    assert search_batch_sizes == []
+
+
+
 
 
