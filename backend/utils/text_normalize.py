@@ -441,7 +441,7 @@ def contains_term(
     if is_sublist(term_tokens, haystack_tokens):
         return True
         
-    if stemming and lang.lower() == "greek":
+    if stemming and to_code(lang) == "el":
         haystack_stems = [stem_greek(t) for t in haystack_tokens]
         term_stems = [stem_greek(t) for t in term_tokens]
         if is_sublist(term_stems, haystack_stems):
@@ -572,8 +572,8 @@ class GlossaryTermIndex:
         self.target_lang = target_lang
         self.normalization = normalization
         self.stemming = stemming
-        self._use_target_stemming = stemming and target_lang.lower() == "greek"
-        self._is_greek_source = source_lang.lower() == "greek"
+        self._use_target_stemming = stemming and to_code(target_lang) == "el"
+        self._is_greek_source = to_code(source_lang) == "el"
         self._size = len(entries)
         self._case_sensitive: Tuple[bool, ...] = (
             tuple(bool(flag) for flag in case_sensitive)
