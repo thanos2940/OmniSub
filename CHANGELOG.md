@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.9.1 — 2026-12-24
+
+**Fixed**
+- A Batch API run could hang when several episodes of one show finished saving at the same moment and the episode
+  index could not be read (new in 1.9.0). Two older places with the same weakness are fixed too.
+
 ## 1.9.0 — 2026-12-24
 
 **Changed defaults**
