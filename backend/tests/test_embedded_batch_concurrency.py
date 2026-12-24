@@ -347,6 +347,7 @@ async def test_extract_batch_cancels_in_flight_extract_track_and_updates_stats_o
 
 
 @pytest.mark.asyncio
+@pytest.mark.timing
 async def test_24_episode_batch_extraction_speedup_over_sequential(isolate_test_data_dir, tmp_path, monkeypatch):
     """Default concurrency (4) saves most of the extraction waiting time of a sequential (1) run.
 

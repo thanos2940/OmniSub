@@ -19,6 +19,7 @@ import pytest
 from services import translation_service
 from services.translation import helpers as translation_helpers
 from utils import source_clean, storage
+from speed import stall_limit_ms
 
 BACKEND_ROOT = Path(__file__).resolve().parent.parent
 
@@ -308,6 +309,7 @@ def _create_raw_srt_fixture(projects_dir: Path, project_name: str, num_episodes:
 
 
 @pytest.mark.asyncio
+@pytest.mark.timing
 async def test_gather_project_text_parsed_episodes_heartbeat_lag_stays_low(tmp_path: Path, monkeypatch):
     projects_dir = tmp_path / "projects"
     projects_dir.mkdir(parents=True, exist_ok=True)
@@ -334,10 +336,11 @@ async def test_gather_project_text_parsed_episodes_heartbeat_lag_stays_low(tmp_p
     assert len(lines) == 5 * 50
     assert lines[0] == "Episode 1 line 1: Sample subtitle dialogue."
     assert lines[-1] == "Episode 5 line 50: Sample subtitle dialogue."
-    assert max_lag_ms < 50.0, f"_gather_project_text stalled event loop by {max_lag_ms:.2f} ms on parsed episodes"
+    assert max_lag_ms < stall_limit_ms(50.0), f"_gather_project_text stalled event loop by {max_lag_ms:.2f} ms on parsed episodes"
 
 
 @pytest.mark.asyncio
+@pytest.mark.timing
 async def test_gather_project_text_raw_srt_fallback_heartbeat_lag_stays_low(tmp_path: Path, monkeypatch):
     projects_dir = tmp_path / "projects"
     projects_dir.mkdir(parents=True, exist_ok=True)
@@ -365,4 +368,4 @@ async def test_gather_project_text_raw_srt_fallback_heartbeat_lag_stays_low(tmp_
     # Confirm raw SRT fallback ran import_and_clean_srt and persisted data.json off-loop
     assert (projects_dir / "raw_4" / "episodes" / "S01E001" / "data.json").exists()
     assert (projects_dir / "raw_4" / "episodes" / "S01E004" / "data.json").exists()
-    assert max_lag_ms < 50.0, f"_gather_project_text stalled event loop by {max_lag_ms:.2f} ms on raw SRT episodes"
+    assert max_lag_ms < stall_limit_ms(50.0), f"_gather_project_text stalled event loop by {max_lag_ms:.2f} ms on raw SRT episodes"

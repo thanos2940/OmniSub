@@ -133,6 +133,7 @@ class TestRefresherMultiServer:
         assert len(jf_reqs) == 1 and len(em_reqs) == 1
         assert refresher.state == {"ok": True, "error": None}
 
+    @pytest.mark.timing
     def test_slow_plex_does_not_block_jellyfin_or_emby_and_errors_are_deterministic(self, monkeypatch):
         import time
         from services.autopilot import plex as plex_module

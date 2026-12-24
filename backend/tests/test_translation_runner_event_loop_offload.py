@@ -17,6 +17,7 @@ from utils import metadata_index, paths, storage
 from utils.episode_summaries import EpisodeSummaryManager
 from utils.jobs_manager import create_job, jobs
 from utils.translation_queue import TranslationQueue
+from speed import stall_limit_ms
 
 
 @pytest.fixture
@@ -63,6 +64,7 @@ async def _measure_max_stall_ms(coro, tick_seconds: float = 0.01) -> float:
 
 
 @pytest.mark.asyncio
+@pytest.mark.timing
 async def test_batch_translation_force_reset_no_event_loop_stall_and_single_stats_update(
     isolated_runner_env,
 ):
@@ -140,7 +142,7 @@ async def test_batch_translation_force_reset_no_event_loop_stall_and_single_stat
             tick_seconds=0.01,
         )
 
-    assert max_stall_ms < 20.0, f"Event loop stalled for {max_stall_ms:.2f}ms during force=True batch reset"
+    assert max_stall_ms < stall_limit_ms(20.0), f"Event loop stalled for {max_stall_ms:.2f}ms during force=True batch reset"
     assert len(save_update_stats_flags) == 20
     assert all(flag is False for flag in save_update_stats_flags)
     assert stats_calls == 1
@@ -228,6 +230,7 @@ async def test_batch_translation_force_reset_cancellation_stops_mid_loop(isolate
 
 
 @pytest.mark.asyncio
+@pytest.mark.timing
 async def test_concurrent_atomic_runner_preflight_and_postflight_no_event_loop_stall(
     isolated_runner_env,
 ):
@@ -357,7 +360,7 @@ async def test_concurrent_atomic_runner_preflight_and_postflight_no_event_loop_s
 
         max_stall_ms = await _measure_max_stall_ms(_run_four(), tick_seconds=0.01)
 
-    assert max_stall_ms < 20.0, f"Event loop stalled for {max_stall_ms:.2f}ms during 4 concurrent atomic runs"
+    assert max_stall_ms < stall_limit_ms(20.0), f"Event loop stalled for {max_stall_ms:.2f}ms during 4 concurrent atomic runs"
     assert calls["load_episode"] == 4
     assert calls["save_episode"] == 4
     assert calls["save_episode_metadata"] == 4
@@ -497,6 +500,7 @@ async def test_concurrent_song_lyrics_memory_updates_preserve_sibling_entries(is
 
 
 @pytest.mark.asyncio
+@pytest.mark.timing
 async def test_slow_blacklist_reads_and_incremental_saves_do_not_stall_event_loop(
     isolated_runner_env, monkeypatch
 ):
@@ -616,7 +620,7 @@ async def test_slow_blacklist_reads_and_incremental_saves_do_not_stall_event_loo
             tick_seconds=0.01,
         )
 
-    assert max_stall_ms < 20.0, f"Event loop stalled for {max_stall_ms:.2f}ms in scene mode"
+    assert max_stall_ms < stall_limit_ms(20.0), f"Event loop stalled for {max_stall_ms:.2f}ms in scene mode"
     assert for_lines_calls == 2
     assert incremental_save_calls >= 2
     assert any("Κακή μετάφραση" in p for p in captured_prompts)
@@ -654,7 +658,7 @@ async def test_slow_blacklist_reads_and_incremental_saves_do_not_stall_event_loo
             tick_seconds=0.01,
         )
 
-    assert max_stall_whole_ms < 20.0, f"Event loop stalled for {max_stall_whole_ms:.2f}ms in whole-episode mode"
+    assert max_stall_whole_ms < stall_limit_ms(20.0), f"Event loop stalled for {max_stall_whole_ms:.2f}ms in whole-episode mode"
     assert for_lines_calls >= 1
     assert any("Λάθος απόδοση" in p for p in captured_prompts)
 

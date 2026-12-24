@@ -150,7 +150,8 @@ def test_thread_local_connection_recovers_after_sqlite_error(tmp_path):
     assert media_probe_cache.get("/media/recover.mkv", "fp1", db_path=db) == tracks
 
 
-def test_200_sequential_lookups_performance(tmp_path):
+@pytest.mark.timing
+def test_200_sequential_lookups_performance(tmp_path, monkeypatch):
     db = tmp_path / "bench.db"
     tracks = [SubtitleTrack(index=2, codec="ass", language="eng").to_dict()]
     for i in range(200):
@@ -158,12 +159,16 @@ def test_200_sequential_lookups_performance(tmp_path):
 
     # Cold L1 -> 200 sequential SQLite L2 lookups reusing thread-local connection
     media_probe_cache._L1_CACHE.clear()
+    opened = []
+    real_open = media_probe_cache._open_connection
+    monkeypatch.setattr(media_probe_cache, "_open_connection", lambda path: opened.append(path) or real_open(path))
     t0 = time.perf_counter()
     for i in range(200):
         res = media_probe_cache.get(f"/media/bench/ep_{i:03d}.mkv", f"fp_{i}", db_path=db)
         assert res == tracks
     l2_ms = (time.perf_counter() - t0) * 1000.0
-    assert l2_ms < 37.19
+    assert opened == []
+    assert l2_ms < 150.0
 
     # Warm L1 -> 200 sequential L1 lookups
     t1 = time.perf_counter()

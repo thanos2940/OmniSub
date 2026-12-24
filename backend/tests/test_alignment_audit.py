@@ -2,6 +2,8 @@
 
 import time
 
+import pytest
+
 from utils.alignment_audit import (
     _anchors,
     _compile_verbatim_pattern,
@@ -348,6 +350,7 @@ def test_verbatim_glossary_prefers_longest_prefix_first():
     }
 
 
+@pytest.mark.timing
 def test_large_glossary_over_512_terms_is_fast_and_matches_baseline():
     # 550 terms exceeds Python's 512-entry re._cache; 1,500 cues mirrors a full episode.
     terms = [f"GlossaryTerm{i:03d}" for i in range(550)]

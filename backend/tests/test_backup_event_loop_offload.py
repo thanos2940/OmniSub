@@ -20,6 +20,7 @@ from fastapi import UploadFile
 
 from routers import backup as backup_router
 from utils import storage
+from speed import stall_limit_ms
 
 BACKEND_ROOT = Path(__file__).resolve().parent.parent
 
@@ -157,6 +158,7 @@ class _SlowUploadStream:
 # ---------------------------------------------------------------------------
 
 @pytest.mark.asyncio
+@pytest.mark.timing
 async def test_inspect_backup_does_not_stall_event_loop_during_large_upload(monkeypatch):
     seen_paths: list[Path] = []
     seen_sizes: list[int] = []
@@ -177,10 +179,11 @@ async def test_inspect_backup_does_not_stall_event_loop_during_large_upload(monk
     assert result["valid"] is True
     assert seen_sizes == [payload_size]
     assert len(seen_paths) == 1 and not seen_paths[0].exists()
-    assert max_lag_ms < 30.0, f"inspect_backup stalled event loop by {max_lag_ms:.2f} ms"
+    assert max_lag_ms < stall_limit_ms(30.0), f"inspect_backup stalled event loop by {max_lag_ms:.2f} ms"
 
 
 @pytest.mark.asyncio
+@pytest.mark.timing
 async def test_import_backup_does_not_stall_event_loop_during_upload_and_config_lock_hold(
     tmp_path: Path, monkeypatch
 ):
@@ -223,7 +226,7 @@ async def test_import_backup_does_not_stall_event_loop_during_upload_and_config_
     assert len(seen_paths) == 1 and not seen_paths[0].exists()
     saved_cfg = json.loads(cfg_file.read_text(encoding="utf-8"))
     assert saved_cfg["queue_worker_paused"] is False
-    assert max_lag_ms < 30.0, f"import_backup stalled event loop by {max_lag_ms:.2f} ms"
+    assert max_lag_ms < stall_limit_ms(30.0), f"import_backup stalled event loop by {max_lag_ms:.2f} ms"
 
 
 # ---------------------------------------------------------------------------

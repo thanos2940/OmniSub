@@ -1,4 +1,5 @@
 import atexit
+import gc
 import os
 import shutil
 import tempfile
@@ -88,6 +89,25 @@ def no_real_plex_refresh():
 
 
 @pytest.fixture(autouse=True)
+def no_real_gemini_requests(monkeypatch):
+    """No test may reach Google: a request the test did not mock fails here instead of over the network.
+
+    Besides the wait, a real connection could freeze the whole run on Windows. The client is dropped unclosed, the
+    garbage collector closes its connection in whichever thread it runs, and a send from another thread than the
+    event loop's can lose its completion notice, for which ``loop.close()`` then waits forever."""
+    from google.genai import _api_client
+
+    def refuse(self, *args, **kwargs):
+        raise ConnectionError("Tests do not send requests to the Gemini API")
+
+    async def refuse_async(self, *args, **kwargs):
+        raise ConnectionError("Tests do not send requests to the Gemini API")
+
+    monkeypatch.setattr(_api_client.BaseApiClient, "_request", refuse)
+    monkeypatch.setattr(_api_client.BaseApiClient, "_async_request", refuse_async)
+
+
+@pytest.fixture(autouse=True)
 def no_real_runner_autostart(request, monkeypatch):
     """Booting the app (a TestClient lifespan) must never start the real agent runner: with the agent
     engine as the default it would drive the installed agy CLI against the test queue. Tests of
@@ -146,6 +166,54 @@ def no_leftover_update_hold():
     update_service._pending = None
     update_service._last_deferred = None
     update_service._updating = False
+
+
+@pytest.fixture(autouse=True)
+def no_garbage_collection_while_timing(request):
+    """A full collection of a test process this size takes 200-500 ms and stops every thread. It starts wherever
+    the allocation count happens to run over, so a test that times something would report it as a stall of the
+    code it runs."""
+    if not request.node.get_closest_marker("timing") or not gc.isenabled():
+        yield
+        return
+    gc.disable()
+    try:
+        yield
+    finally:
+        gc.enable()
+
+
+TIMING_ATTEMPTS = 3
+_timing_retries = []
+
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_runtest_protocol(item, nextitem):
+    """A test marked ``timing`` fails when it is too slow every time out of TIMING_ATTEMPTS. Code that blocks does so
+    on every attempt; a shared CI machine that stops for a moment does not. Every retry is listed at the end of
+    the run."""
+    if not item.get_closest_marker("timing"):
+        return None
+    from _pytest.runner import runtestprotocol
+    item.ihook.pytest_runtest_logstart(nodeid=item.nodeid, location=item.location)
+    for attempt in range(1, TIMING_ATTEMPTS + 1):
+        reports = runtestprotocol(item, nextitem=nextitem, log=False)
+        failed = next((r for r in reports if r.failed), None)
+        reason = getattr(getattr(failed and failed.longrepr, "reprcrash", None), "message", "")
+        if not reason.startswith(("AssertionError", "assert ")) or attempt == TIMING_ATTEMPTS:
+            break
+        _timing_retries.append(f"{item.nodeid} (attempt {attempt}): {reason.splitlines()[0]}")
+    for report in reports:
+        item.ihook.pytest_runtest_logreport(report=report)
+    item.ihook.pytest_runtest_logfinish(nodeid=item.nodeid, location=item.location)
+    return True
+
+
+def pytest_terminal_summary(terminalreporter):
+    if _timing_retries:
+        terminalreporter.section("timing tests that were tried again")
+        for line in _timing_retries:
+            terminalreporter.write_line(line)
 
 
 def pytest_collection_modifyitems(config, items):

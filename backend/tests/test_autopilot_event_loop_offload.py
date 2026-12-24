@@ -20,6 +20,7 @@ from integrations import sonarr as sonarr_api
 from services.autopilot.pipeline import AutopilotPipeline
 from services.autopilot.store import AutopilotStore, iso_utc
 from services.autopilot.watcher import ArrMediaInfo, ArrWatcher
+from speed import stall_limit_ms
 
 BACKEND_ROOT = Path(__file__).resolve().parent.parent
 T0 = datetime(2026, 10, 14, 12, 0, 0, tzinfo=timezone.utc)
@@ -152,6 +153,7 @@ def _hold_store_lock_in_thread(store: AutopilotStore, duration_s: float = 0.15):
 # ---------------------------------------------------------------------------
 
 @pytest.mark.asyncio
+@pytest.mark.timing
 async def test_process_due_does_not_stall_event_loop_under_store_lock_hold(tmp_path):
     store = AutopilotStore(tmp_path / "ap.db", clock=lambda: T0)
     media = tmp_path / "Show.S01E01.mkv"
@@ -184,10 +186,11 @@ async def test_process_due_does_not_stall_event_loop_under_store_lock_hold(tmp_p
         holder.join(timeout=2.0)
 
     assert handled == 1
-    assert max_lag_ms < 30.0, f"process_due stalled event loop by {max_lag_ms:.2f} ms under 150 ms lock hold"
+    assert max_lag_ms < stall_limit_ms(30.0), f"process_due stalled event loop by {max_lag_ms:.2f} ms under 150 ms lock hold"
 
 
 @pytest.mark.asyncio
+@pytest.mark.timing
 async def test_track_active_does_not_stall_event_loop_under_store_lock_hold(tmp_path):
     store = AutopilotStore(tmp_path / "ap.db", clock=lambda: T0)
     item, _ = store.upsert_detection(
@@ -221,10 +224,11 @@ async def test_track_active_does_not_stall_event_loop_under_store_lock_hold(tmp_
         holder.join(timeout=2.0)
 
     assert changed == 0
-    assert max_lag_ms < 30.0, f"track_active stalled event loop by {max_lag_ms:.2f} ms under 150 ms lock hold"
+    assert max_lag_ms < stall_limit_ms(30.0), f"track_active stalled event loop by {max_lag_ms:.2f} ms under 150 ms lock hold"
 
 
 @pytest.mark.asyncio
+@pytest.mark.timing
 async def test_poll_once_does_not_stall_event_loop_under_store_lock_hold(tmp_path, monkeypatch):
     store = AutopilotStore(tmp_path / "ap.db", clock=lambda: T0)
     store.set_cursor("sonarr", {"date": iso_utc(T0 - timedelta(minutes=5)), "ids": []})
@@ -253,7 +257,7 @@ async def test_poll_once_does_not_stall_event_loop_under_store_lock_hold(tmp_pat
         holder.join(timeout=2.0)
 
     assert summary["sonarr"]["ok"] is True
-    assert max_lag_ms < 30.0, f"poll_once stalled event loop by {max_lag_ms:.2f} ms under 150 ms lock hold"
+    assert max_lag_ms < stall_limit_ms(30.0), f"poll_once stalled event loop by {max_lag_ms:.2f} ms under 150 ms lock hold"
 
 
 # ---------------------------------------------------------------------------
@@ -261,6 +265,7 @@ async def test_poll_once_does_not_stall_event_loop_under_store_lock_hold(tmp_pat
 # ---------------------------------------------------------------------------
 
 @pytest.mark.asyncio
+@pytest.mark.timing
 async def test_poll_once_200_record_bulk_import_keeps_event_loop_responsive(tmp_path, monkeypatch):
     store = AutopilotStore(tmp_path / "ap.db", clock=lambda: T0)
     store.set_cursor("sonarr", {"date": iso_utc(T0 - timedelta(hours=1)), "ids": []})
@@ -308,7 +313,7 @@ async def test_poll_once_200_record_bulk_import_keeps_event_loop_responsive(tmp_
 
     assert summary["sonarr"]["ok"] is True
     assert summary["sonarr"]["created"] == 200
-    assert max_lag_ms < 40.0, f"200-record poll_once stalled event loop by {max_lag_ms:.2f} ms"
+    assert max_lag_ms < stall_limit_ms(40.0), f"200-record poll_once stalled event loop by {max_lag_ms:.2f} ms"
 
 
 # ---------------------------------------------------------------------------
@@ -316,6 +321,7 @@ async def test_poll_once_200_record_bulk_import_keeps_event_loop_responsive(tmp_
 # ---------------------------------------------------------------------------
 
 @pytest.mark.asyncio
+@pytest.mark.timing
 async def test_arr_media_info_offloads_blocking_config_provider():
     def slow_cfg():
         time.sleep(0.12)
@@ -325,7 +331,7 @@ async def test_arr_media_info_offloads_blocking_config_provider():
     result, max_lag_ms = await _measure_max_loop_lag_ms(info({"source": "sonarr", "arr_item_id": 1}))
 
     assert result == {}
-    assert max_lag_ms < 30.0, f"ArrMediaInfo.__call__ stalled event loop by {max_lag_ms:.2f} ms"
+    assert max_lag_ms < stall_limit_ms(30.0), f"ArrMediaInfo.__call__ stalled event loop by {max_lag_ms:.2f} ms"
 
 
 # ---------------------------------------------------------------------------
@@ -333,6 +339,7 @@ async def test_arr_media_info_offloads_blocking_config_provider():
 # ---------------------------------------------------------------------------
 
 @pytest.mark.asyncio
+@pytest.mark.timing
 async def test_reconcile_once_unc_mapped_reuses_resolver_and_keeps_exists_off_event_loop(tmp_path, monkeypatch):
     import os
     from integrations.path_resolver import PathResolver
@@ -526,7 +533,7 @@ async def test_reconcile_once_unc_mapped_reuses_resolver_and_keeps_exists_off_ev
     assert len(worker_exists_calls) == 6, (
         f"Expected 1 cached root check + 5 deferred file checks, got {len(worker_exists_calls)}: {worker_exists_calls}"
     )
-    assert max_lag_ms < 40.0, f"UNC-mapped reconcile_once stalled event loop by {max_lag_ms:.2f} ms"
+    assert max_lag_ms < stall_limit_ms(40.0), f"UNC-mapped reconcile_once stalled event loop by {max_lag_ms:.2f} ms"
 
 
 # ---------------------------------------------------------------------------
@@ -535,6 +542,7 @@ async def test_reconcile_once_unc_mapped_reuses_resolver_and_keeps_exists_off_ev
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("kind", ["done", "foreign_repaired"])
+@pytest.mark.timing
 async def test_autopilot_service_on_event_offloads_refresh_plex(tmp_path, monkeypatch, kind):
     from unittest.mock import MagicMock
     from services.autopilot.service import AutopilotService
@@ -571,7 +579,7 @@ async def test_autopilot_service_on_event_offloads_refresh_plex(tmp_path, monkey
 
         assert [p.replace("\\", "/") for p in refresh_paths] == ["/media/tv/Show/S01"]
         assert refresh_threads and all(tid != loop_thread_id for tid in refresh_threads)
-        assert max_lag_ms < 30.0, f"on_event({kind!r}) stalled event loop by {max_lag_ms:.2f} ms"
+        assert max_lag_ms < stall_limit_ms(30.0), f"on_event({kind!r}) stalled event loop by {max_lag_ms:.2f} ms"
     finally:
         store.close()
 

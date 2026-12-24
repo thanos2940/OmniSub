@@ -187,6 +187,7 @@ def test_sample_media_dir_skips_empty_paths_and_finds_reachable(monkeypatch, tmp
 
 
 @pytest.mark.asyncio
+@pytest.mark.timing
 async def test_full_health_runs_probes_concurrently_and_keeps_event_loop_responsive():
     """Slow probes overlap via asyncio.gather and blocking I/O is offloaded off the event loop."""
     import asyncio

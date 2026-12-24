@@ -465,6 +465,7 @@ def _ms_to_srt_tc(ms: int) -> str:
     return f"{h:02d}:{m:02d}:{s:02d},{ms_part:03d}"
 
 
+@pytest.mark.timing
 def test_apply_common_fixes_3000_cues_equivalence_and_performance():
     count = 3000
     rows = []

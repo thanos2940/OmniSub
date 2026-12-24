@@ -19,6 +19,7 @@ from utils import storage
 from routers.integrations import _webhook_deduplicator, WebhookDeduplicator
 import integrations.sonarr as sonarr_mod
 import integrations.radarr as radarr_mod
+from speed import stall_limit_ms
 
 
 @pytest.fixture
@@ -263,6 +264,7 @@ async def test_arr_test_path_timeout_on_hanging_smb(monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.timing
 async def test_arr_test_path_timeout_does_not_block_event_loop_when_os_path_exists_hangs(monkeypatch):
     import os
     import threading
@@ -328,4 +330,4 @@ async def test_arr_test_path_timeout_does_not_block_event_loop_when_os_path_exis
     assert event_loop_exists_calls == [], (
         f"os.path.exists was called on the event loop thread during timeout: {event_loop_exists_calls}"
     )
-    assert max_lag_ms < 40.0, f"arr_test_path timeout stalled event loop by {max_lag_ms:.2f} ms"
+    assert max_lag_ms < stall_limit_ms(40.0), f"arr_test_path timeout stalled event loop by {max_lag_ms:.2f} ms"

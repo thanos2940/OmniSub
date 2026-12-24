@@ -445,6 +445,7 @@ def test_test_media_probe_endpoint_single_stat_and_errors(client, tmp_path, monk
 
 
 @pytest.mark.asyncio
+@pytest.mark.timing
 async def test_probe_endpoints_offload_slow_nas_io(sample_project, tmp_path, monkeypatch):
     import threading
     import time

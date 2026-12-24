@@ -33,6 +33,7 @@ from utils.executors import (
     run_in_export_executor,
     shutdown_executors,
 )
+from speed import stall_limit_ms
 
 BACKEND_ROOT = Path(__file__).resolve().parent.parent
 
@@ -217,6 +218,7 @@ def _percentile(values: list[float], pct: float) -> float:
 # ---------------------------------------------------------------------------
 
 @pytest.mark.asyncio
+@pytest.mark.timing
 async def test_dashboard_100_project_fixture_heartbeat_under_25ms():
     from routers import dashboard
     from utils.storage_modules import stats_and_index
@@ -290,6 +292,7 @@ async def test_dashboard_concurrent_requests_single_flight_on_expired_cache(monk
 # ---------------------------------------------------------------------------
 
 @pytest.mark.asyncio
+@pytest.mark.timing
 async def test_export_retry_worker_250ms_smb_delay_heartbeat_under_25ms(tmp_path, monkeypatch):
     from services.worker.export_retry_worker import process_export_retry_item
     from utils.translation_queue import TranslationQueue, KIND_EXPORT_RETRY
@@ -716,6 +719,7 @@ def test_ast_zero_await_router_handlers_ratchet():
 
 
 @pytest.mark.asyncio
+@pytest.mark.timing
 async def test_sync_converted_routes_heartbeat_under_25ms(tmp_path, monkeypatch):
     """Concurrent calls to the four sync-converted routes keep event-loop stalls far below the blocking cost.
 
@@ -889,7 +893,7 @@ async def test_sync_converted_routes_heartbeat_under_25ms(tmp_path, monkeypatch)
     # A blocked loop would stall for the serial NAS stats: 150 x 3 ms = 450 ms (about 2.3 s on Windows, whose
     # ~15.6 ms timer tick stretches every sleep). The bound stays well under that, but above the ~100 ms worst
     # gaps a busy Windows CI runner shows with four handler threads sharing the GIL with the loop.
-    assert max_gap < 200.0, f"Max event-loop heartbeat gap too high: {max_gap:.2f}ms"
+    assert max_gap < stall_limit_ms(200.0), f"Max event-loop heartbeat gap too high: {max_gap:.2f}ms"
 
 
 # ---------------------------------------------------------------------------
@@ -897,6 +901,7 @@ async def test_sync_converted_routes_heartbeat_under_25ms(tmp_path, monkeypatch)
 # ---------------------------------------------------------------------------
 
 @pytest.mark.asyncio
+@pytest.mark.timing
 async def test_hot_offloaded_routes_heartbeat_under_25ms(tmp_path, monkeypatch):
     """Concurrent calls to get_episode, save_review_line, merge_episode_translation,
     bulk_update_project_priority, and get_job stay off the event loop with <25ms p95 heartbeat gaps."""
@@ -1168,6 +1173,7 @@ async def test_hybrid_async_routes_offload_blocking_io_and_preserve_contracts(tm
 
 @pytest.mark.asyncio
 @pytest.mark.real_auth
+@pytest.mark.timing
 async def test_auth_login_and_credentials_offload_pbkdf2_and_config_writes(monkeypatch):
     """Verify /api/auth/login and /api/auth/credentials offload PBKDF2 and config writes off the event loop."""
     import httpx
@@ -1294,7 +1300,7 @@ async def test_auth_login_and_credentials_offload_pbkdf2_and_config_writes(monke
             max_gap = max(gaps_ms)
             max_health = max(health_ms)
             assert median_gap < 30.0, f"{label} median heartbeat gap too high: {median_gap:.2f}ms"
-            assert max_gap < 200.0, f"{label} max heartbeat gap too high: {max_gap:.2f}ms"
+            assert max_gap < stall_limit_ms(200.0), f"{label} max heartbeat gap too high: {max_gap:.2f}ms"
             assert max_health < 200.0, f"{label} max /api/health latency too high: {max_health:.2f}ms"
     finally:
         auth_router._login_failures.clear()
@@ -1305,6 +1311,7 @@ async def test_auth_login_and_credentials_offload_pbkdf2_and_config_writes(monke
 # ---------------------------------------------------------------------------
 
 @pytest.mark.asyncio
+@pytest.mark.timing
 async def test_resolve_review_item_offloads_single_save_and_heartbeat_under_25ms(tmp_path, monkeypatch):
     """resolve_review_item runs disk/TM I/O off the event loop, saves once on final approval,
     keeps _export_tasks on the event loop, preserves 404/400 errors, and keeps 10ms heartbeat < 25ms."""
@@ -1407,6 +1414,7 @@ async def test_resolve_review_item_offloads_single_save_and_heartbeat_under_25ms
 
 
 @pytest.mark.asyncio
+@pytest.mark.timing
 async def test_blacklist_routes_offload_and_heartbeat_under_25ms(tmp_path, monkeypatch):
     """blacklist_and_retry and sibling blacklist routes offload SQLite, episode I/O, and
     subtitle export off the event loop, preserve export error handling, and keep heartbeat < 25ms."""
@@ -1530,6 +1538,7 @@ async def test_blacklist_routes_offload_and_heartbeat_under_25ms(tmp_path, monke
 # ---------------------------------------------------------------------------
 
 @pytest.mark.asyncio
+@pytest.mark.timing
 async def test_translate_project_missing_lines_heartbeat_and_export_executor(tmp_path, monkeypatch):
     """translate_project_missing_lines offloads scans/saves to threads and exports to omnisub-export."""
     import json
@@ -1614,6 +1623,7 @@ async def test_translate_project_missing_lines_heartbeat_and_export_executor(tmp
 
 
 @pytest.mark.asyncio
+@pytest.mark.timing
 async def test_targeted_retranslation_heartbeat_and_export_executor(tmp_path, monkeypatch):
     """_process_targeted_retranslation offloads episode scans/saves and exports to omnisub-export."""
     from services.translation import batch_runner
@@ -1703,6 +1713,7 @@ async def test_targeted_retranslation_heartbeat_and_export_executor(tmp_path, mo
 
 
 @pytest.mark.asyncio
+@pytest.mark.timing
 async def test_retranslation_for_comparison_heartbeat_sync_and_async_export(tmp_path, monkeypatch):
     """_process_retranslation_for_comparison offloads I/O and routes sync auto_export_fn to omnisub-export while supporting async callbacks."""
     from services.translation import batch_runner

@@ -13,6 +13,7 @@ from fastapi.testclient import TestClient
 
 from utils import storage
 from utils.storage_modules import config_store
+from speed import stall_limit_ms
 
 
 def test_sequential_loads_hit_snapshot_cache_with_at_most_one_json_read(tmp_path, monkeypatch):
@@ -185,6 +186,7 @@ def test_concurrent_writers_persist_all_keys_without_data_loss(tmp_path, monkeyp
 
 
 @pytest.mark.asyncio
+@pytest.mark.timing
 async def test_readers_and_event_loop_do_not_stall_during_slow_fsync(tmp_path, monkeypatch):
     """A 150 ms os.fsync delay in save_global_config causes zero lock wait in load_global_config
     and keeps event-loop heartbeat ticks far below the 150 ms delay."""
@@ -256,7 +258,7 @@ async def test_readers_and_event_loop_do_not_stall_during_slow_fsync(tmp_path, m
 
     # The save sleeps 150 ms in fsync: a blocked loop would show a gap of that size. The bound stays well under it
     # but above Windows' ~15.6 ms timer tick, which rounds every asyncio.sleep(0.002) up on its own.
-    assert max_tick_ms < 50.0, f"Event loop heartbeat stalled for {max_tick_ms:.2f} ms"
+    assert max_tick_ms < stall_limit_ms(50.0), f"Event loop heartbeat stalled for {max_tick_ms:.2f} ms"
     assert max(read_latencies_ms) < 10.0, f"Reader stalled for {max(read_latencies_ms):.2f} ms"
     # After save completes, reader immediately sees the updated value
     assert storage.load_global_config()["sonarr_url"] == "http://updated:8989"

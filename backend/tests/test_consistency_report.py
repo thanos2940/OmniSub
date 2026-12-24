@@ -347,6 +347,7 @@ class TestConsistencyBuildReport:
         # The inflected matching line DID trigger lazy stemming
         assert "μοναδικηλεξηεψιλον" in stemmed_words
 
+    @pytest.mark.timing
     def test_indexed_build_report_outperforms_unindexed_scan_with_identical_output(self):
         num_terms = 150
         num_episodes = 4

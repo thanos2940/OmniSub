@@ -25,6 +25,7 @@ from utils.translation_queue import (
     KIND_EXTRACTION,
     TranslationQueue,
 )
+from speed import stall_limit_ms
 
 
 @pytest.fixture
@@ -66,6 +67,7 @@ async def _measure_max_stall_ms(coro, tick_seconds: float = 0.01) -> float:
 
 
 @pytest.mark.asyncio
+@pytest.mark.timing
 async def test_run_loop_no_event_loop_stall_under_sqlite_write_lock(isolated_worker_env):
     """A 150ms SQLite write lock must not stall the shared asyncio event loop beyond 20ms."""
     queue, db_file, _ = isolated_worker_env
@@ -125,10 +127,11 @@ async def test_run_loop_no_event_loop_stall_under_sqlite_write_lock(isolated_wor
 
         max_stall_ms = await _measure_max_stall_ms(_exercise(), tick_seconds=0.01)
 
-    assert max_stall_ms < 20.0, f"Event loop stalled for {max_stall_ms:.2f}ms under 150ms SQLite write lock"
+    assert max_stall_ms < stall_limit_ms(20.0), f"Event loop stalled for {max_stall_ms:.2f}ms under 150ms SQLite write lock"
 
 
 @pytest.mark.asyncio
+@pytest.mark.timing
 async def test_process_extraction_item_no_event_loop_stall_under_nas_stat_latency(isolated_worker_env):
     """100ms simulated NAS stat latency in process_extraction_item must keep event-loop stall < 20ms."""
     queue, _, tmp_path = isolated_worker_env
@@ -180,7 +183,7 @@ async def test_process_extraction_item_no_event_loop_stall_under_nas_stat_latenc
 
     assert stat_calls["exists"] >= 2
     assert stat_calls["fingerprint"] == 1
-    assert max_stall_ms < 20.0, f"Event loop stalled for {max_stall_ms:.2f}ms under 100ms NAS stat latency"
+    assert max_stall_ms < stall_limit_ms(20.0), f"Event loop stalled for {max_stall_ms:.2f}ms under 100ms NAS stat latency"
     assert queue.get_item(item_id)["status"] == "completed"
 
 
@@ -274,6 +277,7 @@ async def test_work_hold_before_and_during_export_retry_claim_starts_no_tasks(is
 
 
 @pytest.mark.asyncio
+@pytest.mark.timing
 async def test_process_translation_item_no_event_loop_stall_and_reuses_scan(
     isolated_worker_env, monkeypatch
 ):
@@ -378,7 +382,7 @@ async def test_process_translation_item_no_event_loop_stall_and_reuses_scan(
     assert calls["find"] == 1
     assert calls["scan"] == 1, f"Expected scan_media_file to run once, got {calls['scan']}"
     assert calls["target_exists"] == 1
-    assert max_stall_ms < 20.0, (
+    assert max_stall_ms < stall_limit_ms(20.0), (
         f"Event loop stalled for {max_stall_ms:.2f}ms under 100ms NAS latency and 150ms SQLite write lock"
     )
     assert queue.get_item(item_id)["status"] == "completed"

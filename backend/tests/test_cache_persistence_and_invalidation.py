@@ -1089,6 +1089,7 @@ def test_persist_cache_metadata_merges_context_cache_slots_and_preserves_glossar
 # ============================================================================
 
 @pytest.mark.asyncio
+@pytest.mark.timing
 async def test_atomic_runner_cache_429_backoff_keeps_event_loop_heartbeat_responsive(monkeypatch):
     """During a 0.3s 429 backoff in cache creation, a 0.02s event-loop heartbeat keeps ticking."""
     from services.translation.atomic_runner import _translate_episode_atomic
@@ -1217,6 +1218,7 @@ async def test_get_or_create_cache_async_valid_hit_avoids_thread_pool_hop(monkey
 
 
 @pytest.mark.asyncio
+@pytest.mark.timing
 async def test_get_or_create_cache_async_cancellation_during_429_backoff_is_prompt(monkeypatch):
     """Cancelling during a 429 backoff raises CancelledError immediately without blocking a thread."""
     from utils.rate_limiter import RateLimiter

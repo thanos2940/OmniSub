@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from services.autopilot import media_inspect
+from speed import stall_limit_ms
 
 
 def _make_fake_greek_track(stream_index: int = 18):
@@ -448,6 +449,7 @@ def test_config_flags_and_error_fallback(tmp_path: Path, monkeypatch: pytest.Mon
 
 
 @pytest.mark.asyncio
+@pytest.mark.timing
 async def test_batch_translate_24_episodes_does_not_stall_event_loop(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
@@ -518,7 +520,7 @@ async def test_batch_translate_24_episodes_does_not_stall_event_loop(
     assert len(resp["item_ids"]) == 24
     assert all(isinstance(iid, str) and len(iid) > 0 for iid in resp["item_ids"])
     assert elapsed_ms < 500.0, f"24-episode batch_translate took {elapsed_ms:.1f}ms"
-    assert max_lag_ms < 50.0, f"Max event-loop lag was {max_lag_ms:.1f}ms"
+    assert max_lag_ms < stall_limit_ms(50.0), f"Max event-loop lag was {max_lag_ms:.1f}ms"
 
 
 _HEADER_ONLY_ASS = (

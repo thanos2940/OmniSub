@@ -34,6 +34,7 @@ from utils.rate_limiter import PerModelRateLimiter, RateLimiter
 from utils.model_resolver import resolve_model, get_daily_limit_policy
 from utils.translation_memory import TranslationMemory
 from utils import storage
+from speed import stall_limit_ms
 
 
 # ===========================================================================
@@ -44,6 +45,7 @@ class TestEventLoopNonBlockingAndDebouncingStress:
     """Adversarial stress-testing of JobsManager and RateLimiter debouncing and latency."""
 
     @pytest.mark.asyncio
+    @pytest.mark.timing
     async def test_concurrent_update_job_under_event_loop_latency(self, tmp_path):
         """
         Blast update_job with hundreds of concurrent updates across multiple jobs and threads.
@@ -119,7 +121,7 @@ class TestEventLoopNonBlockingAndDebouncingStress:
             # Assert event loop latency stayed low
             # In a non-blocking architecture, offloading to asyncio.to_thread keeps latency low.
             # Allow generous headroom for CI machines (15ms max)
-            assert max_loop_latency_ms < 15.0, f"Event loop latency exceeded 15ms: {max_loop_latency_ms:.2f}ms"
+            assert max_loop_latency_ms < stall_limit_ms(15.0), f"Event loop latency exceeded 15ms: {max_loop_latency_ms:.2f}ms"
 
             # Check that all jobs have correct in-memory state
             for jid in job_ids:
@@ -602,6 +604,7 @@ class TestConcurrentCancellationCompletionRaceStress:
                 assert mem_job.status == "cancelled" or mem_job.cancelled is True
 
     @pytest.mark.asyncio
+    @pytest.mark.timing
     async def test_event_loop_latency_under_continuous_cancellation_and_retries(self, tmp_path):
         """
         Verify that adding cancellation checks and retry logic does not introduce

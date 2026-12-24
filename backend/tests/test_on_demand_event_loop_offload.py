@@ -20,6 +20,7 @@ from services import on_demand
 import services.queue_service as queue_service
 from utils import paths, storage
 from utils.translation_queue import TranslationQueue
+from speed import stall_limit_ms
 
 BACKEND_ROOT = Path(__file__).resolve().parent.parent
 
@@ -239,6 +240,7 @@ def _setup_series_env(
 # ---------------------------------------------------------------------------
 
 @pytest.mark.asyncio
+@pytest.mark.timing
 async def test_lookup_keeps_event_loop_responsive_under_blocking_io(tmp_path, monkeypatch):
     _setup_series_env(tmp_path, monkeypatch, show_name="LookupShow", episode_count=16, target_count=8)
     storage.create_project("LookupShow", {"show_name": "LookupShow", "target_language": "Greek"})
@@ -294,10 +296,11 @@ async def test_lookup_keeps_event_loop_responsive_under_blocking_io(tmp_path, mo
     ep1 = next(e for e in result["episodes"] if e["episode_name"] == "S01E01")
     assert ep1["state"] == "available"
     assert ep1["origin"] == "other"
-    assert max_lag_ms < 50.0, f"lookup stalled event loop by {max_lag_ms:.2f} ms"
+    assert max_lag_ms < stall_limit_ms(50.0), f"lookup stalled event loop by {max_lag_ms:.2f} ms"
 
 
 @pytest.mark.asyncio
+@pytest.mark.timing
 async def test_create_request_keeps_event_loop_responsive_under_blocking_io(tmp_path, monkeypatch):
     from integrations.media_sync_engine import MediaSyncEngine
 
@@ -340,10 +343,11 @@ async def test_create_request_keeps_event_loop_responsive_under_blocking_io(tmp_
 
     assert len(result["episodes"]) == 8
     assert all(e["state"] == "queued" for e in result["episodes"])
-    assert max_lag_ms < 50.0, f"create_request stalled event loop by {max_lag_ms:.2f} ms"
+    assert max_lag_ms < stall_limit_ms(50.0), f"create_request stalled event loop by {max_lag_ms:.2f} ms"
 
 
 @pytest.mark.asyncio
+@pytest.mark.timing
 async def test_shift_subtitles_offloads_blocking_io_and_propagates_on_demand_error(tmp_path, monkeypatch):
     season = _setup_series_env(tmp_path, monkeypatch, show_name="ShiftShow", episode_count=1, target_count=1)
     # Remove the video file to also verify OnDemandError propagation from the worker thread.
@@ -375,10 +379,11 @@ async def test_shift_subtitles_offloads_blocking_io_and_propagates_on_demand_err
 
     assert err.status_code == 503
     assert err.code == "media_unreachable"
-    assert max_lag_ms < 50.0, f"shift_subtitles stalled event loop by {max_lag_ms:.2f} ms"
+    assert max_lag_ms < stall_limit_ms(50.0), f"shift_subtitles stalled event loop by {max_lag_ms:.2f} ms"
 
 
 @pytest.mark.asyncio
+@pytest.mark.timing
 async def test_translate_missing_keeps_event_loop_responsive_under_blocking_io(tmp_path, monkeypatch):
     from integrations.media_sync_engine import MediaSyncEngine
 
@@ -419,10 +424,11 @@ async def test_translate_missing_keeps_event_loop_responsive_under_blocking_io(t
 
     assert report["status"] == "success"
     assert report["queued_for_translation"] == 4
-    assert max_lag_ms < 50.0, f"translate_missing stalled event loop by {max_lag_ms:.2f} ms"
+    assert max_lag_ms < stall_limit_ms(50.0), f"translate_missing stalled event loop by {max_lag_ms:.2f} ms"
 
 
 @pytest.mark.asyncio
+@pytest.mark.timing
 async def test_on_demand_status_route_offloads_capabilities(monkeypatch):
     def slow_capabilities():
         time.sleep(0.12)
@@ -436,4 +442,4 @@ async def test_on_demand_status_route_offloads_capabilities(monkeypatch):
     )
 
     assert payload == {"sonarr": True, "radarr": False}
-    assert max_lag_ms < 50.0, f"on_demand_status stalled event loop by {max_lag_ms:.2f} ms"
+    assert max_lag_ms < stall_limit_ms(50.0), f"on_demand_status stalled event loop by {max_lag_ms:.2f} ms"

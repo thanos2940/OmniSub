@@ -147,6 +147,7 @@ async def test_broadcast_async_parallel_sends_not_blocked_by_stalled_client():
 
 
 @pytest.mark.asyncio
+@pytest.mark.timing
 async def test_broadcast_async_evicts_timed_out_and_failing_clients_and_closes():
     eb = EventBroadcaster(send_timeout=0.06)
     hung = FakeWebSocket(hang_send=True)
@@ -383,6 +384,7 @@ async def test_websocket_endpoint_pong_timeout_closes_and_disconnects(monkeypatc
 
 
 @pytest.mark.asyncio
+@pytest.mark.timing
 async def test_benchmark_five_clients_ten_events_stalled_client():
     """Five clients (1 stalled placed first + 4 healthy), 10 events.
 
@@ -413,6 +415,7 @@ async def test_benchmark_five_clients_ten_events_stalled_client():
 
 
 @pytest.mark.asyncio
+@pytest.mark.timing
 async def test_benchmark_five_clients_ten_events_hung_client():
     """Five clients (1 hung placed first + 4 healthy), 10 events.
 

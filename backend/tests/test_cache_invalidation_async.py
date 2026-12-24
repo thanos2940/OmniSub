@@ -21,6 +21,7 @@ from utils.cache_manager import (
     invalidate_project_cache_async,
     invalidate_project_tree_async,
 )
+from speed import stall_limit_ms
 
 
 def _seed_project(
@@ -80,6 +81,7 @@ def test_extract_and_clear_cache_metadata_deduplicates_without_remote_calls(monk
     mock_client.caches.delete.assert_not_called()
 
 
+@pytest.mark.timing
 def test_invalidate_project_cache_releases_project_lock_before_remote_delete(monkeypatch):
     """Verify storage.get_project_lock is released before _delete_remote_cache executes."""
     project_name = "LockReleaseShow"
@@ -136,9 +138,10 @@ def test_invalidate_project_cache_releases_project_lock_before_remote_delete(mon
 
 
 @pytest.mark.asyncio
+@pytest.mark.timing
 async def test_cascading_invalidation_heartbeat_stall_and_foreground_latency(monkeypatch):
     """
-    Regression test: 4-project cascading invalidation with 150ms simulated delete latency
+    Regression test: 4-project cascading invalidation with 500ms simulated delete latency
     must keep max event loop stall < 50ms, return promptly, and execute all remote deletes.
     """
     parent = "BenchParent"
@@ -153,7 +156,7 @@ async def test_cascading_invalidation_heartbeat_stall_and_foreground_latency(mon
     mock_client = MagicMock()
 
     def slow_delete(name):
-        time.sleep(0.15)
+        time.sleep(0.5)
         with deleted_lock:
             deleted.append(name)
 
@@ -185,8 +188,8 @@ async def test_cascading_invalidation_heartbeat_stall_and_foreground_latency(mon
         await hb_task
 
     assert set(invalidated_desc) == set(children)
-    assert max_stall_ms < 50.0, f"Event loop stalled for {max_stall_ms:.1f}ms (limit 50ms)"
-    assert fg_ms < 100.0, f"Foreground cascading invalidation took {fg_ms:.1f}ms (expected < 100ms)"
+    assert max_stall_ms < stall_limit_ms(50.0), f"Event loop stalled for {max_stall_ms:.1f}ms (limit 50ms)"
+    assert fg_ms < 400.0, f"Foreground cascading invalidation took {fg_ms:.1f}ms: it waited for a remote delete (500ms)"
 
     # Local metadata on all 4 projects must already be cleared on disk
     for name in [parent, *children]:
@@ -209,6 +212,7 @@ async def test_cascading_invalidation_heartbeat_stall_and_foreground_latency(mon
 
 
 @pytest.mark.asyncio
+@pytest.mark.timing
 async def test_update_project_cascade_does_not_stall_event_loop(monkeypatch):
     """Verify routers.projects.update_project awaits async tree invalidation without stalling."""
     from fastapi import BackgroundTasks
@@ -226,7 +230,7 @@ async def test_update_project_cascade_does_not_stall_event_loop(monkeypatch):
     mock_client = MagicMock()
 
     def slow_delete(name):
-        time.sleep(0.15)
+        time.sleep(0.5)
         with deleted_lock:
             deleted.append(name)
 
@@ -262,8 +266,8 @@ async def test_update_project_cascade_does_not_stall_event_loop(monkeypatch):
         stop_hb = True
         await hb_task
 
-    assert max_stall_ms < 50.0, f"update_project stalled event loop for {max_stall_ms:.1f}ms"
-    assert fg_ms < 120.0, f"update_project took {fg_ms:.1f}ms"
+    assert max_stall_ms < stall_limit_ms(50.0), f"update_project stalled event loop for {max_stall_ms:.1f}ms"
+    assert fg_ms < 400.0, f"update_project took {fg_ms:.1f}ms: it waited for a remote delete (500ms)"
 
     await drain_background_cache_deletes(timeout=3.0)
     assert set(deleted) == {
@@ -274,6 +278,7 @@ async def test_update_project_cascade_does_not_stall_event_loop(monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.timing
 async def test_background_delete_failures_and_timeouts_do_not_raise_or_block(monkeypatch):
     """Delete exceptions and per-delete timeouts must be swallowed and never block callers."""
     import utils.cache_manager as cm
@@ -289,7 +294,7 @@ async def test_background_delete_failures_and_timeouts_do_not_raise_or_block(mon
 
     mock_client.caches.delete.side_effect = flaky_delete
     monkeypatch.setattr("utils.cache_manager._get_client", lambda: mock_client)
-    monkeypatch.setattr(cm, "REMOTE_DELETE_TIMEOUT_SECONDS", 0.08)
+    monkeypatch.setattr(cm, "REMOTE_DELETE_TIMEOUT_SECONDS", 0.5)
 
     meta = {
         "context_cache_name": "cachedContents/err",
@@ -307,10 +312,10 @@ async def test_background_delete_failures_and_timeouts_do_not_raise_or_block(mon
         assert res is meta
         assert meta["context_cache_name"] is None
         assert meta["context_cache_slots"] == {}
-        assert fg_ms < 80.0, f"Foreground call blocked for {fg_ms:.1f}ms"
+        assert fg_ms < 400.0, f"Foreground call blocked for {fg_ms:.1f}ms"
 
-        # Drain waits for the 80ms timeout task to complete cleanly without raising
-        await drain_background_cache_deletes(timeout=1.0)
+        # Drain waits for the 500ms timeout task to complete cleanly without raising
+        await drain_background_cache_deletes(timeout=2.0)
     finally:
         release_hang.set()
 
@@ -411,6 +416,7 @@ async def test_project_bootstrap_does_not_hold_project_lock_during_slow_delete(m
 
 
 @pytest.mark.asyncio
+@pytest.mark.timing
 async def test_drain_background_cache_deletes_cancels_stragglers_within_timeout(monkeypatch):
     """Shutdown drain must wait briefly and cancel hung tasks cleanly within timeout."""
     release_hang = threading.Event()
@@ -426,6 +432,6 @@ async def test_drain_background_cache_deletes_cancels_stragglers_within_timeout(
         t0 = time.perf_counter()
         await drain_background_cache_deletes(timeout=0.05)
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
-        assert elapsed_ms < 250.0
+        assert elapsed_ms < 1500.0, f"Drain took {elapsed_ms:.1f}ms: it waited for the hung delete (5s)"
     finally:
         release_hang.set()

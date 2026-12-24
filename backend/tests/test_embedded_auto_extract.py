@@ -132,6 +132,7 @@ async def test_auto_extract_embedded_subs_pipeline(tmp_path, monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.timing
 async def test_embedded_extraction_offloads_nas_io_from_event_loop(isolate_test_data_dir, tmp_path, monkeypatch):
     """Regression test: NAS os.stat and metadata I/O stay off the event loop across single, auto, and batch extraction."""
     test_db = isolate_test_data_dir / "omnisub_test.db"

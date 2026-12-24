@@ -6,6 +6,7 @@ from utils.source_clean import align_and_carry_translations, _align_hunt_szymans
 from routers.schemas import SettingsRequest, ProjectSettings, ProjectMetadata
 
 
+@pytest.mark.timing
 def test_align_and_carry_translations_fast_window_10k():
     """Verify windowed LCS matching completes in < 0.5s for 10k rows without OOM."""
     n_cues = 10000
@@ -232,6 +233,7 @@ def test_align_hunt_szymanski_prefix_suffix_fast_paths():
     assert res_del[10]["translated"] == "T11"
 
 
+@pytest.mark.timing
 def test_align_hunt_szymanski_high_duplication_fallback(monkeypatch):
     """Verify >1,000,000 candidate pairs in the untrimmed middle triggers _align_windowed fallback."""
     windowed_calls = []
@@ -270,6 +272,7 @@ def test_align_hunt_szymanski_high_duplication_fallback(monkeypatch):
     assert carried_count == n_rep
 
 
+@pytest.mark.timing
 def test_align_and_carry_translations_2k_latency_budget():
     """Verify 2,000-cue realistic re-import completes well below 2D DP latency."""
     n_cues = 2000
@@ -407,6 +410,7 @@ def test_align_and_carry_translations_repeated_short_cue_no_lockout():
     assert result_lines[50].get("translated") == "Ναι-50"
 
 
+@pytest.mark.timing
 def test_align_and_carry_translations_10k_scattered_edits_and_repeats():
     """Verify 10,000-cue alignment with 5% scattered edits and 20% repeated cues runs in < 0.5s."""
     n_cues = 10000
@@ -485,6 +489,7 @@ def test_align_and_carry_translations_large_file_low_ratio_rejected():
     assert all("translations" not in line for line in result_lines)
 
 
+@pytest.mark.timing
 def test_align_and_carry_translations_heavy_repetition_and_non_translatable():
     """Verify large files with heavily repeated unanchored blocks and non-translatable cues align fast and safely."""
     old_lines = []

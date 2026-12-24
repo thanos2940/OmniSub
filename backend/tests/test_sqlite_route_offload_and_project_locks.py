@@ -30,6 +30,7 @@ from routers.schemas import BatchTranslateRequest, PipelineRequest, TranslateReq
 from utils import storage
 from utils.jobs_manager import jobs
 from utils.translation_queue import KIND_TRANSLATION, TranslationQueue
+from speed import stall_limit_ms
 
 BACKEND_ROOT = Path(__file__).resolve().parent.parent
 
@@ -208,7 +209,8 @@ async def _measure_max_event_loop_lag_ms(coro, interval_s: float = 0.01) -> tupl
 
 
 @pytest.mark.asyncio
-async def test_sqlite_write_lock_250ms_heartbeat_under_15ms(isolated_sqlite_env, monkeypatch):
+@pytest.mark.timing
+async def test_sqlite_write_lock_250ms_keeps_heartbeat_running(isolated_sqlite_env, monkeypatch):
     from routers.episodes import retranslate_episode
     from routers.pipeline import translate_episode
     from routers.queue import (
@@ -247,7 +249,7 @@ async def test_sqlite_write_lock_250ms_heartbeat_under_15ms(isolated_sqlite_env,
     locker.join(timeout=5.0)
     assert res["item_id"]
     assert elapsed_ms >= 200.0, f"Expected translate_episode to wait on SQLite lock, elapsed={elapsed_ms:.1f}ms"
-    assert max_lag < 15.0, f"translate_episode stalled event loop: max_lag={max_lag:.2f}ms"
+    assert max_lag < stall_limit_ms(15.0), f"translate_episode stalled event loop: max_lag={max_lag:.2f}ms"
 
     # 2. retranslate_episode under 250 ms SQLite write lock
     _, locker = _hold_sqlite_write_lock(db_path, 0.25)
@@ -259,7 +261,7 @@ async def test_sqlite_write_lock_250ms_heartbeat_under_15ms(isolated_sqlite_env,
     locker.join(timeout=5.0)
     assert res["item_id"]
     assert elapsed_ms >= 200.0, f"Expected retranslate_episode to wait on SQLite lock, elapsed={elapsed_ms:.1f}ms"
-    assert max_lag < 15.0, f"retranslate_episode stalled event loop: max_lag={max_lag:.2f}ms"
+    assert max_lag < stall_limit_ms(15.0), f"retranslate_episode stalled event loop: max_lag={max_lag:.2f}ms"
 
     # 3. cancel_all_queue_items under 250 ms SQLite write lock
     _, locker = _hold_sqlite_write_lock(db_path, 0.25)
@@ -272,7 +274,7 @@ async def test_sqlite_write_lock_250ms_heartbeat_under_15ms(isolated_sqlite_env,
     assert res["status"] == "success"
     assert res["cancelled_count"] >= 2
     assert elapsed_ms >= 200.0, f"Expected cancel_all to wait on SQLite lock, elapsed={elapsed_ms:.1f}ms"
-    assert max_lag < 15.0, f"cancel_all_queue_items stalled event loop: max_lag={max_lag:.2f}ms"
+    assert max_lag < stall_limit_ms(15.0), f"cancel_all_queue_items stalled event loop: max_lag={max_lag:.2f}ms"
 
     # 4. delete_queue_item under 250 ms SQLite write lock
     tq = TranslationQueue()
@@ -284,7 +286,7 @@ async def test_sqlite_write_lock_250ms_heartbeat_under_15ms(isolated_sqlite_env,
     locker.join(timeout=5.0)
     assert res == {"status": "success", "deleted": True}
     assert elapsed_ms >= 200.0, f"Expected delete_queue_item to wait on SQLite lock, elapsed={elapsed_ms:.1f}ms"
-    assert max_lag < 15.0, f"delete_queue_item stalled event loop: max_lag={max_lag:.2f}ms"
+    assert max_lag < stall_limit_ms(15.0), f"delete_queue_item stalled event loop: max_lag={max_lag:.2f}ms"
 
     # 5. clear_queue under 250 ms SQLite write lock
     _, locker = _hold_sqlite_write_lock(db_path, 0.25)
@@ -294,7 +296,7 @@ async def test_sqlite_write_lock_250ms_heartbeat_under_15ms(isolated_sqlite_env,
     locker.join(timeout=5.0)
     assert res["status"] == "success"
     assert elapsed_ms >= 200.0, f"Expected clear_queue to wait on SQLite lock, elapsed={elapsed_ms:.1f}ms"
-    assert max_lag < 15.0, f"clear_queue stalled event loop: max_lag={max_lag:.2f}ms"
+    assert max_lag < stall_limit_ms(15.0), f"clear_queue stalled event loop: max_lag={max_lag:.2f}ms"
 
     # 6. check_daily_limit under 250 ms SQLite write lock
     paused_id = tq.enqueue(proj, "S01E04", priority=1, options={"model": "gemini-2.5-flash"}, lang="", kind=KIND_TRANSLATION)
@@ -313,7 +315,7 @@ async def test_sqlite_write_lock_250ms_heartbeat_under_15ms(isolated_sqlite_env,
     assert res["status"] == "success"
     assert res["cleared"] == ["gemini-2.5-flash"]
     assert elapsed_ms >= 200.0, f"Expected check_daily_limit to wait on SQLite lock, elapsed={elapsed_ms:.1f}ms"
-    assert max_lag < 15.0, f"check_daily_limit stalled event loop: max_lag={max_lag:.2f}ms"
+    assert max_lag < stall_limit_ms(15.0), f"check_daily_limit stalled event loop: max_lag={max_lag:.2f}ms"
 
 
 # ---------------------------------------------------------------------------
@@ -322,6 +324,7 @@ async def test_sqlite_write_lock_250ms_heartbeat_under_15ms(isolated_sqlite_env,
 
 
 @pytest.mark.asyncio
+@pytest.mark.timing
 async def test_unrelated_project_start_does_not_wait_for_batch_translate(isolated_sqlite_env, monkeypatch):
     from routers.pipeline import batch_translate, start_pipeline
 

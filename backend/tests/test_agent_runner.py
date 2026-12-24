@@ -2403,6 +2403,7 @@ class TestSubmissionConcurrency:
         assert summaries.get("S01E01") == "Johnny disappears from the coastal station late at night."
         assert summaries.get("S01E02") == "The team searches the Harbor Precinct for clues at dawn."
 
+    @pytest.mark.timing
     def test_multi_lane_distinct_show_submission_scales_near_o1(self, tmp_path, monkeypatch):
         import threading
         from services.agent_tasks import submission as submission_mod
@@ -2416,7 +2417,7 @@ class TestSubmissionConcurrency:
 
         monkeypatch.setattr(agent_cli, "call_model", fast_model)
 
-        io_delay = 0.12  # 0.24s per submission (TM + export); serialized 4-lane would be >= 0.96s
+        io_delay = 0.25  # 0.5s per submission (TM + export); serialized 4-lane would be >= 2s
         state = {"active": 0, "peak": 0, "first_enter": None, "last_exit": None}
         state_lock = threading.Lock()
 
@@ -2463,7 +2464,7 @@ class TestSubmissionConcurrency:
         assert runner.session["episodes"] == 4
         assert state["peak"] >= 3
         wall = state["last_exit"] - state["first_enter"]
-        # 4 lanes overlapping 0.24s of I/O should finish well under the 0.96s serialized floor.
-        assert wall < 0.72, f"Expected near-O(1) submission overlap across 4 shows, got {wall:.3f}s (peak={state['peak']})"
+        # 4 lanes overlapping 0.5s of I/O should finish well under the 2s serialized floor.
+        assert wall < 1.5, f"Expected near-O(1) submission overlap across 4 shows, got {wall:.3f}s (peak={state['peak']})"
 
 
