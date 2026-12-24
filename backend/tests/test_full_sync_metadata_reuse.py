@@ -151,6 +151,13 @@ class TestFullSyncMetadataReuseAndCoalescing:
         first = await engine.full_sync()
         assert first.new_projects == 5
 
+        # Pin arr_last_sync and warm library caches to verify steady-state sync updates SQLite + caches without disk writes
+        pinned_ts = "2020-01-01T00:00:00"
+        for p_name in storage.list_projects():
+            storage.update_project_metadata(p_name, {"arr_last_sync": pinned_ts})
+        assert storage.get_library()["last_sync"] == pinned_ts
+        assert storage.get_arr_library()["last_sync"] == pinned_ts
+
         # Second sync is a steady-state no-op sync over 5 existing projects
         fsync_calls = 0
         orig_fsync = os.fsync
@@ -173,11 +180,27 @@ class TestFullSyncMetadataReuseAndCoalescing:
         assert second.new_projects == 0
         # 5 existing projects: 1 preload each, 0 reloads in _sync_series/_sync_movie/re_enable_project
         assert mock_load.call_count == 5
-        # 1 coalesced update_project_metadata per existing project, 0 direct save_project_metadata
-        assert mock_update.call_count == 5
+        # Substantive fields unchanged -> 0 project.json writes (no-op write contract)
+        assert mock_update.call_count == 0
         assert mock_save.call_count == 0
-        # Exactly 1 os.fsync per existing project (down from 2)
-        assert fsync_calls == 5
+        assert fsync_calls == 0
+
+        # project.json stays untouched while SQLite projects_index and warm library caches get fresh timestamps
+        projects_root = str(Path(storage.PROJECTS_DIR).resolve())
+        indexed = {r["name"]: r for r in metadata_index.list_projects_index(projects_root)}
+        assert len(indexed) == 5
+        for p_name, row in indexed.items():
+            assert row["arr_last_sync"] != pinned_ts
+            assert storage.load_project_metadata(p_name)["arr_last_sync"] == pinned_ts
+
+        lib = storage.get_library()
+        arr_lib = storage.get_arr_library()
+        assert lib["last_sync"] != pinned_ts
+        assert arr_lib["last_sync"] != pinned_ts
+        for entry in lib["series"] + lib["movies"]:
+            assert entry["arr_last_sync"] != pinned_ts
+        for entry in arr_lib["series"] + arr_lib["movies"]:
+            assert entry["arr_last_sync"] != pinned_ts
 
     @pytest.mark.asyncio
     async def test_o1_sibling_inheritance_avoids_quadratic_scans(self, tmp_path, monkeypatch):

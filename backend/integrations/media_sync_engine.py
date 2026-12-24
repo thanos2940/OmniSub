@@ -517,6 +517,7 @@ class MediaSyncEngine:
                 )
 
         # --- Sonarr & Radarr sync (concurrent when both enabled) ---
+        pending_sync_timestamps: List[Tuple[str, str]] = []
         sonarr_enabled = bool(self.sonarr and self.sonarr.enabled and self.sonarr.api_key)
         radarr_enabled = bool(self.radarr and self.radarr.enabled and self.radarr.api_key)
 
@@ -576,6 +577,7 @@ class MediaSyncEngine:
                             existing_projects_set,
                             preloaded_meta=all_project_meta.get(project_name),
                             inheritance_index=inheritance_index,
+                            pending_sync_timestamps=pending_sync_timestamps,
                         )
                         if sync_info:
                             result.synced_series.append(sync_info)
@@ -635,6 +637,7 @@ class MediaSyncEngine:
                             parse_srt,
                             existing_projects_set,
                             preloaded_meta=all_project_meta.get(project_name),
+                            pending_sync_timestamps=pending_sync_timestamps,
                         )
                         if sync_info:
                             result.synced_movies.append(sync_info)
@@ -761,6 +764,11 @@ class MediaSyncEngine:
         ]
         await asyncio.gather(*[re_enable_project(p, existing_project_meta.get(p)) for p in re_enable_candidates])
 
+        if pending_sync_timestamps:
+            await loop.run_in_executor(
+                None, self._flush_sync_timestamps, storage, pending_sync_timestamps
+            )
+
         _progress(98.0, "Finalizing sync...")
         logger.info(
             f"MediaSyncEngine complete: {result.new_projects} new projects, "
@@ -772,6 +780,48 @@ class MediaSyncEngine:
     # ------------------------------------------------------------------
     # Metadata update helper
     # ------------------------------------------------------------------
+
+    @staticmethod
+    def _has_substantive_metadata_changes(preloaded_meta: Optional[Dict], updates: Dict) -> bool:
+        """Return True if preloaded_meta is absent or any non-timestamp field in updates differs."""
+        if preloaded_meta is None:
+            return True
+        for k, v in updates.items():
+            if k == "arr_last_sync":
+                continue
+            if k not in preloaded_meta or preloaded_meta[k] != v:
+                return True
+        return False
+
+    @staticmethod
+    def _flush_sync_timestamps(storage, items: List[Tuple[str, str]]) -> None:
+        """Persist queued arr_last_sync timestamps in one SQLite commit and one cache patch."""
+        if not items:
+            return
+        latest_by_project: Dict[str, str] = {}
+        for project_name, ts in items:
+            if project_name and ts:
+                prev = latest_by_project.get(project_name)
+                if prev is None or ts > prev:
+                    latest_by_project[project_name] = ts
+        if not latest_by_project:
+            return
+
+        flush_fn = getattr(storage, "batch_update_sync_timestamps", None)
+        if callable(flush_fn):
+            flush_fn(latest_by_project)
+            return
+
+        try:
+            from utils import metadata_index
+            from utils.storage_modules.atomic_io import _get_resolved_projects_dir
+            from utils.storage_modules.stats_and_index import batch_update_library_cache_sync_timestamps
+
+            projects_root = str(_get_resolved_projects_dir())
+            metadata_index.batch_update_arr_last_sync(projects_root, list(latest_by_project.items()))
+            batch_update_library_cache_sync_timestamps(latest_by_project, projects_root=projects_root)
+        except Exception as e:
+            logger.debug(f"Failed to flush sync timestamps: {e}")
 
     @staticmethod
     def _update_project_metadata(storage, project_name: str, updates: Dict) -> Optional[Dict]:
@@ -800,6 +850,7 @@ class MediaSyncEngine:
         episodes: Any = _UNSET,
         episode_files: Any = _UNSET,
         dir_scans_out: Optional[Dict[str, Any]] = None,
+        pending_sync_timestamps: Optional[List[Tuple[str, str]]] = None,
     ) -> Optional[Dict]:
         """Create/update project and import episodes for one series.
 
@@ -1490,9 +1541,20 @@ class MediaSyncEngine:
             if episode_filter is None:
                 final_updates["arr_total_episodes"] = total_with_file
                 final_updates["arr_translated_episodes"] = translated_count
-            updated_meta = await loop.run_in_executor(
-                None, self._update_project_metadata, storage, project_name, final_updates
-            )
+            if self._has_substantive_metadata_changes(preloaded_meta, final_updates):
+                updated_meta = await loop.run_in_executor(
+                    None, self._update_project_metadata, storage, project_name, final_updates
+                )
+            else:
+                updated_meta = preloaded_meta
+                sync_ts = final_updates.get("arr_last_sync")
+                if sync_ts:
+                    if pending_sync_timestamps is not None:
+                        pending_sync_timestamps.append((project_name, sync_ts))
+                    else:
+                        await loop.run_in_executor(
+                            None, self._flush_sync_timestamps, storage, [(project_name, sync_ts)]
+                        )
             if updated_meta and episode_filter is not None and episodes_changed:
                 await loop.run_in_executor(None, storage.update_project_stats_on_change, project_name)
         elif episode_filter is None:
@@ -1773,6 +1835,7 @@ class MediaSyncEngine:
         preloaded_meta: Optional[Dict] = None,
         *,
         dir_scans_out: Optional[Dict[str, Any]] = None,
+        pending_sync_timestamps: Optional[List[Tuple[str, str]]] = None,
     ) -> Optional[Dict]:
         """Create/update project and import subtitle for one movie."""
         loop = asyncio.get_running_loop()
@@ -1828,9 +1891,19 @@ class MediaSyncEngine:
 
         if not raw_media_path:
             if not is_new:
-                await loop.run_in_executor(
-                    None, self._update_project_metadata, storage, project_name, header_updates
-                )
+                if self._has_substantive_metadata_changes(preloaded_meta, header_updates):
+                    await loop.run_in_executor(
+                        None, self._update_project_metadata, storage, project_name, header_updates
+                    )
+                else:
+                    sync_ts = header_updates.get("arr_last_sync")
+                    if sync_ts:
+                        if pending_sync_timestamps is not None:
+                            pending_sync_timestamps.append((project_name, sync_ts))
+                        else:
+                            await loop.run_in_executor(
+                                None, self._flush_sync_timestamps, storage, [(project_name, sync_ts)]
+                            )
             result.skipped_no_subs += 1
             return {
                 "title": movie_title,
@@ -2146,9 +2219,23 @@ class MediaSyncEngine:
         }
         if not is_new:
             final_updates = {**header_updates, **final_updates}
-        await loop.run_in_executor(
-            None, self._update_project_metadata, storage, project_name, final_updates
-        )
+            if self._has_substantive_metadata_changes(preloaded_meta, final_updates):
+                await loop.run_in_executor(
+                    None, self._update_project_metadata, storage, project_name, final_updates
+                )
+            else:
+                sync_ts = final_updates.get("arr_last_sync")
+                if sync_ts:
+                    if pending_sync_timestamps is not None:
+                        pending_sync_timestamps.append((project_name, sync_ts))
+                    else:
+                        await loop.run_in_executor(
+                            None, self._flush_sync_timestamps, storage, [(project_name, sync_ts)]
+                        )
+        else:
+            await loop.run_in_executor(
+                None, self._update_project_metadata, storage, project_name, final_updates
+            )
 
         return {
             "title": movie_title,
