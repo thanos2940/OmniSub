@@ -11,7 +11,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        n: [1, 2, 3, 4, 5, 6, 7, 8]
+        n: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
     defaults:
       run:
         working-directory: backend
@@ -28,10 +28,6 @@ jobs:
           cache-dependency-path: backend/requirements.lock.txt
       - run: pip install -q -r requirements.lock.txt -r requirements-dev.txt
       - run: |
-          if [ ${{ matrix.n }} -le 5 ]; then
-            python -m pytest -q -p no:cacheprovider -p iocp_debug $(ls tests/test_*.py | awk '$0 <= "tests/test_embedded_target_extract.py"') || true
-          elif [ ${{ matrix.n }} -le 7 ]; then
-            python -m pytest -q -p no:cacheprovider -p iocp_debug tests/test_e*.py || true
-          else
-            for i in $(seq 1 25); do python -m pytest -q -p no:cacheprovider -p iocp_debug tests/test_embedded_target_extract.py 2>&1 | tail -30 || true; done
-          fi
+          export IOCP_LOG=$RUNNER_TEMP/iocp.txt
+          python -m pytest -q -p no:cacheprovider -p iocp_debug $(ls tests/test_*.py | awk '$0 <= "tests/test_embedded_target_extract.py"') || true
+          echo ==IOCP; cat $RUNNER_TEMP/iocp.txt; echo ==END
