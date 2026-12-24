@@ -447,6 +447,8 @@ class SubmissionMixin:
         if tm_wb.error:
             logger.warning(f"Failed to harvest Translation Memory: {tm_wb.error}")
 
+        if new_terms or (folder / aw.TERMS_FILE).is_file():
+            self._vocab(project_name)  # reads the episodes, so not under the project lock; kept for _merge_terms
         with storage.get_project_lock(project_name):
             # Song lyrics memory: store translated lyrics for reuse across episodes
             try:

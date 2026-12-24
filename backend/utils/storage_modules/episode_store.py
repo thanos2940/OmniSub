@@ -704,9 +704,6 @@ def load_episode(project_name: str, episode_name: str) -> Optional[Dict]:
     if not data_file.exists():
         return None
 
-    # Read before taking the episode lock: it takes the project lock, whose holders may wait for this episode.
-    proj_meta = load_project_metadata(project_name)
-
     lock = get_episode_lock(project_name, episode_name)
     with lock:
         with open(data_file, 'r', encoding='utf-8') as f:
@@ -718,6 +715,7 @@ def load_episode(project_name: str, episode_name: str) -> Optional[Dict]:
             result = {"data": result}
             write_json_atomic(data_file, result)
 
+        proj_meta = load_project_metadata(project_name)
         primary_lang = proj_meta.get("target_language", "Greek") if proj_meta else "Greek"
         primary_code = to_code(primary_lang)
 

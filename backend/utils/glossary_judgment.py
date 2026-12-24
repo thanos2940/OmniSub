@@ -176,8 +176,7 @@ def _load_vocabulary(project_name: str, episodes: List[str]) -> Set[str]:
     def originals() -> Iterator[str]:   # one episode in memory at a time
         nonlocal complete
         for ep in names:
-            # The stamp is of the file as it was read. Loading reads the project too: its lock comes first.
-            with storage.get_project_lock(project_name), storage.get_episode_lock(project_name, ep):
+            with storage.get_episode_lock(project_name, ep):   # the stamp is of the file as it was read
                 try:
                     cues = storage.load_episode_data(project_name, ep) or []
                 except Exception:

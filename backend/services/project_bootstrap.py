@@ -299,6 +299,8 @@ def bootstrap_project(project_name: str, ask: Callable[[str], str], *, service, 
                 with write_lock or nullcontext():
                     _record(project_name, bootstrap_error=str(e)[:300], bootstrap_error_at=failed_at)
             return result
+        if want_terms and found["terms"]:
+            service._vocab(project_name)  # reads the episodes, so not under the project lock; kept for _merge_terms
         with write_lock or nullcontext():
             guide_saved = bool(want_guide and found["guide"] and service.save_context_guide(project_name, found["guide"]))
             added = service._merge_terms(project_name, found["terms"], code)["added"] if want_terms else 0

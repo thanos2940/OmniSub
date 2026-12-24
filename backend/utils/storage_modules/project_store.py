@@ -29,7 +29,11 @@ _project_locks_lock = threading.Lock()
 
 
 def _get_project_lock(project_name: str) -> threading.RLock:
-    """Return a per-project threading.RLock for thread-safe metadata operations."""
+    """Return a per-project threading.RLock for thread-safe metadata operations.
+
+    Lock order: an episode lock may be held while taking this one, never the other way round. Saving and
+    loading an episode read its project, so code holding this lock must not load, save or lock an episode.
+    """
     with _project_locks_lock:
         if project_name not in _project_locks:
             _project_locks[project_name] = threading.RLock()

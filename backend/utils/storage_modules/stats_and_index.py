@@ -150,70 +150,78 @@ def _index_episode(
         pass
 
 
+def _store_project_stats(project_name: str, meta: Dict, non_sibling_count: int, translated: int) -> None:
+    """Write the episode counts into project.json; the caller holds the project lock and just loaded ``meta``."""
+    from utils.storage_modules.project_store import save_project_metadata
+
+    if meta.get("type") == "movie" or meta.get("arr_media_type") == "movie":
+        total_count = 1 if non_sibling_count > 0 else 0
+        translated_count = 1 if translated > 0 else 0
+    else:
+        current_total = meta.get("arr_total_episodes")
+        if current_total is None:
+            current_total = non_sibling_count
+        else:
+            current_total = max(current_total, non_sibling_count)
+
+        total_count = current_total
+        translated_count = translated
+
+    meta["arr_total_episodes"] = total_count
+    meta["arr_translated_episodes"] = translated_count
+
+    save_project_metadata(project_name, meta)
+
+
 def update_project_stats_on_change(project_name: str) -> None:
     """Recalculate project stats based on imported episodes and update project.json."""
     from utils.storage_modules.project_store import (
         load_project_metadata,
-        save_project_metadata,
         _get_project_lock,
     )
     from utils.storage_modules.episode_store import list_episodes, load_episode_metadata
 
-    with _get_project_lock(project_name):
-        meta = load_project_metadata(project_name)
-        if not meta:
-            return
-
+    def _indexed_counts() -> Optional[Tuple[int, int]]:
         # Fast path: fetch (non_sibling_total, translated_count) in one indexed query
         # instead of scanning the episodes directory and reading sibling metadata files.
-        indexed_counts = None
         try:
             from utils import metadata_index
-            indexed_counts = metadata_index.count_project_episodes(project_name)
+            return metadata_index.count_project_episodes(project_name)
         except Exception:
-            indexed_counts = None
+            return None
 
-        if indexed_counts is not None:
-            non_sibling_count, translated = indexed_counts
-        else:
-            episodes = list_episodes(project_name)
-
-            # Filter out sibling episodes
-            non_siblings = []
-            for ep_name in episodes:
-                if ' [' in ep_name:
-                    ep_meta = load_episode_metadata(project_name, ep_name)
-                    if ep_meta and ep_meta.get("arr_secondary_of"):
-                        continue
-                non_siblings.append(ep_name)
-
-            non_sibling_count = len(non_siblings)
-            translated = 0
-            for ep_name in non_siblings:
+    def _scanned_counts() -> Tuple[int, int]:
+        non_siblings = []
+        for ep_name in list_episodes(project_name):
+            if ' [' in ep_name:
                 ep_meta = load_episode_metadata(project_name, ep_name)
-                if ep_meta and (
-                    ep_meta.get("arr_has_target")
-                    or ep_meta.get("translated")
-                ):
-                    translated += 1
+                if ep_meta and ep_meta.get("arr_secondary_of"):
+                    continue
+            non_siblings.append(ep_name)
 
-        if meta.get("type") == "movie" or meta.get("arr_media_type") == "movie":
-            total_count = 1 if non_sibling_count > 0 else 0
-            translated_count = 1 if translated > 0 else 0
-        else:
-            current_total = meta.get("arr_total_episodes")
-            if current_total is None:
-                current_total = non_sibling_count
-            else:
-                current_total = max(current_total, non_sibling_count)
+        translated_total = 0
+        for ep_name in non_siblings:
+            ep_meta = load_episode_metadata(project_name, ep_name)
+            if ep_meta and (
+                ep_meta.get("arr_has_target")
+                or ep_meta.get("translated")
+            ):
+                translated_total += 1
+        return len(non_siblings), translated_total
 
-            total_count = current_total
-            translated_count = translated
-
-        meta["arr_total_episodes"] = total_count
-        meta["arr_translated_episodes"] = translated_count
-
-        save_project_metadata(project_name, meta)
+    counts = None
+    while True:
+        with _get_project_lock(project_name):
+            meta = load_project_metadata(project_name)
+            if not meta:
+                return
+            # Counted under the lock, so the last writer stores the latest numbers.
+            counts = _indexed_counts() or counts
+            if counts is not None:
+                _store_project_stats(project_name, meta, *counts)
+                return
+        # Reading episodes takes their locks, which must not happen while holding the project lock.
+        counts = _scanned_counts()
 
 
 def _title_counts(
