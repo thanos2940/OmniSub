@@ -713,3 +713,95 @@ class TestSeriesSyncOptimizations:
         assert mock_probe.call_count == 0
         assert mock_load_proj.call_count == 0
 
+    @pytest.mark.asyncio
+    async def test_dual_format_steady_state_zero_sibling_disk_reads_and_indexed_lookup(
+        self, tmp_path, monkeypatch
+    ):
+        engine = _make_engine(sonarr_enabled=True, radarr_enabled=False)
+        series_dir = tmp_path / "media" / "DualFastShow" / "Season 01"
+        series_dir.mkdir(parents=True, exist_ok=True)
+        ass_text = (
+            "[Script Info]\nTitle: Test\nScriptType: v4.00+\n\n"
+            "[V4+ Styles]\n"
+            "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n"
+            "Style: Default,Arial,20,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,2,10,10,10,1\n\n"
+            "[Events]\n"
+            "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+            "Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,Hello\n"
+        )
+        ep_list = []
+        ep_files = []
+        for idx in range(1, 6):
+            stem = f"DualFastShow - S01E{idx:02d}"
+            vid = series_dir / f"{stem}.mkv"
+            vid.write_bytes(b"video")
+            (series_dir / f"{stem}.en.ass").write_text(ass_text, encoding="utf-8")
+            (series_dir / f"{stem}.en.srt").write_text(SAMPLE_EN_SRT, encoding="utf-8")
+            (series_dir / f"{stem}.el.ass").write_text(ass_text, encoding="utf-8")
+            (series_dir / f"{stem}.el.srt").write_text(SAMPLE_EL_SRT, encoding="utf-8")
+            ep_list.append({
+                "id": 500 + idx,
+                "seasonNumber": 1,
+                "episodeNumber": idx,
+                "title": f"Ep {idx}",
+                "hasFile": True,
+                "episodeFileId": 5000 + idx,
+            })
+            ep_files.append({"id": 5000 + idx, "path": str(vid)})
+
+        s_data = {
+            "id": 306,
+            "title": "DualFastShow",
+            "seriesType": "anime",
+            "path": str(series_dir.parent),
+        }
+        monkeypatch.setattr("integrations.media_sync_engine.get_episodes", AsyncMock(return_value=ep_list))
+        monkeypatch.setattr("integrations.media_sync_engine.get_episode_files", AsyncMock(return_value=ep_files))
+
+        # Initial sync imports all 5 base (.ass) and 5 sibling (.srt) episodes
+        first = SyncResult()
+        await engine._sync_series(s_data, "DualFastShow", first, storage, parse_srt, set())
+        assert first.errors == []
+        assert first.new_episodes == 10
+
+        # Steady-state sync: 0 load_episode_metadata calls, 0 episode_dir calls,
+        # 0 media.parent.iterdir() calls, and indexed dir_index passed to same_format_target
+        preloaded = storage.load_project_metadata("DualFastShow")
+        media_iterdir_calls = []
+        orig_iterdir = Path.iterdir
+
+        def tracking_iterdir(path_self):
+            if path_self == series_dir:
+                media_iterdir_calls.append(path_self)
+            return orig_iterdir(path_self)
+
+        monkeypatch.setattr(Path, "iterdir", tracking_iterdir)
+        with (
+            patch.object(storage, "load_episode_metadata", wraps=storage.load_episode_metadata) as mock_load_ep,
+            patch.object(storage, "episode_dir", wraps=storage.episode_dir) as mock_ep_dir,
+            patch.object(engine.scanner, "same_format_target", wraps=engine.scanner.same_format_target) as mock_same_fmt,
+        ):
+            second = SyncResult()
+            await engine._sync_series(
+                s_data,
+                "DualFastShow",
+                second,
+                storage,
+                parse_srt,
+                {"DualFastShow"},
+                preloaded_meta=preloaded,
+            )
+
+        assert second.errors == []
+        assert second.new_episodes == 0
+        assert second.updated_episodes == 0
+        assert second.removed_episodes == 0
+        assert mock_load_ep.call_count == 0
+        assert mock_ep_dir.call_count == 0
+        assert media_iterdir_calls == []
+        assert mock_same_fmt.call_count == 5
+        for call in mock_same_fmt.call_args_list:
+            dir_index = call.kwargs.get("dir_index")
+            assert isinstance(getattr(dir_index, "subs_by_stem", None), dict)
+
+

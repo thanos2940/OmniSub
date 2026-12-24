@@ -1259,3 +1259,141 @@ async def test_duplicate_movie_titles_do_not_collide(temp_storage, tmp_path, mon
     assert "The Power (2020)" in project_names
     assert "The Power (2025)" in project_names
 
+
+def test_same_format_target_indexed_parity(tmp_path):
+    """Verify same_format_target with dir_index matches linear file scanning exactly."""
+    media_dir = tmp_path / "Season 01"
+    media_dir.mkdir(parents=True)
+    for name in (
+        "Show.S01E01.mkv",
+        "Show.S01E01.en.ass",
+        "Show.S01E01.en.srt",
+        "Show.S01E01.el.ass",
+        "Show.S01E01.el.srt",
+        "Show.S01E01.greek.srt",
+        "Show.S01E02.mkv",
+        "Show.S01E02.en.srt",
+        "Show.S01E02.gre.srt",
+    ):
+        (media_dir / name).write_text("x", encoding="utf-8")
+
+    svc = SubtitleScannerService(source_lang_code="en", target_lang_code="el")
+    dir_scan = svc.scan_directory(str(media_dir))
+    assert dir_scan.accessible
+
+    for stem in ("Show.S01E01", "show.s01e01", "Show.S01E02", "Show.S01E99"):
+        for ext in (".ass", ".srt", ".ssa", "srt"):
+            expected = svc.same_format_target(dir_scan.files, stem, ext)
+            indexed = svc.same_format_target(dir_scan.files, stem, ext, dir_index=dir_scan.index)
+            assert indexed == expected
+
+    # Indexed lookup works even when files=None
+    assert svc.same_format_target(None, "Show.S01E01", ".srt", dir_index=dir_scan.index) == str(
+        media_dir / "Show.S01E01.el.srt"
+    )
+    # Plain dict without subs_by_stem falls back cleanly to scanning files
+    assert svc.same_format_target(dir_scan.files, "Show.S01E01", ".srt", dir_index={}) == str(
+        media_dir / "Show.S01E01.el.srt"
+    )
+
+
+@pytest.mark.asyncio
+async def test_primary_format_flip_bypasses_stale_prefetched_state(
+    setup_storage, tmp_path, mock_arr_clients
+):
+    """When .ass arrives next to an existing translated .srt episode, _migrate_primary_format_flip
+    moves the .srt to [srt] mid-sync. _sync_secondary_formats must bypass stale prefetched_ep_state
+    for that episode so the migrated sibling's translations are preserved rather than overwritten."""
+    tv_dir = tmp_path / "tv" / "Show Title" / "Season 01"
+    tv_dir.mkdir(parents=True, exist_ok=True)
+    (tv_dir / "Show Title.S01E01.mkv").touch()
+    (tv_dir / "Show Title.S01E01.en.srt").write_text(SAMPLE_SRT, encoding="utf-8")
+
+    project_name = "Show Title"
+    storage.create_project(project_name, {
+        "show_name": "Show Title",
+        "target_language": "Greek",
+        "settings": {"translate_all_source_formats": True},
+    })
+
+    resolver = PathResolver(mappings=[
+        {"remote": "/mock/tv/Show Title", "local": str(tv_dir.parent)}
+    ])
+    engine = MediaSyncEngine(
+        sonarr_config=SonarrConfig(api_key="key", enabled=True),
+        resolver=resolver,
+        target_lang_code="el",
+        target_language="Greek",
+    )
+
+    # First sync: imports S01E01 from .srt
+    await engine.full_sync()
+    ep = storage.load_episode(project_name, "S01E01")
+    ep["data"][0]["translated"] = "Γεια σου κόσμε"
+    ep["data"][0]["translations"] = {"el": "Γεια σου κόσμε"}
+    meta = storage.load_episode_metadata(project_name, "S01E01")
+    meta["translated"] = True
+    meta["translation_status"] = "completed"
+    storage.save_episode(project_name, "S01E01", ep["data"], meta)
+
+    # Now an .ass arrives alongside the .srt -> primary format flip!
+    (tv_dir / "Show Title.S01E01.en.ass").write_text(SAMPLE_ASS, encoding="utf-8")
+
+    result = await engine.full_sync()
+    assert result.errors == []
+
+    base_meta = storage.load_episode_metadata(project_name, "S01E01")
+    assert base_meta.get("original_format") == "ass"
+    assert base_meta.get("arr_alt_formats") == ["srt"]
+
+    sib_ep = storage.load_episode(project_name, "S01E01 [srt]")
+    assert sib_ep is not None
+    assert sib_ep["data"][0]["translated"] == "Γεια σου κόσμε"
+    sib_meta = storage.load_episode_metadata(project_name, "S01E01 [srt]")
+    assert sib_meta.get("arr_secondary_of") == "S01E01"
+    assert sib_meta.get("translated") is True
+
+
+@pytest.mark.asyncio
+async def test_unreadable_existing_sibling_preserves_alt_format(
+    setup_storage, mock_media_dir, mock_arr_clients, monkeypatch
+):
+    """If re-importing an existing sibling fails to read its subtitle file, its extension
+    must remain in base_meta['arr_alt_formats'] because its stored metadata still exists."""
+    project_name = "Show Title"
+    storage.create_project(project_name, {
+        "show_name": "Show Title",
+        "target_language": "Greek",
+        "settings": {"translate_all_source_formats": True},
+    })
+
+    resolver = PathResolver(mappings=[
+        {"remote": "/mock/tv/Show Title", "local": str(mock_media_dir["dir"].parent)}
+    ])
+    engine = MediaSyncEngine(
+        sonarr_config=SonarrConfig(api_key="key", enabled=True),
+        resolver=resolver,
+        target_lang_code="el",
+        target_language="Greek",
+    )
+
+    await engine.full_sync()
+    assert storage.load_episode_metadata(project_name, "S01E01").get("arr_alt_formats") == ["srt"]
+
+    # Change .srt content so fingerprint changes (triggering sibling re-import),
+    # then simulate _read_file failure for that sibling path.
+    mock_media_dir["en_srt"].write_text(SAMPLE_SRT + "\n2\n00:00:03,000 --> 00:00:04,000\nNew line\n", encoding="utf-8")
+    real_read_file = engine._read_file
+
+    def failing_read(path):
+        if str(path) == str(mock_media_dir["en_srt"]):
+            return None
+        return real_read_file(path)
+
+    monkeypatch.setattr(engine, "_read_file", failing_read)
+
+    result = await engine.full_sync()
+    assert any("Cannot read sibling subtitle" in w for w in result.warnings)
+    assert storage.load_episode_metadata(project_name, "S01E01").get("arr_alt_formats") == ["srt"]
+
+

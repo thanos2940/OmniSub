@@ -1282,6 +1282,7 @@ class MediaSyncEngine:
             # An .ass that has appeared next to the .srt this episode was imported from
             # makes the .ass the new primary. Move the old episode to its sibling name
             # first, or the import below overwrites its translations.
+            migrated_sibling = None
             if should_import and existing_meta:
                 migrated_sibling = await loop.run_in_executor(
                     None, self._migrate_primary_format_flip,
@@ -1293,6 +1294,7 @@ class MediaSyncEngine:
 
             item["existing_meta"] = existing_meta
             item["was_imported"] = False
+            item["migrated_sibling"] = migrated_sibling
 
             if should_import:
                 logger.debug(f"  [{episode_name}] Reading subtitle file...")
@@ -1423,6 +1425,7 @@ class MediaSyncEngine:
             episode_name = item["episode_name"]
             existing_meta = item.get("existing_meta")
             was_imported = bool(item.get("was_imported"))
+            migrated_sibling = item.get("migrated_sibling")
             has_secondary_subs = bool(scan and scan.source_subs and len(scan.source_subs) > 1)
             if not has_secondary_subs and not was_imported and not (existing_meta and existing_meta.get("arr_alt_formats")):
                 continue
@@ -1436,6 +1439,7 @@ class MediaSyncEngine:
             p_dir = str(Path(media_path).parent)
             dir_scan = dir_scans.get(p_dir)
             dir_files = dir_scan.files if dir_scan is not None and dir_scan.accessible else None
+            dir_index = dir_scan.index if dir_scan is not None and dir_scan.accessible else None
 
             base_extra_meta = {
                 "episode_title": ep_title,
@@ -1457,6 +1461,8 @@ class MediaSyncEngine:
                 dir_files,
                 fingerprint_map,
                 None if was_imported else existing_meta,
+                dir_index,
+                None if migrated_sibling else prefetched_ep_state,
             )
             seen_episode_names.update(seen_siblings)
 
@@ -1581,6 +1587,8 @@ class MediaSyncEngine:
         dir_files=None,
         fingerprints: Optional[Dict[str, Optional[str]]] = None,
         base_meta: Optional[Dict] = None,
+        dir_index: Optional[dict] = None,
+        prefetched_ep_state: Optional[Dict] = None,
     ) -> set:
         """Import/maintain sibling episodes for every non-primary source format in
         scan.source_subs. Returns the set of sibling episode names that are 'seen'
@@ -1597,7 +1605,10 @@ class MediaSyncEngine:
 
         media = Path(media_path)
         stem = self.scanner._get_clean_stem(media)
-        if dir_files is not None:
+        has_indexed_subs = isinstance(getattr(dir_index, "subs_by_stem", None), dict)
+        if has_indexed_subs:
+            files = dir_files
+        elif dir_files is not None:
             files = list(dir_files)
         else:
             if not media.parent.exists():
@@ -1622,10 +1633,17 @@ class MediaSyncEngine:
             seen_exts.add(ext)
             deduped_secondaries.append(source_path)
 
+        seen_formats = []
         for source_path in deduped_secondaries:
             ext = Path(source_path).suffix.lstrip('.').lower()
             sib_name = secondary_episode_name(base_episode_name, ext)
-            existing_meta = storage.load_episode_metadata(project_name, sib_name)
+            if prefetched_ep_state is not None:
+                sib_state = prefetched_ep_state.get(sib_name)
+                existing_meta = sib_state.meta if sib_state is not None else None
+                data_file_exists = sib_state.has_data if sib_state is not None else False
+            else:
+                existing_meta = storage.load_episode_metadata(project_name, sib_name)
+                data_file_exists = None
 
             if existing_meta is None and not create_new:
                 continue
@@ -1634,14 +1652,17 @@ class MediaSyncEngine:
                 fp = fingerprints[source_path]
             else:
                 fp = self._fingerprint(source_path)
-            tgt_path = self.scanner.same_format_target(files, stem, "." + ext)
+            tgt_path = self.scanner.same_format_target(
+                files, stem, "." + ext, dir_index=dir_index
+            )
             has_target = bool(tgt_path)
 
             should_import = True
             if existing_meta:
-                data_file = storage.episode_dir(project_name, sib_name) / "data.json"
+                if data_file_exists is None:
+                    data_file_exists = (storage.episode_dir(project_name, sib_name) / "data.json").exists()
                 old_fp = existing_meta.get("arr_sub_fingerprint")
-                if not data_file.exists() or not existing_meta.get("arr_media_path"):
+                if not data_file_exists or not existing_meta.get("arr_media_path"):
                     should_import = True
                 elif fp is None:
                     should_import = False
@@ -1656,6 +1677,8 @@ class MediaSyncEngine:
                 srt_content = self._read_file(source_path)
                 if not srt_content:
                     result.warnings.append(f"Cannot read sibling subtitle: {source_path}")
+                    if existing_meta is not None:
+                        seen_formats.append(ext)
                     continue
 
                 target_srt_content = None
@@ -1721,14 +1744,7 @@ class MediaSyncEngine:
                     storage.save_episode_metadata(project_name, sib_name, existing_meta, False)
 
             seen_siblings.add(sib_name)
-
-        # Collect formats for all siblings whose source file is on disk
-        seen_formats = []
-        for source_path in deduped_secondaries:
-            ext = Path(source_path).suffix.lstrip('.').lower()
-            sib_name = secondary_episode_name(base_episode_name, ext)
-            if storage.load_episode_metadata(project_name, sib_name) is not None:
-                seen_formats.append(ext)
+            seen_formats.append(ext)
 
         if base_meta is None:
             base_meta = storage.load_episode_metadata(project_name, base_episode_name)
@@ -2106,6 +2122,7 @@ class MediaSyncEngine:
                     dir_scan.files if dir_scan.accessible else None,
                     fingerprint_map,
                     None if was_imported else existing_meta,
+                    dir_scan.index if dir_scan.accessible else None,
                 )
                 _seen.update(seen_siblings)
 
