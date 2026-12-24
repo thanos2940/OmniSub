@@ -667,6 +667,30 @@ async def _translate_episode_atomic(
                 log=f"{episode_name}: context cache '{target_name}' expired or missing; falling back to uncached requests.",
             )
 
+    def _auxiliary_cache_kwargs(aux_model: Optional[str]) -> Dict[str, Any]:
+        """Return cache kwargs for auxiliary passes when the active translation cache matches aux_model."""
+        if not use_context_cache:
+            return {}
+        provider = (
+            storage.get_project_setting(project_meta or {}, "ai_provider")
+            or global_config.get("ai_provider")
+            or "cloud"
+        )
+        if isinstance(provider, str) and provider.strip().lower() == "local":
+            return {}
+        active_cache = failover_state.get("context_cache_name")
+        active_cache_model = failover_state.get("cache_model")
+        if not active_cache or not aux_model or not active_cache_model:
+            return {}
+        if str(aux_model).lower().startswith(("local", "ollama", "lmstudio", "vllm")):
+            return {}
+        if aux_model != active_cache_model:
+            return {}
+        return {
+            "cache_name": active_cache,
+            "on_cache_invalidated": _handle_stale_cache,
+        }
+
     if use_context_cache and _untranslated:
         failover_state["cached_system_instruction"] = cached_system_instruction
         try:
@@ -997,6 +1021,7 @@ async def _translate_episode_atomic(
                                     rate_limiter=failover_state["rate_limiter"],
                                     glossary=glossary,
                                     vocab=_glossary_vocab,
+                                    **_auxiliary_cache_kwargs(_repair_model),
                                 )
                                 for g in still_missing:
                                     repaired_val = (parsed_srt[g].get("translations") or {}).get(target_lang_code) or (
@@ -1688,6 +1713,7 @@ async def _translate_episode_atomic(
                     rate_limiter=failover_state["rate_limiter"],
                     glossary=glossary,
                     vocab=_glossary_vocab,
+                    **_auxiliary_cache_kwargs(_repair_model),
                 )
             except DailyLimitExhausted as dle:
                 if daily_limit_policy == "auto_fallback" and await _handle_daily_limit_failover(dle):
@@ -1702,6 +1728,7 @@ async def _translate_episode_atomic(
                             rate_limiter=failover_state["rate_limiter"],
                             glossary=glossary,
                             vocab=_glossary_vocab,
+                            **_auxiliary_cache_kwargs(failover_state["model_name"]),
                         )
                     except Exception as re_err:
                         logger.warning(f"Batched missing line repair retry failed: {re_err}")
@@ -1796,6 +1823,7 @@ async def _translate_episode_atomic(
                         glossary=glossary,
                         vocab=_glossary_vocab,
                         translate_lyrics=translate_lyrics,
+                        **_auxiliary_cache_kwargs(_ctx_model),
                     )
                     for i in still_missing:
                         fallback_trans = (recovered_map.get(i) or "").strip()
@@ -1995,6 +2023,7 @@ async def _translate_episode_atomic(
                     primary_code, _repair_model, failover_state["rate_limiter"],
                     glossary=glossary,
                     vocab=_glossary_vocab,
+                    **_auxiliary_cache_kwargs(_repair_model),
                 )
                 update_job(job_id, log=f"{episode_name}: repair pass fixed {_fixed}/{len(_tickets)} line(s).")
                 qc_stages["repair"] = f"ok ({_fixed}/{len(_tickets)})"
@@ -2008,6 +2037,7 @@ async def _translate_episode_atomic(
                         primary_code, failover_state["model_name"], failover_state["rate_limiter"],
                         glossary=glossary,
                         vocab=_glossary_vocab,
+                        **_auxiliary_cache_kwargs(failover_state["model_name"]),
                     )
                     update_job(job_id, log=f"{episode_name}: repair pass fixed {_fixed}/{len(_tickets)} line(s).")
                     qc_stages["repair"] = f"ok ({_fixed}/{len(_tickets)})"
@@ -2077,6 +2107,7 @@ async def _translate_episode_atomic(
                         max_reconcile = global_config.get("reconcile_max_lines", 30)
                         if total_minority <= max_reconcile:
                             update_job(job_id, log=f"Found {len(drift_findings)} drifting terms affecting {total_minority} line(s). Re-translating...")
+                            _reconcile_model = resolve_model("reconciliation", project_meta)
                             retranslated_count = await _retranslate_minority_lines(
                                 project_name=project_name,
                                 parsed_srt=parsed_srt,
@@ -2084,7 +2115,8 @@ async def _translate_episode_atomic(
                                 target_lang_code=target_lang_code,
                                 target_lang_name=target_lang,
                                 job_id=job_id,
-                                rate_limiter=rate_limiter
+                                rate_limiter=rate_limiter,
+                                **_auxiliary_cache_kwargs(_reconcile_model),
                             )
                             if retranslated_count > 0:
                                 update_job(job_id, log=f"Reconciled {retranslated_count} lines successfully.")
@@ -2137,6 +2169,7 @@ async def _translate_episode_atomic(
                     retranslation_threshold=review_threshold,
                     target_lang_code=target_lang_code,
                     primary_code=primary_code,
+                    **_auxiliary_cache_kwargs(review_model),
                 )
 
                 if review_results:

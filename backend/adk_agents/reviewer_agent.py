@@ -15,6 +15,7 @@ Scoring dimensions:
 from google.adk.agents import Agent
 from .llm_factory import create_model
 from typing import Dict, List, Optional
+from utils.cache_manager import glossary_term_sort_key
 from utils.character_profiles import PERSON_TYPES
 from utils.translation_rules import _is_greek
 from utils.structured_output import ReviewResponse, use_structured_output
@@ -30,16 +31,17 @@ def _build_glossary_ref(glossary: Dict, max_terms: int = 30) -> str:
     """Build a compact glossary reference for the reviewer.
 
     Only includes the most relevant terms (person/character names first,
-    then other types) to stay within token budget.
+    then other types) in canonical sort order to stay within token budget
+    and maximize prompt prefix stability.
     """
     if not glossary or not glossary.get("terms"):
         return "(none)"
 
     terms = glossary["terms"]
 
-    # Prioritize person/character names — highest mistranslation risk
-    persons = [t for t in terms if _is_person_term(t)]
-    others = [t for t in terms if not _is_person_term(t)]
+    # Prioritize person/character names — highest mistranslation risk — in canonical order
+    persons = sorted((t for t in terms if _is_person_term(t)), key=glossary_term_sort_key)
+    others = sorted((t for t in terms if not _is_person_term(t)), key=glossary_term_sort_key)
     ordered = persons + others
 
     lines = []
@@ -61,12 +63,19 @@ def _build_glossary_ref(glossary: Dict, max_terms: int = 30) -> str:
     return "\n".join(lines)
 
 
-def _build_reviewer_instruction(
-    target_language: str,
-    glossary_ref: str,
-    structured: bool,
+def build_reviewer_instruction(
+    target_language: str = "Greek",
+    glossary: Optional[Dict] = None,
+    *,
+    include_glossary: bool = True,
+    structured: bool = False,
 ) -> str:
-    """Build reviewer system instructions with Greek rules gated to Greek targets."""
+    """Build the reviewer scoring rubric and output rules, with Greek rules gated to Greek targets.
+
+    When ``include_glossary`` is False (e.g., when reusing a cached project bible
+    via ``request_rules``), omits the inline glossary block while keeping all
+    reviewer scoring criteria and output requirements.
+    """
     is_greek = _is_greek(target_language)
 
     if is_greek:
@@ -99,7 +108,7 @@ def _build_reviewer_instruction(
 ]"""
         empty_rule = "- If everything looks good, output an empty array: []"
 
-    return f"""You are a {target_language} subtitle translation quality reviewer.
+    base = f"""You are a {target_language} subtitle translation quality reviewer.
 
 For each source/translation pair you receive, score on these dimensions (0.0 to 1.0):
 {dimensions}
@@ -111,10 +120,10 @@ Rules:
 - If all scores are >= 0.85 for a line, omit it entirely.
 {empty_rule}
 {lang_rules}
-- Flag untranslated words left in the source language unless they are marked [KEEP] in the glossary.
-
-Glossary reference:
-{glossary_ref}"""
+- Flag untranslated words left in the source language unless they are marked [KEEP] in the glossary."""
+    if not include_glossary:
+        return base
+    return f"{base}\n\nGlossary reference:\n{_build_glossary_ref(glossary)}"
 
 
 def create_reviewer_agent(
@@ -128,11 +137,10 @@ def create_reviewer_agent(
     Uses a low temperature for consistent, deterministic scoring.
     Designed to run on Flash (cheap, fast) rather than Pro.
     """
-    glossary_ref = _build_glossary_ref(glossary)
     structured = use_structured_output(model_name)
-    instruction = _build_reviewer_instruction(
+    instruction = build_reviewer_instruction(
         target_language=target_language,
-        glossary_ref=glossary_ref,
+        glossary=glossary,
         structured=structured,
     )
 

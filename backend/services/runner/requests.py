@@ -227,6 +227,7 @@ class RequestsMixin:
         system_instruction: Optional[str] = None,
         cache_name: Optional[str] = None,
         on_cache_invalidated: Optional[Callable[[str], Any]] = None,
+        role: str = "translation",
     ) -> agent_cli.Reply:
         """One request to the Gemini API through Omnisub's model seam (rate limiter, usage and cost
         telemetry, the Gemini safety setting). No text back counts as a failure, with the reason."""
@@ -243,7 +244,7 @@ class RequestsMixin:
             gen_kwargs: Dict[str, Any] = {
                 "system_instruction": system_instruction,
                 "cache_name": cache_name,
-                "role": "translation",
+                "role": role,
                 "on_blocked": blocked.append,
             }
             if on_cache_invalidated is not None:
@@ -307,6 +308,55 @@ class RequestsMixin:
         except Exception:
             return None
 
+    def _make_rescue_cache_invalidator(
+        self,
+        project: str,
+        api_model: str,
+        cache_state: Dict[str, Optional[str]],
+        on_clear: Optional[Callable[[], None]] = None,
+    ) -> Callable[[Optional[str]], None]:
+        """Build a stale-cache invalidation callback for the shared project rescue cache slot."""
+        def _on_cache_invalidated(stale_name: Optional[str] = None) -> None:
+            current_name = cache_state.get("cache_name")
+            if not current_name:
+                return
+            if stale_name and current_name != stale_name:
+                return
+            target_name = stale_name or current_name
+            cache_state["cache_name"] = None
+            if on_clear is not None:
+                on_clear()
+            try:
+                from utils.cache_manager import (
+                    _make_slot_key,
+                    invalidate_cache_slot,
+                    persist_cache_metadata,
+                )
+
+                project_meta = (
+                    storage.load_resolved_project_metadata(project) if project else None
+                )
+                if not isinstance(project_meta, dict) and project:
+                    project_meta = storage.load_project_metadata(project)
+                if isinstance(project_meta, dict):
+                    meta_copy = copy.deepcopy(project_meta)
+                    invalidate_cache_slot(
+                        meta_copy,
+                        api_model,
+                        target_language=meta_copy.get("target_language", ""),
+                        structured=False,
+                        stale_cache_name=target_name,
+                        prompt_family="rescue",
+                    )
+                    slot_key = _make_slot_key(
+                        api_model, meta_copy.get("target_language", ""), False, prompt_family="rescue",
+                    )
+                    persist_cache_metadata(project, meta_copy, slot_key=slot_key)
+            except Exception:
+                pass
+
+        return _on_cache_invalidated
+
     def _has_gemini_api_key(self) -> bool:
         return bool(self._get_gemini_api_key())
 
@@ -367,45 +417,12 @@ class RequestsMixin:
             cache_name = self._resolve_rescue_cache(project, api_model, static_inst)
             if cache_name:
                 cache_state: Dict[str, Optional[str]] = {"cache_name": cache_name}
-
-                def _on_rescue_cache_invalidated(stale_name: Optional[str] = None) -> None:
-                    current_name = cache_state.get("cache_name")
-                    if not current_name:
-                        return
-                    if stale_name and current_name != stale_name:
-                        return
-                    target_name = stale_name or current_name
-                    cache_state["cache_name"] = None
-                    start_opts.pop("cache_name", None)
-                    try:
-                        from utils.cache_manager import (
-                            _make_slot_key,
-                            invalidate_cache_slot,
-                            persist_cache_metadata,
-                        )
-
-                        project_meta = (
-                            storage.load_resolved_project_metadata(project) if project else None
-                        )
-                        if not isinstance(project_meta, dict) and project:
-                            project_meta = storage.load_project_metadata(project)
-                        if isinstance(project_meta, dict):
-                            meta_copy = copy.deepcopy(project_meta)
-                            invalidate_cache_slot(
-                                meta_copy,
-                                api_model,
-                                target_language=meta_copy.get("target_language", ""),
-                                structured=False,
-                                stale_cache_name=target_name,
-                                prompt_family="rescue",
-                            )
-                            slot_key = _make_slot_key(
-                                api_model, meta_copy.get("target_language", ""), False, prompt_family="rescue",
-                            )
-                            persist_cache_metadata(project, meta_copy, slot_key=slot_key)
-                    except Exception:
-                        pass
-
+                _on_rescue_cache_invalidated = self._make_rescue_cache_invalidator(
+                    project,
+                    api_model,
+                    cache_state,
+                    on_clear=lambda: start_opts.pop("cache_name", None),
+                )
                 start_opts["cache_name"] = cache_name
                 start_opts["cache_state"] = cache_state
                 start_opts["on_cache_invalidated"] = _on_rescue_cache_invalidated
