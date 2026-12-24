@@ -1265,6 +1265,152 @@ def test_apply_output_conformance_collapses_three_short_srt_and_ass_lines():
     assert rows[3]["translations"]["el"] == tag_only
     assert rows[4]["translated"] == dash_three
     assert rows[4]["translations"]["el"] == dash_three
+# -------------------- literal angle brackets & curly-brace placeholders
+
+def test_literal_angle_bracket_comparisons_count_as_visible_text():
+    from utils.subtitle_conformance import (
+        apply_wrapping,
+        flag_violations,
+        measure_line,
+        split_visual_lines,
+    )
+
+    text = "Verify that a < b and c > d before we run the test"  # 50 visible chars
+    assert len(text) == 50
+
+    m = measure_line(text, "00:00:01,000 --> 00:00:03,000")
+    assert m["char_count"] == 50
+    assert m["max_line_len"] == 50
+    assert m["line_count"] == 1
+    assert split_visual_lines(text) == [text]
+
+    # wrap_text must wrap the 50-char comparison line under the 42-char limit.
+    wrapped = wrap_text(text, 42)
+    lines = wrapped.split("\n")
+    assert len(lines) == 2
+    assert all(_visible_len(l) <= 42 for l in lines)
+    assert "a < b and c > d" in " ".join(lines)
+
+    # flag_violations must flag the unwrapped 50-char comparison line.
+    flag_rows = [{"timecode": "00:00:01,000 --> 00:00:04,000", "original": "src", "translated": text}]
+    assert flag_violations(flag_rows, LIMITS) == 1
+    assert flag_rows[0]["needs_review"] is True
+    assert "line 50 > 42 chars" in flag_rows[0]["review_issues"]
+
+    # apply_wrapping must wrap the overlong comparison line.
+    wrap_rows = [_row(text)]
+    assert apply_wrapping(wrap_rows, LIMITS) == 1
+    assert "\n" in wrap_rows[0]["translated"]
+    assert all(_visible_len(l) <= 42 for l in wrap_rows[0]["translated"].split("\n"))
+
+
+def test_literal_curly_brace_placeholders_count_as_visible_text():
+    from utils.subtitle_conformance import (
+        apply_wrapping,
+        flag_violations,
+        measure_line,
+        split_visual_lines,
+    )
+
+    text = "Sign in with {username} and {password_token} to continue!"  # 57 visible chars
+    assert len(text) == 57
+
+    m = measure_line(text, "00:00:01,000 --> 00:00:04,000")
+    assert m["char_count"] == 57
+    assert m["max_line_len"] == 57
+    assert m["line_count"] == 1
+    assert split_visual_lines(text) == [text]
+
+    # wrap_text must wrap the 57-char placeholder cue under the 42-char limit.
+    wrapped = wrap_text(text, 42)
+    lines = wrapped.split("\n")
+    assert len(lines) == 2
+    assert all(_visible_len(l) <= 42 for l in lines)
+    assert "{username}" in wrapped
+    assert "{password_token}" in wrapped
+
+    # flag_violations must flag the unwrapped 57-char placeholder cue.
+    flag_rows = [_row(text)]
+    assert flag_violations(flag_rows, LIMITS) == 1
+    assert flag_rows[0]["needs_review"] is True
+    assert "line 57 > 42 chars" in flag_rows[0]["review_issues"]
+
+    # apply_wrapping must wrap the overlong placeholder cue.
+    wrap_rows = [_row(text)]
+    assert apply_wrapping(wrap_rows, LIMITS) == 1
+    assert "\n" in wrap_rows[0]["translated"]
+    assert all(_visible_len(l) <= 42 for l in wrap_rows[0]["translated"].split("\n"))
+
+
+def test_cross_line_angle_brackets_preserve_visual_line_splits():
+    from utils.subtitle_conformance import measure_line, split_visual_lines
+
+    two_line_cmp = "Check x < 5\nand y > 10"
+    assert split_visual_lines(two_line_cmp) == ["Check x < 5", "and y > 10"]
+    m = measure_line(two_line_cmp, "00:00:01,000 --> 00:00:04,000")
+    assert m["line_count"] == 2
+    assert m["max_line_len"] == len("Check x < 5")
+    assert m["char_count"] == len("Check x < 5") + len("and y > 10")
+
+    # Even when `<a` starts with a letter, a newline before `>` prevents matching across lines.
+    letter_cross_line = "Check x <a\nand y > 10"
+    assert split_visual_lines(letter_cross_line) == ["Check x <a", "and y > 10"]
+    m_letter = measure_line(letter_cross_line, "00:00:01,000 --> 00:00:04,000")
+    assert m_letter["line_count"] == 2
+    assert m_letter["char_count"] == len("Check x <a") + len("and y > 10")
+
+
+def test_mixed_literal_brackets_braces_with_valid_html_and_ass_tags():
+    from utils.subtitle_conformance import (
+        apply_wrapping,
+        flag_violations,
+        measure_line,
+        split_text_parts,
+        split_visual_lines,
+    )
+
+    # Valid HTML & ASS tags remain zero-width while literal comparisons & placeholders count.
+    mixed = (
+        r'{\an8}{\i1\b1}{\}<font color="#FFFF00"><i>'
+        r"User {username} saw x < 5 and score <3 and y > 10"
+        r"</i></font><br/>"
+    )
+    visible = "User {username} saw x < 5 and score <3 and y > 10"
+    m = measure_line(mixed, "00:00:01,000 --> 00:00:04,000")
+    assert m["char_count"] == len(visible)
+    assert m["max_line_len"] == len(visible)
+    assert m["line_count"] == 1
+    assert split_visual_lines(mixed) == [mixed]
+
+    wrapped = wrap_text(mixed, 42)
+    lines = wrapped.split("\n")
+    assert len(lines) == 2
+    assert all(_visible_len(l) <= 42 for l in lines)
+    assert r"{\an8}" in wrapped
+    assert r"{\i1\b1}" in wrapped
+    assert '<font color="#FFFF00">' in wrapped
+    assert "{username}" in wrapped
+    assert "x < 5" in wrapped
+    assert "<3" in wrapped
+
+    # apply_wrapping and flag_violations both see the full visible length (> 42).
+    flag_rows = [_row(mixed)]
+    assert flag_violations(flag_rows, LIMITS) == 1
+    assert f"line {len(visible)} > 42 chars" in flag_rows[0]["review_issues"]
+
+    wrap_rows = [_row(mixed)]
+    assert apply_wrapping(wrap_rows, LIMITS) == 1
+    assert all(_visible_len(l) <= 42 for l in wrap_rows[0]["translated"].split("\n"))
+
+    # Plain {placeholder} does not swallow an HTML tag during split_text_parts balancing.
+    brace_with_html = (
+        "Notice {prefix <i>this very long italicized explanation with {username} "
+        "and x < 5 that definitely exceeds two full lines and must split across cues</i>}"
+    )
+    parts = split_text_parts(brace_with_html, 42, 2)
+    assert len(parts) == 2
+    assert parts[0].endswith("</i>")
+    assert parts[1].startswith("<i>")
 
 
 
