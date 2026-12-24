@@ -24,6 +24,8 @@ _VOID_HTML_TAGS = frozenset({
 _BALANCE_TOKEN_RE = re.compile(
     r"\{\\[^}\r\n]*\}|<(/?)([A-Za-z][A-Za-z0-9]*)(?:[ \t][^<>\r\n]*?)?[ \t]*(/?)>"
 )
+_TOGGLE_ASS_COMMANDS = frozenset({"i", "b", "u", "s"})
+_NON_CARRIED_ASS_COMMANDS = frozenset({"t", "fad", "fade", "k", "kf", "ko"})
 
 
 def split_visual_lines(text: str) -> List[str]:
@@ -328,27 +330,87 @@ def is_dash_dialogue(text: str) -> bool:
     return sum(1 for l in split_visual_lines(text or "") if _DASH_LINE_RE.match(_visible_text(l))) >= 2
 
 
-def _balance_html_tags_across_parts(parts: List[str]) -> List[str]:
-    """Close open paired HTML tags at each split boundary and reopen them on the next part.
+def _update_active_ass_commands(
+    active: List[Tuple[str, set[str], str]],
+    block_inner: str,
+) -> None:
+    """Update ``active`` ASS override commands from the body of a ``{...}`` block.
 
-    Preserves exact original opening tags (including attributes like ``<font color="#ffff00">``),
-    ignores void/self-closing HTML tags, ASS ``{...}`` override blocks, non-tag angle brackets,
-    and orphan closing tags, and never appends synthetic closing tags after the final part.
+    Reuses ``utils.ass_parser`` command parsers lazily to avoid circular imports.
+    """
+    from utils.ass_parser import (
+        _LINE_WIDE_ASS_COMMANDS,
+        _ass_command_groups,
+        _extract_ass_command_name,
+        _split_ass_commands,
+    )
+
+    cleaned_inner = block_inner.replace("{", "")
+    for cmd in _split_ass_commands(cleaned_inner):
+        if not cmd.startswith("\\"):
+            continue
+        name = _extract_ass_command_name(cmd)
+        if not name or name in _NON_CARRIED_ASS_COMMANDS:
+            continue
+
+        arg = cmd[1 + len(name):].strip()
+        if name == "r":
+            active[:] = [
+                entry for entry in active
+                if entry[0] in _LINE_WIDE_ASS_COMMANDS
+            ]
+            if arg:
+                active.append((name, {"r"}, cmd))
+            continue
+
+        groups = _ass_command_groups(cmd, name)
+        active[:] = [
+            entry for entry in active
+            if not (entry[1] <= groups)
+        ]
+
+        if name in _TOGGLE_ASS_COMMANDS:
+            if arg and arg != "0":
+                active.append((name, groups, cmd))
+            continue
+
+        if not arg:
+            continue
+
+        active.append((name, groups, cmd))
+
+
+def _balance_html_tags_across_parts(parts: List[str]) -> List[str]:
+    """Balance paired HTML tags and carry active ASS overrides across split parts.
+
+    Preserves exact original opening HTML tags (including attributes like
+    ``<font color="#ffff00">``), ignores void/self-closing HTML tags, non-tag angle
+    brackets, and orphan closing tags, and never appends synthetic closing tags after
+    the final part. Active ASS override commands are prepended as a single ``{...}``
+    block onto continuation parts without appending synthetic closing ASS tags to
+    earlier parts.
     """
     if len(parts) < 2:
         return parts
 
     balanced: List[str] = []
     open_stack: List[Tuple[str, str]] = []
+    active_ass: List[Tuple[str, set[str], str]] = []
     last_idx = len(parts) - 1
 
     for idx, part in enumerate(parts):
-        prefix = "".join(open_tag for _, open_tag in open_stack)
+        ass_prefix = (
+            "{" + "".join(cmd for _, _, cmd in active_ass) + "}"
+            if active_ass
+            else ""
+        )
+        html_prefix = "".join(open_tag for _, open_tag in open_stack)
+        prefix = f"{ass_prefix}{html_prefix}"
 
         for match in _BALANCE_TOKEN_RE.finditer(part):
             tag_name = match.group(2)
             if not tag_name:
-                # ASS {...} override block — leave untouched.
+                _update_active_ass_commands(active_ass, match.group(0)[1:-1])
                 continue
             is_closing = bool(match.group(1))
             is_self_closing = bool(match.group(3))

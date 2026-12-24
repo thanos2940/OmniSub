@@ -861,13 +861,15 @@ def test_split_text_parts_ignores_void_self_closing_ass_and_non_tag_brackets():
         assert "</br>" not in p
         assert "</hr>" not in p
 
-    # ASS override blocks ({...}) remain untouched (never treated as paired HTML tags).
+    # ASS override blocks ({...}) carry active overrides onto continuation parts
+    # without adding HTML tags or synthetic closing ASS tags to earlier parts.
     ass_text = r"{\i1}" + LONG_EN_3LINE + r"{\i0}"
     ass_parts = split_text_parts(ass_text, 42, 2)
     assert len(ass_parts) == 2
     assert ass_parts[0].startswith(r"{\i1}")
     assert not ass_parts[0].endswith("</i>")
-    assert not ass_parts[1].startswith(r"{\i1}")
+    assert not ass_parts[0].endswith(r"{\i0}")
+    assert ass_parts[1].startswith(r"{\i1}")
     assert ass_parts[1].endswith(r"{\i0}")
 
     # Non-tag angle brackets (< 5, <3) are ignored even when followed by real HTML tags.
@@ -1412,6 +1414,136 @@ def test_mixed_literal_brackets_braces_with_valid_html_and_ass_tags():
     assert parts[0].endswith("</i>")
     assert parts[1].startswith("<i>")
 
+# ---------------- ASS override carry-over across split continuation cues
+
+
+def test_split_text_parts_carries_mid_cue_italic_and_multipart_ass_overrides():
+    from utils.subtitle_conformance import split_text_parts
+
+    # Mid-cue {\i1} starts in part 0 and must be carried onto part 1, while part 0 gets no {\i0}.
+    mid_cue = (
+        "He looked around the room and said "
+        r"{\i1}that nobody should ever forget what happened on that stormy night "
+        r"in the city{\i0}"
+    )
+    parts = split_text_parts(mid_cue, 42, 2)
+    assert len(parts) == 2
+    assert not parts[0].startswith(r"{\i1}")
+    assert r"{\i1}" in parts[0]
+    assert not parts[0].endswith(r"{\i0}")
+    assert parts[1].startswith(r"{\i1}")
+    assert parts[1].endswith(r"{\i0}")
+
+    # Multi-part (3+ parts) split carries active overrides onto every continuation part.
+    multi_ass = r"{\an8\i1}" + LONG_EN_5LINE + r"{\i0}"
+    multi_parts = split_text_parts(multi_ass, 42, 2)
+    assert len(multi_parts) >= 3
+    assert multi_parts[0].startswith(r"{\an8\i1}")
+    assert not multi_parts[0].endswith(r"{\i0}")
+    for p in multi_parts[1:]:
+        assert p.startswith(r"{\an8\i1}")
+    assert multi_parts[-1].endswith(r"{\i0}")
+
+
+def test_split_text_parts_carries_combined_ass_styles_and_replaces_state_groups():
+    from utils.subtitle_conformance import _balance_html_tags_across_parts, split_text_parts
+
+    # Combined block with font name containing spaces, alignment, color, and bold.
+    styled = r"{\an8\fnArial Unicode MS\fs24\c&H00FFFF&\b1}" + LONG_EN_3LINE
+    parts = split_text_parts(styled, 42, 2)
+    assert len(parts) == 2
+    assert parts[1].startswith(r"{\an8\fnArial Unicode MS\fs24\c&H00FFFF&\b1}")
+
+    # Newer command in same state group replaces prior command (\c -> \1c, \fr -> \frz, \1a -> \alpha).
+    balanced = _balance_html_tags_across_parts([
+        r"{\c&H0000FF&\fr10\1a&H00&}first {\1c&H00FF00&\frz20\alpha&H80&}more",
+        "second part",
+    ])
+    assert balanced[1] == r"{\1c&H00FF00&\frz20\alpha&H80&}second part"
+
+    # Toggle resets (\i0, \b0, \u0, \s0, empty \i) and empty property resets (\c, \fs) clear active state.
+    cleared = _balance_html_tags_across_parts([
+        r"{\an8\i1\b1\u1\s1\c&H00FF00&\fs28}first {\i0\b0\u0\s0\c\fs}end",
+        "second part",
+    ])
+    assert cleared[1] == r"{\an8}second part"
+
+    cleared_empty_toggle = _balance_html_tags_across_parts([
+        r"{\i1\b700}first {\i\b}end",
+        "second part",
+    ])
+    assert cleared_empty_toggle[1] == "second part"
+
+
+def test_split_text_parts_handles_ass_reset_and_named_style_reset():
+    from utils.subtitle_conformance import _balance_html_tags_across_parts
+
+    # Bare \r clears non-line-wide overrides while preserving line-wide overrides like \an8.
+    after_bare_r = _balance_html_tags_across_parts([
+        r"{\an8\i1\c&H00FF00&}first {\r}reset",
+        "second part",
+    ])
+    assert after_bare_r[1] == r"{\an8}second part"
+
+    # \rStyleName stays active across splits until a later \r clears it.
+    named_reset = _balance_html_tags_across_parts([
+        r"{\an8\i1}first {\rAltStyle\b1}named",
+        r"middle {\r}plain",
+        "third part",
+    ])
+    assert named_reset[1] == r"{\an8\rAltStyle\b1}middle {\r}plain"
+    assert named_reset[2] == r"{\an8}third part"
+
+
+def test_split_text_parts_ignores_ass_comments_and_time_dependent_commands():
+    from utils.subtitle_conformance import _balance_html_tags_across_parts
+
+    # Plain {comment} blocks are ignored; commands after leading comment text are still tracked.
+    comment_parts = _balance_html_tags_across_parts([
+        r"{translator note}first {inline note\i1}italic",
+        "second part",
+    ])
+    assert comment_parts[1] == r"{\i1}second part"
+
+    only_comment = _balance_html_tags_across_parts([
+        "{just a comment}first part",
+        "second part",
+    ])
+    assert only_comment[1] == "second part"
+
+    # Time-dependent commands (\t, \fad, \fade, \k, \K, \kf, \ko) are never carried onto continuations.
+    animated = _balance_html_tags_across_parts([
+        r"{\an8\fad(200,200)\fade(0,255,255,0,500,1000,1500)\t(0,500,\fscx120)\k50\K30\kf20\ko10\i1}first",
+        "second part",
+    ])
+    assert animated[1] == r"{\an8\i1}second part"
+
+
+def test_autobalance_for_export_ass_carries_overrides_and_preserves_weights(monkeypatch):
+    from utils.source_clean import _autobalance_for_export
+
+    monkeypatch.setattr(storage, "load_global_config", lambda: {
+        "autobalance_export_lines": True,
+        "max_chars_per_line": 42,
+        "max_lines": 2,
+        "max_cps": 17.0,
+    })
+
+    plain_rows = [_ass_dialogue_row(LONG_EN_3LINE)]
+    ass_text = r"{\an8\i1}" + LONG_EN_3LINE + r"{\i0}"
+    ass_rows = [_ass_dialogue_row(ass_text)]
+
+    _autobalance_for_export(plain_rows, "ass", target_lang_code="el")
+    _autobalance_for_export(ass_rows, "ass", target_lang_code="el")
+
+    assert len(plain_rows) == 2
+    assert len(ass_rows) == 2
+    assert [r["timecode"] for r in ass_rows] == [r["timecode"] for r in plain_rows]
+    assert ass_rows[0]["translated"].startswith(r"{\an8\i1}")
+    assert not ass_rows[0]["translated"].endswith(r"{\i0}")
+    assert ass_rows[1]["translated"].startswith(r"{\an8\i1}")
+    assert ass_rows[1]["translated"].endswith(r"{\i0}")
+    assert ass_rows[1]["translations"]["el"] == ass_rows[1]["translated"]
 
 
 
