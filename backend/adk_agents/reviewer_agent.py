@@ -15,12 +15,19 @@ Scoring dimensions:
 from google.adk.agents import Agent
 from .llm_factory import create_model
 from typing import Dict, List, Optional
+from utils.character_profiles import PERSON_TYPES
+
+
+def _is_person_term(term_entry: Dict) -> bool:
+    """Return True when a glossary entry's normalized type is a person/character type."""
+    term_type = term_entry.get("type") if isinstance(term_entry, dict) else None
+    return isinstance(term_type, str) and term_type.strip().lower() in PERSON_TYPES
 
 
 def _build_glossary_ref(glossary: Dict, max_terms: int = 30) -> str:
     """Build a compact glossary reference for the reviewer.
 
-    Only includes the most relevant terms (person names first,
+    Only includes the most relevant terms (person/character names first,
     then other types) to stay within token budget.
     """
     if not glossary or not glossary.get("terms"):
@@ -28,9 +35,9 @@ def _build_glossary_ref(glossary: Dict, max_terms: int = 30) -> str:
 
     terms = glossary["terms"]
 
-    # Prioritize person names — highest mistranslation risk
-    persons = [t for t in terms if t.get("type") == "person"]
-    others = [t for t in terms if t.get("type") != "person"]
+    # Prioritize person/character names — highest mistranslation risk
+    persons = [t for t in terms if _is_person_term(t)]
+    others = [t for t in terms if not _is_person_term(t)]
     ordered = persons + others
 
     lines = []
@@ -38,10 +45,11 @@ def _build_glossary_ref(glossary: Dict, max_terms: int = 30) -> str:
         src = t.get("term", "")
         tgt = t.get("translation", src)
         gender = t.get("gender", "")
-        t_type = t.get("type", "")
+        raw_type = t.get("type")
+        t_type = raw_type.strip() if isinstance(raw_type, str) else ""
         keep = " [KEEP]" if t.get("keep_original") else ""
         meta_parts = []
-        if t_type and t_type != "other":
+        if t_type and t_type.lower() != "other":
             meta_parts.append(t_type)
         if gender and gender not in ("n/a", "unknown", ""):
             meta_parts.append(gender)
