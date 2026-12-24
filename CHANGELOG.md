@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.9.2 — 2026-12-24
+
+**Speed**
+- Syncing with the disk, Sonarr, Radarr, Plex, Jellyfin and Emby makes far fewer folder lookups and database writes,
+  which helps most with media on network drives.
+- Refreshes of several media servers run at the same time over kept connections.
+- Renames from Sonarr and Radarr are looked up in one go instead of episode by episode.
+
+**Fixed**
+- On Windows, several writes of the same subtitle file at the same moment no longer end in "Access is denied".
+
 ## 1.9.1 — 2026-12-24
 
 **Fixed**
