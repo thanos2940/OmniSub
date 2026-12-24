@@ -10,6 +10,9 @@ UNC server/drive-share roots) for backup import sanitization.
 
 import os
 import re
+import stat
+import threading
+import time
 from pathlib import Path, PurePosixPath
 from typing import Any, Dict, Iterable, List, Optional, Tuple, Union
 
@@ -22,6 +25,43 @@ _UNC_DRIVE_SHARE_RE = re.compile(r"^[a-zA-Z]\$?$")
 
 MAPPING_CONFIG_KEYS = ("arr_path_mappings", "plex_path_mappings", "path_mappings")
 _LOCAL_ROOT_KEYS = ("local", "local_path")
+
+_ROOTS_CACHE_TTL = 5.0
+_ROOTS_CACHE_MAX_ENTRIES = 64
+_ROOTS_CACHE_LOCK = threading.Lock()
+_ROOTS_CACHE: Dict[Tuple[Any, ...], Tuple[float, Tuple[Path, ...]]] = {}
+
+
+def clear_media_roots_cache() -> None:
+    """Clear cached resolved media roots (e.g. after global config changes)."""
+    with _ROOTS_CACHE_LOCK:
+        _ROOTS_CACHE.clear()
+
+
+def _get_cached_roots(cache_key: Tuple[Any, ...]) -> Optional[List[Path]]:
+    now = time.monotonic()
+    with _ROOTS_CACHE_LOCK:
+        entry = _ROOTS_CACHE.get(cache_key)
+        if entry is not None:
+            expires_at, roots_tuple = entry
+            if now < expires_at:
+                return list(roots_tuple)
+            _ROOTS_CACHE.pop(cache_key, None)
+    return None
+
+
+def _set_cached_roots(cache_key: Tuple[Any, ...], roots: List[Path]) -> None:
+    now = time.monotonic()
+    expires_at = now + _ROOTS_CACHE_TTL
+    roots_tuple = tuple(roots)
+    with _ROOTS_CACHE_LOCK:
+        if len(_ROOTS_CACHE) >= _ROOTS_CACHE_MAX_ENTRIES:
+            expired = [k for k, (exp, _) in _ROOTS_CACHE.items() if now >= exp]
+            for k in expired:
+                _ROOTS_CACHE.pop(k, None)
+            if len(_ROOTS_CACHE) >= _ROOTS_CACHE_MAX_ENTRIES:
+                _ROOTS_CACHE.clear()
+        _ROOTS_CACHE[cache_key] = (expires_at, roots_tuple)
 
 
 def strict_media_roots(global_config: Optional[dict] = None) -> bool:
@@ -62,20 +102,43 @@ def configured_media_roots(
         except Exception:
             global_config = {}
 
-    raw_roots: List[Any] = [paths.DATA_DIR, storage.PROJECTS_DIR] if include_app_dirs else []
+    mapping_raw: List[str] = []
     if isinstance(global_config, dict):
         for key in MAPPING_CONFIG_KEYS:
-            raw_roots.extend(_mapping_local_paths(global_config.get(key)))
-    raw_roots.extend(_mapping_local_paths(extra_mappings))
+            mapping_raw.extend(_mapping_local_paths(global_config.get(key)))
+    mapping_raw.extend(_mapping_local_paths(extra_mappings))
+
+    eff_data_dir = paths.DATA_DIR if include_app_dirs else None
+    eff_projects_dir = storage.PROJECTS_DIR if include_app_dirs else None
+    cache_key = (
+        "configured",
+        tuple(mapping_raw),
+        bool(include_app_dirs),
+        str(eff_data_dir) if eff_data_dir is not None else None,
+        str(eff_projects_dir) if eff_projects_dir is not None else None,
+    )
+    cached = _get_cached_roots(cache_key)
+    if cached is not None:
+        return cached
+
+    raw_roots: List[Any] = [eff_data_dir, eff_projects_dir] if include_app_dirs else []
+    raw_roots.extend(mapping_raw)
 
     resolved_roots: List[Path] = []
+    seen = set()
     for root in raw_roots:
+        if not root:
+            continue
         try:
-            resolved = Path(root).resolve()
+            resolved = Path(os.path.realpath(str(root)))
         except (OSError, RuntimeError, ValueError):
             continue
-        if resolved not in resolved_roots:
+        key = str(resolved)
+        if key not in seen:
+            seen.add(key)
             resolved_roots.append(resolved)
+
+    _set_cached_roots(cache_key, resolved_roots)
     return resolved_roots
 
 
@@ -179,23 +242,14 @@ def is_absolute_any_platform(path_str: str) -> bool:
     return is_posix_abs or is_drive_abs or is_unc_abs
 
 
-def _path_has_symlink_component(candidate: Path, stop_at: Optional[Path] = None) -> bool:
-    """Check whether *candidate* or any ancestor down to *stop_at* is a symlink."""
-    try:
-        raw_str = _strip_trailing_seps(str(candidate))
-        if os.path.islink(raw_str):
-            return True
-    except OSError:
-        return True
+def _has_symlink_inside_root(norm_candidate: str, containing_root: Path) -> bool:
+    """Walk ancestors of *norm_candidate* with ``os.path.islink()`` (no per-level ``Path.resolve()``).
 
-    stop_resolved = None
-    if stop_at is not None:
-        try:
-            stop_resolved = stop_at.resolve()
-        except OSError:
-            stop_resolved = None
-
-    cur = candidate
+    Returns True if any ancestor strictly inside *containing_root* is a symlink. Symlinks at or
+    above *containing_root* (e.g. ``/var`` -> ``/private/var`` or a symlinked mapped root) are
+    permitted because their parent directory resolves outside *containing_root*.
+    """
+    cur = Path(norm_candidate).parent
     visited = set()
     while True:
         cur_str = _strip_trailing_seps(str(cur))
@@ -203,25 +257,77 @@ def _path_has_symlink_component(candidate: Path, stop_at: Optional[Path] = None)
             break
         visited.add(cur_str)
 
-        if stop_resolved is not None:
-            try:
-                if cur.exists() and cur.resolve() == stop_resolved:
-                    break
-            except OSError:
-                return True
-
-        try:
-            if os.path.islink(cur_str):
-                return True
-        except OSError:
-            return True
-
         parent = cur.parent
         if parent == cur:
             break
+
+        try:
+            if os.path.islink(cur_str):
+                parent_resolved = Path(os.path.realpath(str(parent)))
+                if parent_resolved.is_relative_to(containing_root):
+                    return True
+        except (OSError, ValueError):
+            return True
+
         cur = parent
 
     return False
+
+
+def _validate_mapping_root_path(
+    value: Any,
+    *,
+    require_existing_dir: bool = False,
+    allow_symlink: bool = False,
+    allow_drive_root: bool = False,
+) -> Tuple[bool, Optional[Path], str]:
+    """Internal helper validating a configured media root and returning its resolved ``Path``."""
+    if not isinstance(value, str):
+        return False, None, "not a string"
+    if not value or not value.strip():
+        return False, None, "empty path"
+    if "\x00" in value or "\r" in value or "\n" in value:
+        return False, None, "contains control or NUL characters"
+    if has_traversal_segment(value):
+        return False, None, "contains path traversal segment"
+    if not is_absolute_any_platform(value):
+        return False, None, "path is not absolute"
+    whole_drive = allow_drive_root and not value.strip().startswith("/")
+    if is_filesystem_root(value) and not whole_drive:
+        return False, None, "points to a filesystem root"
+
+    if is_native_local_path(value):
+        cleaned = _strip_trailing_seps(value)
+        try:
+            if not allow_symlink and os.path.islink(cleaned):
+                return False, None, "points to a symlink"
+            resolved_str = os.path.realpath(cleaned)
+            resolved = Path(resolved_str)
+            if resolved == resolved.parent and not whole_drive:
+                return False, None, "resolves to a filesystem root"
+
+            try:
+                st = os.stat(resolved_str)
+            except (FileNotFoundError, NotADirectoryError):
+                st = None
+
+            if require_existing_dir:
+                if st is None or not stat.S_ISDIR(st.st_mode):
+                    return False, None, "is not an existing directory"
+            elif st is not None:
+                if not stat.S_ISDIR(st.st_mode):
+                    return False, None, "points to a non-directory"
+            else:
+                norm_cleaned = os.path.normpath(os.path.abspath(cleaned))
+                if os.path.normcase(norm_cleaned) != os.path.normcase(resolved_str) and os.path.lexists(cleaned):
+                    return False, None, "points to a non-directory"
+        except OSError as e:
+            return False, None, f"os error: {e}"
+        return True, resolved, ""
+    elif require_existing_dir:
+        return False, None, "not a local existing directory"
+
+    return True, None, ""
 
 
 def validate_mapping_root_path(
@@ -236,39 +342,13 @@ def validate_mapping_root_path(
     ``allow_drive_root`` accepts a whole Windows drive or drive share (``Z:\\``), a common mapping
     on Windows; ``/`` is always refused.
     """
-    if not isinstance(value, str):
-        return False, "not a string"
-    if not value or not value.strip():
-        return False, "empty path"
-    if "\x00" in value or "\r" in value or "\n" in value:
-        return False, "contains control or NUL characters"
-    if has_traversal_segment(value):
-        return False, "contains path traversal segment"
-    if not is_absolute_any_platform(value):
-        return False, "path is not absolute"
-    whole_drive = allow_drive_root and not value.strip().startswith("/")
-    if is_filesystem_root(value) and not whole_drive:
-        return False, "points to a filesystem root"
-
-    if is_native_local_path(value):
-        cleaned = _strip_trailing_seps(value)
-        try:
-            if not allow_symlink and os.path.islink(cleaned):
-                return False, "points to a symlink"
-            resolved = Path(cleaned).resolve()
-            if resolved == resolved.parent and not whole_drive:
-                return False, "resolves to a filesystem root"
-            if require_existing_dir:
-                if not resolved.is_dir():
-                    return False, "is not an existing directory"
-            elif os.path.lexists(cleaned) and not os.path.isdir(cleaned):
-                return False, "points to a non-directory"
-        except OSError as e:
-            return False, f"os error: {e}"
-    elif require_existing_dir:
-        return False, "not a local existing directory"
-
-    return True, ""
+    ok, _, reason = _validate_mapping_root_path(
+        value,
+        require_existing_dir=require_existing_dir,
+        allow_symlink=allow_symlink,
+        allow_drive_root=allow_drive_root,
+    )
+    return ok, reason
 
 
 def get_configured_media_roots(
@@ -285,10 +365,8 @@ def get_configured_media_roots(
     pointing to a non-directory. A folder that is offline right now stays allowed, so its
     exports fail as unreachable and are retried instead of being refused.
     """
-    base_roots: List[Any] = [
-        data_dir if data_dir is not None else paths.DATA_DIR,
-        projects_dir if projects_dir is not None else storage.PROJECTS_DIR,
-    ]
+    eff_data_dir = data_dir if data_dir is not None else paths.DATA_DIR
+    eff_projects_dir = projects_dir if projects_dir is not None else storage.PROJECTS_DIR
 
     if global_config is None:
         try:
@@ -301,6 +379,18 @@ def get_configured_media_roots(
         for key in MAPPING_CONFIG_KEYS:
             configured_raw.extend(_mapping_local_paths(global_config.get(key)))
 
+    cache_key = (
+        "runtime",
+        tuple(configured_raw),
+        True,
+        str(eff_data_dir) if eff_data_dir else None,
+        str(eff_projects_dir) if eff_projects_dir else None,
+    )
+    cached = _get_cached_roots(cache_key)
+    if cached is not None:
+        return cached
+
+    base_roots: List[Any] = [eff_data_dir, eff_projects_dir]
     resolved_roots: List[Path] = []
     seen = set()
 
@@ -308,7 +398,7 @@ def get_configured_media_roots(
         if not root:
             continue
         try:
-            r = Path(root).resolve()
+            r = Path(os.path.realpath(str(root)))
         except OSError:
             continue
         if r == r.parent:
@@ -319,13 +409,14 @@ def get_configured_media_roots(
             resolved_roots.append(r)
 
     for val in configured_raw:
-        ok, _ = validate_mapping_root_path(val, allow_symlink=True)
+        ok, r, _ = _validate_mapping_root_path(val, allow_symlink=True)
         if not ok:
             continue
-        try:
-            r = Path(_strip_trailing_seps(val)).resolve()
-        except OSError:
-            continue
+        if r is None:
+            try:
+                r = Path(os.path.realpath(_strip_trailing_seps(val)))
+            except OSError:
+                continue
         if r == r.parent:
             continue
         key = str(r)
@@ -333,6 +424,7 @@ def get_configured_media_roots(
             seen.add(key)
             resolved_roots.append(r)
 
+    _set_cached_roots(cache_key, resolved_roots)
     return resolved_roots
 
 
@@ -390,13 +482,10 @@ def validate_runtime_path_in_roots(
         return False, None, "points to a filesystem root"
 
     cleaned = _strip_trailing_seps(path_str)
-    candidate = Path(cleaned)
 
     try:
-        if os.path.islink(cleaned):
-            return False, None, "path is a symlink"
-
-        resolved = candidate.resolve()
+        resolved_str = os.path.realpath(cleaned)
+        resolved = Path(resolved_str)
         if resolved == resolved.parent:
             return False, None, "resolves to a filesystem root"
 
@@ -404,15 +493,27 @@ def validate_runtime_path_in_roots(
         if containing_root is None:
             return False, None, "resolves outside allowed roots"
 
-        if _path_has_symlink_component(candidate, stop_at=containing_root):
-            return False, None, "contains symlink component"
+        norm_candidate = os.path.normpath(os.path.abspath(cleaned))
+        if os.path.normcase(norm_candidate) != os.path.normcase(resolved_str):
+            if os.path.islink(cleaned):
+                return False, None, "path is a symlink"
+            if _has_symlink_inside_root(norm_candidate, containing_root):
+                return False, None, "contains symlink component"
 
-        if must_exist and not resolved.exists():
-            return False, None, "path does not exist"
-        if expect_dir and resolved.exists() and not resolved.is_dir():
-            return False, None, "path is not a directory"
-        if not expect_dir and resolved.exists() and resolved.is_dir():
-            return False, None, "path is a directory"
+        try:
+            st = os.stat(resolved_str)
+        except (FileNotFoundError, NotADirectoryError):
+            st = None
+
+        if st is None:
+            if must_exist:
+                return False, None, "path does not exist"
+        else:
+            is_dir = stat.S_ISDIR(st.st_mode)
+            if expect_dir and not is_dir:
+                return False, None, "path is not a directory"
+            if not expect_dir and is_dir:
+                return False, None, "path is a directory"
 
         return True, resolved, ""
     except OSError as e:
@@ -489,8 +590,8 @@ def validate_media_path_containment(
         return None, f"Invalid '{field_name}': must be a non-empty path without null bytes."
 
     try:
-        canonical = Path(path_str).resolve(strict=False)
-    except OSError as exc:
+        canonical = Path(os.path.realpath(path_str))
+    except (OSError, RuntimeError, ValueError) as exc:
         return None, f"Invalid '{field_name}': could not resolve path ({exc})."
 
     if not is_path_within_roots(canonical, allowed_roots):

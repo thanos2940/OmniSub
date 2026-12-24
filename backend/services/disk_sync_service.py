@@ -298,7 +298,7 @@ class DiskSyncService:
                                 if not sub_entry.is_dir() or sub_entry.name.startswith(".") or sub_entry.name in ("__pycache__", "node_modules"):
                                     continue
                                 sub = Path(sub_entry.path)
-                                if strict and key != "arr_path":
+                                if strict and key != "arr_path" and sub_entry.is_symlink():
                                     contained_sub = resolve_contained_dir(sub, allowed_roots=allowed_roots)
                                     if contained_sub is None:
                                         continue
@@ -309,7 +309,7 @@ class DiskSyncService:
                                         for sub2_entry in it2:
                                             if sub2_entry.is_dir() and not sub2_entry.name.startswith("."):
                                                 sub2 = Path(sub2_entry.path)
-                                                if strict and key != "arr_path":
+                                                if strict and key != "arr_path" and sub2_entry.is_symlink():
                                                     contained_sub2 = resolve_contained_dir(sub2, allowed_roots=allowed_roots)
                                                     if contained_sub2 is None:
                                                         continue
