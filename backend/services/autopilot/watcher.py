@@ -41,6 +41,7 @@ SONARR_RECONCILE_CONCURRENCY = 8
 RECONCILE_IO_CONCURRENCY = 8
 LIVE_STATES = ("waiting", "checking", "extracting", "translating", "no_source", "failed")
 CANCEL_STATES = ("waiting", "checking", "extracting", "translating")
+_UNSET = object()
 
 
 def _utcnow() -> datetime:
@@ -766,6 +767,7 @@ class ArrWatcher:
         lang_code: Optional[str] = None,
         source_lang_code: Optional[str] = None,
         episode_name: Optional[str] = None,
+        dir_files=None,
     ) -> List[Tuple[str, str]]:
         """Follow a video rename with its target and source-language sidecars.
 
@@ -776,7 +778,9 @@ class ArrWatcher:
         from services.autopilot.media_inspect import find_language_sidecars
         from services.autopilot import ownership
         old, new = Path(old_path), Path(new_path)
-        if old.stem == new.stem or not old.parent.exists():
+        if old.stem == new.stem:
+            return []
+        if dir_files is None and not old.parent.exists():
             return []
 
         tgt_code = lang_code or language.target(project_name)[0]
@@ -784,7 +788,9 @@ class ArrWatcher:
         candidates: List[str] = []
         seen: set = set()
         for code in (tgt_code, src_code):
-            for sidecar in find_language_sidecars(old_path, code, include_non_dialogue=True):
+            for sidecar in find_language_sidecars(
+                old_path, code, include_non_dialogue=True, dir_files=dir_files,
+            ):
                 key = sidecar.lower()
                 if key not in seen:
                     seen.add(key)
@@ -924,7 +930,13 @@ class ArrWatcher:
 
     @classmethod
     def _validate_webhook_path(
-        cls, cfg: Dict, raw_path: Any, *, field_name: str,
+        cls,
+        cfg: Dict,
+        raw_path: Any,
+        *,
+        field_name: str,
+        allowed_roots: Any = _UNSET,
+        resolver: Any = None,
     ) -> Tuple[Optional[str], Optional[str]]:
         """Resolve *raw_path* and validate it (inside the mapped folders in strict mode)."""
         from utils.media_roots import mapped_roots, validate_media_path_containment
@@ -932,8 +944,9 @@ class ArrWatcher:
         if not isinstance(raw_path, str) or not raw_path.strip() or "\x00" in raw_path:
             return None, f"Invalid '{field_name}': must be a non-empty path without null bytes."
 
-        allowed_roots = mapped_roots(cfg)
-        resolved = cls._resolve_path(cfg, raw_path)
+        if allowed_roots is _UNSET:
+            allowed_roots = mapped_roots(cfg)
+        resolved = cls._resolve_path(cfg, raw_path, resolver=resolver)
         canonical, err = validate_media_path_containment(
             resolved, allowed_roots, field_name=field_name,
         )
@@ -1021,60 +1034,83 @@ class ArrWatcher:
                 result = self._rename_item(item, new_path, cfg) or result
         return result
 
-    def _rename_item(self, item: Dict, new_path: str, cfg: Dict) -> Optional[Dict]:
+    def _rename_item(
+        self,
+        item: Dict,
+        new_path: str,
+        cfg: Dict,
+        *,
+        dir_files=None,
+        skip_sidecars: bool = False,
+    ) -> Optional[Dict]:
         if item["state"] in ("superseded", "gone") or item["media_path"] == new_path:
             return None
-        moved = self.rename_sidecars(
-            item["media_path"],
-            new_path,
-            item.get("project_name"),
-            language.target(item.get("project_name"), cfg)[0],
-            source_lang_code=cfg.get("arr_source_language") or "en",
-            episode_name=item.get("episode_name"),
-        )
+        if skip_sidecars:
+            moved: List[Tuple[str, str]] = []
+        else:
+            moved = self.rename_sidecars(
+                item["media_path"],
+                new_path,
+                item.get("project_name"),
+                language.target(item.get("project_name"), cfg)[0],
+                source_lang_code=cfg.get("arr_source_language") or "en",
+                episode_name=item.get("episode_name"),
+                dir_files=dir_files,
+            )
         mapping = dict(moved)
         return self.store.transition(
             item["id"], item["state"], message=f"media file renamed to {Path(new_path).name}",
             media_path=new_path, outputs=[mapping.get(o, o) for o in item.get("outputs") or []])
 
-    def _items_matching(self, text: Optional[str]) -> List[Dict]:
-        """Items whose title, names or media path contain ``text`` (callers filter exactly)."""
-        return self.store.list(q=text, limit=100000)[0] if text else []
-
     def _webhook_renames(self, source: str, payload: Dict, cfg: Dict) -> List[Dict]:
         """Every file of a ``Rename`` webhook (``renamedEpisodeFiles`` / ``renamedMovieFiles``).
 
         An entry carries the file id, the new ``path`` and the ``previousPath`` but no episode id,
-        so an item is matched by ``(source, arr_file_id)`` among the title's items, else by its
-        old path.
+        so an item is matched by ``(source, arr_file_id)`` first, else by ``(source, media_path)``.
         """
+        from integrations.path_resolver import PathResolver
+        from utils.media_roots import mapped_roots
+
         key = "renamedEpisodeFiles" if source == "sonarr" else "renamedMovieFiles"
         files = [f for f in payload.get(key) or [] if isinstance(f, dict) and f.get("path")]
         if not files:
             return []
+
+        allowed_roots = mapped_roots(cfg)
+        resolver = PathResolver(cfg.get("arr_path_mappings", []))
+
+        parent_id = None
+        movie_id = None
         if source == "sonarr":
             series = payload.get("series") or {}
             if series.get("path") not in (None, ""):
-                _, series_err = self._validate_webhook_path(cfg, series.get("path"), field_name="series.path")
+                _, series_err = self._validate_webhook_path(
+                    cfg, series.get("path"), field_name="series.path",
+                    allowed_roots=allowed_roots, resolver=resolver,
+                )
                 if series_err:
                     logger.warning(f"Autopilot rejected Sonarr Rename webhook: {series_err}")
                     return []
             parent_id = series.get("id")
-            known = [i for i in self._items_matching(series.get("title"))
-                     if i["source"] == "sonarr" and (parent_id is None or i["arr_parent_id"] == parent_id)]
         else:
             movie = payload.get("movie") or {}
             for movie_key in ("path", "folderPath"):
                 if movie.get(movie_key) not in (None, ""):
-                    _, movie_err = self._validate_webhook_path(cfg, movie.get(movie_key), field_name=f"movie.{movie_key}")
+                    _, movie_err = self._validate_webhook_path(
+                        cfg, movie.get(movie_key), field_name=f"movie.{movie_key}",
+                        allowed_roots=allowed_roots, resolver=resolver,
+                    )
                     if movie_err:
                         logger.warning(f"Autopilot rejected Radarr Rename webhook: {movie_err}")
                         return []
             movie_id = movie.get("id")
-            known = self.store.find_for_media("radarr", movie_id) if movie_id is not None else []
-        out = []
+
+        validated_entries: List[Tuple[Any, str, str]] = []
         for idx, f in enumerate(files):
-            new_path, new_err = self._validate_webhook_path(cfg, f["path"], field_name=f"{key}[{idx}].path")
+            new_path, new_err = self._validate_webhook_path(
+                cfg, f["path"], field_name=f"{key}[{idx}].path",
+                allowed_roots=allowed_roots, resolver=resolver,
+            )
             if new_err or not new_path:
                 logger.warning(f"Autopilot rejected {source} Rename entry: {new_err}")
                 continue
@@ -1082,17 +1118,70 @@ class ArrWatcher:
             if f.get("previousPath") not in (None, ""):
                 old_path_val, old_err = self._validate_webhook_path(
                     cfg, f.get("previousPath"), field_name=f"{key}[{idx}].previousPath",
+                    allowed_roots=allowed_roots, resolver=resolver,
                 )
                 if old_err or not old_path_val:
                     logger.warning(f"Autopilot rejected {source} Rename entry: {old_err}")
                     continue
                 old_path = old_path_val
-            matches = [i for i in known if f.get("id") is not None and i["arr_file_id"] == f.get("id")]
-            if not matches and old_path:
-                matches = [i for i in self._items_matching(old_path)
-                           if i["source"] == source and i["media_path"] == old_path]
+            validated_entries.append((f.get("id"), new_path, old_path))
+
+        if not validated_entries:
+            return []
+
+        file_ids = [fid for fid, _, _ in validated_entries if fid is not None]
+        by_file_id: Dict[Any, Dict] = {}
+        if file_ids:
+            for item in self.store.find_by_files(source, file_ids):
+                if source == "sonarr" and parent_id is not None and item["arr_parent_id"] != parent_id:
+                    continue
+                if source == "radarr" and movie_id is not None and item["arr_item_id"] != movie_id:
+                    continue
+                by_file_id[item["arr_file_id"]] = item
+
+        fallback_paths = [
+            old_path
+            for fid, _, old_path in validated_entries
+            if old_path and (fid is None or fid not in by_file_id)
+        ]
+        by_media_path: Dict[str, List[Dict]] = {}
+        if fallback_paths:
+            for item in self.store.find_by_media_paths(source, fallback_paths):
+                by_media_path.setdefault(item["media_path"], []).append(item)
+
+        dir_cache: Dict[str, Optional[media_inspect.SortedSidecars]] = {}
+
+        def _get_dir_sidecars(media_path: str) -> Optional[media_inspect.SortedSidecars]:
+            parent = Path(media_path).parent
+            dir_key = _ReconcileContext._dir_key(parent)
+            if dir_key not in dir_cache:
+                try:
+                    dir_cache[dir_key] = media_inspect.build_sorted_sidecars(
+                        media_inspect._list_dir_files(parent)
+                    )
+                except OSError as e:
+                    logger.debug(f"Could not list {parent}: {e}")
+                    dir_cache[dir_key] = None
+            return dir_cache[dir_key]
+
+        out = []
+        for fid, new_path, old_path in validated_entries:
+            if fid is not None and fid in by_file_id:
+                matches = [by_file_id[fid]]
+            elif old_path:
+                matches = by_media_path.get(old_path, [])
+            else:
+                matches = []
             for item in matches:
-                updated = self._rename_item(item, new_path, cfg)
+                if item["state"] in ("superseded", "gone") or item["media_path"] == new_path:
+                    continue
+                if Path(item["media_path"]).stem == Path(new_path).stem:
+                    updated = self._rename_item(item, new_path, cfg, skip_sidecars=True)
+                else:
+                    sidecars = _get_dir_sidecars(item["media_path"])
+                    updated = self._rename_item(
+                        item, new_path, cfg, dir_files=sidecars, skip_sidecars=(sidecars is None),
+                    )
                 if updated:
                     out.append(updated)
         return out
