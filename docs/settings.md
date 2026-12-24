@@ -240,6 +240,7 @@ No field in the app. Change them through `POST /api/settings` only when you know
 | `glossary_harvest_max_terms` | `150` | Maximum existing glossary terms before automatic post-episode term harvesting is skipped (`0` or negative disables the cap; manual harvesting is always uncapped). |
 | `autopilot_extract_embedded_target` | on | Extract an embedded target-language text track directly as a sidecar subtitle instead of translating with AI. |
 | `autopilot_archive_resync_enabled` | on | Restore and resync an archived target-language subtitle when a video is upgraded or re-downloaded. |
+| `batch_poll_max_consecutive_errors`, `batch_max_wait_seconds`, `batch_io_concurrency` | `5`, `28800`, `4` | Batch API guardrails and parallelism: consecutive poll failures before re-pending, maximum wall-clock wait per batch job (seconds; the job is then cancelled and its episodes go back to the queue), and max concurrent local planning/export tasks per window. |
 
 ## Playback webhooks
 

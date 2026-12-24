@@ -411,26 +411,33 @@ def _setup_batch_run_once(monkeypatch, *, model: str = "gemini-2.5-flash", fake_
 @pytest.mark.asyncio
 async def test_batch_translator_acquires_tokens_retries_429_and_reports_success(monkeypatch):
     submit_model = "gemini-2.5-flash"
-    limiter = RateLimiter(requests_per_minute=60, daily_limit=1500, model_name=submit_model)
+    batch_limiter = RateLimiter(
+        requests_per_minute=60,
+        daily_limit=1500,
+        model_name=submit_model,
+        notify_concurrency=False,
+    )
+    live_limiter = RateLimiter(requests_per_minute=60, daily_limit=1500, model_name=submit_model)
     acquired_models = []
     success_calls = []
 
-    orig_acquire = limiter.acquire
+    orig_acquire = batch_limiter.acquire
 
     async def tracked_acquire():
         acquired_models.append(submit_model)
         return await orig_acquire()
 
-    monkeypatch.setattr(limiter, "acquire", tracked_acquire)
-    monkeypatch.setattr(limiter, "report_success", lambda: success_calls.append(True))
+    monkeypatch.setattr(batch_limiter, "acquire", tracked_acquire)
+    monkeypatch.setattr(batch_limiter, "report_success", lambda: success_calls.append(True))
 
     requested_models = []
 
-    def fake_get_limiter(m):
+    def fake_get_batch_limiter(m):
         requested_models.append(m)
-        return limiter
+        return batch_limiter
 
-    monkeypatch.setattr("utils.rate_limiter.per_model_rate_limiter.get_limiter", fake_get_limiter)
+    monkeypatch.setattr("utils.rate_limiter.batch_per_model_rate_limiter.get_limiter", fake_get_batch_limiter)
+    monkeypatch.setattr("utils.rate_limiter.per_model_rate_limiter.get_limiter", lambda m: live_limiter)
 
     create_attempts = {"n": 0}
     get_attempts = {"n": 0}
@@ -466,17 +473,28 @@ async def test_batch_translator_acquires_tokens_retries_429_and_reports_success(
     assert len(acquired_models) == 2
     assert create_attempts["n"] == 2
     assert get_attempts["n"] == 2
-    assert limiter._backoff_until > 0.0
+    assert batch_limiter._backoff_until > 0.0
+    # Batch 429 must NOT affect live per_model_rate_limiter backoff or exhaustion flags.
+    assert live_limiter._backoff_until == 0.0
+    assert live_limiter._daily_exhausted is False
+    assert live_limiter._daily_count == 0
     # 1 report_success for create only
     assert len(success_calls) == 1
     assert bt.queue.repended == []
 
 
 @pytest.mark.asyncio
-async def test_batch_translator_daily_quota_error_latches_pauses_items_and_raises(monkeypatch):
+async def test_batch_translator_daily_quota_error_latches_defers_items_and_raises(monkeypatch):
     submit_model = "gemini-2.5-flash"
-    limiter = RateLimiter(requests_per_minute=60, daily_limit=1500, model_name=submit_model)
-    monkeypatch.setattr("utils.rate_limiter.per_model_rate_limiter.get_limiter", lambda m: limiter)
+    batch_limiter = RateLimiter(
+        requests_per_minute=60,
+        daily_limit=1500,
+        model_name=submit_model,
+        notify_concurrency=False,
+    )
+    live_limiter = RateLimiter(requests_per_minute=60, daily_limit=1500, model_name=submit_model)
+    monkeypatch.setattr("utils.rate_limiter.batch_per_model_rate_limiter.get_limiter", lambda m: batch_limiter)
+    monkeypatch.setattr("utils.rate_limiter.per_model_rate_limiter.get_limiter", lambda m: live_limiter)
 
     class FakeBatches:
         def create(self, model, src):
@@ -490,21 +508,31 @@ async def test_batch_translator_daily_quota_error_latches_pauses_items_and_raise
     with pytest.raises(DailyLimitExhausted):
         await bt.run_once({"batch_api_enabled": True, "queue_worker_paused": False})
 
-    assert limiter._daily_exhausted is True
-    # Must NOT re-pend into the live worker; must pause as paused_daily_limit
+    assert batch_limiter._daily_exhausted is True
+    # Live limiter must remain completely untouched by batch daily quota exhaustion.
+    assert live_limiter._daily_exhausted is False
+    assert live_limiter._backoff_until == 0.0
+    # Must defer back to pending with a retry timestamp instead of stranding in paused_daily_limit.
     assert bt.queue.repended == []
     assert len(bt.queue.updated) == 1
     item_id, update_kwargs = bt.queue.updated[0]
     assert item_id == "b1"
-    assert update_kwargs["status"] == "paused_daily_limit"
+    assert update_kwargs["status"] == "pending"
+    assert update_kwargs["started_at"] is None
+    assert update_kwargs["next_retry_at"] is not None
     assert update_kwargs["attempts"] == 0
 
 
 @pytest.mark.asyncio
 async def test_batch_translator_poll_does_not_consume_daily_request_count(monkeypatch):
     submit_model = "gemini-2.5-flash"
-    limiter = RateLimiter(requests_per_minute=60, daily_limit=1500, model_name=submit_model)
-    monkeypatch.setattr("utils.rate_limiter.per_model_rate_limiter.get_limiter", lambda m: limiter)
+    limiter = RateLimiter(
+        requests_per_minute=60,
+        daily_limit=1500,
+        model_name=submit_model,
+        notify_concurrency=False,
+    )
+    monkeypatch.setattr("utils.rate_limiter.batch_per_model_rate_limiter.get_limiter", lambda m: limiter)
 
     get_attempts = {"n": 0}
 
@@ -539,8 +567,13 @@ async def test_batch_translator_poll_does_not_consume_daily_request_count(monkey
 @pytest.mark.asyncio
 async def test_batch_translator_failed_precondition_still_repends_for_live_worker(monkeypatch):
     submit_model = "gemini-2.5-flash"
-    limiter = RateLimiter(requests_per_minute=60, daily_limit=1500, model_name=submit_model)
-    monkeypatch.setattr("utils.rate_limiter.per_model_rate_limiter.get_limiter", lambda m: limiter)
+    limiter = RateLimiter(
+        requests_per_minute=60,
+        daily_limit=1500,
+        model_name=submit_model,
+        notify_concurrency=False,
+    )
+    monkeypatch.setattr("utils.rate_limiter.batch_per_model_rate_limiter.get_limiter", lambda m: limiter)
 
     class FakeBatches:
         def create(self, model, src):
@@ -556,3 +589,186 @@ async def test_batch_translator_failed_precondition_still_repends_for_live_worke
     assert limiter._daily_exhausted is False
     assert bt.queue.repended == ["b1"]
     assert bt.queue.updated == []
+
+
+@pytest.mark.asyncio
+async def test_live_daily_limit_does_not_block_batch_submission_or_batch_loop(monkeypatch):
+    """Live per_model_rate_limiter daily exhaustion must not block BatchTranslator.run_once or _batch_loop."""
+    submit_model = "gemini-2.5-flash"
+    live_limiter = RateLimiter(requests_per_minute=60, daily_limit=1500, model_name=submit_model)
+    live_limiter.trigger_daily_limit()
+    assert live_limiter._daily_exhausted is True
+
+    batch_limiter = RateLimiter(
+        requests_per_minute=60,
+        daily_limit=1500,
+        model_name=submit_model,
+        notify_concurrency=False,
+    )
+    monkeypatch.setattr("utils.rate_limiter.per_model_rate_limiter.get_limiter", lambda m: live_limiter)
+    monkeypatch.setattr("utils.rate_limiter.batch_per_model_rate_limiter.get_limiter", lambda m: batch_limiter)
+
+    class FakeBatches:
+        def create(self, model, src):
+            return SimpleNamespace(name="batches/live-exhausted-ok")
+
+        def get(self, name):
+            return SimpleNamespace(
+                name=name,
+                state="JOB_STATE_SUCCEEDED",
+                dest=SimpleNamespace(
+                    inlined_responses=[
+                        SimpleNamespace(response=SimpleNamespace(text="1| Γεια"))
+                    ]
+                ),
+            )
+
+    bt = _setup_batch_run_once(monkeypatch, model=submit_model, fake_batches=FakeBatches())
+    applied = await bt.run_once({"batch_api_enabled": True, "queue_worker_paused": False})
+
+    assert applied == 1
+    assert batch_limiter._daily_count == 1
+    assert batch_limiter._daily_exhausted is False
+    assert live_limiter._daily_exhausted is True
+
+    # Verify _batch_loop runs normally (sleeps 30s, not 120s daily-limit backoff) when live is exhausted.
+    import asyncio
+    import main as main_mod
+    import services.batch_translator as bt_mod
+
+    bt2 = _setup_batch_run_once(monkeypatch, model=submit_model, fake_batches=FakeBatches())
+    monkeypatch.setattr(bt_mod, "batch_translator", bt2)
+
+    loop_state = {"after_run_once": False, "sleep_calls": []}
+    orig_run_once = bt2.run_once
+
+    async def tracked_run_once(cfg):
+        res = await orig_run_once(cfg)
+        loop_state["after_run_once"] = True
+        return res
+
+    monkeypatch.setattr(bt2, "run_once", tracked_run_once)
+
+    async def fake_loop_sleep(seconds):
+        if loop_state["after_run_once"]:
+            loop_state["sleep_calls"].append(seconds)
+            raise asyncio.CancelledError()
+        return None
+
+    monkeypatch.setattr(main_mod.storage, "load_global_config", lambda: {"batch_api_enabled": True, "queue_worker_paused": False})
+    monkeypatch.setattr(main_mod.asyncio, "sleep", fake_loop_sleep)
+
+    await main_mod._batch_loop()
+    assert loop_state["sleep_calls"] == [30]
+
+
+@pytest.mark.asyncio
+async def test_batch_translator_groups_by_model_and_isolates_per_model_quota_exhaustion(monkeypatch):
+    """One model's batch daily exhaustion defers only its items; other models still submit and complete."""
+    from services.batch_translator import BatchTranslator, _ItemPlan
+    from services.prompt_assembler import TranslationRequest
+
+    pro_limiter = RateLimiter(requests_per_minute=60, daily_limit=1500, model_name="gemini-2.5-pro", notify_concurrency=False)
+    pro_limiter.trigger_daily_limit()
+    flash_limiter = RateLimiter(requests_per_minute=60, daily_limit=1500, model_name="gemini-2.5-flash", notify_concurrency=False)
+
+    limiters = {
+        "gemini-2.5-pro": pro_limiter,
+        "gemini-2.5-flash": flash_limiter,
+    }
+    monkeypatch.setattr("utils.rate_limiter.batch_per_model_rate_limiter.get_limiter", lambda m: limiters[m])
+
+    class FakeQueue:
+        def __init__(self):
+            self.updated = []
+            self.repended = []
+
+        def claim_backlog_window(self, n):
+            return [
+                {"id": "pro1", "project_name": "ShowPro", "episode_name": "E01", "attempts": 1},
+                {"id": "flash1", "project_name": "ShowFlash", "episode_name": "E01", "attempts": 1},
+            ]
+
+        def repend(self, item_id):
+            self.repended.append(item_id)
+
+        def update_status(self, item_id, **kwargs):
+            self.updated.append((item_id, kwargs))
+
+    bt = BatchTranslator()
+    bt.queue = FakeQueue()
+
+    plans_by_id = {
+        "pro1": _ItemPlan(
+            item={"id": "pro1", "project_name": "ShowPro", "episode_name": "E01", "attempts": 1},
+            rows=[{"original": "Hello Pro", "translated": "", "translations": {}}],
+            target_code="el",
+            is_primary=True,
+            n_scenes=1,
+            model="gemini-2.5-pro",
+        ),
+        "flash1": _ItemPlan(
+            item={"id": "flash1", "project_name": "ShowFlash", "episode_name": "E01", "attempts": 1},
+            rows=[{"original": "Hello Flash", "translated": "", "translations": {}}],
+            target_code="el",
+            is_primary=True,
+            n_scenes=1,
+            model="gemini-2.5-flash",
+        ),
+    }
+
+    def fake_plan_item(it, cfg):
+        p = plans_by_id[it["id"]]
+        req = TranslationRequest(
+            system_instruction="SYS",
+            prompt=f"1| {p.rows[0]['original']}",
+            response_schema=None,
+            expected_count=1,
+            structured=False,
+            index_map=[0],
+        )
+        return p, [req]
+
+    submitted_models = []
+
+    class FakeBatches:
+        def create(self, model, src):
+            submitted_models.append((model, len(src)))
+            return SimpleNamespace(name=f"batches/{model}")
+
+        def get(self, name):
+            return SimpleNamespace(
+                name=name,
+                state="JOB_STATE_SUCCEEDED",
+                dest=SimpleNamespace(
+                    inlined_responses=[
+                        SimpleNamespace(response=SimpleNamespace(text="1| Γεια Flash"))
+                    ]
+                ),
+            )
+
+    class FakeClient:
+        def __init__(self):
+            self.batches = FakeBatches()
+
+    import google.genai as real_genai
+    monkeypatch.setattr(real_genai, "Client", FakeClient)
+    monkeypatch.setattr(bt, "_over_budget", lambda cfg: False)
+    monkeypatch.setattr(bt, "_plan_item", fake_plan_item)
+    monkeypatch.setattr(bt, "_write_target", lambda p, s: 0)
+    monkeypatch.setattr("services.engine_policy.takes_queue", lambda engine, cfg: True)
+    monkeypatch.setattr("services.batch_translator.asyncio.sleep", AsyncMock())
+    monkeypatch.setattr("utils.rate_limiter.asyncio.sleep", AsyncMock())
+    monkeypatch.setattr("utils.api_call_wrapper.asyncio.sleep", AsyncMock())
+
+    applied = await bt.run_once({"batch_api_enabled": True, "queue_worker_paused": False})
+
+    assert applied == 1
+    assert submitted_models == [("gemini-2.5-flash", 1)]
+    assert bt.queue.repended == []
+    updates = dict(bt.queue.updated)
+    assert updates["pro1"]["status"] == "pending"
+    assert updates["pro1"]["started_at"] is None
+    assert updates["pro1"]["next_retry_at"] is not None
+    assert updates["pro1"]["attempts"] == 0
+    assert updates["flash1"]["status"] == "completed"

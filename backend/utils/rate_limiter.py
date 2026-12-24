@@ -9,7 +9,7 @@ from datetime import datetime, time as datetime_time, timedelta
 from zoneinfo import ZoneInfo
 import threading
 
-from utils.paths import RATE_LIMITER_STATE_FILE
+from utils.paths import BATCH_RATE_LIMITER_STATE_FILE, RATE_LIMITER_STATE_FILE
 
 logger = logging.getLogger(__name__)
 
@@ -79,12 +79,14 @@ class RateLimiter:
         on_change: Optional[Callable[[], None]] = None,
         model_name: str = "default",
         backoff_jitter: float = 0.0,
+        notify_concurrency: bool = True,
     ):
         self.requests_per_minute = requests_per_minute
         self.daily_limit = daily_limit
         self.on_change = on_change
         self.model_name = model_name
         self.backoff_jitter = max(0.0, float(backoff_jitter))
+        self._notify_concurrency = notify_concurrency
 
         self._tokens = float(requests_per_minute)
         self._last_refill = time.time()
@@ -290,6 +292,8 @@ class RateLimiter:
 
     def report_success(self) -> None:
         """Called when an API request completes successfully."""
+        if not self._notify_concurrency:
+            return
         try:
             from utils.concurrency_controller import concurrency_manager
             concurrency_manager.on_success(self.model_name)
@@ -325,7 +329,7 @@ class RateLimiter:
                 self._tokens = max(0.0, min(self._tokens * 0.5, 1.0))
                 notify_concurrency = True
                 changed = True
-        if notify_concurrency:
+        if notify_concurrency and self._notify_concurrency:
             try:
                 from utils.concurrency_controller import concurrency_manager
                 concurrency_manager.on_rate_limited(self.model_name)
@@ -546,7 +550,10 @@ class PerModelRateLimiter:
     # at most one write per interval; flush() forces a pending write.
     _SAVE_MIN_INTERVAL = 2.0
 
-    def __init__(self, backoff_jitter: float = 0.5):
+    def __init__(self, state_file=None, notify_concurrency: bool = True, backoff_jitter: float = 0.5):
+        if state_file is not None:
+            self.STATE_FILE = state_file
+        self._notify_concurrency = notify_concurrency
         self._limiters: Dict[str, RateLimiter] = {}
         self._config = {}
         self._last_save = 0.0
@@ -628,6 +635,7 @@ class PerModelRateLimiter:
                         on_change=self.save_state,
                         model_name=model,
                         backoff_jitter=self.backoff_jitter,
+                        notify_concurrency=self._notify_concurrency,
                     )
                 else:
                     limiter.update_limits(rpm, rpd)
@@ -669,6 +677,7 @@ class PerModelRateLimiter:
                         on_change=self.save_state,
                         model_name=model,
                         backoff_jitter=self.backoff_jitter,
+                        notify_concurrency=self._notify_concurrency,
                     )
                     self._limiters[model] = limiter
                 else:
@@ -757,6 +766,7 @@ class PerModelRateLimiter:
                     on_change=self.save_state,
                     model_name=model_key,
                     backoff_jitter=self.backoff_jitter,
+                    notify_concurrency=self._notify_concurrency,
                 )
                 created = True
             limiter = self._limiters[model_key]
@@ -867,8 +877,16 @@ class ProxyRateLimiter:
 
 # Presets/Global Instances
 per_model_rate_limiter = PerModelRateLimiter()
+batch_per_model_rate_limiter = PerModelRateLimiter(
+    state_file=BATCH_RATE_LIMITER_STATE_FILE,
+    notify_concurrency=False,
+)
 translation_rate_limiter = ProxyRateLimiter(per_model_rate_limiter)
 
 
 def get_rate_limiter(model_name: str = "default") -> RateLimiter:
     return per_model_rate_limiter.get_limiter(model_name)
+
+
+def get_batch_rate_limiter(model_name: str = "default") -> RateLimiter:
+    return batch_per_model_rate_limiter.get_limiter(model_name)

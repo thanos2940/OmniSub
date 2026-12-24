@@ -156,6 +156,9 @@ class SettingsRequest(BaseModel):
     batch_cache_ttl_seconds: Optional[int] = 14400
     batch_cache_expiry_margin_seconds: Optional[int] = 3600
     batch_cache_min_items: Optional[int] = 2
+    batch_poll_max_consecutive_errors: Optional[int] = 5
+    batch_max_wait_seconds: Optional[int] = 28800
+    batch_io_concurrency: Optional[int] = 4
     # --- Context caching (Plan 02) ---
     context_cache_enabled: Optional[bool] = True
     context_cache_ttl_seconds: Optional[int] = 3600
