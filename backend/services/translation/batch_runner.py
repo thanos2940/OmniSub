@@ -41,15 +41,16 @@ from services.translation.cue_dedup import (
     fan_out_map,
     is_translatable_cue as _shared_is_translatable_cue,
     plan_episode_cues,
+    resolve_translate_lyrics,
 )
 from services.translation.helpers import _pipeline_pause
 
 logger = logging.getLogger(__name__)
 
 
-def _is_translatable_cue(entry: Dict) -> bool:
+def _is_translatable_cue(entry: Dict, translate_lyrics: bool = True) -> bool:
     """Return False for ASS passthrough, untranslatable text, or blank cues."""
-    return _shared_is_translatable_cue(entry)
+    return _shared_is_translatable_cue(entry, translate_lyrics=translate_lyrics)
 
 
 def _is_job_cancelled(job_id: str) -> bool:
@@ -558,6 +559,7 @@ def _scan_targeted_retranslation_episodes(
     episode_names: List[str],
     pattern: re.Pattern,
     max_lines: int,
+    translate_lyrics: bool = True,
 ) -> List[Tuple[str, List[Dict], List[Dict]]]:
     """Load and parse each episode once, returning (ep_name, parsed_srt, merged_scenes)."""
     affected_episodes: List[Tuple[str, List[Dict], List[Dict]]] = []
@@ -567,13 +569,21 @@ def _scan_targeted_retranslation_episodes(
             continue
 
         parsed_srt = ep_data.get("data", [])
-        if not any(line.get("translated") for line in parsed_srt if _is_translatable_cue(line)):
+        if not any(
+            line.get("translated")
+            for line in parsed_srt
+            if _is_translatable_cue(line, translate_lyrics=translate_lyrics)
+        ):
             continue
 
         scenes = build_scene_ast(parsed_srt, gap_threshold_ms=3000, max_lines_per_scene=max_lines)
         affected_scenes = []
         for scene in scenes:
-            translatable_lines = [line for line in scene.get("lines", []) if _is_translatable_cue(line)]
+            translatable_lines = [
+                line
+                for line in scene.get("lines", [])
+                if _is_translatable_cue(line, translate_lyrics=translate_lyrics)
+            ]
             if not any(line.get("translated") for line in translatable_lines):
                 continue
             scene_text = " ".join(line.get("original", "") for line in translatable_lines)
@@ -623,6 +633,7 @@ async def _process_targeted_retranslation(job_id: str, project_name: str, affect
 
         target_lang = metadata.get("target_language", "English")
         target_lang_code = to_code(target_lang)
+        translate_lyrics = resolve_translate_lyrics(metadata)
 
         episode_names = await asyncio.to_thread(storage.list_translated_episodes, project_name)
         if not episode_names:
@@ -650,6 +661,7 @@ async def _process_targeted_retranslation(job_id: str, project_name: str, affect
             episode_names,
             pattern,
             max_lines,
+            translate_lyrics,
         )
 
         total = len(affected_episodes)
@@ -707,7 +719,7 @@ async def _process_targeted_retranslation(job_id: str, project_name: str, affect
                         return
 
                     lines = scene.get("lines", [])
-                    scene_dedup = plan_episode_cues(lines)
+                    scene_dedup = plan_episode_cues(lines, translate_lyrics=translate_lyrics)
                     translatable_indices: List[int] = [
                         scene["start_index"] + local_i for local_i in scene_dedup.representatives
                     ]
@@ -780,10 +792,14 @@ async def _process_targeted_retranslation(job_id: str, project_name: str, affect
                         llm_idx = item["index"] - 1
                         if 0 <= llm_idx < len(req.index_map):
                             global_idx = req.index_map[llm_idx]
-                            if 0 <= global_idx < len(parsed_srt) and _is_translatable_cue(parsed_srt[global_idx]):
+                            if 0 <= global_idx < len(parsed_srt) and _is_translatable_cue(
+                                parsed_srt[global_idx], translate_lyrics=translate_lyrics
+                            ):
                                 new_text = item["text"]
                                 for target_idx in [global_idx, *scene_followers_by_global.get(global_idx, ())]:
-                                    if 0 <= target_idx < len(parsed_srt) and _is_translatable_cue(parsed_srt[target_idx]):
+                                    if 0 <= target_idx < len(parsed_srt) and _is_translatable_cue(
+                                        parsed_srt[target_idx], translate_lyrics=translate_lyrics
+                                    ):
                                         if parsed_srt[target_idx].get("translated") != new_text:
                                             parsed_srt[target_idx]["translated"] = new_text
                                             parsed_srt[target_idx].setdefault("translations", {})[target_lang_code] = new_text
@@ -907,7 +923,8 @@ async def _process_retranslation_for_comparison(
         profile_mgr = CharacterProfileManager(project_name)
         profiles_enabled = global_config.get("character_profiles_enabled", True)
 
-        dedup_plan = plan_episode_cues(parsed_srt)
+        translate_lyrics = resolve_translate_lyrics(project_meta)
+        dedup_plan = plan_episode_cues(parsed_srt, translate_lyrics=translate_lyrics)
         translatable_indices = dedup_plan.representatives
         episode_mode = global_config.get("episode_request_mode", "auto")
         whole_cap = global_config.get("whole_episode_max_cues", 1200)
@@ -992,7 +1009,9 @@ async def _process_retranslation_for_comparison(
                 llm_idx = item["index"] - 1
                 if 0 <= llm_idx < len(req.index_map):
                     global_idx = req.index_map[llm_idx]
-                    if 0 <= global_idx < len(parsed_srt) and _is_translatable_cue(parsed_srt[global_idx]):
+                    if 0 <= global_idx < len(parsed_srt) and _is_translatable_cue(
+                        parsed_srt[global_idx], translate_lyrics=translate_lyrics
+                    ):
                         translated_map[global_idx] = item["text"]
         else:
             from adk_agents.llm_factory import get_recommended_chunk_size
@@ -1098,7 +1117,9 @@ async def _process_retranslation_for_comparison(
                         llm_idx = item["index"] - 1
                         if 0 <= llm_idx < len(req.index_map):
                             global_idx = req.index_map[llm_idx]
-                            if 0 <= global_idx < len(parsed_srt) and _is_translatable_cue(parsed_srt[global_idx]):
+                            if 0 <= global_idx < len(parsed_srt) and _is_translatable_cue(
+                                parsed_srt[global_idx], translate_lyrics=translate_lyrics
+                            ):
                                 translated_map[global_idx] = item["text"]
 
             tasks = []
@@ -1128,7 +1149,9 @@ async def _process_retranslation_for_comparison(
                         primary_lang_code=primary_code,
                     )
         for idx, new_text in translated_map.items():
-            if 0 <= idx < len(parsed_srt) and _is_translatable_cue(parsed_srt[idx]):
+            if 0 <= idx < len(parsed_srt) and _is_translatable_cue(
+                parsed_srt[idx], translate_lyrics=translate_lyrics
+            ):
                 entry = parsed_srt[idx]
                 comparisons = entry.get("comparisons")
                 if not isinstance(comparisons, dict):

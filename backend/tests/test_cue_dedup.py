@@ -12,6 +12,7 @@ from services.translation.cue_dedup import (
     is_song_cue,
     is_translatable_cue,
     plan_episode_cues,
+    resolve_translate_lyrics,
 )
 from utils import ass_parser
 
@@ -695,3 +696,515 @@ def test_ass_export_after_dedup_fanout_has_zero_divergences_and_zero_gaps(tmp_pa
     assert exported.count("Η αυλαία ανοίγει") == 2
     assert exported.count("Πέτα στον ουρανό") == 2
     assert exported.count("Γεια σου.") == 1
+
+
+# ---------------------------------------------------------------------------
+# 5. translate_lyrics=False enforcement across cue_dedup and all runners
+# ---------------------------------------------------------------------------
+
+
+class TestTranslateLyricsEnforcement:
+
+    def test_resolve_translate_lyrics_fallback_order(self):
+        assert resolve_translate_lyrics(None) is True
+        assert resolve_translate_lyrics({}) is True
+        assert resolve_translate_lyrics({"translate_lyrics": False}) is False
+        assert resolve_translate_lyrics({"translate_lyrics": True}) is True
+        assert resolve_translate_lyrics({"settings": {"translate_lyrics": False}, "translate_lyrics": True}) is False
+        assert resolve_translate_lyrics({"settings": {"translate_lyrics": True}, "translate_lyrics": False}) is True
+        assert resolve_translate_lyrics({"settings": None, "translate_lyrics": False}) is False
+        assert resolve_translate_lyrics({"settings": {"translate_lyrics": None}, "translate_lyrics": False}) is False
+
+    def test_cue_dedup_routes_song_cues_to_passthrough_when_disabled(self):
+        cues = [
+            _ass_cue("Hello there.", 1000, 2000, kind="dialogue", style="Default"),          # 0: dialogue
+            _ass_cue("Fly into the sky", 3000, 5000, kind="lyrics", style="Default"),        # 1: kind=lyrics
+            _ass_cue("Shine so bright", 5100, 7000, kind="dialogue", style="OP-ENG"),        # 2: style=OP-ENG
+            _ass_cue("Hold on tight", 7100, 9000, kind="dialogue", style="Default", reason="lyrics"),  # 3: reason=lyrics
+            _ass_cue("Shine so bright", 40000, 42000, kind="dialogue", style="OP-ENG"),      # 4: duplicate OP-ENG
+            _ass_cue("   ", 43000, 44000, kind="lyrics", style="OP-ENG"),                    # 5: blank song cue
+            _ass_cue("Wall Maria", 45000, 46000, kind="sign", style="Signs"),                # 6: sign
+        ]
+
+        # Disabled: all non-blank song cues go to passthrough_indices, none to reps/followers
+        plan_off = plan_episode_cues(cues, translate_lyrics=False)
+        assert plan_off.representatives == [0, 6]
+        assert plan_off.followers_by_rep == {}
+        assert plan_off.passthrough_indices == [1, 2, 3, 4]
+        assert plan_off.blank_indices == [5]
+
+        for idx in (1, 2, 3, 4):
+            assert is_passthrough_cue(cues[idx], translate_lyrics=False) is True
+            assert is_translatable_cue(cues[idx], translate_lyrics=False) is False
+            assert is_passthrough_cue(cues[idx], translate_lyrics=True) is False
+            assert is_translatable_cue(cues[idx], translate_lyrics=True) is True
+        assert is_passthrough_cue(cues[5], translate_lyrics=False) is False
+        assert is_translatable_cue(cues[5], translate_lyrics=False) is False
+        assert is_translatable_cue(cues[0], translate_lyrics=False) is True
+        assert is_translatable_cue(cues[6], translate_lyrics=False) is True
+
+        # Enabled (default): song cues remain translatable and deduplicated
+        plan_on = plan_episode_cues(cues, translate_lyrics=True)
+        assert plan_on.representatives == [0, 1, 2, 3, 6]
+        assert plan_on.followers_by_rep == {2: [4]}
+        assert plan_on.passthrough_indices == []
+        assert plan_on.blank_indices == [5]
+
+    @pytest.mark.asyncio
+    async def test_atomic_runner_skips_song_cues_when_translate_lyrics_disabled(self, tmp_path, monkeypatch):
+        from services.translation import atomic_runner
+        from utils import storage
+        from utils.jobs_manager import jobs
+
+        proj_dir = tmp_path / "projects"
+        proj_dir.mkdir(parents=True, exist_ok=True)
+        monkeypatch.setattr(storage, "PROJECTS_DIR", proj_dir)
+
+        cues = _build_mixed_episode_cues()
+        proj_meta = {
+            "show_name": "NoLyricsLive",
+            "target_language": "Greek",
+            "glossary": {"terms": []},
+            "settings": {"translate_lyrics": False},
+        }
+        storage.create_project("NoLyricsLive", proj_meta)
+        storage.save_episode("NoLyricsLive", "S01E01", deepcopy(cues), {"line_count": len(cues)})
+
+        generate_calls = []
+
+        async def fake_generate(**kwargs):
+            generate_calls.append(kwargs)
+            return (
+                '{"lines": ['
+                '{"i": 1, "t": "Καλημέρα."},'
+                '{"i": 2, "t": "Τείχος Μαρία"},'
+                '{"i": 3, "t": "Κάρτα Τίτλου"},'
+                '{"i": 4, "t": "Καλημέρα σου."}'
+                ']}'
+            )
+
+        monkeypatch.setattr("adk_agents.llm_factory.generate", fake_generate)
+
+        cfg = {
+            "context_cache_enabled": False,
+            "character_profiles_enabled": False,
+            "episode_summaries_enabled": False,
+            "intra_episode_reconcile_enabled": False,
+            "repair_pass_enabled": False,
+            "script_guard_enabled": False,
+            "glossary_enforce_enabled": False,
+            "tm_enabled": False,
+            "episode_request_mode": "auto",
+            "whole_episode_max_cues": 1200,
+        }
+
+        jobs["j_live_nolyrics"] = MagicMock(cancelled=False, scene_status={}, result={})
+        try:
+            ok = await atomic_runner._translate_episode_atomic(
+                job_id="j_live_nolyrics",
+                project_name="NoLyricsLive",
+                episode_name="S01E01",
+                target_lang="Greek",
+                global_config=cfg,
+                model_name="gemini-2.5-flash",
+                disable_tm=True,
+            )
+        finally:
+            jobs.pop("j_live_nolyrics", None)
+
+        assert ok is True
+        assert len(generate_calls) == 1
+        prompt = generate_calls[0]["prompt"]
+        assert "Fly into the sky" not in prompt
+        assert "4| Good morning." in prompt
+        assert "5|" not in prompt
+
+        saved = storage.load_episode("NoLyricsLive", "S01E01")["data"]
+        assert saved[7]["translated"] == "Fly into the sky"
+        assert saved[8]["translated"] == "Fly into the sky"
+        assert saved[7]["translations"]["el"] == "Fly into the sky"
+        assert saved[8]["translations"]["el"] == "Fly into the sky"
+        # Persisted _ass.translatable must NOT be mutated
+        assert saved[7]["_ass"]["translatable"] is True
+        assert saved[8]["_ass"]["translatable"] is True
+        # Passthrough lyrics must NOT pollute song_lyrics_memory
+        updated_meta = storage.load_project_metadata("NoLyricsLive")
+        assert not updated_meta.get("song_lyrics_memory")
+
+    def test_batch_translator_skips_song_cues_when_translate_lyrics_disabled(self, tmp_path, monkeypatch):
+        from services.batch_translator import BatchTranslator
+        from utils import storage
+
+        proj_dir = tmp_path / "projects"
+        proj_dir.mkdir(parents=True, exist_ok=True)
+        monkeypatch.setattr(storage, "PROJECTS_DIR", proj_dir)
+
+        cues = _build_mixed_episode_cues()
+        proj_meta = {
+            "show_name": "NoLyricsBatch",
+            "target_language": "Greek",
+            "glossary": {"terms": []},
+            "settings": {"translate_lyrics": False},
+        }
+        storage.create_project("NoLyricsBatch", proj_meta)
+        storage.save_episode("NoLyricsBatch", "S01E01", deepcopy(cues), {"line_count": len(cues)})
+
+        bt = BatchTranslator()
+        item = {"id": "q_nolyrics", "project_name": "NoLyricsBatch", "episode_name": "S01E01", "lang": ""}
+        config = {"tm_enabled": False, "episode_request_mode": "auto", "whole_episode_max_cues": 1200}
+
+        plan, reqs = bt._plan_item(item, config)
+        assert plan is not None
+        assert len(reqs) == 1
+        assert reqs[0].index_map == [2, 3, 5, 9]
+        assert "Fly into the sky" not in reqs[0].prompt
+
+        resp = (
+            '{"lines": ['
+            '{"i": 1, "t": "Καλημέρα."},'
+            '{"i": 2, "t": "Τείχος Μαρία"},'
+            '{"i": 3, "t": "Κάρτα Τίτλου"},'
+            '{"i": 4, "t": "Καλημέρα σου."}'
+            ']}'
+        )
+        bt._apply_scene(plan, reqs[0], resp, project="NoLyricsBatch")
+        stats = bt._finalize_item(plan)
+        bt._write_target(plan, stats=stats)
+
+        assert stats["ok"] is True
+        assert stats["gap_count"] == 0
+        assert plan.rows[7]["translated"] == "Fly into the sky"
+        assert plan.rows[8]["translated"] == "Fly into the sky"
+        assert plan.rows[7]["_ass"]["translatable"] is True
+        assert not (storage.load_project_metadata("NoLyricsBatch") or {}).get("song_lyrics_memory")
+
+    @pytest.mark.asyncio
+    async def test_batch_runner_comparison_skips_song_cues_when_disabled(self, monkeypatch):
+        from services.translation import batch_runner
+        from utils import storage
+        from utils.jobs_manager import jobs
+
+        proj_meta = {
+            "show_name": "NoLyricsCmp",
+            "target_language": "Greek",
+            "glossary": {"terms": []},
+            "settings": {"translate_lyrics": False},
+        }
+        cues = _build_mixed_episode_cues()
+        saved = {}
+        generate_calls = []
+
+        async def fake_generate(**kwargs):
+            generate_calls.append(kwargs)
+            prompt = kwargs["prompt"]
+            lines_out = []
+            idx = 1
+            while f"{idx}| " in prompt:
+                lines_out.append(f'{{"i": {idx}, "t": "Νέα {idx}"}}')
+                idx += 1
+            return '{"lines": [' + ",".join(lines_out) + ']}'
+
+        monkeypatch.setattr(storage, "load_project_metadata", lambda p: proj_meta)
+        monkeypatch.setattr(storage, "load_resolved_project_metadata", lambda p: proj_meta)
+        monkeypatch.setattr(storage, "load_episode", lambda p, e: {"data": deepcopy(cues)})
+        monkeypatch.setattr(storage, "load_episode_metadata", lambda p, e: {})
+        monkeypatch.setattr(storage, "save_episode", lambda p, e, d, m=None: saved.__setitem__("data", deepcopy(d)))
+        monkeypatch.setattr(
+            storage,
+            "load_global_config",
+            lambda: {"context_cache_enabled": False, "character_profiles_enabled": False, "whole_episode_max_cues": 1200},
+        )
+        monkeypatch.setattr("adk_agents.llm_factory.generate", fake_generate)
+
+        jobs["j_cmp_nolyrics"] = MagicMock(cancelled=False)
+        try:
+            await batch_runner._process_retranslation_for_comparison(
+                "j_cmp_nolyrics",
+                "NoLyricsCmp",
+                "S01E01",
+                "Greek",
+                "gemini-2.5-flash",
+                "cmp_nolyrics",
+                apply_in_place=True,
+            )
+        finally:
+            jobs.pop("j_cmp_nolyrics", None)
+
+        assert len(generate_calls) == 1
+        prompt = generate_calls[0]["prompt"]
+        assert "Fly into the sky" not in prompt
+        assert "4| Good morning." in prompt
+        assert "5|" not in prompt
+
+        rows = saved["data"]
+        assert rows[7]["translated"] == "Fly into the sky"
+        assert rows[8]["translated"] == "Fly into the sky"
+        assert "comparisons" not in rows[7]
+        assert "comparisons" not in rows[8]
+
+    @pytest.mark.asyncio
+    async def test_batch_runner_targeted_retranslation_skips_song_cues_when_disabled(self, tmp_path, monkeypatch):
+        from services.translation import batch_runner
+        from utils import storage
+        from utils.jobs_manager import create_job, jobs
+
+        proj_dir = tmp_path / "projects"
+        proj_dir.mkdir(parents=True, exist_ok=True)
+        monkeypatch.setattr(storage, "PROJECTS_DIR", proj_dir)
+        monkeypatch.setattr(
+            "services.translation.export_formatter.auto_export_translated_subtitle",
+            lambda *a, **k: None,
+        )
+
+        proj_meta = {
+            "show_name": "NoLyricsTargeted",
+            "target_language": "Greek",
+            "glossary": {"terms": [{"source": "Titan", "target": "Τιτάνας"}]},
+            "settings": {"translate_lyrics": False},
+        }
+        storage.create_project("NoLyricsTargeted", proj_meta)
+
+        # Scene 1: term only appears in OP-ENG song cue -> should NOT be scanned as affected
+        ep1_cues = [
+            _ass_cue("Titan rises in the sky", 1000, 3000, kind="lyrics", style="OP-ENG"),
+            _ass_cue("Good morning.", 4000, 5000, kind="dialogue", style="Default"),
+        ]
+        ep1_cues[0]["translated"] = "Titan rises in the sky"
+        ep1_cues[1]["translated"] = "Καλημέρα."
+        storage.save_episode("NoLyricsTargeted", "S01E01", ep1_cues, {"translated": True})
+
+        # Scene 2: term appears in dialogue AND scene also has an OP-ENG song cue
+        ep2_cues = [
+            _ass_cue("A Titan is coming!", 1000, 2000, kind="dialogue", style="Default"),
+            _ass_cue("Fly into the sky", 2200, 3000, kind="lyrics", style="OP-ENG"),
+        ]
+        ep2_cues[0]["translated"] = "Έρχεται ένας γίγαντας!"
+        ep2_cues[1]["translated"] = "Fly into the sky"
+        storage.save_episode("NoLyricsTargeted", "S01E02", ep2_cues, {"translated": True})
+
+        generate_calls = []
+
+        async def fake_generate(**kwargs):
+            generate_calls.append(kwargs)
+            return '{"lines": [{"i": 1, "t": "Έρχεται ένας Τιτάνας!"}]}'
+
+        monkeypatch.setattr(
+            storage,
+            "load_global_config",
+            lambda: {"context_cache_enabled": False, "character_profiles_enabled": False, "tm_enabled": False},
+        )
+        monkeypatch.setattr("adk_agents.llm_factory.generate", fake_generate)
+
+        job_id = create_job("targeted_retranslation", project_name="NoLyricsTargeted")
+        try:
+            await batch_runner._process_targeted_retranslation(
+                job_id, "NoLyricsTargeted", ["Titan"], "gemini-2.5-flash"
+            )
+            assert jobs[job_id].status == "completed"
+            assert jobs[job_id].result["episodes_affected"] == ["S01E02"]
+        finally:
+            jobs.pop(job_id, None)
+
+        assert len(generate_calls) == 1
+        assert "Fly into the sky" not in generate_calls[0]["prompt"]
+        assert "Titan rises in the sky" not in generate_calls[0]["prompt"]
+
+        saved_ep2 = storage.load_episode("NoLyricsTargeted", "S01E02")["data"]
+        assert saved_ep2[0]["translated"] == "Έρχεται ένας Τιτάνας!"
+        assert saved_ep2[1]["translated"] == "Fly into the sky"
+
+    @pytest.mark.asyncio
+    async def test_line_recovery_skips_song_cues_when_translate_lyrics_disabled(self, tmp_path, monkeypatch):
+        from services.translation import line_recovery
+        from utils import storage
+        from utils.jobs_manager import create_job, jobs
+
+        proj_dir = tmp_path / "projects"
+        proj_dir.mkdir(parents=True, exist_ok=True)
+        monkeypatch.setattr(storage, "PROJECTS_DIR", proj_dir)
+        monkeypatch.setattr(line_recovery, "auto_export_translated_subtitle", lambda *a, **k: None)
+
+        proj_meta = {
+            "show_name": "NoLyricsRecover",
+            "target_language": "Greek",
+            "settings": {"translate_lyrics": False},
+        }
+        storage.create_project("NoLyricsRecover", proj_meta)
+
+        cues = [
+            _ass_cue("Hello.", 1000, 2000, kind="dialogue", style="Default"),
+            _ass_cue("Fly into the sky", 3000, 5000, kind="lyrics", style="OP-ENG"),  # missing, disabled
+            _ass_cue("Wait for me!", 6000, 7000, kind="dialogue", style="Default"),  # missing, translatable
+        ]
+        cues[0]["translated"] = "Γεια."
+        cues[0]["translations"]["el"] = "Γεια."
+        storage.save_episode("NoLyricsRecover", "S01E01", deepcopy(cues), {"translated": True})
+
+        generate_calls = []
+
+        async def fake_generate(**kwargs):
+            generate_calls.append(kwargs)
+            return '{"lines": [{"i": 1, "t": "Περίμενέ με!"}]}'
+
+        monkeypatch.setattr("adk_agents.llm_factory.generate", fake_generate)
+
+        job_id = create_job("translate_missing", project_name="NoLyricsRecover")
+        try:
+            await line_recovery.translate_project_missing_lines(job_id, "NoLyricsRecover")
+            assert jobs[job_id].status == "completed"
+        finally:
+            jobs.pop(job_id, None)
+
+        assert len(generate_calls) == 1
+        prompt = generate_calls[0]["prompt"]
+        assert "[TARGET 1] EN: Wait for me!" in prompt
+        assert "[TARGET 2]" not in prompt
+        # Song cue appears only as context (authored text), never as a [TARGET]
+        assert "[TARGET" not in [ln for ln in prompt.splitlines() if "Fly into the sky" in ln]
+
+        saved = storage.load_episode("NoLyricsRecover", "S01E01")["data"]
+        assert saved[2]["translated"] == "Περίμενέ με!"
+        assert saved[1]["translated"] == ""
+
+        # Direct call to _translate_missing_lines_with_context with only song cues dispatches 0 LLM calls
+        direct_calls = []
+
+        async def fail_if_called(**kwargs):
+            direct_calls.append(kwargs)
+            raise AssertionError("LLM should not be called for disabled song cues")
+
+        monkeypatch.setattr("adk_agents.llm_factory.generate", fail_if_called)
+        recovered = await line_recovery._translate_missing_lines_with_context(
+            project_name="NoLyricsRecover",
+            episode_name="S01E01",
+            line_indices=[1],
+            parsed_srt=cues,
+            translated_map={0: "Γεια."},
+            target_lang_name="Greek",
+            target_lang_code="el",
+            model_name="gemini-2.5-flash",
+            rate_limiter=MagicMock(),
+        )
+        assert recovered == {}
+        assert direct_calls == []
+
+    @pytest.mark.asyncio
+    async def test_toggle_translate_lyrics_without_reimport(self, tmp_path, monkeypatch):
+        """An episode parsed with default parse_subtitle respects translate_lyrics=False
+        and translates lyrics again immediately when toggled back to True."""
+        from services.translation import atomic_runner, batch_runner
+        from utils import storage, subtitle_io
+        from utils.jobs_manager import jobs
+
+        ass_content = (
+            "[Script Info]\nScriptType: v4.00+\n\n"
+            "[V4+ Styles]\n"
+            "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n"
+            "Style: Default,Arial,48,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,2,10,10,10,1\n"
+            "Style: OP-ENG,Arial,40,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,8,10,10,10,1\n\n"
+            "[Events]\n"
+            "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+            "Dialogue: 0,0:00:04.00,0:00:06.00,OP-ENG,,0,0,0,,Fly into the sky\n"
+            "Dialogue: 0,0:00:10.00,0:00:12.00,OP-ENG,,0,0,0,,Fly into the sky\n"
+            "Dialogue: 0,0:00:15.00,0:00:17.00,Default,,0,0,0,,Hello there.\n"
+        )
+        parsed = subtitle_io.parse_subtitle(ass_content, "episode.ass")
+        assert len(parsed) == 3
+        assert parsed[0]["_ass"]["translatable"] is True
+        assert parsed[1]["_ass"]["translatable"] is True
+
+        proj_dir = tmp_path / "projects"
+        proj_dir.mkdir(parents=True, exist_ok=True)
+        monkeypatch.setattr(storage, "PROJECTS_DIR", proj_dir)
+
+        proj_meta = {
+            "show_name": "ToggleShow",
+            "target_language": "Greek",
+            "glossary": {"terms": []},
+            "settings": {"translate_lyrics": False},
+        }
+        storage.create_project("ToggleShow", proj_meta)
+        storage.save_episode("ToggleShow", "S01E01", deepcopy(parsed), {"line_count": len(parsed)})
+
+        cfg = {
+            "context_cache_enabled": False,
+            "character_profiles_enabled": False,
+            "episode_summaries_enabled": False,
+            "intra_episode_reconcile_enabled": False,
+            "repair_pass_enabled": False,
+            "script_guard_enabled": False,
+            "glossary_enforce_enabled": False,
+            "tm_enabled": False,
+            "episode_request_mode": "auto",
+            "whole_episode_max_cues": 1200,
+        }
+
+        # Run 1: translate_lyrics=False -> only dialogue sent, lyrics pass through
+        run1_calls = []
+
+        async def fake_generate_run1(**kwargs):
+            run1_calls.append(kwargs)
+            return '{"lines": [{"i": 1, "t": "Γεια σου."}]}'
+
+        monkeypatch.setattr("adk_agents.llm_factory.generate", fake_generate_run1)
+
+        jobs["j_toggle_off"] = MagicMock(cancelled=False, scene_status={}, result={})
+        try:
+            ok = await atomic_runner._translate_episode_atomic(
+                job_id="j_toggle_off",
+                project_name="ToggleShow",
+                episode_name="S01E01",
+                target_lang="Greek",
+                global_config=cfg,
+                model_name="gemini-2.5-flash",
+                disable_tm=True,
+            )
+        finally:
+            jobs.pop("j_toggle_off", None)
+
+        assert ok is True
+        assert len(run1_calls) == 1
+        assert "Fly into the sky" not in run1_calls[0]["prompt"]
+        saved_off = storage.load_episode("ToggleShow", "S01E01")["data"]
+        assert saved_off[0]["translated"] == "Fly into the sky"
+        assert saved_off[1]["translated"] == "Fly into the sky"
+        assert saved_off[2]["translated"] == "Γεια σου."
+        assert saved_off[0]["_ass"]["translatable"] is True
+        assert saved_off[1]["_ass"]["translatable"] is True
+
+        # Toggle translate_lyrics back to True in project settings without re-importing
+        meta_on = storage.load_project_metadata("ToggleShow")
+        meta_on["settings"]["translate_lyrics"] = True
+        storage.save_project_metadata("ToggleShow", meta_on)
+
+        # Run 2: retranslation immediately translates the OP-ENG lyrics again
+        run2_calls = []
+
+        async def fake_generate_run2(**kwargs):
+            run2_calls.append(kwargs)
+            return '{"lines": [{"i": 1, "t": "Πέτα στον ουρανό"}, {"i": 2, "t": "Γεια σου ξανά."}]}'
+
+        monkeypatch.setattr("adk_agents.llm_factory.generate", fake_generate_run2)
+        monkeypatch.setattr(storage, "load_global_config", lambda: cfg)
+
+        jobs["j_toggle_on"] = MagicMock(cancelled=False)
+        try:
+            await batch_runner._process_retranslation_for_comparison(
+                "j_toggle_on",
+                "ToggleShow",
+                "S01E01",
+                "Greek",
+                "gemini-2.5-flash",
+                "cmp_toggle_on",
+                apply_in_place=True,
+            )
+        finally:
+            jobs.pop("j_toggle_on", None)
+
+        assert len(run2_calls) == 1
+        assert "Fly into the sky" in run2_calls[0]["prompt"]
+        saved_on = storage.load_episode("ToggleShow", "S01E01")["data"]
+        assert saved_on[0]["translated"] == "Πέτα στον ουρανό"
+        assert saved_on[1]["translated"] == "Πέτα στον ουρανό"
+        assert saved_on[2]["translated"] == "Γεια σου ξανά."
+

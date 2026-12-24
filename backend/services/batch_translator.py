@@ -54,6 +54,7 @@ from services.translation.cue_dedup import (
     fan_out_row_translation,
     is_passthrough_cue,
     plan_episode_cues,
+    resolve_translate_lyrics,
 )
 
 logger = logging.getLogger(__name__)
@@ -161,12 +162,13 @@ class BatchTranslator:
             if ctx is not None:
                 ctx.bibles[bible_key] = bible
 
-        # ASS/SSA passthrough events (karaoke timing, vector drawings) and untranslatable
-        # text (filler, symbol-only, single-letter ASCII signs) are never translated.
-        # Seed their raw text as the "translation" — same as the live worker — so gap
-        # detection doesn't flag them and the editor/export stay consistent.
+        # ASS/SSA passthrough events (karaoke timing, vector drawings), disabled song
+        # lyrics, and untranslatable text (filler, symbol-only, single-letter ASCII signs)
+        # are never translated. Seed their raw text as the "translation" — same as the
+        # live worker — so gap detection doesn't flag them and the editor/export stay consistent.
+        translate_lyrics = resolve_translate_lyrics(proj_meta)
         for r in rows:
-            if is_passthrough_cue(r):
+            if is_passthrough_cue(r, translate_lyrics=translate_lyrics):
                 if is_primary:
                     r["translated"] = r.get("original", "")
                 r.setdefault("translations", {})[target_code] = r.get("original", "")
@@ -196,9 +198,6 @@ class BatchTranslator:
             )
 
         # Pre-fill recurring OP/ED song lyrics from project lyrics memory (parity with live runner).
-        translate_lyrics = (proj_meta.get("settings") or {}).get(
-            "translate_lyrics", proj_meta.get("translate_lyrics", True)
-        )
         if translate_lyrics:
             try:
                 from utils.ass_parser import apply_song_lyrics_memory
@@ -223,7 +222,11 @@ class BatchTranslator:
             idx for idx, row in enumerate(rows)
             if _has_translation(row, target_code, is_primary)
         }
-        dedup_plan = plan_episode_cues(rows, skip_indices=already_filled)
+        dedup_plan = plan_episode_cues(
+            rows,
+            skip_indices=already_filled,
+            translate_lyrics=translate_lyrics,
+        )
         for idx in dedup_plan.passthrough_indices:
             orig_text = rows[idx].get("original", "")
             if is_primary:
@@ -584,7 +587,9 @@ class BatchTranslator:
             try:
                 from utils.ass_parser import record_song_lyrics_memory
                 proj_meta = storage.load_project_metadata(project) or {}
-                if record_song_lyrics_memory(plan.rows, proj_meta, plan.target_code, is_primary=plan.is_primary):
+                if resolve_translate_lyrics(proj_meta) and record_song_lyrics_memory(
+                    plan.rows, proj_meta, plan.target_code, is_primary=plan.is_primary
+                ):
                     storage.save_project_metadata(project, proj_meta)
             except Exception as e:
                 logger.warning(f"Batch: failed to record song lyrics memory for {project}/{episode}: {e}")
@@ -698,6 +703,8 @@ class BatchTranslator:
         for project, target_codes in projects_order.items():
             try:
                 cached_meta = window_ctx.project_meta.get(project) or {}
+                if not resolve_translate_lyrics(cached_meta):
+                    continue
                 raw_cached = cached_meta.get("song_lyrics_memory") or {}
                 lyrics_meta = {
                     "song_lyrics_memory": {
