@@ -723,8 +723,12 @@ async def process_translation_item(*args, **kwargs) -> None:
             log=lambda msg: update_job(job_id, log=msg),
         )
 
-        concurrent_limit = global_config.get("concurrent_scenes", 3)
-        semaphore = asyncio.Semaphore(concurrent_limit)
+        from utils.concurrency_controller import build_scene_semaphore
+        semaphore = build_scene_semaphore(
+            model_name,
+            global_config=global_config,
+            rpm=getattr(limiter, "requests_per_minute", None),
+        )
 
         from utils.work_origin import is_japanese_work
 

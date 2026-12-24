@@ -656,7 +656,8 @@ class TestApiCallWrapperAndModelResolverFallback:
             base_delay=2.0,
         )
         assert res == "OK_NOOP"
-        assert sleeps == [pytest.approx(3.0)]
+        assert len(sleeps) == 1
+        assert 3.0 <= sleeps[0] <= 3.75
 
         # 2. Minimal stub without get_stats
         sleeps.clear()
@@ -685,7 +686,8 @@ class TestApiCallWrapperAndModelResolverFallback:
         )
         assert res2 == "OK_STUB"
         assert reported == [pytest.approx(4.0)]
-        assert sleeps == [pytest.approx(4.0)]
+        assert len(sleeps) == 1
+        assert 4.0 <= sleeps[0] <= 5.0
 
     @pytest.mark.asyncio
     async def test_rate_limited_call_max_retries_reports_without_sleeping(self, monkeypatch):
