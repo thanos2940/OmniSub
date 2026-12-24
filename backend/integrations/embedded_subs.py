@@ -631,6 +631,7 @@ def write_sidecar(path: Path, content: str) -> None:
     next pass and fingerprint the truncated content as the real source. Write to a
     temp file in the same directory, then replace with retries for Windows SMB oplocks.
     """
+    import random
     import time
     import uuid
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -647,7 +648,8 @@ def write_sidecar(path: Path, content: str) -> None:
                     # No direct-write fallback: a half-written target is worse than none.
                     # The temp file is removed below; the caller retries.
                     raise
-                time.sleep(delays[attempt])
+                # Spread out: writers that collided would otherwise all come back at the same moment.
+                time.sleep(delays[attempt] * random.uniform(0.5, 1.5))
     finally:
         if tmp.exists():
             try:
