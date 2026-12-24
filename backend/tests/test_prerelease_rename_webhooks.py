@@ -1,4 +1,4 @@
-﻿"""The real Sonarr/Radarr rename webhook (eventType "Rename").
+"""The real Sonarr/Radarr rename webhook (eventType "Rename").
 
 The webhook connection sends ``{"eventType": "Rename", "series"|"movie": {...},
 "renamedEpisodeFiles"|"renamedMovieFiles": [{"id", "path", "previousPath", ...}]}``;
@@ -209,3 +209,114 @@ def test_malformed_rename_is_rejected(env):
     assert env.post("sonarr", {"eventType": "Rename", "series": {"title": "X"}}).status_code == 400
     assert env.post("radarr", {"eventType": "Rename", "movie": {"title": "X"},
                                "renamedMovieFiles": [{"id": 1}]}).status_code == 400
+
+
+def test_bulk_rename_webhook_scans_each_parent_dir_once_and_never_calls_store_list(env, monkeypatch):
+    import os
+    from utils import media_roots
+
+    s1 = env.media / "Season 1"
+    s2 = env.media / "Season 2"
+    s1.mkdir()
+    s2.mkdir()
+
+    item_ids = []
+    entries = []
+    for idx, (folder_name, ep_num) in enumerate(
+        [("Season 1", 1), ("Season 1", 2), ("Season 1", 3), ("Season 2", 1), ("Season 2", 2)],
+        start=1,
+    ):
+        old_rel = f"{folder_name}/Show.S0{1 if folder_name == 'Season 1' else 2}E0{ep_num}.old.mkv"
+        new_rel = f"{folder_name}/Show.S0{1 if folder_name == 'Season 1' else 2}E0{ep_num}.new.mkv"
+        make_file(env, old_rel)
+        greek_srt = make_file(env, old_rel.replace(".mkv", ".el.srt"), b"el-srt")
+        greek_ass = make_file(env, old_rel.replace(".mkv", ".el.ass"), b"el-ass")
+        make_file(env, old_rel.replace(".mkv", ".en.srt"), b"en-srt")
+
+        item_id = env.post("sonarr", sonarr_download(100 + idx, ep_num, 200 + idx, old_rel)).json()["item_id"]
+        env.store.transition(item_id, "done", outputs=[str(greek_srt), str(greek_ass)])
+        (env.media / old_rel).rename(env.media / new_rel)
+        item_ids.append((item_id, new_rel))
+        entries.append(renamed(200 + idx, old_rel, new_rel))
+
+    def _forbid_list(*args, **kwargs):
+        raise AssertionError("store.list must not be called during Rename webhooks")
+
+    monkeypatch.setattr(env.store, "list", _forbid_list)
+
+    scandir_calls = []
+    orig_scandir = os.scandir
+
+    def _counting_scandir(path="."):
+        scandir_calls.append(os.path.normcase(os.path.normpath(str(path))))
+        return orig_scandir(path)
+
+    monkeypatch.setattr(os, "scandir", _counting_scandir)
+
+    mapped_roots_calls = []
+    orig_mapped_roots = media_roots.mapped_roots
+
+    def _counting_mapped_roots(*args, **kwargs):
+        mapped_roots_calls.append(1)
+        return orig_mapped_roots(*args, **kwargs)
+
+    monkeypatch.setattr(media_roots, "mapped_roots", _counting_mapped_roots)
+
+    moved_items = env.watcher.ingest_rename_webhook("sonarr", sonarr_rename(*entries))
+    assert len(moved_items) == 5
+    assert len(mapped_roots_calls) == 1
+    assert len(scandir_calls) == 2
+    assert set(scandir_calls) == {
+        os.path.normcase(os.path.normpath(str(s1))),
+        os.path.normcase(os.path.normpath(str(s2))),
+    }
+
+    for item_id, new_rel in item_ids:
+        got = env.store.get(item_id)
+        assert got["media_path"] == str(env.media / new_rel)
+        assert (env.media / new_rel.replace(".mkv", ".el.srt")).read_bytes() == b"el-srt"
+        assert (env.media / new_rel.replace(".mkv", ".el.ass")).read_bytes() == b"el-ass"
+        assert (env.media / new_rel.replace(".mkv", ".en.srt")).read_bytes() == b"en-srt"
+
+
+def test_bulk_rename_webhook_path_fallback_uses_batch_lookup_without_store_list(env, monkeypatch):
+    import os
+
+    s1 = env.media / "Season 1"
+    s1.mkdir()
+
+    item_ids = []
+    entries = []
+    for ep_num in range(1, 5):
+        old_rel = f"Season 1/Show.S01E0{ep_num}.old.mkv"
+        new_rel = f"Season 1/Show.S01E0{ep_num}.new.mkv"
+        make_file(env, old_rel)
+        make_file(env, old_rel.replace(".mkv", ".el.srt"), b"greek")
+        item_id = env.post("sonarr", sonarr_download(100 + ep_num, ep_num, 300 + ep_num, old_rel)).json()["item_id"]
+        (env.media / old_rel).rename(env.media / new_rel)
+        item_ids.append((item_id, new_rel))
+        entries.append(renamed(None, old_rel, new_rel))
+
+    def _forbid_list(*args, **kwargs):
+        raise AssertionError("store.list must not be called during Rename path fallback")
+
+    monkeypatch.setattr(env.store, "list", _forbid_list)
+
+    scandir_calls = []
+    orig_scandir = os.scandir
+
+    def _counting_scandir(path="."):
+        scandir_calls.append(str(path))
+        return orig_scandir(path)
+
+    monkeypatch.setattr(os, "scandir", _counting_scandir)
+
+    r = env.post("sonarr", {**sonarr_rename(*entries), "series": {"id": 99, "title": "Renamed Show", "path": ROOT}})
+    assert r.status_code == 200
+    body = r.json()
+    assert body["files"] == 4 and body["renamed"] == 4
+    assert len(scandir_calls) == 1
+    for item_id, new_rel in item_ids:
+        assert env.store.get(item_id)["media_path"] == str(env.media / new_rel)
+        assert (env.media / new_rel.replace(".mkv", ".el.srt")).read_bytes() == b"greek"
+

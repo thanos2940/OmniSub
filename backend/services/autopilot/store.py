@@ -7,7 +7,7 @@ import threading
 import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple, Union
+from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple, Union
 
 from utils import paths
 
@@ -20,6 +20,7 @@ ALL_STATES = ACTIVE_STATES + TERMINAL_STATES
 TRACKED_STATES = ("extracting", "translating")
 
 MAX_EVENTS = 50
+_SQLITE_IN_CHUNK_SIZE = 500
 
 _TIME_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
 
@@ -54,6 +55,8 @@ CREATE TABLE IF NOT EXISTS items (
 CREATE INDEX IF NOT EXISTS items_state_due ON items(state, due_at);
 CREATE INDEX IF NOT EXISTS items_project ON items(project_name, episode_name);
 CREATE INDEX IF NOT EXISTS items_source_item ON items(source, arr_item_id);
+CREATE INDEX IF NOT EXISTS items_source_parent ON items(source, arr_parent_id);
+CREATE INDEX IF NOT EXISTS items_source_media_path ON items(source, media_path);
 CREATE INDEX IF NOT EXISTS items_updated_detected ON items(updated_at DESC, detected_at DESC);
 CREATE INDEX IF NOT EXISTS items_state_updated_detected ON items(state, updated_at DESC, detected_at DESC);
 CREATE INDEX IF NOT EXISTS items_state_next_attempt ON items(state, next_attempt_at);
@@ -329,6 +332,42 @@ class AutopilotStore:
                 "SELECT * FROM items WHERE source = ? AND arr_file_id = ?",
                 (source, arr_file_id)).fetchone()
         return self._decode(row)
+
+    def find_by_files(self, source: str, arr_file_ids: Iterable[Optional[int]]) -> List[Dict]:
+        """Batch lookup by the unique ``(source, arr_file_id)`` index, chunked for SQLite parameter limits."""
+        ids = list(dict.fromkeys(fid for fid in arr_file_ids if fid is not None))
+        if not ids:
+            return []
+        rows: List[sqlite3.Row] = []
+        with self._lock:
+            for start in range(0, len(ids), _SQLITE_IN_CHUNK_SIZE):
+                chunk = ids[start:start + _SQLITE_IN_CHUNK_SIZE]
+                marks = ",".join("?" * len(chunk))
+                rows.extend(
+                    self._conn.execute(
+                        f"SELECT * FROM items WHERE source = ? AND arr_file_id IN ({marks})",
+                        (source, *chunk),
+                    ).fetchall()
+                )
+        return [self._decode(r) for r in rows]
+
+    def find_by_media_paths(self, source: str, media_paths: Iterable[Optional[str]]) -> List[Dict]:
+        """Batch lookup by the ``(source, media_path)`` index, chunked for SQLite parameter limits."""
+        paths_list = list(dict.fromkeys(p for p in media_paths if p))
+        if not paths_list:
+            return []
+        rows: List[sqlite3.Row] = []
+        with self._lock:
+            for start in range(0, len(paths_list), _SQLITE_IN_CHUNK_SIZE):
+                chunk = paths_list[start:start + _SQLITE_IN_CHUNK_SIZE]
+                marks = ",".join("?" * len(chunk))
+                rows.extend(
+                    self._conn.execute(
+                        f"SELECT * FROM items WHERE source = ? AND media_path IN ({marks})",
+                        (source, *chunk),
+                    ).fetchall()
+                )
+        return [self._decode(r) for r in rows]
 
     def list_lookup_keys(self) -> List[Dict[str, Any]]:
         """Lightweight snapshot of item lookup keys for reconcile passes (skips JSON blobs)."""

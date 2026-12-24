@@ -517,3 +517,72 @@ def test_list_lookup_keys_projects_lightweight_columns_and_orders_newest_first(s
     assert rows[1]["arr_file_id"] is None and rows[1]["state"] == "waiting"
     assert rows[2]["arr_file_id"] is None and rows[2]["state"] == "superseded"
 
+
+def test_find_by_files_and_media_paths_batch_and_chunking(store):
+    from services.autopilot.store import _SQLITE_IN_CHUNK_SIZE
+
+    total = _SQLITE_IN_CHUNK_SIZE + 25
+    file_ids = []
+    media_paths = []
+    for i in range(1, total + 1):
+        path = f"/tv/Show/Season 1/S01E{i:03d}.mkv"
+        detect(store, source="sonarr", file_id=i, item_id=1000 + i, arr_parent_id=7, media_path=path)
+        file_ids.append(i)
+        media_paths.append(path)
+    # Different source with overlapping file_id and media_path must not leak
+    detect(store, source="radarr", kind="movie", file_id=1, item_id=9999, arr_parent_id=None, media_path=media_paths[0])
+
+    assert store.find_by_files("sonarr", []) == []
+    assert store.find_by_files("sonarr", [None]) == []
+    assert store.find_by_media_paths("sonarr", []) == []
+    assert store.find_by_media_paths("sonarr", [None, ""]) == []
+
+    by_files = store.find_by_files("sonarr", [None, *file_ids, file_ids[0], 999999])
+    assert len(by_files) == total
+    assert {item["arr_file_id"] for item in by_files} == set(file_ids)
+    assert all(item["source"] == "sonarr" for item in by_files)
+
+    by_paths = store.find_by_media_paths("sonarr", [None, "", *media_paths, media_paths[0], "/tv/missing.mkv"])
+    assert len(by_paths) == total
+    assert {item["media_path"] for item in by_paths} == set(media_paths)
+    assert all(item["source"] == "sonarr" for item in by_paths)
+
+
+def test_batch_lookup_query_plans_use_indexes_without_table_scans(tmp_path, clock):
+    s = AutopilotStore(tmp_path / "batch_plan.db", clock=clock)
+    try:
+        for i in range(1, 51):
+            detect(
+                s, source="sonarr", file_id=i, item_id=100 + i, arr_parent_id=7,
+                media_path=f"/tv/Show/Season 1/S01E{i:02d}.mkv",
+            )
+
+        indexes = {
+            r[0] for r in s._conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'items'"
+            ).fetchall()
+        }
+        assert "items_source_parent" in indexes
+        assert "items_source_media_path" in indexes
+
+        file_plans = _capture_query_plans(s, lambda: s.find_by_files("sonarr", [1, 2, 3]))
+        assert len(file_plans) == 1
+        assert any("SEARCH items USING INDEX" in d for d in file_plans[0][1]), file_plans[0][1]
+        assert not any("SCAN items" in d for d in file_plans[0][1]), file_plans[0][1]
+
+        path_plans = _capture_query_plans(
+            s,
+            lambda: s.find_by_media_paths(
+                "sonarr",
+                ["/tv/Show/Season 1/S01E01.mkv", "/tv/Show/Season 1/S01E02.mkv"],
+            ),
+        )
+        assert len(path_plans) == 1
+        assert any(
+            "SEARCH items USING INDEX items_source_media_path" in d for d in path_plans[0][1]
+        ), path_plans[0][1]
+        assert not any("SCAN items" in d for d in path_plans[0][1]), path_plans[0][1]
+    finally:
+        s.close()
+
+
