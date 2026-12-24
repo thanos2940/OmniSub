@@ -61,6 +61,31 @@ class VerifiedEpisodeTranslationResponse(BaseModel):
     )
 
 
+class ReviewScores(BaseModel):
+    """Per-dimension quality scores (0.0 to 1.0) emitted by the reviewer agent."""
+    glossary: float = Field(description="Glossary term accuracy and grammatical agreement (0.0-1.0)")
+    naturalness: float = Field(description="Spoken target-language fluency and idiomatic naturalness (0.0-1.0)")
+    gender: float = Field(description="Grammatical gender and number agreement (0.0-1.0)")
+    length: float = Field(description="Subtitle length and reading speed suitability (0.0-1.0)")
+    tone: float = Field(description="Formality, register, and character voice fidelity (0.0-1.0)")
+
+
+class ReviewIssueItem(BaseModel):
+    """A single flagged subtitle line returned by the reviewer agent."""
+    index: int = Field(description="1-based line number from the input batch")
+    scores: ReviewScores
+    issues: str = Field(default="", description="Brief description of the problem")
+    suggestion: str = Field(default="", description="Complete corrected translation")
+
+
+class ReviewResponse(BaseModel):
+    """Structured response payload for the reviewer agent."""
+    items: List[ReviewIssueItem] = Field(
+        default_factory=list,
+        description="Flagged lines with any score below 0.85; empty list if all lines pass",
+    )
+
+
 def use_source_echo(model_name: str, force_echo: bool = False) -> bool:
     """Whether to request + verify a source echo for this model."""
     if not use_structured_output(model_name):

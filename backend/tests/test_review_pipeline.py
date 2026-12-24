@@ -9,6 +9,16 @@ from utils.review_pipeline import (
     apply_review_results,
     select_lines_for_review,
 )
+from unittest.mock import AsyncMock
+import pytest
+from adk_agents.reviewer_agent import create_reviewer_agent
+from utils.review_pipeline import (
+    ReviewResult,
+    _parse_review_response,
+    apply_review_results,
+    run_review,
+)
+from utils.structured_output import ReviewResponse
 
 
 def _sample_item(index=1, accuracy=0.4, issues="Wrong term", suggestion="Σωστή απόδοση"):
@@ -334,3 +344,206 @@ def test_apply_review_results_accepts_english_suggestion_when_lang_codes_omitted
     assert stats["rejected"] == 0
     assert parsed_srt[0]["translated"] == "We have to go before it gets dark."
 
+
+def test_parse_review_response_structured_items_object():
+    payload = json.dumps({
+        "items": [
+            {
+                "index": 1,
+                "scores": {
+                    "glossary": 0.6,
+                    "naturalness": 0.6,
+                    "gender": 0.8,
+                    "length": 0.9,
+                    "tone": 0.6,
+                },
+                "issues": "Literal idiom",
+                "suggestion": "Έλα τώρα!",
+            },
+            {
+                "index": 2,
+                "scores": {
+                    "glossary": 0.9,
+                    "naturalness": 0.8,
+                    "gender": 0.9,
+                    "length": 0.8,
+                    "tone": 0.8,
+                },
+                "issues": "Slightly stiff",
+                "suggestion": "Πάσο.",
+            },
+        ]
+    })
+
+    results = _parse_review_response(payload, retranslation_threshold=0.75, allowed_indices=[0, 1])
+    assert len(results) == 2
+    assert results[0].line_index == 0
+    assert results[0].avg_score == 0.7
+    assert results[0].needs_retranslation is True
+    assert results[0].suggestion == "Έλα τώρα!"
+    assert results[1].line_index == 1
+    assert results[1].avg_score == 0.84
+    assert results[1].needs_retranslation is False
+
+
+def test_parse_review_response_structured_empty_items_without_warning(caplog):
+    with caplog.at_level(logging.WARNING, logger="utils.review_pipeline"):
+        assert _parse_review_response('{"items": []}') == []
+        assert _parse_review_response('```json\n{"items": []}\n```') == []
+
+    assert caplog.records == []
+
+
+def test_parse_review_response_fenced_structured_items_object():
+    payload = (
+        "```json\n"
+        + json.dumps({"items": [_sample_item(index=1, accuracy=0.5, issues="Bad term", suggestion="Καλύτερο")]})
+        + "\n```"
+    )
+    results = _parse_review_response(payload, retranslation_threshold=0.70, allowed_indices=[0])
+    assert len(results) == 1
+    assert results[0].line_index == 0
+    assert results[0].suggestion == "Καλύτερο"
+    assert results[0].needs_retranslation is True
+
+
+@pytest.mark.asyncio
+async def test_run_review_filters_glossary_to_active_batch(monkeypatch):
+    captured = {}
+
+    def fake_create_reviewer_agent(**kwargs):
+        captured.update(kwargs)
+        return object()
+
+    monkeypatch.setattr("adk_agents.reviewer_agent.create_reviewer_agent", fake_create_reviewer_agent)
+    monkeypatch.setattr(
+        "adk_agents.operations.run_adk_agent_rate_limited",
+        AsyncMock(return_value='{"items": []}'),
+    )
+
+    full_glossary = {
+        "terms": [
+            {"term": "Tanjiro", "translation": "Τάντζιρο", "type": "person", "gender": "masculine"},
+            {"term": "Nezuko", "translation": "Νέζουκο", "type": "person", "gender": "feminine"},
+            {"term": "Demon Slayer Corps", "translation": "Σώμα Κυνηγών Δαιμόνων", "type": "organization"},
+        ]
+    }
+    parsed_srt = [
+        {"original": "Tanjiro, watch out!", "translated": "Τάντζιρο, πρόσεχε!"},
+        {"original": "Nezuko is resting.", "translated": "Η Νέζουκο ξεκουράζεται."},
+    ]
+
+    results = await run_review(
+        parsed_srt=parsed_srt,
+        line_indices=[0],
+        glossary=full_glossary,
+        target_language="Greek",
+        model_name="gemini-flash-lite-latest",
+    )
+
+    assert results == []
+    passed_terms = [t["term"] for t in captured["glossary"]["terms"]]
+    assert passed_terms == ["Tanjiro"]
+
+
+@pytest.mark.asyncio
+async def test_run_review_filters_glossary_zero_matches_cleanly(monkeypatch):
+    captured = {}
+
+    def fake_create_reviewer_agent(**kwargs):
+        captured.update(kwargs)
+        return object()
+
+    monkeypatch.setattr("adk_agents.reviewer_agent.create_reviewer_agent", fake_create_reviewer_agent)
+    monkeypatch.setattr(
+        "adk_agents.operations.run_adk_agent_rate_limited",
+        AsyncMock(return_value='{"items": []}'),
+    )
+
+    full_glossary = {
+        "terms": [
+            {"term": "Tanjiro", "translation": "Τάντζιρο", "type": "person"},
+        ]
+    }
+    parsed_srt = [
+        {"original": "Good morning everyone.", "translated": "Καλημέρα σε όλους."},
+    ]
+
+    results = await run_review(
+        parsed_srt=parsed_srt,
+        line_indices=[0],
+        glossary=full_glossary,
+        target_language="Greek",
+    )
+
+    assert results == []
+    assert captured["glossary"] == {"terms": []}
+
+
+def test_create_reviewer_agent_gates_greek_rules():
+    greek_agent = create_reviewer_agent(
+        model_name="gemini-flash-lite-latest",
+        target_language="Greek",
+        glossary={"terms": []},
+    )
+    spanish_agent = create_reviewer_agent(
+        model_name="gemini-flash-lite-latest",
+        target_language="Spanish",
+        glossary={"terms": []},
+    )
+
+    # Greek target includes Greek-specific rules
+    assert "δημοτική" in greek_agent.instruction
+    assert "ο/του/τον" in greek_agent.instruction
+    assert "πληθυντικός ευγενείας" in greek_agent.instruction
+    assert "Τάντζιρο" in greek_agent.instruction
+
+    # Non-Greek target omits Greek-specific rules and uses concise neutral criteria
+    assert "Spanish" in spanish_agent.instruction
+    assert "δημοτική" not in spanish_agent.instruction
+    assert "Modern Greek" not in spanish_agent.instruction
+    assert "Demotic Greek" not in spanish_agent.instruction
+    assert "ο/του/τον" not in spanish_agent.instruction
+    assert "πληθυντικός" not in spanish_agent.instruction
+    assert "Τάντζιρο" not in spanish_agent.instruction
+    assert "CPS" in spanish_agent.instruction
+    assert "[KEEP]" in spanish_agent.instruction
+    assert "(none)" in spanish_agent.instruction
+
+
+def test_create_reviewer_agent_structured_output_schema_toggle(monkeypatch):
+    monkeypatch.setattr("adk_agents.reviewer_agent.use_structured_output", lambda model: True)
+    structured_agent = create_reviewer_agent(
+        model_name="gemini-2.5-flash",
+        target_language="Greek",
+        glossary={"terms": []},
+    )
+    gen_cfg = structured_agent.model.generation_config
+    assert gen_cfg["response_schema"] is ReviewResponse
+    assert gen_cfg["response_mime_type"] == "application/json"
+    assert gen_cfg["thinking_config"].thinking_budget == 0
+    assert '{"items":' in structured_agent.instruction
+    assert "Output ONLY a JSON array" not in structured_agent.instruction
+
+    monkeypatch.setattr("adk_agents.reviewer_agent.use_structured_output", lambda model: False)
+    unstructured_agent = create_reviewer_agent(
+        model_name="gemini-2.5-flash",
+        target_language="Greek",
+        glossary={"terms": []},
+    )
+    gen_cfg_off = unstructured_agent.model.generation_config
+    assert "response_schema" not in gen_cfg_off
+    assert "response_mime_type" not in gen_cfg_off
+    assert gen_cfg_off["thinking_config"].thinking_budget == 0
+    assert "Output ONLY a JSON array" in unstructured_agent.instruction
+
+    # Pro model safely skips thinking_budget=0 while still attaching ReviewResponse
+    monkeypatch.setattr("adk_agents.reviewer_agent.use_structured_output", lambda model: True)
+    pro_agent = create_reviewer_agent(
+        model_name="gemini-2.5-pro",
+        target_language="Spanish",
+        glossary={"terms": []},
+    )
+    pro_cfg = pro_agent.model.generation_config
+    assert pro_cfg["response_schema"] is ReviewResponse
+    assert "thinking_config" not in pro_cfg

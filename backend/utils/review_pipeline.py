@@ -312,12 +312,18 @@ async def run_review(
         return []
 
     from utils.rate_limiter import active_model_var
+    from utils.translation_memory import filter_glossary_for_chunk
     active_model_var.set(model_name)
+
+    filtered_glossary = filter_glossary_for_chunk(
+        glossary,
+        [p["original"] for p in line_pairs],
+    )
 
     agent = create_reviewer_agent(
         model_name=model_name,
         target_language=target_language,
-        glossary=glossary,
+        glossary=filtered_glossary,
     )
 
 
@@ -340,6 +346,27 @@ async def run_review(
     return results
 
 
+def _extract_review_items(text: str) -> Optional[List]:
+    """Decode a structured ``{"items": [...]}`` object first, then fall back to raw JSON arrays."""
+    try:
+        parsed = json.loads(text)
+        if isinstance(parsed, dict) and isinstance(parsed.get("items"), list):
+            return parsed["items"]
+    except json.JSONDecodeError:
+        pass
+
+    for match in _FENCED_BLOCK_RE.finditer(text):
+        block = match.group(1).strip()
+        try:
+            parsed = json.loads(block)
+            if isinstance(parsed, dict) and isinstance(parsed.get("items"), list):
+                return parsed["items"]
+        except json.JSONDecodeError:
+            continue
+
+    return _extract_review_json_array(text)
+
+
 def _parse_review_response(
     response: str,
     retranslation_threshold: float = 0.70,
@@ -347,7 +374,8 @@ def _parse_review_response(
 ) -> List[ReviewResult]:
     """Parse the reviewer's JSON output into ReviewResult objects.
 
-    The reviewer outputs a JSON array. Each item has:
+    Accepts either a structured ``{"items": [...]}`` object or a raw JSON array.
+    Each item has:
       - index (positive 1-based integer)
       - scores (dict of dimension -> 0.0-1.0)
       - issues (string)
@@ -362,8 +390,8 @@ def _parse_review_response(
     if not cleaned:
         return []
 
-    # Decode the review JSON array from fenced blocks or raw text
-    items = _extract_review_json_array(cleaned)
+    # Decode structured {"items": [...]} first, falling back to raw/fenced JSON arrays
+    items = _extract_review_items(cleaned)
     if items is None:
         logger.warning("Reviewer response contained no valid JSON array")
         return []
