@@ -177,6 +177,42 @@ def test_model_aware_token_thresholds_and_min_tokens_override(monkeypatch):
     assert mock_client.caches.create.call_count == 2
 
 
+@pytest.mark.parametrize(
+    "language,compact_instruction",
+    [
+        # 2,400 chars (< 3,600): uniform len//4 = 600 (< 900), script-aware = 1,000 (>= 900)
+        ("Greek", ("Translate to Greek: " * 40) + ("Μετάφραση υποτίτλων " * 80)),
+        # 2,000 chars (< 3,600): uniform len//4 = 500 (< 900), script-aware >= 1,000 (>= 900)
+        ("Japanese", ("Translate to Japanese: " * 20) + ("字幕翻訳ガイドライン用語集。" * 110)),
+    ],
+)
+def test_preflight_gate_allows_compact_non_ascii_instruction_below_3600_chars_on_flash(
+    monkeypatch, language, compact_instruction
+):
+    assert len(compact_instruction) < 3600
+    assert len(compact_instruction) // 4 < DEFAULT_MIN_CACHE_TOKENS
+    assert estimate_tokens(compact_instruction) >= DEFAULT_MIN_CACHE_TOKENS
+
+    mock_client = MagicMock()
+    mock_client.caches.create.return_value = _make_fake_cache(f"cachedContents/{language.lower()}")
+    mock_limiter = MagicMock()
+    monkeypatch.setattr("utils.cache_manager._get_client", lambda: mock_client)
+    monkeypatch.setattr("utils.rate_limiter.per_model_rate_limiter.get_limiter", lambda m: mock_limiter)
+
+    meta = _make_project_meta(f"Compact{language}Show", language)
+    cache_name, _ = get_or_create_cache(
+        meta,
+        "gemini-2.5-flash",
+        compact_instruction,
+        target_language=language,
+        structured=True,
+    )
+
+    assert cache_name == f"cachedContents/{language.lower()}"
+    assert mock_client.caches.create.call_count == 1
+    assert mock_limiter.acquire_sync.call_count == 1
+
+
 # ============================================================================
 # 2. Glossary edit invalidation & process-level unsupported-model refusal set
 # ============================================================================

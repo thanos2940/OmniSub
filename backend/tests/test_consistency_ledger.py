@@ -216,6 +216,60 @@ class TestStratifiedSamplingAndTokenBudget:
         total_included_lines = sum(len(idxs) for _, idxs in included)
         assert total_included_lines < 24
 
+    @pytest.mark.parametrize(
+        "lang_code,lang_name,non_ascii_fill",
+        [
+            ("el", "Greek", "Μιλήσαμε για το Γουίντερφελ στην περιπολία με πολλές λεπτομέρειες."),
+            ("ja", "Japanese", "私たちはパトロール中にウィンターフェルについて詳細に話し合いました。"),
+        ],
+    )
+    def test_non_ascii_admits_fewer_occurrences_than_equal_length_ascii_under_same_budget(
+        self, lang_code, lang_name, non_ascii_fill
+    ):
+        ascii_fill = "a" * len(non_ascii_fill)
+        assert len(ascii_fill) == len(non_ascii_fill)
+
+        ascii_srt = [
+            {"original": f"Report about Winterfell patrol {i:02d}.", "translated": ascii_fill}
+            for i in range(24)
+        ]
+        non_ascii_srt = [
+            {"original": f"Report about Winterfell patrol {i:02d}.", "translated": non_ascii_fill}
+            for i in range(24)
+        ]
+        candidates = [
+            ("winterfell", list(range(0, 12))),
+            ("patrol", list(range(12, 24))),
+        ]
+        budget = 450
+
+        ascii_prompt, ascii_included = consistency._build_ledger_prompt(
+            parsed_srt=ascii_srt,
+            candidates=candidates,
+            target_lang_code="es",
+            target_lang_name="Spanish",
+            reconcile_min_freq=2,
+            reconcile_max_occurrences_per_term=12,
+            reconcile_prompt_token_budget=budget,
+        )
+        non_ascii_prompt, non_ascii_included = consistency._build_ledger_prompt(
+            parsed_srt=non_ascii_srt,
+            candidates=candidates,
+            target_lang_code=lang_code,
+            target_lang_name=lang_name,
+            reconcile_min_freq=2,
+            reconcile_max_occurrences_per_term=12,
+            reconcile_prompt_token_budget=budget,
+        )
+
+        assert ascii_prompt and non_ascii_prompt
+        assert estimate_tokens(ascii_prompt) <= budget
+        assert estimate_tokens(non_ascii_prompt) <= budget
+
+        ascii_count = sum(len(idxs) for _, idxs in ascii_included)
+        non_ascii_count = sum(len(idxs) for _, idxs in non_ascii_included)
+        assert non_ascii_count < ascii_count
+
 
 class TestDominantStemGatingAndLedger:
     @pytest.mark.asyncio

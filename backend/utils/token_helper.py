@@ -1,3 +1,4 @@
+import re
 from typing import Any, Dict, Optional
 
 from adk_agents.translator_agent import (
@@ -6,12 +7,41 @@ from adk_agents.translator_agent import (
     build_translator_instruction,
 )
 
+# Script-aware token density buckets measured in quarter-tokens per character
+# (divisor = 4, so pure ASCII and Latin/punctuation always equal len(text) // 4):
+# - Base bucket (1 quarter-token = 0.25 tokens/char): ASCII, Latin-1/Extended,
+#   digits, whitespace, and common typographic punctuation/symbols (—, …, →, ≠).
+# - Non-Latin alphabetic/abjad/abugida scripts (2 quarter-tokens = 0.50 tokens/char,
+#   extra +1): Greek, Cyrillic, Armenian, Hebrew, Arabic, Devanagari/Indic, Thai,
+#   Lao, Tibetan, Myanmar, Georgian, Ethiopic, Khmer, Mongolian, etc.
+# - CJK, Kana, and Hangul scripts (3 quarter-tokens = 0.75 tokens/char, extra +2):
+#   Han ideographs, Hiragana, Katakana, Bopomofo, Hangul, CJK punctuation/fullwidth.
+_NON_LATIN_ALPHA_RUN_RE = re.compile(
+    r"[\u0370-\u10ff\u1200-\u1cff\u1f00-\u1fff\u2c00-\u2c5f\u2c80-\u2cff"
+    r"\u2d00-\u2dff\ua640-\ua69f\ufb1d-\ufdff\ufe70-\ufefe]+"
+)
+_CJK_RUN_RE = re.compile(
+    r"[\u1100-\u11ff\u2e80-\u2fff\u3000-\u9fff\ua960-\ua97f\uac00-\ud7ff"
+    r"\uf900-\ufaff\ufe30-\ufe4f\uff00-\uffef\U00020000-\U0003ffff]+"
+)
 
-def estimate_tokens(text: str) -> int:
-    """Estimate tokens using the 4-characters-per-token heuristic (len(text) // 4)."""
+
+def estimate_tokens(text: Optional[str]) -> int:
+    """Estimate Gemini token count using deterministic script-aware character weights.
+
+    Pure ASCII, Latin-extended text, and common typographic punctuation use 0.25
+    tokens/char (exact ``len(text) // 4``). Non-Latin alphabetic scripts (Greek,
+    Cyrillic, Arabic, Hebrew, Devanagari, Thai, etc.) use 0.50 tokens/char, and
+    CJK/Kana/Hangul characters use 0.75 tokens/char.
+    """
     if not text:
         return 0
-    return len(text) // 4
+    if text.isascii():
+        return len(text) // 4
+
+    extra_quarter_tokens = sum(len(m) for m in _NON_LATIN_ALPHA_RUN_RE.findall(text))
+    extra_quarter_tokens += 2 * sum(len(m) for m in _CJK_RUN_RE.findall(text))
+    return (len(text) + extra_quarter_tokens) // 4
 
 
 def estimate_glossary_tokens(
