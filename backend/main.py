@@ -470,6 +470,13 @@ async def lifespan(app: FastAPI):
     except Exception:
         pass
 
+    # Close the connections to Gemini here, on the event loop, not from the garbage collector
+    try:
+        from utils.gemini_clients import close_shared_clients
+        await close_shared_clients()
+    except Exception as e:
+        logger.debug(f"Closing the Gemini clients failed (non-critical): {e}")
+
     # Close shared HTTPX clients for Sonarr/Radarr
     try:
         from integrations.sonarr import close_client as close_sonarr_client

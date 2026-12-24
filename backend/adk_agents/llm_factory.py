@@ -7,6 +7,7 @@ and response cleaning.
 """
 
 import logging
+from functools import cached_property
 from typing import Optional, Type, Dict, Any, Callable
 from pydantic import BaseModel
 
@@ -99,6 +100,12 @@ class SafetyAwareGemini(Gemini):
     """ADK's Gemini model, sending Omnisub's Gemini safety thresholds (utils/gemini_safety.py)
     with every request. ADK builds a request's config from the agent's
     ``generate_content_config``, which Omnisub's agents leave empty, so they are added here."""
+
+    @cached_property
+    def api_client(self):
+        """One client for all agents. ADK makes one per model object and never closes it (utils/gemini_clients.py)."""
+        from utils.gemini_clients import shared_client
+        return shared_client(lambda: Gemini.api_client.func(self), self.base_url, self.model.startswith("projects/"))
 
     async def generate_content_async(self, llm_request, stream: bool = False):
         try:

@@ -194,7 +194,11 @@ async def verify_gemini_key(key: str, *, use_cache: bool = True) -> Dict[str, An
     from google import genai
     try:
         client = genai.Client(api_key=key)
-        await asyncio.wait_for(client.aio.models.list(config={"page_size": 1}), timeout=10)
+        try:
+            await asyncio.wait_for(client.aio.models.list(config={"page_size": 1}), timeout=10)
+        finally:
+            from utils.gemini_clients import close_client
+            await close_client(client)
         verdict = {"valid": True, "error": None}
     except Exception as e:
         message = str(e) or type(e).__name__
