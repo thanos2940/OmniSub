@@ -1,5 +1,6 @@
 """Unit and integration tests for centralized outbound URL validation (SSRF protection)."""
 
+import asyncio
 import ipaddress
 import socket
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -577,3 +578,211 @@ class TestSafeHttpTransportAndDnsRebinding:
         )
         assert resp_radarr.json().get("connected") is False
         assert "169.254.169.254" not in connect_ips
+
+
+class _KeepAliveAsyncStream(httpcore.AsyncNetworkStream):
+    def __init__(self, response_bytes: bytes, yield_on_read: bool = False):
+        self._response_bytes = response_bytes
+        self._yield_on_read = yield_on_read
+        self._req_buf = bytearray()
+        self._resp_buf = bytearray()
+
+    async def read(self, max_bytes: int, timeout=None) -> bytes:
+        if self._yield_on_read:
+            await asyncio.sleep(0)
+        chunk = bytes(self._resp_buf[:max_bytes])
+        del self._resp_buf[:max_bytes]
+        return chunk
+
+    async def write(self, buffer: bytes, timeout=None) -> None:
+        self._req_buf.extend(buffer)
+        while b"\r\n\r\n" in self._req_buf:
+            idx = self._req_buf.index(b"\r\n\r\n") + 4
+            del self._req_buf[:idx]
+            self._resp_buf.extend(self._response_bytes)
+
+    async def aclose(self) -> None:
+        self._req_buf.clear()
+        self._resp_buf.clear()
+
+    async def start_tls(self, ssl_context, server_hostname=None, timeout=None):
+        return self
+
+
+class _KeepAliveAsyncBackend(httpcore.AsyncNetworkBackend):
+    def __init__(
+        self,
+        response_bytes: bytes = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\n[]",
+        yield_on_read: bool = False,
+    ):
+        self.connect_calls: list = []
+        self._response_bytes = response_bytes
+        self._yield_on_read = yield_on_read
+
+    async def connect_tcp(self, host, port, timeout=None, local_address=None, socket_options=None):
+        self.connect_calls.append((host, port))
+        return _KeepAliveAsyncStream(self._response_bytes, yield_on_read=self._yield_on_read)
+
+
+class TestArrPooledDnsDelegation:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("arr_mod,port", [(sonarr_mod, 8989), (radarr_mod, 7878)])
+    async def test_arr_pooled_gets_skip_to_thread_and_resolve_dns_only_on_new_socket(
+        self, monkeypatch, arr_mod, port
+    ):
+        dns_calls = []
+        validate_calls = []
+
+        def fake_getaddrinfo(host, p, type=0):
+            dns_calls.append((host, p))
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("192.168.1.50", p))]
+
+        def spy_validate(url, **kwargs):
+            validate_calls.append((url, kwargs))
+            return validate_outbound_url(url, **kwargs)
+
+        async def forbid_to_thread(*args, **kwargs):
+            raise AssertionError("asyncio.to_thread must not be called in _get_with_retry")
+
+        monkeypatch.setattr(url_validation.socket, "getaddrinfo", fake_getaddrinfo)
+        monkeypatch.setattr(arr_mod, "validate_outbound_url", spy_validate)
+        monkeypatch.setattr(arr_mod.asyncio, "to_thread", forbid_to_thread)
+
+        backend = _KeepAliveAsyncBackend()
+        transport = SafeAsyncHTTPTransport(
+            allow_private_lan=True,
+            limits=arr_mod.HTTPX_LIMITS,
+            network_backend=backend,
+        )
+        await arr_mod.close_client()
+        arr_mod._client = create_safe_async_http_client(
+            allow_private_lan=True,
+            limits=arr_mod.HTTPX_LIMITS,
+            timeout=30.0,
+            transport=transport,
+        )
+        try:
+            url = f"http://arr.lan.test:{port}/api/v3/system/status"
+            for _ in range(10):
+                resp = await arr_mod._get_with_retry(url)
+                assert resp.status_code == 200
+
+            assert len(validate_calls) == 10
+            assert all(kw.get("resolve_dns") is False for _, kw in validate_calls)
+            assert backend.connect_calls == [("192.168.1.50", port)]
+            assert dns_calls == [("arr.lan.test", port)]
+        finally:
+            await arr_mod.close_client()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("arr_mod,port", [(sonarr_mod, 8989), (radarr_mod, 7878)])
+    async def test_arr_concurrent_pooled_gets_resolve_dns_once_per_opened_socket(
+        self, monkeypatch, arr_mod, port
+    ):
+        dns_calls = []
+        validate_calls = []
+
+        def fake_getaddrinfo(host, p, type=0):
+            dns_calls.append((host, p))
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("192.168.1.50", p))]
+
+        def spy_validate(url, **kwargs):
+            validate_calls.append((url, kwargs))
+            return validate_outbound_url(url, **kwargs)
+
+        async def forbid_to_thread(*args, **kwargs):
+            raise AssertionError("asyncio.to_thread must not be called in _get_with_retry")
+
+        monkeypatch.setattr(url_validation.socket, "getaddrinfo", fake_getaddrinfo)
+        monkeypatch.setattr(arr_mod, "validate_outbound_url", spy_validate)
+        monkeypatch.setattr(arr_mod.asyncio, "to_thread", forbid_to_thread)
+
+        backend = _KeepAliveAsyncBackend(yield_on_read=True)
+        transport = SafeAsyncHTTPTransport(
+            allow_private_lan=True,
+            limits=arr_mod.HTTPX_LIMITS,
+            network_backend=backend,
+        )
+        await arr_mod.close_client()
+        arr_mod._client = create_safe_async_http_client(
+            allow_private_lan=True,
+            limits=arr_mod.HTTPX_LIMITS,
+            timeout=30.0,
+            transport=transport,
+        )
+        try:
+            url = f"http://arr.lan.test:{port}/api/v3/series"
+            sem = asyncio.Semaphore(8)
+
+            async def one_get():
+                async with sem:
+                    resp = await arr_mod._get_with_retry(url)
+                    assert resp.status_code == 200
+
+            await asyncio.gather(*(one_get() for _ in range(32)))
+
+            assert len(validate_calls) == 32
+            assert all(kw.get("resolve_dns") is False for _, kw in validate_calls)
+            assert 1 <= len(backend.connect_calls) <= 8
+            assert len(dns_calls) == len(backend.connect_calls)
+        finally:
+            await arr_mod.close_client()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("arr_mod,port", [(sonarr_mod, 8989), (radarr_mod, 7878)])
+    @pytest.mark.parametrize(
+        "rebound_ip,family",
+        [
+            ("169.254.169.254", socket.AF_INET),
+            ("::ffff:169.254.169.254", socket.AF_INET6),
+            ("fe80::1", socket.AF_INET6),
+        ],
+    )
+    async def test_arr_get_with_retry_blocks_dns_rebinding_without_retries(
+        self, monkeypatch, arr_mod, port, rebound_ip, family
+    ):
+        dns_calls = []
+        close_calls = 0
+        orig_close = arr_mod.close_client
+
+        def fake_getaddrinfo(host, p, type=0):
+            dns_calls.append((host, p))
+            sockaddr = (rebound_ip, p, 0, 0) if family == socket.AF_INET6 else (rebound_ip, p)
+            return [(family, socket.SOCK_STREAM, 6, "", sockaddr)]
+
+        async def forbid_to_thread(*args, **kwargs):
+            raise AssertionError("asyncio.to_thread must not be called in _get_with_retry")
+
+        async def spy_close_client():
+            nonlocal close_calls
+            close_calls += 1
+            await orig_close()
+
+        monkeypatch.setattr(url_validation.socket, "getaddrinfo", fake_getaddrinfo)
+        monkeypatch.setattr(arr_mod.asyncio, "to_thread", forbid_to_thread)
+
+        backend = _KeepAliveAsyncBackend()
+        transport = SafeAsyncHTTPTransport(
+            allow_private_lan=True,
+            limits=arr_mod.HTTPX_LIMITS,
+            network_backend=backend,
+        )
+        await orig_close()
+        arr_mod._client = create_safe_async_http_client(
+            allow_private_lan=True,
+            limits=arr_mod.HTTPX_LIMITS,
+            timeout=30.0,
+            transport=transport,
+        )
+        monkeypatch.setattr(arr_mod, "close_client", spy_close_client)
+        try:
+            url = f"http://rebind.arr.test:{port}/api/v3/system/status"
+            with pytest.raises(URLValidationError):
+                await arr_mod._get_with_retry(url, max_retries=2)
+
+            assert backend.connect_calls == []
+            assert dns_calls == [("rebind.arr.test", port)]
+            assert close_calls == 0
+        finally:
+            await orig_close()
+

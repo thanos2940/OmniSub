@@ -64,7 +64,7 @@ async def _get_with_retry(
     max_retries: int = 2,
 ) -> httpx.Response:
     """Execute GET request with automatic reconnect and retry upon stale socket drop."""
-    url = await asyncio.to_thread(validate_outbound_url, url, allow_private_lan=True)
+    url = validate_outbound_url(url, allow_private_lan=True, resolve_dns=False)
     for attempt in range(max_retries + 1):
         client = get_client()
         try:
