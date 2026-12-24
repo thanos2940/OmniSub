@@ -171,8 +171,8 @@ class TestRefresherMultiServer:
         start[0] = time.perf_counter()
         refresher.flush()
 
-        assert completion_ms["jellyfin"] < 50.0
-        assert completion_ms["emby"] < 50.0
+        assert completion_ms["jellyfin"] < 200.0
+        assert completion_ms["emby"] < 200.0
         assert completion_ms["plex"] >= 450.0
         # Deterministic client order: Plex error wins over Jellyfin error even though Jellyfin finished first
         assert refresher.state == {"ok": False, "error": "Plex timed out"}

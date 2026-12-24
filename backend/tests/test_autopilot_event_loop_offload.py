@@ -569,7 +569,7 @@ async def test_autopilot_service_on_event_offloads_refresh_plex(tmp_path, monkey
         )
         _, max_lag_ms = await _measure_max_loop_lag_ms(svc.on_event(kind, item, **kwargs))
 
-        assert refresh_paths == ["/media/tv/Show/S01"]
+        assert [p.replace("\\", "/") for p in refresh_paths] == ["/media/tv/Show/S01"]
         assert refresh_threads and all(tid != loop_thread_id for tid in refresh_threads)
         assert max_lag_ms < 30.0, f"on_event({kind!r}) stalled event loop by {max_lag_ms:.2f} ms"
     finally:
