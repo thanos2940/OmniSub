@@ -310,12 +310,12 @@ class AutopilotService:
         if kind == "done":
             outputs = data.get("outputs") or item.get("outputs") or []
             folder = str(Path(outputs[0]).parent) if outputs else str(Path(item["media_path"]).parent)
-            self._refresh_plex(folder)
+            await asyncio.to_thread(self._refresh_plex, folder)
             await asyncio.to_thread(self.notifier.item_done, item)
         elif kind == "foreign_repaired":
             repaired = [str(p) for p in data.get("paths") or []]
             if repaired:
-                self._refresh_plex(str(Path(repaired[0]).parent))
+                await asyncio.to_thread(self._refresh_plex, str(Path(repaired[0]).parent))
             for path in repaired:
                 await asyncio.to_thread(self.notifier.foreign_repaired, item, path)
                 await asyncio.to_thread(self._forget, path)

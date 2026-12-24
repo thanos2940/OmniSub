@@ -326,3 +326,189 @@ class TestDockerPathMappings:
             "arr_path_mappings": [{"remote": "/arr/tv", "local": "D:\\TV"}],
         })
         assert c2.path_mappings == [{"remote": "/arr/tv", "local": "D:\\TV"}]
+
+
+class TestPoolingAndCaching:
+    def test_media_folder_issues_zero_isdir_calls_for_known_suffixes(self, monkeypatch):
+        isdir_calls = []
+        monkeypatch.setattr(
+            plex_module.os.path,
+            "isdir",
+            lambda p: isdir_calls.append(p) or False,
+        )
+        for suffix in plex_module._FILE_SUFFIXES:
+            assert plex_module.media_folder(f"/media/tv/Show/S01/ep{suffix}") == "/media/tv/Show/S01"
+            assert plex_module.media_folder(f"D:\\Media\\TV\\Show\\S01\\ep{suffix.upper()}") == "D:\\Media\\TV\\Show\\S01"
+            assert plex_module.media_folder(f"\\\\nas\\tv\\Show\\S01\\ep{suffix}") == "\\\\nas\\tv\\Show\\S01"
+        assert plex_module.media_folder("/media/tv/Show/Season 01") == "/media/tv/Show/Season 01"
+        assert isdir_calls == []
+
+    def test_repeated_exports_reuse_cached_clients_and_close_on_config_change(self, monkeypatch):
+        created = []
+        closed = []
+
+        class TrackedClient:
+            def __init__(self, token):
+                self.token = token
+                self.batches = []
+                self.last_error = None
+                created.append(self)
+
+            def refresh_paths(self, paths):
+                self.batches.append(list(paths))
+                return True
+
+            def close(self):
+                closed.append(self)
+
+        monkeypatch.setattr(
+            plex_module,
+            "plex_from_config",
+            lambda cfg: TrackedClient(cfg["plex_token"]) if cfg.get("plex_refresh_enabled") else None,
+        )
+        cfg = {"plex_refresh_enabled": True, "plex_url": "http://plex:32400", "plex_token": "tok-1"}
+        refresher = PlexRefresher(delay=3600, config_provider=lambda: cfg)
+        try:
+            for i in range(200):
+                assert refresher.request(f"/media/tv/Show/S01/ep{i:03d}.el.srt") is True
+            assert len(created) == 1
+            assert closed == []
+
+            refresher.flush()
+            assert len(created) == 1
+            assert len(created[0].batches) == 1
+            assert len(created[0].batches[0]) == 200
+
+            # Config change replaces and closes the old client
+            cfg["plex_token"] = "tok-2"
+            assert refresher.request("/media/tv/Show/S01/ep201.el.srt") is True
+            assert len(created) == 2
+            assert closed == [created[0]]
+            refresher.flush()
+            assert len(created[1].batches) == 1
+        finally:
+            refresher.close()
+        assert closed == [created[0], created[1]]
+
+    def test_repeated_flushes_reuse_pooled_http_client_and_cached_sections(self, monkeypatch):
+        reqs = []
+        created_http_clients = []
+        real_create = plex_module.create_safe_http_client
+
+        def spy_create(*args, **kwargs):
+            c = real_create(*args, **kwargs)
+            created_http_clients.append(c)
+            return c
+
+        monkeypatch.setattr(plex_module, "create_safe_http_client", spy_create)
+
+        docker_sections = {"MediaContainer": {"Directory": [
+            {"key": "1", "title": "TV", "type": "show", "Location": [{"path": "/media/tv"}]},
+            {"key": "2", "title": "Movies", "type": "movie", "Location": [{"path": "/media/movies"}]},
+            {"key": "3", "title": "Anime", "type": "show", "Location": [{"path": "/media/anime"}]},
+        ]}}
+
+        def handler(request: httpx.Request):
+            reqs.append(request)
+            if request.url.path == "/library/sections":
+                return httpx.Response(200, json=docker_sections)
+            if request.url.path.endswith("/refresh"):
+                return httpx.Response(200)
+            return httpx.Response(404)
+
+        client = PlexClient("http://plex:32400", "T", transport=httpx.MockTransport(handler))
+        try:
+            for i in range(5):
+                assert client.refresh_paths([
+                    f"/media/tv/Show/S01/ep{i}.el.srt",
+                    f"/media/movies/Film{i}/Film{i}.el.srt",
+                    f"/media/anime/Arc/S01/ep{i}.el.srt",
+                ]) is True
+            assert len(created_http_clients) == 1
+            section_calls = [r for r in reqs if r.url.path == "/library/sections"]
+            refresh_calls = [r for r in reqs if r.url.path.endswith("/refresh")]
+            assert len(section_calls) == 1
+            assert len(refresh_calls) == 15
+        finally:
+            client.close()
+        assert created_http_clients[0].is_closed
+
+    def test_section_cache_invalidates_on_unmapped_path_and_404(self):
+        reqs = []
+        state = {
+            "sections": {"MediaContainer": {"Directory": [
+                {"key": "1", "title": "TV", "type": "show", "Location": [{"path": "/media/tv"}]},
+            ]}},
+            "stale_key": None,
+        }
+
+        def handler(request: httpx.Request):
+            reqs.append(request)
+            if request.url.path == "/library/sections":
+                return httpx.Response(200, json=state["sections"])
+            if request.url.path.endswith("/refresh"):
+                if state["stale_key"] and request.url.path == f"/library/sections/{state['stale_key']}/refresh":
+                    return httpx.Response(404)
+                return httpx.Response(200)
+            return httpx.Response(404)
+
+        client = PlexClient("http://plex:32400", "T", transport=httpx.MockTransport(handler))
+        try:
+            # First flush warms cache
+            assert client.refresh_paths(["/media/tv/Show/S01/a.el.srt"]) is True
+            assert len([r for r in reqs if r.url.path == "/library/sections"]) == 1
+
+            # New library added at runtime: unmapped path triggers one cache reload and succeeds
+            state["sections"] = {"MediaContainer": {"Directory": [
+                {"key": "1", "title": "TV", "type": "show", "Location": [{"path": "/media/tv"}]},
+                {"key": "2", "title": "Docs", "type": "movie", "Location": [{"path": "/media/docs"}]},
+            ]}}
+            assert client.refresh_paths(["/media/docs/Planet/Planet.el.srt"]) is True
+            assert len([r for r in reqs if r.url.path == "/library/sections"]) == 2
+            assert reqs[-1].url.path == "/library/sections/2/refresh"
+
+            # Section key changes at runtime -> cached key 2 returns 404 -> reloads once and retries key 9
+            state["stale_key"] = "2"
+            state["sections"] = {"MediaContainer": {"Directory": [
+                {"key": "1", "title": "TV", "type": "show", "Location": [{"path": "/media/tv"}]},
+                {"key": "9", "title": "Docs", "type": "movie", "Location": [{"path": "/media/docs"}]},
+            ]}}
+            assert client.refresh_paths(["/media/docs/Planet/Planet2.el.srt"]) is True
+            assert len([r for r in reqs if r.url.path == "/library/sections"]) == 3
+            assert reqs[-1].url.path == "/library/sections/9/refresh"
+        finally:
+            client.close()
+
+    def test_section_cache_expires_after_ttl(self, monkeypatch):
+        reqs = []
+        now = [100.0]
+        monkeypatch.setattr(plex_module.time, "monotonic", lambda: now[0])
+
+        client = PlexClient("http://plex:32400", "T", transport=plex_transport(reqs), sections_ttl=300.0)
+        try:
+            assert len(client.sections()) == 2
+            assert len(client.sections()) == 2
+            assert len(reqs) == 1
+            now[0] += 301.0
+            assert len(client.sections()) == 2
+            assert len(reqs) == 2
+            # force_refresh bypasses TTL
+            assert len(client.sections(force_refresh=True)) == 2
+            assert len(reqs) == 3
+        finally:
+            client.close()
+
+    def test_check_connection_closes_temporary_client(self, monkeypatch):
+        closed = []
+        orig_close = PlexClient.close
+
+        def spy_close(self):
+            closed.append(self)
+            return orig_close(self)
+
+        monkeypatch.setattr(PlexClient, "close", spy_close)
+        reqs = []
+        res = check_connection("http://plex:32400", "tok", transport=plex_transport(reqs))
+        assert res["connected"] is True
+        assert len(closed) == 1
+

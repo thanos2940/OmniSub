@@ -133,6 +133,83 @@ class TestRefresherMultiServer:
         assert len(jf_reqs) == 1 and len(em_reqs) == 1
         assert refresher.state == {"ok": True, "error": None}
 
+    def test_slow_plex_does_not_block_jellyfin_or_emby_and_errors_are_deterministic(self, monkeypatch):
+        import time
+        from services.autopilot import plex as plex_module
+
+        completion_ms = {}
+        start = [0.0]
+
+        class SlowPlex:
+            last_error = "Plex timed out"
+
+            def refresh_paths(self, paths):
+                time.sleep(0.5)
+                completion_ms["plex"] = (time.perf_counter() - start[0]) * 1000.0
+                return False
+
+        class FastServer:
+            def __init__(self, name, ok=True, error=None):
+                self.name = name
+                self.ok = ok
+                self.last_error = error
+
+            def refresh_paths(self, paths):
+                completion_ms[self.name] = (time.perf_counter() - start[0]) * 1000.0
+                return self.ok
+
+        monkeypatch.setattr(plex_module, "plex_from_config", lambda cfg: SlowPlex())
+        monkeypatch.setattr(jf_module, "jellyfin_from_config", lambda cfg: FastServer("jellyfin", ok=False, error="JF 500"))
+        monkeypatch.setattr(jf_module, "emby_from_config", lambda cfg: FastServer("emby", ok=True))
+
+        refresher = PlexRefresher(delay=3600, config_provider=lambda: {
+            "plex_refresh_enabled": True,
+            "jellyfin_refresh_enabled": True,
+            "emby_refresh_enabled": True,
+        })
+        assert refresher.request("/media/tv/Show/S01/ep.el.srt") is True
+        start[0] = time.perf_counter()
+        refresher.flush()
+
+        assert completion_ms["jellyfin"] < 200.0
+        assert completion_ms["emby"] < 200.0
+        assert completion_ms["plex"] >= 450.0
+        # Deterministic client order: Plex error wins over Jellyfin error even though Jellyfin finished first
+        assert refresher.state == {"ok": False, "error": "Plex timed out"}
+
+    def test_media_server_client_reuses_pooled_http_client_and_closes(self, monkeypatch):
+        reqs = []
+        created_http_clients = []
+        real_create = jf_module.create_safe_http_client
+
+        def spy_create(*args, **kwargs):
+            c = real_create(*args, **kwargs)
+            created_http_clients.append(c)
+            return c
+
+        monkeypatch.setattr(jf_module, "create_safe_http_client", spy_create)
+        client = MediaServerClient(
+            "http://jellyfin:8096",
+            "secret-key",
+            server_name="Jellyfin",
+            transport=media_server_transport(reqs),
+        )
+        try:
+            for i in range(5):
+                assert client.refresh_path(f"/media/tv/Show/S01/ep{i}.el.srt") is True
+            assert len(created_http_clients) == 1
+            assert len(reqs) == 5
+        finally:
+            client.close()
+        assert created_http_clients[0].is_closed
+
+        closed = []
+        orig_close = MediaServerClient.close
+        monkeypatch.setattr(MediaServerClient, "close", lambda self: (closed.append(self), orig_close(self))[1])
+        res = check_connection("http://jellyfin:8096", "secret-key", transport=media_server_transport([]))
+        assert res["connected"] is True
+        assert len(closed) == 1
+
 
 @pytest.fixture
 def media_server_http(monkeypatch):
