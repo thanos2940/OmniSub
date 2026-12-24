@@ -21,6 +21,7 @@ import logging
 import os
 import re
 import time
+import weakref
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -219,6 +220,8 @@ class MediaSyncEngine:
         result = await engine.full_sync(progress_callback=update_job)
     """
 
+    _EMBEDDED_PROBE_CONCURRENCY = 4
+
     def __init__(
         self,
         sonarr_config: Optional[SonarrConfig] = None,
@@ -246,6 +249,9 @@ class MediaSyncEngine:
         self.embedded_keywords = _embedded_subs.parse_keywords(embedded_keywords)
         self._embedded_tools = None
         self._embedded_tools_resolved = False
+        self._embedded_probe_semaphores: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore]" = (
+            weakref.WeakKeyDictionary()
+        )
 
     # ------------------------------------------------------------------
     # Webhook Payload Validation & Translation Reuse Helpers
@@ -1132,6 +1138,7 @@ class MediaSyncEngine:
         # Media files with no source sidecar — probed for embedded ASS after the loop
         # so the probes run concurrently instead of serialising this pass.
         embedded_candidates: List[Dict] = []
+        lower_dir_entries: Dict[str, Dict[str, os.DirEntry]] = {}
         for item in resolved_episodes:
             ep = item["ep"]
             episode_name = item["episode_name"]
@@ -1159,6 +1166,7 @@ class MediaSyncEngine:
                 embedded_candidates.append({
                     "episode_name": episode_name,
                     "media_path": media_path,
+                    "dir_entry": self._lookup_dir_entry(dir_scan, media_path, lower_dir_entries, p_dir),
                     "import_metadata": {
                         "arr_sonarr_episode_id": ep.get("id"),
                         "episode_title": ep_title,
@@ -2094,6 +2102,7 @@ class MediaSyncEngine:
                 [{
                     "episode_name": episode_name,
                     "media_path": media_path,
+                    "dir_entry": self._lookup_dir_entry(dir_scan, media_path),
                     "import_metadata": {"arr_radarr_id": radarr_id},
                 }],
                 PRIORITY_SYNC,
@@ -2714,6 +2723,60 @@ class MediaSyncEngine:
             "arr_last_sync": datetime.now().isoformat(),
         }
 
+    def _get_embedded_probe_semaphore(
+        self, loop: Optional[asyncio.AbstractEventLoop] = None
+    ) -> asyncio.Semaphore:
+        """Return the engine-wide embedded probe semaphore bound to ``loop``."""
+        active_loop = loop or asyncio.get_running_loop()
+        semaphores = getattr(self, "_embedded_probe_semaphores", None)
+        if semaphores is None:
+            semaphores = weakref.WeakKeyDictionary()
+            self._embedded_probe_semaphores = semaphores
+        sem = semaphores.get(active_loop)
+        if sem is not None:
+            return sem
+        fallback = getattr(self, "_embedded_probe_sem_fallback", None)
+        if fallback is not None and fallback[0] is active_loop:
+            return fallback[1]
+        sem = asyncio.Semaphore(self._EMBEDDED_PROBE_CONCURRENCY)
+        try:
+            semaphores[active_loop] = sem
+        except TypeError:
+            self._embedded_probe_sem_fallback = (active_loop, sem)
+        return sem
+
+    @staticmethod
+    def _lookup_dir_entry(
+        dir_scan: Any,
+        path_str: Optional[str],
+        lower_cache: Optional[Dict[str, Dict[str, os.DirEntry]]] = None,
+        dir_key: Optional[str] = None,
+    ) -> Optional[os.DirEntry]:
+        """Look up a scanned ``os.DirEntry`` in ``dir_scan.entries`` using the same
+        normalized and Windows case-folded fallback as directory presence checks."""
+        if not path_str or dir_scan is None or not dir_scan.accessible or not dir_scan.entries:
+            return None
+        entries = dir_scan.entries
+        entry = entries.get(path_str)
+        if entry is not None:
+            return entry
+        norm = str(Path(path_str))
+        entry = entries.get(norm)
+        if entry is not None:
+            return entry
+        if os.name == "nt":
+            norm_lower = os.path.normcase(norm)
+            if lower_cache is not None and dir_key is not None:
+                lowered = lower_cache.get(dir_key)
+                if lowered is None:
+                    lowered = {os.path.normcase(k): v for k, v in entries.items()}
+                    lower_cache[dir_key] = lowered
+                return lowered.get(norm_lower)
+            for k, v in entries.items():
+                if os.path.normcase(k) == norm_lower:
+                    return v
+        return None
+
     async def _run_embedded_probes(
         self, project_name: str, candidates: List[Dict], priority: int, result: SyncResult,
         project_metadata: Optional[Dict] = None,
@@ -2721,8 +2784,9 @@ class MediaSyncEngine:
     ) -> set:
         """Probe several containers concurrently; return the episode names that got a job.
 
-        Bounded at 4: ffprobe is a header read, but on a network share a few hundred
-        unbounded probes would still saturate the link.
+        Bounded at 4 across the entire engine: ffprobe is a header read, but on a
+        network share concurrent series/movie/webhook probes would otherwise saturate
+        the link and default executor.
         """
         if existing_project_meta is not None:
             from utils import storage
@@ -2733,7 +2797,7 @@ class MediaSyncEngine:
                 return set()
 
         loop = asyncio.get_running_loop()
-        sem = asyncio.Semaphore(4)
+        sem = self._get_embedded_probe_semaphore(loop)
         queued: set = set()
 
         async def probe_one(candidate: Dict):
@@ -2743,7 +2807,7 @@ class MediaSyncEngine:
                         None, self._probe_and_enqueue_extraction,
                         project_name, candidate["episode_name"], candidate["media_path"],
                         candidate["import_metadata"], priority, result, project_metadata,
-                        None, existing_project_meta,
+                        None, existing_project_meta, candidate.get("dir_entry"),
                     )
                 except Exception as e:
                     logger.warning(
@@ -2762,6 +2826,7 @@ class MediaSyncEngine:
         project_metadata: Optional[Dict] = None,
         extra_options: Optional[Dict] = None,
         existing_project_meta: Optional[Dict] = None,
+        dir_entry: Optional[os.DirEntry] = None,
     ) -> bool:
         """Probe a container that has no source sidecar and queue an extraction job.
 
@@ -2795,7 +2860,7 @@ class MediaSyncEngine:
             return False
 
         tracks = media_probe_cache.get_or_probe_tracks(
-            media_path, tools, raise_on_failure=False
+            media_path, tools, raise_on_failure=False, dir_entry=dir_entry
         )
 
         if not tracks:

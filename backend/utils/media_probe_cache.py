@@ -65,12 +65,23 @@ def normalize_media_path(media_path: str | os.PathLike[str]) -> str:
     return posixpath.normpath(raw)
 
 
-def compute_fingerprint(media_path: Optional[str]) -> Optional[str]:
-    """Compute ``mtime_ns_size`` fingerprint with a single ``os.stat`` call, or None on OSError."""
-    if not media_path:
+def compute_fingerprint(
+    media_path: Optional[str],
+    *,
+    dir_entry: Optional[os.DirEntry] = None,
+    fingerprint: Optional[str] = None,
+) -> Optional[str]:
+    """Compute ``mtime_ns_size`` fingerprint with ``dir_entry.stat(follow_symlinks=True)``
+    or a single ``os.stat`` call, or return a pre-computed ``fingerprint`` if provided."""
+    if fingerprint:
+        return fingerprint
+    if not media_path and dir_entry is None:
         return None
     try:
-        st = os.stat(media_path)
+        if dir_entry is not None:
+            st = dir_entry.stat(follow_symlinks=True)
+        else:
+            st = os.stat(media_path)
         return f"{int(st.st_mtime_ns)}_{st.st_size}"
     except OSError:
         return None
@@ -399,8 +410,10 @@ def get_or_probe_tracks(
     force_refresh: bool = False,
     raise_on_failure: bool = False,
     db_path: Path = DB_FILE,
+    dir_entry: Optional[os.DirEntry] = None,
+    fingerprint: Optional[str] = None,
 ) -> List[Any]:
-    """Unified probe facade: single ``os.stat``, L1/L2 lookup, ``ffprobe`` on miss, write-back.
+    """Unified probe facade: single stat (or reused ``dir_entry``/``fingerprint``), L1/L2 lookup, ``ffprobe`` on miss, write-back.
 
     - Skips ``ffprobe`` when ``media_path`` cannot be stated (``fingerprint`` is ``None``).
     - Calls ``embedded_subs.probe_subtitle_tracks(..., raise_on_failure=True)`` on misses
@@ -414,7 +427,11 @@ def get_or_probe_tracks(
     if not tools:
         return []
 
-    fingerprint = compute_fingerprint(media_path)
+    fingerprint = compute_fingerprint(
+        media_path,
+        dir_entry=dir_entry,
+        fingerprint=fingerprint,
+    )
     if fingerprint is None:
         if raise_on_failure:
             raise embedded_subs.ProbeFailed(f"Media file cannot be stated: {media_path}")
