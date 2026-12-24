@@ -35,6 +35,10 @@ class EpisodeTranslationResponse(BaseModel):
         default_factory=list,
         description="Recurring proper nouns/terms not in the provided glossary (max 10)",
     )
+    episode_summary: str = Field(
+        default="",
+        description="2-3 plain English sentences (max 50 words) summarizing key events, character developments, and new terms introduced in this episode",
+    )
 
 
 class VerifiedLine(BaseModel):
@@ -50,6 +54,10 @@ class VerifiedEpisodeTranslationResponse(BaseModel):
     new_terms: List[NewTerm] = Field(
         default_factory=list,
         description="Recurring proper nouns/terms not in the provided glossary (max 10)",
+    )
+    episode_summary: str = Field(
+        default="",
+        description="2-3 plain English sentences (max 50 words) summarizing key events, character developments, and new terms introduced in this episode",
     )
 
 
@@ -85,6 +93,19 @@ def parse_new_terms(text: str) -> List[Dict[str, str]]:
     except Exception:
         pass
     return []
+
+
+def parse_episode_summary(text: str) -> str:
+    """Best-effort extraction of the optional episode_summary string from a response."""
+    try:
+        parsed = loads_tolerant(strip_reasoning_blocks(text or ""))
+        if isinstance(parsed, dict):
+            summary = parsed.get("episode_summary")
+            if isinstance(summary, str):
+                return summary.strip()
+    except Exception:
+        pass
+    return ""
 
 
 def use_structured_output(model_name: str) -> bool:

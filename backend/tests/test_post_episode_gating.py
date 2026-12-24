@@ -466,3 +466,293 @@ async def test_explicit_disabled_flags_override_defaults(tmp_path, monkeypatch):
     meta = storage.load_episode_metadata("TP", "S01E01")
     assert meta["qc_stages"]["consistency_ledger"] == "skipped (disabled)"
     assert meta["qc_stages"]["episode_summary"] == "skipped (disabled)"
+
+
+@pytest.mark.asyncio
+async def test_multi_episode_whole_mode_persists_in_band_summary_without_extra_call(
+    tmp_path, monkeypatch
+):
+    from utils.structured_output import EpisodeTranslationResponse
+
+    originals = [f"Line {i + 1} of the episode." for i in range(6)]
+    job_id = _setup_project(
+        tmp_path,
+        monkeypatch,
+        episodes={
+            "S01E01": _make_rows(originals),
+            "S01E02": _make_rows(originals),
+        },
+    )
+
+    class InBandSummaryFakeLLM(RoleTrackingFakeLLM):
+        async def __call__(self, model_name, prompt, **kwargs):
+            role = kwargs.get("role", "other")
+            self.calls.append({"role": role, "model": model_name, "prompt": prompt, "kwargs": kwargs})
+            if role == "translation":
+                nums = re.findall(r"^(\d+)\|", prompt, re.M)
+                return json.dumps(
+                    {
+                        "lines": [{"i": int(n), "t": f"ΜΕΤ {n}"} for n in nums],
+                        "episode_summary": "The heroes infiltrate the fortress and meet Master Ren.",
+                    },
+                    ensure_ascii=False,
+                )
+            return await super().__call__(model_name, prompt, **kwargs)
+
+    fake_llm = InBandSummaryFakeLLM()
+    monkeypatch.setattr("adk_agents.llm_factory.generate", fake_llm)
+    summary_spy = AsyncMock(return_value="Fallback should not be called")
+    monkeypatch.setattr("adk_agents.operations.generate_episode_summary_adk", summary_spy)
+
+    cfg = {**BASE_CONFIG, "episode_request_mode": "whole"}
+    ok = await translation_service._translate_episode_atomic(
+        job_id=job_id,
+        project_name="TP",
+        episode_name="S01E01",
+        target_lang="Greek",
+        shared_agent=None,
+        rate_limiter=no_op_rate_limiter,
+        semaphore=asyncio.Semaphore(2),
+        global_config=cfg,
+        total_episodes=2,
+        episode_idx=0,
+        start_progress=0.0,
+        model_name="gemini-2.5-flash",
+    )
+
+    assert ok is True
+    assert [c["role"] for c in fake_llm.calls] == ["translation"]
+    assert fake_llm.calls[0]["kwargs"]["response_schema"] is EpisodeTranslationResponse
+    assert '"episode_summary"' in fake_llm.calls[0]["kwargs"]["request_rules"]
+    summary_spy.assert_not_awaited()
+    assert (
+        EpisodeSummaryManager("TP").get_summary("S01E01")
+        == "The heroes infiltrate the fortress and meet Master Ren."
+    )
+    meta = storage.load_episode_metadata("TP", "S01E01")
+    assert meta["qc_stages"]["episode_summary"] == "ok"
+
+
+@pytest.mark.asyncio
+async def test_multi_episode_whole_mode_falls_back_when_in_band_summary_blank(
+    tmp_path, monkeypatch
+):
+    originals = [f"Line {i + 1} of the episode." for i in range(6)]
+    job_id = _setup_project(
+        tmp_path,
+        monkeypatch,
+        episodes={
+            "S01E01": _make_rows(originals),
+            "S01E02": _make_rows(originals),
+        },
+    )
+
+    class BlankSummaryFakeLLM(RoleTrackingFakeLLM):
+        async def __call__(self, model_name, prompt, **kwargs):
+            role = kwargs.get("role", "other")
+            if role == "translation":
+                self.calls.append({"role": role, "model": model_name, "prompt": prompt, "kwargs": kwargs})
+                nums = re.findall(r"^(\d+)\|", prompt, re.M)
+                return json.dumps(
+                    {
+                        "lines": [{"i": int(n), "t": f"ΜΕΤ {n}"} for n in nums],
+                        "episode_summary": "   ",
+                    },
+                    ensure_ascii=False,
+                )
+            return await super().__call__(model_name, prompt, **kwargs)
+
+    fake_llm = BlankSummaryFakeLLM(summary_text="Fallback summary text.")
+    monkeypatch.setattr("adk_agents.llm_factory.generate", fake_llm)
+
+    cfg = {**BASE_CONFIG, "episode_request_mode": "whole"}
+    ok = await translation_service._translate_episode_atomic(
+        job_id=job_id,
+        project_name="TP",
+        episode_name="S01E01",
+        target_lang="Greek",
+        shared_agent=None,
+        rate_limiter=no_op_rate_limiter,
+        semaphore=asyncio.Semaphore(2),
+        global_config=cfg,
+        total_episodes=2,
+        episode_idx=0,
+        start_progress=0.0,
+        model_name="gemini-2.5-flash",
+    )
+
+    assert ok is True
+    assert [c["role"] for c in fake_llm.calls] == ["translation", "summary"]
+    assert EpisodeSummaryManager("TP").get_summary("S01E01") == "Fallback summary text."
+    meta = storage.load_episode_metadata("TP", "S01E01")
+    assert meta["qc_stages"]["episode_summary"] == "ok"
+
+
+@pytest.mark.asyncio
+async def test_multi_episode_force_echo_retry_still_collects_summary_in_band(
+    tmp_path, monkeypatch
+):
+    from utils.structured_output import (
+        EpisodeTranslationResponse,
+        VerifiedEpisodeTranslationResponse,
+    )
+
+    originals = [
+        "Hold the gate open.",
+        "Move to the courtyard.",
+        "Protect the scholar.",
+        "Light the signal fire.",
+        "Retreat to the tower.",
+    ]
+    job_id = _setup_project(
+        tmp_path,
+        monkeypatch,
+        episodes={
+            "S01E01": _make_rows(originals),
+            "S01E02": _make_rows(originals),
+        },
+    )
+
+    calls = []
+
+    async def scripted_generate(model_name, prompt, **kwargs):
+        role = kwargs.get("role", "other")
+        calls.append({"role": role, "kwargs": kwargs})
+        if len(calls) == 1:
+            # Duplicate index triggers force_echo retry and omits episode_summary.
+            return json.dumps(
+                {
+                    "lines": [
+                        {"i": 1, "t": "Κράτα την πύλη ανοιχτή."},
+                        {"i": 2, "t": "Πήγαινε στην αυλή."},
+                        {"i": 3, "t": "Προστάτεψε τον λόγιο."},
+                        {"i": 3, "t": "Διπλότυπη γραμμή."},
+                        {"i": 4, "t": "Άναψε τη φωτιά."},
+                        {"i": 5, "t": "Υποχώρησε στον πύργο."},
+                    ]
+                },
+                ensure_ascii=False,
+            )
+        return json.dumps(
+            {
+                "lines": [
+                    {"i": idx + 1, "s": orig, "t": f"ΜΕΤ {idx + 1}"}
+                    for idx, orig in enumerate(originals)
+                ],
+                "episode_summary": "The defenders hold the gate and retreat to the tower.",
+            },
+            ensure_ascii=False,
+        )
+
+    monkeypatch.setattr("adk_agents.llm_factory.generate", scripted_generate)
+    summary_spy = AsyncMock(return_value="Fallback should not be called")
+    monkeypatch.setattr("adk_agents.operations.generate_episode_summary_adk", summary_spy)
+
+    cfg = {**BASE_CONFIG, "episode_request_mode": "whole"}
+    ok = await translation_service._translate_episode_atomic(
+        job_id=job_id,
+        project_name="TP",
+        episode_name="S01E01",
+        target_lang="Greek",
+        shared_agent=None,
+        rate_limiter=no_op_rate_limiter,
+        semaphore=asyncio.Semaphore(2),
+        global_config=cfg,
+        total_episodes=2,
+        episode_idx=0,
+        start_progress=0.0,
+        model_name="gemini-2.5-flash",
+    )
+
+    assert ok is True
+    assert [c["role"] for c in calls] == ["translation", "translation"]
+    assert calls[0]["kwargs"]["response_schema"] is EpisodeTranslationResponse
+    assert calls[1]["kwargs"]["response_schema"] is VerifiedEpisodeTranslationResponse
+    assert '"episode_summary"' in calls[1]["kwargs"]["request_rules"]
+    summary_spy.assert_not_awaited()
+    assert (
+        EpisodeSummaryManager("TP").get_summary("S01E01")
+        == "The defenders hold the gate and retreat to the tower."
+    )
+    meta = storage.load_episode_metadata("TP", "S01E01")
+    assert meta["qc_stages"]["episode_summary"] == "ok"
+
+
+@pytest.mark.asyncio
+async def test_single_episode_and_existing_summary_skip_in_band_summary_request(
+    tmp_path, monkeypatch
+):
+    from utils.structured_output import SceneTranslationResponse
+
+    originals = [f"Line {i + 1} of the episode." for i in range(6)]
+
+    # 1. Single-episode project should not ask for episode_summary in-band.
+    job_id_single = _setup_project(
+        tmp_path / "single",
+        monkeypatch,
+        episodes={"Movie": _make_rows(originals)},
+    )
+    fake_single = RoleTrackingFakeLLM()
+    monkeypatch.setattr("adk_agents.llm_factory.generate", fake_single)
+    summary_spy = AsyncMock(return_value="Should not be called")
+    monkeypatch.setattr("adk_agents.operations.generate_episode_summary_adk", summary_spy)
+
+    cfg = {**BASE_CONFIG, "episode_request_mode": "whole"}
+    ok_single = await translation_service._translate_episode_atomic(
+        job_id=job_id_single,
+        project_name="TP",
+        episode_name="Movie",
+        target_lang="Greek",
+        shared_agent=None,
+        rate_limiter=no_op_rate_limiter,
+        semaphore=asyncio.Semaphore(2),
+        global_config=cfg,
+        total_episodes=1,
+        episode_idx=0,
+        start_progress=0.0,
+        model_name="gemini-2.5-flash",
+    )
+
+    assert ok_single is True
+    assert [c["role"] for c in fake_single.calls] == ["translation"]
+    assert fake_single.calls[0]["kwargs"]["response_schema"] is SceneTranslationResponse
+    assert '"episode_summary"' not in (fake_single.calls[0]["kwargs"].get("request_rules") or "")
+    summary_spy.assert_not_awaited()
+
+    # 2. Multi-episode project with an existing summary should also skip in-band summary collection.
+    job_id_existing = _setup_project(
+        tmp_path / "existing",
+        monkeypatch,
+        episodes={
+            "S01E01": _make_rows(originals),
+            "S01E02": _make_rows(originals),
+        },
+    )
+    mgr = EpisodeSummaryManager("TP")
+    mgr.save_summary("S01E01", "Existing saved summary.")
+
+    fake_existing = RoleTrackingFakeLLM()
+    monkeypatch.setattr("adk_agents.llm_factory.generate", fake_existing)
+
+    ok_existing = await translation_service._translate_episode_atomic(
+        job_id=job_id_existing,
+        project_name="TP",
+        episode_name="S01E01",
+        target_lang="Greek",
+        shared_agent=None,
+        rate_limiter=no_op_rate_limiter,
+        semaphore=asyncio.Semaphore(2),
+        global_config=cfg,
+        total_episodes=2,
+        episode_idx=0,
+        start_progress=0.0,
+        model_name="gemini-2.5-flash",
+    )
+
+    assert ok_existing is True
+    assert [c["role"] for c in fake_existing.calls] == ["translation"]
+    assert fake_existing.calls[0]["kwargs"]["response_schema"] is SceneTranslationResponse
+    assert '"episode_summary"' not in (fake_existing.calls[0]["kwargs"].get("request_rules") or "")
+    assert mgr.get_summary("S01E01") == "Existing saved summary."
+    summary_spy.assert_not_awaited()
+

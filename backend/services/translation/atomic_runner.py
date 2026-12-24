@@ -748,9 +748,10 @@ async def _translate_episode_atomic(
     bible = None
     in_band_terms_collected = False
     in_band_new_terms: List[Dict[str, str]] = []
+    in_band_summary = ""
     if use_whole_episode:
         from services.prompt_assembler import compile_bible, assemble_episode_request
-        from utils.structured_output import parse_new_terms
+        from utils.structured_output import parse_new_terms, parse_episode_summary
         from utils.consistency import save_suggestions
         bible = compile_bible(
             project_name,
@@ -760,6 +761,21 @@ async def _translate_episode_atomic(
             explicit_cache=bool(failover_state["context_cache_name"]),
         )
         collect_terms = bool(global_config.get("new_terms_suggest_enabled", True))
+        should_collect_summary = False
+        if global_config.get("episode_summaries_enabled", True) and bible.structured:
+            try:
+                _stored_ep_count = len(await asyncio.to_thread(storage.list_episodes, project_name))
+            except Exception:
+                _stored_ep_count = total_episodes
+            if total_episodes > 1 or _stored_ep_count > 1:
+                try:
+                    from utils.episode_summaries import EpisodeSummaryManager
+                    _ep_summary_mgr = EpisodeSummaryManager(project_name)
+                    _existing_ep_summary = await asyncio.to_thread(_ep_summary_mgr.get_summary, episode_name)
+                    if not (_existing_ep_summary and _existing_ep_summary.strip()):
+                        should_collect_summary = True
+                except Exception:
+                    should_collect_summary = False
 
         whole_char_block = ""
         if profiles_enabled:
@@ -836,6 +852,7 @@ async def _translate_episode_atomic(
                 priority_glossary=priority_block,
                 few_shot_context=whole_few_shot_block,
                 collect_new_terms=collect_terms and _attempt == 0,
+                collect_summary=should_collect_summary and not in_band_summary,
                 force_echo=(_attempt > 0 and _force_echo_retry),
             )
             try:
@@ -858,6 +875,10 @@ async def _translate_episode_atomic(
                     if new_terms:
                         in_band_new_terms = list(new_terms)
                         save_suggestions(project_name, new_terms)
+                if should_collect_summary and not in_band_summary:
+                    parsed_summary = parse_episode_summary(clean_resp)
+                    if parsed_summary:
+                        in_band_summary = parsed_summary
 
                 whole_source_texts = [parsed_srt[g].get("original", "") for g in remaining]
                 parsed_whole = parse_structured(
@@ -2233,6 +2254,10 @@ async def _translate_episode_atomic(
                         log=f"{episode_name}: skipping episode summary (reusing existing summary).",
                     )
                     qc_stages["episode_summary"] = "skipped (existing summary reused)"
+                elif in_band_summary:
+                    await asyncio.to_thread(ep_summary_mgr.save_summary, episode_name, in_band_summary)
+                    update_job(job_id, log=f"{episode_name}: Summary captured in-band and stored for future context.")
+                    qc_stages["episode_summary"] = "ok"
                 else:
                     proj_meta = project_meta or await asyncio.to_thread(storage.load_project_metadata, project_name)
                     show_name = proj_meta.get("show_name", project_name) if proj_meta else project_name

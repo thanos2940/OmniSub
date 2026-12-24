@@ -280,3 +280,62 @@ def test_compute_fingerprint_differs_for_japanese_work():
         japanese_work=False,
     )
     assert fp_true != fp_false
+
+
+def test_episode_summary_schema_defaults():
+    from utils.structured_output import EpisodeTranslationResponse
+
+    ep = EpisodeTranslationResponse(lines=[])
+    ver = VerifiedEpisodeTranslationResponse(lines=[])
+    assert ep.episode_summary == ""
+    assert ver.episode_summary == ""
+    assert "episode_summary" not in SceneTranslationResponse.model_fields
+
+
+def test_parse_episode_summary_extracts_and_handles_edge_cases():
+    from utils.structured_output import parse_episode_summary
+
+    assert parse_episode_summary(
+        '{"lines":[{"i":1,"t":"Γεια"}],"episode_summary":"  Hero arrives in town.  "}'
+    ) == "Hero arrives in town."
+    assert parse_episode_summary(
+        '<thought>planning</thought>{"lines":[],"episode_summary":"A new rival appears."}'
+    ) == "A new rival appears."
+    assert parse_episode_summary('{"lines":[{"i":1,"t":"Γεια"}]}') == ""
+    assert parse_episode_summary('{"lines":[],"episode_summary":"   "}') == ""
+    assert parse_episode_summary('{"lines":[],"episode_summary":null}') == ""
+    assert parse_episode_summary('{"lines":[],"episode_summary":123}') == ""
+    assert parse_episode_summary("1| Γεια") == ""
+    assert parse_episode_summary("") == ""
+
+
+def test_episode_request_collect_summary_selects_schema_and_rule():
+    from utils.structured_output import EpisodeTranslationResponse
+
+    bible = _bible()
+    with patch("services.prompt_assembler.use_source_echo", return_value=False):
+        req = assemble_episode_request(
+            bible,
+            [{"original": "Hello there friend"}],
+            [0],
+            collect_summary=True,
+        )
+    assert req.verify_echo is False
+    assert req.response_schema is EpisodeTranslationResponse
+    assert '"episode_summary"' in req.request_rules
+    assert '"episode_summary"' in req.system_instruction
+    assert '"new_terms"' not in req.request_rules
+    assert bible.system_instruction == "SYS"
+
+    with patch("services.prompt_assembler.use_source_echo", return_value=True):
+        req_echo = assemble_episode_request(
+            bible,
+            [{"original": "Hello there friend"}],
+            [0],
+            collect_summary=True,
+        )
+    assert req_echo.verify_echo is True
+    assert req_echo.response_schema is VerifiedEpisodeTranslationResponse
+    assert '"s"' in req_echo.request_rules
+    assert '"episode_summary"' in req_echo.request_rules
+
