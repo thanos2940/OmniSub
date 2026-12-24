@@ -417,3 +417,36 @@ def test_syscall_regression_disk_sync_skips_non_symlink_scandir_children(tmp_pat
     # Without skipping non-symlink scandir children, 60 subdirs * depth would be ~500+ syscalls.
     # With the optimization, only the project root is resolved (~depth + 3 syscalls).
     assert c_sync.total < 40, f"Expected <40 syscalls for 61 regular dirs, got {c_sync.total}"
+
+
+def test_a_mapped_folder_on_an_offline_share_stays_an_allowed_root(tmp_path, monkeypatch):
+    """Its exports must fail as unreachable (and be retried), not be refused as outside the mapped folders."""
+    import errno
+    import os
+
+    share = tmp_path / "nas"
+    share.mkdir()
+    real_stat = os.stat
+
+    def offline(path, *args, **kwargs):
+        if str(path) == str(share):
+            raise OSError(errno.ENOTCONN, "Transport endpoint is not connected")
+        return real_stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "stat", offline)
+    media_roots.clear_media_roots_cache()
+    config = {"arr_path_mappings": [{"remote": "/tv", "local": str(share)}]}
+    assert share.resolve() in media_roots.get_configured_media_roots(global_config=config)
+    ok, reason = media_roots.validate_mapping_root_path(str(share), require_existing_dir=True)
+    assert not ok and reason == "is not an existing directory"
+
+
+def test_windows_folders_are_always_checked_for_links(monkeypatch):
+    """A junction is no symlink to os.DirEntry, but leads elsewhere all the same."""
+    from types import SimpleNamespace
+    from services import disk_sync_service
+
+    plain = SimpleNamespace(is_symlink=lambda: False)
+    assert not disk_sync_service._may_be_link(plain) or disk_sync_service.os.name == "nt"
+    monkeypatch.setattr(disk_sync_service, "os", SimpleNamespace(name="nt"))
+    assert disk_sync_service._may_be_link(plain)

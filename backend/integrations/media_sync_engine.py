@@ -2847,7 +2847,7 @@ class MediaSyncEngine:
         entry = entries.get(path_str)
         if entry is not None:
             return entry
-        norm = str(Path(path_str))
+        norm = os.path.normpath(path_str)
         entry = entries.get(norm)
         if entry is not None:
             return entry

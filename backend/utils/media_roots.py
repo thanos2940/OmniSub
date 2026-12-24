@@ -308,7 +308,7 @@ def _validate_mapping_root_path(
 
             try:
                 st = os.stat(resolved_str)
-            except (FileNotFoundError, NotADirectoryError):
+            except OSError:  # missing, or on a share that is offline right now: not a reason to refuse the root
                 st = None
 
             if require_existing_dir:
