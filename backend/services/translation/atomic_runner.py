@@ -1317,19 +1317,78 @@ async def _translate_episode_atomic(
                             log=f"Scene {scene['scene_id']}: Running automated localized sub-chunk repair for {len(sub_source_texts)} dropped cue(s)."
                         )
 
+                        sub_few_shot_block = ""
+                        if episode_tm_search_results:
+                            try:
+                                sub_hits = {
+                                    g_idx: episode_tm_search_results[g_idx]
+                                    for g_idx in sub_missing_global
+                                    if g_idx in episode_tm_search_results
+                                }
+                                if sub_hits:
+                                    sub_few_shot_block = TranslationMemory.format_few_shot_block(
+                                        sub_hits,
+                                        target_language=target_lang,
+                                        max_examples=5,
+                                        exact_threshold=float(global_config.get("tm_exact_match_threshold", 0.95)),
+                                        reused_indices=set(),
+                                    )
+                            except Exception:
+                                pass
+
+                        sub_filtered_glossary = None
+                        if len((glossary or {}).get("terms") or []) > SYSTEM_GLOSSARY_LIMIT:
+                            sub_filtered_glossary = filter_glossary_for_chunk(
+                                glossary,
+                                sub_source_texts,
+                                vocab=_glossary_vocab,
+                                matcher=_glossary_matcher,
+                            )
+
+                        def _sub_priority_block(cache_active: bool) -> str:
+                            if not sub_filtered_glossary or not sub_filtered_glossary.get("terms"):
+                                return ""
+                            if use_context_cache and cache_active:
+                                from utils.translation_memory import build_priority_glossary_reminder_block
+                                return build_priority_glossary_reminder_block(sub_filtered_glossary)
+                            return build_priority_glossary_block(sub_filtered_glossary)
+
+                        sub_character_block = ""
+                        if profiles_enabled:
+                            try:
+                                sub_profiles = await asyncio.to_thread(
+                                    profile_mgr.get_profiles_for_chunk, list(sub_source_texts), glossary
+                                )
+                                if sub_profiles:
+                                    sub_character_block = profile_mgr.build_profile_context(sub_profiles)
+                            except Exception:
+                                pass
+
+                        sub_local_to_global = {
+                            k + 1: g_idx
+                            for k, g_idx in enumerate(sub_missing_global)
+                        }
+                        sub_negative_block = ""
+                        if blacklist_map:
+                            try:
+                                from utils import blacklist as _bl
+                                sub_negative_block = _bl.build_negative_block(blacklist_map, sub_local_to_global)
+                            except Exception:
+                                pass
+
                         async def _perform_sub_repair():
                             active_cache_name = failover_state["context_cache_name"]
-                            sub_priority_block = _scene_priority_block(bool(active_cache_name))
+                            sub_priority_block = _sub_priority_block(bool(active_cache_name))
                             sub_prompt = build_translation_prompt(
                                 sub_source_texts,
                                 target_lang,
                                 context_hint=f"CRITICAL REPAIR: Translate ONLY these {len(sub_source_texts)} missing cue(s) from scene {scene['scene_id']}.",
-                                few_shot_context=few_shot_block,
+                                few_shot_context=sub_few_shot_block,
                                 priority_glossary=sub_priority_block,
-                                character_context=character_block,
-                                episode_context=episode_context,
+                                character_context=sub_character_block,
+                                episode_context="",
                                 conformance_hint=conformance_hint,
-                                negative_examples=negative_block,
+                                negative_examples=sub_negative_block,
                             )
                             if not failover_state["shared_agent"] or use_context_cache:
                                 from adk_agents.llm_factory import generate
