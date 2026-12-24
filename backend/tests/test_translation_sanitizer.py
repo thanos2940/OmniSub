@@ -777,6 +777,63 @@ class TestMarkdownFencesAndMultilineParsing:
             {"index": 2, "text": "Τρίτη γραμμή\n~τέταρτη~ γραμμή"},
         ]
 
+    def test_pipe_preserves_duplicate_indices_and_sanitizes_each(self):
+        raw = (
+            "1| Πρώτη γραμμή.\n"
+            "2| How are you -> Δεύτερη Α<br>συνέχεια\n"
+            "2| Δεύτερη Β.\n"
+        )
+        parsed = parse_translations_from_text(raw)
+        assert parsed == [
+            {"index": 1, "text": "Πρώτη γραμμή."},
+            {"index": 2, "text": "Δεύτερη Α\nσυνέχεια"},
+            {"index": 2, "text": "Δεύτερη Β."},
+        ]
+
+    def test_pipe_duplicate_index_multiline_continuation_attaches_to_latest_entry(self):
+        raw = (
+            "1| Πρώτη γραμμή.\n"
+            "2| Δεύτερη Α.\n"
+            "2| Δεύτερη Β.\n"
+            "Συνέχεια της δεύτερης Β.\n"
+        )
+        parsed = parse_translations_from_text(raw)
+        assert parsed == [
+            {"index": 1, "text": "Πρώτη γραμμή."},
+            {"index": 2, "text": "Δεύτερη Α."},
+            {"index": 2, "text": "Δεύτερη Β.\nΣυνέχεια της δεύτερης Β."},
+        ]
+
+        # Empty text right after duplicate N| followed by continuation lines
+        raw_empty_dup = (
+            "1| Πρώτη γραμμή.\n"
+            "2| Δεύτερη Α.\n"
+            "2|\n"
+            "- Πρώτη ατάκα.\n"
+            "- Δεύτερη ατάκα.\n"
+        )
+        assert parse_translations_from_text(raw_empty_dup) == [
+            {"index": 1, "text": "Πρώτη γραμμή."},
+            {"index": 2, "text": "Δεύτερη Α."},
+            {"index": 2, "text": "- Πρώτη ατάκα.\n- Δεύτερη ατάκα."},
+        ]
+
+    def test_pipe_duplicate_indices_inside_markdown_fences_ignore_trailing_commentary(self):
+        raw = (
+            "```text\n"
+            "1| Καλημέρα.\n"
+            "2| Πρώτη εκδοχή.\n"
+            "2| Δεύτερη εκδοχή.\n"
+            "Συνέχεια εντός φράχτη.\n"
+            "```\n"
+            "Note: trailing commentary after closing fence."
+        )
+        assert parse_translations_from_text(raw) == [
+            {"index": 1, "text": "Καλημέρα."},
+            {"index": 2, "text": "Πρώτη εκδοχή."},
+            {"index": 2, "text": "Δεύτερη εκδοχή.\nΣυνέχεια εντός φράχτη."},
+        ]
+
 class TestSourceSeparatorWhitespaceBoundaries:
     """Regression tests ensuring Step F requires whitespace boundaries around single-char separators."""
 

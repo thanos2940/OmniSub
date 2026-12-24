@@ -345,7 +345,7 @@ def parse_translations_from_text(
     if pipe_matches:
         from utils.text_normalize import sanitize_translation_text
         # Build ordered list preserving continuation lines (lines without N| prefix)
-        idx_map: Dict[int, str] = {}
+        # and duplicate indices so downstream callers can detect index anomalies.
         current_idx = None
         for line in clean_text.split('\n'):
             stripped = line.strip()
@@ -357,23 +357,26 @@ def parse_translations_from_text(
             pipe_m = re.match(r'^(\d+)\s*\|\s*(.*)', stripped)
             if pipe_m:
                 current_idx = int(pipe_m.group(1))
-                idx_map[current_idx] = pipe_m.group(2).strip()
-            elif current_idx is not None and current_idx in idx_map:
+                results.append({
+                    "index": current_idx,
+                    "text": pipe_m.group(2).strip(),
+                })
+            elif current_idx is not None and results:
                 # Continuation line — preserve line break within the current cue
-                if idx_map[current_idx]:
-                    idx_map[current_idx] += "\n" + stripped
+                if results[-1]["text"]:
+                    results[-1]["text"] += "\n" + stripped
                 else:
-                    idx_map[current_idx] = stripped
+                    results[-1]["text"] = stripped
 
-        for k in idx_map:
-            val_clean = idx_map[k].replace("<br>", "\n")
-            idx_map[k] = sanitize_translation_text(
+        for r in results:
+            val_clean = r["text"].replace("<br>", "\n")
+            r["text"] = sanitize_translation_text(
                 val_clean,
-                source_text=_lookup_source_line(source_lines, k),
+                source_text=_lookup_source_line(source_lines, r["index"]),
                 target_lang=target_lang,
                 target_lang_code=target_lang_code,
             )
-        return [{"index": k, "text": v} for k, v in sorted(idx_map.items())]
+        return results
 
     from utils.text_normalize import sanitize_translation_text
 
