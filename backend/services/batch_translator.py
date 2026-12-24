@@ -19,6 +19,7 @@ strand the backlog.
 """
 
 import asyncio
+import difflib
 import json
 import logging
 import re
@@ -191,10 +192,11 @@ class _ItemPlan:
     """Per-episode reassembly state."""
     __slots__ = ("item", "rows", "target_code", "target_name", "is_primary", "n_scenes",
                  "scenes_applied", "bible_fp", "model", "tm", "tm_enabled",
-                 "followers_by_rep")
+                 "followers_by_rep", "base_rows")
 
     def __init__(self, item, rows, target_code, is_primary, n_scenes, bible_fp="", model="",
-                 tm=None, tm_enabled=True, followers_by_rep=None, target_name=""):
+                 tm=None, tm_enabled=True, followers_by_rep=None, target_name="",
+                 base_rows=None):
         self.item = item
         self.rows = rows
         self.target_code = target_code
@@ -207,6 +209,83 @@ class _ItemPlan:
         self.tm = tm
         self.tm_enabled = tm_enabled
         self.followers_by_rep = followers_by_rep or {}
+        # The rows as they were loaded: tells this plan's own changes from everyone else's when saving.
+        self.base_rows = base_rows if base_rows is not None else _snapshot_rows(rows)
+
+
+# One batch window can hold several languages of one episode, finalized at the same time. Each save and
+# export reads and writes the whole episode, so they go one after another.
+_episode_write_locks: Dict[Tuple[str, str], threading.Lock] = {}
+_episode_write_locks_guard = threading.Lock()
+
+
+def _episode_write_lock(project: str, episode: str) -> threading.Lock:
+    with _episode_write_locks_guard:
+        return _episode_write_locks.setdefault((project, episode), threading.Lock())
+
+
+def _snapshot_rows(rows: List[Dict]) -> List[Dict]:
+    return [dict(r, translations=dict(r.get("translations") or {})) for r in rows]
+
+
+def _row_text(row: Dict, target_code: str, is_primary: bool) -> str:
+    text = (row.get("translations") or {}).get(target_code)
+    if not str(text or "").strip() and is_primary:
+        text = row.get("translated")
+    return str(text or "")
+
+
+def _merge_review_notes(row: Dict, base: Dict, planned: Dict) -> None:
+    """Add the review notes this plan produced, keeping those another language or the user left meanwhile."""
+    if planned.get("needs_review") and not base.get("needs_review"):
+        row["needs_review"] = True
+    before = str(base.get("review_issues") or "")
+    after = str(planned.get("review_issues") or "")
+    if after == before:
+        return
+    row["needs_review"] = True
+    notes = [n for n in str(row.get("review_issues") or "").split("; ") if n]
+    notes += [n for n in after.split("; ") if n and n not in before.split("; ") and n not in notes]
+    row["review_issues"] = "; ".join(notes)
+
+
+def _merge_plan_into_rows(current: List[Dict], plan: "_ItemPlan") -> bool:
+    """Write what ``plan`` produced for its own language into the episode as it is now.
+
+    Anything else that changed since the plan loaded the episode stays: other languages, lines the user
+    edited in this language, and cues added, removed or re-timed. Cues are matched by their source text
+    in order, so a changed source line gets no translation made for the old one. Returns whether the
+    source lines changed.
+    """
+    sources = [r.get("original") or "" for r in plan.base_rows]
+    now = [r.get("original") or "" for r in current]
+    if sources == now:
+        pairs = [(i, i) for i in range(len(now))]
+    else:
+        pairs = [
+            (block.a + k, block.b + k)
+            for block in difflib.SequenceMatcher(None, sources, now, autojunk=False).get_matching_blocks()
+            for k in range(block.size)
+        ]
+
+    own_fields = {"translations", "translated", "needs_review", "review_issues", "original", "id", "timecode", "_ass"}
+    for old_i, new_i in pairs:
+        base, planned, row = plan.base_rows[old_i], plan.rows[old_i], current[new_i]
+        now_text = _row_text(row, plan.target_code, plan.is_primary)
+        if now_text.strip() and now_text != _row_text(base, plan.target_code, plan.is_primary):
+            continue  # edited while the batch ran: the newer text wins
+        text = _row_text(planned, plan.target_code, plan.is_primary)
+        if text.strip():
+            if not isinstance(row.get("translations"), dict):
+                row["translations"] = {}
+            row["translations"][plan.target_code] = text
+            if plan.is_primary:
+                row["translated"] = text
+        for key, value in planned.items():
+            if key not in own_fields and base.get(key) != value:
+                row[key] = value
+        _merge_review_notes(row, base, planned)
+    return sources != now
 
 
 def _has_translation(row: Dict, target_code: str, is_primary: bool) -> bool:
@@ -235,6 +314,7 @@ class BatchTranslator:
         if not data or not data.get("data"):
             return None, []
         rows = data["data"]
+        base_rows = _snapshot_rows(rows)
 
         ctx = self._window_ctx
         if ctx is not None:
@@ -561,6 +641,7 @@ class BatchTranslator:
             model=model, tm=tm, tm_enabled=tm_enabled,
             followers_by_rep=dedup_plan.followers_by_rep,
             target_name=target_name,
+            base_rows=base_rows,
         )
         return plan, reqs
 
@@ -706,7 +787,52 @@ class BatchTranslator:
         review_count = sum(1 for r in rows if r.get("needs_review"))
         return {"ok": ok, "review_count": review_count, "gap_count": gap}
 
+    @staticmethod
+    def _save_merged(plan: "_ItemPlan", *, completed: bool) -> None:
+        """Merge the plan into the episode as it is now and save it; ``plan.rows`` becomes the saved rows.
+
+        ``completed`` also marks the episode translated. It raises when the episode changed so much
+        meanwhile that over 20% of its lines have no translation: the caller re-pends the item, and the
+        next run translates the new lines.
+        """
+        project, episode = plan.item["project_name"], plan.item["episode_name"]
+        missing = 0
+        too_many_missing = False
+        with storage.get_episode_lock(project, episode):
+            data = storage.load_episode(project, episode) or {}
+            current = data.get("data")
+            if current:
+                cues_changed = _merge_plan_into_rows(current, plan)
+                plan.rows = current
+                plan.base_rows = _snapshot_rows(current)
+                if completed and cues_changed:
+                    for row in current:
+                        if (row.get("original") or "").strip() and not _has_translation(
+                            row, plan.target_code, plan.is_primary
+                        ):
+                            missing += 1
+                            row["needs_review"] = True
+                            row["review_issues"] = row.get("review_issues") or "Translation missing — batch API gap"
+                    too_many_missing = missing > 0.2 * len(current)
+
+            meta = storage.load_episode_metadata(project, episode) or {}
+            if completed and not too_many_missing:
+                if plan.is_primary:
+                    meta["translated"] = True
+                    meta["translation_status"] = "completed"
+                meta["bible_fp"] = plan.bible_fp  # D4: which bible this run used
+            storage.save_episode(project, episode, plan.rows, meta, update_stats=False)
+        # Takes the project lock, whose holders may wait for an episode lock: only after releasing ours.
+        storage.update_project_stats_on_change(project)
+        if too_many_missing:
+            raise RuntimeError(f"the episode changed during the batch: {missing} of {len(plan.rows)} lines untranslated")
+
     def _write_target(self, plan: "_ItemPlan", stats: Optional[Dict] = None) -> int:
+        """Save and export one finished item; other languages of the same episode wait their turn."""
+        with _episode_write_lock(plan.item["project_name"], plan.item["episode_name"]):
+            return self._write_target_locked(plan, stats)
+
+    def _write_target_locked(self, plan: "_ItemPlan", stats: Optional[Dict] = None) -> int:
         """Persist the reassembled episode + write the .srt next to media.
 
         Returns the review_count for the queue item. ``stats`` may be a precomputed
@@ -718,12 +844,7 @@ class BatchTranslator:
         item = plan.item
         project, episode = item["project_name"], item["episode_name"]
 
-        meta = storage.load_episode_metadata(project, episode) or {}
-        if plan.is_primary:
-            meta["translated"] = True
-            meta["translation_status"] = "completed"
-        meta["bible_fp"] = plan.bible_fp  # D4: which bible this run used
-        storage.save_episode(project, episode, plan.rows, meta)
+        self._save_merged(plan, completed=True)
 
         # During run_once, TM writeback and song lyrics memory updates are deferred
         # and flushed once per (project, target_code) at the end of the window.
@@ -757,6 +878,7 @@ class BatchTranslator:
             except Exception as e:
                 logger.warning(f"Batch: failed to record song lyrics memory for {project}/{episode}: {e}")
 
+        meta = storage.load_episode_metadata(project, episode) or {}
         media_path = meta.get("arr_media_path")
         if media_path:
             try:
@@ -934,8 +1056,8 @@ class BatchTranslator:
         item = plan.item
         project, episode = item["project_name"], item["episode_name"]
         try:
-            meta = storage.load_episode_metadata(project, episode) or {}
-            storage.save_episode(project, episode, plan.rows, meta)
+            with _episode_write_lock(project, episode):
+                BatchTranslator._save_merged(plan, completed=False)
             return True
         except Exception as e:
             logger.warning(f"Batch: failed saving partial translations for {project}/{episode}: {e}")

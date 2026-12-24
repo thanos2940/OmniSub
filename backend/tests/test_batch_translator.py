@@ -5,6 +5,8 @@ the >20%-missing re-pend gate, and the typed InlinedRequest payload carrying the
 system instruction + schema + thinking config.
 """
 
+import pytest
+
 from services.batch_translator import BatchTranslator, _ItemPlan
 from services.prompt_assembler import TranslationRequest
 
@@ -775,7 +777,7 @@ def test_run_once_saves_partial_translations_before_repend_when_gaps_exceed_20_p
     def fake_load_meta(project, episode):
         return {"line_count": 10}
 
-    def fake_save_episode(project, episode, saved_rows, meta):
+    def fake_save_episode(project, episode, saved_rows, meta, **kw):
         call_order.append(("save_episode", project, episode))
         saved_calls.append((project, episode, [dict(r) for r in saved_rows], dict(meta)))
 
@@ -1001,7 +1003,7 @@ def test_run_once_shares_window_context_batches_writeback_and_records_lyrics(mon
         counts["save_project_metadata"].append((project, dict(meta.get("song_lyrics_memory") or {})))
         project_metas[project] = meta
 
-    def fake_save_episode(project, episode, rows, meta):
+    def fake_save_episode(project, episode, rows, meta, **kw):
         counts["save_episode"].append((project, episode))
         call_order.append(("save_episode", project, episode))
 
@@ -1305,7 +1307,7 @@ def test_run_once_keeps_episodes_saved_and_completed_when_deferred_writeback_rai
     monkeypatch.setattr(
         bt_mod.storage,
         "save_episode",
-        lambda p, e, rows, meta: saved_episodes.append((p, e, dict(meta))),
+        lambda p, e, rows, meta, **kw: saved_episodes.append((p, e, dict(meta))),
     )
     monkeypatch.setattr(bt_mod.storage, "get_project_line_frequencies", lambda p: {})
     monkeypatch.setattr(
@@ -1897,7 +1899,7 @@ def test_run_once_groups_mixed_projects_contiguously_and_preserves_index_aligned
     monkeypatch.setattr(
         bt_mod.storage,
         "save_episode",
-        lambda p, e, rows, meta: saved.__setitem__((p, e), [dict(r) for r in rows]),
+        lambda p, e, rows, meta, **kw: saved.__setitem__((p, e), [dict(r) for r in rows]),
     )
     monkeypatch.setattr(
         bt_mod,
@@ -2574,7 +2576,7 @@ def test_concurrent_planning_and_finalization_bounded_threadsafe_and_determinist
                 load_counts["tm_adds"].append((self.project, self.lang_code, list(sources)))
             return len(sources)
 
-    def fake_save_episode(project, episode, rows, meta):
+    def fake_save_episode(project, episode, rows, meta, **kw):
         with state_lock:
             write_active["cur"] += 1
             write_active["max"] = max(write_active["max"], write_active["cur"])
@@ -2750,3 +2752,134 @@ def test_an_abandoned_batch_is_cancelled_before_its_episodes_are_queued_again(mo
     assert asyncio.run(bt.run_once({"batch_api_enabled": True, "batch_max_wait_seconds": 60})) == 0
     assert cancelled == ["batches/slow"]
     assert bt.queue.repended == ["b1"]
+
+
+def _two_language_episode(cues=5):
+    """A real saved episode, and one plan per target language made in the same window."""
+    from utils import storage
+
+    storage.save_project_metadata("DuoShow", {
+        "target_language": "Greek", "target_languages": ["Greek", "French"], "glossary": {"terms": []},
+    })
+    storage.save_episode("DuoShow", "E01", [
+        {"id": str(i), "timecode": f"00:00:0{i},000 --> 00:00:0{i},900", "original": f"This is line number {i}",
+         "translated": "", "translations": {}}
+        for i in range(1, cues + 1)
+    ], {})
+    bt = BatchTranslator()
+    greek, _ = bt._plan_item({"id": "g", "project_name": "DuoShow", "episode_name": "E01"}, {"tm_enabled": False})
+    french, _ = bt._plan_item(
+        {"id": "f", "project_name": "DuoShow", "episode_name": "E01", "lang": "fr",
+         "options": '{"target_language_name": "French"}'}, {"tm_enabled": False})
+    assert greek.is_primary and not french.is_primary
+    for plan, text in ((greek, "Ελληνικά"), (french, "Français")):
+        for i, row in enumerate(plan.rows, 1):
+            row["translations"][plan.target_code] = f"{text} {i}"
+            if plan.is_primary:
+                row["translated"] = f"{text} {i}"
+    return bt, greek, french
+
+
+def _saved_rows():
+    from utils import storage
+    return storage.load_episode("DuoShow", "E01")["data"]
+
+
+@pytest.mark.parametrize("order", ["greek_first", "french_first", "together"])
+def test_two_languages_of_one_episode_in_one_window_are_both_saved(order):
+    from concurrent.futures import ThreadPoolExecutor
+    from utils import storage
+
+    bt, greek, french = _two_language_episode()
+    if order == "together":
+        with ThreadPoolExecutor(2) as pool:
+            list(pool.map(bt._write_target, (greek, french)))
+    else:
+        for plan in (greek, french) if order == "greek_first" else (french, greek):
+            bt._write_target(plan)
+
+    for i, row in enumerate(_saved_rows(), 1):
+        assert row["translations"] == {"el": f"Ελληνικά {i}", "fr": f"Français {i}"}
+        assert row["translated"] == f"Ελληνικά {i}"
+    assert storage.load_episode_metadata("DuoShow", "E01")["translated"] is True
+
+
+def test_a_partial_save_keeps_the_other_language():
+    bt, greek, french = _two_language_episode()
+    bt._write_target(french)
+    greek.rows[0]["translations"].pop("el")
+    greek.rows[0]["translated"] = ""
+    assert bt._save_partial_translations(greek)
+    assert [r["translations"].get("el") for r in _saved_rows()][:2] == [None, "Ελληνικά 2"]
+    assert all(r["translations"]["fr"] for r in _saved_rows())
+
+
+def test_edits_made_while_the_batch_ran_are_kept():
+    from utils import storage
+
+    bt, greek, french = _two_language_episode()
+    rows = _saved_rows()
+    rows[0]["translations"]["de"] = "Deutsch 1"
+    rows[1]["translations"]["el"] = rows[1]["translated"] = "Διορθωμένο"
+    rows[2].update(timecode="00:00:03,100 --> 00:00:03,800", needs_review=True, review_issues="Check the name")
+    storage.save_episode("DuoShow", "E01", rows)
+    greek.rows[2].update(needs_review=True, review_issues="Wrong-script characters in translation")
+
+    bt._write_target(greek)
+    bt._write_target(french)
+
+    rows = _saved_rows()
+    assert rows[0]["translations"] == {"de": "Deutsch 1", "el": "Ελληνικά 1", "fr": "Français 1"}
+    assert rows[1]["translated"] == rows[1]["translations"]["el"] == "Διορθωμένο"
+    assert rows[2]["timecode"] == "00:00:03,100 --> 00:00:03,800"
+    assert rows[2]["review_issues"] == "Check the name; Wrong-script characters in translation"
+
+
+def test_cues_added_and_removed_while_the_batch_ran_do_not_shift_the_translation():
+    from utils import storage
+
+    bt, greek, _ = _two_language_episode(cues=9)
+    rows = _saved_rows()
+    new = {"id": "0", "timecode": "00:00:00,100 --> 00:00:00,900", "original": "A new first line",
+           "translated": "", "translations": {}}
+    storage.save_episode("DuoShow", "E01", [new] + rows[:3] + rows[4:])
+
+    bt._write_target(greek)
+
+    rows = _saved_rows()
+    assert [r["translated"] for r in rows] == [""] + [f"Ελληνικά {i}" for i in (1, 2, 3, 5, 6, 7, 8, 9)]
+    assert rows[0]["needs_review"] and "Translation missing" in rows[0]["review_issues"]
+
+
+def test_an_episode_replaced_while_the_batch_ran_is_not_marked_translated():
+    from utils import storage
+
+    bt, greek, _ = _two_language_episode()
+    rows = _saved_rows()
+    for row in rows[1:]:
+        row["original"] = "Other: " + row["original"]
+    storage.save_episode("DuoShow", "E01", rows)
+
+    with pytest.raises(RuntimeError, match="changed during the batch"):
+        bt._write_target(greek)
+    assert [r["translated"] for r in _saved_rows()] == ["Ελληνικά 1", "", "", "", ""]
+    assert not storage.load_episode_metadata("DuoShow", "E01").get("translated")
+
+
+def test_both_languages_keep_their_export_in_the_episode_metadata(monkeypatch):
+    from utils import storage
+
+    def fake_export(project, episode, rows, meta, lang_code=None, **kw):
+        assert all(r["translations"].get(lang_code) for r in rows)
+        meta.setdefault("arr_target_paths", {})[lang_code] = f"/m/E01.{lang_code}.srt"
+        return f"/m/E01.{lang_code}.srt"
+
+    monkeypatch.setattr("services.translation.export_formatter.auto_export_translated_subtitle", fake_export)
+    bt, greek, french = _two_language_episode()
+    meta = storage.load_episode_metadata("DuoShow", "E01") or {}
+    storage.save_episode_metadata("DuoShow", "E01", {**meta, "arr_media_path": "/m/E01.mkv"})
+    bt._write_target(greek)
+    bt._write_target(french)
+    meta = storage.load_episode_metadata("DuoShow", "E01")
+    assert meta["arr_target_paths"] == {"el": "/m/E01.el.srt", "fr": "/m/E01.fr.srt"}
+    assert meta["arr_targets"]["fr"]["target_path"] == "/m/E01.fr.srt"
