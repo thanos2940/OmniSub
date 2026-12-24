@@ -374,13 +374,24 @@ class SubtitleScannerService:
 
         return min(candidates, key=_sort_key)[0]
 
-    def same_format_target(self, files, stem, ext: str) -> Optional[str]:
+    def same_format_target(
+        self,
+        files,
+        stem,
+        ext: str,
+        dir_index: Optional[dict] = None,
+    ) -> Optional[str]:
         """Find the target-language file whose extension matches the provided ext."""
         if not ext.startswith('.'):
             ext = "." + ext
         ext = ext.lower()
+        subs_by_stem = getattr(dir_index, "subs_by_stem", None)
+        if isinstance(subs_by_stem, dict) and ext in self.supported_extensions:
+            candidates = subs_by_stem.get(stem.lower(), ())
+        else:
+            candidates = files or ()
         matched: List[Tuple[str, str]] = []
-        for f in files:
+        for f in candidates:
             path_str = str(f)
             name = os.path.basename(path_str)
             if (
