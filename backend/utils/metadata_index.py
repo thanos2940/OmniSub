@@ -14,6 +14,7 @@ import logging
 import os
 import sqlite3
 import threading
+import time
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, List, Dict, Optional, Sequence, Set, Tuple, Union
@@ -27,6 +28,21 @@ _init_lock = threading.Lock()
 _init_gen = 0
 # Bump whenever _normalize_line changes so stale episode_line_counts re-index automatically.
 LINE_NORMALIZER_VERSION = 2
+# Per-project cap on staged single-occurrence TM lines; oldest episodes are evicted first.
+DEFAULT_STAGED_TM_MAX_ROWS_PER_PROJECT = 10_000
+_staged_ts_lock = threading.Lock()
+_last_staged_at = 0.0
+
+
+def _next_staged_at() -> float:
+    """Return a strictly increasing epoch timestamp for deterministic oldest-episode eviction."""
+    global _last_staged_at
+    with _staged_ts_lock:
+        now = time.time()
+        if now <= _last_staged_at:
+            now = _last_staged_at + 1e-6
+        _last_staged_at = now
+        return now
 
 
 @functools.lru_cache(maxsize=64)
@@ -237,6 +253,31 @@ def _init():
             el_cols = [r[1] for r in c.execute("PRAGMA table_info(episode_line_index_state)")]
             if "norm_version" not in el_cols:
                 c.execute("ALTER TABLE episode_line_index_state ADD COLUMN norm_version INTEGER NOT NULL DEFAULT 1")
+            c.execute(
+                """
+                CREATE TABLE IF NOT EXISTS tm_staged_lines (
+                    projects_root TEXT NOT NULL,
+                    project TEXT NOT NULL,
+                    lang_code TEXT NOT NULL,
+                    norm_line TEXT NOT NULL,
+                    norm_speaker TEXT NOT NULL,
+                    episode TEXT NOT NULL,
+                    source TEXT NOT NULL,
+                    target TEXT NOT NULL,
+                    character TEXT NOT NULL DEFAULT '',
+                    staged_at REAL NOT NULL,
+                    PRIMARY KEY (projects_root, project, lang_code, norm_line, norm_speaker)
+                )
+                """
+            )
+            c.execute(
+                "CREATE INDEX IF NOT EXISTS idx_tsl_episode "
+                "ON tm_staged_lines(projects_root, project, episode)"
+            )
+            c.execute(
+                "CREATE INDEX IF NOT EXISTS idx_tsl_project_staged_at "
+                "ON tm_staged_lines(projects_root, project, staged_at, episode)"
+            )
             c.commit()
     except Exception as e:
         logger.warning(f"metadata_index init failed: {e}")
@@ -401,10 +442,15 @@ def remove_project(project: str, projects_root: Optional[str] = None) -> None:
                     "DELETE FROM episode_line_index_state WHERE projects_root=? AND project=?",
                     (projects_root, project),
                 )
+                c.execute(
+                    "DELETE FROM tm_staged_lines WHERE projects_root=? AND project=?",
+                    (projects_root, project),
+                )
             else:
                 c.execute("DELETE FROM projects_index WHERE name=?", (project,))
                 c.execute("DELETE FROM episode_line_counts WHERE project=?", (project,))
                 c.execute("DELETE FROM episode_line_index_state WHERE project=?", (project,))
+                c.execute("DELETE FROM tm_staged_lines WHERE project=?", (project,))
             c.commit()
     except Exception:
         pass
@@ -592,6 +638,308 @@ def get_project_line_frequencies(projects_root: str, project: str) -> Optional[D
     except Exception as e:
         logger.warning(f"metadata_index get_project_line_frequencies failed for {project}: {e}")
         return None
+
+
+def _norm_lang_code(lang_code: Optional[str]) -> str:
+    return str(lang_code or "").strip().lower()
+
+
+def upsert_staged_tm_lines(
+    projects_root: str,
+    project: str,
+    lang_code: str,
+    episode: str,
+    rows: Sequence[Tuple[str, str, str, str, str]],
+    *,
+    max_rows_per_project: int = DEFAULT_STAGED_TM_MAX_ROWS_PER_PROJECT,
+    staged_at: Optional[float] = None,
+) -> int:
+    """Replace staged single-occurrence TM candidates for one episode and enforce per-project cap.
+
+    Each entry in ``rows`` is ``(norm_line, norm_speaker, source, target, character)``.
+    When total staged rows for ``(projects_root, project)`` exceed ``max_rows_per_project``,
+    evicts whole oldest episodes first (by ``MAX(staged_at)`` ascending) and trims excess
+    rows if a single episode alone exceeds the cap. Best-effort and non-fatal.
+    """
+    norm_lang = _norm_lang_code(lang_code)
+    if not project or not norm_lang or not episode:
+        return 0
+    ts = float(staged_at) if staged_at is not None else _next_staged_at()
+
+    dedup: Dict[Tuple[str, str], Tuple[str, str, str]] = {}
+    for norm_line, norm_speaker, source, target, character in rows or ():
+        nl = str(norm_line or "").strip()
+        src = str(source or "").strip()
+        tgt = str(target or "").strip()
+        if not nl or not src or not tgt:
+            continue
+        ns = str(norm_speaker or "").strip().lower()
+        ch = str(character or "").strip()
+        dedup[(nl, ns)] = (src, tgt, ch)
+
+    params = [
+        (projects_root, project, norm_lang, nl, ns, episode, src, tgt, ch, ts)
+        for (nl, ns), (src, tgt, ch) in dedup.items()
+    ]
+
+    try:
+        with _conn() as c:
+            c.execute(
+                "DELETE FROM tm_staged_lines "
+                "WHERE projects_root=? AND project=? AND lang_code=? AND episode=?",
+                (projects_root, project, norm_lang, episode),
+            )
+            if params:
+                c.executemany(
+                    """
+                    INSERT INTO tm_staged_lines (
+                        projects_root, project, lang_code, norm_line, norm_speaker,
+                        episode, source, target, character, staged_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(projects_root, project, lang_code, norm_line, norm_speaker)
+                    DO UPDATE SET
+                        episode=excluded.episode,
+                        source=excluded.source,
+                        target=excluded.target,
+                        character=excluded.character,
+                        staged_at=excluded.staged_at
+                    """,
+                    params,
+                )
+
+            cap = int(max_rows_per_project) if max_rows_per_project is not None else 0
+            if cap > 0:
+                total = int(
+                    c.execute(
+                        "SELECT COUNT(*) FROM tm_staged_lines WHERE projects_root=? AND project=?",
+                        (projects_root, project),
+                    ).fetchone()[0]
+                )
+                if total > cap:
+                    ep_rows = c.execute(
+                        """
+                        SELECT episode, MAX(staged_at) AS latest_ts, COUNT(*) AS cnt
+                        FROM tm_staged_lines
+                        WHERE projects_root=? AND project=?
+                        GROUP BY episode
+                        ORDER BY latest_ts ASC, episode ASC
+                        """,
+                        (projects_root, project),
+                    ).fetchall()
+                    evict_episodes: List[str] = []
+                    for er in ep_rows:
+                        if total <= cap:
+                            break
+                        if er["episode"] == episode and len(ep_rows) > 1:
+                            continue
+                        evict_episodes.append(er["episode"])
+                        total -= int(er["cnt"])
+                    if evict_episodes:
+                        for start in range(0, len(evict_episodes), 500):
+                            chunk = evict_episodes[start : start + 500]
+                            placeholders = ",".join("?" for _ in chunk)
+                            c.execute(
+                                f"DELETE FROM tm_staged_lines "
+                                f"WHERE projects_root=? AND project=? AND episode IN ({placeholders})",
+                                [projects_root, project, *chunk],
+                            )
+                    if total > cap:
+                        overflow = total - cap
+                        c.execute(
+                            """
+                            DELETE FROM tm_staged_lines
+                            WHERE rowid IN (
+                                SELECT rowid FROM tm_staged_lines
+                                WHERE projects_root=? AND project=?
+                                ORDER BY staged_at ASC, norm_line ASC, norm_speaker ASC
+                                LIMIT ?
+                            )
+                            """,
+                            (projects_root, project, overflow),
+                        )
+            c.commit()
+        return len(params)
+    except Exception as e:
+        logger.debug(f"metadata_index upsert_staged_tm_lines failed for {project}/{episode}: {e}")
+        return 0
+
+
+def find_staged_tm_lines(
+    projects_root: str,
+    project: str,
+    lang_code: str,
+    norm_lines: Sequence[str],
+    *,
+    exclude_episode: Optional[str] = None,
+) -> List[Dict[str, Any]]:
+    """Return staged rows for ``(projects_root, project, lang_code)`` matching ``norm_lines``.
+
+    Excludes rows staged by ``exclude_episode`` when provided so an episode never
+    self-promotes its own single-occurrence lines. Best-effort: returns ``[]`` on error.
+    """
+    norm_lang = _norm_lang_code(lang_code)
+    unique_lines = list(dict.fromkeys(str(nl).strip() for nl in (norm_lines or ()) if str(nl or "").strip()))
+    if not project or not norm_lang or not unique_lines:
+        return []
+    try:
+        out: List[Dict[str, Any]] = []
+        with _conn() as c:
+            for start in range(0, len(unique_lines), 500):
+                chunk = unique_lines[start : start + 500]
+                placeholders = ",".join("?" for _ in chunk)
+                if exclude_episode:
+                    sql = (
+                        f"SELECT norm_line, norm_speaker, episode, source, target, character, staged_at "
+                        f"FROM tm_staged_lines "
+                        f"WHERE projects_root=? AND project=? AND lang_code=? "
+                        f"AND episode <> ? AND norm_line IN ({placeholders}) "
+                        f"ORDER BY staged_at ASC"
+                    )
+                    q_params: list = [projects_root, project, norm_lang, exclude_episode, *chunk]
+                else:
+                    sql = (
+                        f"SELECT norm_line, norm_speaker, episode, source, target, character, staged_at "
+                        f"FROM tm_staged_lines "
+                        f"WHERE projects_root=? AND project=? AND lang_code=? "
+                        f"AND norm_line IN ({placeholders}) "
+                        f"ORDER BY staged_at ASC"
+                    )
+                    q_params = [projects_root, project, norm_lang, *chunk]
+                for r in c.execute(sql, q_params).fetchall():
+                    out.append(
+                        {
+                            "norm_line": r["norm_line"],
+                            "norm_speaker": r["norm_speaker"],
+                            "episode": r["episode"],
+                            "source": r["source"],
+                            "target": r["target"],
+                            "character": r["character"],
+                            "staged_at": r["staged_at"],
+                        }
+                    )
+        return out
+    except Exception as e:
+        logger.debug(f"metadata_index find_staged_tm_lines failed for {project}: {e}")
+        return []
+
+
+def remove_staged_tm_lines(
+    projects_root: str,
+    project: str,
+    lang_code: str,
+    keys: Sequence[Tuple[str, str]],
+) -> int:
+    """Remove specific promoted ``(norm_line, norm_speaker)`` rows (best-effort)."""
+    norm_lang = _norm_lang_code(lang_code)
+    params = [
+        (projects_root, project, norm_lang, str(nl), str(ns))
+        for nl, ns in (keys or ())
+        if nl
+    ]
+    if not project or not norm_lang or not params:
+        return 0
+    try:
+        with _conn() as c:
+            c.executemany(
+                """
+                DELETE FROM tm_staged_lines
+                WHERE projects_root=? AND project=? AND lang_code=?
+                  AND norm_line=? AND norm_speaker=?
+                """,
+                params,
+            )
+            c.commit()
+        return len(params)
+    except Exception as e:
+        logger.debug(f"metadata_index remove_staged_tm_lines failed for {project}: {e}")
+        return 0
+
+
+def remove_staged_tm_lines_for_episode(projects_root: str, project: str, episode: str) -> None:
+    """Remove all staged TM rows belonging to one episode across all languages (best-effort)."""
+    try:
+        with _conn() as c:
+            c.execute(
+                "DELETE FROM tm_staged_lines WHERE projects_root=? AND project=? AND episode=?",
+                (projects_root, project, episode),
+            )
+            c.commit()
+    except Exception as e:
+        logger.debug(f"metadata_index remove_staged_tm_lines_for_episode failed for {project}/{episode}: {e}")
+
+
+def rename_staged_tm_lines_episode(
+    projects_root: str,
+    project: str,
+    old_episode: str,
+    new_episode: str,
+) -> None:
+    """Update staged TM episode attribution when an episode is renamed (best-effort)."""
+    if not old_episode or not new_episode or old_episode == new_episode:
+        return
+    try:
+        with _conn() as c:
+            c.execute(
+                "DELETE FROM tm_staged_lines WHERE projects_root=? AND project=? AND episode=?",
+                (projects_root, project, new_episode),
+            )
+            c.execute(
+                "UPDATE tm_staged_lines SET episode=? WHERE projects_root=? AND project=? AND episode=?",
+                (new_episode, projects_root, project, old_episode),
+            )
+            c.commit()
+    except Exception as e:
+        logger.debug(
+            f"metadata_index rename_staged_tm_lines_episode failed for {project}/{old_episode}->{new_episode}: {e}"
+        )
+
+
+def clear_staged_tm_lines(
+    projects_root: str,
+    project: str,
+    lang_code: Optional[str] = None,
+) -> None:
+    """Clear staged TM rows for a project (optionally scoped to one target language, best-effort)."""
+    try:
+        with _conn() as c:
+            if lang_code is not None and str(lang_code).strip():
+                c.execute(
+                    "DELETE FROM tm_staged_lines WHERE projects_root=? AND project=? AND lang_code=?",
+                    (projects_root, project, _norm_lang_code(lang_code)),
+                )
+            else:
+                c.execute(
+                    "DELETE FROM tm_staged_lines WHERE projects_root=? AND project=?",
+                    (projects_root, project),
+                )
+            c.commit()
+    except Exception as e:
+        logger.debug(f"metadata_index clear_staged_tm_lines failed for {project}: {e}")
+
+
+def count_staged_tm_lines(
+    projects_root: str,
+    project: str,
+    lang_code: Optional[str] = None,
+) -> int:
+    """Count staged TM rows for a project (optionally scoped to one target language, best-effort)."""
+    try:
+        with _conn() as c:
+            if lang_code is not None and str(lang_code).strip():
+                row = c.execute(
+                    "SELECT COUNT(*) FROM tm_staged_lines WHERE projects_root=? AND project=? AND lang_code=?",
+                    (projects_root, project, _norm_lang_code(lang_code)),
+                ).fetchone()
+            else:
+                row = c.execute(
+                    "SELECT COUNT(*) FROM tm_staged_lines WHERE projects_root=? AND project=?",
+                    (projects_root, project),
+                ).fetchone()
+            return int(row[0]) if row else 0
+    except Exception as e:
+        logger.debug(f"metadata_index count_staged_tm_lines failed for {project}: {e}")
+        return 0
 
 
 def _optional_str(value) -> Optional[str]:
@@ -1065,6 +1413,71 @@ class MetadataIndex:
 
     def get_project_line_frequencies(self, projects_root: str, project: str) -> Optional[Dict[str, int]]:
         return get_project_line_frequencies(projects_root, project)
+
+    def upsert_staged_tm_lines(
+        self,
+        projects_root: str,
+        project: str,
+        lang_code: str,
+        episode: str,
+        rows: Sequence[Tuple[str, str, str, str, str]],
+        *,
+        max_rows_per_project: int = DEFAULT_STAGED_TM_MAX_ROWS_PER_PROJECT,
+        staged_at: Optional[float] = None,
+    ) -> int:
+        return upsert_staged_tm_lines(
+            projects_root,
+            project,
+            lang_code,
+            episode,
+            rows,
+            max_rows_per_project=max_rows_per_project,
+            staged_at=staged_at,
+        )
+
+    def find_staged_tm_lines(
+        self,
+        projects_root: str,
+        project: str,
+        lang_code: str,
+        norm_lines: Sequence[str],
+        *,
+        exclude_episode: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        return find_staged_tm_lines(
+            projects_root,
+            project,
+            lang_code,
+            norm_lines,
+            exclude_episode=exclude_episode,
+        )
+
+    def remove_staged_tm_lines(
+        self,
+        projects_root: str,
+        project: str,
+        lang_code: str,
+        keys: Sequence[Tuple[str, str]],
+    ) -> int:
+        return remove_staged_tm_lines(projects_root, project, lang_code, keys)
+
+    def remove_staged_tm_lines_for_episode(self, projects_root: str, project: str, episode: str) -> None:
+        remove_staged_tm_lines_for_episode(projects_root, project, episode)
+
+    def rename_staged_tm_lines_episode(
+        self, projects_root: str, project: str, old_episode: str, new_episode: str
+    ) -> None:
+        rename_staged_tm_lines_episode(projects_root, project, old_episode, new_episode)
+
+    def clear_staged_tm_lines(
+        self, projects_root: str, project: str, lang_code: Optional[str] = None
+    ) -> None:
+        clear_staged_tm_lines(projects_root, project, lang_code=lang_code)
+
+    def count_staged_tm_lines(
+        self, projects_root: str, project: str, lang_code: Optional[str] = None
+    ) -> int:
+        return count_staged_tm_lines(projects_root, project, lang_code=lang_code)
 
     def backfill(self) -> int:
         return backfill()

@@ -1,0 +1,523 @@
+"""Tests for SQLite staging of single-occurrence >3-word lines and promotion on recurrence."""
+
+import asyncio
+from collections import OrderedDict
+import hashlib
+import sqlite3
+
+import numpy as np
+import pytest
+
+from routers.episodes import _delete_episode_translation
+from routers.translation_memory import tm_clear
+from services.tm_policy import (
+    prefill_exact_matches,
+    writeback_batch_translations,
+    writeback_filtered_translations,
+)
+from utils import metadata_index, storage
+from utils import translation_memory as tm_module
+from utils.storage_modules import stats_and_index
+from utils.storage_modules.atomic_io import _get_resolved_projects_dir
+from utils.translation_memory import TranslationMemory, _normalize_line
+
+
+class _CountingDeterministicEmbedder:
+    """Deterministic unit-vector embedder that counts encoded texts."""
+
+    def __init__(self):
+        self.encoded_texts = []
+
+    def encode(self, texts, **kwargs):
+        self.encoded_texts.extend(list(texts))
+        out = []
+        for t in texts:
+            seed = int(hashlib.sha256(t.strip().lower().encode("utf-8")).hexdigest()[:8], 16)
+            v = np.random.default_rng(seed).normal(size=32)
+            out.append(v / np.linalg.norm(v))
+        return np.array(out, dtype=np.float32)
+
+
+@pytest.fixture
+def isolated_staging_env(tmp_path, monkeypatch):
+    db_file = tmp_path / "staging_test.db"
+    tm_dir = tmp_path / "tm"
+    embedder = _CountingDeterministicEmbedder()
+    monkeypatch.setattr(metadata_index, "DB_FILE", db_file)
+    metadata_index._init()
+    monkeypatch.setattr(tm_module, "TM_DIR", tm_dir)
+    monkeypatch.setattr(TranslationMemory, "_get_embedder", lambda self: embedder)
+    monkeypatch.setattr(tm_module, "_EMBEDDING_VECTOR_CACHE", OrderedDict())
+    stats_and_index.invalidate_project_line_frequencies_cache()
+    yield tmp_path, db_file, tm_dir, embedder
+    stats_and_index.invalidate_project_line_frequencies_cache()
+
+
+def test_sequential_episode_staging_and_promotion_reuses_recaps_and_plain_srt_lyrics(
+    isolated_staging_env,
+):
+    """Sequential E01->E02 prefills recurring 4-6 word lines and plain SRT lyrics without
+    bloating LanceDB or embedding unique dialogue during E01."""
+    _tmp, _db, _tm_dir, embedder = isolated_staging_env
+    storage.create_project("WeeklyShow", {"target_language": "Greek"})
+    projects_root = str(_get_resolved_projects_dir())
+
+    ep1_cues = [
+        # Short (<= 3 words) -> goes directly to LanceDB
+        {
+            "id": "1",
+            "original": "Yes, sir.",
+            "translated": "Μάλιστα, κύριε.",
+            "translations": {"el": "Μάλιστα, κύριε."},
+        },
+        # 5-word recurring recap -> staged in SQLite only on E01
+        {
+            "id": "2",
+            "original": "Previously on our favorite show.",
+            "translated": "Προηγουμένως στην αγαπημένη μας σειρά.",
+            "translations": {"el": "Προηγουμένως στην αγαπημένη μας σειρά."},
+        },
+        # 5-word plain SRT opening lyric (no _ass metadata) -> staged in SQLite only on E01
+        {
+            "id": "3",
+            "original": "Under the starry night sky",
+            "translated": "Κάτω από τον έναστρο ουρανό",
+            "translations": {"el": "Κάτω από τον έναστρο ουρανό"},
+        },
+        # 7-word recurring line (> default max_words=6) -> staged on E01, promoted for semantic search on E02
+        {
+            "id": "4",
+            "original": "Next time on the grand hero adventure",
+            "translated": "Την επόμενη φορά στη μεγάλη περιπέτεια",
+            "translations": {"el": "Την επόμενη φορά στη μεγάλη περιπέτεια"},
+        },
+        # Unique one-off dialogue -> stays out of LanceDB on both E01 and E02
+        {
+            "id": "5",
+            "original": "I forgot my umbrella on the train yesterday.",
+            "translated": "Ξέχασα την ομπρέλα μου στο τρένο χθες.",
+            "translations": {"el": "Ξέχασα την ομπρέλα μου στο τρένο χθες."},
+        },
+    ]
+
+    storage.save_episode("WeeklyShow", "S01E01", ep1_cues, update_stats=False)
+    wb1 = writeback_filtered_translations(
+        ep1_cues,
+        project_name="WeeklyShow",
+        episode_name="S01E01",
+        target_code="el",
+        is_primary=True,
+        config={"tm_enabled": True},
+    )
+    assert wb1.error is None
+    assert wb1.stored_count == 1
+
+    # Only the short line was embedded and written to LanceDB during E01
+    tm = TranslationMemory("WeeklyShow", lang_code="el")
+    assert tm.get_stats()["total_records"] == 1
+    assert embedder.encoded_texts == ["Yes, sir."]
+    assert metadata_index.count_staged_tm_lines(projects_root, "WeeklyShow", "el") == 4
+
+    # Episode 2 arrives next week with recurring lines (including outer HTML wrapper variant)
+    ep2_cues = [
+        {"id": "1", "original": "<i>Previously on our favorite show!</i>", "translated": "", "translations": {}},
+        {"id": "2", "original": "Under the starry night sky", "translated": "", "translations": {}},
+        {"id": "3", "original": "Next time on the grand hero adventure", "translated": "", "translations": {}},
+        {"id": "4", "original": "Brand new unique sentence in episode two.", "translated": "", "translations": {}},
+    ]
+    storage.save_episode("WeeklyShow", "S01E02", ep2_cues, update_stats=False)
+
+    prefill = prefill_exact_matches(
+        ep2_cues,
+        project_name="WeeklyShow",
+        target_code="el",
+        is_primary=True,
+        config={"tm_enabled": True, "tm_exact_reuse_max_words": 6},
+        episode_name="S01E02",
+        tm=tm,
+    )
+    assert prefill.error is None
+    # Recap (5 words) and plain SRT lyric (5 words) prefilled; 7-word line blocked by max_words=6
+    assert prefill.prefilled_indices == [0, 1]
+    assert ep2_cues[0]["translated"] == "<i>Προηγουμένως στην αγαπημένη μας σειρά.</i>"
+    assert ep2_cues[0]["from_tm"] is True
+    assert ep2_cues[1]["translated"] == "Κάτω από τον έναστρο ουρανό"
+    assert ep2_cues[1]["from_tm"] is True
+    assert not ep2_cues[2].get("from_tm")
+    assert not ep2_cues[2].get("translated")
+    assert not ep2_cues[3].get("from_tm")
+
+    # LanceDB now has: 1 short + 3 promoted recurring lines = 4 (unique E01 line never entered LanceDB!)
+    assert tm.get_stats()["total_records"] == 4
+    # Semantic search on E02 finds the promoted 7-word line, while unique E01 line stayed out of LanceDB
+    sem = tm.search(["Next time on the grand hero adventure"], top_k=1, similarity_threshold=0.9)
+    assert 0 in sem and sem[0][0]["target"] == "Την επόμενη φορά στη μεγάλη περιπέτεια"
+    # Promoted rows were removed from SQLite staging; only the un-recurred E01 unique line remains
+    assert metadata_index.count_staged_tm_lines(projects_root, "WeeklyShow", "el") == 1
+
+
+def test_staging_excludes_dirty_cues_and_respects_tm_disabled(isolated_staging_env):
+    """from_tm, passthrough, needs_review, empty, untranslated cues and disabled TM are never staged."""
+    storage.create_project("FilterShow", {"target_language": "Greek"})
+    projects_root = str(_get_resolved_projects_dir())
+
+    cues = [
+        {"original": "Clean recurring candidate over three words.", "translated": "Καθαρή υποψήφια πρόταση πάνω από τρεις λέξεις.", "translations": {"el": "Καθαρή υποψήφια πρόταση πάνω από τρεις λέξεις."}},
+        {"original": "Prefilled line over three words here.", "translated": "Προσυμπληρωμένη γραμμή.", "translations": {"el": "Προσυμπληρωμένη γραμμή."}, "from_tm": True},
+        {"original": "Passthrough line over three words here.", "translated": "Γραμμή πασθρού.", "translations": {"el": "Γραμμή πασθρού."}, "_ass": {"translatable": False}},
+        {"original": "Review flagged line over three words.", "translated": "Γραμμή για έλεγχο.", "translations": {"el": "Γραμμή για έλεγχο."}, "needs_review": True},
+        {"original": "Empty translation line over three words.", "translated": "", "translations": {}},
+        {"original": "Still English line over three words.", "translated": "Still English line over three words.", "translations": {"el": "Still English line over three words."}},
+    ]
+    storage.save_episode("FilterShow", "S01E01", cues, update_stats=False)
+
+    # Disabled TM must not stage anything
+    res_off = writeback_filtered_translations(
+        cues,
+        project_name="FilterShow",
+        episode_name="S01E01",
+        target_code="el",
+        is_primary=True,
+        config={"tm_enabled": False},
+    )
+    assert res_off.enabled is False
+    assert metadata_index.count_staged_tm_lines(projects_root, "FilterShow", "el") == 0
+
+    # Enabled TM stages ONLY the one clean single-occurrence line (and writes 0 rows to LanceDB)
+    res_on = writeback_filtered_translations(
+        cues,
+        project_name="FilterShow",
+        episode_name="S01E01",
+        target_code="el",
+        is_primary=True,
+        config={"tm_enabled": True},
+    )
+    assert res_on.error is None
+    assert res_on.stored_count == 0
+    assert metadata_index.count_staged_tm_lines(projects_root, "FilterShow", "el") == 1
+    found = metadata_index.find_staged_tm_lines(
+        projects_root,
+        "FilterShow",
+        "el",
+        [_normalize_line(c["original"]) for c in cues],
+    )
+    assert len(found) == 1
+    assert found[0]["source"] == "Clean recurring candidate over three words."
+
+
+def test_user_edited_row_protected_when_staged_line_promotes(isolated_staging_env):
+    """Promoting a staged automatic translation never overwrites an existing is_user_edited row."""
+    storage.create_project("UserEditShow", {"target_language": "Greek"})
+    line = "We must protect the northern gate!"
+
+    ep1_cues = [
+        {
+            "id": "1",
+            "original": line,
+            "translated": "Αυτόματη μετάφραση πύλης.",
+            "translations": {"el": "Αυτόματη μετάφραση πύλης."},
+            "character": "Alice",
+        }
+    ]
+    storage.save_episode("UserEditShow", "S01E01", ep1_cues, update_stats=False)
+    writeback_filtered_translations(
+        ep1_cues,
+        project_name="UserEditShow",
+        episode_name="S01E01",
+        target_code="el",
+        is_primary=True,
+        config={"tm_enabled": True},
+    )
+
+    # User manually edits the same line & speaker in LanceDB
+    tm = TranslationMemory("UserEditShow", lang_code="el")
+    tm.add_translations(
+        [line],
+        ["Χειροκίνητη μετάφραση χρήστη."],
+        episode_name="S01E01",
+        character="Alice",
+        is_user_edited=True,
+    )
+    assert tm.get_stats()["user_edited_count"] == 1
+
+    # Episode 2 triggers promotion for the same line & speaker
+    ep2_cues = [{"id": "1", "original": line, "character": "Alice"}]
+    prefill = prefill_exact_matches(
+        ep2_cues,
+        project_name="UserEditShow",
+        target_code="el",
+        is_primary=True,
+        config={"tm_enabled": True, "tm_exact_reuse_require_same_speaker": True},
+        episode_name="S01E02",
+        tm=tm,
+    )
+    assert prefill.error is None
+    assert prefill.prefilled_indices == [0]
+    assert ep2_cues[0]["translated"] == "Χειροκίνητη μετάφραση χρήστη."
+    assert tm.get_stats()["total_records"] == 1
+    assert tm.get_stats()["user_edited_count"] == 1
+
+
+def test_speaker_gate_and_project_language_and_same_episode_isolation(isolated_staging_env):
+    """Staged lines respect same-speaker gating, never self-promote, and never leak across projects/languages."""
+    storage.create_project("IsoShowA", {"target_language": "Greek"})
+    storage.create_project("IsoShowB", {"target_language": "Greek"})
+    line = "Do not open that secret door."
+
+    ep1_cues = [
+        {
+            "id": "1",
+            "original": line,
+            "translated": "Μην ανοίξεις εκείνη τη μυστική πόρτα.",
+            "translations": {"el": "Μην ανοίξεις εκείνη τη μυστική πόρτα."},
+            "character": "Alice",
+        }
+    ]
+    storage.save_episode("IsoShowA", "S01E01", ep1_cues, update_stats=False)
+    writeback_filtered_translations(
+        ep1_cues,
+        project_name="IsoShowA",
+        episode_name="S01E01",
+        target_code="el",
+        is_primary=True,
+        config={"tm_enabled": True},
+    )
+
+    # Same episode must NOT self-promote
+    same_ep = [{"id": "1", "original": line, "character": "Alice"}]
+    res_same = prefill_exact_matches(
+        same_ep,
+        project_name="IsoShowA",
+        target_code="el",
+        is_primary=True,
+        config={"tm_enabled": True},
+        episode_name="S01E01",
+    )
+    assert res_same.count == 0
+    assert TranslationMemory("IsoShowA", lang_code="el").get_stats()["total_records"] == 0
+
+    # Different project must NOT see IsoShowA's staged rows
+    other_proj = [{"id": "1", "original": line, "character": "Alice"}]
+    res_proj = prefill_exact_matches(
+        other_proj,
+        project_name="IsoShowB",
+        target_code="el",
+        is_primary=True,
+        config={"tm_enabled": True},
+        episode_name="S01E02",
+    )
+    assert res_proj.count == 0
+
+    # Different language must NOT see Greek staged rows
+    other_lang = [{"id": "1", "original": line, "character": "Alice"}]
+    res_lang = prefill_exact_matches(
+        other_lang,
+        project_name="IsoShowA",
+        target_code="fr",
+        is_primary=True,
+        config={"tm_enabled": True},
+        episode_name="S01E02",
+    )
+    assert res_lang.count == 0
+
+    # Same project & language on E02 with require_same_speaker=True matches Alice but NOT Bob
+    ep2_cues = [
+        {"id": "1", "original": line, "character": "Bob"},
+        {"id": "2", "original": line, "character": "Alice"},
+    ]
+    res_ep2 = prefill_exact_matches(
+        ep2_cues,
+        project_name="IsoShowA",
+        target_code="el",
+        is_primary=True,
+        config={"tm_enabled": True, "tm_exact_reuse_require_same_speaker": True},
+        episode_name="S01E02",
+    )
+    assert res_ep2.prefilled_indices == [1]
+    assert not ep2_cues[0].get("from_tm")
+    assert ep2_cues[1]["translated"] == "Μην ανοίξεις εκείνη τη μυστική πόρτα."
+
+
+def test_lifecycle_cleanup_delete_rename_clear_and_project_delete(isolated_staging_env):
+    """Deleting/renaming episodes, clearing project TM, or deleting project cleans staged rows."""
+    storage.create_project("LifeShow", {"target_language": "Greek"})
+    projects_root = str(_get_resolved_projects_dir())
+    line = "Previously on our favorite show."
+
+    def _stage_ep(ep_name):
+        cues = [
+            {
+                "id": "1",
+                "original": line,
+                "translated": "Προηγουμένως στην αγαπημένη μας σειρά.",
+                "translations": {"el": "Προηγουμένως στην αγαπημένη μας σειρά."},
+            }
+        ]
+        storage.save_episode("LifeShow", ep_name, cues, update_stats=False)
+        writeback_filtered_translations(
+            cues,
+            project_name="LifeShow",
+            episode_name=ep_name,
+            target_code="el",
+            is_primary=True,
+            config={"tm_enabled": True},
+        )
+
+    # 1. Episode delete prevents promotion on E02
+    _stage_ep("S01E01")
+    assert metadata_index.count_staged_tm_lines(projects_root, "LifeShow", "el") == 1
+    assert storage.delete_episode("LifeShow", "S01E01") is True
+    assert metadata_index.count_staged_tm_lines(projects_root, "LifeShow", "el") == 0
+    ep2 = [{"id": "1", "original": line}]
+    assert prefill_exact_matches(
+        ep2, project_name="LifeShow", target_code="el", config={"tm_enabled": True}, episode_name="S01E02"
+    ).count == 0
+
+    # 2. _delete_episode_translation also clears staged rows
+    _stage_ep("S01E01")
+    assert metadata_index.count_staged_tm_lines(projects_root, "LifeShow", "el") == 1
+    assert _delete_episode_translation("LifeShow", "S01E01") is True
+    assert metadata_index.count_staged_tm_lines(projects_root, "LifeShow", "el") == 0
+
+    # 3. Episode rename updates episode attribution (no self-promotion under new name, cleaned on delete)
+    _stage_ep("S01E01")
+    assert storage.rename_episode("LifeShow", "S01E01", "S01E01_ass") is True
+    assert prefill_exact_matches(
+        [{"id": "1", "original": line}],
+        project_name="LifeShow",
+        target_code="el",
+        config={"tm_enabled": True},
+        episode_name="S01E01_ass",
+    ).count == 0
+    assert storage.delete_episode("LifeShow", "S01E01_ass") is True
+    assert metadata_index.count_staged_tm_lines(projects_root, "LifeShow", "el") == 0
+
+    # 4. Project TM clear endpoint removes staged rows even when LanceDB has 0 records/no folder
+    _stage_ep("S01E01")
+    assert metadata_index.count_staged_tm_lines(projects_root, "LifeShow", "el") == 1
+    assert asyncio.run(tm_clear("LifeShow")) == {"status": "cleared"}
+    assert metadata_index.count_staged_tm_lines(projects_root, "LifeShow", "el") == 0
+    assert prefill_exact_matches(
+        [{"id": "1", "original": line}],
+        project_name="LifeShow",
+        target_code="el",
+        config={"tm_enabled": True},
+        episode_name="S01E02",
+    ).count == 0
+
+    # 5. Project delete removes staged rows
+    _stage_ep("S01E01")
+    assert metadata_index.count_staged_tm_lines(projects_root, "LifeShow", "el") == 1
+    assert storage.delete_project("LifeShow") is True
+    assert metadata_index.count_staged_tm_lines(projects_root, "LifeShow", "el") == 0
+
+
+def test_per_project_staging_cap_evicts_oldest_episodes(isolated_staging_env):
+    """Per-project staging cap evicts oldest episodes first and bounds single-episode overflow."""
+    projects_root = str(_get_resolved_projects_dir())
+
+    def _rows(ep_idx, count):
+        return [
+            (
+                f"line {ep_idx} item {i}",
+                "",
+                f"Line {ep_idx} item {i} here.",
+                f"Γραμμή {ep_idx} στοιχείο {i}.",
+                "",
+            )
+            for i in range(count)
+        ]
+
+    # Cap = 6; stage 3 rows each for E01, E02, E03 -> E01 (oldest) evicted, E02 & E03 retained
+    metadata_index.upsert_staged_tm_lines(projects_root, "CapShow", "el", "E01", _rows(1, 3), max_rows_per_project=6)
+    metadata_index.upsert_staged_tm_lines(projects_root, "CapShow", "el", "E02", _rows(2, 3), max_rows_per_project=6)
+    metadata_index.upsert_staged_tm_lines(projects_root, "CapShow", "el", "E03", _rows(3, 3), max_rows_per_project=6)
+
+    assert metadata_index.count_staged_tm_lines(projects_root, "CapShow", "el") == 6
+    assert metadata_index.find_staged_tm_lines(projects_root, "CapShow", "el", ["line 1 item 0"]) == []
+    assert len(metadata_index.find_staged_tm_lines(projects_root, "CapShow", "el", ["line 2 item 0"])) == 1
+    assert len(metadata_index.find_staged_tm_lines(projects_root, "CapShow", "el", ["line 3 item 0"])) == 1
+
+    # Single episode exceeding cap is trimmed to the cap
+    metadata_index.upsert_staged_tm_lines(projects_root, "CapShow", "el", "E04", _rows(4, 9), max_rows_per_project=5)
+    assert metadata_index.count_staged_tm_lines(projects_root, "CapShow", "el") == 5
+
+
+def test_batch_writeback_stages_single_occurrence_lines_and_promotes_next_episode(isolated_staging_env):
+    """writeback_batch_translations stages single-occurrence lines even when LanceDB batch is empty."""
+    storage.create_project("BatchShow", {"target_language": "Greek"})
+    projects_root = str(_get_resolved_projects_dir())
+    line = "Previously on our weekly batch show."
+
+    ep1_cues = [
+        {
+            "id": "1",
+            "original": line,
+            "translated": "Προηγουμένως στην εβδομαδιαία σειρά μας.",
+            "translations": {"el": "Προηγουμένως στην εβδομαδιαία σειρά μας."},
+        }
+    ]
+    storage.save_episode("BatchShow", "S01E01", ep1_cues, update_stats=False)
+    wb = writeback_batch_translations(
+        [("S01E01", ep1_cues, True)],
+        project_name="BatchShow",
+        target_code="el",
+        config={"tm_enabled": True},
+    )
+    assert wb.error is None
+    assert wb.stored_count == 0
+    assert metadata_index.count_staged_tm_lines(projects_root, "BatchShow", "el") == 1
+
+    ep2_cues = [{"id": "1", "original": line}]
+    prefill = prefill_exact_matches(
+        ep2_cues,
+        project_name="BatchShow",
+        target_code="el",
+        is_primary=True,
+        config={"tm_enabled": True},
+        episode_name="S01E02",
+    )
+    assert prefill.error is None
+    assert prefill.prefilled_indices == [0]
+    assert ep2_cues[0]["translated"] == "Προηγουμένως στην εβδομαδιαία σειρά μας."
+
+
+def test_sqlite_errors_are_non_fatal_during_staging_and_prefill(isolated_staging_env, monkeypatch):
+    """SQLite failures during staging or promotion never break writeback or prefill."""
+    storage.create_project("ResilientShow", {"target_language": "Greek"})
+
+    def _boom(*args, **kwargs):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(metadata_index, "upsert_staged_tm_lines", _boom)
+    monkeypatch.setattr(metadata_index, "find_staged_tm_lines", _boom)
+
+    ep1_cues = [
+        {"id": "1", "original": "Yes, sir.", "translated": "Μάλιστα, κύριε.", "translations": {"el": "Μάλιστα, κύριε."}},
+        {"id": "2", "original": "A unique sentence over three words.", "translated": "Μια μοναδική πρόταση.", "translations": {"el": "Μια μοναδική πρόταση."}},
+    ]
+    storage.save_episode("ResilientShow", "S01E01", ep1_cues, update_stats=False)
+
+    wb = writeback_filtered_translations(
+        ep1_cues,
+        project_name="ResilientShow",
+        episode_name="S01E01",
+        target_code="el",
+        is_primary=True,
+        config={"tm_enabled": True},
+    )
+    assert wb.error is None
+    assert wb.stored_count == 1
+
+    ep2_cues = [{"id": "1", "original": "Yes, sir."}]
+    prefill = prefill_exact_matches(
+        ep2_cues,
+        project_name="ResilientShow",
+        target_code="el",
+        is_primary=True,
+        config={"tm_enabled": True},
+        episode_name="S01E02",
+    )
+    assert prefill.error is None
+    assert prefill.prefilled_indices == [0]
+    assert ep2_cues[0]["translated"] == "Μάλιστα, κύριε."

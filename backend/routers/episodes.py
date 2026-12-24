@@ -728,7 +728,11 @@ def _delete_episode_translation(project_name: str, episode_name: str, delete_dis
 
     try:
         from utils import metadata_index
+        from utils.storage_modules.atomic_io import _get_resolved_projects_dir
         metadata_index.set_review_count(project_name, episode_name, 0)
+        metadata_index.remove_staged_tm_lines_for_episode(
+            str(_get_resolved_projects_dir()), project_name, episode_name
+        )
     except Exception:
         pass
 

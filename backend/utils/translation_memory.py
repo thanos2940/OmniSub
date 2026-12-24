@@ -1243,6 +1243,17 @@ class TranslationMemory:
         if self._project == "global_shared":
             with _GLOBAL_TM_CACHE_LOCK:
                 _GLOBAL_TM_CACHE.pop((self._embedder_model, self._lang_code), None)
+        else:
+            try:
+                from utils import metadata_index
+                from utils.storage_modules.atomic_io import _get_resolved_projects_dir
+                metadata_index.clear_staged_tm_lines(
+                    str(_get_resolved_projects_dir()),
+                    self._project,
+                    lang_code=self._lang_code,
+                )
+            except Exception as exc:
+                logger.debug(f"TM [{self._project}]: staged TM clear skipped ({exc})")
 
 
 _ORIGINAL_TM_SEARCH = TranslationMemory.search

@@ -184,6 +184,7 @@ class BatchTranslator:
             config=config,
             disable_tm=bool(options.get("disable_tm", False)),
             tm=cached_tm,
+            episode_name=episode,
         )
         tm_enabled = prefill_res.enabled
         tm = prefill_res.tm
