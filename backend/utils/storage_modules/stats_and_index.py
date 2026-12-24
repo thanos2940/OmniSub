@@ -420,6 +420,100 @@ def update_library_cache_for_project(
                 )
 
 
+def batch_update_library_cache_sync_timestamps(
+    updates: Dict[str, str],
+    projects_root: Optional[str] = None,
+) -> None:
+    """Patch arr_last_sync and aggregate last_sync once in warm library caches without re-sorting."""
+    global _library_cache, _library_cache_root, _library_cache_etag, _arr_library_cache, _arr_library_cache_root
+    if not updates:
+        return
+    with _cache_lock:
+        if _library_cache is None and _arr_library_cache is None:
+            return
+        current_root = projects_root if projects_root is not None else str(_get_resolved_projects_dir())
+
+        if _library_cache is not None:
+            if _library_cache_root != current_root:
+                _library_cache = None
+                _library_cache_root = None
+                _library_cache_etag = None
+            else:
+                new_lib = dict(_library_cache)
+                last_sync = None
+                changed = False
+                for g in _LIBRARY_GROUPS:
+                    entries = _library_cache.get(g) or []
+                    new_entries = None
+                    for idx, e in enumerate(entries):
+                        ts = updates.get(e["name"])
+                        if ts and e.get("arr_last_sync") != ts:
+                            if new_entries is None:
+                                new_entries = list(entries)
+                            patched = dict(e)
+                            patched["arr_last_sync"] = ts
+                            new_entries[idx] = patched
+                            changed = True
+                            effective_ts = ts
+                        else:
+                            effective_ts = e.get("arr_last_sync")
+                        if e.get("arr_source") and effective_ts and (last_sync is None or effective_ts > last_sync):
+                            last_sync = effective_ts
+                    if new_entries is not None:
+                        new_lib[g] = new_entries
+                if changed or new_lib.get("last_sync") != last_sync:
+                    new_lib["last_sync"] = last_sync
+                    _library_cache = new_lib
+                    _library_cache_etag = None
+
+        if _arr_library_cache is not None:
+            if _arr_library_cache_root != current_root:
+                _arr_library_cache = None
+                _arr_library_cache_root = None
+            else:
+                new_arr = dict(_arr_library_cache)
+                last_sync = None
+                changed = False
+                for g in ("series", "movies", "disabled"):
+                    entries = _arr_library_cache.get(g) or []
+                    new_entries = None
+                    for idx, e in enumerate(entries):
+                        ts = updates.get(e["name"])
+                        if ts and e.get("arr_last_sync") != ts:
+                            if new_entries is None:
+                                new_entries = list(entries)
+                            patched = dict(e)
+                            patched["arr_last_sync"] = ts
+                            new_entries[idx] = patched
+                            changed = True
+                            effective_ts = ts
+                        else:
+                            effective_ts = e.get("arr_last_sync")
+                        if effective_ts and (last_sync is None or effective_ts > last_sync):
+                            last_sync = effective_ts
+                    if new_entries is not None:
+                        new_arr[g] = new_entries
+                if changed or new_arr.get("last_sync") != last_sync:
+                    new_arr["last_sync"] = last_sync
+                    _arr_library_cache = new_arr
+
+
+def batch_update_sync_timestamps(
+    updates: Dict[str, str],
+    projects_root: Optional[str] = None,
+) -> None:
+    """Persist arr_last_sync updates in one SQLite transaction and patch warm library caches once."""
+    if not updates:
+        return
+    current_root = projects_root if projects_root is not None else str(_get_resolved_projects_dir())
+    try:
+        from utils import metadata_index
+        metadata_index.batch_update_arr_last_sync(current_root, list(updates.items()))
+    except Exception:
+        pass
+    batch_update_library_cache_sync_timestamps(updates, projects_root=current_root)
+
+
 def remove_project_from_library_cache(
     project_name: str,
     projects_root: Optional[str] = None,

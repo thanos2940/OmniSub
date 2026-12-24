@@ -96,6 +96,8 @@ from utils.storage_modules.subtitle_store import (
 from utils.storage_modules.stats_and_index import (
     invalidate_arr_library_cache,
     refresh_library_cache_for_project,
+    batch_update_library_cache_sync_timestamps,
+    batch_update_sync_timestamps,
     _index_episode,
     update_project_stats_on_change,
     list_project_summaries,
@@ -157,6 +159,8 @@ __all__ = [
     "target_subtitle_exists",
     "invalidate_arr_library_cache",
     "refresh_library_cache_for_project",
+    "batch_update_library_cache_sync_timestamps",
+    "batch_update_sync_timestamps",
     "update_project_stats_on_change",
     "list_project_summaries",
     "get_arr_library",

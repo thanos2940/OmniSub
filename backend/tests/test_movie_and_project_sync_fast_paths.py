@@ -14,7 +14,7 @@ from integrations.path_resolver import PathResolver
 from integrations.radarr import RadarrConfig
 from integrations.sonarr import SonarrConfig
 from integrations.subtitle_scanner import DirectoryScanResult
-from utils import media_probe_cache, storage
+from utils import media_probe_cache, metadata_index, storage
 from utils.srt_parser import parse_srt
 
 
@@ -81,9 +81,11 @@ async def test_movie_sync_steady_state_single_format_uses_fast_paths(
     # Initial sync seeds storage to steady state
     await engine._sync_movie(movie_data, project_name, SyncResult(), storage, parse_srt, {project_name})
 
-    # Re-pin arr_last_sync so we verify steady-state sync still updates it
+    # Re-pin arr_last_sync so we verify steady-state sync updates SQLite + cache without rewriting project.json
     storage.update_project_metadata(project_name, {"arr_last_sync": "2020-01-01T00:00:00"})
     preloaded = storage.load_project_metadata(project_name)
+    assert storage.get_library()["last_sync"] == "2020-01-01T00:00:00"
+    assert storage.get_arr_library()["last_sync"] == "2020-01-01T00:00:00"
 
     resolve_calls = []
     monkeypatch.setattr(resolver, "resolve", lambda p: (resolve_calls.append(p), p)[1])
@@ -143,7 +145,15 @@ async def test_movie_sync_steady_state_single_format_uses_fast_paths(
     assert isinstance(fp_calls[0][1], os.DirEntry)
     assert mock_secondary.call_count == 0
     assert mock_load_ep.call_count == 1
-    assert storage.load_project_metadata(project_name)["arr_last_sync"] != "2020-01-01T00:00:00"
+    # Unchanged substantive fields skip rewriting project.json, while SQLite + library caches get the fresh timestamp
+    assert storage.load_project_metadata(project_name)["arr_last_sync"] == "2020-01-01T00:00:00"
+    indexed = {r["name"]: r for r in metadata_index.list_projects_index(str(isolated_storage.resolve()))}
+    assert indexed[project_name]["arr_last_sync"] != "2020-01-01T00:00:00"
+    lib = storage.get_library()
+    arr_lib = storage.get_arr_library()
+    assert lib["last_sync"] != "2020-01-01T00:00:00"
+    assert arr_lib["last_sync"] != "2020-01-01T00:00:00"
+    assert next(e for e in lib["movies"] if e["name"] == project_name)["arr_last_sync"] != "2020-01-01T00:00:00"
 
     # Non-indexed DirectoryScanResult with files=None must fall back to loop.run_in_executor
     executor_funcs.clear()

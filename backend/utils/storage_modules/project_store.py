@@ -624,6 +624,8 @@ def update_project_metadata(project_name: str, updates: Dict) -> Optional[Dict]:
         if updates:
             metadata.update(updates)
         _sync_priority_fields(metadata, previous)
+        if metadata == previous:
+            return previous
         _atomic_write_json(metadata_path, metadata)
 
     try:

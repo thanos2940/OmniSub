@@ -688,6 +688,30 @@ def upsert_project(projects_root: str, name: str, meta: Dict) -> None:
         logger.debug(f"metadata_index upsert_project failed for {name}: {e}")
 
 
+def batch_update_arr_last_sync(projects_root: str, items: Sequence[Tuple[str, str]]) -> int:
+    """Best-effort batched update of arr_last_sync in projects_index in one SQLite transaction.
+
+    ``items`` is a sequence of ``(project_name, arr_last_sync)`` tuples.
+    Returns the number of updated rows (or 0 on empty input / error).
+    """
+    if not items:
+        return 0
+    try:
+        rows = [(ts, projects_root, name) for name, ts in items if name and ts]
+        if not rows:
+            return 0
+        with _conn() as c:
+            cur = c.executemany(
+                "UPDATE projects_index SET arr_last_sync = ? WHERE projects_root = ? AND name = ?",
+                rows,
+            )
+            c.commit()
+            return cur.rowcount if cur.rowcount is not None and cur.rowcount >= 0 else len(rows)
+    except Exception as e:
+        logger.debug(f"metadata_index batch_update_arr_last_sync failed: {e}")
+        return 0
+
+
 def remove_project_summary(projects_root: str, name: str) -> None:
     """Best-effort removal of a single project summary row from projects_index."""
     try:
