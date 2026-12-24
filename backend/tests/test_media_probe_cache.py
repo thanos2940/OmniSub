@@ -465,3 +465,90 @@ async def test_batch_extract_does_not_poison_cache_on_failure(sample_project, tm
     fp = media_probe_cache.compute_fingerprint(str(video))
     assert media_probe_cache.get(str(video), fp) is None
     assert str(video) not in embedded_subs._PROBE_STAT_CACHE
+
+
+def test_compute_fingerprint_and_get_or_probe_tracks_reuse_dir_entry_and_fingerprint(tmp_path, monkeypatch):
+    from integrations.media_sync_engine import MediaSyncEngine
+
+    video = tmp_path / "cached_ep.mkv"
+    video.write_bytes(b"fake mkv payload")
+    media_probe_cache.clear()
+
+    expected_fp = media_probe_cache.compute_fingerprint(str(video))
+    assert expected_fp is not None
+
+    with os.scandir(tmp_path) as it:
+        dir_entry = next(e for e in it if e.name == video.name)
+
+    assert expected_fp == MediaSyncEngine._fingerprint(str(video), dir_entry)
+
+    # Seed L1/L2 cache with a track via put()
+    fake_track = embedded_subs.SubtitleTrack(index=3, codec="ass", language="eng", title="English", frames=42)
+    media_probe_cache.put(str(video), expected_fp, embedded_subs.describe_candidates([fake_track]))
+
+    # Track os.stat calls against the media path
+    real_stat = os.stat
+    media_stat_calls = 0
+
+    def counting_stat(path, *args, **kwargs):
+        nonlocal media_stat_calls
+        try:
+            if os.fspath(path) == str(video):
+                media_stat_calls += 1
+        except TypeError:
+            pass
+        return real_stat(path, *args, **kwargs)
+
+    # Verify dir_entry.stat(follow_symlinks=True) is called and os.stat is skipped
+    follow_symlinks_args = []
+
+    class TrackingDirEntry:
+        def __init__(self, inner):
+            self._inner = inner
+
+        def stat(self, *, follow_symlinks=True):
+            follow_symlinks_args.append(follow_symlinks)
+            return self._inner.stat(follow_symlinks=follow_symlinks)
+
+    tracked_entry = TrackingDirEntry(dir_entry)
+    monkeypatch.setattr(os, "stat", counting_stat)
+    monkeypatch.setattr(
+        embedded_subs,
+        "probe_subtitle_tracks",
+        lambda *a, **k: pytest.fail("Warm L1 cache hit must not invoke ffprobe"),
+    )
+
+    assert media_probe_cache.compute_fingerprint(str(video), dir_entry=tracked_entry) == expected_fp
+    assert follow_symlinks_args == [True]
+    assert media_stat_calls == 0
+
+    tracks_from_entry = media_probe_cache.get_or_probe_tracks(
+        str(video), _tools(), dir_entry=tracked_entry
+    )
+    assert len(tracks_from_entry) == 1
+    assert tracks_from_entry[0].to_dict() == fake_track.to_dict()
+    assert media_stat_calls == 0
+
+    # Pre-computed fingerprint skips both dir_entry.stat and os.stat
+    prev_entry_calls = len(follow_symlinks_args)
+    assert media_probe_cache.compute_fingerprint(str(video), fingerprint=expected_fp) == expected_fp
+    tracks_from_fp = media_probe_cache.get_or_probe_tracks(
+        str(video), _tools(), fingerprint=expected_fp
+    )
+    assert len(tracks_from_fp) == 1
+    assert tracks_from_fp[0].to_dict() == fake_track.to_dict()
+    assert len(follow_symlinks_args) == prev_entry_calls
+    assert media_stat_calls == 0
+
+    # Omitting both dir_entry and fingerprint falls back to os.stat with identical result
+    tracks_default = media_probe_cache.get_or_probe_tracks(str(video), _tools())
+    assert len(tracks_default) == 1
+    assert tracks_default[0].to_dict() == fake_track.to_dict()
+    assert media_stat_calls == 1
+
+    # Missing file without dir_entry/fingerprint preserves raise_on_failure behavior
+    missing = str(tmp_path / "does_not_exist.mkv")
+    assert media_probe_cache.get_or_probe_tracks(missing, _tools(), raise_on_failure=False) == []
+    with pytest.raises(embedded_subs.ProbeFailed):
+        media_probe_cache.get_or_probe_tracks(missing, _tools(), raise_on_failure=True)
+

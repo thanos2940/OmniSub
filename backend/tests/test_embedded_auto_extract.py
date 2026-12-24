@@ -693,3 +693,215 @@ async def test_batch_extract_preserves_dual_format_force_and_path_resolver_heali
     assert jobs[job_force].status == "completed"
     assert jobs[job_force].result["extracted"] == 1
     jobs.clear()
+
+
+@pytest.mark.asyncio
+async def test_shared_probe_semaphore_caps_concurrency_across_series_movies_and_webhooks(monkeypatch):
+    """Concurrent _run_embedded_probes calls across series, movies, and webhooks share one engine cap of 4."""
+    from integrations.media_sync_engine import MediaSyncEngine, SyncResult
+
+    engine = MediaSyncEngine(embedded_extraction=True)
+    lock = threading.Lock()
+    active = 0
+    peak_active = 0
+    completed = 0
+
+    def slow_probe(
+        project_name,
+        episode_name,
+        media_path,
+        import_metadata,
+        priority,
+        result,
+        project_metadata=None,
+        extra_options=None,
+        existing_project_meta=None,
+        dir_entry=None,
+    ):
+        nonlocal active, peak_active, completed
+        with lock:
+            active += 1
+            if active > peak_active:
+                peak_active = active
+        time.sleep(0.02)
+        with lock:
+            active -= 1
+            completed += 1
+        return True
+
+    monkeypatch.setattr(engine, "_probe_and_enqueue_extraction", slow_probe)
+
+    # Simulate 8 concurrent Sonarr series (4 episodes each) + 15 concurrent Radarr movies + 1 webhook
+    tasks = []
+    for s_idx in range(8):
+        candidates = [
+            {
+                "episode_name": f"S01E{ep:02d}",
+                "media_path": f"/nas/series_{s_idx}/S01E{ep:02d}.mkv",
+                "import_metadata": {},
+            }
+            for ep in range(1, 5)
+        ]
+        tasks.append(engine._run_embedded_probes(f"Series_{s_idx}", candidates, 1, SyncResult()))
+
+    for m_idx in range(15):
+        candidates = [
+            {
+                "episode_name": f"Movie_{m_idx}",
+                "media_path": f"/nas/movies/Movie_{m_idx}.mkv",
+                "import_metadata": {},
+            }
+        ]
+        tasks.append(engine._run_embedded_probes(f"Movie_{m_idx}", candidates, 1, SyncResult()))
+
+    tasks.append(
+        engine._run_embedded_probes(
+            "WebhookSeries",
+            [{"episode_name": "S01E99", "media_path": "/nas/webhook/S01E99.mkv", "import_metadata": {}}],
+            0,
+            SyncResult(),
+        )
+    )
+
+    results = await asyncio.gather(*tasks)
+    assert completed == 8 * 4 + 15 + 1
+    assert peak_active <= 4, f"Expected shared probe semaphore cap of 4, saw peak {peak_active}"
+    assert peak_active >= 2, f"Expected concurrent probes up to 4, saw peak {peak_active}"
+    assert all(len(r) > 0 for r in results)
+
+
+def test_shared_probe_semaphore_is_safe_across_multiple_event_loops(monkeypatch):
+    """Reusing one MediaSyncEngine instance across separate event loops binds a fresh semaphore per loop."""
+    from integrations.media_sync_engine import MediaSyncEngine, SyncResult
+
+    engine = MediaSyncEngine(embedded_extraction=True)
+    monkeypatch.setattr(engine, "_probe_and_enqueue_extraction", lambda *a, **k: True)
+
+    async def _run_once(ep_name: str):
+        sem = engine._get_embedded_probe_semaphore()
+        queued = await engine._run_embedded_probes(
+            "LoopReuseShow",
+            [{"episode_name": ep_name, "media_path": f"/nas/{ep_name}.mkv", "import_metadata": {}}],
+            1,
+            SyncResult(),
+        )
+        return sem, queued
+
+    sem1, q1 = asyncio.run(_run_once("S01E01"))
+    sem2, q2 = asyncio.run(_run_once("S01E02"))
+
+    assert q1 == {"S01E01"}
+    assert q2 == {"S01E02"}
+    assert sem1 is not sem2
+
+
+@pytest.mark.asyncio
+async def test_run_embedded_probes_reuses_dir_entry_on_warm_cache_without_os_stat(
+    isolate_test_data_dir, tmp_path, monkeypatch
+):
+    """Warm-cache _run_embedded_probes with dir_scan.entries avoids os.stat while returning identical L1 tracks."""
+    from integrations.media_sync_engine import MediaSyncEngine, SyncResult
+    from integrations.subtitle_scanner import SubtitleScannerService
+
+    nas_dir = tmp_path / "nas" / "WarmCacheShow"
+    nas_dir.mkdir(parents=True)
+
+    media_files = []
+    for idx in range(1, 6):
+        mkv = nas_dir / f"WarmCacheShow.S01E{idx:02d}.mkv"
+        mkv.write_bytes(f"video-{idx}".encode())
+        media_files.append((f"S01E{idx:02d}", mkv))
+
+    scanner = SubtitleScannerService("en", "el", include_ass=True)
+    dir_scan = scanner.scan_directory(str(nas_dir))
+    assert dir_scan.accessible and len(dir_scan.entries) == len(media_files)
+
+    # Pre-warm L1/L2 probe cache for all files
+    media_probe_cache.clear()
+    fake_track = SubtitleTrack(index=2, codec="ass", language="eng", title="English", frames=25)
+    for _, mkv in media_files:
+        fp = media_probe_cache.compute_fingerprint(str(mkv))
+        media_probe_cache.put(str(mkv), fp, embedded_subs.describe_candidates([fake_track]))
+
+    engine = MediaSyncEngine(embedded_extraction=True)
+    engine._get_embedded_tools = lambda: embedded_subs.EmbeddedTools("ffmpeg", "ffprobe")
+
+    enqueued = []
+    monkeypatch.setattr(
+        engine,
+        "_enqueue_extraction_track",
+        lambda **kw: (enqueued.append((kw["episode_name"], kw["track"].to_dict())), True)[1],
+    )
+    monkeypatch.setattr(
+        embedded_subs,
+        "probe_subtitle_tracks",
+        lambda *a, **k: pytest.fail("Warm cache should not invoke ffprobe"),
+    )
+
+    # Test normalized lookup and Windows case-folded lookup helper
+    first_path = str(media_files[0][1])
+    unnormalized_path = f"{nas_dir}/./{media_files[0][1].name}"
+    assert engine._lookup_dir_entry(dir_scan, unnormalized_path) is dir_scan.entries[first_path]
+
+    import ntpath
+    with patch("integrations.media_sync_engine.os.name", "nt"), patch(
+        "integrations.media_sync_engine.os.path.normcase", side_effect=ntpath.normcase
+    ):
+        lower_cache = {}
+        assert (
+            engine._lookup_dir_entry(dir_scan, first_path.upper(), lower_cache, str(nas_dir))
+            is dir_scan.entries[first_path]
+        )
+
+    # Count os.stat calls targeting our media files during _run_embedded_probes
+    real_stat = os.stat
+    media_paths_set = {str(mkv) for _, mkv in media_files}
+    media_stat_calls = 0
+
+    def counting_stat(path, *args, **kwargs):
+        nonlocal media_stat_calls
+        try:
+            if os.fspath(path) in media_paths_set:
+                media_stat_calls += 1
+        except TypeError:
+            pass
+        return real_stat(path, *args, **kwargs)
+
+    candidates = [
+        {
+            "episode_name": ep_name,
+            "media_path": str(mkv),
+            "dir_entry": engine._lookup_dir_entry(dir_scan, str(mkv)),
+            "import_metadata": {},
+        }
+        for ep_name, mkv in media_files
+    ]
+
+    with patch("os.stat", side_effect=counting_stat):
+        queued = await engine._run_embedded_probes(
+            "WarmCacheShow",
+            candidates,
+            1,
+            SyncResult(),
+            existing_project_meta={"arr_disabled": False},
+        )
+
+    assert queued == {ep_name for ep_name, _ in media_files}
+    assert media_stat_calls == 0, f"Expected 0 os.stat calls on warm-cache dir_entry reuse, got {media_stat_calls}"
+    assert len(enqueued) == len(media_files)
+    assert all(track_dict == fake_track.to_dict() for _, track_dict in enqueued)
+
+    # Webhook fallback (no dir_entry): falls back cleanly to os.stat and returns the same track
+    enqueued.clear()
+    with patch("os.stat", side_effect=counting_stat):
+        webhook_queued = await engine._run_embedded_probes(
+            "WarmCacheShow",
+            [{"episode_name": "S01E01", "media_path": first_path, "import_metadata": {}}],
+            0,
+            SyncResult(),
+            existing_project_meta={"arr_disabled": False},
+        )
+    assert webhook_queued == {"S01E01"}
+    assert media_stat_calls == 1
+    assert enqueued[0][1] == fake_track.to_dict()
+
