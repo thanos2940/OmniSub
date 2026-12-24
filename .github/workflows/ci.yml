@@ -31,6 +31,7 @@ jobs:
   backend-windows:
     runs-on: windows-latest
     continue-on-error: true
+    timeout-minutes: 40
     defaults:
       run:
         working-directory: backend
@@ -42,7 +43,8 @@ jobs:
           cache: pip
           cache-dependency-path: backend/requirements.lock.txt
       - run: pip install -r requirements.lock.txt -r requirements-dev.txt
-      - run: python -m pytest -q -p no:cacheprovider
+      # A test stuck for 5 minutes prints where every thread is.
+      - run: python -m pytest -q -p no:cacheprovider -o faulthandler_timeout=300
 
   frontend:
     runs-on: ubuntu-latest

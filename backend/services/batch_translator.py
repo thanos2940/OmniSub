@@ -798,7 +798,9 @@ class BatchTranslator:
         project, episode = plan.item["project_name"], plan.item["episode_name"]
         missing = 0
         too_many_missing = False
-        with storage.get_episode_lock(project, episode):
+        # Saving also reads the project, and the project's statistics read episodes under the project lock:
+        # always project lock first, or two saves could wait for each other forever.
+        with storage.get_project_lock(project), storage.get_episode_lock(project, episode):
             data = storage.load_episode(project, episode) or {}
             current = data.get("data")
             if current:
@@ -822,7 +824,6 @@ class BatchTranslator:
                     meta["translation_status"] = "completed"
                 meta["bible_fp"] = plan.bible_fp  # D4: which bible this run used
             storage.save_episode(project, episode, plan.rows, meta, update_stats=False)
-        # Takes the project lock, whose holders may wait for an episode lock: only after releasing ours.
         storage.update_project_stats_on_change(project)
         if too_many_missing:
             raise RuntimeError(f"the episode changed during the batch: {missing} of {len(plan.rows)} lines untranslated")

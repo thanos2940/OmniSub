@@ -2883,3 +2883,37 @@ def test_both_languages_keep_their_export_in_the_episode_metadata(monkeypatch):
     meta = storage.load_episode_metadata("DuoShow", "E01")
     assert meta["arr_target_paths"] == {"el": "/m/E01.el.srt", "fr": "/m/E01.fr.srt"}
     assert meta["arr_targets"]["fr"]["target_path"] == "/m/E01.fr.srt"
+
+
+def test_saving_several_episodes_of_a_project_at_once_does_not_deadlock(monkeypatch):
+    """Without the episode index, the project statistics read episodes under the project lock."""
+    import threading
+    import time
+    from utils import metadata_index, storage
+
+    monkeypatch.setattr(metadata_index, "count_project_episodes", lambda project: None)
+    storage.save_project_metadata("ManyShow", {"target_language": "Greek", "glossary": {"terms": []}})
+    episodes = [f"E{i} [x]" for i in range(6)]
+    for episode in episodes:
+        storage.save_episode("ManyShow", episode, [
+            {"id": "1", "timecode": "00:00:01,000 --> 00:00:02,000", "original": "Hello there",
+             "translated": "", "translations": {}}], {})
+    bt = BatchTranslator()
+    saved = []
+
+    def save_repeatedly(episode):
+        for _ in range(15):
+            plan, _reqs = bt._plan_item(
+                {"id": episode, "project_name": "ManyShow", "episode_name": episode}, {"tm_enabled": False})
+            plan.rows[0]["translated"] = plan.rows[0]["translations"]["el"] = "Γεια"
+            bt._write_target(plan)
+            saved.append(episode)
+
+    threads = [threading.Thread(target=save_repeatedly, args=(e,), daemon=True) for e in episodes]
+    for thread in threads:
+        thread.start()
+    deadline = time.monotonic() + 45
+    for thread in threads:
+        thread.join(max(0, deadline - time.monotonic()))
+    assert not any(thread.is_alive() for thread in threads)
+    assert len(saved) == 15 * len(episodes)
