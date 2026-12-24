@@ -48,8 +48,8 @@ def resolve_contained_dir(
     if not isinstance(raw, str) or not raw.strip() or "\x00" in raw:
         return None
     try:
-        resolved = Path(raw.strip()).resolve()
-    except (OSError, ValueError):
+        resolved = Path(os.path.realpath(raw.strip()))
+    except (OSError, RuntimeError, ValueError):
         return None
 
     roots = allowed_roots if allowed_roots is not None else get_allowed_project_roots(global_config=global_config)

@@ -191,6 +191,11 @@ def update_global_config(mutator: Callable[[Dict[str, Any]], bool]) -> bool:
         stat_sig = _stat_signature(cfg_file)
         _sync_global_config(raw_copy)
         _publish_snapshot(cfg_file, stat_sig, raw_copy)
+        try:
+            from utils.media_roots import clear_media_roots_cache
+            clear_media_roots_cache()
+        except Exception:
+            pass
         return True
 
 
