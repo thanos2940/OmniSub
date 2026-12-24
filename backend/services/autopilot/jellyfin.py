@@ -4,6 +4,7 @@ Nothing here raises to callers; failures are logged and reported as ``False`` / 
 """
 
 import logging
+import threading
 from typing import Any, Dict, List, Optional
 
 import httpx
@@ -12,6 +13,13 @@ from services.autopilot.plex import _norm, apply_local_to_remote, media_folder
 from utils.url_validation import create_safe_http_client, validate_outbound_url
 
 logger = logging.getLogger(__name__)
+
+
+_POOL_LIMITS = httpx.Limits(
+    max_connections=4,
+    max_keepalive_connections=2,
+    keepalive_expiry=60.0,
+)
 
 
 class MediaServerClient:
@@ -33,6 +41,35 @@ class MediaServerClient:
         self._transport = transport
         self.path_mappings: List[Dict[str, str]] = list(path_mappings or [])
         self.last_error: Optional[str] = None
+        self._http_lock = threading.Lock()
+        self._http_client: Optional[httpx.Client] = None
+
+    def close(self) -> None:
+        """Close the pooled HTTP client, if one has been created."""
+        with self._http_lock:
+            client, self._http_client = self._http_client, None
+            if client is not None:
+                try:
+                    client.close()
+                except Exception:
+                    pass
+
+    def _get_http_client(self) -> httpx.Client:
+        """Return (or lazily create) the pooled HTTP client. Caller must hold ``_http_lock``."""
+        base_url = validate_outbound_url(
+            self.url,
+            allow_private_lan=True,
+            resolve_dns=False,
+        )
+        if self._http_client is None or self._http_client.is_closed:
+            self._http_client = create_safe_http_client(
+                allow_private_lan=True,
+                base_url=base_url,
+                timeout=self.timeout,
+                limits=_POOL_LIMITS,
+                transport=self._transport,
+            )
+        return self._http_client
 
     def _request(
         self,
@@ -42,17 +79,8 @@ class MediaServerClient:
     ) -> Optional[httpx.Response]:
         headers = {"Accept": "application/json", "X-Emby-Token": self.api_key}
         try:
-            base_url = validate_outbound_url(
-                self.url,
-                allow_private_lan=True,
-                resolve_dns=(self._transport is None),
-            )
-            with create_safe_http_client(
-                allow_private_lan=True,
-                base_url=base_url,
-                timeout=self.timeout,
-                transport=self._transport,
-            ) as client:
+            with self._http_lock:
+                client = self._get_http_client()
                 resp = client.request(method, path, json=json_body, headers=headers)
             if resp.status_code >= 400:
                 self.last_error = f"{self.server_name} answered HTTP {resp.status_code}"
@@ -147,12 +175,15 @@ def check_connection(
         server_name=server_name,
         transport=transport,
     )
-    if not client.api_key:
-        return {"connected": False, "name": "", "version": "", "error": f"{server_name} API key not configured"}
-    info = client.identity()
-    if info is None:
-        error = client.last_error or f"Cannot connect to {server_name}"
-        if "401" in error or "403" in error:
-            error = f"Invalid {server_name} API key"
-        return {"connected": False, "name": "", "version": "", "error": error}
-    return {"connected": True, **info, "error": None}
+    try:
+        if not client.api_key:
+            return {"connected": False, "name": "", "version": "", "error": f"{server_name} API key not configured"}
+        info = client.identity()
+        if info is None:
+            error = client.last_error or f"Cannot connect to {server_name}"
+            if "401" in error or "403" in error:
+                error = f"Invalid {server_name} API key"
+            return {"connected": False, "name": "", "version": "", "error": error}
+        return {"connected": True, **info, "error": None}
+    finally:
+        client.close()

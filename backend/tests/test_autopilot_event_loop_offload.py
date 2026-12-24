@@ -527,3 +527,51 @@ async def test_reconcile_once_unc_mapped_reuses_resolver_and_keeps_exists_off_ev
         f"Expected 1 cached root check + 5 deferred file checks, got {len(worker_exists_calls)}: {worker_exists_calls}"
     )
     assert max_lag_ms < 40.0, f"UNC-mapped reconcile_once stalled event loop by {max_lag_ms:.2f} ms"
+
+
+# ---------------------------------------------------------------------------
+# 6. AutopilotService.on_event Media Refresh Offloading
+# ---------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["done", "foreign_repaired"])
+async def test_autopilot_service_on_event_offloads_refresh_plex(tmp_path, monkeypatch, kind):
+    from unittest.mock import MagicMock
+    from services.autopilot.service import AutopilotService
+
+    loop_thread_id = threading.get_ident()
+    refresh_threads = []
+    refresh_paths = []
+
+    def slow_refresh(path):
+        refresh_threads.append(threading.get_ident())
+        refresh_paths.append(path)
+        time.sleep(0.12)
+
+    store = AutopilotStore(tmp_path / "ap.db", clock=lambda: T0)
+    try:
+        svc = AutopilotService(
+            store=store,
+            watcher=MagicMock(),
+            pipeline=MagicMock(),
+            notifier=MagicMock(),
+            clock=lambda: T0,
+            runner_provider=lambda: MagicMock(),
+        )
+        monkeypatch.setattr(svc, "_refresh_plex", slow_refresh)
+        monkeypatch.setattr(svc, "_forget", lambda path: None)
+
+        item = {"id": "it-1", "media_path": "/media/tv/Show/S01/ep.mkv"}
+        kwargs = (
+            {"outputs": ["/media/tv/Show/S01/ep.el.srt"]}
+            if kind == "done"
+            else {"paths": ["/media/tv/Show/S01/ep.el.srt"]}
+        )
+        _, max_lag_ms = await _measure_max_loop_lag_ms(svc.on_event(kind, item, **kwargs))
+
+        assert refresh_paths == ["/media/tv/Show/S01"]
+        assert refresh_threads and all(tid != loop_thread_id for tid in refresh_threads)
+        assert max_lag_ms < 30.0, f"on_event({kind!r}) stalled event loop by {max_lag_ms:.2f} ms"
+    finally:
+        store.close()
+
