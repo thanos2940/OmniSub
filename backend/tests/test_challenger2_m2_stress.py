@@ -614,6 +614,8 @@ class TestConcurrentCancellationCompletionRaceStress:
 
         db_file = tmp_path / "test_latency_under_cancels.db"
         queue = TranslationQueue(db_path=db_file)
+        with queue._conn() as conn:  # this thread's connection: measure the queue, not the disk
+            conn.execute("PRAGMA synchronous=OFF")
 
         num_ops = 50
         max_loop_latency_ms = 0.0
@@ -648,10 +650,8 @@ class TestConcurrentCancellationCompletionRaceStress:
         stop_probe.set()
         await probe_task
 
-        # The queue calls above run synchronous SQLite commits on the loop, so this bound
-        # mostly measures disk-sync latency. 50ms still catches a real stall on Linux
-        # (25.46ms was seen there from CI jitter alone); Windows runners' fsync latency
-        # varies far more (passes one run, 105ms the next with identical code).
+        # The queue calls above run SQLite on the loop. Disk syncs are off (see the PRAGMA), but file access on
+        # Windows runners still varies far more than on Linux.
         limit_ms = 250.0 if os.name == "nt" else 50.0
         assert max_loop_latency_ms < limit_ms, (
             f"Event loop latency under rapid queue/cancel ops exceeded {limit_ms:.0f}ms: "

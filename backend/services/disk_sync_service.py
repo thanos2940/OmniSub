@@ -24,6 +24,7 @@ Capabilities:
 import bisect
 import os
 import re
+import stat
 import logging
 from pathlib import Path
 from typing import Dict, List, Optional, Any, Set, Tuple
@@ -231,8 +232,17 @@ def _split_parent_and_name(path_str: str) -> Tuple[str, str]:
 
 
 def _may_be_link(entry: os.DirEntry) -> bool:
-    """Whether a folder may lead outside its parent. On Windows always: a junction does not count as a symlink."""
-    return os.name == "nt" or entry.is_symlink()
+    """Whether a folder may lead outside its parent. A Windows junction does not count as a symlink, but is a reparse
+    point like one; the directory listing already holds the attributes, so asking costs no disk access."""
+    if entry.is_symlink():
+        return True
+    if os.name != "nt":
+        return False
+    try:
+        attributes = entry.stat(follow_symlinks=False).st_file_attributes
+    except (OSError, AttributeError):
+        return True
+    return bool(attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT)
 
 
 class DiskSyncService:

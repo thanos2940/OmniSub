@@ -441,12 +441,33 @@ def test_a_mapped_folder_on_an_offline_share_stays_an_allowed_root(tmp_path, mon
     assert not ok and reason == "is not an existing directory"
 
 
-def test_windows_folders_are_always_checked_for_links(monkeypatch):
+def test_windows_junctions_are_checked_like_links(monkeypatch):
     """A junction is no symlink to os.DirEntry, but leads elsewhere all the same."""
     from types import SimpleNamespace
     from services import disk_sync_service
 
-    plain = SimpleNamespace(is_symlink=lambda: False)
-    assert not disk_sync_service._may_be_link(plain) or disk_sync_service.os.name == "nt"
+    def folder(attributes):
+        return SimpleNamespace(is_symlink=lambda: False,
+                               stat=lambda follow_symlinks: SimpleNamespace(st_file_attributes=attributes))
+
     monkeypatch.setattr(disk_sync_service, "os", SimpleNamespace(name="nt"))
-    assert disk_sync_service._may_be_link(plain)
+    assert not disk_sync_service._may_be_link(folder(0x10))   # a plain directory
+    assert disk_sync_service._may_be_link(folder(0x410))      # a directory that is a reparse point
+
+
+@pytest.mark.windows_only
+def test_a_real_junction_out_of_the_media_folder_is_not_followed(tmp_path):
+    import _winapi
+
+    media_root = (tmp_path / "media").resolve()
+    outside = (tmp_path / "outside").resolve()
+    show_dir = media_root / "ShowA"
+    (show_dir / "Season 01").mkdir(parents=True)
+    outside.mkdir()
+    _winapi.CreateJunction(str(outside), str(show_dir / "Season 02"))
+    config = {"strict_media_roots": True, "arr_path_mappings": [{"remote": "/tv", "local": str(media_root)}]}
+    media_roots.clear_media_roots_cache()
+    dirs = DiskSyncService()._get_project_directories("ShowA", {"path": str(show_dir)}, episodes=[], global_config=config)
+    resolved = {d.resolve() for d in dirs}
+    assert show_dir / "Season 01" in resolved
+    assert outside not in resolved

@@ -131,9 +131,17 @@ class TestQueueEtag:
         etag = first.headers.get("etag")
         assert etag and etag.startswith('W/"')
 
-        second = client.get(path, headers={"If-None-Match": etag})
-        assert second.status_code == 304
-        assert not second.content
+        # The tag covers the database files' timestamps, which may still move once right after the first request
+        # (Windows writes them late). A client that keeps polling an unchanged queue must then get its 304.
+        for _ in range(3):
+            again = client.get(path, headers={"If-None-Match": etag})
+            if again.status_code == 304:
+                break
+            assert again.json()["items"] == first.json()["items"]
+            assert again.headers["etag"] != etag
+            etag = again.headers["etag"]
+        assert again.status_code == 304
+        assert not again.content
 
     def test_refilling_rate_limiter_keeps_etag_stable(self, client, monkeypatch):
         """Token refill and backoff countdowns between two polls must not change the ETag."""
