@@ -1,5 +1,40 @@
 # Changelog
 
+## 1.9.0 — 2026-12-24
+
+**Changed defaults**
+- Line repairs and consistency fixes use your translation model unless a repair or reconciliation model is set, so
+  they share its context cache. With a Pro model they cost more than before.
+- The reviewer no longer uses a thinking budget, which makes reviews cheaper.
+- When a whole episode is translated in one request, its summary comes with the answer instead of a second request.
+
+**Fixed**
+- A Batch API run with two languages of one episode no longer loses one of them, and no longer overwrites edits made
+  while it ran.
+- With lyrics translation off, no step translates songs any more.
+- Exports of a second language no longer fall back to the main language's text.
+- Words after an unclosed `{` or in plain braces are no longer treated as formatting and lost.
+- Batch extraction of embedded subtitles handles several episodes at once.
+
+**Translation quality**
+- Recovery of missing lines and repairs get the glossary and only the context of the lines they fix.
+- Lines seen once are kept aside and enter translation memory when another episode repeats them.
+- Answers with reasoning text, trailing commas or shifted signs are read more reliably.
+- Greek accents and punctuation are repaired without touching formatting, and split cues keep their styling.
+- Glossary fixes choose natural word forms and respect each term's flags in the consistency report.
+
+**Reliability**
+- The Batch API has its own rate limits, can use context caches, and cancels a batch it gives up on.
+- Simultaneous rate-limit errors count once, retries are spread out, and requests in flight are capped across episodes.
+- Context caches in use are renewed before they expire.
+
+**Speed**
+- The editor, review queue, glossary, activity page and logs stay responsive with long episodes and large lists.
+- Unchanged pages are answered without sending the data again, and more disk and database work runs off the main loop.
+
+**Statistics**
+- Translation runs are recorded per release, with how many lines were edited afterwards.
+
 ## 1.8.0 — 2026-12-22
 
 **New**
