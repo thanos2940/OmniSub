@@ -20,11 +20,19 @@ from utils.translation_lookup import get_entry_translation
 
 def build_report(project_name: str) -> Dict:
     meta = storage.load_project_metadata(project_name) or {}
-    terms = [t for t in meta.get("glossary", {}).get("terms", []) if t.get("term") and t.get("translation")]
+    terms = [
+        t
+        for t in (meta.get("glossary") or {}).get("terms", []) or []
+        if t.get("term")
+        and t.get("translation")
+        and not t.get("keep_original", False)
+        and not (t.get("sense") or "").strip()
+    ]
     if not terms:
         return {"terms": [], "count": 0}
 
     target_lang = meta.get("target_language", "Greek")
+    target_lang_code = to_code(target_lang)
     config = storage.load_global_config()
     morphology_normalization = config.get("morphology_normalization", True)
     morphology_stemming = config.get("morphology_stemming", True)
@@ -37,6 +45,7 @@ def build_report(project_name: str) -> Dict:
         target_lang=target_lang,
         normalization=morphology_normalization,
         stemming=morphology_stemming,
+        case_sensitive=[bool(t.get("case_sensitive", False)) for t in terms],
     )
 
     agg = {t["term"]: {"canonical": t["translation"], "occurrences": 0, "with_canonical": 0, "drift": []} for t in terms}
@@ -47,7 +56,11 @@ def build_report(project_name: str) -> Dict:
             continue
         for i, line in enumerate(data.get("data", [])):
             o = line.get("original", "") or ""
-            tr = line.get("translated", "") or ""
+            tr = get_entry_translation(
+                line,
+                target_lang_code,
+                primary_lang_code=target_lang_code,
+            )
             if not tr.strip():
                 continue
 

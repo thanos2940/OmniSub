@@ -29,7 +29,7 @@ class ConsistencyFix(BaseModel):
 def _build_consistency_fingerprint(
     project: str,
     episodes: List[str],
-    terms: List[Tuple[str, str]],
+    terms: List[Tuple[str, str, bool, bool, str]],
     target_lang: str,
     morphology_normalization: bool,
     morphology_stemming: bool,
@@ -54,8 +54,14 @@ def _get_consistency_cached(
     projects_root = resolved_projects_root()
     meta = storage.load_project_metadata(project) or {}
     terms = [
-        (t["term"], t["translation"])
-        for t in (meta.get("glossary") or {}).get("terms", [])
+        (
+            t["term"],
+            t["translation"],
+            bool(t.get("case_sensitive", False)),
+            bool(t.get("keep_original", False)),
+            (t.get("sense") or "").strip(),
+        )
+        for t in (meta.get("glossary") or {}).get("terms", []) or []
         if t.get("term") and t.get("translation")
     ]
     target_lang = meta.get("target_language", "Greek")
