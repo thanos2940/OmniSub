@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from adk_agents.reviewer_agent import _build_glossary_ref, build_reviewer_instruction
+from utils.structured_output import ReviewResponse
 from services import agent_cli, agent_prompts as ap, agent_workspace as aw
 from services.agent_runner import AgentRunner
 from services.translation import atomic_runner, line_recovery
@@ -329,10 +330,39 @@ async def test_run_review_routes_cached_calls_through_generate(monkeypatch):
     assert captured["role"] == "review"
     assert captured["cache_name"] == "cachedContents/review_1"
     assert captured["on_cache_invalidated"] is cb
-    assert "Output ONLY a JSON array" in captured["request_rules"]
+    assert captured["response_schema"] is ReviewResponse
+    assert '{"items": [...]}' in captured["request_rules"]
     assert "Glossary reference:" not in captured["request_rules"]
     assert "Glossary reference:" in captured["system_instruction"]
-    assert build_reviewer_instruction("Greek", include_glossary=False) == captured["request_rules"]
+    assert build_reviewer_instruction("Greek", include_glossary=False, structured=True) == captured["request_rules"]
+
+
+@pytest.mark.asyncio
+async def test_cached_review_sends_terms_of_a_glossary_too_large_for_the_cache(monkeypatch):
+    """A glossary past SYSTEM_GLOSSARY_LIMIT is not in the cached instruction."""
+    from adk_agents.translator_agent import SYSTEM_GLOSSARY_LIMIT
+
+    captured = {}
+
+    async def fake_generate(**kwargs):
+        captured.update(kwargs)
+        return '{"items": []}'
+
+    monkeypatch.setattr("adk_agents.llm_factory.generate", fake_generate)
+    terms = [{"term": f"Filler{i}word", "translation": f"Λέξη{i}", "type": "other"} for i in range(SYSTEM_GLOSSARY_LIMIT)]
+    terms.append({"term": "Tanjiro", "translation": "Τάντζιρο", "type": "person"})
+
+    await run_review(
+        parsed_srt=[{"original": "Tanjiro ran", "translated": "Έτρεξε", "translations": {"el": "Έτρεξε"}}],
+        line_indices=[0],
+        glossary={"terms": terms},
+        target_language="Greek",
+        model_name="gemini-2.5-flash",
+        cache_name="cachedContents/review_1",
+    )
+
+    assert "Tanjiro -> Τάντζιρο" in captured["request_rules"]
+    assert "Filler1word" not in captured["request_rules"]
 
 
 # ============================================================================

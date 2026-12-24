@@ -22,7 +22,7 @@ _VOID_HTML_TAGS = frozenset({
     "link", "meta", "param", "source", "track", "wbr",
 })
 _BALANCE_TOKEN_RE = re.compile(
-    r"\{\\[^}\r\n]*\}|<(/?)([A-Za-z][A-Za-z0-9]*)(?:[ \t][^<>\r\n]*?)?[ \t]*(/?)>"
+    r"\{[^{}\r\n]*\\(?![Nnh])[^{}\r\n]*\}|<(/?)([A-Za-z][A-Za-z0-9]*)(?:[ \t][^<>\r\n]*?)?[ \t]*(/?)>"
 )
 _TOGGLE_ASS_COMMANDS = frozenset({"i", "b", "u", "s"})
 _NON_CARRIED_ASS_COMMANDS = frozenset({"t", "fad", "fade", "k", "kf", "ko"})

@@ -348,14 +348,22 @@ async def test_extract_batch_cancels_in_flight_extract_track_and_updates_stats_o
 
 @pytest.mark.asyncio
 async def test_24_episode_batch_extraction_speedup_over_sequential(isolate_test_data_dir, tmp_path, monkeypatch):
-    """24-episode async fixture runs at least 3.0x faster with default concurrency (4) than sequential (1)."""
+    """Default concurrency (4) saves most of the extraction waiting time of a sequential (1) run.
+
+    Measured as time saved, not as a ratio: the fixed per-episode work (file writes, SQLite) is the same in
+    both runs, and on a slow CI machine it alone pushed the ratio below any useful threshold.
+    """
     project_name = "Benchmark24Show"
     season_dir, ep_names = _setup_project_with_episodes(isolate_test_data_dir, tmp_path, monkeypatch, project_name, 24)
     fake_tracks = [SubtitleTrack(index=2, codec="ass", language="eng", title="English", frames=10)]
 
     async def simulated_ffmpeg_extract(*args, **kwargs):
-        await asyncio.sleep(0.15)
+        await asyncio.sleep(latency_s)
         return _SAMPLE_ASS
+
+    latency_s = 0.15
+    # 24 waits one after another against 6 rounds of 4; three quarters of that difference must be saved.
+    min_saved_s = 0.75 * (24 - 6) * latency_s
 
     monkeypatch.setattr(embedded_subs, "resolve_tools", lambda *a, **k: embedded_subs.EmbeddedTools("ffmpeg", "ffprobe"))
     monkeypatch.setattr(media_probe_cache, "get_or_probe_tracks", lambda *a, **k: fake_tracks)
@@ -378,9 +386,9 @@ async def test_24_episode_batch_extraction_speedup_over_sequential(isolate_test_
     assert jobs[j_conc].status == "completed"
     assert jobs[j_conc].result["extracted"] == 24
 
-    batch_speedup = seq_batch_s / conc_batch_s
-    assert batch_speedup >= 3.0, (
-        f"Expected >= 3.0x speedup for _extract_batch on 24 episodes, got {batch_speedup:.2f}x "
+    saved_s = seq_batch_s - conc_batch_s
+    assert saved_s >= min_saved_s, (
+        f"Expected _extract_batch to save at least {min_saved_s:.2f}s on 24 episodes, saved {saved_s:.2f}s "
         f"(seq={seq_batch_s:.3f}s, conc={conc_batch_s:.3f}s)"
     )
 
@@ -401,9 +409,9 @@ async def test_24_episode_batch_extraction_speedup_over_sequential(isolate_test_
     conc_auto_s = time.perf_counter() - t0
     assert n_conc == 24
 
-    auto_speedup = seq_auto_s / conc_auto_s
-    assert auto_speedup >= 3.0, (
-        f"Expected >= 3.0x speedup for auto_extract on 24 episodes, got {auto_speedup:.2f}x "
+    saved_s = seq_auto_s - conc_auto_s
+    assert saved_s >= min_saved_s, (
+        f"Expected auto_extract to save at least {min_saved_s:.2f}s on 24 episodes, saved {saved_s:.2f}s "
         f"(seq={seq_auto_s:.3f}s, conc={conc_auto_s:.3f}s)"
     )
     jobs.clear()

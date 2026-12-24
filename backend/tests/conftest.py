@@ -66,12 +66,13 @@ def no_leaked_daily_quota():
     """The per-model rate limiter is one per process: a model a test marks as out of daily quota
     must not stay so for the next test, where model failover would then pick another model."""
     yield
-    from utils.rate_limiter import per_model_rate_limiter
-    for model in list(per_model_rate_limiter.exhausted_models()):
-        # Set directly: clear_daily_limit() would also save, to whatever STATE_FILE this test mocked.
-        limiter = per_model_rate_limiter.get_limiter(model)
-        limiter._daily_exhausted = False
-        limiter._next_daily_probe = 0.0
+    from utils.rate_limiter import batch_per_model_rate_limiter, per_model_rate_limiter
+    for limiters in (per_model_rate_limiter, batch_per_model_rate_limiter):
+        for model in list(limiters.exhausted_models()):
+            # Set directly: clear_daily_limit() would also save, to whatever STATE_FILE this test mocked.
+            limiter = limiters.get_limiter(model)
+            limiter._daily_exhausted = False
+            limiter._next_daily_probe = 0.0
 
 
 @pytest.fixture(autouse=True)

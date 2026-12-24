@@ -902,6 +902,7 @@ async def _translate_episode_atomic(
         )
         collect_terms = bool(global_config.get("new_terms_suggest_enabled", True))
         should_collect_summary = False
+        _episode_cue_count = len(plan_episode_cues(parsed_srt, translate_lyrics=translate_lyrics).representatives)
         if global_config.get("episode_summaries_enabled", True) and bible.structured:
             try:
                 _stored_ep_count = len(await asyncio.to_thread(storage.list_episodes, project_name))
@@ -936,6 +937,11 @@ async def _translate_episode_atomic(
             remaining = [i for i in _untranslated if i not in translated_map]
             if not remaining:
                 break
+            # A resumed or mostly prefilled episode sends only part of its lines: the separate summary call,
+            # which reads the whole episode, describes it better.
+            _ask_summary = (
+                should_collect_summary and not in_band_summary and len(remaining) >= 0.8 * _episode_cue_count
+            )
             priority_block = ""
             try:
                 # A glossary past SYSTEM_GLOSSARY_LIMIT is not in the translator's instruction: the lines'
@@ -994,7 +1000,7 @@ async def _translate_episode_atomic(
                 priority_glossary=priority_block,
                 few_shot_context=whole_few_shot_block,
                 collect_new_terms=collect_terms and _attempt == 0,
-                collect_summary=should_collect_summary and not in_band_summary,
+                collect_summary=_ask_summary,
                 force_echo=(_attempt > 0 and _force_echo_retry),
             )
             try:
@@ -1017,7 +1023,7 @@ async def _translate_episode_atomic(
                     if new_terms:
                         in_band_new_terms = list(new_terms)
                         save_suggestions(project_name, new_terms)
-                if should_collect_summary and not in_band_summary:
+                if _ask_summary:
                     parsed_summary = parse_episode_summary(clean_resp)
                     if parsed_summary:
                         in_band_summary = parsed_summary
@@ -2195,6 +2201,7 @@ async def _translate_episode_atomic(
                 glossary=glossary,
                 vocab=_glossary_vocab,
                 primary_code=primary_code,
+                translate_lyrics=translate_lyrics,
             )
             if _tickets:
                 update_job(job_id, log=f"{episode_name}: validators ticketed {len(_tickets)} line(s); running one batched repair call...")
@@ -2333,6 +2340,7 @@ async def _translate_episode_atomic(
                 parsed_srt, glossary, max_review_pct=review_max_pct,
                 target_lang_code=target_lang_code,
                 primary_code=primary_code,
+                translate_lyrics=translate_lyrics,
             )
 
             if review_indices:

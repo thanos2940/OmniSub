@@ -160,6 +160,7 @@ def select_lines_for_review(
     max_review_pct: float = 0.25,
     target_lang_code: Optional[str] = None,
     primary_code: Optional[str] = None,
+    translate_lyrics: bool = True,
 ) -> List[int]:
     """Heuristic filter to select lines worth reviewing.
 
@@ -176,12 +177,15 @@ def select_lines_for_review(
         glossary: Project glossary dict with 'terms' list.
         tm_fuzzy_indices: Optional list of global indices that used fuzzy TM matches.
         max_review_pct: Maximum percentage of lines to review (0.0-1.0).
+        translate_lyrics: When off, songs keep their source text on purpose and are not reviewed.
 
     Returns:
         Sorted list of global indices to send to the reviewer.
     """
     if not parsed_srt:
         return []
+
+    from services.translation.cue_dedup import is_song_cue
 
     # Compile a single word-boundary alternation pattern for person names from glossary
     person_pattern = _compile_person_pattern(glossary)
@@ -202,6 +206,8 @@ def select_lines_for_review(
         ).strip()
 
         if not original or not translated:
+            continue
+        if not translate_lyrics and is_song_cue(line):
             continue
 
         visible_original = _visible_text(original)

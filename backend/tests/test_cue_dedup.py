@@ -1208,3 +1208,20 @@ class TestTranslateLyricsEnforcement:
         assert saved_on[1]["translated"] == "Πέτα στον ουρανό"
         assert saved_on[2]["translated"] == "Γεια σου ξανά."
 
+
+
+def test_untranslated_lyrics_are_not_sent_to_repair_or_review():
+    """With translate_lyrics off, songs keep their source text: QC must not have them translated after all."""
+    from utils.qc_funnel import validate_lines
+    from utils.review_pipeline import select_lines_for_review
+
+    text = "We are singing through the night again!"
+    rows = [
+        {"original": text, "translated": text, "translations": {"el": text}, "_ass": {"translatable": True, "kind": "lyrics"}},
+        {"original": text, "translated": text, "translations": {"el": text}, "_ass": {"translatable": True, "kind": "dialogue"}},
+    ]
+    assert [t["index"] for t in validate_lines(rows, "el", primary_code="el", translate_lyrics=False)] == [1]
+    assert [t["index"] for t in validate_lines(rows, "el", primary_code="el")] == [0, 1]
+    picked = select_lines_for_review(rows, {}, max_review_pct=1.0, target_lang_code="el", primary_code="el",
+                                     translate_lyrics=False)
+    assert picked == [1]

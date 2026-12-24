@@ -2680,3 +2680,73 @@ def test_concurrent_planning_and_finalization_bounded_threadsafe_and_determinist
     # Deferred TM writebacks flushed once per (project, target_code) group.
     assert load_counts["freqs"] == ["ShowA", "ShowB"]
     assert len(load_counts["tm_adds"]) == 2
+
+
+def test_batch_with_a_cache_is_submitted_under_the_version_the_cache_belongs_to(monkeypatch):
+    """A cache made for a -latest alias belongs to a concrete version; a request naming the alias is refused."""
+    import asyncio
+    from types import SimpleNamespace
+    from utils import cache_manager
+
+    sent = []
+
+    class FakeBatches:
+        def create(self, model, src):
+            sent.append((model, src))
+            if len(sent) == 1:
+                raise RuntimeError("400 INVALID_ARGUMENT: CachedContent not found (or permission denied)")
+            return SimpleNamespace(name="batches/bound")
+
+        def get(self, name):
+            return SimpleNamespace(name=name, state="JOB_STATE_SUCCEEDED", dest=SimpleNamespace(
+                inlined_responses=[SimpleNamespace(response=SimpleNamespace(text="1| Γεια"))]))
+
+    alias = "gemini-flash-lite-latest"
+    bt = _make_poll_test_bt(monkeypatch, FakeBatches(), model=alias)
+
+    async def resolve(items, config, ctx):
+        ctx.project_meta["ShowA"] = {"target_language": "Greek"}
+        ctx.caches[("ShowA", "el", alias)] = "cachedContents/bound"
+
+    async def no_persist(*a, **k):
+        return None
+
+    monkeypatch.setattr(bt, "_resolve_window_caches", resolve)
+    monkeypatch.setattr(cache_manager, "persist_cache_metadata_async", no_persist)
+    cache_manager.register_cache_model("cachedContents/bound", "gemini-9.9-flash-lite")
+    try:
+        assert asyncio.run(bt.run_once({"batch_api_enabled": True})) == 1
+    finally:
+        cache_manager.clear_model_alias_cache()
+
+    (cached_model, cached_src), (plain_model, plain_src) = sent
+    assert cached_model == cached_src[0].model == "gemini-9.9-flash-lite"
+    assert cached_src[0].config.cached_content == "cachedContents/bound"
+    # The stale cache is dropped: the retry carries the whole instruction and goes to the alias again.
+    assert plain_model == plain_src[0].model == alias
+    assert plain_src[0].config.cached_content is None
+    assert plain_src[0].config.system_instruction == "SYS"
+
+
+def test_an_abandoned_batch_is_cancelled_before_its_episodes_are_queued_again(monkeypatch):
+    """Google would otherwise finish and bill the batch while the same episodes are translated again."""
+    import asyncio
+    from types import SimpleNamespace
+
+    cancelled = []
+
+    class FakeBatches:
+        def create(self, model, src):
+            return SimpleNamespace(name="batches/slow")
+
+        def get(self, name):
+            return SimpleNamespace(name=name, state="JOB_STATE_RUNNING")
+
+        def cancel(self, name):
+            assert bt.queue.repended == []
+            cancelled.append(name)
+
+    bt = _make_poll_test_bt(monkeypatch, FakeBatches())
+    assert asyncio.run(bt.run_once({"batch_api_enabled": True, "batch_max_wait_seconds": 60})) == 0
+    assert cancelled == ["batches/slow"]
+    assert bt.queue.repended == ["b1"]

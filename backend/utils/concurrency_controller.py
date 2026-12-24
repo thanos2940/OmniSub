@@ -153,7 +153,12 @@ def compute_global_inflight_cap(
             rpm = 15
 
     effective_rpm = max(1, int(rpm))
-    concurrency_cap = max(1, int(cfg.get("concurrency_max") or concurrency_manager.c_max or 6))
+    # One episode may still use all the parallel parts the user set (concurrent_scenes goes up to 16).
+    concurrency_cap = max(
+        1,
+        int(cfg.get("concurrency_max") or concurrency_manager.c_max or 6),
+        int(cfg.get("concurrent_scenes") or 3),
+    )
     rpm_cap = max(1, effective_rpm // 2)
     return max(1, min(concurrency_cap, rpm_cap))
 

@@ -1290,6 +1290,8 @@ async def test_global_inflight_semaphore_caps_multi_episode_concurrency():
     model = "test-global-cap-model"
     cfg = {"concurrent_scenes": 3, "concurrency_max": 5}
     assert compute_global_inflight_cap(model, global_config=cfg, rpm=15) == 5
+    # The user's own per-episode setting is honoured above concurrency_max
+    assert compute_global_inflight_cap(model, global_config={"concurrent_scenes": 10}, rpm=60) == 10
     # Low RPM tightens cap below concurrency_max
     assert compute_global_inflight_cap(model, global_config={"concurrency_max": 10}, rpm=6) == 3
 

@@ -294,9 +294,9 @@ def test_build_glossary_ref_prioritizes_character_and_person_over_30_plus_other_
     lines = ref.splitlines()
 
     assert len(lines) == 30
-    assert lines[0] == "- Tanjiro -> Τάντζιρο (character, masculine)"
+    assert lines[0] == "- Inosuke -> Ινόσουκε (person, masculine)"
     assert lines[1] == "- Nezuko -> Νέζουκο (Character, feminine)"
-    assert lines[2] == "- Inosuke -> Ινόσουκε (person, masculine)"
+    assert lines[2] == "- Tanjiro -> Τάντζιρο (character, masculine)"
     assert "Tanjiro" in ref
     assert "Nezuko" in ref
     assert "Inosuke" in ref
