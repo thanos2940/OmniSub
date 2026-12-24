@@ -30,6 +30,7 @@ from services import agent_workspace as aw
 logger = logging.getLogger(__name__)
 
 _HTML_TAG_RE = re.compile(r"</?[a-zA-Z][^>]*>")
+_TRAILING_ASS_CLOSING_RE = re.compile(r"((?:\{(?:\\[ibus]0|\\r[^\\{}]*)+\})+)$")
 
 
 def _is_single_outer_html_wrap(tag_name: str, inner: str) -> bool:
@@ -47,7 +48,7 @@ def _is_single_outer_html_wrap(tag_name: str, inner: str) -> bool:
 
 
 def _split_outer_wrappers(text: str) -> Tuple[str, str, str]:
-    """Peel leading ASS override blocks and whole-line outer HTML tags.
+    """Peel leading ASS override blocks, paired trailing ASS closing/reset blocks, and whole-line outer HTML tags.
 
     Returns ``(prefix, inner, suffix)`` so whole-line wrappers can be transferred
     cleanly without touching mid-line inline markup.
@@ -61,6 +62,10 @@ def _split_outer_wrappers(text: str) -> Tuple[str, str, str]:
         if ass_match:
             prefix_parts.append(ass_match.group(1))
             current = current[ass_match.end():].lstrip()
+            trailing_ass = _TRAILING_ASS_CLOSING_RE.search(current)
+            if trailing_ass:
+                suffix_parts.append(trailing_ass.group(1))
+                current = current[:trailing_ass.start()].rstrip()
             continue
 
         html_match = _OUTER_HTML_WRAP_RE.match(current)
