@@ -658,6 +658,7 @@ async def test_media_info_radarr_and_unconfigured(env):
 @pytest.mark.asyncio
 async def test_reconcile_radarr_reads_each_project_metadata_at_most_once(env, monkeypatch):
     from integrations.media_sync_engine import MediaSyncEngine
+    from utils.storage_modules import project_store
 
     storage.create_project("Legacy Dune", {"arr_radarr_id": 50, "show_name": "Dune"})
     storage.create_project("Ignored Film (2020)", {"arr_radarr_id": 51, "translation_priority": "ignored"})
@@ -677,7 +678,7 @@ async def test_reconcile_radarr_reads_each_project_metadata_at_most_once(env, mo
     make_file(env, "Spanish.es.srt")  # satisfies Spanish Film's per-project target language
 
     meta_reads = []
-    orig_load_meta = storage.load_project_metadata
+    orig_load_meta = project_store.load_project_metadata
 
     def spy_load_meta(project_name):
         meta_reads.append(project_name)
@@ -687,16 +688,94 @@ async def test_reconcile_radarr_reads_each_project_metadata_at_most_once(env, mo
         raise AssertionError("_find_project_by_radarr_id must not be called during reconcile_once")
 
     monkeypatch.setattr(storage, "load_project_metadata", spy_load_meta)
+    monkeypatch.setattr(project_store, "load_project_metadata", spy_load_meta)
     monkeypatch.setattr(MediaSyncEngine, "_find_project_by_radarr_id", staticmethod(fail_find_by_radarr))
 
     summary = await env.watcher.reconcile_once()
     assert summary["created"] == 3
-    # P = 6 projects, M = 5 movies -> each project.json read at most once (O(P), not O(M * P)).
-    assert len(meta_reads) == 6
-    assert len(set(meta_reads)) == 6
+    # Warm projects_index supplies arr_radarr_id, priority/arr_disabled, and target_language
+    # with zero per-project project.json reads.
+    assert meta_reads == []
 
     projects = sorted(i["project_name"] for i in env.store.list()[0])
     assert projects == ["Arrival (2016)", "Heat (1995)", "Legacy Dune"]
+
+
+def test_reconcile_context_indexed_summary_parity_and_stale_backfill(env, monkeypatch):
+    import sqlite3
+    from services.autopilot.watcher import _ReconcileContext
+    from utils import metadata_index
+    from utils.storage_modules import atomic_io, project_store
+
+    storage.create_project("Alpha Duplicate", {"arr_radarr_id": 77, "target_language": "French"})
+    storage.create_project("Beta Duplicate", {"arr_radarr_id": 77, "target_language": "German"})
+    storage.create_project("Ignored Tier", {"arr_radarr_id": 78, "translation_priority": "ignored"})
+    storage.create_project("Legacy Disabled", {"arr_radarr_id": 79, "arr_disabled": True})
+    storage.create_project(
+        "High Overrides Disabled",
+        {"arr_radarr_id": 80, "translation_priority": "high", "arr_disabled": True, "target_language": "Spanish"},
+    )
+
+    cfg = storage.load_global_config()
+    meta_reads = []
+    orig_load = project_store.load_project_metadata
+
+    def spy_load(name):
+        meta_reads.append(name)
+        return orig_load(name)
+
+    monkeypatch.setattr(storage, "load_project_metadata", spy_load)
+    monkeypatch.setattr(project_store, "load_project_metadata", spy_load)
+
+    # Warm index: exact field parity with zero project.json reads.
+    ctx = _ReconcileContext.build(cfg)
+    assert meta_reads == []
+    assert ctx.radarr_id_to_project == {
+        "77": "Alpha Duplicate",
+        "78": "Ignored Tier",
+        "79": "Legacy Disabled",
+        "80": "High Overrides Disabled",
+    }
+    assert ctx.ignored_projects == {"Ignored Tier", "Legacy Disabled"}
+    assert ctx.project_target_codes == {
+        "Alpha Duplicate": "fr",
+        "Beta Duplicate": "de",
+        "Ignored Tier": "el",
+        "Legacy Disabled": "el",
+        "High Overrides Disabled": "es",
+    }
+
+    # Simulate legacy DB upgraded before arr_radarr_id existed: stale marker set and column NULL.
+    projects_root = str(atomic_io._get_resolved_projects_dir())
+    with sqlite3.connect(metadata_index.DB_FILE) as conn:
+        conn.execute("UPDATE projects_index SET arr_radarr_id = NULL WHERE projects_root = ?", (projects_root,))
+        conn.execute(
+            "INSERT OR REPLACE INTO projects_index_radarr_stale (projects_root) VALUES (?)",
+            (projects_root,),
+        )
+        conn.commit()
+    assert metadata_index.is_radarr_index_stale(projects_root) is True
+
+    # First build after stale flag performs one-time backfill from project.json and clears stale flag.
+    ctx_backfilled = _ReconcileContext.build(cfg)
+    assert len(meta_reads) == 5
+    assert metadata_index.is_radarr_index_stale(projects_root) is False
+    assert ctx_backfilled.radarr_id_to_project == ctx.radarr_id_to_project
+    assert ctx_backfilled.ignored_projects == ctx.ignored_projects
+    assert ctx_backfilled.project_target_codes == ctx.project_target_codes
+
+    # Subsequent build uses the backfilled SQLite index with zero project.json reads.
+    meta_reads.clear()
+    ctx_warm_again = _ReconcileContext.build(cfg)
+    assert meta_reads == []
+    assert ctx_warm_again.radarr_id_to_project == ctx.radarr_id_to_project
+
+    # Error handling: list_project_summaries failure degrades gracefully to empty maps.
+    monkeypatch.setattr(storage, "list_project_summaries", lambda: (_ for _ in ()).throw(RuntimeError("boom")))
+    ctx_err = _ReconcileContext.build(cfg)
+    assert ctx_err.radarr_id_to_project == {}
+    assert ctx_err.ignored_projects == set()
+    assert ctx_err.project_target_codes == {}
 
 
 @pytest.mark.asyncio
