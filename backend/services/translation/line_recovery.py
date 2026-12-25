@@ -10,7 +10,7 @@ from typing import Any, Callable, List, Dict, Optional, Set
 from utils import storage
 from utils.executors import run_in_export_executor
 from utils.language_codes import to_code
-from utils.rate_limiter import RateLimiter, DailyLimitExhausted, translation_rate_limiter, active_model_var
+from utils.rate_limiter import RateLimiter, DailyLimitExhausted, per_model_rate_limiter, active_model_var
 from utils.llm_utils import strip_reasoning_blocks, parse_translations_from_text
 from utils.jobs_manager import update_job, jobs
 from utils.translation_lookup import get_entry_translation
@@ -700,7 +700,7 @@ async def translate_project_missing_lines(job_id: str, project_name: str) -> Non
                             target_lang_name=lang_name,
                             target_lang_code=lang_code,
                             model_name=model_name,
-                            rate_limiter=translation_rate_limiter,
+                            rate_limiter=per_model_rate_limiter.get_limiter(model_name),
                             is_japanese=is_japanese,
                             primary_lang_code=primary_code,
                             translate_lyrics=translate_lyrics,
