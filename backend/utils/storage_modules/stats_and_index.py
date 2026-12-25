@@ -600,14 +600,17 @@ def _load_project_summary_rows(root: Path, projects_root: str) -> List[Dict]:
                 disk_dirs[entry.name] = entry.path
 
     indexed_rows: Optional[List[Dict]] = None
+    radarr_stale = True
     try:
         from utils import metadata_index
         indexed_rows = metadata_index.list_projects_index(projects_root)
+        radarr_stale = metadata_index.is_radarr_index_stale(projects_root)
     except Exception:
         indexed_rows = None
+        radarr_stale = True
 
     use_index = False
-    if indexed_rows is not None:
+    if indexed_rows is not None and not radarr_stale:
         if not disk_dirs and not indexed_rows:
             use_index = True
         elif indexed_rows:
