@@ -1116,6 +1116,281 @@ def test_search_deduplicates_markup_variants_and_skips_tag_only_cues(tm_dir, mon
     assert search_batch_sizes == []
 
 
+def test_ancestor_chain_exact_matches_and_precedence(tm_dir):
+    tm_module._GLOBAL_TM_CACHE.clear()
+    storage.create_project("TM_Grandparent", {"target_language": "Greek"})
+    storage.create_project("TM_Parent", {"target_language": "Greek", "parent_project": "TM_Grandparent"})
+    storage.create_project("TM_Child", {"target_language": "Greek", "parent_project": "TM_Parent"})
+
+    gp_tm = TranslationMemory("TM_Grandparent", lang_code="el")
+    parent_tm = TranslationMemory("TM_Parent", lang_code="el")
+    global_tm = tm_module._get_global_shared_tm("all-MiniLM-L6-v2", "el")
+
+    gp_tm.add_translations(
+        ["Only in grandparent.", "Shared gp and parent.", "Shared all auto."],
+        ["Μόνο παππούς.", "Παππούς νικάει global.", "Παππούς auto."],
+        episode_name="GP_E01",
+        is_user_edited=False,
+    )
+    parent_tm.add_translations(
+        ["Parent auto catchphrase.", "Shared gp and parent.", "Shared all auto."],
+        ["Ατάκα γονέα.", "Γονέας νικάει παππού.", "Γονέας auto."],
+        episode_name="P_E01",
+        is_user_edited=False,
+    )
+    parent_tm.add_translations(
+        ["Parent edited line.", "Edited beats local auto."],
+        ["Επεξεργασμένο γονέα.", "Γονέας edited."],
+        episode_name="P_E02",
+        is_user_edited=True,
+    )
+    # Global automatic row for a line also present in grandparent (grandparent must beat global)
+    global_tm.add_translations(
+        ["Only in grandparent."],
+        ["Global fallback."],
+        episode_name="Other:E01",
+        is_user_edited=False,
+    )
+
+    # First episode of child (no local table yet): inherits parent auto & edited + grandparent
+    child_tm = TranslationMemory("TM_Child", lang_code="el")
+    first_ep_exact = child_tm.get_exact_matches([
+        "Parent auto catchphrase.",
+        "Parent edited line.",
+        "Only in grandparent.",
+        "Shared gp and parent.",
+    ])
+    assert first_ep_exact[0]["target"] == "Ατάκα γονέα."
+    assert first_ep_exact[0]["is_user_edited"] is False
+    assert first_ep_exact[1]["target"] == "Επεξεργασμένο γονέα."
+    assert first_ep_exact[1]["is_user_edited"] is True
+    assert first_ep_exact[2]["target"] == "Μόνο παππούς."
+    assert first_ep_exact[3]["target"] == "Γονέας νικάει παππού."
+
+    # Add local child rows: local beats parent at same edit tier; user-edited beats automatic across scopes
+    child_tm.add_translations(
+        ["Shared all auto.", "Edited beats local auto."],
+        ["Παιδί auto.", "Παιδί auto lose."],
+        episode_name="C_E01",
+        is_user_edited=False,
+    )
+    child_tm.add_translations(
+        ["Parent edited line."],
+        ["Επεξεργασμένο παιδιού."],
+        episode_name="C_E01",
+        is_user_edited=True,
+    )
+
+    exact = child_tm.get_exact_matches([
+        "Shared all auto.",
+        "Parent edited line.",
+        "Edited beats local auto.",
+    ])
+    assert exact[0]["target"] == "Παιδί auto."
+    assert exact[1]["target"] == "Επεξεργασμένο παιδιού."
+    assert exact[1]["is_user_edited"] is True
+    assert exact[2]["target"] == "Γονέας edited."
+    assert exact[2]["is_user_edited"] is True
+
+
+def test_ancestor_chain_search_reuses_single_embedding_batch_and_scope_precedence(tm_dir, monkeypatch):
+    encode_calls = []
+    base_embedder = _Embedder()
+
+    class _CountingEmbedder:
+        def encode(self, texts, **kwargs):
+            encode_calls.append(list(texts))
+            return base_embedder.encode(texts, **kwargs)
+
+    monkeypatch.setattr(TranslationMemory, "_get_embedder", lambda self: _CountingEmbedder())
+    monkeypatch.setattr(tm_module, "_EMBEDDING_VECTOR_CACHE", OrderedDict())
+    tm_module._GLOBAL_TM_CACHE.clear()
+
+    storage.create_project("Search_GP", {"target_language": "Greek"})
+    storage.create_project("Search_Parent", {"target_language": "Greek", "parent_project": "Search_GP"})
+    storage.create_project("Search_Child", {"target_language": "Greek", "parent_project": "Search_Parent"})
+
+    gp_tm = TranslationMemory("Search_GP", lang_code="el")
+    parent_tm = TranslationMemory("Search_Parent", lang_code="el")
+    child_tm = TranslationMemory("Search_Child", lang_code="el")
+
+    gp_tm.add_translations(
+        ["Grandparent unique.", "Shared line."],
+        ["Παππούς μόνο.", "Κοινή παππού."],
+        episode_name="GP_E01",
+    )
+    parent_tm.add_translations(
+        ["Parent unique.", "Shared line.", "Child vs parent."],
+        ["Γονέας μόνο.", "Κοινή γονέα.", "Από γονέα."],
+        episode_name="P_E01",
+    )
+    child_tm.add_translations(
+        ["Child vs parent."],
+        ["Από παιδί."],
+        episode_name="C_E01",
+    )
+
+    tm_module._EMBEDDING_VECTOR_CACHE.clear()
+    encode_calls.clear()
+
+    results = child_tm.search(
+        ["Child vs parent.", "Shared line.", "Parent unique.", "Grandparent unique."],
+        top_k=2,
+        similarity_threshold=0.80,
+    )
+
+    # Embeddings computed exactly once for the whole search across local + parent + grandparent
+    assert len(encode_calls) == 1
+    assert len(encode_calls[0]) == 4
+
+    # Closest-scope precedence on duplicate source lines
+    assert results[0][0]["target"] == "Από παιδί."
+    assert results[0][0]["is_global"] is False
+    assert results[1][0]["target"] == "Κοινή γονέα."
+    assert results[1][0]["is_global"] is False
+    assert results[2][0]["target"] == "Γονέας μόνο."
+    assert results[3][0]["target"] == "Παππούς μόνο."
+    for hits in results.values():
+        for h in hits:
+            assert "_scope_rank" not in h
+
+
+def test_inherit_tm_false_blocks_ancestor_lookups(tm_dir):
+    tm_module._GLOBAL_TM_CACHE.clear()
+    storage.create_project("Flag_GP", {"target_language": "Greek"})
+    storage.create_project("Flag_Parent", {"target_language": "Greek", "parent_project": "Flag_GP"})
+    storage.create_project(
+        "Flag_Child",
+        {"target_language": "Greek", "parent_project": "Flag_Parent", "settings": {"inherit_tm": False}},
+    )
+
+    TranslationMemory("Flag_GP", lang_code="el").add_translations(
+        ["Grandparent line."], ["Γραμμή παππού."], episode_name="GP_E01"
+    )
+    TranslationMemory("Flag_Parent", lang_code="el").add_translations(
+        ["Parent line."], ["Γραμμή γονέα."], episode_name="P_E01"
+    )
+
+    child_tm = TranslationMemory("Flag_Child", lang_code="el")
+    assert child_tm.get_exact_matches(["Parent line.", "Grandparent line."]) == {}
+    assert child_tm.search(["Parent line.", "Grandparent line."], top_k=2, similarity_threshold=0.80) == {}
+
+    # Re-enable on child, disable on parent: child inherits parent, stops before grandparent
+    storage.update_project_metadata("Flag_Child", {"settings": {"inherit_tm": True}})
+    storage.update_project_metadata("Flag_Parent", {"settings": {"inherit_tm": False}})
+
+    exact = child_tm.get_exact_matches(["Parent line.", "Grandparent line."])
+    assert 0 in exact and exact[0]["target"] == "Γραμμή γονέα."
+    assert 1 not in exact
+
+    search_res = child_tm.search(["Parent line.", "Grandparent line."], top_k=2, similarity_threshold=0.80)
+    assert 0 in search_res and search_res[0][0]["target"] == "Γραμμή γονέα."
+    assert 1 not in search_res
+
+
+def test_ancestor_chain_cycle_guard_and_no_duplicate_queries(tm_dir, monkeypatch):
+    tm_module._GLOBAL_TM_CACHE.clear()
+    storage.create_project("Cycle_Self", {"target_language": "Greek", "parent_project": "Cycle_Self"})
+    storage.create_project("Cycle_A", {"target_language": "Greek", "parent_project": "Cycle_B"})
+    storage.create_project("Cycle_B", {"target_language": "Greek", "parent_project": "Cycle_A"})
+
+    TranslationMemory("Cycle_Self", lang_code="el").add_translations(["Self line."], ["Εαυτός."], episode_name="E01")
+    TranslationMemory("Cycle_B", lang_code="el").add_translations(["From B."], ["Από Β."], episode_name="E01")
+
+    self_tm = TranslationMemory("Cycle_Self", lang_code="el")
+    assert self_tm._resolve_ancestor_projects() == []
+    assert self_tm.get_exact_matches(["Self line."])[0]["target"] == "Εαυτός."
+
+    a_tm = TranslationMemory("Cycle_A", lang_code="el")
+    assert a_tm._resolve_ancestor_projects() == ["Cycle_B"]
+
+    queried_labels = []
+    orig_search_table_vectors = tm_module._search_table_vectors
+
+    def _spy_search(table, embeddings, top_k, label):
+        queried_labels.append(label)
+        return orig_search_table_vectors(table, embeddings, top_k, label)
+
+    monkeypatch.setattr(tm_module, "_search_table_vectors", _spy_search)
+    res = a_tm.search(["From B."], top_k=1, similarity_threshold=0.80)
+    assert res[0][0]["target"] == "Από Β."
+    assert queried_labels == ["Ancestor[Cycle_B]"]
+
+
+def test_missing_or_unreadable_ancestor_tables_do_not_create_dirs_and_fall_back(tm_dir):
+    tm_module._GLOBAL_TM_CACHE.clear()
+    storage.create_project("Missing_GP", {"target_language": "Greek"})
+    storage.create_project("Missing_Parent", {"target_language": "Greek", "parent_project": "Missing_GP"})
+    storage.create_project("Missing_Child", {"target_language": "Greek", "parent_project": "Missing_Parent"})
+
+    TranslationMemory("Missing_GP", lang_code="el").add_translations(
+        ["From grandparent."], ["Από παππού."], episode_name="GP_E01"
+    )
+    parent_dir = tm_dir / "Missing_Parent_el"
+    assert not parent_dir.exists()
+
+    child_tm = TranslationMemory("Missing_Child", lang_code="el")
+    exact = child_tm.get_exact_matches(["From grandparent."])
+    search_res = child_tm.search(["From grandparent."], top_k=1, similarity_threshold=0.80)
+
+    assert exact[0]["target"] == "Από παππού."
+    assert search_res[0][0]["target"] == "Από παππού."
+    # Read-only lookup must never create a directory for a parent without a TM
+    assert not parent_dir.exists()
+
+    # Corrupt/unreadable parent directory is non-fatal and falls back to grandparent
+    parent_dir.mkdir(parents=True, exist_ok=True)
+    (parent_dir / "translations.lance").write_text("not a valid lance table", encoding="utf-8")
+    assert child_tm.get_exact_matches(["From grandparent."])[0]["target"] == "Από παππού."
+    assert child_tm.search(["From grandparent."], top_k=1, similarity_threshold=0.80)[0][0]["target"] == "Από παππού."
+
+
+def test_ancestor_lookup_respects_lang_code_isolation(tm_dir):
+    tm_module._GLOBAL_TM_CACHE.clear()
+    storage.create_project("Lang_Parent", {"target_language": "Greek"})
+    storage.create_project("Lang_Child", {"target_language": "Greek", "parent_project": "Lang_Parent"})
+
+    TranslationMemory("Lang_Parent", lang_code="es").add_translations(
+        ["Hello."], ["Hola."], episode_name="P_E01"
+    )
+    TranslationMemory("Lang_Parent", lang_code="el").add_translations(
+        ["Hello."], ["Γεια."], episode_name="P_E01"
+    )
+
+    child_el = TranslationMemory("Lang_Child", lang_code="el")
+    child_fr = TranslationMemory("Lang_Child", lang_code="fr")
+
+    assert child_el.get_exact_matches(["Hello."])[0]["target"] == "Γεια."
+    assert child_fr.get_exact_matches(["Hello."]) == {}
+    assert child_fr.search(["Hello."], top_k=1, similarity_threshold=0.80) == {}
+    assert not (tm_dir / "Lang_Parent_fr").exists()
+
+
+def test_child_tm_write_stats_and_clear_do_not_affect_parent(tm_dir):
+    tm_module._GLOBAL_TM_CACHE.clear()
+    storage.create_project("Scope_Parent", {"target_language": "Greek"})
+    storage.create_project("Scope_Child", {"target_language": "Greek", "parent_project": "Scope_Parent"})
+
+    parent_tm = TranslationMemory("Scope_Parent", lang_code="el")
+    child_tm = TranslationMemory("Scope_Child", lang_code="el")
+
+    parent_tm.add_translations(["Parent line."], ["Γονέας."], episode_name="P_E01")
+    child_tm.add_translations(["Child line."], ["Παιδί."], episode_name="C_E01")
+
+    # Stats remain strictly scoped to each project's own table
+    assert parent_tm.get_stats()["total_records"] == 1
+    assert child_tm.get_stats()["total_records"] == 1
+
+    # Clearing child TM must not modify or delete parent rows
+    child_tm.clear()
+    assert child_tm.get_stats()["total_records"] == 0
+    assert parent_tm.get_stats()["total_records"] == 1
+    assert parent_tm.get_exact_matches(["Parent line."])[0]["target"] == "Γονέας."
+    # Child still inherits parent line after clearing its own table
+    assert child_tm.get_exact_matches(["Parent line."])[0]["target"] == "Γονέας."
+
+
+
 
 
 
