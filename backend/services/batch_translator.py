@@ -106,7 +106,7 @@ def _resolve_batch_cache_expiry_margin(config: Dict, ttl_seconds: int) -> int:
 
 
 def _resolve_batch_cache_min_items(config: Dict) -> int:
-    """Minimum queued items per (project, target_code, model) group to create a cold batch cache."""
+    """Minimum planned LLM requests per (project, target_code, model) group to create a cold batch cache."""
     return max(1, _parse_int_setting(config.get("batch_cache_min_items"), DEFAULT_BATCH_CACHE_MIN_ITEMS))
 
 
@@ -147,6 +147,8 @@ class _WindowContext:
         "bibles",
         "caches",
         "cache_group_info",
+        "group_request_counts",
+        "group_target_names",
         "completed_plans",
         "lock",
         "_key_locks",
@@ -160,6 +162,8 @@ class _WindowContext:
         self.bibles: Dict[tuple, object] = {}            # (project, target_code, model) -> Bible
         self.caches: Dict[tuple, Optional[str]] = {}     # (project, target_code, model) -> cache_name
         self.cache_group_info: Dict[tuple, Tuple[str, bool]] = {}  # key -> (target_name, structured)
+        self.group_request_counts: Optional[Dict[tuple, int]] = None
+        self.group_target_names: Dict[tuple, str] = {}
         self.completed_plans: List["_ItemPlan"] = []
         self.lock = threading.RLock()
         self._key_locks: Dict[tuple, threading.RLock] = {}
@@ -186,6 +190,82 @@ class _WindowContext:
             with self.lock:
                 cache[key] = val
             return val
+
+
+class _PreparedItem:
+    """Intermediate Stage-1 planning state before explicit cache resolution and prompt assembly."""
+    __slots__ = (
+        "item",
+        "project",
+        "episode",
+        "rows",
+        "base_rows",
+        "proj_meta",
+        "options",
+        "target_code",
+        "target_name",
+        "is_primary",
+        "model",
+        "tm",
+        "tm_enabled",
+        "tm_has_search",
+        "tm_sim_threshold",
+        "tm_exact_threshold",
+        "episode_tm_search_results",
+        "followers_by_rep",
+        "untranslated_indices",
+        "use_whole_episode",
+        "prepared_chunks",
+        "planned_request_count",
+    )
+
+    def __init__(
+        self,
+        *,
+        item: Dict,
+        project: str,
+        episode: str,
+        rows: List[Dict],
+        base_rows: List[Dict],
+        proj_meta: Dict,
+        options: Dict,
+        target_code: str,
+        target_name: str,
+        is_primary: bool,
+        model: str,
+        tm: Any,
+        tm_enabled: bool,
+        tm_has_search: bool,
+        tm_sim_threshold: float,
+        tm_exact_threshold: float,
+        episode_tm_search_results: Dict[int, List[Dict]],
+        followers_by_rep: Dict[int, List[int]],
+        untranslated_indices: List[int],
+        use_whole_episode: bool,
+        prepared_chunks: List[Tuple[List[str], List[int]]],
+    ):
+        self.item = item
+        self.project = project
+        self.episode = episode
+        self.rows = rows
+        self.base_rows = base_rows
+        self.proj_meta = proj_meta
+        self.options = options
+        self.target_code = target_code
+        self.target_name = target_name
+        self.is_primary = is_primary
+        self.model = model
+        self.tm = tm
+        self.tm_enabled = tm_enabled
+        self.tm_has_search = tm_has_search
+        self.tm_sim_threshold = tm_sim_threshold
+        self.tm_exact_threshold = tm_exact_threshold
+        self.episode_tm_search_results = episode_tm_search_results
+        self.followers_by_rep = followers_by_rep
+        self.untranslated_indices = untranslated_indices
+        self.use_whole_episode = use_whole_episode
+        self.prepared_chunks = prepared_chunks
+        self.planned_request_count = 1 if use_whole_episode else len(prepared_chunks)
 
 
 class _ItemPlan:
@@ -303,16 +383,17 @@ class BatchTranslator:
 
     # -- planning -----------------------------------------------------------
 
-    def _plan_item(self, item: Dict, config: Dict, *, explicit_cache: Optional[bool] = None):
-        """Build the per-scene requests + reassembly plan for one queue item.
+    def _prepare_item_chunks(self, item: Dict, config: Dict) -> Optional[_PreparedItem]:
+        """Stage 1 planning: load episode rows, apply passthrough and TM/lyrics prefill,
+        deduplicate cues, run episode-level TM semantic search, and compute exact
+        whole-episode or scene/macro-chunk boundaries without assembling prompts.
 
-        Returns ``(plan, [TranslationRequest])`` or ``(None, [])`` if the episode
-        can't be loaded (caller re-pends).
+        Returns ``None`` if the episode cannot be loaded (caller re-pends).
         """
         project, episode = item["project_name"], item["episode_name"]
         data = storage.load_episode(project, episode)
         if not data or not data.get("data"):
-            return None, []
+            return None
         rows = data["data"]
         base_rows = _snapshot_rows(rows)
 
@@ -331,22 +412,6 @@ class BatchTranslator:
         options, target_code, target_name, is_primary, model = _resolve_item_routing(
             item, proj_meta, config
         )
-
-        bible_key = (project, target_code, model)
-        if ctx is not None and explicit_cache is None:
-            bible = ctx.get_or_load(
-                "bible",
-                ctx.bibles,
-                bible_key,
-                lambda: compile_bible(
-                    project, proj_meta, model, target_language=target_name, explicit_cache=False
-                ),
-            )
-        else:
-            use_explicit = bool(explicit_cache) if explicit_cache is not None else False
-            bible = compile_bible(
-                project, proj_meta, model, target_language=target_name, explicit_cache=use_explicit
-            )
 
         # ASS/SSA passthrough events (karaoke timing, vector drawings), disabled song
         # lyrics, and untranslatable text (filler, symbol-only, single-letter ASCII signs)
@@ -439,11 +504,6 @@ class BatchTranslator:
             except Exception as e:
                 logger.warning(f"Batch: failed to apply song lyrics memory for {project}/{episode}: {e}")
 
-        from utils.translation_memory import (
-            build_glossary_matcher,
-            build_priority_glossary_block,
-            filter_glossary_for_chunk,
-        )
         tm_sim_threshold = float(config.get("tm_similarity_threshold", 0.80))
         tm_exact_threshold = float(config.get("tm_exact_match_threshold", 0.95))
 
@@ -497,6 +557,112 @@ class BatchTranslator:
                         episode_tm_search_results[tm_search_indices[local_i]] = matches
             except Exception as e:
                 logger.warning(f"Batch: TM episode-level search failed for {project}/{episode}: {e}")
+
+        prepared_chunks: List[Tuple[List[str], List[int]]] = []
+        if not use_whole_episode and untranslated_indices:
+            configured_max = config.get("max_lines_per_scene", 450)
+            max_lines = max(10, min(configured_max, get_recommended_chunk_size(model)))
+            use_macro = config.get("macro_chunking", True)
+            untranslated_rows = [rows[i] for i in untranslated_indices]
+            if use_macro and max_lines >= 100:
+                scenes = build_macro_chunks(untranslated_rows, max_lines_per_chunk=max_lines, gap_threshold_ms=3000)
+            else:
+                scenes = build_scene_ast(untranslated_rows, gap_threshold_ms=3000, max_lines_per_scene=max_lines)
+
+            for scene in scenes:
+                lines = scene.get("lines", [])
+                start_idx = scene["start_index"]
+                source_texts: List[str] = []
+                indices: List[int] = []
+                for j, line in enumerate(lines):
+                    filtered_idx = start_idx + j
+                    if not (0 <= filtered_idx < len(untranslated_indices)):
+                        continue
+                    global_idx = untranslated_indices[filtered_idx]
+                    row = rows[global_idx] if 0 <= global_idx < len(rows) else line
+                    orig = row.get("original") or ""
+                    if not orig.strip():
+                        continue
+                    source_texts.append(orig)
+                    indices.append(global_idx)
+
+                if not source_texts:
+                    continue
+                prepared_chunks.append((source_texts, indices))
+
+        return _PreparedItem(
+            item=item,
+            project=project,
+            episode=episode,
+            rows=rows,
+            base_rows=base_rows,
+            proj_meta=proj_meta,
+            options=options,
+            target_code=target_code,
+            target_name=target_name,
+            is_primary=is_primary,
+            model=model,
+            tm=tm,
+            tm_enabled=tm_enabled,
+            tm_has_search=tm_has_search,
+            tm_sim_threshold=tm_sim_threshold,
+            tm_exact_threshold=tm_exact_threshold,
+            episode_tm_search_results=episode_tm_search_results,
+            followers_by_rep=dedup_plan.followers_by_rep,
+            untranslated_indices=untranslated_indices,
+            use_whole_episode=use_whole_episode,
+            prepared_chunks=prepared_chunks,
+        )
+
+    def _assemble_prepared_item(
+        self,
+        prepared: _PreparedItem,
+        config: Dict,
+        *,
+        explicit_cache: Optional[bool] = None,
+    ) -> Tuple[_ItemPlan, List[TranslationRequest]]:
+        """Stage 2 planning: compile or read the resolved bible and assemble final
+        ``TranslationRequest`` objects from Stage-1 prepared chunks."""
+        from utils.translation_memory import (
+            build_glossary_matcher,
+            build_priority_glossary_block,
+            filter_glossary_for_chunk,
+        )
+
+        ctx = self._window_ctx
+        project = prepared.project
+        episode = prepared.episode
+        rows = prepared.rows
+        target_code = prepared.target_code
+        target_name = prepared.target_name
+        is_primary = prepared.is_primary
+        model = prepared.model
+        tm = prepared.tm
+        tm_has_search = prepared.tm_has_search
+        tm_sim_threshold = prepared.tm_sim_threshold
+        tm_exact_threshold = prepared.tm_exact_threshold
+        episode_tm_search_results = prepared.episode_tm_search_results
+        proj_meta = (
+            ctx.project_meta.get(project) or prepared.proj_meta
+            if ctx is not None
+            else prepared.proj_meta
+        )
+
+        bible_key = (project, target_code, model)
+        if ctx is not None and explicit_cache is None:
+            bible = ctx.get_or_load(
+                "bible",
+                ctx.bibles,
+                bible_key,
+                lambda: compile_bible(
+                    project, proj_meta, model, target_language=target_name, explicit_cache=False
+                ),
+            )
+        else:
+            use_explicit = bool(explicit_cache) if explicit_cache is not None else False
+            bible = compile_bible(
+                project, proj_meta, model, target_language=target_name, explicit_cache=use_explicit
+            )
 
         def _build_chunk_few_shot(chunk_indices: List[int], chunk_sources: List[str]) -> str:
             if tm is None:
@@ -553,7 +719,8 @@ class BatchTranslator:
                 glossary_matcher = build_glossary_matcher(bible.glossary, vocab=glossary_vocab)
 
         reqs: List[TranslationRequest] = []
-        if use_whole_episode:
+        if prepared.use_whole_episode:
+            untranslated_indices = prepared.untranslated_indices
             whole_lines = [rows[i] for i in untranslated_indices]
             whole_sources = [rows[i].get("original", "") for i in untranslated_indices]
             few_shot_block = _build_chunk_few_shot(untranslated_indices, whole_sources)
@@ -576,37 +743,9 @@ class BatchTranslator:
                 few_shot_context=few_shot_block,
                 collect_new_terms=collect_terms,
             ))
-        elif untranslated_indices:
-            configured_max = config.get("max_lines_per_scene", 450)
-            max_lines = max(10, min(configured_max, get_recommended_chunk_size(model)))
-            use_macro = config.get("macro_chunking", True)
-            untranslated_rows = [rows[i] for i in untranslated_indices]
-            if use_macro and max_lines >= 100:
-                scenes = build_macro_chunks(untranslated_rows, max_lines_per_chunk=max_lines, gap_threshold_ms=3000)
-            else:
-                scenes = build_scene_ast(untranslated_rows, gap_threshold_ms=3000, max_lines_per_scene=max_lines)
-
+        elif prepared.prepared_chunks:
             lookahead_k = config.get("scene_lookahead_lines", 2)
-            for scene in scenes:
-                lines = scene.get("lines", [])
-                start_idx = scene["start_index"]
-                source_texts: List[str] = []
-                indices: List[int] = []
-                for j, line in enumerate(lines):
-                    filtered_idx = start_idx + j
-                    if not (0 <= filtered_idx < len(untranslated_indices)):
-                        continue
-                    global_idx = untranslated_indices[filtered_idx]
-                    row = rows[global_idx] if 0 <= global_idx < len(rows) else line
-                    orig = row.get("original") or ""
-                    if not orig.strip():
-                        continue
-                    source_texts.append(orig)
-                    indices.append(global_idx)
-
-                if not source_texts:
-                    continue
-
+            for source_texts, indices in prepared.prepared_chunks:
                 few_shot_block = _build_chunk_few_shot(indices, source_texts)
 
                 priority_block = ""
@@ -637,13 +776,24 @@ class BatchTranslator:
                 ))
 
         plan = _ItemPlan(
-            item, rows, target_code, is_primary, len(reqs), bible.fingerprint,
-            model=model, tm=tm, tm_enabled=tm_enabled,
-            followers_by_rep=dedup_plan.followers_by_rep,
+            prepared.item, rows, target_code, is_primary, len(reqs), bible.fingerprint,
+            model=model, tm=tm, tm_enabled=prepared.tm_enabled,
+            followers_by_rep=prepared.followers_by_rep,
             target_name=target_name,
-            base_rows=base_rows,
+            base_rows=prepared.base_rows,
         )
         return plan, reqs
+
+    def _plan_item(self, item: Dict, config: Dict, *, explicit_cache: Optional[bool] = None):
+        """Build the per-scene requests + reassembly plan for one queue item.
+
+        Returns ``(plan, [TranslationRequest])`` or ``(None, [])`` if the episode
+        can't be loaded (caller re-pends).
+        """
+        prepared = self._prepare_item_chunks(item, config)
+        if prepared is None:
+            return None, []
+        return self._assemble_prepared_item(prepared, config, explicit_cache=explicit_cache)
 
     @staticmethod
     def _to_inline_request(
@@ -1165,12 +1315,17 @@ class BatchTranslator:
         items: List[Dict],
         config: Dict,
         window_ctx: _WindowContext,
+        *,
+        group_request_counts: Optional[Dict[tuple, int]] = None,
+        group_target_names: Optional[Dict[tuple, str]] = None,
+        io_concurrency: Optional[int] = None,
     ) -> None:
         """Resolve per-(project, target_code, model) explicit Gemini context caches once per window.
 
         Reuses warm caches when remaining TTL exceeds the batch expiry margin. Creates new
-        long-TTL caches only for groups meeting the token floor and minimum item threshold
-        (avoiding storage fees on single-item projects unless configured via batch_cache_min_items).
+        long-TTL caches when planned LLM requests meet ``batch_cache_min_items``, delegating
+        token-floor verification (including 0.75 borderline ``count_tokens`` / calibrated
+        checks and negative-cache cooldowns) to ``cache_manager.get_or_create_cache_async``.
         """
         if not config.get("context_cache_enabled", True):
             return
@@ -1178,148 +1333,211 @@ class BatchTranslator:
         from utils.cache_manager import (
             _CACHE_METADATA_KEYS,
             get_active_cache_name,
-            get_min_cache_tokens,
             get_or_create_cache_async,
             is_model_cache_supported,
         )
-        from utils.token_helper import estimate_tokens
+        from utils.executors import DEFAULT_EXPORT_MAX_WORKERS
         from utils.work_origin import is_japanese_work
 
         batch_ttl = _resolve_batch_cache_ttl(config)
         batch_margin = _resolve_batch_cache_expiry_margin(config, batch_ttl)
-        min_items = _resolve_batch_cache_min_items(config)
+        min_requests = _resolve_batch_cache_min_items(config)
+        if io_concurrency is None:
+            raw_io_conc = config.get("batch_io_concurrency", DEFAULT_EXPORT_MAX_WORKERS)
+            effective_io_conc = max(
+                1, int(raw_io_conc if raw_io_conc is not None else DEFAULT_EXPORT_MAX_WORKERS)
+            )
+        else:
+            effective_io_conc = max(1, int(io_concurrency))
 
-        # Count items per (project, target_code, model) group while populating window_ctx.project_meta.
-        group_counts: Dict[tuple, int] = {}
-        group_target_names: Dict[tuple, str] = {}
-        for it in items:
-            project = it.get("project_name") or ""
-            if not project:
-                continue
-            if project not in window_ctx.project_meta:
+        if group_request_counts is not None:
+            counts = dict(group_request_counts)
+            target_names = dict(group_target_names or {})
+        elif window_ctx.group_request_counts is not None:
+            counts = dict(window_ctx.group_request_counts)
+            target_names = dict(window_ctx.group_target_names)
+        else:
+            # Fallback for standalone direct callers of _resolve_window_caches(items, config, window_ctx).
+            counts = {}
+            target_names = {}
+            for it in items:
+                project = it.get("project_name") or ""
+                if not project:
+                    continue
+                if project not in window_ctx.project_meta:
+                    try:
+                        window_ctx.project_meta[project] = (
+                            await asyncio.to_thread(storage.load_project_metadata, project) or {}
+                        )
+                    except Exception as e:
+                        logger.warning(f"Batch: failed loading project metadata for {project}: {e}")
+                        window_ctx.project_meta[project] = {}
+                proj_meta = window_ctx.project_meta[project]
+                _, target_code, target_name, _, model = _resolve_item_routing(it, proj_meta, config)
+                group_key = (project, target_code, model)
+                counts[group_key] = counts.get(group_key, 0) + 1
+                target_names.setdefault(group_key, target_name)
+
+        if not counts:
+            return
+
+        # Ensure project metadata is loaded for every project present in counts.
+        for project in dict.fromkeys(gkey[0] for gkey in counts):
+            with window_ctx.lock:
+                has_meta = project in window_ctx.project_meta
+            if not has_meta:
                 try:
-                    window_ctx.project_meta[project] = (
-                        await asyncio.to_thread(storage.load_project_metadata, project) or {}
-                    )
+                    loaded_meta = await asyncio.to_thread(storage.load_project_metadata, project) or {}
                 except Exception as e:
                     logger.warning(f"Batch: failed loading project metadata for {project}: {e}")
-                    window_ctx.project_meta[project] = {}
-            proj_meta = window_ctx.project_meta[project]
-            _, target_code, target_name, _, model = _resolve_item_routing(it, proj_meta, config)
-            group_key = (project, target_code, model)
-            group_counts[group_key] = group_counts.get(group_key, 0) + 1
-            group_target_names.setdefault(group_key, target_name)
+                    loaded_meta = {}
+                with window_ctx.lock:
+                    window_ctx.project_meta.setdefault(project, loaded_meta)
 
-        for group_key, count in group_counts.items():
+        cache_sem = asyncio.Semaphore(effective_io_conc)
+
+        async def _resolve_group(group_key: tuple, planned_requests: int) -> None:
             project, target_code, model = group_key
-            target_name = group_target_names[group_key]
-            proj_meta = window_ctx.project_meta.get(project) or {}
+            if planned_requests <= 0:
+                with window_ctx.lock:
+                    window_ctx.caches[group_key] = None
+                return
 
             if not is_model_cache_supported(model):
-                window_ctx.caches[group_key] = None
-                continue
+                with window_ctx.lock:
+                    window_ctx.caches[group_key] = None
+                return
 
-            has_warm_meta = bool(
-                proj_meta.get("context_cache_name") or proj_meta.get("context_cache_slots")
-            )
-            if count < min_items and not has_warm_meta:
-                # Single-request project with no warm cache: skip explicit cache creation
-                # so storage fees do not outweigh token savings; _plan_item compiles uncached.
-                window_ctx.caches[group_key] = None
-                continue
+            async with cache_sem:
+                with window_ctx.lock:
+                    proj_meta = dict(window_ctx.project_meta.get(project) or {})
+                target_name = target_names.get(group_key) or proj_meta.get("target_language", "Greek")
 
-            try:
-                bible_cached = await asyncio.to_thread(
-                    compile_bible,
-                    project,
-                    proj_meta,
-                    model,
-                    target_language=target_name,
-                    explicit_cache=True,
+                has_warm_meta = bool(
+                    proj_meta.get("context_cache_name") or proj_meta.get("context_cache_slots")
                 )
-            except Exception as e:
-                logger.warning(f"Batch: explicit cache bible compilation failed for {group_key}: {e}")
-                window_ctx.caches[group_key] = None
-                continue
+                if planned_requests < min_requests and not has_warm_meta:
+                    # Single-request group with no warm cache: skip explicit cache creation
+                    # so storage fees do not outweigh token savings; Stage 2 compiles uncached.
+                    with window_ctx.lock:
+                        window_ctx.caches[group_key] = None
+                    return
 
-            japanese_work = is_japanese_work(proj_meta)
-            warm_name = get_active_cache_name(
-                proj_meta,
-                model,
-                target_language=target_name,
-                structured=bible_cached.structured,
-                ttl_seconds=batch_ttl,
-                expiry_margin_seconds=batch_margin,
-                japanese_work=japanese_work,
-                system_instruction=bible_cached.system_instruction,
-            )
-            meets_token_floor = (
-                estimate_tokens(bible_cached.system_instruction) >= get_min_cache_tokens(model)
-            )
-
-            resolved_cache_name: Optional[str] = None
-            if warm_name is not None or (count >= min_items and meets_token_floor):
                 try:
-                    cache_meta_copy = dict(proj_meta)
-                    cache_info = await get_or_create_cache_async(
-                        cache_meta_copy,
-                        model,
-                        bible_cached.system_instruction,
-                        target_language=target_name,
-                        structured=bible_cached.structured,
-                        japanese_work=japanese_work,
-                        ttl_seconds=batch_ttl,
-                        expiry_margin_seconds=batch_margin,
-                        project_name=project,
-                    )
-                    updated_cache_meta = None
-                    if isinstance(cache_info, tuple):
-                        resolved_cache_name = cache_info[0]
-                        if len(cache_info) > 1 and isinstance(cache_info[1], dict):
-                            updated_cache_meta = cache_info[1]
-                    elif isinstance(cache_info, dict):
-                        resolved_cache_name = (
-                            cache_info.get("name") or cache_info.get("context_cache_name")
-                        )
-                        updated_cache_meta = cache_info
-                    else:
-                        resolved_cache_name = cache_info
-
-                    if updated_cache_meta is not None:
-                        merged_meta = dict(proj_meta)
-                        for key in _CACHE_METADATA_KEYS:
-                            if key in updated_cache_meta:
-                                merged_meta[key] = updated_cache_meta[key]
-                        window_ctx.project_meta[project] = merged_meta
-                        proj_meta = merged_meta
-                except Exception as ce:
-                    logger.warning(
-                        f"Batch: context cache setup skipped for {project} ({target_code}, {model}): {ce}"
-                    )
-                    resolved_cache_name = None
-
-            if resolved_cache_name:
-                window_ctx.caches[group_key] = resolved_cache_name
-                window_ctx.bibles[group_key] = bible_cached
-                window_ctx.cache_group_info[group_key] = (target_name, bible_cached.structured)
-                logger.info(
-                    f"Batch: using Gemini context cache '{resolved_cache_name}' for "
-                    f"{project} ({target_code}, {model}, {count} item(s), ttl={batch_ttl}s)."
-                )
-            else:
-                window_ctx.caches[group_key] = None
-                terms = (bible_cached.glossary or {}).get("terms") or []
-                if not bible_cached.glossary_in_system or len(terms) <= SYSTEM_GLOSSARY_LIMIT:
-                    window_ctx.bibles[group_key] = bible_cached
-                else:
-                    window_ctx.bibles[group_key] = await asyncio.to_thread(
+                    bible_cached = await asyncio.to_thread(
                         compile_bible,
                         project,
                         proj_meta,
                         model,
                         target_language=target_name,
-                        explicit_cache=False,
+                        explicit_cache=True,
                     )
+                except Exception as e:
+                    logger.warning(f"Batch: explicit cache bible compilation failed for {group_key}: {e}")
+                    with window_ctx.lock:
+                        window_ctx.caches[group_key] = None
+                    return
+
+                japanese_work = is_japanese_work(proj_meta)
+                warm_name = get_active_cache_name(
+                    proj_meta,
+                    model,
+                    target_language=target_name,
+                    structured=bible_cached.structured,
+                    ttl_seconds=batch_ttl,
+                    expiry_margin_seconds=batch_margin,
+                    japanese_work=japanese_work,
+                    system_instruction=bible_cached.system_instruction,
+                )
+
+                resolved_cache_name: Optional[str] = None
+                if warm_name is not None or planned_requests >= min_requests:
+                    try:
+                        cache_meta_copy = dict(proj_meta)
+                        if isinstance(cache_meta_copy.get("context_cache_slots"), dict):
+                            cache_meta_copy["context_cache_slots"] = {
+                                k: dict(v) if isinstance(v, dict) else v
+                                for k, v in cache_meta_copy["context_cache_slots"].items()
+                            }
+                        cache_info = await get_or_create_cache_async(
+                            cache_meta_copy,
+                            model,
+                            bible_cached.system_instruction,
+                            target_language=target_name,
+                            structured=bible_cached.structured,
+                            japanese_work=japanese_work,
+                            ttl_seconds=batch_ttl,
+                            expiry_margin_seconds=batch_margin,
+                            project_name=project,
+                        )
+                        updated_cache_meta = None
+                        if isinstance(cache_info, tuple):
+                            resolved_cache_name = cache_info[0]
+                            if len(cache_info) > 1 and isinstance(cache_info[1], dict):
+                                updated_cache_meta = cache_info[1]
+                        elif isinstance(cache_info, dict):
+                            resolved_cache_name = (
+                                cache_info.get("name") or cache_info.get("context_cache_name")
+                            )
+                            updated_cache_meta = cache_info
+                        else:
+                            resolved_cache_name = cache_info
+
+                        if updated_cache_meta is not None:
+                            with window_ctx.get_key_lock("project_meta", project):
+                                with window_ctx.lock:
+                                    current_meta = dict(window_ctx.project_meta.get(project) or proj_meta)
+                                merged_meta = dict(current_meta)
+                                for key in _CACHE_METADATA_KEYS:
+                                    if key in updated_cache_meta:
+                                        if (
+                                            key == "context_cache_slots"
+                                            and isinstance(merged_meta.get(key), dict)
+                                            and isinstance(updated_cache_meta[key], dict)
+                                        ):
+                                            merged_slots = dict(merged_meta[key])
+                                            merged_slots.update(updated_cache_meta[key])
+                                            merged_meta[key] = merged_slots
+                                        else:
+                                            merged_meta[key] = updated_cache_meta[key]
+                                with window_ctx.lock:
+                                    window_ctx.project_meta[project] = merged_meta
+                                proj_meta = merged_meta
+                    except Exception as ce:
+                        logger.warning(
+                            f"Batch: context cache setup skipped for {project} ({target_code}, {model}): {ce}"
+                        )
+                        resolved_cache_name = None
+
+                if resolved_cache_name:
+                    with window_ctx.lock:
+                        window_ctx.caches[group_key] = resolved_cache_name
+                        window_ctx.bibles[group_key] = bible_cached
+                        window_ctx.cache_group_info[group_key] = (target_name, bible_cached.structured)
+                    logger.info(
+                        f"Batch: using Gemini context cache '{resolved_cache_name}' for "
+                        f"{project} ({target_code}, {model}, {planned_requests} request(s), ttl={batch_ttl}s)."
+                    )
+                else:
+                    terms = (bible_cached.glossary or {}).get("terms") or []
+                    if not bible_cached.glossary_in_system or len(terms) <= SYSTEM_GLOSSARY_LIMIT:
+                        uncached_bible = bible_cached
+                    else:
+                        uncached_bible = await asyncio.to_thread(
+                            compile_bible,
+                            project,
+                            proj_meta,
+                            model,
+                            target_language=target_name,
+                            explicit_cache=False,
+                        )
+                    with window_ctx.lock:
+                        window_ctx.caches[group_key] = None
+                        window_ctx.bibles[group_key] = uncached_bible
+
+        await asyncio.gather(
+            *(_resolve_group(group_key, planned_requests) for group_key, planned_requests in counts.items())
+        )
 
     @staticmethod
     async def _invalidate_stale_batch_caches(
@@ -1429,19 +1647,84 @@ class BatchTranslator:
         window_ctx = _WindowContext()
         self._window_ctx = window_ctx
         try:
-            # Resolve explicit context caches per (project, target_code, model) once per window
-            # before planning so eligible groups compile with explicit_cache=True.
-            await self._resolve_window_caches(items, config, window_ctx)
-
             plan_sem = asyncio.Semaphore(io_concurrency)
+            custom_plan_item = (
+                getattr(self._plan_item, "__func__", None) is not BatchTranslator._plan_item
+            )
 
-            async def _plan_one(it: Dict):
+            # Stage 1: prepare episode chunks (load rows, passthrough, TM/lyrics prefill,
+            # dedup, TM semantic search, and exact chunk boundaries) before cache resolution.
+            async def _prepare_one(it: Dict):
                 async with plan_sem:
+                    if custom_plan_item:
+                        try:
+                            plan, reqs = await asyncio.to_thread(self._plan_item, it, config)
+                        except Exception as e:
+                            logger.warning(f"Batch: planning failed for {it['id']}: {e}")
+                            plan, reqs = None, []
+                        if not plan:
+                            await asyncio.to_thread(self.queue.repend, it["id"])
+                            return ("repended", it, None, None)
+                        return ("custom_planned", it, plan, reqs)
+
                     try:
-                        plan, reqs = await asyncio.to_thread(self._plan_item, it, config)
+                        prepared = await asyncio.to_thread(self._prepare_item_chunks, it, config)
                     except Exception as e:
                         logger.warning(f"Batch: planning failed for {it['id']}: {e}")
-                        plan, reqs = None, []
+                        prepared = None
+                    if prepared is None:
+                        await asyncio.to_thread(self.queue.repend, it["id"])
+                        return ("repended", it, None, None)
+                    return ("prepared", it, prepared, None)
+
+            prepared_results = await asyncio.gather(*(_prepare_one(it) for it in items))
+
+            # Count exact planned LLM requests per (project, target_code, model),
+            # excluding failed loads and 0-request (100% TM-hit / already-translated) items.
+            group_request_counts: Dict[tuple, int] = {}
+            group_target_names: Dict[tuple, str] = {}
+            for stage1_status, it, payload, extra_reqs in prepared_results:
+                if stage1_status == "prepared" and payload is not None:
+                    if payload.planned_request_count > 0:
+                        gkey = (payload.project, payload.target_code, payload.model)
+                        group_request_counts[gkey] = (
+                            group_request_counts.get(gkey, 0) + payload.planned_request_count
+                        )
+                        group_target_names.setdefault(gkey, payload.target_name)
+                elif stage1_status == "custom_planned" and payload is not None:
+                    if extra_reqs:
+                        effective_model = payload.model or default_model
+                        gkey = (payload.item["project_name"], payload.target_code, effective_model)
+                        group_request_counts[gkey] = (
+                            group_request_counts.get(gkey, 0) + len(extra_reqs)
+                        )
+                        if payload.target_name:
+                            group_target_names.setdefault(gkey, payload.target_name)
+
+            window_ctx.group_request_counts = group_request_counts
+            window_ctx.group_target_names = group_target_names
+
+            # Resolve explicit context caches per (project, target_code, model) between Stage 1
+            # and Stage 2 using planned LLM request counts.
+            await self._resolve_window_caches(items, config, window_ctx)
+
+            # Stage 2: assemble final prompts using resolved window_ctx.bibles[group_key],
+            # and complete 0-request items locally.
+            async def _assemble_one(stage1_entry):
+                stage1_status, it, payload, extra_reqs = stage1_entry
+                if stage1_status == "repended":
+                    return ("repended", it, None, [])
+                async with plan_sem:
+                    if stage1_status == "custom_planned":
+                        plan, reqs = payload, extra_reqs
+                    else:
+                        try:
+                            plan, reqs = await asyncio.to_thread(
+                                self._assemble_prepared_item, payload, config
+                            )
+                        except Exception as e:
+                            logger.warning(f"Batch: planning failed for {it['id']}: {e}")
+                            plan, reqs = None, []
                     if not plan:
                         await asyncio.to_thread(self.queue.repend, it["id"])
                         return ("repended", it, None, [])
@@ -1471,7 +1754,9 @@ class BatchTranslator:
                             return ("repended", it, None, [])
                     return ("planned", it, plan, reqs)
 
-            planned_results = await asyncio.gather(*(_plan_one(it) for it in items))
+            planned_results = await asyncio.gather(
+                *(_assemble_one(entry) for entry in prepared_results)
+            )
 
             # Group planned items by resolved model in deterministic `items` order so
             # Gemini inline batch responses remain strictly index-aligned and one

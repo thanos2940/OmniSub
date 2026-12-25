@@ -2917,3 +2917,487 @@ def test_saving_several_episodes_of_a_project_at_once_does_not_deadlock(monkeypa
         thread.join(max(0, deadline - time.monotonic()))
     assert not any(thread.is_alive() for thread in threads)
     assert len(saved) == 15 * len(episodes)
+
+
+@pytest.mark.parametrize("lang_name,lang_code", [("Spanish", "es"), ("French", "fr"), ("German", "de")])
+def test_run_once_borderline_language_delegates_to_cache_manager_and_attaches_cache(
+    monkeypatch, lang_name, lang_code
+):
+    """Spanish/French/German base instructions in the 675-899 Flash borderline band reach
+    cache_manager.get_or_create_cache_async, pass count_tokens verification, and attach cached_content."""
+    import asyncio
+    import json
+    import sys
+    import types
+    from datetime import datetime, timedelta, timezone
+    from services import batch_translator as bt_mod
+    from services.prompt_assembler import compile_bible
+    from utils import cache_manager as cm
+    from utils.token_helper import estimate_tokens
+
+    model = "gemini-2.5-flash"
+    proj_meta = {
+        "show_name": f"Borderline{lang_name}",
+        "target_language": lang_name,
+        "glossary": {"terms": []},
+        "context_guide": "",
+    }
+    # Confirm the compiled instruction actually sits inside the Flash borderline band [675, 899].
+    bible_probe = compile_bible("", proj_meta, model, target_language=lang_name, explicit_cache=True)
+    est_tokens = estimate_tokens(bible_probe.system_instruction)
+    assert 675 <= est_tokens < cm.get_min_cache_tokens(model), (
+        f"Expected {lang_name} base instruction in [675, 900), got {est_tokens}"
+    )
+
+    episodes = {
+        "E01": _timed_rows(["Good morning.", "See you soon."]),
+        "E02": _timed_rows(["Good evening.", "Take care."]),
+    }
+
+    monkeypatch.setattr(
+        bt_mod.storage,
+        "load_episode",
+        lambda p, e: {"data": [dict(r, translations=dict(r["translations"])) for r in episodes[e]]},
+    )
+    monkeypatch.setattr(bt_mod.storage, "load_project_metadata", lambda p: dict(proj_meta))
+    monkeypatch.setattr(bt_mod.storage, "load_resolved_project_metadata", lambda p: dict(proj_meta))
+    monkeypatch.setattr(bt_mod.storage, "load_episode_metadata", lambda p, e: {})
+    monkeypatch.setattr(bt_mod.storage, "save_episode", lambda *a, **kw: None)
+    monkeypatch.setattr(bt_mod.storage, "get_project_line_frequencies", lambda p: {})
+
+    cm.clear_token_count_cache()
+    count_token_calls = []
+    cache_create_calls = []
+    submitted_src = []
+
+    class FakeModels:
+        def count_tokens(self, model, contents):
+            count_token_calls.append(model)
+            return types.SimpleNamespace(total_tokens=1080)
+
+    class FakeCaches:
+        def create(self, model, config):
+            cache_create_calls.append(model)
+            return types.SimpleNamespace(
+                name=f"cachedContents/borderline-{lang_code}",
+                model=model,
+                expire_time=datetime.now(timezone.utc) + timedelta(hours=4),
+            )
+
+    class FakeBatches:
+        def create(self, model, src):
+            submitted_src.extend(src)
+            return types.SimpleNamespace(name=f"batches/borderline-{lang_code}")
+
+        def get(self, name):
+            return types.SimpleNamespace(
+                name=name,
+                state="JOB_STATE_SUCCEEDED",
+                dest=types.SimpleNamespace(
+                    inlined_responses=[
+                        types.SimpleNamespace(
+                            response=types.SimpleNamespace(
+                                text=json.dumps({"lines": [{"i": 1, "t": "Tr1"}, {"i": 2, "t": "Tr2"}]})
+                            )
+                        ),
+                        types.SimpleNamespace(
+                            response=types.SimpleNamespace(
+                                text=json.dumps({"lines": [{"i": 1, "t": "Tr3"}, {"i": 2, "t": "Tr4"}]})
+                            )
+                        ),
+                    ]
+                ),
+            )
+
+    class FakeClient:
+        def __init__(self):
+            self.models = FakeModels()
+            self.caches = FakeCaches()
+            self.batches = FakeBatches()
+
+    from google.genai import types as real_genai_types
+    fake_genai = types.SimpleNamespace(Client=FakeClient, types=real_genai_types)
+    fake_google = sys.modules.get("google") or types.ModuleType("google")
+    monkeypatch.setattr(fake_google, "genai", fake_genai, raising=False)
+    monkeypatch.setitem(sys.modules, "google.genai", fake_genai)
+    monkeypatch.setattr(cm, "_get_client", lambda: FakeClient())
+
+    async def no_persist(*a, **kw):
+        return None
+
+    monkeypatch.setattr(cm, "persist_cache_metadata_async", no_persist)
+
+    async def fast_sleep(_):
+        return None
+
+    monkeypatch.setattr(asyncio, "sleep", fast_sleep)
+    monkeypatch.setattr("services.engine_policy.takes_queue", lambda engine, cfg: True)
+
+    class FakeQueue:
+        def __init__(self):
+            self.repended = []
+            self.updated = []
+
+        def claim_backlog_window(self, n):
+            return [
+                {"id": "b1", "project_name": f"Borderline{lang_name}", "episode_name": "E01"},
+                {"id": "b2", "project_name": f"Borderline{lang_name}", "episode_name": "E02"},
+            ]
+
+        def repend(self, item_id):
+            self.repended.append(item_id)
+
+        def update_status(self, item_id, **kwargs):
+            self.updated.append((item_id, kwargs))
+
+    bt = BatchTranslator()
+    bt.queue = FakeQueue()
+    monkeypatch.setattr(bt, "_over_budget", lambda cfg: False)
+
+    applied = asyncio.run(bt.run_once({
+        "batch_api_enabled": True,
+        "queue_worker_paused": False,
+        "tm_enabled": False,
+        "context_cache_enabled": True,
+        "default_translation_model": model,
+    }))
+    assert applied == 2
+    assert bt.queue.repended == []
+    assert len(count_token_calls) == 1
+    assert len(cache_create_calls) == 1
+    assert len(submitted_src) == 2
+    for inline_req in submitted_src:
+        assert inline_req.config.cached_content == f"cachedContents/borderline-{lang_code}"
+        assert inline_req.config.system_instruction is None
+
+
+@pytest.mark.parametrize("mode", ["long_movie", "scenes_mode"])
+def test_run_once_single_multi_request_item_creates_cache_without_duplicate_reads(monkeypatch, mode):
+    """A single queued movie (>1200 cues) or single scene-mode episode emitting >=2 chunks creates
+    and attaches an explicit cache under default batch_cache_min_items=2 without duplicate reads."""
+    import asyncio
+    import json
+    import sys
+    import types
+    from services import batch_translator as bt_mod
+
+    proj_meta = {
+        "show_name": "SingleMultiReq",
+        "target_language": "Greek",
+        "glossary": {"terms": []},
+        "context_guide": "Feature film guide.",
+    }
+    if mode == "long_movie":
+        rows = _episode_rows_with_pauses(1250, pause_every=50, pause_ms=4000)
+        extra_cfg = {"episode_request_mode": "auto", "whole_episode_max_cues": 1200}
+    else:
+        rows = _episode_rows_with_pauses(25, pause_every=10, pause_ms=4000)
+        extra_cfg = {"episode_request_mode": "scenes", "max_lines_per_scene": 10}
+
+    load_episode_calls = []
+
+    def spy_load_episode(p, e):
+        load_episode_calls.append((p, e))
+        return {"data": [dict(r, translations=dict(r["translations"])) for r in rows]}
+
+    monkeypatch.setattr(bt_mod.storage, "load_episode", spy_load_episode)
+    monkeypatch.setattr(bt_mod.storage, "load_project_metadata", lambda p: dict(proj_meta))
+    monkeypatch.setattr(bt_mod.storage, "load_resolved_project_metadata", lambda p: dict(proj_meta))
+    monkeypatch.setattr(bt_mod.storage, "load_episode_metadata", lambda p, e: {})
+    monkeypatch.setattr(bt_mod.storage, "save_episode", lambda *a, **kw: None)
+
+    cache_calls = []
+
+    async def fake_get_or_create_cache_async(meta, model_name, system_instruction, **kwargs):
+        cache_calls.append((model_name, kwargs))
+        return "cachedContents/single-multi-req", {
+            **meta,
+            "context_cache_name": "cachedContents/single-multi-req",
+        }
+
+    monkeypatch.setattr("utils.cache_manager.get_or_create_cache_async", fake_get_or_create_cache_async)
+
+    submitted_src = []
+
+    class FakeBatches:
+        def create(self, model, src):
+            submitted_src.extend(src)
+            return types.SimpleNamespace(name="batches/single-multi")
+
+        def get(self, name):
+            responses = []
+            for req in submitted_src:
+                prompt_text = req.contents[0].parts[0].text
+                line_nums = [
+                    int(line.split("| ", 1)[0])
+                    for line in prompt_text.splitlines()
+                    if "| " in line and line.split("| ", 1)[0].isdigit()
+                ]
+                responses.append(
+                    types.SimpleNamespace(
+                        response=types.SimpleNamespace(
+                            text=json.dumps({
+                                "lines": [{"i": n, "t": f"Μετάφραση {n}"} for n in line_nums],
+                                "new_terms": [],
+                            })
+                        )
+                    )
+                )
+            return types.SimpleNamespace(
+                name=name,
+                state="JOB_STATE_SUCCEEDED",
+                dest=types.SimpleNamespace(inlined_responses=responses),
+            )
+
+    class FakeClient:
+        def __init__(self):
+            self.batches = FakeBatches()
+
+    from google.genai import types as real_genai_types
+    fake_genai = types.SimpleNamespace(Client=FakeClient, types=real_genai_types)
+    fake_google = sys.modules.get("google") or types.ModuleType("google")
+    monkeypatch.setattr(fake_google, "genai", fake_genai, raising=False)
+    monkeypatch.setitem(sys.modules, "google.genai", fake_genai)
+
+    async def fast_sleep(_):
+        return None
+
+    monkeypatch.setattr(asyncio, "sleep", fast_sleep)
+    monkeypatch.setattr("services.engine_policy.takes_queue", lambda engine, cfg: True)
+
+    class FakeQueue:
+        def __init__(self):
+            self.repended = []
+            self.updated = []
+
+        def claim_backlog_window(self, n):
+            return [{"id": "m1", "project_name": "SingleMultiReq", "episode_name": "Movie01"}]
+
+        def repend(self, item_id):
+            self.repended.append(item_id)
+
+        def update_status(self, item_id, **kwargs):
+            self.updated.append((item_id, kwargs))
+
+    bt = BatchTranslator()
+    bt.queue = FakeQueue()
+    monkeypatch.setattr(bt, "_over_budget", lambda cfg: False)
+
+    applied = asyncio.run(bt.run_once({
+        "batch_api_enabled": True,
+        "queue_worker_paused": False,
+        "tm_enabled": False,
+        "context_cache_enabled": True,
+        "default_translation_model": "gemini-flash-lite-latest",
+        **extra_cfg,
+    }))
+    assert applied == 1
+    assert bt.queue.repended == []
+    # Episode was split into >=2 chunk requests and met default batch_cache_min_items=2.
+    assert len(submitted_src) >= 2
+    assert len(cache_calls) == 1
+    for inline_req in submitted_src:
+        assert inline_req.config.cached_content == "cachedContents/single-multi-req"
+        assert inline_req.config.system_instruction is None
+    # Episode loaded once in Stage 1 (+ once inside _save_merged), never duplicated in Stage 2.
+    assert len(load_episode_calls) == 2
+
+
+def test_run_once_two_100_percent_tm_hit_episodes_skip_cold_cache_and_complete_locally(monkeypatch):
+    """A 2-episode group where both episodes are 100% TM-hit produces 0 planned requests,
+    skips cold cache creation, does not submit a batch job, and completes both items locally."""
+    import asyncio
+    import sys
+    import types
+    import utils.translation_memory as tm_mod
+    from services import batch_translator as bt_mod
+
+    proj_meta = {
+        "show_name": "AllTMShow",
+        "target_language": "Greek",
+        "glossary": {"terms": []},
+        "context_guide": "Guide.",
+    }
+    episodes = {
+        "E01": _timed_rows(["Hello.", "Goodbye."]),
+        "E02": _timed_rows(["Hello.", "Thank you."]),
+    }
+
+    monkeypatch.setattr(
+        bt_mod.storage,
+        "load_episode",
+        lambda p, e: {"data": [dict(r, translations=dict(r["translations"])) for r in episodes[e]]},
+    )
+    monkeypatch.setattr(bt_mod.storage, "load_project_metadata", lambda p: dict(proj_meta))
+    monkeypatch.setattr(bt_mod.storage, "load_resolved_project_metadata", lambda p: dict(proj_meta))
+    monkeypatch.setattr(bt_mod.storage, "load_episode_metadata", lambda p, e: {})
+    monkeypatch.setattr(bt_mod.storage, "save_episode", lambda *a, **kw: None)
+    monkeypatch.setattr(bt_mod.storage, "get_project_line_frequencies", lambda p: {})
+
+    class FullHitTM:
+        def __init__(self, project, lang_code=None):
+            self.project = project
+            self.lang_code = lang_code
+
+        def get_exact_matches(self, source_lines, **kwargs):
+            mapping = {"Hello.": "Γεια.", "Goodbye.": "Αντίο.", "Thank you.": "Ευχαριστώ."}
+            return {i: mapping[s] for i, s in enumerate(source_lines) if s in mapping}
+
+        def add_translations(self, *a, **kw):
+            return 0
+
+    monkeypatch.setattr(tm_mod, "TranslationMemory", FullHitTM)
+
+    cache_calls = []
+
+    async def spy_get_or_create_cache_async(*a, **kw):
+        cache_calls.append((a, kw))
+        return "cachedContents/should-not-create", {}
+
+    monkeypatch.setattr("utils.cache_manager.get_or_create_cache_async", spy_get_or_create_cache_async)
+
+    batch_creates = []
+
+    class FakeBatches:
+        def create(self, model, src):
+            batch_creates.append((model, src))
+            return types.SimpleNamespace(name="batches/unexpected")
+
+    class FakeClient:
+        def __init__(self):
+            self.batches = FakeBatches()
+
+    from google.genai import types as real_genai_types
+    fake_genai = types.SimpleNamespace(Client=FakeClient, types=real_genai_types)
+    fake_google = sys.modules.get("google") or types.ModuleType("google")
+    monkeypatch.setattr(fake_google, "genai", fake_genai, raising=False)
+    monkeypatch.setitem(sys.modules, "google.genai", fake_genai)
+    monkeypatch.setattr("services.engine_policy.takes_queue", lambda engine, cfg: True)
+
+    class FakeQueue:
+        def __init__(self):
+            self.repended = []
+            self.updated = []
+
+        def claim_backlog_window(self, n):
+            return [
+                {"id": "tm1", "project_name": "AllTMShow", "episode_name": "E01"},
+                {"id": "tm2", "project_name": "AllTMShow", "episode_name": "E02"},
+            ]
+
+        def repend(self, item_id):
+            self.repended.append(item_id)
+
+        def update_status(self, item_id, **kwargs):
+            self.updated.append((item_id, kwargs))
+
+    bt = BatchTranslator()
+    bt.queue = FakeQueue()
+    monkeypatch.setattr(bt, "_over_budget", lambda cfg: False)
+
+    applied = asyncio.run(bt.run_once({
+        "batch_api_enabled": True,
+        "queue_worker_paused": False,
+        "tm_enabled": True,
+        "context_cache_enabled": True,
+        "default_translation_model": "gemini-flash-lite-latest",
+    }))
+    assert applied == 2
+    assert bt.queue.repended == []
+    assert [item_id for item_id, _ in bt.queue.updated] == ["tm1", "tm2"]
+    assert all(kw["status"] == "completed" for _, kw in bt.queue.updated)
+    assert cache_calls == []
+    assert batch_creates == []
+
+
+def test_resolve_window_caches_concurrent_bounded_and_preserves_same_project_slots(monkeypatch):
+    """Multi-group cache resolution runs concurrently up to io_concurrency and merges
+    context_cache_slots per project without racing or clobbering sibling language slots."""
+    import asyncio
+    from services import batch_translator as bt_mod
+    from services.batch_translator import _WindowContext
+    from services.prompt_assembler import Bible
+
+    model = "gemini-2.5-flash"
+    monkeypatch.setattr(
+        bt_mod.storage,
+        "load_project_metadata",
+        lambda p: {"target_language": "Greek", "glossary": {"terms": []}},
+    )
+    monkeypatch.setattr(
+        bt_mod,
+        "compile_bible",
+        lambda project, proj_meta, m, target_language=None, explicit_cache=False: Bible(
+            project_name=project,
+            target_language=target_language or "Greek",
+            system_instruction=f"SYS::{project}::{target_language}",
+            fingerprint=f"fp-{project}-{target_language}",
+            glossary={"terms": []},
+            structured=True,
+            model_name=m,
+            glossary_in_system=True,
+        ),
+    )
+
+    active = {"cur": 0, "max": 0}
+
+    async def fake_get_or_create_cache_async(meta, model_name, system_instruction, **kwargs):
+        active["cur"] += 1
+        active["max"] = max(active["max"], active["cur"])
+        try:
+            await asyncio.sleep(0.03)
+            lang = kwargs["target_language"]
+            proj = kwargs["project_name"]
+            slot_key = f"{model_name}::{lang}"
+            cache_name = f"cachedContents/{proj}-{lang}"
+            updated_slots = dict(meta.get("context_cache_slots") or {})
+            updated_slots[slot_key] = {"name": cache_name, "fingerprint": f"fp-{proj}-{lang}"}
+            return cache_name, {
+                **meta,
+                "context_cache_name": cache_name,
+                "context_cache_slots": updated_slots,
+            }
+        finally:
+            active["cur"] -= 1
+
+    monkeypatch.setattr("utils.cache_manager.get_or_create_cache_async", fake_get_or_create_cache_async)
+
+    bt = BatchTranslator()
+    window_ctx = _WindowContext()
+    window_ctx.group_request_counts = {
+        ("ShowA", "el", model): 2,
+        ("ShowA", "fr", model): 2,
+        ("ShowB", "el", model): 2,
+        ("ShowB", "es", model): 2,
+    }
+    window_ctx.group_target_names = {
+        ("ShowA", "el", model): "Greek",
+        ("ShowA", "fr", model): "French",
+        ("ShowB", "el", model): "Greek",
+        ("ShowB", "es", model): "Spanish",
+    }
+
+    asyncio.run(bt._resolve_window_caches(
+        [],
+        {"context_cache_enabled": True, "batch_io_concurrency": 2},
+        window_ctx,
+    ))
+
+    # Bounded concurrency respected: ran concurrently up to 2, never exceeded 2.
+    assert active["max"] == 2
+    assert window_ctx.caches == {
+        ("ShowA", "el", model): "cachedContents/ShowA-Greek",
+        ("ShowA", "fr", model): "cachedContents/ShowA-French",
+        ("ShowB", "el", model): "cachedContents/ShowB-Greek",
+        ("ShowB", "es", model): "cachedContents/ShowB-Spanish",
+    }
+    # Both language slots for ShowA and ShowB were preserved without clobbering each other.
+    assert set(window_ctx.project_meta["ShowA"]["context_cache_slots"].keys()) == {
+        f"{model}::Greek",
+        f"{model}::French",
+    }
+    assert set(window_ctx.project_meta["ShowB"]["context_cache_slots"].keys()) == {
+        f"{model}::Greek",
+        f"{model}::Spanish",
+    }
+

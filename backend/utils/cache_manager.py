@@ -1811,8 +1811,17 @@ async def get_or_create_cache_async(
 
     slot_lock = _get_slot_lock(effective_project, slot_key)
     async with slot_lock:
-        # Fast path: avoid worker-thread hop when metadata already holds a valid handle.
-        if effective_project and not _has_valid_in_memory_cache(
+        # Fast path: avoid worker-thread hop when metadata already holds a valid handle
+        # or when the instruction is unconditionally below the hard token floor.
+        below_hard_floor = False
+        if system_instruction is not None:
+            from utils.token_helper import estimate_tokens
+            _token_floor = get_min_cache_tokens(model_name) if min_tokens is None else max(0, int(min_tokens))
+            _estimated = estimate_tokens(system_instruction)
+            below_hard_floor = _estimated < (
+                _token_floor if min_tokens is not None else int(_token_floor * _BORDERLINE_FLOOR_RATIO)
+            )
+        if effective_project and not below_hard_floor and not _has_valid_in_memory_cache(
             metadata,
             model_name,
             target_language,
