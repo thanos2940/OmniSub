@@ -363,38 +363,9 @@ class BatchTranslator:
         tm_key = (project, target_code)
         disable_tm = bool(options.get("disable_tm", False))
         if ctx is not None:
-            with ctx.lock:
-                cached_tm = ctx.tms.get(tm_key)
-            if cached_tm is None:
-                with ctx.get_key_lock("tm", tm_key):
-                    with ctx.lock:
-                        cached_tm = ctx.tms.get(tm_key)
-                    if cached_tm is None:
-                        prefill_res = prefill_exact_matches(
-                            rows,
-                            project_name=project,
-                            target_code=target_code,
-                            is_primary=is_primary,
-                            config=config,
-                            disable_tm=disable_tm,
-                            tm=None,
-                            episode_name=episode,
-                        )
-                        if prefill_res.tm is not None:
-                            with ctx.lock:
-                                ctx.tms[tm_key] = prefill_res.tm
-                    else:
-                        prefill_res = prefill_exact_matches(
-                            rows,
-                            project_name=project,
-                            target_code=target_code,
-                            is_primary=is_primary,
-                            config=config,
-                            disable_tm=disable_tm,
-                            tm=cached_tm,
-                            episode_name=episode,
-                        )
-            else:
+            with ctx.get_key_lock("tm", tm_key):
+                with ctx.lock:
+                    cached_tm = ctx.tms.get(tm_key)
                 prefill_res = prefill_exact_matches(
                     rows,
                     project_name=project,
@@ -405,6 +376,9 @@ class BatchTranslator:
                     tm=cached_tm,
                     episode_name=episode,
                 )
+                if cached_tm is None and prefill_res.tm is not None:
+                    with ctx.lock:
+                        ctx.tms[tm_key] = prefill_res.tm
         else:
             prefill_res = prefill_exact_matches(
                 rows,
