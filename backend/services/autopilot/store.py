@@ -18,6 +18,7 @@ TERMINAL_STATES = ("done", "has_greek", "skipped", "no_source", "failed", "super
 _TERMINAL_STATE_SET = frozenset(TERMINAL_STATES)
 ALL_STATES = ACTIVE_STATES + TERMINAL_STATES
 TRACKED_STATES = ("extracting", "translating")
+DIGEST_STATES = ("done", "has_greek", "skipped", "failed", "no_source")
 
 MAX_EVENTS = 50
 _SQLITE_IN_CHUNK_SIZE = 500
@@ -308,6 +309,112 @@ class AutopilotStore:
                 f"SELECT * FROM items{rows_clause} ORDER BY updated_at DESC, detected_at DESC LIMIT ? OFFSET ?",
                 (*params, int(limit), int(offset))).fetchall()
         return [self._decode(r) for r in rows], int(total)
+
+    def next_due(self, limit: int = 5) -> List[Dict]:
+        """Earliest ``waiting`` items by ``due_at ASC`` (uses ``items_state_due``)."""
+        lim = max(0, int(limit))
+        if lim == 0:
+            return []
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM items WHERE state = 'waiting' ORDER BY due_at ASC LIMIT ?",
+                (lim,),
+            ).fetchall()
+        return [self._decode(r) for r in rows]
+
+    def digest_summary(self, cutoff: Union[datetime, str]) -> Dict[str, Any]:
+        """Counts across ``DIGEST_STATES`` since ``cutoff`` plus scalar rows needing attention.
+
+        Skips JSON blob columns (``outputs``, ``events``) so no ``json.loads`` work is performed.
+        All ``failed`` rows are returned regardless of ``cutoff``, while ``no_source`` attention
+        rows and all five state counts are filtered by ``updated_at >= cutoff``.
+        """
+        cutoff_iso = iso_utc(cutoff)
+        if cutoff_iso is None:
+            raise ValueError(f"invalid digest cutoff: {cutoff!r}")
+        marks = ",".join("?" * len(DIGEST_STATES))
+        label_cols = "title, project_name, episode_name, season, episode, kind, reason, detail"
+        with self._lock:
+            count_rows = self._conn.execute(
+                f"SELECT state, COUNT(*) AS n FROM items "
+                f"WHERE state IN ({marks}) AND updated_at >= ? GROUP BY state",
+                (*DIGEST_STATES, cutoff_iso),
+            ).fetchall()
+            failed_rows = self._conn.execute(
+                f"SELECT {label_cols} FROM items WHERE state = 'failed' "
+                f"ORDER BY updated_at DESC, detected_at DESC"
+            ).fetchall()
+            no_source_rows = self._conn.execute(
+                f"SELECT {label_cols} FROM items WHERE state = 'no_source' AND updated_at >= ? "
+                f"ORDER BY updated_at DESC, detected_at DESC",
+                (cutoff_iso,),
+            ).fetchall()
+        counts = {s: 0 for s in DIGEST_STATES}
+        counts.update({r["state"]: int(r["n"]) for r in count_rows})
+        return {
+            "counts": counts,
+            "failed": [dict(r) for r in failed_rows],
+            "no_source": [dict(r) for r in no_source_rows],
+        }
+
+    def list_prioritized(self, q: Optional[str] = None, limit: int = 100,
+                         offset: int = 0) -> Tuple[List[Dict], int]:
+        """Active items first (waiting by due_at, then checking/extracting/translating by updated_at DESC),
+        followed by terminal items newest-updated first, paginated in SQL."""
+        lim = max(0, int(limit))
+        off = max(0, int(offset))
+        active_marks = ",".join("?" * len(ACTIVE_STATES))
+        term_marks = ",".join("?" * len(TERMINAL_STATES))
+        search_clause = ""
+        search_params: List[str] = []
+        if q:
+            like = f"%{q.strip()}%"
+            search_clause = " AND (title LIKE ? OR project_name LIKE ? OR episode_name LIKE ? OR media_path LIKE ?)"
+            search_params = [like] * 4
+        active_params = [*ACTIVE_STATES, *search_params]
+        term_params = [*TERMINAL_STATES, *search_params]
+        term_state_expr = f"+state IN ({term_marks})" if not q else f"state IN ({term_marks})"
+
+        with self._lock:
+            n_active = int(self._conn.execute(
+                f"SELECT COUNT(*) FROM items WHERE state IN ({active_marks}){search_clause}",
+                active_params,
+            ).fetchone()[0])
+            n_terminal = int(self._conn.execute(
+                f"SELECT COUNT(*) FROM items WHERE state IN ({term_marks}){search_clause}",
+                term_params,
+            ).fetchone()[0])
+            total = n_active + n_terminal
+
+            active_rows: List[sqlite3.Row] = []
+            if lim > 0 and off < n_active:
+                active_rows = self._conn.execute(
+                    f"SELECT * FROM items WHERE state IN ({active_marks}){search_clause} "
+                    "ORDER BY "
+                    "CASE state "
+                    "WHEN 'waiting' THEN 0 "
+                    "WHEN 'checking' THEN 1 "
+                    "WHEN 'extracting' THEN 2 "
+                    "WHEN 'translating' THEN 3 "
+                    "ELSE 9 END, "
+                    "CASE WHEN state = 'waiting' THEN due_at ELSE '' END ASC, "
+                    "updated_at DESC, detected_at DESC "
+                    "LIMIT ? OFFSET ?",
+                    (*active_params, lim, off),
+                ).fetchall()
+
+            room = lim - len(active_rows)
+            term_rows: List[sqlite3.Row] = []
+            if room > 0:
+                term_offset = max(0, off - n_active)
+                if term_offset < n_terminal:
+                    term_rows = self._conn.execute(
+                        f"SELECT * FROM items WHERE {term_state_expr}{search_clause} "
+                        "ORDER BY updated_at DESC, detected_at DESC LIMIT ? OFFSET ?",
+                        (*term_params, room, term_offset),
+                    ).fetchall()
+
+        return [self._decode(r) for r in active_rows] + [self._decode(r) for r in term_rows], total
 
     def counts(self) -> Dict[str, int]:
         with self._lock:

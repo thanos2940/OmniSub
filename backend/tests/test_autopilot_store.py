@@ -586,3 +586,195 @@ def test_batch_lookup_query_plans_use_indexes_without_table_scans(tmp_path, cloc
         s.close()
 
 
+# --- pushdown queries: next_due, digest_summary, list_prioritized -----------
+
+
+def test_pushdown_query_plans_use_indexes_and_avoid_table_scans(tmp_path, clock):
+    s = AutopilotStore(tmp_path / "pushdown_plans.db", clock=clock)
+    try:
+        for i in range(60):
+            clock.advance(seconds=10)
+            item, _ = detect(s, file_id=i + 1, item_id=i + 1, detected_at=clock())
+            if i < 40:
+                s.transition(item["id"], TERMINAL_STATES[i % len(TERMINAL_STATES)])
+            elif i < 50:
+                s.transition(item["id"], "extracting")
+            # Remaining 10 stay in 'waiting'
+
+        def _assert_plans():
+            # 1. next_due(): uses items_state_due without temp B-tree or table scan.
+            plans = _capture_query_plans(s, lambda: s.next_due(limit=5))
+            assert len(plans) == 1
+            nd_plan = plans[0][1]
+            assert any("USING INDEX items_state_due" in d for d in nd_plan), nd_plan
+            assert not any("USE TEMP B-TREE" in d for d in nd_plan), nd_plan
+            assert not any("SCAN items" in d for d in nd_plan), nd_plan
+
+            # 2. digest_summary(): covering index for counts; items_state_updated_detected for attention rows.
+            cutoff = clock() - timedelta(hours=24)
+            plans = _capture_query_plans(s, lambda: s.digest_summary(cutoff))
+            assert len(plans) == 3
+            counts_plan, failed_plan, no_source_plan = plans[0][1], plans[1][1], plans[2][1]
+            assert any("USING COVERING INDEX items_state_updated_detected" in d for d in counts_plan), counts_plan
+            assert not any("USE TEMP B-TREE" in d for d in counts_plan), counts_plan
+            assert any("USING INDEX items_state_updated_detected" in d for d in failed_plan), failed_plan
+            assert not any("USE TEMP B-TREE" in d for d in failed_plan), failed_plan
+            assert any("USING INDEX items_state_updated_detected" in d for d in no_source_plan), no_source_plan
+            assert not any("USE TEMP B-TREE" in d for d in no_source_plan), no_source_plan
+
+            # 3. list_prioritized() active fills limit: skips terminal fetch completely.
+            plans = _capture_query_plans(s, lambda: s.list_prioritized(limit=5, offset=0))
+            assert len(plans) == 3  # active count, terminal count, active rows (no terminal rows query)
+            assert any("USING COVERING INDEX" in d for d in plans[0][1]), plans[0][1]
+            assert any("USING COVERING INDEX" in d for d in plans[1][1]), plans[1][1]
+            assert any("SEARCH items USING INDEX" in d and "state=?" in d for d in plans[2][1]), plans[2][1]
+
+            # 4. list_prioritized() straddling boundary: active seeks state index, terminal walks items_updated_detected.
+            plans = _capture_query_plans(s, lambda: s.list_prioritized(limit=30, offset=0))
+            assert len(plans) == 4
+            assert any("SEARCH items USING INDEX" in d and "state=?" in d for d in plans[2][1]), plans[2][1]
+            term_plan = plans[3][1]
+            assert any("USING INDEX items_updated_detected" in d for d in term_plan), term_plan
+            assert not any("USE TEMP B-TREE" in d for d in term_plan), term_plan
+
+            # 5. list_prioritized() terminal-only offset: skips active rows query completely.
+            plans = _capture_query_plans(s, lambda: s.list_prioritized(limit=10, offset=25))
+            assert len(plans) == 3  # active count, terminal count, terminal rows
+            term_plan = plans[2][1]
+            assert any("USING INDEX items_updated_detected" in d for d in term_plan), term_plan
+            assert not any("USE TEMP B-TREE" in d for d in term_plan), term_plan
+
+        _assert_plans()
+        s._conn.execute("ANALYZE")
+        _assert_plans()
+    finally:
+        s.close()
+
+
+def test_next_due_handles_more_than_1000_waiting_rows_without_truncation(store, clock):
+    # Insert 1,050 waiting rows where the oldest-updated rows have the earliest due_at.
+    rows = []
+    for i in range(1050):
+        # Higher i = more recently updated, later due_at.
+        t_upd = iso_utc(T0 + timedelta(seconds=i))
+        t_due = iso_utc(T0 + timedelta(hours=1, seconds=i * 10))
+        rows.append((
+            f"wait-{i:04d}", "sonarr", "episode", i, 1, i, f"/tv/Show/S01E{i:04d}.mkv",
+            "Show", f"S01E{i:04d}", "Show", 1, i, "waiting", None, None,
+            t_upd, t_due, t_upd, 0, None, None, None, "[]", "[]",
+        ))
+    store._conn.executemany(
+        "INSERT INTO items VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        rows,
+    )
+
+    due = store.next_due(limit=5)
+    assert [r["id"] for r in due] == ["wait-0000", "wait-0001", "wait-0002", "wait-0003", "wait-0004"]
+    assert store.next_due(limit=0) == []
+
+
+def test_digest_summary_window_semantics_and_zero_json_decodes(store, clock, monkeypatch):
+    cutoff = T0 - timedelta(hours=24)
+
+    # Recent items (within 24h)
+    detect(store, file_id=1, item_id=1)  # waiting: excluded from digest
+    done_recent, _ = detect(store, file_id=2, item_id=2)
+    store.transition(done_recent["id"], "done")
+    greek_recent, _ = detect(store, file_id=3, item_id=3)
+    store.transition(greek_recent["id"], "has_greek")
+    skip_recent, _ = detect(store, file_id=4, item_id=4)
+    store.transition(skip_recent["id"], "skipped")
+    fail_recent, _ = detect(store, file_id=5, item_id=5, title="RecentFail", episode=5)
+    store.transition(fail_recent["id"], "failed", detail="boom_recent")
+    nosrc_recent, _ = detect(store, file_id=6, item_id=6, title="RecentNoSrc", episode=6)
+    store.transition(nosrc_recent["id"], "no_source", reason="image_only")
+
+    # Old items (older than 24h)
+    done_old, _ = detect(store, file_id=7, item_id=7)
+    store.transition(done_old["id"], "done")
+    fail_old, _ = detect(store, file_id=8, item_id=8, title="OldFail", episode=8)
+    store.transition(fail_old["id"], "failed", detail="boom_old")
+    nosrc_old, _ = detect(store, file_id=9, item_id=9, title="OldNoSrc", episode=9)
+    store.transition(nosrc_old["id"], "no_source", reason="no_subtitles")
+
+    old_stamp = iso_utc(T0 - timedelta(hours=30))
+    for item_id in (done_old["id"], fail_old["id"], nosrc_old["id"]):
+        store._conn.execute("UPDATE items SET updated_at = ? WHERE id = ?", (old_stamp, item_id))
+
+    decode_calls = []
+    monkeypatch.setattr(store, "_decode", lambda r: decode_calls.append(r))
+
+    summary = store.digest_summary(cutoff)
+    assert decode_calls == []
+    assert summary["counts"] == {
+        "done": 1,
+        "has_greek": 1,
+        "skipped": 1,
+        "failed": 1,
+        "no_source": 1,
+    }
+    # All failed items included regardless of cutoff, newest updated first.
+    assert [r["title"] for r in summary["failed"]] == ["RecentFail", "OldFail"]
+    # Only recent no_source items included.
+    assert [r["title"] for r in summary["no_source"]] == ["RecentNoSrc"]
+    for row in summary["failed"] + summary["no_source"]:
+        assert "outputs" not in row and "events" not in row
+
+
+def test_list_prioritized_pagination_boundaries_and_search(store, clock):
+    # Create active items across all 4 active states + terminal items
+    w_late, _ = detect(store, file_id=1, item_id=1, title="Alpha", detected_at=T0, grace_seconds=900)
+    clock.advance(minutes=1)
+    w_soon, _ = detect(store, file_id=2, item_id=2, title="Alpha", detected_at=T0, grace_seconds=60)
+    clock.advance(minutes=1)
+    chk_old, _ = detect(store, file_id=3, item_id=3, title="Alpha", detected_at=clock())
+    store.transition(chk_old["id"], "checking")
+    clock.advance(minutes=1)
+    chk_new, _ = detect(store, file_id=4, item_id=4, title="Beta", detected_at=clock())
+    store.transition(chk_new["id"], "checking")
+    clock.advance(minutes=1)
+    ext, _ = detect(store, file_id=5, item_id=5, title="Alpha", detected_at=clock())
+    store.transition(ext["id"], "extracting")
+    clock.advance(minutes=1)
+    trn, _ = detect(store, file_id=6, item_id=6, title="Beta", detected_at=clock())
+    store.transition(trn["id"], "translating")
+    clock.advance(minutes=1)
+    term_old, _ = detect(store, file_id=7, item_id=7, title="Alpha", detected_at=clock())
+    store.transition(term_old["id"], "done")
+    clock.advance(minutes=1)
+    term_mid, _ = detect(store, file_id=8, item_id=8, title="Beta", detected_at=clock())
+    store.transition(term_mid["id"], "failed", detail="err")
+    clock.advance(minutes=1)
+    term_new, _ = detect(store, file_id=9, item_id=9, title="Alpha", detected_at=clock())
+    store.transition(term_new["id"], "skipped")
+
+    expected_all = [
+        w_soon["id"], w_late["id"], chk_new["id"], chk_old["id"], ext["id"], trn["id"],
+        term_new["id"], term_mid["id"], term_old["id"],
+    ]
+
+    # Full fetch
+    items, total = store.list_prioritized(limit=50, offset=0)
+    assert total == 9
+    assert [i["id"] for i in items] == expected_all
+
+    # Active-only page, straddling page, terminal-only page, past-end page
+    for limit in (2, 3, 4, 5):
+        reconstructed = []
+        for offset in range(0, 12, limit):
+            page, page_total = store.list_prioritized(limit=limit, offset=offset)
+            assert page_total == 9
+            reconstructed.extend(i["id"] for i in page)
+        assert reconstructed == expected_all
+
+    # Search filter preserves prioritized ordering across active & terminal
+    alpha_items, alpha_total = store.list_prioritized(q="Alpha", limit=3, offset=2)
+    assert alpha_total == 6
+    assert [i["id"] for i in alpha_items] == [chk_old["id"], ext["id"], term_new["id"]]
+
+    # limit=0 returns empty slice with accurate total
+    empty, total_zero = store.list_prioritized(limit=0, offset=0)
+    assert empty == [] and total_zero == 9
+
+
+
