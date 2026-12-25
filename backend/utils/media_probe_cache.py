@@ -210,6 +210,7 @@ def _open_connection(db_path: Path | str) -> sqlite3.Connection:
     conn.row_factory = sqlite3.Row
     try:
         conn.execute("PRAGMA busy_timeout=30000")
+        conn.execute("PRAGMA synchronous=NORMAL")
     except Exception:
         pass
     return conn
@@ -245,6 +246,10 @@ def _ensure_table(conn: sqlite3.Connection, db_key: str) -> None:
     with _init_lock:
         if db_key in _initialized_paths:
             return
+        try:
+            conn.execute("PRAGMA journal_mode=WAL")
+        except sqlite3.Error:
+            pass
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS media_probe_cache (
