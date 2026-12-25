@@ -41,10 +41,7 @@ def test_prefill_exact_matches_honors_config_keys_and_skips_protected_cues(monke
             }
             return {
                 0: {"target": "Γεια σου"},
-                1: {"target": "SHOULD NOT OVERWRITE PASSTHROUGH"},
-                2: {"target": "SHOULD NOT OVERWRITE EXISTING"},
-                3: {"target": "SHOULD NOT OVERWRITE SKIPPED"},
-                4: {"target": "Καλώς ήρθες"},
+                1: {"target": "Καλώς ήρθες"},
             }
 
     monkeypatch.setattr(tm_mod, "TranslationMemory", FakeTM)
@@ -77,10 +74,11 @@ def test_prefill_exact_matches_honors_config_keys_and_skips_protected_cues(monke
     assert res.count == 2
     assert res.prefilled_indices == [0, 4]
     assert captured["init"] == ("ShowX", "el")
+    assert captured["kwargs"]["source_lines"] == ["Hello there", "Welcome"]
     assert captured["kwargs"]["threshold"] == 0.98
     assert captured["kwargs"]["max_words"] == 6
     assert captured["kwargs"]["require_same_speaker"] is True
-    assert captured["kwargs"]["speakers"] == ["Alice", "", "", "Bob", "Eren"]
+    assert captured["kwargs"]["speakers"] == ["Alice", "Eren"]
 
     assert cues[0]["translated"] == "Γεια σου"
     assert cues[0]["translations"]["el"] == "Γεια σου"
@@ -365,5 +363,37 @@ def test_adapt_tm_target_markup_peels_paired_trailing_ass_tags_bidirectionally()
     assert _adapt_tm_target_markup("Hello{\\i0}", "Hello", "Γεια") is None
     assert _adapt_tm_target_markup("Hello", "Hello{\\i0}", "Γεια{\\i0}") is None
     assert _adapt_tm_target_markup("<i>Hello{\\i0}</i>", "Hello", "Γεια") is None
+
+
+def test_prefill_exact_matches_skips_lookup_when_no_cues_are_eligible():
+    called = []
+
+    class ShouldNotQueryTM:
+        def get_exact_matches(self, *args, **kwargs):
+            called.append((args, kwargs))
+            return {}
+
+    cues = [
+        {"original": "   "},
+        {"original": "{\\k10}Song", "_ass": {"translatable": False}},
+        {"original": "Already done", "translated": "Έτοιμο", "translations": {"el": "Έτοιμο"}},
+        {"original": "Skipped cue"},
+    ]
+
+    res = prefill_exact_matches(
+        cues,
+        project_name="ShowX",
+        target_code="el",
+        is_primary=True,
+        config={"tm_enabled": True},
+        tm=ShouldNotQueryTM(),
+        skip_indices={3},
+    )
+    assert res.enabled is True
+    assert res.error is None
+    assert res.count == 0
+    assert res.prefilled_indices == []
+    assert called == []
+
 
 

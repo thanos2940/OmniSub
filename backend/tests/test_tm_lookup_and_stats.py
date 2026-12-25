@@ -1116,6 +1116,81 @@ def test_search_deduplicates_markup_variants_and_skips_tag_only_cues(tm_dir, mon
     assert search_batch_sizes == []
 
 
+def test_source_hash_scalar_index_created_once_and_reset_on_clear(tm_dir, monkeypatch):
+    tm = TranslationMemory("ScalarIndexShow", lang_code="el")
+    tm.add_translations(["Hello world."], ["Γεια κόσμε."], episode_name="S01E01")
+
+    table = tm._get_table()
+    indices = table.list_indices()
+    assert any("source_hash" in (getattr(idx, "columns", None) or ()) for idx in indices)
+    assert tm._source_hash_indexed is True
+
+    # Opening the already-indexed table on a fresh TM detects the existing index and skips recreation
+    fresh = TranslationMemory("ScalarIndexShow", lang_code="el")
+    create_calls = []
+    db = fresh._get_db()
+    real_open = db.open_table
+
+    def spy_open(name):
+        tbl = real_open(name)
+        real_create = tbl.create_scalar_index
+
+        def spy_create(*args, **kwargs):
+            create_calls.append((args, kwargs))
+            return real_create(*args, **kwargs)
+
+        monkeypatch.setattr(tbl, "create_scalar_index", spy_create)
+        return tbl
+
+    monkeypatch.setattr(db, "open_table", spy_open)
+    opened_table = fresh._get_table()
+    assert opened_table is not None
+    assert create_calls == []
+    assert fresh._source_hash_indexed is True
+
+    # clear() resets _source_hash_indexed so the recreated table gets indexed again
+    tm.clear()
+    assert tm._source_hash_indexed is False
+    tm.add_translations(["Good morning."], ["Καλημέρα."], episode_name="S01E02")
+    assert tm._source_hash_indexed is True
+    assert any("source_hash" in (getattr(idx, "columns", None) or ()) for idx in tm._get_table().list_indices())
+
+    # Lightweight test double without create_scalar_index / list_indices stays unaffected
+    tm._source_hash_indexed = False
+    tm._ensure_source_hash_index(object())
+    assert tm._source_hash_indexed is True
+
+
+def test_add_translations_per_row_episodes_and_global_shared_propagation(tm_dir):
+    tm_module._GLOBAL_TM_CACHE.clear()
+    tm = TranslationMemory("EpAttrShow", lang_code="el")
+    added = tm.add_translations(
+        ["Line one.", "Line two.", "Line three."],
+        ["Γραμμή ένα.", "Γραμμή δύο.", "Γραμμή τρία."],
+        episode_name="S01E02",
+        is_user_edited=True,
+        episodes=["S01E01", "", "S01E03"],
+    )
+    assert added == 3
+    assert tm.get_stats()["unique_episodes"] == 3
+
+    local_rows = {r["source"]: r["episode"] for r in tm._get_table().to_arrow().to_pylist()}
+    assert local_rows == {
+        "Line one.": "S01E01",
+        "Line two.": "S01E02",
+        "Line three.": "S01E03",
+    }
+
+    global_tm = tm_module._get_global_shared_tm(tm._embedder_model, "el")
+    global_rows = {r["source"]: r["episode"] for r in global_tm._get_table().to_arrow().to_pylist()}
+    assert global_rows == {
+        "Line one.": "EpAttrShow:S01E01",
+        "Line two.": "EpAttrShow:S01E02",
+        "Line three.": "EpAttrShow:S01E03",
+    }
+
+
+
 
 
 

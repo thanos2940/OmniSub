@@ -509,6 +509,7 @@ class TranslationMemory:
         self._embedder_model = embedder_model
         self._db = None
         self._table = None
+        self._source_hash_indexed = False
 
     # -- lazy init ----------------------------------------------------------
 
@@ -518,12 +519,35 @@ class TranslationMemory:
             self._db = lancedb.connect(str(self._db_path))
         return self._db
 
+    def _ensure_source_hash_index(self, table) -> None:
+        """Best-effort BTREE scalar index on ``source_hash`` (once per table lifecycle)."""
+        if table is None or self._source_hash_indexed:
+            return
+        if not hasattr(table, "create_scalar_index"):
+            self._source_hash_indexed = True
+            return
+        try:
+            if hasattr(table, "list_indices"):
+                for idx in table.list_indices() or ():
+                    cols = getattr(idx, "columns", None)
+                    if cols is None and isinstance(idx, dict):
+                        cols = idx.get("columns")
+                    if cols and "source_hash" in cols:
+                        self._source_hash_indexed = True
+                        return
+            table.create_scalar_index("source_hash", index_type="BTREE", replace=False)
+            self._source_hash_indexed = True
+        except Exception as e:
+            logger.debug(f"TM [{self._project}]: source_hash scalar index skipped ({e})")
+            self._source_hash_indexed = True
+
     def _get_table(self):
         """Return the translations table, or None if it doesn't exist yet."""
         if self._table is None:
             db = self._get_db()
             if self.TABLE_NAME in _table_names(db):
                 self._table = db.open_table(self.TABLE_NAME)
+                self._ensure_source_hash_index(self._table)
         return self._table
 
     def _reopen_table(self):
@@ -537,9 +561,11 @@ class TranslationMemory:
         """
         self._db = None
         self._table = None
+        self._source_hash_indexed = False
         db = self._get_db()
         try:
             self._table = db.open_table(self.TABLE_NAME)
+            self._ensure_source_hash_index(self._table)
         except Exception:
             self._table = None
         return self._table
@@ -557,6 +583,7 @@ class TranslationMemory:
         character: str = "",
         is_user_edited: bool = False,
         characters: Optional[List[str]] = None,
+        episodes: Optional[List[str]] = None,
     ) -> int:
         """Store translated pairs with embeddings.
 
@@ -575,9 +602,10 @@ class TranslationMemory:
         # Filter out empty pairs, sanitize target translations, and deduplicate by
         # (normalized source hash, speaker) within the batch so frame-by-frame ASS
         # signs/karaoke don't explode LanceDB size while distinct speakers stay separate.
-        dedup_pairs: Dict[Tuple[str, str], Tuple[str, str, str]] = {}
+        dedup_pairs: Dict[Tuple[str, str], Tuple[str, str, str, str]] = {}
         legacy_hashes_by_key: Dict[Tuple[str, str], set] = {}
         default_char = str(character or "").strip()
+        default_episode = str(episode_name or "")
         for idx, (src, tgt) in enumerate(zip(source_lines, target_lines)):
             s_clean = (src or "").strip()
             t_clean = sanitize_translation_text(
@@ -590,17 +618,21 @@ class TranslationMemory:
                     row_char = str(characters[idx] or "").strip()
                 else:
                     row_char = default_char
+                if episodes is not None and idx < len(episodes):
+                    row_episode = str(episodes[idx] or "").strip() or default_episode
+                else:
+                    row_episode = default_episode
                 norm_h = _text_hash(s_clean)
                 speaker_key = _normalize_speaker(row_char)
                 dedup_key = (norm_h, speaker_key)
-                dedup_pairs[dedup_key] = (s_clean, t_clean, row_char)
+                dedup_pairs[dedup_key] = (s_clean, t_clean, row_char, row_episode)
                 legacy_hashes_by_key.setdefault(dedup_key, set()).update((
                     _legacy_pre_markup_text_hash(s_clean),
                     _legacy_text_hash(s_clean),
                 ))
         candidates = [
-            (norm_h, speaker_key, s_clean, t_clean, row_char)
-            for (norm_h, speaker_key), (s_clean, t_clean, row_char) in dedup_pairs.items()
+            (norm_h, speaker_key, s_clean, t_clean, row_char, row_episode)
+            for (norm_h, speaker_key), (s_clean, t_clean, row_char, row_episode) in dedup_pairs.items()
         ]
         if not candidates:
             return 0
@@ -608,18 +640,18 @@ class TranslationMemory:
         def _candidate_hashes_for(norm_h: str, speaker_key: str) -> List[str]:
             return list(dict.fromkeys((norm_h, *sorted(legacy_hashes_by_key.get((norm_h, speaker_key), ())))))
 
-        def _build_records(selected_candidates: List[Tuple[str, str, str, str, str]]) -> List[Dict]:
+        def _build_records(selected_candidates: List[Tuple[str, str, str, str, str, str]]) -> List[Dict]:
             sources = [c[2] for c in selected_candidates]
             embeddings = encode_texts_cached(embedder, sources)
             now = datetime.now().isoformat()
             built = []
-            for (norm_h, _sp_key, src, tgt, row_char), emb in zip(selected_candidates, embeddings):
+            for (norm_h, _sp_key, src, tgt, row_char, row_episode), emb in zip(selected_candidates, embeddings):
                 built.append({
                     "source_hash": norm_h,
                     "source": src,
                     "target": tgt,
                     "vector": emb.tolist(),
-                    "episode": episode_name,
+                    "episode": row_episode,
                     "character": row_char,
                     "is_user_edited": is_user_edited,
                     "timestamp": now,
@@ -637,6 +669,7 @@ class TranslationMemory:
                 # create_table writes `records` as the initial data.
                 table = db.create_table(self.TABLE_NAME, data=records)
                 created = True
+                self._ensure_source_hash_index(table)
             except Exception as e:
                 if "already exists" not in str(e).lower():
                     raise
@@ -716,9 +749,9 @@ class TranslationMemory:
                                 (h, _normalize_speaker(row.get("character"))), []
                             ).append(row)
 
-                    candidates_to_add: List[Tuple[str, str, str, str, str]] = []
+                    candidates_to_add: List[Tuple[str, str, str, str, str, str]] = []
                     for cand in candidates:
-                        norm_h, sp_key, _src, tgt, _row_char = cand
+                        norm_h, sp_key, _src, tgt, _row_char, _row_episode = cand
                         cand_hashes = _candidate_hashes_for(norm_h, sp_key)
                         if any((h, sp_key) in protected_pairs for h in cand_hashes):
                             continue
@@ -784,13 +817,21 @@ class TranslationMemory:
         if self._project != "global_shared" and is_user_edited:
             try:
                 global_tm = _get_global_shared_tm(self._embedder_model, self._lang_code)
+                global_kwargs: Dict[str, Any] = {
+                    "episode_name": f"{self._project}:{episode_name}",
+                    "character": character,
+                    "is_user_edited": True,
+                    "characters": characters,
+                }
+                if episodes:
+                    global_kwargs["episodes"] = [
+                        f"{self._project}:{str(ep or '').strip() or default_episode}"
+                        for ep in episodes
+                    ]
                 global_tm.add_translations(
                     source_lines,
                     target_lines,
-                    episode_name=f"{self._project}:{episode_name}",
-                    character=character,
-                    is_user_edited=True,
-                    characters=characters,
+                    **global_kwargs,
                 )
             except Exception as e:
                 logger.error(f"Failed to add translations to global shared TM: {e}")
@@ -1240,6 +1281,7 @@ class TranslationMemory:
             db.drop_table(self.TABLE_NAME)
             self._table = None
             logger.info(f"TM [{self._project}]: cleared all records")
+        self._source_hash_indexed = False
         if self._project == "global_shared":
             with _GLOBAL_TM_CACHE_LOCK:
                 _GLOBAL_TM_CACHE.pop((self._embedder_model, self._lang_code), None)
