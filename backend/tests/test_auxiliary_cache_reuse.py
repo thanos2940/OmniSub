@@ -339,7 +339,8 @@ async def test_run_review_routes_cached_calls_through_generate(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_cached_review_sends_terms_of_a_glossary_too_large_for_the_cache(monkeypatch):
-    """A glossary past SYSTEM_GLOSSARY_LIMIT is not in the cached instruction."""
+    """Explicit caches embed the full glossary without SYSTEM_GLOSSARY_LIMIT, so cached review
+    omits inline glossary blocks from request_rules while keeping filtered terms in system_instruction."""
     from adk_agents.translator_agent import SYSTEM_GLOSSARY_LIMIT
 
     captured = {}
@@ -361,8 +362,214 @@ async def test_cached_review_sends_terms_of_a_glossary_too_large_for_the_cache(m
         cache_name="cachedContents/review_1",
     )
 
-    assert "Tanjiro -> Τάντζιρο" in captured["request_rules"]
+    assert "Glossary reference:" not in captured["request_rules"]
+    assert "- Tanjiro -> Τάντζιρο" not in captured["request_rules"]
     assert "Filler1word" not in captured["request_rules"]
+    assert captured["request_rules"] == build_reviewer_instruction(
+        "Greek", include_glossary=False, structured=True
+    )
+    assert "Glossary reference:" in captured["system_instruction"]
+    assert "- Tanjiro -> Τάντζιρο" in captured["system_instruction"]
+    assert "Filler1word" not in captured["system_instruction"]
+
+
+@pytest.mark.asyncio
+async def test_cached_repair_pass_uses_compact_reminder_and_restores_full_glossary_on_stale_cache_retry(
+    monkeypatch,
+):
+    """Cached run_repair_pass sends only a compact names-only reminder in the prompt/request_rules,
+    attaches full matched mappings to system_instruction, and delivers them on a stale-cache 404 retry."""
+    from services.cached_translator import clear_client_cache
+
+    clear_client_cache()
+    recorded_calls = []
+    invalidated = []
+
+    class FakeModels:
+        def generate_content(self, model, contents, config):
+            recorded_calls.append(
+                {
+                    "model": model,
+                    "contents": contents,
+                    "cached_content": config.cached_content,
+                    "system_instruction": config.system_instruction,
+                }
+            )
+            if len(recorded_calls) == 1:
+                raise RuntimeError("404 NOT_FOUND: CachedContent cachedContents/expired_repair not found")
+            return SimpleNamespace(
+                text="1| Καλώς ήρθες στη Συντεχνία.\n2| Το Σώμα Αναγνώρισης έφτασε.",
+                model_version=model,
+                usage_metadata=None,
+            )
+
+    fake_client = SimpleNamespace(models=FakeModels())
+    monkeypatch.setattr("services.cached_translator._get_client", lambda api_key=None: fake_client)
+
+    async def fake_rate_limited_call(fn, rate_limiter=None):
+        return await fn()
+
+    monkeypatch.setattr("utils.api_call_wrapper.rate_limited_call", fake_rate_limited_call)
+
+    glossary = {
+        "terms": [
+            {"term": "Guild", "translation": "Συντεχνία"},
+            {"term": "Survey Corps", "translation": "Σώμα Αναγνώρισης"},
+            {"term": "Citadel", "translation": "Ακρόπολη"},
+        ]
+    }
+    parsed_srt = [
+        {"index": 1, "original": "Welcome to the Guild.", "translated": "Welcome to the Guild.", "translations": {"el": "Welcome to the Guild."}},
+        {"index": 2, "original": "The Survey Corps arrived.", "translated": "The Survey Corps arrived.", "translations": {"el": "The Survey Corps arrived."}},
+    ]
+    tickets = [
+        {"index": 0, "issues": ["untranslated"]},
+        {"index": 1, "issues": ["untranslated"]},
+    ]
+
+    fixed = await run_repair_pass(
+        parsed_srt=parsed_srt,
+        tickets=tickets,
+        target_lang_code="el",
+        target_lang_name="Greek",
+        primary_code="el",
+        model_name="gemini-2.5-flash",
+        rate_limiter=MagicMock(),
+        glossary=glossary,
+        cache_name="cachedContents/expired_repair",
+        on_cache_invalidated=lambda name: invalidated.append(name),
+    )
+
+    assert fixed == 2
+    assert len(recorded_calls) == 2
+    assert invalidated == ["cachedContents/expired_repair"]
+
+    # Attempt 1 (cached): compact names-only reminder, no target mappings in prompt or request_rules
+    assert recorded_calls[0]["cached_content"] == "cachedContents/expired_repair"
+    assert recorded_calls[0]["system_instruction"] is None
+    assert "Glossary terms in this batch:" in recorded_calls[0]["contents"]
+    assert "Guild" in recorded_calls[0]["contents"]
+    assert "Survey Corps" in recorded_calls[0]["contents"]
+    assert "Συντεχνία" not in recorded_calls[0]["contents"]
+    assert "Σώμα Αναγνώρισης" not in recorded_calls[0]["contents"]
+    assert "Required glossary terms" not in recorded_calls[0]["contents"]
+    assert "Citadel" not in recorded_calls[0]["contents"]
+
+    # Attempt 2 (stale-cache uncached retry): full matched mappings restored via system_instruction
+    assert recorded_calls[1]["cached_content"] is None
+    sys_inst = recorded_calls[1]["system_instruction"] or ""
+    assert "Required glossary terms" in sys_inst
+    assert "'Guild' -> 'Συντεχνία'" in sys_inst
+    assert "'Survey Corps' -> 'Σώμα Αναγνώρισης'" in sys_inst
+    assert "Citadel" not in sys_inst
+
+
+@pytest.mark.asyncio
+async def test_cached_missing_line_recovery_compact_reminder_stale_retry_and_batch2_full_inline(
+    monkeypatch,
+):
+    """_translate_missing_lines_with_context sends a compact reminder when cached, restores full
+    matched mappings in system_instruction on a 404 retry, and emits full inline mappings on batch 2."""
+    from services.cached_translator import clear_client_cache
+
+    clear_client_cache()
+    recorded_calls = []
+    invalidated = []
+
+    class FakeModels:
+        def generate_content(self, model, contents, config):
+            recorded_calls.append(
+                {
+                    "model": model,
+                    "contents": contents,
+                    "cached_content": config.cached_content,
+                    "system_instruction": config.system_instruction,
+                }
+            )
+            if len(recorded_calls) == 1:
+                raise RuntimeError("404 NOT_FOUND: CachedContent cachedContents/expired_rec not found")
+            if len(recorded_calls) == 2:
+                return SimpleNamespace(
+                    text=json.dumps({"lines": [{"i": 1, "t": "Καλώς ήρθες στη Συντεχνία."}]}),
+                    model_version=model,
+                    usage_metadata=None,
+                )
+            return SimpleNamespace(
+                text=json.dumps({"lines": [{"i": 1, "t": "Το Σώμα Αναγνώρισης περιμένει."}]}),
+                model_version=model,
+                usage_metadata=None,
+            )
+
+    fake_client = SimpleNamespace(models=FakeModels())
+    monkeypatch.setattr("services.cached_translator._get_client", lambda api_key=None: fake_client)
+
+    async def fake_rate_limited_call(fn, rate_limiter=None):
+        return await fn()
+
+    monkeypatch.setattr("utils.api_call_wrapper.rate_limited_call", fake_rate_limited_call)
+    monkeypatch.setattr("utils.structured_output.use_structured_output", lambda _m: True)
+
+    glossary = {
+        "terms": [
+            {"term": "Guild", "translation": "Συντεχνία"},
+            {"term": "Survey Corps", "translation": "Σώμα Αναγνώρισης"},
+            {"term": "Citadel", "translation": "Ακρόπολη"},
+        ]
+    }
+    parsed_srt = [
+        {"index": 1, "original": "Hello there.", "translations": {"el": "Γεια σου."}},
+        {"index": 2, "original": "Welcome to the Guild.", "translations": {}},
+        {"index": 3, "original": "The Survey Corps is waiting.", "translations": {}},
+        {"index": 4, "original": "See you soon.", "translations": {"el": "Τα λέμε σύντομα."}},
+    ]
+    translated_map = {0: "Γεια σου.", 3: "Τα λέμε σύντομα."}
+
+    recovered = await _translate_missing_lines_with_context(
+        project_name="TestProj",
+        episode_name="S01E01",
+        line_indices=[1, 2],
+        parsed_srt=parsed_srt,
+        translated_map=translated_map,
+        target_lang_name="Greek",
+        target_lang_code="el",
+        model_name="gemini-2.5-flash",
+        rate_limiter=MagicMock(),
+        is_japanese=False,
+        batch_size=1,
+        primary_lang_code="el",
+        glossary=glossary,
+        cache_name="cachedContents/expired_rec",
+        on_cache_invalidated=lambda name: invalidated.append(name),
+    )
+
+    assert recovered == {
+        1: "Καλώς ήρθες στη Συντεχνία.",
+        2: "Το Σώμα Αναγνώρισης περιμένει.",
+    }
+    assert invalidated == ["cachedContents/expired_rec"]
+    assert len(recorded_calls) == 3
+
+    # Batch 1 attempt 1 (cached): compact reminder only, no target translation in contents
+    assert recorded_calls[0]["cached_content"] == "cachedContents/expired_rec"
+    assert recorded_calls[0]["system_instruction"] is None
+    assert "Glossary terms in this batch:" in recorded_calls[0]["contents"]
+    assert "Guild" in recorded_calls[0]["contents"]
+    assert "Συντεχνία" not in recorded_calls[0]["contents"]
+    assert "Required glossary terms" not in recorded_calls[0]["contents"]
+
+    # Batch 1 attempt 2 (stale-cache 404 retry): full matched mappings restored in system_instruction
+    assert recorded_calls[1]["cached_content"] is None
+    b1_sys = recorded_calls[1]["system_instruction"] or ""
+    assert "Required glossary terms" in b1_sys
+    assert "'Guild' -> 'Συντεχνία'" in b1_sys
+    assert "Survey Corps" not in b1_sys
+
+    # Batch 2 (uncached after invalidation): full inline mappings in prompt, no cache_name
+    assert recorded_calls[2]["cached_content"] is None
+    assert "Required glossary terms" in recorded_calls[2]["contents"]
+    assert "'Survey Corps' -> 'Σώμα Αναγνώρισης'" in recorded_calls[2]["contents"]
+    assert "Glossary terms in this batch:" not in recorded_calls[2]["contents"]
+    assert "Required glossary terms" not in (recorded_calls[2]["system_instruction"] or "")
 
 
 # ============================================================================
