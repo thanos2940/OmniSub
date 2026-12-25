@@ -5,10 +5,12 @@ SQLite connections, NAS-safe path normalization, and anti-poisoning behavior.
 from __future__ import annotations
 
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 import sqlite3
 import subprocess
+import threading
 import time
 from pathlib import Path
 
@@ -177,6 +179,111 @@ def test_200_sequential_lookups_performance(tmp_path, monkeypatch):
         assert res == tracks
     l1_ms = (time.perf_counter() - t1) * 1000.0
     assert l1_ms < l2_ms
+
+
+def test_connection_pragmas_synchronous_normal_and_wal_across_threads(tmp_path):
+    db = tmp_path / "pragmas.db"
+
+    # Direct _open_connection sets per-connection synchronous=NORMAL (1) and busy_timeout
+    direct_conn = media_probe_cache._open_connection(db)
+    try:
+        assert direct_conn.execute("PRAGMA synchronous").fetchone()[0] == 1
+        assert direct_conn.execute("PRAGMA busy_timeout").fetchone()[0] == 30000
+    finally:
+        direct_conn.close()
+
+    # _connect + _ensure_table enables WAL mode once per DB and keeps synchronous=NORMAL
+    try:
+        with media_probe_cache._connect(db) as (conn, db_key):
+            media_probe_cache._ensure_table(conn, db_key)
+            assert conn.execute("PRAGMA synchronous").fetchone()[0] == 1
+            assert conn.execute("PRAGMA journal_mode").fetchone()[0].lower() == "wal"
+    finally:
+        media_probe_cache._close_thread_connection()
+
+    # Multiple worker threads each get synchronous=NORMAL and observe WAL journal mode
+    barrier = threading.Barrier(4)
+
+    def _worker():
+        try:
+            barrier.wait(timeout=5.0)
+            with media_probe_cache._connect(db) as (conn, db_key):
+                media_probe_cache._ensure_table(conn, db_key)
+                sync_mode = conn.execute("PRAGMA synchronous").fetchone()[0]
+                journal_mode = conn.execute("PRAGMA journal_mode").fetchone()[0].lower()
+                return threading.get_ident(), sync_mode, journal_mode
+        finally:
+            media_probe_cache._close_thread_connection()
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        results = [f.result() for f in [pool.submit(_worker) for _ in range(4)]]
+
+    assert len({tid for tid, _, _ in results}) == 4
+    for _, sync_mode, journal_mode in results:
+        assert sync_mode == 1
+        assert journal_mode == "wal"
+
+
+def test_ensure_table_ignores_wal_sqlite_error(tmp_path):
+    db = tmp_path / "wal_fallback.db"
+    db_key = media_probe_cache._resolve_db_path(db)
+    real_conn = sqlite3.connect(db)
+    wal_attempts = 0
+
+    class _NoWalConn:
+        def execute(self, sql, *args, **kwargs):
+            nonlocal wal_attempts
+            if "journal_mode=WAL" in sql:
+                wal_attempts += 1
+                raise sqlite3.OperationalError("WAL unsupported on filesystem")
+            return real_conn.execute(sql, *args, **kwargs)
+
+        def commit(self):
+            return real_conn.commit()
+
+    try:
+        media_probe_cache._ensure_table(_NoWalConn(), db_key)
+        assert wal_attempts == 1
+        assert db_key in media_probe_cache._initialized_paths
+        row = real_conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name='media_probe_cache'"
+        ).fetchone()
+        assert row is not None
+    finally:
+        with media_probe_cache._init_lock:
+            media_probe_cache._initialized_paths.discard(db_key)
+        real_conn.close()
+
+
+@pytest.mark.timing
+def test_200_concurrent_puts_performance(tmp_path):
+    db = tmp_path / "bench_concurrent_puts.db"
+    tracks = [SubtitleTrack(index=2, codec="ass", language="eng").to_dict()]
+    per_worker = 50
+    num_workers = 4
+
+    def _worker(worker_id: int) -> None:
+        base = worker_id * per_worker
+        try:
+            for i in range(base, base + per_worker):
+                media_probe_cache.put(
+                    f"/media/bench_concurrent/ep_{i:03d}.mkv",
+                    f"fp_{i}",
+                    tracks,
+                    db_path=db,
+                )
+        finally:
+            media_probe_cache._close_thread_connection()
+
+    t0 = time.perf_counter()
+    with ThreadPoolExecutor(max_workers=num_workers) as pool:
+        futures = [pool.submit(_worker, wid) for wid in range(num_workers)]
+        for fut in futures:
+            fut.result()
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+
+    assert _sqlite_row_count(db) == per_worker * num_workers
+    assert elapsed_ms < 500.0
 
 
 # ---------------------------------------------------------------------------
