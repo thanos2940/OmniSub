@@ -602,6 +602,7 @@ async def test_comparison_retranslation_shares_project_cache_and_calls_generate(
 
 
 def test_non_retryable_cache_error_enters_cooldown_and_proceeds_uncached(monkeypatch):
+    cache_manager.clear_model_alias_cache()
     create_calls = []
 
     class FakeCaches:
@@ -609,7 +610,12 @@ def test_non_retryable_cache_error_enters_cooldown_and_proceeds_uncached(monkeyp
             create_calls.append(kwargs)
             raise RuntimeError("400 INVALID_ARGUMENT: Cached content is too small (min_total_token_count=1024)")
 
-    fake_client = SimpleNamespace(caches=FakeCaches())
+    fake_client = SimpleNamespace(
+        caches=FakeCaches(),
+        models=SimpleNamespace(
+            get=lambda model: SimpleNamespace(name="models/gemini-2.5-flash-lite-preview-06-17")
+        ),
+    )
     monkeypatch.setattr(cache_manager, "_get_client", lambda api_key=None: fake_client)
 
     fake_limiter = MagicMock()
@@ -623,27 +629,31 @@ def test_non_retryable_cache_error_enters_cooldown_and_proceeds_uncached(monkeyp
     }
 
     instruction = "System instruction. " * 250
-    name1, meta1 = cache_manager.get_or_create_cache(
-        metadata,
-        "gemini-flash-lite-latest",
-        instruction,
-        target_language="Greek",
-        structured=True,
-    )
-    assert name1 is None
-    assert len(create_calls) == 1
-    slot_key = cache_manager._make_slot_key("gemini-flash-lite-latest", "Greek", True)
-    slot = meta1["context_cache_slots"][slot_key]
-    assert slot["non_retryable"] is True
-    assert slot["failed_fingerprint"] is not None
+    try:
+        name1, meta1 = cache_manager.get_or_create_cache(
+            metadata,
+            "gemini-flash-lite-latest",
+            instruction,
+            target_language="Greek",
+            structured=True,
+        )
+        assert name1 is None
+        assert len(create_calls) == 1
+        slot_key = cache_manager._make_slot_key("gemini-flash-lite-latest", "Greek", True)
+        slot = meta1["context_cache_slots"][slot_key]
+        assert slot["non_retryable"] is True
+        assert slot["failed_fingerprint"] is not None
+        assert slot["failed_model"] == "gemini-2.5-flash-lite-preview-06-17"
 
-    # Second call with same fingerprint must honor cooldown and NOT call caches.create again
-    name2, _ = cache_manager.get_or_create_cache(
-        meta1,
-        "gemini-flash-lite-latest",
-        instruction,
-        target_language="Greek",
-        structured=True,
-    )
-    assert name2 is None
-    assert len(create_calls) == 1
+        # Second call with same fingerprint must honor cooldown and NOT call caches.create again
+        name2, _ = cache_manager.get_or_create_cache(
+            meta1,
+            "gemini-flash-lite-latest",
+            instruction,
+            target_language="Greek",
+            structured=True,
+        )
+        assert name2 is None
+        assert len(create_calls) == 1
+    finally:
+        cache_manager.clear_model_alias_cache()
