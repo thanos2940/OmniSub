@@ -772,3 +772,310 @@ async def test_batch_translator_groups_by_model_and_isolates_per_model_quota_exh
     assert updates["pro1"]["next_retry_at"] is not None
     assert updates["pro1"]["attempts"] == 0
     assert updates["flash1"]["status"] == "completed"
+
+
+# ============================================================================
+# 5. Per-model limiter routing: cached_translator, batch_runner, line_recovery, atomic_runner
+# ============================================================================
+
+
+@pytest.mark.asyncio
+async def test_generate_cached_keys_limiter_by_effective_model_and_switches_on_stale_cache_fallback(monkeypatch):
+    """generate_cached acquires limiter for bound_model while cached and switches to model on stale-cache fallback."""
+    from services.cached_translator import generate_cached
+
+    alias_model = "gemini-flash-latest"
+    bound_model = "gemini-2.5-flash-001"
+    alias_limiter = RateLimiter(requests_per_minute=60, daily_limit=1500, model_name=alias_model)
+    bound_limiter = RateLimiter(requests_per_minute=60, daily_limit=1500, model_name=bound_model)
+
+    limiters = {alias_model: alias_limiter, bound_model: bound_limiter}
+    requested_models = []
+    used_limiters = []
+
+    def fake_get_limiter(m):
+        requested_models.append(m)
+        return limiters[m]
+
+    async def fake_rate_limited_call(coro_factory, rate_limiter, **kwargs):
+        used_limiters.append(rate_limiter.model_name)
+        return await coro_factory()
+
+    attempts = {"n": 0}
+    called_models = []
+
+    class FakeModels:
+        def generate_content(self, model, contents, config):
+            attempts["n"] += 1
+            called_models.append(model)
+            if attempts["n"] == 1:
+                raise RuntimeError("404 NOT_FOUND: CachedContent cachedContents/bound-1 not found")
+            return SimpleNamespace(text="1| Γεια", model_version=alias_model, usage_metadata=None)
+
+    fake_client = SimpleNamespace(models=FakeModels())
+
+    monkeypatch.setattr("services.cached_translator._get_client", lambda api_key=None: fake_client)
+    monkeypatch.setattr("utils.cache_manager.get_cache_bound_model", lambda name: bound_model)
+    monkeypatch.setattr("utils.rate_limiter.per_model_rate_limiter.get_limiter", fake_get_limiter)
+    monkeypatch.setattr("utils.api_call_wrapper.rate_limited_call", fake_rate_limited_call)
+
+    meta = {}
+    text = await generate_cached(
+        model=alias_model,
+        user_prompt="1| Hello",
+        cache_name="cachedContents/bound-1",
+        system_instruction="Translate carefully.",
+        meta=meta,
+    )
+
+    assert text == "1| Γεια"
+    assert called_models == [bound_model, alias_model]
+    assert requested_models == [bound_model, alias_model]
+    assert used_limiters == [bound_model, alias_model]
+    assert meta["cache_invalidated"] == "cachedContents/bound-1"
+
+
+@pytest.mark.asyncio
+async def test_batch_runner_passes_per_model_limiter_instead_of_legacy_proxy(monkeypatch):
+    """_process_batch_translation passes per_model_rate_limiter.get_limiter(model) to _translate_episode_atomic."""
+    import services.translation.batch_runner as batch_runner_mod
+    from utils.jobs_manager import create_job
+    from utils.rate_limiter import translation_rate_limiter
+
+    target_model = "gemini-2.5-pro"
+    expected_limiter = RateLimiter(requests_per_minute=60, daily_limit=1500, model_name=target_model)
+    requested_models = []
+    captured = {}
+
+    def fake_get_limiter(m):
+        requested_models.append(m)
+        return expected_limiter
+
+    async def fake_translate_episode_atomic(**kwargs):
+        captured.update(kwargs)
+        return True
+
+    job_id = create_job("batch_limiter_test")
+    monkeypatch.setattr(
+        batch_runner_mod.storage,
+        "load_project_metadata",
+        lambda project_name: {
+            "show_name": project_name,
+            "target_language": "Greek",
+            "glossary": {"terms": [{"term": "Hero", "translation": "Ήρωας"}]},
+            "context_guide": "Guide.",
+        },
+    )
+    monkeypatch.setattr(batch_runner_mod.storage, "load_global_config", lambda: {})
+    monkeypatch.setattr(batch_runner_mod, "create_translation_pipeline", lambda **kwargs: MagicMock())
+    monkeypatch.setattr(batch_runner_mod, "_translate_episode_atomic", fake_translate_episode_atomic)
+    monkeypatch.setattr(batch_runner_mod.per_model_rate_limiter, "get_limiter", fake_get_limiter)
+
+    await batch_runner_mod._process_batch_translation(
+        job_id=job_id,
+        project_name="BatchLimiterShow",
+        episode_names=["S01E01"],
+        model=target_model,
+        enhance_glossary_flag=False,
+    )
+
+    assert target_model in requested_models
+    assert all(m == target_model for m in requested_models)
+    assert captured["rate_limiter"] is expected_limiter
+    assert captured["rate_limiter"] is not translation_rate_limiter
+    assert captured["model_name"] == target_model
+
+
+@pytest.mark.asyncio
+async def test_line_recovery_passes_per_model_limiter_instead_of_legacy_proxy(monkeypatch):
+    """translate_project_missing_lines passes per_model_rate_limiter.get_limiter(model_name) to recovery."""
+    import services.translation.line_recovery as line_recovery_mod
+    from utils.jobs_manager import create_job
+    from utils.rate_limiter import translation_rate_limiter
+
+    target_model = "gemini-2.5-flash"
+    expected_limiter = RateLimiter(requests_per_minute=60, daily_limit=1500, model_name=target_model)
+    requested_models = []
+    captured = {}
+
+    def fake_get_limiter(m):
+        requested_models.append(m)
+        return expected_limiter
+
+    async def fake_recover(**kwargs):
+        captured.update(kwargs)
+        return {0: "Γεια"}
+
+    job_id = create_job("line_recovery_limiter_test")
+    monkeypatch.setattr(
+        line_recovery_mod.storage,
+        "load_project_metadata",
+        lambda project_name: {
+            "show_name": project_name,
+            "target_language": "Greek",
+            "glossary": {"terms": []},
+        },
+    )
+    monkeypatch.setattr(
+        line_recovery_mod.storage,
+        "load_episode",
+        lambda project_name, ep_name: {
+            "data": [{"index": 1, "original": "Hello", "translated": "", "translations": {}}]
+        },
+    )
+    monkeypatch.setattr(line_recovery_mod.storage, "load_episode_metadata", lambda project_name, ep_name: {})
+    monkeypatch.setattr(line_recovery_mod.storage, "save_episode", lambda *args, **kwargs: None)
+    monkeypatch.setattr(line_recovery_mod, "auto_export_translated_subtitle", lambda *args, **kwargs: None)
+    monkeypatch.setattr(
+        line_recovery_mod,
+        "_scan_project_missing_lines",
+        lambda *args, **kwargs: [
+            {"episode_name": "S01E01", "line_idx": 0, "lang_code": "el", "lang_name": "Greek"}
+        ],
+    )
+    monkeypatch.setattr("utils.model_resolver.resolve_model", lambda role, meta=None, **kwargs: target_model)
+    monkeypatch.setattr(line_recovery_mod.per_model_rate_limiter, "get_limiter", fake_get_limiter)
+    monkeypatch.setattr(line_recovery_mod, "_translate_missing_lines_with_context", fake_recover)
+
+    await line_recovery_mod.translate_project_missing_lines(job_id, "LineRecoveryLimiterShow")
+
+    assert requested_models == [target_model]
+    assert captured["rate_limiter"] is expected_limiter
+    assert captured["rate_limiter"] is not translation_rate_limiter
+    assert captured["model_name"] == target_model
+
+
+@pytest.mark.asyncio
+async def test_atomic_runner_auxiliary_passes_resolve_model_matched_limiters_and_after_failover(monkeypatch):
+    """Auxiliary passes in _translate_episode_atomic pass limiters matching their resolved model, including post-failover."""
+    import services.translation.atomic_runner as atomic_mod
+    from utils import storage
+    from utils.jobs_manager import create_job
+
+    primary_model = "gemini-2.5-flash"
+    fallback_model = "gemini-2.5-flash-lite"
+    reconcile_model = "gemini-2.5-pro"
+
+    primary_limiter = RateLimiter(requests_per_minute=60, daily_limit=1500, model_name=primary_model)
+    fallback_limiter = RateLimiter(requests_per_minute=60, daily_limit=1500, model_name=fallback_model)
+    reconcile_limiter = RateLimiter(requests_per_minute=60, daily_limit=1500, model_name=reconcile_model)
+
+    limiters_by_model = {
+        primary_model: primary_limiter,
+        fallback_model: fallback_limiter,
+        reconcile_model: reconcile_limiter,
+    }
+
+    project_name = "AuxLimiterRoutingShow"
+    storage.create_project(
+        project_name,
+        {
+            "show_name": project_name,
+            "target_language": "Greek",
+            "glossary": {"terms": []},
+            "context_guide": "Guide.",
+        },
+    )
+    storage.save_episode(
+        project_name,
+        "S01E01",
+        [
+            {"index": 1, "original": "Hello there", "timecode": "00:00:01,000 --> 00:00:02,000"},
+            {"index": 2, "original": "Missing line", "timecode": "00:00:03,000 --> 00:00:04,000"},
+        ],
+        metadata={"translated": False},
+    )
+
+    monkeypatch.setattr(atomic_mod.per_model_rate_limiter, "get_limiter", lambda m: limiters_by_model[m])
+    monkeypatch.setattr(atomic_mod, "get_ephemeral_session_service", lambda: MagicMock())
+    monkeypatch.setattr("utils.model_resolver.get_daily_limit_policy", lambda meta=None: "auto_fallback")
+
+    # First run: reconciliation resolves to a distinct model (gemini-2.5-pro)
+    aux_calls = []
+
+    def fake_resolve_model(role, meta=None, **kwargs):
+        if role == "reconciliation":
+            return reconcile_model
+        if kwargs.get("check_exhaustion"):
+            return fallback_model
+        return primary_model
+
+    monkeypatch.setattr("utils.model_resolver.resolve_model", fake_resolve_model)
+
+    # Simulate scene translation failing over from primary_model to fallback_model, translating only line 0
+    translate_attempts = {"n": 0}
+
+    async def fake_generate(*args, **kwargs):
+        translate_attempts["n"] += 1
+        if translate_attempts["n"] == 1:
+            raise DailyLimitExhausted(1500, 1500, None)
+        return "1| Γεια σου"
+
+    monkeypatch.setattr("adk_agents.llm_factory.generate", fake_generate)
+
+    async def fake_run_repair_pass(parsed_srt, tickets, target_lang_code, target_lang_name, primary_code, model_name, rate_limiter, **kwargs):
+        aux_calls.append(("repair", model_name, rate_limiter))
+        # Leave line 1 untranslated during missing-line repair so context fallback runs too
+        if len(aux_calls) == 1:
+            return 0
+        return len(tickets)
+
+    async def fake_context_fallback(**kwargs):
+        aux_calls.append(("context_fallback", kwargs["model_name"], kwargs["rate_limiter"]))
+        return {1: "Χαμένη γραμμή"}
+
+    async def fake_retranslate_minority(**kwargs):
+        aux_calls.append(("reconcile", reconcile_model, kwargs["rate_limiter"]))
+        return 1
+
+    monkeypatch.setattr("utils.qc_funnel.run_repair_pass", fake_run_repair_pass)
+    monkeypatch.setattr(
+        "utils.qc_funnel.validate_lines",
+        lambda *args, **kwargs: [{"index": 0, "issues": ["dummy validator ticket"]}],
+    )
+    monkeypatch.setattr(atomic_mod, "_translate_missing_lines_with_context", fake_context_fallback)
+    monkeypatch.setattr(atomic_mod, "_retranslate_minority_lines", fake_retranslate_minority)
+    monkeypatch.setattr(
+        "utils.consistency._select_ledger_candidates",
+        lambda **kwargs: ["Hero"],
+    )
+
+    async def fake_ledger(**kwargs):
+        return [{"term": "Hero", "canonical": "Ήρωας", "minority_lines": [{"index": 0}]}]
+
+    monkeypatch.setattr("utils.consistency.build_intra_episode_ledger", fake_ledger)
+
+    job_id = create_job("aux_limiter_routing")
+
+    ok = await atomic_mod._translate_episode_atomic(
+        job_id=job_id,
+        project_name=project_name,
+        episode_name="S01E01",
+        target_lang="Greek",
+        shared_agent=None,
+        rate_limiter=primary_limiter,
+        model_name=primary_model,
+        global_config={
+            "context_cache_enabled": False,
+            "whole_episode_translation": False,
+            "repair_pass_enabled": True,
+            "intra_episode_reconcile_enabled": True,
+            "daily_limit_policy": "auto_fallback",
+            "character_profiles_enabled": False,
+            "tm_enabled": False,
+            "episode_summaries_enabled": False,
+        },
+    )
+
+    assert ok is True
+    # Expect: missing-line repair, batched context fallback, validator repair, and minority-line reconciliation
+    stages = [c[0] for c in aux_calls]
+    assert "repair" in stages
+    assert "context_fallback" in stages
+    assert "reconcile" in stages
+    for stage, model_used, limiter_used in aux_calls:
+        assert model_used == reconcile_model
+        assert limiter_used is reconcile_limiter, f"{stage} used wrong limiter: {limiter_used.model_name}"
+        assert limiter_used is not primary_limiter
+        assert limiter_used is not fallback_limiter
+

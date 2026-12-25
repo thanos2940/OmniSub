@@ -782,6 +782,12 @@ async def _translate_episode_atomic(
             if not refresh_future.done():
                 refresh_future.set_result(recreated_cache)
 
+    def _auxiliary_rate_limiter(aux_model: Optional[str]):
+        """Return the active rate limiter when aux_model matches the primary model, else the per-model limiter."""
+        if not aux_model or aux_model == failover_state["model_name"]:
+            return failover_state["rate_limiter"]
+        return per_model_rate_limiter.get_limiter(aux_model)
+
     def _auxiliary_cache_kwargs(aux_model: Optional[str]) -> Dict[str, Any]:
         """Return cache kwargs for auxiliary passes when the active translation cache matches aux_model."""
         if not use_context_cache:
@@ -1141,7 +1147,7 @@ async def _translate_episode_atomic(
                                     target_lang_name=target_lang,
                                     primary_code=primary_code,
                                     model_name=_repair_model,
-                                    rate_limiter=failover_state["rate_limiter"],
+                                    rate_limiter=_auxiliary_rate_limiter(_repair_model),
                                     glossary=glossary,
                                     vocab=_glossary_vocab,
                                     **_auxiliary_cache_kwargs(_repair_model),
@@ -1898,7 +1904,7 @@ async def _translate_episode_atomic(
                     target_lang_name=target_lang,
                     primary_code=primary_code,
                     model_name=_repair_model,
-                    rate_limiter=failover_state["rate_limiter"],
+                    rate_limiter=_auxiliary_rate_limiter(_repair_model),
                     glossary=glossary,
                     vocab=_glossary_vocab,
                     **_auxiliary_cache_kwargs(_repair_model),
@@ -1971,7 +1977,7 @@ async def _translate_episode_atomic(
                             target_lang_name=target_lang,
                             target_lang_code=target_lang_code,
                             model_name=_ctx_model,
-                            rate_limiter=failover_state["rate_limiter"],
+                            rate_limiter=_auxiliary_rate_limiter(_ctx_model),
                         )
                         if fallback_trans:
                             translated_map[i] = fallback_trans
@@ -2006,7 +2012,7 @@ async def _translate_episode_atomic(
                         target_lang_name=target_lang,
                         target_lang_code=target_lang_code,
                         model_name=_ctx_model,
-                        rate_limiter=failover_state["rate_limiter"],
+                        rate_limiter=_auxiliary_rate_limiter(_ctx_model),
                         is_japanese=_is_japanese,
                         glossary=glossary,
                         vocab=_glossary_vocab,
@@ -2209,7 +2215,7 @@ async def _translate_episode_atomic(
                 _repair_model = _rm("reconciliation", project_meta) or failover_state["cache_model"]
                 _fixed = await run_repair_pass(
                     parsed_srt, _tickets, target_lang_code, target_lang,
-                    primary_code, _repair_model, failover_state["rate_limiter"],
+                    primary_code, _repair_model, _auxiliary_rate_limiter(_repair_model),
                     glossary=glossary,
                     vocab=_glossary_vocab,
                     **_auxiliary_cache_kwargs(_repair_model),
@@ -2304,7 +2310,7 @@ async def _translate_episode_atomic(
                                 target_lang_code=target_lang_code,
                                 target_lang_name=target_lang,
                                 job_id=job_id,
-                                rate_limiter=rate_limiter,
+                                rate_limiter=_auxiliary_rate_limiter(_reconcile_model),
                                 **_auxiliary_cache_kwargs(_reconcile_model),
                             )
                             if retranslated_count > 0:
