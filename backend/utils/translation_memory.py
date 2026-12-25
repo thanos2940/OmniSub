@@ -15,7 +15,7 @@ import threading
 import logging
 import os
 import warnings
-from typing import Any, List, Dict, Optional, Set, Tuple
+from typing import Any, Iterable, List, Dict, Optional, Set, Tuple
 from datetime import datetime, timedelta
 
 import numpy as np
@@ -1358,3 +1358,47 @@ def build_priority_glossary_reminder_block(
     if not names:
         return ""
     return f"Glossary terms in this chunk: {', '.join(names)} — use their canonical targets."
+
+
+def build_batch_glossary_prompt_block(
+    matched_terms: Iterable[Tuple[str, str]],
+    target_lang_name: str,
+    *,
+    cached: bool = False,
+) -> str:
+    """Format matched ``(source, target)`` glossary terms for a repair/recovery batch.
+
+    Deduplicates terms by case-insensitive source name while preserving order.
+    When ``cached=True``, emits a single-line compact names-only reminder so the
+    model reuses canonical targets already stored in the explicit context cache.
+    When ``cached=False``, emits a deduplicated full ``Required glossary terms``
+    mapping block suitable for uncached prompts or stale-cache fallback instructions.
+    """
+    deduped: List[Tuple[str, str]] = []
+    seen_keys: Set[str] = set()
+    for src, tgt in matched_terms:
+        src_clean = (src or "").strip()
+        tgt_clean = (tgt or "").strip()
+        if not src_clean:
+            continue
+        key = src_clean.lower()
+        if key in seen_keys:
+            continue
+        seen_keys.add(key)
+        deduped.append((src_clean, tgt_clean or src_clean))
+
+    if not deduped:
+        return ""
+
+    if cached:
+        names = [src for src, _ in deduped]
+        return (
+            f"Glossary terms in this batch: {', '.join(names)} "
+            f"— use their canonical cached targets (inflect naturally for {target_lang_name})."
+        )
+
+    term_lines = [f"- '{src}' -> '{tgt}'" for src, tgt in deduped]
+    return (
+        f"Required glossary terms (inflect naturally for {target_lang_name}):\n"
+        + "\n".join(term_lines)
+    )
