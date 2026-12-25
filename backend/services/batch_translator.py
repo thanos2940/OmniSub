@@ -1410,15 +1410,17 @@ class BatchTranslator:
         if await asyncio.to_thread(self._over_budget, config):
             logger.info("Batch: daily budget cap reached; deferring backlog drain.")
             return 0
-        try:
-            from google import genai
-            client = genai.Client()
-        except Exception as e:
-            logger.warning(f"Batch API client unavailable ({e}); skipping batch run.")
-            return 0
-
         items = await asyncio.to_thread(self.queue.claim_backlog_window, config.get("batch_window_size", 200))
         if not items:
+            return 0
+        try:
+            from google import genai
+            from utils.gemini_clients import shared_client
+            client = shared_client(genai.Client, "batch", genai.Client)
+        except Exception as e:
+            logger.warning(f"Batch API client unavailable ({e}); skipping batch run.")
+            for it in items:
+                await asyncio.to_thread(self.queue.repend, it["id"])
             return 0
         logger.info(f"Batch: claimed {len(items)} backlog item(s) for batch submission.")
 
