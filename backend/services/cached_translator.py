@@ -16,34 +16,32 @@ import hashlib
 import inspect
 import logging
 import os
-import threading
-from typing import Any, Callable, Dict, Optional, Tuple
+from typing import Any, Callable, Optional
 
 logger = logging.getLogger("omnisub.cached_translator")
 
-_client_lock = threading.Lock()
-_client_cache: Dict[Tuple[str, Any], Any] = {}
-
 
 def _get_client(api_key: Optional[str] = None):
-    """Return a cached thread-safe genai.Client keyed by sha256 of api_key."""
+    """Return a shared thread-safe genai.Client keyed by sha256 of api_key."""
     from google import genai
+    from utils.gemini_clients import shared_client
+
     effective_key = api_key or os.environ.get("GOOGLE_API_KEY") or os.environ.get("GEMINI_API_KEY") or ""
     key_hash = hashlib.sha256(effective_key.encode("utf-8")).hexdigest()
-    # Key by (sha256(api_key), genai.Client) so monkeypatched test clients never collide.
-    cache_key = (key_hash, genai.Client)
-    with _client_lock:
-        client = _client_cache.get(cache_key)
-        if client is None:
-            client = genai.Client(api_key=api_key) if api_key else genai.Client()
-            _client_cache[cache_key] = client
-        return client
+    # Key by ("genai", sha256(api_key), genai.Client) so monkeypatched test clients never collide.
+    return shared_client(
+        lambda: genai.Client(api_key=api_key) if api_key else genai.Client(),
+        "genai",
+        key_hash,
+        genai.Client,
+    )
 
 
 def clear_client_cache() -> None:
     """Clear the cached genai.Client instances (for tests)."""
-    with _client_lock:
-        _client_cache.clear()
+    from utils.gemini_clients import clear_shared_clients
+
+    clear_shared_clients()
 
 
 def _inject_request_rules(user_prompt: str, request_rules: str) -> str:

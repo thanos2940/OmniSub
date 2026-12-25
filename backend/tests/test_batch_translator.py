@@ -2917,3 +2917,120 @@ def test_saving_several_episodes_of_a_project_at_once_does_not_deadlock(monkeypa
         thread.join(max(0, deadline - time.monotonic()))
     assert not any(thread.is_alive() for thread in threads)
     assert len(saved) == 15 * len(episodes)
+
+
+def test_run_once_skips_client_creation_when_backlog_is_empty(monkeypatch):
+    import asyncio
+    from google import genai
+    from utils import gemini_clients
+
+    gemini_clients.clear_shared_clients()
+    created = []
+    claim_calls = []
+
+    def fail_if_called(*args, **kwargs):
+        created.append((args, kwargs))
+        raise AssertionError("genai.Client should not be created when backlog is empty")
+
+    monkeypatch.setattr(genai, "Client", fail_if_called)
+    monkeypatch.setattr("services.engine_policy.takes_queue", lambda engine, cfg: True)
+
+    bt = BatchTranslator()
+    monkeypatch.setattr(bt, "_over_budget", lambda cfg: False)
+
+    class EmptyQueue:
+        def claim_backlog_window(self, n):
+            claim_calls.append(n)
+            return []
+
+    bt.queue = EmptyQueue()
+
+    applied = asyncio.run(bt.run_once({"batch_api_enabled": True, "queue_worker_paused": False}))
+    assert applied == 0
+    assert claim_calls == [200]
+    assert created == []
+
+
+def test_run_once_repends_claimed_items_when_client_creation_fails(monkeypatch):
+    import asyncio
+    from google import genai
+    from utils import gemini_clients
+
+    gemini_clients.clear_shared_clients()
+
+    def broken_client(*args, **kwargs):
+        raise RuntimeError("no api key configured")
+
+    monkeypatch.setattr(genai, "Client", broken_client)
+    monkeypatch.setattr("services.engine_policy.takes_queue", lambda engine, cfg: True)
+
+    class FakeQueue:
+        def __init__(self):
+            self.repended = []
+
+        def claim_backlog_window(self, n):
+            return [
+                {"id": "item-1", "project_name": "ShowA", "episode_name": "E01"},
+                {"id": "item-2", "project_name": "ShowA", "episode_name": "E02"},
+            ]
+
+        def repend(self, item_id):
+            self.repended.append(item_id)
+
+    bt = BatchTranslator()
+    monkeypatch.setattr(bt, "_over_budget", lambda cfg: False)
+    bt.queue = FakeQueue()
+
+    applied = asyncio.run(bt.run_once({"batch_api_enabled": True, "queue_worker_paused": False}))
+    assert applied == 0
+    assert bt.queue.repended == ["item-1", "item-2"]
+
+
+def test_run_once_reuses_shared_client_and_closes_on_shutdown(monkeypatch):
+    import asyncio
+    from types import SimpleNamespace
+    from google import genai
+    from utils import gemini_clients
+
+    gemini_clients.clear_shared_clients()
+    created = []
+
+    class FakeBatches:
+        def create(self, model, src):
+            return SimpleNamespace(name="batches/reused")
+
+        def get(self, name):
+            return SimpleNamespace(
+                name=name,
+                state="JOB_STATE_SUCCEEDED",
+                dest=SimpleNamespace(
+                    inlined_responses=[SimpleNamespace(response=SimpleNamespace(text="1| Γεια"))]
+                ),
+            )
+
+    class TrackedBatchClient:
+        def __init__(self):
+            self.batches = FakeBatches()
+            self.async_closed = 0
+            self.sync_closed = 0
+            self.aio = SimpleNamespace(aclose=self._aclose)
+            created.append(self)
+
+        async def _aclose(self):
+            self.async_closed += 1
+
+        def close(self):
+            self.sync_closed += 1
+
+    bt = _make_poll_test_bt(monkeypatch, FakeBatches())
+    monkeypatch.setattr(genai, "Client", TrackedBatchClient)
+
+    async def exercise():
+        assert await bt.run_once({"batch_api_enabled": True}) == 1
+        assert await bt.run_once({"batch_api_enabled": True}) == 1
+        assert len(created) == 1
+        await gemini_clients.close_shared_clients()
+        assert (created[0].async_closed, created[0].sync_closed) == (1, 1)
+
+    asyncio.run(exercise())
+
