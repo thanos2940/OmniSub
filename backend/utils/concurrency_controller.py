@@ -228,7 +228,7 @@ def compute_global_inflight_cap(
     if rpm is None:
         try:
             from utils.rate_limiter import per_model_rate_limiter
-            rpm = int(per_model_rate_limiter.get_limiter(model_key).requests_per_minute)
+            rpm = int(per_model_rate_limiter.get_configured_rpm(model_key))
         except Exception:
             rpm = 15
 

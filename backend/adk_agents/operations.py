@@ -138,6 +138,7 @@ async def run_adk_agent_rate_limited(
         max_retries=max_retries,
         base_delay=base_delay,
         max_delay=max_delay,
+        model_name=model_name,
     )
 
 
