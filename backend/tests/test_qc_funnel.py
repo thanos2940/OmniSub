@@ -1009,6 +1009,72 @@ def test_build_repair_prompt_injects_matched_glossary_terms_and_omits_unmatched(
     assert "Citadel" not in direct_prompt
 
 
+def test_build_repair_prompt_items_deduplicates_batch_glossary_and_uses_compact_cached_reminder():
+    from utils.qc_funnel import build_repair_prompt_items
+
+    shared_terms = [
+        ("Guild", "Συντεχνία"),
+        ("Survey Corps", "Σώμα Αναγνώρισης"),
+        ("Citadel", "Ακρόπολη"),
+        ("Aegis", "Αιγίδα"),
+        ("Valkyrie", "Βαλκυρία"),
+    ]
+    glossary = {
+        "terms": [
+            {"term": src, "translation": tgt} for src, tgt in shared_terms
+        ] + [{"term": "UnmatchedTerm", "translation": "Αταίριαστος"}]
+    }
+
+    items = [
+        {
+            "source": "Guild, Survey Corps, Citadel, Aegis, and Valkyrie marched together.",
+            "current": "Untranslated line",
+            "issues": ["line appears untranslated"],
+        }
+        for _ in range(20)
+    ]
+    # Include an explicit missing glossary issue from validate_lines on ticket 20 to verify it is preserved.
+    explicit_issue = (
+        "missing glossary term 'Guild' -> render as 'Συντεχνία' "
+        "(inflect case/article naturally for Greek syntax)"
+    )
+    items[-1]["issues"] = [explicit_issue]
+    original_issues_snapshot = [list(item["issues"]) for item in items]
+
+    uncached_prompt = build_repair_prompt_items(items, "Greek", glossary=glossary)
+    header, listing = uncached_prompt.split("1| EN:", 1)
+
+    assert "Required glossary terms (inflect naturally for Greek):" in header
+    for src, tgt in shared_terms:
+        assert header.count(f"'{src}' -> '{tgt}'") == 1
+    assert "UnmatchedTerm" not in uncached_prompt
+    assert "use glossary term" not in listing
+    # Non-glossary tickets have no glossary mappings appended to their ISSUES lines
+    assert listing.count("Σώμα Αναγνώρισης") == 0
+    assert listing.count("Ακρόπολη") == 0
+    # Explicit missing glossary term issue from validate_lines is preserved
+    assert explicit_issue in listing
+
+    cached_prompt = build_repair_prompt_items(
+        items,
+        "Greek",
+        glossary=glossary,
+        cache_name="cachedContents/ep_repair_1",
+    )
+    cached_header, cached_listing = cached_prompt.split("1| EN:", 1)
+
+    assert "Glossary terms in this batch:" in cached_header
+    assert "Required glossary terms" not in cached_header
+    for src, tgt in shared_terms:
+        assert cached_header.count(src) == 1
+        assert tgt not in cached_header
+    assert "UnmatchedTerm" not in cached_prompt
+    assert explicit_issue in cached_listing
+
+    # Input items and their issues lists must never be mutated
+    assert [item["issues"] for item in items] == original_issues_snapshot
+
+
 @pytest.mark.asyncio
 async def test_run_repair_pass_injects_glossary_and_accepts_compliant_missing_line_reply():
     from utils.glossary_judgment import vocabulary
