@@ -751,6 +751,16 @@ class PerModelRateLimiter:
         if pending:
             self.save_state(force=True, sync=True)
 
+    def get_configured_rpm(self, model_name: str) -> int:
+        """Read the configured RPM for model_name without instantiating a limiter."""
+        model_key = model_name or "default"
+        with self._lock:
+            limiter = self._limiters.get(model_key)
+            if limiter is not None:
+                return int(limiter.requests_per_minute)
+            limits = self._config.get(model_key, self._config.get("default", {"rpm": 15, "rpd": 1500}))
+            return int(limits.get("rpm", 15))
+
     def get_limiter(self, model_name: str) -> RateLimiter:
         model_key = model_name or "default"
         created = False

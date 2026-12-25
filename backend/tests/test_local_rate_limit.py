@@ -1627,6 +1627,43 @@ async def test_proxy_rate_limiter_exposes_daily_reset_and_populates_exception():
         active_model_var.reset(token)
 
 
+@pytest.mark.asyncio
+async def test_compute_global_inflight_cap_does_not_call_get_limiter_or_instantiate_limiters(monkeypatch):
+    """compute_global_inflight_cap reads RPM without calling per_model_rate_limiter.get_limiter."""
+    from utils.api_call_wrapper import rate_limited_call
+    from utils.concurrency_controller import compute_global_inflight_cap
+    from utils.rate_limiter import per_model_rate_limiter
+
+    model = "test-readonly-rpm-lookup-model"
+    per_model_rate_limiter._limiters.pop(model, None)
+
+    get_limiter_calls = []
+
+    def _fail_if_called(name):
+        get_limiter_calls.append(name)
+        raise AssertionError(f"get_limiter should not be called for {name}")
+
+    monkeypatch.setattr(per_model_rate_limiter, "get_limiter", _fail_if_called)
+
+    cap = compute_global_inflight_cap(model, global_config={"concurrency_max": 6, "concurrent_scenes": 3})
+    assert cap >= 1
+    assert get_limiter_calls == []
+    assert model not in per_model_rate_limiter._limiters
+
+    class _StubLimiter:
+        async def acquire(self):
+            return None
+
+    async def _ok():
+        return "ok"
+
+    result = await rate_limited_call(_ok, rate_limiter=_StubLimiter(), model_name=model)
+    assert result == "ok"
+    assert get_limiter_calls == []
+    assert model not in per_model_rate_limiter._limiters
+
+
+
 
 
 
