@@ -335,7 +335,13 @@ async def _process_batch_translation(
     """Process batch translation across multiple episodes with optional auto-pipeline steps."""
     update_job(job_id, status="running", progress=0.0, message="Starting translation...", log="Job started")
     try:
-        metadata = await asyncio.to_thread(storage.load_project_metadata, project_name)
+        def _load_resolved_meta() -> Optional[Dict]:
+            return (
+                storage.load_resolved_project_metadata(project_name)
+                or storage.load_project_metadata(project_name)
+            )
+
+        metadata = await asyncio.to_thread(_load_resolved_meta)
         if not metadata:
             update_job(job_id, status="failed", message="Project not found")
             return
@@ -472,7 +478,7 @@ async def _process_batch_translation(
             if new_glossary != glossary or new_guide != context_guide:
                 glossary = new_glossary
                 context_guide = new_guide
-                metadata = await asyncio.to_thread(storage.load_project_metadata, project_name) or metadata
+                metadata = await asyncio.to_thread(_load_resolved_meta) or metadata
                 shared_agent = create_translation_pipeline(
                     project_name=project_name,
                     target_language=target_lang,
@@ -493,7 +499,7 @@ async def _process_batch_translation(
                 update_job(job_id, status="cancelled", message="Cancelled by user")
                 return
 
-            metadata = await asyncio.to_thread(storage.load_project_metadata, project_name)
+            metadata = await asyncio.to_thread(_load_resolved_meta) or metadata
             context_guide = metadata.get("context_guide", "")
             glossary = metadata.get("glossary", {"terms": []})
             
