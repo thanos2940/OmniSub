@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.9.3 — 2026-12-25
+
+**Fixed**
+- Connections to Gemini are shared between requests and closed when the server stops. On Windows, connections left
+  open could have kept it from exiting.
+
 ## 1.9.2 — 2026-12-24
 
 **Speed**
