@@ -595,9 +595,17 @@ SYNC_CONVERTED_ZERO_AWAIT_ROUTES = (
     ("queue.py", "get_queue_item_logs"),
     ("queue.py", "postpone_queue_item"),
     ("queue.py", "continue_queue_item"),
+    ("embedded.py", "batch_extract_embedded_endpoint"),
+    ("integrations.py", "arr_disable_entry"),
+    ("integrations.py", "arr_enable_entry"),
+    ("integrations.py", "arr_status"),
+    ("integrations.py", "arr_sync_all"),
+    ("integrations.py", "radarr_sync"),
+    ("integrations.py", "sonarr_sync"),
+    ("integrations.py", "webhook_urls"),
 )
 
-# Explicit ratchet allowlist of the 61 remaining pre-existing zero-await `async def` route
+# Explicit ratchet allowlist of the 53 remaining pre-existing zero-await `async def` route
 # handlers across backend/routers/*.py. Do NOT add new entries here; only remove entries as
 # handlers are converted to synchronous `def` or given real `await` boundaries.
 ZERO_AWAIT_ROUTE_ALLOWLIST = frozenset({
@@ -611,20 +619,12 @@ ZERO_AWAIT_ROUTE_ALLOWLIST = frozenset({
     ("characters.py", "get_character_profiles"),
     ("characters.py", "update_character_profile"),
     ("consistency.py", "fix_consistency"),
-    ("embedded.py", "batch_extract_embedded_endpoint"),
     ("episodes.py", "batch_apply_fixes"),
     ("episodes.py", "retranslate_episode"),
     ("glossary_context.py", "create_context"),
     ("glossary_context.py", "create_glossary"),
     ("glossary_context.py", "enhance_context"),
     ("glossary_context.py", "enhance_glossary"),
-    ("integrations.py", "arr_disable_entry"),
-    ("integrations.py", "arr_enable_entry"),
-    ("integrations.py", "arr_status"),
-    ("integrations.py", "arr_sync_all"),
-    ("integrations.py", "radarr_sync"),
-    ("integrations.py", "sonarr_sync"),
-    ("integrations.py", "webhook_urls"),
     ("on_demand.py", "on_demand_status"),
     ("pipeline.py", "continue_pipeline"),
     ("pipeline.py", "scan_episode"),
@@ -694,7 +694,7 @@ def _discover_zero_await_router_handlers() -> set[tuple[str, str]]:
 
 def test_ast_zero_await_router_handlers_ratchet():
     """Fail if any fixed or newly added router handler uses `async def` without `await`."""
-    assert len(ZERO_AWAIT_ROUTE_ALLOWLIST) == 61
+    assert len(ZERO_AWAIT_ROUTE_ALLOWLIST) == 53
 
     # Fixed routes must stay out of the allowlist and remain synchronous `def`.
     for filename, fn_name in SYNC_CONVERTED_ZERO_AWAIT_ROUTES:
