@@ -10,7 +10,7 @@ from typing import List, Dict, Optional
 from pydantic import BaseModel, Field
 
 from utils import storage
-from utils.llm_utils import loads_tolerant, strip_reasoning_blocks
+from utils.llm_utils import attach_local_quotes, loads_tolerant, strip_reasoning_blocks
 from utils.text_normalize import normalize_japanese_term
 from utils.language_codes import to_code
 from utils.work_origin import is_japanese_work
@@ -26,7 +26,6 @@ class HarvestedTerm(BaseModel):
     type: str = Field(default="other", description="character|location|organization|object|technique|other")
     gender: str = Field(default="n/a", description="masculine|feminine|neuter|n/a")
     description: str = Field(default="", description="Brief context or role description (1 short sentence)")
-    context_snippet: str = Field(default="", description="Brief snippet showing how the term was used in the dialogue")
     confidence: float = Field(default=0.9, description="Confidence score between 0.0 and 1.0")
 
 
@@ -63,45 +62,58 @@ def count_glossary_terms(glossary: Optional[Dict]) -> int:
             seen.add(term_str)
     return len(seen)
 
-HARVEST_SYSTEM_INSTRUCTION = """You are an expert subtitle terminology and localization analyst.
-Your task is to analyze translated dialogue lines and extract key named entities and domain-specific terminology that should be added to the project's localization glossary.
+def _build_harvest_instruction(target_language: str, use_schema: bool) -> str:
+    is_greek = (target_language or "").strip().lower() in ("greek", "el", "ελληνικά")
+    greek_rule = (
+        "\n6. For Greek target language, Japanese names in anime and other Japanese works place the Greek accent "
+        "(τόνος) on the FIRST syllable (e.g., Tanjiro -> Τάντζιρο, Zenitsu -> Ζένιτσου, Nezuko -> Νέζουκο, "
+        "Naruto -> Νάρουτο), or on the third syllable from the end when the name has four or more syllables "
+        "(Inosuke -> Ινόσουκε)."
+        if is_greek
+        else ""
+    )
 
-Focus on:
-1. Character names, nicknames, aliases, and titles (e.g., "Doctor Strange", "Iron Man", "Cap", "Sensei").
-2. Locations, fictional realms, planets, and landmarks (e.g., "Asgard", "Wakanda", "Sanctum Sanctorum").
-3. Organizations, factions, military units, and groups (e.g., "S.H.I.E.L.D.", "Hydra", "Avengers").
-4. Unique objects, artifacts, spells, weapons, and technology (e.g., "Mjolnir", "Infinity Stones", "Tesseract").
-5. Specialized lore jargon or recurring cultural terms.
-6. For Greek target language, Japanese names in anime and other Japanese works place the Greek accent (τόνος) on the FIRST syllable (e.g., Tanjiro -> Τάντζιρο, Zenitsu -> Ζένιτσου, Nezuko -> Νέζουκο, Naruto -> Νάρουτο), or on the third syllable from the end when the name has four or more syllables (Inosuke -> Ινόσουκε).
+    instruction = (
+        "You are an expert subtitle terminology and localization analyst.\n"
+        "Your task is to analyze translated dialogue lines and extract key named entities and domain-specific "
+        "terminology that should be added to the project's localization glossary.\n\n"
+        "Focus on:\n"
+        "1. Character names, nicknames, aliases, and titles (e.g., \"Doctor Strange\", \"Iron Man\", \"Cap\", \"Sensei\").\n"
+        "2. Locations, fictional realms, planets, and landmarks (e.g., \"Asgard\", \"Wakanda\", \"Sanctum Sanctorum\").\n"
+        "3. Organizations, factions, military units, and groups (e.g., \"S.H.I.E.L.D.\", \"Hydra\", \"Avengers\").\n"
+        "4. Unique objects, artifacts, spells, weapons, and technology (e.g., \"Mjolnir\", \"Infinity Stones\", \"Tesseract\").\n"
+        "5. Specialized lore jargon or recurring cultural terms."
+        f"{greek_rule}\n\n"
+        "Exclude:\n"
+        "- Common, everyday conversational words (e.g., \"car\", \"house\", \"friend\", \"morning\", \"police\").\n"
+        "- Terms already provided in the existing glossary."
+    )
 
-Exclude:
-- Common, everyday conversational words (e.g., "car", "house", "friend", "morning", "police").
-- Terms already provided in the existing glossary.
+    if not use_schema:
+        instruction += (
+            "\n\nFor each term, output:\n"
+            "- \"term\": Canonical English source term as it appears or should be indexed.\n"
+            "- \"translation\": The exact localized translation used or recommended in the target language.\n"
+            "- \"type\": One of \"character\", \"location\", \"organization\", \"object\", \"technique\", \"other\".\n"
+            "- \"gender\": Grammatical gender in the target language (\"masculine\", \"feminine\", \"neuter\", or \"n/a\").\n"
+            "- \"description\": Brief context or role description (1 short sentence).\n"
+            "- \"confidence\": Float between 0.0 and 1.0.\n\n"
+            "You MUST return a valid JSON object matching this schema:\n"
+            "{\n"
+            "  \"discovered_terms\": [\n"
+            "    {\n"
+            "      \"term\": \"...\",\n"
+            "      \"translation\": \"...\",\n"
+            "      \"type\": \"...\",\n"
+            "      \"gender\": \"...\",\n"
+            "      \"description\": \"...\",\n"
+            "      \"confidence\": 0.95\n"
+            "    }\n"
+            "  ]\n"
+            "}\n"
+        )
 
-For each term, output:
-- "term": Canonical English source term as it appears or should be indexed.
-- "translation": The exact localized translation used or recommended in the target language.
-- "type": One of "character", "location", "organization", "object", "technique", "other".
-- "gender": Grammatical gender in the target language ("masculine", "feminine", "neuter", or "n/a").
-- "description": Brief context or role description (1 short sentence).
-- "context_snippet": A brief snippet showing how the term was used in the dialogue.
-- "confidence": Float between 0.0 and 1.0.
-
-You MUST return a valid JSON object matching this schema:
-{
-  "discovered_terms": [
-    {
-      "term": "...",
-      "translation": "...",
-      "type": "...",
-      "gender": "...",
-      "description": "...",
-      "context_snippet": "...",
-      "confidence": 0.95
-    }
-  ]
-}
-"""
+    return instruction
 
 
 async def harvest_terms_from_lines(
@@ -181,13 +193,14 @@ Analyze the dialogue above and extract all new named entities and key terms. Ret
 
             meta = project_metadata if isinstance(project_metadata, dict) else {"settings": {}}
             chosen_model = model_name or resolve_model("glossary", meta)
-            schema = HarvestedTermsResponse if use_structured_output(chosen_model) else None
+            use_schema = use_structured_output(chosen_model)
+            schema = HarvestedTermsResponse if use_schema else None
 
             # Call via LLM seam (handles Gemini, LiteLLM local models, etc.)
             response_text = await generate(
                 model_name=chosen_model,
                 prompt=prompt,
-                system_instruction=HARVEST_SYSTEM_INSTRUCTION,
+                system_instruction=_build_harvest_instruction(target_language, use_schema=use_schema),
                 response_schema=schema,
                 role="glossary",
             )
@@ -223,6 +236,7 @@ Analyze the dialogue above and extract all new named entities and key terms. Ret
                 "keep_original": False,
             })
 
+        attach_local_quotes(valid_terms, source_lines[:max_lines], field="context_snippet")
         return valid_terms
 
     except Exception as e:

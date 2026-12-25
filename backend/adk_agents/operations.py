@@ -20,7 +20,7 @@ from .research_agent import create_research_agent
 from .translator_agent import SYSTEM_GLOSSARY_LIMIT, create_translator_agent
 from .glossary_orchestrator import create_glossary_orchestrator
 from adk_config.session_service import get_ephemeral_session_service
-from utils.llm_utils import strip_reasoning_blocks, parse_glossary_from_text
+from utils.llm_utils import strip_reasoning_blocks, parse_glossary_from_text, attach_local_quotes
 
 logger = logging.getLogger(__name__)
 
@@ -227,8 +227,9 @@ SUBTITLE TEXT (sample):
             agent, prompt, model_name=model_name, prefix="glossary"
         )
 
-        # Parse the structured JSON response
+        # Parse the structured JSON response and attach local quotes from sampled source lines
         glossary_dict = _parse_glossary_from_text(response_text)
+        attach_local_quotes(glossary_dict.get("terms", []), sampled, field="context_quote")
 
         debug_info = {
             "prompt": prompt,
@@ -379,7 +380,7 @@ async def enhance_context_guide_adk(
 Max 250 words. Use EXACTLY this structure — no extra sections:
 
 TONE: [one sentence describing overall mood/register tailored for {target_language}]
-FORMALITY & REGISTER BOUNDARIES: [formal/informal/mixed — specify which character dynamics use casual/street spoken Greek with conversational particles vs who commands respectful/formal address without street slang]
+FORMALITY & REGISTER BOUNDARIES: [formal/informal/mixed — specify which character dynamics use casual/street spoken {target_language} with conversational particles vs who commands respectful/formal address without street slang]
 REGISTER: [2-3 bullets for character-specific speech patterns, verbal tics, and social distance]
 PROFANITY & MATURITY: [guidance on profanity intensity based on show rating — authentic colloquial equivalents or mild/clean]
 CULTURAL: [2-3 bullets for adaptation rules — idioms, honorifics, Japanese conventions when translating to {target_language}]

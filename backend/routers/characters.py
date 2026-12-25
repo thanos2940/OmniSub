@@ -133,19 +133,16 @@ async def _process_profile_generation(job_id: str, project_name: str, model: str
 
         update_job(job_id, progress=70.0, message="Parsing profiles...")
 
-        # Parse JSON response
-        import re as _re
-        json_match = _re.search(r'\[.*\]', response_text, _re.DOTALL)
-        if not json_match:
+        # Parse JSON response (supports both {"profiles": [...]} schema object and legacy [...] array)
+        from utils.llm_utils import loads_tolerant, strip_reasoning_blocks
+        parsed = loads_tolerant(strip_reasoning_blocks(response_text or ""))
+        if isinstance(parsed, dict) and isinstance(parsed.get("profiles"), list):
+            profiles_data = parsed["profiles"]
+        elif isinstance(parsed, list):
+            profiles_data = parsed
+        else:
             update_job(job_id, status="failed", message="Failed to parse profile response",
-                       log=f"Response: {response_text[:500]}")
-            return
-
-        try:
-            profiles_data = json.loads(json_match.group())
-        except json.JSONDecodeError as e:
-            update_job(job_id, status="failed", message=f"Invalid JSON in response: {e}",
-                       log=f"Response: {response_text[:500]}")
+                       log=f"Response: {(response_text or '')[:500]}")
             return
 
         # Merge with existing profiles (don't overwrite user edits)
