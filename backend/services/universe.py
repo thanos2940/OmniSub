@@ -1,10 +1,11 @@
-"""Universes: shows of one franchise that share a glossary, a context guide and characters.
+"""Universes: shows of one franchise that share a glossary, a context guide, characters and Translation Memory.
 
 A show joins a universe with ``parent_project`` in its project.json. The universe is a project others link to: usually
 one made for the purpose (``type: "parent"``), sometimes the main series its movies and spin-offs link to. Nothing is
 copied: when a show is translated, storage.load_resolved_project_metadata gives it the universe's terms (its own
-terms win), the universe's context guide after its own, and utils/character_profiles.py its characters. A show can
-switch each of the three off in its settings (``inherit_glossary``, ``inherit_context``, ``inherit_characters``).
+terms win), the universe's context guide after its own, utils/character_profiles.py its characters, and
+utils/translation_memory.py its Translation Memory at read time. A show can switch each of the four off in its settings
+(``inherit_glossary``, ``inherit_context``, ``inherit_characters``, ``inherit_tm``).
 
 This module is what the pages need on top of that: who is in a universe, which of the members' own terms are worth
 sharing (the same name in two or more shows) and where a show says something else than the universe (a conflict);
@@ -213,7 +214,7 @@ def overview(name: str) -> Dict:
             "name": member, "show_name": mmeta.get("show_name") or member, "type": mmeta.get("type") or "show",
             "arr_media_type": mmeta.get("arr_media_type"), "target_language": mmeta.get("target_language"),
             "episodes": episodes, "own_terms": len(own),
-            "inherits": {k: settings.get(f"inherit_{k}", True) is not False for k in ("glossary", "context", "characters")},
+            "inherits": {k: settings.get(f"inherit_{k}", True) is not False for k in ("glossary", "context", "characters", "tm")},
         })
         for t in own:
             key = _key(t["term"])
