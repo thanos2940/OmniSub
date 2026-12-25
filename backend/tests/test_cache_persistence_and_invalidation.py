@@ -16,6 +16,7 @@ from utils import storage
 from utils.cache_manager import (
     _get_client,
     clear_client_cache,
+    clear_model_alias_cache,
     compute_fingerprint,
     get_or_create_cache,
     get_or_create_cache_async,
@@ -603,9 +604,13 @@ async def test_worker_term_harvesting_invalidates_and_persists_cache(tmp_path, m
 # ============================================================================
 
 def test_negative_cache_skips_rate_limiter_and_clears_on_fingerprint_change(monkeypatch):
+    clear_model_alias_cache()
     future_expiry = datetime.now(timezone.utc) + timedelta(hours=1)
     mock_limiter = MagicMock()
     mock_client = MagicMock()
+    mock_client.models.get.return_value = SimpleNamespace(
+        name="models/gemini-2.5-flash-lite-preview-06-17"
+    )
     mock_client.caches.create.side_effect = RuntimeError(
         "400 INVALID_ARGUMENT: Cached content is too small (below minimum token count)"
     )
@@ -620,55 +625,59 @@ def test_negative_cache_skips_rate_limiter_and_clears_on_fingerprint_change(monk
         "context_guide": "Short guide",
     }
 
-    # First call fails and records non-retryable negative-cache metadata
-    c1, meta = get_or_create_cache(
-        meta, "gemini-flash-lite-latest", _CACHEABLE_SYS, target_language="Greek", structured=True
-    )
-    assert c1 is None
-    assert mock_limiter.acquire_sync.call_count == 1
-    assert mock_client.caches.create.call_count == 1
-    slots = meta["context_cache_slots"]
-    assert len(slots) == 1
-    slot = next(iter(slots.values()))
-    assert slot["failed_fingerprint"] == meta["context_cache_fingerprint"]
-    assert slot["non_retryable"] is True
-    assert slot["retry_after"] is not None
+    try:
+        # First call fails and records non-retryable negative-cache metadata
+        c1, meta = get_or_create_cache(
+            meta, "gemini-flash-lite-latest", _CACHEABLE_SYS, target_language="Greek", structured=True
+        )
+        assert c1 is None
+        assert mock_limiter.acquire_sync.call_count == 1
+        assert mock_client.caches.create.call_count == 1
+        slots = meta["context_cache_slots"]
+        assert len(slots) == 1
+        slot = next(iter(slots.values()))
+        assert slot["failed_fingerprint"] == meta["context_cache_fingerprint"]
+        assert slot["failed_model"] == "gemini-2.5-flash-lite-preview-06-17"
+        assert slot["non_retryable"] is True
+        assert slot["retry_after"] is not None
 
-    # Second call with same fingerprint skips rate limiter and caches.create completely
-    c2, meta = get_or_create_cache(
-        meta, "gemini-flash-lite-latest", _CACHEABLE_SYS, target_language="Greek", structured=True
-    )
-    assert c2 is None
-    assert mock_limiter.acquire_sync.call_count == 1
-    assert mock_client.caches.create.call_count == 1
+        # Second call with same fingerprint skips rate limiter and caches.create completely
+        c2, meta = get_or_create_cache(
+            meta, "gemini-flash-lite-latest", _CACHEABLE_SYS, target_language="Greek", structured=True
+        )
+        assert c2 is None
+        assert mock_limiter.acquire_sync.call_count == 1
+        assert mock_client.caches.create.call_count == 1
 
-    # Even if retry_after is in the past, non_retryable stays blocked for the same fingerprint
-    slot["retry_after"] = (datetime.now(timezone.utc) - timedelta(seconds=10)).isoformat()
-    c3, meta = get_or_create_cache(
-        meta, "gemini-flash-lite-latest", _CACHEABLE_SYS, target_language="Greek", structured=True
-    )
-    assert c3 is None
-    assert mock_limiter.acquire_sync.call_count == 1
-    assert mock_client.caches.create.call_count == 1
+        # Even if retry_after is in the past, non_retryable stays blocked for the same fingerprint
+        slot["retry_after"] = (datetime.now(timezone.utc) - timedelta(seconds=10)).isoformat()
+        c3, meta = get_or_create_cache(
+            meta, "gemini-flash-lite-latest", _CACHEABLE_SYS, target_language="Greek", structured=True
+        )
+        assert c3 is None
+        assert mock_limiter.acquire_sync.call_count == 1
+        assert mock_client.caches.create.call_count == 1
 
-    # Editing glossary/context changes fingerprint -> clears block and allows creation to succeed
-    mock_cache = MagicMock()
-    mock_cache.name = "cachedContents/eligible_now"
-    mock_cache.expire_time = future_expiry
-    mock_client.caches.create.side_effect = None
-    mock_client.caches.create.return_value = mock_cache
+        # Editing glossary/context changes fingerprint -> clears block and allows creation to succeed
+        mock_cache = MagicMock()
+        mock_cache.name = "cachedContents/eligible_now"
+        mock_cache.expire_time = future_expiry
+        mock_client.caches.create.side_effect = None
+        mock_client.caches.create.return_value = mock_cache
 
-    meta["context_guide"] = "Expanded context guide with many more tokens."
-    c4, meta = get_or_create_cache(
-        meta, "gemini-flash-lite-latest", _CACHEABLE_SYS + " expanded", target_language="Greek", structured=True
-    )
-    assert c4 == "cachedContents/eligible_now"
-    assert mock_limiter.acquire_sync.call_count == 2
-    assert mock_client.caches.create.call_count == 2
-    updated_slot = next(iter(meta["context_cache_slots"].values()))
-    assert updated_slot["name"] == "cachedContents/eligible_now"
-    assert updated_slot["failed_fingerprint"] is None
-    assert updated_slot["non_retryable"] is False
+        meta["context_guide"] = "Expanded context guide with many more tokens."
+        c4, meta = get_or_create_cache(
+            meta, "gemini-flash-lite-latest", _CACHEABLE_SYS + " expanded", target_language="Greek", structured=True
+        )
+        assert c4 == "cachedContents/eligible_now"
+        assert mock_limiter.acquire_sync.call_count == 2
+        assert mock_client.caches.create.call_count == 2
+        updated_slot = next(iter(meta["context_cache_slots"].values()))
+        assert updated_slot["name"] == "cachedContents/eligible_now"
+        assert updated_slot["failed_fingerprint"] is None
+        assert updated_slot["non_retryable"] is False
+    finally:
+        clear_model_alias_cache()
 
 
 def test_negative_cache_transient_cooldown_blocks_then_retries_after_expiry(monkeypatch):
@@ -718,6 +727,7 @@ def test_negative_cache_transient_cooldown_blocks_then_retries_after_expiry(monk
 
 
 def test_multi_slot_alternating_models_and_languages_and_full_invalidation(monkeypatch):
+    clear_model_alias_cache()
     future_expiry = datetime.now(timezone.utc) + timedelta(hours=1)
     created_names = [
         "cachedContents/flash_el",
@@ -726,6 +736,9 @@ def test_multi_slot_alternating_models_and_languages_and_full_invalidation(monke
     ]
     deleted_names = []
     mock_client = MagicMock()
+    mock_client.models.get.return_value = SimpleNamespace(
+        name="models/gemini-2.5-flash-lite-preview-06-17"
+    )
 
     def fake_create(**kwargs):
         obj = MagicMock()
@@ -751,38 +764,41 @@ def test_multi_slot_alternating_models_and_languages_and_full_invalidation(monke
     )
     meta = storage.load_project_metadata(project_name)
 
-    c_flash_el, meta = get_or_create_cache(meta, "gemini-2.5-flash", _CACHEABLE_SYS, target_language="Greek", structured=True)
-    c_lite_el, meta = get_or_create_cache(meta, "gemini-flash-lite-latest", _CACHEABLE_SYS, target_language="Greek", structured=True)
-    c_flash_es, meta = get_or_create_cache(meta, "gemini-2.5-flash", _CACHEABLE_SYS, target_language="Spanish", structured=True)
+    try:
+        c_flash_el, meta = get_or_create_cache(meta, "gemini-2.5-flash", _CACHEABLE_SYS, target_language="Greek", structured=True)
+        c_lite_el, meta = get_or_create_cache(meta, "gemini-flash-lite-latest", _CACHEABLE_SYS, target_language="Greek", structured=True)
+        c_flash_es, meta = get_or_create_cache(meta, "gemini-2.5-flash", _CACHEABLE_SYS, target_language="Spanish", structured=True)
 
-    assert (c_flash_el, c_lite_el, c_flash_es) == (
-        "cachedContents/flash_el",
-        "cachedContents/lite_el",
-        "cachedContents/flash_es",
-    )
-    assert deleted_names == []
-    assert mock_client.caches.create.call_count == 3
+        assert (c_flash_el, c_lite_el, c_flash_es) == (
+            "cachedContents/flash_el",
+            "cachedContents/lite_el",
+            "cachedContents/flash_es",
+        )
+        assert deleted_names == []
+        assert mock_client.caches.create.call_count == 3
 
-    # Alternating reuse hits every slot without creating or deleting anything
-    assert get_or_create_cache(meta, "gemini-2.5-flash", _CACHEABLE_SYS, target_language="Greek", structured=True)[0] == "cachedContents/flash_el"
-    assert get_or_create_cache(meta, "gemini-flash-lite-latest", _CACHEABLE_SYS, target_language="Greek", structured=True)[0] == "cachedContents/lite_el"
-    assert get_or_create_cache(meta, "gemini-2.5-flash", _CACHEABLE_SYS, target_language="Spanish", structured=True)[0] == "cachedContents/flash_es"
-    assert mock_client.caches.create.call_count == 3
-    assert deleted_names == []
+        # Alternating reuse hits every slot without creating or deleting anything
+        assert get_or_create_cache(meta, "gemini-2.5-flash", _CACHEABLE_SYS, target_language="Greek", structured=True)[0] == "cachedContents/flash_el"
+        assert get_or_create_cache(meta, "gemini-flash-lite-latest", _CACHEABLE_SYS, target_language="Greek", structured=True)[0] == "cachedContents/lite_el"
+        assert get_or_create_cache(meta, "gemini-2.5-flash", _CACHEABLE_SYS, target_language="Spanish", structured=True)[0] == "cachedContents/flash_es"
+        assert mock_client.caches.create.call_count == 3
+        assert deleted_names == []
 
-    # Persist slots and verify invalidate_project_cache deletes all 3 remote caches and clears all keys
-    persist_cache_metadata(project_name, meta)
-    invalidate_project_cache(project_name)
+        # Persist slots and verify invalidate_project_cache deletes all 3 remote caches and clears all keys
+        persist_cache_metadata(project_name, meta)
+        invalidate_project_cache(project_name)
 
-    assert set(deleted_names) == {
-        "cachedContents/flash_el",
-        "cachedContents/lite_el",
-        "cachedContents/flash_es",
-    }
-    reloaded = storage.load_project_metadata(project_name)
-    assert reloaded["context_cache_slots"] == {}
-    assert reloaded["context_cache_name"] is None
-    assert reloaded["context_cache_fingerprint"] is None
+        assert set(deleted_names) == {
+            "cachedContents/flash_el",
+            "cachedContents/lite_el",
+            "cachedContents/flash_es",
+        }
+        reloaded = storage.load_project_metadata(project_name)
+        assert reloaded["context_cache_slots"] == {}
+        assert reloaded["context_cache_name"] is None
+        assert reloaded["context_cache_fingerprint"] is None
+    finally:
+        clear_model_alias_cache()
     assert reloaded["context_cache_expiry"] is None
 
 

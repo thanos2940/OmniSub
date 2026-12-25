@@ -572,3 +572,290 @@ async def test_invalidate_cache_slot_clears_only_targeted_slot_and_preserves_sib
     assert slots[fr_key]["expiry"] is not None
     # Healthy French legacy pointer on disk must not be clobbered by Spanish invalidation
     assert reloaded["context_cache_name"] == "cachedContents/fr-healthy"
+
+
+# ============================================================================
+# 4. Unversioned -latest alias deferral, lockout recovery, and version-scoped refusals
+# ============================================================================
+
+
+@pytest.mark.asyncio
+async def test_cold_start_unresolved_alias_defers_cache_create_without_lockout(monkeypatch):
+    """Cold start with unresolved -latest alias skips caches.create without latching refusal or non_retryable."""
+    from utils.cache_manager import (
+        _unsupported_cache_models,
+        clear_model_alias_cache,
+        record_model_alias_version,
+    )
+
+    clear_model_alias_cache()
+    try:
+        alias = "gemini-flash-lite-latest"
+        concrete = "gemini-2.5-flash-lite-preview-06-17"
+        instruction = "Large instruction. " * 400
+
+        mock_client = MagicMock()
+        # Gemini Developer API returns -latest name and numeric version "001" -> unresolvable
+        mock_client.models.get.return_value = SimpleNamespace(
+            name="models/gemini-flash-lite-latest",
+            version="001",
+        )
+        mock_client.caches.create.return_value = _make_fake_cache("cachedContents/after-resolve")
+        mock_limiter = MagicMock()
+        mock_limiter.acquire = AsyncMock()
+        monkeypatch.setattr("utils.cache_manager._get_client", lambda: mock_client)
+        monkeypatch.setattr("utils.rate_limiter.per_model_rate_limiter.get_limiter", lambda m: mock_limiter)
+
+        meta = _make_project_meta("ColdStartAliasShow", "Greek")
+        c1, meta = await get_or_create_cache_async(
+            meta, alias, instruction, target_language="Greek", structured=True
+        )
+        assert c1 is None
+        assert mock_client.caches.create.call_count == 0
+        assert alias not in _unsupported_cache_models
+        assert is_model_cache_supported(alias) is True
+        slot_key = _make_slot_key(alias, "Greek", True)
+        assert slot_key not in meta.get("context_cache_slots", {})
+
+        # After first uncached generation records resp.model_version, next call creates cache on concrete version
+        record_model_alias_version(alias, concrete)
+        c2, meta = await get_or_create_cache_async(
+            meta, alias, instruction, target_language="Greek", structured=True
+        )
+        assert c2 == "cachedContents/after-resolve"
+        assert mock_client.caches.create.call_count == 1
+        assert mock_client.caches.create.call_args.kwargs["model"] == concrete
+    finally:
+        clear_model_alias_cache()
+
+
+@pytest.mark.asyncio
+async def test_record_model_alias_version_clears_alias_refusal_and_warnings(monkeypatch):
+    """record_model_alias_version clears process-level alias refusal and warnings so caching resumes."""
+    from utils.cache_manager import (
+        _emitted_disablement_warnings,
+        _log_cache_disablement_warning,
+        _unsupported_cache_models,
+        clear_model_alias_cache,
+        mark_model_cache_unsupported,
+        record_model_alias_version,
+    )
+
+    clear_model_alias_cache()
+    try:
+        alias = "gemini-flash-lite-latest"
+        concrete = "gemini-2.5-flash-lite-preview-06-17"
+        instruction = "Large instruction. " * 400
+
+        # Simulate prior process-level refusal and disablement warning on the raw alias
+        mark_model_cache_unsupported(alias)
+        _log_cache_disablement_warning(
+            alias, _make_slot_key(alias, "Greek", True), "fp-old", "not supported", model_unsupported=True
+        )
+        assert is_model_cache_supported(alias) is False
+        assert alias in _unsupported_cache_models
+        assert any(entry[0] == alias for entry in _emitted_disablement_warnings)
+
+        # Recording concrete model version clears the alias lockout and warnings
+        record_model_alias_version(alias, concrete)
+        assert alias not in _unsupported_cache_models
+        assert not any(entry[0] == alias for entry in _emitted_disablement_warnings)
+        assert is_model_cache_supported(alias) is True
+
+        mock_client = MagicMock()
+        mock_client.caches.create.return_value = _make_fake_cache("cachedContents/recovered-alias")
+        mock_limiter = MagicMock()
+        mock_limiter.acquire = AsyncMock()
+        monkeypatch.setattr("utils.cache_manager._get_client", lambda: mock_client)
+        monkeypatch.setattr("utils.rate_limiter.per_model_rate_limiter.get_limiter", lambda m: mock_limiter)
+
+        meta = _make_project_meta("AliasRefusalRecoveryShow", "Greek")
+        cache_name, _ = await get_or_create_cache_async(
+            meta, alias, instruction, target_language="Greek", structured=True
+        )
+        assert cache_name == "cachedContents/recovered-alias"
+        assert mock_client.caches.create.call_count == 1
+        assert mock_client.caches.create.call_args.kwargs["model"] == concrete
+    finally:
+        clear_model_alias_cache()
+
+
+@pytest.mark.asyncio
+async def test_legacy_non_retryable_slot_recovers_after_alias_resolves(monkeypatch):
+    """A pre-existing project.json slot with non_retryable=True and no failed_model recovers once alias resolves."""
+    from utils.cache_manager import (
+        clear_model_alias_cache,
+        compute_fingerprint,
+        record_model_alias_version,
+    )
+
+    clear_model_alias_cache()
+    try:
+        alias = "gemini-flash-lite-latest"
+        concrete = "gemini-2.5-flash-lite-preview-06-17"
+        instruction = "Large instruction. " * 400
+        meta = _make_project_meta("LegacyLockedProjectShow", "Greek")
+        fp = compute_fingerprint(
+            meta["glossary"],
+            meta["context_guide"],
+            model_name=alias,
+            target_language="Greek",
+            structured=True,
+            japanese_work=False,
+            system_instruction=instruction,
+        )
+        slot_key = _make_slot_key(alias, "Greek", True)
+        now = datetime.now(timezone.utc)
+        # Legacy slot persisted before failed_model existed, with 24h retry_after in the future
+        meta["context_cache_slots"] = {
+            slot_key: {
+                "name": None,
+                "fingerprint": fp,
+                "expiry": None,
+                "last_used": now.isoformat(),
+                "failed_fingerprint": fp,
+                "retry_after": (now + timedelta(hours=24)).isoformat(),
+                "non_retryable": True,
+                "last_error": "400 INVALID_ARGUMENT: model not supported",
+            }
+        }
+
+        mock_client = MagicMock()
+        mock_client.caches.create.return_value = _make_fake_cache("cachedContents/legacy-recovered")
+        mock_limiter = MagicMock()
+        mock_limiter.acquire = AsyncMock()
+        monkeypatch.setattr("utils.cache_manager._get_client", lambda: mock_client)
+        monkeypatch.setattr("utils.rate_limiter.per_model_rate_limiter.get_limiter", lambda m: mock_limiter)
+
+        # Before alias resolution, legacy lockout still skips without hitting API
+        c_before, _ = await get_or_create_cache_async(
+            meta, alias, instruction, target_language="Greek", structured=True
+        )
+        assert c_before is None
+        assert mock_client.caches.create.call_count == 0
+
+        # Once generate_cached records resp.model_version, legacy slot recovers and creates cache
+        record_model_alias_version(alias, concrete)
+        c_after, updated = await get_or_create_cache_async(
+            meta, alias, instruction, target_language="Greek", structured=True
+        )
+        assert c_after == "cachedContents/legacy-recovered"
+        assert mock_client.caches.create.call_count == 1
+        assert mock_client.caches.create.call_args.kwargs["model"] == concrete
+        assert updated["context_cache_slots"][slot_key]["non_retryable"] is False
+        assert updated["context_cache_slots"][slot_key]["failed_model"] is None
+    finally:
+        clear_model_alias_cache()
+
+
+@pytest.mark.asyncio
+async def test_resolved_concrete_model_unsupported_scoped_to_version_and_retries_on_newer_version(monkeypatch):
+    """Unsupported error marks only the concrete version; resolving alias to a newer version retries."""
+    from utils.cache_manager import (
+        _unsupported_cache_models,
+        clear_model_alias_cache,
+        record_model_alias_version,
+    )
+
+    clear_model_alias_cache()
+    try:
+        alias = "gemini-flash-lite-latest"
+        v1 = "gemini-2.5-flash-lite-preview-01-01"
+        v2 = "gemini-2.5-flash-lite-preview-06-17"
+        instruction = "Large instruction. " * 400
+
+        mock_client = MagicMock()
+        mock_client.caches.create.side_effect = RuntimeError(
+            "400 INVALID_ARGUMENT: Context caching is not supported for this model"
+        )
+        mock_limiter = MagicMock()
+        mock_limiter.acquire = AsyncMock()
+        monkeypatch.setattr("utils.cache_manager._get_client", lambda: mock_client)
+        monkeypatch.setattr("utils.rate_limiter.per_model_rate_limiter.get_limiter", lambda m: mock_limiter)
+
+        record_model_alias_version(alias, v1)
+        meta = _make_project_meta("VersionScopedRefusalShow", "Greek")
+
+        # v1 genuinely rejects caching -> only v1 is added to _unsupported_cache_models
+        c1, meta = await get_or_create_cache_async(
+            meta, alias, instruction, target_language="Greek", structured=True
+        )
+        assert c1 is None
+        assert mock_client.caches.create.call_count == 1
+        assert v1 in _unsupported_cache_models
+        assert alias not in _unsupported_cache_models
+        assert is_model_cache_supported(v1) is False
+        assert is_model_cache_supported(alias) is False
+        slot_key = _make_slot_key(alias, "Greek", True)
+        assert meta["context_cache_slots"][slot_key]["failed_model"] == v1
+        assert meta["context_cache_slots"][slot_key]["non_retryable"] is True
+
+        # While alias still points to v1, retries are skipped without hitting API
+        c2, _ = await get_or_create_cache_async(
+            meta, alias, instruction, target_language="Greek", structured=True
+        )
+        assert c2 is None
+        assert mock_client.caches.create.call_count == 1
+
+        # Alias moves to newer concrete version v2 -> v1 stays unsupported, alias retries and succeeds on v2
+        record_model_alias_version(alias, v2)
+        assert is_model_cache_supported(v1) is False
+        assert is_model_cache_supported(v2) is True
+        assert is_model_cache_supported(alias) is True
+
+        mock_client.caches.create.side_effect = None
+        mock_client.caches.create.return_value = _make_fake_cache("cachedContents/v2-ok")
+        c3, updated = await get_or_create_cache_async(
+            meta, alias, instruction, target_language="Greek", structured=True
+        )
+        assert c3 == "cachedContents/v2-ok"
+        assert mock_client.caches.create.call_count == 2
+        assert mock_client.caches.create.call_args.kwargs["model"] == v2
+        assert updated["context_cache_slots"][slot_key]["resolved_model"] == v2
+    finally:
+        clear_model_alias_cache()
+
+
+@pytest.mark.asyncio
+async def test_resolved_alias_token_too_small_remains_non_retryable_for_same_version(monkeypatch):
+    """token_too_small on a resolved alias stays non_retryable while mapped to the same concrete version."""
+    from utils.cache_manager import (
+        clear_model_alias_cache,
+        record_model_alias_version,
+    )
+
+    clear_model_alias_cache()
+    try:
+        alias = "gemini-flash-lite-latest"
+        v1 = "gemini-2.5-flash-lite-preview-06-17"
+        instruction = "Large instruction. " * 400
+
+        mock_client = MagicMock()
+        mock_client.caches.create.side_effect = RuntimeError(
+            "400 INVALID_ARGUMENT: Cached content is too small (min_total_token_count=1024)"
+        )
+        mock_limiter = MagicMock()
+        mock_limiter.acquire = AsyncMock()
+        monkeypatch.setattr("utils.cache_manager._get_client", lambda: mock_client)
+        monkeypatch.setattr("utils.rate_limiter.per_model_rate_limiter.get_limiter", lambda m: mock_limiter)
+
+        record_model_alias_version(alias, v1)
+        meta = _make_project_meta("ResolvedAliasTooSmallShow", "Greek")
+
+        c1, meta = await get_or_create_cache_async(
+            meta, alias, instruction, target_language="Greek", structured=True
+        )
+        assert c1 is None
+        assert mock_client.caches.create.call_count == 1
+        assert is_model_cache_supported(alias) is True
+        assert is_model_cache_supported(v1) is True
+
+        # Same resolved version and same fingerprint -> remains blocked by non_retryable slot
+        c2, _ = await get_or_create_cache_async(
+            meta, alias, instruction, target_language="Greek", structured=True
+        )
+        assert c2 is None
+        assert mock_client.caches.create.call_count == 1
+    finally:
+        clear_model_alias_cache()
+

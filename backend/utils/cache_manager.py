@@ -297,8 +297,11 @@ def is_model_cache_supported(model_name: Optional[str]) -> bool:
         return False
     if not key.startswith("gemini-"):
         return False
+    resolved_key = get_cached_model_alias_version(key) if key.endswith("-latest") else None
     with _unsupported_models_lock:
         if key in _unsupported_cache_models:
+            return False
+        if resolved_key and resolved_key in _unsupported_cache_models:
             return False
     return True
 
@@ -355,6 +358,12 @@ def record_model_alias_version(alias: Optional[str], model_version: Optional[str
         return
     with _alias_version_lock:
         _alias_version_map[alias_key] = version_key
+    with _unsupported_models_lock:
+        _unsupported_cache_models.discard(alias_key)
+    with _disablement_warnings_lock:
+        stale_warnings = [entry for entry in _emitted_disablement_warnings if entry[0] == alias_key]
+        for entry in stale_warnings:
+            _emitted_disablement_warnings.discard(entry)
 
 
 def get_cached_model_alias_version(model_name: Optional[str]) -> Optional[str]:
@@ -1424,19 +1433,31 @@ def _cache_steps(
 
     # 2. Check negative-cache state BEFORE acquiring a rate-limiter slot
     if slot and slot.get("failed_fingerprint") == current_fingerprint:
-        if slot.get("non_retryable"):
-            _touch_slot(slots, slot_key, slot, now_iso)
-            _sync_legacy_cache_keys(metadata, None, current_fingerprint, None)
-            logger.debug(f"Skipping cache creation for slot '{slot_key}': non-retryable failure cached")
-            return None, metadata
-        retry_after_dt = _parse_utc_datetime(slot.get("retry_after"))
-        if retry_after_dt is not None and retry_after_dt > now:
-            _touch_slot(slots, slot_key, slot, now_iso)
-            _sync_legacy_cache_keys(metadata, None, current_fingerprint, None)
-            logger.debug(
-                f"Skipping cache creation for slot '{slot_key}': cooldown active until {slot.get('retry_after')}"
-            )
-            return None, metadata
+        bypass_stale_alias_lockout = False
+        if slot.get("non_retryable") and is_unversioned_model_alias(model_name):
+            resolved_version = get_cached_model_alias_version(model_name)
+            failed_model = _normalize_model_key(slot.get("failed_model"))
+            if resolved_version and resolved_version != failed_model:
+                bypass_stale_alias_lockout = True
+                logger.debug(
+                    f"Bypassing stale non-retryable cache lockout for slot '{slot_key}': "
+                    f"alias '{model_name}' resolved to '{resolved_version}' "
+                    f"(previously failed on '{failed_model or 'unresolved'}')"
+                )
+        if not bypass_stale_alias_lockout:
+            if slot.get("non_retryable"):
+                _touch_slot(slots, slot_key, slot, now_iso)
+                _sync_legacy_cache_keys(metadata, None, current_fingerprint, None)
+                logger.debug(f"Skipping cache creation for slot '{slot_key}': non-retryable failure cached")
+                return None, metadata
+            retry_after_dt = _parse_utc_datetime(slot.get("retry_after"))
+            if retry_after_dt is not None and retry_after_dt > now:
+                _touch_slot(slots, slot_key, slot, now_iso)
+                _sync_legacy_cache_keys(metadata, None, current_fingerprint, None)
+                logger.debug(
+                    f"Skipping cache creation for slot '{slot_key}': cooldown active until {slot.get('retry_after')}"
+                )
+                return None, metadata
 
     # 2b. Pre-flight token-size gate before creating a cache
     if system_instruction is not None:
@@ -1508,6 +1529,8 @@ def _cache_steps(
     from utils.rate_limiter import DailyLimitExhausted
     try:
         cache = yield ("create", None)
+        if cache is None:
+            return None, metadata
 
         resolved_model = get_cached_model_alias_version(model_name) or model_name
         # Prefer concrete model returned by caches.create if available
@@ -1532,6 +1555,7 @@ def _cache_steps(
             "resolved_model": resolved_model,
             "last_used": datetime.now(timezone.utc).isoformat(),
             "failed_fingerprint": None,
+            "failed_model": None,
             "retry_after": None,
             "non_retryable": False,
             "last_error": None,
@@ -1552,12 +1576,14 @@ def _cache_steps(
     except Exception as e:
         token_too_small = _is_token_too_small_cache_error(e)
         model_unsupported = (not token_too_small) and _is_model_unsupported_cache_error(e)
+        resolved_failed_model = get_cached_model_alias_version(model_name) or model_name
+        failed_model_key = _normalize_model_key(resolved_failed_model) or resolved_failed_model
         if model_unsupported:
-            mark_model_cache_unsupported(model_name)
+            mark_model_cache_unsupported(resolved_failed_model)
         non_retryable = token_too_small or model_unsupported or _is_non_retryable_cache_error(e)
         if model_unsupported or non_retryable:
             _log_cache_disablement_warning(
-                model_name,
+                resolved_failed_model,
                 slot_key,
                 current_fingerprint,
                 e,
@@ -1578,6 +1604,7 @@ def _cache_steps(
             "expiry": None,
             "last_used": fail_now.isoformat(),
             "failed_fingerprint": current_fingerprint,
+            "failed_model": failed_model_key,
             "retry_after": retry_after_iso,
             "non_retryable": non_retryable,
             "last_error": str(e)[:300],
@@ -1601,14 +1628,26 @@ def _create_remote_cache(
         if cached_version:
             effective_model = cached_version
         else:
+            resolved = None
             try:
                 resolved = _resolve_model_alias_remote(model_name)
-                if resolved:
-                    effective_model = resolved
             except Exception as resolve_err:
                 if _is_rate_limit_error(resolve_err):
                     raise
                 logger.debug(f"Could not resolve model alias '{model_name}': {resolve_err}")
+            if not resolved:
+                logger.debug(
+                    f"Deferring context cache creation for unresolved model alias '{model_name}' "
+                    f"until a concrete model_version is observed"
+                )
+                return None
+            effective_model = resolved
+        if not is_model_cache_supported(effective_model):
+            logger.debug(
+                f"Skipping context cache for alias '{model_name}': "
+                f"resolved model '{effective_model}' is unsupported"
+            )
+            return None
     client = _get_client()
     return client.caches.create(
         model=effective_model,
@@ -1902,12 +1941,17 @@ async def get_or_create_cache_async(
                     except Exception as del_err:
                         logger.debug(f"Could not delete cache '{arg}': {del_err}")
                 elif op == "create":
-                    mutated_remote = True
-                    reply = await rate_limited_call(
-                        lambda: asyncio.to_thread(
-                            _create_remote_cache, metadata, model_name, system_instruction, effective_ttl
-                        ),
-                        limiter,
-                    )
+                    try:
+                        reply = await rate_limited_call(
+                            lambda: asyncio.to_thread(
+                                _create_remote_cache, metadata, model_name, system_instruction, effective_ttl
+                            ),
+                            limiter,
+                        )
+                        if reply is not None:
+                            mutated_remote = True
+                    except Exception:
+                        mutated_remote = True
+                        raise
             except Exception as e:
                 error = e
