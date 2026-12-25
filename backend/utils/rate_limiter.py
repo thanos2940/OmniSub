@@ -795,6 +795,10 @@ class ProxyRateLimiter:
         return self.pml.get_limiter(model_name)
 
     @property
+    def model_name(self) -> str:
+        return self.current_limiter.model_name
+
+    @property
     def requests_per_minute(self) -> int:
         return self.current_limiter.requests_per_minute
 
