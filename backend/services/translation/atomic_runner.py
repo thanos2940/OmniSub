@@ -1233,176 +1233,177 @@ async def _translate_episode_atomic(
         sent_prompt = {"text": ""}
         response_text_clean = ""
 
-        async with semaphore:
-            if daily_limit_abort.is_set() or await _is_cancelled():
-                return
+        if daily_limit_abort.is_set() or await _is_cancelled():
+            return
 
-            update_job(job_id, scene_status={scene_label: "running"})
+        lines_to_translate = []
+        global_indices_to_translate = []
+        for j, line in enumerate(lines):
+            global_idx = scene_global_indices[j] if j < len(scene_global_indices) else (scene["start_index"] + j)
+            if global_idx not in translated_map:
+                lines_to_translate.append(line)
+                global_indices_to_translate.append(global_idx)
 
-            lines_to_translate = []
-            global_indices_to_translate = []
-            for j, line in enumerate(lines):
-                global_idx = scene_global_indices[j] if j < len(scene_global_indices) else (scene["start_index"] + j)
-                if global_idx not in translated_map:
-                    lines_to_translate.append(line)
-                    global_indices_to_translate.append(global_idx)
+        if not lines_to_translate:
+            update_job(job_id, scene_status={scene_label: "completed"})
+            completed_count = len([s for s in jobs[job_id].scene_status.items() if s[1] == "completed" and s[0].startswith("Scene")])
+            progress = start_progress + ((completed_count / max(1, total_scenes)) * (100.0 / total_episodes))
+            update_job(job_id, progress=progress)
+            return
 
-            if not lines_to_translate:
-                update_job(job_id, scene_status={scene_label: "completed"})
-                completed_count = len([s for s in jobs[job_id].scene_status.items() if s[1] == "completed" and s[0].startswith("Scene")])
-                progress = start_progress + ((completed_count / max(1, total_scenes)) * (100.0 / total_episodes))
-                update_job(job_id, progress=progress)
-                return
+        scene_chunks_translated += 1
+        source_texts = [line.get("original", "") for line in lines_to_translate]
 
-            scene_chunks_translated += 1
-            source_texts = [line.get("original", "") for line in lines_to_translate]
-
-            few_shot_block = ""
-            if episode_tm_search_results:
-                try:
-                    scene_hits = {
-                        g_idx: episode_tm_search_results[g_idx]
-                        for g_idx in global_indices_to_translate
-                        if g_idx in episode_tm_search_results
-                    }
-                    if scene_hits:
-                        few_shot_block = TranslationMemory.format_few_shot_block(
-                            scene_hits,
-                            target_language=target_lang,
-                            max_examples=5,
-                            exact_threshold=float(global_config.get("tm_exact_match_threshold", 0.95)),
-                            reused_indices=set(),
-                        )
-                except Exception:
-                    pass
-
-            filtered_glossary = None
-            if len((glossary or {}).get("terms") or []) > SYSTEM_GLOSSARY_LIMIT:
-                filtered_glossary = filter_glossary_for_chunk(
-                    glossary,
-                    source_texts,
-                    vocab=_glossary_vocab,
-                    matcher=_glossary_matcher,
-                )
-
-            def _scene_priority_block(cache_active: bool) -> str:
-                if not filtered_glossary or not filtered_glossary.get("terms"):
-                    return ""
-                if use_context_cache and cache_active:
-                    from utils.translation_memory import build_priority_glossary_reminder_block
-                    return build_priority_glossary_reminder_block(filtered_glossary)
-                return build_priority_glossary_block(filtered_glossary)
-
-            character_block = ""
-            if profiles_enabled:
-                try:
-                    scene_profiles = await asyncio.to_thread(
-                        profile_mgr.get_profiles_for_chunk, list(source_texts), glossary
+        few_shot_block = ""
+        if episode_tm_search_results:
+            try:
+                scene_hits = {
+                    g_idx: episode_tm_search_results[g_idx]
+                    for g_idx in global_indices_to_translate
+                    if g_idx in episode_tm_search_results
+                }
+                if scene_hits:
+                    few_shot_block = TranslationMemory.format_few_shot_block(
+                        scene_hits,
+                        target_language=target_lang,
+                        max_examples=5,
+                        exact_threshold=float(global_config.get("tm_exact_match_threshold", 0.95)),
+                        reused_indices=set(),
                     )
-                    if scene_profiles:
-                        character_block = profile_mgr.build_profile_context(scene_profiles)
-                except Exception:
-                    pass
+            except Exception:
+                pass
 
-            scene_local_to_global = {
-                k + 1: g_idx
-                for k, g_idx in enumerate(global_indices_to_translate)
-            }
-            negative_block = ""
-            if blacklist_map:
-                try:
-                    from utils import blacklist as _bl
-                    negative_block = _bl.build_negative_block(blacklist_map, scene_local_to_global)
-                except Exception:
-                    pass
-
-            first_global_idx = global_indices_to_translate[0]
-            last_global_idx = global_indices_to_translate[-1]
-            lookahead_k = global_config.get("scene_lookahead_lines", 2)
-            lookahead_hint = (
-                get_scene_lookahead_hint(next_scene_lines, lookahead_k)
-                if next_scene_lines is not None
-                else get_boundary_lookahead_hint(parsed_srt, last_global_idx, lookahead_k)
+        filtered_glossary = None
+        if len((glossary or {}).get("terms") or []) > SYSTEM_GLOSSARY_LIMIT:
+            filtered_glossary = filter_glossary_for_chunk(
+                glossary,
+                source_texts,
+                vocab=_glossary_vocab,
+                matcher=_glossary_matcher,
             )
 
-            # The prompt is built inside the retried call below; the job's debug view
-            # reads it after the call returns, from out here.
+        def _scene_priority_block(cache_active: bool) -> str:
+            if not filtered_glossary or not filtered_glossary.get("terms"):
+                return ""
+            if use_context_cache and cache_active:
+                from utils.translation_memory import build_priority_glossary_reminder_block
+                return build_priority_glossary_reminder_block(filtered_glossary)
+            return build_priority_glossary_block(filtered_glossary)
 
-            async def _perform_translation():
-                active_cache_name = failover_state["context_cache_name"]
-                priority_block = _scene_priority_block(bool(active_cache_name))
-                context_hint = (
-                    get_scene_context_hint(prev_scene_lines)
-                    if prev_scene_lines is not None
-                    else get_boundary_context_hint(
-                        parsed_srt,
-                        first_global_idx,
-                        translated_map=translated_map,
-                        target_lang_code=target_lang_code,
-                        is_primary=(target_lang_code == primary_code),
-                    )
+        character_block = ""
+        if profiles_enabled:
+            try:
+                scene_profiles = await asyncio.to_thread(
+                    profile_mgr.get_profiles_for_chunk, list(source_texts), glossary
                 )
-                prompt = sent_prompt["text"] = build_translation_prompt(
-                    source_texts,
-                    target_lang,
-                    context_hint,
-                    few_shot_context=few_shot_block,
-                    priority_glossary=priority_block,
-                    character_context=character_block,
-                    episode_context=episode_context,
-                    conformance_hint=conformance_hint,
-                    negative_examples=negative_block,
-                    lookahead_line=lookahead_hint,
+                if scene_profiles:
+                    character_block = profile_mgr.build_profile_context(scene_profiles)
+            except Exception:
+                pass
+
+        scene_local_to_global = {
+            k + 1: g_idx
+            for k, g_idx in enumerate(global_indices_to_translate)
+        }
+        negative_block = ""
+        if blacklist_map:
+            try:
+                from utils import blacklist as _bl
+                negative_block = _bl.build_negative_block(blacklist_map, scene_local_to_global)
+            except Exception:
+                pass
+
+        first_global_idx = global_indices_to_translate[0]
+        last_global_idx = global_indices_to_translate[-1]
+        lookahead_k = global_config.get("scene_lookahead_lines", 2)
+        lookahead_hint = (
+            get_scene_lookahead_hint(next_scene_lines, lookahead_k)
+            if next_scene_lines is not None
+            else get_boundary_lookahead_hint(parsed_srt, last_global_idx, lookahead_k)
+        )
+
+        # The prompt is built inside the retried call below; the job's debug view
+        # reads it after the call returns, from out here.
+
+        async def _perform_translation():
+            active_cache_name = failover_state["context_cache_name"]
+            priority_block = _scene_priority_block(bool(active_cache_name))
+            context_hint = (
+                get_scene_context_hint(prev_scene_lines)
+                if prev_scene_lines is not None
+                else get_boundary_context_hint(
+                    parsed_srt,
+                    first_global_idx,
+                    translated_map=translated_map,
+                    target_lang_code=target_lang_code,
+                    is_primary=(target_lang_code == primary_code),
+                )
+            )
+            prompt = sent_prompt["text"] = build_translation_prompt(
+                source_texts,
+                target_lang,
+                context_hint,
+                few_shot_context=few_shot_block,
+                priority_glossary=priority_block,
+                character_context=character_block,
+                episode_context=episode_context,
+                conformance_hint=conformance_hint,
+                negative_examples=negative_block,
+                lookahead_line=lookahead_hint,
+            )
+
+            if not failover_state["shared_agent"] or use_context_cache:
+                from adk_agents.llm_factory import generate
+                from utils.structured_output import SceneTranslationResponse, use_structured_output
+                structured = use_structured_output(failover_state["cache_model"])
+                scene_system_instruction = (
+                    failover_state["full_cache_instruction"] or failover_state["cached_system_instruction"]
+                    if active_cache_name
+                    else failover_state["cached_system_instruction"]
+                )
+                return await generate(
+                    model_name=failover_state["cache_model"],
+                    prompt=prompt,
+                    cache_name=active_cache_name,
+                    system_instruction=scene_system_instruction,
+                    temperature=global_config.get("temperature"),
+                    response_schema=SceneTranslationResponse if structured else None,
+                    role="translation",
+                    on_cache_invalidated=_handle_stale_cache,
                 )
 
-                if not failover_state["shared_agent"] or use_context_cache:
-                    from adk_agents.llm_factory import generate
-                    from utils.structured_output import SceneTranslationResponse, use_structured_output
-                    structured = use_structured_output(failover_state["cache_model"])
-                    scene_system_instruction = (
-                        failover_state["full_cache_instruction"] or failover_state["cached_system_instruction"]
-                        if active_cache_name
-                        else failover_state["cached_system_instruction"]
-                    )
-                    return await generate(
-                        model_name=failover_state["cache_model"],
-                        prompt=prompt,
-                        cache_name=active_cache_name,
-                        system_instruction=scene_system_instruction,
-                        temperature=global_config.get("temperature"),
-                        response_schema=SceneTranslationResponse if structured else None,
-                        role="translation",
-                        on_cache_invalidated=_handle_stale_cache,
-                    )
-
-                session_id = f"scene_{uuid4().hex[:8]}"
-                runner = _Runner(agent=failover_state["shared_agent"], app_name=f"Omnisub_{session_id}", session_service=_eph_svc)
-                await _eph_svc.create_session(
-                    session_id=session_id, user_id="default_user", app_name=f"Omnisub_{session_id}"
-                )
-
-                response_text = ""
-                async for event in runner.run_async(
-                    user_id="default_user",
-                    session_id=session_id,
-                    new_message=adk_types.Content(role="user", parts=[adk_types.Part(text=prompt)])
-                ):
-                    if jobs[job_id].cancelled:
-                        raise asyncio.CancelledError()
-
-                    if event.content and event.content.parts:
-                        for part in event.content.parts:
-                            if part.text:
-                                response_text += part.text
-                return response_text
+            session_id = f"scene_{uuid4().hex[:8]}"
+            runner = _Runner(agent=failover_state["shared_agent"], app_name=f"Omnisub_{session_id}", session_service=_eph_svc)
+            await _eph_svc.create_session(
+                session_id=session_id, user_id="default_user", app_name=f"Omnisub_{session_id}"
+            )
 
             response_text = ""
-            for attempt_idx in range(2):
-                if daily_limit_abort.is_set() or await _is_cancelled():
-                    return
-                attempt_model = failover_state["model_name"]
-                use_direct_generate = not failover_state["shared_agent"] or use_context_cache
-                try:
+            async for event in runner.run_async(
+                user_id="default_user",
+                session_id=session_id,
+                new_message=adk_types.Content(role="user", parts=[adk_types.Part(text=prompt)])
+            ):
+                if jobs[job_id].cancelled:
+                    raise asyncio.CancelledError()
+
+                if event.content and event.content.parts:
+                    for part in event.content.parts:
+                        if part.text:
+                            response_text += part.text
+            return response_text
+
+        response_text = ""
+        for attempt_idx in range(2):
+            if daily_limit_abort.is_set() or await _is_cancelled():
+                return
+            attempt_model = failover_state["model_name"]
+            use_direct_generate = not failover_state["shared_agent"] or use_context_cache
+            try:
+                async with semaphore:
+                    if daily_limit_abort.is_set() or await _is_cancelled():
+                        return
+                    update_job(job_id, scene_status={scene_label: "running"})
                     if use_direct_generate:
                         response_text = await _perform_translation()
                     else:
@@ -1410,308 +1411,318 @@ async def _translate_episode_atomic(
                             _perform_translation,
                             rate_limiter=failover_state["rate_limiter"]
                         )
-                    break
-                except DailyLimitExhausted as dle:
-                    if attempt_idx == 0 and daily_limit_policy == "auto_fallback":
-                        did_failover = await _handle_daily_limit_failover(dle, failed_model=attempt_model)
-                        if did_failover:
-                            continue
-                    daily_limit_abort.set()
-                    update_job(job_id, scene_status={scene_label: "failed"})
-                    raise
-                except Exception as e:
-                    from utils.gemini_models import is_stale_cache_error
-                    if attempt_idx == 0 and failover_state["context_cache_name"] and is_stale_cache_error(e):
-                        await _handle_stale_cache(failover_state["context_cache_name"])
+                break
+            except DailyLimitExhausted as dle:
+                if attempt_idx == 0 and daily_limit_policy == "auto_fallback":
+                    did_failover = await _handle_daily_limit_failover(dle, failed_model=attempt_model)
+                    if did_failover:
                         continue
-                    model_errors.append(str(e))
-                    log_msg = f"Scene {scene['scene_id']} failed: {str(e)}"
-                    if response_text:
-                        log_msg += f"\nModel response:\n{response_text}"
-                    update_job(job_id, scene_status={scene_label: "failed"}, log=log_msg)
-                    raise
-
-            if daily_limit_abort.is_set() or await _is_cancelled():
-                return
-
-            try:
-                reasoning_match = re.search(r'<(?:internal_reasoning|think|thinking)>(.*?)</(?:internal_reasoning|think|thinking)>', response_text, re.DOTALL | re.IGNORECASE)
-                if reasoning_match:
-                    reasoning_text = reasoning_match.group(1).strip()
-                    update_job(job_id, log=f"{episode_name} S{scene['scene_id']} Reasoning: {reasoning_text[:200]}...")
-
-                response_text_clean = strip_reasoning_blocks(response_text)
-                parsed_lines = parse_structured(
-                    response_text_clean,
-                    expected_count=len(source_texts),
-                    source_lines=source_texts,
-                    target_lang=target_lang,
-                    target_lang_code=target_lang_code,
-                )
-                if len(parsed_lines) > len(source_texts):
-                    logger.warning(
-                        f"{episode_name} Scene {scene['scene_id']}: line-count overflow "
-                        f"(parsed {len(parsed_lines)}, expected {len(source_texts)}); "
-                        "preserving raw indices and ignoring out-of-range entries."
-                    )
-                    update_job(
-                        job_id,
-                        log=(
-                            f"Scene {scene['scene_id']} line-count overflow: parsed {len(parsed_lines)} lines, "
-                            f"expected {len(source_texts)}; preserving raw indices and ignoring out-of-range entries."
-                        ),
-                    )
-
-                scene_mapped = set()
-                for item in parsed_lines:
-                    llm_idx = item["index"] - 1
-                    if 0 <= llm_idx < len(global_indices_to_translate):
-                        global_idx = global_indices_to_translate[llm_idx]
-                        raw_translated = item["text"]
-                        source_text_for_line = source_texts[llm_idx] if 0 <= llm_idx < len(source_texts) else ""
-                        translated_text = sanitize_translation_text(
-                            raw_translated,
-                            source_text=source_text_for_line,
-                            target_lang=target_lang,
-                            target_lang_code=target_lang_code
-                        )
-                        translated_map[global_idx] = translated_text
-                        if "translations" not in parsed_srt[global_idx]:
-                            parsed_srt[global_idx]["translations"] = {}
-                        parsed_srt[global_idx]["translations"][target_lang_code] = translated_text
-                        if target_lang_code == primary_code:
-                            parsed_srt[global_idx]["translated"] = translated_text
-                        fan_out_row_translation(
-                            parsed_srt,
-                            global_idx,
-                            translated_text,
-                            dedup_plan.followers_by_rep,
-                            target_code=target_lang_code,
-                            is_primary=(target_lang_code == primary_code),
-                            translated_map=translated_map,
-                        )
-                        scene_mapped.add(global_idx)
-                        if blacklist_map.get(global_idx) and translated_text.strip() in {b.strip() for b in blacklist_map[global_idx]}:
-                            for flagged_idx in dedup_plan.group_for(global_idx):
-                                parsed_srt[flagged_idx]["needs_review"] = True
-                                parsed_srt[flagged_idx]["review_issues"] = "Reproduced a blacklisted translation"
-
-                missing_in_scene = len(global_indices_to_translate) - len(scene_mapped)
-                if missing_in_scene > 0:
-                    missing_pct_scene = missing_in_scene / len(global_indices_to_translate)
-                    update_job(
-                        job_id,
-                        log=f"Scene {scene['scene_id']} translation incomplete. Expected {len(global_indices_to_translate)} lines, parsed {len(scene_mapped)}. Missing {missing_in_scene} lines ({missing_pct_scene:.1%})."
-                    )
-
-                    # Automated localized sub-chunk repair pass (up to 25 missing cues in scene)
-                    if 0 < missing_in_scene <= 25:
-                        sub_missing_global = [g_idx for g_idx in global_indices_to_translate if g_idx not in scene_mapped]
-                        sub_source_texts = [parsed_srt[g_idx].get("original", "") for g_idx in sub_missing_global]
-
-                        update_job(
-                            job_id,
-                            log=f"Scene {scene['scene_id']}: Running automated localized sub-chunk repair for {len(sub_source_texts)} dropped cue(s)."
-                        )
-
-                        sub_few_shot_block = ""
-                        if episode_tm_search_results:
-                            try:
-                                sub_hits = {
-                                    g_idx: episode_tm_search_results[g_idx]
-                                    for g_idx in sub_missing_global
-                                    if g_idx in episode_tm_search_results
-                                }
-                                if sub_hits:
-                                    sub_few_shot_block = TranslationMemory.format_few_shot_block(
-                                        sub_hits,
-                                        target_language=target_lang,
-                                        max_examples=5,
-                                        exact_threshold=float(global_config.get("tm_exact_match_threshold", 0.95)),
-                                        reused_indices=set(),
-                                    )
-                            except Exception:
-                                pass
-
-                        sub_filtered_glossary = None
-                        if len((glossary or {}).get("terms") or []) > SYSTEM_GLOSSARY_LIMIT:
-                            sub_filtered_glossary = filter_glossary_for_chunk(
-                                glossary,
-                                sub_source_texts,
-                                vocab=_glossary_vocab,
-                                matcher=_glossary_matcher,
-                            )
-
-                        def _sub_priority_block(cache_active: bool) -> str:
-                            if not sub_filtered_glossary or not sub_filtered_glossary.get("terms"):
-                                return ""
-                            if use_context_cache and cache_active:
-                                from utils.translation_memory import build_priority_glossary_reminder_block
-                                return build_priority_glossary_reminder_block(sub_filtered_glossary)
-                            return build_priority_glossary_block(sub_filtered_glossary)
-
-                        sub_character_block = ""
-                        if profiles_enabled:
-                            try:
-                                sub_profiles = await asyncio.to_thread(
-                                    profile_mgr.get_profiles_for_chunk, list(sub_source_texts), glossary
-                                )
-                                if sub_profiles:
-                                    sub_character_block = profile_mgr.build_profile_context(sub_profiles)
-                            except Exception:
-                                pass
-
-                        sub_local_to_global = {
-                            k + 1: g_idx
-                            for k, g_idx in enumerate(sub_missing_global)
-                        }
-                        sub_negative_block = ""
-                        if blacklist_map:
-                            try:
-                                from utils import blacklist as _bl
-                                sub_negative_block = _bl.build_negative_block(blacklist_map, sub_local_to_global)
-                            except Exception:
-                                pass
-
-                        async def _perform_sub_repair():
-                            active_cache_name = failover_state["context_cache_name"]
-                            sub_priority_block = _sub_priority_block(bool(active_cache_name))
-                            sub_prompt = build_translation_prompt(
-                                sub_source_texts,
-                                target_lang,
-                                context_hint=f"CRITICAL REPAIR: Translate ONLY these {len(sub_source_texts)} missing cue(s) from scene {scene['scene_id']}.",
-                                few_shot_context=sub_few_shot_block,
-                                priority_glossary=sub_priority_block,
-                                character_context=sub_character_block,
-                                episode_context="",
-                                conformance_hint=conformance_hint,
-                                negative_examples=sub_negative_block,
-                            )
-                            if not failover_state["shared_agent"] or use_context_cache:
-                                from adk_agents.llm_factory import generate
-                                from utils.structured_output import SceneTranslationResponse, use_structured_output
-                                structured = use_structured_output(failover_state["cache_model"])
-                                sub_system_instruction = (
-                                    failover_state["full_cache_instruction"] or failover_state["cached_system_instruction"]
-                                    if active_cache_name
-                                    else failover_state["cached_system_instruction"]
-                                )
-                                return await generate(
-                                    model_name=failover_state["cache_model"],
-                                    prompt=sub_prompt,
-                                    cache_name=active_cache_name,
-                                    system_instruction=sub_system_instruction,
-                                    temperature=global_config.get("temperature"),
-                                    response_schema=SceneTranslationResponse if structured else None,
-                                    role="repair",
-                                    on_cache_invalidated=_handle_stale_cache,
-                                )
-
-                            sub_session_id = f"repair_{uuid4().hex[:8]}"
-                            sub_runner = _Runner(agent=failover_state["shared_agent"], app_name=f"Omnisub_{sub_session_id}", session_service=_eph_svc)
-                            await _eph_svc.create_session(
-                                session_id=sub_session_id, user_id="default_user", app_name=f"Omnisub_{sub_session_id}"
-                            )
-                            sub_resp = ""
-                            async for event in sub_runner.run_async(
-                                user_id="default_user",
-                                session_id=sub_session_id,
-                                new_message=adk_types.Content(role="user", parts=[adk_types.Part(text=sub_prompt)])
-                            ):
-                                if jobs[job_id].cancelled:
-                                    raise asyncio.CancelledError()
-                                if event.content and event.content.parts:
-                                    for part in event.content.parts:
-                                        if part.text:
-                                            sub_resp += part.text
-                            return sub_resp
-
-                        try:
-                            if not failover_state["shared_agent"] or use_context_cache:
-                                try:
-                                    sub_resp_text = await _perform_sub_repair()
-                                except Exception as sub_call_err:
-                                    from utils.gemini_models import is_stale_cache_error
-                                    if failover_state["context_cache_name"] and is_stale_cache_error(sub_call_err):
-                                        await _handle_stale_cache(failover_state["context_cache_name"])
-                                        sub_resp_text = await _perform_sub_repair()
-                                    else:
-                                        raise
-                            else:
-                                sub_resp_text = await rate_limited_call(
-                                    _perform_sub_repair,
-                                    rate_limiter=failover_state["rate_limiter"]
-                                )
-                            sub_parsed = parse_structured(
-                                strip_reasoning_blocks(sub_resp_text or ""),
-                                expected_count=len(sub_source_texts),
-                                source_lines=sub_source_texts,
-                                target_lang=target_lang,
-                                target_lang_code=target_lang_code,
-                            )
-                            if len(sub_parsed) > len(sub_source_texts):
-                                logger.warning(
-                                    f"{episode_name} Scene {scene['scene_id']}: sub-chunk repair line-count overflow "
-                                    f"(parsed {len(sub_parsed)}, expected {len(sub_source_texts)}); "
-                                    "preserving raw indices and ignoring out-of-range entries."
-                                )
-                            repaired_count = 0
-                            for item in sub_parsed:
-                                s_idx = item["index"] - 1
-                                if 0 <= s_idx < len(sub_missing_global):
-                                    g_idx = sub_missing_global[s_idx]
-                                    sub_src = sub_source_texts[s_idx] if 0 <= s_idx < len(sub_source_texts) else ""
-                                    repaired_txt = sanitize_translation_text(
-                                        item["text"].strip(),
-                                        source_text=sub_src,
-                                        target_lang=target_lang,
-                                        target_lang_code=target_lang_code
-                                    )
-                                    if repaired_txt:
-                                        translated_map[g_idx] = repaired_txt
-                                        if "translations" not in parsed_srt[g_idx]:
-                                            parsed_srt[g_idx]["translations"] = {}
-                                        parsed_srt[g_idx]["translations"][target_lang_code] = repaired_txt
-                                        if target_lang_code == primary_code:
-                                            parsed_srt[g_idx]["translated"] = repaired_txt
-                                        fan_out_row_translation(
-                                            parsed_srt,
-                                            g_idx,
-                                            repaired_txt,
-                                            dedup_plan.followers_by_rep,
-                                            target_code=target_lang_code,
-                                            is_primary=(target_lang_code == primary_code),
-                                            translated_map=translated_map,
-                                        )
-                                        if g_idx not in scene_mapped:
-                                            scene_mapped.add(g_idx)
-                                            repaired_count += 1
-
-                            update_job(
-                                job_id,
-                                log=f"Scene {scene['scene_id']}: Localized sub-chunk repair recovered {repaired_count}/{missing_in_scene} cues."
-                            )
-                        except DailyLimitExhausted:
-                            raise
-                        except Exception as sub_err:
-                            logger.warning(f"Scene {scene['scene_id']} localized sub-chunk repair error: {sub_err}")
-
-                    # If after localized repair some residual cues remain missing, flag only those residual lines for review
-                    # CRITICAL: Do NOT set translated_map[g_idx] = "" here! Falsely populating translated_map
-                    # neutralizes the >20% atomic failure guard and bypasses the downstream batched repair pass.
-                    for g_idx in global_indices_to_translate:
-                        if g_idx not in scene_mapped:
-                            parsed_srt[g_idx]["needs_review"] = True
-                            parsed_srt[g_idx]["review_issues"] = "Translation missing — dropped line unrepaired"
-
-            except DailyLimitExhausted:
                 daily_limit_abort.set()
                 update_job(job_id, scene_status={scene_label: "failed"})
                 raise
             except Exception as e:
-                log_msg = f"Scene {scene['scene_id']} post-processing failed: {str(e)}"
+                from utils.gemini_models import is_stale_cache_error
+                if attempt_idx == 0 and failover_state["context_cache_name"] and is_stale_cache_error(e):
+                    await _handle_stale_cache(failover_state["context_cache_name"])
+                    continue
+                model_errors.append(str(e))
+                log_msg = f"Scene {scene['scene_id']} failed: {str(e)}"
+                if response_text:
+                    log_msg += f"\nModel response:\n{response_text}"
                 update_job(job_id, scene_status={scene_label: "failed"}, log=log_msg)
                 raise
+
+        if daily_limit_abort.is_set() or await _is_cancelled():
+            return
+
+        try:
+            reasoning_match = re.search(r'<(?:internal_reasoning|think|thinking)>(.*?)</(?:internal_reasoning|think|thinking)>', response_text, re.DOTALL | re.IGNORECASE)
+            if reasoning_match:
+                reasoning_text = reasoning_match.group(1).strip()
+                update_job(job_id, log=f"{episode_name} S{scene['scene_id']} Reasoning: {reasoning_text[:200]}...")
+
+            response_text_clean = strip_reasoning_blocks(response_text)
+            parsed_lines = parse_structured(
+                response_text_clean,
+                expected_count=len(source_texts),
+                source_lines=source_texts,
+                target_lang=target_lang,
+                target_lang_code=target_lang_code,
+            )
+            if len(parsed_lines) > len(source_texts):
+                logger.warning(
+                    f"{episode_name} Scene {scene['scene_id']}: line-count overflow "
+                    f"(parsed {len(parsed_lines)}, expected {len(source_texts)}); "
+                    "preserving raw indices and ignoring out-of-range entries."
+                )
+                update_job(
+                    job_id,
+                    log=(
+                        f"Scene {scene['scene_id']} line-count overflow: parsed {len(parsed_lines)} lines, "
+                        f"expected {len(source_texts)}; preserving raw indices and ignoring out-of-range entries."
+                    ),
+                )
+
+            scene_mapped = set()
+            for item in parsed_lines:
+                llm_idx = item["index"] - 1
+                if 0 <= llm_idx < len(global_indices_to_translate):
+                    global_idx = global_indices_to_translate[llm_idx]
+                    raw_translated = item["text"]
+                    source_text_for_line = source_texts[llm_idx] if 0 <= llm_idx < len(source_texts) else ""
+                    translated_text = sanitize_translation_text(
+                        raw_translated,
+                        source_text=source_text_for_line,
+                        target_lang=target_lang,
+                        target_lang_code=target_lang_code
+                    )
+                    translated_map[global_idx] = translated_text
+                    if "translations" not in parsed_srt[global_idx]:
+                        parsed_srt[global_idx]["translations"] = {}
+                    parsed_srt[global_idx]["translations"][target_lang_code] = translated_text
+                    if target_lang_code == primary_code:
+                        parsed_srt[global_idx]["translated"] = translated_text
+                    fan_out_row_translation(
+                        parsed_srt,
+                        global_idx,
+                        translated_text,
+                        dedup_plan.followers_by_rep,
+                        target_code=target_lang_code,
+                        is_primary=(target_lang_code == primary_code),
+                        translated_map=translated_map,
+                    )
+                    scene_mapped.add(global_idx)
+                    if blacklist_map.get(global_idx) and translated_text.strip() in {b.strip() for b in blacklist_map[global_idx]}:
+                        for flagged_idx in dedup_plan.group_for(global_idx):
+                            parsed_srt[flagged_idx]["needs_review"] = True
+                            parsed_srt[flagged_idx]["review_issues"] = "Reproduced a blacklisted translation"
+
+            missing_in_scene = len(global_indices_to_translate) - len(scene_mapped)
+            if missing_in_scene > 0:
+                missing_pct_scene = missing_in_scene / len(global_indices_to_translate)
+                update_job(
+                    job_id,
+                    log=f"Scene {scene['scene_id']} translation incomplete. Expected {len(global_indices_to_translate)} lines, parsed {len(scene_mapped)}. Missing {missing_in_scene} lines ({missing_pct_scene:.1%})."
+                )
+
+                # Automated localized sub-chunk repair pass (up to 25 missing cues in scene)
+                if 0 < missing_in_scene <= 25:
+                    sub_missing_global = [g_idx for g_idx in global_indices_to_translate if g_idx not in scene_mapped]
+                    sub_source_texts = [parsed_srt[g_idx].get("original", "") for g_idx in sub_missing_global]
+
+                    update_job(
+                        job_id,
+                        log=f"Scene {scene['scene_id']}: Running automated localized sub-chunk repair for {len(sub_source_texts)} dropped cue(s)."
+                    )
+
+                    sub_few_shot_block = ""
+                    if episode_tm_search_results:
+                        try:
+                            sub_hits = {
+                                g_idx: episode_tm_search_results[g_idx]
+                                for g_idx in sub_missing_global
+                                if g_idx in episode_tm_search_results
+                            }
+                            if sub_hits:
+                                sub_few_shot_block = TranslationMemory.format_few_shot_block(
+                                    sub_hits,
+                                    target_language=target_lang,
+                                    max_examples=5,
+                                    exact_threshold=float(global_config.get("tm_exact_match_threshold", 0.95)),
+                                    reused_indices=set(),
+                                )
+                        except Exception:
+                            pass
+
+                    sub_filtered_glossary = None
+                    if len((glossary or {}).get("terms") or []) > SYSTEM_GLOSSARY_LIMIT:
+                        sub_filtered_glossary = filter_glossary_for_chunk(
+                            glossary,
+                            sub_source_texts,
+                            vocab=_glossary_vocab,
+                            matcher=_glossary_matcher,
+                        )
+
+                    def _sub_priority_block(cache_active: bool) -> str:
+                        if not sub_filtered_glossary or not sub_filtered_glossary.get("terms"):
+                            return ""
+                        if use_context_cache and cache_active:
+                            from utils.translation_memory import build_priority_glossary_reminder_block
+                            return build_priority_glossary_reminder_block(sub_filtered_glossary)
+                        return build_priority_glossary_block(sub_filtered_glossary)
+
+                    sub_character_block = ""
+                    if profiles_enabled:
+                        try:
+                            sub_profiles = await asyncio.to_thread(
+                                profile_mgr.get_profiles_for_chunk, list(sub_source_texts), glossary
+                            )
+                            if sub_profiles:
+                                sub_character_block = profile_mgr.build_profile_context(sub_profiles)
+                        except Exception:
+                            pass
+
+                    sub_local_to_global = {
+                        k + 1: g_idx
+                        for k, g_idx in enumerate(sub_missing_global)
+                    }
+                    sub_negative_block = ""
+                    if blacklist_map:
+                        try:
+                            from utils import blacklist as _bl
+                            sub_negative_block = _bl.build_negative_block(blacklist_map, sub_local_to_global)
+                        except Exception:
+                            pass
+
+                    async def _perform_sub_repair():
+                        active_cache_name = failover_state["context_cache_name"]
+                        sub_priority_block = _sub_priority_block(bool(active_cache_name))
+                        sub_prompt = build_translation_prompt(
+                            sub_source_texts,
+                            target_lang,
+                            context_hint=f"CRITICAL REPAIR: Translate ONLY these {len(sub_source_texts)} missing cue(s) from scene {scene['scene_id']}.",
+                            few_shot_context=sub_few_shot_block,
+                            priority_glossary=sub_priority_block,
+                            character_context=sub_character_block,
+                            episode_context="",
+                            conformance_hint=conformance_hint,
+                            negative_examples=sub_negative_block,
+                        )
+                        if not failover_state["shared_agent"] or use_context_cache:
+                            from adk_agents.llm_factory import generate
+                            from utils.structured_output import SceneTranslationResponse, use_structured_output
+                            structured = use_structured_output(failover_state["cache_model"])
+                            sub_system_instruction = (
+                                failover_state["full_cache_instruction"] or failover_state["cached_system_instruction"]
+                                if active_cache_name
+                                else failover_state["cached_system_instruction"]
+                            )
+                            return await generate(
+                                model_name=failover_state["cache_model"],
+                                prompt=sub_prompt,
+                                cache_name=active_cache_name,
+                                system_instruction=sub_system_instruction,
+                                temperature=global_config.get("temperature"),
+                                response_schema=SceneTranslationResponse if structured else None,
+                                role="repair",
+                                on_cache_invalidated=_handle_stale_cache,
+                            )
+
+                        sub_session_id = f"repair_{uuid4().hex[:8]}"
+                        sub_runner = _Runner(agent=failover_state["shared_agent"], app_name=f"Omnisub_{sub_session_id}", session_service=_eph_svc)
+                        await _eph_svc.create_session(
+                            session_id=sub_session_id, user_id="default_user", app_name=f"Omnisub_{sub_session_id}"
+                        )
+                        sub_resp = ""
+                        async for event in sub_runner.run_async(
+                            user_id="default_user",
+                            session_id=sub_session_id,
+                            new_message=adk_types.Content(role="user", parts=[adk_types.Part(text=sub_prompt)])
+                        ):
+                            if jobs[job_id].cancelled:
+                                raise asyncio.CancelledError()
+                            if event.content and event.content.parts:
+                                for part in event.content.parts:
+                                    if part.text:
+                                        sub_resp += part.text
+                        return sub_resp
+
+                    try:
+                        sub_resp_text = ""
+                        if not failover_state["shared_agent"] or use_context_cache:
+                            try:
+                                async with semaphore:
+                                    if daily_limit_abort.is_set() or await _is_cancelled():
+                                        return
+                                    sub_resp_text = await _perform_sub_repair()
+                            except Exception as sub_call_err:
+                                from utils.gemini_models import is_stale_cache_error
+                                if failover_state["context_cache_name"] and is_stale_cache_error(sub_call_err):
+                                    await _handle_stale_cache(failover_state["context_cache_name"])
+                                    async with semaphore:
+                                        if daily_limit_abort.is_set() or await _is_cancelled():
+                                            return
+                                        sub_resp_text = await _perform_sub_repair()
+                                else:
+                                    raise
+                        else:
+                            async with semaphore:
+                                if daily_limit_abort.is_set() or await _is_cancelled():
+                                    return
+                                sub_resp_text = await rate_limited_call(
+                                    _perform_sub_repair,
+                                    rate_limiter=failover_state["rate_limiter"]
+                                )
+                        sub_parsed = parse_structured(
+                            strip_reasoning_blocks(sub_resp_text or ""),
+                            expected_count=len(sub_source_texts),
+                            source_lines=sub_source_texts,
+                            target_lang=target_lang,
+                            target_lang_code=target_lang_code,
+                        )
+                        if len(sub_parsed) > len(sub_source_texts):
+                            logger.warning(
+                                f"{episode_name} Scene {scene['scene_id']}: sub-chunk repair line-count overflow "
+                                f"(parsed {len(sub_parsed)}, expected {len(sub_source_texts)}); "
+                                "preserving raw indices and ignoring out-of-range entries."
+                            )
+                        repaired_count = 0
+                        for item in sub_parsed:
+                            s_idx = item["index"] - 1
+                            if 0 <= s_idx < len(sub_missing_global):
+                                g_idx = sub_missing_global[s_idx]
+                                sub_src = sub_source_texts[s_idx] if 0 <= s_idx < len(sub_source_texts) else ""
+                                repaired_txt = sanitize_translation_text(
+                                    item["text"].strip(),
+                                    source_text=sub_src,
+                                    target_lang=target_lang,
+                                    target_lang_code=target_lang_code
+                                )
+                                if repaired_txt:
+                                    translated_map[g_idx] = repaired_txt
+                                    if "translations" not in parsed_srt[g_idx]:
+                                        parsed_srt[g_idx]["translations"] = {}
+                                    parsed_srt[g_idx]["translations"][target_lang_code] = repaired_txt
+                                    if target_lang_code == primary_code:
+                                        parsed_srt[g_idx]["translated"] = repaired_txt
+                                    fan_out_row_translation(
+                                        parsed_srt,
+                                        g_idx,
+                                        repaired_txt,
+                                        dedup_plan.followers_by_rep,
+                                        target_code=target_lang_code,
+                                        is_primary=(target_lang_code == primary_code),
+                                        translated_map=translated_map,
+                                    )
+                                    if g_idx not in scene_mapped:
+                                        scene_mapped.add(g_idx)
+                                        repaired_count += 1
+
+                        update_job(
+                            job_id,
+                            log=f"Scene {scene['scene_id']}: Localized sub-chunk repair recovered {repaired_count}/{missing_in_scene} cues."
+                        )
+                    except DailyLimitExhausted:
+                        raise
+                    except Exception as sub_err:
+                        logger.warning(f"Scene {scene['scene_id']} localized sub-chunk repair error: {sub_err}")
+
+                # If after localized repair some residual cues remain missing, flag only those residual lines for review
+                # CRITICAL: Do NOT set translated_map[g_idx] = "" here! Falsely populating translated_map
+                # neutralizes the >20% atomic failure guard and bypasses the downstream batched repair pass.
+                for g_idx in global_indices_to_translate:
+                    if g_idx not in scene_mapped:
+                        parsed_srt[g_idx]["needs_review"] = True
+                        parsed_srt[g_idx]["review_issues"] = "Translation missing — dropped line unrepaired"
+
+        except DailyLimitExhausted:
+            daily_limit_abort.set()
+            update_job(job_id, scene_status={scene_label: "failed"})
+            raise
+        except Exception as e:
+            log_msg = f"Scene {scene['scene_id']} post-processing failed: {str(e)}"
+            update_job(job_id, scene_status={scene_label: "failed"}, log=log_msg)
+            raise
 
         # Release semaphore before checkpointing, incremental episode persistence, and job status updates.
         try:

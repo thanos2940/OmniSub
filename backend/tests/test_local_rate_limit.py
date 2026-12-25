@@ -1283,9 +1283,16 @@ async def test_rate_limiter_backoff_wake_jitter_async_and_sync(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_global_inflight_semaphore_caps_multi_episode_concurrency():
+async def test_global_inflight_semaphore_caps_multi_episode_concurrency(monkeypatch):
     """Multiple concurrent episodes with concurrent_scenes=3 never exceed the shared global in-flight cap."""
-    from utils.concurrency_controller import build_scene_semaphore, compute_global_inflight_cap
+    import utils.storage as storage
+    from utils.api_call_wrapper import rate_limited_call
+    from utils.concurrency_controller import (
+        ResizableSemaphore,
+        build_scene_semaphore,
+        compute_global_inflight_cap,
+        get_model_inflight_semaphore,
+    )
 
     model = "test-global-cap-model"
     cfg = {"concurrent_scenes": 3, "concurrency_max": 5}
@@ -1294,6 +1301,25 @@ async def test_global_inflight_semaphore_caps_multi_episode_concurrency():
     assert compute_global_inflight_cap(model, global_config={"concurrent_scenes": 10}, rpm=60) == 10
     # Low RPM tightens cap below concurrency_max
     assert compute_global_inflight_cap(model, global_config={"concurrency_max": 10}, rpm=6) == 3
+
+    monkeypatch.setattr(storage, "load_global_config", lambda: dict(cfg))
+
+    class _FastModelLimiter:
+        model_name = model
+        requests_per_minute = 15
+
+        async def acquire(self):
+            return None
+
+    limiter = _FastModelLimiter()
+    global_sem = get_model_inflight_semaphore(model, global_config=cfg, rpm=15)
+    assert isinstance(global_sem, ResizableSemaphore)
+    assert global_sem.limit == 5
+
+    # Verify CombinedSemaphore only acquires local_sem (no double-acquire of global_sem)
+    probe_sem = build_scene_semaphore(model, global_config=cfg, rpm=15)
+    async with probe_sem:
+        assert global_sem.active == 0
 
     global_inflight = 0
     global_max = 0
@@ -1308,13 +1334,21 @@ async def test_global_inflight_semaphore_caps_multi_episode_concurrency():
         async def run_scene():
             nonlocal global_inflight, global_max, ep_inflight, ep_max
             async with sem:
-                global_inflight += 1
                 ep_inflight += 1
-                global_max = max(global_max, global_inflight)
                 ep_max = max(ep_max, ep_inflight)
-                await asyncio.sleep(0.01)
-                ep_inflight -= 1
-                global_inflight -= 1
+                try:
+                    async def _api_call():
+                        nonlocal global_inflight, global_max
+                        global_inflight += 1
+                        global_max = max(global_max, global_inflight)
+                        try:
+                            await asyncio.sleep(0.01)
+                        finally:
+                            global_inflight -= 1
+
+                    await rate_limited_call(_api_call, rate_limiter=limiter)
+                finally:
+                    ep_inflight -= 1
 
         await asyncio.gather(*(run_scene() for _ in range(4)))
         ep_max_seen.append(ep_max)
@@ -1325,6 +1359,232 @@ async def test_global_inflight_semaphore_caps_multi_episode_concurrency():
     assert global_max <= 5
     assert global_max == 5
     assert all(m <= 3 for m in ep_max_seen)
+    assert global_sem.active == 0
+
+
+@pytest.mark.asyncio
+async def test_resizable_semaphore_shrink_grow_and_cancellation_safety():
+    """get_model_inflight_semaphore resizes in place and handles shrink, grow, and task cancellation safely."""
+    from utils.concurrency_controller import ResizableSemaphore, get_model_inflight_semaphore
+
+    model = "test-resizable-sem-model"
+    sem4 = get_model_inflight_semaphore(model, global_config={"concurrency_max": 4, "concurrent_scenes": 4}, rpm=20)
+    assert isinstance(sem4, ResizableSemaphore)
+    assert sem4.limit == 4
+
+    # Acquire 4 permits
+    for _ in range(4):
+        await sem4.acquire()
+    assert sem4.active == 4
+
+    # Shrink cap from 4 to 2 in place: must return the exact same instance
+    sem2 = get_model_inflight_semaphore(model, global_config={"concurrency_max": 2, "concurrent_scenes": 2}, rpm=20)
+    assert sem2 is sem4
+    assert sem2.limit == 2
+    assert sem2.active == 4
+
+    # A 5th acquirer must block while active >= 2
+    fifth_entered = asyncio.Event()
+
+    async def fifth_task():
+        await sem2.acquire()
+        fifth_entered.set()
+
+    t5 = asyncio.create_task(fifth_task())
+    await asyncio.sleep(0.01)
+    assert not fifth_entered.is_set()
+
+    # Release 1 (active: 4 -> 3): still >= 2, fifth remains blocked
+    sem2.release()
+    await asyncio.sleep(0.01)
+    assert sem2.active == 3
+    assert not fifth_entered.is_set()
+
+    # Release 2nd (active: 3 -> 2): still == 2, fifth remains blocked
+    sem2.release()
+    await asyncio.sleep(0.01)
+    assert sem2.active == 2
+    assert not fifth_entered.is_set()
+
+    # Release 3rd (active: 2 -> 1): drops below 2, fifth wakes up (active becomes 2)
+    sem2.release()
+    await asyncio.wait_for(fifth_entered.wait(), timeout=1.0)
+    await t5
+    assert sem2.active == 2
+
+    # Queue 3 more tasks while active == 2 and limit == 2
+    woken = []
+
+    async def queued_worker(idx: int):
+        await sem2.acquire()
+        woken.append(idx)
+
+    waiters = [asyncio.create_task(queued_worker(i)) for i in range(3)]
+    await asyncio.sleep(0.01)
+    assert woken == []
+
+    # Grow cap from 2 to 4 in place: same instance, immediately wakes 2 of the 3 waiters
+    sem_grown = get_model_inflight_semaphore(model, global_config={"concurrency_max": 4, "concurrent_scenes": 4}, rpm=20)
+    assert sem_grown is sem4
+    assert sem_grown.limit == 4
+    await asyncio.sleep(0.01)
+    assert sorted(woken) == [0, 1]
+    assert sem_grown.active == 4
+
+    # Cancel the 3rd waiter while still queued: must not leak or corrupt active
+    waiters[2].cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await waiters[2]
+    assert sem_grown.active == 4
+
+    # Test cancellation AFTER permit grant before the waiter resumes:
+    # Queue two waiters (c1, c2) while full (active=4, limit=4).
+    c2_entered = asyncio.Event()
+
+    async def waiter_c1():
+        await sem_grown.acquire()
+
+    async def waiter_c2():
+        await sem_grown.acquire()
+        c2_entered.set()
+
+    tc1 = asyncio.create_task(waiter_c1())
+    tc2 = asyncio.create_task(waiter_c2())
+    await asyncio.sleep(0.01)
+
+    # Release 1 slot -> grants permit to tc1; immediately cancel tc1 before it runs.
+    sem_grown.release()
+    tc1.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await tc1
+
+    # tc1 must have released its granted permit so tc2 wakes up!
+    await asyncio.wait_for(c2_entered.wait(), timeout=1.0)
+    await tc2
+    assert sem_grown.active == 4
+
+    # Clean up all 4 held permits
+    for _ in range(4):
+        sem_grown.release()
+    assert sem_grown.active == 0
+
+
+@pytest.mark.asyncio
+async def test_resizable_semaphore_releases_permit_during_429_and_503_backoff_sleep(monkeypatch):
+    """When rate_limited_call sleeps on 429 or 503 backoff, the global model permit is released before sleep."""
+    import google.api_core.exceptions
+    import utils.api_call_wrapper as wrapper_mod
+    import utils.storage as storage
+    from utils.api_call_wrapper import rate_limited_call
+    from utils.concurrency_controller import get_model_inflight_semaphore
+
+    model = "test-backoff-release-model"
+    # Cap == 1 (rpm=2 -> rpm_cap=1) also verifies no deadlock when cap == 1
+    monkeypatch.setattr(storage, "load_global_config", lambda: {"concurrency_max": 4, "concurrent_scenes": 3})
+
+    class _NoBackoffLimiter:
+        model_name = model
+        requests_per_minute = 2
+
+        async def acquire(self):
+            return None
+
+        def report_rate_limit(self, delay, observed_epoch=None):
+            return None
+
+        def report_success(self):
+            return None
+
+    limiter = _NoBackoffLimiter()
+    sem = get_model_inflight_semaphore(model, rpm=2)
+    assert sem.limit == 1
+
+    for exc_factory in (
+        lambda: google.api_core.exceptions.ResourceExhausted("429 per minute throttle; retry after 0.05 seconds"),
+        lambda: google.api_core.exceptions.ServiceUnavailable("503 temporary overload"),
+    ):
+        sleep_started = asyncio.Event()
+        allow_sleep_finish = asyncio.Event()
+        active_during_sleep = []
+
+        async def controlled_sleep(delay):
+            active_during_sleep.append(sem.active)
+            sleep_started.set()
+            await allow_sleep_finish.wait()
+
+        monkeypatch.setattr(wrapper_mod.asyncio, "sleep", controlled_sleep)
+
+        attempts = {"a": 0}
+
+        async def call_a():
+            attempts["a"] += 1
+            if attempts["a"] == 1:
+                raise exc_factory()
+            return "a-ok"
+
+        async def call_b():
+            return "b-ok"
+
+        task_a = asyncio.create_task(
+            rate_limited_call(call_a, rate_limiter=limiter, max_retries=2, base_delay=0.05)
+        )
+        await asyncio.wait_for(sleep_started.wait(), timeout=1.0)
+
+        # Permit MUST be released before asyncio.sleep
+        assert active_during_sleep == [0]
+        assert sem.active == 0
+
+        # Sibling call B must acquire the sole permit and complete while A is sleeping
+        res_b = await asyncio.wait_for(
+            rate_limited_call(call_b, rate_limiter=limiter, max_retries=1, base_delay=0.01),
+            timeout=1.0,
+        )
+        assert res_b == "b-ok"
+
+        allow_sleep_finish.set()
+        res_a = await asyncio.wait_for(task_a, timeout=1.0)
+        assert res_a == "a-ok"
+        assert sem.active == 0
+
+
+@pytest.mark.asyncio
+async def test_resizable_semaphore_enforce_inflight_cap_opt_out(monkeypatch):
+    """rate_limited_call(..., enforce_inflight_cap=False) bypasses the per-model ResizableSemaphore."""
+    import utils.storage as storage
+    from utils.api_call_wrapper import rate_limited_call
+    from utils.concurrency_controller import get_model_inflight_semaphore
+
+    model = "test-opt-out-cap-model"
+    monkeypatch.setattr(storage, "load_global_config", lambda: {"concurrency_max": 1, "concurrent_scenes": 1})
+
+    class _FastLimiter:
+        model_name = model
+        requests_per_minute = 2
+
+        async def acquire(self):
+            return None
+
+    limiter = _FastLimiter()
+    sem = get_model_inflight_semaphore(model, rpm=2)
+    assert sem.limit == 1
+
+    both_inside = asyncio.Event()
+    inside = 0
+
+    async def concurrent_probe():
+        nonlocal inside
+        inside += 1
+        if inside == 2:
+            both_inside.set()
+        await asyncio.wait_for(both_inside.wait(), timeout=1.0)
+        return "ok"
+
+    results = await asyncio.gather(
+        rate_limited_call(concurrent_probe, rate_limiter=limiter, enforce_inflight_cap=False),
+        rate_limited_call(concurrent_probe, rate_limiter=limiter, enforce_inflight_cap=False),
+    )
+    assert results == ["ok", "ok"]
+    assert sem.active == 0
 
 
 @pytest.mark.asyncio
