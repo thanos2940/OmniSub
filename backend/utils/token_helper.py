@@ -26,6 +26,23 @@ _CJK_RUN_RE = re.compile(
 )
 
 
+def estimate_quarter_tokens(text: Optional[str]) -> int:
+    """Return the exact additive quarter-token count used by :func:`estimate_tokens`.
+
+    Because every character maps independently to 1, 2, or 3 quarter-tokens,
+    ``estimate_quarter_tokens(a + b) == estimate_quarter_tokens(a) + estimate_quarter_tokens(b)``
+    always holds, enabling exact O(1) incremental budget accounting.
+    """
+    if not text:
+        return 0
+    if text.isascii():
+        return len(text)
+
+    extra_quarter_tokens = sum(len(m) for m in _NON_LATIN_ALPHA_RUN_RE.findall(text))
+    extra_quarter_tokens += 2 * sum(len(m) for m in _CJK_RUN_RE.findall(text))
+    return len(text) + extra_quarter_tokens
+
+
 def estimate_tokens(text: Optional[str]) -> int:
     """Estimate Gemini token count using deterministic script-aware character weights.
 
@@ -34,14 +51,7 @@ def estimate_tokens(text: Optional[str]) -> int:
     Cyrillic, Arabic, Hebrew, Devanagari, Thai, etc.) use 0.50 tokens/char, and
     CJK/Kana/Hangul characters use 0.75 tokens/char.
     """
-    if not text:
-        return 0
-    if text.isascii():
-        return len(text) // 4
-
-    extra_quarter_tokens = sum(len(m) for m in _NON_LATIN_ALPHA_RUN_RE.findall(text))
-    extra_quarter_tokens += 2 * sum(len(m) for m in _CJK_RUN_RE.findall(text))
-    return (len(text) + extra_quarter_tokens) // 4
+    return estimate_quarter_tokens(text) // 4
 
 
 def estimate_glossary_tokens(
