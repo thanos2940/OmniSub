@@ -14,7 +14,7 @@ from typing import Dict, List, Optional, Set, Tuple
 from utils import storage
 from utils.language_codes import to_code
 from utils.text_normalize import strip_subtitle_markup, tokenize_and_normalize
-from utils.token_helper import estimate_tokens
+from utils.token_helper import estimate_quarter_tokens, estimate_tokens
 from utils.translation_lookup import get_entry_translation
 
 
@@ -501,7 +501,8 @@ def _select_ledger_candidates(
 
 def _format_ledger_prompt(
     target_lang_name: str,
-    prompt_lines: List[str],
+    subtitle_lines: List[str],
+    term_lines: List[str],
     include_json_schema: bool = False,
 ) -> str:
     base = (
@@ -509,8 +510,10 @@ def _format_ledger_prompt(
         f"they appear in, identify the exact target language ({target_lang_name}) translation (rendering) used for "
         f"each term in each line.\n"
         f"Do not translate the term yourself; extract the translation that was actually written in the translated text.\n\n"
-        f"Subtitles:\n"
-        f"{chr(10).join(prompt_lines)}\n"
+        f"Lines:\n"
+        f"{chr(10).join(subtitle_lines)}\n\n"
+        f"Terms:\n"
+        f"{chr(10).join(term_lines)}\n"
     )
     if not include_json_schema:
         return base
@@ -518,11 +521,11 @@ def _format_ledger_prompt(
         f"{base}\n"
         f"Output JSON format:\n"
         f"{{\n"
-        f"  \"terms\": [\n"
+        f"  \"t\": [\n"
         f"    {{\n"
-        f"      \"term\": \"english term\",\n"
-        f"      \"occurrences\": [\n"
-        f"        {{ \"line_index\": 0, \"rendering\": \"Greek/Target translation of the term\" }}\n"
+        f"      \"k\": \"english term\",\n"
+        f"      \"o\": [\n"
+        f"        {{ \"i\": 0, \"r\": \"Greek/Target translation of the term\" }}\n"
         f"      ]\n"
         f"    }}\n"
         f"  ]\n"
@@ -533,6 +536,11 @@ def _format_ledger_prompt(
 def _clean_prompt_text(text: str) -> str:
     """Strip subtitle markup and collapse all whitespace for alignment prompts."""
     return " ".join(strip_subtitle_markup(text or "").split())
+
+
+def _format_term_row(term: str, line_indices: List[int]) -> str:
+    indices_str = ", ".join(str(idx) for idx in line_indices)
+    return f'"{term}": [{indices_str}]'
 
 
 def _build_ledger_prompt(
@@ -546,8 +554,9 @@ def _build_ledger_prompt(
     primary_lang_code: Optional[str] = None,
     include_json_schema: bool = False,
 ) -> Tuple[str, List[Tuple[str, List[int]]]]:
-    """Build a bounded consistency alignment prompt using stratified occurrence sampling
-    and enforcing a hard `estimate_tokens(prompt) <= reconcile_prompt_token_budget` cap.
+    """Build a deduplicated, bounded consistency alignment prompt using stratified
+    occurrence sampling and incremental token accounting, enforcing a hard
+    `estimate_tokens(prompt) <= reconcile_prompt_token_budget` cap.
     """
     if (
         not candidates
@@ -556,24 +565,57 @@ def _build_ledger_prompt(
     ):
         return "", []
 
-    def _format_term_block(term: str, line_indices: List[int]) -> List[str]:
-        block = [f'Term: "{term}"']
-        for line_idx in line_indices:
-            line = parsed_srt[line_idx]
-            orig = _clean_prompt_text(line.get("original", "") or "")
-            trans = _clean_prompt_text(
-                get_entry_translation(
-                    line,
-                    target_lang_code,
-                    primary_lang_code=primary_lang_code,
-                )
-            )
-            block.append(f'  Line {line_idx}: "{orig}" -> "{trans}"')
-        return block
+    line_cache: Dict[int, Tuple[str, int]] = {}
 
-    prompt_lines: List[str] = []
+    def _get_line_entry(line_idx: int) -> Tuple[str, int]:
+        cached = line_cache.get(line_idx)
+        if cached is not None:
+            return cached
+        line = parsed_srt[line_idx]
+        orig = _clean_prompt_text(line.get("original", "") or "")
+        trans = _clean_prompt_text(
+            get_entry_translation(
+                line,
+                target_lang_code,
+                primary_lang_code=primary_lang_code,
+            )
+        )
+        formatted = f'Line {line_idx}: "{orig}" -> "{trans}"'
+        entry = (formatted, estimate_quarter_tokens(formatted))
+        line_cache[line_idx] = entry
+        return entry
+
+    base_qt = estimate_quarter_tokens(
+        _format_ledger_prompt(
+            target_lang_name,
+            [],
+            [],
+            include_json_schema=include_json_schema,
+        )
+    )
+    current_qt = base_qt
+    included_lines: Dict[int, str] = {}
+    term_rows: List[str] = []
     included: List[Tuple[str, List[int]]] = []
     min_occ = max(1, reconcile_min_freq)
+
+    def _measure_addition(term: str, line_indices: List[int]) -> Tuple[int, str, List[int]]:
+        term_row = _format_term_row(term, line_indices)
+        new_indices: List[int] = []
+        seen_new: Set[int] = set()
+        lines_qt = 0
+        for idx in line_indices:
+            if idx not in included_lines and idx not in seen_new:
+                seen_new.add(idx)
+                new_indices.append(idx)
+                lines_qt += _get_line_entry(idx)[1]
+        if new_indices:
+            sep_lines = len(new_indices) if included_lines else (len(new_indices) - 1)
+        else:
+            sep_lines = 0
+        term_qt = estimate_quarter_tokens(term_row)
+        sep_term = 1 if term_rows else 0
+        return lines_qt + sep_lines + term_qt + sep_term, term_row, new_indices
 
     for term, all_indices in candidates:
         translated_indices = [
@@ -595,42 +637,71 @@ def _build_ledger_prompt(
         if len(sampled) < min_occ:
             continue
 
-        block = _format_term_block(term, sampled)
-        trial_prompt = _format_ledger_prompt(
-            target_lang_name, prompt_lines + block, include_json_schema=include_json_schema
-        )
-        if estimate_tokens(trial_prompt) <= reconcile_prompt_token_budget:
-            prompt_lines.extend(block)
+        delta_qt, term_row, new_indices = _measure_addition(term, sampled)
+        if (current_qt + delta_qt) // 4 <= reconcile_prompt_token_budget:
+            for idx in new_indices:
+                included_lines[idx] = _get_line_entry(idx)[0]
+            term_rows.append(term_row)
             included.append((term, sampled))
+            current_qt += delta_qt
             continue
 
         # Try fitting a smaller stratified subset for this term down to min_occ.
-        fitted_block: Optional[List[str]] = None
+        fitted_delta_qt: Optional[int] = None
+        fitted_term_row: Optional[str] = None
+        fitted_new_indices: Optional[List[int]] = None
         fitted_indices: Optional[List[int]] = None
         for k in range(len(sampled) - 1, min_occ - 1, -1):
             sub_indices = _stratified_sample_indices(translated_indices, k)
-            sub_block = _format_term_block(term, sub_indices)
-            sub_prompt = _format_ledger_prompt(
-                target_lang_name, prompt_lines + sub_block, include_json_schema=include_json_schema
-            )
-            if estimate_tokens(sub_prompt) <= reconcile_prompt_token_budget:
-                fitted_block = sub_block
+            sub_delta_qt, sub_term_row, sub_new_indices = _measure_addition(term, sub_indices)
+            if (current_qt + sub_delta_qt) // 4 <= reconcile_prompt_token_budget:
+                fitted_delta_qt = sub_delta_qt
+                fitted_term_row = sub_term_row
+                fitted_new_indices = sub_new_indices
                 fitted_indices = sub_indices
                 break
 
-        if fitted_block is not None and fitted_indices is not None:
-            prompt_lines.extend(fitted_block)
+        if (
+            fitted_delta_qt is not None
+            and fitted_term_row is not None
+            and fitted_new_indices is not None
+            and fitted_indices is not None
+        ):
+            for idx in fitted_new_indices:
+                included_lines[idx] = _get_line_entry(idx)[0]
+            term_rows.append(fitted_term_row)
             included.append((term, fitted_indices))
+            current_qt += fitted_delta_qt
         else:
             break
 
     if not included:
         return "", []
 
-    return (
-        _format_ledger_prompt(target_lang_name, prompt_lines, include_json_schema=include_json_schema),
-        included,
+    subtitle_lines = [included_lines[idx] for idx in sorted(included_lines)]
+    prompt = _format_ledger_prompt(
+        target_lang_name,
+        subtitle_lines,
+        term_rows,
+        include_json_schema=include_json_schema,
     )
+
+    # Single final hard-cap verification (defensive trim if estimate_tokens is ever overridden).
+    while included and estimate_tokens(prompt) > reconcile_prompt_token_budget:
+        included.pop()
+        term_rows.pop()
+        if not included:
+            return "", []
+        remaining_indices = sorted({idx for _, idxs in included for idx in idxs})
+        subtitle_lines = [included_lines[idx] for idx in remaining_indices]
+        prompt = _format_ledger_prompt(
+            target_lang_name,
+            subtitle_lines,
+            term_rows,
+            include_json_schema=include_json_schema,
+        )
+
+    return prompt, included
 
 
 def save_suggestions(project_name: str, new_suggestions: List[Dict]):
@@ -733,15 +804,15 @@ async def build_intra_episode_ledger(
         from typing import List as TypingList
 
         class Occurrence(BaseModel):
-            line_index: int = Field(description="0-based line index matching the input")
-            rendering: str = Field(description="The exact translation of the term used in this line")
+            i: int = Field(description="0-based line index matching the input")
+            r: str = Field(description="The exact translation of the term used in this line")
 
         class TermRenderings(BaseModel):
-            term: str = Field(description="The English term")
-            occurrences: TypingList[Occurrence]
+            k: str = Field(description="The English term")
+            o: TypingList[Occurrence] = Field(description="Occurrences of the term in the listed lines")
 
         class LedgerResponse(BaseModel):
-            terms: TypingList[TermRenderings]
+            t: TypingList[TermRenderings] = Field(description="Aligned renderings for each term")
 
         from adk_agents.llm_factory import generate
         response_text = await generate(
@@ -771,7 +842,13 @@ async def build_intra_episode_ledger(
             clean_candidate = match.group(0)
 
         parsed = json.loads(clean_candidate)
-        terms_data = parsed.get("terms", [])
+        if not isinstance(parsed, dict):
+            return []
+        terms_data = parsed.get("t")
+        if terms_data is None:
+            terms_data = parsed.get("terms", [])
+        if not isinstance(terms_data, list):
+            return []
 
         drift_findings = []
         new_suggestions = []
@@ -784,9 +861,14 @@ async def build_intra_episode_ledger(
         for t_entry in terms_data:
             if not isinstance(t_entry, dict):
                 continue
-            term = (t_entry.get("term") or "").strip()
-            occurrences = t_entry.get("occurrences") or []
-            if not term or not occurrences:
+            raw_term = t_entry.get("k")
+            if raw_term is None:
+                raw_term = t_entry.get("term")
+            term = raw_term.strip() if isinstance(raw_term, str) else ""
+            occurrences = t_entry.get("o")
+            if occurrences is None:
+                occurrences = t_entry.get("occurrences")
+            if not term or not isinstance(occurrences, list) or not occurrences:
                 continue
 
             term_key = term.lower()
@@ -800,8 +882,12 @@ async def build_intra_episode_ledger(
             for occ in occurrences:
                 if not isinstance(occ, dict):
                     continue
-                idx = occ.get("line_index")
-                raw_rendering = occ.get("rendering")
+                idx = occ.get("i")
+                if idx is None:
+                    idx = occ.get("line_index")
+                raw_rendering = occ.get("r")
+                if raw_rendering is None:
+                    raw_rendering = occ.get("rendering")
                 rendering = raw_rendering.strip() if isinstance(raw_rendering, str) else ""
                 if (
                     not rendering

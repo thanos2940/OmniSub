@@ -854,3 +854,280 @@ class TestConsistencyLedgerHardening:
         assert len(saved) == 1
         assert saved[0]["term"] == "hashira"
         assert saved[0]["occurrences"] == 3
+
+
+class TestDeduplicatedPromptAndCompactSchema:
+    def test_shared_lines_emitted_once_in_lines_section_followed_by_terms_section(self):
+        parsed_srt = [
+            {
+                "original": "The Demon Slayer Corps drew the Nichirin Blade at Winterfell.",
+                "translated": "Το Σώμα Κυνηγών Δαιμόνων τράβηξε το Σπαθί Νίτσιριν στο Γουίντερφελ.",
+            },
+            {
+                "original": "Winterfell guards respect the Demon Slayer Corps and the Nichirin Blade.",
+                "translated": "Οι φρουροί του Γουίντερφελ σέβονται το Σώμα Κυνηγών Δαιμόνων και το Σπαθί Νίτσιριν.",
+            },
+            {
+                "original": "Every Nichirin Blade belongs to the Demon Slayer Corps.",
+                "translated": "Κάθε Σπαθί Νίτσιριν ανήκει στο Σώμα Κυνηγών Δαιμόνων.",
+            },
+        ]
+        candidates = [
+            ("demon slayer corps", [0, 1, 2]),
+            ("nichirin blade", [0, 1, 2]),
+            ("winterfell", [0, 1]),
+        ]
+
+        prompt, included = consistency._build_ledger_prompt(
+            parsed_srt=parsed_srt,
+            candidates=candidates,
+            target_lang_code="el",
+            target_lang_name="Greek",
+            reconcile_min_freq=2,
+            reconcile_max_occurrences_per_term=12,
+            reconcile_prompt_token_budget=4000,
+        )
+
+        assert included == candidates
+        lines_pos = prompt.index("Lines:\n")
+        terms_pos = prompt.index("Terms:\n")
+        assert lines_pos < terms_pos
+
+        lines_section = prompt[lines_pos:terms_pos]
+        terms_section = prompt[terms_pos:]
+        assert lines_section.count("Line 0:") == 1
+        assert lines_section.count("Line 1:") == 1
+        assert lines_section.count("Line 2:") == 1
+        assert '"demon slayer corps": [0, 1, 2]' in terms_section
+        assert '"nichirin blade": [0, 1, 2]' in terms_section
+        assert '"winterfell": [0, 1]' in terms_section
+
+    def test_fifteen_overlapping_terms_fit_within_default_4000_token_budget(self):
+        terms = [
+            "demon slayer corps", "nichirin blade", "hashira council", "winterfell", "dragonstone",
+            "wisteria house", "blood demon art", "water breathing", "final selection", "corps headquarters",
+            "sakura valley", "shadow guild", "arcane forge", "crimson order", "silver citadel",
+        ]
+        parsed_srt = []
+        term_to_indices = {t: [] for t in terms}
+        for i in range(45):
+            line_terms = [terms[(i + j * 3) % len(terms)] for j in range(4)]
+            for t in line_terms:
+                term_to_indices[t].append(i)
+            parsed_srt.append({
+                "original": (
+                    f"Report at cue {i}: {line_terms[0]}, {line_terms[1]}, "
+                    f"{line_terms[2]}, and {line_terms[3]} must hold."
+                ),
+                "translated": (
+                    f"Αναφορά στη γραμμή {i}: τα {line_terms[0]}, {line_terms[1]}, "
+                    f"{line_terms[2]} και {line_terms[3]} πρέπει να κρατήσουν."
+                ),
+            })
+
+        candidates = [(t, term_to_indices[t]) for t in terms]
+        prompt, included = consistency._build_ledger_prompt(
+            parsed_srt=parsed_srt,
+            candidates=candidates,
+            target_lang_code="el",
+            target_lang_name="Greek",
+            reconcile_min_freq=2,
+            reconcile_max_occurrences_per_term=12,
+            reconcile_prompt_token_budget=4000,
+        )
+
+        assert len(included) == 15
+        assert estimate_tokens(prompt) <= 4000
+        # Each of the 45 shared cues must appear exactly once in the Lines section
+        line_headers = [ln for ln in prompt.splitlines() if ln.startswith("Line ")]
+        assert len(line_headers) == 45
+
+    def test_build_ledger_prompt_runs_single_final_estimate_tokens_check(self):
+        parsed_srt = [
+            {
+                "original": f"Patrol {i} reported sightings near Winterfell and Dragonstone.",
+                "translated": f"Η περιπολία {i} ανέφερε κινήσεις κοντά στο Γουίντερφελ και το Ντράγκονστοουν.",
+            }
+            for i in range(30)
+        ]
+        candidates = [
+            ("winterfell", list(range(0, 20))),
+            ("dragonstone", list(range(5, 25))),
+            ("patrol", list(range(10, 30))),
+        ]
+
+        with patch("utils.consistency.estimate_tokens", wraps=estimate_tokens) as est_spy:
+            prompt, included = consistency._build_ledger_prompt(
+                parsed_srt=parsed_srt,
+                candidates=candidates,
+                target_lang_code="el",
+                target_lang_name="Greek",
+                reconcile_min_freq=2,
+                reconcile_max_occurrences_per_term=12,
+                reconcile_prompt_token_budget=450,
+            )
+
+        assert prompt
+        assert included
+        assert estimate_tokens(prompt) <= 450
+        # Incremental quarter-token tracking means estimate_tokens is only called once at the end.
+        assert est_spy.call_count == 1
+
+    @pytest.mark.asyncio
+    async def test_compact_schema_fields_and_fallback_prompt_example(self):
+        parsed_srt = [
+            {"original": "Protect Winterfell today.", "translated": "Προστάτεψε το Γουίντερφελ."},
+            {"original": "Return to Winterfell.", "translated": "Επίστρεψε στο Γουίντερφελ."},
+            {"original": "Defend Winterfell always.", "translated": "Υπερασπίσου το Γουίντερφελ."},
+        ]
+        for _ in range(25):
+            parsed_srt.append({"original": "I don't know what to say.", "translated": "Δεν ξέρω τι να πω."})
+
+        captured_calls = []
+
+        async def _fake_generate(*args, **kwargs):
+            captured_calls.append(kwargs)
+            return '{"t": []}'
+
+        with (
+            patch("utils.storage.load_project_metadata", return_value={}),
+            patch("utils.model_resolver.resolve_model", return_value="gemini-flash-lite-latest"),
+            patch("utils.structured_output.use_structured_output", return_value=False),
+            patch("adk_agents.llm_factory.generate", new=AsyncMock(side_effect=_fake_generate)),
+        ):
+            await consistency.build_intra_episode_ledger(
+                project_name="demo",
+                parsed_srt=parsed_srt,
+                target_lang_code="el",
+                target_lang_name="Greek",
+            )
+
+        assert len(captured_calls) == 1
+        call = captured_calls[0]
+        prompt = call["prompt"]
+        assert "Output JSON format:" in prompt
+        assert '"t": [' in prompt
+        assert '"k": "english term"' in prompt
+        assert '"o": [' in prompt
+        assert '"i": 0, "r":' in prompt
+
+        schema_cls = call["response_schema"]
+        schema_json = schema_cls.model_json_schema()
+        assert "t" in schema_json["properties"]
+        defs = schema_json.get("$defs", {})
+        term_def = defs["TermRenderings"]["properties"]
+        occ_def = defs["Occurrence"]["properties"]
+        assert set(term_def.keys()) == {"k", "o"}
+        assert set(occ_def.keys()) == {"i", "r"}
+
+    @pytest.mark.asyncio
+    async def test_compact_and_legacy_responses_produce_identical_drift_findings(self, tmp_path):
+        parsed_srt = [
+            {"original": "Reach the Citadel now.", "translated": "Φτάσε στην Ακρόπολη τώρα."},
+            {"original": "Defend the Citadel walls.", "translated": "Υπερασπίσου την Ακρόπολη."},
+            {"original": "Leave the Citadel soon.", "translated": "Φύγε από την Ακρόπολη."},
+            {"original": "Enter the Citadel quietly.", "translated": "Μπες στο Κάστρο ήσυχα."},
+        ]
+        for _ in range(30):
+            parsed_srt.append({"original": "I don't think we can't wait.", "translated": "Δεν νομίζω ότι πρέπει να περιμένουμε."})
+
+        compact_payload = {
+            "t": [
+                {
+                    "k": "citadel",
+                    "o": [
+                        {"i": 0, "r": "Ακρόπολη"},
+                        {"i": 1, "r": "Ακρόπολη"},
+                        {"i": 2, "r": "Ακρόπολη"},
+                        {"i": 3, "r": "Κάστρο"},
+                    ],
+                }
+            ]
+        }
+        legacy_payload = {
+            "terms": [
+                {
+                    "term": "citadel",
+                    "occurrences": [
+                        {"line_index": 0, "rendering": "Ακρόπολη"},
+                        {"line_index": 1, "rendering": "Ακρόπολη"},
+                        {"line_index": 2, "rendering": "Ακρόπολη"},
+                        {"line_index": 3, "rendering": "Κάστρο"},
+                    ],
+                }
+            ]
+        }
+
+        compact_dir = tmp_path / "compact"
+        legacy_dir = tmp_path / "legacy"
+
+        with (
+            patch("utils.storage.load_project_metadata", return_value={}),
+            patch("utils.storage.project_dir", return_value=compact_dir),
+            patch("utils.model_resolver.resolve_model", return_value="gemini-flash-lite-latest"),
+            patch("adk_agents.llm_factory.generate", new=AsyncMock(return_value=json.dumps(compact_payload))),
+        ):
+            compact_findings = await consistency.build_intra_episode_ledger(
+                project_name="demo",
+                parsed_srt=parsed_srt,
+                target_lang_code="el",
+                target_lang_name="Greek",
+                reconcile_min_freq=2,
+            )
+
+        with (
+            patch("utils.storage.load_project_metadata", return_value={}),
+            patch("utils.storage.project_dir", return_value=legacy_dir),
+            patch("utils.model_resolver.resolve_model", return_value="gemini-flash-lite-latest"),
+            patch("adk_agents.llm_factory.generate", new=AsyncMock(return_value=json.dumps(legacy_payload))),
+        ):
+            legacy_findings = await consistency.build_intra_episode_ledger(
+                project_name="demo",
+                parsed_srt=parsed_srt,
+                target_lang_code="el",
+                target_lang_name="Greek",
+                reconcile_min_freq=2,
+            )
+
+        assert compact_findings == legacy_findings
+        assert len(compact_findings) == 1
+        assert compact_findings[0]["term"] == "citadel"
+        assert compact_findings[0]["canonical"] == "Ακρόπολη"
+        assert [m["index"] for m in compact_findings[0]["minority_lines"]] == [3]
+
+        compact_suggestions = json.loads((compact_dir / "suggestions.json").read_text(encoding="utf-8"))
+        legacy_suggestions = json.loads((legacy_dir / "suggestions.json").read_text(encoding="utf-8"))
+        assert compact_suggestions == legacy_suggestions
+
+    def test_compact_json_keys_reduce_output_tokens_by_at_least_25_percent(self):
+        terms = [f"term_{idx:02d}" for idx in range(15)]
+        verbose_payload = {
+            "terms": [
+                {
+                    "term": t,
+                    "occurrences": [
+                        {"line_index": i * 3, "rendering": f"Μετάφραση_{t}"}
+                        for i in range(12)
+                    ],
+                }
+                for t in terms
+            ]
+        }
+        compact_payload = {
+            "t": [
+                {
+                    "k": t,
+                    "o": [
+                        {"i": i * 3, "r": f"Μετάφραση_{t}"}
+                        for i in range(12)
+                    ],
+                }
+                for t in terms
+            ]
+        }
+
+        verbose_tokens = estimate_tokens(json.dumps(verbose_payload, ensure_ascii=False))
+        compact_tokens = estimate_tokens(json.dumps(compact_payload, ensure_ascii=False))
+        reduction = (verbose_tokens - compact_tokens) / verbose_tokens
+        assert reduction >= 0.25
+
