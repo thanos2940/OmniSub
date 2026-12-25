@@ -158,6 +158,7 @@ def create_project(project_name: str, metadata: Optional[Dict] = None) -> Dict:
         "inherit_glossary": True,
         "inherit_context": True,
         "inherit_characters": True,
+        "inherit_tm": True,
     }
     
     default_metadata = {

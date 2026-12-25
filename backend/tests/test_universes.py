@@ -289,3 +289,17 @@ def test_overview_cache_invalidates_on_all_mutations(franchise, monkeypatch, tmp
     v8 = uv.overview(franchise)
     assert [m["name"] for m in v8["members"]] == ["Gundam 0079"]
 
+
+def test_overview_reports_inherit_tm_flag(franchise):
+    view = uv.overview(franchise)
+    by_name = {m["name"]: m["inherits"] for m in view["members"]}
+    assert by_name["Gundam 0079"]["tm"] is True
+    assert by_name["Gundam Zeta"]["tm"] is True
+
+    storage.update_project_metadata("Gundam Zeta", {"settings": {"inherit_tm": False}})
+    updated = uv.overview(franchise)
+    by_name_updated = {m["name"]: m["inherits"] for m in updated["members"]}
+    assert by_name_updated["Gundam 0079"]["tm"] is True
+    assert by_name_updated["Gundam Zeta"]["tm"] is False
+
+
