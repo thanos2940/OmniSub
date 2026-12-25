@@ -67,7 +67,7 @@ async def _invalidate_translation_cache_async(metadata: Dict) -> Any:
     if inspect.isawaitable(result):
         return await result
     return result
-from utils.llm_utils import parse_glossary_from_text
+from utils.llm_utils import parse_glossary_from_text, attach_local_quotes
 
 from routers.schemas import (
     ScanRequest,
@@ -982,6 +982,7 @@ Existing terms (DO NOT duplicate): {existing_names}
         )
         
         new_glossary = parse_glossary_from_text(response_text)
+        attach_local_quotes(new_glossary.get("terms", []), text_lines[:5000], field="context_quote")
         
         # Merge with existing glossary instead of replacing
         existing_names_set = {t.get("term", "").lower() for t in existing_terms}
