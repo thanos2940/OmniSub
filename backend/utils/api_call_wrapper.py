@@ -165,15 +165,47 @@ def _jittered_retry_delay(
     return floor + jitter
 
 
+def _resolve_inflight_model_and_rpm(
+    rate_limiter: Any,
+    explicit_model_name: Optional[str] = None,
+) -> tuple[str, Optional[int]]:
+    """Resolve the active model key and optional RPM from explicit args or rate_limiter."""
+    resolved_model = explicit_model_name
+    if not resolved_model:
+        resolved_model = getattr(rate_limiter, "model_name", None)
+        if not resolved_model:
+            current = getattr(rate_limiter, "current_limiter", None)
+            if current is not None:
+                resolved_model = getattr(current, "model_name", None)
+    if not resolved_model:
+        try:
+            from utils.rate_limiter import active_model_var
+            resolved_model = active_model_var.get()
+        except Exception:
+            resolved_model = None
+    model_key = str(resolved_model or "default")
+
+    rpm = getattr(rate_limiter, "requests_per_minute", None)
+    if rpm is not None:
+        try:
+            rpm = int(rpm)
+        except (TypeError, ValueError):
+            rpm = None
+    return model_key, rpm
+
+
 async def rate_limited_call(
     coro_factory: Callable[[], Awaitable[Any]],
     rate_limiter: Any,
     max_retries: int = 3,
     base_delay: float = 2.0,
     max_delay: float = 60.0,
+    model_name: Optional[str] = None,
+    enforce_inflight_cap: bool = True,
 ) -> Any:
     """
-    Wraps an API call with proactive throttling and reactive backoff.
+    Wraps an API call with proactive throttling, per-model in-flight concurrency
+    capping, and reactive backoff.
     """
     last_exception = None
 
@@ -184,12 +216,27 @@ async def rate_limited_call(
 
         observed_epoch = getattr(rate_limiter, "_backoff_epoch", None)
 
+        inflight_sem = None
+        if enforce_inflight_cap:
+            from utils.concurrency_controller import get_model_inflight_semaphore
+            resolved_model, resolved_rpm = _resolve_inflight_model_and_rpm(
+                rate_limiter,
+                explicit_model_name=model_name,
+            )
+            inflight_sem = get_model_inflight_semaphore(resolved_model, rpm=resolved_rpm)
+            await inflight_sem.acquire()
+
         try:
-            res_or_coro = coro_factory()
-            if inspect.isawaitable(res_or_coro):
-                res = await res_or_coro
-            else:
-                res = res_or_coro
+            try:
+                res_or_coro = coro_factory()
+                if inspect.isawaitable(res_or_coro):
+                    res = await res_or_coro
+                else:
+                    res = res_or_coro
+            finally:
+                if inflight_sem is not None:
+                    inflight_sem.release()
+
             if hasattr(rate_limiter, "clear_daily_exhausted_latch"):
                 rate_limiter.clear_daily_exhausted_latch()
             elif hasattr(rate_limiter, "clear_daily_limit"):
