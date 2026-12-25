@@ -126,8 +126,6 @@ _TRANSIENT_ERROR_MARKERS = (
     "connection",
 )
 
-_client_lock = threading.Lock()
-_client_cache: Dict[Tuple[str, Any], Any] = {}
 _unsupported_models_lock = threading.Lock()
 _unsupported_cache_models: Set[str] = set()
 _alias_version_lock = threading.Lock()
@@ -625,23 +623,25 @@ def _evict_lru_slots(
 
 
 def _get_client(api_key: Optional[str] = None) -> genai.Client:
-    """Return a cached thread-safe genai.Client keyed by sha256 of api_key."""
+    """Return a shared thread-safe genai.Client keyed by sha256 of api_key."""
+    from utils.gemini_clients import shared_client
+
     effective_key = api_key or os.environ.get("GOOGLE_API_KEY") or os.environ.get("GEMINI_API_KEY") or ""
     key_hash = hashlib.sha256(effective_key.encode("utf-8")).hexdigest()
-    # Key by (sha256(api_key), genai.Client) so monkeypatched test clients never collide.
-    cache_key = (key_hash, genai.Client)
-    with _client_lock:
-        client = _client_cache.get(cache_key)
-        if client is None:
-            client = genai.Client(api_key=effective_key) if effective_key else genai.Client()
-            _client_cache[cache_key] = client
-        return client
+    # Key by ("genai", sha256(api_key), genai.Client) so monkeypatched test clients never collide.
+    return shared_client(
+        lambda: genai.Client(api_key=effective_key) if effective_key else genai.Client(),
+        "genai",
+        key_hash,
+        genai.Client,
+    )
 
 
 def clear_client_cache() -> None:
     """Clear the cached genai.Client instances (for tests)."""
-    with _client_lock:
-        _client_cache.clear()
+    from utils.gemini_clients import clear_shared_clients
+
+    clear_shared_clients()
 
 
 def glossary_term_sort_key(term: Dict[str, Any]) -> Tuple[str, str, str]:
@@ -1036,33 +1036,31 @@ def _slot_is_newer_or_equal(incoming: Any, existing: Any) -> bool:
     return in_ts >= ex_ts
 
 
-def persist_cache_metadata(
+def _merge_and_save_cache_metadata(
     project_name: str,
     cache_metadata: Dict,
     *,
     slot_key: Optional[str] = None,
     max_slots: int = DEFAULT_MAX_CACHE_SLOTS,
-) -> Optional[Dict]:
+) -> Tuple[Optional[Dict], List[str]]:
     """
-    Atomically merge context_cache_* keys into fresh disk metadata under the
-    project lock so concurrent glossary/context edits and sibling cache slots
-    are never overwritten.
+    Merge context_cache_* keys into fresh disk metadata under the project lock,
+    returning ``(merged_metadata, orphaned_remote_cache_names)``.
 
-    When ``slot_key`` is provided, only that slot entry is merged into disk's
-    ``context_cache_slots`` map; otherwise each incoming slot key is merged
-    individually. LRU eviction enforces ``max_slots`` (default ``DEFAULT_MAX_CACHE_SLOTS``).
+    Does NOT perform any remote Gemini delete RPCs while holding the project lock.
     """
     if not project_name or not isinstance(cache_metadata, dict):
-        return None
+        return None, []
 
     from utils import storage
 
     with storage.get_project_lock(project_name):
         fresh = storage.load_project_metadata(project_name)
         if not fresh:
-            return None
+            return None, []
         merged = dict(fresh)
         changed = False
+        candidate_orphans: List[str] = []
 
         prev_slot_name: Optional[str] = None
         prev_slot_fp: Optional[str] = None
@@ -1077,13 +1075,22 @@ def persist_cache_metadata(
                     prev_slot_name = prev_slot.get("name")
                     prev_slot_fp = prev_slot.get("fingerprint")
                 if slot_key in incoming_slots:
-                    disk_slots[slot_key] = copy.deepcopy(incoming_slots[slot_key])
-                _evict_lru_slots(disk_slots, active_key=slot_key, max_slots=max_slots)
+                    incoming_slot = incoming_slots[slot_key]
+                    incoming_slot_name = incoming_slot.get("name") if isinstance(incoming_slot, dict) else None
+                    if prev_slot_name and prev_slot_name != incoming_slot_name:
+                        candidate_orphans.append(prev_slot_name)
+                    disk_slots[slot_key] = copy.deepcopy(incoming_slot)
+                candidate_orphans.extend(_evict_lru_slots(disk_slots, active_key=slot_key, max_slots=max_slots))
             else:
                 active_key = ""
                 newest_ts: Optional[datetime] = None
                 for key, slot_val in incoming_slots.items():
                     if key not in disk_slots or _slot_is_newer_or_equal(slot_val, disk_slots[key]):
+                        prev_entry = disk_slots.get(key)
+                        prev_name = prev_entry.get("name") if isinstance(prev_entry, dict) else None
+                        new_name = slot_val.get("name") if isinstance(slot_val, dict) else None
+                        if prev_name and prev_name != new_name:
+                            candidate_orphans.append(prev_name)
                         disk_slots[key] = copy.deepcopy(slot_val)
                     ts = _parse_utc_datetime(slot_val.get("last_used")) if isinstance(slot_val, dict) else None
                     if ts is not None and (newest_ts is None or ts >= newest_ts):
@@ -1091,7 +1098,7 @@ def persist_cache_metadata(
                         active_key = key
                     elif not active_key:
                         active_key = key
-                _evict_lru_slots(disk_slots, active_key=active_key, max_slots=max_slots)
+                candidate_orphans.extend(_evict_lru_slots(disk_slots, active_key=active_key, max_slots=max_slots))
 
             if merged.get("context_cache_slots") != disk_slots:
                 merged["context_cache_slots"] = disk_slots
@@ -1119,7 +1126,60 @@ def persist_cache_metadata(
 
         if changed:
             storage.save_project_metadata(project_name, merged)
-        return merged
+
+        surviving_names: Set[str] = set()
+        final_slots = merged.get("context_cache_slots")
+        if isinstance(final_slots, dict):
+            for slot in final_slots.values():
+                if isinstance(slot, dict) and slot.get("name"):
+                    surviving_names.add(slot["name"])
+        legacy_name = merged.get("context_cache_name")
+        if legacy_name:
+            surviving_names.add(legacy_name)
+
+        orphaned_names = [
+            name for name in _dedupe_cache_names(candidate_orphans)
+            if name not in surviving_names
+        ]
+        return merged, orphaned_names
+
+
+def _delete_orphaned_remote_caches(cache_names: Sequence[str]) -> None:
+    """Best-effort sync delete of orphaned remote caches; swallows all errors (including rate limits)."""
+    for name in _dedupe_cache_names(cache_names):
+        try:
+            _delete_remote_cache(name)
+        except Exception as e:
+            logger.debug(f"Could not delete orphaned cache '{name}': {e}")
+
+
+def persist_cache_metadata(
+    project_name: str,
+    cache_metadata: Dict,
+    *,
+    slot_key: Optional[str] = None,
+    max_slots: int = DEFAULT_MAX_CACHE_SLOTS,
+) -> Optional[Dict]:
+    """
+    Atomically merge context_cache_* keys into fresh disk metadata under the
+    project lock so concurrent glossary/context edits and sibling cache slots
+    are never overwritten.
+
+    When ``slot_key`` is provided, only that slot entry is merged into disk's
+    ``context_cache_slots`` map; otherwise each incoming slot key is merged
+    individually. LRU eviction enforces ``max_slots`` (default ``DEFAULT_MAX_CACHE_SLOTS``).
+    Any evicted or overwritten remote cache handles are deleted best-effort after
+    releasing the project lock.
+    """
+    merged, orphaned_names = _merge_and_save_cache_metadata(
+        project_name,
+        cache_metadata,
+        slot_key=slot_key,
+        max_slots=max_slots,
+    )
+    if orphaned_names:
+        _delete_orphaned_remote_caches(orphaned_names)
+    return merged
 
 
 async def persist_cache_metadata_async(
@@ -1131,16 +1191,20 @@ async def persist_cache_metadata_async(
 ) -> Optional[Dict]:
     """
     Async wrapper around persist_cache_metadata that offloads the project lock
-    and disk I/O to a worker thread so the asyncio event loop is never blocked.
+    and disk I/O to a worker thread so the asyncio event loop is never blocked,
+    then schedules best-effort background deletion of evicted/overwritten remote caches.
     """
     cache_snapshot = copy.deepcopy(cache_metadata) if isinstance(cache_metadata, dict) else cache_metadata
-    return await asyncio.to_thread(
-        persist_cache_metadata,
+    merged, orphaned_names = await asyncio.to_thread(
+        _merge_and_save_cache_metadata,
         project_name,
         cache_snapshot,
         slot_key=slot_key,
         max_slots=max_slots,
     )
+    if orphaned_names:
+        await _schedule_remote_cache_deletes(orphaned_names)
+    return merged
 
 
 def _touch_slot(slots: Dict[str, Dict[str, Any]], slot_key: str, slot: Dict[str, Any], now_iso: str) -> None:
