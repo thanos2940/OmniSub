@@ -906,8 +906,11 @@ def _load_retranslate_line_context_sync(
     if line_index < 0 or line_index >= len(data):
         raise HTTPException(status_code=400, detail="Invalid line_index")
 
-    proj_meta = storage.load_project_metadata(project_name) or {}
-    resolved_meta = storage.load_resolved_project_metadata(project_name) or proj_meta
+    resolved_meta = (
+        storage.load_resolved_project_metadata(project_name)
+        or storage.load_project_metadata(project_name)
+        or {}
+    )
     global_config = storage.load_global_config() or {}
     from services import agy_llm
     is_agent_mode = agy_llm.agent_mode()
