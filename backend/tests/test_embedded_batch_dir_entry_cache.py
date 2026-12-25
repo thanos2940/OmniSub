@@ -422,11 +422,10 @@ def test_normalize_dir_cache_key_handles_unc_windows_drive_and_posix():
     )
     assert normalize_dir_cache_key(_parent_dir_str("C:/Shows/S01/Ep01.mkv")) == r"c:\shows\s01"
 
-    # POSIX: dot segments normalized, case sensitivity preserved on POSIX
+    # POSIX: dot segments normalized, case sensitivity preserved on every OS
     assert normalize_dir_cache_key("/nas/Show/./S01/Ep01.mkv") == "/nas/Show/S01/Ep01.mkv"
     assert _parent_dir_str("/nas/Show/./S01/Ep01.mkv") == "/nas/Show/S01"
-    if os.name != "nt":
-        assert normalize_dir_cache_key("/nas/Show/S01/Ep01.mkv") != normalize_dir_cache_key("/nas/show/s01/ep01.mkv")
+    assert normalize_dir_cache_key("/nas/Show/S01/Ep01.mkv") != normalize_dir_cache_key("/nas/show/s01/ep01.mkv")
 
 
 @pytest.mark.asyncio

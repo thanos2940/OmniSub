@@ -42,13 +42,13 @@ def _get_batch_extract_concurrency() -> int:
 def normalize_dir_cache_key(path_value: Any) -> str:
     """Normalize a file or directory path for batch cache keys.
 
-    Matches ``media_probe_cache.normalize_media_path`` and ``os.path.normcase`` so
-    Windows UNC, Windows drive, and POSIX paths resolve consistently without
+    Delegates to ``media_probe_cache.normalize_media_path`` so Windows UNC,
+    Windows drive, and POSIX paths resolve consistently on every OS without
     breaking POSIX case sensitivity.
     """
     if not path_value:
         return ""
-    return os.path.normcase(media_probe_cache.normalize_media_path(path_value))
+    return media_probe_cache.normalize_media_path(path_value)
 
 
 def _parent_dir_str(path_value: Any) -> str:
