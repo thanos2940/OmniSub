@@ -57,6 +57,7 @@ from services.tm_policy import (
     writeback_filtered_translations,
 )
 from services.translation.cue_dedup import (
+    cross_episode_dedup_key,
     fan_out_row_translation,
     is_passthrough_cue,
     plan_episode_cues,
@@ -148,6 +149,7 @@ class _WindowContext:
         "caches",
         "cache_group_info",
         "completed_plans",
+        "cross_episode_followers",
         "lock",
         "_key_locks",
     )
@@ -161,6 +163,7 @@ class _WindowContext:
         self.caches: Dict[tuple, Optional[str]] = {}     # (project, target_code, model) -> cache_name
         self.cache_group_info: Dict[tuple, Tuple[str, bool]] = {}  # key -> (target_name, structured)
         self.completed_plans: List["_ItemPlan"] = []
+        self.cross_episode_followers: Dict[Tuple[str, int], List[Tuple[str, int]]] = {}
         self.lock = threading.RLock()
         self._key_locks: Dict[tuple, threading.RLock] = {}
 
@@ -186,6 +189,67 @@ class _WindowContext:
             with self.lock:
                 cache[key] = val
             return val
+
+
+class _PreparedItem:
+    """Intermediate pre-dedup state for one episode before prompt assembly."""
+    __slots__ = (
+        "item",
+        "rows",
+        "base_rows",
+        "project",
+        "episode",
+        "proj_meta",
+        "target_code",
+        "target_name",
+        "is_primary",
+        "model",
+        "bible",
+        "tm",
+        "tm_enabled",
+        "translate_lyrics",
+        "followers_by_rep",
+        "untranslated_indices",
+        "has_cross_episode_deps",
+    )
+
+    def __init__(
+        self,
+        *,
+        item: Dict,
+        rows: List[Dict],
+        base_rows: List[Dict],
+        project: str,
+        episode: str,
+        proj_meta: Dict,
+        target_code: str,
+        target_name: str,
+        is_primary: bool,
+        model: str,
+        bible: Any,
+        tm: Any,
+        tm_enabled: bool,
+        translate_lyrics: bool,
+        followers_by_rep: Dict[int, List[int]],
+        untranslated_indices: List[int],
+    ):
+        self.item = item
+        self.rows = rows
+        self.base_rows = base_rows
+        self.project = project
+        self.episode = episode
+        self.proj_meta = proj_meta
+        self.target_code = target_code
+        self.target_name = target_name
+        self.is_primary = is_primary
+        self.model = model
+        self.bible = bible
+        self.tm = tm
+        self.tm_enabled = tm_enabled
+        self.translate_lyrics = translate_lyrics
+        self.followers_by_rep = followers_by_rep
+        self.untranslated_indices = untranslated_indices
+        self.has_cross_episode_deps = False
 
 
 class _ItemPlan:
@@ -303,16 +367,17 @@ class BatchTranslator:
 
     # -- planning -----------------------------------------------------------
 
-    def _plan_item(self, item: Dict, config: Dict, *, explicit_cache: Optional[bool] = None):
-        """Build the per-scene requests + reassembly plan for one queue item.
+    def _prepare_item_for_planning(
+        self, item: Dict, config: Dict, *, explicit_cache: Optional[bool] = None
+    ) -> Optional[_PreparedItem]:
+        """Stage 1 of planning: load episode, seed passthroughs, prefill TM/lyrics, and run intra-episode dedup.
 
-        Returns ``(plan, [TranslationRequest])`` or ``(None, [])`` if the episode
-        can't be loaded (caller re-pends).
+        Returns ``_PreparedItem`` or ``None`` if the episode can't be loaded.
         """
         project, episode = item["project_name"], item["episode_name"]
         data = storage.load_episode(project, episode)
         if not data or not data.get("data"):
-            return None, []
+            return None
         rows = data["data"]
         base_rows = _snapshot_rows(rows)
 
@@ -439,14 +504,6 @@ class BatchTranslator:
             except Exception as e:
                 logger.warning(f"Batch: failed to apply song lyrics memory for {project}/{episode}: {e}")
 
-        from utils.translation_memory import (
-            build_glossary_matcher,
-            build_priority_glossary_block,
-            filter_glossary_for_chunk,
-        )
-        tm_sim_threshold = float(config.get("tm_similarity_threshold", 0.80))
-        tm_exact_threshold = float(config.get("tm_exact_match_threshold", 0.95))
-
         already_filled = {
             idx for idx, row in enumerate(rows)
             if _has_translation(row, target_code, is_primary)
@@ -461,7 +518,53 @@ class BatchTranslator:
             if is_primary:
                 rows[idx]["translated"] = orig_text
             rows[idx].setdefault("translations", {})[target_code] = orig_text
-        untranslated_indices: List[int] = dedup_plan.representatives
+
+        return _PreparedItem(
+            item=item,
+            rows=rows,
+            base_rows=base_rows,
+            project=project,
+            episode=episode,
+            proj_meta=proj_meta,
+            target_code=target_code,
+            target_name=target_name,
+            is_primary=is_primary,
+            model=model,
+            bible=bible,
+            tm=tm,
+            tm_enabled=tm_enabled,
+            translate_lyrics=translate_lyrics,
+            followers_by_rep=dedup_plan.followers_by_rep,
+            untranslated_indices=list(dedup_plan.representatives),
+        )
+
+    def _assemble_item_requests(
+        self, prepared: _PreparedItem, config: Dict
+    ) -> Tuple[_ItemPlan, List[TranslationRequest]]:
+        """Stage 2 of planning: build per-scene or whole-episode TranslationRequests + _ItemPlan."""
+        from utils.translation_memory import (
+            build_glossary_matcher,
+            build_priority_glossary_block,
+            filter_glossary_for_chunk,
+        )
+
+        ctx = self._window_ctx
+        item = prepared.item
+        rows = prepared.rows
+        base_rows = prepared.base_rows
+        project = prepared.project
+        episode = prepared.episode
+        target_code = prepared.target_code
+        target_name = prepared.target_name
+        is_primary = prepared.is_primary
+        model = prepared.model
+        bible = prepared.bible
+        tm = prepared.tm
+        tm_enabled = prepared.tm_enabled
+        untranslated_indices: List[int] = prepared.untranslated_indices
+
+        tm_sim_threshold = float(config.get("tm_similarity_threshold", 0.80))
+        tm_exact_threshold = float(config.get("tm_exact_match_threshold", 0.95))
 
         # Whole-episode single-call planning vs macro-chunk / scene planning (parity with live worker).
         episode_mode = config.get("episode_request_mode", "auto")
@@ -639,11 +742,122 @@ class BatchTranslator:
         plan = _ItemPlan(
             item, rows, target_code, is_primary, len(reqs), bible.fingerprint,
             model=model, tm=tm, tm_enabled=tm_enabled,
-            followers_by_rep=dedup_plan.followers_by_rep,
+            followers_by_rep=prepared.followers_by_rep,
             target_name=target_name,
             base_rows=base_rows,
         )
         return plan, reqs
+
+    def _plan_item(self, item: Dict, config: Dict, *, explicit_cache: Optional[bool] = None):
+        """Build the per-scene requests + reassembly plan for one queue item.
+
+        Returns ``(plan, [TranslationRequest])`` or ``(None, [])`` if the episode
+        can't be loaded (caller re-pends).
+        """
+        prepared = self._prepare_item_for_planning(item, config, explicit_cache=explicit_cache)
+        if prepared is None:
+            return None, []
+        return self._assemble_item_requests(prepared, config)
+
+    @staticmethod
+    def _deduplicate_window_cues(
+        prepared_items: List[_PreparedItem],
+        default_model: str,
+    ) -> Dict[Tuple[str, int], List[Tuple[str, int]]]:
+        """Deduplicate recurring song lyrics and ASS signs across episodes in the same window.
+
+        Prepared items must be passed in deterministic claimed ``items`` order.
+        Sharing is strictly scoped per ``(project_name, target_code, effective_model)``
+        and never touches spoken dialogue, stacked ASS layers, plain SRT cues, or
+        song cues when ``translate_lyrics`` is ``False``.
+        """
+        owners_by_group: Dict[Tuple[str, str, str], Dict[Tuple[str, str], Tuple[str, int]]] = {}
+        cross_episode_followers: Dict[Tuple[str, int], List[Tuple[str, int]]] = {}
+        deduped_cues = 0
+        follower_episodes: Set[str] = set()
+
+        for prepared in prepared_items:
+            effective_model = prepared.model or default_model
+            group_key = (prepared.project, prepared.target_code, effective_model)
+            group_owners = owners_by_group.setdefault(group_key, {})
+            item_id = prepared.item["id"]
+
+            kept_indices: List[int] = []
+            for rep_idx in prepared.untranslated_indices:
+                cue = prepared.rows[rep_idx]
+                dedup_key = cross_episode_dedup_key(cue, translate_lyrics=prepared.translate_lyrics)
+                if dedup_key is None:
+                    kept_indices.append(rep_idx)
+                    continue
+                owner = group_owners.get(dedup_key)
+                if owner is None:
+                    group_owners[dedup_key] = (item_id, rep_idx)
+                    kept_indices.append(rep_idx)
+                else:
+                    cross_episode_followers.setdefault(owner, []).append((item_id, rep_idx))
+                    prepared.has_cross_episode_deps = True
+                    deduped_cues += 1
+                    follower_episodes.add(item_id)
+            prepared.untranslated_indices = kept_indices
+
+        if deduped_cues > 0:
+            logger.info(
+                f"Batch: cross-episode dedup collapsed {deduped_cues} recurring lyric/sign "
+                f"cue(s) across {len(follower_episodes)} follower episode(s)."
+            )
+        return cross_episode_followers
+
+    @staticmethod
+    def _apply_cross_episode_fanout(
+        model_plans: Dict[str, _ItemPlan],
+        cross_episode_followers: Dict[Tuple[str, int], List[Tuple[str, int]]],
+    ) -> int:
+        """Copy owner representative translations to cross-episode follower reps and their intra-episode followers.
+
+        Leaves follower rows empty if the owner representative is missing or empty
+        (e.g., omitted by Gemini or dropped by source-echo validation) so
+        ``_finalize_item`` flags gaps and re-pends episodes over the 20% threshold.
+        Never overwrites rows where ``_ass.translatable`` is ``False``.
+        """
+        if not cross_episode_followers:
+            return 0
+        updated = 0
+        for (owner_item_id, owner_rep_idx), followers in cross_episode_followers.items():
+            owner_plan = model_plans.get(owner_item_id)
+            if owner_plan is None or not (0 <= owner_rep_idx < len(owner_plan.rows)):
+                continue
+            owner_row = owner_plan.rows[owner_rep_idx]
+            text = _row_text(owner_row, owner_plan.target_code, owner_plan.is_primary)
+            if not text.strip():
+                continue
+            for follower_item_id, follower_rep_idx in followers:
+                follower_plan = model_plans.get(follower_item_id)
+                if follower_plan is None or not (0 <= follower_rep_idx < len(follower_plan.rows)):
+                    continue
+                if (
+                    follower_plan.item.get("project_name") != owner_plan.item.get("project_name")
+                    or follower_plan.target_code != owner_plan.target_code
+                ):
+                    continue
+                follower_row = follower_plan.rows[follower_rep_idx]
+                if (
+                    isinstance(follower_row.get("_ass"), dict)
+                    and follower_row["_ass"].get("translatable") is False
+                ):
+                    continue
+                follower_row.setdefault("translations", {})[follower_plan.target_code] = text
+                if follower_plan.is_primary:
+                    follower_row["translated"] = text
+                updated += 1
+                updated += fan_out_row_translation(
+                    follower_plan.rows,
+                    follower_rep_idx,
+                    text,
+                    follower_plan.followers_by_rep,
+                    target_code=follower_plan.target_code,
+                    is_primary=follower_plan.is_primary,
+                )
+        return updated
 
     @staticmethod
     def _to_inline_request(
@@ -1435,43 +1649,88 @@ class BatchTranslator:
 
             plan_sem = asyncio.Semaphore(io_concurrency)
 
-            async def _plan_one(it: Dict):
-                async with plan_sem:
-                    try:
-                        plan, reqs = await asyncio.to_thread(self._plan_item, it, config)
-                    except Exception as e:
-                        logger.warning(f"Batch: planning failed for {it['id']}: {e}")
-                        plan, reqs = None, []
-                    if not plan:
+            async def _complete_locally(it: Dict, plan: _ItemPlan):
+                # 100% TM-hit (or already-translated) episode: finalize and complete locally
+                # without calling Gemini or re-pending into a loop.
+                try:
+                    stats = await asyncio.to_thread(self._finalize_item, plan)
+                    if not stats["ok"]:
+                        logger.info(
+                            f"Batch: item {it['id']} had {stats['gap_count']} gap line(s) (>20%); re-pending."
+                        )
                         await asyncio.to_thread(self.queue.repend, it["id"])
                         return ("repended", it, None, [])
-                    if not reqs:
-                        # 100% TM-hit (or already-translated) episode: finalize and complete locally
-                        # without calling Gemini or re-pending into a loop.
+                    review_count = await run_in_export_executor(self._write_target, plan, stats)
+                    await asyncio.to_thread(
+                        self.queue.update_status,
+                        it["id"],
+                        status="completed",
+                        completed_at=datetime.now(timezone.utc).isoformat(),
+                        review_count=review_count,
+                    )
+                    return ("local_completed", it, plan, [])
+                except Exception as e:
+                    logger.warning(f"Batch: local completion failed for {it['id']}: {e}")
+                    await asyncio.to_thread(self.queue.repend, it["id"])
+                    return ("repended", it, None, [])
+
+            # Preserve direct _plan_item calls when tests override/monkeypatch _plan_item.
+            custom_plan_item = getattr(self._plan_item, "__func__", None) is not BatchTranslator._plan_item
+            if custom_plan_item:
+                async def _plan_one_direct(it: Dict):
+                    async with plan_sem:
                         try:
-                            stats = await asyncio.to_thread(self._finalize_item, plan)
-                            if not stats["ok"]:
-                                logger.info(
-                                    f"Batch: item {it['id']} had {stats['gap_count']} gap line(s) (>20%); re-pending."
-                                )
-                                await asyncio.to_thread(self.queue.repend, it["id"])
-                                return ("repended", it, None, [])
-                            review_count = await run_in_export_executor(self._write_target, plan, stats)
-                            await asyncio.to_thread(
-                                self.queue.update_status,
-                                it["id"],
-                                status="completed",
-                                completed_at=datetime.now(timezone.utc).isoformat(),
-                                review_count=review_count,
-                            )
-                            return ("local_completed", it, plan, [])
+                            plan, reqs = await asyncio.to_thread(self._plan_item, it, config)
                         except Exception as e:
-                            logger.warning(f"Batch: local completion failed for {it['id']}: {e}")
+                            logger.warning(f"Batch: planning failed for {it['id']}: {e}")
+                            plan, reqs = None, []
+                        if not plan:
                             await asyncio.to_thread(self.queue.repend, it["id"])
                             return ("repended", it, None, [])
-                    return ("planned", it, plan, reqs)
+                        if not reqs:
+                            return await _complete_locally(it, plan)
+                        return ("planned", it, plan, reqs)
 
-            planned_results = await asyncio.gather(*(_plan_one(it) for it in items))
+                planned_results = await asyncio.gather(*(_plan_one_direct(it) for it in items))
+            else:
+                # Stage 1: concurrent pre-dedup preparation across all claimed items.
+                async def _prepare_one(it: Dict):
+                    async with plan_sem:
+                        try:
+                            prepared = await asyncio.to_thread(self._prepare_item_for_planning, it, config)
+                        except Exception as e:
+                            logger.warning(f"Batch: planning failed for {it['id']}: {e}")
+                            prepared = None
+                        if prepared is None:
+                            await asyncio.to_thread(self.queue.repend, it["id"])
+                            return None
+                        return prepared
+
+                prepared_slots = await asyncio.gather(*(_prepare_one(it) for it in items))
+                prepared_items = [p for p in prepared_slots if p is not None]
+
+                # Stage 2: deterministic cross-episode dedup barrier in claimed `items` order.
+                window_ctx.cross_episode_followers = self._deduplicate_window_cues(
+                    prepared_items, default_model
+                )
+
+                # Stage 3: concurrent prompt assembly on post-dedup untranslated_indices.
+                async def _assemble_one(prepared: _PreparedItem):
+                    it = prepared.item
+                    async with plan_sem:
+                        try:
+                            plan, reqs = await asyncio.to_thread(
+                                self._assemble_item_requests, prepared, config
+                            )
+                        except Exception as e:
+                            logger.warning(f"Batch: planning failed for {it['id']}: {e}")
+                            await asyncio.to_thread(self.queue.repend, it["id"])
+                            return ("repended", it, None, [])
+                        if not reqs and not prepared.has_cross_episode_deps:
+                            return await _complete_locally(it, plan)
+                        return ("planned", it, plan, reqs)
+
+                planned_results = await asyncio.gather(*(_assemble_one(p) for p in prepared_items))
 
             # Group planned items by resolved model in deterministic `items` order so
             # Gemini inline batch responses remain strictly index-aligned and one
@@ -1525,6 +1784,13 @@ class BatchTranslator:
                 # uncached ones then share a prompt prefix. `ordered` and the payload stay index-aligned.
                 entries = sorted(group["entries"], key=lambda entry: (entry[0], entry[1]))
                 ordered: List = [(item_id, req) for _gkey, _seq, item_id, req in entries]
+                if not ordered:
+                    logger.warning(
+                        f"Batch: model group {submit_model} has no runnable requests "
+                        f"for {len(model_plans)} dependent item(s); re-pending."
+                    )
+                    await asyncio.to_thread(self._repend_items, list(model_plans))
+                    continue
                 attached_groups: Dict[tuple, str] = {}
                 for gkey in dict.fromkeys(entry[0] for entry in entries):
                     if window_ctx.caches.get(gkey):
@@ -1663,6 +1929,12 @@ class BatchTranslator:
                     continue
 
                 await asyncio.to_thread(self._apply_inlined_responses, ordered, inlined, model_plans, submit_model)
+                if window_ctx.cross_episode_followers:
+                    await asyncio.to_thread(
+                        self._apply_cross_episode_fanout,
+                        model_plans,
+                        window_ctx.cross_episode_followers,
+                    )
 
                 # Finalize & export each item with bounded concurrency; update queue status in deterministic order.
                 finalize_sem = asyncio.Semaphore(io_concurrency)

@@ -6,6 +6,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from services.translation.cue_dedup import (
+    cross_episode_dedup_key,
     fan_out_map,
     fan_out_row_translation,
     is_passthrough_cue,
@@ -181,6 +182,39 @@ class TestCueDedupUnit:
         tmap2 = {0: "Τείχος Μαρία"}
         assert fan_out_map(tmap2, followers) == 2
         assert tmap2 == {0: "Τείχος Μαρία", 1: "Τείχος Μαρία", 2: "Τείχος Μαρία"}
+
+    def test_cross_episode_dedup_key_lyrics_signs_and_exclusions(self):
+        lyric_kind = _ass_cue("  Fly   into\nTHE sky  ", 1000, 3000, kind="lyrics", style="Default")
+        lyric_style = _ass_cue("Shine So Bright", 3000, 5000, kind="dialogue", style="OP-ENG")
+        lyric_reason = _ass_cue("Hold On Tight", 5000, 7000, kind="dialogue", style="Default", reason="lyrics")
+        sign = _ass_cue("  Wall   MARIA ", 7000, 8000, kind="sign", style="Signs")
+        dialogue = _ass_cue("Good morning.", 8000, 9000, kind="dialogue", style="Default")
+        stacked_layer = _ass_cue("Episode 1", 9000, 11000, kind="dialogue", style="Title-Fill")
+        plain_srt = _srt_cue("Wall Maria", 11000, 12000)
+        untranslatable_ass = _ass_cue("Wall Maria", 12000, 13000, kind="sign", style="Signs", translatable=False)
+        blank_sign = _ass_cue("   ", 13000, 14000, kind="sign", style="Signs")
+        symbol_lyric = _ass_cue("♪", 14000, 15000, kind="lyrics", style="OP-ENG")
+        single_letter_sign = _ass_cue("A", 15000, 16000, kind="sign", style="Signs")
+
+        assert cross_episode_dedup_key(lyric_kind) == ("lyrics", "fly into the sky")
+        assert cross_episode_dedup_key(lyric_style) == ("lyrics", "shine so bright")
+        assert cross_episode_dedup_key(lyric_reason) == ("lyrics", "hold on tight")
+        assert cross_episode_dedup_key(sign) == ("sign", "wall maria")
+
+        # translate_lyrics=False skips song cues but still keys ASS signs
+        assert cross_episode_dedup_key(lyric_kind, translate_lyrics=False) is None
+        assert cross_episode_dedup_key(lyric_style, translate_lyrics=False) is None
+        assert cross_episode_dedup_key(lyric_reason, translate_lyrics=False) is None
+        assert cross_episode_dedup_key(sign, translate_lyrics=False) == ("sign", "wall maria")
+
+        # Dialogue, ASS layers, plain SRT, blank, and untranslatable cues return None
+        assert cross_episode_dedup_key(dialogue) is None
+        assert cross_episode_dedup_key(stacked_layer) is None
+        assert cross_episode_dedup_key(plain_srt) is None
+        assert cross_episode_dedup_key(untranslatable_ass) is None
+        assert cross_episode_dedup_key(blank_sign) is None
+        assert cross_episode_dedup_key(symbol_lyric) is None
+        assert cross_episode_dedup_key(single_letter_sign) is None
 
 
 # ---------------------------------------------------------------------------
