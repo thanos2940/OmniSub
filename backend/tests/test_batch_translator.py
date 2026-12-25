@@ -164,10 +164,9 @@ def test_plan_item_tm_exact_match_prefill_and_index_map(monkeypatch):
                 "require_same_speaker": require_same_speaker,
                 "speakers": speakers,
             }
-            # Match row 0 (normal) and row 3 (ASS passthrough — must NOT be overwritten)
+            # Only eligible rows ("Hello there", "Stay back!", "We need to move now") are queried.
             return {
                 0: {"target": "Γεια σου", "is_user_edited": False, "episode": "E01"},
-                3: {"target": "SHOULD NOT OVERWRITE", "is_user_edited": True, "episode": "E01"},
             }
 
         def build_few_shot_block(self, *args, **kwargs):
@@ -186,10 +185,11 @@ def test_plan_item_tm_exact_match_prefill_and_index_map(monkeypatch):
     plan, reqs = bt._plan_item(item, config)
 
     assert captured_calls["init"] == ("ShowA", "el")
+    assert captured_calls["exact"]["source_lines"] == ["Hello there", "Stay back!", "We need to move now"]
     assert captured_calls["exact"]["threshold"] == 0.97
     assert captured_calls["exact"]["max_words"] == 8
     assert captured_calls["exact"]["require_same_speaker"] is True
-    assert captured_calls["exact"]["speakers"] == ["Alice", "Bob", "", "", "Alice"]
+    assert captured_calls["exact"]["speakers"] == ["Alice", "Bob", "Alice"]
 
     # Row 0 pre-filled from TM
     assert plan.rows[0]["translations"]["el"] == "Γεια σου"
@@ -1230,7 +1230,8 @@ def test_run_once_flushes_lyrics_memory_after_local_100_percent_tm_completion(mo
             pass
 
         def get_exact_matches(self, source_lines, **kwargs):
-            return {1: {"target": "Γεια", "is_user_edited": False, "episode": "E00"}}
+            assert source_lines == ["Hello"]
+            return {0: {"target": "Γεια", "is_user_edited": False, "episode": "E00"}}
 
         def add_translations(self, sources, targets, episode_name, characters=None):
             tm_adds.append((sources, targets, episode_name))
@@ -2917,3 +2918,58 @@ def test_saving_several_episodes_of_a_project_at_once_does_not_deadlock(monkeypa
         thread.join(max(0, deadline - time.monotonic()))
     assert not any(thread.is_alive() for thread in threads)
     assert len(saved) == 15 * len(episodes)
+
+
+def test_plan_item_serializes_concurrent_tm_prefill_per_tm_key(monkeypatch):
+    """Concurrent _plan_item calls for the same (project, target_code) serialize prefill even with cached TM."""
+    from concurrent.futures import ThreadPoolExecutor
+    import threading
+    import time
+    from services import batch_translator as bt_mod
+    from services.tm_policy import TMPrefillResult
+
+    _setup_plan_item_mocks(monkeypatch, _timed_rows(["Hello there"]))
+    monkeypatch.setattr(
+        bt_mod.storage,
+        "load_episode",
+        lambda p, e: {"data": _timed_rows(["Hello there"])},
+    )
+
+    state_lock = threading.Lock()
+    active_by_key = {}
+    max_active_by_key = {}
+    cached_tm = object()
+
+    def slow_prefill(cues, *, project_name, target_code, tm=None, **kwargs):
+        key = (project_name, target_code)
+        with state_lock:
+            cur = active_by_key.get(key, 0) + 1
+            active_by_key[key] = cur
+            max_active_by_key[key] = max(max_active_by_key.get(key, 0), cur)
+        try:
+            time.sleep(0.05)
+        finally:
+            with state_lock:
+                active_by_key[key] -= 1
+        return TMPrefillResult(tm=tm or cached_tm, enabled=True, prefilled_indices=[], count=0)
+
+    monkeypatch.setattr(bt_mod, "prefill_exact_matches", slow_prefill)
+
+    bt = BatchTranslator()
+    ctx = bt_mod._WindowContext()
+    # Pre-seed cached TM to verify the cached path still holds ctx.get_key_lock("tm", tm_key)
+    ctx.tms[("ShowA", "el")] = cached_tm
+    bt._window_ctx = ctx
+
+    items = [
+        {"id": f"item-{i}", "project_name": "ShowA", "episode_name": f"E0{i}"}
+        for i in range(4)
+    ]
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        futures = [pool.submit(bt._plan_item, it, {"tm_enabled": True}) for it in items]
+        for fut in futures:
+            plan, _reqs = fut.result()
+            assert plan is not None
+
+    assert max_active_by_key[("ShowA", "el")] == 1
+
