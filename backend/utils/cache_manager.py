@@ -653,6 +653,11 @@ def glossary_term_sort_key(term: Dict[str, Any]) -> Tuple[str, str, str]:
     )
 
 
+_GLOSSARY_PROVENANCE_KEYS = frozenset(
+    {"inherited", "is_override", "upstream_modified", "inherited_from", "parent_term"}
+)
+
+
 def compute_fingerprint(
     glossary: Dict,
     context_guide: str,
@@ -669,9 +674,18 @@ def compute_fingerprint(
     Changes to glossary terms, context guide text, model, target language,
     structured mode, Japanese work origin, or system_instruction text will produce a different fingerprint.
     """
+    # Strip resolution-only provenance keys before sorting and hashing so raw
+    # and resolved metadata for equivalent semantic glossaries hash identically.
+    raw_terms = (glossary.get("terms") or []) if isinstance(glossary, dict) else []
+    canonical_terms = [
+        {k: v for k, v in term.items() if k not in _GLOSSARY_PROVENANCE_KEYS}
+        if isinstance(term, dict)
+        else term
+        for term in raw_terms
+    ]
     # Sort terms by (term, sense, translation) for deterministic ordering matching rendered rows
     terms = sorted(
-        glossary.get("terms") or [],
+        canonical_terms,
         key=glossary_term_sort_key,
     )
     data = {"terms": terms, "context_guide": context_guide}

@@ -2917,3 +2917,144 @@ def test_saving_several_episodes_of_a_project_at_once_does_not_deadlock(monkeypa
         thread.join(max(0, deadline - time.monotonic()))
     assert not any(thread.is_alive() for thread in threads)
     assert len(saved) == 15 * len(episodes)
+
+
+@pytest.mark.asyncio
+async def test_resolve_window_caches_reuses_atomic_runner_warm_cache_without_recreation(monkeypatch):
+    """BatchTranslator._resolve_window_caches reuses warm caches created by the live lane
+    for both Universe child projects and standalone projects with glossary terms, without
+    deleting/recreating remote caches or leaking inherited fields into child project.json.
+    """
+    from datetime import datetime, timedelta, timezone
+    from unittest.mock import MagicMock
+
+    from services.batch_translator import _WindowContext
+    from services.prompt_assembler import compile_bible
+    from utils import storage
+    from utils.cache_manager import get_or_create_cache_async
+    from utils.work_origin import is_japanese_work
+
+    model = "gemini-2.5-flash"
+    long_guide = "Detailed universe lore and translation guidance. " * 250
+    parent_marker = "PARENT_ONLY_UNIVERSE_GUIDE_MARKER"
+
+    parent_name = "UniverseParentBatchParity"
+    child_name = "UniverseChildBatchParity"
+    standalone_name = "StandaloneBatchParity"
+
+    storage.create_project(
+        parent_name,
+        {
+            "show_name": parent_name,
+            "target_language": "Greek",
+            "glossary": {
+                "terms": [
+                    {"term": "ParentHero", "translation": "ΓονέαςΉρωας", "type": "character"},
+                    {"term": "SharedRelic", "translation": "ΠαλιόΚειμήλιο", "type": "item"},
+                ]
+            },
+            "context_guide": f"{parent_marker}\n{long_guide}",
+        },
+    )
+    storage.create_project(
+        child_name,
+        {
+            "show_name": child_name,
+            "parent_project": parent_name,
+            "target_language": "Greek",
+            "glossary": {
+                "terms": [
+                    {"term": "ChildSidekick", "translation": "Βοηθός", "type": "character"},
+                    {"term": "SharedRelic", "translation": "ΝέοΚειμήλιο", "type": "item"},
+                ]
+            },
+            "context_guide": "Child-specific context notes.",
+        },
+    )
+    storage.create_project(
+        standalone_name,
+        {
+            "show_name": standalone_name,
+            "target_language": "Greek",
+            "glossary": {
+                "terms": [
+                    {"term": "SoloLead", "translation": "Πρωταγωνιστής", "type": "character"},
+                ]
+            },
+            "context_guide": long_guide,
+        },
+    )
+
+    future_expiry = datetime.now(timezone.utc) + timedelta(hours=2)
+    created_names = []
+    deleted_names = []
+    mock_client = MagicMock()
+
+    def fake_create(**kwargs):
+        name = f"cachedContents/warm_{len(created_names) + 1}"
+        created_names.append(name)
+        obj = MagicMock()
+        obj.name = name
+        obj.expire_time = future_expiry
+        return obj
+
+    mock_client.caches.create.side_effect = fake_create
+    mock_client.caches.delete.side_effect = lambda name: deleted_names.append(name)
+    monkeypatch.setattr("utils.cache_manager._get_client", lambda: mock_client)
+    monkeypatch.setattr("utils.rate_limiter.per_model_rate_limiter.get_limiter", lambda m: MagicMock())
+
+    # 1. Warm caches exactly as atomic_runner does (resolved metadata + compile_bible explicit_cache=True).
+    warm_names = {}
+    for proj in (child_name, standalone_name):
+        resolved = storage.load_resolved_project_metadata(proj)
+        bible = compile_bible(proj, resolved, model, target_language="Greek", explicit_cache=True)
+        cache_name, _updated = await get_or_create_cache_async(
+            dict(resolved),
+            model,
+            bible.system_instruction,
+            target_language="Greek",
+            structured=bible.structured,
+            japanese_work=is_japanese_work(resolved),
+            ttl_seconds=7200,
+            project_name=proj,
+        )
+        assert cache_name is not None
+        warm_names[proj] = cache_name
+
+    assert mock_client.caches.create.call_count == 2
+    assert deleted_names == []
+
+    # 2. Run BatchTranslator._resolve_window_caches for both projects.
+    import json as _json
+    window_ctx = _WindowContext()
+    items = [
+        {"id": "1", "project_name": child_name, "episode_name": "E01", "options": _json.dumps({"model": model})},
+        {"id": "2", "project_name": standalone_name, "episode_name": "E01", "options": _json.dumps({"model": model})},
+    ]
+    cfg = {
+        "context_cache_enabled": True,
+        "batch_api_context_cache_min_items": 1,
+        "batch_api_context_cache_ttl_seconds": 7200,
+        "batch_api_context_cache_expiry_margin_seconds": 60,
+        "model": model,
+    }
+    bt = BatchTranslator()
+    await bt._resolve_window_caches(items, cfg, window_ctx)
+
+    assert window_ctx.caches[(child_name, "el", model)] == warm_names[child_name]
+    assert window_ctx.caches[(standalone_name, "el", model)] == warm_names[standalone_name]
+    # Zero redundant remote cache deletes or recreations!
+    assert mock_client.caches.create.call_count == 2
+    assert deleted_names == []
+
+    # 3. Verify disk persistence safety: child project.json has no inherited terms or parent context guide.
+    child_raw = storage.load_project_metadata(child_name)
+    assert parent_marker not in (child_raw.get("context_guide") or "")
+    assert child_raw["context_guide"] == "Child-specific context notes."
+    raw_terms = child_raw["glossary"]["terms"]
+    assert {t["term"] for t in raw_terms} == {"ChildSidekick", "SharedRelic"}
+    for term in raw_terms:
+        assert "inherited" not in term
+        assert "inherited_from" not in term
+        assert "parent_term" not in term
+

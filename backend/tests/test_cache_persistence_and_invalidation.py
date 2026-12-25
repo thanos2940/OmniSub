@@ -1581,3 +1581,99 @@ async def test_worker_flushes_staged_terms_when_batch_threshold_reached(tmp_path
     assert reloaded["context_cache_name"] is None
     terms = {t["term"] for t in reloaded["glossary"]["terms"]}
     assert {"Rohan", "Isengard"}.issubset(terms)
+
+
+def test_compute_fingerprint_canonicalizes_provenance_keys_for_standalone_projects():
+    project_name = "StandaloneFingerprintParityShow"
+    storage.create_project(
+        project_name,
+        {
+            "show_name": project_name,
+            "target_language": "Greek",
+            "glossary": {
+                "terms": [
+                    {"term": "Hero", "translation": "Ήρωας", "type": "character", "description": "Lead"},
+                    {"term": "Sword", "translation": "Σπαθί", "type": "item"},
+                ]
+            },
+            "context_guide": "Standalone show context guide.",
+        },
+    )
+
+    raw_meta = storage.load_project_metadata(project_name)
+    resolved_meta = storage.load_resolved_project_metadata(project_name)
+
+    # Resolved metadata injects inherited=False on standalone terms while raw does not.
+    assert "inherited" not in raw_meta["glossary"]["terms"][0]
+    assert resolved_meta["glossary"]["terms"][0]["inherited"] is False
+
+    fp_raw = compute_fingerprint(
+        raw_meta["glossary"],
+        raw_meta["context_guide"],
+        model_name="gemini-2.5-flash",
+        target_language="Greek",
+        structured=True,
+        japanese_work=False,
+        system_instruction="SYS",
+    )
+    fp_resolved = compute_fingerprint(
+        resolved_meta["glossary"],
+        resolved_meta["context_guide"],
+        model_name="gemini-2.5-flash",
+        target_language="Greek",
+        structured=True,
+        japanese_work=False,
+        system_instruction="SYS",
+    )
+    assert fp_raw == fp_resolved
+
+    # Stripping all five resolution-only provenance keys preserves hash parity without mutating input dicts.
+    annotated_term = {
+        "term": "Hero",
+        "translation": "Ήρωας",
+        "type": "character",
+        "description": "Lead",
+        "inherited": False,
+        "is_override": True,
+        "upstream_modified": True,
+        "inherited_from": "ParentUniverse",
+        "parent_term": {"term": "Hero", "translation": "Παλιός"},
+    }
+    annotated_glossary = {
+        "terms": [
+            annotated_term,
+            {"term": "Sword", "translation": "Σπαθί", "type": "item", "inherited": True, "inherited_from": "ParentUniverse"},
+        ]
+    }
+    fp_annotated = compute_fingerprint(
+        annotated_glossary,
+        raw_meta["context_guide"],
+        model_name="gemini-2.5-flash",
+        target_language="Greek",
+        structured=True,
+        japanese_work=False,
+        system_instruction="SYS",
+    )
+    assert fp_annotated == fp_raw
+    # Input dict must not be mutated.
+    assert annotated_term["inherited_from"] == "ParentUniverse"
+    assert "parent_term" in annotated_term
+
+    # Semantic changes still alter the fingerprint.
+    changed_glossary = {
+        "terms": [
+            {"term": "Hero", "translation": "Πρωταγωνιστής", "type": "character", "description": "Lead"},
+            {"term": "Sword", "translation": "Σπαθί", "type": "item"},
+        ]
+    }
+    fp_changed = compute_fingerprint(
+        changed_glossary,
+        raw_meta["context_guide"],
+        model_name="gemini-2.5-flash",
+        target_language="Greek",
+        structured=True,
+        japanese_work=False,
+        system_instruction="SYS",
+    )
+    assert fp_changed != fp_raw
+

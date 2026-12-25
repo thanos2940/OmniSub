@@ -821,3 +821,181 @@ async def test_glossary_matcher_reused_across_scenes_in_batch_runner(monkeypatch
         jobs.pop("j_matcher_reuse", None)
 
     assert matcher_inits == 1
+
+
+@pytest.mark.asyncio
+async def test_retranslate_single_line_hits_warm_cache_for_universe_child_project(monkeypatch):
+    """retranslate_single_line hits an active warm cache created by atomic_runner/BatchTranslator
+    for a Universe child project without creating or deleting any remote cache.
+    """
+    from datetime import datetime, timedelta, timezone
+
+    from routers import episodes
+    from services import agy_llm
+    from services.prompt_assembler import compile_bible
+    from utils import storage
+    from utils.cache_manager import get_or_create_cache_async
+    from utils.work_origin import is_japanese_work
+
+    model = "gemini-2.5-flash"
+    long_guide = "Shared universe context guide for single-line cache parity. " * 250
+    parent_name = "UniverseParentSingleLine"
+    child_name = "UniverseChildSingleLine"
+
+    storage.create_project(
+        parent_name,
+        {
+            "show_name": parent_name,
+            "target_language": "Greek",
+            "glossary": {"terms": [{"term": "ParentLord", "translation": "Άρχοντας", "type": "character"}]},
+            "context_guide": long_guide,
+        },
+    )
+    storage.create_project(
+        child_name,
+        {
+            "show_name": child_name,
+            "parent_project": parent_name,
+            "target_language": "Greek",
+            "glossary": {"terms": [{"term": "ChildKnight", "translation": "Ιππότης", "type": "character"}]},
+            "context_guide": "Child season notes.",
+        },
+    )
+    storage.save_episode(
+        child_name,
+        "S01E01",
+        [
+            {
+                "id": "1",
+                "start": "00:00:01,000",
+                "end": "00:00:02,000",
+                "start_ms": 1000,
+                "end_ms": 2000,
+                "original": "ParentLord commands ChildKnight.",
+                "translated": "",
+                "translations": {},
+            }
+        ],
+        {},
+    )
+
+    future_expiry = datetime.now(timezone.utc) + timedelta(hours=2)
+    mock_client = MagicMock()
+    created_obj = MagicMock()
+    created_obj.name = "cachedContents/universe_child_warm"
+    created_obj.expire_time = future_expiry
+    mock_client.caches.create.return_value = created_obj
+
+    monkeypatch.setattr("utils.cache_manager._get_client", lambda: mock_client)
+    monkeypatch.setattr("utils.rate_limiter.per_model_rate_limiter.get_limiter", lambda m: MagicMock())
+    monkeypatch.setattr(agy_llm, "agent_mode", lambda: False)
+    monkeypatch.setattr(storage, "load_global_config", lambda: {"context_cache_enabled": True})
+
+    # Warm the cache using resolved metadata (as atomic_runner and BatchTranslator do).
+    resolved = storage.load_resolved_project_metadata(child_name)
+    bible = compile_bible(child_name, resolved, model, target_language="Greek", explicit_cache=True)
+    warm_name, _ = await get_or_create_cache_async(
+        dict(resolved),
+        model,
+        bible.system_instruction,
+        target_language="Greek",
+        structured=bible.structured,
+        japanese_work=is_japanese_work(resolved),
+        ttl_seconds=7200,
+        project_name=child_name,
+    )
+    assert warm_name == "cachedContents/universe_child_warm"
+    assert mock_client.caches.create.call_count == 1
+
+    captured = {}
+
+    async def fake_generate(**kwargs):
+        captured.update(kwargs)
+        return '{"lines": [{"i": 1, "t": "Ο Άρχοντας διατάζει τον Ιππότη."}]}'
+
+    monkeypatch.setattr("adk_agents.llm_factory.generate", fake_generate)
+
+    resp = await episodes.retranslate_single_line(
+        child_name,
+        "S01E01",
+        {"line_index": 0, "model": model},
+    )
+
+    import json
+    body = json.loads(resp.body) if hasattr(resp, "body") else resp
+    assert body["translated"] == "Ο Άρχοντας διατάζει τον Ιππότη."
+    assert captured.get("cache_name") == warm_name
+    assert mock_client.caches.create.call_count == 1
+    assert mock_client.caches.delete.call_count == 0
+
+
+@pytest.mark.asyncio
+async def test_process_batch_translation_passes_inherited_universe_context_to_shared_agent(monkeypatch):
+    """_process_batch_translation loads resolved metadata so create_translation_pipeline
+    receives inherited parent Universe glossary terms and context_guide.
+    """
+    from services.translation import batch_runner
+    from utils import storage
+    from utils.jobs_manager import jobs
+
+    parent_name = "UniverseParentFallbackADK"
+    child_name = "UniverseChildFallbackADK"
+
+    storage.create_project(
+        parent_name,
+        {
+            "show_name": parent_name,
+            "target_language": "Greek",
+            "glossary": {"terms": [{"term": "Shogun", "translation": "Σόγκουν", "type": "title"}]},
+            "context_guide": "Parent feudal Japan universe guide.",
+        },
+    )
+    storage.create_project(
+        child_name,
+        {
+            "show_name": child_name,
+            "parent_project": parent_name,
+            "target_language": "Greek",
+            "glossary": {"terms": [{"term": "Ronin", "translation": "Ρόνιν", "type": "character"}]},
+            "context_guide": "Child arc notes.",
+        },
+    )
+    storage.save_episode(
+        child_name,
+        "S01E01",
+        [{"id": "1", "original": "Shogun and Ronin.", "translated": "", "translations": {}}],
+        {},
+    )
+
+    captured_pipeline_kwargs = {}
+
+    def fake_create_pipeline(**kwargs):
+        captured_pipeline_kwargs.update(kwargs)
+        return MagicMock()
+
+    async def fake_translate_atomic(**kwargs):
+        return True
+
+    monkeypatch.setattr(batch_runner, "create_translation_pipeline", fake_create_pipeline)
+    monkeypatch.setattr(batch_runner, "_translate_episode_atomic", fake_translate_atomic)
+    monkeypatch.setattr(storage, "load_global_config", lambda: {})
+
+    job_id = "job_universe_adk_fallback"
+    jobs[job_id] = MagicMock(cancelled=False)
+    try:
+        await batch_runner._process_batch_translation(
+            job_id=job_id,
+            project_name=child_name,
+            episode_names=["S01E01"],
+            model="gemini-2.5-flash",
+            enhance_glossary_flag=False,
+            force=True,
+        )
+    finally:
+        jobs.pop(job_id, None)
+
+    term_names = {t["term"] for t in captured_pipeline_kwargs["glossary"]["terms"]}
+    assert {"Shogun", "Ronin"}.issubset(term_names)
+    assert "Parent feudal Japan universe guide." in captured_pipeline_kwargs["context_guide"]
+    assert "Child arc notes." in captured_pipeline_kwargs["context_guide"]
+

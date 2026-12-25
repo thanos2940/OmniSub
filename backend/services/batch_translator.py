@@ -322,10 +322,16 @@ class BatchTranslator:
                 "project_meta",
                 ctx.project_meta,
                 project,
-                lambda: storage.load_project_metadata(project) or {},
+                lambda: storage.load_resolved_project_metadata(project)
+                or storage.load_project_metadata(project)
+                or {},
             )
         else:
-            proj_meta = storage.load_project_metadata(project) or {}
+            proj_meta = (
+                storage.load_resolved_project_metadata(project)
+                or storage.load_project_metadata(project)
+                or {}
+            )
 
         # Target language (honor the item's lang for multi-language projects).
         options, target_code, target_name, is_primary, model = _resolve_item_routing(
@@ -1198,8 +1204,10 @@ class BatchTranslator:
                 continue
             if project not in window_ctx.project_meta:
                 try:
-                    window_ctx.project_meta[project] = (
-                        await asyncio.to_thread(storage.load_project_metadata, project) or {}
+                    window_ctx.project_meta[project] = await asyncio.to_thread(
+                        lambda p=project: storage.load_resolved_project_metadata(p)
+                        or storage.load_project_metadata(p)
+                        or {}
                     )
                 except Exception as e:
                     logger.warning(f"Batch: failed loading project metadata for {project}: {e}")
