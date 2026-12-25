@@ -2917,3 +2917,532 @@ def test_saving_several_episodes_of_a_project_at_once_does_not_deadlock(monkeypa
         thread.join(max(0, deadline - time.monotonic()))
     assert not any(thread.is_alive() for thread in threads)
     assert len(saved) == 15 * len(episodes)
+
+
+# ---------------------------------------------------------------------------
+# Cross-episode lyrics and signs deduplication across the batch window
+# ---------------------------------------------------------------------------
+
+
+def _ass_row(
+    original: str,
+    start_ms: int,
+    end_ms: int,
+    *,
+    kind: str = "dialogue",
+    style: str = "Default",
+    translatable: bool = True,
+) -> dict:
+    from utils import ass_parser
+
+    return {
+        "timecode": ass_parser._ms_to_srt_timecode(start_ms, end_ms),
+        "original": original,
+        "translated": "",
+        "translations": {},
+        "_ass": {
+            "kind": kind,
+            "style": style,
+            "translatable": translatable,
+            "start_ms": start_ms,
+            "end_ms": end_ms,
+        },
+    }
+
+
+def _install_fake_batch_window_env(monkeypatch, tmp_path, items, response_builder):
+    """Set up an isolated storage dir, fake queue, and fake Gemini Batch API client."""
+    import asyncio
+    import json
+    import sys
+    import types
+    from services import batch_translator as bt_mod
+    from utils import storage
+
+    proj_dir = tmp_path / "projects"
+    proj_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(storage, "PROJECTS_DIR", proj_dir)
+
+    class FakeQueue:
+        def __init__(self, claimed):
+            self._claimed = list(claimed)
+            self.repended = []
+            self.updated = []
+
+        def claim_backlog_window(self, n):
+            out = self._claimed[:n]
+            self._claimed = self._claimed[n:]
+            return out
+
+        def repend(self, item_id):
+            self.repended.append(item_id)
+
+        def update_status(self, item_id, **kwargs):
+            self.updated.append((item_id, kwargs))
+
+    submitted = []
+
+    class FakeBatches:
+        def create(self, model, src):
+            prompts = [req.contents[0].parts[0].text for req in src]
+            job_name = f"batches/job-{len(submitted) + 1}"
+            submitted.append({"model": model, "prompts": prompts, "src": src, "name": job_name})
+            return types.SimpleNamespace(name=job_name)
+
+        def get(self, name):
+            entry = next(s for s in submitted if s["name"] == name)
+            responses = [
+                types.SimpleNamespace(
+                    response=types.SimpleNamespace(text=response_builder(entry["model"], idx, prompt))
+                )
+                for idx, prompt in enumerate(entry["prompts"])
+            ]
+            return types.SimpleNamespace(
+                name=name,
+                state="JOB_STATE_SUCCEEDED",
+                dest=types.SimpleNamespace(inlined_responses=responses),
+            )
+
+    class FakeClient:
+        def __init__(self):
+            self.batches = FakeBatches()
+
+    import google.genai as real_genai
+    monkeypatch.setattr(real_genai, "Client", FakeClient)
+    monkeypatch.setattr("services.engine_policy.takes_queue", lambda engine, cfg: True)
+
+    async def _fast_sleep(_):
+        return None
+
+    monkeypatch.setattr(bt_mod.asyncio, "sleep", _fast_sleep)
+
+    bt = BatchTranslator()
+    bt.queue = FakeQueue(items)
+    monkeypatch.setattr(bt, "_over_budget", lambda cfg: False)
+    return bt, submitted
+
+
+def _extract_numbered_prompt_lines(prompt: str):
+    lines = []
+    for raw in prompt.splitlines():
+        if "| " in raw:
+            prefix, rest = raw.split("| ", 1)
+            if prefix.strip().isdigit():
+                lines.append((int(prefix.strip()), rest))
+    return lines
+
+
+@pytest.mark.asyncio
+async def test_run_once_cross_episode_dedups_lyrics_and_signs_preserves_dialogue(tmp_path, monkeypatch):
+    """Two episodes in the same window send shared OP lyrics and ASS signs once; dialogue stays separate."""
+    import json
+    from utils import storage
+
+    ep1_rows = [
+        _ass_row("Fly into the sky", 1000, 3000, kind="lyrics", style="OP-ENG"),
+        _ass_row("Wall Maria", 4000, 5000, kind="sign", style="Signs"),
+        _ass_row("Good morning.", 6000, 7000, kind="dialogue", style="Default"),
+        {"timecode": "00:00:08,000 --> 00:00:09,000", "original": "Let's go!", "translated": "", "translations": {}},
+    ]
+    ep2_rows = [
+        _ass_row("FLY INTO THE SKY", 1000, 3000, kind="lyrics", style="OP-ENG"),       # cross-ep follower
+        _ass_row("Fly   into the sky", 20000, 22000, kind="lyrics", style="OP-ENG"),   # intra-ep follower of row 0
+        _ass_row("wall maria", 4000, 5000, kind="sign", style="Signs"),                # cross-ep follower
+        _ass_row("WALL MARIA", 4500, 5500, kind="sign", style="Signs"),                # intra-ep follower of row 2
+        _ass_row("Good morning.", 6000, 7000, kind="dialogue", style="Default"),       # dialogue: NOT deduped
+        {"timecode": "00:00:08,000 --> 00:00:09,000", "original": "Let's go!", "translated": "", "translations": {}},
+    ]
+
+    items = [
+        {"id": "ep1", "project_name": "SeasonShow", "episode_name": "S01E01", "lang": ""},
+        {"id": "ep2", "project_name": "SeasonShow", "episode_name": "S01E02", "lang": ""},
+    ]
+
+    def build_resp(_model, req_idx, prompt):
+        numbered = _extract_numbered_prompt_lines(prompt)
+        translations = {
+            "Fly into the sky": "Πέτα στον ουρανό",
+            "Wall Maria": "Τείχος Μαρία",
+            "Good morning.": f"Καλημέρα (req {req_idx + 1}).",
+            "Let's go!": f"Πάμε (req {req_idx + 1})!",
+        }
+        return json.dumps({"lines": [{"i": i, "t": translations[src]} for i, src in numbered]})
+
+    bt, submitted = _install_fake_batch_window_env(monkeypatch, tmp_path, items, build_resp)
+    storage.create_project("SeasonShow", {
+        "show_name": "SeasonShow",
+        "target_language": "Greek",
+        "glossary": {"terms": []},
+        "settings": {"translate_lyrics": True},
+    })
+    storage.save_episode("SeasonShow", "S01E01", ep1_rows, {"line_count": len(ep1_rows)})
+    storage.save_episode("SeasonShow", "S01E02", ep2_rows, {"line_count": len(ep2_rows)})
+
+    cfg = {
+        "batch_api_enabled": True,
+        "queue_worker_paused": False,
+        "context_cache_enabled": False,
+        "tm_enabled": False,
+        "episode_request_mode": "auto",
+        "whole_episode_max_cues": 1200,
+    }
+    applied = await bt.run_once(cfg)
+
+    assert applied == 2
+    assert bt.queue.repended == []
+    assert len(submitted) == 1
+    prompts = submitted[0]["prompts"]
+    assert len(prompts) == 2
+
+    # Lyrics and signs appear ONLY in episode 1's prompt
+    ep1_sources = [src for _, src in _extract_numbered_prompt_lines(prompts[0])]
+    ep2_sources = [src for _, src in _extract_numbered_prompt_lines(prompts[1])]
+    assert ep1_sources == ["Fly into the sky", "Wall Maria", "Good morning.", "Let's go!"]
+    assert ep2_sources == ["Good morning.", "Let's go!"]
+
+    saved_ep1 = storage.load_episode("SeasonShow", "S01E01")["data"]
+    saved_ep2 = storage.load_episode("SeasonShow", "S01E02")["data"]
+
+    # Shared lyrics and signs (including intra-episode followers) match owner exactly
+    assert saved_ep1[0]["translated"] == "Πέτα στον ουρανό"
+    assert saved_ep2[0]["translated"] == "Πέτα στον ουρανό"
+    assert saved_ep2[1]["translated"] == "Πέτα στον ουρανό"
+    assert saved_ep2[0]["translations"]["el"] == saved_ep2[1]["translations"]["el"] == "Πέτα στον ουρανό"
+
+    assert saved_ep1[1]["translated"] == "Τείχος Μαρία"
+    assert saved_ep2[2]["translated"] == "Τείχος Μαρία"
+    assert saved_ep2[3]["translated"] == "Τείχος Μαρία"
+    assert saved_ep2[2]["translations"]["el"] == saved_ep2[3]["translations"]["el"] == "Τείχος Μαρία"
+
+    # Spoken dialogue lines stayed separate
+    assert saved_ep1[2]["translated"] == "Καλημέρα (req 1)."
+    assert saved_ep2[4]["translated"] == "Καλημέρα (req 2)."
+    assert saved_ep1[3]["translated"] == "Πάμε (req 1)!"
+    assert saved_ep2[5]["translated"] == "Πάμε (req 2)!"
+
+    # _flush_window_writebacks still persisted song_lyrics_memory for future windows
+    updated_meta = storage.load_project_metadata("SeasonShow")
+    assert updated_meta.get("song_lyrics_memory")
+
+
+@pytest.mark.asyncio
+async def test_run_once_follower_only_episode_waits_for_batch_and_finalizes_cleanly(tmp_path, monkeypatch):
+    """An episode with only already-owned lyrics/signs waits for batch completion and finalizes with 0 Gemini requests."""
+    import json
+    from utils import storage
+
+    ep1_rows = [
+        _ass_row("Fly into the sky", 1000, 3000, kind="lyrics", style="OP-ENG"),
+        _ass_row("Wall Maria", 4000, 5000, kind="sign", style="Signs"),
+        _ass_row("Welcome back.", 6000, 7000, kind="dialogue", style="Default"),
+    ]
+    ep2_rows = [
+        _ass_row("Fly into the sky", 1000, 3000, kind="lyrics", style="OP-ENG"),
+        _ass_row("Fly into the sky", 9000, 11000, kind="lyrics", style="OP-ENG"),
+        _ass_row("Wall Maria", 4000, 5000, kind="sign", style="Signs"),
+    ]
+
+    items = [
+        {"id": "ep1", "project_name": "FollowerOnlyShow", "episode_name": "S01E01", "lang": ""},
+        {"id": "ep2", "project_name": "FollowerOnlyShow", "episode_name": "S01E02", "lang": ""},
+    ]
+
+    def build_resp(_model, _req_idx, prompt):
+        numbered = _extract_numbered_prompt_lines(prompt)
+        translations = {
+            "Fly into the sky": "Πέτα στον ουρανό",
+            "Wall Maria": "Τείχος Μαρία",
+            "Welcome back.": "Καλώς ήρθες πίσω.",
+        }
+        return json.dumps({"lines": [{"i": i, "t": translations[src]} for i, src in numbered]})
+
+    bt, submitted = _install_fake_batch_window_env(monkeypatch, tmp_path, items, build_resp)
+    storage.create_project("FollowerOnlyShow", {
+        "show_name": "FollowerOnlyShow",
+        "target_language": "Greek",
+        "glossary": {"terms": []},
+        "settings": {"translate_lyrics": True},
+    })
+    storage.save_episode("FollowerOnlyShow", "S01E01", ep1_rows, {"line_count": len(ep1_rows)})
+    storage.save_episode("FollowerOnlyShow", "S01E02", ep2_rows, {"line_count": len(ep2_rows)})
+
+    cfg = {
+        "batch_api_enabled": True,
+        "queue_worker_paused": False,
+        "context_cache_enabled": False,
+        "tm_enabled": False,
+        "episode_request_mode": "auto",
+        "whole_episode_max_cues": 1200,
+    }
+    applied = await bt.run_once(cfg)
+
+    assert applied == 2
+    assert bt.queue.repended == []
+    # Only episode 1 produced a Gemini request; episode 2 sent 0 requests and waited for fan-out.
+    assert len(submitted) == 1
+    assert len(submitted[0]["prompts"]) == 1
+
+    saved_ep2 = storage.load_episode("FollowerOnlyShow", "S01E02")["data"]
+    assert saved_ep2[0]["translated"] == "Πέτα στον ουρανό"
+    assert saved_ep2[1]["translated"] == "Πέτα στον ουρανό"
+    assert saved_ep2[2]["translated"] == "Τείχος Μαρία"
+    assert not any(r.get("needs_review") for r in saved_ep2)
+    assert storage.load_episode_metadata("FollowerOnlyShow", "S01E02").get("translated") is True
+
+
+@pytest.mark.asyncio
+async def test_run_once_cross_episode_missing_owner_line_flags_follower_gap(tmp_path, monkeypatch):
+    """When owner's response omits a shared lyric, followers flag needs_review and follow normal gap handling."""
+    import json
+    from utils import storage
+
+    # 6 rows in ep2 (1 missing shared lyric -> 1/6 = 16.7% <= 20% -> completes with needs_review=True)
+    # 2 rows in ep3 (1 missing shared lyric -> 1/2 = 50% > 20% -> repended with partial translations saved)
+    ep1_rows = [
+        _ass_row("Missing OP line", 1000, 3000, kind="lyrics", style="OP-ENG"),
+        _ass_row("Present OP line", 3000, 5000, kind="lyrics", style="OP-ENG"),
+        _ass_row("Line A", 6000, 7000, kind="dialogue", style="Default"),
+        _ass_row("Line B", 7000, 8000, kind="dialogue", style="Default"),
+        _ass_row("Line C", 8000, 9000, kind="dialogue", style="Default"),
+        _ass_row("Line D", 9000, 10000, kind="dialogue", style="Default"),
+    ]
+    ep2_rows = [
+        _ass_row("Missing OP line", 1000, 3000, kind="lyrics", style="OP-ENG"),
+        _ass_row("Present OP line", 3000, 5000, kind="lyrics", style="OP-ENG"),
+        _ass_row("Ep2 Line 1", 6000, 7000, kind="dialogue", style="Default"),
+        _ass_row("Ep2 Line 2", 7000, 8000, kind="dialogue", style="Default"),
+        _ass_row("Ep2 Line 3", 8000, 9000, kind="dialogue", style="Default"),
+        _ass_row("Ep2 Line 4", 9000, 10000, kind="dialogue", style="Default"),
+    ]
+    ep3_rows = [
+        _ass_row("Missing OP line", 1000, 3000, kind="lyrics", style="OP-ENG"),
+        _ass_row("Present OP line", 3000, 5000, kind="lyrics", style="OP-ENG"),
+    ]
+
+    items = [
+        {"id": "ep1", "project_name": "GapShow", "episode_name": "S01E01", "lang": ""},
+        {"id": "ep2", "project_name": "GapShow", "episode_name": "S01E02", "lang": ""},
+        {"id": "ep3", "project_name": "GapShow", "episode_name": "S01E03", "lang": ""},
+    ]
+
+    def build_resp(_model, _req_idx, prompt):
+        numbered = _extract_numbered_prompt_lines(prompt)
+        out = []
+        for i, src in numbered:
+            if src == "Missing OP line":
+                continue  # Simulate Gemini omitting the shared lyric line
+            out.append({"i": i, "t": f"Μτφ: {src}"})
+        return json.dumps({"lines": out})
+
+    bt, _submitted = _install_fake_batch_window_env(monkeypatch, tmp_path, items, build_resp)
+    storage.create_project("GapShow", {
+        "show_name": "GapShow",
+        "target_language": "Greek",
+        "glossary": {"terms": []},
+        "settings": {"translate_lyrics": True},
+    })
+    storage.save_episode("GapShow", "S01E01", ep1_rows, {"line_count": len(ep1_rows)})
+    storage.save_episode("GapShow", "S01E02", ep2_rows, {"line_count": len(ep2_rows)})
+    storage.save_episode("GapShow", "S01E03", ep3_rows, {"line_count": len(ep3_rows)})
+
+    cfg = {
+        "batch_api_enabled": True,
+        "queue_worker_paused": False,
+        "context_cache_enabled": False,
+        "tm_enabled": False,
+        "episode_request_mode": "auto",
+        "whole_episode_max_cues": 1200,
+    }
+    applied = await bt.run_once(cfg)
+
+    # ep1 and ep2 complete (1/6 = 16.7% <= 20%), ep3 is repended (1/2 = 50% > 20%)
+    assert applied == 2
+    assert bt.queue.repended == ["ep3"]
+
+    saved_ep2 = storage.load_episode("GapShow", "S01E02")["data"]
+    assert saved_ep2[0]["translated"] == ""
+    assert saved_ep2[0]["needs_review"] is True
+    assert "batch API gap" in saved_ep2[0]["review_issues"]
+    assert saved_ep2[1]["translated"] == "Μτφ: Present OP line"
+
+    # ep3 was repended with partial translation saved for row 1 and row 0 flagged as gap
+    saved_ep3 = storage.load_episode("GapShow", "S01E03")["data"]
+    assert saved_ep3[0]["translated"] == ""
+    assert saved_ep3[0]["needs_review"] is True
+    assert saved_ep3[1]["translated"] == "Μτφ: Present OP line"
+    assert not storage.load_episode_metadata("GapShow", "S01E03").get("translated")
+
+
+@pytest.mark.asyncio
+async def test_run_once_cross_episode_dedup_isolates_project_lang_model_and_lyrics_setting(tmp_path, monkeypatch):
+    """Cross-episode dedup never shares across projects, languages, models, or translate_lyrics=False songs."""
+    import json
+    from utils import storage
+
+    def make_ep():
+        return [
+            _ass_row("Shared OP", 1000, 3000, kind="lyrics", style="OP-ENG"),
+            _ass_row("Shared Sign", 4000, 5000, kind="sign", style="Signs"),
+            _ass_row("Hello.", 6000, 7000, kind="dialogue", style="Default"),
+        ]
+
+    items = [
+        {"id": "a_el_flash", "project_name": "ShowA", "episode_name": "E01", "lang": ""},
+        {"id": "b_el_flash", "project_name": "ShowB", "episode_name": "E01", "lang": ""},
+        {"id": "a_fr_flash", "project_name": "ShowA", "episode_name": "E02", "lang": "fr",
+         "options": json.dumps({"target_language_name": "French"})},
+        {"id": "a_el_pro", "project_name": "ShowA", "episode_name": "E03", "lang": "",
+         "options": json.dumps({"model": "gemini-2.5-pro"})},
+        {"id": "nl_ep1", "project_name": "NoLyricsShow", "episode_name": "E01", "lang": ""},
+        {"id": "nl_ep2", "project_name": "NoLyricsShow", "episode_name": "E02", "lang": ""},
+    ]
+
+    def build_resp(model, _req_idx, prompt):
+        numbered = _extract_numbered_prompt_lines(prompt)
+        return json.dumps({"lines": [{"i": i, "t": f"{model}:{src}"} for i, src in numbered]})
+
+    bt, submitted = _install_fake_batch_window_env(monkeypatch, tmp_path, items, build_resp)
+    storage.create_project("ShowA", {
+        "show_name": "ShowA", "target_language": "Greek", "glossary": {"terms": []},
+        "settings": {"translate_lyrics": True},
+    })
+    storage.create_project("ShowB", {
+        "show_name": "ShowB", "target_language": "Greek", "glossary": {"terms": []},
+        "settings": {"translate_lyrics": True},
+    })
+    storage.create_project("NoLyricsShow", {
+        "show_name": "NoLyricsShow", "target_language": "Greek", "glossary": {"terms": []},
+        "settings": {"translate_lyrics": False},
+    })
+    for proj, ep in [
+        ("ShowA", "E01"), ("ShowA", "E02"), ("ShowA", "E03"),
+        ("ShowB", "E01"), ("NoLyricsShow", "E01"), ("NoLyricsShow", "E02"),
+    ]:
+        storage.save_episode(proj, ep, make_ep(), {"line_count": 3})
+
+    cfg = {
+        "batch_api_enabled": True,
+        "queue_worker_paused": False,
+        "context_cache_enabled": False,
+        "tm_enabled": False,
+        "default_translation_model": "gemini-2.5-flash",
+        "episode_request_mode": "auto",
+        "whole_episode_max_cues": 1200,
+    }
+    applied = await bt.run_once(cfg)
+    assert applied == 6
+    assert bt.queue.repended == []
+
+    all_prompts = [p for batch in submitted for p in batch["prompts"]]
+    all_sources = [src for p in all_prompts for _, src in _extract_numbered_prompt_lines(p)]
+
+    # ShowA(el,flash), ShowB(el,flash), ShowA(fr,flash), ShowA(el,pro) are 4 distinct groups -> 4 Shared OP
+    # NoLyricsShow has translate_lyrics=False -> 0 Shared OP sent to Gemini
+    assert all_sources.count("Shared OP") == 4
+    # 4 distinct groups above + 1 owner for NoLyricsShow (E02 deduped against E01) = 5 Shared Sign
+    assert all_sources.count("Shared Sign") == 5
+
+    # Verify NoLyricsShow kept song lyrics as authored passthrough and shared sign translation
+    nl_ep1 = storage.load_episode("NoLyricsShow", "E01")["data"]
+    nl_ep2 = storage.load_episode("NoLyricsShow", "E02")["data"]
+    assert nl_ep2[0]["translated"] == "Shared OP"
+    assert nl_ep2[1]["translated"] == nl_ep1[1]["translated"]
+    assert nl_ep2[1]["translated"].endswith(":Shared Sign")
+
+
+@pytest.mark.asyncio
+async def test_run_once_cross_episode_mid_season_song_change(tmp_path, monkeypatch):
+    """When episode 13 introduces a new OP song, episode 13 becomes owner and shares with episode 14."""
+    import json
+    from utils import storage
+
+    ep1 = [
+        _ass_row("Old OP Line", 1000, 3000, kind="lyrics", style="OP-ENG"),
+        _ass_row("Ep1 Dialogue", 4000, 5000, kind="dialogue", style="Default"),
+    ]
+    ep13 = [
+        _ass_row("New OP Line", 1000, 3000, kind="lyrics", style="OP-ENG"),
+        _ass_row("Ep13 Dialogue", 4000, 5000, kind="dialogue", style="Default"),
+    ]
+    ep14 = [
+        _ass_row("New OP Line", 1000, 3000, kind="lyrics", style="OP-ENG"),
+        _ass_row("Ep14 Dialogue", 4000, 5000, kind="dialogue", style="Default"),
+    ]
+
+    items = [
+        {"id": "e01", "project_name": "CourShow", "episode_name": "S01E01", "lang": ""},
+        {"id": "e13", "project_name": "CourShow", "episode_name": "S01E13", "lang": ""},
+        {"id": "e14", "project_name": "CourShow", "episode_name": "S01E14", "lang": ""},
+    ]
+
+    def build_resp(_model, _req_idx, prompt):
+        numbered = _extract_numbered_prompt_lines(prompt)
+        return json.dumps({"lines": [{"i": i, "t": f"GR:{src}"} for i, src in numbered]})
+
+    bt, submitted = _install_fake_batch_window_env(monkeypatch, tmp_path, items, build_resp)
+    storage.create_project("CourShow", {
+        "show_name": "CourShow", "target_language": "Greek", "glossary": {"terms": []},
+        "settings": {"translate_lyrics": True},
+    })
+    storage.save_episode("CourShow", "S01E01", ep1, {"line_count": 2})
+    storage.save_episode("CourShow", "S01E13", ep13, {"line_count": 2})
+    storage.save_episode("CourShow", "S01E14", ep14, {"line_count": 2})
+
+    cfg = {
+        "batch_api_enabled": True,
+        "queue_worker_paused": False,
+        "context_cache_enabled": False,
+        "tm_enabled": False,
+        "episode_request_mode": "auto",
+        "whole_episode_max_cues": 1200,
+    }
+    applied = await bt.run_once(cfg)
+    assert applied == 3
+    all_sources = [src for p in submitted[0]["prompts"] for _, src in _extract_numbered_prompt_lines(p)]
+    assert all_sources.count("Old OP Line") == 1
+    assert all_sources.count("New OP Line") == 1
+
+    saved_e13 = storage.load_episode("CourShow", "S01E13")["data"]
+    saved_e14 = storage.load_episode("CourShow", "S01E14")["data"]
+    assert saved_e13[0]["translated"] == saved_e14[0]["translated"] == "GR:New OP Line"
+
+
+def test_apply_cross_episode_fanout_never_overwrites_untranslatable_ass_row():
+    """Guardrail: cross-episode fan-out never overwrites follower rows where _ass.translatable is False."""
+    owner_rows = [_ass_row("Wall Maria", 1000, 2000, kind="sign", style="Signs")]
+    owner_rows[0]["translated"] = "Τείχος Μαρία"
+    owner_rows[0]["translations"] = {"el": "Τείχος Μαρία"}
+
+    follower_rows = [
+        _ass_row("Wall Maria", 1000, 2000, kind="sign", style="Signs", translatable=False),
+        _ass_row("Wall Maria", 2000, 3000, kind="sign", style="Signs", translatable=True),
+    ]
+    follower_rows[0]["translated"] = "Wall Maria"
+    follower_rows[0]["translations"] = {"el": "Wall Maria"}
+
+    owner_plan = _ItemPlan(
+        item={"id": "own", "project_name": "P", "episode_name": "E01"},
+        rows=owner_rows,
+        target_code="el",
+        is_primary=True,
+        n_scenes=1,
+    )
+    follower_plan = _ItemPlan(
+        item={"id": "fol", "project_name": "P", "episode_name": "E02"},
+        rows=follower_rows,
+        target_code="el",
+        is_primary=True,
+        n_scenes=0,
+    )
+
+    updated = BatchTranslator._apply_cross_episode_fanout(
+        {"own": owner_plan, "fol": follower_plan},
+        {("own", 0): [("fol", 0), ("fol", 1)]},
+    )
+
+    assert updated == 1
+    assert follower_rows[0]["translated"] == "Wall Maria"
+    assert follower_rows[0]["translations"]["el"] == "Wall Maria"
+    assert follower_rows[1]["translated"] == "Τείχος Μαρία"
+    assert follower_rows[1]["translations"]["el"] == "Τείχος Μαρία"
+
