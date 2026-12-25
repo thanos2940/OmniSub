@@ -7,18 +7,21 @@ and the auto pipeline.
 """
 
 import asyncio
+from dataclasses import dataclass, field
 import functools
 import logging
+import ntpath
 import os
+import posixpath
 from pathlib import Path
-from typing import List, Dict, Optional, Any
+from typing import List, Dict, Optional, Any, Tuple
 from datetime import datetime, timezone
 
 from utils import storage, media_probe_cache
 from utils.language_codes import to_code
 from integrations import embedded_subs
 from integrations.media_sync_engine import MediaSyncEngine, prefer_ass_for_project
-from integrations.subtitle_scanner import SubtitleScannerService
+from integrations.subtitle_scanner import SubtitleScannerService, ScanResult
 from utils.source_clean import import_and_clean_srt
 
 logger = logging.getLogger(__name__)
@@ -26,6 +29,7 @@ logger = logging.getLogger(__name__)
 _UNSET = object()
 
 BATCH_EXTRACT_CONCURRENCY = 4
+_VIDEO_FALLBACK_EXTS = frozenset({".mkv", ".mp4", ".avi", ".m4v", ".ts", ".mov"})
 
 
 def _get_batch_extract_concurrency() -> int:
@@ -35,8 +39,36 @@ def _get_batch_extract_concurrency() -> int:
         return 4
 
 
-def _norm_parent(path_value: Any) -> Path:
-    return Path(os.path.normpath(str(path_value))).parent
+def normalize_dir_cache_key(path_value: Any) -> str:
+    """Normalize a file or directory path for batch cache keys.
+
+    Matches ``media_probe_cache.normalize_media_path`` and ``os.path.normcase`` so
+    Windows UNC, Windows drive, and POSIX paths resolve consistently without
+    breaking POSIX case sensitivity.
+    """
+    if not path_value:
+        return ""
+    return os.path.normcase(media_probe_cache.normalize_media_path(path_value))
+
+
+def _parent_dir_str(path_value: Any) -> str:
+    """Return the normalized parent directory string for POSIX, Windows drive, or UNC paths."""
+    raw = str(path_value)
+    if not raw:
+        return ""
+    is_unc = (
+        (raw.startswith("\\\\") or raw.startswith("//"))
+        and len(raw) > 2
+        and raw[2] not in ("\\", "/")
+    )
+    is_win_drive = len(raw) >= 2 and raw[0].isalpha() and raw[1] == ":"
+    if is_unc or is_win_drive:
+        return ntpath.dirname(ntpath.normpath(raw))
+    return posixpath.dirname(posixpath.normpath(raw))
+
+
+def _norm_parent(path_value: Any) -> str:
+    return normalize_dir_cache_key(_parent_dir_str(path_value))
 
 
 def _cache_matches_media_dir(
@@ -44,18 +76,241 @@ def _cache_matches_media_dir(
     dir_files: Optional[List[Path]],
     dir_index: Optional[dict],
     initial_media_path: Optional[str],
+    dir_entries: Optional[Dict[str, os.DirEntry]] = None,
 ) -> bool:
-    """Return True when cached dir_files/dir_index belong to media_path's parent directory."""
+    """Return True when cached dir_files/dir_index/dir_entries belong to media_path's parent directory."""
     resolved_dir = _norm_parent(media_path)
     if initial_media_path and _norm_parent(initial_media_path) != resolved_dir:
         return False
     if dir_files:
         return _norm_parent(dir_files[0]) == resolved_dir
+    if dir_entries:
+        first_key = next(iter(dir_entries.keys()), None)
+        if first_key:
+            return _norm_parent(first_key) == resolved_dir
     if dir_index:
         first = next(iter(dir_index.values()), None)
         if first is not None and getattr(first, "media_path", None):
             return _norm_parent(first.media_path) == resolved_dir
     return initial_media_path is not None and _norm_parent(initial_media_path) == resolved_dir
+
+
+@dataclass
+class _CachedDirState:
+    """Cached single-pass ``SubtitleScannerService.scan_directory`` result for one folder."""
+    accessible: bool
+    files: List[Path] = field(default_factory=list)
+    index: dict = field(default_factory=dict)
+    entries: Dict[str, os.DirEntry] = field(default_factory=dict)
+    file_keys: set[str] = field(default_factory=set)
+
+
+class BatchDirEntryCache:
+    """Shared per-batch directory entry cache backed by ``SubtitleScannerService.scan_directory``.
+
+    Scans each season folder at most once via ``os.scandir()`` under a per-directory
+    ``asyncio.Lock`` and reuses the cached ``files``, stem ``index``, and ``os.DirEntry``
+    map for media existence checks, probe fingerprinting, sidecar checks, and external
+    subtitle fingerprinting.
+    """
+
+    def __init__(self, scanner: SubtitleScannerService) -> None:
+        self._scanner = scanner
+        self._dirs: Dict[str, _CachedDirState] = {}
+        self._locks: Dict[str, asyncio.Lock] = {}
+
+    def _get_lock(self, dir_key: str) -> asyncio.Lock:
+        return self._locks.setdefault(dir_key, asyncio.Lock())
+
+    def _scan_dir_sync(self, dir_path: str) -> _CachedDirState:
+        scan_res = self._scanner.scan_directory(dir_path)
+        if not scan_res.accessible:
+            return _CachedDirState(accessible=False)
+        norm_entries = {
+            normalize_dir_cache_key(path_key): entry
+            for path_key, entry in scan_res.entries.items()
+        }
+        file_keys = {normalize_dir_cache_key(p) for p in scan_res.files}
+        return _CachedDirState(
+            accessible=True,
+            files=list(scan_res.files),
+            index=scan_res.index,
+            entries=norm_entries,
+            file_keys=file_keys,
+        )
+
+    async def ensure_dir(self, dir_path: str) -> _CachedDirState:
+        dir_key = normalize_dir_cache_key(dir_path)
+        cached = self._dirs.get(dir_key)
+        if cached is not None:
+            return cached
+        lock = self._get_lock(dir_key)
+        async with lock:
+            cached = self._dirs.get(dir_key)
+            if cached is None:
+                cached = await asyncio.to_thread(self._scan_dir_sync, dir_path)
+                self._dirs[dir_key] = cached
+            return cached
+
+    async def ensure_and_lookup(
+        self, path_str: str
+    ) -> Tuple[Optional[os.DirEntry], _CachedDirState]:
+        dir_path = _parent_dir_str(path_str)
+        state = await self.ensure_dir(dir_path)
+        if not state.accessible:
+            return None, state
+        return state.entries.get(normalize_dir_cache_key(path_str)), state
+
+    def lookup_entry(self, path_str: Optional[str]) -> Optional[os.DirEntry]:
+        if not path_str:
+            return None
+        dir_key = _norm_parent(path_str)
+        state = self._dirs.get(dir_key)
+        if state is None or not state.accessible:
+            return None
+        return state.entries.get(normalize_dir_cache_key(path_str))
+
+    def has_accessible_dir(self, path_str: Optional[str]) -> bool:
+        if not path_str:
+            return False
+        state = self._dirs.get(_norm_parent(path_str))
+        return state is not None and state.accessible
+
+    async def scan_media(
+        self, media_path_str: str
+    ) -> Tuple[_CachedDirState, Tuple[Path, ...], ScanResult]:
+        dir_path = _parent_dir_str(media_path_str)
+        dir_key = normalize_dir_cache_key(dir_path)
+        lock = self._get_lock(dir_key)
+        async with lock:
+            state = self._dirs.get(dir_key)
+            if state is None:
+                state = await asyncio.to_thread(self._scan_dir_sync, dir_path)
+                self._dirs[dir_key] = state
+            files_snapshot = tuple(state.files)
+            scan = await asyncio.to_thread(
+                self._scanner.scan_media_file,
+                media_path_str,
+                dir_index=state.index,
+            )
+            return state, files_snapshot, scan
+
+    async def refresh_after_sidecar_write(
+        self,
+        media_path_str: str,
+        sidecar_path: Optional[str | Path],
+        *,
+        invalidate_entry: bool = False,
+        return_scan: bool = False,
+    ) -> Optional[ScanResult]:
+        if not sidecar_path:
+            return None
+        dir_path = _parent_dir_str(media_path_str)
+        dir_key = normalize_dir_cache_key(dir_path)
+        lock = self._get_lock(dir_key)
+        async with lock:
+            state = self._dirs.get(dir_key)
+            if state is None:
+                state = await asyncio.to_thread(self._scan_dir_sync, dir_path)
+                self._dirs[dir_key] = state
+            sidecar_p = Path(sidecar_path)
+            sidecar_key = normalize_dir_cache_key(sidecar_p)
+            if invalidate_entry:
+                state.entries.pop(sidecar_key, None)
+            needs_refresh = sidecar_key not in state.file_keys or sidecar_key not in state.entries
+            if not needs_refresh:
+                if return_scan:
+                    return await asyncio.to_thread(
+                        self._scanner.scan_media_file,
+                        media_path_str,
+                        dir_index=state.index,
+                    )
+                return None
+            if sidecar_key not in state.file_keys:
+                state.files.append(sidecar_p)
+                state.file_keys.add(sidecar_key)
+            files_snapshot = tuple(state.files)
+            scan_result = await asyncio.to_thread(
+                self._scanner.scan_media_file,
+                media_path_str,
+                dir_files=files_snapshot,
+            )
+            stem = self._scanner._get_clean_stem(Path(media_path_str))
+            state.index[stem] = scan_result
+            if return_scan:
+                return await asyncio.to_thread(
+                    self._scanner.scan_media_file,
+                    media_path_str,
+                    dir_index=state.index,
+                )
+            return scan_result
+
+
+def _find_local_fallback_media_sync(
+    project_name: str,
+    episode_name: str,
+    ep_meta: Dict[str, Any],
+    *,
+    search_project_dir: bool = True,
+) -> Optional[str]:
+    """Search local episode directory (and optionally project directory) for a video file."""
+    ep_dir = storage.episode_dir(project_name, episode_name)
+    if ep_dir.exists():
+        for vf in ep_dir.iterdir():
+            if vf.is_file() and vf.suffix.lower() in _VIDEO_FALLBACK_EXTS:
+                found = str(vf)
+                ep_meta["arr_media_path"] = found
+                storage.save_episode_metadata(project_name, episode_name, ep_meta, update_stats=False)
+                return found
+    if search_project_dir:
+        proj_dir = storage.project_dir(project_name)
+        if proj_dir.exists():
+            ep_lower = episode_name.lower()
+            for vf in proj_dir.iterdir():
+                if vf.is_file() and vf.suffix.lower() in _VIDEO_FALLBACK_EXTS and ep_lower in vf.stem.lower():
+                    found = str(vf)
+                    ep_meta["arr_media_path"] = found
+                    storage.save_episode_metadata(project_name, episode_name, ep_meta, update_stats=False)
+                    return found
+    return None
+
+
+def _resolve_missing_media_fallback_sync(
+    project_name: str,
+    episode_name: str,
+    raw_media_path: Optional[str],
+    resolved_media_path: Optional[str],
+    ep_meta: Dict[str, Any],
+    path_resolver: Any,
+    *,
+    search_local_dirs: bool = True,
+) -> Optional[str]:
+    """Fallback media discovery when a resolved path misses the scanned directory cache."""
+    media_path = None
+    if raw_media_path:
+        found = path_resolver.find_media_file(raw_media_path, episode_name=episode_name)
+        if found:
+            media_path = found
+            if ep_meta.get("arr_media_path") != media_path:
+                ep_meta["arr_media_path"] = media_path
+                storage.save_episode_metadata(project_name, episode_name, ep_meta, update_stats=False)
+            return media_path
+        resolved = resolved_media_path or path_resolver.resolve(raw_media_path)
+        if resolved and Path(resolved).exists():
+            media_path = resolved
+            if ep_meta.get("arr_media_path") != media_path:
+                ep_meta["arr_media_path"] = media_path
+                storage.save_episode_metadata(project_name, episode_name, ep_meta, update_stats=False)
+            return media_path
+
+    if search_local_dirs:
+        return _find_local_fallback_media_sync(
+            project_name,
+            episode_name,
+            ep_meta,
+            search_project_dir=True,
+        )
+    return None
 
 
 def _get_tools_and_config(global_config: Optional[Dict[str, Any]] = None):
@@ -85,6 +340,8 @@ def _preflight_extract_episode_sync(
     global_config: Optional[Dict[str, Any]],
     tools: Any,
     path_resolver: Optional[Any],
+    media_dir_entry: Optional[os.DirEntry] = None,
+    dir_entries: Optional[Dict[str, os.DirEntry]] = None,
 ):
     if proj_meta is None:
         proj_meta = storage.load_project_metadata(project_name)
@@ -102,6 +359,9 @@ def _preflight_extract_episode_sync(
 
     media_path = ep_meta.get("arr_media_path") or ep_meta.get("media_path")
     initial_media_path = media_path
+    verified_entry: Optional[os.DirEntry] = None
+    verified_exists = False
+
     if media_path:
         resolver = path_resolver
         if resolver is None:
@@ -109,42 +369,53 @@ def _preflight_extract_episode_sync(
             if global_config is None:
                 global_config = storage.load_global_config()
             resolver = PathResolver(global_config.get("arr_path_mappings", []))
-        found = resolver.find_media_file(media_path, episode_name=episode_name)
-        if found:
-            media_path = found
+
+        resolved = resolver.resolve(media_path)
+        resolved_key = normalize_dir_cache_key(resolved)
+
+        if media_dir_entry is not None and normalize_dir_cache_key(media_dir_entry.path) == resolved_key:
+            verified_entry = media_dir_entry
+        elif dir_entries is not None:
+            verified_entry = dir_entries.get(resolved_key)
+
+        if verified_entry is not None:
+            media_path = resolved
+            verified_exists = True
             if ep_meta.get("arr_media_path") != media_path:
                 ep_meta["arr_media_path"] = media_path
                 storage.save_episode_metadata(project_name, episode_name, ep_meta, update_stats=False)
         else:
-            resolved = resolver.resolve(media_path)
-            if Path(resolved).exists():
-                media_path = resolved
-                ep_meta["arr_media_path"] = media_path
-                storage.save_episode_metadata(project_name, episode_name, ep_meta, update_stats=False)
-
-    if not media_path or not Path(media_path).exists():
-        ep_dir = storage.episode_dir(project_name, episode_name)
-        if ep_dir.exists():
-            video_exts = {".mkv", ".mp4", ".avi", ".m4v", ".ts", ".mov"}
-            for vf in ep_dir.iterdir():
-                if vf.is_file() and vf.suffix.lower() in video_exts:
-                    media_path = str(vf)
+            found = resolver.find_media_file(media_path, episode_name=episode_name)
+            if found:
+                media_path = found
+                verified_exists = True
+                if dir_entries is not None:
+                    verified_entry = dir_entries.get(normalize_dir_cache_key(media_path))
+                if ep_meta.get("arr_media_path") != media_path:
                     ep_meta["arr_media_path"] = media_path
                     storage.save_episode_metadata(project_name, episode_name, ep_meta, update_stats=False)
-                    break
-        if not media_path:
-            # Fallback: search project directory for video files matching episode name
-            proj_dir = storage.project_dir(project_name)
-            if proj_dir.exists():
-                video_exts = {".mkv", ".mp4", ".avi", ".m4v", ".ts", ".mov"}
-                for vf in proj_dir.iterdir():
-                    if vf.is_file() and vf.suffix.lower() in video_exts and episode_name.lower() in vf.stem.lower():
-                        media_path = str(vf)
-                        ep_meta["arr_media_path"] = media_path
-                        storage.save_episode_metadata(project_name, episode_name, ep_meta, update_stats=False)
-                        break
+            elif Path(resolved).exists():
+                media_path = resolved
+                verified_exists = True
+                if ep_meta.get("arr_media_path") != media_path:
+                    ep_meta["arr_media_path"] = media_path
+                    storage.save_episode_metadata(project_name, episode_name, ep_meta, update_stats=False)
 
-    if not media_path or not Path(media_path).exists():
+    if not verified_exists:
+        if not media_path or not Path(media_path).exists():
+            local_found = _find_local_fallback_media_sync(
+                project_name,
+                episode_name,
+                ep_meta,
+                search_project_dir=not media_path,
+            )
+            if local_found:
+                media_path = local_found
+                verified_exists = True
+        else:
+            verified_exists = True
+
+    if not media_path or (not verified_exists and not Path(media_path).exists()):
         raise ValueError(f"No reachable media file linked for episode '{episode_name}'.")
 
     if tools is _UNSET:
@@ -157,7 +428,7 @@ def _preflight_extract_episode_sync(
     if not tools:
         raise ValueError("ffmpeg / ffprobe not found. Configure ffmpeg_path in Settings.")
 
-    return proj_meta, ep_meta, media_path, initial_media_path, global_config, tools
+    return proj_meta, ep_meta, media_path, initial_media_path, global_config, tools, verified_entry
 
 
 async def extract_embedded_for_episode(
@@ -176,10 +447,12 @@ async def extract_embedded_for_episode(
     scanner: Optional[SubtitleScannerService] = None,
     dir_index: Optional[dict] = None,
     dir_files: Optional[List[Path]] = None,
+    media_dir_entry: Optional[os.DirEntry] = None,
+    dir_entries: Optional[Dict[str, os.DirEntry]] = None,
     invalidate_cache: bool = True,
 ) -> Dict[str, Any]:
     """Extract embedded subtitle track for a single episode."""
-    proj_meta, ep_meta, media_path, initial_media_path, global_config, tools = await asyncio.to_thread(
+    proj_meta, ep_meta, media_path, initial_media_path, global_config, tools, resolved_dir_entry = await asyncio.to_thread(
         _preflight_extract_episode_sync,
         project_name,
         episode_name,
@@ -188,6 +461,8 @@ async def extract_embedded_for_episode(
         global_config=global_config,
         tools=tools,
         path_resolver=path_resolver,
+        media_dir_entry=media_dir_entry,
+        dir_entries=dir_entries,
     )
 
     loop = asyncio.get_running_loop()
@@ -200,6 +475,7 @@ async def extract_embedded_for_episode(
                 config=global_config,
                 force_refresh=force,
                 raise_on_failure=True,
+                dir_entry=resolved_dir_entry,
             ),
         )
     except embedded_subs.ProbeFailed as e:
@@ -226,38 +502,56 @@ async def extract_embedded_for_episode(
 
     sidecar = embedded_subs.sidecar_path_for(media_path, source_lang, ext=chosen_track.output_format)
 
+    cache_matches = (
+        (dir_index is not None or dir_files is not None or dir_entries is not None)
+        and _cache_matches_media_dir(media_path, dir_files, dir_index, initial_media_path, dir_entries=dir_entries)
+    )
+    active_dir_index = dir_index if cache_matches else None
+    active_dir_files = dir_files if cache_matches else None
+    active_dir_entries = dir_entries if cache_matches else None
+
     # Extract or reuse existing sidecar
     content = ""
     wrote_sidecar = False
-    if not force and await asyncio.to_thread(sidecar.exists):
+    sidecar_dir_entry: Optional[os.DirEntry] = None
+    sidecar_key = normalize_dir_cache_key(sidecar)
+
+    if not force:
+        if active_dir_entries is not None:
+            sidecar_dir_entry = active_dir_entries.get(sidecar_key)
+            sidecar_exists = sidecar_dir_entry is not None
+        else:
+            sidecar_exists = await asyncio.to_thread(sidecar.exists)
+    else:
+        sidecar_exists = False
+
+    if not force and sidecar_exists:
         content = await loop.run_in_executor(None, MediaSyncEngine._read_file, str(sidecar))
         if not content:
             content = await embedded_subs.extract_track(media_path, chosen_track, tools=tools, config=global_config)
             await loop.run_in_executor(None, embedded_subs.write_sidecar, sidecar, content)
             wrote_sidecar = True
+            sidecar_dir_entry = None
+            if active_dir_entries is not None:
+                active_dir_entries.pop(sidecar_key, None)
     else:
         content = await embedded_subs.extract_track(media_path, chosen_track, tools=tools, config=global_config)
         if not embedded_subs.looks_like_usable_sub(content, ext=chosen_track.output_format):
             raise ValueError(f"Extracted stream {chosen_track.index} [{chosen_track.output_format.upper()}] contains no dialogue events.")
         await loop.run_in_executor(None, embedded_subs.write_sidecar, sidecar, content)
         wrote_sidecar = True
+        sidecar_dir_entry = None
+        if active_dir_entries is not None:
+            active_dir_entries.pop(sidecar_key, None)
 
     # Scan for target subs (and updated source subs for format-flip migration)
     if scanner is None:
         tgt_code = to_code(proj_meta.get("target_language", "Greek"))
         scanner = SubtitleScannerService(source_lang_code=source_lang, target_lang_code=tgt_code)
 
-    cache_matches = (
-        (dir_index is not None or dir_files is not None)
-        and _cache_matches_media_dir(media_path, dir_files, dir_index, initial_media_path)
-    )
-    active_dir_index = dir_index if cache_matches else None
-    active_dir_files = dir_files if cache_matches else None
-
     if wrote_sidecar:
         if active_dir_files is not None:
-            sidecar_str = str(sidecar)
-            if any(str(f) == sidecar_str for f in active_dir_files):
+            if any(normalize_dir_cache_key(f) == sidecar_key for f in active_dir_files):
                 files_snapshot = tuple(active_dir_files)
             else:
                 files_snapshot = tuple(active_dir_files) + (sidecar,)
@@ -298,7 +592,12 @@ async def extract_embedded_for_episode(
     if scan.has_target_sub and scan.target_sub_path and not ep_meta.get("translated"):
         target_content = await loop.run_in_executor(None, MediaSyncEngine._read_file, scan.target_sub_path)
 
-    sidecar_fingerprint = await asyncio.to_thread(MediaSyncEngine._fingerprint, str(sidecar))
+    if not wrote_sidecar and sidecar_dir_entry is not None:
+        sidecar_fingerprint = await asyncio.to_thread(
+            MediaSyncEngine._fingerprint, str(sidecar), dir_entry=sidecar_dir_entry
+        )
+    else:
+        sidecar_fingerprint = await asyncio.to_thread(MediaSyncEngine._fingerprint, str(sidecar))
     extra_metadata = {
         "has_source_sub": True,
         "arr_source": True,
@@ -355,6 +654,7 @@ def _preflight_auto_extract_episode_sync(
     ep_info: Dict[str, Any],
     prefer_ass: bool,
     force: bool,
+    path_resolver: Optional[Any] = None,
 ):
     ep_name = ep_info.get("name")
     meta = dict(ep_info.get("metadata") or {})
@@ -366,31 +666,32 @@ def _preflight_auto_extract_episode_sync(
     )
 
     # If it already has an ASS sub, or has sub and not anime, we're good —
-    # check local metadata before scanning ep_dir or stat'ing NAS media_path.
+    # check local metadata before scanning ep_dir or touching NAS paths.
     if (not prefer_ass or has_ass) and not force:
         has_sub = (
             meta.get("has_source_sub", True)
             and (meta.get("line_count", 0) > 0 or ep_info.get("line_count", 0) > 0)
         ) or storage.original_subtitle_exists(project_name, ep_name)
         if has_sub:
-            return meta.get("arr_media_path") or ep_info.get("media_path"), meta, True
+            raw = meta.get("arr_media_path") or ep_info.get("media_path")
+            return raw, raw, meta, True
 
-    media_path = meta.get("arr_media_path") or ep_info.get("media_path")
-    if not media_path:
-        ep_dir = storage.episode_dir(project_name, ep_name)
-        if ep_dir.exists():
-            video_exts = {".mkv", ".mp4", ".avi", ".m4v", ".ts", ".mov"}
-            for vf in ep_dir.iterdir():
-                if vf.is_file() and vf.suffix.lower() in video_exts:
-                    media_path = str(vf)
-                    meta["arr_media_path"] = media_path
-                    storage.save_episode_metadata(project_name, ep_name, meta, update_stats=False)
-                    break
+    raw_media_path = meta.get("arr_media_path") or ep_info.get("media_path")
+    if not raw_media_path:
+        raw_media_path = _find_local_fallback_media_sync(
+            project_name,
+            ep_name,
+            meta,
+            search_project_dir=False,
+        )
 
-    if not media_path or not Path(media_path).exists():
-        return None, meta, True
+    if not raw_media_path:
+        return None, None, meta, True
 
-    return media_path, meta, False
+    resolved_media_path = (
+        path_resolver.resolve(raw_media_path) if path_resolver is not None else raw_media_path
+    )
+    return resolved_media_path, raw_media_path, meta, False
 
 
 async def auto_extract_embedded_subs_for_episodes(
@@ -423,72 +724,26 @@ async def auto_extract_embedded_subs_for_episodes(
     target_lang = proj_meta.get("target_language", "Greek")
     target_code = to_code(target_lang)
     scanner = SubtitleScannerService(source_lang_code=source_lang, target_lang_code=target_code, include_ass=True)
-    dir_files_cache: Dict[str, List[Path]] = {}
-    dir_index_cache: Dict[str, dict] = {}
-    dir_locks: Dict[str, asyncio.Lock] = {}
+    dir_cache = BatchDirEntryCache(scanner)
+    from integrations.path_resolver import PathResolver
+    path_resolver = PathResolver(global_cfg.get("arr_path_mappings", []))
     init_lock = asyncio.Lock()
     tools_resolved = False
     tools: Optional[embedded_subs.EmbeddedTools] = None
-    path_resolver: Optional[Any] = None
 
     def _ensure_batch_extraction_state() -> None:
-        nonlocal tools_resolved, tools, path_resolver
-        if path_resolver is None:
-            from integrations.path_resolver import PathResolver
-            path_resolver = PathResolver(global_cfg.get("arr_path_mappings", []))
+        nonlocal tools_resolved, tools
         if not tools_resolved:
             tools = embedded_subs.resolve_tools(global_cfg)
             tools_resolved = True
 
     async def _ensure_batch_extraction_state_async() -> None:
-        if tools_resolved and path_resolver is not None:
+        if tools_resolved:
             return
         async with init_lock:
-            if tools_resolved and path_resolver is not None:
+            if tools_resolved:
                 return
             await asyncio.to_thread(_ensure_batch_extraction_state)
-
-    def _get_or_build_dir_index(media_dir: str) -> dict:
-        if media_dir not in dir_index_cache:
-            dir_path = Path(media_dir)
-            files = [f for f in dir_path.iterdir() if f.is_file()] if dir_path.exists() else []
-            dir_files_cache[media_dir] = files
-            dir_index_cache[media_dir] = scanner.scan_directory_index(media_dir, files=tuple(files))
-        return dir_index_cache[media_dir]
-
-    def _refresh_dir_index_entry(media_path_str: str, sidecar_path_str: Optional[str]) -> None:
-        if not sidecar_path_str:
-            return
-        media_dir = str(Path(media_path_str).parent)
-        if media_dir not in dir_index_cache:
-            return
-        files = dir_files_cache.setdefault(media_dir, [])
-        if any(str(f) == sidecar_path_str for f in files):
-            return
-        files.append(Path(sidecar_path_str))
-        files_snapshot = tuple(files)
-        stem = scanner._get_clean_stem(Path(media_path_str))
-        dir_index_cache[media_dir][stem] = scanner.scan_media_file(media_path_str, dir_files=files_snapshot)
-
-    async def _scan_with_dir_cache(media_path_str: str):
-        media_dir = str(Path(media_path_str).parent)
-        lock = dir_locks.setdefault(media_dir, asyncio.Lock())
-        async with lock:
-            if media_dir not in dir_index_cache:
-                await loop.run_in_executor(None, _get_or_build_dir_index, media_dir)
-            dir_index = dir_index_cache[media_dir]
-            scan = await loop.run_in_executor(
-                None, functools.partial(scanner.scan_media_file, media_path_str, dir_index=dir_index)
-            )
-            return dir_index, tuple(dir_files_cache.get(media_dir, ())), scan
-
-    async def _refresh_dir_index_entry_async(media_path_str: str, sidecar_path_str: Optional[str]) -> None:
-        if not sidecar_path_str:
-            return
-        media_dir = str(Path(media_path_str).parent)
-        lock = dir_locks.setdefault(media_dir, asyncio.Lock())
-        async with lock:
-            await asyncio.to_thread(_refresh_dir_index_entry, media_path_str, sidecar_path_str)
 
     sem = asyncio.Semaphore(_get_batch_extract_concurrency())
     worker_tasks: List[asyncio.Task] = []
@@ -503,17 +758,47 @@ async def auto_extract_embedded_subs_for_episodes(
                 if fatal_exc is not None:
                     return
                 ep_name = ep_info.get("name")
-                media_path, meta, should_skip = await asyncio.to_thread(
+                media_path, raw_media_path, meta, should_skip = await asyncio.to_thread(
                     _preflight_auto_extract_episode_sync,
                     project_name,
                     ep_info,
                     prefer_ass,
                     force,
+                    path_resolver,
                 )
-                if should_skip or fatal_exc is not None:
+                if should_skip or not media_path or fatal_exc is not None:
                     return
 
-                dir_index, dir_files_snapshot, scan = await _scan_with_dir_cache(media_path)
+                media_dir_entry, dir_state = await dir_cache.ensure_and_lookup(media_path)
+                if media_dir_entry is not None:
+                    if meta.get("arr_media_path") != media_path:
+                        meta["arr_media_path"] = media_path
+                        await asyncio.to_thread(
+                            storage.save_episode_metadata,
+                            project_name,
+                            ep_name,
+                            meta,
+                            update_stats=False,
+                        )
+                else:
+                    fallback_media = await asyncio.to_thread(
+                        _resolve_missing_media_fallback_sync,
+                        project_name,
+                        ep_name,
+                        raw_media_path,
+                        media_path,
+                        meta,
+                        path_resolver,
+                        search_local_dirs=True,
+                    )
+                    if not fallback_media:
+                        return
+                    media_path = fallback_media
+                    media_dir_entry, dir_state = await dir_cache.ensure_and_lookup(media_path)
+
+                dir_state, dir_files_snapshot, scan = await dir_cache.scan_media(media_path)
+                dir_index = dir_state.index
+                dir_entries = dir_state.entries if dir_state.accessible else None
 
                 imported = False
 
@@ -526,7 +811,10 @@ async def auto_extract_embedded_subs_for_episodes(
                             content = await loop.run_in_executor(None, MediaSyncEngine._read_file, str(scan.source_sub_path))
                             if not content:
                                 raise ValueError(f"External ASS file is empty or unreadable: {scan.source_sub_path}")
-                            fp = await asyncio.to_thread(MediaSyncEngine._fingerprint, scan.source_sub_path)
+                            sub_entry = dir_cache.lookup_entry(scan.source_sub_path)
+                            fp = await asyncio.to_thread(
+                                MediaSyncEngine._fingerprint, scan.source_sub_path, dir_entry=sub_entry
+                            )
                             await loop.run_in_executor(
                                 None,
                                 functools.partial(
@@ -566,11 +854,13 @@ async def auto_extract_embedded_subs_for_episodes(
                                 scanner=scanner,
                                 dir_index=dir_index,
                                 dir_files=dir_files_snapshot,
+                                media_dir_entry=media_dir_entry,
+                                dir_entries=dir_entries,
                                 invalidate_cache=False,
                                 update_stats=False,
                             )
                             if isinstance(res, dict):
-                                await _refresh_dir_index_entry_async(media_path, res.get("sidecar_path"))
+                                await dir_cache.refresh_after_sidecar_write(media_path, res.get("sidecar_path"))
                             extracted_count += 1
                             imported = True
                             logger.info(f"Auto-extracted embedded ASS subtitle for {project_name}/{ep_name}")
@@ -585,7 +875,10 @@ async def auto_extract_embedded_subs_for_episodes(
                             content = await loop.run_in_executor(None, MediaSyncEngine._read_file, str(scan.source_sub_path))
                             if not content:
                                 raise ValueError(f"External SRT file is empty or unreadable: {scan.source_sub_path}")
-                            fp = await asyncio.to_thread(MediaSyncEngine._fingerprint, scan.source_sub_path)
+                            sub_entry = dir_cache.lookup_entry(scan.source_sub_path)
+                            fp = await asyncio.to_thread(
+                                MediaSyncEngine._fingerprint, scan.source_sub_path, dir_entry=sub_entry
+                            )
                             await loop.run_in_executor(
                                 None,
                                 functools.partial(
@@ -608,7 +901,15 @@ async def auto_extract_embedded_subs_for_episodes(
 
                 else:
                     # General / standard: check external subtitles first (SRT or ASS)
-                    if scan.has_source_sub and scan.source_sub_path and await asyncio.to_thread(Path(scan.source_sub_path).exists):
+                    ext_sub_exists = False
+                    sub_entry = None
+                    if scan.has_source_sub and scan.source_sub_path:
+                        if dir_cache.has_accessible_dir(scan.source_sub_path):
+                            sub_entry = dir_cache.lookup_entry(scan.source_sub_path)
+                            ext_sub_exists = sub_entry is not None
+                        else:
+                            ext_sub_exists = await asyncio.to_thread(Path(scan.source_sub_path).exists)
+                    if ext_sub_exists:
                         ext = Path(scan.source_sub_path).suffix.lower()
                         if progress_callback:
                             progress_callback(f"Found external {ext.upper()} subtitle for {ep_name}. Importing...")
@@ -616,7 +917,9 @@ async def auto_extract_embedded_subs_for_episodes(
                             content = await loop.run_in_executor(None, MediaSyncEngine._read_file, str(scan.source_sub_path))
                             if not content:
                                 raise ValueError(f"External subtitle file is empty or unreadable: {scan.source_sub_path}")
-                            fp = await asyncio.to_thread(MediaSyncEngine._fingerprint, scan.source_sub_path)
+                            fp = await asyncio.to_thread(
+                                MediaSyncEngine._fingerprint, scan.source_sub_path, dir_entry=sub_entry
+                            )
                             await loop.run_in_executor(
                                 None,
                                 functools.partial(
@@ -656,11 +959,13 @@ async def auto_extract_embedded_subs_for_episodes(
                                 scanner=scanner,
                                 dir_index=dir_index,
                                 dir_files=dir_files_snapshot,
+                                media_dir_entry=media_dir_entry,
+                                dir_entries=dir_entries,
                                 invalidate_cache=False,
                                 update_stats=False,
                             )
                             if isinstance(res, dict):
-                                await _refresh_dir_index_entry_async(media_path, res.get("sidecar_path"))
+                                await dir_cache.refresh_after_sidecar_write(media_path, res.get("sidecar_path"))
                             extracted_count += 1
                             imported = True
                             logger.info(f"Auto-extracted embedded subtitle for {project_name}/{ep_name}")
