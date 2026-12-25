@@ -149,6 +149,28 @@ def _resolve_and_verify_media_file_sync(resolver: PathResolver, raw_path: str, e
     return None
 
 
+def _resolve_and_validate_media_file_sync(
+    resolver: PathResolver,
+    raw_path: str,
+    ep_name: str,
+    global_config: Dict,
+) -> tuple[Optional[str], Optional[str], Optional[str]]:
+    """Resolve media file and validate runtime root containment off the event loop."""
+    from utils.media_roots import runtime_roots, validate_runtime_path_in_roots
+
+    allowed_roots = runtime_roots(global_config)
+    resolved_media = _resolve_and_verify_media_file_sync(resolver, raw_path, ep_name)
+    if not resolved_media:
+        return None, None, None
+
+    ok_root, safe_resolved, reason = validate_runtime_path_in_roots(
+        resolved_media, allowed_roots, must_exist=True, expect_dir=False
+    )
+    if not ok_root or safe_resolved is None:
+        return None, resolved_media, reason
+    return str(safe_resolved), None, None
+
+
 @router.get("/projects/{project_name}/episodes/{episode_name}/embedded/probe")
 async def probe_episode_embedded(project_name: str, episode_name: str, force_refresh: bool = False):
     """Probe the media container linked to an episode and return diagnostic analysis of all subtitle tracks."""
@@ -158,39 +180,38 @@ async def probe_episode_embedded(project_name: str, episode_name: str, force_ref
 
     media_path = ep_meta.get("arr_media_path")
     if media_path:
-        from utils.media_roots import runtime_roots, validate_runtime_path_in_roots
-
-        allowed_roots = runtime_roots(global_config)
         resolver = PathResolver(global_config.get("arr_path_mappings", []))
         try:
-            resolved_media = await asyncio.wait_for(
-                asyncio.to_thread(_resolve_and_verify_media_file_sync, resolver, media_path, episode_name),
+            safe_media, blocked_media, blocked_reason = await asyncio.wait_for(
+                asyncio.to_thread(
+                    _resolve_and_validate_media_file_sync,
+                    resolver,
+                    media_path,
+                    episode_name,
+                    global_config,
+                ),
                 timeout=5.0,
             )
-            if resolved_media:
-                ok_root, safe_resolved, reason = validate_runtime_path_in_roots(
-                    resolved_media, allowed_roots, must_exist=True, expect_dir=False
+            if blocked_media is not None:
+                logger.warning(
+                    "Blocked embedded probe for unsafe or out-of-root media path %r (%s/%s): %s",
+                    blocked_media,
+                    project_name,
+                    episode_name,
+                    blocked_reason,
                 )
-                if not ok_root or safe_resolved is None:
-                    logger.warning(
-                        "Blocked embedded probe for unsafe or out-of-root media path %r (%s/%s): %s",
-                        resolved_media,
+                media_path = None
+            elif safe_media is not None:
+                media_path = safe_media
+                if ep_meta.get("arr_media_path") != media_path:
+                    ep_meta["arr_media_path"] = media_path
+                    await asyncio.to_thread(
+                        storage.save_episode_metadata,
                         project_name,
                         episode_name,
-                        reason,
+                        ep_meta,
+                        update_stats=False,
                     )
-                    media_path = None
-                else:
-                    media_path = str(safe_resolved)
-                    if ep_meta.get("arr_media_path") != media_path:
-                        ep_meta["arr_media_path"] = media_path
-                        await asyncio.to_thread(
-                            storage.save_episode_metadata,
-                            project_name,
-                            episode_name,
-                            ep_meta,
-                            update_stats=False,
-                        )
             else:
                 media_path = None
         except asyncio.TimeoutError:
@@ -298,7 +319,7 @@ async def extract_episode_embedded(project_name: str, episode_name: str, request
 
     if request.auto_translate:
         from services.queue_service import enqueue_translation, PRIORITY_MANUAL
-        enqueue_translation(project_name, episode_name, PRIORITY_MANUAL)
+        await asyncio.to_thread(enqueue_translation, project_name, episode_name, PRIORITY_MANUAL)
 
     return res
 
@@ -738,7 +759,13 @@ async def _extract_batch(job_id: str, project_name: str, episode_names: Optional
                     ))
                     update_job(job_id, log=f"[{ep_name}] ✓ Extracted {chosen_track.output_format.upper()} to {sidecar.name} "
                                            f"and imported {res.get('line_count', 0)} cues.")
-                    if not _is_cancelled() and translate_after and enqueue_translation(project_name, ep_name, PRIORITY_MANUAL, translate_options):
+                    if (
+                        not _is_cancelled()
+                        and translate_after
+                        and await asyncio.to_thread(
+                            enqueue_translation, project_name, ep_name, PRIORITY_MANUAL, translate_options
+                        )
+                    ):
                         queued_for_translation += 1
                         if engine_is_agent:
                             problem = await asyncio.to_thread(
@@ -827,7 +854,7 @@ async def _extract_batch(job_id: str, project_name: str, episode_names: Optional
 
 
 @router.post("/projects/{project_name}/embedded/extract-all")
-async def batch_extract_embedded_endpoint(project_name: str, background_tasks: BackgroundTasks, request: BatchExtractEmbeddedRequest):
+def batch_extract_embedded_endpoint(project_name: str, background_tasks: BackgroundTasks, request: BatchExtractEmbeddedRequest):
     """Trigger a batch extraction job for embedded ASS tracks across multiple episodes."""
     proj_meta = storage.load_project_metadata(project_name)
     if not proj_meta:

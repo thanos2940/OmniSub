@@ -66,7 +66,7 @@ def _build_arr_engine(
 
 
 @router.get("/integrations/arr/status")
-async def arr_status():
+def arr_status():
     """Return connection status for Sonarr and Radarr."""
     config = storage.load_global_config()
     return {
@@ -84,7 +84,7 @@ async def arr_status():
 
 
 @router.get("/integrations/webhooks")
-async def webhook_urls():
+def webhook_urls():
     """The Sonarr/Radarr webhook paths with the stored token, for Settings to show and copy.
 
     Settings masks ``webhook_secret``, so the page cannot build these itself. This route sits under
@@ -147,8 +147,9 @@ def _resolve_test_target(requested_url: Optional[str], requested_key: Optional[s
 @router.post("/integrations/sonarr/test")
 async def sonarr_test(request: Optional[ArrTestRequest] = None):
     """Test Sonarr connection with saved or provided settings."""
-    config = storage.load_global_config()
-    target_url, target_key = _resolve_test_target(
+    config = await asyncio.to_thread(storage.load_global_config)
+    target_url, target_key = await asyncio.to_thread(
+        _resolve_test_target,
         request and (request.url or request.sonarr_url),
         request and (request.api_key or request.sonarr_api_key),
         config.get("sonarr_url") or "http://localhost:8989",
@@ -165,8 +166,9 @@ async def sonarr_test(request: Optional[ArrTestRequest] = None):
 @router.post("/integrations/radarr/test")
 async def radarr_test(request: Optional[ArrTestRequest] = None):
     """Test Radarr connection with saved or provided settings."""
-    config = storage.load_global_config()
-    target_url, target_key = _resolve_test_target(
+    config = await asyncio.to_thread(storage.load_global_config)
+    target_url, target_key = await asyncio.to_thread(
+        _resolve_test_target,
         request and (request.url or request.radarr_url),
         request and (request.api_key or request.radarr_api_key),
         config.get("radarr_url") or "http://localhost:7878",
@@ -184,8 +186,9 @@ async def radarr_test(request: Optional[ArrTestRequest] = None):
 async def plex_test(request: Optional[PlexTestRequest] = None):
     """Test the Plex connection with saved or provided settings; lists the server's libraries."""
     from services.autopilot.plex import check_connection
-    config = storage.load_global_config()
-    url, token = _resolve_test_target(
+    config = await asyncio.to_thread(storage.load_global_config)
+    url, token = await asyncio.to_thread(
+        _resolve_test_target,
         request and (request.url or request.plex_url),
         request and (request.token or request.plex_token),
         config.get("plex_url") or "http://localhost:32400",
@@ -200,8 +203,9 @@ async def plex_test(request: Optional[PlexTestRequest] = None):
 async def jellyfin_test(request: Optional[MediaServerTestRequest] = None):
     """Test the Jellyfin connection with saved or provided settings."""
     from services.autopilot.jellyfin import check_connection
-    config = storage.load_global_config()
-    url, api_key = _resolve_test_target(
+    config = await asyncio.to_thread(storage.load_global_config)
+    url, api_key = await asyncio.to_thread(
+        _resolve_test_target,
         request and (request.url or request.jellyfin_url),
         request and (request.api_key or request.jellyfin_api_key),
         config.get("jellyfin_url") or "http://localhost:8096",
@@ -216,8 +220,9 @@ async def jellyfin_test(request: Optional[MediaServerTestRequest] = None):
 async def emby_test(request: Optional[MediaServerTestRequest] = None):
     """Test the Emby connection with saved or provided settings."""
     from services.autopilot.jellyfin import check_connection
-    config = storage.load_global_config()
-    url, api_key = _resolve_test_target(
+    config = await asyncio.to_thread(storage.load_global_config)
+    url, api_key = await asyncio.to_thread(
+        _resolve_test_target,
         request and (request.url or request.emby_url),
         request and (request.api_key or request.emby_api_key),
         config.get("emby_url") or "http://localhost:8096",
@@ -290,7 +295,7 @@ async def arr_test_path(request: PathTestRequest):
 
 
 @router.post("/integrations/sonarr/sync")
-async def sonarr_sync(
+def sonarr_sync(
     background_tasks: BackgroundTasks,
     request: Optional[ArrSyncRequest] = None,
 ):
@@ -304,7 +309,7 @@ async def sonarr_sync(
 
 
 @router.post("/integrations/radarr/sync")
-async def radarr_sync(
+def radarr_sync(
     background_tasks: BackgroundTasks,
     request: Optional[ArrSyncRequest] = None,
 ):
@@ -318,7 +323,7 @@ async def radarr_sync(
 
 
 @router.post("/integrations/arr/sync")
-async def arr_sync_all(
+def arr_sync_all(
     background_tasks: BackgroundTasks,
     request: Optional[ArrSyncRequest] = None,
 ):
@@ -341,7 +346,7 @@ async def _run_arr_sync(job_id: str, source: str = "both", sync_req: Optional[Ar
             progress=5.0,
             message=f"Starting {source} sync (ASS: {'enabled' if scan_ass else 'skipped'}, Embedded probe: {'enabled' if extract_embedded else 'disabled'})...",
         )
-        config = storage.load_global_config()
+        config = await asyncio.to_thread(storage.load_global_config)
         engine = _build_arr_engine(config, scan_ass=scan_ass, extract_embedded_ass=extract_embedded)
 
         # Override enabled flags based on requested source
@@ -372,7 +377,6 @@ async def _run_arr_sync(job_id: str, source: str = "both", sync_req: Optional[Ar
             result=result.to_dict(),
         )
         try:
-            import asyncio
             from utils import metadata_index
             await asyncio.to_thread(metadata_index.ensure_populated)
         except Exception:
@@ -392,7 +396,7 @@ async def arr_library():
 
 
 @router.post("/integrations/arr/library/{project_name}/disable")
-async def arr_disable_entry(project_name: str):
+def arr_disable_entry(project_name: str):
     """Manually disable a synced library entry."""
     meta = storage.load_project_metadata(project_name)
     if not meta:
@@ -409,7 +413,7 @@ async def arr_disable_entry(project_name: str):
 
 
 @router.post("/integrations/arr/library/{project_name}/enable")
-async def arr_enable_entry(project_name: str):
+def arr_enable_entry(project_name: str):
     """Re-enable a previously disabled library entry."""
     meta = storage.load_project_metadata(project_name)
     if not meta:
@@ -512,7 +516,7 @@ _RENAMED_FILES = {"sonarr": ("series", "renamedEpisodeFiles"), "radarr": ("movie
 async def _validate_webhook_paths(source: str, payload: Dict) -> None:
     """Refuse a webhook with an unacceptable path (outside the mapped folders in strict mode)."""
     from utils.media_roots import validate_webhook_media_paths
-    cfg = storage.load_global_config() or {}
+    cfg = await asyncio.to_thread(storage.load_global_config) or {}
     path_err = await asyncio.to_thread(validate_webhook_media_paths, source, payload, cfg)
     if path_err:
         label = source.capitalize()
@@ -559,7 +563,7 @@ async def sonarr_webhook(
     x_omnisub_token: Optional[str] = Header(None),
 ):
     """Receive Sonarr events: the Autopilot takes them when it is on, otherwise the library entry is refreshed."""
-    _verify_webhook_token(token, x_omnisub_token)
+    await asyncio.to_thread(_verify_webhook_token, token, x_omnisub_token)
 
     # INT-P1-06: Synchronous webhook payload validation
     val_err = MediaSyncEngine.validate_sonarr_payload(payload)
@@ -574,7 +578,7 @@ async def sonarr_webhook(
     logger.info(f"Sonarr webhook: {event_type}")
     if event_type == "Test":
         return {"status": "success", "message": "Webhook connection verified"}
-    autopilot = _autopilot_enabled()
+    autopilot = await asyncio.to_thread(_autopilot_enabled)
     if event_type not in ("Download", "EpisodeFileRenamed", "Rename")             and not (autopilot and event_type in _AUTOPILOT_EXTRA_EVENTS["sonarr"]):
         return {"status": "ignored", "eventType": event_type}
     if event_type == "Rename":
@@ -622,7 +626,7 @@ async def radarr_webhook(
     x_omnisub_token: Optional[str] = Header(None),
 ):
     """Receive Radarr events: the Autopilot takes them when it is on, otherwise the library entry is refreshed."""
-    _verify_webhook_token(token, x_omnisub_token)
+    await asyncio.to_thread(_verify_webhook_token, token, x_omnisub_token)
 
     # INT-P1-06: Synchronous webhook payload validation
     val_err = MediaSyncEngine.validate_radarr_payload(payload)
@@ -637,7 +641,7 @@ async def radarr_webhook(
     logger.info(f"Radarr webhook: {event_type}")
     if event_type == "Test":
         return {"status": "success", "message": "Webhook connection verified"}
-    autopilot = _autopilot_enabled()
+    autopilot = await asyncio.to_thread(_autopilot_enabled)
     if event_type not in ("Download", "MovieFileRenamed", "Rename")             and not (autopilot and event_type in _AUTOPILOT_EXTRA_EVENTS["radarr"]):
         return {"status": "ignored", "eventType": event_type}
     if event_type == "Rename":
@@ -675,7 +679,8 @@ async def _process_sonarr_webhook(payload: Dict):
     """Background, Autopilot off: import the downloaded episode into the library. Never translates."""
     try:
         from utils.srt_parser import parse_srt
-        engine = _build_arr_engine(storage.load_global_config())
+        config = await asyncio.to_thread(storage.load_global_config)
+        engine = _build_arr_engine(config)
         await engine.process_sonarr_webhook(payload, storage, parse_srt)
     except Exception as e:
         logger.error(f"Sonarr webhook processing failed: {e}", exc_info=True)
@@ -685,7 +690,8 @@ async def _process_radarr_webhook(payload: Dict):
     """Background, Autopilot off: import the downloaded movie into the library. Never translates."""
     try:
         from utils.srt_parser import parse_srt
-        engine = _build_arr_engine(storage.load_global_config())
+        config = await asyncio.to_thread(storage.load_global_config)
+        engine = _build_arr_engine(config)
         await engine.process_radarr_webhook(payload, storage, parse_srt)
     except Exception as e:
         logger.error(f"Radarr webhook processing failed: {e}", exc_info=True)
@@ -698,7 +704,8 @@ async def _process_sonarr_rename(payload: Dict):
     try:
         from utils.srt_parser import parse_srt
         from integrations import sonarr as sonarr_api
-        engine = _build_arr_engine(storage.load_global_config())
+        config = await asyncio.to_thread(storage.load_global_config)
+        engine = _build_arr_engine(config)
         series = payload.get("series") or {}
         if not (engine.sonarr.enabled and engine.sonarr.api_key) or series.get("id") is None:
             logger.warning("Sonarr rename webhook: Sonarr is not configured; the renamed files wait for the next sync")
@@ -728,7 +735,8 @@ async def _process_radarr_rename(payload: Dict):
     single-file rename does."""
     try:
         from utils.srt_parser import parse_srt
-        engine = _build_arr_engine(storage.load_global_config())
+        config = await asyncio.to_thread(storage.load_global_config)
+        engine = _build_arr_engine(config)
         movie = payload.get("movie") or {}
         for f in payload.get("renamedMovieFiles") or []:
             try:
@@ -753,7 +761,7 @@ async def playback_webhook(
     (services/playback.py). Carries the webhook token like the Sonarr/Radarr webhooks."""
     if source not in ("plex", "tautulli", "jellyfin", "emby"):
         raise HTTPException(status_code=404, detail="Not found")
-    _verify_webhook_token(token, x_omnisub_token)
+    await asyncio.to_thread(_verify_webhook_token, token, x_omnisub_token)
     from services import playback
     content_type = request.headers.get("content-type", "")
     form = None
