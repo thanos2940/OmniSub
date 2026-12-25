@@ -1,4 +1,5 @@
 import asyncio
+import os
 import time
 from pathlib import Path
 from unittest.mock import patch
@@ -182,16 +183,24 @@ async def test_shared_season_dir_single_iterdir_and_immutable_snapshots(isolate_
     monkeypatch.setattr(embedded_subs, "extract_track", fast_extract)
 
     orig_iterdir = Path.iterdir
+    orig_scandir = os.scandir
     orig_scan_file = SubtitleScannerService.scan_media_file
     iterdir_calls = 0
+    scandir_calls = 0
     dir_files_types = []
 
     def spy_iterdir(self: Path):
         nonlocal iterdir_calls
         if self == season_dir:
             iterdir_calls += 1
-            time.sleep(0.03)
         return orig_iterdir(self)
+
+    def spy_scandir(path=".", *args, **kwargs):
+        nonlocal scandir_calls
+        if Path(path) == season_dir:
+            scandir_calls += 1
+            time.sleep(0.03)
+        return orig_scandir(path, *args, **kwargs)
 
     def spy_scan_file(self, media_path, dir_index=None, dir_files=None):
         if dir_files is not None:
@@ -199,6 +208,7 @@ async def test_shared_season_dir_single_iterdir_and_immutable_snapshots(isolate_
         return orig_scan_file(self, media_path, dir_index=dir_index, dir_files=dir_files)
 
     monkeypatch.setattr(Path, "iterdir", spy_iterdir)
+    monkeypatch.setattr(os, "scandir", spy_scandir)
     monkeypatch.setattr(SubtitleScannerService, "scan_media_file", spy_scan_file)
 
     # 1. _extract_batch
@@ -206,19 +216,22 @@ async def test_shared_season_dir_single_iterdir_and_immutable_snapshots(isolate_
     await _extract_batch(job_id, project_name, ep_names, force=True, migrate_srt=False, prefer=None, translate_after=False)
     assert jobs[job_id].status == "completed"
     assert jobs[job_id].result["extracted"] == len(ep_names)
-    assert iterdir_calls == 1, f"Expected 1 iterdir() for season_dir in _extract_batch, got {iterdir_calls}"
+    assert iterdir_calls == 0, f"Expected 0 iterdir() calls for season_dir in _extract_batch, got {iterdir_calls}"
+    assert scandir_calls == 1, f"Expected 1 scandir() for season_dir in _extract_batch, got {scandir_calls}"
     assert dir_files_types and all(t is tuple for t in dir_files_types), (
         f"Expected immutable tuple dir_files snapshots in _extract_batch, got {dir_files_types}"
     )
 
     # 2. auto_extract_embedded_subs_for_episodes
-    iterdir_calls = 0
-    dir_files_types.clear()
     for sc in season_dir.glob("*.ass"):
         sc.unlink()
+    iterdir_calls = 0
+    scandir_calls = 0
+    dir_files_types.clear()
     extracted = await auto_extract_embedded_subs_for_episodes(project_name, ep_names, force=True)
     assert extracted == len(ep_names)
-    assert iterdir_calls == 1, f"Expected 1 iterdir() for season_dir in auto_extract, got {iterdir_calls}"
+    assert iterdir_calls == 0, f"Expected 0 iterdir() calls for season_dir in auto_extract, got {iterdir_calls}"
+    assert scandir_calls == 1, f"Expected 1 scandir() for season_dir in auto_extract, got {scandir_calls}"
     assert dir_files_types and all(t is tuple for t in dir_files_types), (
         f"Expected immutable tuple dir_files snapshots in auto_extract, got {dir_files_types}"
     )
