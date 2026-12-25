@@ -17,7 +17,7 @@ from utils.translation_lookup import set_entry_translation
 from utils.srt_parser import build_scene_ast, build_macro_chunks, get_scene_context_hint
 from utils.llm_utils import strip_reasoning_blocks
 from utils.structured_output import parse_structured
-from utils.rate_limiter import translation_rate_limiter, active_model_var
+from utils.rate_limiter import per_model_rate_limiter, active_model_var
 from utils.translation_memory import (
     build_glossary_matcher,
     build_priority_glossary_block,
@@ -526,7 +526,7 @@ async def _process_batch_translation(
                 episode_name=ep_name,
                 target_lang=target_lang,
                 shared_agent=shared_agent,
-                rate_limiter=translation_rate_limiter,
+                rate_limiter=per_model_rate_limiter.get_limiter(model),
                 semaphore=semaphore,
                 global_config=global_config,
                 total_episodes=total,

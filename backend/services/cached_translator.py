@@ -127,8 +127,6 @@ async def generate_cached(model: str, user_prompt: str, cache_name=None,
     from utils.api_call_wrapper import rate_limited_call
     from utils.rate_limiter import per_model_rate_limiter
 
-    limiter = per_model_rate_limiter.get_limiter(model)
-
     async def _do_call():
         return await asyncio.to_thread(
             client.models.generate_content, model=effective_model, contents=effective_prompt, config=cfg
@@ -141,6 +139,7 @@ async def generate_cached(model: str, user_prompt: str, cache_name=None,
     # drop cached_content, restore system_instruction, notify the caller, and retry once uncached.
     cache_fallback_used = False
     for attempt in range(4):
+        limiter = per_model_rate_limiter.get_limiter(effective_model)
         try:
             resp = await rate_limited_call(_do_call, rate_limiter=limiter)
             break

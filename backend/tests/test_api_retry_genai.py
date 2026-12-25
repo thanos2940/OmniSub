@@ -175,3 +175,184 @@ def test_rate_limited_call_sync_applies_bounded_jitter_and_respects_retry_after(
     assert sleeps[0] > 4.0
     assert sleeps[0] == pytest.approx(4.5)
 
+
+@pytest.mark.asyncio
+async def test_concurrent_503_burst_coordinates_shared_backoff_and_deduplicates_epoch_async(monkeypatch):
+    """A concurrent 503 burst sets shared backoff, advances epoch once, notifies concurrency once, and avoids double-sleep."""
+    import asyncio
+    import google.api_core.exceptions
+    import utils.api_call_wrapper as wrapper_mod
+    from utils.concurrency_controller import concurrency_manager
+    from utils.rate_limiter import RateLimiter
+
+    limiter = RateLimiter(requests_per_minute=600, daily_limit=1500, model_name="gemini-2.5-flash")
+    wrapper_sleeps = []
+    limiter_sleeps = []
+    rate_limit_notifications = []
+    daily_limit_triggers = []
+
+    async def fake_wrapper_sleep(duration):
+        wrapper_sleeps.append(duration)
+
+    async def fake_limiter_sleep(duration):
+        limiter_sleeps.append(duration)
+        # Fast-forward backoff window once a worker waits on acquire()
+        limiter._backoff_until = 0.0
+
+    monkeypatch.setattr(wrapper_mod.asyncio, "sleep", fake_wrapper_sleep)
+    monkeypatch.setattr("utils.rate_limiter.asyncio.sleep", fake_limiter_sleep)
+    monkeypatch.setattr(
+        concurrency_manager,
+        "on_rate_limited",
+        lambda model: rate_limit_notifications.append(model),
+    )
+    monkeypatch.setattr(
+        limiter,
+        "trigger_daily_limit",
+        lambda *args, **kwargs: daily_limit_triggers.append((args, kwargs)),
+    )
+
+    entered = asyncio.Event()
+    in_flight = {"count": 0}
+    attempts = {"w0": 0, "w1": 0, "w2": 0}
+
+    async def worker(worker_id: str, exc_factory):
+        async def _call():
+            attempts[worker_id] += 1
+            if attempts[worker_id] == 1:
+                in_flight["count"] += 1
+                if in_flight["count"] == 3:
+                    entered.set()
+                await entered.wait()
+                raise exc_factory()
+            return f"ok-{worker_id}"
+
+        return await rate_limited_call(
+            _call,
+            rate_limiter=limiter,
+            max_retries=2,
+            base_delay=2.0,
+            max_delay=10.0,
+        )
+
+    results = await asyncio.gather(
+        worker("w0", lambda: _server_error(503)),
+        worker("w1", lambda: google.api_core.exceptions.ServiceUnavailable("503 overloaded")),
+        worker("w2", lambda: _server_error(504)),
+    )
+
+    assert results == ["ok-w0", "ok-w1", "ok-w2"]
+    assert limiter._backoff_epoch == 1
+    assert rate_limit_notifications == ["gemini-2.5-flash"]
+    # Workers relied on limiter.acquire() shared backoff instead of local asyncio.sleep
+    assert wrapper_sleeps == []
+    assert len(limiter_sleeps) >= 1
+    # Backoff delay was bounded exponential (2.0s), never 60s default
+    assert all(d < 10.0 for d in limiter_sleeps)
+    # 502/503/504 must never latch daily quota
+    assert limiter._daily_exhausted is False
+    assert daily_limit_triggers == []
+
+
+def test_concurrent_503_burst_coordinates_shared_backoff_and_deduplicates_epoch_sync(monkeypatch):
+    """rate_limited_call_sync coordinates 502/503/504 overload bursts through shared RateLimiter without double-sleep."""
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+    import google.api_core.exceptions
+    import utils.api_call_wrapper as wrapper_mod
+    from utils.api_call_wrapper import rate_limited_call_sync
+    from utils.concurrency_controller import concurrency_manager
+    from utils.rate_limiter import RateLimiter
+
+    limiter = RateLimiter(requests_per_minute=600, daily_limit=1500, model_name="gemini-2.5-pro")
+    wrapper_sleeps = []
+    limiter_sleeps = []
+    rate_limit_notifications = []
+    daily_limit_triggers = []
+
+    monkeypatch.setattr(wrapper_mod.time, "sleep", lambda d: wrapper_sleeps.append(d))
+
+    def fake_limiter_sleep(duration):
+        limiter_sleeps.append(duration)
+        limiter._backoff_until = 0.0
+
+    monkeypatch.setattr("utils.rate_limiter.time.sleep", fake_limiter_sleep)
+    monkeypatch.setattr(
+        concurrency_manager,
+        "on_rate_limited",
+        lambda model: rate_limit_notifications.append(model),
+    )
+    monkeypatch.setattr(
+        limiter,
+        "trigger_daily_limit",
+        lambda *args, **kwargs: daily_limit_triggers.append((args, kwargs)),
+    )
+
+    barrier = threading.Barrier(3)
+
+    def worker(worker_id: str, exc_factory):
+        attempts = {"n": 0}
+
+        def _call():
+            attempts["n"] += 1
+            if attempts["n"] == 1:
+                barrier.wait(timeout=5.0)
+                raise exc_factory()
+            return f"ok-{worker_id}"
+
+        return rate_limited_call_sync(
+            _call,
+            rate_limiter=limiter,
+            max_retries=2,
+            base_delay=2.0,
+            max_delay=10.0,
+        )
+
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        futs = [
+            pool.submit(worker, "s0", lambda: _server_error(503)),
+            pool.submit(worker, "s1", lambda: google.api_core.exceptions.DeadlineExceeded("504 timeout")),
+            pool.submit(worker, "s2", lambda: _server_error(502)),
+        ]
+        results = [f.result(timeout=10.0) for f in futs]
+
+    assert results == ["ok-s0", "ok-s1", "ok-s2"]
+    assert limiter._backoff_epoch == 1
+    assert rate_limit_notifications == ["gemini-2.5-pro"]
+    assert wrapper_sleeps == []
+    assert len(limiter_sleeps) >= 1
+    assert all(d < 10.0 for d in limiter_sleeps)
+    assert limiter._daily_exhausted is False
+    assert daily_limit_triggers == []
+
+
+@pytest.mark.asyncio
+async def test_503_with_minimal_stub_without_report_rate_limit_still_retries_with_jitter(monkeypatch):
+    """Minimal stub limiters without report_rate_limit/get_stats still retry 503 with local jittered sleep."""
+    import utils.api_call_wrapper as wrapper_mod
+
+    class _MinimalStub:
+        async def acquire(self):
+            return None
+
+    sleeps = []
+
+    async def fake_sleep(duration):
+        sleeps.append(duration)
+
+    monkeypatch.setattr(wrapper_mod.asyncio, "sleep", fake_sleep)
+    monkeypatch.setattr(wrapper_mod.random, "uniform", lambda a, b: (a + b) * 0.5)
+
+    attempts = {"n": 0}
+
+    async def flaky():
+        attempts["n"] += 1
+        if attempts["n"] == 1:
+            raise _server_error(503)
+        return "ok-stub"
+
+    res = await rate_limited_call(flaky, rate_limiter=_MinimalStub(), max_retries=2, base_delay=2.0)
+    assert res == "ok-stub"
+    assert sleeps == [pytest.approx(2.25)]
+
+
