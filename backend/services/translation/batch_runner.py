@@ -801,7 +801,9 @@ async def _process_targeted_retranslation(job_id: str, project_name: str, affect
                             if 0 <= global_idx < len(parsed_srt) and _is_translatable_cue(
                                 parsed_srt[global_idx], translate_lyrics=translate_lyrics
                             ):
-                                new_text = item["text"]
+                                new_text = item.get("text") or ""
+                                if not new_text.strip():
+                                    continue
                                 for target_idx in [global_idx, *scene_followers_by_global.get(global_idx, ())]:
                                     if 0 <= target_idx < len(parsed_srt) and _is_translatable_cue(
                                         parsed_srt[target_idx], translate_lyrics=translate_lyrics
@@ -1015,10 +1017,13 @@ async def _process_retranslation_for_comparison(
                 llm_idx = item["index"] - 1
                 if 0 <= llm_idx < len(req.index_map):
                     global_idx = req.index_map[llm_idx]
+                    new_text = item.get("text") or ""
+                    if not new_text.strip():
+                        continue
                     if 0 <= global_idx < len(parsed_srt) and _is_translatable_cue(
                         parsed_srt[global_idx], translate_lyrics=translate_lyrics
                     ):
-                        translated_map[global_idx] = item["text"]
+                        translated_map[global_idx] = new_text
         else:
             from adk_agents.llm_factory import get_recommended_chunk_size
             configured_max = global_config.get("max_lines_per_scene", 450)
@@ -1123,10 +1128,13 @@ async def _process_retranslation_for_comparison(
                         llm_idx = item["index"] - 1
                         if 0 <= llm_idx < len(req.index_map):
                             global_idx = req.index_map[llm_idx]
+                            new_text = item.get("text") or ""
+                            if not new_text.strip():
+                                continue
                             if 0 <= global_idx < len(parsed_srt) and _is_translatable_cue(
                                 parsed_srt[global_idx], translate_lyrics=translate_lyrics
                             ):
-                                translated_map[global_idx] = item["text"]
+                                translated_map[global_idx] = new_text
 
             tasks = []
             for i, sc in enumerate(scenes):
@@ -1155,6 +1163,8 @@ async def _process_retranslation_for_comparison(
                         primary_lang_code=primary_code,
                     )
         for idx, new_text in translated_map.items():
+            if not new_text or not new_text.strip():
+                continue
             if 0 <= idx < len(parsed_srt) and _is_translatable_cue(
                 parsed_srt[idx], translate_lyrics=translate_lyrics
             ):
