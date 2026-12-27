@@ -8,6 +8,7 @@ import re
 from typing import Dict, List, NamedTuple, Optional, Sequence, Set, Tuple
 
 from utils.language_codes import to_code
+from utils.language_profiles import get_profile
 from utils.text_repair import _target_script, _visible, salvage_leak
 
 # Standard Modern Greek suffixes list, ordered from longest to shortest
@@ -441,6 +442,91 @@ def normalize_japanese_term(source: str, translation: str, japanese_work: bool) 
     return "".join(out)
 
 
+_ASCII_BOUNDARY_PREFIX = r"(?<![A-Za-z0-9_])"
+_ASCII_BOUNDARY_SUFFIX = r"(?![A-Za-z0-9_])"
+
+
+def _resolve_language_mode(lang: str) -> Tuple[str, bool, bool]:
+    """Resolve ``(target_code, is_non_space_delimited, is_korean)`` via ``get_profile``."""
+    profile = get_profile(lang)
+    target_code = profile.code if profile is not None else to_code(lang)
+    is_non_space_delimited = profile is not None and not profile.space_delimited
+    is_korean = target_code == "ko"
+    return target_code, is_non_space_delimited, is_korean
+
+
+def _normalize_for_substring(text: str) -> str:
+    """Strip subtitle markup, fold case and accents, and collapse whitespace."""
+    if not text:
+        return ""
+    cleaned = strip_subtitle_markup(text).lower()
+    cleaned = strip_accents_and_normalize(cleaned)
+    return " ".join(cleaned.split())
+
+
+def _is_ascii_or_latin_term(norm_term: str) -> bool:
+    """Return True when ``norm_term`` consists solely of ASCII or Latin characters."""
+    if not norm_term:
+        return False
+    if norm_term.isascii():
+        return True
+    return all(ch.isascii() or "LATIN" in unicodedata.name(ch, "") for ch in norm_term)
+
+
+@lru_cache(maxsize=512)
+def _compile_ascii_boundary_pattern(norm_term: str) -> re.Pattern:
+    """Compile an ASCII word-boundary regex for Latin/ASCII terms in unspaced text."""
+    return re.compile(
+        rf"{_ASCII_BOUNDARY_PREFIX}{re.escape(norm_term)}{_ASCII_BOUNDARY_SUFFIX}"
+    )
+
+
+def _match_non_space_delimited(
+    norm_haystack: str,
+    norm_term: str,
+    pattern: Optional[re.Pattern] = None,
+) -> bool:
+    """Match ``norm_term`` inside ``norm_haystack`` for ``space_delimited=False`` targets."""
+    if not norm_haystack or not norm_term:
+        return False
+    if pattern is not None:
+        return bool(pattern.search(norm_haystack))
+    if _is_ascii_or_latin_term(norm_term):
+        return bool(_compile_ascii_boundary_pattern(norm_term).search(norm_haystack))
+    return norm_term in norm_haystack
+
+
+def _is_hangul_syllable(ch: str) -> bool:
+    return "\uac00" <= ch <= "\ud7a3"
+
+
+def _korean_token_matches(token_nfc: str, term_nfc: str) -> bool:
+    """Match an exact NFC token or a Hangul-suffixed token prefix (e.g. attached particle)."""
+    if token_nfc == term_nfc:
+        return True
+    if len(token_nfc) <= len(term_nfc) or not token_nfc.startswith(term_nfc):
+        return False
+    suffix = token_nfc[len(term_nfc):]
+    return all(_is_hangul_syllable(ch) for ch in suffix)
+
+
+def _korean_tokens_contain(haystack_nfc: List[str], term_nfc: List[str]) -> bool:
+    """Check if ``haystack_nfc`` contains ``term_nfc`` with optional Hangul particle on the final token."""
+    n = len(term_nfc)
+    if n == 0 or len(haystack_nfc) < n:
+        return False
+    if n == 1:
+        target = term_nfc[0]
+        return any(_korean_token_matches(tok, target) for tok in haystack_nfc)
+    prefix = term_nfc[:-1]
+    last = term_nfc[-1]
+    prefix_len = n - 1
+    for i in range(len(haystack_nfc) - n + 1):
+        if haystack_nfc[i:i + prefix_len] == prefix and _korean_token_matches(haystack_nfc[i + prefix_len], last):
+            return True
+    return False
+
+
 def contains_term(
     haystack: str,
     term: str,
@@ -448,45 +534,62 @@ def contains_term(
     normalization: bool = True,
     stemming: bool = True
 ) -> bool:
-    """Check if haystack contains term, considering morphology."""
+    """Check if haystack contains term, considering language profile and morphology."""
     if not haystack or not term:
         return False
-        
+
     if not normalization:
         return term.lower() in strip_subtitle_markup(haystack).lower()
-        
+
+    target_code, is_non_space_delimited, is_korean = _resolve_language_mode(lang)
+
+    if is_non_space_delimited:
+        norm_haystack = _normalize_for_substring(haystack)
+        norm_term = _normalize_for_substring(term)
+        return _match_non_space_delimited(norm_haystack, norm_term)
+
     haystack_tokens = tokenize_and_normalize(haystack, lang, stem_tokens=False)
     term_tokens = tokenize_and_normalize(term, lang, stem_tokens=False)
-    
+
     if not term_tokens:
         return False
-        
+
     if is_sublist(term_tokens, haystack_tokens):
         return True
-        
-    if stemming and to_code(lang) == "el":
+
+    if is_korean:
+        haystack_nfc = [unicodedata.normalize("NFC", t) for t in haystack_tokens]
+        term_nfc = [unicodedata.normalize("NFC", t) for t in term_tokens]
+        if _korean_tokens_contain(haystack_nfc, term_nfc):
+            return True
+
+    if stemming and target_code == "el":
         haystack_stems = [stem_greek(t) for t in haystack_tokens]
         term_stems = [stem_greek(t) for t in term_tokens]
         if is_sublist(term_stems, haystack_stems):
             return True
-            
+
     return False
 
 
 class PreparedTarget:
     """Per-line tokenized/stemmed cache for target-language glossary checks."""
 
-    __slots__ = ("lower", "tokens", "token_set", "stems", "stem_set")
+    __slots__ = ("lower", "normalized", "tokens", "token_set", "nfc_tokens", "stems", "stem_set")
 
     def __init__(
         self,
         lower: str = "",
         tokens: Optional[List[str]] = None,
         token_set: Optional[Set[str]] = None,
+        normalized: str = "",
+        nfc_tokens: Optional[List[str]] = None,
     ) -> None:
         self.lower = lower
+        self.normalized = normalized
         self.tokens: List[str] = tokens if tokens is not None else []
         self.token_set: Set[str] = token_set if token_set is not None else set()
+        self.nfc_tokens: Optional[List[str]] = nfc_tokens
         self.stems: Optional[List[str]] = None
         self.stem_set: Optional[Set[str]] = None
 
@@ -595,7 +698,10 @@ class GlossaryTermIndex:
         self.target_lang = target_lang
         self.normalization = normalization
         self.stemming = stemming
-        self._use_target_stemming = stemming and to_code(target_lang) == "el"
+        target_code, is_non_space_delimited, is_korean = _resolve_language_mode(target_lang)
+        self._is_non_space_delimited = is_non_space_delimited
+        self._is_korean = is_korean
+        self._use_target_stemming = stemming and target_code == "el"
         self._is_greek_source = to_code(source_lang) == "el"
         self._size = len(entries)
         self._case_sensitive: Tuple[bool, ...] = (
@@ -611,8 +717,11 @@ class GlossaryTermIndex:
         self._src_substrings: List[Tuple[int, str, bool]] = []
 
         self._tgt_tokens: List[List[str]] = []
+        self._tgt_nfc_tokens: List[List[str]] = []
         self._tgt_stems: List[List[str]] = []
         self._tgt_lower: List[str] = []
+        self._tgt_normalized: List[str] = []
+        self._tgt_patterns: List[Optional[re.Pattern]] = []
 
         if not normalization:
             for idx, (src_term, tgt_term) in enumerate(entries):
@@ -640,11 +749,28 @@ class GlossaryTermIndex:
                         self._src_case_tokens[idx] = tuple(raw_src_toks)
                     src_lengths.add(len(src_toks))
 
+            if self._is_non_space_delimited:
+                norm_tgt = _normalize_for_substring(tgt_term) if tgt_term else ""
+                self._tgt_normalized.append(norm_tgt)
+                if norm_tgt and _is_ascii_or_latin_term(norm_tgt):
+                    self._tgt_patterns.append(_compile_ascii_boundary_pattern(norm_tgt))
+                else:
+                    self._tgt_patterns.append(None)
+                self._tgt_tokens.append([])
+                self._tgt_nfc_tokens.append([])
+                self._tgt_stems.append([])
+                continue
+
             if tgt_term:
                 tgt_toks = tokenize_and_normalize(tgt_term, target_lang, stem_tokens=False)
             else:
                 tgt_toks = []
             self._tgt_tokens.append(tgt_toks)
+
+            if self._is_korean and tgt_toks:
+                self._tgt_nfc_tokens.append([unicodedata.normalize("NFC", t) for t in tgt_toks])
+            else:
+                self._tgt_nfc_tokens.append([])
 
             if self._use_target_stemming and tgt_toks:
                 self._tgt_stems.append([stem_greek(t) for t in tgt_toks])
@@ -714,11 +840,13 @@ class GlossaryTermIndex:
         return sorted(matched)
 
     def prepare_target(self, text: str) -> PreparedTarget:
-        """Tokenize (or lowercase) a target line once; Greek stemming is computed lazily."""
+        """Prepare a target line once; Korean NFC tokens and Greek stems are computed lazily."""
         if not text:
             return PreparedTarget()
         if not self.normalization:
             return PreparedTarget(lower=strip_subtitle_markup(text).lower())
+        if self._is_non_space_delimited:
+            return PreparedTarget(normalized=_normalize_for_substring(text))
         tokens = tokenize_and_normalize(text, self.target_lang, stem_tokens=False)
         return PreparedTarget(tokens=tokens, token_set=set(tokens))
 
@@ -730,6 +858,13 @@ class GlossaryTermIndex:
             tgt_lower = self._tgt_lower[term_idx]
             return bool(tgt_lower) and (tgt_lower in prepared.lower)
 
+        if self._is_non_space_delimited:
+            return _match_non_space_delimited(
+                prepared.normalized,
+                self._tgt_normalized[term_idx],
+                pattern=self._tgt_patterns[term_idx],
+            )
+
         tgt_tokens = self._tgt_tokens[term_idx]
         if not tgt_tokens or not prepared.tokens:
             return False
@@ -739,6 +874,12 @@ class GlossaryTermIndex:
                 return True
         else:
             if tgt_tokens[0] in prepared.token_set and is_sublist(tgt_tokens, prepared.tokens):
+                return True
+
+        if self._is_korean:
+            if prepared.nfc_tokens is None:
+                prepared.nfc_tokens = [unicodedata.normalize("NFC", t) for t in prepared.tokens]
+            if _korean_tokens_contain(prepared.nfc_tokens, self._tgt_nfc_tokens[term_idx]):
                 return True
 
         if self._use_target_stemming:
