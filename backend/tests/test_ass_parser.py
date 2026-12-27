@@ -461,6 +461,18 @@ def test_whitespace_adjacent_edge_tags_parse_and_reconstruct():
         ("♪", "dialogue", True),
         ("123", "sign", True),
         ("", "dialogue", True),
+        # HTML-wrapped punctuation/symbols/filler/empty cues remain passthrough
+        ("<i>...</i>", None, True),
+        ("<i>...</i>", "dialogue", True),
+        ('<font color="#009900">♪</font>', None, True),
+        ("<i></i>", "dialogue", True),
+        ("<i>bbbbbbbb</i>", "sign", True),
+        ("<i>A</i>", "sign", True),
+        # HTML-wrapped dialogue stays translatable
+        ("<i>Hello</i>", None, False),
+        ("<i>Hello</i>", "dialogue", False),
+        ('<font color="#009900">Hello</font>', None, False),
+        ("<i>I</i>", "dialogue", False),
     ],
 )
 def test_is_untranslatable_text_scoping(text, kind, expected):
