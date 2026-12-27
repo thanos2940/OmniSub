@@ -373,10 +373,12 @@ def validate_lines(
     neighbouring source line. A drift ticket re-translates the line from its own
     source via the repair pass, which corrects the shift regardless of the wrong
     text currently there. ``glossary`` (optional) lets the drift audit use
-    verbatim proper nouns as extra anchors alongside digits. With ``translate_lyrics``
-    off, songs keep their source text on purpose and never get a ticket.
+    verbatim proper nouns as extra anchors alongside digits. Passthrough cues
+    (untranslatable ASS cues, filler/symbol cues, and songs when
+    ``translate_lyrics`` is off) keep their source text on purpose and never
+    get a ticket.
     """
-    from services.translation.cue_dedup import is_song_cue
+    from services.translation.cue_dedup import is_passthrough_cue
     issues_by_index: Dict[int, List[str]] = {}
     target_lang_name = "Greek" if _is_greek_code(target_lang_code) else target_lang_code
     glossary_entries, glossary_index = _build_glossary_index(glossary, target_lang_name, vocab=vocab)
@@ -385,7 +387,7 @@ def validate_lines(
         original = (line.get("original") or "").strip()
         if not original:
             continue
-        if not translate_lyrics and is_song_cue(line):
+        if is_passthrough_cue(line, translate_lyrics=translate_lyrics):
             continue
         translated = get_entry_translation(
             line,
@@ -415,7 +417,7 @@ def validate_lines(
             _verbatim_terms(glossary),
             primary_lang_code=primary_code,
         ):
-            if not translate_lyrics and is_song_cue(parsed_srt[t["index"]]):
+            if is_passthrough_cue(parsed_srt[t["index"]], translate_lyrics=translate_lyrics):
                 continue
             issues_by_index.setdefault(t["index"], []).extend(t["issues"])
     except Exception as e:  # detection must never break the pipeline
@@ -558,6 +560,7 @@ async def run_repair_pass(
     vocab: Optional[Set[str]] = None,
     cache_name: Optional[str] = None,
     on_cache_invalidated: Optional[Callable[[str], Any]] = None,
+    translate_lyrics: bool = True,
 ) -> int:
     """Apply one batched LLM repair call for all tickets. Returns lines fixed.
 
@@ -566,6 +569,16 @@ async def run_repair_pass(
     that fail validation or are missing are rejected without wiping unrelated
     review flags.
     """
+    if not tickets:
+        return 0
+
+    from services.translation.cue_dedup import is_passthrough_cue
+
+    tickets = [
+        t
+        for t in tickets
+        if not is_passthrough_cue(parsed_srt[t["index"]], translate_lyrics=translate_lyrics)
+    ]
     if not tickets:
         return 0
 
@@ -685,6 +698,9 @@ async def run_repair_pass(
                 resolved_issues=[],
                 residual_issues=t.get("issues") or [],
             )
+            continue
+
+        if is_passthrough_cue(parsed_srt[idx], translate_lyrics=translate_lyrics):
             continue
 
         set_entry_translation(
