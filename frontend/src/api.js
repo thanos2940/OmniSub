@@ -338,12 +338,24 @@ export const api = {
     generateCharacters: (project, model) => axios.post(`${API_URL}/projects/${encodeURIComponent(project)}/characters/generate`, null, { params: { model }, ...JOB_START }),
 
     // Review Queue
-    // GET returns { items: [...], count: N }
-    getReviewQueue: (project, episode = null) => {
-        const params = episode ? { episode } : {};
-        return axios.get(`${API_URL}/projects/${encodeURIComponent(project)}/review-queue`, { params });
+    // GET returns { items: [...], count: N } (or { items, count, total, limit, offset, has_more } when paginated)
+    getReviewQueue: (project, episode = null, options = {}) => {
+        const isOptionsObj = episode !== null && typeof episode === 'object';
+        const ep = isOptionsObj ? (episode.episode ?? null) : episode;
+        const opts = isOptionsObj ? episode : (options || {});
+        const { limit = null, offset = null, etag = null, signal = undefined } = opts;
+        const params = {};
+        if (ep) params.episode = ep;
+        if (limit != null) params.limit = limit;
+        if (offset != null) params.offset = offset;
+        return conditionalGet(`${API_URL}/projects/${encodeURIComponent(project)}/review-queue`, { params, etag, signal });
     },
-    getGlobalReviewQueue: (params = {}) => axios.get(`${API_URL}/projects/review-queue`, { params }),
+    getGlobalReviewQueue: (params = {}, options = {}) => {
+        const { etag: paramEtag, signal: paramSignal, ...queryParams } = params || {};
+        const etag = options?.etag ?? paramEtag ?? null;
+        const signal = options?.signal ?? paramSignal;
+        return conditionalGet(`${API_URL}/projects/review-queue`, { params: queryParams, etag, signal });
+    },
     // Lightweight badge count — no flagged-line data, just the number.
     getGlobalReviewCount: (signal = undefined, etag = null) => conditionalGet(`${API_URL}/projects/review-queue/count`, { signal, etag }),
     // POST /review-queue/resolve?episode_name=X&line_index=N&translated_text=...

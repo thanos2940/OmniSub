@@ -605,6 +605,118 @@ describe('ReviewQueuePanel', () => {
         expect(document.getElementById(`queue-item-${keys[currentExpandedLimit]}`).querySelector('textarea')).toBeInTheDocument();
         expect(Element.prototype.scrollIntoView).toHaveBeenCalled();
     });
+
+    it('requests limit=40&offset=0 on mount, shows total in badge and resolve-all prompt, and loads next page on scroll', async () => {
+        const page1 = Array.from({ length: 40 }, (_, i) => makeItem(i, { translated: `Page1 line ${i}` }));
+        const page2 = Array.from({ length: 40 }, (_, i) => makeItem(40 + i, { translated: `Page2 line ${40 + i}` }));
+
+        api.getReviewQueue
+            .mockResolvedValueOnce({
+                status: 200,
+                headers: { etag: 'W/"review-page-1"' },
+                data: { items: page1, count: 40, total: 120, limit: 40, offset: 0, has_more: true },
+            })
+            .mockResolvedValueOnce({
+                status: 200,
+                headers: { etag: 'W/"review-page-2"' },
+                data: { items: page2, count: 40, total: 120, limit: 40, offset: 40, has_more: true },
+            });
+
+        const { container } = render(
+            <MemoryRouter>
+                <ReviewQueuePanel projectName="ShowA" />
+            </MemoryRouter>
+        );
+
+        await waitFor(() => {
+            expect(document.getElementById(`queue-item-${getRowKey(page1[39], 'ShowA')}`)).toBeInTheDocument();
+        });
+
+        expect(api.getReviewQueue).toHaveBeenNthCalledWith(
+            1,
+            'ShowA',
+            null,
+            expect.objectContaining({ limit: 40, offset: 0, etag: null })
+        );
+        expect(screen.getByText('120')).toBeInTheDocument();
+
+        // Scroll near the bottom to trigger page 2 fetch
+        const scrollContainer = container.querySelector('.max-h-\\[600px\\]');
+        Object.defineProperty(scrollContainer, 'scrollHeight', { value: 2000, configurable: true });
+        Object.defineProperty(scrollContainer, 'clientHeight', { value: 600, configurable: true });
+        Object.defineProperty(scrollContainer, 'scrollTop', { value: 1350, configurable: true });
+        fireEvent.scroll(scrollContainer);
+
+        await waitFor(() => {
+            expect(api.getReviewQueue).toHaveBeenNthCalledWith(
+                2,
+                'ShowA',
+                null,
+                expect.objectContaining({ limit: 40, offset: 40 })
+            );
+        });
+        await waitFor(() => {
+            expect(document.getElementById(`queue-item-${getRowKey(page2[39], 'ShowA')}`)).toBeInTheDocument();
+        });
+
+        // Resolve All confirmation should display the full total (120), not just loaded rows
+        dialogs.confirm.mockResolvedValueOnce(false);
+        fireEvent.click(screen.getByRole('button', { name: /Resolve All/i }));
+        await waitFor(() => {
+            expect(dialogs.confirm).toHaveBeenCalledWith(expect.objectContaining({
+                message: expect.stringContaining('120 lines'),
+            }));
+        });
+    });
+
+    it('sends If-None-Match etag on refresh and preserves queue on HTTP 304', async () => {
+        const page1 = [
+            makeItem(0, { project_name: 'ShowA', translated: 'Keep me 0' }),
+            makeItem(1, { project_name: 'ShowA', translated: 'Keep me 1' }),
+        ];
+
+        api.getGlobalReviewQueue
+            .mockResolvedValueOnce({
+                status: 200,
+                headers: { etag: 'W/"global-etag-1"' },
+                data: { items: page1, count: 2, total: 2, limit: 40, offset: 0, has_more: false },
+            })
+            .mockResolvedValueOnce({
+                status: 304,
+                headers: { etag: 'W/"global-etag-1"' },
+                data: '',
+            });
+
+        render(
+            <MemoryRouter initialEntries={['/review']}>
+                <ReviewQueuePanel />
+            </MemoryRouter>
+        );
+
+        await waitFor(() => {
+            expect(document.getElementById(`queue-item-${getRowKey(page1[1])}`)).toBeInTheDocument();
+        });
+
+        expect(api.getGlobalReviewQueue).toHaveBeenNthCalledWith(
+            1,
+            { limit: 40, offset: 0 },
+            { etag: null }
+        );
+
+        fireEvent.click(screen.getByRole('button', { name: 'Refresh Queue' }));
+
+        await waitFor(() => {
+            expect(api.getGlobalReviewQueue).toHaveBeenNthCalledWith(
+                2,
+                { limit: 40, offset: 0 },
+                { etag: 'W/"global-etag-1"' }
+            );
+        });
+
+        // Items remain intact after 304 response
+        expect(document.getElementById(`queue-item-${getRowKey(page1[0])}`)).toBeInTheDocument();
+        expect(document.getElementById(`queue-item-${getRowKey(page1[1])}`)).toBeInTheDocument();
+    });
 });
 
 describe('ReviewLineResolver conformance cancellation and race protection', () => {
