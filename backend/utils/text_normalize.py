@@ -35,36 +35,55 @@ GREEK_SUFFIXES = [
 ]
 
 
+_GREEK_SUFFIX_MAX_LEN = max(len(s) for s in GREEK_SUFFIXES)
+_GREEK_SUFFIX_BUCKETS: Tuple[frozenset, ...] = tuple(
+    frozenset(s for s in GREEK_SUFFIXES if len(s) == length)
+    for length in range(_GREEK_SUFFIX_MAX_LEN + 1)
+)
+# Matches tokens already lowercase, accent-free, and free of final sigma ('ς', U+03C2).
+_PLAIN_LOWER_GREEK_RE = re.compile(r"[α-ρσ-ωa-z0-9_]*")
+
+
 def strip_accents_and_normalize(s: str) -> str:
     """Unicode NFD accent/diacritic folding."""
     nfd_form = unicodedata.normalize('NFD', s)
     return "".join(c for c in nfd_form if unicodedata.category(c) != 'Mn')
 
 
-def stem_greek(word: str) -> str:
-    """Lightweight suffix-stripping rules for Greek."""
-    word = word.lower()
-    word = strip_accents_and_normalize(word)
-    word = word.replace('ς', 'σ')
-    
-    if len(word) <= 3:
+@lru_cache(maxsize=16384)
+def _stem_greek_cached(word: str) -> str:
+    if _PLAIN_LOWER_GREEK_RE.fullmatch(word) is None:
+        word = word.lower()
+        word = strip_accents_and_normalize(word)
+        word = word.replace('ς', 'σ')
+
+    word_len = len(word)
+    if word_len <= 3:
         return word
-        
-    for suffix in GREEK_SUFFIXES:
-        if word.endswith(suffix):
-            stem = word[:-len(suffix)]
-            if len(stem) >= 3:
-                if "μμ" in stem:
-                    norm = stem.replace("μμ", "μ")
-                    if len(norm) >= 3:
-                        stem = norm
-                return stem
-                
+
+    max_suffix_len = word_len - 3
+    if max_suffix_len > _GREEK_SUFFIX_MAX_LEN:
+        max_suffix_len = _GREEK_SUFFIX_MAX_LEN
+
+    for suffix_len in range(max_suffix_len, 0, -1):
+        if word[-suffix_len:] in _GREEK_SUFFIX_BUCKETS[suffix_len]:
+            stem = word[:-suffix_len]
+            if "μμ" in stem:
+                norm = stem.replace("μμ", "μ")
+                if len(norm) >= 3:
+                    stem = norm
+            return stem
+
     if "μμ" in word:
         norm = word.replace("μμ", "μ")
         if len(norm) >= 3:
             return norm
     return word
+
+
+def stem_greek(word: str) -> str:
+    """Lightweight suffix-stripping rules for Greek."""
+    return _stem_greek_cached(word)
 
 
 # Inline HTML tags, ASS override blocks ({\an8...}), and case-sensitive ASS escapes (\N, \n, \h).
