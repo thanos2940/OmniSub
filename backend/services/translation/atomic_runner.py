@@ -12,7 +12,7 @@ import logging
 import re
 import time
 from datetime import datetime, timezone
-from typing import List, Dict, Optional, Any
+from typing import List, Dict, Optional, Any, Iterable
 from uuid import uuid4
 
 from utils import storage
@@ -2202,6 +2202,37 @@ async def _translate_episode_atomic(
     else:
         qc_stages["tonos_guard"] = "skipped"
 
+    def _sync_dedup_followers(updated_indices: Optional[Iterable[int]] = None) -> int:
+        """Fan out updated representative translations from parsed_srt to deduplicated followers."""
+        if not dedup_plan.followers_by_rep:
+            return 0
+        rep_indices = (
+            [i for i in dict.fromkeys(updated_indices) if i in dedup_plan.followers_by_rep]
+            if updated_indices is not None
+            else list(dedup_plan.followers_by_rep.keys())
+        )
+        synced = 0
+        for rep_idx in rep_indices:
+            if not (0 <= rep_idx < len(parsed_srt)):
+                continue
+            row = parsed_srt[rep_idx]
+            rep_val = (row.get("translations") or {}).get(target_lang_code)
+            if not rep_val and target_lang_code == primary_code:
+                rep_val = row.get("translated") or ""
+            if not rep_val or not str(rep_val).strip():
+                continue
+            translated_map[rep_idx] = rep_val
+            synced += fan_out_row_translation(
+                parsed_srt,
+                rep_idx,
+                rep_val,
+                dedup_plan.followers_by_rep,
+                target_code=target_lang_code,
+                is_primary=(target_lang_code == primary_code),
+                translated_map=translated_map,
+            )
+        return synced
+
     # Stage 1b+2 — validators
     if global_config.get("repair_pass_enabled", True):
         try:
@@ -2214,6 +2245,8 @@ async def _translate_episode_atomic(
                 primary_code=primary_code,
                 translate_lyrics=translate_lyrics,
             )
+            if _follower_set:
+                _tickets = [t for t in _tickets if t.get("index") not in _follower_set]
             if _tickets:
                 update_job(job_id, log=f"{episode_name}: validators ticketed {len(_tickets)} line(s); running one batched repair call...")
                 from utils.model_resolver import resolve_model as _rm
@@ -2226,6 +2259,8 @@ async def _translate_episode_atomic(
                     translate_lyrics=translate_lyrics,
                     **_auxiliary_cache_kwargs(_repair_model),
                 )
+                if _fixed > 0:
+                    _sync_dedup_followers(t["index"] for t in _tickets)
                 update_job(job_id, log=f"{episode_name}: repair pass fixed {_fixed}/{len(_tickets)} line(s).")
                 qc_stages["repair"] = f"ok ({_fixed}/{len(_tickets)})"
             else:
@@ -2241,6 +2276,8 @@ async def _translate_episode_atomic(
                         translate_lyrics=translate_lyrics,
                         **_auxiliary_cache_kwargs(failover_state["model_name"]),
                     )
+                    if _fixed > 0:
+                        _sync_dedup_followers(t["index"] for t in _tickets)
                     update_job(job_id, log=f"{episode_name}: repair pass fixed {_fixed}/{len(_tickets)} line(s).")
                     qc_stages["repair"] = f"ok ({_fixed}/{len(_tickets)})"
                 except Exception as e:
@@ -2321,6 +2358,12 @@ async def _translate_episode_atomic(
                                 **_auxiliary_cache_kwargs(_reconcile_model),
                             )
                             if retranslated_count > 0:
+                                _sync_dedup_followers(
+                                    ml["index"]
+                                    for d in drift_findings
+                                    for ml in d.get("minority_lines", ())
+                                    if isinstance(ml, dict) and "index" in ml
+                                )
                                 update_job(job_id, log=f"Reconciled {retranslated_count} lines successfully.")
                             qc_stages["consistency_ledger"] = f"ok ({len(drift_findings)} terms, {retranslated_count} reconciled)"
                         else:
@@ -2355,6 +2398,8 @@ async def _translate_episode_atomic(
                 primary_code=primary_code,
                 translate_lyrics=translate_lyrics,
             )
+            if _follower_set:
+                review_indices = [idx for idx in review_indices if idx not in _follower_set]
 
             if review_indices:
                 update_job(job_id, log=f"{episode_name}: Reviewing {len(review_indices)} flagged lines...")
@@ -2387,6 +2432,8 @@ async def _translate_episode_atomic(
                         glossary=glossary,
                         requested_indices=review_indices,
                     )
+                    if stats.get("retranslated", 0) > 0:
+                        _sync_dedup_followers(review_indices)
                     update_job(
                         job_id,
                         log=f"{episode_name}: Review complete. "
