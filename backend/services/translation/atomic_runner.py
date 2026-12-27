@@ -2223,6 +2223,7 @@ async def _translate_episode_atomic(
                     primary_code, _repair_model, _auxiliary_rate_limiter(_repair_model),
                     glossary=glossary,
                     vocab=_glossary_vocab,
+                    translate_lyrics=translate_lyrics,
                     **_auxiliary_cache_kwargs(_repair_model),
                 )
                 update_job(job_id, log=f"{episode_name}: repair pass fixed {_fixed}/{len(_tickets)} line(s).")
@@ -2237,6 +2238,7 @@ async def _translate_episode_atomic(
                         primary_code, failover_state["model_name"], failover_state["rate_limiter"],
                         glossary=glossary,
                         vocab=_glossary_vocab,
+                        translate_lyrics=translate_lyrics,
                         **_auxiliary_cache_kwargs(failover_state["model_name"]),
                     )
                     update_job(job_id, log=f"{episode_name}: repair pass fixed {_fixed}/{len(_tickets)} line(s).")
