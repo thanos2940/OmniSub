@@ -1106,21 +1106,24 @@ async def _translate_episode_atomic(
                 for item in parsed_whole:
                     idx = item["index"] - 1
                     if 0 <= idx < len(remaining):
+                        text_val = item.get("text") or ""
+                        if not text_val.strip():
+                            continue
                         global_idx = remaining[idx]
-                        translated_map[global_idx] = item["text"]
-                        parsed_srt[global_idx].setdefault("translations", {})[target_lang_code] = item["text"]
+                        translated_map[global_idx] = text_val
+                        parsed_srt[global_idx].setdefault("translations", {})[target_lang_code] = text_val
                         if target_lang_code == primary_code:
-                            parsed_srt[global_idx]["translated"] = item["text"]
+                            parsed_srt[global_idx]["translated"] = text_val
                         fan_out_row_translation(
                             parsed_srt,
                             global_idx,
-                            item["text"],
+                            text_val,
                             dedup_plan.followers_by_rep,
                             target_code=target_lang_code,
                             is_primary=(target_lang_code == primary_code),
                             translated_map=translated_map,
                         )
-                        if blacklist_map.get(global_idx) and item["text"].strip() in {b.strip() for b in blacklist_map[global_idx]}:
+                        if blacklist_map.get(global_idx) and text_val.strip() in {b.strip() for b in blacklist_map[global_idx]}:
                             for flagged_idx in dedup_plan.group_for(global_idx):
                                 parsed_srt[flagged_idx]["needs_review"] = True
                                 parsed_srt[flagged_idx]["review_issues"] = "Reproduced a blacklisted translation"
@@ -1475,6 +1478,8 @@ async def _translate_episode_atomic(
                             target_lang=target_lang,
                             target_lang_code=target_lang_code
                         )
+                        if not translated_text or not translated_text.strip():
+                            continue
                         translated_map[global_idx] = translated_text
                         if "translations" not in parsed_srt[global_idx]:
                             parsed_srt[global_idx]["translations"] = {}
