@@ -877,3 +877,67 @@ def test_encode_texts_cached_strips_subtitle_markup_and_avoids_cache_aliasing(mo
     vecs_markup_only = encode_texts_cached(embedder, ["<i></i>", "{\\an8}"])
     assert calls == [["<i></i>", "{\\an8}"]]
     assert vecs_markup_only.shape == (2, 4)
+
+
+def test_add_translations_per_row_episode_names_and_fallback(tm):
+    added = tm.add_translations(
+        ["Line one.", "Line two.", "Line three.", "Line four."],
+        ["Γραμμή ένα.", "Γραμμή δύο.", "Γραμμή τρία.", "Γραμμή τέσσερα."],
+        episode_name="S01E99",
+        characters=["Alice", "Bob", "", "Cara"],
+        episode_names=["S01E01", "", "   "],  # index 3 omitted -> fallback to scalar
+    )
+    assert added == 4
+    rows = {r["source"]: r for r in tm._get_table().to_arrow().to_pylist()}
+    assert rows["Line one."]["episode"] == "S01E01"
+    assert rows["Line one."]["character"] == "Alice"
+    assert rows["Line two."]["episode"] == "S01E99"
+    assert rows["Line two."]["character"] == "Bob"
+    assert rows["Line three."]["episode"] == "S01E99"
+    assert rows["Line four."]["episode"] == "S01E99"
+    assert rows["Line four."]["character"] == "Cara"
+
+
+def test_add_translations_per_row_episode_names_last_wins_on_duplicate(tm):
+    added = tm.add_translations(
+        ["Recurring line.", "Recurring line."],
+        ["Παλιά μετάφραση.", "Νέα μετάφραση."],
+        episode_name="S01E99",
+        characters=["Alice", "Alice"],
+        episode_names=["S01E01", "S01E05"],
+    )
+    assert added == 1
+    rows = tm._get_table().to_arrow().to_pylist()
+    assert len(rows) == 1
+    assert rows[0]["target"] == "Νέα μετάφραση."
+    assert rows[0]["episode"] == "S01E05"
+
+
+def test_add_translations_propagates_prefixed_episode_names_to_global_shared(tm, monkeypatch):
+    import utils.translation_memory as tmod
+
+    global_calls = []
+
+    class _FakeGlobalTM:
+        def add_translations(self, *args, **kwargs):
+            global_calls.append((args, kwargs))
+            return len(args[0])
+
+    monkeypatch.setattr(tmod, "_get_global_shared_tm", lambda *a, **k: _FakeGlobalTM())
+
+    added = tm.add_translations(
+        ["Line A.", "Line B."],
+        ["Γραμμή Α.", "Γραμμή Β."],
+        episode_name="S01E10",
+        is_user_edited=True,
+        characters=["Alice", "Bob"],
+        episode_names=["S01E01", ""],
+    )
+    assert added == 2
+    assert len(global_calls) == 1
+    _args, kwargs = global_calls[0]
+    assert kwargs["episode_name"] == "race_proj:S01E10"
+    assert kwargs["episode_names"] == ["race_proj:S01E01", "race_proj:S01E10"]
+    assert kwargs["is_user_edited"] is True
+    assert kwargs["characters"] == ["Alice", "Bob"]
+

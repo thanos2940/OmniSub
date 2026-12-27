@@ -557,6 +557,7 @@ class TranslationMemory:
         character: str = "",
         is_user_edited: bool = False,
         characters: Optional[List[str]] = None,
+        episode_names: Optional[List[str]] = None,
     ) -> int:
         """Store translated pairs with embeddings.
 
@@ -575,7 +576,7 @@ class TranslationMemory:
         # Filter out empty pairs, sanitize target translations, and deduplicate by
         # (normalized source hash, speaker) within the batch so frame-by-frame ASS
         # signs/karaoke don't explode LanceDB size while distinct speakers stay separate.
-        dedup_pairs: Dict[Tuple[str, str], Tuple[str, str, str]] = {}
+        dedup_pairs: Dict[Tuple[str, str], Tuple[str, str, str, str]] = {}
         legacy_hashes_by_key: Dict[Tuple[str, str], set] = {}
         default_char = str(character or "").strip()
         for idx, (src, tgt) in enumerate(zip(source_lines, target_lines)):
@@ -590,17 +591,22 @@ class TranslationMemory:
                     row_char = str(characters[idx] or "").strip()
                 else:
                     row_char = default_char
+                if episode_names is not None and idx < len(episode_names):
+                    raw_ep = str(episode_names[idx] or "").strip()
+                    row_episode = raw_ep or episode_name
+                else:
+                    row_episode = episode_name
                 norm_h = _text_hash(s_clean)
                 speaker_key = _normalize_speaker(row_char)
                 dedup_key = (norm_h, speaker_key)
-                dedup_pairs[dedup_key] = (s_clean, t_clean, row_char)
+                dedup_pairs[dedup_key] = (s_clean, t_clean, row_char, row_episode)
                 legacy_hashes_by_key.setdefault(dedup_key, set()).update((
                     _legacy_pre_markup_text_hash(s_clean),
                     _legacy_text_hash(s_clean),
                 ))
         candidates = [
-            (norm_h, speaker_key, s_clean, t_clean, row_char)
-            for (norm_h, speaker_key), (s_clean, t_clean, row_char) in dedup_pairs.items()
+            (norm_h, speaker_key, s_clean, t_clean, row_char, row_episode)
+            for (norm_h, speaker_key), (s_clean, t_clean, row_char, row_episode) in dedup_pairs.items()
         ]
         if not candidates:
             return 0
@@ -608,18 +614,18 @@ class TranslationMemory:
         def _candidate_hashes_for(norm_h: str, speaker_key: str) -> List[str]:
             return list(dict.fromkeys((norm_h, *sorted(legacy_hashes_by_key.get((norm_h, speaker_key), ())))))
 
-        def _build_records(selected_candidates: List[Tuple[str, str, str, str, str]]) -> List[Dict]:
+        def _build_records(selected_candidates: List[Tuple[str, str, str, str, str, str]]) -> List[Dict]:
             sources = [c[2] for c in selected_candidates]
             embeddings = encode_texts_cached(embedder, sources)
             now = datetime.now().isoformat()
             built = []
-            for (norm_h, _sp_key, src, tgt, row_char), emb in zip(selected_candidates, embeddings):
+            for (norm_h, _sp_key, src, tgt, row_char, row_episode), emb in zip(selected_candidates, embeddings):
                 built.append({
                     "source_hash": norm_h,
                     "source": src,
                     "target": tgt,
                     "vector": emb.tolist(),
-                    "episode": episode_name,
+                    "episode": row_episode,
                     "character": row_char,
                     "is_user_edited": is_user_edited,
                     "timestamp": now,
@@ -716,9 +722,9 @@ class TranslationMemory:
                                 (h, _normalize_speaker(row.get("character"))), []
                             ).append(row)
 
-                    candidates_to_add: List[Tuple[str, str, str, str, str]] = []
+                    candidates_to_add: List[Tuple[str, str, str, str, str, str]] = []
                     for cand in candidates:
-                        norm_h, sp_key, _src, tgt, _row_char = cand
+                        norm_h, sp_key, _src, tgt, _row_char, _row_episode = cand
                         cand_hashes = _candidate_hashes_for(norm_h, sp_key)
                         if any((h, sp_key) in protected_pairs for h in cand_hashes):
                             continue
@@ -784,14 +790,29 @@ class TranslationMemory:
         if self._project != "global_shared" and is_user_edited:
             try:
                 global_tm = _get_global_shared_tm(self._embedder_model, self._lang_code)
-                global_tm.add_translations(
-                    source_lines,
-                    target_lines,
-                    episode_name=f"{self._project}:{episode_name}",
-                    character=character,
-                    is_user_edited=True,
-                    characters=characters,
-                )
+                if episode_names is not None:
+                    global_episode_names = [
+                        f"{self._project}:{str(ep or '').strip() or episode_name}"
+                        for ep in episode_names
+                    ]
+                    global_tm.add_translations(
+                        source_lines,
+                        target_lines,
+                        episode_name=f"{self._project}:{episode_name}",
+                        character=character,
+                        is_user_edited=True,
+                        characters=characters,
+                        episode_names=global_episode_names,
+                    )
+                else:
+                    global_tm.add_translations(
+                        source_lines,
+                        target_lines,
+                        episode_name=f"{self._project}:{episode_name}",
+                        character=character,
+                        is_user_edited=True,
+                        characters=characters,
+                    )
             except Exception as e:
                 logger.error(f"Failed to add translations to global shared TM: {e}")
 

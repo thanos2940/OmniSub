@@ -202,7 +202,7 @@ def _cue_speaker(cue: Dict[str, Any]) -> str:
     return str(cue.get("character") or aw.speaker_of(cue.get("_ass")) or "")
 
 
-def _accepts_characters_kwarg(fn: Any) -> bool:
+def _accepts_kwarg(fn: Any, name: str) -> bool:
     try:
         sig = inspect.signature(fn)
     except (TypeError, ValueError):
@@ -210,12 +210,20 @@ def _accepts_characters_kwarg(fn: Any) -> bool:
     for param in sig.parameters.values():
         if param.kind == inspect.Parameter.VAR_KEYWORD:
             return True
-        if param.name == "characters" and param.kind in (
+        if param.name == name and param.kind in (
             inspect.Parameter.POSITIONAL_OR_KEYWORD,
             inspect.Parameter.KEYWORD_ONLY,
         ):
             return True
     return False
+
+
+def _accepts_characters_kwarg(fn: Any) -> bool:
+    return _accepts_kwarg(fn, "characters")
+
+
+def _accepts_episode_names_kwarg(fn: Any) -> bool:
+    return _accepts_kwarg(fn, "episode_names")
 
 
 def _resolve_tm_cls(tm_cls: Optional[Type[Any]] = None) -> Type[Any]:
@@ -313,11 +321,50 @@ def _promote_staged_matches(
         if not matched:
             return 0
 
+        accepts_chars = _accepts_characters_kwarg(tm_instance.add_translations)
+        if _accepts_episode_names_kwarg(tm_instance.add_translations):
+            fallback_episode = episode_name or ""
+            sources = [str(r["source"]) for r in matched]
+            targets = [str(r["target"]) for r in matched]
+            speakers = [str(r.get("character") or "") for r in matched]
+            episodes = [str(r.get("episode") or "").strip() or fallback_episode for r in matched]
+            keys = list(
+                dict.fromkeys(
+                    (str(r["norm_line"]), str(r.get("norm_speaker") or ""))
+                    for r in matched
+                )
+            )
+            try:
+                kwargs: Dict[str, Any] = {"episode_names": episodes}
+                if accepts_chars:
+                    kwargs["characters"] = speakers
+                added = tm_instance.add_translations(
+                    sources,
+                    targets,
+                    fallback_episode,
+                    **kwargs,
+                )
+                added_count = int(added) if added is not None else len(sources)
+                embedder_unavailable = (
+                    added_count == 0
+                    and callable(getattr(tm_instance, "_get_embedder", None))
+                    and tm_instance._get_embedder() is None
+                )
+                if not embedder_unavailable:
+                    metadata_index.remove_staged_tm_lines(
+                        projects_root, project_name, target_code, keys
+                    )
+                return added_count
+            except Exception as exc:
+                logger.debug(
+                    f"TM staged promotion failed for {project_name} ({target_code}): {exc}"
+                )
+                return 0
+
         by_episode: Dict[str, List[Dict[str, Any]]] = {}
         for row in matched:
             by_episode.setdefault(str(row.get("episode") or ""), []).append(row)
 
-        accepts_chars = _accepts_characters_kwarg(tm_instance.add_translations)
         promoted_total = 0
         for src_episode, group_rows in by_episode.items():
             sources = [str(r["source"]) for r in group_rows]

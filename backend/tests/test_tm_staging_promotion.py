@@ -521,3 +521,277 @@ def test_sqlite_errors_are_non_fatal_during_staging_and_prefill(isolated_staging
     assert prefill.error is None
     assert prefill.prefilled_indices == [0]
     assert ep2_cues[0]["translated"] == "Μάλιστα, κύριε."
+
+
+def test_multi_episode_staged_promotion_batches_lancedb_and_sqlite_writes(
+    isolated_staging_env, monkeypatch
+):
+    """Promoting staged lines across 50 prior episodes runs 1 add_translations, 1 encode,
+    1 remove_staged_tm_lines, increments LanceDB version by 1, and preserves per-row episode."""
+    _tmp, _db, _tm_dir, embedder = isolated_staging_env
+    storage.create_project("LongSeries", {"target_language": "Greek"})
+    projects_root = str(_get_resolved_projects_dir())
+
+    tm = TranslationMemory("LongSeries", lang_code="el")
+    # Seed the table with 1 existing record so we can measure version delta cleanly
+    tm.add_translations(["Yes, sir."], ["Μάλιστα, κύριε."], "S01E00")
+    v_before = tm._get_table().version
+    tm_module._EMBEDDING_VECTOR_CACHE.clear()
+    embedder.encoded_texts.clear()
+
+    ep51_cues = []
+    expected_episodes = {}
+    for ep_idx in range(1, 51):
+        ep_name = f"S01E{ep_idx:02d}"
+        src = f"Recurring recap line from episode {ep_idx}."
+        tgt = f"Επαναλαμβανόμενη γραμμή από επεισόδιο {ep_idx}."
+        unrecurred_src = f"Unique unrecurred dialogue line in episode {ep_idx}."
+        unrecurred_tgt = f"Μοναδικός διάλογος στο επεισόδιο {ep_idx}."
+        speaker = f"Char{ep_idx % 5}"
+        metadata_index.upsert_staged_tm_lines(
+            projects_root,
+            "LongSeries",
+            "el",
+            ep_name,
+            [
+                (_normalize_line(src), speaker.lower(), src, tgt, speaker),
+                (_normalize_line(unrecurred_src), "", unrecurred_src, unrecurred_tgt, ""),
+            ],
+        )
+        ep51_cues.append({"id": str(ep_idx), "original": src, "character": speaker})
+        expected_episodes[src] = ep_name
+
+    # Also include a staged row with an empty episode field to verify fallback to episode_name
+    empty_ep_src = "Staged line with missing episode attribution."
+    empty_ep_tgt = "Γραμμή χωρίς όνομα επεισοδίου."
+    with sqlite3.connect(_db) as conn:
+        conn.execute(
+            """
+            INSERT INTO tm_staged_lines
+                (projects_root, project, lang_code, norm_line, norm_speaker, episode, source, target, character, staged_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                projects_root,
+                "LongSeries",
+                "el",
+                _normalize_line(empty_ep_src),
+                "",
+                "",
+                empty_ep_src,
+                empty_ep_tgt,
+                "",
+                1.0,
+            ),
+        )
+        conn.commit()
+    ep51_cues.append({"id": "51", "original": empty_ep_src, "character": ""})
+    expected_episodes[empty_ep_src] = "S01E51"
+
+    add_calls = 0
+    orig_add = tm.add_translations
+
+    def _spy_add(*args, **kwargs):
+        nonlocal add_calls
+        add_calls += 1
+        return orig_add(*args, **kwargs)
+
+    encode_calls = 0
+    orig_encode_cached = tm_module.encode_texts_cached
+
+    def _spy_encode_cached(*args, **kwargs):
+        nonlocal encode_calls
+        encode_calls += 1
+        return orig_encode_cached(*args, **kwargs)
+
+    remove_calls = 0
+    orig_remove = metadata_index.remove_staged_tm_lines
+
+    def _spy_remove(*args, **kwargs):
+        nonlocal remove_calls
+        remove_calls += 1
+        return orig_remove(*args, **kwargs)
+
+    monkeypatch.setattr(tm, "add_translations", _spy_add)
+    monkeypatch.setattr(tm_module, "encode_texts_cached", _spy_encode_cached)
+    monkeypatch.setattr(metadata_index, "remove_staged_tm_lines", _spy_remove)
+
+    res = prefill_exact_matches(
+        ep51_cues,
+        project_name="LongSeries",
+        target_code="el",
+        is_primary=True,
+        config={"tm_enabled": True, "tm_exact_reuse_max_words": 20},
+        episode_name="S01E51",
+        tm=tm,
+    )
+
+    assert res.error is None
+    assert res.count == 51
+    assert add_calls == 1
+    assert encode_calls == 1
+    assert remove_calls == 1
+
+    table = tm._reopen_table()
+    assert table.version - v_before == 1
+
+    lance_rows = {r["source"]: r for r in table.to_arrow().to_pylist()}
+    for src, expected_ep in expected_episodes.items():
+        assert src in lance_rows
+        assert lance_rows[src]["episode"] == expected_ep
+
+    # Only the 50 unrecurred lines remain staged in SQLite
+    assert metadata_index.count_staged_tm_lines(projects_root, "LongSeries", "el") == 50
+
+
+def test_staged_promotion_preserves_sqlite_rows_when_embedder_unavailable(
+    isolated_staging_env, monkeypatch
+):
+    """When _get_embedder() returns None, promotion returns 0 and does not delete staged rows."""
+    storage.create_project("NoEmbedShow", {"target_language": "Greek"})
+    projects_root = str(_get_resolved_projects_dir())
+    line = "Previously on our weekly drama series."
+    metadata_index.upsert_staged_tm_lines(
+        projects_root,
+        "NoEmbedShow",
+        "el",
+        "S01E01",
+        [(_normalize_line(line), "", line, "Προηγουμένως στη σειρά.", "")],
+    )
+
+    tm = TranslationMemory("NoEmbedShow", lang_code="el")
+    monkeypatch.setattr(tm, "_get_embedder", lambda: None)
+
+    remove_called = False
+    orig_remove = metadata_index.remove_staged_tm_lines
+
+    def _spy_remove(*args, **kwargs):
+        nonlocal remove_called
+        remove_called = True
+        return orig_remove(*args, **kwargs)
+
+    monkeypatch.setattr(metadata_index, "remove_staged_tm_lines", _spy_remove)
+
+    cues = [{"id": "1", "original": line}]
+    res = prefill_exact_matches(
+        cues,
+        project_name="NoEmbedShow",
+        target_code="el",
+        is_primary=True,
+        config={"tm_enabled": True},
+        episode_name="S01E02",
+        tm=tm,
+    )
+    assert res.error is None
+    assert res.count == 0
+    assert remove_called is False
+    assert metadata_index.count_staged_tm_lines(projects_root, "NoEmbedShow", "el") == 1
+
+
+def test_staged_promotion_falls_back_to_per_episode_loop_for_legacy_test_double(
+    isolated_staging_env,
+):
+    """Custom TM doubles without episode_names kwarg fall back cleanly to the per-episode loop."""
+    storage.create_project("LegacyDoubleShow", {"target_language": "Greek"})
+    projects_root = str(_get_resolved_projects_dir())
+
+    line1 = "First recurring sentence from episode one."
+    line2 = "Second recurring sentence from episode two."
+    metadata_index.upsert_staged_tm_lines(
+        projects_root,
+        "LegacyDoubleShow",
+        "el",
+        "S01E01",
+        [(_normalize_line(line1), "", line1, "Πρώτη πρόταση.", "")],
+    )
+    metadata_index.upsert_staged_tm_lines(
+        projects_root,
+        "LegacyDoubleShow",
+        "el",
+        "S01E02",
+        [(_normalize_line(line2), "", line2, "Δεύτερη πρόταση.", "")],
+    )
+
+    calls = []
+
+    class _LegacyTM:
+        def add_translations(self, source_lines, target_lines, episode_name, characters=None):
+            calls.append((list(source_lines), list(target_lines), episode_name, list(characters or [])))
+            return len(source_lines)
+
+        def get_exact_matches(self, source_lines, **kwargs):
+            return {}
+
+    cues = [
+        {"id": "1", "original": line1},
+        {"id": "2", "original": line2},
+    ]
+    res = prefill_exact_matches(
+        cues,
+        project_name="LegacyDoubleShow",
+        target_code="el",
+        is_primary=True,
+        config={"tm_enabled": True},
+        episode_name="S01E03",
+        tm=_LegacyTM(),
+    )
+    assert res.error is None
+    assert len(calls) == 2
+    assert {c[2] for c in calls} == {"S01E01", "S01E02"}
+    assert metadata_index.count_staged_tm_lines(projects_root, "LegacyDoubleShow", "el") == 0
+
+
+def test_staged_promotion_newest_row_wins_when_duplicate_keys_returned_in_staged_at_order(
+    isolated_staging_env, monkeypatch
+):
+    """If duplicate (norm_line, norm_speaker) entries appear in staged_at ASC order,
+    the newest staged row wins both target translation and episode attribution."""
+    storage.create_project("DupOrderShow", {"target_language": "Greek"})
+    line = "We must defend the eastern fortress."
+    norm = _normalize_line(line)
+
+    monkeypatch.setattr(
+        metadata_index,
+        "find_staged_tm_lines",
+        lambda *args, **kwargs: [
+            {
+                "norm_line": norm,
+                "norm_speaker": "alice",
+                "episode": "S01E01",
+                "source": line,
+                "target": "Παλαιότερη μετάφραση.",
+                "character": "Alice",
+                "staged_at": 100.0,
+            },
+            {
+                "norm_line": norm,
+                "norm_speaker": "alice",
+                "episode": "S01E04",
+                "source": line,
+                "target": "Νεότερη μετάφραση.",
+                "character": "Alice",
+                "staged_at": 200.0,
+            },
+        ],
+    )
+    monkeypatch.setattr(metadata_index, "remove_staged_tm_lines", lambda *args, **kwargs: 1)
+
+    tm = TranslationMemory("DupOrderShow", lang_code="el")
+    cues = [{"id": "1", "original": line, "character": "Alice"}]
+    res = prefill_exact_matches(
+        cues,
+        project_name="DupOrderShow",
+        target_code="el",
+        is_primary=True,
+        config={"tm_enabled": True, "tm_exact_reuse_require_same_speaker": True},
+        episode_name="S01E05",
+        tm=tm,
+    )
+    assert res.error is None
+    assert res.count == 1
+    assert cues[0]["translated"] == "Νεότερη μετάφραση."
+    rows = tm._get_table().to_arrow().to_pylist()
+    assert len(rows) == 1
+    assert rows[0]["episode"] == "S01E04"
+    assert rows[0]["target"] == "Νεότερη μετάφραση."
+
