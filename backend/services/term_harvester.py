@@ -5,6 +5,7 @@ Scans translated dialogue for high-value entities (characters, locations, organi
 unique lore items/jargon) not yet present in the project or parent universe glossaries.
 """
 
+import asyncio
 import logging
 from typing import List, Dict, Optional
 from pydantic import BaseModel, Field
@@ -235,9 +236,16 @@ async def harvest_terms_for_episode(
     episode_name: str,
     model_name: Optional[str] = None,
     max_existing_terms: Optional[int] = None,
+    *,
+    project_metadata: Optional[Dict] = None,
+    episode_data: Optional[List[Dict]] = None,
 ) -> List[Dict]:
     """Harvest terms from a specific episode in a project."""
-    meta = storage.load_resolved_project_metadata(project_name)
+    meta = (
+        project_metadata
+        if project_metadata is not None
+        else await asyncio.to_thread(storage.load_resolved_project_metadata, project_name)
+    )
     if not meta:
         return []
 
@@ -251,7 +259,8 @@ async def harvest_terms_for_episode(
             )
             return []
 
-    episode_data = storage.load_episode_data(project_name, episode_name)
+    if episode_data is None:
+        episode_data = await asyncio.to_thread(storage.load_episode_data, project_name, episode_name)
     if not episode_data:
         return []
 
