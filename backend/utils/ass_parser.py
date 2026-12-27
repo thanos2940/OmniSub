@@ -133,6 +133,7 @@ _POSITIONED_RE = re.compile(r"\\(?:pos|move|clip)\b")
 
 # Typesetting filler such as "bbbbbbbb" (a placeholder glyph repeated, e.g. redaction bars).
 _FILLER_RE = re.compile(r"(\w)\1{3,}")
+_HTML_TAG_RE = re.compile(r"<[^>]+>")
 
 
 def is_untranslatable_text(text: str, kind: Optional[str] = None) -> bool:
@@ -140,7 +141,7 @@ def is_untranslatable_text(text: str, kind: Optional[str] = None) -> bool:
     punctuation-only cues without letters, or single-letter ASCII sign animations
     (``kind == "sign"``). Such events keep their authored text on export, whatever
     translation may be stored for them."""
-    text = (text or "").strip()
+    text = _HTML_TAG_RE.sub(" ", text or "").strip()
     if _FILLER_RE.fullmatch(text):
         return True
     letters = [ch for ch in text if ch.isalpha()]
