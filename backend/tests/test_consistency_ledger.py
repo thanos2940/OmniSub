@@ -110,6 +110,151 @@ class TestCandidateSelectionAndRanking:
         terms = [t for t, _ in selected]
         assert terms.index("winterfell") < terms.index("lantern")
 
+    def test_excluded_sub_ngrams_matches_is_sub_ngram_semantics(self):
+        # Directly compare `_build_excluded_sub_ngrams` against the `_is_sub_ngram` oracle
+        # across exact matches, sub-n-grams, hyphens, apostrophes, punctuation, double spaces,
+        # and 4+ token excluded phrases.
+        normalized_excluded = {
+            "demon slayer corps",
+            "demon-slayer",
+            "demon  slayer",
+            "king's guard",
+            "order of the silver lotus",
+            "dr. strange!",
+            "hashira",
+        }
+        indexed = consistency._build_excluded_sub_ngrams(normalized_excluded)
+
+        probe_ngrams = [
+            "demon",
+            "slayer",
+            "corps",
+            "demon slayer",
+            "slayer corps",
+            "demon slayer corps",
+            "king's",
+            "guard",
+            "king's guard",
+            "order",
+            "silver",
+            "lotus",
+            "silver lotus",
+            "the silver lotus",
+            "order of the",
+            "of the silver",
+            "strange",
+            "hashira",
+            "winterfell",
+            "demon corps",
+        ]
+        for ng in probe_ngrams:
+            expected = (
+                ng in normalized_excluded
+                or any(consistency._is_sub_ngram(ng, ex) for ex in normalized_excluded)
+            )
+            assert (ng in indexed) is expected, f"Mismatch for n-gram {ng!r}"
+
+        # Specifically verify repeated spaces do not falsely collapse to single space
+        double_space_only = consistency._build_excluded_sub_ngrams({"alpha  beta"})
+        assert "alpha" in double_space_only
+        assert "beta" in double_space_only
+        assert "alpha beta" not in double_space_only
+        assert not consistency._is_sub_ngram("alpha beta", "alpha  beta")
+
+    def test_select_candidates_exclusion_edge_cases_and_empty_excluded(self):
+        lines = [
+            {"original": "We met the Demon-Slayer at the gate.", "translated": "t"},
+            {"original": "The Demon-Slayer guarded the gate.", "translated": "t"},
+            {"original": "Summon the King\u2019s Guard immediately.", "translated": "t"},
+            {"original": "The King's Guard arrived at dawn.", "translated": "t"},
+            {"original": "Join the Order of the Silver Lotus.", "translated": "t"},
+            {"original": "Agents of the Order of the Silver Lotus watched.", "translated": "t"},
+            {"original": "Defend Winterfell before midnight.", "translated": "t"},
+            {"original": "Return to Winterfell tonight.", "translated": "t"},
+        ]
+        for _ in range(35):
+            lines.append({"original": "I don't know what we're gonna do.", "translated": "t"})
+
+        # Empty / None / whitespace-only excluded_terms must skip index construction and match None
+        baseline = consistency._select_ledger_candidates(lines, reconcile_min_freq=2, excluded_terms=None)
+        with patch("utils.consistency._build_excluded_sub_ngrams", wraps=consistency._build_excluded_sub_ngrams) as spy:
+            assert consistency._select_ledger_candidates(lines, reconcile_min_freq=2, excluded_terms=None) == baseline
+            assert consistency._select_ledger_candidates(lines, reconcile_min_freq=2, excluded_terms=set()) == baseline
+            assert consistency._select_ledger_candidates(lines, reconcile_min_freq=2, excluded_terms={"", "   "}) == baseline
+            assert spy.call_count == 0
+
+        # Excluded terms with hyphens, curly apostrophes, double spaces, and 4+ tokens
+        excluded = {
+            "Demon-Slayer",
+            "King\u2019s  Guard",
+            "Order of the Silver Lotus",
+        }
+        selected = consistency._select_ledger_candidates(lines, reconcile_min_freq=2, excluded_terms=excluded)
+        terms = [t for t, _ in selected]
+
+        assert "winterfell" in terms
+        for blocked in (
+            "demon slayer",
+            "demon",
+            "slayer",
+            "king's guard",
+            "king's",
+            "guard",
+            "silver lotus",
+            "silver",
+            "lotus",
+            "order",
+        ):
+            assert blocked not in terms
+
+    def test_large_glossary_candidate_selection_avoids_linear_excluded_scan(self):
+        def _alpha_word(n: int) -> str:
+            chars = []
+            x = n + 100
+            for _ in range(6):
+                chars.append(chr(ord("a") + (x % 26)))
+                x //= 26
+            return "".join(chars)
+
+        lines = []
+        for i in range(400):
+            u1, u2 = _alpha_word(i * 2), _alpha_word(i * 2 + 1)
+            r1 = _alpha_word(10000 + (i % 25))
+            r2 = _alpha_word(20000 + (i % 25))
+            lines.append({"original": f"The {u1.title()} {u2} visited {r1.title()} {r2.title()} today.", "translated": "t"})
+
+        excluded = set()
+        blocked_pairs = []
+        for i in range(10):
+            r1 = _alpha_word(10000 + i)
+            r2 = _alpha_word(20000 + i)
+            excluded.add(f"{r1.title()} {r2.title()}")
+            blocked_pairs.append((r1, r2))
+        for i in range(490):
+            excluded.add(f"{_alpha_word(30000 + i).title()} {_alpha_word(40000 + i).title()} Guild")
+
+        with patch("utils.consistency._is_sub_ngram", wraps=consistency._is_sub_ngram) as spy:
+            selected = consistency._select_ledger_candidates(
+                lines,
+                reconcile_min_freq=2,
+                reconcile_max_terms=15,
+                excluded_terms=excluded,
+            )
+
+        selected_terms = {t for t, _ in selected}
+        assert len(selected) == 15
+        for r1, r2 in blocked_pairs:
+            assert f"{r1} {r2}" not in selected_terms
+            assert r1 not in selected_terms
+            assert r2 not in selected_terms
+
+        # `_is_sub_ngram` must only be used in the bounded `selected_terms` deduplication loop,
+        # never to scan `excluded_terms`.
+        normalized_excluded_lower = {e.lower() for e in excluded}
+        for call in spy.call_args_list:
+            assert call.args[1] not in normalized_excluded_lower
+        assert spy.call_count < len(excluded)
+
 
 class TestStratifiedSamplingAndTokenBudget:
     def test_stratified_sampling_caps_occurrences_evenly(self):
