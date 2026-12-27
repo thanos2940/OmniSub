@@ -706,7 +706,7 @@ def test_validator_flags_untranslated_ass_escape_cues():
     el_issues = validate_line(r"Good\Nmorning", r"Good\Nmorning", "el")
     assert any("untranslated" in issue for issue in el_issues)
 
-    es_issues = validate_line(r"We\Nhave\Nto\Ngo", r"We\Nhave\Nto\Ngo", "es")
+    es_issues = validate_line(r"They\Nhave\Nto\Ngo", r"They\Nhave\Nto\Ngo", "es")
     assert any("untranslated" in issue for issue in es_issues)
 
 
@@ -726,7 +726,7 @@ def test_looks_truncated_handles_trailing_ass_newline_escape():
 
 
 def test_validate_line_skips_english_check_for_english_locale_profiles():
-    english_line = "We have to go before it gets dark."
+    english_line = "They have to go before it gets dark."
     for code in ("en", "en-US", "en_GB", "eng", "", "xx", "tlh"):
         assert validate_line(english_line, english_line, code) == []
 
@@ -1421,6 +1421,29 @@ async def test_repair_pass_fixes_partially_enforced_greek_oblique_leak():
     assert rows[0]["translated"] == "Πέτρος, είδα τον Πέτρο."
     assert "needs_review" not in rows[0]
     assert "review_issues" not in rows[0]
+
+
+def test_validate_line_allows_latin_cues_with_diacritics_and_cognates_and_flags_english():
+    valid_cases = [
+        ("de", "I want to come closer.", "Ich will näher kommen."),
+        ("de", "It was higher earlier.", "Es war früher höher."),
+        ("de", "Earlier and closer!", "Fru\u0308her und na\u0308her!"),
+        ("nl", "We had talked about my leg.", "We had over mijn been gepraat."),
+        ("nl", "<i>We are talking about it.</i>", "<i>We praten er over.</i>"),
+        ("da", "Come over here for a bit.", "Kom over her for lidt."),
+        ("tr", "Take a note for every day.", "Her gün için not al."),
+    ]
+    for lang, src, trans in valid_cases:
+        assert validate_line(src, trans, lang) == [], f"unexpected issue for ({lang}): {trans!r}"
+
+    # Real untranslated English cues in Latin-script targets still trigger validate_line
+    for lang in ("de", "nl", "da", "tr"):
+        issues = validate_line(
+            "Where are they going?",
+            "They are going over there with your friend.",
+            lang,
+        )
+        assert any("English" in issue for issue in issues), f"expected English issue for {lang}"
 
 
 
