@@ -474,14 +474,17 @@ def _ass_rows_to_srt(
     timing and text collapse to one cue.
     """
     from utils.ass_parser import _srt_timecode_to_ms, strip_ass_overrides_to_plain_text
+    from utils.srt_parser import normalize_srt_cue_text
 
     cues, seen = [], set()
     for r in rows:
         meta = r.get("_ass") or {}
         if meta.get("kind") != "dialogue" or meta.get("translatable") is False:
             continue
-        text = strip_ass_overrides_to_plain_text(
-            get_entry_translation(r, tgt_lang, primary_lang_code=primary_lang_code)
+        text = normalize_srt_cue_text(
+            strip_ass_overrides_to_plain_text(
+                get_entry_translation(r, tgt_lang, primary_lang_code=primary_lang_code)
+            )
         )
         if not text:
             continue
