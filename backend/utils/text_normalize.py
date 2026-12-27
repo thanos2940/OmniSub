@@ -8,7 +8,7 @@ import re
 from typing import Dict, List, NamedTuple, Optional, Sequence, Set, Tuple
 
 from utils.language_codes import to_code
-from utils.text_repair import _target_script, _visible, salvage_leak
+from utils.text_repair import _target_script, _visible, is_greek_code, salvage_leak
 
 # Standard Modern Greek suffixes list, ordered from longest to shortest
 GREEK_SUFFIXES = [
@@ -763,46 +763,54 @@ _SOURCE_SHORT_CODE_LABELS = ("EN", "SRC", "ORIG")
 _SOURCE_PROSE_LABELS = ("English", "Source", "Original")
 
 
-def _strip_outer_html_and_ass(text: str) -> Tuple[str, str, str, str]:
-    """Strip a single outer HTML wrapper (when not closed internally) and leading ASS override tags.
+_OuterWrapper = Tuple[str, str, str]  # (kind: "html" | "ass", prefix, suffix)
 
-    Returns ``(inner_text, tag_prefix, tag_suffix, ass_prefix)``.
+
+def _strip_outer_html_and_ass(text: str) -> Tuple[str, List[_OuterWrapper]]:
+    """Strip outer HTML wrappers (when not closed internally) and leading ASS override tags in any order.
+
+    Returns ``(inner_text, wrappers)`` where ``wrappers`` records each stripped layer from outermost
+    to innermost as ``(kind, prefix, suffix)``.
     """
     s = text.strip()
-    tag_prefix = ""
-    tag_suffix = ""
-    html_wrap = _OUTER_HTML_WRAP_RE.match(s)
-    if html_wrap:
-        tag_name = html_wrap.group(1)
-        # Only treat as outer wrap if not closed inside (e.g. not <i>A</i>\n<i>B</i> or <i>A</i> -> <i>B</i>)
-        if f"</{tag_name}>" not in html_wrap.group(2):
-            tag_prefix = s[:html_wrap.start(2)]
-            tag_suffix = s[html_wrap.end(2):]
-            s = html_wrap.group(2).strip()
+    wrappers: List[_OuterWrapper] = []
+    while s:
+        html_wrap = _OUTER_HTML_WRAP_RE.match(s)
+        if html_wrap:
+            tag_name = html_wrap.group(1)
+            # Only treat as outer wrap if not closed inside (e.g. not <i>A</i>\n<i>B</i> or <i>A</i> -> <i>B</i>)
+            if f"</{tag_name}>" not in html_wrap.group(2):
+                tag_prefix = s[:html_wrap.start(2)]
+                tag_suffix = s[html_wrap.end(2):]
+                wrappers.append(("html", tag_prefix, tag_suffix))
+                s = html_wrap.group(2).strip()
+                continue
 
-    ass_prefix = ""
-    pos_m = _LEADING_ASS_PREFIX_RE.match(s)
-    if pos_m:
-        ass_prefix = pos_m.group(1)
-        s = s[pos_m.end():].lstrip()
+        pos_m = _LEADING_ASS_PREFIX_RE.match(s)
+        if pos_m:
+            ass_prefix = pos_m.group(1)
+            wrappers.append(("ass", ass_prefix, ""))
+            s = s[pos_m.end():].lstrip()
+            continue
 
-    return s, tag_prefix, tag_suffix, ass_prefix
+        break
+
+    return s, wrappers
 
 
 def _reattach_outer_html_and_ass(
     text: str,
-    tag_prefix: str,
-    tag_suffix: str,
-    ass_prefix: str,
+    wrappers: Sequence[_OuterWrapper],
 ) -> str:
-    """Re-attach leading ASS prefix first and outer HTML wrapper second (inverse of stripping)."""
+    """Re-attach stripped outer HTML and ASS wrappers in reverse order (innermost to outermost)."""
     s = text
-    if ass_prefix:
-        if not s.startswith("{\\"):
-            s = f"{ass_prefix}{s}"
-    if tag_prefix and tag_suffix:
-        if not s.startswith(tag_prefix) and not s.endswith(tag_suffix):
-            s = f"{tag_prefix}{s}{tag_suffix}"
+    for kind, prefix, suffix in reversed(wrappers):
+        if kind == "ass":
+            if prefix and not s.startswith(prefix):
+                s = f"{prefix}{s}"
+        elif kind == "html":
+            if prefix and suffix and not s.startswith(prefix) and not s.endswith(suffix):
+                s = f"{prefix}{s}{suffix}"
     return s
 
 
@@ -851,7 +859,7 @@ def _source_guards_labeled_pair(
     """Return True when source text matches the candidate or itself contains a labeled pair."""
     if not src_text:
         return False
-    src_clean, _, _, _ = _strip_outer_html_and_ass(src_text)
+    src_clean, _ = _strip_outer_html_and_ass(src_text)
     if not src_clean:
         return False
     if _norm_segment_for_compare(src_clean) == _norm_segment_for_compare(candidate_text):
@@ -885,7 +893,12 @@ def _get_target_lang_sanitizer_patterns(
 ) -> _TargetLangSanitizerPatterns:
     """Build and cache target-language label regexes for ``sanitize_translation_text``."""
     has_target_lang = bool(clean_target_lang or clean_target_code)
-    leak_code = clean_target_code or (to_code(clean_target_lang) if clean_target_lang else "")
+    if clean_target_code:
+        leak_code = "el" if is_greek_code(clean_target_code) else to_code(clean_target_code)
+    elif clean_target_lang:
+        leak_code = to_code(clean_target_lang)
+    else:
+        leak_code = ""
 
     # Build language labels scoped to the active target language (Greek fallback only when unspecified)
     if has_target_lang:
@@ -1033,27 +1046,31 @@ def sanitize_translation_text(
     lang_patterns = _get_target_lang_sanitizer_patterns(clean_target_lang, clean_target_code)
     has_target_lang = lang_patterns.has_target_lang
     leak_code = lang_patterns.leak_code
-    leak = salvage_leak(val, source_text, leak_code)
+
+    # Unwrap cue-wide outer HTML and ASS markup before leak salvage, Step 1, and multi-line splitting
+    cue_val, cue_wrappers = _strip_outer_html_and_ass(val)
+    cue_source: Optional[str] = None
+    if source_text is not None:
+        cue_source, _ = _strip_outer_html_and_ass(source_text)
+
+    leak = salvage_leak(cue_val, cue_source, leak_code)
     if leak:
-        val = leak[1].strip()
-        if not val:
+        cue_val = leak[1].strip()
+        if not cue_val:
             return ""
+        cue_val, extra_wrappers = _strip_outer_html_and_ass(cue_val)
+        if extra_wrappers:
+            cue_wrappers.extend(extra_wrappers)
 
     active_target_script = lang_patterns.active_target_script
     step_g_expected_script = lang_patterns.step_g_expected_script
 
     # 1. Block-level labeled pairs (e.g. EN: ... \n EL: ...)
-    block_inner, block_tag_prefix, block_tag_suffix, block_ass_prefix = _strip_outer_html_and_ass(val)
-    m = lang_patterns.labeled_block_pattern.search(block_inner)
-    if m and not _source_guards_labeled_pair(source_text, block_inner, lang_patterns.labeled_block_pattern):
+    m = lang_patterns.labeled_block_pattern.search(cue_val)
+    if m and not _source_guards_labeled_pair(cue_source, cue_val, lang_patterns.labeled_block_pattern):
         target_cand = m.group(2).strip()
         if target_cand:
-            val = _reattach_outer_html_and_ass(
-                target_cand,
-                block_tag_prefix,
-                block_tag_suffix,
-                block_ass_prefix,
-            )
+            cue_val = target_cand
 
     def _sanitize_line(line: str, s_line: Optional[str] = None) -> str:
         s = line.strip()
@@ -1077,8 +1094,8 @@ def sanitize_translation_text(
                 s = inner.strip()
                 break
 
-        # B & C. Outer HTML tag wrapping, then ASS override tag prefix (one or more contiguous valid blocks)
-        s, tag_prefix, tag_suffix, ass_prefix = _strip_outer_html_and_ass(s)
+        # B & C. Outer HTML tag wrapping and ASS override tag prefixes in any order
+        s, line_wrappers = _strip_outer_html_and_ass(s)
 
         s_line_clean = s_line.strip() if s_line else ""
         if s_line_clean:
@@ -1202,23 +1219,24 @@ def sanitize_translation_text(
                 if q_open not in inner and q_close not in inner:
                     s = inner.strip()
 
-        # J. Re-attach ASS prefix first and outer HTML wrapper second (inverse of Steps B/C)
-        s = _reattach_outer_html_and_ass(s, tag_prefix, tag_suffix, ass_prefix)
+        # J. Re-attach stripped wrappers in reverse order (inverse of Steps B/C)
+        s = _reattach_outer_html_and_ass(s, line_wrappers)
 
         return s
 
     # 2. Multi-line support: sanitize each line independently
-    if "\n" in val:
-        lines = val.split("\n")
-        src_lines = source_text.split("\n") if source_text and "\n" in source_text else [source_text] * len(lines) if source_text else [None] * len(lines)
+    if "\n" in cue_val:
+        lines = cue_val.split("\n")
+        src_lines = cue_source.split("\n") if cue_source and "\n" in cue_source else [cue_source] * len(lines) if cue_source else [None] * len(lines)
         cleaned_lines = []
         for i, l in enumerate(lines):
             sl = src_lines[i] if i < len(src_lines) else None
             cleaned_lines.append(_sanitize_line(l, s_line=sl))
         out = "\n".join(cleaned_lines)
     else:
-        out = _sanitize_line(val, s_line=source_text)
-    if leak_code == "el":
+        out = _sanitize_line(cue_val, s_line=cue_source)
+    out = _reattach_outer_html_and_ass(out, cue_wrappers)
+    if is_greek_code(leak_code):
         out = greek_question_marks(out)
     return out
 
