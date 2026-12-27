@@ -208,6 +208,143 @@ class TestGreekMorphologyStemmer:
         assert stem_greek("φως") == "φωσ"
         assert stem_greek("γη") == "γη"
 
+    def test_stem_greek_parity_with_baseline_reference(self):
+        """Cached fast-path stem_greek must match baseline linear scan across all token classes."""
+        from utils.text_normalize import GREEK_SUFFIXES, _stem_greek_cached
+
+        def baseline_stem_greek(word: str) -> str:
+            word = word.lower()
+            word = strip_accents_and_normalize(word)
+            word = word.replace("ς", "σ")
+            if len(word) <= 3:
+                return word
+            for suffix in GREEK_SUFFIXES:
+                if word.endswith(suffix):
+                    stem = word[:-len(suffix)]
+                    if len(stem) >= 3:
+                        if "μμ" in stem:
+                            norm = stem.replace("μμ", "μ")
+                            if len(norm) >= 3:
+                                stem = norm
+                        return stem
+            if "μμ" in word:
+                norm = word.replace("μμ", "μ")
+                if len(norm) >= 3:
+                    return norm
+            return word
+
+        test_tokens = [
+            "",
+            "α",
+            "γη",
+            "της",
+            "τον",
+            "Ρος",
+            "φως",
+            "αμμ",
+            "μμμ",
+            "αμμα",
+            "αμμων",
+            "αμμτ",
+            "προγραμμ",
+            "Πέτρος",
+            "πετροσ",
+            "ΠΈΤΡΟΣ",
+            "Πέτρου",
+            "Καπετάνιος",
+            "καπετανιοσ",
+            "γράμμα",
+            "γράμματος",
+            "γραμμάτων",
+            "πρόγραμμα",
+            "προγράμματος",
+            "τρέξιμο",
+            "τρεξίματος",
+            "τρεξιμάτων",
+            "καφετζήδες",
+            "κουρασμένους",
+            "καλύτερους",
+            "πόλεως",
+            "κινήσεις",
+            "Μαΐου",
+            "πραΰνω",
+            "αυτοκίνητο",
+            "αυτοκινητο",
+            "Peter",
+            "peter",
+            "Sub-Zero",
+            "Café",
+            "12345",
+            "test_token_1",
+        ]
+        # Cover every suffix in GREEK_SUFFIXES at both boundary lengths (stem len 2 vs 3)
+        for suffix in GREEK_SUFFIXES:
+            test_tokens.append("αβ" + suffix)
+            test_tokens.append("αβγ" + suffix)
+            test_tokens.append("ΑΒΓ" + suffix.upper())
+            test_tokens.append("αμμ" + suffix)
+
+        _stem_greek_cached.cache_clear()
+        for token in test_tokens:
+            assert stem_greek(token) == baseline_stem_greek(token), f"Parity mismatch for {token!r}"
+
+    def test_stem_greek_uses_bounded_cache_and_outperforms_linear_scan(self):
+        """stem_greek should use a bounded LRU cache (maxsize=16384) and beat linear scan on repeats."""
+        import time
+        from utils.text_normalize import GREEK_SUFFIXES, _stem_greek_cached
+
+        def linear_stem_greek(word: str) -> str:
+            word = word.lower()
+            word = strip_accents_and_normalize(word)
+            word = word.replace("ς", "σ")
+            if len(word) <= 3:
+                return word
+            for suffix in GREEK_SUFFIXES:
+                if word.endswith(suffix):
+                    stem = word[:-len(suffix)]
+                    if len(stem) >= 3:
+                        if "μμ" in stem:
+                            norm = stem.replace("μμ", "μ")
+                            if len(norm) >= 3:
+                                stem = norm
+                        return stem
+            if "μμ" in word:
+                norm = word.replace("μμ", "μ")
+                if len(norm) >= 3:
+                    return norm
+            return word
+
+        _stem_greek_cached.cache_clear()
+        info_before = _stem_greek_cached.cache_info()
+        assert info_before.maxsize == 16384
+        assert info_before.hits == 0
+        assert info_before.misses == 0
+
+        vocab = [
+            "πετροσ", "καπετανιοσ", "προγραμμα", "προγραμματοσ", "συστηματοσ",
+            "κουρασμενουσ", "καλυτερουσ", "καφετζηδεσ", "πολεωσ", "κινησεισ",
+            "αυτοκινητο", "τρεξιματοσ", "φυλακων", "ναυτων", "αλεπουδων",
+        ]
+        repeated_tokens = vocab * 400  # 6,000 calls over 15 unique tokens
+
+        t0 = time.perf_counter()
+        cached_results = [stem_greek(t) for t in repeated_tokens]
+        cached_elapsed = time.perf_counter() - t0
+
+        info_after = _stem_greek_cached.cache_info()
+        assert info_after.misses == len(vocab)
+        assert info_after.hits == len(repeated_tokens) - len(vocab)
+
+        t0 = time.perf_counter()
+        linear_results = [linear_stem_greek(t) for t in repeated_tokens]
+        linear_elapsed = time.perf_counter() - t0
+
+        assert cached_results == linear_results
+        assert cached_elapsed * 5 < linear_elapsed, (
+            f"Expected cached stem_greek ({cached_elapsed:.4f}s) to be >5x faster "
+            f"than linear scan ({linear_elapsed:.4f}s)"
+        )
+
 
 # ==============================================================================
 # SECTION 2: Non-Destructive Glossary Enforcement Tests
