@@ -487,5 +487,58 @@ def test_parse_and_reconstruct_unclosed_override_before_later_brace_blocks():
         _assert_balanced_ass_braces(t)
 
 
+def test_strip_unclosed_override_nested_parens_and_multiword_font():
+    """Unclosed overrides with nested parenthesized transforms or multi-word \\fn font
+    names must strip cleanly without leaking syntax or swallowing trailing dialogue."""
+    # Nested parenthesized tags inside \t(...)
+    assert strip_ass_overrides_to_plain_text("{\\t(0,500,\\clip(0,0,100,100))Hello world") == "Hello world"
+    assert strip_ass_overrides_to_plain_text("{\\t(0,500,\\clip(0,0,100,100)\\fscx120)Hello world") == "Hello world"
+    assert strip_ass_overrides_to_plain_text("{\\t(0,500,\\clip(0,0,100,100))") == ""
+    assert strip_ass_overrides_to_plain_text("{\\t(0,500,\\clip(0,0") == ""
+    assert strip_ass_overrides_to_plain_text("Hello {\\t(0,500,\\clip(0,0") == "Hello"
+
+    # Multi-word \fn font names bounded by another override command
+    assert strip_ass_overrides_to_plain_text("{\\fnFontin Sans\\i1Hello") == "Hello"
+    assert strip_ass_overrides_to_plain_text("{\\fnFontin Sans\\i1") == ""
+    assert strip_ass_overrides_to_plain_text("{\\fnFontin Sans Rg\\pos(960,800)Hello") == "Hello"
+
+    # Trailing unclosed \fn without a following override command must not swallow dialogue
+    assert strip_ass_overrides_to_plain_text("{\\fnArial Hello world") == "Hello world"
+    assert strip_ass_overrides_to_plain_text("{\\fnArial Hello {world}") == "Hello world"
+    assert strip_ass_overrides_to_plain_text("{\\fnArial Hello\\Nworld") == "Hello\nworld"
+    assert strip_ass_overrides_to_plain_text("{\\fn.VnClarendon Hello") == "Hello"
+    assert strip_ass_overrides_to_plain_text("Keep {this} word") == "Keep this word"
+
+    # _plain_to_ass_text and _tokenize consistency
+    assert _plain_to_ass_text("{\\t(0,500,\\clip(0,0,100,100))Hello world") == "Hello world"
+    assert _plain_to_ass_text("{\\fnFontin Sans\\i1Hello") == "Hello"
+    assert _plain_to_ass_text("{\\fnArial Hello world") == " Hello world"
+    assert ass_parser._tokenize("{\\fnFontin Sans{\\i1}Hello") == [
+        ("tag", "{\\fnFontin Sans\\i1}"),
+        ("text", "Hello"),
+    ]
+    assert ass_parser._tokenize("{\\t(0,500,\\clip(0,0,100,100)){\\i1}Hello") == [
+        ("tag", "{\\t(0,500,\\clip(0,0,100,100))\\i1}"),
+        ("text", "Hello"),
+    ]
+
+
+def test_unclosed_nested_transform_no_catastrophic_backtracking():
+    """Pathological truncated nested transforms must run in linear time without backtracking."""
+    import time
+
+    truncated_eol = "{\\t(" + "0,500,\\clip(" * 200 + "0,0"
+    truncated_with_text = truncated_eol + " Hello world"
+
+    t0 = time.perf_counter()
+    assert strip_ass_overrides_to_plain_text(truncated_eol) == ""
+    res = strip_ass_overrides_to_plain_text(truncated_with_text)
+    elapsed = time.perf_counter() - t0
+
+    assert "Hello world" in res
+    assert elapsed < 0.5, f"Regex took too long ({elapsed:.3f}s), possible backtracking"
+
+
+
 
 
