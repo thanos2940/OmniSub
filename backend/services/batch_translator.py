@@ -19,6 +19,7 @@ strand the backlog.
 """
 
 import asyncio
+import copy
 import difflib
 import json
 import logging
@@ -1176,150 +1177,206 @@ class BatchTranslator:
             return
 
         from utils.cache_manager import (
-            _CACHE_METADATA_KEYS,
+            _LEGACY_CACHE_METADATA_KEYS,
+            _make_slot_key,
             get_active_cache_name,
             get_min_cache_tokens,
             get_or_create_cache_async,
             is_model_cache_supported,
         )
+        from utils.executors import DEFAULT_EXPORT_MAX_WORKERS
         from utils.token_helper import estimate_tokens
         from utils.work_origin import is_japanese_work
 
         batch_ttl = _resolve_batch_cache_ttl(config)
         batch_margin = _resolve_batch_cache_expiry_margin(config, batch_ttl)
         min_items = _resolve_batch_cache_min_items(config)
+        raw_io_conc = config.get("batch_io_concurrency", DEFAULT_EXPORT_MAX_WORKERS)
+        io_concurrency = max(1, int(raw_io_conc if raw_io_conc is not None else DEFAULT_EXPORT_MAX_WORKERS))
+        cache_sem = asyncio.Semaphore(io_concurrency)
 
-        # Count items per (project, target_code, model) group while populating window_ctx.project_meta.
+        # Load unique missing project metadata concurrently with bounded concurrency.
+        with window_ctx.lock:
+            existing_projects = set(window_ctx.project_meta.keys())
+        unique_projects = list(dict.fromkeys(
+            project
+            for it in items
+            if (project := (it.get("project_name") or "")) and project not in existing_projects
+        ))
+
+        async def _load_project_meta(project: str) -> Tuple[str, Dict]:
+            async with cache_sem:
+                try:
+                    meta = await asyncio.to_thread(storage.load_project_metadata, project) or {}
+                except Exception as e:
+                    logger.warning(f"Batch: failed loading project metadata for {project}: {e}")
+                    meta = {}
+                return project, meta
+
+        if unique_projects:
+            loaded_metas = await asyncio.gather(*(_load_project_meta(p) for p in unique_projects))
+            with window_ctx.lock:
+                for project, meta in loaded_metas:
+                    window_ctx.project_meta.setdefault(project, meta)
+
+        # Count items per (project, target_code, model) group in deterministic `items` order.
         group_counts: Dict[tuple, int] = {}
         group_target_names: Dict[tuple, str] = {}
         for it in items:
             project = it.get("project_name") or ""
             if not project:
                 continue
-            if project not in window_ctx.project_meta:
-                try:
-                    window_ctx.project_meta[project] = (
-                        await asyncio.to_thread(storage.load_project_metadata, project) or {}
-                    )
-                except Exception as e:
-                    logger.warning(f"Batch: failed loading project metadata for {project}: {e}")
-                    window_ctx.project_meta[project] = {}
-            proj_meta = window_ctx.project_meta[project]
+            with window_ctx.lock:
+                proj_meta = window_ctx.project_meta.get(project) or {}
             _, target_code, target_name, _, model = _resolve_item_routing(it, proj_meta, config)
             group_key = (project, target_code, model)
             group_counts[group_key] = group_counts.get(group_key, 0) + 1
             group_target_names.setdefault(group_key, target_name)
 
-        for group_key, count in group_counts.items():
-            project, target_code, model = group_key
-            target_name = group_target_names[group_key]
-            proj_meta = window_ctx.project_meta.get(project) or {}
+        async def _resolve_group(group_key: tuple, count: int) -> None:
+            async with cache_sem:
+                project, target_code, model = group_key
+                target_name = group_target_names[group_key]
+                with window_ctx.lock:
+                    proj_meta = copy.deepcopy(window_ctx.project_meta.get(project) or {})
 
-            if not is_model_cache_supported(model):
-                window_ctx.caches[group_key] = None
-                continue
+                if not is_model_cache_supported(model):
+                    with window_ctx.lock:
+                        window_ctx.caches[group_key] = None
+                    return
 
-            has_warm_meta = bool(
-                proj_meta.get("context_cache_name") or proj_meta.get("context_cache_slots")
-            )
-            if count < min_items and not has_warm_meta:
-                # Single-request project with no warm cache: skip explicit cache creation
-                # so storage fees do not outweigh token savings; _plan_item compiles uncached.
-                window_ctx.caches[group_key] = None
-                continue
-
-            try:
-                bible_cached = await asyncio.to_thread(
-                    compile_bible,
-                    project,
-                    proj_meta,
-                    model,
-                    target_language=target_name,
-                    explicit_cache=True,
+                has_warm_meta = bool(
+                    proj_meta.get("context_cache_name") or proj_meta.get("context_cache_slots")
                 )
-            except Exception as e:
-                logger.warning(f"Batch: explicit cache bible compilation failed for {group_key}: {e}")
-                window_ctx.caches[group_key] = None
-                continue
+                if count < min_items and not has_warm_meta:
+                    # Single-request project with no warm cache: skip explicit cache creation
+                    # so storage fees do not outweigh token savings; _plan_item compiles uncached.
+                    with window_ctx.lock:
+                        window_ctx.caches[group_key] = None
+                    return
 
-            japanese_work = is_japanese_work(proj_meta)
-            warm_name = get_active_cache_name(
-                proj_meta,
-                model,
-                target_language=target_name,
-                structured=bible_cached.structured,
-                ttl_seconds=batch_ttl,
-                expiry_margin_seconds=batch_margin,
-                japanese_work=japanese_work,
-                system_instruction=bible_cached.system_instruction,
-            )
-            meets_token_floor = (
-                estimate_tokens(bible_cached.system_instruction) >= get_min_cache_tokens(model)
-            )
-
-            resolved_cache_name: Optional[str] = None
-            if warm_name is not None or (count >= min_items and meets_token_floor):
                 try:
-                    cache_meta_copy = dict(proj_meta)
-                    cache_info = await get_or_create_cache_async(
-                        cache_meta_copy,
-                        model,
-                        bible_cached.system_instruction,
-                        target_language=target_name,
-                        structured=bible_cached.structured,
-                        japanese_work=japanese_work,
-                        ttl_seconds=batch_ttl,
-                        expiry_margin_seconds=batch_margin,
-                        project_name=project,
-                    )
-                    updated_cache_meta = None
-                    if isinstance(cache_info, tuple):
-                        resolved_cache_name = cache_info[0]
-                        if len(cache_info) > 1 and isinstance(cache_info[1], dict):
-                            updated_cache_meta = cache_info[1]
-                    elif isinstance(cache_info, dict):
-                        resolved_cache_name = (
-                            cache_info.get("name") or cache_info.get("context_cache_name")
-                        )
-                        updated_cache_meta = cache_info
-                    else:
-                        resolved_cache_name = cache_info
-
-                    if updated_cache_meta is not None:
-                        merged_meta = dict(proj_meta)
-                        for key in _CACHE_METADATA_KEYS:
-                            if key in updated_cache_meta:
-                                merged_meta[key] = updated_cache_meta[key]
-                        window_ctx.project_meta[project] = merged_meta
-                        proj_meta = merged_meta
-                except Exception as ce:
-                    logger.warning(
-                        f"Batch: context cache setup skipped for {project} ({target_code}, {model}): {ce}"
-                    )
-                    resolved_cache_name = None
-
-            if resolved_cache_name:
-                window_ctx.caches[group_key] = resolved_cache_name
-                window_ctx.bibles[group_key] = bible_cached
-                window_ctx.cache_group_info[group_key] = (target_name, bible_cached.structured)
-                logger.info(
-                    f"Batch: using Gemini context cache '{resolved_cache_name}' for "
-                    f"{project} ({target_code}, {model}, {count} item(s), ttl={batch_ttl}s)."
-                )
-            else:
-                window_ctx.caches[group_key] = None
-                terms = (bible_cached.glossary or {}).get("terms") or []
-                if not bible_cached.glossary_in_system or len(terms) <= SYSTEM_GLOSSARY_LIMIT:
-                    window_ctx.bibles[group_key] = bible_cached
-                else:
-                    window_ctx.bibles[group_key] = await asyncio.to_thread(
+                    bible_cached = await asyncio.to_thread(
                         compile_bible,
                         project,
                         proj_meta,
                         model,
                         target_language=target_name,
-                        explicit_cache=False,
+                        explicit_cache=True,
                     )
+                except Exception as e:
+                    logger.warning(f"Batch: explicit cache bible compilation failed for {group_key}: {e}")
+                    with window_ctx.lock:
+                        window_ctx.caches[group_key] = None
+                    return
+
+                japanese_work = is_japanese_work(proj_meta)
+                warm_name = get_active_cache_name(
+                    proj_meta,
+                    model,
+                    target_language=target_name,
+                    structured=bible_cached.structured,
+                    ttl_seconds=batch_ttl,
+                    expiry_margin_seconds=batch_margin,
+                    japanese_work=japanese_work,
+                    system_instruction=bible_cached.system_instruction,
+                )
+                meets_token_floor = (
+                    estimate_tokens(bible_cached.system_instruction) >= get_min_cache_tokens(model)
+                )
+
+                resolved_cache_name: Optional[str] = None
+                if warm_name is not None or (count >= min_items and meets_token_floor):
+                    try:
+                        cache_meta_copy = copy.deepcopy(proj_meta)
+                        cache_info = await get_or_create_cache_async(
+                            cache_meta_copy,
+                            model,
+                            bible_cached.system_instruction,
+                            target_language=target_name,
+                            structured=bible_cached.structured,
+                            japanese_work=japanese_work,
+                            ttl_seconds=batch_ttl,
+                            expiry_margin_seconds=batch_margin,
+                            project_name=project,
+                        )
+                        updated_cache_meta = None
+                        if isinstance(cache_info, tuple):
+                            resolved_cache_name = cache_info[0]
+                            if len(cache_info) > 1 and isinstance(cache_info[1], dict):
+                                updated_cache_meta = cache_info[1]
+                        elif isinstance(cache_info, dict):
+                            resolved_cache_name = (
+                                cache_info.get("name") or cache_info.get("context_cache_name")
+                            )
+                            updated_cache_meta = cache_info
+                        else:
+                            resolved_cache_name = cache_info
+
+                        if updated_cache_meta is not None:
+                            slot_key = _make_slot_key(model, target_name, bible_cached.structured)
+                            with window_ctx.lock:
+                                current_meta = window_ctx.project_meta.get(project) or {}
+                                merged_meta = dict(current_meta)
+                                incoming_slots = updated_cache_meta.get("context_cache_slots")
+                                if isinstance(incoming_slots, dict):
+                                    existing_slots = merged_meta.get("context_cache_slots")
+                                    merged_slots = (
+                                        copy.deepcopy(existing_slots)
+                                        if isinstance(existing_slots, dict)
+                                        else {}
+                                    )
+                                    if slot_key in incoming_slots:
+                                        merged_slots[slot_key] = copy.deepcopy(incoming_slots[slot_key])
+                                    for sk, sv in incoming_slots.items():
+                                        if sk != slot_key and sk not in merged_slots:
+                                            merged_slots[sk] = copy.deepcopy(sv)
+                                    if merged_slots or "context_cache_slots" in merged_meta:
+                                        merged_meta["context_cache_slots"] = merged_slots
+
+                                allow_legacy = bool(resolved_cache_name) or (
+                                    merged_meta.get("context_cache_name") is None
+                                )
+                                if allow_legacy:
+                                    for key in _LEGACY_CACHE_METADATA_KEYS:
+                                        if key in updated_cache_meta:
+                                            merged_meta[key] = copy.deepcopy(updated_cache_meta[key])
+                                window_ctx.project_meta[project] = merged_meta
+                                proj_meta = copy.deepcopy(merged_meta)
+                    except Exception as ce:
+                        logger.warning(
+                            f"Batch: context cache setup skipped for {project} ({target_code}, {model}): {ce}"
+                        )
+                        resolved_cache_name = None
+
+                if resolved_cache_name:
+                    with window_ctx.lock:
+                        window_ctx.caches[group_key] = resolved_cache_name
+                        window_ctx.bibles[group_key] = bible_cached
+                        window_ctx.cache_group_info[group_key] = (target_name, bible_cached.structured)
+                    logger.info(
+                        f"Batch: using Gemini context cache '{resolved_cache_name}' for "
+                        f"{project} ({target_code}, {model}, {count} item(s), ttl={batch_ttl}s)."
+                    )
+                else:
+                    terms = (bible_cached.glossary or {}).get("terms") or []
+                    if not bible_cached.glossary_in_system or len(terms) <= SYSTEM_GLOSSARY_LIMIT:
+                        fallback_bible = bible_cached
+                    else:
+                        fallback_bible = await asyncio.to_thread(
+                            compile_bible,
+                            project,
+                            proj_meta,
+                            model,
+                            target_language=target_name,
+                            explicit_cache=False,
+                        )
+                    with window_ctx.lock:
+                        window_ctx.caches[group_key] = None
+                        window_ctx.bibles[group_key] = fallback_bible
+
+        if group_counts:
+            await asyncio.gather(*(_resolve_group(gk, cnt) for gk, cnt in group_counts.items()))
 
     @staticmethod
     async def _invalidate_stale_batch_caches(
@@ -1345,27 +1402,37 @@ class BatchTranslator:
 
         for gkey, cname in targets.items():
             project, _target_code, model = gkey
-            target_name, structured = window_ctx.cache_group_info.get(gkey, ("", None))
-            window_ctx.caches[gkey] = None
+            with window_ctx.lock:
+                target_name, structured = window_ctx.cache_group_info.get(gkey, ("", None))
+                window_ctx.caches[gkey] = None
             invalidated.add(gkey)
             try:
-                meta_ref = window_ctx.project_meta.get(project)
-                if not isinstance(meta_ref, dict):
-                    meta_ref = await asyncio.to_thread(storage.load_project_metadata, project) or {}
-                    window_ctx.project_meta[project] = meta_ref
-                invalidate_cache_slot(
-                    meta_ref,
-                    model,
-                    target_language=target_name or None,
-                    structured=structured,
-                    stale_cache_name=cname,
-                )
-                slot_key = _make_slot_key(
-                    model,
-                    target_name or meta_ref.get("target_language", ""),
-                    structured,
-                )
-                await persist_cache_metadata_async(project, meta_ref, slot_key=slot_key)
+                with window_ctx.lock:
+                    has_meta = isinstance(window_ctx.project_meta.get(project), dict)
+                if not has_meta:
+                    loaded_meta = await asyncio.to_thread(storage.load_project_metadata, project) or {}
+                    with window_ctx.lock:
+                        if not isinstance(window_ctx.project_meta.get(project), dict):
+                            window_ctx.project_meta[project] = loaded_meta
+                with window_ctx.lock:
+                    meta_ref = window_ctx.project_meta.get(project)
+                    if not isinstance(meta_ref, dict):
+                        meta_ref = {}
+                        window_ctx.project_meta[project] = meta_ref
+                    invalidate_cache_slot(
+                        meta_ref,
+                        model,
+                        target_language=target_name or None,
+                        structured=structured,
+                        stale_cache_name=cname,
+                    )
+                    slot_key = _make_slot_key(
+                        model,
+                        target_name or meta_ref.get("target_language", ""),
+                        structured,
+                    )
+                    meta_snapshot = copy.deepcopy(meta_ref)
+                await persist_cache_metadata_async(project, meta_snapshot, slot_key=slot_key)
             except Exception as inv_err:
                 logger.warning(
                     f"Batch: failed to persist invalidated cache slot for {project} ({cname}): {inv_err}"
@@ -1515,20 +1582,21 @@ class BatchTranslator:
             )
             max_polls = max(240, int(max_wait_seconds // poll) + 1)
 
-            applied = 0
-            submitted_any_group = False
-            last_daily_exhausted: Optional[DailyLimitExhausted] = None
+            # Share one finalization semaphore across all concurrent model groups so total
+            # disk and export I/O stays bounded by `batch_io_concurrency`.
+            finalize_sem = asyncio.Semaphore(io_concurrency)
 
-            for submit_model, group in model_groups.items():
+            async def _run_model_group(submit_model: str, group: Dict[str, Any]) -> Dict[str, Any]:
                 model_plans: Dict[str, _ItemPlan] = group["plans"]
                 # Keep the requests of one (project, target_code, model) together, in their original order:
                 # uncached ones then share a prompt prefix. `ordered` and the payload stay index-aligned.
                 entries = sorted(group["entries"], key=lambda entry: (entry[0], entry[1]))
                 ordered: List = [(item_id, req) for _gkey, _seq, item_id, req in entries]
                 attached_groups: Dict[tuple, str] = {}
-                for gkey in dict.fromkeys(entry[0] for entry in entries):
-                    if window_ctx.caches.get(gkey):
-                        attached_groups[gkey] = window_ctx.caches[gkey]
+                with window_ctx.lock:
+                    for gkey in dict.fromkeys(entry[0] for entry in entries):
+                        if window_ctx.caches.get(gkey):
+                            attached_groups[gkey] = window_ctx.caches[gkey]
                 limiter = batch_per_model_rate_limiter.get_limiter(submit_model)
 
                 def _build_create_call(entries=entries, attached=attached_groups, alias=submit_model):
@@ -1557,7 +1625,6 @@ class BatchTranslator:
                             attached_groups.pop(gkey, None)
                         job = await rate_limited_call(_build_create_call(), rate_limiter=limiter)
                     name = getattr(job, "name", None)
-                    submitted_any_group = True
                 except DailyLimitExhausted as e:
                     logger.warning(
                         f"Batch submit halted by batch daily quota exhaustion for model {submit_model} ({e}); "
@@ -1569,8 +1636,12 @@ class BatchTranslator:
                         str(e),
                         e.reset_time,
                     )
-                    last_daily_exhausted = e
-                    continue
+                    return {
+                        "submitted": False,
+                        "daily_exhausted": e,
+                        "completed_plans": [],
+                        "applied": 0,
+                    }
                 except Exception as e:
                     err = str(e)
                     if "FAILED_PRECONDITION" in err or "Precondition check failed" in err:
@@ -1583,126 +1654,187 @@ class BatchTranslator:
                     else:
                         logger.error(f"Batch submit failed for {submit_model} ({e}); re-pending {len(model_plans)} item(s).")
                     await asyncio.to_thread(self._repend_items, list(model_plans))
-                    continue
+                    return {
+                        "submitted": False,
+                        "daily_exhausted": None,
+                        "completed_plans": [],
+                        "applied": 0,
+                    }
 
-                # Poll (bounded by consecutive error cap, wall-clock timeout, non-retryable 4xx, and an iteration safety cap).
-                # Deliberately NOT routed through any rate limiter so status polls never consume daily counts.
-                poll_started = time.monotonic()
-                consecutive_errors = 0
-                completed_job = None
-                for _ in range(max_polls):
-                    elapsed = time.monotonic() - poll_started
-                    if elapsed >= max_wait_seconds:
-                        logger.error(
-                            f"Batch {name} exceeded max wait ({max_wait_seconds:.0f}s); "
-                            f"re-pending {len(model_plans)} item(s)."
-                        )
-                        await self._cancel_remote_batch(client, name)
-                        await asyncio.to_thread(self._repend_items, list(model_plans))
-                        break
-                    await asyncio.sleep(min(poll, max_wait_seconds - elapsed))
-                    try:
-                        job = await asyncio.to_thread(client.batches.get, name=name)
-                    except Exception as e:
-                        if self._is_non_retryable_poll_error(e):
+                group_completed_plans: List[_ItemPlan] = []
+                group_applied = 0
+                handled_ids: Set[str] = set()
+
+                try:
+                    # Poll (bounded by consecutive error cap, wall-clock timeout, non-retryable 4xx, and an iteration safety cap).
+                    # Deliberately NOT routed through any rate limiter so status polls never consume daily counts.
+                    poll_started = time.monotonic()
+                    consecutive_errors = 0
+                    completed_job = None
+                    for _ in range(max_polls):
+                        elapsed = time.monotonic() - poll_started
+                        if elapsed >= max_wait_seconds:
                             logger.error(
-                                f"Batch {name} hit non-retryable poll error ({e}); "
+                                f"Batch {name} exceeded max wait ({max_wait_seconds:.0f}s); "
                                 f"re-pending {len(model_plans)} item(s)."
-                            )
-                            await asyncio.to_thread(self._repend_items, list(model_plans))
-                            break
-                        consecutive_errors += 1
-                        if consecutive_errors >= max_consecutive_errors:
-                            logger.error(
-                                f"Batch {name} hit {consecutive_errors} consecutive poll error(s) "
-                                f"(cap={max_consecutive_errors}, last={e}); re-pending {len(model_plans)} item(s)."
                             )
                             await self._cancel_remote_batch(client, name)
                             await asyncio.to_thread(self._repend_items, list(model_plans))
+                            handled_ids.update(model_plans)
                             break
-                        logger.warning(
-                            f"Batch poll error ({consecutive_errors}/{max_consecutive_errors}) ({e}); will retry."
-                        )
-                        continue
-                    consecutive_errors = 0
-                    state = str(getattr(job, "state", "")).upper()
-                    if any(s in state for s in ("SUCCEEDED", "COMPLETED", "DONE")):
-                        completed_job = job
-                        break
-                    if any(s in state for s in ("FAILED", "CANCELLED", "EXPIRED", "ERROR")):
-                        job_err = getattr(job, "error", None)
-                        if attached_groups and job_err and is_stale_cache_error(Exception(str(job_err))):
-                            logger.warning(
-                                f"Batch {name} failed with stale cache error ({str(job_err)[:160]}); "
-                                "invalidating cache slot(s) before re-pending."
-                            )
-                            await self._invalidate_stale_batch_caches(window_ctx, attached_groups, str(job_err))
-                        logger.error(f"Batch {name} state {state}; re-pending.")
-                        await asyncio.to_thread(self._repend_items, list(model_plans))
-                        break
-                else:
-                    await self._cancel_remote_batch(client, name)
-                    await asyncio.to_thread(self._repend_items, list(model_plans))
-
-                if completed_job is None:
-                    continue
-
-                # Extract inline responses (ordered, index-aligned to `ordered`).
-                dest = getattr(completed_job, "dest", None)
-                inlined = getattr(dest, "inlined_responses", None) if dest else None
-                if inlined is None:
-                    inlined = getattr(completed_job, "inlined_responses", None) or []
-                inlined = list(inlined)
-
-                if len(inlined) != len(ordered):
-                    logger.warning(
-                        f"Batch: response count {len(inlined)} != request count {len(ordered)}; "
-                        "re-pending all (cannot safely correlate by order)."
-                    )
-                    await asyncio.to_thread(self._repend_items, list(model_plans))
-                    continue
-
-                await asyncio.to_thread(self._apply_inlined_responses, ordered, inlined, model_plans, submit_model)
-
-                # Finalize & export each item with bounded concurrency; update queue status in deterministic order.
-                finalize_sem = asyncio.Semaphore(io_concurrency)
-
-                async def _finalize_one(item_id: str, plan: _ItemPlan):
-                    async with finalize_sem:
+                        await asyncio.sleep(min(poll, max_wait_seconds - elapsed))
                         try:
-                            if plan.scenes_applied < plan.n_scenes:
-                                return ("repend", item_id, plan, None)
-                            stats = await asyncio.to_thread(self._finalize_item, plan)
-                            if not stats["ok"]:
-                                logger.info(
-                                    f"Batch: item {item_id} had {stats['gap_count']} gap line(s) (>20%); re-pending."
-                                )
-                                await asyncio.to_thread(self._save_partial_translations, plan)
-                                return ("repend", item_id, plan, None)
-                            # Reuse the stats we just computed — avoids a second (non-idempotent)
-                            # finalize pass that would double-append drift notes to review_issues.
-                            review_count = await run_in_export_executor(self._write_target, plan, stats)
-                            return ("completed", item_id, plan, review_count)
+                            job = await asyncio.to_thread(client.batches.get, name=name)
                         except Exception as e:
-                            logger.warning(f"Batch: finalization failed for {item_id}: {e}; re-pending.")
-                            return ("repend", item_id, plan, None)
-
-                finalized_results = await asyncio.gather(
-                    *(_finalize_one(item_id, plan) for item_id, plan in model_plans.items())
-                )
-                for outcome, item_id, plan, review_count in finalized_results:
-                    if outcome == "completed":
-                        await asyncio.to_thread(
-                            self.queue.update_status,
-                            item_id,
-                            status="completed",
-                            completed_at=datetime.now(timezone.utc).isoformat(),
-                            review_count=review_count,
-                        )
-                        window_ctx.completed_plans.append(plan)
-                        applied += 1
+                            if self._is_non_retryable_poll_error(e):
+                                logger.error(
+                                    f"Batch {name} hit non-retryable poll error ({e}); "
+                                    f"re-pending {len(model_plans)} item(s)."
+                                )
+                                await asyncio.to_thread(self._repend_items, list(model_plans))
+                                handled_ids.update(model_plans)
+                                break
+                            consecutive_errors += 1
+                            if consecutive_errors >= max_consecutive_errors:
+                                logger.error(
+                                    f"Batch {name} hit {consecutive_errors} consecutive poll error(s) "
+                                    f"(cap={max_consecutive_errors}, last={e}); re-pending {len(model_plans)} item(s)."
+                                )
+                                await self._cancel_remote_batch(client, name)
+                                await asyncio.to_thread(self._repend_items, list(model_plans))
+                                handled_ids.update(model_plans)
+                                break
+                            logger.warning(
+                                f"Batch poll error ({consecutive_errors}/{max_consecutive_errors}) ({e}); will retry."
+                            )
+                            continue
+                        consecutive_errors = 0
+                        state = str(getattr(job, "state", "")).upper()
+                        if any(s in state for s in ("SUCCEEDED", "COMPLETED", "DONE")):
+                            completed_job = job
+                            break
+                        if any(s in state for s in ("FAILED", "CANCELLED", "EXPIRED", "ERROR")):
+                            job_err = getattr(job, "error", None)
+                            if attached_groups and job_err and is_stale_cache_error(Exception(str(job_err))):
+                                logger.warning(
+                                    f"Batch {name} failed with stale cache error ({str(job_err)[:160]}); "
+                                    "invalidating cache slot(s) before re-pending."
+                                )
+                                await self._invalidate_stale_batch_caches(window_ctx, attached_groups, str(job_err))
+                            logger.error(f"Batch {name} state {state}; re-pending.")
+                            await asyncio.to_thread(self._repend_items, list(model_plans))
+                            handled_ids.update(model_plans)
+                            break
                     else:
-                        await asyncio.to_thread(self.queue.repend, item_id)
+                        await self._cancel_remote_batch(client, name)
+                        await asyncio.to_thread(self._repend_items, list(model_plans))
+                        handled_ids.update(model_plans)
+
+                    if completed_job is None:
+                        return {
+                            "submitted": True,
+                            "daily_exhausted": None,
+                            "completed_plans": [],
+                            "applied": 0,
+                        }
+
+                    # Extract inline responses (ordered, index-aligned to `ordered`).
+                    dest = getattr(completed_job, "dest", None)
+                    inlined = getattr(dest, "inlined_responses", None) if dest else None
+                    if inlined is None:
+                        inlined = getattr(completed_job, "inlined_responses", None) or []
+                    inlined = list(inlined)
+
+                    if len(inlined) != len(ordered):
+                        logger.warning(
+                            f"Batch: response count {len(inlined)} != request count {len(ordered)}; "
+                            "re-pending all (cannot safely correlate by order)."
+                        )
+                        await asyncio.to_thread(self._repend_items, list(model_plans))
+                        handled_ids.update(model_plans)
+                        return {
+                            "submitted": True,
+                            "daily_exhausted": None,
+                            "completed_plans": [],
+                            "applied": 0,
+                        }
+
+                    await asyncio.to_thread(self._apply_inlined_responses, ordered, inlined, model_plans, submit_model)
+
+                    # Finalize & export each item with bounded concurrency; update queue status in deterministic order.
+                    async def _finalize_one(item_id: str, plan: _ItemPlan):
+                        async with finalize_sem:
+                            try:
+                                if plan.scenes_applied < plan.n_scenes:
+                                    return ("repend", item_id, plan, None)
+                                stats = await asyncio.to_thread(self._finalize_item, plan)
+                                if not stats["ok"]:
+                                    logger.info(
+                                        f"Batch: item {item_id} had {stats['gap_count']} gap line(s) (>20%); re-pending."
+                                    )
+                                    await asyncio.to_thread(self._save_partial_translations, plan)
+                                    return ("repend", item_id, plan, None)
+                                # Reuse the stats we just computed — avoids a second (non-idempotent)
+                                # finalize pass that would double-append drift notes to review_issues.
+                                review_count = await run_in_export_executor(self._write_target, plan, stats)
+                                return ("completed", item_id, plan, review_count)
+                            except Exception as e:
+                                logger.warning(f"Batch: finalization failed for {item_id}: {e}; re-pending.")
+                                return ("repend", item_id, plan, None)
+
+                    finalized_results = await asyncio.gather(
+                        *(_finalize_one(item_id, plan) for item_id, plan in model_plans.items())
+                    )
+                    for outcome, item_id, plan, review_count in finalized_results:
+                        if outcome == "completed":
+                            await asyncio.to_thread(
+                                self.queue.update_status,
+                                item_id,
+                                status="completed",
+                                completed_at=datetime.now(timezone.utc).isoformat(),
+                                review_count=review_count,
+                            )
+                            group_completed_plans.append(plan)
+                            group_applied += 1
+                        else:
+                            await asyncio.to_thread(self.queue.repend, item_id)
+                        handled_ids.add(item_id)
+                except Exception as group_err:
+                    remaining_ids = [item_id for item_id in model_plans if item_id not in handled_ids]
+                    logger.error(
+                        f"Batch: unexpected error in model group {submit_model} ({group_err}); "
+                        f"re-pending {len(remaining_ids)} remaining item(s)."
+                    )
+                    if remaining_ids:
+                        try:
+                            await asyncio.to_thread(self._repend_items, remaining_ids)
+                        except Exception as repend_err:
+                            logger.warning(
+                                f"Batch: failed re-pending remaining items for {submit_model}: {repend_err}"
+                            )
+
+                return {
+                    "submitted": True,
+                    "daily_exhausted": None,
+                    "completed_plans": group_completed_plans,
+                    "applied": group_applied,
+                }
+
+            group_results = await asyncio.gather(
+                *(_run_model_group(submit_model, group) for submit_model, group in model_groups.items())
+            )
+
+            applied = 0
+            submitted_any_group = False
+            last_daily_exhausted: Optional[DailyLimitExhausted] = None
+            for res in group_results:
+                if res["submitted"]:
+                    submitted_any_group = True
+                if res["daily_exhausted"] is not None:
+                    last_daily_exhausted = res["daily_exhausted"]
+                if res["completed_plans"]:
+                    window_ctx.completed_plans.extend(res["completed_plans"])
+                applied += res["applied"]
 
             if not submitted_any_group and last_daily_exhausted is not None:
                 raise last_daily_exhausted

@@ -2917,3 +2917,592 @@ def test_saving_several_episodes_of_a_project_at_once_does_not_deadlock(monkeypa
         thread.join(max(0, deadline - time.monotonic()))
     assert not any(thread.is_alive() for thread in threads)
     assert len(saved) == 15 * len(episodes)
+
+
+def test_mixed_model_window_submits_and_polls_concurrently_near_max_latency(monkeypatch):
+    """Mixed-model windows submit all remote jobs before waiting for the first to finish,
+    complete near max(T_m) instead of sum(T_m), and aggregate completed plans deterministically."""
+    import asyncio
+    import threading
+    import time
+    from types import SimpleNamespace
+    from services import batch_translator as bt_mod
+    from utils.rate_limiter import RateLimiter
+
+    models = ["gemini-2.5-pro", "gemini-2.5-flash", "gemini-flash-lite-latest"]
+    limiters = {
+        m: RateLimiter(requests_per_minute=60, daily_limit=1500, model_name=m, notify_concurrency=False)
+        for m in models
+    }
+    monkeypatch.setattr("utils.rate_limiter.batch_per_model_rate_limiter.get_limiter", lambda m: limiters[m])
+
+    items = [
+        {"id": "m1", "project_name": "ShowA", "episode_name": "E01"},
+        {"id": "m2", "project_name": "ShowB", "episode_name": "E01"},
+        {"id": "m3", "project_name": "ShowC", "episode_name": "E01"},
+    ]
+    plans_by_id = {
+        "m1": _ItemPlan(
+            item=items[0],
+            rows=_timed_rows(["Line from pro"]),
+            target_code="el",
+            is_primary=True,
+            n_scenes=1,
+            model="gemini-2.5-pro",
+        ),
+        "m2": _ItemPlan(
+            item=items[1],
+            rows=_timed_rows(["Line from flash"]),
+            target_code="el",
+            is_primary=True,
+            n_scenes=1,
+            model="gemini-2.5-flash",
+        ),
+        "m3": _ItemPlan(
+            item=items[2],
+            rows=_timed_rows(["Line from lite"]),
+            target_code="el",
+            is_primary=True,
+            n_scenes=1,
+            model="gemini-flash-lite-latest",
+        ),
+    }
+
+    def fake_plan_item(it, cfg):
+        p = plans_by_id[it["id"]]
+        req = TranslationRequest(
+            system_instruction="SYS",
+            prompt=f"1| {p.rows[0]['original']}",
+            response_schema=None,
+            expected_count=1,
+            structured=False,
+            index_map=[0],
+        )
+        return p, [req]
+
+    # Required polls per model at 0.04s/poll:
+    # pro=4 (0.16s), flash=6 (0.24s), lite=2 (0.08s) -> sequential >= 0.48s, concurrent ~ 0.24s.
+    polls_needed = {
+        "batches/gemini-2.5-pro": 4,
+        "batches/gemini-2.5-flash": 6,
+        "batches/gemini-flash-lite-latest": 2,
+    }
+    replies = {
+        "batches/gemini-2.5-pro": "1| Μετάφραση Pro",
+        "batches/gemini-2.5-flash": "1| Μετάφραση Flash",
+        "batches/gemini-flash-lite-latest": "1| Μετάφραση Lite",
+    }
+    poll_counts = {k: 0 for k in polls_needed}
+    timeline = []
+    state_lock = threading.Lock()
+    all_submitted = threading.Event()
+    submitted_count = {"n": 0}
+
+    class FakeBatches:
+        def create(self, model, src):
+            with state_lock:
+                timeline.append(("create", model))
+                submitted_count["n"] += 1
+                if submitted_count["n"] == len(models):
+                    all_submitted.set()
+            return SimpleNamespace(name=f"batches/{model}")
+
+        def get(self, name):
+            with state_lock:
+                poll_counts[name] += 1
+                count = poll_counts[name]
+                if count >= polls_needed[name]:
+                    timeline.append(("done", name))
+                    return SimpleNamespace(
+                        name=name,
+                        state="JOB_STATE_SUCCEEDED",
+                        dest=SimpleNamespace(
+                            inlined_responses=[
+                                SimpleNamespace(response=SimpleNamespace(text=replies[name]))
+                            ]
+                        ),
+                    )
+            return SimpleNamespace(name=name, state="JOB_STATE_RUNNING")
+
+    class FakeClient:
+        def __init__(self):
+            self.batches = FakeBatches()
+
+    class FakeQueue:
+        def __init__(self):
+            self.updated = []
+            self.repended = []
+
+        def claim_backlog_window(self, n):
+            return list(items)
+
+        def repend(self, item_id):
+            self.repended.append(item_id)
+
+        def update_status(self, item_id, **kwargs):
+            self.updated.append((item_id, kwargs))
+
+    flushed_orders = []
+
+    def spy_flush(window_ctx):
+        flushed_orders.append([p.item["id"] for p in window_ctx.completed_plans])
+
+    real_sleep = asyncio.sleep
+
+    async def short_poll_sleep(_seconds):
+        await real_sleep(0.04)
+
+    import google.genai as real_genai
+    monkeypatch.setattr(real_genai, "Client", FakeClient)
+    monkeypatch.setattr("services.engine_policy.takes_queue", lambda engine, cfg: True)
+    monkeypatch.setattr(bt_mod.asyncio, "sleep", short_poll_sleep)
+
+    bt = BatchTranslator()
+    bt.queue = FakeQueue()
+    monkeypatch.setattr(bt, "_over_budget", lambda cfg: False)
+    monkeypatch.setattr(bt, "_plan_item", fake_plan_item)
+    monkeypatch.setattr(bt, "_write_target", lambda p, s: 0)
+    monkeypatch.setattr(bt, "_flush_window_writebacks", spy_flush)
+
+    t0 = time.monotonic()
+    applied = asyncio.run(
+        bt.run_once({
+            "batch_api_enabled": True,
+            "queue_worker_paused": False,
+            "context_cache_enabled": False,
+            "batch_poll_seconds": 30,
+        })
+    )
+    elapsed = time.monotonic() - t0
+
+    assert applied == 3
+    assert bt.queue.repended == []
+    assert all_submitted.is_set()
+    # All 3 remote batch jobs were submitted before the first job completed.
+    assert [ev for ev, _ in timeline[:3]] == ["create", "create", "create"]
+    assert set(m for _, m in timeline[:3]) == set(models)
+    # Wall-clock time tracks max(T_m) (~0.24s), well below sequential sum(T_m) (~0.48s).
+    assert elapsed < 0.42, f"Expected concurrent execution near max(T_m) (~0.24s), got {elapsed:.3f}s"
+    # Translations landed on the exact right episodes.
+    assert plans_by_id["m1"].rows[0]["translated"] == "Μετάφραση Pro"
+    assert plans_by_id["m2"].rows[0]["translated"] == "Μετάφραση Flash"
+    assert plans_by_id["m3"].rows[0]["translated"] == "Μετάφραση Lite"
+    # Completed plans aggregated in deterministic model_groups order and flushed once at window end.
+    assert flushed_orders == [["m1", "m2", "m3"]]
+
+
+def test_resolve_window_caches_runs_concurrently_and_preserves_shared_project_slots(monkeypatch):
+    """_resolve_window_caches loads unique project metadata and resolves cache groups concurrently
+    within batch_io_concurrency without losing sibling cache slots on a shared project."""
+    import asyncio
+    import threading
+    import time
+    from services import batch_translator as bt_mod
+    from services.batch_translator import _WindowContext
+    from services.prompt_assembler import Bible
+    from utils.cache_manager import _make_slot_key
+
+    state_lock = threading.Lock()
+    meta_active = {"cur": 0, "max": 0}
+    cache_active = {"cur": 0, "max": 0}
+    meta_loads = []
+
+    def fake_load_project_metadata(project):
+        with state_lock:
+            meta_active["cur"] += 1
+            meta_active["max"] = max(meta_active["max"], meta_active["cur"])
+            meta_loads.append(project)
+        try:
+            time.sleep(0.05)
+            return {
+                "show_name": project,
+                "target_language": "Greek",
+                "glossary": {"terms": []},
+                "context_guide": "Guide.",
+            }
+        finally:
+            with state_lock:
+                meta_active["cur"] -= 1
+
+    def fake_compile_bible(project, proj_meta, model, target_language=None, explicit_cache=False):
+        return Bible(
+            project_name=project,
+            target_language=target_language or "Greek",
+            system_instruction="Long cacheable system instruction. " * 400,
+            fingerprint=f"fp-{project}-{target_language}-{model}",
+            glossary={"terms": []},
+            structured=True,
+            model_name=model,
+        )
+
+    real_sleep = asyncio.sleep
+
+    async def fake_get_or_create_cache_async(meta, model_name, system_instruction, **kwargs):
+        with state_lock:
+            cache_active["cur"] += 1
+            cache_active["max"] = max(cache_active["max"], cache_active["cur"])
+        try:
+            await real_sleep(0.06)
+            target_lang = kwargs.get("target_language") or meta.get("target_language", "Greek")
+            structured = kwargs.get("structured", True)
+            slot_key = _make_slot_key(model_name, target_lang, structured)
+            cache_name = f"cachedContents/{kwargs['project_name']}-{target_lang}-{model_name}"
+            # Return ONLY this slot in context_cache_slots (simulating concurrent sibling snapshot).
+            updated = {
+                **meta,
+                "context_cache_name": cache_name,
+                "context_cache_slots": {
+                    slot_key: {
+                        "name": cache_name,
+                        "fingerprint": f"fp-{slot_key}",
+                        "expiry": "2099-01-01T00:00:00+00:00",
+                    }
+                },
+            }
+            return cache_name, updated
+        finally:
+            with state_lock:
+                cache_active["cur"] -= 1
+
+    monkeypatch.setattr(bt_mod.storage, "load_project_metadata", fake_load_project_metadata)
+    monkeypatch.setattr(bt_mod, "compile_bible", fake_compile_bible)
+    monkeypatch.setattr("utils.cache_manager.get_or_create_cache_async", fake_get_or_create_cache_async)
+
+    items = [
+        # Shared project with 2 sibling (target_code, model) cache slots:
+        {"id": "s1", "project_name": "ShowShared", "episode_name": "E01", "options": '{"model": "gemini-2.5-flash"}'},
+        {"id": "s2", "project_name": "ShowShared", "episode_name": "E02", "options": '{"model": "gemini-2.5-flash"}'},
+        {
+            "id": "s3",
+            "project_name": "ShowShared",
+            "episode_name": "E01",
+            "lang": "fr",
+            "options": '{"model": "gemini-2.5-pro", "target_language_name": "French"}',
+        },
+        {
+            "id": "s4",
+            "project_name": "ShowShared",
+            "episode_name": "E02",
+            "lang": "fr",
+            "options": '{"model": "gemini-2.5-pro", "target_language_name": "French"}',
+        },
+        # Second project:
+        {"id": "o1", "project_name": "ShowOther", "episode_name": "E01", "options": '{"model": "gemini-2.5-flash"}'},
+        {"id": "o2", "project_name": "ShowOther", "episode_name": "E02", "options": '{"model": "gemini-2.5-flash"}'},
+    ]
+
+    bt = BatchTranslator()
+    window_ctx = _WindowContext()
+    cfg = {
+        "context_cache_enabled": True,
+        "batch_cache_min_items": 2,
+        "batch_io_concurrency": 2,
+        "default_translation_model": "gemini-2.5-flash",
+    }
+
+    asyncio.run(bt._resolve_window_caches(items, cfg, window_ctx))
+
+    # Each unique project's metadata loaded once, concurrently up to batch_io_concurrency=2.
+    assert sorted(meta_loads) == ["ShowOther", "ShowShared"]
+    assert meta_active["max"] == 2
+    # Cache creation ran concurrently and stayed bounded by batch_io_concurrency=2.
+    assert cache_active["max"] == 2
+    # All 3 cache groups resolved.
+    assert window_ctx.caches[("ShowShared", "el", "gemini-2.5-flash")] == "cachedContents/ShowShared-Greek-gemini-2.5-flash"
+    assert window_ctx.caches[("ShowShared", "fr", "gemini-2.5-pro")] == "cachedContents/ShowShared-French-gemini-2.5-pro"
+    assert window_ctx.caches[("ShowOther", "el", "gemini-2.5-flash")] == "cachedContents/ShowOther-Greek-gemini-2.5-flash"
+    # Shared project metadata retained BOTH sibling cache slots without overwriting either.
+    shared_slots = window_ctx.project_meta["ShowShared"]["context_cache_slots"]
+    slot_el_flash = _make_slot_key("gemini-2.5-flash", "Greek", True)
+    slot_fr_pro = _make_slot_key("gemini-2.5-pro", "French", True)
+    assert slot_el_flash in shared_slots
+    assert slot_fr_pro in shared_slots
+    assert shared_slots[slot_el_flash]["name"] == "cachedContents/ShowShared-Greek-gemini-2.5-flash"
+    assert shared_slots[slot_fr_pro]["name"] == "cachedContents/ShowShared-French-gemini-2.5-pro"
+
+
+def test_mixed_model_outcomes_isolate_failures_and_preserve_daily_limit_semantics(monkeypatch):
+    """Concurrent model groups isolate DailyLimitExhausted, stale-cache retries, and poll errors;
+    DailyLimitExhausted is raised only when zero groups submit and at least one hit a daily limit."""
+    import asyncio
+    from types import SimpleNamespace
+    from services import batch_translator as bt_mod
+    from utils import cache_manager
+    from utils.rate_limiter import DailyLimitExhausted, RateLimiter
+
+    # --- Case A: 1 daily-exhausted, 1 stale-cache-retry->success, 1 non-retryable poll error ---
+    pro_limiter = RateLimiter(requests_per_minute=60, daily_limit=1500, model_name="gemini-2.5-pro", notify_concurrency=False)
+    pro_limiter.trigger_daily_limit()
+    flash_limiter = RateLimiter(requests_per_minute=60, daily_limit=1500, model_name="gemini-2.5-flash", notify_concurrency=False)
+    lite_limiter = RateLimiter(requests_per_minute=60, daily_limit=1500, model_name="gemini-flash-lite-latest", notify_concurrency=False)
+    limiters = {
+        "gemini-2.5-pro": pro_limiter,
+        "gemini-2.5-flash": flash_limiter,
+        "gemini-flash-lite-latest": lite_limiter,
+    }
+    monkeypatch.setattr("utils.rate_limiter.batch_per_model_rate_limiter.get_limiter", lambda m: limiters[m])
+
+    items_a = [
+        {"id": "p1", "project_name": "ShowPro", "episode_name": "E01", "attempts": 1},
+        {"id": "f1", "project_name": "ShowFlash", "episode_name": "E01", "attempts": 1},
+        {"id": "l1", "project_name": "ShowLite", "episode_name": "E01", "attempts": 1},
+    ]
+    plans_a = {
+        "p1": _ItemPlan(item=items_a[0], rows=_timed_rows(["Pro line"]), target_code="el", is_primary=True, n_scenes=1, model="gemini-2.5-pro"),
+        "f1": _ItemPlan(item=items_a[1], rows=_timed_rows(["Flash line"]), target_code="el", is_primary=True, n_scenes=1, model="gemini-2.5-flash"),
+        "l1": _ItemPlan(item=items_a[2], rows=_timed_rows(["Lite line"]), target_code="el", is_primary=True, n_scenes=1, model="gemini-flash-lite-latest"),
+    }
+
+    def fake_plan_a(it, cfg):
+        p = plans_a[it["id"]]
+        req = TranslationRequest(
+            system_instruction="SYS",
+            prompt=f"1| {p.rows[0]['original']}",
+            response_schema=None,
+            expected_count=1,
+            structured=False,
+            index_map=[0],
+        )
+        return p, [req]
+
+    flash_attempts = {"n": 0}
+
+    class FakeBatchesA:
+        def create(self, model, src):
+            if model == "gemini-2.5-flash":
+                flash_attempts["n"] += 1
+                if flash_attempts["n"] == 1:
+                    raise RuntimeError("404 NOT_FOUND: CachedContent cachedContents/stale-flash not found")
+            return SimpleNamespace(name=f"batches/{model}")
+
+        def get(self, name):
+            if name == "batches/gemini-flash-lite-latest":
+                raise RuntimeError("404 NOT_FOUND: batch job missing")
+            return SimpleNamespace(
+                name=name,
+                state="JOB_STATE_SUCCEEDED",
+                dest=SimpleNamespace(
+                    inlined_responses=[SimpleNamespace(response=SimpleNamespace(text="1| Γεια Flash"))]
+                ),
+            )
+
+    class FakeClientA:
+        def __init__(self):
+            self.batches = FakeBatchesA()
+
+    class FakeQueue:
+        def __init__(self, claimed):
+            self.claimed = claimed
+            self.updated = []
+            self.repended = []
+
+        def claim_backlog_window(self, n):
+            return list(self.claimed)
+
+        def repend(self, item_id):
+            self.repended.append(item_id)
+
+        def update_status(self, item_id, **kwargs):
+            self.updated.append((item_id, kwargs))
+
+    async def fast_sleep(_):
+        return None
+
+    async def resolve_with_flash_cache(items, config, ctx):
+        ctx.project_meta["ShowFlash"] = {"target_language": "Greek"}
+        ctx.caches[("ShowFlash", "el", "gemini-2.5-flash")] = "cachedContents/stale-flash"
+
+    async def no_persist(*a, **k):
+        return None
+
+    flushed_a = []
+    import google.genai as real_genai
+    monkeypatch.setattr(real_genai, "Client", FakeClientA)
+    monkeypatch.setattr("services.engine_policy.takes_queue", lambda engine, cfg: True)
+    monkeypatch.setattr(bt_mod.asyncio, "sleep", fast_sleep)
+    monkeypatch.setattr(cache_manager, "persist_cache_metadata_async", no_persist)
+
+    bt = BatchTranslator()
+    bt.queue = FakeQueue(items_a)
+    monkeypatch.setattr(bt, "_over_budget", lambda cfg: False)
+    monkeypatch.setattr(bt, "_resolve_window_caches", resolve_with_flash_cache)
+    monkeypatch.setattr(bt, "_plan_item", fake_plan_a)
+    monkeypatch.setattr(bt, "_write_target", lambda p, s: 0)
+    monkeypatch.setattr(bt, "_flush_window_writebacks", lambda ctx: flushed_a.append([p.item["id"] for p in ctx.completed_plans]))
+
+    applied = asyncio.run(bt.run_once({"batch_api_enabled": True, "queue_worker_paused": False}))
+    assert applied == 1
+    assert flash_attempts["n"] == 2
+    assert bt.queue.repended == ["l1"]
+    updates_a = dict(bt.queue.updated)
+    assert updates_a["p1"]["status"] == "pending"
+    assert updates_a["p1"]["next_retry_at"] is not None
+    assert updates_a["p1"]["attempts"] == 0
+    assert updates_a["f1"]["status"] == "completed"
+    assert flushed_a == [["f1"]]
+
+    # --- Case B: Zero groups submit (1 DailyLimitExhausted + 1 submit error) -> raises DailyLimitExhausted ---
+    items_b = [
+        {"id": "p2", "project_name": "ShowPro", "episode_name": "E02", "attempts": 2},
+        {"id": "f2", "project_name": "ShowFlash", "episode_name": "E02", "attempts": 1},
+    ]
+    plans_b = {
+        "p2": _ItemPlan(item=items_b[0], rows=_timed_rows(["Pro line 2"]), target_code="el", is_primary=True, n_scenes=1, model="gemini-2.5-pro"),
+        "f2": _ItemPlan(item=items_b[1], rows=_timed_rows(["Flash line 2"]), target_code="el", is_primary=True, n_scenes=1, model="gemini-2.5-flash"),
+    }
+
+    def fake_plan_b(it, cfg):
+        p = plans_b[it["id"]]
+        req = TranslationRequest(
+            system_instruction="SYS",
+            prompt=f"1| {p.rows[0]['original']}",
+            response_schema=None,
+            expected_count=1,
+            structured=False,
+            index_map=[0],
+        )
+        return p, [req]
+
+    class FakeBatchesB:
+        def create(self, model, src):
+            raise RuntimeError("400 FAILED_PRECONDITION: Precondition check failed.")
+
+        def get(self, name):
+            raise AssertionError("batches.get must not be called when submit fails")
+
+    class FakeClientB:
+        def __init__(self):
+            self.batches = FakeBatchesB()
+
+    monkeypatch.setattr(real_genai, "Client", FakeClientB)
+    bt_b = BatchTranslator()
+    bt_b.queue = FakeQueue(items_b)
+    monkeypatch.setattr(bt_b, "_over_budget", lambda cfg: False)
+    monkeypatch.setattr(bt_b, "_plan_item", fake_plan_b)
+
+    with pytest.raises(DailyLimitExhausted):
+        asyncio.run(bt_b.run_once({"batch_api_enabled": True, "queue_worker_paused": False, "context_cache_enabled": False}))
+
+    assert bt_b.queue.repended == ["f2"]
+    updates_b = dict(bt_b.queue.updated)
+    assert updates_b["p2"]["status"] == "pending"
+    assert updates_b["p2"]["next_retry_at"] is not None
+    assert updates_b["p2"]["attempts"] == 1
+
+
+def test_concurrent_model_groups_share_batch_io_concurrency_cap_during_finalization(monkeypatch):
+    """Concurrent model groups share a single finalize_sem bounded by batch_io_concurrency."""
+    import asyncio
+    import threading
+    import time
+    from types import SimpleNamespace
+    from services import batch_translator as bt_mod
+    from utils.rate_limiter import RateLimiter
+
+    models = ["gemini-2.5-pro", "gemini-2.5-flash"]
+    limiters = {
+        m: RateLimiter(requests_per_minute=60, daily_limit=1500, model_name=m, notify_concurrency=False)
+        for m in models
+    }
+    monkeypatch.setattr("utils.rate_limiter.batch_per_model_rate_limiter.get_limiter", lambda m: limiters[m])
+
+    items = [
+        {"id": "p1", "project_name": "ShowA", "episode_name": "E01"},
+        {"id": "p2", "project_name": "ShowA", "episode_name": "E02"},
+        {"id": "f1", "project_name": "ShowB", "episode_name": "E01"},
+        {"id": "f2", "project_name": "ShowB", "episode_name": "E02"},
+    ]
+    plans = {
+        "p1": _ItemPlan(item=items[0], rows=_timed_rows(["A1"]), target_code="el", is_primary=True, n_scenes=1, model="gemini-2.5-pro"),
+        "p2": _ItemPlan(item=items[1], rows=_timed_rows(["A2"]), target_code="el", is_primary=True, n_scenes=1, model="gemini-2.5-pro"),
+        "f1": _ItemPlan(item=items[2], rows=_timed_rows(["B1"]), target_code="el", is_primary=True, n_scenes=1, model="gemini-2.5-flash"),
+        "f2": _ItemPlan(item=items[3], rows=_timed_rows(["B2"]), target_code="el", is_primary=True, n_scenes=1, model="gemini-2.5-flash"),
+    }
+
+    def fake_plan_item(it, cfg):
+        p = plans[it["id"]]
+        req = TranslationRequest(
+            system_instruction="SYS",
+            prompt=f"1| {p.rows[0]['original']}",
+            response_schema=None,
+            expected_count=1,
+            structured=False,
+            index_map=[0],
+        )
+        return p, [req]
+
+    write_lock = threading.Lock()
+    write_active = {"cur": 0, "max": 0}
+
+    def slow_write_target(plan, stats):
+        with write_lock:
+            write_active["cur"] += 1
+            write_active["max"] = max(write_active["max"], write_active["cur"])
+        try:
+            time.sleep(0.05)
+            return 0
+        finally:
+            with write_lock:
+                write_active["cur"] -= 1
+
+    class FakeBatches:
+        def create(self, model, src):
+            return SimpleNamespace(name=f"batches/{model}")
+
+        def get(self, name):
+            return SimpleNamespace(
+                name=name,
+                state="JOB_STATE_SUCCEEDED",
+                dest=SimpleNamespace(
+                    inlined_responses=[
+                        SimpleNamespace(response=SimpleNamespace(text="1| Ένα")),
+                        SimpleNamespace(response=SimpleNamespace(text="1| Δύο")),
+                    ]
+                ),
+            )
+
+    class FakeClient:
+        def __init__(self):
+            self.batches = FakeBatches()
+
+    class FakeQueue:
+        def __init__(self):
+            self.updated = []
+            self.repended = []
+
+        def claim_backlog_window(self, n):
+            return list(items)
+
+        def repend(self, item_id):
+            self.repended.append(item_id)
+
+        def update_status(self, item_id, **kwargs):
+            self.updated.append((item_id, kwargs))
+
+    async def fast_sleep(_):
+        return None
+
+    import google.genai as real_genai
+    monkeypatch.setattr(real_genai, "Client", FakeClient)
+    monkeypatch.setattr("services.engine_policy.takes_queue", lambda engine, cfg: True)
+    monkeypatch.setattr(bt_mod.asyncio, "sleep", fast_sleep)
+
+    bt = BatchTranslator()
+    bt.queue = FakeQueue()
+    monkeypatch.setattr(bt, "_over_budget", lambda cfg: False)
+    monkeypatch.setattr(bt, "_plan_item", fake_plan_item)
+    monkeypatch.setattr(bt, "_write_target", slow_write_target)
+
+    applied = asyncio.run(
+        bt.run_once({
+            "batch_api_enabled": True,
+            "queue_worker_paused": False,
+            "context_cache_enabled": False,
+            "batch_io_concurrency": 2,
+        })
+    )
+
+    assert applied == 4
+    assert bt.queue.repended == []
+    assert write_active["max"] == 2
+
