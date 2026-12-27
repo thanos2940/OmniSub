@@ -67,10 +67,17 @@ class _QCGlossaryIndex:
     """Combines glossary_judgment.Matcher for source-side matching with
     GlossaryTermIndex for target-side normalization and Greek stemming."""
 
-    def __init__(self, entries: List[Tuple[str, str]], matcher, target_index) -> None:
+    def __init__(
+        self,
+        entries: List[Tuple[str, str]],
+        matcher,
+        target_index,
+        source_leak_patterns: Optional[List[Optional[re.Pattern]]] = None,
+    ) -> None:
         self.entries = entries
         self._matcher = matcher
         self._target_index = target_index
+        self._source_leak_patterns = source_leak_patterns or []
 
     def match_source(self, text: str) -> List[int]:
         """Return glossary entry indices whose source term appears in ``text``, in glossary order."""
@@ -97,6 +104,13 @@ class _QCGlossaryIndex:
     def target_contains(self, prepared, term_idx: int) -> bool:
         return self._target_index.target_contains(prepared, term_idx)
 
+    def has_leaked_source(self, visible_text: str, term_idx: int) -> bool:
+        """Return True if ``visible_text`` still contains an untranslated leaked source term."""
+        if not visible_text or term_idx >= len(self._source_leak_patterns):
+            return False
+        pattern = self._source_leak_patterns[term_idx]
+        return bool(pattern is not None and pattern.search(visible_text))
+
 
 def _build_glossary_index(
     glossary: Optional[Dict],
@@ -106,6 +120,7 @@ def _build_glossary_index(
     """Build (glossary_entries, _QCGlossaryIndex) once for a glossary dict."""
     glossary_entries: List[Tuple[str, str]] = []
     matcher_terms: List[Dict] = []
+    source_leak_patterns: List[Optional[re.Pattern]] = []
     glossary_index = None
     if glossary and glossary.get("terms"):
         from utils.glossary_judgment import COMMON_WORDS, Matcher, is_ambiguous
@@ -132,6 +147,12 @@ def _build_glossary_index(
                 "case_sensitive": case_sensitive,
                 "_qc_index": idx,
             })
+            flags = 0 if case_sensitive else re.IGNORECASE
+            leak_pattern = re.compile(rf"(?<!\w){re.escape(src_term)}(?!\w)", flags=flags)
+            # Skip leaked-source checks when the expected translation itself contains the source term.
+            source_leak_patterns.append(
+                None if leak_pattern.search(_strip_tags(tgt_term)) else leak_pattern
+            )
         if glossary_entries:
             matcher = Matcher(matcher_terms, effective_vocab)
             target_index = GlossaryTermIndex(
@@ -141,7 +162,12 @@ def _build_glossary_index(
                 normalization=True,
                 stemming=True,
             )
-            glossary_index = _QCGlossaryIndex(glossary_entries, matcher, target_index)
+            glossary_index = _QCGlossaryIndex(
+                glossary_entries,
+                matcher,
+                target_index,
+                source_leak_patterns=source_leak_patterns,
+            )
     return glossary_entries, glossary_index
 
 
@@ -270,11 +296,17 @@ def validate_line(
         matched_indices = glossary_index.match_source(orig)
         if matched_indices:
             prepared_tgt = glossary_index.prepare_target(trans)
+            visible_tgt = _strip_tags(trans)
             for term_idx in matched_indices:
+                src_term, tgt_term = glossary_entries[term_idx]
                 if not glossary_index.target_contains(prepared_tgt, term_idx):
-                    src_term, tgt_term = glossary_entries[term_idx]
                     issues.append(
                         f"missing glossary term '{src_term}' -> render as '{tgt_term}' "
+                        f"(inflect case/article naturally for {target_lang_name} syntax)"
+                    )
+                elif glossary_index.has_leaked_source(visible_tgt, term_idx):
+                    issues.append(
+                        f"untranslated glossary term '{src_term}' still present -> render every occurrence as '{tgt_term}' "
                         f"(inflect case/article naturally for {target_lang_name} syntax)"
                     )
 

@@ -523,6 +523,82 @@ class TestNonDestructiveGlossaryEnforcer:
         assert corrected[1] == r"Συνάντησα τον {\i1}Peter{\i0} χθες."
         assert corrected[2] == "Ο Πέτρος είναι εδώ."
 
+    def test_repeated_plain_occurrences_replace_all_safe_leaks(self):
+        """All safe leaked occurrences in a plain cue are replaced and counted."""
+        glossary = {
+            "terms": [
+                {"term": "Peter", "translation": "Πέτρος", "type": "person"}
+            ]
+        }
+        src = ["Peter said Peter is coming."]
+        trans = ["Ο Peter είπε ότι ο Peter έρχεται."]
+
+        corrected, count = enforce_glossary(trans, glossary, src, target_lang="Greek")
+        assert count == 2
+        assert corrected[0] == "Ο Πέτρος είπε ότι ο Πέτρος έρχεται."
+
+    def test_multi_segment_html_and_ass_cues_replace_all_safe_leaks(self):
+        """Multi-segment HTML and ASS cues replace every safe leak while preserving markup."""
+        glossary = {
+            "terms": [
+                {"term": "Peter", "translation": "Πέτρος", "type": "person"},
+                {"term": "Red", "translation": "Κόκκινο", "case_sensitive": False},
+                {"term": "Move", "translation": "Κίνηση", "case_sensitive": False},
+            ]
+        }
+        src = [
+            "<i>Peter</i> said <b>Peter</b> arrived.",
+            r"{\i1}Peter{\i0}\NPeter\nand\hPeter.",
+            "Red and Red are ready.",
+            "Move! Move now!",
+        ]
+        trans = [
+            "<i>Peter</i> είπε ότι ο <b>Peter</b> έφτασε.",
+            r"{\i1}Peter{\i0}\NΟ Peter\nκαι ο\hPeter.",
+            '<font color="red">Red</font> και <i>Red</i> είναι έτοιμα.',
+            r"{\move(10,20,30,40)}Move!\NMove τώρα!",
+        ]
+
+        corrected, count = enforce_glossary(trans, glossary, src, target_lang="Greek")
+        assert count == 9
+        assert corrected[0] == "<i>Πέτρος</i> είπε ότι ο <b>Πέτρος</b> έφτασε."
+        assert corrected[1] == r"{\i1}Πέτρος{\i0}\NΟ Πέτρος\nκαι ο\hΠέτρος."
+        assert corrected[2] == '<font color="red">Κόκκινο</font> και <i>Κόκκινο</i> είναι έτοιμα.'
+        assert corrected[3] == r"{\move(10,20,30,40)}Κίνηση!\NΚίνηση τώρα!"
+
+    def test_mixed_nominative_and_greek_oblique_replaces_safe_and_is_flagged_by_qc(self):
+        """Safe occurrences are replaced while oblique occurrences stay untouched and are flagged by QC."""
+        from utils.qc_funnel import validate_line
+
+        glossary = {
+            "terms": [
+                {"term": "Peter", "translation": "Πέτρος", "type": "person"}
+            ]
+        }
+        src = [
+            "Peter, I saw Peter.",
+            "I saw Peter, and Peter waved.",
+            "<i>Peter</i>, I saw <b>Peter</b>.",
+            r"Peter\NI saw Peter.",
+        ]
+        trans = [
+            "Peter, είδα τον Peter.",
+            "Είδα τον Peter, και ο Peter χαιρέτησε.",
+            "<i>Peter</i>, είδα τον <b>Peter</b>.",
+            r"Peter\NΕίδα τον\NPeter.",
+        ]
+
+        corrected, count = enforce_glossary(trans, glossary, src, target_lang="Greek")
+        assert count == 4
+        assert corrected[0] == "Πέτρος, είδα τον Peter."
+        assert corrected[1] == "Είδα τον Peter, και ο Πέτρος χαιρέτησε."
+        assert corrected[2] == "<i>Πέτρος</i>, είδα τον <b>Peter</b>."
+        assert corrected[3] == r"Πέτρος\NΕίδα τον\NPeter."
+
+        for s, c in zip(src, corrected):
+            issues = validate_line(s, c, "el", glossary=glossary)
+            assert any("'Peter'" in issue and "'Πέτρος'" in issue for issue in issues), (s, c, issues)
+
 
 # ==============================================================================
 # SECTION 3: QC Funnel Zero-Token Morphology-Aware Validation Tests
