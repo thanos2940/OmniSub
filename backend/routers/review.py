@@ -1,11 +1,13 @@
 import asyncio
 import copy
+import inspect
 import logging
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 from fastapi import APIRouter, BackgroundTasks, HTTPException, Request, Response
 
 from utils import storage
+from utils.executors import DEFAULT_EXPORT_MAX_WORKERS, run_in_export_executor
 from utils.http_etag import conditional_json_response, etag_matches, make_weak_etag
 from utils.jobs_manager import create_job
 from utils.language_codes import to_code
@@ -375,33 +377,85 @@ def _resolve_all_review_episodes_sync(project_name: str):
     return resolved_count, to_export
 
 
+def _preload_review_export_context_sync(project_name: str) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    proj_meta = storage.load_project_metadata(project_name) or {}
+    global_config = storage.load_global_config() or {}
+    return proj_meta, global_config
+
+
+def _call_auto_export_with_context(
+    export_fn,
+    project_name: str,
+    episode_name: str,
+    lines: List[Dict],
+    metadata: Dict,
+    *,
+    force: bool = True,
+    proj_meta: Optional[Dict] = None,
+    global_config: Optional[Dict] = None,
+    dir_listing_cache: Optional[Dict[str, Any]] = None,
+) -> Optional[str]:
+    """Invoke ``export_fn`` forwarding shared batch context kwargs when supported."""
+    extra_kwargs = {
+        "proj_meta": proj_meta,
+        "global_config": global_config,
+        "dir_listing_cache": dir_listing_cache,
+    }
+    try:
+        params = inspect.signature(export_fn).parameters
+        accepts_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+        if not accepts_var_kw:
+            extra_kwargs = {k: v for k, v in extra_kwargs.items() if k in params}
+    except (ValueError, TypeError):
+        pass
+    return export_fn(project_name, episode_name, lines, metadata, force=force, **extra_kwargs)
+
+
 @router.post("/projects/{project_name}/review-queue/resolve-all")
 async def resolve_all_review_items(project_name: str):
     """Mark all review-flagged lines as resolved across all episodes."""
     from services.translation.export_formatter import auto_export_translated_subtitle
 
     resolved_count, to_export = await asyncio.to_thread(_resolve_all_review_episodes_sync, project_name)
-    delivered_episodes = []
 
-    for ep_name, lines, metadata in to_export:
+    for ep_name, _, _ in to_export:
         key = (project_name, ep_name)
         existing_task = _export_tasks.pop(key, None)
         if existing_task and not existing_task.done():
             existing_task.cancel()
 
-        try:
-            out_path = await asyncio.to_thread(
-                auto_export_translated_subtitle,
-                project_name,
-                ep_name,
-                lines,
-                metadata,
-                True,
-            )
-            if out_path:
-                delivered_episodes.append(ep_name)
-        except Exception as e:
-            logger.error(f"Failed to deliver approved subtitle {ep_name}: {e}")
+    delivered_episodes: List[str] = []
+    if to_export:
+        proj_meta, global_config = await asyncio.to_thread(
+            _preload_review_export_context_sync, project_name
+        )
+        dir_listing_cache: Dict[str, Any] = {}
+        semaphore = asyncio.Semaphore(DEFAULT_EXPORT_MAX_WORKERS)
+
+        async def _export_one(ep_name: str, lines: List[Dict], metadata: Dict) -> Optional[str]:
+            async with semaphore:
+                try:
+                    out_path = await run_in_export_executor(
+                        _call_auto_export_with_context,
+                        auto_export_translated_subtitle,
+                        project_name,
+                        ep_name,
+                        lines,
+                        metadata,
+                        force=True,
+                        proj_meta=proj_meta,
+                        global_config=global_config,
+                        dir_listing_cache=dir_listing_cache,
+                    )
+                    return ep_name if out_path else None
+                except Exception as e:
+                    logger.error(f"Failed to deliver approved subtitle {ep_name}: {e}")
+                    return None
+
+        results = await asyncio.gather(
+            *(_export_one(ep_name, lines, metadata) for ep_name, lines, metadata in to_export)
+        )
+        delivered_episodes = [ep for ep in results if ep is not None]
 
     _invalidate_global_review_cache()
     return {"status": "resolved", "count": resolved_count, "delivered_episodes": delivered_episodes}

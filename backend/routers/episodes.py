@@ -1,4 +1,5 @@
 import asyncio
+import inspect
 import json
 import re
 from datetime import datetime, timezone
@@ -11,7 +12,7 @@ from fastapi import APIRouter, HTTPException, UploadFile, BackgroundTasks, Reque
 from fastapi.responses import StreamingResponse, JSONResponse
 from utils import storage
 from utils.http_etag import conditional_json_response
-from utils.executors import run_in_export_executor
+from utils.executors import DEFAULT_EXPORT_MAX_WORKERS, run_in_export_executor
 from utils.srt_parser import reconstruct_srt
 from utils.subtitle_fixer import _call_se_cli, _run_se_cli, SubtitleEditUnavailable
 from utils.jobs_manager import create_job
@@ -73,13 +74,38 @@ def _output_filename(ep_name: str, ep_metadata: Dict, lang_code: str) -> str:
     return output_filename_from_original(orig, file_lang_tag(lang_code))
 
 
-def _prepare_srt_content(project_name: str, episode_name: str, ep_data: Dict, global_config: Dict, target_lang_code: str) -> str:
+def _prepare_srt_content(
+    project_name: str,
+    episode_name: str,
+    ep_data: Dict,
+    global_config: Dict,
+    target_lang_code: str,
+    ep_meta: Optional[Dict] = None,
+    proj_meta: Optional[Dict] = None,
+) -> str:
     """Reconstruct SRT using reconstruct_cleaned_srt, then apply SubtitleEdit fixes if enabled."""
     lines = ep_data.get("data", [])
-    ep_meta = storage.load_episode_metadata(project_name, episode_name) or {}
+    if ep_meta is None:
+        ep_meta = storage.load_episode_metadata(project_name, episode_name) or {}
     orig_ext = (ep_meta.get("original_extension") or ep_meta.get("original_format") or "").lstrip(".").lower()
     from utils.source_clean import reconstruct_cleaned_srt
-    srt_content = reconstruct_cleaned_srt(project_name, episode_name, lines, target_lang_code)
+    reconstruct_kwargs: Dict[str, Any] = {
+        "ep_meta": ep_meta,
+        "global_config": global_config,
+    }
+    if proj_meta is not None:
+        reconstruct_kwargs["proj_meta"] = proj_meta
+    try:
+        se_target = getattr(reconstruct_cleaned_srt, "side_effect", None)
+        sig_target = se_target if callable(se_target) else reconstruct_cleaned_srt
+        params = inspect.signature(sig_target).parameters
+        if not any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+            reconstruct_kwargs = {k: v for k, v in reconstruct_kwargs.items() if k in params}
+    except (ValueError, TypeError):
+        pass
+    srt_content = reconstruct_cleaned_srt(
+        project_name, episode_name, lines, target_lang_code, **reconstruct_kwargs
+    )
     if global_config.get("apply_subtitle_edit_fixes") and orig_ext not in ("ass", "ssa"):
         try:
             srt_content = _call_se_cli(_run_se_cli, srt_content, target_lang_code)
@@ -1208,7 +1234,41 @@ async def export_episode_to_path(project_name: str, episode_name: str):
     return await run_in_export_executor(_export_episode_to_path_sync, project_name, episode_name)
 
 
-def _export_single_batch_item_sync(project_name: str, ep_name: str) -> tuple[bool, Optional[str]]:
+def _call_auto_export_with_context(
+    export_fn,
+    project_name: str,
+    episode_name: str,
+    parsed_srt: List[Dict],
+    ep_meta: Dict,
+    *,
+    force: bool = True,
+    proj_meta: Optional[Dict] = None,
+    global_config: Optional[Dict] = None,
+    dir_listing_cache: Optional[Dict[str, Any]] = None,
+) -> Optional[str]:
+    """Invoke ``export_fn`` forwarding shared batch context kwargs when supported."""
+    extra_kwargs = {
+        "proj_meta": proj_meta,
+        "global_config": global_config,
+        "dir_listing_cache": dir_listing_cache,
+    }
+    try:
+        params = inspect.signature(export_fn).parameters
+        accepts_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+        if not accepts_var_kw:
+            extra_kwargs = {k: v for k, v in extra_kwargs.items() if k in params}
+    except (ValueError, TypeError):
+        pass
+    return export_fn(project_name, episode_name, parsed_srt, ep_meta, force=force, **extra_kwargs)
+
+
+def _export_single_batch_item_sync(
+    project_name: str,
+    ep_name: str,
+    proj_meta: Optional[Dict] = None,
+    global_config: Optional[Dict] = None,
+    dir_listing_cache: Optional[Dict[str, Any]] = None,
+) -> tuple[bool, Optional[str]]:
     try:
         ep_data = storage.load_episode(project_name, ep_name)
         if not ep_data:
@@ -1222,7 +1282,17 @@ def _export_single_batch_item_sync(project_name: str, ep_name: str) -> tuple[boo
         if not media_path:
             return False, "no media path"
 
-        exported_path = auto_export_translated_subtitle(project_name, ep_name, ep_data["data"], ep_meta, force=True)
+        exported_path = _call_auto_export_with_context(
+            auto_export_translated_subtitle,
+            project_name,
+            ep_name,
+            ep_data["data"],
+            ep_meta,
+            force=True,
+            proj_meta=proj_meta,
+            global_config=global_config,
+            dir_listing_cache=dir_listing_cache,
+        )
         if not exported_path:
             return False, f"could not write next to {media_path} (stale/unreachable media path)"
         return True, None
@@ -1230,15 +1300,44 @@ def _export_single_batch_item_sync(project_name: str, ep_name: str) -> tuple[boo
         return False, str(e)
 
 
+def _preload_batch_export_context_sync(
+    project_name: str,
+    episodes: Optional[List[str]],
+) -> tuple[List[str], Dict[str, Any], Dict[str, Any]]:
+    episode_names = episodes or storage.list_episodes(project_name)
+    proj_meta = storage.load_project_metadata(project_name) or {}
+    global_config = storage.load_global_config() or {}
+    return episode_names, proj_meta, global_config
+
+
 @router.post("/projects/{project_name}/batch-export-to-path")
 async def batch_export_to_path(project_name: str, request: BatchDownloadRequest):
     """Manually trigger export for multiple episodes to their original media paths."""
-    episode_names = request.episodes or await asyncio.to_thread(storage.list_episodes, project_name)
+    episode_names, proj_meta, global_config = await asyncio.to_thread(
+        _preload_batch_export_context_sync, project_name, request.episodes
+    )
+    if not episode_names:
+        return {"exported": [], "failed": [], "total": 0}
+
+    dir_listing_cache: Dict[str, Any] = {}
+    semaphore = asyncio.Semaphore(DEFAULT_EXPORT_MAX_WORKERS)
+
+    async def _run_one(ep_name: str) -> tuple[bool, Optional[str]]:
+        async with semaphore:
+            return await run_in_export_executor(
+                _export_single_batch_item_sync,
+                project_name,
+                ep_name,
+                proj_meta,
+                global_config,
+                dir_listing_cache,
+            )
+
+    results = await asyncio.gather(*(_run_one(ep_name) for ep_name in episode_names))
+
     exported = []
     failed = []
-
-    for ep_name in episode_names:
-        ok, reason = await run_in_export_executor(_export_single_batch_item_sync, project_name, ep_name)
+    for ep_name, (ok, reason) in zip(episode_names, results):
         if ok:
             exported.append(ep_name)
         else:
@@ -1270,7 +1369,7 @@ def _build_single_download_sync(
 
     lang_code = _lang_code(lang) if lang else _lang_code(proj_meta.get("target_language", "English"))
     filename = _output_filename(episode_name, ep_meta, lang_code)
-    srt_content = _prepare_srt_content(project_name, episode_name, ep_data, global_config, lang_code)
+    srt_content = _prepare_srt_content(project_name, episode_name, ep_data, global_config, lang_code, ep_meta=ep_meta)
     from services.subtitle_timing import apply_export_offset
     srt_content = apply_export_offset(srt_content, ".srt", int(ep_meta.get("timing_offset_ms") or 0))
     return filename, srt_content.encode("utf-8-sig")
@@ -1301,31 +1400,62 @@ async def download_single_episode(project_name: str, episode_name: str, lang: Op
     )
 
 
-def _build_batch_download_zip_sync(
+def _preload_batch_download_context_sync(
     project_name: str,
     episodes: Optional[List[str]],
-    global_config: Dict[str, Any],
-) -> BytesIO:
+) -> tuple[Dict[str, Any], Dict[str, Any], List[str], str]:
+    global_config = storage.load_global_config() or {}
     proj_meta = storage.load_project_metadata(project_name)
     if not proj_meta:
         raise HTTPException(status_code=404, detail="Project not found")
-
     episode_names = episodes or storage.list_episodes(project_name)
     lang_code = _lang_code(proj_meta.get("target_language", "English"))
+    return global_config, proj_meta, episode_names, lang_code
 
+
+def _prepare_batch_download_item_sync(
+    project_name: str,
+    ep_name: str,
+    lang_code: str,
+    global_config: Dict[str, Any],
+    proj_meta: Optional[Dict[str, Any]] = None,
+) -> Optional[tuple[str, bytes]]:
+    ep_data = storage.load_episode(project_name, ep_name)
+    if not ep_data:
+        return None
+    ep_meta = storage.load_episode_metadata(project_name, ep_name) or {}
+    # Base name only: a stored name with "..\" or a drive would make a path-traversal zip member.
+    filename = PureWindowsPath(_output_filename(ep_name, ep_meta, lang_code)).name or f"{ep_name}.srt"
+    prepare_kwargs: Dict[str, Any] = {"ep_meta": ep_meta}
+    if proj_meta is not None:
+        prepare_kwargs["proj_meta"] = proj_meta
+    try:
+        se_target = getattr(_prepare_srt_content, "side_effect", None)
+        sig_target = se_target if callable(se_target) else _prepare_srt_content
+        params = inspect.signature(sig_target).parameters
+        if not any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+            prepare_kwargs = {k: v for k, v in prepare_kwargs.items() if k in params}
+    except (ValueError, TypeError):
+        pass
+    srt_content = _prepare_srt_content(
+        project_name,
+        ep_name,
+        ep_data,
+        global_config,
+        lang_code,
+        **prepare_kwargs,
+    )
+    return filename, srt_content.encode("utf-8-sig")
+
+
+def _assemble_batch_download_zip_sync(items: List[Optional[tuple[str, bytes]]]) -> BytesIO:
     buffer = BytesIO()
     with ZipFile(buffer, 'w') as zf:
-        for ep_name in episode_names:
-            ep_data = storage.load_episode(project_name, ep_name)
-            if not ep_data:
+        for item in items:
+            if item is None:
                 continue
-            ep_meta = storage.load_episode_metadata(project_name, ep_name) or {}
-            # Base name only: a stored name with "..\" or a drive would make a path-traversal zip member.
-            from pathlib import PureWindowsPath
-            filename = PureWindowsPath(_output_filename(ep_name, ep_meta, lang_code)).name or f"{ep_name}.srt"
-            srt_content = _prepare_srt_content(project_name, ep_name, ep_data, global_config, lang_code)
-            zf.writestr(filename, srt_content.encode('utf-8-sig'))
-
+            filename, encoded = item
+            zf.writestr(filename, encoded)
     buffer.seek(0)
     return buffer
 
@@ -1337,15 +1467,35 @@ async def batch_download(project_name: str, request: BatchDownloadRequest):
     Each file inside the ZIP uses the original source filename with the target
     language tag.  SubtitleEdit fixes are applied per-file if enabled.
     """
-    global_config = await asyncio.to_thread(storage.load_global_config) or {}
-    if global_config.get("apply_subtitle_edit_fixes"):
-        buffer = await run_in_export_executor(
-            _build_batch_download_zip_sync, project_name, request.episodes, global_config
-        )
-    else:
-        buffer = await asyncio.to_thread(
-            _build_batch_download_zip_sync, project_name, request.episodes, global_config
-        )
+    global_config, proj_meta, episode_names, lang_code = await asyncio.to_thread(
+        _preload_batch_download_context_sync, project_name, request.episodes
+    )
+
+    use_export_executor = bool(global_config.get("apply_subtitle_edit_fixes"))
+    semaphore = asyncio.Semaphore(DEFAULT_EXPORT_MAX_WORKERS)
+
+    async def _prepare_one(ep_name: str) -> Optional[tuple[str, bytes]]:
+        async with semaphore:
+            if use_export_executor:
+                return await run_in_export_executor(
+                    _prepare_batch_download_item_sync,
+                    project_name,
+                    ep_name,
+                    lang_code,
+                    global_config,
+                    proj_meta,
+                )
+            return await asyncio.to_thread(
+                _prepare_batch_download_item_sync,
+                project_name,
+                ep_name,
+                lang_code,
+                global_config,
+                proj_meta,
+            )
+
+    prepared_items = await asyncio.gather(*(_prepare_one(ep_name) for ep_name in episode_names))
+    buffer = await asyncio.to_thread(_assemble_batch_download_zip_sync, prepared_items)
 
     return StreamingResponse(
         buffer,

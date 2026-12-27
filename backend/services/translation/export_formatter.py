@@ -3,9 +3,11 @@ Export formatting, subtitle output conformance, and SubtitleEdit integration.
 """
 
 import copy
+import inspect
 import logging
 import os
 import tempfile
+import threading
 from pathlib import Path
 from typing import Any, List, Dict, Optional, Tuple
 
@@ -19,6 +21,7 @@ import utils.source_clean as source_clean
 import utils.subtitle_fixer as subtitle_fixer
 
 logger = logging.getLogger(__name__)
+_dir_listing_cache_lock = threading.Lock()
 
 
 def _apply_output_conformance(
@@ -72,29 +75,30 @@ def _scan_dir_1level_cached(
 ) -> Optional[Tuple[List[Path], Dict[str, Path]]]:
     """Return cached (video_files, all_files_by_lower_path) for a single directory, or None if unreadable."""
     cache_key = f"dir1:{str(dir_path).lower()}"
-    if cache_key in dir_listing_cache:
-        return dir_listing_cache[cache_key]
+    with _dir_listing_cache_lock:
+        if cache_key in dir_listing_cache:
+            return dir_listing_cache[cache_key]
 
-    videos: List[Path] = []
-    all_files: Dict[str, Path] = {}
-    try:
-        with os.scandir(dir_path) as it:
-            for entry in it:
-                try:
-                    if entry.is_file():
-                        p = Path(entry.path)
-                        all_files[str(p).lower()] = p
-                        if os.path.splitext(entry.name)[1].lower() in video_exts:
-                            videos.append(p)
-                except OSError:
-                    continue
-    except OSError:
-        dir_listing_cache[cache_key] = None
-        return None
+        videos: List[Path] = []
+        all_files: Dict[str, Path] = {}
+        try:
+            with os.scandir(dir_path) as it:
+                for entry in it:
+                    try:
+                        if entry.is_file():
+                            p = Path(entry.path)
+                            all_files[str(p).lower()] = p
+                            if os.path.splitext(entry.name)[1].lower() in video_exts:
+                                videos.append(p)
+                    except OSError:
+                        continue
+        except OSError:
+            dir_listing_cache[cache_key] = None
+            return None
 
-    result = (videos, all_files)
-    dir_listing_cache[cache_key] = result
-    return result
+        result = (videos, all_files)
+        dir_listing_cache[cache_key] = result
+        return result
 
 
 def _scan_root_2level_cached(
@@ -104,43 +108,44 @@ def _scan_root_2level_cached(
 ) -> Optional[Tuple[List[Path], Dict[str, Path]]]:
     """Return cached (video_files, all_files_by_lower_path) across root and its immediate subdirs, or None."""
     cache_key = f"tree2:{str(root_path).lower()}"
-    if cache_key in dir_listing_cache:
-        return dir_listing_cache[cache_key]
+    with _dir_listing_cache_lock:
+        if cache_key in dir_listing_cache:
+            return dir_listing_cache[cache_key]
 
-    videos: List[Path] = []
-    all_files: Dict[str, Path] = {}
-    try:
-        with os.scandir(root_path) as it:
-            for entry in it:
-                try:
-                    if entry.is_file():
-                        p = Path(entry.path)
-                        all_files[str(p).lower()] = p
-                        if os.path.splitext(entry.name)[1].lower() in video_exts:
-                            videos.append(p)
-                    elif entry.is_dir():
-                        try:
-                            with os.scandir(entry.path) as sub_it:
-                                for sub_entry in sub_it:
-                                    try:
-                                        if sub_entry.is_file():
-                                            ep = Path(sub_entry.path)
-                                            all_files[str(ep).lower()] = ep
-                                            if os.path.splitext(sub_entry.name)[1].lower() in video_exts:
-                                                videos.append(ep)
-                                    except OSError:
-                                        continue
-                        except OSError:
-                            continue
-                except OSError:
-                    continue
-    except OSError:
-        dir_listing_cache[cache_key] = None
-        return None
+        videos: List[Path] = []
+        all_files: Dict[str, Path] = {}
+        try:
+            with os.scandir(root_path) as it:
+                for entry in it:
+                    try:
+                        if entry.is_file():
+                            p = Path(entry.path)
+                            all_files[str(p).lower()] = p
+                            if os.path.splitext(entry.name)[1].lower() in video_exts:
+                                videos.append(p)
+                        elif entry.is_dir():
+                            try:
+                                with os.scandir(entry.path) as sub_it:
+                                    for sub_entry in sub_it:
+                                        try:
+                                            if sub_entry.is_file():
+                                                ep = Path(sub_entry.path)
+                                                all_files[str(ep).lower()] = ep
+                                                if os.path.splitext(sub_entry.name)[1].lower() in video_exts:
+                                                    videos.append(ep)
+                                        except OSError:
+                                            continue
+                            except OSError:
+                                continue
+                    except OSError:
+                        continue
+        except OSError:
+            dir_listing_cache[cache_key] = None
+            return None
 
-    result = (videos, all_files)
-    dir_listing_cache[cache_key] = result
-    return result
+        result = (videos, all_files)
+        dir_listing_cache[cache_key] = result
+        return result
 
 
 def resolve_cross_share_media(
@@ -201,11 +206,12 @@ def resolve_cross_share_media(
             if not cand_folder:
                 continue
             res_key = f"resolved:{str(cand_folder).lower()}"
-            if res_key in dir_listing_cache:
-                resolved_folder = dir_listing_cache[res_key]
-            else:
-                resolved_folder = resolver.resolve(cand_folder)
-                dir_listing_cache[res_key] = resolved_folder
+            with _dir_listing_cache_lock:
+                if res_key in dir_listing_cache:
+                    resolved_folder = dir_listing_cache[res_key]
+                else:
+                    resolved_folder = resolver.resolve(cand_folder)
+                    dir_listing_cache[res_key] = resolved_folder
             if not resolved_folder:
                 continue
             rf_path = Path(resolved_folder)
@@ -270,14 +276,15 @@ def resolve_cross_share_media(
             continue
         local_root = Path(local_root_str)
         root_ok_key = f"isdir:{str(local_root).lower()}"
-        if root_ok_key in dir_listing_cache:
-            root_ok = dir_listing_cache[root_ok_key]
-        else:
-            try:
-                root_ok = local_root.is_dir()
-            except OSError:
-                root_ok = False
-            dir_listing_cache[root_ok_key] = root_ok
+        with _dir_listing_cache_lock:
+            if root_ok_key in dir_listing_cache:
+                root_ok = dir_listing_cache[root_ok_key]
+            else:
+                try:
+                    root_ok = local_root.is_dir()
+                except OSError:
+                    root_ok = False
+                dir_listing_cache[root_ok_key] = root_ok
         if not root_ok:
             continue
 
@@ -300,7 +307,14 @@ def resolve_cross_share_media(
     return None
 
 
-def _current_media_file(episode_name: str, metadata: Dict, global_config: Dict, project_name: Optional[str] = None) -> Optional[Path]:
+def _current_media_file(
+    episode_name: str,
+    metadata: Dict,
+    global_config: Dict,
+    project_name: Optional[str] = None,
+    proj_meta: Optional[Dict] = None,
+    dir_listing_cache: Optional[Dict[str, Any]] = None,
+) -> Optional[Path]:
     """The episode's video file as it is named on disk *now*.
 
     Sonarr/Radarr upgrades and renames replace the file behind ``arr_media_path``
@@ -327,6 +341,8 @@ def _current_media_file(episode_name: str, metadata: Dict, global_config: Dict, 
         global_config=global_config,
         project_name=project_name or metadata.get("project_name"),
         resolver=resolver,
+        proj_meta=proj_meta,
+        dir_listing_cache=dir_listing_cache,
     )
     if resolved_cross:
         return resolved_cross
@@ -549,7 +565,12 @@ def _write_plain_srt_companion(rows: List[Dict], media_file: Path, tgt_lang: str
         return None
 
 
-def _has_translated_srt_sibling(project_name: str, episode_name: str, tgt_lang: str) -> bool:
+def _has_translated_srt_sibling(
+    project_name: str,
+    episode_name: str,
+    tgt_lang: str,
+    proj_meta: Optional[Dict] = None,
+) -> bool:
     """True when the project holds a translated SRT sibling of this ASS episode.
 
     The dual-format sync keeps an episode's plain ``.srt`` as ``"<episode> [srt]"`` with its
@@ -560,8 +581,8 @@ def _has_translated_srt_sibling(project_name: str, episode_name: str, tgt_lang: 
         from integrations.media_sync_engine import secondary_episode_name
         sibling = secondary_episode_name(episode_name, "srt")
         data = (storage.load_episode(project_name, sibling) or {}).get("data") or []
-        proj_meta = storage.load_project_metadata(project_name) or {}
-        primary_lang_code = to_code(proj_meta.get("target_language", "Greek"))
+        pm = proj_meta if proj_meta is not None else (storage.load_project_metadata(project_name) or {})
+        primary_lang_code = to_code(pm.get("target_language", "Greek"))
         return any(
             bool(get_entry_translation(row, tgt_lang, primary_lang_code=primary_lang_code))
             for row in data
@@ -589,8 +610,17 @@ def _auto_export_dir_path(export_dir: str, original_filename: Optional[str], fal
     return path
 
 
-def auto_export_translated_subtitle(project_name: str, episode_name: str, parsed_srt: List[Dict], metadata: Dict,
-                                    force: bool = False, lang_code: Optional[str] = None) -> Optional[str]:
+def auto_export_translated_subtitle(
+    project_name: str,
+    episode_name: str,
+    parsed_srt: List[Dict],
+    metadata: Dict,
+    force: bool = False,
+    lang_code: Optional[str] = None,
+    proj_meta: Optional[Dict] = None,
+    global_config: Optional[Dict] = None,
+    dir_listing_cache: Optional[Dict[str, Any]] = None,
+) -> Optional[str]:
     """Export the translated subtitle next to its media file (and to the optional
     auto-export dir). Returns the media-adjacent target path if written, else None.
 
@@ -613,17 +643,25 @@ def auto_export_translated_subtitle(project_name: str, episode_name: str, parsed
     force = force or replace
     try:
         # Map target language name to code
-        proj_meta = storage.load_project_metadata(project_name) or {}
+        if proj_meta is None:
+            proj_meta = storage.load_project_metadata(project_name) or {}
         target_lang_name = proj_meta.get("target_language", "Greek")
         primary_lang = to_code(target_lang_name)
         tgt_lang = to_code(lang_code) if lang_code else primary_lang
         is_primary_lang = (tgt_lang == primary_lang)
 
-        gc = storage.load_global_config()
+        gc = (global_config if global_config is not None else storage.load_global_config()) or {}
         protect = bool(gc.get("autopilot_protect_foreign_subs", True))
 
         # 1. Export next to the media file, named after the video as it is named now
-        media_file = _current_media_file(episode_name, metadata, gc, project_name=project_name)
+        media_file = _current_media_file(
+            episode_name,
+            metadata,
+            gc,
+            project_name=project_name,
+            proj_meta=proj_meta,
+            dir_listing_cache=dir_listing_cache,
+        )
 
         original_content, original_ext = storage.load_original_subtitle(project_name, episode_name)
         ext = original_ext.lstrip('.') if original_ext else "srt"
@@ -638,7 +676,25 @@ def auto_export_translated_subtitle(project_name: str, episode_name: str, parsed
             export_rows = copy.deepcopy(export_rows)
             _apply_output_conformance(export_rows, tgt_lang, gc, primary_lang_code=primary_lang)
 
-        translated_srt_content = source_clean.reconstruct_cleaned_srt(project_name, episode_name, export_rows, tgt_lang)
+        reconstruct_fn = source_clean.reconstruct_cleaned_srt
+        reconstruct_kwargs: Dict[str, Any] = {
+            "ep_meta": metadata,
+            "proj_meta": proj_meta,
+            "global_config": gc,
+            "original_content": original_content,
+            "original_ext": original_ext,
+        }
+        try:
+            se_target = getattr(reconstruct_fn, "side_effect", None)
+            sig_target = se_target if callable(se_target) else reconstruct_fn
+            params = inspect.signature(sig_target).parameters
+            if not any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+                reconstruct_kwargs = {k: v for k, v in reconstruct_kwargs.items() if k in params}
+        except (ValueError, TypeError):
+            pass
+        translated_srt_content = reconstruct_fn(
+            project_name, episode_name, export_rows, tgt_lang, **reconstruct_kwargs
+        )
 
         se_applied = False
         if gc.get("apply_subtitle_edit_fixes") and ext not in ["ass", "ssa"]:
@@ -699,7 +755,9 @@ def auto_export_translated_subtitle(project_name: str, episode_name: str, parsed
                                                   source_is_srt=(original_ext or "").lstrip(".").lower() == "srt")
                         main_written = True
 
-                    if ext in ("ass", "ssa") and not _has_translated_srt_sibling(project_name, episode_name, tgt_lang):
+                    if ext in ("ass", "ssa") and not _has_translated_srt_sibling(
+                        project_name, episode_name, tgt_lang, proj_meta=proj_meta
+                    ):
                         _write_plain_srt_companion(
                             export_rows, media_file, tgt_lang, metadata, project_name, episode_name, protect, force,
                             global_config=gc, primary_lang_code=primary_lang)
