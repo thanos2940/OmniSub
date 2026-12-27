@@ -19,11 +19,12 @@ Pure functions over strings, with no dependency on storage or services, so the s
 the audit, the write path (``sanitize_translation_text``) and the subtitle readers.
 """
 
+from functools import lru_cache
 import re
 import unicodedata
 from typing import Dict, List, Optional, Tuple
 
-from utils.language_profiles import script_regex_for
+from utils.language_profiles import get_profile, script_regex_for
 
 KINDS = ("mojibake", "numbered", "context_echo", "review_echo", "summary_echo", "mixed_script")
 # Kinds whose text is mostly right: reported always, cleared only when retranslation is requested.
@@ -175,7 +176,10 @@ def mojibake_prevails(hits: int, total: int) -> bool:
 _NUM_PREFIX = re.compile(r"^\s*\d+\s*[|\uff5c]\s?")
 _CONTEXT_MARK = re.compile(r"^\s*\[\s*(?:prev(?:ious)?|look\s*-?\s*ahead|next|context)\b[^\]]*\]", re.I)
 _REVIEW_START = re.compile(r"^\s*EN\s*:")
-_REVIEW_LABEL = re.compile(r"\b(CURRENT|CORRECTED|ISSUES?|REQUIRED\s+TERMS)\s*:", re.I)
+_REVIEW_LABEL = re.compile(r"\b(CURRENT|CORRECTED|ISSUES?|REQUIRED\s+TERMS)\s*:")
+_DUAL_ARROW = re.compile(r"(?:->|=>|→)")
+_DUAL_ARROW_BODY = re.compile(r"\S.*?(?:->|=>|→)\s*\S", re.DOTALL)
+_SHORT_CODE_RE = re.compile(r"^[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,4})?$")
 _SUMMARY_TAG = re.compile(r"^\s*\[S\d{1,2}E\d{1,3}\]")
 _SUMMARY_PHRASE = re.compile(r"Προηγουμένως\s+στη\s+σειρά|Previously\s+on", re.I)
 _RECAP_SOURCE = re.compile(r"\bprevious(?:ly)?\b|\blast\s+time\s+on\b", re.I)
@@ -192,6 +196,51 @@ def _is_translation(text: str, source: Optional[str], code: Optional[str]) -> bo
     return not source or _norm(text) != _norm(source)
 
 
+@lru_cache(maxsize=128)
+def _dual_target_marker_re(code_norm: str) -> re.Pattern:
+    """Compiled regex matching a dual-format target label after non-empty source text."""
+    short_codes: List[str] = ["TGT"]
+    prose_labels: List[str] = ["Target", "Translation"]
+    if code_norm:
+        profile = get_profile(code_norm)
+        raw_tokens: List[str] = [code_norm]
+        if profile is not None:
+            raw_tokens.extend([profile.code, profile.iso639_1, *profile.iso639_2, profile.name])
+            if "(" in profile.name:
+                raw_tokens.append(profile.name.split("(", 1)[0].strip())
+        for tok in raw_tokens:
+            tok = (tok or "").strip()
+            if not tok:
+                continue
+            if _SHORT_CODE_RE.fullmatch(tok):
+                short_codes.append(tok.upper())
+            else:
+                prose_labels.append(tok)
+    short_codes = list(dict.fromkeys(short_codes))
+    prose_labels = list(dict.fromkeys(prose_labels))
+    all_pat = "|".join(re.escape(lbl) for lbl in (*short_codes, *prose_labels))
+    short_pat = "|".join(re.escape(lbl) for lbl in short_codes)
+    prose_pat = "|".join(re.escape(lbl) for lbl in prose_labels)
+    token_pat = (
+        rf"(?:(?i:\[(?:{all_pat})\])\s*[:=]?\s*"
+        rf"|(?:{short_pat})(?:\s*[:=]\s*|\s+-\s+)"
+        rf"|(?i:(?:{prose_pat}))(?:\s*[:=]\s*|\s+-\s+))"
+    )
+    return re.compile(rf"(?:\s*\|\s*|\s+){token_pat}(?=\S)")
+
+
+def _has_dual_target_marker(body: str, code: Optional[str], source: Optional[str]) -> bool:
+    """Whether ``body`` (after ``EN:``) contains a dual-format target label or arrow delimiter."""
+    stripped = body.strip()
+    if not stripped:
+        return False
+    if _dual_target_marker_re((code or "").strip().lower()).search(stripped):
+        return True
+    if _DUAL_ARROW_BODY.search(stripped) and not (source and _DUAL_ARROW.search(source)):
+        return True
+    return False
+
+
 def _review_echo(text: str, source: Optional[str], code: Optional[str]) -> Optional[str]:
     """The Greek out of ``EN: <src> CURRENT: <cur> CORRECTED: <fix>``, ``""`` for a reviewer
     block without one, ``None`` when this is not a reviewer block (``EN: x EL: y`` is the
@@ -199,7 +248,7 @@ def _review_echo(text: str, source: Optional[str], code: Optional[str]) -> Optio
     body = _REVIEW_START.sub("", text, count=1)
     labels = list(_REVIEW_LABEL.finditer(body))
     if labels:
-        corrected = [m for m in labels if m.group(1).upper() == "CORRECTED"]
+        corrected = [m for m in labels if m.group(1) == "CORRECTED"]
         if not corrected:
             return ""
         last = corrected[-1]
@@ -208,6 +257,8 @@ def _review_echo(text: str, source: Optional[str], code: Optional[str]) -> Optio
         return fix if _is_translation(fix, source, code) else ""
     script = _target_script(code)
     if script is not None and not script.search(text):
+        if _has_dual_target_marker(body, code, source):
+            return None
         return ""  # "EN: <english>" alone
     if script is None and source and _norm(body) == _norm(source):
         return ""
@@ -219,7 +270,8 @@ def _leak_step(text: str, source: Optional[str], code: Optional[str]) -> Optiona
         rest = "\n".join(_NUM_PREFIX.sub("", line, count=1) for line in text.split("\n")).strip()
         script = _target_script(code)
         if script is not None:
-            garbage = not script.search(rest) and bool(_LATIN_WORD.search(rest))
+            vis_rest = _visible(rest)
+            garbage = not script.search(vis_rest) and bool(_LATIN_WORD.search(vis_rest))
         else:
             garbage = bool(source) and bool(rest) and _norm(rest) == _norm(source)
         return "numbered", ("" if garbage else rest)
