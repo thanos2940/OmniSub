@@ -379,6 +379,32 @@ def test_ass_text_to_dialogue_srt_brace_safety_and_filtering():
     assert srt == expected
 
 
+def test_ass_text_to_dialogue_srt_collapses_internal_blank_lines_and_round_trips():
+    from utils.srt_parser import parse_srt
+
+    sample_ass = (
+        _ASS_HEADER
+        + "Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,Line 1\\N\\NLine 2\n"
+        + "Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,Line 1\\NLine 2\n"
+        + "Dialogue: 0,0:00:04.00,0:00:06.00,Default,,0,0,0,,Alpha\\N   \\N\t\\NBeta\n"
+        + "Dialogue: 0,0:00:07.00,0:00:09.00,Default,,0,0,0,,{\\i1}\\N\\NTop\\N\\N\\NBottom\\N{\\i0}\n"
+        + "Dialogue: 0,0:00:10.00,0:00:12.00,Default,,0,0,0,,\\N \\h \\N\n"
+    )
+    srt = ass_text_to_dialogue_srt(sample_ass)
+    parsed = parse_srt(srt)
+    assert [c["id"] for c in parsed] == ["1", "2", "3"]
+    assert [c["timecode"] for c in parsed] == [
+        "00:00:01,000 --> 00:00:03,000",
+        "00:00:04,000 --> 00:00:06,000",
+        "00:00:07,000 --> 00:00:09,000",
+    ]
+    assert [c["original"] for c in parsed] == [
+        "Line 1\nLine 2",
+        "Alpha\nBeta",
+        "Top\nBottom",
+    ]
+
+
 def test_tokenize_unclosed_override_before_later_braces_preserves_visible_text():
     """Unclosed override tags must never swallow visible text before a later brace block,
     while pure nested override prefixes still normalize into one balanced tag token."""

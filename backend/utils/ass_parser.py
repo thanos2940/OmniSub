@@ -1528,6 +1528,8 @@ def merge_song_lyrics_memory(
 
 def ass_text_to_dialogue_srt(ass_text: str) -> str:
     """Convert an ASS/SSA document to plain SRT containing only deduplicated spoken dialogue cues."""
+    from utils.srt_parser import normalize_srt_cue_text
+
     rows = parse_ass(ass_text)
     cues, seen = [], set()
     for r in rows:
@@ -1539,7 +1541,7 @@ def ass_text_to_dialogue_srt(ass_text: str) -> str:
         raw_source = meta.get("raw_text")
         if raw_source is None:
             raw_source = r.get("original") or ""
-        cue_text = strip_ass_overrides_to_plain_text(raw_source)
+        cue_text = normalize_srt_cue_text(strip_ass_overrides_to_plain_text(raw_source))
         if not cue_text:
             continue
         tc = r.get("timecode") or ""
