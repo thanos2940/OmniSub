@@ -129,6 +129,9 @@ const ReviewQueuePanel = ({ projectName }) => {
 
     const [activeEpisodeFilter, setActiveEpisodeFilter] = useState(queryEpisode || null);
     const [queue, setQueue] = useState([]);
+    const [totalCount, setTotalCount] = useState(0);
+    const [hasMore, setHasMore] = useState(false);
+    const [loadingMore, setLoadingMore] = useState(false);
     const [loading, setLoading] = useState(true);
     const [resolvingId, setResolvingId] = useState(null);
     const [resolvingAll, setResolvingAll] = useState(false);
@@ -137,6 +140,12 @@ const ReviewQueuePanel = ({ projectName }) => {
     const [suggestions, setSuggestions] = useState([]);
     const draftsRef = useRef(new Map());
     const lastScrolledKeyRef = useRef(null);
+    const etagRef = useRef(null);
+    const hasMoreRef = useRef(false);
+    hasMoreRef.current = hasMore;
+    const loadingMoreRef = useRef(false);
+    loadingMoreRef.current = loadingMore;
+    const requestIdRef = useRef(0);
     const toast = useToast();
     const { confirm } = useDialogs();
 
@@ -151,25 +160,90 @@ const ReviewQueuePanel = ({ projectName }) => {
         setSearchParams(nextParams, { replace: true });
     };
 
-    const loadQueue = async () => {
-        setLoading(true);
+    const fetchReviewPage = useCallback(({ offset = 0, limit = INITIAL_VISIBLE_COUNT, etag = null } = {}) => {
+        if (effectiveProject) {
+            return api.getReviewQueue(effectiveProject, activeEpisodeFilter, { limit, offset, etag });
+        }
+        const params = { limit, offset };
+        if (activeEpisodeFilter) params.episode = activeEpisodeFilter;
+        return api.getGlobalReviewQueue(params, { etag });
+    }, [effectiveProject, activeEpisodeFilter]);
+
+    const loadQueue = useCallback(async ({ useEtag = false } = {}) => {
+        const reqId = ++requestIdRef.current;
+        if (!useEtag) {
+            setLoading(true);
+        }
         try {
-            const res = effectiveProject 
-                ? await api.getReviewQueue(effectiveProject, activeEpisodeFilter)
-                : await api.getGlobalReviewQueue(activeEpisodeFilter ? { episode: activeEpisodeFilter } : {});
-            const items = res.data?.items || [];
-            draftsRef.current.clear();
-            setQueue(items);
+            const etagToSend = useEtag ? etagRef.current : null;
+            const res = await fetchReviewPage({ offset: 0, limit: INITIAL_VISIBLE_COUNT, etag: etagToSend });
+            if (reqId !== requestIdRef.current) return;
+            if (res?.status === 304) {
+                const headerEtag = res.headers?.etag || res.headers?.ETag;
+                if (headerEtag) etagRef.current = headerEtag;
+                return;
+            }
+            const items = res?.data?.items || [];
+            const headerEtag = res?.headers?.etag || res?.headers?.ETag || null;
+            etagRef.current = headerEtag;
             const initialDisplayed = activeEpisodeFilter
                 ? items.filter(item => item.episode === activeEpisodeFilter)
                 : items;
+            const nextTotal = typeof res?.data?.total === 'number'
+                ? res.data.total
+                : initialDisplayed.length;
+            const nextHasMore = typeof res?.data?.has_more === 'boolean'
+                ? res.data.has_more
+                : false;
+            draftsRef.current.clear();
+            setQueue(items);
+            setTotalCount(nextTotal);
+            setHasMore(nextHasMore);
+            setVisibleCount(INITIAL_VISIBLE_COUNT);
             setActiveKey(initialDisplayed.length > 0 ? getRowKey(initialDisplayed[0], effectiveProject) : null);
         } catch (err) {
             console.error("Failed to load review queue", err);
         } finally {
-            setLoading(false);
+            if (reqId === requestIdRef.current && !useEtag) {
+                setLoading(false);
+            }
         }
-    };
+    }, [fetchReviewPage, activeEpisodeFilter, effectiveProject]);
+
+    const loadMore = useCallback(async () => {
+        if (!hasMoreRef.current || loadingMoreRef.current) return;
+        const reqId = requestIdRef.current;
+        loadingMoreRef.current = true;
+        setLoadingMore(true);
+        try {
+            const nextOffset = queueRef.current.length;
+            const res = await fetchReviewPage({ offset: nextOffset, limit: VISIBLE_BATCH_SIZE });
+            if (reqId !== requestIdRef.current) return;
+            const newItems = res?.data?.items || [];
+            const nextHasMore = typeof res?.data?.has_more === 'boolean'
+                ? res.data.has_more
+                : false;
+            if (typeof res?.data?.total === 'number') {
+                setTotalCount(res.data.total);
+            }
+            setHasMore(nextHasMore);
+            if (newItems.length > 0) {
+                setQueue(prev => {
+                    const seen = new Set(prev.map(item => getRowKey(item, effectiveProject)));
+                    const unique = newItems.filter(item => !seen.has(getRowKey(item, effectiveProject)));
+                    return unique.length > 0 ? [...prev, ...unique] : prev;
+                });
+                setVisibleCount(prev => prev + newItems.length);
+            }
+        } catch (err) {
+            console.error("Failed to load more review queue items", err);
+        } finally {
+            if (reqId === requestIdRef.current) {
+                loadingMoreRef.current = false;
+                setLoadingMore(false);
+            }
+        }
+    }, [fetchReviewPage, effectiveProject]);
 
     const loadSuggestions = async () => {
         if (!effectiveProject) return;
@@ -182,10 +256,11 @@ const ReviewQueuePanel = ({ projectName }) => {
     };
 
     useEffect(() => {
+        etagRef.current = null;
         setVisibleCount(INITIAL_VISIBLE_COUNT);
-        loadQueue();
+        loadQueue({ useEtag: false });
         loadSuggestions();
-    }, [effectiveProject, activeEpisodeFilter]);
+    }, [effectiveProject, activeEpisodeFilter, loadQueue]);
 
     const displayedQueue = useMemo(() => {
         if (!activeEpisodeFilter) return queue;
@@ -281,6 +356,7 @@ const ReviewQueuePanel = ({ projectName }) => {
             curToast.success("Item resolved");
 
             // Remove from queue
+            etagRef.current = null;
             const currentDisplayed = displayedQueueRef.current;
             const nextProject = latestRef.current.effectiveProject;
             setQueue(prev => prev.filter(item => !(
@@ -288,6 +364,7 @@ const ReviewQueuePanel = ({ projectName }) => {
                 item.episode === episode &&
                 item.index === index
             )));
+            setTotalCount(prev => Math.max(0, prev - 1));
             setActiveKey(prev => getNextActiveKeyAfterRemoval(currentDisplayed, nextProject, prev, removedKey));
         } catch (err) {
             console.error("Failed to resolve item", err);
@@ -301,12 +378,14 @@ const ReviewQueuePanel = ({ projectName }) => {
         const { effectiveProject: curProject } = latestRef.current;
         const removedKey = getRowKey({ project_name: resolvedProject, episode, index }, curProject);
         draftsRef.current.delete(removedKey);
+        etagRef.current = null;
         const currentDisplayed = displayedQueueRef.current;
         setQueue(prev => prev.filter(it => !(
             (it.project_name || curProject) === resolvedProject &&
             it.episode === episode &&
             it.index === index
         )));
+        setTotalCount(prev => Math.max(0, prev - 1));
         setActiveKey(prev => getNextActiveKeyAfterRemoval(currentDisplayed, curProject, prev, removedKey));
     }, []);
 
@@ -338,12 +417,15 @@ const ReviewQueuePanel = ({ projectName }) => {
     const handleListScroll = useCallback((e) => {
         const { scrollTop, scrollHeight, clientHeight } = e.currentTarget;
         if (scrollHeight - scrollTop - clientHeight < SCROLL_LOAD_THRESHOLD_PX) {
-            setVisibleCount(prev => {
-                const total = displayedQueueRef.current.length;
-                return prev < total ? Math.min(prev + VISIBLE_BATCH_SIZE, total) : prev;
-            });
+            const loaded = displayedQueueRef.current.length;
+            if (visibleCountRef.current < loaded) {
+                setVisibleCount(prev => Math.min(prev + VISIBLE_BATCH_SIZE, loaded));
+            }
+            if (hasMoreRef.current && !loadingMoreRef.current && visibleCountRef.current + VISIBLE_BATCH_SIZE >= loaded) {
+                loadMore();
+            }
         }
-    }, []);
+    }, [loadMore]);
 
     latestRef.current = {
         displayedQueue,
@@ -451,6 +533,7 @@ const ReviewQueuePanel = ({ projectName }) => {
                                 reason: "Keyboard shortcut blacklist"
                             }).then(() => {
                                 draftsRef.current.delete(removedKey);
+                                etagRef.current = null;
                                 curToast.success("Rejected: the line is translated again.");
                                 const currentDisplayed = displayedQueueRef.current;
                                 const nextProject = latestRef.current.effectiveProject;
@@ -459,6 +542,7 @@ const ReviewQueuePanel = ({ projectName }) => {
                                     it.episode === activeItem.episode &&
                                     it.index === activeItem.index
                                 )));
+                                setTotalCount(prev => Math.max(0, prev - 1));
                                 setActiveKey(prev => getNextActiveKeyAfterRemoval(currentDisplayed, nextProject, prev, removedKey));
                             }).catch(err => {
                                 console.error("Failed to blacklist and retry", err);
@@ -487,10 +571,14 @@ const ReviewQueuePanel = ({ projectName }) => {
         }
     }, [effectiveActiveKey, visibleCount]);
 
+    const displayTotal = hasMore || totalCount > displayedQueue.length
+        ? totalCount
+        : displayedQueue.length;
+
     const handleResolveAll = async () => {
         if (!effectiveProject) return;
         if (!(await confirm({
-            title: 'Accept every line to review?', message: `The ${displayedQueue.length} lines waiting here are marked as reviewed and leave the list.`,
+            title: 'Accept every line to review?', message: `The ${displayTotal} lines waiting here are marked as reviewed and leave the list.`,
             confirmLabel: 'Accept all',
         }))) return;
         setResolvingAll(true);
@@ -498,7 +586,10 @@ const ReviewQueuePanel = ({ projectName }) => {
             await api.resolveAllReviewItems(effectiveProject);
             toast.success("All items resolved");
             draftsRef.current.clear();
+            etagRef.current = null;
             setQueue([]);
+            setTotalCount(0);
+            setHasMore(false);
             setActiveKey(null);
         } catch (err) {
             console.error("Failed to resolve all", err);
@@ -578,7 +669,7 @@ const ReviewQueuePanel = ({ projectName }) => {
                     <div className="flex min-w-0 flex-col">
                         <h2 className="flex items-center gap-2 text-sm font-semibold text-gray-900 dark:text-white">
                             <ShieldAlert size={16} className="text-rose-500" /> Lines to review
-                            <span className="rounded-full bg-gray-100 px-2 py-0.5 text-xs font-medium tabular-nums text-gray-600 dark:bg-gray-800 dark:text-gray-300">{displayedQueue.length}</span>
+                            <span className="rounded-full bg-gray-100 px-2 py-0.5 text-xs font-medium tabular-nums text-gray-600 dark:bg-gray-800 dark:text-gray-300">{displayTotal}</span>
                         </h2>
                         <p className="mt-0.5 hidden text-xs text-muted sm:block">
                             Keyboard shortcuts: <kbd className="px-1.5 py-0.5 rounded bg-gray-100 dark:bg-gray-800 border border-gray-200 dark:border-gray-700 text-gray-700 dark:text-gray-200 font-mono text-[9px]">j</kbd> next, <kbd className="px-1.5 py-0.5 rounded bg-gray-100 dark:bg-gray-800 border border-gray-200 dark:border-gray-700 text-gray-700 dark:text-gray-200 font-mono text-[9px]">k</kbd> prev, <kbd className="px-1.5 py-0.5 rounded bg-gray-100 dark:bg-gray-800 border border-gray-200 dark:border-gray-700 text-gray-700 dark:text-gray-200 font-mono text-[9px]">ctrl+enter</kbd> resolve, <kbd className="px-1.5 py-0.5 rounded bg-gray-100 dark:bg-gray-800 border border-gray-200 dark:border-gray-700 text-gray-700 dark:text-gray-200 font-mono text-[9px]">b</kbd> blacklist
@@ -596,7 +687,7 @@ const ReviewQueuePanel = ({ projectName }) => {
                         )}
                         <button
                             type="button"
-                            onClick={loadQueue}
+                            onClick={() => loadQueue({ useEtag: true })}
                             aria-label="Refresh Queue"
                             className="p-1.5 text-icon-muted hover:text-indigo-600 hover:bg-indigo-50 dark:hover:text-indigo-300 dark:hover:bg-indigo-900/20 rounded-lg transition-colors"
                             title="Refresh Queue"
@@ -617,7 +708,7 @@ const ReviewQueuePanel = ({ projectName }) => {
                                 Filtered to episode: <strong className="font-semibold text-amber-950 dark:text-amber-100">{activeEpisodeFilter}</strong>
                                 {effectiveProject && <> &middot; Project: <strong className="font-semibold text-amber-950 dark:text-amber-100">{effectiveProject}</strong></>}
                                 <span className="text-amber-700/70 dark:text-amber-400/70 ml-1.5">
-                                    ({displayedQueue.length} line{displayedQueue.length !== 1 ? 's' : ''})
+                                    ({displayTotal} line{displayTotal !== 1 ? 's' : ''})
                                 </span>
                             </span>
                         </div>
@@ -670,6 +761,11 @@ const ReviewQueuePanel = ({ projectName }) => {
                                     />
                                 );
                             })}
+                            {loadingMore && (
+                                <div className="py-3 text-center text-xs text-muted">
+                                    Loading more…
+                                </div>
+                            )}
                         </div>
                     )}
                 </div>
