@@ -363,11 +363,40 @@ def _stratified_sample_indices(indices: List[int], max_samples: int) -> List[int
     return [indices[round(i * step)] for i in range(max_samples)]
 
 
+# Maximum token length emitted by `_extract_ngrams_with_caps` (1-to-3-grams).
+_MAX_NGRAM_TOKENS = 3
+
+
 def _is_sub_ngram(shorter: str, longer: str) -> bool:
     """Return True if `shorter` is a strict contiguous token sub-phrase of `longer`."""
     if len(shorter) >= len(longer):
         return False
     return f" {shorter} " in f" {longer} "
+
+
+def _build_excluded_sub_ngrams(
+    normalized_excluded: Set[str],
+    max_ngram_tokens: int = _MAX_NGRAM_TOKENS,
+) -> Set[str]:
+    """Expand normalized excluded terms into a set containing each term and all
+    contiguous 1-to-`max_ngram_tokens` space-delimited sub-phrases for O(1) lookup.
+    """
+    excluded_sub_ngrams: Set[str] = set()
+    for ex in normalized_excluded:
+        if not ex:
+            continue
+        excluded_sub_ngrams.add(ex)
+        parts = ex.split(" ")
+        num_parts = len(parts)
+        for i in range(num_parts):
+            upper = min(num_parts, i + max_ngram_tokens)
+            phrase = parts[i]
+            if phrase:
+                excluded_sub_ngrams.add(phrase)
+            for j in range(i + 1, upper):
+                phrase = f"{phrase} {parts[j]}"
+                excluded_sub_ngrams.add(phrase)
+    return excluded_sub_ngrams
 
 
 def _normalize_term_key(term: str) -> str:
@@ -416,15 +445,20 @@ def _select_ledger_candidates(
     if reconcile_max_terms <= 0 or not parsed_srt:
         return []
 
-    normalized_excluded: Set[str] = set()
+    excluded_sub_ngrams: Set[str] = set()
     if excluded_terms:
+        normalized_excluded: Set[str] = set()
         for t in excluded_terms:
             if not t:
                 continue
             norm = _normalize_term_key(t)
             if norm:
                 normalized_excluded.add(norm)
-            normalized_excluded.add(t.strip().lower())
+            stripped = t.strip().lower()
+            if stripped:
+                normalized_excluded.add(stripped)
+        if normalized_excluded:
+            excluded_sub_ngrams = _build_excluded_sub_ngrams(normalized_excluded)
 
     ngram_to_lines: Dict[str, List[int]] = {}
     ngram_mid_cap_counts: Dict[str, int] = {}
@@ -458,15 +492,12 @@ def _select_ledger_candidates(
     denom_ratio = max(reconcile_max_doc_freq_ratio, 0.01)
 
     for ng, line_indices in ngram_to_lines.items():
-        if normalized_excluded and (
-            ng in normalized_excluded
-            or any(_is_sub_ngram(ng, ex) for ex in normalized_excluded)
-        ):
-            continue
         freq = len(line_indices)
         if freq < reconcile_min_freq:
             continue
         if max_allowed_lines is not None and freq > max_allowed_lines:
+            continue
+        if excluded_sub_ngrams and ng in excluded_sub_ngrams:
             continue
 
         word_count = ng.count(" ") + 1
