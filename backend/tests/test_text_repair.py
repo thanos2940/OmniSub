@@ -157,6 +157,47 @@ class TestLeaks:
         assert tr.salvage_leak("EN: How are you -> Πως είσαι", "How are you", "el") is None
         assert tr.salvage_leak("EN: Hello ES: Hola", "Hello", "es") is None
 
+    def test_review_label_is_case_sensitive_for_dual_format_prose(self):
+        assert tr.salvage_leak(
+            "EN: Here is the issue: it won't start.\nEL: Να το πρόβλημα: δεν ξεκινάει.",
+            "Here is the issue: it won't start.",
+            "el",
+        ) is None
+        assert tr.salvage_leak("EN: Current: 5A\nEL: Ρεύμα: 5A", "Current: 5A", "el") is None
+        assert tr.salvage_leak(
+            "EN: Required terms: none\nEL: Απαιτούμενοι όροι: κανένας",
+            "Required terms: none",
+            "el",
+        ) is None
+        # Uppercase reviewer markers without CORRECTED still clear
+        assert tr.salvage_leak("EN: X ISSUE: bad", "X", "el") == ("review_echo", "")
+        assert tr.salvage_leak("EN: X CURRENT: X ISSUES: untranslated", "X", "el") == ("review_echo", "")
+
+    def test_script_neutral_dual_format_pairs_defer_to_sanitizer(self):
+        assert tr.salvage_leak("EN: OK\nEL: OK", "OK", "el") is None
+        assert tr.salvage_leak("EN: OK EL: OK", "OK", "el") is None
+        assert tr.salvage_leak("EN: 100% | Greek: 100%", "100%", "el") is None
+        assert tr.salvage_leak("EN: OK\n[el] OK", "OK", "el") is None
+        assert tr.salvage_leak("EN: OK\nJA: OK", "OK", "ja") is None
+        assert tr.salvage_leak("EN: 100% -> 100%", "100%", "el") is None
+        # Lone EN: echoes without a valid target marker still clear
+        assert tr.salvage_leak("EN: OK", "OK", "el") == ("review_echo", "")
+        assert tr.salvage_leak("EN: Target: locked.", "Target: locked.", "el") == ("review_echo", "")
+        assert tr.salvage_leak("EN: OK\nEL: ", "OK", "el") == ("review_echo", "")
+        assert tr.salvage_leak("EN: MP: 100 -> 200", "MP: 100 -> 200", "el") == ("review_echo", "")
+
+    def test_numbered_markup_numeric_and_symbol_cues_are_kept(self):
+        assert tr.salvage_leak(r"12| {\an8}100%", "100%", "el") == ("numbered", r"{\an8}100%")
+        assert tr.salvage_leak('12| <font color="#fff">100%</font>', "100%", "el") == (
+            "numbered",
+            '<font color="#fff">100%</font>',
+        )
+        assert tr.salvage_leak("12| <i>...</i>", "...", "el") == ("numbered", "<i>...</i>")
+        # Real English words inside markup still clear
+        assert tr.salvage_leak(r"12| {\an8}Hello there", "Hello there", "el") == ("numbered", "")
+        assert tr.salvage_leak("12| <i>Hello there</i>", "Hello there", "el") == ("numbered", "")
+        assert tr.salvage_leak(r"12| {\fnΕλληνικά}Hello there", "Hello there", "el") == ("numbered", "")
+
     def test_a_source_that_starts_with_en_is_not_a_leak(self):
         assert tr.salvage_leak("EN: Hello", "EN: Hello", "el") is None
 
@@ -494,6 +535,18 @@ class TestSanitizerStripsLeaks:
         assert sanitize_translation_text("3| How are you -> Πως είσαι", source_text="How are you",
                                          target_lang_code="el") == "Πως είσαι"
         assert sanitize_translation_text("EN: How are you EL: Πως είσαι") == "Πως είσαι"
+
+    def test_false_leak_patterns_preserve_valid_translations(self):
+        assert sanitize_translation_text(
+            "EN: Here is the issue: it won't start.\nEL: Να το πρόβλημα: δεν ξεκινάει.",
+            source_text="Here is the issue: it won't start.",
+            target_lang_code="el",
+        ) == "Να το πρόβλημα: δεν ξεκινάει."
+        assert sanitize_translation_text("EN: OK\nEL: OK", source_text="OK", target_lang_code="el") == "OK"
+        assert sanitize_translation_text(r"12| {\an8}100%", source_text="100%", target_lang_code="el") == r"{\an8}100%"
+        # Real leaks still clear
+        assert sanitize_translation_text("EN: OK", source_text="OK", target_lang_code="el") == ""
+        assert sanitize_translation_text(r"12| {\an8}Hello there", source_text="Hello there", target_lang_code="el") == ""
 
 
 def test_a_file_known_to_be_mojibake_repairs_its_name_heavy_leftovers():
