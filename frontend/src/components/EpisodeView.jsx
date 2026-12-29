@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useMemo, useCallback } from 'react';
 import { useParams, Link, useNavigate } from 'react-router-dom';
 import { api } from '../api';
+import { useDocumentTitle } from '../hooks/useDocumentTitle';
 import EditorView from './EditorView';
 import { Languages, Loader2, RotateCcw, Sparkles, Trash2, Wand2, Clock } from 'lucide-react';
 import { isLiveInSnapshot, useJobActions, useJobSelector } from '../context/JobContext';
@@ -10,6 +11,8 @@ import TermHarvestModal from './TermHarvestModal';
 import { Button, ConfirmDialog, Notice, OverflowMenu, PageHeader, ProgressBar, StatusChip } from './ui';
 import { errorText, useEpisodeQueue, useTranslate, useTranslationEngine } from '../hooks/useTranslate';
 import { usePoll } from '../hooks/usePoll';
+import { useUnsavedChangesGuard } from '../hooks/useUnsavedChangesGuard';
+import { NO_SUPPRESSED_TERMS } from './glossary/useGlossaryState';
 
 const LANG_MAP = {
     "Greek": "el", "English": "en", "Spanish": "es", "French": "fr",
@@ -197,7 +200,7 @@ const EpisodeJobHeader = React.memo(function EpisodeJobHeader({
                                 <span>{activeJob?.message || 'Translating this episode…'}</span>
                                 {runProgress != null && <span className="tabular-nums">{Math.round(runProgress)}%</span>}
                             </div>
-                            <ProgressBar value={runProgress ?? 0} />
+                            <ProgressBar value={runProgress ?? 0} label={activeJob?.message || 'Episode translation progress'} />
                         </div>
                     )}
                     {notice && (
@@ -222,6 +225,7 @@ const EpisodeView = () => {
     const { confirm: ask } = useDialogs();   // `confirm` is this page's own dialog state
     const [data, setData] = useState([]);
     const [project, setProject] = useState(null);
+    useDocumentTitle(episodeName ? `${episodeName} · ${project?.name || projectName}` : (project?.name || projectName));
     const [glossary, setGlossary] = useState({ terms: [] });
     const [loading, setLoading] = useState(true);
     const [processing, setProcessing] = useState(false);
@@ -428,6 +432,12 @@ const EpisodeView = () => {
         window.addEventListener('beforeunload', handleBeforeUnload);
         return () => window.removeEventListener('beforeunload', handleBeforeUnload);
     }, [dirty]);
+
+    const askToLeave = useCallback(({ samePage }) => samePage || ask({
+        title: 'Discard your changes?', message: `The edits in ${episodeName} are not saved yet.`,
+        confirmLabel: 'Discard and leave', cancelLabel: 'Keep editing', danger: true,
+    }), [ask, episodeName]);
+    useUnsavedChangesGuard(dirty, askToLeave);
 
     const handleSwitchEpisode = useCallback(async (targetEp) => {
         if (!targetEp || targetEp === episodeName) return;
@@ -820,6 +830,8 @@ const EpisodeView = () => {
     }, [projectName, episodeName, toast, loadData, handleSave]);
 
     const handleExportToPath = useCallback(async () => {
+        // The server writes its stored copy: save first, and write nothing when that fails.
+        if (dirtyRef.current && !(await handleSave())) return;
         setProcessing(true);
         try {
             const res = await api.exportToPath(projectName, episodeName);
@@ -831,7 +843,7 @@ const EpisodeView = () => {
         } finally {
             setProcessing(false);
         }
-    }, [projectName, episodeName, toast]);
+    }, [projectName, episodeName, toast, handleSave]);
 
     const running = activeJobRunning || queueEntry?.phase === 'running';
 
@@ -900,6 +912,8 @@ const EpisodeView = () => {
                     glossary={glossary}
                     project={project}
                     projectName={projectName}
+                    parentProject={project?.parent_project || null}
+                    suppressedTerms={project?.suppressed_terms || NO_SUPPRESSED_TERMS}
                     episodeName={episodeName}
                     activeLanguage={selectedLang || primaryLang}
                     onDataUpdate={handleEditorDataUpdate}

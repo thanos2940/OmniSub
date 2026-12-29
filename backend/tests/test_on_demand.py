@@ -2440,3 +2440,215 @@ def test_cancel_request_secondary_language_cancels_translation_and_extraction_an
     assert count == 1
     assert closed_tasks == ["agent-prefetch-3"]
     assert queue.get_item(agent_id)["status"] == "cancelled"
+
+
+@pytest.mark.asyncio
+async def test_lookup_resolves_mapped_paths_via_dir_scan_cache_without_os_path_exists(od_env, monkeypatch):
+    import os
+    from integrations.path_resolver import PathResolver
+    from services import on_demand
+
+    media_root = od_env["tmp"] / "media"
+    season1 = od_env["season_dir"]
+    season2 = media_root / "Severance" / "Season 02"
+    season2.mkdir(parents=True)
+
+    probe_cache = {}
+    episodes = []
+    files = []
+
+    def add_ep(season_num: int, ep_num: int, season_dir: Path, sidecars=(), tracks=()):
+        stem = f"Severance.S{season_num:02d}E{ep_num:02d}"
+        (season_dir / f"{stem}.mkv").write_bytes(b"\x1aE\xdf\xa3")
+        for suffix in sidecars:
+            (season_dir / f"{stem}.{suffix}").write_text(SAMPLE_SRT, encoding="utf-8")
+        probe_cache[f"{stem}.mkv"] = [dict(t) for t in tracks]
+        file_id = season_num * 1000 + ep_num
+        episodes.append({
+            "id": file_id,
+            "seriesId": 7,
+            "seasonNumber": season_num,
+            "episodeNumber": ep_num,
+            "title": f"S{season_num}E{ep_num}",
+            "hasFile": True,
+            "episodeFileId": file_id,
+        })
+        files.append({
+            "id": file_id,
+            "path": f"/remote/Severance/Season {season_num:02d}/{stem}.mkv",
+        })
+
+    # Season 1: mix of source sidecar, dual-format target sidecars (.srt + .ass), target-only + embedded source, embedded-only
+    add_ep(1, 1, season1, sidecars=("en.srt",))
+    add_ep(1, 2, season1, sidecars=("el.srt", "el.ass"))
+    add_ep(1, 3, season1, sidecars=("el.srt",), tracks=[ENG_ASS_TRACK])
+    add_ep(1, 4, season1, tracks=[ENG_ASS_TRACK])
+    # Season 2: 4 episodes across a second season folder
+    add_ep(2, 1, season2, sidecars=("el.srt",))
+    add_ep(2, 2, season2, sidecars=("en.srt",))
+    add_ep(2, 3, season2, sidecars=("el.ass",))
+    add_ep(2, 4, season2, sidecars=("en.srt",))
+
+    monkeypatch.setattr("utils.media_probe_cache.get", lambda path, fp, *a, **k: probe_cache.get(Path(path).name))
+    for target in ("integrations.sonarr", "integrations.media_sync_engine"):
+        monkeypatch.setattr(f"{target}.get_episodes", AsyncMock(return_value=episodes))
+        monkeypatch.setattr(f"{target}.get_episode_files", AsyncMock(return_value=files))
+
+    exists_calls = []
+    scandir_calls = []
+    resolve_calls = []
+
+    real_exists = os.path.exists
+    real_scandir = os.scandir
+    real_resolve = PathResolver.resolve
+
+    media_root_str = str(media_root)
+
+    def tracked_exists(path):
+        path_str = os.fspath(path)
+        if media_root_str in path_str:
+            exists_calls.append(path_str)
+        return real_exists(path)
+
+    def tracked_scandir(path="."):
+        if Path(path) in (season1, season2):
+            scandir_calls.append(str(path))
+        return real_scandir(path)
+
+    def tracked_resolve(self, remote_path):
+        resolve_calls.append(remote_path)
+        return real_resolve(self, remote_path)
+
+    monkeypatch.setattr(os.path, "exists", tracked_exists)
+    monkeypatch.setattr(os, "scandir", tracked_scandir)
+    monkeypatch.setattr(PathResolver, "resolve", tracked_resolve)
+
+    # 1. Whole-series lookup (_count): 0 os.path.exists, 0 PathResolver.resolve, 1 scandir per season
+    whole = await on_demand.lookup(on_demand.MediaQuery(media_type="series", tvdb_id=371980))
+    assert whole["seasons"] == [
+        {"season": 1, "episodes": 4, "downloaded": 4, "with_subtitle": 2},
+        {"season": 2, "episodes": 4, "downloaded": 4, "with_subtitle": 2},
+    ]
+    assert exists_calls == []
+    assert resolve_calls == []
+    assert len(scandir_calls) == 2
+
+    # 2. Season detail lookup (describe): 0 os.path.exists, 0 PathResolver.resolve, 1 scandir
+    exists_calls.clear()
+    scandir_calls.clear()
+    resolve_calls.clear()
+
+    season_res = await on_demand.lookup(on_demand.MediaQuery(media_type="series", tvdb_id=371980, season=1))
+    assert exists_calls == []
+    assert resolve_calls == []
+    assert len(scandir_calls) == 1
+
+    ep_map = {e["episode_name"]: e for e in season_res["episodes"]}
+    assert ep_map["S01E01"]["state"] == "requestable"
+    assert ep_map["S01E01"]["source"] == "sidecar"
+    # Dual-format .srt + .ass target sidecars preserved
+    assert ep_map["S01E02"]["state"] == "available"
+    assert ep_map["S01E02"]["origin"] == "other"
+    assert ep_map["S01E02"]["detail"] in ("Severance.S01E02.el.srt", "Severance.S01E02.el.ass")
+    assert ep_map["S01E02"]["retranslatable"] is False
+    # Target-only episode with embedded English track triggers probe_into -> retranslatable True
+    assert ep_map["S01E03"]["state"] == "available"
+    assert ep_map["S01E03"]["origin"] == "other"
+    assert ep_map["S01E03"]["retranslatable"] is True
+    assert ep_map["S01E04"]["state"] == "requestable"
+    assert ep_map["S01E04"]["source"] == "embedded"
+
+
+@pytest.mark.asyncio
+async def test_lookup_falls_back_to_path_resolver_for_unmapped_missing_and_unc_fallback(od_env, monkeypatch):
+    from integrations.path_resolver import PathResolver
+    from services import on_demand
+
+    tmp = od_env["tmp"]
+    unmapped_dir = tmp / "direct_local" / "Season 01"
+    unmapped_dir.mkdir(parents=True)
+    unmapped_media = unmapped_dir / "Severance.S01E01.mkv"
+    unmapped_media.write_bytes(b"\x1aE\xdf\xa3")
+    (unmapped_dir / "Severance.S01E01.el.srt").write_text(SAMPLE_SRT, encoding="utf-8")
+
+    fallback_dir = tmp / "fallback_local" / "Season 01"
+    fallback_dir.mkdir(parents=True)
+    fallback_media = fallback_dir / "Severance.S01E03.mkv"
+    fallback_media.write_bytes(b"\x1aE\xdf\xa3")
+    (fallback_dir / "Severance.S01E03.el.srt").write_text(SAMPLE_SRT, encoding="utf-8")
+
+    episodes = [
+        _episode(1, file_id=301),  # unmapped path (no prefix match)
+        _episode(2, file_id=302),  # mapped path, file missing on disk -> media_unreachable
+        _episode(3, file_id=303),  # mapped path missing, UNC-to-local fallback resolves to fallback_media
+    ]
+    files = [
+        {"id": 301, "path": str(unmapped_media)},
+        {"id": 302, "path": "/remote/Severance/Season 01/Severance.S01E99.missing.mkv"},
+        {"id": 303, "path": "/remote/Severance/Season 01/Severance.S01E03.unc.mkv"},
+    ]
+
+    for target in ("integrations.sonarr", "integrations.media_sync_engine"):
+        monkeypatch.setattr(f"{target}.get_episodes", AsyncMock(return_value=episodes))
+        monkeypatch.setattr(f"{target}.get_episode_files", AsyncMock(return_value=files))
+
+    real_fallback = PathResolver._try_unc_local_fallback
+
+    def fake_unc_fallback(self, path_str):
+        if path_str.endswith("Severance.S01E03.unc.mkv"):
+            return str(fallback_media)
+        return real_fallback(self, path_str)
+
+    monkeypatch.setattr(PathResolver, "_try_unc_local_fallback", fake_unc_fallback)
+
+    # Whole-series (_count): E01 (unmapped) and E03 (fallback) have subtitles, E02 is missing
+    whole = await on_demand.lookup(on_demand.MediaQuery(media_type="series", tvdb_id=371980))
+    assert whole["seasons"] == [{"season": 1, "episodes": 3, "downloaded": 3, "with_subtitle": 2}]
+
+    # Season detail (describe): exact states and details for all three fallback paths
+    season_res = await on_demand.lookup(on_demand.MediaQuery(media_type="series", tvdb_id=371980, season=1))
+    ep_map = {e["episode_name"]: e for e in season_res["episodes"]}
+    assert ep_map["S01E01"]["state"] == "available"
+    assert ep_map["S01E01"]["detail"] == "Severance.S01E01.el.srt"
+    assert ep_map["S01E02"]["state"] == "unavailable"
+    assert ep_map["S01E02"]["detail"] == "media_unreachable"
+    assert ep_map["S01E03"]["state"] == "available"
+    assert ep_map["S01E03"]["detail"] == "Severance.S01E03.el.srt"
+    assert ep_map["S01E03"]["origin"] == "other"
+
+
+@pytest.mark.asyncio
+async def test_dir_scan_cache_resolve_handles_normcase_case_folding(od_env, monkeypatch):
+    import os
+    from integrations.path_resolver import PathResolver
+    from services import on_demand
+
+    config = storage.load_global_config()
+    engine = on_demand._engine(config)
+
+    # Simulate Windows case-folding via os.path.normcase
+    monkeypatch.setattr(os.path, "normcase", lambda p: p.lower())
+    resolve_calls = []
+    monkeypatch.setattr(
+        PathResolver,
+        "resolve",
+        lambda self, p: (resolve_calls.append(p), p)[1],
+    )
+
+    cache = on_demand._DirScanCache(engine, "el")
+    # Disk has Severance.S01E01.mkv; remote path has different filename casing
+    raw_mixed_case = "/remote/Severance/Season 01/severance.s01e01.MKV"
+
+    media_path, dir_index, dir_files = cache.resolve_sync(raw_mixed_case)
+    assert media_path.endswith("severance.s01e01.MKV")
+    assert dir_index is not None
+    assert dir_files is not None
+    assert resolve_calls == []
+
+    # Async resolve hits the same cache entry without calling PathResolver.resolve
+    media_path_async, dir_index_async, dir_files_async = await cache.resolve(raw_mixed_case)
+    assert media_path_async == media_path
+    assert dir_index_async is dir_index
+    assert dir_files_async is dir_files
+    assert resolve_calls == []
+

@@ -77,9 +77,31 @@ class RequestsMixin:
                 else:
                     reply = self._api_call(api_model, prompt, project, episode)
             else:
-                reply = agent_cli.call_model(engine, exe, piece["model"], prompt, agent_cli.call_dir(), self.stop_event,
-                                             on_proc=lambda p: self.procs.__setitem__(lane, p))
-                self.procs.pop(lane, None)
+                register_proc = getattr(self, "_register_proc", None)
+                unregister_proc = getattr(self, "_unregister_proc", None)
+                last_proc: List[Any] = [None]
+
+                def _on_proc(p: Any) -> None:
+                    last_proc[0] = p
+                    if register_proc is not None:
+                        register_proc(lane, p)
+                    else:
+                        with self.lock:
+                            if self.stop_event.is_set():
+                                agent_cli.kill_process(p)
+                            else:
+                                self.procs[lane] = p
+
+                try:
+                    reply = agent_cli.call_model(engine, exe, piece["model"], prompt, agent_cli.call_dir(),
+                                                 self.stop_event, on_proc=_on_proc)
+                finally:
+                    if unregister_proc is not None:
+                        unregister_proc(lane, last_proc[0])
+                    else:
+                        with self.lock:
+                            if last_proc[0] is None or self.procs.get(lane) is last_proc[0]:
+                                self.procs.pop(lane, None)
             with self.lock:
                 self.session["calls"] += 1
                 self.session["tokens_in"] += reply.tokens_in

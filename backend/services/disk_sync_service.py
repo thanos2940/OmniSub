@@ -1211,6 +1211,7 @@ class DiskSyncService:
         queue_requeued = 0
         cues_imported_total = 0
         new_episodes_added = 0
+        project_mutated = renamed_count > 0
         cue_imports_mismatched: List[Dict[str, Any]] = []
 
         q = TranslationQueue()
@@ -1407,6 +1408,7 @@ class DiskSyncService:
                             line_count = len(existing_cues)
                             cues_imported_total += len(existing_cues)
                             meta_changed = True
+                            project_mutated = True
                         except Exception as e:
                             logger.warning(f"Failed to import source sub {source_sub}: {e}")
             else:
@@ -1451,11 +1453,14 @@ class DiskSyncService:
                             update_stats=False,
                         )
                         cues_imported_total += c_count
+                        if c_count > 0:
+                            project_mutated = True
                         if cue_report:
                             cue_imports_mismatched.append(cue_report)
 
                 if meta_changed:
                     storage.save_episode_metadata(project_name, ep_name, ep_meta, update_stats=False)
+                    project_mutated = True
 
                 # Complete queue items the file satisfies (explicit agent/user requests
                 # such as gap-filling are left alone — a file existing isn't their goal).
@@ -1483,12 +1488,14 @@ class DiskSyncService:
 
                     storage.save_episode_metadata(project_name, ep_name, ep_meta, update_stats=False)
                     translations_removed += 1
+                    project_mutated = True
 
                     # Re-queue in translation queue if requested
                     if re_queue_removed:
                         episodes_to_requeue.append(ep_name)
                 elif meta_changed:
                     storage.save_episode_metadata(project_name, ep_name, ep_meta, update_stats=False)
+                    project_mutated = True
 
         if episodes_to_complete:
             queue_completed += agent_task_service.mark_tasks_completed(project_name, episodes_to_complete)
@@ -1583,13 +1590,21 @@ class DiskSyncService:
                 storage.save_episode_metadata(project_name, tag, new_meta, update_stats=False)
                 existing_ep_set.add(tag)
                 new_episodes_added += 1
+                project_mutated = True
 
-        # Re-index project and refresh stats
-        try:
-            from utils.storage_modules.stats_and_index import update_project_stats_on_change
-            update_project_stats_on_change(project_name)
-        except Exception:
-            pass
+        # Re-index project and refresh stats only when mutations occurred or stored counts are missing/invalid
+        stored_total = proj_meta.get("arr_total_episodes")
+        stored_translated = proj_meta.get("arr_translated_episodes")
+        stats_missing_or_invalid = (
+            not (isinstance(stored_total, int) and not isinstance(stored_total, bool))
+            or not (isinstance(stored_translated, int) and not isinstance(stored_translated, bool))
+        )
+        if project_mutated or stats_missing_or_invalid:
+            try:
+                from utils.storage_modules.stats_and_index import update_project_stats_on_change
+                update_project_stats_on_change(project_name)
+            except Exception:
+                pass
 
         result = {
             "success": True,

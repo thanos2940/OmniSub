@@ -89,3 +89,43 @@ def test_every_code_has_one_english_name():
     from utils.language_codes import LANG_CODES
     codes = list(LANG_CODES.values())
     assert len(codes) == len(set(codes))
+
+
+@pytest.mark.parametrize(
+    "primary,req_lang,req_name,expected",
+    [
+        # Primary defaults
+        ("Greek", None, None, ("el", "Greek", True)),
+        ("Greek", "", None, ("el", "Greek", True)),
+        ("Greek", "el", None, ("el", "Greek", True)),
+        ("Greek", "EL", None, ("el", "Greek", True)),
+        ("Greek", None, "Greek", ("el", "Greek", True)),
+        ("Greek", "el", "Modern Greek", ("el", "Modern Greek", True)),
+        # Secondary ISO-639-1 codes without target_language_name resolve from profile
+        ("Greek", "es", None, ("es", "Spanish", False)),
+        ("Greek", "fr", None, ("fr", "French", False)),
+        ("Greek", "JA", None, ("ja", "Japanese", False)),
+        # Regional locale variants preserve variant code and canonical variant name
+        ("Greek", "pt-BR", None, ("pt-BR", "Portuguese (Brazil)", False)),
+        ("Greek", "pt_br", None, ("pt-BR", "Portuguese (Brazil)", False)),
+        ("Greek", "es-419", None, ("es-419", "Spanish (Latin America)", False)),
+        ("Greek", "zh-Hans", None, ("zh-Hans", "Chinese (Simplified)", False)),
+        ("Greek", "zh-Hant", None, ("zh-Hant", "Chinese (Traditional)", False)),
+        ("Portuguese", "pt-BR", None, ("pt-BR", "Portuguese (Brazil)", False)),
+        ("Portuguese (Brazil)", "pt-BR", None, ("pt-BR", "Portuguese (Brazil)", True)),
+        # Explicit target_language_name overrides win
+        ("Greek", "es", "Castilian Spanish", ("es", "Castilian Spanish", False)),
+        ("Greek", "pt-BR", "Brazilian Portuguese", ("pt-BR", "Brazilian Portuguese", False)),
+        # Name-only secondary requests remain backward compatible
+        ("Greek", None, "Spanish", ("es", "Spanish", False)),
+        ("Greek", None, "Portuguese (Brazil)", ("pt-BR", "Portuguese (Brazil)", False)),
+        # Unknown secondary codes keep requested code instead of falling back to project primary
+        ("Greek", "tlh", None, ("tlh", "tlh", False)),
+        ("Greek", "zz", None, ("zz", "zz", False)),
+        ("Greek", "tlh", "Klingon", ("tlh", "Klingon", False)),
+    ],
+)
+def test_resolve_target_language(primary, req_lang, req_name, expected):
+    from utils.language_codes import resolve_target_language
+
+    assert resolve_target_language(primary, req_lang, req_name) == expected

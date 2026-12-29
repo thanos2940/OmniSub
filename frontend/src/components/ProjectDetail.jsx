@@ -7,7 +7,8 @@ import { useProjectDetail } from '../hooks/useProjectDetail';
 import { useEpisodeSelection } from '../hooks/useEpisodeSelection';
 import { errorText, useEpisodeQueue, useTranslate, useTranslationEngine } from '../hooks/useTranslate';
 import { api } from '../api';
-import { Button, ConfirmDialog, EmptyState, IconButton, Notice, Page, PageHeader, Tabs } from './ui';
+import { Button, ConfirmDialog, EmptyState, IconButton, Notice, Page, PageHeader, TabPanel, Tabs } from './ui';
+import { useDocumentTitle } from '../hooks/useDocumentTitle';
 
 import ProjectSettingsModal from './ProjectSettingsModal';
 import ApplyFixesModal from './project/modals/ApplyFixesModal';
@@ -63,6 +64,7 @@ const ProjectDetail = () => {
         handleSaveSettings, handleUpload, handleDeleteEpisode, handleBatchExtractEmbedded, handleBatchDelete, handleAiAction,
         handleBatchDownload, handleBatchExportToPath,
     } = useProjectDetail({ projectName: effectiveProjectName, addJob, toast });
+    useDocumentTitle(project?.name || effectiveProjectName);
 
     const engine = useTranslationEngine();
     const selection = useEpisodeSelection(episodes);
@@ -330,28 +332,30 @@ const ProjectDetail = () => {
                 )}
             </div>
 
-            <Tabs tabs={tabs} value={activeTab} onChange={setTab} />
+            <Tabs idPrefix="project" tabs={tabs} value={activeTab} onChange={setTab} />
 
-            {activeTab === 'episodes' && isUniverse && (
-                <div className={isParent ? '' : 'mb-4'}>
-                    <UniverseShows universe={effectiveProjectName} members={subprojects} onChanged={reload} toast={toast} compact={!isParent} />
-                </div>
-            )}
-            {activeTab === 'episodes' && !isParent && (
-                <EpisodesTab
-                    projectName={effectiveProjectName} episodes={episodes}
-                    selection={episodesSelection}
-                    queue={queue} busy={busy}
-                    onTranslate={handleTranslate} onAction={handleAction} onBulk={handleBulk} onUpload={handleUpload}
-                />
-            )}
-            {activeTab === 'glossary' && (
-                <GlossaryTab project={project} projectName={effectiveProjectName} engine={engine} universe={universe} onAiAction={handleAiAction} onReload={loadData} toast={toast} />
-            )}
-            {activeTab === 'context' && (
-                <ContextTab project={project} projectName={effectiveProjectName} engine={engine} onAiAction={handleAiAction} onReload={loadData} toast={toast} />
-            )}
-            {activeTab === 'history' && <HistoryTab projectName={effectiveProjectName} />}
+            <TabPanel idPrefix="project" tabId={activeTab}>
+                {activeTab === 'episodes' && isUniverse && (
+                    <div className={isParent ? '' : 'mb-4'}>
+                        <UniverseShows universe={effectiveProjectName} members={subprojects} onChanged={reload} toast={toast} compact={!isParent} />
+                    </div>
+                )}
+                {activeTab === 'episodes' && !isParent && (
+                    <EpisodesTab
+                        projectName={effectiveProjectName} episodes={episodes}
+                        selection={episodesSelection}
+                        queue={queue} busy={busy}
+                        onTranslate={handleTranslate} onAction={handleAction} onBulk={handleBulk} onUpload={handleUpload}
+                    />
+                )}
+                {activeTab === 'glossary' && (
+                    <GlossaryTab project={project} projectName={effectiveProjectName} engine={engine} universe={universe} onAiAction={handleAiAction} onReload={loadData} toast={toast} />
+                )}
+                {activeTab === 'context' && (
+                    <ContextTab project={project} projectName={effectiveProjectName} engine={engine} onAiAction={handleAiAction} onReload={loadData} toast={toast} />
+                )}
+                {activeTab === 'history' && <HistoryTab projectName={effectiveProjectName} />}
+            </TabPanel>
 
             {settingsOpen && (
                 <ProjectSettingsModal
