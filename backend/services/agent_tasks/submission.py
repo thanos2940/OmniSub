@@ -621,6 +621,7 @@ class SubmissionMixin:
                     conn.execute("ROLLBACK")
                 raise
         if completed:
+            q._changed("mark_tasks_completed_batch")
             self._complete_jobs_batch(items)
         return completed
 
@@ -662,6 +663,7 @@ class SubmissionMixin:
                     completed += 1
             conn.commit()
         if completed:
+            q._changed("mark_task_completed")
             self._complete_jobs(project_name, episode_name, queue_id)
         if task_id:
             folder = self._find_task_folder(task_id)
@@ -732,6 +734,7 @@ class SubmissionMixin:
                     raise
 
         if completed:
+            q._changed("mark_tasks_completed")
             try:
                 from utils.jobs_manager import jobs, update_job
                 for j in list(jobs.values()):

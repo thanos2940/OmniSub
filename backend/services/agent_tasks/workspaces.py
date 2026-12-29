@@ -128,21 +128,39 @@ class WorkspacesMixin:
     def _claim_specific(self, queue_item_id: str) -> Optional[Dict[str, Any]]:
         q = TranslationQueue()
         with q._conn() as conn:
-            # 'queued' is a pending item someone pressed Continue / Run Now on.
-            row = conn.execute("SELECT * FROM translation_queue WHERE id = ? AND status IN ('pending', 'queued')",
-                               (queue_item_id,)).fetchone()
-            if not row:
-                return None
-            now = _now()
-            cur = conn.execute(
-                "UPDATE translation_queue SET status = 'running', started_at = ?, attempts = attempts + 1 "
-                "WHERE id = ? AND status IN ('pending', 'queued')", (now, queue_item_id))
-            conn.commit()
+            if conn.in_transaction:
+                conn.rollback()
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                # 'queued' is a pending item someone pressed Continue / Run Now on.
+                row = conn.execute(
+                    "SELECT * FROM translation_queue WHERE id = ? AND status IN ('pending', 'queued')",
+                    (queue_item_id,),
+                ).fetchone()
+                if not row:
+                    conn.commit()
+                    return None
+                now = _now()
+                cur = conn.execute(
+                    "UPDATE translation_queue SET status = 'running', started_at = ?, attempts = attempts + 1 "
+                    "WHERE id = ? AND status IN ('pending', 'queued')",
+                    (now, queue_item_id),
+                )
+                conn.commit()
+            except Exception:
+                if conn.in_transaction:
+                    conn.rollback()
+                raise
             if cur.rowcount != 1:
                 return None
             item = dict(row)
-            item.update(status="running", started_at=now)
-            return item
+            item.update(
+                status="running",
+                started_at=now,
+                attempts=int(item.get("attempts") or 0) + 1,
+            )
+        q._changed("agent_claim")
+        return item
 
     def _extract_missing_source(self, project_name: str, episode_name: str):
         """An episode without a source subtitle: pull the embedded track out of its video (as the model
@@ -169,9 +187,13 @@ class WorkspacesMixin:
         """Hand a claimed item back to the queue."""
         q = TranslationQueue()
         with q._conn() as conn:
-            conn.execute("UPDATE translation_queue SET status = 'pending', started_at = NULL WHERE id = ? AND status = 'running'",
-                         (item_id,))
+            cur = conn.execute(
+                "UPDATE translation_queue SET status = 'pending', started_at = NULL WHERE id = ? AND status = 'running'",
+                (item_id,),
+            )
             conn.commit()
+        if cur.rowcount > 0:
+            q._changed("agent_release")
         self._set_item_options(item_id, agent_task_id=None)
         logger.info(f"Released agent claim on queue item {item_id}: {reason}")
 
