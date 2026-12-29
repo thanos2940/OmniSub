@@ -1,4 +1,4 @@
-import { memo, useState, useEffect, useRef, useCallback, useMemo } from 'react';
+import { memo, useState, useEffect, useId, useRef, useCallback, useMemo } from 'react';
 import { Film, Sparkles, Edit2, Trash2, Check, RefreshCw, Loader2 } from 'lucide-react';
 import { api } from '../api';
 import { useToast } from '../context/ToastContext';
@@ -26,6 +26,7 @@ const EpisodeSummaryCard = memo(function EpisodeSummaryCard({
             ? activeDraftRef.current.content
             : (summary || '')
     ));
+    const textareaId = useId();
 
     const rowRef = useCallback((el) => {
         registerRow?.(epName, el);
@@ -62,7 +63,9 @@ const EpisodeSummaryCard = memo(function EpisodeSummaryCard({
             </div>
             {isEditing ? (
                 <div className="mt-2 space-y-2">
+                    <label htmlFor={textareaId} className="sr-only">{`Summary for ${epName}`}</label>
                     <textarea
+                        id={textareaId}
                         value={draft}
                         onChange={handleChange}
                         placeholder="Write the summary here…"

@@ -180,7 +180,7 @@ const CharacterProfilesPanel = ({ projectName, projectSettings }) => {
                                 }`}>
                                     <div className="flex justify-between items-start mb-2">
                                         <div className="flex items-center gap-2">
-                                            <h4 className="font-bold text-gray-900 dark:text-white text-lg">{name}</h4>
+                                            <h3 className="font-bold text-gray-900 dark:text-white text-lg">{name}</h3>
                                             {char.inherited && (
                                                  <span 
                                                     className="text-[9px] font-bold px-1.5 py-0.5 rounded bg-amber-100 dark:bg-amber-950/70 text-amber-800 dark:text-amber-300 border border-amber-200 dark:border-amber-900" 

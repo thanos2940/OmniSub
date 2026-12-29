@@ -1,6 +1,6 @@
 import { memo, useState } from 'react';
 import { useToast } from '../../context/ToastContext';
-import { Card, Spinner } from '../ui';
+import { Card, Notice, Spinner } from '../ui';
 import useAutopilotStatus from './useAutopilotStatus';
 import StatusHeader from './StatusHeader';
 import Counters from './Counters';
@@ -19,7 +19,7 @@ const AutopilotPanel = memo(() => {
     if (!status) {
         return (
             <Card>
-                <p className="text-sm text-rose-700 dark:text-rose-300">
+                <p role="alert" className="text-sm text-rose-700 dark:text-rose-300">
                     Could not load the Autopilot status{error ? `: ${error}` : '.'} It retries every few seconds.
                 </p>
             </Card>
@@ -31,9 +31,9 @@ const AutopilotPanel = memo(() => {
     return (
         <div className="space-y-5">
             {error && (
-                <p className="rounded-lg bg-amber-50 p-2.5 text-xs text-amber-800 dark:bg-amber-950/30 dark:text-amber-300">
+                <Notice tone="warning" live="polite">
                     Lost contact with the server ({error}). Showing the last known status.
-                </p>
+                </Notice>
             )}
             <StatusHeader status={status} toast={toast} onChanged={refresh} />
             <Counters counts={status.counts || {}} active={state} onPick={setState} />

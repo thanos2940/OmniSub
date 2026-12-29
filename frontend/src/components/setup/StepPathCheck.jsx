@@ -1,11 +1,12 @@
-import { useState } from 'react';
+import { useId, useState } from 'react';
 import { FolderOpen, CheckCircle2, XCircle, Loader2, X } from 'lucide-react';
 import { api } from '../../api';
-import { IconButton } from '../ui';
+import { Field, IconButton, INPUT } from '../ui';
 
 // Only shown when the previous step actually connected to Sonarr or Radarr
 // (SetupWizard filters this step out otherwise — see arrConfiguredThisRun).
 const StepPathCheck = ({ onNext, onBack, onSkip }) => {
+    const idPrefix = useId();
     const [samplePath, setSamplePath] = useState('');
     const [testing, setTesting] = useState(false);
     const [result, setResult] = useState(null);
@@ -57,26 +58,29 @@ const StepPathCheck = ({ onNext, onBack, onSkip }) => {
                 </p>
             </div>
 
-            <div className="flex gap-2">
-                <div className="relative flex-1">
-                    <FolderOpen className="absolute left-3 top-1/2 -translate-y-1/2 text-icon-muted w-4 h-4" />
-                    <input
-                        type="text"
-                        value={samplePath}
-                        onChange={(e) => { setSamplePath(e.target.value); setResult(null); }}
-                        placeholder="/tv/My Show/Season 01"
-                        className="w-full pl-10 pr-3 py-2 rounded-lg border border-gray-300 dark:border-gray-600 dark:bg-gray-700 dark:text-white outline-none text-sm font-mono"
-                    />
+            <Field label="Sample media path" htmlFor={`${idPrefix}-sample`}>
+                <div className="flex gap-2">
+                    <div className="relative flex-1">
+                        <FolderOpen className="absolute left-3 top-1/2 -translate-y-1/2 text-icon-muted w-4 h-4" aria-hidden="true" />
+                        <input
+                            id={`${idPrefix}-sample`}
+                            type="text"
+                            value={samplePath}
+                            onChange={(e) => { setSamplePath(e.target.value); setResult(null); }}
+                            placeholder="/tv/My Show/Season 01"
+                            className={`${INPUT} pl-10 font-mono`}
+                        />
+                    </div>
+                    <button type="button" onClick={runTest} disabled={!samplePath.trim() || testing} className="px-4 py-2 rounded-lg bg-gray-100 dark:bg-gray-700 text-sm font-medium flex items-center gap-1.5 disabled:opacity-50">
+                        {testing && <Loader2 size={14} className="motion-safe:animate-spin" aria-hidden="true" />}
+                        Test
+                    </button>
                 </div>
-                <button onClick={runTest} disabled={!samplePath.trim() || testing} className="px-4 py-2 rounded-lg bg-gray-100 dark:bg-gray-700 text-sm font-medium flex items-center gap-1.5 disabled:opacity-50">
-                    {testing && <Loader2 size={14} className="motion-safe:animate-spin" />}
-                    Test
-                </button>
-            </div>
+            </Field>
 
             {result && (
-                <div className={`flex items-start gap-2 text-sm rounded-lg p-3 ${result.exists ? 'bg-emerald-50 dark:bg-emerald-900/20 text-emerald-700 dark:text-emerald-400' : 'bg-red-50 dark:bg-red-900/20 text-red-700 dark:text-red-400'}`}>
-                    {result.exists ? <CheckCircle2 size={16} className="flex-shrink-0 mt-0.5" /> : <XCircle size={16} className="flex-shrink-0 mt-0.5" />}
+                <div role={result.exists ? 'status' : 'alert'} className={`flex items-start gap-2 text-sm rounded-lg p-3 ${result.exists ? 'bg-emerald-50 dark:bg-emerald-900/20 text-emerald-700 dark:text-emerald-400' : 'bg-red-50 dark:bg-red-900/20 text-red-700 dark:text-red-400'}`}>
+                    {result.exists ? <CheckCircle2 size={16} className="flex-shrink-0 mt-0.5" aria-hidden="true" /> : <XCircle size={16} className="flex-shrink-0 mt-0.5" aria-hidden="true" />}
                     <div>
                         <p>{result.exists ? 'Resolved successfully.' : (typeof result.error === 'string' ? result.error : "Couldn't find that path from this server.")}</p>
                         {result.resolved_path && <code className="text-xs block mt-1 opacity-80">{result.resolved_path}</code>}
@@ -88,9 +92,15 @@ const StepPathCheck = ({ onNext, onBack, onSkip }) => {
                 <div className="space-y-2">
                     <p className="text-sm font-medium text-gray-700 dark:text-gray-300">Add a path mapping and try again:</p>
                     {mappings.map((m, i) => (
-                        <div key={i} className="flex gap-2 items-center">
-                            <input type="text" value={m.remote} onChange={(e) => updateMapping(i, 'remote', e.target.value)} placeholder="Remote prefix (e.g. /tv)" className="flex-1 px-2 py-1.5 text-xs rounded-lg border border-gray-200 dark:border-gray-600 bg-white dark:bg-gray-700 outline-none font-mono" />
-                            <input type="text" value={m.local} onChange={(e) => updateMapping(i, 'local', e.target.value)} placeholder="Local prefix (e.g. D:\Media\TV)" className="flex-1 px-2 py-1.5 text-xs rounded-lg border border-gray-200 dark:border-gray-600 bg-white dark:bg-gray-700 outline-none font-mono" />
+                        <div key={i} className="flex gap-2 items-end">
+                            <div className="flex-1 space-y-1">
+                                <label htmlFor={`${idPrefix}-remote-${i}`} className="block text-xs font-medium text-gray-600 dark:text-gray-400">Remote prefix</label>
+                                <input id={`${idPrefix}-remote-${i}`} type="text" value={m.remote} onChange={(e) => updateMapping(i, 'remote', e.target.value)} placeholder="e.g. /tv" className={`${INPUT} px-2 py-1.5 text-xs font-mono`} />
+                            </div>
+                            <div className="flex-1 space-y-1">
+                                <label htmlFor={`${idPrefix}-local-${i}`} className="block text-xs font-medium text-gray-600 dark:text-gray-400">Local prefix</label>
+                                <input id={`${idPrefix}-local-${i}`} type="text" value={m.local} onChange={(e) => updateMapping(i, 'local', e.target.value)} placeholder="e.g. D:\Media\TV" className={`${INPUT} px-2 py-1.5 text-xs font-mono`} />
+                            </div>
                             <IconButton icon={X} label={`Remove path mapping ${i + 1}`} onClick={() => removeMapping(i)} className="shrink-0 hover:text-rose-600 dark:hover:text-rose-400" />
                         </div>
                     ))}

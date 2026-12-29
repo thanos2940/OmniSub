@@ -96,17 +96,30 @@ def static_part(target_name: str, guide: str, style_guide: str) -> str:
 
 
 def split_prompt_sections(units: Sequence[aw.Unit]) -> Tuple[List[aw.Unit], List[aw.Unit]]:
-    """Split units into ``(dialogue, signs)`` in the exact order emitted by ``_line_block``."""
+    """Split units into ``(dialogue, the rest)`` in the exact order emitted by ``_line_block``: the rest is the
+    song lyrics, then the on-screen text."""
     dialogue = [u for u in units if u.kind == "dialogue"]
-    signs = [u for u in units if u.kind != "dialogue"]
-    return dialogue, signs
+    others = [u for u in units if u.kind == "lyrics"] + [u for u in units if u.kind not in ("dialogue", "lyrics")]
+    return dialogue, others
+
+
+def _titled_sections(others: Sequence[aw.Unit]) -> List[Tuple[str, List[aw.Unit]]]:
+    """The units that are not dialogue, by section, each with the heading it gets in a prompt."""
+    lyrics = [u for u in others if u.kind == "lyrics"]
+    signs = [u for u in others if u.kind != "lyrics"]
+    out = []
+    if lyrics:
+        out.append((f"# Song lyrics ({len(lyrics)}) — {aw.LYRICS_HINT}", lyrics))
+    if signs:
+        out.append((f"# On-screen text ({len(signs)}) — signs, titles, captions", signs))
+    return out
 
 
 def _line_block(units: List[aw.Unit], current: Optional[Dict[int, str]] = None,
                 problems: Optional[Dict[int, str]] = None) -> List[str]:
-    """The lines, with a blank line at scene changes; on-screen text in its own section."""
+    """The lines, with a blank line at scene changes; song lyrics and on-screen text in sections of their own."""
     out: List[str] = []
-    dialogue, signs = split_prompt_sections(units)
+    dialogue, others = split_prompt_sections(units)
     prev_end = None
     for u in dialogue:
         if prev_end is not None and u.start_ms - prev_end > aw.SCENE_GAP_MS:
@@ -117,9 +130,9 @@ def _line_block(units: List[aw.Unit], current: Optional[Dict[int, str]] = None,
                 out.append(f"#   your answer: {escape(current[u.id])}")
             out.append(f"#   problem: {problems[u.id]}")
         prev_end = max(u.end_ms, prev_end or 0)
-    if signs:
-        out += ["", f"# On-screen text ({len(signs)}) — signs, titles, captions"]
-        for u in signs:
+    for heading, section in _titled_sections(others):
+        out += ["", heading]
+        for u in section:
             out.append(f"{u.id}| {escape(u.text)}")
             if problems and u.id in problems:
                 if current and (current.get(u.id) or "").strip():
@@ -282,13 +295,19 @@ def review_prompt(static: str, *, title: str, part: str = "", glossary_lines: Li
     if speakers:
         parts.append("## Who speaks (the subtitle file's own names)\n" + speakers)
     rows: List[str] = []
+    dialogue, others = split_prompt_sections(units)
     prev_end = None
-    for u in units:
-        if u.kind == "dialogue" and prev_end is not None and u.start_ms - prev_end > aw.SCENE_GAP_MS:
+    for u in dialogue:
+        if prev_end is not None and u.start_ms - prev_end > aw.SCENE_GAP_MS:
             rows.append("")
         rows += [f"{u.id}", f"   EN: {escape(u.text)}", f"   TR: {escape(current.get(u.id, ''))}"]
-        if u.kind == "dialogue":
-            prev_end = max(u.end_ms, prev_end or 0)
+        prev_end = max(u.end_ms, prev_end or 0)
+    for heading, section in _titled_sections(others):
+        if rows:
+            rows.append("")
+        rows.append(heading)
+        for u in section:
+            rows += [f"{u.id}", f"   EN: {escape(u.text)}", f"   TR: {escape(current.get(u.id, ''))}"]
     parts.append(f"{REVIEW_MARK} ({len(units)} lines: number, English, translation; on-screen text last)\n"
                  + "\n".join(rows))
     parts.append(
@@ -312,24 +331,41 @@ def review_prompt(static: str, *, title: str, part: str = "", glossary_lines: Li
     return "\n\n".join(parts) + "\n"
 
 
-def parse_review(text: str, allowed: set) -> Dict[str, Dict[int, Tuple[str, str]]]:
+_REVIEW_REASON_SPLIT = re.compile(r"\s*##\s*")
+
+
+def parse_review(
+    text: str,
+    allowed: set,
+    sources: Optional[Dict[int, str]] = None,
+) -> Dict[str, Dict[int, Tuple[str, str]]]:
     """``{"fixes": {N: (translation, problem)}, "flags": {N: (suggestion, problem)}}`` from a review reply."""
     fixes: Dict[int, Tuple[str, str]] = {}
     flags: Dict[int, Tuple[str, str]] = {}
     for raw in (text or "").splitlines():
         m = _REVIEW_LINE.match(raw)
-        if not m or int(m.group(1)) not in allowed:
+        if not m:
+            continue
+        uid = int(m.group(1))
+        if uid not in allowed:
             continue
         body = m.group(3)
         reason = ""
-        if " ## " in body:
-            body, reason = body.rsplit(" ## ", 1)
-        elif body.rstrip().endswith("##"):
-            body = body.rstrip()[:-2]
+        src_text = (sources or {}).get(uid, "") or ""
+        if "##" not in src_text:
+            if "##" in body:
+                parts = _REVIEW_REASON_SPLIT.split(body, maxsplit=1)
+                body = parts[0]
+                reason = parts[1] if len(parts) > 1 else ""
+        else:
+            if " ## " in body and body.count("##") > src_text.count("##"):
+                body, reason = body.rsplit(" ## ", 1)
+            elif body.rstrip().endswith("##") and body.count("##") > src_text.count("##"):
+                body = body.rstrip()[:-2]
         body = unescape(body).strip()
         if not body:
             continue
-        (flags if m.group(2) else fixes)[int(m.group(1))] = (body, reason.strip())
+        (flags if m.group(2) else fixes)[uid] = (body, reason.strip())
     return {"fixes": fixes, "flags": flags}
 
 def line_prompt(static: str, *, title: str, text: str, before: List[Tuple[str, str]], after: List[Tuple[str, str]],
@@ -456,17 +492,48 @@ def repair_prompt(body: str) -> str:
     return "\n\n".join([JOB_CONTEXT, NO_TOOLS, body]) + "\n"
 
 
-def parse_reply(text: str, allowed: Optional[set] = None, two_line: Optional[set] = None) -> Dict:
+_CHATTER_LINE = re.compile(
+    r"^\s*(?:"
+    r"(?:all\s+)?done[.!?]*"
+    r"|(?:finished|complete|completed)[.!?]*"
+    r"|that(?:'s|\s+is)\s+(?:all|everything|it)[.!?]*"
+    r"|hope\s+this\s+helps[.!?]*"
+    r"|thanks?(?:\s+for\s+\w+)*[.!?]*"
+    r"|thank\s+you(?:\s+for\s+\w+)*[.!?]*"
+    r"|let\s+me\s+know\s+if\b.*"
+    r"|(?:translation|translations|lines?)\s+(?:complete|completed|finished|done)[.!?]*"
+    r"|here\s+(?:is|are)\s+the\s+(?:translation|translations|corrected|fixed)\b.*"
+    r"|note\s*:.*"
+    r")\s*$",
+    re.I,
+)
+
+
+def parse_reply(
+    text: str,
+    allowed: Optional[set] = None,
+    two_line: Optional[set] = None,
+    line_counts: Optional[Dict[int, int]] = None,
+) -> Dict:
     """``N| text`` answers, ``S|`` summary lines, ``G|`` context-guide lines and ``+ term | rendering | type |
     gender | used as | note`` lines (everything after the rendering optional) from a reply. Chatter, code
-    fences and numbers outside ``allowed`` are ignored (and counted). A two-line subtitle (number in ``two_line``) answered on two lines instead of with ``\\n``
-    gets its second line back."""
+    fences and numbers outside ``allowed`` are ignored (and counted). Multi-line cues (``line_counts`` or
+    ``two_line``) answered across unprefixed lines keep only up to their expected line count and reject
+    trailing English meta-chatter."""
     answers: Dict[int, str] = {}
     summary: List[str] = []
     guide: List[str] = []
     terms: List[Dict] = []
     extra = 0
     last: Optional[int] = None  # the answer the previous line belonged to
+
+    def _expected_lines(uid: int) -> int:
+        if line_counts and uid in line_counts:
+            return max(1, int(line_counts[uid]))
+        if two_line and uid in two_line:
+            return 2
+        return 1
+
     for raw in (text or "").splitlines():
         line = raw.rstrip()
         if not line.strip() or _FENCE.match(line):
@@ -480,12 +547,14 @@ def parse_reply(text: str, allowed: Optional[set] = None, two_line: Optional[set
                 extra += 1
                 continue
             answers[n] = unescape(m.group(2)).strip()
-            last = n
+            last = n if (answers[n].count("\n") + 1) < _expected_lines(n) else None
             continue
-        if (last is not None and two_line and last in two_line and "\n" not in answers[last]
-                and not line.lstrip().startswith(("#", "+")) and not _TAG_LINE.match(line)):
+        if (last is not None and (answers[last].count("\n") + 1) < _expected_lines(last)
+                and not line.lstrip().startswith(("#", "+")) and not _TAG_LINE.match(line)
+                and not _CHATTER_LINE.match(line)):
             answers[last] = f"{answers[last]}\n{unescape(line.strip())}"
-            last = None
+            if (answers[last].count("\n") + 1) >= _expected_lines(last):
+                last = None
             continue
         last = None
         t = _TAG_LINE.match(line)

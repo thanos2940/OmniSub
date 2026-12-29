@@ -25,33 +25,6 @@ const AGY_MODELS = [
 const CLAUDE_MODELS = ['claude-sonnet-5-5', 'claude-opus-5-5'];
 const SUGGESTIONS = { antigravity: AGY_MODELS, claude: CLAUDE_MODELS, gemini: [] };
 
-function EngineTile({ engine, selected, found, onSelect }) {
-    return (
-        <button
-            type="button"
-            role="radio"
-            aria-checked={selected}
-            onClick={onSelect}
-            className={cx(
-                'rounded-lg border p-3 text-left transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500',
-                selected
-                    ? 'border-indigo-500 bg-indigo-50/60 dark:border-indigo-400 dark:bg-indigo-950/30'
-                    : 'border-gray-200 hover:bg-gray-50 dark:border-gray-700 dark:hover:bg-gray-800',
-            )}
-        >
-            <div className="flex flex-wrap items-center justify-between gap-2">
-                <span className="text-sm font-semibold text-gray-900 dark:text-white">{engine.label}</span>
-                {found === undefined
-                    ? null
-                    : <StatusChip tone={found ? 'success' : 'warning'}>{found ? 'Found' : 'Not found'}</StatusChip>}
-            </div>
-            <p className="mt-1 text-xs text-gray-500 dark:text-gray-400">
-                <code className="font-mono">{engine.command}</code> · {engine.hint}
-            </p>
-        </button>
-    );
-}
-
 // The agent CLI's settings. `linesOnly`: it is the second engine for the lines the Gemini API leaves out, so the
 // lanes and the runner's own switches do not apply.
 function RunnerCard({ settings, onChange, runner, role, linesOnly = false }) {
@@ -76,18 +49,34 @@ function RunnerCard({ settings, onChange, runner, role, linesOnly = false }) {
         >
             <div className="space-y-5">
                 <div>
-                    <div className="mb-1.5 text-sm font-medium text-gray-700 dark:text-gray-300" id="runner-cli-label">Agent CLI</div>
-                    <div role="radiogroup" aria-labelledby="runner-cli-label" className="grid grid-cols-1 gap-2 sm:grid-cols-3">
-                        {ENGINES.map(e => (
-                            <EngineTile
-                                key={e.id}
-                                engine={e}
-                                selected={form.engine === e.id}
-                                found={found ? !!found[e.id] : undefined}
-                                onSelect={() => set('engine', e.id)}
-                            />
-                        ))}
-                    </div>
+                    <ChoiceGroup
+                        label="Agent CLI"
+                        variant="cards"
+                        columns="sm:grid-cols-3"
+                        value={form.engine}
+                        onChange={(v) => set('engine', v)}
+                        options={ENGINES.map(e => {
+                            const isFound = found ? !!found[e.id] : undefined;
+                            return {
+                                id: e.id,
+                                label: e.label,
+                                className: 'flex-col rounded-lg',
+                                render: () => (
+                                    <>
+                                        <span className="flex flex-wrap items-center justify-between gap-2">
+                                            <span className="text-sm font-semibold text-gray-900 dark:text-white">{e.label}</span>
+                                            {isFound === undefined
+                                                ? null
+                                                : <StatusChip tone={isFound ? 'success' : 'warning'}>{isFound ? 'Found' : 'Not found'}</StatusChip>}
+                                        </span>
+                                        <span className="mt-1 block text-xs text-gray-500 dark:text-gray-400">
+                                            <code className="font-mono">{e.command}</code> · {e.hint}
+                                        </span>
+                                    </>
+                                ),
+                            };
+                        })}
+                    />
                     {missing && (
                         <Notice tone="warning" className="mt-3">
                             <p>This CLI was not found on the server, so translation cannot start with it.</p>
@@ -197,10 +186,10 @@ function TestModelLine({ defaultModel }) {
     };
     return (
         <div className="space-y-2">
-            <Field label="Try a model" hint="Translates one short line with this model. Uses one small request of its quota.">
+            <Field label="Try a model" htmlFor="try-gemini-model" hint="Translates one short line with this model. Uses one small request of its quota.">
                 <div className="flex flex-col gap-2 sm:flex-row">
                     <div className="sm:flex-1">
-                        <ModelCombobox value={model} onChange={setModel} placeholder={defaultModel || 'Default Gemini model'} />
+                        <ModelCombobox id="try-gemini-model" value={model} onChange={setModel} placeholder={defaultModel || 'Default Gemini model'} />
                     </div>
                     <Button icon={Send} loading={busy} onClick={run}>Send a test line</Button>
                 </div>
@@ -270,8 +259,7 @@ function DailyBudgetField({ settings, onChange }) {
 
 // The Gemini API: the key, the safety filter and a test line; the daily budget when it translates episodes; the model
 // for the lines the agent CLI refuses when the CLI is first.
-function GeminiApiCard({ settings, onChange, runner, role, takesEpisodes, refusedLinesModel }) {
-    const [hasKey, setHasKey] = useState(null);
+function GeminiApiCard({ settings, onChange, runner, role, takesEpisodes, refusedLinesModel, hasKey, onKeyStatus }) {
     const { form, set } = runner;
     return (
         <Card
@@ -289,11 +277,11 @@ function GeminiApiCard({ settings, onChange, runner, role, takesEpisodes, refuse
                             : 'No Gemini API key is stored, so refused lines stay untranslated and are reported. Add one below.'}
                     </Notice>
                 )}
-                <GeminiKeyField onStatus={setHasKey} />
+                <GeminiKeyField onStatus={onKeyStatus} />
                 <FieldGrid>
                     {refusedLinesModel && (
-                        <Field label="Model for refused lines" hint="Empty uses the default Gemini model.">
-                            <ModelCombobox value={form.rescue_model} onChange={(v) => set('rescue_model', v)} placeholder="Default Gemini model" />
+                        <Field label="Model for refused lines" htmlFor="refused-lines-model" hint="Empty uses the default Gemini model.">
+                            <ModelCombobox id="refused-lines-model" value={form.rescue_model} onChange={(v) => set('rescue_model', v)} placeholder="Default Gemini model" />
                         </Field>
                     )}
                     <SafetyFilterField settings={settings} onChange={onChange} />
@@ -371,40 +359,35 @@ function WhoTranslates({ settings, onChange, saved, runner, hasKey }) {
     return (
         <Card title="Who translates" subtitle="Applies to every Translate button, the Autopilot, Sonarr and Radarr, and on-demand requests.">
             <div className="space-y-5">
-                <div role="radiogroup" aria-label="First engine" className="grid grid-cols-1 gap-2 md:grid-cols-2">
-                    {FIRST_CHOICES.map(o => {
+                <ChoiceGroup
+                    ariaLabel="First engine"
+                    variant="cards"
+                    columns="md:grid-cols-2"
+                    value={first}
+                    onChange={(v) => onChange('translation_engine', v)}
+                    options={FIRST_CHOICES.map(o => {
                         const Icon = o.icon;
                         const selected = first === o.id;
-                        return (
-                            <button
-                                key={o.id}
-                                type="button"
-                                role="radio"
-                                aria-checked={selected}
-                                aria-label={o.title}
-                                aria-describedby={`engine-${o.id}-desc`}
-                                disabled={unavailable(o.id)}
-                                onClick={() => onChange('translation_engine', o.id)}
-                                className={cx(
-                                    'rounded-lg border p-3 text-left transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500',
-                                    selected
-                                        ? 'border-indigo-500 bg-indigo-50/60 dark:border-indigo-400 dark:bg-indigo-950/30'
-                                        : 'border-gray-200 hover:bg-gray-50 dark:border-gray-700 dark:hover:bg-gray-800',
-                                    unavailable(o.id) && 'cursor-not-allowed opacity-60 hover:bg-transparent',
-                                )}
-                            >
-                                <span className="flex flex-wrap items-center gap-2 text-sm font-semibold text-gray-900 dark:text-white">
-                                    <Icon size={16} />{o.title}
-                                    {selected ? <StatusChip tone="accent">First</StatusChip> : o.badge && <StatusChip tone="info">{o.badge}</StatusChip>}
-                                    {o.id === 'agent' && agyFound === false && (
-                                        <StatusChip tone={inDocker ? 'neutral' : 'warning'}>{inDocker ? 'Not in the Docker image' : 'CLI not found'}</StatusChip>
-                                    )}
-                                </span>
-                                <span id={`engine-${o.id}-desc`} className="mt-1 block text-xs text-gray-500 dark:text-gray-400">{o.body}</span>
-                            </button>
-                        );
+                        return {
+                            id: o.id,
+                            label: o.title,
+                            disabled: unavailable(o.id),
+                            className: 'flex-col rounded-lg',
+                            render: () => (
+                                <>
+                                    <span className="flex flex-wrap items-center gap-2 text-sm font-semibold text-gray-900 dark:text-white">
+                                        <Icon size={16} aria-hidden="true" />{o.title}
+                                        {selected ? <StatusChip tone="accent">First</StatusChip> : o.badge && <StatusChip tone="info">{o.badge}</StatusChip>}
+                                        {o.id === 'agent' && agyFound === false && (
+                                            <StatusChip tone={inDocker ? 'neutral' : 'warning'}>{inDocker ? 'Not in the Docker image' : 'CLI not found'}</StatusChip>
+                                        )}
+                                    </span>
+                                    <span className="mt-1 block text-xs text-gray-500 dark:text-gray-400">{o.body}</span>
+                                </>
+                            ),
+                        };
                     })}
-                </div>
+                />
                 <ChoiceGroup
                     label={`${cap(NAME[other])} as the second engine`}
                     value={second}
@@ -470,6 +453,7 @@ function TranslationStyleCard({ settings, onChange }) {
 export default function TranslationSection({ settings, onChange, runner, saved = settings }) {
     const first = settings.translation_engine || 'model';
     const second = settings.second_engine || 'refused';
+    // One state for the whole page: saving or removing the key below also updates Who translates above.
     const [hasKey, setHasKey] = useState(null);
     useEffect(() => {
         api.getApiKeyStatus().then(res => setHasKey(!!res.data?.has_key)).catch(() => setHasKey(null));
@@ -483,7 +467,7 @@ export default function TranslationSection({ settings, onChange, runner, saved =
     );
     const gemini = (
         <>
-            <GeminiApiCard settings={settings} onChange={onChange} runner={runner} role={role('model')}
+            <GeminiApiCard settings={settings} onChange={onChange} runner={runner} role={role('model')} hasKey={hasKey} onKeyStatus={setHasKey}
                 takesEpisodes={takesEpisodes('model', first, second)} refusedLinesModel={first === 'agent' && second !== 'off'} />
             {takesEpisodes('model', first, second) && (
                 <Card title="Gemini models and quality" subtitle="Which Gemini models translate episodes, and how carefully.">

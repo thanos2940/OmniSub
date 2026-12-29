@@ -207,7 +207,7 @@ def parse_structured(
         if parsed is None:
             logger.warning("Failed to parse structured JSON, falling back to text parsing: no valid JSON found")
         
-        lines_data = []
+        lines_data = None
         if isinstance(parsed, dict):
             if "lines" in parsed and isinstance(parsed["lines"], list):
                 lines_data = parsed["lines"]
@@ -236,7 +236,7 @@ def parse_structured(
             lines_data = parsed
 
         results = []
-        for item in lines_data:
+        for item in (lines_data or []):
             if isinstance(item, dict):
                 # Normalize keys to lower case for tolerant lookup
                 lower_keys = {k.lower(): v for k, v in item.items() if isinstance(k, str)}
@@ -277,15 +277,19 @@ def parse_structured(
                         target_lang=target_lang,
                         target_lang_code=target_lang_code,
                     )
+                    if not clean_text or not clean_text.strip():
+                        continue
                     results.append({
                         "index": parsed_idx,
                         "text": clean_text,
                         "src_head": src_head_str,
                         "source_text": src_head_str,
                     })
-                        
+
         if results:
             return _fix_line_count_mismatch(results, expected_count) if expected_count > 0 else results
+        if lines_data is not None and (not lines_data or any(isinstance(item, dict) for item in lines_data)):
+            return []
     except Exception as e:
         logger.warning(f"Failed to parse structured JSON, falling back to text parsing: {e}")
 

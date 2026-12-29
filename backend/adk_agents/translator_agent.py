@@ -9,7 +9,7 @@ import re
 
 from google.adk.agents import Agent
 from .llm_factory import create_model
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Sequence
 from utils.cache_manager import glossary_term_sort_key
 
 from utils.translation_rules import (  # noqa: F401 — re-exported for callers/tests
@@ -27,7 +27,37 @@ from utils.translation_rules import (  # noqa: F401 — re-exported for callers/
     _japanese_names_greek_rule,
     _gender_agreement_rule,
     _greek_punctuation_rule,
+    _formality_rule,
+    _custom_instructions_rule,
 )
+
+
+_SPEAKER_BREAK_NOTE = ("[format] A literal \\n inside a line separates its two speakers: keep it between the same "
+                       "two parts of the translation.\n")
+
+
+def _flatten_cue_keeping_speakers(text: str) -> str:
+    """``_flatten_cue``, but the break between the speakers of a dash-dialogue cue stays as a literal ``\\n``."""
+    from utils.cue_breaks import BREAK_TOKEN
+    from utils.subtitle_conformance import is_dash_dialogue, split_visual_lines
+    if not text or not is_dash_dialogue(text):
+        return _flatten_cue(text)
+    return BREAK_TOKEN.join(_flatten_cue(part) for part in split_visual_lines(text) if part.strip())
+
+
+def format_speaker_hints(speakers: Sequence[str]) -> str:
+    """Who says which numbered line, as "1-3 Tanjiro; 4 Nezuko" ("" when nobody is named).
+
+    Kept out of the numbered lines so that a translation never carries a name along."""
+    spans: List[List] = []   # [first number, last number, speaker]
+    for n, who in enumerate(speakers, start=1):
+        if not who:
+            continue
+        if spans and spans[-1][2] == who and spans[-1][1] == n - 1:
+            spans[-1][1] = n
+        else:
+            spans.append([n, n, who])
+    return "; ".join(f"{a}{f'-{b}' if b != a else ''} {who}" for a, b, who in spans)
 
 
 def _flatten_cue(text: str) -> str:
@@ -98,8 +128,16 @@ def _build_glossary_context(glossary: Dict, limit: Optional[int] = None) -> str:
     return header + "\n".join(rows)
 
 
-def _build_shared_rules(target_language: str, japanese_work: bool = True) -> str:
-    """Assemble shared translator rule bullets, omitting empty rules without blank lines."""
+def _build_shared_rules(
+    target_language: str,
+    japanese_work: bool = True,
+    formality_preference: str = "auto",
+    custom_instructions: str = "",
+) -> str:
+    """Assemble shared translator rule bullets, omitting empty rules without blank lines.
+
+    The formality and custom-instruction bullets are the ones ``translation_rules.build_style_guide`` writes
+    for the agent lane, in the same places; unset they are empty and leave the instruction as it was."""
     rules = [
         GLOSSARY_JUDGMENT_RULE,
         _morphological_guidance_rule(target_language),
@@ -111,10 +149,12 @@ def _build_shared_rules(target_language: str, japanese_work: bool = True) -> str
         _profanity_rule(target_language),
         _subtitle_cadence_rule(target_language),
         _second_person_rule(target_language),
+        _formality_rule(target_language, formality_preference),
         _gender_agreement_rule(target_language),
         _script_integrity_rule(target_language),
         _greek_punctuation_rule(target_language),
         _japanese_names_greek_rule(target_language) if japanese_work else "",
+        _custom_instructions_rule(custom_instructions),
         "- Flags: cs=match case exactly, ci=adapt casing naturally, ko=KEEP ORIGINAL (do not translate!).",
         '- Translate only what appears in source: "Rin" ≠ "Rin Tohsaka" unless the full name is present.',
         f'- TRANSLATION PURITY: Output ONLY the translated target text in {target_language}. NEVER repeat or include the original source text in your translation. NEVER output dual-language or paired text (e.g. "source -> target", "English -> Greek", "EN: ... EL: ..."). Never use arrows ("->", "=>", "→") to separate original and translation.',
@@ -128,11 +168,18 @@ def _build_instruction(
     context_guide: str = "",
     structured: bool = False,
     japanese_work: bool = True,
+    formality_preference: str = "auto",
+    custom_instructions: str = "",
 ) -> str:
     """Build slim instruction for the translator agent."""
 
     context_section = f"\n{context_guide}\n" if context_guide else ""
-    shared_rules = _build_shared_rules(target_language, japanese_work=japanese_work)
+    shared_rules = _build_shared_rules(
+        target_language,
+        japanese_work=japanese_work,
+        formality_preference=formality_preference,
+        custom_instructions=custom_instructions,
+    )
 
     if structured:
         return f"""Translate subtitles to {target_language}. You MUST output valid JSON conforming to the requested schema.
@@ -177,6 +224,8 @@ def build_translation_prompt(
     lookahead_line: str = "",
     forced_translations: str = "",
     context_hint: Optional[str] = None,
+    speaker_hints: str = "",
+    keep_speaker_breaks: bool = False,
 ) -> str:
     """Build a compact translation prompt for a batch of subtitle lines.
 
@@ -192,16 +241,23 @@ def build_translation_prompt(
         7. few_shot_context    — per-chunk TM examples
         8. context_line        — previous scene hint
         9. lookahead_line      — lookahead hint
-       10. numbered lines      — always unique
+       10. speaker_hints       — who says which line (``format_speaker_hints``)
+       11. numbered lines      — always unique
+
+    ``keep_speaker_breaks``: a two-speaker cue keeps the break between its speakers as a literal ``\\n``
+    (the retranslation lanes, which put it back with ``utils.cue_breaks.restore_cue_breaks``).
 
     Keeping stable episode-level sections at the front maximises Gemini implicit
     prefix cache hits across scenes within the same episode.
     """
     if context_hint is not None:
         context_line = context_hint
-    numbered = "\n".join(
-        f"{i + 1}| {_flatten_cue(line)}" for i, line in enumerate(lines)
-    )
+    flatten = _flatten_cue_keeping_speakers if keep_speaker_breaks else _flatten_cue
+    flat_lines = [flatten(line) for line in lines]
+    numbered = "\n".join(f"{i + 1}| {line}" for i, line in enumerate(flat_lines))
+    note = _SPEAKER_BREAK_NOTE if keep_speaker_breaks and any(
+        flat != _flatten_cue(line) for flat, line in zip(flat_lines, lines)) else ""
+    who = f"[speakers (context only)] {speaker_hints}\n" if speaker_hints else ""
     ctx = f"[prev] {context_line}\n" if context_line else ""
     la = f"[lookahead (do NOT translate)] {lookahead_line}\n" if lookahead_line else ""
     fs = f"{few_shot_context}\n\n" if few_shot_context else ""
@@ -211,7 +267,7 @@ def build_translation_prompt(
     cf = f"{conformance_hint}\n\n" if conformance_hint else ""
     neg = f"{negative_examples}\n\n" if negative_examples else ""
     forced = f"{forced_translations}\n\n" if forced_translations else ""
-    return f"Translate to {target_language}:\n\n{cf}{ep}{forced}{ch}{neg}{pg}{fs}{ctx}{la}{numbered}"
+    return f"Translate to {target_language}:\n\n{cf}{ep}{forced}{ch}{neg}{pg}{fs}{ctx}{la}{who}{note}{numbered}"
 
 
 def build_translator_instruction(
@@ -221,6 +277,8 @@ def build_translator_instruction(
     structured: bool = False,
     glossary_limit: Optional[int] = None,
     japanese_work: bool = True,
+    formality_preference: str = "auto",
+    custom_instructions: str = "",
 ) -> str:
     """Public helper: the stable translator system-instruction text (for context caching, Plan 02)."""
     return _build_instruction(
@@ -229,6 +287,8 @@ def build_translator_instruction(
         context_guide,
         structured,
         japanese_work=japanese_work,
+        formality_preference=formality_preference,
+        custom_instructions=custom_instructions,
     )
 
 
@@ -242,6 +302,8 @@ def create_translator_agent(
     top_p: Optional[float] = None,
     glossary_limit: Optional[int] = None,
     japanese_work: bool = True,
+    formality_preference: str = "auto",
+    custom_instructions: str = "",
 ) -> Agent:
     """Create Translator Agent for context-aware subtitle translation. ``glossary_limit``: see
     SYSTEM_GLOSSARY_LIMIT (only for callers whose prompts carry each batch's own glossary terms)."""
@@ -255,6 +317,8 @@ def create_translator_agent(
         context_guide,
         structured,
         japanese_work=japanese_work,
+        formality_preference=formality_preference,
+        custom_instructions=custom_instructions,
     )
     final_temp = temperature  # None: the model's own (Google) default
 
