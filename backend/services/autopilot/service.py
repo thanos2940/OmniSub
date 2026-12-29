@@ -23,7 +23,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 from services.autopilot.config import AutopilotSettings
 from services.autopilot.notify import AutopilotNotifier, item_label
 from services.autopilot.pipeline import AutopilotPipeline
-from services.autopilot.store import ACTIVE_STATES, TERMINAL_STATES, AutopilotStore, iso_utc, parse_iso
+from services.autopilot.store import ACTIVE_STATES, AutopilotStore, iso_utc, parse_iso
 from services.autopilot.watcher import ArrWatcher
 from utils import storage
 
@@ -421,18 +421,16 @@ class AutopilotService:
     def digest_stats(self) -> Dict:
         """Counts of the last 24 hours plus the items that need a person (blocking)."""
         cutoff = self.now() - DIGEST_WINDOW
-        stats: Dict[str, Any] = {}
-        attention: List[str] = []
-        for state in ("done", "has_greek", "skipped", "failed", "no_source"):
-            rows, _ = self.store.list(state=state, limit=1000)
-            recent = [r for r in rows if (parse_iso(r["updated_at"]) or cutoff) >= cutoff]
-            stats[state] = len(recent)
-            if state == "failed":
-                attention += [f"{item_label(r)}: failed ({r.get('detail') or r.get('reason') or 'error'})"
-                              for r in rows]
-            elif state == "no_source":
-                attention += [f"{item_label(r)}: no usable subtitle ({r.get('reason') or 'unknown'})"
-                              for r in recent]
+        summary = self.store.digest_summary(cutoff)
+        stats: Dict[str, Any] = dict(summary["counts"])
+        attention: List[str] = [
+            f"{item_label(r)}: failed ({r.get('detail') or r.get('reason') or 'error'})"
+            for r in summary["failed"]
+        ]
+        attention += [
+            f"{item_label(r)}: no usable subtitle ({r.get('reason') or 'unknown'})"
+            for r in summary["no_source"]
+        ]
         stats["attention"] = attention
         return stats
 
@@ -468,8 +466,7 @@ class AutopilotService:
         counts = self.store.counts()
         engine = self.engine_state(counts, cfg)
         engine.pop("missing", None)
-        waiting, _ = self.store.list(state="waiting", limit=1000)
-        waiting.sort(key=lambda i: i["due_at"])
+        next_due = self.store.next_due(limit=5)
         plex_enabled = bool(settings.plex_refresh_enabled and settings.plex_token)
         from services.plex_refresh import get_refresher
         plex_state = get_refresher().state
@@ -486,7 +483,7 @@ class AutopilotService:
             "plex": {"enabled": plex_enabled, "ok": plex_state["ok"] if plex_enabled else None,
                      "error": plex_state["error"] if plex_enabled else None},
             "counts": counts,
-            "next_due": waiting[:5],
+            "next_due": next_due,
         }
 
     # ------------------------------------------------------------------
@@ -526,19 +523,7 @@ class AutopilotService:
         then the most recently updated finished ones."""
         if state:
             return self.store.list(state=state, q=q, limit=limit, offset=offset)
-        active, n_active = self.store.list(state=",".join(ACTIVE_STATES), q=q, limit=5000)
-        rank = {"waiting": 0, "checking": 1, "extracting": 2, "translating": 3}
-        active.sort(key=lambda i: i["updated_at"], reverse=True)
-        active.sort(key=lambda i: (rank.get(i["state"], 9), i["due_at"] if i["state"] == "waiting" else ""))
-        page = active[offset:offset + limit]
-        total = n_active
-        room = limit - len(page)
-        rest, n_rest = self.store.list(state=",".join(TERMINAL_STATES), q=q, limit=max(room, 1),
-                                       offset=max(0, offset - len(active)))
-        total += n_rest
-        if room > 0:
-            page += rest[:room]
-        return page, total
+        return self.store.list_prioritized(q=q, limit=limit, offset=offset)
 
 
 # ----------------------------------------------------------------------

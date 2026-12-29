@@ -113,27 +113,25 @@ class _ReconcileContext:
         project_target_codes: Dict[str, str] = {}
         if load_projects:
             try:
-                projects = storage.list_projects() or []
+                summaries = storage.list_project_summaries() or []
             except Exception as e:
-                logger.warning(f"Could not list projects during reconcile: {e}")
-                projects = []
-            for p_name in projects:
-                try:
-                    meta = storage.load_project_metadata(p_name)
-                except Exception as e:
-                    logger.warning(f"Failed to load metadata for project '{p_name}': {e}")
-                    meta = None
-                if not meta:
+                logger.warning(f"Could not list project summaries during reconcile: {e}")
+                summaries = []
+            for summary in summaries:
+                if not isinstance(summary, dict):
                     continue
-                rid = meta.get("arr_radarr_id")
+                p_name = summary.get("name")
+                if not p_name:
+                    continue
+                rid = summary.get("arr_radarr_id")
                 if rid is not None:
                     radarr_id_to_project.setdefault(str(rid), p_name)
                 try:
-                    if storage.resolve_project_priority(meta) == "ignored":
+                    if storage.resolve_project_priority(summary) == "ignored":
                         ignored_projects.add(p_name)
                 except Exception:
                     pass
-                target_lang = meta.get("target_language")
+                target_lang = summary.get("target_language")
                 if target_lang:
                     project_target_codes[p_name] = to_code(target_lang)
         items_by_file: Dict[Tuple[str, int], Dict[str, Any]] = {}

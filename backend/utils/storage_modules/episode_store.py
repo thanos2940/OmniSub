@@ -518,11 +518,18 @@ def save_episode(
         invalidate_project_line_frequencies_cache(project_name, projects_root=projects_root)
         from utils.project_scan_cache import invalidate_project_scan_cache
         invalidate_project_scan_cache(project_name, projects_root=projects_root)
+        from services.universe import invalidate_overview_cache
+        invalidate_overview_cache([project_name], projects_root=projects_root)
     except Exception:
         invalidate_project_line_frequencies_cache(project_name)
         try:
             from utils.project_scan_cache import invalidate_project_scan_cache
             invalidate_project_scan_cache(project_name)
+        except Exception:
+            pass
+        try:
+            from services.universe import invalidate_overview_cache
+            invalidate_overview_cache([project_name])
         except Exception:
             pass
 
@@ -790,11 +797,18 @@ def delete_episode(project_name: str, episode_name: str) -> bool:
             invalidate_project_line_frequencies_cache(project_name, projects_root=projects_root)
             from utils.project_scan_cache import invalidate_project_scan_cache
             invalidate_project_scan_cache(project_name, projects_root=projects_root)
+            from services.universe import invalidate_overview_cache
+            invalidate_overview_cache([project_name], projects_root=projects_root)
         except Exception:
             invalidate_project_line_frequencies_cache(project_name)
             try:
                 from utils.project_scan_cache import invalidate_project_scan_cache
                 invalidate_project_scan_cache(project_name)
+            except Exception:
+                pass
+            try:
+                from services.universe import invalidate_overview_cache
+                invalidate_overview_cache([project_name])
             except Exception:
                 pass
         update_project_stats_on_change(project_name)
@@ -841,11 +855,18 @@ def rename_episode(project_name: str, old_name: str, new_name: str) -> bool:
         invalidate_project_line_frequencies_cache(project_name, projects_root=projects_root)
         from utils.project_scan_cache import invalidate_project_scan_cache
         invalidate_project_scan_cache(project_name, projects_root=projects_root)
+        from services.universe import invalidate_overview_cache
+        invalidate_overview_cache([project_name], projects_root=projects_root)
     except Exception:
         invalidate_project_line_frequencies_cache(project_name)
         try:
             from utils.project_scan_cache import invalidate_project_scan_cache
             invalidate_project_scan_cache(project_name)
+        except Exception:
+            pass
+        try:
+            from services.universe import invalidate_overview_cache
+            invalidate_overview_cache([project_name])
         except Exception:
             pass
     _index_episode(project_name, new_name, load_episode_metadata(project_name, new_name) or {}, ep_dir=new_dir)

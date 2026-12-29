@@ -19,7 +19,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import re
 import time
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
@@ -27,12 +26,11 @@ from typing import Any, Callable, Dict, List, Optional
 from services import agent_cli, agent_prompts as ap, agent_workspace as aw
 from services.runner.common import API_PREFIX, _human, resolve_chunk_lines
 from utils.language_profiles import get_profile
-from utils.review_pipeline import _visible_text
+from utils.review_pipeline import _NON_LETTER_RE, _compile_person_pattern, _visible_text
 
 REVIEW_MODES = ("fix", "flag", "off")
 REVIEW_FILE = "review.json"
 _STOP_REVIEW_FAILURES = ("quota", "rate", "auth")
-_PERSON_TYPES = ("person", "character")
 
 
 class ReviewMixin:
@@ -79,12 +77,7 @@ class ReviewMixin:
         if max_pct >= 1.0:
             return list(done)
 
-        person_patterns = []
-        for t in (glossary or {}).get("terms", []):
-            if t.get("type") in _PERSON_TYPES:
-                term = (t.get("term") or "").strip()
-                if term:
-                    person_patterns.append(re.compile(rf"(?<!\w){re.escape(term)}(?!\w)", re.IGNORECASE))
+        person_pattern = _compile_person_pattern(glossary)
 
         profile = get_profile(code)
         check_latin = profile is not None and "LATIN" not in profile.scripts
@@ -98,10 +91,10 @@ class ReviewMixin:
                 continue
 
             score = 0
-            if any(pat.search(visible_original) for pat in person_patterns):
+            if person_pattern is not None and person_pattern.search(visible_original):
                 score += 3
             if check_latin:
-                cleaned_trans = re.sub(r"[0-9\s\W]", "", visible_translated)
+                cleaned_trans = _NON_LETTER_RE.sub("", visible_translated)
                 if cleaned_trans:
                     latin_chars = sum(1 for c in cleaned_trans if "A" <= c <= "Z" or "a" <= c <= "z")
                     if latin_chars / len(cleaned_trans) > 0.3:

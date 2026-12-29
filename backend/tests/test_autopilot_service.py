@@ -584,3 +584,156 @@ async def test_pipeline_tick_reraises_cancelled_error(env):
         await env.svc.run_loop_once("pipeline")
 
 
+# --- SQLite pushdown: status(), digest_stats(), list_items() -------------------------------
+
+
+def test_status_next_due_does_not_truncate_above_1000_waiting_rows(env):
+    rows = []
+    for i in range(1100):
+        t_upd = iso_utc(T0 + timedelta(seconds=i))
+        t_due = iso_utc(T0 + timedelta(hours=1, seconds=i * 10))
+        rows.append((
+            f"w-{i:04d}", "sonarr", "episode", i + 1, 1, 10000 + i, f"/tv/Show/S01E{i:04d}.mkv",
+            "Show", f"S01E{i:04d}", "Show", 1, i + 1, "waiting", None, None,
+            t_upd, t_due, t_upd, 0, None, None, None, "[]", "[]",
+        ))
+    env.store._conn.executemany(
+        "INSERT INTO items VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        rows,
+    )
+
+    status = env.svc.status()
+    assert status["counts"]["waiting"] == 1100
+    assert [i["id"] for i in status["next_due"]] == ["w-0000", "w-0001", "w-0002", "w-0003", "w-0004"]
+
+
+def test_digest_stats_24h_window_keeps_old_failed_and_skips_json_decode(env, monkeypatch):
+    recent_fail = env.item(state="failed", detail="recent_err")
+    old_fail = env.item(state="failed", detail="old_err")
+    recent_nosrc = env.item(state="no_source", reason="image_only")
+    old_nosrc = env.item(state="no_source", reason="no_subtitles")
+    recent_done = env.item(state="done")
+    old_done = env.item(state="done")
+
+    old_stamp = iso_utc(T0 - timedelta(days=3))
+    for it in (old_fail, old_nosrc, old_done):
+        env.store._conn.execute("UPDATE items SET updated_at = ? WHERE id = ?", (old_stamp, it["id"]))
+
+    decode_calls = []
+    monkeypatch.setattr(env.store, "_decode", lambda r: decode_calls.append(r))
+
+    stats = env.svc.digest_stats()
+    assert decode_calls == []
+    assert stats["done"] == 1
+    assert stats["failed"] == 1
+    assert stats["no_source"] == 1
+    assert stats["has_greek"] == 0 and stats["skipped"] == 0
+    # Both recent and old failed items are in attention; only recent no_source is in attention.
+    assert len(stats["attention"]) == 3
+    assert "recent_err" in stats["attention"][0] or "old_err" in stats["attention"][0]
+    assert any("recent_err" in line for line in stats["attention"])
+    assert any("old_err" in line for line in stats["attention"])
+    assert any("image_only" in line for line in stats["attention"])
+    assert not any("no_subtitles" in line for line in stats["attention"])
+    assert recent_fail["id"] != old_fail["id"] and recent_nosrc["id"] != recent_done["id"]
+
+
+def test_list_items_active_terminal_boundaries_search_and_explicit_state(env):
+    w1 = env.item(state="waiting")
+    env.clock.advance(minutes=1)
+    t1 = env.item(state="translating")
+    env.clock.advance(minutes=1)
+    d1 = env.item(state="done")
+    env.clock.advance(minutes=1)
+    d2 = env.item(state="done")
+
+    page1, total1 = env.svc.list_items(state=None, q=None, limit=2, offset=0)
+    page2, total2 = env.svc.list_items(state=None, q=None, limit=2, offset=2)
+    assert total1 == total2 == 4
+    assert [i["id"] for i in page1] == [w1["id"], t1["id"]]
+    assert [i["id"] for i in page2] == [d2["id"], d1["id"]]
+
+    # Explicit state filter still delegates to store.list()
+    done_only, done_total = env.svc.list_items(state="done", q=None, limit=10, offset=0)
+    assert done_total == 2 and [i["id"] for i in done_only] == [d2["id"], d1["id"]]
+
+    # Search filter with None state
+    matched, matched_total = env.svc.list_items(state=None, q="S01E03", limit=10, offset=0)
+    assert matched_total == 1 and matched[0]["id"] == d1["id"]
+
+
+def test_5000_row_regression_decoded_row_counts_and_p50_latency(env, monkeypatch):
+    import json
+    import statistics
+    import time
+
+    events_blob = json.dumps([{"t": iso_utc(T0), "state": "waiting", "message": "detected"}] * 8)
+    outputs_blob = json.dumps(["/tv/Show/S01E01.el.srt", "/tv/Show/S01E01.el.ass"])
+    rows = []
+    for i in range(5000):
+        t_det = iso_utc(T0 - timedelta(minutes=i))
+        t_upd = iso_utc(T0 - timedelta(minutes=i % 2000))
+        t_due = iso_utc(T0 + timedelta(seconds=(5000 - i) * 5))
+        if i < 1200:
+            state = "waiting"
+        elif i < 1250:
+            state = "translating"
+        elif i < 1260:
+            state = "failed"
+        elif i < 1280:
+            state = "no_source"
+        else:
+            state = "done"
+        rows.append((
+            f"r-{i:05d}", "sonarr", "episode", i + 1, 1, 50000 + i, f"/tv/Show/S01E{i:04d}.mkv",
+            "Show", f"S01E{i:04d}", "Show", 1, i + 1, state,
+            "reason" if state in ("failed", "no_source") else None,
+            "boom" if state == "failed" else None,
+            t_det, t_due, t_upd, 0, None, None, None, outputs_blob, events_blob,
+        ))
+    env.store._conn.executemany(
+        "INSERT INTO items VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        rows,
+    )
+
+    orig_decode = AutopilotStore._decode
+    decode_count = [0]
+
+    def counting_decode(row):
+        decode_count[0] += 1
+        return orig_decode(row)
+
+    monkeypatch.setattr(env.store, "_decode", counting_decode)
+
+    def measure(fn, runs=5):
+        times = []
+        last_decodes = 0
+        for _ in range(runs):
+            decode_count[0] = 0
+            t0 = time.perf_counter()
+            fn()
+            times.append((time.perf_counter() - t0) * 1000.0)
+            last_decodes = decode_count[0]
+        return statistics.median(times), last_decodes
+
+    # Baseline over-fetch for comparison (simulates old 1,000-row store.list() decode path)
+    old_p50, old_decodes = measure(lambda: env.store.list(state="waiting", limit=1000))
+    assert old_decodes == 1000
+
+    status_p50, status_decodes = measure(env.svc.status)
+    digest_p50, digest_decodes = measure(env.svc.digest_stats)
+    page_active_p50, page_active_decodes = measure(lambda: env.svc.list_items(None, None, 50, 0))
+    page_term_p50, page_term_decodes = measure(lambda: env.svc.list_items(None, None, 50, 1500))
+
+    assert status_decodes == 5
+    assert digest_decodes == 0
+    assert page_active_decodes == 50
+    assert page_term_decodes == 50
+
+    assert status_p50 < old_p50
+    assert digest_p50 < old_p50
+    assert page_active_p50 < old_p50
+    assert page_term_p50 < old_p50
+
+
+

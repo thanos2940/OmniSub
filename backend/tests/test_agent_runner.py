@@ -1158,6 +1158,113 @@ class TestReview:
         assert [u.id for u in ReviewMixin._select_review_units(units, cur, glossary, "el", 1.0)] == [1, 2, 3, 4, 5, 6, 7]
         assert ReviewMixin._select_review_units(units, cur, glossary, "el", 0.0) == []
 
+    def test_heuristic_selection_glossary_edge_cases_and_non_latin_cleanup(self):
+        from services.runner.review import ReviewMixin
+
+        units = [
+            aw.Unit(id=1, cues=[0], start_ms=0, end_ms=1000, text="Plain start.", kind="dialogue"),
+            aw.Unit(id=2, cues=[1], start_ms=1200, end_ms=2200, text="Tell Johnny now.", kind="dialogue"),
+            aw.Unit(id=3, cues=[2], start_ms=2400, end_ms=3400, text="Ask Annabelle later.", kind="dialogue"),
+            aw.Unit(id=4, cues=[3], start_ms=3600, end_ms=4600, text="Jordan met Annual.", kind="dialogue"),
+            aw.Unit(id=5, cues=[4], start_ms=4800, end_ms=5800, text="Numbers and punctuation only.", kind="dialogue"),
+            aw.Unit(id=6, cues=[5], start_ms=6000, end_ms=7000, text="Mixed letters and punctuation.", kind="dialogue"),
+            aw.Unit(id=7, cues=[6], start_ms=7200, end_ms=8200, text="Plain end.", kind="dialogue"),
+        ]
+        cur = {
+            1: "Απλή αρχή.",
+            2: "Πες στον Τζόνι.",
+            3: "Ρώτα την Άνναμπελ.",
+            4: "Απλή πρόταση.",
+            5: "12345 !!! --- ... ΑΒΓΔΕ",
+            6: "12345 !!! --- ... ΑΒΓΔ abcd",
+            7: "Απλό τέλος.",
+        }
+        # Duplicate case variants, prefix shadowing (Jo/Johnny, Ann/Annabelle),
+        # mixed-case/padded types, non-person terms, and malformed non-dict entries.
+        glossary = {
+            "terms": [
+                None,
+                "not-a-dict",
+                {"term": "Jo", "translation": "Τζο", "type": " person "},
+                {"term": "Johnny", "translation": "Τζόνι", "type": "CHARACTER"},
+                {"term": "johnny", "translation": "Τζόνι", "type": "person"},
+                {"term": "Ann", "translation": "Αν", "type": "character"},
+                {"term": "Annabelle", "translation": "Άνναμπελ", "type": "person"},
+                {"term": "Jordan", "translation": "Τζόρνταν", "type": "place"},
+                {"term": "   ", "translation": "", "type": "person"},
+            ]
+        }
+
+        # Line 2 (Johnny +3), line 3 (Annabelle +3), line 6 (50% Latin after stripping digits/punct +3)
+        # Line 4 must NOT match Jo/Ann prefixes or non-person Jordan; line 5 has 0% Latin after cleanup.
+        picked_el = ReviewMixin._select_review_units(units, cur, glossary, "el", 0.99)
+        assert [u.id for u in picked_el] == [2, 3, 6]
+
+        # Latin-script target skips the non-Latin ratio check (line 6 excluded)
+        picked_es = ReviewMixin._select_review_units(units, cur, glossary, "es", 0.99)
+        assert [u.id for u in picked_es] == [2, 3]
+
+        # Empty, None, or non-person-only glossaries safely return only non-person high-risk lines
+        for empty_glossary in (None, {}, {"terms": []}, {"terms": [{"term": "Johnny", "type": "place"}]}):
+            picked_empty = ReviewMixin._select_review_units(units, cur, empty_glossary, "el", 0.99)
+            assert [u.id for u in picked_empty] == [6]
+
+    def test_heuristic_selection_delegates_to_compile_person_pattern_and_matches_review_pipeline(self, monkeypatch):
+        from services.runner import review as runner_review
+        from services.runner.review import ReviewMixin
+        from utils.review_pipeline import _compile_person_pattern, select_lines_for_review
+
+        seen_glossaries = []
+
+        def spy_compile(glossary):
+            seen_glossaries.append(glossary)
+            return _compile_person_pattern(glossary)
+
+        monkeypatch.setattr(runner_review, "_compile_person_pattern", spy_compile)
+
+        units = [
+            aw.Unit(id=1, cues=[0], start_ms=0, end_ms=1000, text="Ready?", kind="dialogue"),
+            aw.Unit(id=2, cues=[1], start_ms=1200, end_ms=2200, text="Plain line here.", kind="dialogue"),
+            aw.Unit(id=3, cues=[2], start_ms=2400, end_ms=3400, text="Tell Johnny and Annabelle!", kind="dialogue"),
+            aw.Unit(id=4, cues=[3], start_ms=3600, end_ms=4600, text="Short line.", kind="dialogue"),
+            aw.Unit(id=5, cues=[4], start_ms=4800, end_ms=5800, text="Signal check.", kind="dialogue"),
+            aw.Unit(id=6, cues=[5], start_ms=6000, end_ms=7000, text="Another plain.", kind="dialogue"),
+            aw.Unit(id=7, cues=[6], start_ms=7200, end_ms=8200, text="Goodbye!", kind="dialogue"),
+        ]
+        cur = {
+            1: "Έτοιμος;",
+            2: "Απλή γραμμή εδώ.",
+            3: "Πες στον Τζόνι και την Άνναμπελ!",
+            4: "Μια πάρα πολύ μακριά μετάφραση για μια τόσο μικρή γραμμή.",
+            5: "99! ΑΒΓΔ Signal",
+            6: "Άλλη μια απλή.",
+            7: "Αντίο!",
+        }
+        glossary = {
+            "terms": [
+                {"term": "Jo", "translation": "Τζο", "type": "person"},
+                {"term": "Johnny", "translation": "Τζόνι", "type": "character"},
+                {"term": "johnny", "translation": "Τζόνι", "type": "person"},
+                {"term": "Annabelle", "translation": "Άνναμπελ", "type": "character"},
+            ]
+        }
+
+        picked = ReviewMixin._select_review_units(units, cur, glossary, "el", 0.5)
+        assert seen_glossaries == [glossary]
+
+        parsed_srt = [
+            {"original": u.text, "translated": cur[u.id], "translations": {"el": cur[u.id]}}
+            for u in units
+        ]
+        pipeline_indices = select_lines_for_review(
+            parsed_srt,
+            glossary,
+            max_review_pct=0.5,
+            target_lang_code="el",
+            primary_code="el",
+        )
+        assert [u.id - 1 for u in picked] == sorted(pipeline_indices)
+
     def test_250_line_episode_caps_review_at_default_25_pct_with_context(self, tmp_path):
         lines = [f"Dialogue line {i}?" for i in range(1, 251)]
         _show(lines=lines)
