@@ -50,6 +50,7 @@ from services.prompt_assembler import (
     compile_bible,
     assemble_episode_request,
     assemble_scene_request,
+    speaker_hints_for,
     TranslationRequest,
 )
 from services.tm_policy import (
@@ -783,6 +784,7 @@ class BatchTranslator:
                     few_shot_block=few_shot_block,
                     priority_block=priority_block,
                     lookahead_hint=lookahead_hint,
+                    speaker_hints=speaker_hints_for([rows[i] for i in indices]),
                 ))
 
         plan = _ItemPlan(

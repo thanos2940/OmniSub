@@ -763,7 +763,8 @@ def test_batch_ops_delegates_without_duplicated_loop():
 
 @pytest.mark.asyncio
 async def test_glossary_matcher_reused_across_scenes_in_batch_runner(monkeypatch):
-    """Multi-scene comparison retranslation with >60 glossary terms constructs Matcher only once."""
+    """Multi-scene comparison retranslation with >60 glossary terms shares one Matcher across its scenes; the final
+    pass over the whole episode builds its own two (enforcement, validation) once, not per scene."""
     from services.translation import batch_runner
     from utils import storage
     from utils.glossary_judgment import Matcher
@@ -820,7 +821,7 @@ async def test_glossary_matcher_reused_across_scenes_in_batch_runner(monkeypatch
     finally:
         jobs.pop("j_matcher_reuse", None)
 
-    assert matcher_inits == 1
+    assert matcher_inits == 3
 
 
 @pytest.mark.asyncio

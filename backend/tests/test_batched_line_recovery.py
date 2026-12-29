@@ -927,10 +927,12 @@ async def test_atomic_runner_stage1_repair_forwards_glossary_and_vocab_without_s
                 ]
             })
         if role == "repair":
-            # Stage 1 repair prompt must contain matched Guild term and omit Pillar/Citadel
+            # Both prompts must contain the matched Guild term and omit Pillar/Citadel
             assert "'Guild' -> 'Συντεχνία'" in prompt
             assert "Πυλώνας" not in prompt
             assert "Ακρόπολη" not in prompt
+            if "[MISSING]" in prompt:
+                return json.dumps({"lines": []})   # context recovery comes first and finds nothing
             return "1| Καλώς ήρθες στη Συντεχνία δίπλα στην κολόνα."
         raise AssertionError(f"Unexpected generate call with role={role}")
 
@@ -980,8 +982,8 @@ async def test_atomic_runner_stage1_repair_forwards_glossary_and_vocab_without_s
     )
 
     assert ok is True
-    # Exactly 1 translation call (no scene fallback) and 1 repair call (no Stage 4 re-repair)
-    assert generate_roles == ["translation", "repair"]
+    # 1 translation call (no scene fallback), 1 context recovery, 1 repair call (no Stage 4 re-repair)
+    assert generate_roles == ["translation", "repair", "repair"]
     assert len(repair_calls) == 1
     assert repair_calls[0]["kwargs"]["vocab"] == project_vocab
     assert [t["term"] for t in repair_calls[0]["kwargs"]["glossary"]["terms"]] == ["Guild", "Pillar", "Citadel"]
@@ -1077,16 +1079,17 @@ async def test_atomic_runner_stage3_repair_and_context_forward_glossary_and_voca
     async def scripted_generate(model_name, prompt, **kwargs):
         role = kwargs.get("role")
         if role == "repair" and "[MISSING]" in prompt:
-            # Stage 3 context fallback for cue 13 (index 12 -> sequential target 1)
+            # Stage 3 context recovery gets both lines first and returns cue 13 (index 12 -> sequential target 2)
+            assert "'Guild' -> 'Συντεχνία'" in prompt
             assert "'Survey Corps' -> 'Σώμα Αναγνώρισης'" in prompt
             assert "Ακρόπολη" not in prompt
             return json.dumps({
-                "lines": [{"i": 1, "t": "Μπες στο Σώμα Αναγνώρισης σήμερα."}]
+                "lines": [{"i": 2, "t": "Μπες στο Σώμα Αναγνώρισης σήμερα."}]
             })
         if role == "repair" and "ISSUES:" in prompt:
-            # Stage 3 run_repair_pass retry: returns line 1 (index 5) cleanly, omits line 2 (index 12)
+            # Stage 3 run_repair_pass retry: only the line context left behind (index 5)
             assert "'Guild' -> 'Συντεχνία'" in prompt
-            assert "'Survey Corps' -> 'Σώμα Αναγνώρισης'" in prompt
+            assert "Survey Corps" not in prompt
             assert "Πυλώνας" not in prompt
             assert "Ακρόπολη" not in prompt
             return "1| Καλώς ήρθες στη Συντεχνία δίπλα στην κολόνα."

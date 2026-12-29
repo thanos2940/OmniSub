@@ -96,17 +96,30 @@ def static_part(target_name: str, guide: str, style_guide: str) -> str:
 
 
 def split_prompt_sections(units: Sequence[aw.Unit]) -> Tuple[List[aw.Unit], List[aw.Unit]]:
-    """Split units into ``(dialogue, signs)`` in the exact order emitted by ``_line_block``."""
+    """Split units into ``(dialogue, the rest)`` in the exact order emitted by ``_line_block``: the rest is the
+    song lyrics, then the on-screen text."""
     dialogue = [u for u in units if u.kind == "dialogue"]
-    signs = [u for u in units if u.kind != "dialogue"]
-    return dialogue, signs
+    others = [u for u in units if u.kind == "lyrics"] + [u for u in units if u.kind not in ("dialogue", "lyrics")]
+    return dialogue, others
+
+
+def _titled_sections(others: Sequence[aw.Unit]) -> List[Tuple[str, List[aw.Unit]]]:
+    """The units that are not dialogue, by section, each with the heading it gets in a prompt."""
+    lyrics = [u for u in others if u.kind == "lyrics"]
+    signs = [u for u in others if u.kind != "lyrics"]
+    out = []
+    if lyrics:
+        out.append((f"# Song lyrics ({len(lyrics)}) — {aw.LYRICS_HINT}", lyrics))
+    if signs:
+        out.append((f"# On-screen text ({len(signs)}) — signs, titles, captions", signs))
+    return out
 
 
 def _line_block(units: List[aw.Unit], current: Optional[Dict[int, str]] = None,
                 problems: Optional[Dict[int, str]] = None) -> List[str]:
-    """The lines, with a blank line at scene changes; on-screen text in its own section."""
+    """The lines, with a blank line at scene changes; song lyrics and on-screen text in sections of their own."""
     out: List[str] = []
-    dialogue, signs = split_prompt_sections(units)
+    dialogue, others = split_prompt_sections(units)
     prev_end = None
     for u in dialogue:
         if prev_end is not None and u.start_ms - prev_end > aw.SCENE_GAP_MS:
@@ -117,9 +130,9 @@ def _line_block(units: List[aw.Unit], current: Optional[Dict[int, str]] = None,
                 out.append(f"#   your answer: {escape(current[u.id])}")
             out.append(f"#   problem: {problems[u.id]}")
         prev_end = max(u.end_ms, prev_end or 0)
-    if signs:
-        out += ["", f"# On-screen text ({len(signs)}) — signs, titles, captions"]
-        for u in signs:
+    for heading, section in _titled_sections(others):
+        out += ["", heading]
+        for u in section:
             out.append(f"{u.id}| {escape(u.text)}")
             if problems and u.id in problems:
                 if current and (current.get(u.id) or "").strip():
@@ -282,18 +295,18 @@ def review_prompt(static: str, *, title: str, part: str = "", glossary_lines: Li
     if speakers:
         parts.append("## Who speaks (the subtitle file's own names)\n" + speakers)
     rows: List[str] = []
-    dialogue, signs = split_prompt_sections(units)
+    dialogue, others = split_prompt_sections(units)
     prev_end = None
     for u in dialogue:
         if prev_end is not None and u.start_ms - prev_end > aw.SCENE_GAP_MS:
             rows.append("")
         rows += [f"{u.id}", f"   EN: {escape(u.text)}", f"   TR: {escape(current.get(u.id, ''))}"]
         prev_end = max(u.end_ms, prev_end or 0)
-    if signs:
+    for heading, section in _titled_sections(others):
         if rows:
             rows.append("")
-        rows.append(f"# On-screen text ({len(signs)}) — signs, titles, captions")
-        for u in signs:
+        rows.append(heading)
+        for u in section:
             rows += [f"{u.id}", f"   EN: {escape(u.text)}", f"   TR: {escape(current.get(u.id, ''))}"]
     parts.append(f"{REVIEW_MARK} ({len(units)} lines: number, English, translation; on-screen text last)\n"
                  + "\n".join(rows))

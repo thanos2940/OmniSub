@@ -1457,11 +1457,31 @@ def _is_proper_noun_glossary_entry(entry: Dict, src: str, tgt: str) -> bool:
     return True
 
 
+def prepare_glossary_tonos(glossary: Optional[Dict]) -> Tuple[Dict[str, Set[str]], List[Tuple[str, str, str, bool]]]:
+    """What ``sync_glossary_greek_tonos`` needs from the glossary, once for many lines: every single-word Greek
+    target by its unaccented form (to detect collisions), and the proper nouns ``(key, source, target, case_sensitive)``."""
+    targets_by_key: Dict[str, Set[str]] = {}
+    candidates: List[Tuple[str, str, str, bool]] = []
+    for entry in (glossary or {}).get("terms") or []:
+        if not isinstance(entry, dict) or entry.get("keep_original", False):
+            continue
+        src = (entry.get("term") or "").strip()
+        tgt = unicodedata.normalize("NFC", (entry.get("translation") or "").strip())
+        if not src or not tgt or not _GREEK_WORD_FULL_RE.fullmatch(tgt):
+            continue
+        key = _strip_greek_tonos_only(tgt).lower()
+        targets_by_key.setdefault(key, set()).add(tgt.lower())
+        if _is_proper_noun_glossary_entry(entry, src, tgt):
+            candidates.append((key, src, tgt, bool(entry.get("case_sensitive", False))))
+    return targets_by_key, candidates
+
+
 def sync_glossary_greek_tonos(
     source_text: str,
     target_text: str,
     glossary: Optional[Dict],
     target_lang: str = "el",
+    prepared: Optional[Tuple[Dict[str, Set[str]], List[Tuple[str, str, str, bool]]]] = None,
 ) -> str:
     """Deterministically snap Greek proper-noun tonos in ``target_text`` to the project glossary.
 
@@ -1476,32 +1496,15 @@ def sync_glossary_greek_tonos(
       (iii) exactly ONE glossary target maps to that unaccented form (no ambiguity),
       (iv) the candidate token is NOT ALL-CAPS (and is capitalized), and
       (v) the candidate token does NOT carry a double accent (enclitic stress).
+
+    ``prepared``: ``prepare_glossary_tonos(glossary)``, for callers with many lines.
     """
     if not source_text or not target_text or not glossary:
         return target_text
     if not is_greek_code(target_lang):
         return target_text
 
-    terms = glossary.get("terms") or []
-    if not terms:
-        return target_text
-
-    # First pass: track all distinct single-word Greek targets per unaccented key to detect collisions
-    targets_by_key: Dict[str, Set[str]] = {}
-    candidates: List[Tuple[str, str, str, bool]] = []  # (key, src, canonical_tgt, case_sensitive)
-
-    for entry in terms:
-        if not isinstance(entry, dict) or entry.get("keep_original", False):
-            continue
-        src = (entry.get("term") or "").strip()
-        tgt = unicodedata.normalize("NFC", (entry.get("translation") or "").strip())
-        if not src or not tgt or not _GREEK_WORD_FULL_RE.fullmatch(tgt):
-            continue
-        key = _strip_greek_tonos_only(tgt).lower()
-        targets_by_key.setdefault(key, set()).add(tgt.lower())
-        if _is_proper_noun_glossary_entry(entry, src, tgt):
-            candidates.append((key, src, tgt, bool(entry.get("case_sensitive", False))))
-
+    targets_by_key, candidates = prepared if prepared is not None else prepare_glossary_tonos(glossary)
     if not candidates:
         return target_text
 
@@ -1511,7 +1514,10 @@ def sync_glossary_greek_tonos(
 
     # Build active map for unambiguous proper-noun targets whose source term appears in source_text
     active_map: Dict[str, str] = {}
+    source_lower = plain_source.lower()
     for key, src, canonical_tgt, cs in candidates:
+        if src.isascii() and src.lower() not in source_lower:
+            continue   # cheap: spares a regex per glossary term and line
         if len(targets_by_key.get(key, ())) != 1:
             continue
         flags = 0 if cs else re.IGNORECASE
