@@ -3,7 +3,8 @@
 import { forwardRef, useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { Link } from 'react-router-dom';
-import { AlertTriangle, Check, CheckCircle2, ChevronRight, Copy, Loader2, MoreHorizontal, X } from 'lucide-react';
+import { AlertTriangle, Check, CheckCircle2, ChevronRight, Copy, Info, Loader2, MoreHorizontal, X, XCircle } from 'lucide-react';
+import { copyText } from '../../utils/clipboard';
 
 const cx = (...parts) => parts.filter(Boolean).join(' ');
 
@@ -557,13 +558,29 @@ const NOTICE_TONES = {
     danger: 'border-rose-200 bg-rose-50 text-rose-900 dark:border-rose-900/60 dark:bg-rose-950/40 dark:text-rose-200',
     accent: 'border-indigo-200 bg-indigo-50 text-indigo-900 dark:border-indigo-900/60 dark:bg-indigo-950/40 dark:text-indigo-200',
 };
+const NOTICE_DEFAULT_ICONS = {
+    info: Info,
+    success: CheckCircle2,
+    warning: AlertTriangle,
+    danger: XCircle,
+    accent: Info,
+};
+
+function resolveNoticeRole(tone, live) {
+    if (live === 'off') return undefined;
+    if (live === 'alert' || live === 'assertive') return 'alert';
+    if (live === 'status' || live === 'polite') return 'status';
+    return tone === 'danger' ? 'alert' : 'status';
+}
 
 // An inline message strip: what happened, what is going on, or what needs attention.
-export function Notice({ tone = 'info', icon: Icon, title, children, actions, className }) {
+export function Notice({ tone = 'info', icon, title, children, actions, live = 'auto', className }) {
+    const Icon = icon === undefined ? NOTICE_DEFAULT_ICONS[tone] : icon;
+    const role = resolveNoticeRole(tone, live);
     return (
-        <div className={cx('flex flex-wrap items-start justify-between gap-3 rounded-xl border px-4 py-3 text-sm', NOTICE_TONES[tone], className)} role={tone === 'danger' ? 'alert' : 'status'}>
+        <div className={cx('flex flex-wrap items-start justify-between gap-3 rounded-xl border px-4 py-3 text-sm', NOTICE_TONES[tone] || NOTICE_TONES.info, className)} role={role}>
             <div className="flex min-w-0 items-start gap-3">
-                {Icon && <Icon size={18} className="mt-0.5 shrink-0" />}
+                {Icon && <Icon size={18} className="mt-0.5 shrink-0" aria-hidden="true" />}
                 <div className="min-w-0">
                     {title && <div className="font-medium">{title}</div>}
                     {children && <div className={cx(title && 'mt-0.5 text-[13px] opacity-90')}>{children}</div>}
@@ -579,11 +596,23 @@ export function Notice({ tone = 'info', icon: Icon, title, children, actions, cl
 // A line to copy (a path or a command) with its own copy button.
 export function CopyText({ text, label = 'this', className }) {
     const [copied, setCopied] = useState(false);
-    const copy = () => {
+    const [announcement, setAnnouncement] = useState('');
+    const timerRef = useRef(null);
+
+    useEffect(() => () => { if (timerRef.current) clearTimeout(timerRef.current); }, []);
+
+    const copy = async () => {
         if (!text) return;
-        navigator.clipboard?.writeText(text);
+        const ok = await copyText(text);
+        if (!ok) return;
+        if (timerRef.current) clearTimeout(timerRef.current);
         setCopied(true);
-        setTimeout(() => setCopied(false), 2000);
+        setAnnouncement(`Copied ${label}`);
+        timerRef.current = setTimeout(() => {
+            setCopied(false);
+            setAnnouncement('');
+            timerRef.current = null;
+        }, 2000);
     };
     return (
         <div className={cx('flex items-center gap-2 rounded-lg border border-gray-200 bg-gray-50 py-1.5 pl-3 pr-1.5 dark:border-gray-700 dark:bg-gray-900', className)}>
@@ -592,6 +621,7 @@ export function CopyText({ text, label = 'this', className }) {
                 className="inline-flex h-7 w-7 min-h-6 min-w-6 shrink-0 items-center justify-center rounded-md text-icon-muted transition-colors hover:bg-gray-200 hover:text-gray-700 focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 dark:hover:bg-gray-800 dark:hover:text-gray-200">
                 {copied ? <Check size={14} aria-hidden="true" /> : <Copy size={14} aria-hidden="true" />}
             </button>
+            <span className="sr-only" role="status" aria-live="polite">{announcement}</span>
         </div>
     );
 }
@@ -599,7 +629,7 @@ export function CopyText({ text, label = 'this', className }) {
 export function Spinner({ label, className }) {
     return (
         <div className={cx('flex items-center justify-center gap-2 py-10 text-sm text-gray-500 dark:text-gray-400', className)} role="status">
-            <Loader2 className="motion-safe:animate-spin" size={18} />
+            <Loader2 className="motion-safe:animate-spin" size={18} aria-hidden="true" />
             {label && <span>{label}</span>}
         </div>
     );

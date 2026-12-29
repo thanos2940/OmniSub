@@ -40,7 +40,7 @@ class ErrorBoundary extends React.Component {
 
             return (
                 <Container className="min-h-[300px] flex items-center justify-center p-6 bg-slate-50 dark:bg-gray-900">
-                    <div className="max-w-md w-full bg-white dark:bg-gray-800 rounded-2xl shadow-xl border border-rose-200 dark:border-rose-900/50 p-6 text-center">
+                    <div role="alert" className="max-w-md w-full bg-white dark:bg-gray-800 rounded-2xl shadow-xl border border-rose-200 dark:border-rose-900/50 p-6 text-center">
                         <div className="w-12 h-12 bg-rose-100 dark:bg-rose-950/50 rounded-full flex items-center justify-center mx-auto mb-4 text-rose-600 dark:text-rose-400" aria-hidden="true">
                             <AlertTriangle size={24} />
                         </div>

@@ -115,7 +115,7 @@ const ItemDrawer = memo(({ itemId, toast, onClose, onChanged }) => {
                     <IconButton icon={X} label="Close" onClick={onClose} data-autofocus="" />
                 </div>
 
-                {error && <div className="text-sm text-rose-600 dark:text-rose-400">{error}</div>}
+                {error && <div role="alert" className="text-sm text-rose-600 dark:text-rose-400">{error}</div>}
                 {!item && !error && <Spinner />}
 
                 {item && (

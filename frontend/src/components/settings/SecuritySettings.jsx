@@ -91,7 +91,7 @@ export default function SecuritySettings() {
     };
     return (
         <div className="space-y-5">
-            <Notice tone="success">
+            <Notice tone="success" live="off">
                 <p className="font-medium">A login is always required</p>
                 <p>Every page and API call needs the login or the API key{localBypass ? ', except from devices on your own network' : ''}. Sonarr/Radarr webhooks use their own token.</p>
             </Notice>
@@ -105,7 +105,7 @@ export default function SecuritySettings() {
                     onChange={setLocalBypass}
                 />
                 {inDocker && (
-                    <Notice tone={localBypass ? 'warning' : 'info'} className="mt-3">
+                    <Notice tone={localBypass ? 'warning' : 'info'} live="off" className="mt-3">
                         Omnisub runs in Docker. Docker Desktop (Windows, macOS) and rootless Docker hide visitors&apos; real
                         addresses, so every visitor looks local, also one coming from the internet through a port forward.
                         Leave this off unless the port is only reachable from your own network.

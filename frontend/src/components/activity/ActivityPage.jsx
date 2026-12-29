@@ -1,6 +1,6 @@
 import { useCallback, useMemo, useRef, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
-import { AlertCircle, Ban, FolderSync, History, Plane, ListTodo, Sparkles, Trash2, XCircle } from 'lucide-react';
+import { Ban, FolderSync, History, Plane, ListTodo, Sparkles, Trash2, XCircle } from 'lucide-react';
 import { useJobSelector, useJobStore } from '../../context/JobContext';
 import { useToast } from '../../context/ToastContext';
 import { useQueueData } from '../queue/useQueueData';
@@ -10,7 +10,7 @@ import QueueStats from '../queue/QueueStats';
 import QueueItemList from '../queue/QueueItemList';
 import QueueLogsModal from '../queue/QueueLogsModal';
 import AutopilotPanel from '../autopilot/AutopilotPanel';
-import { Card, ConfirmDialog, OverflowMenu, Page, PageHeader, Spinner, TabPanel, Tabs } from '../ui';
+import { Card, ConfirmDialog, Notice, OverflowMenu, Page, PageHeader, Spinner, TabPanel, Tabs } from '../ui';
 import LiveWorkList from './LiveWorkList';
 import { useLiveWork } from './useLiveWork';
 
@@ -184,9 +184,7 @@ export default function ActivityPage() {
 
                 <TabPanel idPrefix="activity" tabId={tab} className="space-y-5">
                     {tab !== 'autopilot' && error && (
-                        <p className="flex items-center gap-2 rounded-lg bg-rose-50 p-3 text-sm text-rose-700 dark:bg-rose-950/30 dark:text-rose-300">
-                            <AlertCircle size={16} className="shrink-0" /> {error}
-                        </p>
+                        <Notice tone="danger">{error}</Notice>
                     )}
 
                     {tab === 'queue' && (

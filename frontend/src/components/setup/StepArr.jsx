@@ -11,13 +11,14 @@ const ServiceBlock = ({ label, Icon, url, setUrl, apiKey, setApiKey, status, onT
         </div>
         <input type="text" value={url} onChange={(e) => setUrl(e.target.value)} placeholder={`http://localhost:${label === 'Sonarr' ? '8989' : '7878'}`} className={`${INPUT} py-1.5`} />
         <input type="password" value={apiKey} onChange={(e) => setApiKey(e.target.value)} placeholder="API key" className={`${INPUT} py-1.5`} />
-        <button onClick={onTest} disabled={!url.trim() || !apiKey.trim() || status === 'testing'} className="w-full px-3 py-1.5 rounded-lg bg-gray-100 dark:bg-gray-700 text-xs font-medium flex items-center justify-center gap-1.5 disabled:opacity-50">
-            {status === 'testing' && <Loader2 size={14} className="motion-safe:animate-spin" />}
-            {status === 'ok' && <CheckCircle2 size={14} className="text-emerald-500" />}
-            {status === 'error' && <XCircle size={14} className="text-red-500" />}
+        <button type="button" onClick={onTest} disabled={!url.trim() || !apiKey.trim() || status === 'testing'} className="w-full px-3 py-1.5 rounded-lg bg-gray-100 dark:bg-gray-700 text-xs font-medium flex items-center justify-center gap-1.5 disabled:opacity-50">
+            {status === 'testing' && <Loader2 size={14} className="motion-safe:animate-spin" aria-hidden="true" />}
+            {status === 'ok' && <CheckCircle2 size={14} className="text-emerald-500" aria-hidden="true" />}
+            {status === 'error' && <XCircle size={14} className="text-red-500" aria-hidden="true" />}
             {status === 'ok' ? 'Connected' : 'Test connection'}
         </button>
-        {status === 'error' && <p className="text-[11px] text-red-500">Couldn’t connect — check the URL and key.</p>}
+        {status === 'error' && <p role="alert" className="text-[11px] text-red-500">Couldn’t connect — check the URL and key.</p>}
+        {status === 'ok' && <span className="sr-only" role="status">{label} connected</span>}
         {status === 'ok' && webhookUrl && (
             <div className="pt-1">
                 <p className="text-[11px] text-muted mb-1">Optional: for instant imports, add a Webhook in {label} → Settings → Connect with this URL:</p>

@@ -238,7 +238,7 @@ const ItemsTable = ({ state, onStateChange, toast, onChanged, refreshKey, active
             )}
         >
             {error ? (
-                <p className="p-5 text-sm text-rose-600 dark:text-rose-400">{error}</p>
+                <p role="alert" className="p-5 text-sm text-rose-600 dark:text-rose-400">{error}</p>
             ) : loading && items.length === 0 ? (
                 <Spinner label="Loading items..." />
             ) : items.length === 0 ? (

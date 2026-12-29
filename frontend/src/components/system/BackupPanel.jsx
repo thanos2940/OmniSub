@@ -2,7 +2,7 @@ import { useState, useEffect, useCallback, useRef } from 'react';
 import { Archive, CheckCircle2, Download, Upload } from 'lucide-react';
 import { api } from '../../api';
 import { useToast } from '../../context/ToastContext';
-import { Button, Card, ConfirmDialog, Spinner, StatusChip } from '../ui';
+import { Button, Card, ConfirmDialog, Notice, Spinner, StatusChip } from '../ui';
 
 const MODES = [
     {
@@ -174,10 +174,9 @@ export default function BackupPanel() {
                     )}
 
                     {imported && (
-                        <p className="flex items-start gap-2 rounded-lg bg-emerald-50 p-3 text-sm text-emerald-800 dark:bg-emerald-950/30 dark:text-emerald-300">
-                            <CheckCircle2 size={16} className="mt-0.5 shrink-0" />
+                        <Notice tone="success" icon={CheckCircle2}>
                             {imported.message} ({imported.restored_projects} projects, {imported.restored_episodes} episodes).
-                        </p>
+                        </Notice>
                     )}
                 </div>
             </Card>

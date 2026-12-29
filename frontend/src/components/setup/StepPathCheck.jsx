@@ -75,8 +75,8 @@ const StepPathCheck = ({ onNext, onBack, onSkip }) => {
             </div>
 
             {result && (
-                <div className={`flex items-start gap-2 text-sm rounded-lg p-3 ${result.exists ? 'bg-emerald-50 dark:bg-emerald-900/20 text-emerald-700 dark:text-emerald-400' : 'bg-red-50 dark:bg-red-900/20 text-red-700 dark:text-red-400'}`}>
-                    {result.exists ? <CheckCircle2 size={16} className="flex-shrink-0 mt-0.5" /> : <XCircle size={16} className="flex-shrink-0 mt-0.5" />}
+                <div role={result.exists ? 'status' : 'alert'} className={`flex items-start gap-2 text-sm rounded-lg p-3 ${result.exists ? 'bg-emerald-50 dark:bg-emerald-900/20 text-emerald-700 dark:text-emerald-400' : 'bg-red-50 dark:bg-red-900/20 text-red-700 dark:text-red-400'}`}>
+                    {result.exists ? <CheckCircle2 size={16} className="flex-shrink-0 mt-0.5" aria-hidden="true" /> : <XCircle size={16} className="flex-shrink-0 mt-0.5" aria-hidden="true" />}
                     <div>
                         <p>{result.exists ? 'Resolved successfully.' : (typeof result.error === 'string' ? result.error : "Couldn't find that path from this server.")}</p>
                         {result.resolved_path && <code className="text-xs block mt-1 opacity-80">{result.resolved_path}</code>}
