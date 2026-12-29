@@ -2,7 +2,7 @@ import { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { Link } from 'react-router-dom';
 import { AlertTriangle, EyeOff, Film, FolderPlus, Languages, Layers, Library, RefreshCw, Search, Settings2, Tv, Folder } from 'lucide-react';
 import { api } from '../../api';
-import { useJobs } from '../../context/JobContext';
+import { useJobActions, useJobSelector } from '../../context/JobContext';
 import { useToast } from '../../context/ToastContext';
 import { Button, Card, ConfirmDialog, EmptyState, INPUT, Page, PageHeader, ProgressBar, Spinner, Tabs } from '../ui';
 import EmbeddedTracksModal from '../project/modals/EmbeddedTracksModal';
@@ -23,9 +23,36 @@ const isDocumentHidden = () => typeof document !== 'undefined' && document.hidde
 const byName = (a, b) => (a.show_name || a.name || '').localeCompare(b.show_name || b.name || '');
 const missingOf = (item) => Math.max(0, (item.episode_count || 0) - (item.translated_count || 0));
 
+const queueCountsEqual = (a, b) => {
+    if (a === b) return true;
+    if (!a || !b) return false;
+    const aKeys = Object.keys(a);
+    const bKeys = Object.keys(b);
+    if (aKeys.length !== bKeys.length) return false;
+    for (let i = 0; i < aKeys.length; i += 1) {
+        const key = aKeys[i];
+        if (!Object.prototype.hasOwnProperty.call(b, key)) return false;
+        const aEntry = a[key];
+        const bEntry = b[key];
+        if (Boolean(aEntry) !== Boolean(bEntry)) return false;
+        if ((aEntry?.queued || 0) !== (bEntry?.queued || 0)) return false;
+        if ((aEntry?.running || 0) !== (bEntry?.running || 0)) return false;
+    }
+    return true;
+};
+
+const syncJobEqual = (a, b) => {
+    if (a === b) return true;
+    if (!a || !b) return false;
+    return a.status === b.status
+        && a.progress === b.progress
+        && a.message === b.message
+        && a.result === b.result;
+};
+
 export default function LibraryPage() {
     const toast = useToast();
-    const { activeJobs, addJob, snapshot, refresh: refreshActivity } = useJobs();
+    const { addJob, refresh: refreshActivity } = useJobActions();
 
     const [library, setLibrary] = useState(null);
     const [loading, setLoading] = useState(true);
@@ -98,15 +125,26 @@ export default function LibraryPage() {
             .catch(() => {});
     }, [loadLibrary]);
 
-    const summaryNow = snapshot?.summary;
-    const activeCount = summaryNow
-        ? (summaryNow.pending || 0) + (summaryNow.running || 0) + (summaryNow.paused_daily_limit || 0)
-        : 0;
+    const activeCount = useJobSelector((state) => {
+        const summaryNow = state.snapshot?.summary;
+        return summaryNow
+            ? (summaryNow.pending || 0) + (summaryNow.running || 0) + (summaryNow.paused_daily_limit || 0)
+            : 0;
+    });
 
     // A finished episode changes a title's counts: reload them, at most every RELOAD_GAP_MS (a runner finishing an
     // episode every minute must not reload the library each time it does). Defer reloads while the tab is hidden
     // and perform one catch-up load when it becomes visible again.
-    const finishedCount = summaryNow?.completed ?? null;
+    const finishedCount = useJobSelector((state) => state.snapshot?.summary?.completed ?? null);
+    const syncJob = useJobSelector(
+        (state) => (syncJobId ? state.activeJobs?.[syncJobId] ?? null : null),
+        syncJobEqual,
+    );
+    // Waiting and running work per title, from the activity snapshot (exact however long the queue is).
+    const queueByProject = useJobSelector(
+        (state) => state.snapshot?.by_project || NO_COUNTS,
+        queueCountsEqual,
+    );
     const reloadState = useRef({ seen: null, last: 0, timer: null, pendingWhileHidden: false });
     useEffect(() => {
         const st = reloadState.current;
@@ -162,24 +200,20 @@ export default function LibraryPage() {
 
     // The library sync runs as a background job.
     useEffect(() => {
-        if (!syncJobId) return;
-        const job = activeJobs[syncJobId];
-        if (job?.status === 'completed') {
-            // Forget the job at once: the effect runs again on every activeJobs update, and a finished job stays
-            // in that list for a while (it toasted "Sync complete" on each one).
+        if (!syncJobId || !syncJob) return;
+        if (syncJob.status === 'completed') {
+            // Forget the job at once: a finished job stays in activeJobs for a while
+            // (it would otherwise toast "Sync complete" on each update).
             setSyncJobId(null);
             setSyncing(false);
             loadLibrary();
-            toast.success(job.message || 'Library sync finished.');
-        } else if (job?.status === 'failed') {
+            toast.success(syncJob.message || 'Library sync finished.');
+        } else if (syncJob.status === 'failed') {
             setSyncing(false);
             setSyncJobId(null);
-            toast.error(job.message || 'Library sync failed.');
+            toast.error(syncJob.message || 'Library sync failed.');
         }
-    }, [activeJobs, syncJobId, loadLibrary, toast]);
-
-    // Waiting and running work per title, from the activity snapshot (exact however long the queue is).
-    const queueByProject = snapshot?.by_project || NO_COUNTS;
+    }, [syncJob, syncJobId, loadLibrary, toast]);
 
     // ------------------------------------------------------------------ tabs and filters
 
@@ -202,7 +236,13 @@ export default function LibraryPage() {
         return { titles: items.length, total, done, missing: Math.max(0, total - done), pct: total ? Math.round((done / total) * 100) : 0 };
     }, [groups]);
 
-    const queuedFilterMap = filterStatus === 'queued' ? queueByProject : null;
+    const queuedProjectKey = filterStatus === 'queued'
+        ? Object.keys(queueByProject).filter(k => queueByProject[k]).sort().join('\0')
+        : '';
+    const queuedProjectSet = useMemo(
+        () => (queuedProjectKey ? new Set(queuedProjectKey.split('\0')) : null),
+        [queuedProjectKey],
+    );
 
     const visible = useMemo(() => {
         let list = groups[tab] || [];
@@ -211,14 +251,14 @@ export default function LibraryPage() {
         if (filterStatus === 'translated') list = list.filter(i => i.episode_count > 0 && i.translated_count >= i.episode_count);
         else if (filterStatus === 'pending') list = list.filter(i => i.episode_count > 0 && i.translated_count < i.episode_count);
         else if (filterStatus === 'no_subs') list = list.filter(i => i.episode_count === 0);
-        else if (filterStatus === 'queued') list = list.filter(i => queuedFilterMap?.[i.name]);
+        else if (filterStatus === 'queued') list = list.filter(i => queuedProjectSet?.has(i.name));
         if (filterPriority !== 'all') list = list.filter(i => itemPriority(i) === filterPriority);
         const sorted = [...list];
         if (sortBy === 'priority') sorted.sort((a, b) => (PRIORITY_RANK[itemPriority(a)] - PRIORITY_RANK[itemPriority(b)]) || byName(a, b));
         else if (sortBy === 'missing') sorted.sort((a, b) => (missingOf(b) - missingOf(a)) || byName(a, b));
         else sorted.sort(byName);
         return sorted;
-    }, [groups, tab, search, filterStatus, filterPriority, sortBy, queuedFilterMap]);
+    }, [groups, tab, search, filterStatus, filterPriority, sortBy, queuedProjectSet]);
 
     const tabs = [
         { id: 'series', label: 'Series', icon: Tv, count: groups.series.length },
@@ -366,7 +406,6 @@ export default function LibraryPage() {
 
     // ------------------------------------------------------------------ render
 
-    const syncJob = syncJobId ? activeJobs[syncJobId] : null;
     const subtitle = library
         ? [
             `${summary.titles} title${summary.titles === 1 ? '' : 's'}`,
@@ -555,46 +594,56 @@ export default function LibraryPage() {
                 </div>
             )}
 
-            <ConfirmDialog
-                open={confirmAll}
-                title="Translate all missing?"
-                message={summary.missing
-                    ? `${summary.missing} episode${summary.missing === 1 ? '' : 's'} across ${summary.titles} titles have no translation yet. They are queued now. Omnisub also looks for subtitles inside your video files in the background and queues those.`
-                    : 'Every imported episode is translated. Omnisub will still look for subtitles inside your video files and queue any it finds.'}
-                confirmLabel="Queue them"
-                busy={translatingAll}
-                onConfirm={translateAllMissing}
-                onCancel={() => setConfirmAll(false)}
-            />
+            {confirmAll && (
+                <ConfirmDialog
+                    open={confirmAll}
+                    title="Translate all missing?"
+                    message={summary.missing
+                        ? `${summary.missing} episode${summary.missing === 1 ? '' : 's'} across ${summary.titles} titles have no translation yet. They are queued now. Omnisub also looks for subtitles inside your video files in the background and queues those.`
+                        : 'Every imported episode is translated. Omnisub will still look for subtitles inside your video files and queue any it finds.'}
+                    confirmLabel="Queue them"
+                    busy={translatingAll}
+                    onConfirm={translateAllMissing}
+                    onCancel={() => setConfirmAll(false)}
+                />
+            )}
 
-            <LibrarySyncModal
-                isOpen={syncModalOpen}
-                onClose={() => setSyncModalOpen(false)}
-                onConfirm={startSync}
-            />
+            {syncModalOpen && (
+                <LibrarySyncModal
+                    isOpen={syncModalOpen}
+                    onClose={() => setSyncModalOpen(false)}
+                    onConfirm={startSync}
+                />
+            )}
 
-            <NewProjectModal
-                open={newProjectOpen}
-                onClose={() => setNewProjectOpen(false)}
-                onCreated={loadLibrary}
-                parents={parents}
-                defaultLanguage={defaultLanguage}
-            />
+            {newProjectOpen && (
+                <NewProjectModal
+                    open={newProjectOpen}
+                    onClose={() => setNewProjectOpen(false)}
+                    onCreated={loadLibrary}
+                    parents={parents}
+                    defaultLanguage={defaultLanguage}
+                />
+            )}
 
-            <AddToUniverseModal
-                titles={universeFor}
-                universes={groups.universes}
-                onClose={() => setUniverseFor(null)}
-                onDone={() => { setUniverseFor(null); setSelected(new Set()); loadLibrary(); }}
-            />
+            {universeFor?.length > 0 && (
+                <AddToUniverseModal
+                    titles={universeFor}
+                    universes={groups.universes}
+                    onClose={() => setUniverseFor(null)}
+                    onDone={() => { setUniverseFor(null); setSelected(new Set()); loadLibrary(); }}
+                />
+            )}
 
-            <EmbeddedTracksModal
-                isOpen={!!embeddedTarget}
-                onClose={() => setEmbeddedTarget(null)}
-                projectName={embeddedTarget?.project}
-                episodeName={embeddedTarget?.episode}
-                onExtractionComplete={loadLibrary}
-            />
+            {embeddedTarget && (
+                <EmbeddedTracksModal
+                    isOpen={!!embeddedTarget}
+                    onClose={() => setEmbeddedTarget(null)}
+                    projectName={embeddedTarget?.project}
+                    episodeName={embeddedTarget?.episode}
+                    onExtractionComplete={loadLibrary}
+                />
+            )}
         </Page>
     );
 }
