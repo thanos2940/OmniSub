@@ -783,9 +783,23 @@ async def _translate_episode_atomic(
                 refresh_future.set_result(recreated_cache)
 
     def _auxiliary_rate_limiter(aux_model: Optional[str]):
-        """Return the active rate limiter when aux_model matches the primary model, else the per-model limiter."""
+        """Return the active rate limiter when aux_model matches the primary model, else the per-model limiter.
+
+        Local providers and local model identifiers bypass cloud per-model rate limiting.
+        """
         if not aux_model or aux_model == failover_state["model_name"]:
             return failover_state["rate_limiter"]
+        provider = (
+            storage.get_project_setting(project_meta or {}, "ai_provider")
+            or global_config.get("ai_provider")
+            or "cloud"
+        )
+        if isinstance(provider, str) and provider.strip().lower() == "local":
+            from utils.rate_limiter import no_op_rate_limiter
+            return no_op_rate_limiter
+        if str(aux_model).lower().startswith(("local", "ollama", "lmstudio", "vllm")):
+            from utils.rate_limiter import no_op_rate_limiter
+            return no_op_rate_limiter
         return per_model_rate_limiter.get_limiter(aux_model)
 
     def _auxiliary_cache_kwargs(aux_model: Optional[str]) -> Dict[str, Any]:

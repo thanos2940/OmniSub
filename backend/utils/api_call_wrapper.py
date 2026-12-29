@@ -221,13 +221,26 @@ async def rate_limited_call(
 
         inflight_sem = None
         if enforce_inflight_cap:
-            from utils.concurrency_controller import get_model_inflight_semaphore
-            resolved_model, resolved_rpm = _resolve_inflight_model_and_rpm(
-                rate_limiter,
-                explicit_model_name=model_name,
-            )
-            inflight_sem = get_model_inflight_semaphore(resolved_model, rpm=resolved_rpm)
-            await inflight_sem.acquire()
+            from utils.rate_limiter import NoOpRateLimiter
+            _is_local_bypass = isinstance(rate_limiter, NoOpRateLimiter)
+            if not _is_local_bypass:
+                get_stats = getattr(rate_limiter, "get_stats", None)
+                if callable(get_stats):
+                    try:
+                        _stats = get_stats()
+                        if isinstance(_stats, dict) and _stats.get("local"):
+                            _is_local_bypass = True
+                    except Exception:
+                        pass
+            if not _is_local_bypass:
+                resolved_model, resolved_rpm = _resolve_inflight_model_and_rpm(
+                    rate_limiter,
+                    explicit_model_name=model_name,
+                )
+                if not str(resolved_model).lower().startswith(("local", "ollama", "lmstudio", "vllm")):
+                    from utils.concurrency_controller import get_model_inflight_semaphore
+                    inflight_sem = get_model_inflight_semaphore(resolved_model, rpm=resolved_rpm)
+                    await inflight_sem.acquire()
 
         try:
             try:

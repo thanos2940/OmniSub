@@ -1426,8 +1426,10 @@ async def test_atomic_runner_repair_failover_non_primary_and_empty_guard(tmp_pat
     monkeypatch.setattr(atomic_runner, "per_model_rate_limiter", _DummyRegistry())
     monkeypatch.setattr(
         "utils.model_resolver.resolve_model",
-        lambda role, meta=None, check_exhaustion=False, daily_limit_policy="fail": (
-            "gemini-2.5-flash-lite" if check_exhaustion else "gemini-2.5-flash"
+        lambda role, meta=None, check_exhaustion=True, daily_limit_policy="fail": (
+            "gemini-2.5-flash-lite"
+            if (check_exhaustion and limiters["gemini-2.5-flash"].is_daily_limit_exhausted())
+            else "gemini-2.5-flash"
         ),
     )
 
@@ -1553,8 +1555,10 @@ async def test_atomic_runner_reconcile_fans_out_and_uses_failover_rate_limiter(t
     monkeypatch.setattr(atomic_runner, "per_model_rate_limiter", _DummyRegistry())
     monkeypatch.setattr(
         "utils.model_resolver.resolve_model",
-        lambda role, meta=None, check_exhaustion=False, daily_limit_policy="fail": (
-            "gemini-2.5-flash-lite" if check_exhaustion else "gemini-2.5-flash"
+        lambda role, meta=None, check_exhaustion=True, daily_limit_policy="fail": (
+            "gemini-2.5-flash-lite"
+            if (check_exhaustion and primary_limiter.is_daily_limit_exhausted())
+            else "gemini-2.5-flash"
         ),
     )
 

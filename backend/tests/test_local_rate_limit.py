@@ -1663,6 +1663,38 @@ async def test_compute_global_inflight_cap_does_not_call_get_limiter_or_instanti
     assert model not in per_model_rate_limiter._limiters
 
 
+@pytest.mark.asyncio
+async def test_local_model_bypasses_inflight_semaphore(monkeypatch):
+    """Local models (NoOpRateLimiter or local model names) bypass the per-model ResizableSemaphore."""
+    import utils.storage as storage
+    from utils.api_call_wrapper import rate_limited_call
+    from utils.concurrency_controller import get_model_inflight_semaphore
+    from utils.rate_limiter import no_op_rate_limiter
+
+    monkeypatch.setattr(storage, "load_global_config", lambda: {"concurrency_max": 1, "concurrent_scenes": 1})
+
+    sem = get_model_inflight_semaphore("local", rpm=2)
+    assert sem.limit == 1
+
+    both_inside = asyncio.Event()
+    inside = 0
+
+    async def concurrent_local_call():
+        nonlocal inside
+        inside += 1
+        if inside == 2:
+            both_inside.set()
+        await asyncio.wait_for(both_inside.wait(), timeout=1.0)
+        return "local-ok"
+
+    results = await asyncio.gather(
+        rate_limited_call(concurrent_local_call, rate_limiter=no_op_rate_limiter),
+        rate_limited_call(concurrent_local_call, rate_limiter=no_op_rate_limiter),
+    )
+    assert results == ["local-ok", "local-ok"]
+    assert sem.active == 0
+
+
 
 
 
