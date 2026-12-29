@@ -77,6 +77,15 @@ export const useOptionalJobSelector = (selector, fallback, isEqual = Object.is) 
 
 export const useWsConnected = () => useContext(WsStatusContext);
 
+export const isLiveInSnapshot = (snapshot, project, episode) => {
+    if (!snapshot || !project) return false;
+    const p = String(project).toLowerCase();
+    const e = episode == null ? null : String(episode).toLowerCase();
+    const match = (jp, je) => String(jp || '').toLowerCase() === p && (e === null || String(je || '').toLowerCase() === e);
+    return (snapshot.jobs || []).some(j => match(j.project, j.episode))
+        || (snapshot.queue || []).some(q => match(q.project, q.episode));
+};
+
 export const STARTED_KEY = 'omnisub_started_jobs';
 const STARTED_TTL_MS = 10 * 60 * 1000;   // ids started here live this long in localStorage
 const FINAL_TTL_MS = 10 * 60 * 1000;     // a fetched final state stays this long in the panel
@@ -568,14 +577,9 @@ export const JobProvider = ({ children }) => {
         refresh();
     }, [refresh]);
 
-    const isLive = useCallback((project, episode) => {
-        if (!snapshot || !project) return false;
-        const p = String(project).toLowerCase();
-        const e = episode == null ? null : String(episode).toLowerCase();
-        const match = (jp, je) => String(jp || '').toLowerCase() === p && (e === null || String(je || '').toLowerCase() === e);
-        return (snapshot.jobs || []).some(j => match(j.project, j.episode))
-            || (snapshot.queue || []).some(q => match(q.project, q.episode));
-    }, [snapshot]);
+    const isLive = useCallback((project, episode) => (
+        isLiveInSnapshot(snapshot, project, episode)
+    ), [snapshot]);
 
     // ---- WebSocket to the server, with the HTTP events poll as fallback. Every event is re-dispatched
     // on `window` as `omnisub:event` (usePoll subscribers) and the legacy per-type events stay.
