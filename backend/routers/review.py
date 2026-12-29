@@ -2,9 +2,9 @@ import asyncio
 import copy
 import inspect
 import logging
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Annotated, Any, Dict, List, Optional, Tuple
 
-from fastapi import APIRouter, BackgroundTasks, HTTPException, Request, Response
+from fastapi import APIRouter, BackgroundTasks, HTTPException, Query, Request, Response
 
 from utils import storage
 from utils.executors import DEFAULT_EXPORT_MAX_WORKERS, run_in_export_executor
@@ -12,9 +12,11 @@ from utils.http_etag import conditional_json_response, etag_matches, make_weak_e
 from utils.jobs_manager import create_job
 from utils.language_codes import to_code
 from utils.project_scan_cache import (
+    GLOBAL_SCAN_PROJECT_KEY,
     collect_episode_data_stats,
     compute_fingerprint,
     get_scan_cache_entry,
+    invalidate_project_scan_cache,
     make_scan_etag,
     project_json_stat,
     put_scan_cache_entry,
@@ -89,13 +91,22 @@ async def _refresh_global_review_cache(force: bool = False):
 
 
 async def warm_global_review_cache():
-    """At startup, populate the global review cache from the index (fast). We deliberately
-    do NOT bulk-scan every episode's data.json here — on a large library that bulk read
-    saturates the disk and degrades the whole app. needs_review counts populate
-    incrementally as episodes are saved; ``POST /projects/review-queue/reindex`` can seed
-    historical counts on demand (gently, in the background)."""
+    """At startup, warm the first page of the global review queue cache from the index
+    (fast, bounded). We deliberately do NOT bulk-scan every episode's data.json here — on
+    a large library that bulk read saturates the disk and degrades the whole app.
+    needs_review counts populate incrementally as episodes are saved;
+    ``POST /projects/review-queue/reindex`` can seed historical counts on demand."""
     try:
-        await _refresh_global_review_cache(force=True)
+        await asyncio.to_thread(
+            _review_queue_cached,
+            None,
+            None,
+            40,
+            0,
+            None,
+            True,
+            False,
+        )
     except Exception as e:
         logger.warning(f"review cache warm failed (non-critical): {e}")
 
@@ -107,12 +118,122 @@ async def reindex_review_counts():
     async def _run():
         try:
             n = await asyncio.to_thread(_seed_review_index)
-            await _refresh_global_review_cache(force=True)
+            _invalidate_global_review_cache()
+            await warm_global_review_cache()
             logger.info(f"review reindex complete: {n} episode(s) scanned")
         except Exception as e:
             logger.warning(f"review reindex failed: {e}")
     asyncio.create_task(_run())
     return {"status": "started", "note": "Seeding needs_review counts in the background; counts will fill in gradually."}
+
+
+def _review_index_entries(
+    project_name: Optional[str] = None,
+    episode_name: Optional[str] = None,
+) -> List[Tuple[str, str, int]]:
+    from utils import metadata_index
+    try:
+        entries = metadata_index.list_with_review_counts(project_name)
+    except Exception:
+        entries = []
+    if episode_name:
+        entries = [(proj, ep, cnt) for proj, ep, cnt in entries if ep == episode_name]
+    return entries
+
+
+def _build_review_item(
+    proj: str,
+    ep_name: str,
+    line_index: int,
+    line: Dict,
+    include_project_name: bool,
+) -> Dict:
+    item = {
+        "episode": ep_name,
+        "index": line_index,
+        "original": line.get("original", ""),
+        "translated": line.get("translated", ""),
+        "timecode": line.get("timecode", ""),
+        "review_issues": line.get("review_issues", ""),
+        "review_scores": line.get("review_scores", {}),
+    }
+    if include_project_name:
+        item["project_name"] = proj
+    return item
+
+
+def _scan_review_queue_window(
+    project_name: Optional[str] = None,
+    episode_name: Optional[str] = None,
+    *,
+    limit: Optional[int] = None,
+    offset: Optional[int] = None,
+    entries: Optional[List[Tuple[str, str, int]]] = None,
+) -> Tuple[List[Dict], int, bool, bool]:
+    """Collect needs_review lines within ``[offset, offset + limit)`` using indexed
+    per-episode counts to skip non-intersecting episodes and stop once ``limit`` items
+    are collected.
+
+    Returns ``(items, total, has_more, drifted)``. When an opened episode's actual
+    flagged count differs from its indexed count, ``total`` is adjusted, subsequent
+    episodes are read if needed to fill ``limit``, and the stale counts are updated in
+    ``metadata_index``.
+    """
+    from utils import metadata_index
+
+    if entries is None:
+        entries = _review_index_entries(project_name, episode_name)
+
+    include_project_name = not project_name
+    effective_offset = 0 if offset is None else max(0, int(offset))
+    total = sum(cnt for _, _, cnt in entries)
+    collected: List[Dict] = []
+    cumulative = 0
+    drift_updates: List[Tuple[str, str, int]] = []
+
+    for proj, ep_name, indexed_cnt in entries:
+        if limit is not None and len(collected) >= limit:
+            break
+
+        # Skip episodes whose cumulative indexed range ends at or before offset.
+        if cumulative + indexed_cnt <= effective_offset:
+            cumulative += indexed_cnt
+            continue
+
+        data = storage.load_episode(proj, ep_name)
+        lines = data.get("data") if data else None
+        if not lines:
+            actual_cnt = 0
+            if indexed_cnt != 0:
+                total += actual_cnt - indexed_cnt
+                drift_updates.append((proj, ep_name, 0))
+            continue
+
+        skip_in_ep = max(0, effective_offset - cumulative)
+        actual_cnt = 0
+        for i, line in enumerate(lines):
+            if not line.get("needs_review"):
+                continue
+            if actual_cnt >= skip_in_ep and (limit is None or len(collected) < limit):
+                collected.append(_build_review_item(proj, ep_name, i, line, include_project_name))
+            actual_cnt += 1
+
+        if actual_cnt != indexed_cnt:
+            total += actual_cnt - indexed_cnt
+            drift_updates.append((proj, ep_name, actual_cnt))
+
+        cumulative += actual_cnt
+
+    drifted = bool(drift_updates)
+    if drift_updates:
+        try:
+            metadata_index.set_review_counts_batch(drift_updates)
+        except Exception as e:
+            logger.debug(f"Failed to update drifted review counts: {e}")
+
+    total = max(total, effective_offset + len(collected))
+    has_more = (effective_offset + len(collected)) < total if limit is not None else False
+    return collected, total, has_more, drifted
 
 
 def _scan_review_queue(
@@ -122,35 +243,123 @@ def _scan_review_queue(
     """Collect needs_review lines. Uses the metadata index to open ONLY episodes that
     actually have flags (needs_review > 0), so cost scales with the number of flagged
     episodes, not the whole library. Run via asyncio.to_thread."""
-    from utils import metadata_index
-    try:
-        pairs = metadata_index.list_with_review(project_name)
-    except Exception:
-        pairs = []
+    items, _, _, _ = _scan_review_queue_window(project_name, episode_name)
+    return items
 
-    if episode_name:
-        pairs = [(proj, ep) for proj, ep in pairs if ep == episode_name]
 
-    flagged = []
-    for proj, ep_name in pairs:
-        data = storage.load_episode(proj, ep_name)
-        if not data or not data.get("data"):
-            continue
-        for i, line in enumerate(data["data"]):
-            if line.get("needs_review"):
-                item = {
-                    "episode": ep_name,
-                    "index": i,
-                    "original": line.get("original", ""),
-                    "translated": line.get("translated", ""),
-                    "timecode": line.get("timecode", ""),
-                    "review_issues": line.get("review_issues", ""),
-                    "review_scores": line.get("review_scores", {}),
-                }
-                if not project_name:
-                    item["project_name"] = proj
-                flagged.append(item)
-    return flagged
+def _collect_review_entries_stats(
+    entries: List[Tuple[str, str, int]],
+) -> List[Tuple[str, str, int, Optional[Tuple[int, int, int]]]]:
+    """Collect lightweight ``os.stat`` signatures for each flagged episode's ``data.json``
+    grouped by project so ``_safe_project_dir`` is resolved once per project."""
+    by_project: Dict[str, List[Tuple[str, int]]] = {}
+    for proj, ep_name, cnt in entries:
+        by_project.setdefault(proj, []).append((ep_name, cnt))
+
+    stats_by_pair: Dict[Tuple[str, str], Optional[Tuple[int, int, int]]] = {}
+    for proj, ep_rows in by_project.items():
+        ep_names = [ep for ep, _ in ep_rows]
+        for ep_name, stat_sig in collect_episode_data_stats(proj, ep_names):
+            stats_by_pair[(proj, ep_name)] = stat_sig
+
+    return [
+        (proj, ep_name, cnt, stats_by_pair.get((proj, ep_name)))
+        for proj, ep_name, cnt in entries
+    ]
+
+
+def _review_queue_cached(
+    project_name: Optional[str],
+    episode_name: Optional[str],
+    limit: Optional[int],
+    offset: Optional[int],
+    if_none_match: Optional[str],
+    force: bool = False,
+    require_project_exists: bool = False,
+) -> Tuple[Optional[Dict], str, bool]:
+    """Stat-validated cached review queue scan (runs in worker thread)."""
+    if require_project_exists and project_name is not None:
+        metadata = storage.load_project_metadata(project_name)
+        if not metadata:
+            raise HTTPException(status_code=404, detail="Project not found")
+
+    projects_root = resolved_projects_root()
+    cache_project_key = project_name if project_name else GLOBAL_SCAN_PROJECT_KEY
+    is_paginated = limit is not None or offset is not None
+    effective_offset = 0 if offset is None else max(0, int(offset))
+    params_key = (
+        episode_name or "",
+        limit,
+        offset,
+        bool(require_project_exists),
+    )
+
+    def _compute_fp(current_entries: List[Tuple[str, str, int]]) -> str:
+        return compute_fingerprint(
+            {
+                "project": project_name or "",
+                "episode": episode_name or "",
+                "limit": limit,
+                "offset": offset,
+                "paginated": is_paginated,
+                "project_stat": project_json_stat(project_name) if require_project_exists and project_name else None,
+                "entries": _collect_review_entries_stats(current_entries),
+            }
+        )
+
+    entries = _review_index_entries(project_name, episode_name)
+    fingerprint = _compute_fp(entries)
+    etag = make_scan_etag("review-queue", fingerprint)
+
+    if not force and if_none_match and etag_matches(if_none_match, etag):
+        return None, etag, True
+
+    if not force:
+        cached = get_scan_cache_entry(
+            projects_root,
+            cache_project_key,
+            "review_queue",
+            params_key,
+            fingerprint,
+        )
+        if cached is not None:
+            cached_payload, cached_etag = cached
+            return cached_payload, cached_etag, False
+
+    items, total, has_more, drifted = _scan_review_queue_window(
+        project_name,
+        episode_name,
+        limit=limit,
+        offset=offset,
+        entries=entries,
+    )
+
+    if is_paginated:
+        payload: Dict = {
+            "items": items,
+            "count": len(items),
+            "total": total,
+            "limit": limit,
+            "offset": effective_offset,
+            "has_more": has_more,
+        }
+    else:
+        payload = {"items": items, "count": len(items)}
+
+    post_entries = _review_index_entries(project_name, episode_name) if drifted else entries
+    post_fingerprint = _compute_fp(post_entries)
+    post_etag = make_scan_etag("review-queue", post_fingerprint)
+
+    put_scan_cache_entry(
+        projects_root,
+        cache_project_key,
+        "review_queue",
+        params_key,
+        post_fingerprint,
+        post_etag,
+        payload,
+    )
+    return payload, post_etag, False
 
 
 _REVIEW_SEED_BATCH_SIZE = 100
@@ -189,9 +398,21 @@ def _seed_review_index(batch_size: int = _REVIEW_SEED_BATCH_SIZE) -> int:
     return seeded
 
 
-def _invalidate_global_review_cache():
+def _invalidate_global_review_cache(project_name: Optional[str] = None):
     _global_review_cache["ts"] = 0.0
     _global_review_cache["data"] = None
+    if project_name:
+        invalidate_project_scan_cache(project_name)
+    else:
+        invalidate_project_scan_cache(GLOBAL_SCAN_PROJECT_KEY)
+
+
+def _broadcast_review_updated(**data) -> None:
+    try:
+        from utils.event_broadcaster import broadcast_event
+        broadcast_event("review_updated", data)
+    except Exception as e:
+        logger.debug(f"review_updated broadcast failed: {e}")
 
 
 @router.get("/projects/review-queue")
@@ -199,13 +420,26 @@ async def get_global_review_queue(
     force: bool = False,
     project: Optional[str] = None,
     episode: Optional[str] = None,
+    limit: Annotated[Optional[int], Query(ge=1)] = None,
+    offset: Annotated[Optional[int], Query(ge=0)] = None,
+    request: Request = None,
 ):
-    """Get all lines flagged for user review across all projects (cached, off-loop, single-flight).
-    Supports optional project and episode filters."""
-    if not project and not episode:
-        return await _refresh_global_review_cache(force=force)
-    flagged = await asyncio.to_thread(_scan_review_queue, project, episode)
-    return {"items": flagged, "count": len(flagged)}
+    """Get lines flagged for user review across all projects (stat-cached, off-loop, ETag).
+    Supports optional project, episode, limit, and offset parameters."""
+    if_none_match = request.headers.get("if-none-match") if request is not None else None
+    payload, etag, not_modified = await asyncio.to_thread(
+        _review_queue_cached,
+        project,
+        episode,
+        limit,
+        offset,
+        if_none_match,
+        force,
+        False,
+    )
+    if not_modified and request is not None:
+        return Response(status_code=304, headers={"ETag": etag})
+    return conditional_json_response(request, payload, etag=etag)
 
 
 @router.get("/projects/review-queue/count")
@@ -222,14 +456,29 @@ async def get_global_review_count(request: Request = None):
 
 
 @router.get("/projects/{project_name}/review-queue")
-async def get_review_queue(project_name: str, episode: Optional[str] = None):
-    """Get all lines flagged for user review across all episodes of a project (off-loop).
-    Supports optional episode filter."""
-    metadata = storage.load_project_metadata(project_name)
-    if not metadata:
-        raise HTTPException(status_code=404, detail="Project not found")
-    flagged = await asyncio.to_thread(_scan_review_queue, project_name, episode)
-    return {"items": flagged, "count": len(flagged)}
+async def get_review_queue(
+    project_name: str,
+    episode: Optional[str] = None,
+    limit: Annotated[Optional[int], Query(ge=1)] = None,
+    offset: Annotated[Optional[int], Query(ge=0)] = None,
+    request: Request = None,
+):
+    """Get lines flagged for user review across all episodes of a project (stat-cached, off-loop, ETag).
+    Supports optional episode, limit, and offset parameters."""
+    if_none_match = request.headers.get("if-none-match") if request is not None else None
+    payload, etag, not_modified = await asyncio.to_thread(
+        _review_queue_cached,
+        project_name,
+        episode,
+        limit,
+        offset,
+        if_none_match,
+        False,
+        True,
+    )
+    if not_modified and request is not None:
+        return Response(status_code=304, headers={"ETag": etag})
+    return conditional_json_response(request, payload, etag=etag)
 
 
 def _resolve_review_item_sync(
@@ -325,7 +574,13 @@ async def resolve_review_item(
         # Still has review items; schedule debounced export
         _schedule_debounced_review_export(project_name, episode_name, delay=2.5)
 
-    _invalidate_global_review_cache()
+    _invalidate_global_review_cache(project_name)
+    _broadcast_review_updated(
+        project_name=project_name,
+        episode=episode_name,
+        index=line_index,
+        action="resolve",
+    )
     return {
         "status": "resolved",
         "episode": episode_name,
@@ -336,23 +591,26 @@ async def resolve_review_item(
     }
 
 
-def _resolve_all_review_episodes_sync(project_name: str):
+def _resolve_all_review_episodes_sync(project_name: str, episode: Optional[str] = None):
     """Run index lookup and review-flag clearing off the event loop."""
     from utils import metadata_index
 
     resolved_count = 0
     to_export = []
 
-    ep_names: Optional[List[str]] = None
-    try:
-        pairs = metadata_index.list_with_review(project_name)
-        ep_names = [ep for proj, ep in pairs if proj == project_name]
-        if not ep_names and not metadata_index.is_populated():
-            ep_names = None
-    except Exception:
+    if episode:
+        ep_names: Optional[List[str]] = [episode]
+    else:
         ep_names = None
-    if ep_names is None:
-        ep_names = storage.list_episodes(project_name)
+        try:
+            pairs = metadata_index.list_with_review(project_name)
+            ep_names = [ep for proj, ep in pairs if proj == project_name]
+            if not ep_names and not metadata_index.is_populated():
+                ep_names = None
+        except Exception:
+            ep_names = None
+        if ep_names is None:
+            ep_names = storage.list_episodes(project_name)
 
     for ep_name in ep_names:
         data = storage.load_episode(project_name, ep_name)
@@ -412,11 +670,13 @@ def _call_auto_export_with_context(
 
 
 @router.post("/projects/{project_name}/review-queue/resolve-all")
-async def resolve_all_review_items(project_name: str):
-    """Mark all review-flagged lines as resolved across all episodes."""
+async def resolve_all_review_items(project_name: str, episode: Optional[str] = None):
+    """Mark review-flagged lines as resolved across all episodes, or a single episode when specified."""
     from services.translation.export_formatter import auto_export_translated_subtitle
 
-    resolved_count, to_export = await asyncio.to_thread(_resolve_all_review_episodes_sync, project_name)
+    resolved_count, to_export = await asyncio.to_thread(
+        _resolve_all_review_episodes_sync, project_name, episode
+    )
 
     for ep_name, _, _ in to_export:
         key = (project_name, ep_name)
@@ -457,8 +717,15 @@ async def resolve_all_review_items(project_name: str):
         )
         delivered_episodes = [ep for ep in results if ep is not None]
 
-    _invalidate_global_review_cache()
-    return {"status": "resolved", "count": resolved_count, "delivered_episodes": delivered_episodes}
+    _invalidate_global_review_cache(project_name)
+    event_data = {"project_name": project_name, "action": "resolve_all", "count": resolved_count}
+    if episode:
+        event_data["episode"] = episode
+    _broadcast_review_updated(**event_data)
+    result = {"status": "resolved", "count": resolved_count, "delivered_episodes": delivered_episodes}
+    if episode:
+        result["episode"] = episode
+    return result
 
 
 from pydantic import BaseModel
@@ -514,6 +781,7 @@ async def save_review_line(
     )
 
     _schedule_debounced_review_export(project_name, episode_name, delay=2.5)
+    _invalidate_global_review_cache(project_name)
 
     return {"status": "saved", "episode": episode_name, "index": line_index}
 

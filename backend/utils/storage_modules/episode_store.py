@@ -32,6 +32,8 @@ _VIDEO_EXTS = frozenset({".mkv", ".mp4", ".avi", ".m4v", ".ts", ".mov"})
 
 # Per-project cache of the assembled episode-list-with-metadata (the project page).
 _episodes_list_cache: Dict[str, List[Dict]] = {}
+_episodes_list_gen: Dict[str, int] = {}
+_episodes_list_cache_lock = threading.Lock()
 
 # Bounded, thread-safe, mtime/size-validated in-memory cache for episode metadata.json.
 _EPISODE_METADATA_CACHE_MAX = 4096
@@ -175,7 +177,17 @@ def check_metadata_files_unchanged(episode_keys: Iterable[Tuple[str, str]]) -> b
 
 
 def _invalidate_episodes_list_cache(project_name: str) -> None:
-    _episodes_list_cache.pop(project_name, None)
+    with _episodes_list_cache_lock:
+        _episodes_list_cache.pop(project_name, None)
+        _episodes_list_gen[project_name] = _episodes_list_gen.get(project_name, 0) + 1
+
+
+def _clone_episodes_list(items: List[Dict]) -> List[Dict]:
+    """Return a copy of the episode list and its dicts so callers cannot mutate cached entries."""
+    return [
+        {**ep, "metadata": copy.deepcopy(ep["metadata"])} if "metadata" in ep else dict(ep)
+        for ep in items
+    ]
 
 
 def episode_has_target(ep_meta: Optional[Dict], lang_code: Optional[str] = None) -> bool:
@@ -258,9 +270,11 @@ def list_translated_episodes(project_name: str) -> List[str]:
 def list_episodes_with_metadata(project_name: str) -> List[Dict]:
     """Assemble the episode list with metadata for a project, cached until an episode
     in the project changes. Used by GET /projects/{name}/episodes."""
-    cached = _episodes_list_cache.get(project_name)
-    if cached is not None:
-        return cached
+    with _episodes_list_cache_lock:
+        cached = _episodes_list_cache.get(project_name)
+        if cached is not None:
+            return _clone_episodes_list(cached)
+        gen = _episodes_list_gen.get(project_name, 0)
 
     proj_dir = _safe_project_dir(project_name)
     episodes_dir = proj_dir / "episodes"
@@ -344,7 +358,9 @@ def list_episodes_with_metadata(project_name: str) -> List[Dict]:
             "metadata": client_meta,
         })
 
-    _episodes_list_cache[project_name] = result
+    with _episodes_list_cache_lock:
+        if _episodes_list_gen.get(project_name, 0) == gen:
+            _episodes_list_cache[project_name] = _clone_episodes_list(result)
     return result
 
 
@@ -518,11 +534,18 @@ def save_episode(
         invalidate_project_line_frequencies_cache(project_name, projects_root=projects_root)
         from utils.project_scan_cache import invalidate_project_scan_cache
         invalidate_project_scan_cache(project_name, projects_root=projects_root)
+        from services.universe import invalidate_overview_cache
+        invalidate_overview_cache([project_name], projects_root=projects_root)
     except Exception:
         invalidate_project_line_frequencies_cache(project_name)
         try:
             from utils.project_scan_cache import invalidate_project_scan_cache
             invalidate_project_scan_cache(project_name)
+        except Exception:
+            pass
+        try:
+            from services.universe import invalidate_overview_cache
+            invalidate_overview_cache([project_name])
         except Exception:
             pass
 
@@ -790,11 +813,18 @@ def delete_episode(project_name: str, episode_name: str) -> bool:
             invalidate_project_line_frequencies_cache(project_name, projects_root=projects_root)
             from utils.project_scan_cache import invalidate_project_scan_cache
             invalidate_project_scan_cache(project_name, projects_root=projects_root)
+            from services.universe import invalidate_overview_cache
+            invalidate_overview_cache([project_name], projects_root=projects_root)
         except Exception:
             invalidate_project_line_frequencies_cache(project_name)
             try:
                 from utils.project_scan_cache import invalidate_project_scan_cache
                 invalidate_project_scan_cache(project_name)
+            except Exception:
+                pass
+            try:
+                from services.universe import invalidate_overview_cache
+                invalidate_overview_cache([project_name])
             except Exception:
                 pass
         update_project_stats_on_change(project_name)
@@ -828,6 +858,7 @@ def rename_episode(project_name: str, old_name: str, new_name: str) -> bool:
 
     _invalidate_episode_metadata_cache(project_name, old_name, bump_version=False)
     _invalidate_episode_metadata_cache(project_name, new_name, bump_version=True)
+    _invalidate_episodes_list_cache(project_name)
 
     # Move the index entry with it, or the old name lingers as a phantom episode
     # until the next full backfill.
@@ -841,11 +872,18 @@ def rename_episode(project_name: str, old_name: str, new_name: str) -> bool:
         invalidate_project_line_frequencies_cache(project_name, projects_root=projects_root)
         from utils.project_scan_cache import invalidate_project_scan_cache
         invalidate_project_scan_cache(project_name, projects_root=projects_root)
+        from services.universe import invalidate_overview_cache
+        invalidate_overview_cache([project_name], projects_root=projects_root)
     except Exception:
         invalidate_project_line_frequencies_cache(project_name)
         try:
             from utils.project_scan_cache import invalidate_project_scan_cache
             invalidate_project_scan_cache(project_name)
+        except Exception:
+            pass
+        try:
+            from services.universe import invalidate_overview_cache
+            invalidate_overview_cache([project_name])
         except Exception:
             pass
     _index_episode(project_name, new_name, load_episode_metadata(project_name, new_name) or {}, ep_dir=new_dir)

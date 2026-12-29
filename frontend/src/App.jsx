@@ -1,5 +1,5 @@
 import { useState, useEffect, lazy, Suspense } from 'react';
-import { BrowserRouter as Router, Routes, Route, Navigate, useParams } from 'react-router-dom';
+import { BrowserRouter as Router, Routes, Route, Navigate, useParams, useLocation } from 'react-router-dom';
 import { MotionConfig } from 'framer-motion';
 // Eagerly loaded: always on screen (chrome + always-mounted widgets).
 import CommandPalette from './components/CommandPalette';
@@ -9,6 +9,7 @@ import ErrorBoundary from './components/common/ErrorBoundary';
 import LoadingFallback from './components/common/LoadingFallback';
 import { Page, PageHeader } from './components/ui';
 import { isMotionReduced, subscribeMotion } from './utils/motion';
+import { useDocumentTitle } from './hooks/useDocumentTitle';
 
 // Route components are code-split with automatic reload retry on stale Vite/HMR chunks
 const lazyWithRetry = (componentImport) =>
@@ -46,6 +47,27 @@ import { api, AUTH_STORAGE_KEY } from './api';
 function KeyedEpisodeView() {
     const { projectName, episodeName } = useParams();
     return <EpisodeView key={`${projectName}/${episodeName}`} />;
+}
+
+const STATIC_ROUTE_TITLES = {
+    '/': 'Library',
+    '/library': 'Library',
+    '/activity': 'Activity',
+    '/queue': 'Activity',
+    '/autopilot': 'Activity',
+    '/review': 'Review',
+    '/settings': 'Settings',
+    '/system': 'System',
+    '/health': 'System',
+    '/dashboard': 'System',
+};
+
+function RouteTitleManager({ needsSetup }) {
+    const { pathname } = useLocation();
+    const isDynamic = pathname.startsWith('/project/');
+    const staticTitle = needsSetup ? 'Setup' : STATIC_ROUTE_TITLES[pathname];
+    useDocumentTitle(staticTitle, needsSetup || !isDynamic);
+    return null;
 }
 
 
@@ -122,7 +144,7 @@ function App() {
 
     if (needsLogin) {
         return (
-            <ErrorBoundary title="Authentication Error">
+            <ErrorBoundary title="Authentication Error" standalone headingAs="h1">
                 <LoginPage create={noLoginYet} setupAllowed={setupAllowed} onLoggedIn={() => { setNoLoginYet(false); setNeedsLogin(false); }} />
             </ErrorBoundary>
         );
@@ -130,8 +152,9 @@ function App() {
 
     return (
         <MotionConfig reducedMotion={motionReduced ? 'always' : 'user'}>
-        <ErrorBoundary title="Application Error">
+        <ErrorBoundary title="Application Error" standalone headingAs="h1">
             <Router basename={window.__OMNISUB_BASE__ || undefined}>
+                <RouteTitleManager needsSetup={needsSetup} />
                 <JobProvider>
                     <ToastProvider>
                       <DialogProvider>
@@ -141,9 +164,15 @@ function App() {
                             </Suspense>
                         )}
                         <div className="flex flex-col min-h-screen bg-slate-50 dark:bg-gray-900 font-sans text-gray-900 dark:text-white">
+                            <a
+                                href="#main-content"
+                                className="sr-only focus:not-sr-only focus:fixed focus:left-4 focus:top-3 focus:z-[120] focus:inline-flex focus:items-center focus:rounded-lg focus:bg-indigo-600 focus:px-4 focus:py-2 focus:text-sm focus:font-semibold focus:text-white focus:shadow-lg focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-300 focus-visible:ring-offset-2"
+                            >
+                                Skip to main content
+                            </a>
                             <TopBar />
-                            <div className="flex-1 relative">
-                                <ErrorBoundary title="Page Load Error">
+                            <main id="main-content" tabIndex={-1} className="flex-1 relative focus:outline-none">
+                                <ErrorBoundary title="Page Load Error" headingAs="h2">
                                     <Suspense fallback={<LoadingFallback message="Loading view..." />}>
                                         <Routes>
                                             <Route path="/" element={<LibraryPage />} />
@@ -168,7 +197,7 @@ function App() {
                                         </Routes>
                                     </Suspense>
                                 </ErrorBoundary>
-                            </div>
+                            </main>
                         </div>
 
                         <CommandPalette />

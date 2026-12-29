@@ -1,6 +1,7 @@
 import { memo, useCallback, useMemo } from 'react';
 import { Copy } from 'lucide-react';
 import { useToast } from '../../context/ToastContext';
+import { copyText } from '../../utils/clipboard';
 import VirtualizedLogList from '../common/VirtualizedLogList';
 import { Button, Modal } from '../ui';
 
@@ -23,12 +24,8 @@ const QueueLogsModal = memo(function QueueLogsModal({ logs, onClose }) {
         [lines],
     );
     const copy = useCallback(async () => {
-        try {
-            await navigator.clipboard.writeText(lines.join('\n'));
-            toast.info('Log copied.');
-        } catch {
-            toast.error('Could not copy the log.');
-        }
+        if (await copyText(lines.join('\n'))) toast.info('Log copied.');
+        else toast.error('Could not copy the log.');
     }, [lines, toast]);
     return (
         <Modal

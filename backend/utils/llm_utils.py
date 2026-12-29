@@ -298,6 +298,64 @@ def parse_glossary_from_text(text: str) -> dict:
     return {"terms": []}
 
 
+def attach_local_quotes(
+    terms: List[Dict[str, Any]],
+    source_lines: Optional[List[str]],
+    field: str = "context_quote",
+    max_len: int = 200,
+) -> List[Dict[str, Any]]:
+    """Populate missing context quotes/snippets locally by matching each term against source_lines.
+
+    Matches case-insensitively (preferring a whole-word boundary match and falling back
+    to a substring match). Existing non-empty values for ``field`` are preserved.
+    """
+    if not terms or not source_lines:
+        return terms
+
+    cleaned_lines: List[Tuple[str, str]] = []
+    for line in source_lines:
+        if isinstance(line, str):
+            normalized = " ".join(line.split())
+            if normalized:
+                cleaned_lines.append((normalized, normalized.lower()))
+
+    if not cleaned_lines:
+        return terms
+
+    for item in terms:
+        if not isinstance(item, dict):
+            continue
+        existing = item.get(field)
+        if isinstance(existing, str) and existing.strip():
+            continue
+
+        term_str = str(item.get("term") or item.get("source") or "").strip()
+        if not term_str:
+            continue
+
+        term_lower = term_str.lower()
+        boundary_re = re.compile(r'(?<!\w)' + re.escape(term_lower) + r'(?!\w)')
+
+        matched_line: Optional[str] = None
+        substring_fallback: Optional[str] = None
+        for orig_line, lower_line in cleaned_lines:
+            if term_lower not in lower_line:
+                continue
+            if boundary_re.search(lower_line):
+                matched_line = orig_line
+                break
+            if substring_fallback is None:
+                substring_fallback = orig_line
+
+        chosen = matched_line or substring_fallback
+        if chosen:
+            if max_len > 0 and len(chosen) > max_len:
+                chosen = chosen[: max_len - 1].rstrip() + "…"
+            item[field] = chosen
+
+    return terms
+
+
 def _lookup_source_line(source_lines: Optional[Any], idx: int) -> Optional[str]:
     """Resolve a 1-based line index against an optional sequence or mapping of source lines."""
     if not source_lines:

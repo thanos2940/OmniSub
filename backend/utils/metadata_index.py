@@ -331,9 +331,34 @@ def list_with_review(project: Optional[str] = None) -> List[Tuple[str, str]]:
             if project is not None:
                 sql += " AND project = ?"
                 params.append(project)
+            sql += " ORDER BY project, episode"
             return [(r["project"], r["episode"]) for r in c.execute(sql, params).fetchall()]
     except Exception as e:
         logger.warning(f"metadata_index list_with_review failed: {e}")
+        return []
+
+
+def list_with_review_counts(project: Optional[str] = None) -> List[Tuple[str, str, int]]:
+    """Episodes that have at least one needs_review line along with their indexed
+    ``needs_review`` count, deterministically ordered by ``(project, episode)``."""
+    try:
+        with _conn() as c:
+            sql = (
+                "SELECT project, episode, needs_review "
+                "FROM episodes_index "
+                "WHERE needs_review > 0 AND disabled = 0"
+            )
+            params: list = []
+            if project is not None:
+                sql += " AND project = ?"
+                params.append(project)
+            sql += " ORDER BY project, episode"
+            return [
+                (r["project"], r["episode"], int(r["needs_review"] or 0))
+                for r in c.execute(sql, params).fetchall()
+            ]
+    except Exception as e:
+        logger.warning(f"metadata_index list_with_review_counts failed: {e}")
         return []
 
 
@@ -1338,6 +1363,9 @@ class MetadataIndex:
 
     def list_with_review(self, project: Optional[str] = None) -> List[Tuple[str, str]]:
         return list_with_review(project)
+
+    def list_with_review_counts(self, project: Optional[str] = None) -> List[Tuple[str, str, int]]:
+        return list_with_review_counts(project)
 
     def count_review(self, project: Optional[str] = None) -> int:
         return count_review(project)

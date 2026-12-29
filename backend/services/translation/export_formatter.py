@@ -22,6 +22,28 @@ import utils.subtitle_fixer as subtitle_fixer
 
 logger = logging.getLogger(__name__)
 _dir_listing_cache_lock = threading.Lock()
+_output_path_locks_guard = threading.Lock()
+_output_path_locks: Dict[str, threading.RLock] = {}
+
+
+def _normalize_output_lock_key(path: Path) -> str:
+    """Return an OS-normalized canonical key for serializing writes to the same output path."""
+    try:
+        resolved = os.path.abspath(os.fspath(path))
+    except Exception:
+        resolved = str(path)
+    return os.path.normcase(os.path.normpath(resolved))
+
+
+def _get_output_path_lock(path: Path) -> threading.RLock:
+    """Return the persistent per-normalized-path re-entrant lock (never evicted)."""
+    key = _normalize_output_lock_key(path)
+    with _output_path_locks_guard:
+        lock = _output_path_locks.get(key)
+        if lock is None:
+            lock = threading.RLock()
+            _output_path_locks[key] = lock
+        return lock
 
 
 def _apply_output_conformance(
@@ -368,28 +390,32 @@ def _atomic_write_text(path: Path, content: str, encoding: str = "utf-8-sig") ->
     never a half-written file. The temp file is removed on failure. The file gets the usual
     permissions (0666 less the umask), not the temp file's owner-only 0600: a media server that
     runs as another user must be able to read it.
+
+    Serialized per normalized output path so concurrent parallel batch exports never collide
+    on ``os.replace`` to the same destination file.
     """
     path = Path(path)
-    fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp")
-    try:
-        with os.fdopen(fd, "w", encoding=encoding, newline="") as f:
-            f.write(content)
-            f.flush()
+    with _get_output_path_lock(path):
+        fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp")
+        try:
+            with os.fdopen(fd, "w", encoding=encoding, newline="") as f:
+                f.write(content)
+                f.flush()
+                try:
+                    os.fsync(f.fileno())
+                except OSError:
+                    pass
             try:
-                os.fsync(f.fileno())
+                os.chmod(tmp_name, _FILE_MODE)
+            except OSError:
+                pass   # a share that ignores modes (SMB, some NAS mounts)
+            os.replace(tmp_name, path)
+        except BaseException:
+            try:
+                os.unlink(tmp_name)
             except OSError:
                 pass
-        try:
-            os.chmod(tmp_name, _FILE_MODE)
-        except OSError:
-            pass   # a share that ignores modes (SMB, some NAS mounts)
-        os.replace(tmp_name, path)
-    except BaseException:
-        try:
-            os.unlink(tmp_name)
-        except OSError:
-            pass
-        raise
+            raise
 
 
 def _foreign_blocked(path: Path, metadata: Dict, protect: bool, force: bool) -> bool:
@@ -490,14 +516,17 @@ def _ass_rows_to_srt(
     timing and text collapse to one cue.
     """
     from utils.ass_parser import _srt_timecode_to_ms, strip_ass_overrides_to_plain_text
+    from utils.srt_parser import normalize_srt_cue_text
 
     cues, seen = [], set()
     for r in rows:
         meta = r.get("_ass") or {}
         if meta.get("kind") != "dialogue" or meta.get("translatable") is False:
             continue
-        text = strip_ass_overrides_to_plain_text(
-            get_entry_translation(r, tgt_lang, primary_lang_code=primary_lang_code)
+        text = normalize_srt_cue_text(
+            strip_ass_overrides_to_plain_text(
+                get_entry_translation(r, tgt_lang, primary_lang_code=primary_lang_code)
+            )
         )
         if not text:
             continue
@@ -554,11 +583,12 @@ def _write_plain_srt_companion(rows: List[Dict], media_file: Path, tgt_lang: str
             return None
         from services.subtitle_timing import apply_export_offset
         content = apply_export_offset(content, "srt", (metadata or {}).get("timing_offset_ms"))
-        if _foreign_blocked(path, metadata or {}, protect, force):
-            logger.warning(f"Not writing SRT companion '{path}': a subtitle Omnisub did not write is already there.")
-            return None
-        _atomic_write_text(path, content, "utf-8-sig")
-        _register_written(path, project_name, episode_name)
+        with _get_output_path_lock(path):
+            if _foreign_blocked(path, metadata or {}, protect, force):
+                logger.warning(f"Not writing SRT companion '{path}': a subtitle Omnisub did not write is already there.")
+                return None
+            _atomic_write_text(path, content, "utf-8-sig")
+            _register_written(path, project_name, episode_name)
         return str(path)
     except Exception as e:
         logger.error(f"Could not write plain SRT companion '{path}': {e}")
@@ -739,21 +769,22 @@ def auto_export_translated_subtitle(
                 try:
                     if not target_srt_path.parent.exists():
                         raise FileNotFoundError(f"Output directory does not exist or is unreachable: '{target_srt_path.parent}'.")
-                    if _foreign_blocked(target_srt_path, metadata, protect, force):
-                        msg = (f"Not exported: '{target_srt_path.name}' already exists and was not written by Omnisub "
-                               f"(protected). Export manually to replace it.")
-                        logger.warning(f"{msg} [{project_name}/{episode_name}]")
-                        metadata["translation_warning"] = msg
-                        storage.save_episode_metadata(project_name, episode_name, metadata)
-                        main_written = False
-                    else:
-                        _atomic_write_text(target_srt_path, translated_srt_content, "utf-8-sig")
-                        _register_written(target_srt_path, project_name, episode_name)
-                        logger.info(f"Auto-exported translated subtitle next to media: {target_srt_path}")
-                        prev_path = metadata.get("arr_target_path") if is_primary_lang else (metadata.get("arr_target_paths") or {}).get(tgt_lang)
-                        _remove_superseded_target(prev_path, target_srt_path, metadata,
-                                                  source_is_srt=(original_ext or "").lstrip(".").lower() == "srt")
-                        main_written = True
+                    with _get_output_path_lock(target_srt_path):
+                        if _foreign_blocked(target_srt_path, metadata, protect, force):
+                            msg = (f"Not exported: '{target_srt_path.name}' already exists and was not written by Omnisub "
+                                   f"(protected). Export manually to replace it.")
+                            logger.warning(f"{msg} [{project_name}/{episode_name}]")
+                            metadata["translation_warning"] = msg
+                            storage.save_episode_metadata(project_name, episode_name, metadata)
+                            main_written = False
+                        else:
+                            _atomic_write_text(target_srt_path, translated_srt_content, "utf-8-sig")
+                            _register_written(target_srt_path, project_name, episode_name)
+                            logger.info(f"Auto-exported translated subtitle next to media: {target_srt_path}")
+                            prev_path = metadata.get("arr_target_path") if is_primary_lang else (metadata.get("arr_target_paths") or {}).get(tgt_lang)
+                            _remove_superseded_target(prev_path, target_srt_path, metadata,
+                                                      source_is_srt=(original_ext or "").lstrip(".").lower() == "srt")
+                            main_written = True
 
                     if ext in ("ass", "ssa") and not _has_translated_srt_sibling(
                         project_name, episode_name, tgt_lang, proj_meta=proj_meta

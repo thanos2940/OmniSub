@@ -412,3 +412,79 @@ def test_single_episode_helpers_remain_backward_compatible(tmp_path):
     # _prepare_srt_content without ep_meta
     srt = episodes_router._prepare_srt_content("SingleCompat", ep, ep_data, gc, "el")
     assert "Γεια επεισόδιο 1" in srt
+
+
+@pytest.mark.asyncio
+async def test_parallel_batch_export_serializes_colliding_output_paths(tmp_path, monkeypatch):
+    """Concurrent writes to the same normalized output path are serialized without colliding."""
+    proj = "CollidingPathShow"
+    _, season_dir, ep_names, media_files = _seed_season(tmp_path, proj, num_episodes=4)
+    # Point all 4 episodes at the exact same media file (with varied path formatting) so they collide
+    shared_media = media_files[ep_names[0]]
+    for idx, ep in enumerate(ep_names):
+        ep_meta = storage.load_episode_metadata(proj, ep) or {}
+        if idx % 2 == 0:
+            ep_meta["arr_media_path"] = str(shared_media)
+        else:
+            # Same normalized destination path using non-normalized relative segment
+            ep_meta["arr_media_path"] = str(shared_media.parent / "." / shared_media.name)
+        storage.save_episode_metadata(proj, ep, ep_meta)
+
+    expected_out = season_dir / f"{shared_media.stem}.el.srt"
+    expected_key = export_formatter._normalize_output_lock_key(expected_out)
+    active_writes = 0
+    peak_writes = 0
+    target_writes = 0
+    guard = threading.Lock()
+    orig_replace = export_formatter.os.replace
+
+    def slow_replace(src, dst):
+        nonlocal active_writes, peak_writes, target_writes
+        is_target = export_formatter._normalize_output_lock_key(Path(dst)) == expected_key
+        if not is_target:
+            return orig_replace(src, dst)
+        with guard:
+            active_writes += 1
+            target_writes += 1
+            peak_writes = max(peak_writes, active_writes)
+        try:
+            time.sleep(0.02)
+            return orig_replace(src, dst)
+        finally:
+            with guard:
+                active_writes -= 1
+
+    monkeypatch.setattr(export_formatter.os, "replace", slow_replace)
+
+    resp = await episodes_router.batch_export_to_path(proj, BatchDownloadRequest(episodes=ep_names))
+    assert resp["exported"] == ep_names
+    assert resp["failed"] == []
+    assert target_writes == 4
+    assert peak_writes == 1
+    assert expected_out.exists()
+
+
+@pytest.mark.asyncio
+async def test_resolve_all_review_items_episode_scope_and_broadcast(tmp_path, monkeypatch):
+    """resolve_all_review_items preserves optional episode scoping and broadcasts review_updated."""
+    proj = "ReviewScopeBroadcast"
+    _, season_dir, ep_names, _ = _seed_season(tmp_path, proj, num_episodes=2, needs_review=True)
+
+    events = []
+    monkeypatch.setattr(
+        review_router,
+        "_broadcast_review_updated",
+        lambda **kwargs: events.append(kwargs),
+    )
+
+    resp = await review_router.resolve_all_review_items(proj, episode=ep_names[0])
+    assert resp["status"] == "resolved"
+    assert resp["count"] == 1
+    assert resp["episode"] == ep_names[0]
+    assert resp["delivered_episodes"] == [ep_names[0]]
+    assert (season_dir / f"{proj}.{ep_names[0]}.el.srt").exists()
+    assert not (season_dir / f"{proj}.{ep_names[1]}.el.srt").exists()
+    assert len(events) == 1
+    assert events[0]["project_name"] == proj
+    assert events[0]["action"] == "resolve_all"
+    assert events[0]["episode"] == ep_names[0]
