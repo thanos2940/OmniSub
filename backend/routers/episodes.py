@@ -805,7 +805,13 @@ def _retranslate_episode_sync(
     timestamp = int(datetime.now(timezone.utc).timestamp())
     safe_model_tag = model.replace("/", "_").replace(":", "_").replace(".", "_")
     comparison_key = f"compare_{timestamp}_{safe_model_tag}"
-    target_lang_name = request.target_language_name or metadata.get("target_language", "Greek")
+    from utils.language_codes import resolve_target_language
+    target_code, target_lang_name, is_primary = resolve_target_language(
+        metadata.get("target_language") or "Greek",
+        request.lang,
+        request.target_language_name,
+    )
+    lang_param = "" if is_primary else target_code
 
     options = {
         "model": model,
@@ -858,7 +864,7 @@ def _retranslate_episode_sync(
                 "already_active": True
             }
 
-        item_id = enqueue_translation(project_name, episode_name, PRIORITY_MANUAL, options)
+        item_id = enqueue_translation(project_name, episode_name, PRIORITY_MANUAL, options, lang=lang_param)
     
     return {
         "job_id": f"bg_{item_id}",

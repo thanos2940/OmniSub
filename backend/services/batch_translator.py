@@ -30,7 +30,7 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 
 from utils.translation_queue import TranslationQueue
 from utils import storage
-from utils.language_codes import to_code
+from utils.language_codes import resolve_target_language, to_code
 from utils.srt_parser import (
     build_scene_ast,
     build_macro_chunks,
@@ -119,11 +119,11 @@ def _resolve_item_routing(item: Dict, proj_meta: Dict, config: Dict) -> Tuple[Di
         except Exception:
             options = {}
 
-    req_lang = item.get("lang") or ""
-    primary_code = to_code(proj_meta.get("target_language", "Greek"))
-    is_primary = (req_lang == "" or req_lang == primary_code)
-    target_code = primary_code if is_primary else req_lang
-    target_name = options.get("target_language_name") or proj_meta.get("target_language", "Greek")
+    target_code, target_name, is_primary = resolve_target_language(
+        proj_meta.get("target_language") or "Greek",
+        item.get("lang"),
+        options.get("target_language_name"),
+    )
 
     model = (
         options.get("model")

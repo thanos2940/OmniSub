@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from utils import storage
-from utils.language_codes import to_code as get_lang_code
+from utils.language_codes import resolve_target_language, to_code as get_lang_code
 from utils.rate_limiter import per_model_rate_limiter, active_model_var
 from utils.storage_modules.atomic_io import write_json_atomic
 from utils.text_normalize import normalize_japanese_term
@@ -371,11 +371,11 @@ async def process_translation_item(*args, **kwargs) -> None:
 
         project_meta = await asyncio.to_thread(storage.load_project_metadata, project_name) or {}
 
-        req_lang_code = item.get("lang") or ""
-        primary_code = get_lang_code(project_meta.get("target_language", "Greek"))
-        is_primary_lang = (req_lang_code == "" or req_lang_code == primary_code)
-        target_lang_name = options.get("target_language_name") or project_meta.get("target_language", "Greek")
-        tgt_lang = primary_code if is_primary_lang else req_lang_code
+        tgt_lang, target_lang_name, is_primary_lang = resolve_target_language(
+            project_meta.get("target_language") or "Greek",
+            item.get("lang"),
+            options.get("target_language_name"),
+        )
         lang_meta_key = None if is_primary_lang else tgt_lang
 
         current_src_fp = ep_meta.get("arr_sub_fingerprint")
