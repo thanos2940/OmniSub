@@ -93,7 +93,7 @@ export default function ActivityPage() {
         if (!openLogJobId) return null;
         const job = state.activeJobs?.[openLogJobId]
             || Object.values(state.activeJobs || {}).find(j => j && j.id === openLogJobId);
-        return job ? (job.logs || EMPTY_LINES) : null;
+        return job && Array.isArray(job.logs) && job.logs.length > 0 ? job.logs : null;
     }, linesEqual);
 
     const prevLogsRef = useRef(null);

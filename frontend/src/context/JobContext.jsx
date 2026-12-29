@@ -152,6 +152,8 @@ const describeJob = (job) => {
     return type;
 };
 
+const EMPTY_LOGS = Object.freeze([]);
+
 // A snapshot job in the shape every consumer of activeJobs has always read.
 const jobCard = (job, startedEntry) => {
     const meta = startedEntry?.metadata || {};
@@ -164,7 +166,7 @@ const jobCard = (job, startedEntry) => {
         status: job.status || 'running',
         progress: typeof job.progress === 'number' ? job.progress : 0,
         message: job.message || '',
-        logs: Array.isArray(job.logs) ? job.logs : [],
+        logs: Array.isArray(job.logs) && job.logs.length > 0 ? job.logs : EMPTY_LOGS,
         project_name: project,
         episode_name: episode,
         metadata: { ...meta, projectId: project, episodeName: episode, link: job.link || meta.link || linkFor(project, episode) },
@@ -191,7 +193,7 @@ const queueCard = (row) => {
         status: row.status === 'orphaned' ? 'orphaned' : 'running',
         progress: typeof row.progress === 'number' ? row.progress : 0,
         message: row.message || units || (row.status === 'orphaned' ? 'Marked running, but nothing is working on it.' : ''),
-        logs: [],
+        logs: EMPTY_LOGS,
         project_name: row.project || null,
         episode_name: row.episode || null,
         metadata: {
@@ -218,7 +220,7 @@ const startingCard = (entry) => ({
     status: 'pending',
     progress: 0,
     message: 'Starting…',
-    logs: [],
+    logs: EMPTY_LOGS,
     project_name: entry.metadata?.projectId || null,
     episode_name: entry.metadata?.episodeName || null,
     metadata: entry.metadata || {},
@@ -344,7 +346,7 @@ export const JobProvider = ({ children }) => {
                         status: 'cancelled',
                         progress: 0,
                         message: 'No longer on the server',
-                        logs: [],
+                        logs: EMPTY_LOGS,
                         project_name: entry?.metadata?.projectId || null,
                         episode_name: entry?.metadata?.episodeName || null,
                         metadata: entry?.metadata || {},
