@@ -195,6 +195,37 @@ class TestQueueVersioningAndUpsert:
         assert r2.status_code == 200
         assert r2.headers["etag"] != etag1
 
+    def test_version_moves_in_the_transaction_that_changes_the_rows(self, tmp_path: Path):
+        """The bump and the rows are one commit: written together, undone together - for raw SQL (one statement over
+        several rows too) and for enqueue_many's multi-row INSERT."""
+        db = tmp_path / "same_transaction.db"
+        q = _fresh_queue(db)
+        q.enqueue_many([{"project_name": "ShowT", "episode_name": f"S01E{i:02d}"} for i in range(1, 6)])
+        outside = sqlite3.connect(db, isolation_level=None)   # another program: knows nothing of TranslationQueue
+        watcher = sqlite3.connect(db, isolation_level=None)
+
+        def version(conn) -> int:
+            return conn.execute("SELECT value FROM queue_meta WHERE key = 'state_version'").fetchone()[0]
+
+        try:
+            start = version(watcher)
+            assert start >= 5
+            for end in ("ROLLBACK", "COMMIT"):
+                outside.execute("BEGIN IMMEDIATE")
+                changed = outside.execute("UPDATE translation_queue SET status = 'failed' WHERE project_name = 'ShowT'")
+                assert changed.rowcount == 5
+                assert version(outside) > start
+                assert version(watcher) == start
+                outside.execute(end)
+                assert (version(watcher) > start) == (end == "COMMIT")
+
+            before = version(watcher)
+            outside.execute("DELETE FROM translation_queue WHERE episode_name = 'S01E05'")
+            assert version(watcher) > before
+        finally:
+            outside.close()
+            watcher.close()
+
     def test_mutation_methods_call_changed_and_bump_version(self, tmp_path: Path, monkeypatch):
         db = tmp_path / "changed_methods.db"
         q = _fresh_queue(db)

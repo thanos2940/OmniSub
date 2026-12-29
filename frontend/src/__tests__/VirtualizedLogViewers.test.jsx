@@ -357,6 +357,32 @@ describe('QueueLogsModal virtualization, copy, and ActivityPage polling isolatio
         expect(toast.info).toHaveBeenCalledWith('Log copied.');
     });
 
+    it('copies without navigator.clipboard (plain HTTP): the text is selected inside the open dialog, outside it is inert', async () => {
+        Object.defineProperty(navigator, 'clipboard', { configurable: true, value: undefined });
+        const copied = [];
+        document.execCommand = vi.fn(() => {
+            const field = document.querySelector('textarea');
+            copied.push({ text: field.value, inDialog: !!field.closest('dialog[open]') });
+            return copied.length === 1;
+        });
+        try {
+            render(<QueueLogsModal logs={{ title: 'Episode 01', lines: ['first', 'second'] }} onClose={vi.fn()} />);
+            const button = screen.getByRole('button', { name: /copy/i });
+
+            await act(async () => { fireEvent.click(button); });
+            expect(copied).toEqual([{ text: 'first\nsecond', inDialog: true }]);
+            expect(toast.info).toHaveBeenCalledWith('Log copied.');
+            expect(toast.error).not.toHaveBeenCalled();
+            expect(document.querySelector('textarea')).toBeNull();
+
+            await act(async () => { fireEvent.click(button); });   // the browser refuses
+            expect(toast.error).toHaveBeenCalledWith('Could not copy the log.');
+            expect(document.querySelector('textarea')).toBeNull();
+        } finally {
+            delete document.execCommand;
+        }
+    });
+
     it('commits zero QueueLogsModal updates and zero regex calls across 8 unchanged ActivityPage polling ticks', async () => {
         const lines1000 = makeJobLines(1000);
         api.getQueue.mockResolvedValue({

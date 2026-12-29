@@ -20,7 +20,9 @@ export async function copyText(str) {
     ta.style.left = '-9999px';
     ta.style.opacity = '0';
     const prevFocus = document.activeElement;
-    document.body.appendChild(ta);
+    // An open modal dialog makes the rest of the page inert: text outside it cannot be selected, so nothing would be copied.
+    const host = prevFocus?.closest?.('dialog[open]') || [...document.querySelectorAll('dialog[open]')].pop() || document.body;
+    host.appendChild(ta);
     let ok = false;
     try {
         ta.select();
@@ -29,7 +31,7 @@ export async function copyText(str) {
     } catch {
         ok = false;
     } finally {
-        document.body.removeChild(ta);
+        ta.remove();
         if (prevFocus && typeof prevFocus.focus === 'function' && prevFocus.isConnected) {
             prevFocus.focus({ preventScroll: true });
         }
