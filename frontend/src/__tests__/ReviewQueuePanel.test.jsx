@@ -1,4 +1,4 @@
-import { render, screen, fireEvent, waitFor, act } from '@testing-library/react';
+import { render, screen, fireEvent, waitFor, act, within } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 
@@ -740,6 +740,244 @@ describe('ReviewQueuePanel', () => {
             global.ResizeObserver = OriginalResizeObserver;
         }
     });
+
+    it('requests limit=40&offset=0 on mount, shows total in badge and resolve-all prompt, and loads next page on scroll', async () => {
+        const page1 = Array.from({ length: 40 }, (_, i) => makeItem(i, { translated: `Page1 line ${i}` }));
+        const page2 = Array.from({ length: 40 }, (_, i) => makeItem(40 + i, { translated: `Page2 line ${40 + i}` }));
+
+        api.getReviewQueue
+            .mockResolvedValueOnce({
+                status: 200,
+                headers: { etag: 'W/"review-page-1"' },
+                data: { items: page1, count: 40, total: 120, limit: 40, offset: 0, has_more: true },
+            })
+            .mockResolvedValueOnce({
+                status: 200,
+                headers: { etag: 'W/"review-page-2"' },
+                data: { items: page2, count: 40, total: 120, limit: 40, offset: 40, has_more: true },
+            });
+
+        const { container } = render(
+            <MemoryRouter>
+                <ReviewQueuePanel projectName="ShowA" />
+            </MemoryRouter>
+        );
+
+        await waitFor(() => {
+            expect(document.getElementById(`queue-item-${getRowKey(page1[39], 'ShowA')}`)).toBeInTheDocument();
+        });
+
+        expect(api.getReviewQueue).toHaveBeenNthCalledWith(
+            1,
+            'ShowA',
+            null,
+            expect.objectContaining({ limit: 40, offset: 0, etag: null })
+        );
+        expect(screen.getByText('120')).toBeInTheDocument();
+
+        // Scroll near the bottom of page 1 to trigger page 2 fetch while virtualizing rows
+        const scrollContainer = container.querySelector('.max-h-\\[600px\\]');
+        Object.defineProperty(scrollContainer, 'clientHeight', { value: 600, configurable: true });
+        scrollContainer.scrollTop = 40 * 112 - 650;
+        fireEvent.scroll(scrollContainer);
+
+        await waitFor(() => {
+            expect(api.getReviewQueue).toHaveBeenNthCalledWith(
+                2,
+                'ShowA',
+                null,
+                expect.objectContaining({ limit: 40, offset: 40 })
+            );
+        });
+        // Scroll down to page 2's end -> page2[39] mounts while page1[0] is virtualized out
+        scrollContainer.scrollTop = 79 * 112 - 500;
+        fireEvent.scroll(scrollContainer);
+        await waitFor(() => {
+            expect(document.getElementById(`queue-item-${getRowKey(page2[39], 'ShowA')}`)).toBeInTheDocument();
+        });
+        expect(document.getElementById(`queue-item-${getRowKey(page1[0], 'ShowA')}`)).not.toBeInTheDocument();
+        expect(container.querySelectorAll('[id^="queue-item-"]').length).toBeLessThanOrEqual(30);
+
+        // Resolve All confirmation should display the full total (120), not just loaded rows
+        dialogs.confirm.mockResolvedValueOnce(false);
+        fireEvent.click(screen.getByRole('button', { name: /Resolve All/i }));
+        await waitFor(() => {
+            expect(dialogs.confirm).toHaveBeenCalledWith(expect.objectContaining({
+                message: expect.stringContaining('120 lines'),
+            }));
+        });
+    });
+
+    it('sends If-None-Match etag on refresh and preserves queue on HTTP 304', async () => {
+        const page1 = [
+            makeItem(0, { project_name: 'ShowA', translated: 'Keep me 0' }),
+            makeItem(1, { project_name: 'ShowA', translated: 'Keep me 1' }),
+        ];
+
+        api.getGlobalReviewQueue
+            .mockResolvedValueOnce({
+                status: 200,
+                headers: { etag: 'W/"global-etag-1"' },
+                data: { items: page1, count: 2, total: 2, limit: 40, offset: 0, has_more: false },
+            })
+            .mockResolvedValueOnce({
+                status: 304,
+                headers: { etag: 'W/"global-etag-1"' },
+                data: '',
+            });
+
+        render(
+            <MemoryRouter initialEntries={['/review']}>
+                <ReviewQueuePanel />
+            </MemoryRouter>
+        );
+
+        await waitFor(() => {
+            expect(document.getElementById(`queue-item-${getRowKey(page1[1])}`)).toBeInTheDocument();
+        });
+
+        expect(api.getGlobalReviewQueue).toHaveBeenNthCalledWith(
+            1,
+            { limit: 40, offset: 0 },
+            { etag: null }
+        );
+
+        fireEvent.click(screen.getByRole('button', { name: 'Refresh Queue' }));
+
+        await waitFor(() => {
+            expect(api.getGlobalReviewQueue).toHaveBeenNthCalledWith(
+                2,
+                { limit: 40, offset: 0 },
+                { etag: 'W/"global-etag-1"' }
+            );
+        });
+
+        // Items remain intact after 304 response
+        expect(document.getElementById(`queue-item-${getRowKey(page1[0])}`)).toBeInTheDocument();
+        expect(document.getElementById(`queue-item-${getRowKey(page1[1])}`)).toBeInTheDocument();
+    });
+
+    it('scopes Resolve All to activeEpisodeFilter and passes episode to api.resolveAllReviewItems (P3-1)', async () => {
+        const ep1Items = [
+            makeItem(0, { episode: 'S01E01', translated: 'Line 1' }),
+            makeItem(1, { episode: 'S01E01', translated: 'Line 2' }),
+        ];
+        api.getReviewQueue.mockResolvedValueOnce({
+            status: 200,
+            headers: {},
+            data: { items: ep1Items, count: 2, total: 2, limit: 40, offset: 0, has_more: false },
+        });
+        dialogs.confirm.mockResolvedValueOnce(true);
+
+        render(
+            <MemoryRouter initialEntries={['/review?project=ShowA&episode=S01E01']}>
+                <ReviewQueuePanel projectName="ShowA" />
+            </MemoryRouter>
+        );
+
+        await waitFor(() => {
+            expect(document.getElementById(`queue-item-${getRowKey(ep1Items[0], 'ShowA')}`)).toBeInTheDocument();
+        });
+
+        fireEvent.click(screen.getByRole('button', { name: /Resolve All/i }));
+
+        await waitFor(() => {
+            expect(dialogs.confirm).toHaveBeenCalledWith(expect.objectContaining({
+                title: expect.stringContaining('S01E01'),
+                message: expect.stringContaining('2 lines'),
+            }));
+            expect(api.resolveAllReviewItems).toHaveBeenCalledWith('ShowA', 'S01E01');
+        });
+    });
+
+    it('shows loadError with Retry button instead of false "all caught up" on fetch failure (P3-10)', async () => {
+        const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+        const recoveredItem = makeItem(0, { translated: 'Recovered line' });
+        api.getReviewQueue
+            .mockRejectedValueOnce(new Error('Network down'))
+            .mockResolvedValueOnce({
+                status: 200,
+                headers: {},
+                data: { items: [recoveredItem], count: 1, total: 1, limit: 40, offset: 0, has_more: false },
+            });
+
+        render(
+            <MemoryRouter>
+                <ReviewQueuePanel projectName="ShowA" />
+            </MemoryRouter>
+        );
+
+        await waitFor(() => {
+            expect(screen.getByRole('alert')).toBeInTheDocument();
+        });
+        expect(screen.getByText(/Network down/i)).toBeInTheDocument();
+        expect(screen.queryByText(/all caught up/i)).not.toBeInTheDocument();
+
+        fireEvent.click(screen.getByRole('button', { name: /Retry/i }));
+
+        await waitFor(() => {
+            expect(document.getElementById(`queue-item-${getRowKey(recoveredItem, 'ShowA')}`)).toBeInTheDocument();
+        });
+        expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+        errorSpy.mockRestore();
+    });
+
+    it('supports Cmd+Enter (metaKey) in ReviewQueuePanel and ReviewLineResolver and editable target translation in Promote to Glossary (P3-10)', async () => {
+        const item = makeItem(0, {
+            original: 'Welcome to the Shadow Garden, hero.',
+            translated: 'Καλώς ήρθες στον Κήπο των Σκιών, ήρωα.',
+        });
+        api.getReviewQueue.mockResolvedValueOnce({
+            status: 200,
+            headers: {},
+            data: { items: [item], count: 1, total: 1, limit: 40, offset: 0, has_more: false },
+        });
+
+        render(
+            <MemoryRouter>
+                <ReviewQueuePanel projectName="ShowA" />
+            </MemoryRouter>
+        );
+
+        const rowKey = getRowKey(item, 'ShowA');
+        await waitFor(() => {
+            expect(document.getElementById(`queue-item-${rowKey}`)).toBeInTheDocument();
+        });
+
+        // Promote to Glossary opens a modal with BOTH source term and target translation editable
+        fireEvent.click(screen.getByRole('button', { name: /Promote to Glossary/i }));
+        const modal = screen.getByRole('dialog', { name: /Add to the glossary/i });
+        const termInput = within(modal).getByLabelText(/English term or phrase/i);
+        const translationInput = within(modal).getByLabelText(/Target translation/i);
+        expect(termInput.value).toBe('Welcome to the Shadow Garden, hero.');
+        expect(translationInput.value).toBe('Καλώς ήρθες στον Κήπο των Σκιών, ήρωα.');
+
+        fireEvent.change(termInput, { target: { value: 'Shadow Garden' } });
+        fireEvent.change(translationInput, { target: { value: 'Κήπος των Σκιών' } });
+        fireEvent.click(screen.getByRole('button', { name: /Add term/i }));
+
+        await waitFor(() => {
+            expect(api.acceptFeedbackSuggestion).toHaveBeenCalledWith('ShowA', {
+                term: 'Shadow Garden',
+                translation: 'Κήπος των Σκιών',
+                type: 'other',
+                gender: 'n/a',
+            });
+        });
+
+        // Cmd+Enter inside ReviewLineResolver textarea resolves the item
+        const textarea = document.getElementById(`queue-item-${rowKey}`).querySelector('textarea');
+        fireEvent.keyDown(textarea, { key: 'Enter', metaKey: true });
+
+        await waitFor(() => {
+            expect(api.resolveReviewItem).toHaveBeenCalledWith(
+                'ShowA',
+                'S01E01',
+                0,
+                'Καλώς ήρθες στον Κήπο των Σκιών, ήρωα.'
+            );
+        });
+    });
 });
 
 describe('ReviewLineResolver conformance cancellation and race protection', () => {
@@ -905,5 +1143,58 @@ describe('ReviewLineResolver conformance cancellation and race protection', () =
         });
         expect(signals[1].aborted).toBe(true);
         expect(errorSpy).not.toHaveBeenCalled();
+    });
+});
+
+describe('ReviewQueuePanel S#15 accessibility and scoped shortcuts', () => {
+    beforeEach(() => {
+        vi.clearAllMocks();
+        Element.prototype.scrollIntoView = vi.fn();
+    });
+
+    it('S#15: exposes sibling Open button on inactive rows, persists Shortcuts toggle, and scopes j/k/b to container', async () => {
+        localStorage.removeItem('omnisub:review-shortcuts');
+        const items = [
+            makeItem(0, { translated: 'First' }),
+            makeItem(1, { translated: 'Second' }),
+        ];
+        api.getReviewQueue.mockResolvedValue({ data: { items } });
+
+        render(
+            <MemoryRouter>
+                <button type="button" data-testid="outside-btn">Outside</button>
+                <ReviewQueuePanel projectName="ShowA" />
+            </MemoryRouter>
+        );
+
+        const keys = items.map(item => getRowKey(item, 'ShowA'));
+        await waitFor(() => {
+            expect(document.getElementById(`queue-item-${keys[1]}`)).toBeInTheDocument();
+        });
+
+        // Inactive row has sibling Open button (not containing Resolve)
+        const openRow2Btn = screen.getByRole('button', { name: 'Open line 2 of S01E01' });
+        expect(within(openRow2Btn).queryByRole('button')).toBeNull();
+
+        // Focus outside container -> j/k/b ignored
+        const outsideBtn = screen.getByTestId('outside-btn');
+        outsideBtn.focus();
+        fireEvent.keyDown(window, { key: 'j' });
+        expect(document.getElementById(`queue-item-${keys[0]}`).querySelector('textarea')).toBeInTheDocument();
+
+        // Activating the sibling Open button opens row 2
+        fireEvent.click(openRow2Btn);
+        expect(document.getElementById(`queue-item-${keys[1]}`).querySelector('textarea')).toBeInTheDocument();
+
+        // Turn off Shortcuts toggle -> persists and disables j/k/b
+        const toggle = screen.getByRole('switch', { name: /Shortcuts/i });
+        expect(toggle).toHaveAttribute('aria-checked', 'true');
+        fireEvent.click(toggle);
+        expect(toggle).toHaveAttribute('aria-checked', 'false');
+        expect(localStorage.getItem('omnisub:review-shortcuts')).toBe('false');
+
+        fireEvent.keyDown(window, { key: 'k' });
+        expect(document.getElementById(`queue-item-${keys[1]}`).querySelector('textarea')).toBeInTheDocument();
+        localStorage.removeItem('omnisub:review-shortcuts');
     });
 });

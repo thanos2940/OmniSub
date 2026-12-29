@@ -1,9 +1,10 @@
+import { memo } from 'react';
 import { Clock, HardDrive, Layers, Pause, Zap } from 'lucide-react';
 import { Button, Card, ProgressBar, Stat, StatusChip } from '../ui';
 
 // Queue counts, the side lanes (extraction, export retries) and, for the Gemini model engine only,
 // the per-model daily quotas.
-export default function QueueStats({ summary = {}, rateLimits = {}, engine = 'agent', onCheckDailyLimit, checkingLimit = false }) {
+function QueueStats({ summary = {}, rateLimits = {}, engine = 'agent', onCheckDailyLimit, checkingLimit = false }) {
     const postponed = summary.postponed_count || summary.postponed || 0;
     const extraction = summary.extraction_count || 0;
     const exportRetry = summary.export_retry_count || 0;
@@ -49,7 +50,7 @@ export default function QueueStats({ summary = {}, rateLimits = {}, engine = 'ag
                                         <span className="truncate text-gray-700 dark:text-gray-300">{model}</span>
                                         <span className={stats.daily_exhausted ? 'font-semibold text-status-fail' : 'text-muted'}>{stats.daily_count} / {stats.daily_limit} per day</span>
                                     </div>
-                                    <ProgressBar value={stats.daily_count} max={stats.daily_limit} tone={stats.daily_exhausted ? 'danger' : pct > 80 ? 'warning' : 'accent'} />
+                                    <ProgressBar value={stats.daily_count} max={stats.daily_limit} tone={stats.daily_exhausted ? 'danger' : pct > 80 ? 'warning' : 'accent'} label={`${model} daily quota usage`} />
                                     {stats.is_backing_off && (
                                         <div className="flex items-center gap-1 text-xs text-amber-600 dark:text-amber-400"><Clock size={11} /> Backing off for {stats.backoff_remaining}s</div>
                                     )}
@@ -68,3 +69,5 @@ export default function QueueStats({ summary = {}, rateLimits = {}, engine = 'ag
         </div>
     );
 }
+
+export default memo(QueueStats);

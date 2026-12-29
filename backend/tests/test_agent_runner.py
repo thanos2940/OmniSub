@@ -190,6 +190,56 @@ class TestReplies:
         parsed = ap.parse_reply(reply, allowed={3, 4}, two_line={3})
         assert parsed["answers"] == {3: "- Έρχεσαι;\n- Όχι.", 4: "Καλά."}
 
+    def test_parse_reply_rejects_chatter_on_two_line_cues_and_keeps_three_line_sign_cards(self):
+        # Unprefixed English chatter after a two-line cue (even if model emitted 1 line) must be rejected
+        reply_chatter = "3| Γεια σου.\nDone."
+        assert ap.parse_reply(reply_chatter, allowed={3}, two_line={3})["answers"] == {3: "Γεια σου."}
+
+        reply_chatter_2 = "3| - Έρχεσαι;\n- Όχι.\nDone."
+        assert ap.parse_reply(reply_chatter_2, allowed={3}, two_line={3})["answers"] == {3: "- Έρχεσαι;\n- Όχι."}
+
+        # Genuine 3-line sign card keeps all 3 lines when line_counts={5: 3} and drops any 4th line / chatter
+        sign_reply = "5| ΚΕΦΑΛΑΙΟ 1\nΤΟ ΤΑΞΙΔΙ\nΑΡΧΙΖΕΙ\nDone."
+        parsed = ap.parse_reply(sign_reply, allowed={5}, line_counts={5: 3})
+        assert parsed["answers"] == {5: "ΚΕΦΑΛΑΙΟ 1\nΤΟ ΤΑΞΙΔΙ\nΑΡΧΙΖΕΙ"}
+
+    def test_parse_review_splits_compact_hash_notes_and_protects_source_hashes(self):
+        # Missing space after/before ## must not leak reviewer notes into subtitle text
+        parsed = ap.parse_review(
+            "12| Γεια σου ##wrong gender\n13?| Πρόταση##unclear\n14| Καλώς ##",
+            allowed={12, 13, 14},
+        )
+        assert parsed["fixes"] == {12: ("Γεια σου", "wrong gender"), 14: ("Καλώς", "")}
+        assert parsed["flags"] == {13: ("Πρόταση", "unclear")}
+
+        # When the source cue itself contains ##, preserve it and only split an extra trailing " ## " reason
+        with_src = ap.parse_review(
+            "12| Κωδικός ##42\n13| Κωδικός ##99 ## wrong code",
+            allowed={12, 13},
+            sources={12: "Code ##42", 13: "Code ##99"},
+        )
+        assert with_src["fixes"] == {
+            12: ("Κωδικός ##42", ""),
+            13: ("Κωδικός ##99", "wrong code"),
+        }
+
+    def test_review_prompt_uses_split_prompt_sections_with_on_screen_header(self):
+        units = [
+            aw.Unit(id=1, kind="dialogue", text="First line.", start_ms=1000, end_ms=2000),
+            aw.Unit(id=2, kind="sign", text="CHAPTER ONE", start_ms=2500, end_ms=3500),
+            aw.Unit(id=3, kind="dialogue", text="Second line.", start_ms=4000, end_ms=5000),
+        ]
+        cur = {1: "Πρώτη γραμμή.", 2: "ΚΕΦΑΛΑΙΟ ΕΝΑ", 3: "Δεύτερη γραμμή."}
+        prompt = ap.review_prompt(
+            "STATIC", title="Show — S01E01", glossary_lines=[], glossary_note="",
+            characters="", units=units, current=cur,
+        )
+        assert "# On-screen text (1) — signs, titles, captions" in prompt
+        body = prompt.split(ap.REVIEW_MARK, 1)[1]
+        assert body.index("   EN: First line.") < body.index("   EN: Second line.")
+        assert body.index("   EN: Second line.") < body.index("# On-screen text (1)")
+        assert body.index("# On-screen text (1)") < body.index("   EN: CHAPTER ONE")
+
     def test_escaped_line_breaks_round_trip(self):
         assert ap.unescape(ap.escape("- Ready?\n- Yes.")) == "- Ready?\n- Yes."
         assert ap.parse_reply("1| Έτοιμος;\\nΝαι.", allowed={1})["answers"][1] == "Έτοιμος;\nΝαι."
@@ -1080,7 +1130,8 @@ class TestReview:
         assert "the speaker is a woman" in cues[1]["review_note"] and "Ελ: I was at the station" in cues[1]["review_note"]
         assert cues[4]["translations"]["el"] == f"Ελ: {LINES[4]}" and cues[4]["needs_review"]       # unsure: flagged
         assert "Ίσως γραμμή 5" in cues[4]["review_issues"]
-        assert cues[6]["translations"]["el"] == f"Ελ: {LINES[6]}" and not cues[6].get("needs_review")  # English: ignored
+        assert cues[6]["translations"]["el"] == f"Ελ: {LINES[6]}"                                     # English: ignored
+        assert "suggested" not in (cues[6].get("review_issues") or "")
         assert "1 line(s) corrected, 1 flagged" in _log(runner)
 
     def test_flag_mode_changes_nothing_and_flags_everything(self, tmp_path, monkeypatch):
@@ -1089,7 +1140,29 @@ class TestReview:
         _run(tmp_path, review="flag", review_max_pct=1.0)
         cues = storage.load_episode_data("Runner Show", "S01E01")
         assert all(c["translations"]["el"] == f"Ελ: {c['original']}" for c in cues)
-        assert [i for i, c in enumerate(cues) if c.get("needs_review")] == [1, 4]
+        # The rest carry the final checks' own finding: these stand-in translations are still English.
+        assert [i for i, c in enumerate(cues) if "suggested" in (c.get("review_issues") or "")] == [1, 4]
+
+    def test_a_correction_that_breaks_the_line_is_only_flagged(self, tmp_path, monkeypatch):
+        """P2-1: the reviewer's rewrite is checked before it replaces anything."""
+        from services.runner import review as review_module
+        real = review_module.new_validator_issues
+        checked = []
+
+        def spy(source, before, after, code, **kwargs):
+            checked.append(after)
+            return ["lost formatting tags"] if "γραμμή 2" in after else real(source, before, after, code, **kwargs)
+
+        monkeypatch.setattr(review_module, "new_validator_issues", spy)
+        monkeypatch.setenv("FAKE_AGY_REVIEW", "fix:2,fix:4")
+        _show()
+        runner = _run(tmp_path, review="fix", review_max_pct=1.0)
+        cues = storage.load_episode_data("Runner Show", "S01E01")
+        assert len(checked) == 2
+        assert cues[1]["translations"]["el"] == f"Ελ: {LINES[1]}" and "review_note" not in cues[1]
+        assert "not applied: lost formatting tags" in cues[1]["review_issues"] and "Διορθωμένη γραμμή 2" in cues[1]["review_issues"]
+        assert cues[3]["translations"]["el"] == "Διορθωμένη γραμμή 4"
+        assert "1 line(s) corrected, 1 flagged" in _log(runner)
 
     def test_a_failed_review_still_submits(self, tmp_path, monkeypatch):
         calls = {"n": 0}
@@ -1157,6 +1230,113 @@ class TestReview:
         # Full-episode review (1.0) returns all units; 0.0 returns none
         assert [u.id for u in ReviewMixin._select_review_units(units, cur, glossary, "el", 1.0)] == [1, 2, 3, 4, 5, 6, 7]
         assert ReviewMixin._select_review_units(units, cur, glossary, "el", 0.0) == []
+
+    def test_heuristic_selection_glossary_edge_cases_and_non_latin_cleanup(self):
+        from services.runner.review import ReviewMixin
+
+        units = [
+            aw.Unit(id=1, cues=[0], start_ms=0, end_ms=1000, text="Plain start.", kind="dialogue"),
+            aw.Unit(id=2, cues=[1], start_ms=1200, end_ms=2200, text="Tell Johnny now.", kind="dialogue"),
+            aw.Unit(id=3, cues=[2], start_ms=2400, end_ms=3400, text="Ask Annabelle later.", kind="dialogue"),
+            aw.Unit(id=4, cues=[3], start_ms=3600, end_ms=4600, text="Jordan met Annual.", kind="dialogue"),
+            aw.Unit(id=5, cues=[4], start_ms=4800, end_ms=5800, text="Numbers and punctuation only.", kind="dialogue"),
+            aw.Unit(id=6, cues=[5], start_ms=6000, end_ms=7000, text="Mixed letters and punctuation.", kind="dialogue"),
+            aw.Unit(id=7, cues=[6], start_ms=7200, end_ms=8200, text="Plain end.", kind="dialogue"),
+        ]
+        cur = {
+            1: "Απλή αρχή.",
+            2: "Πες στον Τζόνι.",
+            3: "Ρώτα την Άνναμπελ.",
+            4: "Απλή πρόταση.",
+            5: "12345 !!! --- ... ΑΒΓΔΕ",
+            6: "12345 !!! --- ... ΑΒΓΔ abcd",
+            7: "Απλό τέλος.",
+        }
+        # Duplicate case variants, prefix shadowing (Jo/Johnny, Ann/Annabelle),
+        # mixed-case/padded types, non-person terms, and malformed non-dict entries.
+        glossary = {
+            "terms": [
+                None,
+                "not-a-dict",
+                {"term": "Jo", "translation": "Τζο", "type": " person "},
+                {"term": "Johnny", "translation": "Τζόνι", "type": "CHARACTER"},
+                {"term": "johnny", "translation": "Τζόνι", "type": "person"},
+                {"term": "Ann", "translation": "Αν", "type": "character"},
+                {"term": "Annabelle", "translation": "Άνναμπελ", "type": "person"},
+                {"term": "Jordan", "translation": "Τζόρνταν", "type": "place"},
+                {"term": "   ", "translation": "", "type": "person"},
+            ]
+        }
+
+        # Line 2 (Johnny +3), line 3 (Annabelle +3), line 6 (50% Latin after stripping digits/punct +3)
+        # Line 4 must NOT match Jo/Ann prefixes or non-person Jordan; line 5 has 0% Latin after cleanup.
+        picked_el = ReviewMixin._select_review_units(units, cur, glossary, "el", 0.99)
+        assert [u.id for u in picked_el] == [2, 3, 6]
+
+        # Latin-script target skips the non-Latin ratio check (line 6 excluded)
+        picked_es = ReviewMixin._select_review_units(units, cur, glossary, "es", 0.99)
+        assert [u.id for u in picked_es] == [2, 3]
+
+        # Empty, None, or non-person-only glossaries safely return only non-person high-risk lines
+        for empty_glossary in (None, {}, {"terms": []}, {"terms": [{"term": "Johnny", "type": "place"}]}):
+            picked_empty = ReviewMixin._select_review_units(units, cur, empty_glossary, "el", 0.99)
+            assert [u.id for u in picked_empty] == [6]
+
+    def test_heuristic_selection_delegates_to_compile_person_pattern_and_matches_review_pipeline(self, monkeypatch):
+        from services.runner import review as runner_review
+        from services.runner.review import ReviewMixin
+        from utils.review_pipeline import _compile_person_pattern, select_lines_for_review
+
+        seen_glossaries = []
+
+        def spy_compile(glossary):
+            seen_glossaries.append(glossary)
+            return _compile_person_pattern(glossary)
+
+        monkeypatch.setattr(runner_review, "_compile_person_pattern", spy_compile)
+
+        units = [
+            aw.Unit(id=1, cues=[0], start_ms=0, end_ms=1000, text="Ready?", kind="dialogue"),
+            aw.Unit(id=2, cues=[1], start_ms=1200, end_ms=2200, text="Plain line here.", kind="dialogue"),
+            aw.Unit(id=3, cues=[2], start_ms=2400, end_ms=3400, text="Tell Johnny and Annabelle!", kind="dialogue"),
+            aw.Unit(id=4, cues=[3], start_ms=3600, end_ms=4600, text="Short line.", kind="dialogue"),
+            aw.Unit(id=5, cues=[4], start_ms=4800, end_ms=5800, text="Signal check.", kind="dialogue"),
+            aw.Unit(id=6, cues=[5], start_ms=6000, end_ms=7000, text="Another plain.", kind="dialogue"),
+            aw.Unit(id=7, cues=[6], start_ms=7200, end_ms=8200, text="Goodbye!", kind="dialogue"),
+        ]
+        cur = {
+            1: "Έτοιμος;",
+            2: "Απλή γραμμή εδώ.",
+            3: "Πες στον Τζόνι και την Άνναμπελ!",
+            4: "Μια πάρα πολύ μακριά μετάφραση για μια τόσο μικρή γραμμή.",
+            5: "99! ΑΒΓΔ Signal",
+            6: "Άλλη μια απλή.",
+            7: "Αντίο!",
+        }
+        glossary = {
+            "terms": [
+                {"term": "Jo", "translation": "Τζο", "type": "person"},
+                {"term": "Johnny", "translation": "Τζόνι", "type": "character"},
+                {"term": "johnny", "translation": "Τζόνι", "type": "person"},
+                {"term": "Annabelle", "translation": "Άνναμπελ", "type": "character"},
+            ]
+        }
+
+        picked = ReviewMixin._select_review_units(units, cur, glossary, "el", 0.5)
+        assert seen_glossaries == [glossary]
+
+        parsed_srt = [
+            {"original": u.text, "translated": cur[u.id], "translations": {"el": cur[u.id]}}
+            for u in units
+        ]
+        pipeline_indices = select_lines_for_review(
+            parsed_srt,
+            glossary,
+            max_review_pct=0.5,
+            target_lang_code="el",
+            primary_code="el",
+        )
+        assert [u.id - 1 for u in picked] == sorted(pipeline_indices)
 
     def test_250_line_episode_caps_review_at_default_25_pct_with_context(self, tmp_path):
         lines = [f"Dialogue line {i}?" for i in range(1, 251)]

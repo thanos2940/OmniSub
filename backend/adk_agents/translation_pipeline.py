@@ -26,6 +26,8 @@ def create_translation_pipeline(
     top_k: Optional[int] = None,
     top_p: Optional[float] = None,
     japanese_work: bool = True,
+    formality_preference: str = "auto",
+    custom_instructions: str = "",
 ) -> Union[Agent, SequentialAgent]:
     """Return a translation agent (or pipeline) for the given configuration.
 
@@ -45,6 +47,8 @@ def create_translation_pipeline(
         context_guide=context_guide,
         glossary_limit=SYSTEM_GLOSSARY_LIMIT,
         japanese_work=japanese_work,
+        formality_preference=formality_preference,
+        custom_instructions=custom_instructions,
         **shared_kwargs,
     )
 
