@@ -3802,7 +3802,10 @@ def test_run_once_borderline_language_delegates_to_cache_manager_and_attaches_ca
     monkeypatch.setattr(bt_mod.storage, "load_episode_metadata", lambda p, e: {})
     monkeypatch.setattr(bt_mod.storage, "save_episode", lambda *a, **kw: None)
     monkeypatch.setattr(bt_mod.storage, "get_project_line_frequencies", lambda p: {})
+    monkeypatch.setattr(bt_mod, "resolve_model", lambda role, meta=None: model)
 
+    from utils import gemini_clients
+    gemini_clients.clear_shared_clients()
     cm.clear_token_count_cache()
     count_token_calls = []
     cache_create_calls = []

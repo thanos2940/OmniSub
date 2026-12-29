@@ -1407,13 +1407,19 @@ def test_source_hash_scalar_index_created_once_and_reset_on_clear(tm_dir, monkey
 
     def spy_open(name):
         tbl = real_open(name)
-        real_create = tbl.create_scalar_index
+        real_create_scalar = tbl.create_scalar_index
+        real_create_index = tbl.create_index
 
-        def spy_create(*args, **kwargs):
-            create_calls.append((args, kwargs))
-            return real_create(*args, **kwargs)
+        def spy_create_scalar(*args, **kwargs):
+            create_calls.append(("create_scalar_index", args, kwargs))
+            return real_create_scalar(*args, **kwargs)
 
-        monkeypatch.setattr(tbl, "create_scalar_index", spy_create)
+        def spy_create_index(*args, **kwargs):
+            create_calls.append(("create_index", args, kwargs))
+            return real_create_index(*args, **kwargs)
+
+        monkeypatch.setattr(tbl, "create_scalar_index", spy_create_scalar)
+        monkeypatch.setattr(tbl, "create_index", spy_create_index)
         return tbl
 
     monkeypatch.setattr(db, "open_table", spy_open)

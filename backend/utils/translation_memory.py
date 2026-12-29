@@ -545,7 +545,9 @@ class TranslationMemory:
         """Best-effort BTREE scalar index on ``source_hash`` (once per table lifecycle)."""
         if table is None or self._source_hash_indexed:
             return
-        if not hasattr(table, "create_scalar_index"):
+        has_create_index = hasattr(table, "create_index")
+        has_create_scalar = hasattr(table, "create_scalar_index")
+        if not has_create_index and not has_create_scalar:
             self._source_hash_indexed = True
             return
         try:
@@ -557,7 +559,11 @@ class TranslationMemory:
                     if cols and "source_hash" in cols:
                         self._source_hash_indexed = True
                         return
-            table.create_scalar_index("source_hash", index_type="BTREE", replace=False)
+            if has_create_index:
+                from lancedb.index import BTree
+                table.create_index("source_hash", config=BTree(), replace=False)
+            else:
+                table.create_scalar_index("source_hash", index_type="BTREE", replace=False)
             self._source_hash_indexed = True
         except Exception as e:
             logger.debug(f"TM [{self._project}]: source_hash scalar index skipped ({e})")
