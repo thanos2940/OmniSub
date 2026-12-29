@@ -165,9 +165,55 @@ def test_parse_structured_wipes_summary_tag_and_non_recap_summary_echo():
     })
     res = parse_structured(payload)
 
-    assert len(res) == 2
-    assert res[0]["text"] == ""
-    assert res[1]["text"] == ""
+    assert res == []
+
+
+def test_parse_structured_drops_empty_and_whitespace_translations():
+    """Empty and whitespace-only 't' values are dropped so callers treat them as omitted lines."""
+    payload = json.dumps({
+        "lines": [
+            {"i": 1, "t": "Πρώτη γραμμή"},
+            {"i": 2, "t": ""},
+            {"i": 3, "t": "   "},
+            {"i": 4, "t": "\n\t  "},
+            {"i": 5, "t": "Πέμπτη γραμμή"},
+        ]
+    })
+    res = parse_structured(payload, expected_count=5)
+
+    assert [(r["index"], r["text"]) for r in res] == [
+        (1, "Πρώτη γραμμή"),
+        (5, "Πέμπτη γραμμή"),
+    ]
+
+
+def test_parse_structured_all_empty_json_returns_empty_without_text_fallback():
+    """When structured JSON yields a lines_data list of only empty values, return [] directly without text fallback."""
+    payload = json.dumps({
+        "lines": [
+            {"i": 1, "t": ""},
+            {"i": 2, "t": "   \t\n"},
+        ],
+        "episode_summary": "1| This must not be parsed by plain-text fallback.",
+    })
+    with patch("utils.structured_output.parse_translations_from_text") as mock_fallback:
+        res = parse_structured(payload, expected_count=2)
+
+    assert res == []
+    mock_fallback.assert_not_called()
+
+
+def test_parse_structured_empty_lines_list_returns_empty_without_text_fallback():
+    """An explicit empty lines list in valid JSON returns [] directly without text fallback."""
+    payload = json.dumps({
+        "lines": [],
+        "episode_summary": "1| Must not trigger plain-text fallback.",
+    })
+    with patch("utils.structured_output.parse_translations_from_text") as mock_fallback:
+        res = parse_structured(payload, expected_count=2)
+
+    assert res == []
+    mock_fallback.assert_not_called()
 
 
 def test_parse_structured_skips_non_scalar_and_boolean_indices():

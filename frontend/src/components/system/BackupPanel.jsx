@@ -2,7 +2,7 @@ import { useState, useEffect, useCallback, useRef } from 'react';
 import { Archive, CheckCircle2, Download, Upload } from 'lucide-react';
 import { api } from '../../api';
 import { useToast } from '../../context/ToastContext';
-import { Button, Card, ConfirmDialog, Spinner, StatusChip } from '../ui';
+import { Button, Card, ChoiceGroup, ConfirmDialog, FileUploadButton, Notice, Spinner, StatusChip } from '../ui';
 
 const MODES = [
     {
@@ -118,36 +118,44 @@ export default function BackupPanel() {
                 subtitle={estimate ? `${estimate.hostname} · ${estimate.project_count} projects · ${estimate.episode_count} episodes` : undefined}
                 actions={<Button variant="primary" icon={Download} loading={exporting} onClick={exportBundle}>Export {mode === 'full' ? 'full bundle' : 'compact backup'}</Button>}
             >
-                <div role="radiogroup" aria-label="Bundle type" className="grid grid-cols-1 gap-3 md:grid-cols-2">
-                    {MODES.map(m => (
-                        <button
-                            key={m.id}
-                            type="button"
-                            role="radio"
-                            aria-checked={mode === m.id}
-                            onClick={() => setMode(m.id)}
-                            className={`rounded-lg border p-4 text-left transition-colors ${mode === m.id
-                                ? 'border-indigo-500 bg-indigo-50/60 ring-1 ring-indigo-500 dark:bg-indigo-950/20'
-                                : 'border-gray-200 hover:border-gray-300 dark:border-gray-700 dark:hover:border-gray-600'}`}
-                        >
-                            <div className="flex items-center justify-between gap-2">
-                                <span className="text-sm font-semibold text-gray-900 dark:text-white">{m.title}</span>
-                                <span className="font-mono text-xs text-gray-500 dark:text-gray-400">~{estimate?.[m.sizeKey] || '?'}</span>
-                            </div>
-                            <p className="mt-1 text-xs leading-relaxed text-gray-600 dark:text-gray-400">{m.note}</p>
-                        </button>
-                    ))}
-                </div>
+                <ChoiceGroup
+                    ariaLabel="Bundle type"
+                    variant="cards"
+                    columns="md:grid-cols-2"
+                    listClassName="gap-3"
+                    value={mode}
+                    onChange={setMode}
+                    options={MODES.map(m => ({
+                        id: m.id,
+                        label: m.title,
+                        className: 'flex-col rounded-lg p-4',
+                        render: () => (
+                            <>
+                                <span className="flex items-center justify-between gap-2">
+                                    <span className="text-sm font-semibold text-gray-900 dark:text-white">{m.title}</span>
+                                    <span className="font-mono text-xs text-gray-500 dark:text-gray-400">~{estimate?.[m.sizeKey] || '?'}</span>
+                                </span>
+                                <span className="mt-1 block text-xs leading-relaxed text-gray-600 dark:text-gray-400">{m.note}</span>
+                            </>
+                        ),
+                    }))}
+                />
             </Card>
 
             <Card title="Restore a bundle" subtitle="Replaces this server's projects, databases and settings with the ones in the bundle.">
                 <div className="space-y-4">
-                    <label htmlFor="backup-file-input" className={`block rounded-lg border-2 border-dashed border-gray-300 p-6 text-center transition-colors dark:border-gray-700 ${inspecting || importing ? 'cursor-not-allowed opacity-60' : 'cursor-pointer hover:border-indigo-400 dark:hover:border-indigo-500'}`}>
-                        <input id="backup-file-input" ref={fileInputRef} type="file" accept=".zip" disabled={inspecting || importing} onChange={pickFile} className="sr-only" />
+                    <FileUploadButton
+                        id="backup-file-input"
+                        inputRef={fileInputRef}
+                        variant="dropzone"
+                        accept=".zip"
+                        disabled={inspecting || importing}
+                        onChange={pickFile}
+                    >
                         <Archive size={28} className="mx-auto text-icon-muted" aria-hidden="true" />
                         <span className="mt-2 block text-sm font-medium text-gray-700 dark:text-gray-300">{file ? file.name : 'Choose an Omnisub bundle (.zip)'}</span>
                         <span className="block text-xs text-gray-500 dark:text-gray-400">Full and compact bundles both work.</span>
-                    </label>
+                    </FileUploadButton>
 
                     {inspecting && <Spinner label="Checking the bundle..." className="py-4" />}
 
@@ -174,10 +182,9 @@ export default function BackupPanel() {
                     )}
 
                     {imported && (
-                        <p className="flex items-start gap-2 rounded-lg bg-emerald-50 p-3 text-sm text-emerald-800 dark:bg-emerald-950/30 dark:text-emerald-300">
-                            <CheckCircle2 size={16} className="mt-0.5 shrink-0" />
+                        <Notice tone="success" icon={CheckCircle2}>
                             {imported.message} ({imported.restored_projects} projects, {imported.restored_episodes} episodes).
-                        </p>
+                        </Notice>
                     )}
                 </div>
             </Card>

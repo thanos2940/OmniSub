@@ -238,18 +238,18 @@ async def test_auto_extract_caches_dir_index_and_offloads_import(isolated_env, m
 
     scan_dir_calls = []
     scan_file_dir_indexes = []
-    orig_scan_dir = SubtitleScannerService.scan_directory_index
+    orig_scan_dir = SubtitleScannerService.scan_directory
     orig_scan_file = SubtitleScannerService.scan_media_file
 
-    def tracked_scan_dir(self, dir_path, files=None):
+    def tracked_scan_dir(self, dir_path):
         scan_dir_calls.append(dir_path)
-        return orig_scan_dir(self, dir_path, files=files)
+        return orig_scan_dir(self, dir_path)
 
     def tracked_scan_file(self, media_path, dir_index=None, dir_files=None):
         scan_file_dir_indexes.append(dir_index)
         return orig_scan_file(self, media_path, dir_index=dir_index, dir_files=dir_files)
 
-    monkeypatch.setattr(SubtitleScannerService, "scan_directory_index", tracked_scan_dir)
+    monkeypatch.setattr(SubtitleScannerService, "scan_directory", tracked_scan_dir)
     monkeypatch.setattr(SubtitleScannerService, "scan_media_file", tracked_scan_file)
 
     main_thread_id = threading.get_ident()
@@ -302,19 +302,19 @@ async def test_auto_extract_embedded_batch_reuses_dir_index_and_setup(
     # Track setup / cache / scan calls
     scan_dir_calls = []
     unindexed_scan_calls = []
-    orig_scan_dir = SubtitleScannerService.scan_directory_index
+    orig_scan_dir = SubtitleScannerService.scan_directory
     orig_scan_file = SubtitleScannerService.scan_media_file
 
-    def tracked_scan_dir(self, dir_path, files=None):
+    def tracked_scan_dir(self, dir_path):
         scan_dir_calls.append(dir_path)
-        return orig_scan_dir(self, dir_path, files=files)
+        return orig_scan_dir(self, dir_path)
 
     def tracked_scan_file(self, media_path, dir_index=None, dir_files=None):
         if dir_index is None and dir_files is None:
             unindexed_scan_calls.append(media_path)
         return orig_scan_file(self, media_path, dir_index=dir_index, dir_files=dir_files)
 
-    monkeypatch.setattr(SubtitleScannerService, "scan_directory_index", tracked_scan_dir)
+    monkeypatch.setattr(SubtitleScannerService, "scan_directory", tracked_scan_dir)
     monkeypatch.setattr(SubtitleScannerService, "scan_media_file", tracked_scan_file)
 
     global_config_calls = 0
@@ -615,18 +615,18 @@ async def test_batch_extract_reuses_sidecar_caches_dir_index_and_skips_backfill(
 
     scan_dir_calls = []
     scan_file_calls = []
-    orig_scan_dir = SubtitleScannerService.scan_directory_index
+    orig_scan_dir = SubtitleScannerService.scan_directory
     orig_scan_file = SubtitleScannerService.scan_media_file
 
-    def tracked_scan_dir(self, dir_path, files=None):
+    def tracked_scan_dir(self, dir_path):
         scan_dir_calls.append(dir_path)
-        return orig_scan_dir(self, dir_path, files=files)
+        return orig_scan_dir(self, dir_path)
 
     def tracked_scan_file(self, media_path, dir_index=None, dir_files=None):
         scan_file_calls.append((Path(media_path).name, dir_index is not None, dir_files is not None))
         return orig_scan_file(self, media_path, dir_index=dir_index, dir_files=dir_files)
 
-    monkeypatch.setattr(SubtitleScannerService, "scan_directory_index", tracked_scan_dir)
+    monkeypatch.setattr(SubtitleScannerService, "scan_directory", tracked_scan_dir)
     monkeypatch.setattr(SubtitleScannerService, "scan_media_file", tracked_scan_file)
 
     job_id = create_job("embedded_batch", project_name=proj)
@@ -635,7 +635,7 @@ async def test_batch_extract_reuses_sidecar_caches_dir_index_and_skips_backfill(
     assert jobs[job_id].status == "completed"
     # S01E01 reused its existing valid sidecar; only S01E02 called extract_track.
     assert extract_calls == ["BatchShow.S01E02.mkv"]
-    # Directory scanned at most once via scan_directory_index.
+    # Directory scanned at most once via scan_directory.
     assert len(scan_dir_calls) == 1
     # Both episodes passed dir_index to scan_media_file (plus one in-memory dir_files refresh for S01E02).
     dir_index_calls = [c for c in scan_file_calls if c[1]]

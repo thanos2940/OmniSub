@@ -10,8 +10,13 @@ vi.mock('../api', () => ({
     },
 }));
 let live = false;
-const jobs = { addJob: vi.fn(), activeJobs: {}, isLive: () => live };
-vi.mock('../context/JobContext', () => ({ useJobs: () => jobs }));
+const jobs = { addJob: vi.fn(), activeJobs: {}, snapshot: null, isLive: () => live };
+vi.mock('../context/JobContext', () => ({
+    useJobs: () => jobs,
+    useJobActions: () => ({ addJob: jobs.addJob }),
+    useJobSelector: (selector) => selector(jobs),
+    isLiveInSnapshot: () => live,
+}));
 const toast = { success: vi.fn(), error: vi.fn(), info: vi.fn(), warning: vi.fn() };
 vi.mock('../context/ToastContext', () => ({ useToast: () => toast }));
 const queue = { active: new Map(), refresh: vi.fn() };
