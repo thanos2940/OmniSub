@@ -6,7 +6,8 @@ Part of the agent runner (services/agent_runner.py): ``AgentRunner`` inherits th
 The ``review`` setting decides what happens to what the reviewer finds:
 
 * ``fix`` (default): corrections it is sure of replace the translation; the ones it is unsure of are left as they
-  are and flagged for the Review page, with its suggestion.
+  are and flagged for the Review page, with its suggestion. So is a correction that breaks something the
+  translation had right (a tag, a glossary term, the alphabet: ``utils.qc_funnel.validate_line``).
 * ``flag``: nothing changes; every finding is flagged for the Review page.
 * ``off``: no second pass.
 
@@ -19,7 +20,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import re
 import time
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
@@ -27,12 +27,12 @@ from typing import Any, Callable, Dict, List, Optional
 from services import agent_cli, agent_prompts as ap, agent_workspace as aw
 from services.runner.common import API_PREFIX, _human, resolve_chunk_lines
 from utils.language_profiles import get_profile
-from utils.review_pipeline import _visible_text
+from utils.qc_funnel import build_validation_kwargs, new_validator_issues
+from utils.review_pipeline import _NON_LETTER_RE, _compile_person_pattern, _visible_text
 
 REVIEW_MODES = ("fix", "flag", "off")
 REVIEW_FILE = "review.json"
 _STOP_REVIEW_FAILURES = ("quota", "rate", "auth")
-_PERSON_TYPES = ("person", "character")
 
 
 class ReviewMixin:
@@ -79,12 +79,7 @@ class ReviewMixin:
         if max_pct >= 1.0:
             return list(done)
 
-        person_patterns = []
-        for t in (glossary or {}).get("terms", []):
-            if t.get("type") in _PERSON_TYPES:
-                term = (t.get("term") or "").strip()
-                if term:
-                    person_patterns.append(re.compile(rf"(?<!\w){re.escape(term)}(?!\w)", re.IGNORECASE))
+        person_pattern = _compile_person_pattern(glossary)
 
         profile = get_profile(code)
         check_latin = profile is not None and "LATIN" not in profile.scripts
@@ -98,10 +93,10 @@ class ReviewMixin:
                 continue
 
             score = 0
-            if any(pat.search(visible_original) for pat in person_patterns):
+            if person_pattern is not None and person_pattern.search(visible_original):
                 score += 3
             if check_latin:
-                cleaned_trans = re.sub(r"[0-9\s\W]", "", visible_translated)
+                cleaned_trans = _NON_LETTER_RE.sub("", visible_translated)
                 if cleaned_trans:
                     latin_chars = sum(1 for c in cleaned_trans if "A" <= c <= "Z" or "a" <= c <= "z")
                     if latin_chars / len(cleaned_trans) > 0.3:
@@ -150,6 +145,7 @@ class ReviewMixin:
         filtered = len(selected) < len(done)
         parts = self._chunks(selected, resolve_chunk_lines(self.config, model))
         found = {"fixes": [], "flags": []}
+        check = build_validation_kwargs(ctx.get("glossary"), code, getattr(ctx.get("matcher"), "vocab", None) or None)
         started = time.time()
         via_api = model.startswith(API_PREFIX)
         review_sys_inst: Optional[str] = None
@@ -224,6 +220,10 @@ class ReviewMixin:
                 if mode == "flag":
                     flags[uid] = (text, reason)
                     continue
+                broken = new_validator_issues(by_id[uid].text, before, text, code, **check)
+                if broken:   # the translation stays; a person decides
+                    flags[uid] = (text, f"{reason or 'the review found a problem'} (not applied: {', '.join(broken)})")
+                    continue
                 applied[uid] = text
                 found["fixes"].append({"id": uid, "before": before, "after": text, "reason": reason})
             if applied:
@@ -275,9 +275,31 @@ class ReviewMixin:
             except TypeError:
                 reply = self._api_call(api_model, prompt, project, episode)
         else:
-            reply = agent_cli.call_model(self.config["engine"], self._exe(), model, prompt, agent_cli.call_dir(),
-                                         self.stop_event, on_proc=lambda p: self.procs.__setitem__(lane, p))
-            self.procs.pop(lane, None)
+            register_proc = getattr(self, "_register_proc", None)
+            unregister_proc = getattr(self, "_unregister_proc", None)
+            last_proc: List[Any] = [None]
+
+            def _on_proc(p: Any) -> None:
+                last_proc[0] = p
+                if register_proc is not None:
+                    register_proc(lane, p)
+                else:
+                    with self.lock:
+                        if self.stop_event.is_set():
+                            agent_cli.kill_process(p)
+                        else:
+                            self.procs[lane] = p
+
+            try:
+                reply = agent_cli.call_model(self.config["engine"], self._exe(), model, prompt, agent_cli.call_dir(),
+                                             self.stop_event, on_proc=_on_proc)
+            finally:
+                if unregister_proc is not None:
+                    unregister_proc(lane, last_proc[0])
+                else:
+                    with self.lock:
+                        if last_proc[0] is None or self.procs.get(lane) is last_proc[0]:
+                            self.procs.pop(lane, None)
             self._usage(model, lane, project, episode, reply, role="agent_review")
         with self.lock:
             self.session["calls"] += 1

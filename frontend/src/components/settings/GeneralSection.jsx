@@ -43,7 +43,9 @@ export default function GeneralSection({ settings, onChange, status }) {
                             <input id="net-port" className={cx(INPUT, 'sm:w-32')} value={port} readOnly />
                         </Field>
                         <Field label="URL base" htmlFor="net-base" error={baseError} hint="The path the proxy serves Omnisub under, like /omnisub. Empty for the root.">
-                            <input id="net-base" className={cx(INPUT, 'font-mono')} value={settings.url_base || ''} onChange={(e) => onChange('url_base', e.target.value)} placeholder="/omnisub" aria-invalid={!!baseError} />
+                            {(fieldProps) => (
+                                <input {...fieldProps} className={cx(INPUT, 'font-mono')} value={settings.url_base || ''} onChange={(e) => onChange('url_base', e.target.value)} placeholder="/omnisub" />
+                            )}
                         </Field>
                     </FieldGrid>
                     <Field label="Trusted proxies" htmlFor="net-proxies" hint="Addresses whose X-Forwarded-For and X-Forwarded-Proto headers are believed, comma separated. 127.0.0.1 suits Caddy on the same machine.">

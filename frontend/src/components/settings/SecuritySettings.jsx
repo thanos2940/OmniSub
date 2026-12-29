@@ -91,7 +91,7 @@ export default function SecuritySettings() {
     };
     return (
         <div className="space-y-5">
-            <Notice tone="success">
+            <Notice tone="success" live="off">
                 <p className="font-medium">A login is always required</p>
                 <p>Every page and API call needs the login or the API key{localBypass ? ', except from devices on your own network' : ''}. Sonarr/Radarr webhooks use their own token.</p>
             </Notice>
@@ -105,7 +105,7 @@ export default function SecuritySettings() {
                     onChange={setLocalBypass}
                 />
                 {inDocker && (
-                    <Notice tone={localBypass ? 'warning' : 'info'} className="mt-3">
+                    <Notice tone={localBypass ? 'warning' : 'info'} live="off" className="mt-3">
                         Omnisub runs in Docker. Docker Desktop (Windows, macOS) and rootless Docker hide visitors&apos; real
                         addresses, so every visitor looks local, also one coming from the internet through a port forward.
                         Leave this off unless the port is only reachable from your own network.
@@ -117,23 +117,23 @@ export default function SecuritySettings() {
                 actions={<Button size="sm" variant="ghost" onClick={logOut}>Log out</Button>}>
                 <form onSubmit={submit} className="space-y-4" noValidate>
                     <Field label="Username" htmlFor="sec-user">
-                        <input id="sec-user" className={INPUT} autoComplete="username" value={username} onChange={(e) => setUsername(e.target.value)} placeholder="admin" />
+                        <input id="sec-user" className={INPUT} autoComplete="username" value={username} onChange={(e) => setUsername(e.target.value)} placeholder="admin" aria-invalid={Boolean(error) || undefined} aria-describedby={error ? 'sec-form-error' : undefined} />
                     </Field>
                     {isConfigured && (
                         <Field label="Current password" htmlFor="sec-current-pass">
-                            <input id="sec-current-pass" type="password" className={INPUT} autoComplete="current-password" value={currentPassword} onChange={(e) => setCurrentPassword(e.target.value)} />
+                            <input id="sec-current-pass" type="password" className={INPUT} autoComplete="current-password" value={currentPassword} onChange={(e) => setCurrentPassword(e.target.value)} aria-invalid={Boolean(error) || undefined} aria-describedby={error ? 'sec-form-error' : undefined} />
                         </Field>
                     )}
                     <FieldGrid>
                         <Field label="New password" htmlFor="sec-pass">
-                            <input id="sec-pass" type="password" className={INPUT} autoComplete="new-password" value={password} onChange={(e) => setPassword(e.target.value)} />
+                            <input id="sec-pass" type="password" className={INPUT} autoComplete="new-password" value={password} onChange={(e) => setPassword(e.target.value)} aria-invalid={Boolean(error) || undefined} aria-describedby={error ? 'sec-form-error' : undefined} />
                         </Field>
                         <Field label="Confirm password" htmlFor="sec-confirm">
-                            <input id="sec-confirm" type="password" className={INPUT} autoComplete="new-password" value={confirm} onChange={(e) => setConfirm(e.target.value)} />
+                            <input id="sec-confirm" type="password" className={INPUT} autoComplete="new-password" value={confirm} onChange={(e) => setConfirm(e.target.value)} aria-invalid={Boolean(error) || undefined} aria-describedby={error ? 'sec-form-error' : undefined} />
                         </Field>
                     </FieldGrid>
                     <Toggle label="Generate a new API key" description="External apps and scripts using the old key stop working until you give them the new one." checked={regenerate} onChange={setRegenerate} />
-                    {error && <Notice tone="danger">{error}</Notice>}
+                    {error && <Notice id="sec-form-error" tone="danger">{error}</Notice>}
                     <div className="flex justify-end">
                         <Button type="submit" variant="primary" loading={saving} disabled={!username.trim() || !password || (isConfigured && !currentPassword)}>Update login</Button>
                     </div>

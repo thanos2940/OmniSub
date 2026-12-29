@@ -519,6 +519,146 @@ class TestFastQueueEtag:
         assert r4.headers["etag"] != etag3
         assert r4.json()["paused"] is True
 
+    def test_project_active_only_etag_stays_304_during_other_project_progress_and_mutations(
+        self, queue, client, monkeypatch
+    ):
+        import threading
+        from services import agent_runner
+        from utils.translation_queue import KIND_EXPORT_RETRY, KIND_EXTRACTION
+
+        # Seed ShowA with no active work (only a completed row) and get its initial ETag.
+        a_done = queue.enqueue("ShowA", "S01E01", priority=PRIORITY_MANUAL, kind=KIND_TRANSLATION)
+        with queue._conn() as conn:
+            conn.execute("UPDATE translation_queue SET status = 'completed' WHERE id = ?", (a_done,))
+            conn.commit()
+
+        first = client.get("/api/queue", params={"project": "ShowA", "active_only": "true"})
+        assert first.status_code == 200
+        showa_etag = first.headers["etag"]
+        assert showa_etag and showa_etag.startswith('W/"')
+        assert first.json() == {"items": [], "extractions": []}
+
+        # Verify the SQLite query used for project + active_only=true uses the partial index.
+        with queue._conn() as conn:
+            plan = [
+                r["detail"]
+                for r in conn.execute(
+                    "EXPLAIN QUERY PLAN "
+                    "SELECT id, status, kind, episode_name, options, priority, attempts, lang "
+                    "FROM translation_queue "
+                    "WHERE kind IN (?, ?, ?) "
+                    "AND project_name = ? COLLATE NOCASE "
+                    "AND status IN ('pending', 'queued', 'running')",
+                    (KIND_TRANSLATION, KIND_EXTRACTION, KIND_EXPORT_RETRY, "showa"),
+                ).fetchall()
+            ]
+        assert any("idx_tq_active3_kind_project_nocase_status" in line for line in plan), plan
+
+        # Enqueue and run ShowB translation + extraction + runner lane updates across 60 ticks.
+        b_item = queue.enqueue("ShowB", "S01E01", priority=PRIORITY_MANUAL, kind=KIND_TRANSLATION)
+        with queue._conn() as conn:
+            conn.execute("UPDATE translation_queue SET status = 'running' WHERE id = ?", (b_item,))
+            conn.commit()
+
+        b_job = SimpleNamespace(
+            progress=0.0,
+            scene_status={"0": "running", "1": "pending"},
+            cues_translated=0,
+            cues_total=60,
+            eta_seconds=60,
+        )
+        monkeypatch.setitem(jobs, f"bg_{b_item}", b_job)
+
+        fake_runner = SimpleNamespace(
+            lock=threading.Lock(),
+            lanes={
+                0: {
+                    "task": "task_showb",
+                    "project": "ShowB",
+                    "units_total": 60,
+                    "units_done": 0,
+                    "state": "translating",
+                }
+            },
+        )
+        monkeypatch.setattr(agent_runner, "current_runner", lambda: fake_runner)
+
+        for tick_idx in range(1, 61):
+            b_job.progress = round((tick_idx / 60.0) * 100.0, 1)
+            b_job.cues_translated = tick_idx
+            b_job.eta_seconds = 60 - tick_idx
+            fake_runner.lanes[0]["units_done"] = tick_idx
+            if tick_idx == 20:
+                queue.enqueue("ShowB", "S01E02", priority=PRIORITY_MANUAL, kind=KIND_TRANSLATION)
+            elif tick_idx == 40:
+                queue.enqueue("ShowB", "S01E03", priority=PRIORITY_MANUAL, kind=KIND_EXTRACTION)
+
+            resp = client.get(
+                "/api/queue",
+                params={"project": "ShowA", "active_only": "true"},
+                headers={"If-None-Match": showa_etag},
+            )
+            assert resp.status_code == 304, f"Expected 304 on tick {tick_idx}, got {resp.status_code}"
+            assert resp.headers["etag"] == showa_etag
+
+        # ShowA's own active queue mutation must invalidate ShowA's ETag and return 200.
+        a_active = queue.enqueue("ShowA", "S01E02", priority=PRIORITY_MANUAL, kind=KIND_TRANSLATION)
+        r_enqueued = client.get(
+            "/api/queue",
+            params={"project": "ShowA", "active_only": "true"},
+            headers={"If-None-Match": showa_etag},
+        )
+        assert r_enqueued.status_code == 200
+        etag_enqueued = r_enqueued.headers["etag"]
+        assert etag_enqueued != showa_etag
+        assert len(r_enqueued.json()["items"]) == 1
+        assert r_enqueued.json()["items"][0]["episode_name"] == "S01E02"
+
+        # Transitioning ShowA to running and advancing ShowA progress invalidates ShowA's ETag.
+        with queue._conn() as conn:
+            conn.execute("UPDATE translation_queue SET status = 'running' WHERE id = ?", (a_active,))
+            conn.commit()
+        a_job = SimpleNamespace(
+            progress=15.0,
+            scene_status={"0": "running"},
+            cues_translated=15,
+            cues_total=100,
+            eta_seconds=45,
+        )
+        monkeypatch.setitem(jobs, f"bg_{a_active}", a_job)
+
+        r_running = client.get(
+            "/api/queue",
+            params={"project": "ShowA", "active_only": "true"},
+            headers={"If-None-Match": etag_enqueued},
+        )
+        assert r_running.status_code == 200
+        etag_running = r_running.headers["etag"]
+        assert etag_running != etag_enqueued
+        assert r_running.json()["items"][0]["progress"] == 15.0
+
+        # ShowB ticking while ShowA is running still leaves ShowA's ETag at 304.
+        b_job.progress = 99.0
+        fake_runner.lanes[0]["units_done"] = 59
+        r_still_304 = client.get(
+            "/api/queue",
+            params={"project": "ShowA", "active_only": "true"},
+            headers={"If-None-Match": etag_running},
+        )
+        assert r_still_304.status_code == 304
+
+        # Advancing ShowA's own progress invalidates ShowA's ETag.
+        a_job.progress = 80.0
+        a_job.cues_translated = 80
+        r_progressed = client.get(
+            "/api/queue",
+            params={"project": "ShowA", "active_only": "true"},
+            headers={"If-None-Match": etag_running},
+        )
+        assert r_progressed.status_code == 200
+        assert r_progressed.headers["etag"] != etag_running
+        assert r_progressed.json()["items"][0]["progress"] == 80.0
+
 
 def test_translation_queue_bounds_thread_local_connections(tmp_path):
     """Opening queues across many DB paths on one thread must evict and close old connections."""

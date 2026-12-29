@@ -163,6 +163,19 @@ def measure(
 _BREAK_PUNCT = ".!?;:,…»\"')。、！？，،؟"
 _NO_LEADING_PUNCT = set(_BREAK_PUNCT) | {"」", "』", "）", "]", "}"}
 
+# Greek proclitics (articles, particles, short prepositions, conjunctions) that should
+# not be left dangling at the end of a line when a nearby balanced break exists.
+_GREEK_PROCLITICS = frozenset({
+    "ο", "η", "το", "οι", "τα", "τον", "την", "τη", "του", "της", "των", "τους", "τις",
+    "ένα", "έναν", "μια", "μία",
+    "να", "θα", "δεν", "μην", "δε", "μη",
+    "σε", "στο", "στη", "στον", "στην", "στα", "στου", "στης", "στους", "στις",
+    "από", "για", "με", "προς", "χωρίς",
+    "και", "κι", "ή", "μα", "αλλά", "που", "πως", "ότι",
+})
+_GREEK_PROCLITIC_PENALTY = 5.0
+_LEADING_WRAP_PUNCT = "-\u2013\u2014\"'«“‘(["
+
 # A line that opens with a dialogue dash — two-speaker cues keep their breaks.
 _DASH_LINE_RE = re.compile(r"^\s*[-–—]")
 
@@ -258,6 +271,10 @@ def _balanced_split(units: List[str], n: int, total: int, sep: str = " ") -> Lis
             vis_u = _visible_text(units[i])
             if vis_u and vis_u[-1] in _BREAK_PUNCT:
                 score -= 3.0
+            elif sep == " " and vis_u:
+                clean_u = vis_u.lstrip(_LEADING_WRAP_PUNCT).lower()
+                if clean_u in _GREEK_PROCLITICS:
+                    score += _GREEK_PROCLITIC_PENALTY
             if sep == "" and i + 1 < len(units) and units[i + 1] in _NO_LEADING_PUNCT:
                 score += 5.0
             if best_score is None or score < best_score:
