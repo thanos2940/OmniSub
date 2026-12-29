@@ -736,4 +736,95 @@ def test_5000_row_regression_decoded_row_counts_and_p50_latency(env, monkeypatch
     assert page_term_p50 < old_p50
 
 
+# --- P1-9: WAL close on stop & lazy persistent poll/reconcile locks ------------------------
+
+
+@pytest.mark.asyncio
+async def test_stop_closes_store_off_event_loop_for_wal_checkpoint(tmp_path):
+    import sqlite3
+    import threading
+
+    store = AutopilotStore(tmp_path / "wal_stop.db", clock=Clock())
+    store.upsert_detection(
+        source="sonarr", kind="episode", arr_item_id=1, arr_parent_id=1, arr_file_id=101,
+        media_path="/tv/Show.S01E01.mkv", project_name="Show", episode_name="S01E01",
+        title="Show", season=1, episode=1, detected_at=T0, grace_seconds=0,
+    )
+    loop_thread = threading.get_ident()
+    close_threads = []
+    orig_close = store.close
+
+    def spy_close():
+        close_threads.append(threading.get_ident())
+        return orig_close()
+
+    store.close = spy_close
+    svc = AutopilotService(
+        store=store, watcher=FakeWatcher(), pipeline=FakePipeline(), notifier=MagicMock(),
+        clock=Clock(), runner_provider=lambda: FakeRunner(),
+    )
+    storage.save_global_config({"autopilot_enabled": False})
+    await svc.start()
+    await svc.stop()
+
+    assert len(close_threads) == 1
+    assert close_threads[0] != loop_thread
+    with pytest.raises(sqlite3.ProgrammingError):
+        store._conn.execute("SELECT 1")
+
+
+@pytest.mark.asyncio
+async def test_poll_now_and_reconcile_now_lazily_assign_and_share_locks_before_start(env):
+    assert env.svc._poll_lock is None
+    assert env.svc._reconcile_lock is None
+
+    poll_active = 0
+    poll_max = 0
+    reconcile_active = 0
+    reconcile_max = 0
+
+    async def slow_poll():
+        nonlocal poll_active, poll_max
+        poll_active += 1
+        poll_max = max(poll_max, poll_active)
+        try:
+            await asyncio.sleep(0.03)
+            return {"sonarr": {"ok": True}}
+        finally:
+            poll_active -= 1
+
+    async def slow_reconcile():
+        nonlocal reconcile_active, reconcile_max
+        reconcile_active += 1
+        reconcile_max = max(reconcile_max, reconcile_active)
+        try:
+            await asyncio.sleep(0.03)
+            return {"created": 0}
+        finally:
+            reconcile_active -= 1
+
+    env.watcher.poll_once = slow_poll
+    env.watcher.reconcile_once = slow_reconcile
+
+    await asyncio.gather(env.svc.poll_now(), env.svc.poll_now())
+    await asyncio.gather(env.svc.reconcile_now(), env.svc.reconcile_now())
+
+    assert poll_max == 1
+    assert reconcile_max == 1
+    poll_lock = env.svc._poll_lock
+    reconcile_lock = env.svc._reconcile_lock
+    assert isinstance(poll_lock, asyncio.Lock)
+    assert isinstance(reconcile_lock, asyncio.Lock)
+
+    # start() preserves already-initialized lazy locks rather than replacing them
+    storage.save_global_config({"autopilot_enabled": False})
+    await env.svc.start()
+    try:
+        assert env.svc._poll_lock is poll_lock
+        assert env.svc._reconcile_lock is reconcile_lock
+    finally:
+        await env.svc.stop()
+
+
+
 
