@@ -234,3 +234,99 @@ def test_safe_episode_dir_resolves_root_once(monkeypatch):
     assert ep_dir.name == "S01E01"
     # 1 for _get_projects_dir().resolve() + 1 for candidate.resolve()
     assert resolve_calls == 2
+
+
+# --- P1-8a: _episodes_list_cache generation counter & copy isolation ---------
+
+
+def test_episodes_list_cache_generation_prevents_stale_cache_poisoning(monkeypatch):
+    import threading
+
+    project = "GenRaceShow"
+    storage.create_project(project, {"target_language": "Greek"})
+    storage.save_episode(
+        project,
+        "S01E01",
+        [{"id": "1", "original": "Hello", "translated": ""}],
+        {"season": 1, "line_count": 1, "translated": False, "arr_media_path": "/v/1.mkv"},
+    )
+    episode_store._invalidate_episodes_list_cache(project)
+
+    mid_scan = threading.Event()
+    writer_done = threading.Event()
+    orig_loader = episode_store._load_episode_metadata_from_dir
+    intercepted = False
+
+    def slow_first_scan(proj, ep, ep_dir):
+        nonlocal intercepted
+        res = orig_loader(proj, ep, ep_dir)
+        if proj == project and not intercepted:
+            intercepted = True
+            mid_scan.set()
+            assert writer_done.wait(timeout=5.0)
+        return res
+
+    monkeypatch.setattr(episode_store, "_load_episode_metadata_from_dir", slow_first_scan)
+
+    stale_result = []
+
+    def reader():
+        stale_result.append(storage.list_episodes_with_metadata(project))
+
+    t = threading.Thread(target=reader)
+    t.start()
+    assert mid_scan.wait(timeout=5.0)
+
+    # Concurrent save_episode invalidates and bumps generation while reader is mid-scan
+    storage.save_episode(
+        project,
+        "S01E01",
+        [{"id": "1", "original": "Hello", "translated": "Γεια", "translations": {"el": "Γεια"}}],
+        {"season": 1, "line_count": 1, "translated": True, "arr_media_path": "/v/1.mkv"},
+    )
+    writer_done.set()
+    t.join(timeout=5.0)
+    assert not t.is_alive()
+
+    # Reader returned its in-flight pre-save snapshot, but MUST NOT have poisoned the cache
+    assert stale_result[0][0]["translated"] is False
+    assert project not in episode_store._episodes_list_cache
+
+    # Next caller sees the fresh translated=True state and populates the cache cleanly
+    fresh = storage.list_episodes_with_metadata(project)
+    assert fresh[0]["translated"] is True
+    assert project in episode_store._episodes_list_cache
+
+
+def test_episodes_list_cache_returns_isolated_copies():
+    project = "CopyIsolationShow"
+    storage.create_project(project, {"target_language": "Greek"})
+    storage.save_episode(
+        project,
+        "S01E01",
+        [{"id": "1", "original": "Hi", "translated": ""}],
+        {
+            "season": 1,
+            "line_count": 1,
+            "translated": False,
+            "arr_media_path": "/v/1.mkv",
+            "arr_alt_formats": ["srt"],
+        },
+    )
+    episode_store._invalidate_episodes_list_cache(project)
+
+    first = storage.list_episodes_with_metadata(project)
+    first[0]["translated"] = True
+    first[0]["metadata"]["arr_alt_formats"].append("ass")
+    first.append({"name": "Injected"})
+
+    second = storage.list_episodes_with_metadata(project)
+    assert len(second) == 1
+    assert second[0]["translated"] is False
+    assert second[0]["metadata"]["arr_alt_formats"] == ["srt"]
+
+    # Mutating the cached hit copy also does not leak into a third call
+    second[0]["metadata"]["arr_alt_formats"].append("vtt")
+    third = storage.list_episodes_with_metadata(project)
+    assert third[0]["metadata"]["arr_alt_formats"] == ["srt"]
+

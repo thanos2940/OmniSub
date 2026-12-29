@@ -1,16 +1,32 @@
 """
 Cartographer Agent - Glossary Term Extraction
 
-Extracts translatable terms from subtitle text using tag-based output.
+Extracts translatable terms from subtitle text using structured JSON output.
 Strictly enforces Target Language translations while keeping descriptions in English.
 """
 
+from typing import List, Optional
+from pydantic import BaseModel, Field
 from google.adk.agents import Agent
 from .llm_factory import create_model
-from typing import Optional
+from utils.structured_output import use_structured_output
 
 
-def _build_instruction(target_language: str) -> str:
+class GlossaryTermItem(BaseModel):
+    term: str = Field(description="Canonical source term as it appears")
+    translation: str = Field(description="Localized translation in the target language")
+    description: str = Field(default="", description="Brief English context")
+    type: str = Field(default="other", description="person|location|organization|object|technique|other")
+    gender: str = Field(default="n/a", description="masculine|feminine|neuter|n/a")
+    case_sensitive: bool = Field(default=True, description="Whether term matching is case-sensitive")
+    keep_original: bool = Field(default=False, description="True if the term should NOT be translated")
+
+
+class GlossaryExtractionResponse(BaseModel):
+    terms: List[GlossaryTermItem] = Field(default_factory=list)
+
+
+def _build_instruction(target_language: str, use_schema: bool = True) -> str:
     jp_names_rule = ""
     if (target_language or "").strip().lower() in ("greek", "el", "ελληνικά"):
         jp_names_rule = (
@@ -21,6 +37,20 @@ def _build_instruction(target_language: str) -> str:
             "so a name of four or more syllables takes the accent on the third syllable from the end (Inosuke -> "
             "Ινόσουκε; Kibutsuji -> Κιμπούτσουτζι)."
         )
+
+    output_section = (
+        f"Return a JSON object with a \"terms\" array. Put translations in {target_language} and descriptions in brief English."
+        if use_schema
+        else (
+            f"Output ONLY valid JSON — no extra text or markdown fencing:\n"
+            f'{{"terms": [{{"term": "Winterfell", "translation": "<in {target_language}>", '
+            f'"description": "Stark ancestral castle", "type": "location", "gender": "neuter", '
+            f'"case_sensitive": true, "keep_original": false}}]}}\n'
+            f"Field rules: term=original text, translation=in {target_language}, description=brief English context, "
+            f"type=person/location/organization/object/technique/other, gender=masculine/feminine/neuter/n/a, "
+            f"case_sensitive=true/false, keep_original=true if should NOT be translated."
+        )
+    )
 
     return f"""You are a glossary builder for subtitle translation. Your job is to produce a COMPREHENSIVE glossary of terms for a show/movie, translated into {target_language}.
 
@@ -41,22 +71,7 @@ Deduplication: skip any term already in the provided existing-terms list (case-i
 
 AIM FOR 40-80+ TERMS. Be thorough — a translator needs every proper noun and special term to maintain consistency.
 
-Output ONLY valid XML — no extra text:
-
-<glossary>
-  <term>
-    <source>Winterfell</source>
-    <translation>Γουίντερφελ</translation>
-    <description>Stark ancestral castle</description>
-    <context_quote>There must always be a Stark in Winterfell.</context_quote>
-    <type>location</type>
-    <gender>neuter</gender>
-    <case_sensitive>true</case_sensitive>
-    <keep_original>false</keep_original>
-  </term>
-</glossary>
-
-Field rules: source=original text, translation=in {target_language}, description=brief English context, context_quote=the exact sentence where the term was found (if applicable), type=person/location/organization/object/technique/other, gender=masculine/feminine/neuter/n/a, case_sensitive=true/false, keep_original=true if should NOT be translated."""
+{output_section}"""
 
 
 def create_cartographer_agent(
@@ -74,9 +89,10 @@ def create_cartographer_agent(
         target_language: Target language for translations
         
     Returns:
-        ADK Agent for tag-based extraction
+        ADK Agent for structured JSON glossary extraction
     """
-    instruction = _build_instruction(target_language)
+    structured = use_structured_output(model_name)
+    instruction = _build_instruction(target_language, use_schema=structured)
     
     return Agent(
         name="CartographerAgent",
@@ -85,7 +101,7 @@ def create_cartographer_agent(
             temperature=temperature,
             top_k=top_k,
             top_p=top_p,
-            response_schema=None,
+            response_schema=GlossaryExtractionResponse if structured else None,
             role="glossary",
         ),
         instruction=instruction,

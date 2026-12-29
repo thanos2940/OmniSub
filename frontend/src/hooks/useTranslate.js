@@ -183,28 +183,32 @@ function sameActiveMap(prev, next) {
     return true;
 }
 
+const EMPTY_ACTIVE_MAP = new Map();
+
 // Live queue state of one project's episodes: Map(episodeName -> {phase: 'running'|'queued'|'extracting', progress}).
 // `onSettled` fires when an episode that was in the queue is no longer there (so the page can reload it).
 export function useEpisodeQueue(projectName, onSettled) {
     const wsConnected = useWsConnected();
-    const [active, setActive] = useState(() => new Map());
+    const [activeState, setActiveState] = useState(() => ({ project: projectName, map: EMPTY_ACTIVE_MAP }));
+    const active = activeState.project === projectName ? activeState.map : EMPTY_ACTIVE_MAP;
     const previous = useRef(new Set());
     const settledRef = useRef(onSettled);
     settledRef.current = onSettled;
     const etagRef = useRef(null);
+    const projectRef = useRef(projectName);
+    projectRef.current = projectName;
 
     useEffect(() => {
         etagRef.current = null;
-    }, [projectName]);
-
-    useEffect(() => {
         previous.current = new Set();
+        setActiveState(prev => (prev.project === projectName ? prev : { project: projectName, map: EMPTY_ACTIVE_MAP }));
     }, [projectName]);
 
     const poll = useCallback(async ({ signal } = {}) => {
         if (!projectName) return '';
         try {
             const res = await api.getQueue(false, projectName, signal, etagRef.current, true);
+            if (signal?.aborted || projectRef.current !== projectName) return '';
             if (res.status === 304) return '';
             if (res.headers?.etag) etagRef.current = res.headers.etag;
             const mine = String(projectName).toLowerCase();
@@ -221,13 +225,29 @@ export function useEpisodeQueue(projectName, onSettled) {
             (res.data?.extractions || []).forEach(i => consider(i, 'extraction'));
             const settled = [...previous.current].filter(name => !next.has(name));
             previous.current = new Set(next.keys());
-            setActive(prev => (sameActiveMap(prev, next) ? prev : next));
+            setActiveState(prev => (
+                prev.project === projectName && sameActiveMap(prev.map, next)
+                    ? prev
+                    : { project: projectName, map: next }
+            ));
             if (settled.length > 0) settledRef.current?.(settled);
             return JSON.stringify([...next.entries()]);
         } catch (err) {
-            if (!signal?.aborted) etagRef.current = null;
+            if (!signal?.aborted && projectRef.current === projectName) etagRef.current = null;
             throw err;
         }
+    }, [projectName]);
+
+    const matchesProject = useCallback((detail) => {
+        if (!projectName) return false;
+        const eventProject = [
+            detail?.data?.project_name,
+            detail?.data?.project,
+            detail?.project_name,
+            detail?.project,
+        ].find(v => v != null && String(v).trim() !== '');
+        if (eventProject === undefined) return true;
+        return String(eventProject).trim().toLowerCase() === String(projectName).trim().toLowerCase();
     }, [projectName]);
 
     // A page about one show: its queue rows change on events, so a 60 s safety net is enough while idle on a live
@@ -238,6 +258,8 @@ export function useEpisodeQueue(projectName, onSettled) {
         enabled: !!projectName,
         refreshOn: ['queue_updated', 'job_updated', 'agent_submission', 'agent_runner_submitted', 'agent_task_claimed',
             'agent_runner', 'sync_completed'],
+        eventFilter: matchesProject,
+        resetKey: projectName,
     });
     return { active, refresh };
 }

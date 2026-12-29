@@ -18,6 +18,7 @@ import re
 from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
 
 from utils import script_guard
+from utils.cue_breaks import BREAK_NOTE, BREAK_TOKEN, escape_cue_breaks, restore_cue_breaks
 from utils.language_profiles import get_profile, is_likely_english
 from utils.text_normalize import greek_question_marks
 from utils.translation_lookup import get_entry_translation, set_entry_translation
@@ -41,6 +42,37 @@ FOREIGN_SCRIPT_NOTE_PATTERNS: Tuple[str, ...] = (
     r"contains characters from the wrong writing system \([^)]*\);\s*rewrite the line using only the target language's alphabet",
     r"the word '[^']*' mixes alphabets \(Latin letters inside a target-language word\);\s*write it entirely in the target alphabet",
 )
+
+# Every issue ``validate_line`` can report, as a whole clause. A line that gets a new translation loses the
+# notes an earlier check left about the old one.
+VALIDATOR_NOTE_PATTERNS: Tuple[str, ...] = FOREIGN_SCRIPT_NOTE_PATTERNS + (
+    r"inline formatting tags were changed; copy the source tags verbatim around the translated text",
+    r"line appears untranslated \([^)]*\)",
+    r"translation appears truncated — it is much shorter than the source and stops mid-sentence; "
+    r"translate the entire source line in full",
+    r"(?:missing|untranslated) glossary term '.+?' (?:still present )?-> render (?:every occurrence )?as '.+?' "
+    r"\(inflect case/article naturally for [^)]*\)",
+)
+
+# English words that are a whole line on their own, besides ``glossary_judgment.COMMON_WORDS``.
+_ONE_WORD_ENGLISH = frozenset({
+    "actually", "agreed", "amazing", "anyway", "attack", "awesome", "bye", "careful", "certainly", "congratulations",
+    "damn", "enemies", "exactly", "excellent", "farewell", "finally", "finished", "goodbye", "greetings", "hello",
+    "hurry", "idiot", "impossible", "incredible", "indeed", "interesting", "liar", "naturally", "nonsense",
+    "nope", "obviously", "okay", "perfect", "ready", "retreat", "ridiculous", "seriously", "silence", "sorry",
+    "stupid", "surely", "thanks", "understood", "welcome", "whatever", "wonderful", "yeah", "yep",
+})
+# Everyday words that are also people's names: a line of just that word may be somebody being called.
+_NAME_HOMOGRAPHS = frozenset({
+    "bill", "faith", "frank", "gene", "grace", "guy", "hope", "jack", "joy", "king", "mark", "may", "rich", "rose",
+    "will", "young",
+})
+# Words other languages write the same way; a line made of nothing else is no English copy ("No, no.").
+_SHARED_LATIN_WORDS = frozenset({
+    "a", "ah", "alarm", "bar", "bravo", "doctor", "eh", "ha", "hey", "hm", "hmm", "hotel", "la", "no", "oh", "ok",
+    "okay", "radio", "taxi", "uh", "video",
+})
+_LETTER_WORD_RE = re.compile(r"[^\W\d_]+(?:['’][^\W\d_]+)*")
 
 
 def _is_greek_code(target_lang_code: Optional[str]) -> bool:
@@ -73,7 +105,10 @@ class _QCGlossaryIndex:
         matcher,
         target_index,
         source_leak_patterns: Optional[List[Optional[re.Pattern]]] = None,
+        kept_terms: Iterable[str] = (),
     ) -> None:
+        # Terms the glossary leaves in the source's spelling, casefolded: their Latin letters are right.
+        self.kept_terms = frozenset(kept_terms)
         self.entries = entries
         self._matcher = matcher
         self._target_index = target_index
@@ -121,6 +156,7 @@ def _build_glossary_index(
     glossary_entries: List[Tuple[str, str]] = []
     matcher_terms: List[Dict] = []
     source_leak_patterns: List[Optional[re.Pattern]] = []
+    kept_terms: Set[str] = set()
     glossary_index = None
     if glossary and glossary.get("terms"):
         from utils.glossary_judgment import COMMON_WORDS, Matcher, is_ambiguous
@@ -134,6 +170,8 @@ def _build_glossary_index(
             tgt_term = (term_def.get("translation") or "").strip()
             keep_orig = bool(term_def.get("keep_original", False))
             sense = (term_def.get("sense") or "").strip()
+            if src_term and (keep_orig or src_term.casefold() == tgt_term.casefold()):
+                kept_terms.add(" ".join(src_term.split()).casefold())
             if keep_orig or sense or not src_term or not tgt_term:
                 continue
             case_sensitive = bool(term_def.get("case_sensitive", False))
@@ -167,7 +205,10 @@ def _build_glossary_index(
                 matcher,
                 target_index,
                 source_leak_patterns=source_leak_patterns,
+                kept_terms=kept_terms,
             )
+        elif kept_terms:   # nothing to check the rendering of, but these lines may stay as they are
+            glossary_index = _QCGlossaryIndex([], None, None, kept_terms=kept_terms)
     return glossary_entries, glossary_index
 
 
@@ -177,6 +218,45 @@ def _strip_tags(text: str) -> str:
         return ""
     cleaned = _TAG_RE.sub("", text)
     return _ASS_ESCAPE_RE.sub(" ", cleaned).strip()
+
+
+def _is_common_english(word: str) -> bool:
+    from utils.glossary_judgment import COMMON_WORDS
+    word = word.lower().replace("’", "'")
+    return word in COMMON_WORDS or word in _ONE_WORD_ENGLISH
+
+
+def _one_word_left_in_english(source: str, translated: str, profile, kept_terms: Iterable[str]) -> bool:
+    """A one-word English line ("Wait.", "Really?") with no letter of a non-Latin target's script in its
+    translation. Only everyday English words count: a name, an acronym, a sound or a term the glossary keeps
+    may well stay in Latin letters."""
+    words = _LETTER_WORD_RE.findall(source)
+    if len(words) != 1 or len(source.split()) != 1 or any(ch.isdigit() for ch in source):
+        return False
+    word = words[0]
+    if word.lower() in _NAME_HOMOGRAPHS or word.casefold() in kept_terms or not _is_common_english(word):
+        return False
+    if word.isupper() and not source.rstrip("\"'»”’)").endswith(("!", "?", ".", "…")):
+        return False   # "US", "IT": an acronym rather than a shout
+    letters = [script_guard.script_of(ch) for ch in translated if ch.isalpha()]
+    return "LATIN" in letters and not any(script in profile.scripts for script in letters)
+
+
+def _verbatim_english_copy(source: str, translated: str, kept_terms: Iterable[str]) -> bool:
+    """The source line again as its own "translation" into another Latin-script language. Two words or more:
+    a single one may be a name or a cognate. A line of names, kept terms and words both languages share is
+    no copy."""
+    src = " ".join(source.split()).casefold()
+    if src != " ".join(translated.split()).casefold() or src.strip(" .!?…,") in kept_terms:
+        return False
+    words = _LETTER_WORD_RE.findall(source)
+    if len(words) < 2:
+        return False
+    return any(
+        (word[0].islower() or _is_common_english(word))
+        and word.lower() not in _SHARED_LATIN_WORDS and word.casefold() not in kept_terms
+        for word in words
+    )
 
 
 def _latin_ratio(text: str) -> float:
@@ -272,9 +352,14 @@ def validate_line(
         issues.append("inline formatting tags were changed; copy the source tags verbatim around the translated text")
 
     # Untranslated detection for non-Latin targets, or multi-word English in Latin targets.
+    kept_terms = getattr(glossary_index, "kept_terms", ())
+    visible_orig, visible_trans = _strip_tags(orig), _strip_tags(trans)
     if check_latin and len(_strip_tags(orig).split()) >= 2 and _latin_ratio(trans) > 0.6:
         issues.append("line appears untranslated (mostly Latin characters)")
-    elif is_latin_target and is_likely_english(_strip_tags(trans)):
+    elif check_latin and _one_word_left_in_english(visible_orig, visible_trans, profile, kept_terms):
+        issues.append("line appears untranslated (mostly Latin characters)")
+    elif is_latin_target and (is_likely_english(visible_trans)
+                              or _verbatim_english_copy(visible_orig, visible_trans, kept_terms)):
         issues.append("line appears untranslated (English text in target language)")
 
     # Wrong writing system: a stray Hebrew/Arabic/CJK character or a
@@ -311,6 +396,44 @@ def validate_line(
                     )
 
     return issues
+
+
+def _issue_key(issue: str) -> str:
+    # The wrong-script note samples the characters it found: a different sample is the same failure.
+    return re.sub(r"\([^)]*\)", "", issue) if issue.startswith("contains characters") else issue
+
+
+def new_validator_issues(original: str, before: str, after: str, target_lang_code: str, **validate_kwargs) -> List[str]:
+    """What ``validate_line`` finds in ``after`` that it did not already find in ``before``.
+
+    Both are normalized first, so an artifact the script guard repairs for free is not held against either.
+    """
+    known = {_issue_key(issue) for issue in validate_line(
+        original, normalize_post_repair_text(before or "", target_lang_code), target_lang_code, **validate_kwargs)}
+    return [issue for issue in validate_line(
+        original, normalize_post_repair_text(after or "", target_lang_code), target_lang_code, **validate_kwargs)
+        if _issue_key(issue) not in known]
+
+
+def build_validation_kwargs(glossary: Optional[Dict], target_lang_code: str,
+                            vocab: Optional[Set[str]] = None) -> Dict[str, Any]:
+    """The glossary index as ``validate_line`` keyword arguments: built once, reused for every line."""
+    target_lang_name = "Greek" if _is_greek_code(target_lang_code) else target_lang_code
+    entries, index = _build_glossary_index(glossary, target_lang_name, vocab=vocab)
+    return {"_glossary_entries": entries, "_glossary_index": index}
+
+
+def issue_severity(issue: str) -> int:
+    """0: another line's text or no translation at all; 1: broken tags or wrong alphabet; 2: cut short;
+    3: glossary wording and the rest."""
+    issue = issue or ""
+    if "untranslated (" in issue or "translation missing" in issue or "mis-aligned" in issue:
+        return 0
+    if "formatting tags" in issue or "writing system" in issue or "mixes alphabets" in issue:
+        return 1
+    if "truncated" in issue:
+        return 2
+    return 3
 
 
 def _strip_clause_from_segment(segment: str, pattern: str) -> str:
@@ -395,8 +518,15 @@ def validate_lines(
     vocab: Optional[Set[str]] = None,
     primary_code: Optional[str] = None,
     translate_lyrics: bool = True,
+    skip_indices: Optional[Iterable[int]] = None,
+    overflow: Optional[List[Dict]] = None,
 ) -> List[Dict]:
     """Scan translated lines and return repair tickets.
+
+    At most ``max_tickets`` come back, the most severe first in line for a place (``issue_severity``) and
+    listed in episode order. The rest are not repaired, so their rows are flagged ``needs_review`` with what
+    was found, and their tickets are added to ``overflow`` when the caller passes a list. ``skip_indices``:
+    rows that get no ticket of their own (copies that follow another row's translation).
 
     Each ticket: ``{"index": global_idx, "issues": [str, ...]}``. Zero LLM cost.
 
@@ -405,10 +535,12 @@ def validate_lines(
     neighbouring source line. A drift ticket re-translates the line from its own
     source via the repair pass, which corrects the shift regardless of the wrong
     text currently there. ``glossary`` (optional) lets the drift audit use
-    verbatim proper nouns as extra anchors alongside digits. With ``translate_lyrics``
-    off, songs keep their source text on purpose and never get a ticket.
+    verbatim proper nouns as extra anchors alongside digits. Passthrough cues
+    (untranslatable ASS cues, filler/symbol cues, and songs when
+    ``translate_lyrics`` is off) keep their source text on purpose and never
+    get a ticket.
     """
-    from services.translation.cue_dedup import is_song_cue
+    from services.translation.cue_dedup import is_passthrough_cue
     issues_by_index: Dict[int, List[str]] = {}
     target_lang_name = "Greek" if _is_greek_code(target_lang_code) else target_lang_code
     glossary_entries, glossary_index = _build_glossary_index(glossary, target_lang_name, vocab=vocab)
@@ -417,7 +549,7 @@ def validate_lines(
         original = (line.get("original") or "").strip()
         if not original:
             continue
-        if not translate_lyrics and is_song_cue(line):
+        if is_passthrough_cue(line, translate_lyrics=translate_lyrics):
             continue
         translated = get_entry_translation(
             line,
@@ -447,28 +579,39 @@ def validate_lines(
             _verbatim_terms(glossary),
             primary_lang_code=primary_code,
         ):
-            if not translate_lyrics and is_song_cue(parsed_srt[t["index"]]):
+            if is_passthrough_cue(parsed_srt[t["index"]], translate_lyrics=translate_lyrics):
                 continue
             issues_by_index.setdefault(t["index"], []).extend(t["issues"])
     except Exception as e:  # detection must never break the pipeline
         logger.warning(f"Alignment audit failed (non-critical): {e}")
 
-    tickets = [{"index": i, "issues": issues_by_index[i]} for i in sorted(issues_by_index)]
-    return tickets[:max_tickets]
+    skip = set(skip_indices or ())
+    tickets = [{"index": i, "issues": issues_by_index[i]} for i in sorted(issues_by_index) if i not in skip]
+    if len(tickets) <= max_tickets:
+        return tickets
+    ranked = sorted(tickets, key=lambda t: (min(issue_severity(issue) for issue in t["issues"]), t["index"]))
+    dropped = sorted(ranked[max_tickets:], key=lambda t: t["index"])
+    for ticket in dropped:
+        reconcile_review_flags(parsed_srt[ticket["index"]], residual_issues=ticket["issues"])
+    if overflow is not None:
+        overflow.extend(dropped)
+    logger.info(f"QC: {len(tickets)} tickets, {len(dropped)} over the limit of {max_tickets} flagged for review.")
+    return sorted(ranked[:max_tickets], key=lambda t: t["index"])
 
 
-def _issue_mentions_glossary_term(issues: Iterable[str], src_term: str, tgt_term: str) -> bool:
-    """Return True if any issue already instructs the model on ``src_term``."""
-    needle_single = f"'{src_term}'"
-    needle_double = f'"{src_term}"'
-    for issue in issues:
-        if not issue:
-            continue
-        if (needle_single in issue or needle_double in issue) and (
-            tgt_term in issue or "glossary" in issue.lower()
-        ):
-            return True
-    return False
+def _collect_matched_glossary_terms(
+    sources: Iterable[str],
+    glossary_entries: Optional[List[Tuple[str, str]]],
+    glossary_index,
+) -> List[Tuple[str, str]]:
+    """Collect deduplicated ``(src, tgt)`` glossary terms matched across ``sources``."""
+    if glossary_index is None or not glossary_entries:
+        return []
+    matched_indices: Set[int] = set()
+    for source in sources:
+        if source:
+            matched_indices.update(glossary_index.match_source(source))
+    return [glossary_entries[ti] for ti in sorted(matched_indices)]
 
 
 def build_repair_prompt_items(
@@ -477,6 +620,7 @@ def build_repair_prompt_items(
     glossary: Optional[Dict] = None,
     vocab: Optional[Set[str]] = None,
     *,
+    cache_name: Optional[str] = None,
     _glossary_entries: Optional[List[Tuple[str, str]]] = None,
     _glossary_index=None,
 ) -> str:
@@ -485,8 +629,11 @@ def build_repair_prompt_items(
     Each item is ``{"source": str, "current": str, "issues": [str, ...]}``. Item
     numbering starts at 1 and is what the response is mapped back by, so the items
     need no shared origin — the caller may gather them from one episode or from a
-    whole project, and either way they cost a single request.
+    whole project, and either way they cost a single request. A line break inside a cue is written
+    as a literal ``\\n`` (``utils.cue_breaks``); parse the reply with ``restore_cue_breaks``.
     """
+    from utils.translation_memory import build_batch_glossary_prompt_block
+
     glossary_entries = _glossary_entries
     glossary_index = _glossary_index
     if glossary_index is None and glossary and glossary.get("terms"):
@@ -496,36 +643,34 @@ def build_repair_prompt_items(
             vocab=vocab,
         )
 
+    matched_terms = _collect_matched_glossary_terms(
+        (item.get("source", "") or "" for item in items),
+        glossary_entries,
+        glossary_index,
+    )
+    glossary_block = build_batch_glossary_prompt_block(
+        matched_terms,
+        target_lang_name,
+        cached=bool(cache_name),
+    )
+    glossary_section = f"{glossary_block}\n\n" if glossary_block else ""
+
     blocks = []
     for n, item in enumerate(items, start=1):
         source = item.get("source", "") or ""
         issues = list(item.get("issues") or [])
-        if glossary_index is not None and glossary_entries and source:
-            matched_indices = glossary_index.match_source(source)
-            missing_guidance: List[Tuple[str, str]] = []
-            for term_idx in matched_indices:
-                src_term, tgt_term = glossary_entries[term_idx]
-                if not _issue_mentions_glossary_term(issues, src_term, tgt_term):
-                    missing_guidance.append((src_term, tgt_term))
-            if missing_guidance:
-                terms_str = ", ".join(
-                    f"'{src}' -> '{tgt}'" for src, tgt in missing_guidance
-                )
-                label = "terms" if len(missing_guidance) > 1 else "term"
-                issues.append(
-                    f"use glossary {label}: {terms_str} "
-                    f"(inflect naturally for {target_lang_name})"
-                )
         blocks.append(
-            f"{n}| EN: {source}\n"
-            f"   CURRENT: {item.get('current', '')}\n"
+            f"{n}| EN: {escape_cue_breaks(source)}\n"
+            f"   CURRENT: {escape_cue_breaks(item.get('current') or '')}\n"
             f"   ISSUES: {'; '.join(issues)}"
         )
     listing = "\n".join(blocks)
+    break_note = f" {BREAK_NOTE}" if BREAK_TOKEN in listing else ""
     return (
         f"Fix the following {target_lang_name} subtitle lines. For each numbered item, "
         f"produce a corrected translation that resolves the listed issues while staying "
-        f"faithful to the EN source. Preserve any inline tags exactly as in the source.\n\n"
+        f"faithful to the EN source. Preserve any inline tags exactly as in the source.{break_note}\n\n"
+        f"{glossary_section}"
         f"{listing}\n\n"
         f"Output ONLY numbered corrected lines, one per item:\n1| corrected line one\n2| corrected line two"
     )
@@ -540,6 +685,7 @@ def build_repair_prompt(
     glossary: Optional[Dict] = None,
     vocab: Optional[Set[str]] = None,
     *,
+    cache_name: Optional[str] = None,
     _glossary_entries: Optional[List[Tuple[str, str]]] = None,
     _glossary_index=None,
 ) -> str:
@@ -561,6 +707,7 @@ def build_repair_prompt(
         target_lang_name,
         glossary=glossary,
         vocab=vocab,
+        cache_name=cache_name,
         _glossary_entries=_glossary_entries,
         _glossary_index=_glossary_index,
     )
@@ -590,6 +737,7 @@ async def run_repair_pass(
     vocab: Optional[Set[str]] = None,
     cache_name: Optional[str] = None,
     on_cache_invalidated: Optional[Callable[[str], Any]] = None,
+    translate_lyrics: bool = True,
 ) -> int:
     """Apply one batched LLM repair call for all tickets. Returns lines fixed.
 
@@ -601,8 +749,19 @@ async def run_repair_pass(
     if not tickets:
         return 0
 
+    from services.translation.cue_dedup import is_passthrough_cue
+
+    tickets = [
+        t
+        for t in tickets
+        if not is_passthrough_cue(parsed_srt[t["index"]], translate_lyrics=translate_lyrics)
+    ]
+    if not tickets:
+        return 0
+
     from adk_agents.llm_factory import generate
     from utils.llm_utils import parse_translations_from_text, strip_reasoning_blocks
+    from utils.translation_memory import build_batch_glossary_prompt_block
 
     glossary_entries, glossary_index = _build_glossary_index(glossary, target_lang_name, vocab=vocab)
 
@@ -614,11 +773,27 @@ async def run_repair_pass(
         primary_code=primary_code,
         glossary=glossary,
         vocab=vocab,
+        cache_name=cache_name,
         _glossary_entries=glossary_entries,
         _glossary_index=glossary_index,
     )
 
-    repair_sys_inst = f"You are a meticulous {target_lang_name} subtitle corrector."
+    base_sys_inst = f"You are a meticulous {target_lang_name} subtitle corrector."
+    repair_sys_inst = base_sys_inst
+    if cache_name:
+        matched_terms = _collect_matched_glossary_terms(
+            (parsed_srt[t["index"]].get("original") or "" for t in tickets),
+            glossary_entries,
+            glossary_index,
+        )
+        full_glossary_block = build_batch_glossary_prompt_block(
+            matched_terms,
+            target_lang_name,
+            cached=False,
+        )
+        if full_glossary_block:
+            repair_sys_inst = f"{base_sys_inst}\n\n{full_glossary_block}"
+
     gen_kwargs: Dict[str, Any] = {
         "model_name": model_name,
         "prompt": prompt,
@@ -629,13 +804,14 @@ async def run_repair_pass(
     if cache_name:
         gen_kwargs["cache_name"] = cache_name
         gen_kwargs["request_rules"] = (
-            f"{repair_sys_inst} Follow the repair instructions and numbered output format in this request."
+            f"{base_sys_inst} Follow the repair instructions and numbered output format in this request."
         )
         if on_cache_invalidated is not None:
             gen_kwargs["on_cache_invalidated"] = on_cache_invalidated
 
     response = await generate(**gen_kwargs)
     source_lines = [parsed_srt[t["index"]].get("original") or "" for t in tickets]
+    from utils.text_normalize import sanitize_translation_text
     parsed = parse_translations_from_text(
         strip_reasoning_blocks(response or ""),
         source_lines=source_lines,
@@ -647,7 +823,13 @@ async def run_repair_pass(
     candidates: Dict[int, Tuple[Dict, str]] = {}
     for n, t in enumerate(tickets, start=1):
         idx = t["index"]
-        raw_text = (by_item.get(n) or "").strip()
+        source = parsed_srt[idx].get("original") or ""
+        raw_text = sanitize_translation_text(
+            restore_cue_breaks((by_item.get(n) or "").strip(), source),
+            source_text=source,
+            target_lang=target_lang_name,
+            target_lang_code=target_lang_code,
+        ).strip()
         if not raw_text:
             reconcile_review_flags(
                 parsed_srt[idx],
@@ -658,7 +840,7 @@ async def run_repair_pass(
 
         new_text = normalize_post_repair_text(raw_text, target_lang_code)
         residual = validate_line(
-            parsed_srt[idx].get("original") or "",
+            source,
             new_text,
             target_lang_code,
             _glossary_entries=glossary_entries,
@@ -717,6 +899,9 @@ async def run_repair_pass(
                 resolved_issues=[],
                 residual_issues=t.get("issues") or [],
             )
+            continue
+
+        if is_passthrough_cue(parsed_srt[idx], translate_lyrics=translate_lyrics):
             continue
 
         set_entry_translation(

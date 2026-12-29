@@ -23,7 +23,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 from services.autopilot.config import AutopilotSettings
 from services.autopilot.notify import AutopilotNotifier, item_label
 from services.autopilot.pipeline import AutopilotPipeline
-from services.autopilot.store import ACTIVE_STATES, TERMINAL_STATES, AutopilotStore, iso_utc, parse_iso
+from services.autopilot.store import ACTIVE_STATES, AutopilotStore, iso_utc, parse_iso
 from services.autopilot.watcher import ArrWatcher
 from utils import storage
 
@@ -174,7 +174,10 @@ class AutopilotService:
         if self._running:
             return
         self._stopping = asyncio.Event()
-        self._poll_lock, self._reconcile_lock = asyncio.Lock(), asyncio.Lock()
+        if self._poll_lock is None:
+            self._poll_lock = asyncio.Lock()
+        if self._reconcile_lock is None:
+            self._reconcile_lock = asyncio.Lock()
         try:
             recovered = await asyncio.to_thread(self.store.recover)
             if recovered:
@@ -186,21 +189,25 @@ class AutopilotService:
         self._tasks = [asyncio.create_task(self._loop(name), name=f"autopilot-{name}") for name in LOOPS]
         logger.info("Autopilot service started (it idles while 'autopilot_enabled' is off).")
 
-    async def stop(self) -> None:
-        if not self._running and not self._tasks:
-            return
-        self._running = False
-        if self._stopping is not None:
-            self._stopping.set()
-        for task in self._tasks:
-            task.cancel()
-        for task in self._tasks:
+    async def stop(self, *, close_store: bool = True) -> None:
+        if self._running or self._tasks:
+            self._running = False
+            if self._stopping is not None:
+                self._stopping.set()
+            for task in self._tasks:
+                task.cancel()
+            for task in self._tasks:
+                try:
+                    await task
+                except (asyncio.CancelledError, Exception):
+                    pass
+            self._tasks = []
+            logger.info("Autopilot service stopped.")
+        if close_store and self._store is not None:
             try:
-                await task
-            except (asyncio.CancelledError, Exception):
-                pass
-        self._tasks = []
-        logger.info("Autopilot service stopped.")
+                await asyncio.to_thread(self._store.close)
+            except Exception as e:
+                logger.warning(f"Autopilot store close failed on stop: {e}")
 
     # ------------------------------------------------------------------
     # Loops
@@ -285,13 +292,15 @@ class AutopilotService:
 
     async def poll_now(self) -> Dict:
         """Poll Sonarr/Radarr history (serialised with the loop). Returns the watcher's summary."""
-        lock = self._poll_lock or asyncio.Lock()
-        async with lock:
+        if self._poll_lock is None:
+            self._poll_lock = asyncio.Lock()
+        async with self._poll_lock:
             return await self.watcher.poll_once()
 
     async def reconcile_now(self) -> Dict:
-        lock = self._reconcile_lock or asyncio.Lock()
-        async with lock:
+        if self._reconcile_lock is None:
+            self._reconcile_lock = asyncio.Lock()
+        async with self._reconcile_lock:
             return await self.watcher.reconcile_once()
 
     # ------------------------------------------------------------------
@@ -421,18 +430,16 @@ class AutopilotService:
     def digest_stats(self) -> Dict:
         """Counts of the last 24 hours plus the items that need a person (blocking)."""
         cutoff = self.now() - DIGEST_WINDOW
-        stats: Dict[str, Any] = {}
-        attention: List[str] = []
-        for state in ("done", "has_greek", "skipped", "failed", "no_source"):
-            rows, _ = self.store.list(state=state, limit=1000)
-            recent = [r for r in rows if (parse_iso(r["updated_at"]) or cutoff) >= cutoff]
-            stats[state] = len(recent)
-            if state == "failed":
-                attention += [f"{item_label(r)}: failed ({r.get('detail') or r.get('reason') or 'error'})"
-                              for r in rows]
-            elif state == "no_source":
-                attention += [f"{item_label(r)}: no usable subtitle ({r.get('reason') or 'unknown'})"
-                              for r in recent]
+        summary = self.store.digest_summary(cutoff)
+        stats: Dict[str, Any] = dict(summary["counts"])
+        attention: List[str] = [
+            f"{item_label(r)}: failed ({r.get('detail') or r.get('reason') or 'error'})"
+            for r in summary["failed"]
+        ]
+        attention += [
+            f"{item_label(r)}: no usable subtitle ({r.get('reason') or 'unknown'})"
+            for r in summary["no_source"]
+        ]
         stats["attention"] = attention
         return stats
 
@@ -468,8 +475,7 @@ class AutopilotService:
         counts = self.store.counts()
         engine = self.engine_state(counts, cfg)
         engine.pop("missing", None)
-        waiting, _ = self.store.list(state="waiting", limit=1000)
-        waiting.sort(key=lambda i: i["due_at"])
+        next_due = self.store.next_due(limit=5)
         plex_enabled = bool(settings.plex_refresh_enabled and settings.plex_token)
         from services.plex_refresh import get_refresher
         plex_state = get_refresher().state
@@ -486,7 +492,7 @@ class AutopilotService:
             "plex": {"enabled": plex_enabled, "ok": plex_state["ok"] if plex_enabled else None,
                      "error": plex_state["error"] if plex_enabled else None},
             "counts": counts,
-            "next_due": waiting[:5],
+            "next_due": next_due,
         }
 
     # ------------------------------------------------------------------
@@ -500,17 +506,30 @@ class AutopilotService:
         return item
 
     def retry_item(self, item_id: str) -> Dict:
+        allowed = ("failed", "no_source", "skipped", "has_greek")
         item = self._require(item_id)
-        if item["state"] not in ("failed", "no_source", "skipped", "has_greek"):
+        if item["state"] not in allowed:
             raise ValueError(f"an item in state '{item['state']}' cannot be retried")
-        return self.store.transition(item_id, "waiting", message="retry requested", due_at=self.now(),
-                                     attempts=0, next_attempt_at=None)
+        updated = self.store.transition(
+            item_id, "waiting", message="retry requested", due_at=self.now(),
+            attempts=0, next_attempt_at=None, expected_states=allowed,
+        )
+        if updated is None:
+            current = self._require(item_id)
+            raise ValueError(f"an item in state '{current['state']}' cannot be retried")
+        return updated
 
     def skip_item(self, item_id: str) -> Dict:
         item = self._require(item_id)
         if item["state"] not in ACTIVE_STATES:
             raise ValueError(f"an item in state '{item['state']}' cannot be skipped")
-        updated = self.store.transition(item_id, "skipped", reason="manual", message="skipped by the user")
+        updated = self.store.transition(
+            item_id, "skipped", reason="manual", message="skipped by the user",
+            expected_states=ACTIVE_STATES,
+        )
+        if updated is None:
+            current = self._require(item_id)
+            raise ValueError(f"an item in state '{current['state']}' cannot be skipped")
         if item["state"] in ("extracting", "translating"):
             self.watcher._cancel_queue_rows(item)
         return updated
@@ -519,26 +538,21 @@ class AutopilotService:
         item = self._require(item_id)
         if item["state"] != "waiting":
             raise ValueError(f"an item in state '{item['state']}' is not waiting")
-        return self.store.transition(item_id, "waiting", message="check requested", due_at=self.now())
+        updated = self.store.transition(
+            item_id, "waiting", message="check requested", due_at=self.now(),
+            expected_states=("waiting",),
+        )
+        if updated is None:
+            current = self._require(item_id)
+            raise ValueError(f"an item in state '{current['state']}' is not waiting")
+        return updated
 
     def list_items(self, state: Optional[str], q: Optional[str], limit: int, offset: int):
         """With no ``state``: active items first (waiting by due time, then checking/extracting/translating),
         then the most recently updated finished ones."""
         if state:
             return self.store.list(state=state, q=q, limit=limit, offset=offset)
-        active, n_active = self.store.list(state=",".join(ACTIVE_STATES), q=q, limit=5000)
-        rank = {"waiting": 0, "checking": 1, "extracting": 2, "translating": 3}
-        active.sort(key=lambda i: i["updated_at"], reverse=True)
-        active.sort(key=lambda i: (rank.get(i["state"], 9), i["due_at"] if i["state"] == "waiting" else ""))
-        page = active[offset:offset + limit]
-        total = n_active
-        room = limit - len(page)
-        rest, n_rest = self.store.list(state=",".join(TERMINAL_STATES), q=q, limit=max(room, 1),
-                                       offset=max(0, offset - len(active)))
-        total += n_rest
-        if room > 0:
-            page += rest[:room]
-        return page, total
+        return self.store.list_prioritized(q=q, limit=limit, offset=offset)
 
 
 # ----------------------------------------------------------------------
