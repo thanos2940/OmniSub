@@ -8,7 +8,79 @@ import { isQueueStatus } from './queueStatus';
 const QUEUE_EVENTS = ['queue_updated', 'agent_submission', 'sync_completed', 'agent_runner_submitted', 'agent_task_claimed'];
 const TERMINAL_JOB_STATUSES = ['completed', 'failed', 'cancelled'];
 
-export const useQueueData = ({ toast, activeJobs, isVisibleTab = true }) => {
+const jsonEqual = (a, b) => {
+    if (Object.is(a, b)) return true;
+    if (a === null || b === null || typeof a !== 'object' || typeof b !== 'object') return false;
+    if (Array.isArray(a) || Array.isArray(b)) {
+        if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+        for (let i = 0; i < a.length; i += 1) {
+            if (!jsonEqual(a[i], b[i])) return false;
+        }
+        return true;
+    }
+    const keysA = Object.keys(a);
+    const keysB = Object.keys(b);
+    if (keysA.length !== keysB.length) return false;
+    for (let i = 0; i < keysA.length; i += 1) {
+        const key = keysA[i];
+        if (!Object.prototype.hasOwnProperty.call(b, key) || !jsonEqual(a[key], b[key])) return false;
+    }
+    return true;
+};
+
+const reconcileQueueItems = (prevItems, nextItems) => {
+    const incoming = Array.isArray(nextItems) ? nextItems : [];
+    const previous = Array.isArray(prevItems) ? prevItems : [];
+    if (previous.length === 0 && incoming.length === 0) return previous;
+
+    const prevById = new Map();
+    for (let i = 0; i < previous.length; i += 1) {
+        const item = previous[i];
+        if (item && item.id !== undefined) prevById.set(item.id, item);
+    }
+
+    let sameOrderAndRefs = previous.length === incoming.length;
+    const reconciled = new Array(incoming.length);
+    for (let i = 0; i < incoming.length; i += 1) {
+        const nextItem = incoming[i];
+        const prevItem = nextItem && nextItem.id !== undefined ? prevById.get(nextItem.id) : undefined;
+        const kept = prevItem && jsonEqual(prevItem, nextItem) ? prevItem : nextItem;
+        reconciled[i] = kept;
+        if (sameOrderAndRefs && previous[i] !== kept) {
+            sameOrderAndRefs = false;
+        }
+    }
+    return sameOrderAndRefs ? previous : reconciled;
+};
+
+const reconcileQueueData = (prev, rawNext) => {
+    const next = rawNext || { items: [], summary: {}, rate_limits: {} };
+    const items = reconcileQueueItems(prev.items, next.items);
+    const nextSummary = next.summary || {};
+    const summary = jsonEqual(prev.summary, nextSummary) ? prev.summary : nextSummary;
+    const nextRateLimits = next.rate_limits || {};
+    const rate_limits = jsonEqual(prev.rate_limits, nextRateLimits) ? prev.rate_limits : nextRateLimits;
+
+    const prevKeys = Object.keys(prev);
+    const nextKeys = Object.keys(next);
+    if (
+        items === prev.items
+        && summary === prev.summary
+        && rate_limits === prev.rate_limits
+        && prevKeys.length === nextKeys.length
+        && nextKeys.every(k => k === 'items' || k === 'summary' || k === 'rate_limits' || jsonEqual(prev[k], next[k]))
+    ) {
+        return prev;
+    }
+    return {
+        ...next,
+        items,
+        summary,
+        rate_limits,
+    };
+};
+
+export const useQueueData = ({ toast, activeJobs, hasActiveJobs: hasActiveJobsProp, getActiveJobs, isVisibleTab = true }) => {
     const wsConnected = useWsConnected();
     const [queueData, setQueueData] = useState({ items: [], summary: {}, rate_limits: {}, paused: false });
     const [loading, setLoading] = useState(true);
@@ -24,7 +96,7 @@ export const useQueueData = ({ toast, activeJobs, isVisibleTab = true }) => {
             if (res.status === 304) return;
             if (res.headers?.etag) etagRef.current = res.headers.etag;
             if (isMounted.current) {
-                setQueueData(res.data || { items: [], summary: {}, rate_limits: {} });
+                setQueueData(prev => reconcileQueueData(prev, res.data));
                 setError(null);
                 setLoading(false);
             }
@@ -41,7 +113,9 @@ export const useQueueData = ({ toast, activeJobs, isVisibleTab = true }) => {
     }, []);
 
     const hasActiveQueueItems = (queueData.items || []).some(item => isQueueStatus(item?.status));
-    const hasActiveJobs = Object.values(activeJobs || {}).some(job => job && !TERMINAL_JOB_STATUSES.includes(job.status));
+    const hasActiveJobs = typeof hasActiveJobsProp === 'boolean'
+        ? hasActiveJobsProp
+        : Object.values(activeJobs || {}).some(job => job && !TERMINAL_JOB_STATUSES.includes(job.status));
     const isIdle = !hasActiveQueueItems && !hasActiveJobs;
 
     // The queue list: every 10 s while active or without WebSocket, slowed to a 60 s safety net when idle on a
@@ -142,12 +216,18 @@ export const useQueueData = ({ toast, activeJobs, isVisibleTab = true }) => {
         activeJobsRef.current = activeJobs;
     }, [activeJobs]);
 
+    const getActiveJobsRef = useRef(getActiveJobs);
+    useEffect(() => {
+        getActiveJobsRef.current = getActiveJobs;
+    }, [getActiveJobs]);
+
     const handleViewLogs = useCallback(async (itemId, title) => {
         try {
             let logs = [];
             // A running queue row's card carries no logs of its own (the activity snapshot lists work,
             // not log lines); ask the queue for them unless a live job already has some.
-            const runningJob = Object.values(activeJobsRef.current || {}).find(j => j.id === `bg_${itemId}`);
+            const liveJobs = getActiveJobsRef.current ? getActiveJobsRef.current() : activeJobsRef.current;
+            const runningJob = Object.values(liveJobs || {}).find(j => j && j.id === `bg_${itemId}`);
             if (runningJob && Array.isArray(runningJob.logs) && runningJob.logs.length > 0) {
                 logs = runningJob.logs;
             } else {

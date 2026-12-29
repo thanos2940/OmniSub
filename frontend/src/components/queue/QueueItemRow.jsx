@@ -1,4 +1,4 @@
-import { memo } from 'react';
+import { memo, useCallback } from 'react';
 import { Link } from 'react-router-dom';
 import {
     AlertTriangle, ArrowUp, Bot, Check, CheckCircle2, Clock, CornerUpLeft, FileText, Folder, ListTodo, Loader2, Pause,
@@ -103,15 +103,18 @@ function StatusCell({ item, live }) {
 // each row only re-renders when its own item, live job, selection, or preparing state changes.
 function QueueItemRow({
     item, view, liveJob, selected = false, preparing = false,
-    onToggle, onViewLogs, onAction, onDelete, onClaimForAgent,
+    onToggle, onViewLogs, onAction, onDelete, onClaimForAgent, registerRow,
 }) {
     const type = WORK_TYPES[(item.work_type || item.kind || 'translation').toLowerCase()] || WORK_TYPES.translation;
     const TypeIcon = type.icon;
     const retry = ['pending', 'queued'].includes(item.status) && item.next_retry_at ? countdown(item.next_retry_at) : null;
     const waiting = ['pending', 'queued', 'paused_daily_limit'].includes(item.status);
+    const rowRef = useCallback((el) => {
+        registerRow?.(item.id, el);
+    }, [registerRow, item.id]);
 
     return (
-        <li className={`flex flex-wrap items-start gap-x-4 gap-y-2 px-4 py-3 sm:px-5 ${selected ? 'bg-indigo-50/60 dark:bg-indigo-950/20' : ''}`}>
+        <li ref={rowRef} className={`flex flex-wrap items-start gap-x-4 gap-y-2 px-4 py-3 sm:px-5 ${selected ? 'bg-indigo-50/60 dark:bg-indigo-950/20' : ''}`}>
             <input
                 type="checkbox"
                 checked={selected}
