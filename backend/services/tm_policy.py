@@ -202,7 +202,7 @@ def _cue_speaker(cue: Dict[str, Any]) -> str:
     return str(cue.get("character") or aw.speaker_of(cue.get("_ass")) or "")
 
 
-def _accepts_kwarg(fn: Any, name: str) -> bool:
+def _accepts_kwarg(fn: Any, kwarg_name: str) -> bool:
     try:
         sig = inspect.signature(fn)
     except (TypeError, ValueError):
@@ -210,7 +210,7 @@ def _accepts_kwarg(fn: Any, name: str) -> bool:
     for param in sig.parameters.values():
         if param.kind == inspect.Parameter.VAR_KEYWORD:
             return True
-        if param.name == name and param.kind in (
+        if param.name == kwarg_name and param.kind in (
             inspect.Parameter.POSITIONAL_OR_KEYWORD,
             inspect.Parameter.KEYWORD_ONLY,
         ):
@@ -322,7 +322,9 @@ def _promote_staged_matches(
             return 0
 
         accepts_chars = _accepts_characters_kwarg(tm_instance.add_translations)
-        if _accepts_episode_names_kwarg(tm_instance.add_translations):
+        accepts_episodes = _accepts_kwarg(tm_instance.add_translations, "episodes")
+        accepts_episode_names = _accepts_episode_names_kwarg(tm_instance.add_translations)
+        if accepts_episodes or accepts_episode_names:
             fallback_episode = episode_name or ""
             sources = [str(r["source"]) for r in matched]
             targets = [str(r["target"]) for r in matched]
@@ -334,15 +336,20 @@ def _promote_staged_matches(
                     for r in matched
                 )
             )
+            batch_episode = episodes[0] if len(set(episodes)) == 1 else (fallback_episode or episodes[0])
             try:
-                kwargs: Dict[str, Any] = {"episode_names": episodes}
+                add_kwargs: Dict[str, Any] = {}
+                if accepts_episodes:
+                    add_kwargs["episodes"] = episodes
+                else:
+                    add_kwargs["episode_names"] = episodes
                 if accepts_chars:
-                    kwargs["characters"] = speakers
+                    add_kwargs["characters"] = speakers
                 added = tm_instance.add_translations(
                     sources,
                     targets,
-                    fallback_episode,
-                    **kwargs,
+                    batch_episode,
+                    **add_kwargs,
                 )
                 added_count = int(added) if added is not None else len(sources)
                 embedder_unavailable = (
@@ -437,6 +444,34 @@ def prefill_exact_matches(
             cls = _resolve_tm_cls(tm_cls)
             tm_instance = cls(project_name, lang_code=target_code)
 
+        require_same_speaker = bool(cfg.get("tm_exact_reuse_require_same_speaker", False))
+        eligible_indices: List[int] = []
+        eligible_originals: List[str] = []
+        eligible_speakers: Optional[List[str]] = [] if require_same_speaker else None
+        for idx, cue in enumerate(cues):
+            if idx in skip:
+                continue
+            if _is_passthrough(cue):
+                continue
+            if _has_translation(cue, target_code, is_primary):
+                continue
+            original = str(cue.get("original") or "")
+            if not original.strip():
+                continue
+            eligible_indices.append(idx)
+            eligible_originals.append(original)
+            if eligible_speakers is not None:
+                eligible_speakers.append(_cue_speaker(cue))
+
+        if not eligible_indices:
+            return TMPrefillResult(
+                tm=tm_instance,
+                enabled=True,
+                prefilled_indices=[],
+                count=0,
+                error=None,
+            )
+
         _promote_staged_matches(
             cues,
             project_name=project_name,
@@ -449,32 +484,21 @@ def prefill_exact_matches(
 
         tm_threshold = float(cfg.get("tm_exact_match_threshold", 0.95))
         max_words = cfg.get("tm_exact_reuse_max_words", None)
-        require_same_speaker = bool(cfg.get("tm_exact_reuse_require_same_speaker", False))
-        speakers = (
-            [_cue_speaker(r) for r in cues]
-            if require_same_speaker
-            else None
-        )
 
         exact_matches = tm_instance.get_exact_matches(
-            [r.get("original", "") for r in cues],
+            eligible_originals,
             threshold=tm_threshold,
             max_words=max_words,
             require_same_speaker=require_same_speaker,
-            speakers=speakers,
+            speakers=eligible_speakers,
         )
 
         prefilled_indices: List[int] = []
-        for idx, match_info in (exact_matches or {}).items():
-            if not isinstance(idx, int) or not (0 <= idx < len(cues)):
+        for local_idx, match_info in (exact_matches or {}).items():
+            if not isinstance(local_idx, int) or not (0 <= local_idx < len(eligible_indices)):
                 continue
-            if idx in skip:
-                continue
+            idx = eligible_indices[local_idx]
             cue = cues[idx]
-            if _is_passthrough(cue):
-                continue
-            if _has_translation(cue, target_code, is_primary):
-                continue
             trans_text = match_info.get("target") if isinstance(match_info, dict) else match_info
             if not trans_text or not str(trans_text).strip():
                 continue

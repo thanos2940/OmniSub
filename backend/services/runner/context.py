@@ -28,15 +28,17 @@ from services.runner.common import (
 class ContextMixin:
     def _project_context(self, project: str, target_name: str) -> Dict:
         """What every episode of a show shares: the glossary, the matcher over it and the static part of the
-        prompt. Reused for a few minutes; a changed glossary or context guide builds a new one."""
-        from utils.translation_rules import build_style_guide
+        prompt. Reused for a few minutes; a changed glossary, context guide, formality
+        preference or custom instruction builds a new one."""
+        from utils.translation_rules import build_style_guide, resolve_style_preferences
         from utils.glossary_judgment import Matcher, project_vocabulary
         from utils.work_origin import is_japanese_work
         proj_meta = storage.load_resolved_project_metadata(project) or {}
         glossary = proj_meta.get("glossary") or {"terms": []}
         guide = (proj_meta.get("context_guide") or "").strip()
         terms = glossary.get("terms") or []
-        stamp = hashlib.sha1(json.dumps([terms, guide], ensure_ascii=False, sort_keys=True, default=str)
+        style = resolve_style_preferences(proj_meta)
+        stamp = hashlib.sha1(json.dumps([terms, guide, style], ensure_ascii=False, sort_keys=True, default=str)
                              .encode("utf-8")).hexdigest()
         key, now = (project, target_name), time.time()
         with self.lock:
@@ -46,7 +48,7 @@ class ContextMixin:
         value = {"glossary": glossary, "has_guide": bool(guide),
                  "matcher": Matcher(terms, project_vocabulary(project)),
                  "static": ap.static_part(target_name, guide, build_style_guide(
-                     target_name, japanese_work=is_japanese_work(proj_meta)))}
+                     target_name, japanese_work=is_japanese_work(proj_meta), **style))}
         with self.lock:
             self._shared = {k: v for k, v in self._shared.items() if now - v["at"] < CONTEXT_CACHE_SECONDS}
             self._shared[key] = {"at": now, "stamp": stamp, "value": value}
