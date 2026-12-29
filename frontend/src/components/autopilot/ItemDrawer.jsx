@@ -1,8 +1,8 @@
-import { memo, useState, useEffect, useCallback, useRef } from 'react';
+import { memo, useState, useEffect, useCallback, useRef, useId } from 'react';
 import { X, Play, RotateCcw, SkipForward } from 'lucide-react';
 import { api } from '../../api';
 import { usePoll } from '../../hooks/usePoll';
-import { Button, IconButton, Spinner } from '../ui';
+import { Button, DialogShell, IconButton, Spinner } from '../ui';
 import {
     ACTIVE_STATES, SOURCE_KIND_LABEL, asList, canCheckNow, canRetry, canSkip, errorText, fmtDateTime,
     isMissingEndpoint, itemTitle, reasonText,
@@ -27,7 +27,7 @@ const ItemDrawer = memo(({ itemId, toast, onClose, onChanged }) => {
     const etagRef = useRef(null);
     const prevItemIdRef = useRef(itemId);
     const hasErrorRef = useRef(false);
-    const onCloseRef = useRef(onClose);
+    const titleId = useId();
 
     const isActive = Boolean(item && ACTIVE_STATES.includes(item.state));
     const pollIntervalMs = isActive ? ACTIVE_INTERVAL_MS : null;
@@ -80,16 +80,6 @@ const ItemDrawer = memo(({ itemId, toast, onClose, onChanged }) => {
         refresh();
     }, [itemId, refresh]);
 
-    useEffect(() => {
-        onCloseRef.current = onClose;
-    }, [onClose]);
-
-    useEffect(() => {
-        const onKey = (e) => { if (e.key === 'Escape') onCloseRef.current?.(); };
-        window.addEventListener('keydown', onKey);
-        return () => window.removeEventListener('keydown', onKey);
-    }, []);
-
     const act = async (fn, okMsg) => {
         setBusy(true);
         try {
@@ -110,18 +100,19 @@ const ItemDrawer = memo(({ itemId, toast, onClose, onChanged }) => {
     const outputs = asList(item?.outputs);
 
     return (
-        <div className="fixed inset-0 z-[70] flex justify-end bg-black/40" onClick={onClose}>
-            <aside
-                role="dialog" aria-label="Autopilot item"
-                className="w-full max-w-lg h-full overflow-y-auto bg-white dark:bg-gray-900 border-l border-gray-200 dark:border-gray-800 shadow-2xl p-5 space-y-4"
-                onClick={(e) => e.stopPropagation()}
-            >
+        <DialogShell
+            open={Boolean(itemId)}
+            onClose={onClose}
+            variant="drawer-right"
+            aria-labelledby={titleId}
+        >
+            <div className="min-h-0 flex-1 overflow-y-auto p-5 space-y-4">
                 <div className="flex items-start justify-between gap-3">
                     <div className="min-w-0">
-                        <h3 className="text-base font-bold text-gray-900 dark:text-white break-words">{item ? itemTitle(item) : 'Loading...'}</h3>
+                        <h3 id={titleId} className="text-base font-bold text-gray-900 dark:text-white break-words">{item ? itemTitle(item) : 'Loading...'}</h3>
                         {item && <div className="mt-1"><StateChip state={item.state} /></div>}
                     </div>
-                    <IconButton icon={X} label="Close" onClick={onClose} />
+                    <IconButton icon={X} label="Close" onClick={onClose} data-autofocus="" />
                 </div>
 
                 {error && <div className="text-sm text-rose-600 dark:text-rose-400">{error}</div>}
@@ -184,8 +175,8 @@ const ItemDrawer = memo(({ itemId, toast, onClose, onChanged }) => {
                         </div>
                     </>
                 )}
-            </aside>
-        </div>
+            </div>
+        </DialogShell>
     );
 });
 

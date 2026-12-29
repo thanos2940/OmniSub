@@ -577,22 +577,58 @@ export function Spinner({ label, className }) {
     );
 }
 
-// A modal dialog on the native <dialog> (showModal): the page behind it is inert, focus stays inside, Escape closes
+// Headless native <dialog> shell (showModal): the page behind it is inert, focus stays inside, Escape closes
 // it and focus goes back to the control that opened it - the browser does all of that. A click outside closes it
-// too unless `dismissible` is false (work in progress, unsaved edits). The element marked `data-autofocus` gets the
-// focus when it opens (the first field, or the safe button of a destructive question). Widths: sm md lg xl 2xl 3xl full.
-const MODAL_WIDTHS = {
-    sm: 'max-w-sm', md: 'max-w-md', lg: 'max-w-lg', xl: 'max-w-2xl', '2xl': 'max-w-3xl', '3xl': 'max-w-4xl', full: 'max-w-6xl',
+// too unless `dismissible` or `closeOnBackdrop` is false (work in progress, unsaved edits). Optional `dirty` or
+// `onBeforeClose` guards unsaved-edit dismissal. The element marked `data-autofocus` gets focus when it opens.
+const DIALOG_VARIANTS = {
+    centered: 'm-auto max-h-[calc(100dvh-2rem)] w-[calc(100%-2rem)] overflow-hidden rounded-xl border border-gray-200 bg-white p-0 text-gray-900 shadow-2xl backdrop:bg-gray-950/50 open:flex open:flex-col dark:border-gray-700 dark:bg-gray-850 dark:text-white motion-safe:open:animate-[dialog-in_160ms_ease-out]',
+    top: 'mx-auto mt-20 mb-auto max-h-[calc(100dvh-6rem)] w-[calc(100%-2rem)] overflow-hidden rounded-2xl border border-gray-200 bg-white p-0 text-gray-900 shadow-2xl backdrop:bg-black/60 backdrop:backdrop-blur-sm open:flex open:flex-col dark:border-gray-700 dark:bg-gray-850 dark:text-white motion-safe:open:animate-[dialog-in_160ms_ease-out] sm:mt-28',
+    'drawer-right': 'm-0 ml-auto h-dvh max-h-dvh w-full max-w-lg overflow-hidden rounded-none border-l border-gray-200 bg-white p-0 text-gray-900 shadow-2xl backdrop:bg-black/40 open:flex open:flex-col dark:border-gray-800 dark:bg-gray-900 dark:text-white motion-safe:open:animate-[drawer-in_160ms_ease-out]',
+    fullscreen: 'm-0 h-dvh max-h-dvh w-screen max-w-none overflow-hidden rounded-none border-0 bg-slate-50 p-0 text-gray-900 backdrop:bg-slate-50 open:flex open:flex-col dark:bg-gray-900 dark:text-white dark:backdrop:bg-gray-900',
 };
 
-export function Modal({
-    open, title, subtitle, icon: Icon, onClose, children, footer, footerStart, headerActions,
-    width = 'md', dismissible = true, bodyClassName, className, label,
+function confirmBeforeClose(dirty, onBeforeClose, onProceed) {
+    if (typeof onBeforeClose === 'function') {
+        const result = onBeforeClose();
+        if (result && typeof result.then === 'function') {
+            return result.then((allowed) => {
+                if (allowed !== false) onProceed();
+                return allowed !== false;
+            });
+        }
+        if (result !== false) {
+            onProceed();
+            return true;
+        }
+        return false;
+    }
+    if (dirty && typeof window !== 'undefined' && typeof window.confirm === 'function') {
+        if (!window.confirm('You have unsaved changes. Discard them?')) return false;
+    }
+    onProceed();
+    return true;
+}
+
+export function DialogShell({
+    open,
+    onClose,
+    variant = 'centered',
+    dismissible = true,
+    closeOnBackdrop = true,
+    dirty = false,
+    onBeforeClose,
+    className,
+    children,
+    'aria-labelledby': ariaLabelledBy,
+    'aria-label': ariaLabel,
+    'aria-describedby': ariaDescribedBy,
+    ...rest
 }) {
     const ref = useRef(null);
-    const titleId = useId();
+    const closingRef = useRef(false);
     const latest = useRef({});
-    latest.current = { open, onClose, dismissible };
+    latest.current = { open, onClose, dismissible, dirty, onBeforeClose };
 
     useLayoutEffect(() => {
         const dialog = ref.current;
@@ -615,18 +651,34 @@ export function Modal({
     }, []);
 
     const requestClose = () => {
-        const { dismissible: canClose, onClose: close } = latest.current;
-        if (canClose && close) close();
+        const { dismissible: canClose, onClose: close, dirty: isDirty, onBeforeClose: beforeClose } = latest.current;
+        if (!canClose || !close || closingRef.current) return;
+        closingRef.current = true;
+        const done = () => { closingRef.current = false; };
+        const res = confirmBeforeClose(isDirty, beforeClose, () => close());
+        if (res && typeof res.then === 'function') {
+            res.finally(done);
+        } else {
+            done();
+        }
     };
     const onCancel = (e) => {   // Escape, the back gesture: the open prop decides, not the browser
         e.preventDefault();
         requestClose();
     };
     const onNativeClose = () => {   // closed by the browser after all (a repeated Escape): keep the prop in step
-        const { open: stillOpen, dismissible: canClose, onClose: close } = latest.current;
+        const { open: stillOpen, dismissible: canClose, onClose: close, dirty: isDirty, onBeforeClose: beforeClose } = latest.current;
         if (!stillOpen) return;
-        if (canClose && close) close();
-        else ref.current?.showModal();
+        if (!canClose || !close) {
+            ref.current?.showModal?.();
+            return;
+        }
+        if (isDirty || typeof beforeClose === 'function') {
+            ref.current?.showModal?.();
+            requestClose();
+            return;
+        }
+        close();
     };
     // Light dismiss: the press and the release both on the backdrop (a text selection that ends there does not close).
     const pressedOutside = useRef(false);
@@ -635,48 +687,73 @@ export function Modal({
         return !!r && e.target === ref.current && (e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom);
     };
 
-    return createPortal(
+    const dialogEl = (
         <dialog
             ref={ref}
-            aria-labelledby={title ? titleId : undefined}
-            aria-label={title ? undefined : label}
+            aria-labelledby={ariaLabelledBy}
+            aria-label={ariaLabel}
+            aria-describedby={ariaDescribedBy}
             onCancel={onCancel}
             onClose={onNativeClose}
-            onPointerDown={(e) => { pressedOutside.current = outside(e); }}
-            onPointerUp={(e) => { if (pressedOutside.current && outside(e)) requestClose(); pressedOutside.current = false; }}
-            className={cx(
-                'm-auto max-h-[calc(100dvh-2rem)] w-[calc(100%-2rem)] overflow-hidden rounded-xl border border-gray-200 bg-white p-0 text-gray-900 shadow-2xl',
-                'backdrop:bg-gray-950/50 open:flex open:flex-col dark:border-gray-700 dark:bg-gray-850 dark:text-white',
-                'motion-safe:open:animate-[dialog-in_160ms_ease-out]',
-                MODAL_WIDTHS[width] || MODAL_WIDTHS.md, className,
-            )}
+            onPointerDown={closeOnBackdrop ? (e) => { pressedOutside.current = outside(e); } : undefined}
+            onPointerUp={closeOnBackdrop ? (e) => { if (pressedOutside.current && outside(e)) requestClose(); pressedOutside.current = false; } : undefined}
+            className={cx(DIALOG_VARIANTS[variant] || DIALOG_VARIANTS.centered, className)}
+            {...rest}
         >
-            {open && (
-                <>
-                    <header className="flex shrink-0 items-start gap-3 border-b border-gray-100 px-5 py-4 dark:border-gray-750">
-                        {Icon && (
-                            <span className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-indigo-50 text-indigo-600 dark:bg-indigo-950/60 dark:text-indigo-300" aria-hidden="true">
-                                <Icon size={18} />
-                            </span>
-                        )}
-                        <div className="min-w-0 flex-1 self-center">
-                            {title && <h1 id={titleId} className="text-base font-semibold leading-6 text-gray-900 dark:text-white">{title}</h1>}
-                            {subtitle && <p className="mt-0.5 text-sm text-gray-500 dark:text-gray-400">{subtitle}</p>}
-                        </div>
-                        {headerActions && <div className="flex shrink-0 items-center gap-1">{headerActions}</div>}
-                        {onClose && dismissible && <IconButton icon={X} label="Close" onClick={onClose} className="-mr-1.5 shrink-0" />}
-                    </header>
-                    <div className={cx('min-h-0 flex-1 overflow-y-auto overscroll-contain px-5 py-4', bodyClassName)}>{children}</div>
-                    {(footer || footerStart) && (
-                        <footer className="flex shrink-0 flex-wrap items-center justify-end gap-2 border-t border-gray-100 bg-gray-50/70 px-5 py-3 dark:border-gray-750 dark:bg-gray-900/40">
-                            {footerStart && <div className="mr-auto min-w-0 text-sm text-gray-500 dark:text-gray-400">{footerStart}</div>}
-                            {footer}
-                        </footer>
-                    )}
-                </>
+            {open && children}
+        </dialog>
+    );
+
+    return typeof document !== 'undefined' ? createPortal(dialogEl, document.body) : dialogEl;
+}
+
+const MODAL_WIDTHS = {
+    sm: 'max-w-sm', md: 'max-w-md', lg: 'max-w-lg', xl: 'max-w-2xl', '2xl': 'max-w-3xl', '3xl': 'max-w-4xl', full: 'max-w-6xl',
+};
+
+export function Modal({
+    open, title, subtitle, icon: Icon, onClose, children, footer, footerStart, headerActions,
+    width = 'md', dismissible = true, dirty = false, onBeforeClose, bodyClassName, className, label,
+}) {
+    const titleId = useId();
+    const handleCloseClick = () => {
+        if (!dismissible || !onClose) return;
+        confirmBeforeClose(dirty, onBeforeClose, () => onClose());
+    };
+
+    return (
+        <DialogShell
+            open={open}
+            onClose={onClose}
+            variant="centered"
+            dismissible={dismissible}
+            dirty={dirty}
+            onBeforeClose={onBeforeClose}
+            aria-labelledby={title ? titleId : undefined}
+            aria-label={title ? undefined : label}
+            className={cx(MODAL_WIDTHS[width] || MODAL_WIDTHS.md, className)}
+        >
+            <header className="flex shrink-0 items-start gap-3 border-b border-gray-100 px-5 py-4 dark:border-gray-750">
+                {Icon && (
+                    <span className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-indigo-50 text-indigo-600 dark:bg-indigo-950/60 dark:text-indigo-300" aria-hidden="true">
+                        <Icon size={18} />
+                    </span>
+                )}
+                <div className="min-w-0 flex-1 self-center">
+                    {title && <h1 id={titleId} className="text-base font-semibold leading-6 text-gray-900 dark:text-white">{title}</h1>}
+                    {subtitle && <p className="mt-0.5 text-sm text-gray-500 dark:text-gray-400">{subtitle}</p>}
+                </div>
+                {headerActions && <div className="flex shrink-0 items-center gap-1">{headerActions}</div>}
+                {onClose && dismissible && <IconButton icon={X} label="Close" onClick={handleCloseClick} className="-mr-1.5 shrink-0" />}
+            </header>
+            <div className={cx('min-h-0 flex-1 overflow-y-auto overscroll-contain px-5 py-4', bodyClassName)}>{children}</div>
+            {(footer || footerStart) && (
+                <footer className="flex shrink-0 flex-wrap items-center justify-end gap-2 border-t border-gray-100 bg-gray-50/70 px-5 py-3 dark:border-gray-750 dark:bg-gray-900/40">
+                    {footerStart && <div className="mr-auto min-w-0 text-sm text-gray-500 dark:text-gray-400">{footerStart}</div>}
+                    {footer}
+                </footer>
             )}
-        </dialog>,
-        document.body,
+        </DialogShell>
     );
 }
 
