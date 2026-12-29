@@ -3,7 +3,9 @@
 import { forwardRef, useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { Link } from 'react-router-dom';
-import { AlertTriangle, Check, CheckCircle2, ChevronRight, Copy, Loader2, MoreHorizontal, X } from 'lucide-react';
+import { AlertTriangle, Check, CheckCircle2, ChevronRight, Copy, Info, Loader2, MoreHorizontal, X, XCircle } from 'lucide-react';
+import { copyText } from '../../utils/clipboard';
+import { FieldContext } from './fieldContext';
 
 const cx = (...parts) => parts.filter(Boolean).join(' ');
 
@@ -42,7 +44,8 @@ export const Button = forwardRef(function Button({ variant = 'secondary', size =
     );
 });
 
-export const IconButton = forwardRef(function IconButton({ icon: Icon, label, className, size = 16, ...rest }, ref) {
+export const IconButton = forwardRef(function IconButton({ icon: Icon, label, className, size = 16, density = 'default', ...rest }, ref) {
+    const dim = density === 'compact' ? 'h-6 w-6 rounded' : 'h-8 w-8 rounded-lg';
     return (
         <button
             ref={ref}
@@ -50,9 +53,10 @@ export const IconButton = forwardRef(function IconButton({ icon: Icon, label, cl
             aria-label={label}
             title={label}
             className={cx(
-                'inline-flex h-8 w-8 items-center justify-center rounded-lg text-gray-500 transition-colors',
+                'inline-flex items-center justify-center text-gray-500 transition-colors',
                 'hover:bg-gray-100 hover:text-gray-900 active:bg-gray-150 dark:text-gray-400 dark:hover:bg-gray-800 dark:hover:text-white',
                 'focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 disabled:opacity-50',
+                dim,
                 className,
             )}
             {...rest}
@@ -66,7 +70,7 @@ export const IconButton = forwardRef(function IconButton({ icon: Icon, label, cl
 
 export function Page({ children, width = 'wide', className }) {
     const max = width === 'narrow' ? 'max-w-4xl' : width === 'full' ? 'max-w-none' : 'max-w-7xl';
-    return <main className={cx('mx-auto w-full px-4 py-6 sm:px-6 lg:px-8', max, className)}>{children}</main>;
+    return <div className={cx('mx-auto w-full px-4 py-6 sm:px-6 lg:px-8', max, className)}>{children}</div>;
 }
 
 export function PageHeader({ title, subtitle, actions, breadcrumb, children }) {
@@ -74,12 +78,19 @@ export function PageHeader({ title, subtitle, actions, breadcrumb, children }) {
         <header className="mb-6 space-y-3">
             {breadcrumb?.length > 0 && (
                 <nav aria-label="Breadcrumb" className="flex items-center gap-1 text-sm text-gray-500 dark:text-gray-400">
-                    {breadcrumb.map((crumb, i) => (
-                        <span key={crumb.label} className="flex items-center gap-1">
-                            {i > 0 && <ChevronRight size={14} className="text-icon-muted" aria-hidden="true" />}
-                            {crumb.to ? <Link to={crumb.to} className="hover:text-gray-900 dark:hover:text-white">{crumb.label}</Link> : <span>{crumb.label}</span>}
-                        </span>
-                    ))}
+                    {breadcrumb.map((crumb, i) => {
+                        const isLast = i === breadcrumb.length - 1;
+                        return (
+                            <span key={crumb.label} className="flex items-center gap-1">
+                                {i > 0 && <ChevronRight size={14} className="text-icon-muted" aria-hidden="true" />}
+                                {crumb.to ? (
+                                    <Link to={crumb.to} className="hover:text-gray-900 dark:hover:text-white">{crumb.label}</Link>
+                                ) : (
+                                    <span aria-current={isLast ? 'page' : undefined}>{crumb.label}</span>
+                                )}
+                            </span>
+                        );
+                    })}
                 </nav>
             )}
             <div className="flex flex-wrap items-start justify-between gap-3">
@@ -126,9 +137,11 @@ export function Stat({ label, value, hint, tone = 'neutral' }) {
 
 // Wraps instead of scrolling sideways; below `sm` it becomes a select. One Tab stop: the arrow keys, Home and End
 // move between the tabs and Enter or Space opens one (selection waits for activation, since it changes the URL).
-export function Tabs({ tabs, value, onChange, className, label = 'Sections' }) {
+export function Tabs({ tabs, value, onChange, className, label = 'Sections', idPrefix }) {
     const visible = tabs.filter(t => !t.hidden);
     const selectId = useId();
+    const generatedPrefix = useId();
+    const prefix = idPrefix || generatedPrefix;
     const listRef = useRef(null);
     const onKeyDown = (e) => {
         const keys = { ArrowRight: 1, ArrowDown: 1, ArrowLeft: -1, ArrowUp: -1 };
@@ -161,9 +174,11 @@ export function Tabs({ tabs, value, onChange, className, label = 'Sections' }) {
                     return (
                         <button
                             key={t.id}
+                            id={`${prefix}-tab-${t.id}`}
                             type="button"
                             role="tab"
                             aria-selected={active}
+                            aria-controls={`${prefix}-panel-${t.id}`}
                             tabIndex={active ? 0 : -1}
                             onClick={() => onChange(t.id)}
                             className={cx(
@@ -185,6 +200,23 @@ export function Tabs({ tabs, value, onChange, className, label = 'Sections' }) {
                     );
                 })}
             </div>
+        </div>
+    );
+}
+
+export function TabPanel({ idPrefix, tabId, id, labelledBy, className, children, ...rest }) {
+    const panelId = id || (idPrefix && tabId ? `${idPrefix}-panel-${tabId}` : undefined);
+    const labelId = labelledBy || (idPrefix && tabId ? `${idPrefix}-tab-${tabId}` : undefined);
+    return (
+        <div
+            role="tabpanel"
+            id={panelId}
+            aria-labelledby={labelId}
+            tabIndex={0}
+            className={cx('focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 rounded-lg', className)}
+            {...rest}
+        >
+            {children}
         </div>
     );
 }
@@ -248,11 +280,22 @@ export function ConformanceMetric({ label, value, limit, pass, className }) {
     );
 }
 
-export function ProgressBar({ value, max = 100, tone = 'accent', className }) {
+export function ProgressBar({ value, max = 100, tone = 'accent', label, labelledBy, className }) {
     const pct = max > 0 ? Math.min(100, Math.max(0, (value / max) * 100)) : 0;
     const bar = { accent: 'bg-indigo-500', success: 'bg-emerald-500', warning: 'bg-amber-500', danger: 'bg-rose-500' }[tone];
+    if (import.meta.env?.DEV && import.meta.env?.MODE !== 'test' && !label && !labelledBy) {
+        console.warn('ProgressBar should receive a `label` or `labelledBy` prop for accessibility.');
+    }
     return (
-        <div className={cx('h-1.5 w-full overflow-hidden rounded-full bg-gray-100 dark:bg-gray-800', className)} role="progressbar" aria-valuenow={Math.round(pct)} aria-valuemin={0} aria-valuemax={100}>
+        <div
+            className={cx('h-1.5 w-full overflow-hidden rounded-full bg-gray-100 dark:bg-gray-800', className)}
+            role="progressbar"
+            aria-label={label}
+            aria-labelledby={labelledBy}
+            aria-valuenow={Math.round(pct)}
+            aria-valuemin={0}
+            aria-valuemax={100}
+        >
             <div className={cx('h-full rounded-full transition-all', bar)} style={{ width: `${pct}%` }} />
         </div>
     );
@@ -425,17 +468,32 @@ export function OverflowMenu({ items, label = 'More actions', align = 'right', i
 // ------------------------------------------------------------------ forms
 
 export const INPUT = 'block w-full rounded-lg border border-gray-250 bg-white px-3 py-2 text-sm text-gray-900 placeholder-muted '
-    + 'focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/30 '
-    + 'dark:border-gray-700 dark:bg-gray-900 dark:text-white disabled:opacity-60';
+    + 'focus:border-indigo-500 focus:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-indigo-600 '
+    + 'dark:border-gray-700 dark:bg-gray-900 dark:text-white dark:focus-visible:ring-indigo-400 disabled:opacity-60';
 
 export function Field({ label, hint, error, children, htmlFor, className }) {
+    const autoId = useId();
+    const controlId = htmlFor || autoId;
+    const errorId = error ? `${controlId}-error` : undefined;
+    const hintId = !error && hint ? `${controlId}-hint` : undefined;
+    const describedBy = errorId || hintId;
+    const invalid = Boolean(error);
+    const contextValue = { id: controlId, errorId, hintId, describedBy, invalid };
+    const controlProps = {
+        id: controlId,
+        'aria-describedby': describedBy,
+        'aria-invalid': invalid || undefined,
+    };
+
     return (
-        <div className={cx('space-y-1.5', className)}>
-            {label && <label htmlFor={htmlFor} className="block text-sm font-medium text-gray-700 dark:text-gray-300">{label}</label>}
-            {children}
-            {error ? <p className="text-xs text-rose-600 dark:text-rose-400">{error}</p>
-                : hint && <p className="text-xs text-gray-500 dark:text-gray-400">{hint}</p>}
-        </div>
+        <FieldContext.Provider value={contextValue}>
+            <div className={cx('space-y-1.5', className)}>
+                {label && <label htmlFor={controlId} className="block text-sm font-medium text-gray-700 dark:text-gray-300">{label}</label>}
+                {typeof children === 'function' ? children(controlProps) : children}
+                {error ? <p id={errorId} role="alert" className="text-xs text-rose-600 dark:text-rose-400">{error}</p>
+                    : hint && <p id={hintId} className="text-xs text-gray-500 dark:text-gray-400">{hint}</p>}
+            </div>
+        </FieldContext.Provider>
     );
 }
 
@@ -465,36 +523,186 @@ export function Toggle({ checked, onChange, label, description, disabled }) {
     );
 }
 
-// A few exclusive choices side by side (a radio group that looks like segmented buttons). Options: {id, label, description}.
-export function ChoiceGroup({ label, value, onChange, options, className }) {
+// Exclusive choices built on native <fieldset> + sr-only <input type="radio"> so browsers handle
+// single-Tab-stop focus, arrow-key navigation, disabled-option skipping, and radio semantics automatically.
+// Variants: 'grid' (default), 'cards', 'stack', 'segmented'.
+// Options: { id, label, description, disabled, title, icon, activeClassName, render }.
+export function ChoiceGroup({
+    label,
+    ariaLabel,
+    hideLegend = false,
+    value,
+    onChange,
+    options,
+    variant = 'grid',
+    columns,
+    disabled = false,
+    className,
+    listClassName,
+}) {
     const name = useId();
+    const legendText = label || ariaLabel;
+
+    if (variant === 'segmented') {
+        return (
+            <fieldset className={cx('inline-block', className)} disabled={disabled}>
+                {legendText && (
+                    <legend className={hideLegend || !label ? 'sr-only' : 'mb-1.5 text-sm font-medium text-gray-700 dark:text-gray-300'}>
+                        {legendText}
+                    </legend>
+                )}
+                <div className={cx('inline-flex flex-wrap gap-0.5 rounded-lg border border-gray-200 bg-gray-50 p-0.5 dark:border-gray-700 dark:bg-gray-900/50', listClassName)}>
+                    {options.map(o => {
+                        const active = o.id === value;
+                        const isDisabled = disabled || !!o.disabled;
+                        const Icon = o.icon;
+                        return (
+                            <label
+                                key={o.id}
+                                title={o.title}
+                                className={cx(
+                                    'inline-flex cursor-pointer items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-medium transition-colors',
+                                    'focus-within:ring-2 focus-within:ring-indigo-500 has-[:focus-visible]:ring-2 has-[:focus-visible]:ring-indigo-500',
+                                    isDisabled && 'cursor-not-allowed opacity-60',
+                                    active
+                                        ? (o.activeClassName || 'bg-indigo-600 text-white')
+                                        : 'text-gray-600 hover:bg-white hover:text-gray-900 dark:text-gray-300 dark:hover:bg-gray-800 dark:hover:text-white',
+                                )}
+                            >
+                                <input
+                                    type="radio"
+                                    className="sr-only"
+                                    name={name}
+                                    value={o.id}
+                                    checked={active}
+                                    disabled={isDisabled}
+                                    onChange={() => !active && onChange(o.id)}
+                                />
+                                {Icon && <Icon size={13} aria-hidden="true" />}
+                                <span>{o.label}</span>
+                            </label>
+                        );
+                    })}
+                </div>
+            </fieldset>
+        );
+    }
+
+    const defaultLayout = variant === 'stack'
+        ? 'space-y-2'
+        : cx(
+            'grid grid-cols-1 gap-2',
+            columns || (
+                options.length === 2
+                    ? (variant === 'cards' ? 'md:grid-cols-2' : 'sm:grid-cols-2')
+                    : options.length === 3
+                        ? 'sm:grid-cols-3'
+                        : options.length >= 4
+                            ? 'sm:grid-cols-2 xl:grid-cols-4'
+                            : ''
+            ),
+        );
+
     return (
-        <fieldset className={className}>
-            {label && <legend className="mb-2 text-sm font-medium text-gray-700 dark:text-gray-300">{label}</legend>}
-            <div className={cx('grid grid-cols-1 gap-2', options.length === 2 && 'sm:grid-cols-2', options.length === 3 && 'sm:grid-cols-3',
-                options.length >= 4 && 'sm:grid-cols-2 xl:grid-cols-4')}>
+        <fieldset className={className} disabled={disabled}>
+            {legendText && (
+                <legend className={hideLegend || !label ? 'sr-only' : 'mb-2 text-sm font-medium text-gray-700 dark:text-gray-300'}>
+                    {legendText}
+                </legend>
+            )}
+            <div className={cx(defaultLayout, listClassName)}>
                 {options.map(o => {
                     const active = o.id === value;
+                    const isDisabled = disabled || !!o.disabled;
                     return (
                         <label
                             key={o.id}
+                            title={o.title}
                             className={cx(
-                                'flex cursor-pointer flex-col rounded-lg border px-3 py-2 text-sm transition-colors',
-                                'has-[:focus-visible]:ring-2 has-[:focus-visible]:ring-indigo-500 has-[:disabled]:cursor-not-allowed has-[:disabled]:opacity-50',
+                                variant === 'cards' || variant === 'stack'
+                                    ? 'flex w-full cursor-pointer rounded-xl border p-3 text-left transition-colors'
+                                    : 'flex cursor-pointer flex-col rounded-lg border px-3 py-2 text-sm transition-colors',
+                                'focus-within:ring-2 focus-within:ring-indigo-500 has-[:focus-visible]:ring-2 has-[:focus-visible]:ring-indigo-500 has-[:disabled]:cursor-not-allowed has-[:disabled]:opacity-60',
+                                isDisabled && 'cursor-not-allowed opacity-60',
                                 active
-                                    ? 'border-indigo-500 bg-indigo-50 text-indigo-800 dark:border-indigo-400 dark:bg-indigo-950/50 dark:text-indigo-200'
-                                    : 'border-gray-200 text-gray-700 hover:bg-gray-50 dark:border-gray-700 dark:text-gray-300 dark:hover:bg-gray-800',
+                                    ? (variant === 'cards' || variant === 'stack'
+                                        ? 'border-indigo-500 bg-indigo-50/60 dark:border-indigo-400 dark:bg-indigo-950/30'
+                                        : 'border-indigo-500 bg-indigo-50 text-indigo-800 dark:border-indigo-400 dark:bg-indigo-950/50 dark:text-indigo-200')
+                                    : (variant === 'cards' || variant === 'stack'
+                                        ? 'border-gray-200 hover:bg-gray-50 dark:border-gray-700 dark:hover:bg-gray-800'
+                                        : 'border-gray-200 text-gray-700 hover:bg-gray-50 dark:border-gray-700 dark:text-gray-300 dark:hover:bg-gray-800'),
+                                o.className,
                             )}
                         >
-                            <input type="radio" className="sr-only" name={name} value={o.id} checked={active} disabled={o.disabled}
-                                onChange={() => onChange(o.id)} />
-                            <span className="font-medium">{o.label}</span>
-                            {o.description && <span className="mt-0.5 text-xs opacity-80">{o.description}</span>}
+                            <input
+                                type="radio"
+                                className="sr-only"
+                                name={name}
+                                value={o.id}
+                                checked={active}
+                                disabled={isDisabled}
+                                onChange={() => onChange(o.id)}
+                            />
+                            {typeof o.render === 'function' ? o.render(o, active) : (
+                                <>
+                                    <span className="font-medium">{o.label}</span>
+                                    {o.description && <span className="mt-0.5 text-xs opacity-80">{o.description}</span>}
+                                </>
+                            )}
                         </label>
                     );
                 })}
             </div>
         </fieldset>
+    );
+}
+
+// A keyboard-accessible file picker built on an sr-only <input type="file"> inside a styled <label>,
+// exposing a visible focus ring via :has(:focus-visible) with a focus-within fallback.
+export function FileUploadButton({
+    id,
+    inputRef,
+    accept,
+    multiple = false,
+    disabled = false,
+    onChange,
+    icon: Icon,
+    variant = 'button',
+    className,
+    children,
+    ...rest
+}) {
+    const autoId = useId();
+    const inputId = id || autoId;
+    const baseStyle = variant === 'dropzone'
+        ? cx(
+            'block rounded-lg border-2 border-dashed border-gray-300 p-6 text-center transition-colors dark:border-gray-700',
+            'focus-within:ring-2 focus-within:ring-indigo-500 has-[:focus-visible]:ring-2 has-[:focus-visible]:ring-indigo-500 has-[:focus-visible]:border-indigo-500',
+            disabled ? 'cursor-not-allowed opacity-60' : 'cursor-pointer hover:border-indigo-400 dark:hover:border-indigo-500',
+        )
+        : cx(
+            'inline-flex h-8 items-center gap-1.5 rounded-lg border border-gray-250 bg-white px-2.5 text-xs font-medium text-gray-800 transition-colors',
+            'dark:border-gray-700 dark:bg-gray-800 dark:text-gray-100',
+            'focus-within:ring-2 focus-within:ring-indigo-500 has-[:focus-visible]:ring-2 has-[:focus-visible]:ring-indigo-500 has-[:focus-visible]:ring-offset-1 dark:has-[:focus-visible]:ring-offset-gray-900',
+            disabled ? 'cursor-not-allowed opacity-60' : 'cursor-pointer hover:bg-gray-50 dark:hover:bg-gray-750',
+        );
+
+    return (
+        <label htmlFor={inputId} className={cx(baseStyle, className)}>
+            <input
+                id={inputId}
+                ref={inputRef}
+                type="file"
+                accept={accept}
+                multiple={multiple}
+                disabled={disabled}
+                onChange={onChange}
+                className="sr-only"
+                {...rest}
+            />
+            {Icon && <Icon size={14} aria-hidden="true" />}
+            {children}
+        </label>
     );
 }
 
@@ -529,13 +737,29 @@ const NOTICE_TONES = {
     danger: 'border-rose-200 bg-rose-50 text-rose-900 dark:border-rose-900/60 dark:bg-rose-950/40 dark:text-rose-200',
     accent: 'border-indigo-200 bg-indigo-50 text-indigo-900 dark:border-indigo-900/60 dark:bg-indigo-950/40 dark:text-indigo-200',
 };
+const NOTICE_DEFAULT_ICONS = {
+    info: Info,
+    success: CheckCircle2,
+    warning: AlertTriangle,
+    danger: XCircle,
+    accent: Info,
+};
+
+function resolveNoticeRole(tone, live) {
+    if (live === 'off') return undefined;
+    if (live === 'alert' || live === 'assertive') return 'alert';
+    if (live === 'status' || live === 'polite') return 'status';
+    return tone === 'danger' ? 'alert' : 'status';
+}
 
 // An inline message strip: what happened, what is going on, or what needs attention.
-export function Notice({ tone = 'info', icon: Icon, title, children, actions, className }) {
+export function Notice({ tone = 'info', icon, title, children, actions, live = 'auto', className, id }) {
+    const Icon = icon === undefined ? NOTICE_DEFAULT_ICONS[tone] : icon;
+    const role = resolveNoticeRole(tone, live);
     return (
-        <div className={cx('flex flex-wrap items-start justify-between gap-3 rounded-xl border px-4 py-3 text-sm', NOTICE_TONES[tone], className)} role={tone === 'danger' ? 'alert' : 'status'}>
+        <div id={id} className={cx('flex flex-wrap items-start justify-between gap-3 rounded-xl border px-4 py-3 text-sm', NOTICE_TONES[tone] || NOTICE_TONES.info, className)} role={role}>
             <div className="flex min-w-0 items-start gap-3">
-                {Icon && <Icon size={18} className="mt-0.5 shrink-0" />}
+                {Icon && <Icon size={18} className="mt-0.5 shrink-0" aria-hidden="true" />}
                 <div className="min-w-0">
                     {title && <div className="font-medium">{title}</div>}
                     {children && <div className={cx(title && 'mt-0.5 text-[13px] opacity-90')}>{children}</div>}
@@ -551,11 +775,23 @@ export function Notice({ tone = 'info', icon: Icon, title, children, actions, cl
 // A line to copy (a path or a command) with its own copy button.
 export function CopyText({ text, label = 'this', className }) {
     const [copied, setCopied] = useState(false);
-    const copy = () => {
+    const [announcement, setAnnouncement] = useState('');
+    const timerRef = useRef(null);
+
+    useEffect(() => () => { if (timerRef.current) clearTimeout(timerRef.current); }, []);
+
+    const copy = async () => {
         if (!text) return;
-        navigator.clipboard?.writeText(text);
+        const ok = await copyText(text);
+        if (!ok) return;
+        if (timerRef.current) clearTimeout(timerRef.current);
         setCopied(true);
-        setTimeout(() => setCopied(false), 2000);
+        setAnnouncement(`Copied ${label}`);
+        timerRef.current = setTimeout(() => {
+            setCopied(false);
+            setAnnouncement('');
+            timerRef.current = null;
+        }, 2000);
     };
     return (
         <div className={cx('flex items-center gap-2 rounded-lg border border-gray-200 bg-gray-50 py-1.5 pl-3 pr-1.5 dark:border-gray-700 dark:bg-gray-900', className)}>
@@ -564,6 +800,7 @@ export function CopyText({ text, label = 'this', className }) {
                 className="inline-flex h-7 w-7 min-h-6 min-w-6 shrink-0 items-center justify-center rounded-md text-icon-muted transition-colors hover:bg-gray-200 hover:text-gray-700 focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 dark:hover:bg-gray-800 dark:hover:text-gray-200">
                 {copied ? <Check size={14} aria-hidden="true" /> : <Copy size={14} aria-hidden="true" />}
             </button>
+            <span className="sr-only" role="status" aria-live="polite">{announcement}</span>
         </div>
     );
 }
@@ -571,28 +808,64 @@ export function CopyText({ text, label = 'this', className }) {
 export function Spinner({ label, className }) {
     return (
         <div className={cx('flex items-center justify-center gap-2 py-10 text-sm text-gray-500 dark:text-gray-400', className)} role="status">
-            <Loader2 className="motion-safe:animate-spin" size={18} />
+            <Loader2 className="motion-safe:animate-spin" size={18} aria-hidden="true" />
             {label && <span>{label}</span>}
         </div>
     );
 }
 
-// A modal dialog on the native <dialog> (showModal): the page behind it is inert, focus stays inside, Escape closes
+// Headless native <dialog> shell (showModal): the page behind it is inert, focus stays inside, Escape closes
 // it and focus goes back to the control that opened it - the browser does all of that. A click outside closes it
-// too unless `dismissible` is false (work in progress, unsaved edits). The element marked `data-autofocus` gets the
-// focus when it opens (the first field, or the safe button of a destructive question). Widths: sm md lg xl 2xl 3xl full.
-const MODAL_WIDTHS = {
-    sm: 'max-w-sm', md: 'max-w-md', lg: 'max-w-lg', xl: 'max-w-2xl', '2xl': 'max-w-3xl', '3xl': 'max-w-4xl', full: 'max-w-6xl',
+// too unless `dismissible` or `closeOnBackdrop` is false (work in progress, unsaved edits). Optional `dirty` or
+// `onBeforeClose` guards unsaved-edit dismissal. The element marked `data-autofocus` gets focus when it opens.
+const DIALOG_VARIANTS = {
+    centered: 'm-auto max-h-[calc(100dvh-2rem)] w-[calc(100%-2rem)] overflow-hidden rounded-xl border border-gray-200 bg-white p-0 text-gray-900 shadow-2xl backdrop:bg-gray-950/50 open:flex open:flex-col dark:border-gray-700 dark:bg-gray-850 dark:text-white motion-safe:open:animate-[dialog-in_160ms_ease-out]',
+    top: 'mx-auto mt-20 mb-auto max-h-[calc(100dvh-6rem)] w-[calc(100%-2rem)] overflow-hidden rounded-2xl border border-gray-200 bg-white p-0 text-gray-900 shadow-2xl backdrop:bg-black/60 backdrop:backdrop-blur-sm open:flex open:flex-col dark:border-gray-700 dark:bg-gray-850 dark:text-white motion-safe:open:animate-[dialog-in_160ms_ease-out] sm:mt-28',
+    'drawer-right': 'm-0 ml-auto h-dvh max-h-dvh w-full max-w-lg overflow-hidden rounded-none border-l border-gray-200 bg-white p-0 text-gray-900 shadow-2xl backdrop:bg-black/40 open:flex open:flex-col dark:border-gray-800 dark:bg-gray-900 dark:text-white motion-safe:open:animate-[drawer-in_160ms_ease-out]',
+    fullscreen: 'm-0 h-dvh max-h-dvh w-screen max-w-none overflow-hidden rounded-none border-0 bg-slate-50 p-0 text-gray-900 backdrop:bg-slate-50 open:flex open:flex-col dark:bg-gray-900 dark:text-white dark:backdrop:bg-gray-900',
 };
 
-export function Modal({
-    open, title, subtitle, icon: Icon, onClose, children, footer, footerStart, headerActions,
-    width = 'md', dismissible = true, bodyClassName, className, label,
+function confirmBeforeClose(dirty, onBeforeClose, onProceed) {
+    if (typeof onBeforeClose === 'function') {
+        const result = onBeforeClose();
+        if (result && typeof result.then === 'function') {
+            return result.then((allowed) => {
+                if (allowed !== false) onProceed();
+                return allowed !== false;
+            });
+        }
+        if (result !== false) {
+            onProceed();
+            return true;
+        }
+        return false;
+    }
+    if (dirty && typeof window !== 'undefined' && typeof window.confirm === 'function') {
+        if (!window.confirm('You have unsaved changes. Discard them?')) return false;
+    }
+    onProceed();
+    return true;
+}
+
+export function DialogShell({
+    open,
+    onClose,
+    variant = 'centered',
+    dismissible = true,
+    closeOnBackdrop = true,
+    dirty = false,
+    onBeforeClose,
+    className,
+    children,
+    'aria-labelledby': ariaLabelledBy,
+    'aria-label': ariaLabel,
+    'aria-describedby': ariaDescribedBy,
+    ...rest
 }) {
     const ref = useRef(null);
-    const titleId = useId();
+    const closingRef = useRef(false);
     const latest = useRef({});
-    latest.current = { open, onClose, dismissible };
+    latest.current = { open, onClose, dismissible, dirty, onBeforeClose };
 
     useLayoutEffect(() => {
         const dialog = ref.current;
@@ -615,18 +888,34 @@ export function Modal({
     }, []);
 
     const requestClose = () => {
-        const { dismissible: canClose, onClose: close } = latest.current;
-        if (canClose && close) close();
+        const { dismissible: canClose, onClose: close, dirty: isDirty, onBeforeClose: beforeClose } = latest.current;
+        if (!canClose || !close || closingRef.current) return;
+        closingRef.current = true;
+        const done = () => { closingRef.current = false; };
+        const res = confirmBeforeClose(isDirty, beforeClose, () => close());
+        if (res && typeof res.then === 'function') {
+            res.finally(done);
+        } else {
+            done();
+        }
     };
     const onCancel = (e) => {   // Escape, the back gesture: the open prop decides, not the browser
         e.preventDefault();
         requestClose();
     };
     const onNativeClose = () => {   // closed by the browser after all (a repeated Escape): keep the prop in step
-        const { open: stillOpen, dismissible: canClose, onClose: close } = latest.current;
+        const { open: stillOpen, dismissible: canClose, onClose: close, dirty: isDirty, onBeforeClose: beforeClose } = latest.current;
         if (!stillOpen) return;
-        if (canClose && close) close();
-        else ref.current?.showModal();
+        if (!canClose || !close) {
+            ref.current?.showModal?.();
+            return;
+        }
+        if (isDirty || typeof beforeClose === 'function') {
+            ref.current?.showModal?.();
+            requestClose();
+            return;
+        }
+        close();
     };
     // Light dismiss: the press and the release both on the backdrop (a text selection that ends there does not close).
     const pressedOutside = useRef(false);
@@ -635,48 +924,73 @@ export function Modal({
         return !!r && e.target === ref.current && (e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom);
     };
 
-    return createPortal(
+    const dialogEl = (
         <dialog
             ref={ref}
-            aria-labelledby={title ? titleId : undefined}
-            aria-label={title ? undefined : label}
+            aria-labelledby={ariaLabelledBy}
+            aria-label={ariaLabel}
+            aria-describedby={ariaDescribedBy}
             onCancel={onCancel}
             onClose={onNativeClose}
-            onPointerDown={(e) => { pressedOutside.current = outside(e); }}
-            onPointerUp={(e) => { if (pressedOutside.current && outside(e)) requestClose(); pressedOutside.current = false; }}
-            className={cx(
-                'm-auto max-h-[calc(100dvh-2rem)] w-[calc(100%-2rem)] overflow-hidden rounded-xl border border-gray-200 bg-white p-0 text-gray-900 shadow-2xl',
-                'backdrop:bg-gray-950/50 open:flex open:flex-col dark:border-gray-700 dark:bg-gray-850 dark:text-white',
-                'motion-safe:open:animate-[dialog-in_160ms_ease-out]',
-                MODAL_WIDTHS[width] || MODAL_WIDTHS.md, className,
-            )}
+            onPointerDown={closeOnBackdrop ? (e) => { pressedOutside.current = outside(e); } : undefined}
+            onPointerUp={closeOnBackdrop ? (e) => { if (pressedOutside.current && outside(e)) requestClose(); pressedOutside.current = false; } : undefined}
+            className={cx(DIALOG_VARIANTS[variant] || DIALOG_VARIANTS.centered, className)}
+            {...rest}
         >
-            {open && (
-                <>
-                    <header className="flex shrink-0 items-start gap-3 border-b border-gray-100 px-5 py-4 dark:border-gray-750">
-                        {Icon && (
-                            <span className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-indigo-50 text-indigo-600 dark:bg-indigo-950/60 dark:text-indigo-300" aria-hidden="true">
-                                <Icon size={18} />
-                            </span>
-                        )}
-                        <div className="min-w-0 flex-1 self-center">
-                            {title && <h1 id={titleId} className="text-base font-semibold leading-6 text-gray-900 dark:text-white">{title}</h1>}
-                            {subtitle && <p className="mt-0.5 text-sm text-gray-500 dark:text-gray-400">{subtitle}</p>}
-                        </div>
-                        {headerActions && <div className="flex shrink-0 items-center gap-1">{headerActions}</div>}
-                        {onClose && dismissible && <IconButton icon={X} label="Close" onClick={onClose} className="-mr-1.5 shrink-0" />}
-                    </header>
-                    <div className={cx('min-h-0 flex-1 overflow-y-auto overscroll-contain px-5 py-4', bodyClassName)}>{children}</div>
-                    {(footer || footerStart) && (
-                        <footer className="flex shrink-0 flex-wrap items-center justify-end gap-2 border-t border-gray-100 bg-gray-50/70 px-5 py-3 dark:border-gray-750 dark:bg-gray-900/40">
-                            {footerStart && <div className="mr-auto min-w-0 text-sm text-gray-500 dark:text-gray-400">{footerStart}</div>}
-                            {footer}
-                        </footer>
-                    )}
-                </>
+            {open && children}
+        </dialog>
+    );
+
+    return typeof document !== 'undefined' ? createPortal(dialogEl, document.body) : dialogEl;
+}
+
+const MODAL_WIDTHS = {
+    sm: 'max-w-sm', md: 'max-w-md', lg: 'max-w-lg', xl: 'max-w-2xl', '2xl': 'max-w-3xl', '3xl': 'max-w-4xl', full: 'max-w-6xl',
+};
+
+export function Modal({
+    open, title, subtitle, icon: Icon, onClose, children, footer, footerStart, headerActions,
+    width = 'md', dismissible = true, dirty = false, onBeforeClose, bodyClassName, className, label,
+}) {
+    const titleId = useId();
+    const handleCloseClick = () => {
+        if (!dismissible || !onClose) return;
+        confirmBeforeClose(dirty, onBeforeClose, () => onClose());
+    };
+
+    return (
+        <DialogShell
+            open={open}
+            onClose={onClose}
+            variant="centered"
+            dismissible={dismissible}
+            dirty={dirty}
+            onBeforeClose={onBeforeClose}
+            aria-labelledby={title ? titleId : undefined}
+            aria-label={title ? undefined : label}
+            className={cx(MODAL_WIDTHS[width] || MODAL_WIDTHS.md, className)}
+        >
+            <header className="flex shrink-0 items-start gap-3 border-b border-gray-100 px-5 py-4 dark:border-gray-750">
+                {Icon && (
+                    <span className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-indigo-50 text-indigo-600 dark:bg-indigo-950/60 dark:text-indigo-300" aria-hidden="true">
+                        <Icon size={18} />
+                    </span>
+                )}
+                <div className="min-w-0 flex-1 self-center">
+                    {title && <h2 id={titleId} className="text-base font-semibold leading-6 text-gray-900 dark:text-white">{title}</h2>}
+                    {subtitle && <p className="mt-0.5 text-sm text-gray-500 dark:text-gray-400">{subtitle}</p>}
+                </div>
+                {headerActions && <div className="flex shrink-0 items-center gap-1">{headerActions}</div>}
+                {onClose && dismissible && <IconButton icon={X} label="Close" onClick={handleCloseClick} className="-mr-1.5 shrink-0" />}
+            </header>
+            <div className={cx('min-h-0 flex-1 overflow-y-auto overscroll-contain px-5 py-4', bodyClassName)}>{children}</div>
+            {(footer || footerStart) && (
+                <footer className="flex shrink-0 flex-wrap items-center justify-end gap-2 border-t border-gray-100 bg-gray-50/70 px-5 py-3 dark:border-gray-750 dark:bg-gray-900/40">
+                    {footerStart && <div className="mr-auto min-w-0 text-sm text-gray-500 dark:text-gray-400">{footerStart}</div>}
+                    {footer}
+                </footer>
             )}
-        </dialog>,
-        document.body,
+        </DialogShell>
     );
 }
 

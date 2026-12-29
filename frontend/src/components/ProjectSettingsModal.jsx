@@ -70,10 +70,10 @@ const ProjectSettingsModal = ({ isOpen, onClose, project, settings: initialSetti
                     temperature: src.temperature ?? null,
                     top_k: src.top_k ?? null,
                     top_p: src.top_p ?? null,
-                    translation_model: src.translation_model ?? g.default_translation_model ?? '',
-                    context_model: src.context_model ?? g.default_context_model ?? '',
-                    glossary_model: src.glossary_model ?? g.default_glossary_model ?? '',
-                    fallback_translation_model: src.fallback_translation_model ?? g.fallback_translation_model ?? '',
+                    translation_model: src.translation_model ?? '',
+                    context_model: src.context_model ?? '',
+                    glossary_model: src.glossary_model ?? '',
+                    fallback_translation_model: src.fallback_translation_model ?? '',
                     translate_lyrics: src.translate_lyrics ?? true,
                     ...src,
                 });
@@ -229,10 +229,10 @@ const ProjectSettingsModal = ({ isOpen, onClose, project, settings: initialSetti
 
                 {modelEngine && (
                     <Section title="Gemini API models" description="Only for this show. Empty fields follow Settings › Translation.">
-                        <ModelCombobox label="Translation" value={settings.translation_model} onChange={(v) => set('translation_model', v)} placeholder={global('default_translation_model')} />
-                        <ModelCombobox label="When that one is out of quota" value={settings.fallback_translation_model} onChange={(v) => set('fallback_translation_model', v)} placeholder={global('fallback_translation_model')} />
-                        <ModelCombobox label="Context guide" value={settings.context_model} onChange={(v) => set('context_model', v)} placeholder={global('default_context_model')} />
-                        <ModelCombobox label="Glossary" value={settings.glossary_model} onChange={(v) => set('glossary_model', v)} placeholder={global('default_glossary_model')} />
+                        <ModelCombobox label="Translation" value={settings.translation_model} onChange={(v) => set('translation_model', v)} placeholder={global('default_translation_model')} inheritLabel={global('default_translation_model')} />
+                        <ModelCombobox label="When that one is out of quota" value={settings.fallback_translation_model} onChange={(v) => set('fallback_translation_model', v)} placeholder={global('fallback_translation_model')} inheritLabel={global('fallback_translation_model')} />
+                        <ModelCombobox label="Context guide" value={settings.context_model} onChange={(v) => set('context_model', v)} placeholder={global('default_context_model')} inheritLabel={global('default_context_model')} />
+                        <ModelCombobox label="Glossary" value={settings.glossary_model} onChange={(v) => set('glossary_model', v)} placeholder={global('default_glossary_model')} inheritLabel={global('default_glossary_model')} />
                         {[
                             { key: 'temperature', label: 'Temperature', min: 0, max: 2, step: 0.05, google: 1, format: v => Number(v).toFixed(2) },
                             { key: 'top_k', label: 'Top-K', min: 1, max: 100, step: 1, google: 64, format: v => v },

@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef, memo } from 'react';
+import { useState, useEffect, useId, useRef, memo } from 'react';
 import { Check, Save, Sparkles, AlertTriangle, Ban } from 'lucide-react';
 import { api } from '../api';
 import { useToast } from '../context/ToastContext';
@@ -36,6 +36,7 @@ const ReviewLineResolver = memo(function ReviewLineResolver({
     });
     const toast = useToast();
     const { confirm } = useDialogs();
+    const textareaId = useId();
 
     const isFirstResetRef = useRef(true);
     useEffect(() => {
@@ -242,8 +243,9 @@ const ReviewLineResolver = memo(function ReviewLineResolver({
 
                     {/* Target Translation */}
                     <div className="bg-indigo-50/20 dark:bg-indigo-950/5 p-4 rounded-xl border border-indigo-100 dark:border-indigo-900/30 flex flex-col gap-2 relative">
-                        <span className="text-[10px] font-bold text-indigo-700 dark:text-indigo-300 uppercase tracking-wider">Target Translation</span>
+                        <label htmlFor={textareaId} className="text-[10px] font-bold text-indigo-700 dark:text-indigo-300 uppercase tracking-wider">Target Translation</label>
                         <textarea
+                            id={textareaId}
                             value={text}
                             onChange={(e) => {
                                 const nextText = e.target.value;
@@ -273,7 +275,7 @@ const ReviewLineResolver = memo(function ReviewLineResolver({
                                     handleResolve();
                                 }
                             }}
-                            className="w-full min-h-[70px] bg-white dark:bg-gray-800 p-3 rounded-lg border border-gray-200 dark:border-gray-700 focus:outline-none focus:ring-2 focus:ring-indigo-500/20 text-gray-900 dark:text-white text-sm font-medium resize-y"
+                            className="w-full min-h-[70px] bg-white dark:bg-gray-800 p-3 rounded-lg border border-gray-200 dark:border-gray-700 focus:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-indigo-600 dark:focus-visible:ring-indigo-400 text-gray-900 dark:text-white text-sm font-medium resize-y"
                             placeholder="Type translation here..."
                         />
                     </div>

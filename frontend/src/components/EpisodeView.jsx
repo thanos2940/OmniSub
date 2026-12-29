@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useMemo, useCallback } from 'react';
 import { useParams, Link, useNavigate } from 'react-router-dom';
 import { api } from '../api';
+import { useDocumentTitle } from '../hooks/useDocumentTitle';
 import EditorView from './EditorView';
 import { Languages, Loader2, RotateCcw, Sparkles, Trash2, Wand2, Clock } from 'lucide-react';
 import { isLiveInSnapshot, useJobActions, useJobSelector } from '../context/JobContext';
@@ -197,7 +198,7 @@ const EpisodeJobHeader = React.memo(function EpisodeJobHeader({
                                 <span>{activeJob?.message || 'Translating this episode…'}</span>
                                 {runProgress != null && <span className="tabular-nums">{Math.round(runProgress)}%</span>}
                             </div>
-                            <ProgressBar value={runProgress ?? 0} />
+                            <ProgressBar value={runProgress ?? 0} label={activeJob?.message || 'Episode translation progress'} />
                         </div>
                     )}
                     {notice && (
@@ -222,6 +223,7 @@ const EpisodeView = () => {
     const { confirm: ask } = useDialogs();   // `confirm` is this page's own dialog state
     const [data, setData] = useState([]);
     const [project, setProject] = useState(null);
+    useDocumentTitle(episodeName ? `${episodeName} · ${project?.name || projectName}` : (project?.name || projectName));
     const [glossary, setGlossary] = useState({ terms: [] });
     const [loading, setLoading] = useState(true);
     const [processing, setProcessing] = useState(false);

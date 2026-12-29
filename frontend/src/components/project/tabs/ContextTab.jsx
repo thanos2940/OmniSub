@@ -1,4 +1,4 @@
-import { memo, useEffect, useRef, useState } from 'react';
+import { memo, useEffect, useId, useRef, useState } from 'react';
 import { Check, ChevronDown, ChevronRight, Compass, Copy, Edit3, Eye, Loader2, RotateCcw, Save, Sparkles } from 'lucide-react';
 import { api } from '../../../api';
 import { Button, Card, EmptyState, Notice } from '../../ui';
@@ -16,6 +16,7 @@ const ContextTab = ({ project, projectName, engine, onAiAction, onReload, toast 
     const [copied, setCopied] = useState(false);
     const [reviewing, setReviewing] = useState(false);
     const [summariesOpen, setSummariesOpen] = useState(false);
+    const editorId = useId();
     // The server copy the editor started from. A newer one replaces the text only while nobody edits or
     // reviews it; otherwise a notice offers to reload it.
     const baseRef = useRef('');
@@ -154,7 +155,8 @@ const ContextTab = ({ project, projectName, engine, onAiAction, onReload, toast 
                         )} />
                 ) : isEditing ? (
                     <div className="space-y-3">
-                        <textarea value={content} onChange={(e) => setContent(e.target.value)} rows={18}
+                        <label htmlFor={editorId} className="sr-only">Context guide</label>
+                        <textarea id={editorId} value={content} onChange={(e) => setContent(e.target.value)} rows={18}
                             placeholder="Story so far, setting, tone, how characters address each other…"
                             className="block w-full resize-y rounded-lg border border-gray-250 bg-white p-3 font-mono text-xs leading-relaxed text-gray-900 focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/30 dark:border-gray-700 dark:bg-gray-900 dark:text-gray-100" />
                         <div className="flex flex-wrap items-center justify-between gap-2">

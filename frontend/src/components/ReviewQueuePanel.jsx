@@ -13,6 +13,15 @@ export const VISIBLE_BATCH_SIZE = 40;
 const SCROLL_LOAD_THRESHOLD_PX = 200;
 const ESTIMATED_ROW_HEIGHT_PX = 112;
 const VIRTUAL_OVERSCAN = 8;
+const SHORTCUTS_STORAGE_KEY = 'omnisub:review-shortcuts';
+
+function readShortcutsPref() {
+    try {
+        return localStorage.getItem(SHORTCUTS_STORAGE_KEY) !== 'false';
+    } catch {
+        return true;
+    }
+}
 
 export const getRowKey = (item, effectiveProject) =>
     `${item.project_name || effectiveProject || ''}-${item.episode}-${item.index}`;
@@ -65,11 +74,14 @@ export const ReviewQueueRow = memo(function ReviewQueueRow({
         <div
             ref={rowRef}
             id={`queue-item-${rowKey}`}
-            onClick={() => onSelect(rowKey)}
-            className={`p-4 transition-colors cursor-pointer ${
+            onClick={(e) => {
+                if (e.target.closest('button, a, input, select, textarea')) return;
+                onSelect(rowKey);
+            }}
+            className={`p-4 transition-colors ${
                 isActive
                     ? 'bg-indigo-50/20 dark:bg-indigo-950/10 border-l-4 border-indigo-500'
-                    : 'hover:bg-gray-50 dark:hover:bg-gray-800/50'
+                    : 'cursor-pointer hover:bg-gray-50 dark:hover:bg-gray-800/50'
             }`}
         >
             <div className="flex justify-between items-start mb-3">
@@ -86,6 +98,7 @@ export const ReviewQueueRow = memo(function ReviewQueueRow({
                 </div>
                 {!isActive && (
                     <button
+                        type="button"
                         onClick={(e) => {
                             e.stopPropagation();
                             onResolve(item.project_name, item.episode, item.index);
@@ -93,7 +106,7 @@ export const ReviewQueueRow = memo(function ReviewQueueRow({
                         disabled={isResolving}
                         className="flex items-center gap-1 text-xs font-medium text-status-pass hover:text-emerald-800 dark:hover:text-emerald-200 bg-emerald-50 hover:bg-emerald-100 dark:bg-emerald-900/20 dark:hover:bg-emerald-900/40 px-2 py-1 rounded transition-colors disabled:opacity-50"
                     >
-                        <Check size={12} /> Resolve
+                        <Check size={12} aria-hidden="true" /> Resolve
                     </button>
                 )}
             </div>
@@ -111,7 +124,15 @@ export const ReviewQueueRow = memo(function ReviewQueueRow({
                     />
                 </div>
             ) : (
-                <div className="grid grid-cols-2 gap-4">
+                <button
+                    type="button"
+                    onClick={(e) => {
+                        e.stopPropagation();
+                        onSelect(rowKey);
+                    }}
+                    aria-label={`Open line ${item.index + 1} of ${item.episode}`}
+                    className="grid w-full grid-cols-2 gap-4 rounded-lg text-left focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
+                >
                     <div className="text-xs text-gray-600 dark:text-gray-400 line-clamp-2">
                         <span className="font-bold text-[9px] text-muted block uppercase mb-0.5">Source</span>
                         {item.original}
@@ -120,7 +141,7 @@ export const ReviewQueueRow = memo(function ReviewQueueRow({
                         <span className="font-bold text-[9px] text-indigo-700 dark:text-indigo-300 block uppercase mb-0.5">Translation</span>
                         {item.translated}
                     </div>
-                </div>
+                </button>
             )}
         </div>
     );
@@ -143,7 +164,17 @@ const ReviewQueuePanel = ({ projectName }) => {
     const [resolvingAll, setResolvingAll] = useState(false);
     const [activeKey, setActiveKey] = useState(null);
     const [suggestions, setSuggestions] = useState([]);
+    const [shortcutsEnabled, setShortcutsEnabled] = useState(readShortcutsPref);
+    const queueContainerRef = useRef(null);
     const draftsRef = useRef(new Map());
+
+    const toggleShortcuts = useCallback(() => {
+        setShortcutsEnabled(prev => {
+            const next = !prev;
+            try { localStorage.setItem(SHORTCUTS_STORAGE_KEY, String(next)); } catch { /* ignore */ }
+            return next;
+        });
+    }, []);
     const lastScrolledKeyRef = useRef(null);
     const etagRef = useRef(null);
     const hasMoreRef = useRef(false);
@@ -477,6 +508,7 @@ const ReviewQueuePanel = ({ projectName }) => {
         handleResolve,
         flushDraft,
         loadMore,
+        shortcutsEnabled,
         toast,
         confirm,
     };
@@ -492,6 +524,7 @@ const ReviewQueuePanel = ({ projectName }) => {
                 handleResolve: curHandleResolve,
                 flushDraft: curFlushDraft,
                 loadMore: curLoadMore,
+                shortcutsEnabled: curShortcutsEnabled,
                 toast: curToast,
                 confirm: curConfirm,
             } = latestRef.current;
@@ -499,9 +532,29 @@ const ReviewQueuePanel = ({ projectName }) => {
             if (curDisplayedQueue.length === 0) return;
             if (document.querySelector('dialog[open]')) return;   // a question is open: the keys belong to it
 
-            const isTypingField = document.activeElement?.tagName === 'INPUT' || document.activeElement?.tagName === 'TEXTAREA';
-            if (isTypingField && (e.key === 'j' || e.key === 'k' || e.key === 'b')) {
-                return;
+            const isSingleCharKey = e.key === 'j' || e.key === 'k' || e.key === 'b';
+            if (isSingleCharKey) {
+                if (!curShortcutsEnabled) return;
+                if (e.altKey || e.ctrlKey || e.metaKey) return;
+                const activeEl = document.activeElement;
+                const isFormControl = activeEl && (
+                    activeEl.tagName === 'INPUT' ||
+                    activeEl.tagName === 'TEXTAREA' ||
+                    activeEl.tagName === 'SELECT' ||
+                    activeEl.isContentEditable
+                );
+                if (isFormControl) return;
+                // Scope single-character shortcuts to the review queue container when focus is elsewhere.
+                const container = queueContainerRef.current;
+                if (
+                    container &&
+                    activeEl &&
+                    activeEl !== document.body &&
+                    activeEl !== document.documentElement &&
+                    !container.contains(activeEl)
+                ) {
+                    return;
+                }
             }
 
             if (e.key === 'j') {
@@ -711,18 +764,38 @@ const ReviewQueuePanel = ({ projectName }) => {
     return (
         <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
             {/* Main Review Queue */}
-            <div className={`overflow-hidden rounded-xl border border-gray-200 bg-white dark:border-gray-750 dark:bg-gray-850 ${effectiveProject ? 'lg:col-span-2' : 'lg:col-span-3'}`}>
+            <div ref={queueContainerRef} className={`overflow-hidden rounded-xl border border-gray-200 bg-white dark:border-gray-750 dark:bg-gray-850 ${effectiveProject ? 'lg:col-span-2' : 'lg:col-span-3'}`}>
                 <div className="flex items-start justify-between gap-3 border-b border-gray-100 px-4 py-3 dark:border-gray-750 sm:px-5">
                     <div className="flex min-w-0 flex-col">
                         <h2 className="flex items-center gap-2 text-sm font-semibold text-gray-900 dark:text-white">
-                            <ShieldAlert size={16} className="text-rose-500" /> Lines to review
+                            <ShieldAlert size={16} className="text-rose-500" aria-hidden="true" /> Lines to review
                             <span className="rounded-full bg-gray-100 px-2 py-0.5 text-xs font-medium tabular-nums text-gray-600 dark:bg-gray-800 dark:text-gray-300">{displayTotal}</span>
                         </h2>
                         <p className="mt-0.5 hidden text-xs text-muted sm:block">
-                            Keyboard shortcuts: <kbd className="px-1.5 py-0.5 rounded bg-gray-100 dark:bg-gray-800 border border-gray-200 dark:border-gray-700 text-gray-700 dark:text-gray-200 font-mono text-[9px]">j</kbd> next, <kbd className="px-1.5 py-0.5 rounded bg-gray-100 dark:bg-gray-800 border border-gray-200 dark:border-gray-700 text-gray-700 dark:text-gray-200 font-mono text-[9px]">k</kbd> prev, <kbd className="px-1.5 py-0.5 rounded bg-gray-100 dark:bg-gray-800 border border-gray-200 dark:border-gray-700 text-gray-700 dark:text-gray-200 font-mono text-[9px]">ctrl+enter</kbd> resolve, <kbd className="px-1.5 py-0.5 rounded bg-gray-100 dark:bg-gray-800 border border-gray-200 dark:border-gray-700 text-gray-700 dark:text-gray-200 font-mono text-[9px]">b</kbd> blacklist
+                            {shortcutsEnabled ? (
+                                <>Keyboard shortcuts: <kbd className="px-1.5 py-0.5 rounded bg-gray-100 dark:bg-gray-800 border border-gray-200 dark:border-gray-700 text-gray-700 dark:text-gray-200 font-mono text-[9px]">j</kbd> next, <kbd className="px-1.5 py-0.5 rounded bg-gray-100 dark:bg-gray-800 border border-gray-200 dark:border-gray-700 text-gray-700 dark:text-gray-200 font-mono text-[9px]">k</kbd> prev, <kbd className="px-1.5 py-0.5 rounded bg-gray-100 dark:bg-gray-800 border border-gray-200 dark:border-gray-700 text-gray-700 dark:text-gray-200 font-mono text-[9px]">ctrl+enter</kbd> resolve, <kbd className="px-1.5 py-0.5 rounded bg-gray-100 dark:bg-gray-800 border border-gray-200 dark:border-gray-700 text-gray-700 dark:text-gray-200 font-mono text-[9px]">b</kbd> blacklist</>
+                            ) : (
+                                <>Single-key shortcuts off (<kbd className="px-1.5 py-0.5 rounded bg-gray-100 dark:bg-gray-800 border border-gray-200 dark:border-gray-700 text-gray-700 dark:text-gray-200 font-mono text-[9px]">ctrl+enter</kbd> still resolves)</>
+                            )}
                         </p>
                     </div>
                     <div className="flex items-center gap-2">
+                        <button
+                            type="button"
+                            role="switch"
+                            aria-checked={shortcutsEnabled}
+                            onClick={toggleShortcuts}
+                            className="inline-flex items-center gap-1.5 rounded-lg border border-gray-200 px-2.5 py-1 text-xs font-medium text-gray-700 hover:bg-gray-50 dark:border-gray-700 dark:text-gray-300 dark:hover:bg-gray-800"
+                            title="Toggle single-key shortcuts (j, k, b)"
+                        >
+                            <span>Shortcuts</span>
+                            <span
+                                aria-hidden="true"
+                                className={`inline-flex h-4 w-7 items-center rounded-full transition-colors ${shortcutsEnabled ? 'bg-indigo-600' : 'bg-gray-300 dark:bg-gray-600'}`}
+                            >
+                                <span className={`inline-block h-3 w-3 rounded-full bg-white shadow transition-transform ${shortcutsEnabled ? 'translate-x-3.5' : 'translate-x-0.5'}`} />
+                            </span>
+                        </button>
                         {effectiveProject && displayedQueue.length > 0 && (
                             <button
                                 onClick={handleResolveAll}
@@ -777,7 +850,7 @@ const ReviewQueuePanel = ({ projectName }) => {
                             <div className="inline-flex items-center justify-center w-16 h-16 rounded-full bg-rose-50 dark:bg-rose-900/20 mb-4">
                                 <ShieldAlert size={32} className="text-rose-500" aria-hidden="true" />
                             </div>
-                            <h4 className="text-lg font-medium text-gray-900 dark:text-white mb-1">Couldn’t load lines to review</h4>
+                            <h3 className="text-lg font-medium text-gray-900 dark:text-white mb-1">Couldn’t load lines to review</h3>
                             <p className="text-muted text-sm mb-4">{loadError}</p>
                             <button
                                 type="button"
@@ -792,7 +865,7 @@ const ReviewQueuePanel = ({ projectName }) => {
                             <div className="inline-flex items-center justify-center w-16 h-16 rounded-full bg-emerald-50 dark:bg-emerald-900/20 mb-4">
                                 <CheckCircle size={32} className="text-emerald-500" />
                             </div>
-                            <h4 className="text-lg font-medium text-gray-900 dark:text-white mb-1">You’re all caught up!</h4>
+                            <h3 className="text-lg font-medium text-gray-900 dark:text-white mb-1">You’re all caught up!</h3>
                             <p className="text-muted text-sm">
                                 {activeEpisodeFilter ? `No items in episode "${activeEpisodeFilter}" need manual review.` : 'No items currently need manual review.'}
                             </p>

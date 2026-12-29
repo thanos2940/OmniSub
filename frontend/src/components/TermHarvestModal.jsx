@@ -435,7 +435,7 @@ const TermHarvestModal = ({
                                 <div className="p-4 rounded-2xl bg-indigo-50 dark:bg-indigo-950/50 text-indigo-600 dark:text-indigo-400 mb-4 motion-safe:animate-pulse">
                                     <Sparkles className="w-8 h-8 motion-safe:animate-spin" />
                                 </div>
-                                <h4 className="font-bold text-gray-800 dark:text-gray-200 text-sm">Looking for names and terms…</h4>
+                                <h3 className="font-bold text-gray-800 dark:text-gray-200 text-sm">Looking for names and terms…</h3>
                                 <p className="text-xs text-muted max-w-sm mt-1">
                                     Reading the dialogue for recurring names of people, places and groups, and the show&apos;s own terms.
                                 </p>
