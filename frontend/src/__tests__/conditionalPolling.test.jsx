@@ -102,6 +102,74 @@ describe('conditional polling hooks (ETag + HTTP 304)', () => {
         expect(result.current.snapshot.summary.completed).toBe(1);
     });
 
+    it('JobContext skips setSnapshot when only runner.throughput or runner.eta_minutes drifts', async () => {
+        const snap1 = emptySnapshot({
+            ts: 100,
+            runner: {
+                status: 'running',
+                running: true,
+                paused: false,
+                message: 'Translating',
+                lanes: [{ lane: 0, progress: 20 }],
+                config: {},
+                pending: 3,
+                throughput: { lines_per_min: 48.0, episodes_per_hour: 5.5, active_minutes: 1.001 },
+                eta_minutes: 14.2,
+            },
+        });
+        const snapDrift = emptySnapshot({
+            ts: 105,
+            runner: {
+                ...snap1.runner,
+                throughput: { lines_per_min: 47.4, episodes_per_hour: 5.41, active_minutes: 1.084 },
+                eta_minutes: 14.6,
+            },
+        });
+        const snapRealChange = emptySnapshot({
+            ts: 110,
+            runner: {
+                ...snapDrift.runner,
+                lanes: [{ lane: 0, progress: 40 }],
+            },
+        });
+        const snapNullRunner = emptySnapshot({ ts: 115, runner: null });
+
+        api.getActivity
+            .mockResolvedValueOnce({ status: 200, headers: { etag: 'W/"act-busy-1"' }, data: snap1 })
+            .mockResolvedValueOnce({ status: 200, headers: { etag: 'W/"act-busy-1"' }, data: snapDrift })
+            .mockResolvedValueOnce({ status: 200, headers: { etag: 'W/"act-busy-2"' }, data: snapRealChange })
+            .mockResolvedValueOnce({ status: 200, headers: { etag: 'W/"act-busy-3"' }, data: snapNullRunner });
+
+        let renderCount = 0;
+        const wrapper = ({ children }) => <JobProvider>{children}</JobProvider>;
+        const { result } = renderHook(() => {
+            renderCount += 1;
+            return useJobs();
+        }, { wrapper });
+
+        await tick(0);
+        expect(result.current.snapshot).toBe(snap1);
+
+        // Only ts, runner.throughput, and runner.eta_minutes changed -> skip setSnapshot and re-render.
+        const rendersBeforeDrift = renderCount;
+        await tick(5000);
+        expect(api.getActivity).toHaveBeenCalledTimes(2);
+        expect(renderCount).toBe(rendersBeforeDrift);
+        expect(result.current.snapshot).toBe(snap1);
+
+        // Real lane progress change -> updates snapshot and delivers fresh throughput/ETA.
+        await tick(5000);
+        expect(api.getActivity).toHaveBeenCalledTimes(3);
+        expect(result.current.snapshot).toBe(snapRealChange);
+        expect(result.current.snapshot.runner.throughput.active_minutes).toBe(1.084);
+        expect(result.current.snapshot.runner.eta_minutes).toBe(14.6);
+
+        // Null runner is handled without throwing.
+        await tick(5000);
+        expect(api.getActivity).toHaveBeenCalledTimes(4);
+        expect(result.current.snapshot).toBe(snapNullRunner);
+    });
+
     it('useQueueData stores ETag, forwards it on next poll, and skips setState on 304', async () => {
         const payload1 = { items: [{ id: 'q1' }], summary: { pending: 1 }, rate_limits: {}, paused: false };
         const payload2 = { items: [{ id: 'q1' }, { id: 'q2' }], summary: { pending: 2 }, rate_limits: {}, paused: false };
