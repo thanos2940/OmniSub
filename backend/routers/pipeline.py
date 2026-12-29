@@ -444,12 +444,14 @@ def _translate_episode_sync(
         or resolve_model("translation", metadata)
     )
     
-    from utils.language_codes import to_code
-    target_lang_name = request.target_language_name or metadata.get("target_language", "English")
-    primary_code = to_code(metadata.get("target_language", "English"))
-    requested_code = request.lang or to_code(target_lang_name)
-    is_primary = (requested_code == primary_code or requested_code == "")
-    lang_param = "" if is_primary else requested_code
+    from utils.language_codes import resolve_target_language
+    target_code, target_lang_name, is_primary = resolve_target_language(
+        metadata.get("target_language") or "English",
+        request.lang,
+        request.target_language_name,
+        default_primary="English",
+    )
+    lang_param = "" if is_primary else target_code
 
     options = {
         "model": model,

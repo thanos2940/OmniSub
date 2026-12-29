@@ -521,3 +521,159 @@ def test_sqlite_errors_are_non_fatal_during_staging_and_prefill(isolated_staging
     assert prefill.error is None
     assert prefill.prefilled_indices == [0]
     assert ep2_cues[0]["translated"] == "Μάλιστα, κύριε."
+
+
+def test_multi_episode_staged_promotion_batches_into_single_tm_and_sqlite_call(
+    isolated_staging_env, monkeypatch
+):
+    """Matched staged lines from multiple source episodes promote in one add_translations and one SQLite delete."""
+    storage.create_project("MultiEpShow", {"target_language": "Greek"})
+    projects_root = str(_get_resolved_projects_dir())
+
+    staged_inputs = [
+        ("S01E01", "Previously on our weekly drama.", "Προηγουμένως στο εβδομαδιαίο μας δράμα.", "Narrator"),
+        ("S01E02", "Under the crimson evening sky.", "Κάτω από τον πορφυρό βραδινό ουρανό.", "Alice"),
+        ("S01E03", "Do not cross the northern bridge.", "Μην περάσεις τη βόρεια γέφυρα.", "Bob"),
+    ]
+    for ep_name, src, tgt, speaker in staged_inputs:
+        cues = [
+            {
+                "id": "1",
+                "original": src,
+                "translated": tgt,
+                "translations": {"el": tgt},
+                "character": speaker,
+            }
+        ]
+        storage.save_episode("MultiEpShow", ep_name, cues, update_stats=False)
+        wb = writeback_filtered_translations(
+            cues,
+            project_name="MultiEpShow",
+            episode_name=ep_name,
+            target_code="el",
+            is_primary=True,
+            config={"tm_enabled": True},
+        )
+        assert wb.error is None
+        assert wb.stored_count == 0
+
+    assert metadata_index.count_staged_tm_lines(projects_root, "MultiEpShow", "el") == 3
+
+    tm = TranslationMemory("MultiEpShow", lang_code="el")
+    add_calls = []
+    real_add = tm.add_translations
+
+    def spy_add(*args, **kwargs):
+        add_calls.append((args, kwargs))
+        return real_add(*args, **kwargs)
+
+    remove_calls = []
+    real_remove = metadata_index.remove_staged_tm_lines
+
+    def spy_remove(*args, **kwargs):
+        remove_calls.append((args, kwargs))
+        return real_remove(*args, **kwargs)
+
+    monkeypatch.setattr(tm, "add_translations", spy_add)
+    monkeypatch.setattr(metadata_index, "remove_staged_tm_lines", spy_remove)
+
+    ep4_cues = [
+        {"id": "1", "original": "Previously on our weekly drama.", "character": "Narrator"},
+        {"id": "2", "original": "Under the crimson evening sky.", "character": "Alice"},
+        {"id": "3", "original": "Do not cross the northern bridge.", "character": "Bob"},
+    ]
+    prefill = prefill_exact_matches(
+        ep4_cues,
+        project_name="MultiEpShow",
+        target_code="el",
+        is_primary=True,
+        config={"tm_enabled": True, "tm_exact_reuse_max_words": 8},
+        episode_name="S01E04",
+        tm=tm,
+    )
+    assert prefill.error is None
+    assert prefill.prefilled_indices == [0, 1, 2]
+    assert len(add_calls) == 1
+    assert len(remove_calls) == 1
+    assert sorted(add_calls[0][1]["episodes"]) == ["S01E01", "S01E02", "S01E03"]
+    assert metadata_index.count_staged_tm_lines(projects_root, "MultiEpShow", "el") == 0
+
+    stats = tm.get_stats()
+    assert stats["total_records"] == 3
+    assert stats["unique_episodes"] == 3
+    rows = {r["source"]: r["episode"] for r in tm._get_table().to_arrow().to_pylist()}
+    assert rows == {
+        "Previously on our weekly drama.": "S01E01",
+        "Under the crimson evening sky.": "S01E02",
+        "Do not cross the northern bridge.": "S01E03",
+    }
+
+
+def test_staged_promotion_fallback_without_episodes_kwarg_and_preserves_when_embedder_none(
+    isolated_staging_env, monkeypatch
+):
+    """Test doubles lacking episodes kwarg fall back per episode, and embedder=None keeps staged rows."""
+    storage.create_project("FallbackStageShow", {"target_language": "Greek"})
+    projects_root = str(_get_resolved_projects_dir())
+
+    for ep_name, src, tgt in (
+        ("S01E01", "First recurring line over three words.", "Πρώτη γραμμή."),
+        ("S01E02", "Second recurring line over three words.", "Δεύτερη γραμμή."),
+    ):
+        cues = [{"id": "1", "original": src, "translated": tgt, "translations": {"el": tgt}}]
+        storage.save_episode("FallbackStageShow", ep_name, cues, update_stats=False)
+        writeback_filtered_translations(
+            cues,
+            project_name="FallbackStageShow",
+            episode_name=ep_name,
+            target_code="el",
+            is_primary=True,
+            config={"tm_enabled": True},
+        )
+
+    # 1. Embedder unavailable -> add_translations returns 0, staged rows preserved in SQLite
+    tm_no_embed = TranslationMemory("FallbackStageShow", lang_code="el")
+    monkeypatch.setattr(tm_no_embed, "_get_embedder", lambda: None)
+    prefill_no_embed = prefill_exact_matches(
+        [
+            {"id": "1", "original": "First recurring line over three words."},
+            {"id": "2", "original": "Second recurring line over three words."},
+        ],
+        project_name="FallbackStageShow",
+        target_code="el",
+        is_primary=True,
+        config={"tm_enabled": True},
+        episode_name="S01E03",
+        tm=tm_no_embed,
+    )
+    assert prefill_no_embed.error is None
+    assert metadata_index.count_staged_tm_lines(projects_root, "FallbackStageShow", "el") == 2
+
+    # 2. Legacy test double without `episodes` kwarg falls back to per-episode promotion
+    legacy_calls = []
+
+    class _LegacyDoubleTM:
+        def add_translations(self, sources, targets, episode_name):
+            legacy_calls.append((list(sources), list(targets), episode_name))
+            return len(sources)
+
+        def get_exact_matches(self, source_lines, **kwargs):
+            return {}
+
+    prefill_legacy = prefill_exact_matches(
+        [
+            {"id": "1", "original": "First recurring line over three words."},
+            {"id": "2", "original": "Second recurring line over three words."},
+        ],
+        project_name="FallbackStageShow",
+        target_code="el",
+        is_primary=True,
+        config={"tm_enabled": True},
+        episode_name="S01E03",
+        tm=_LegacyDoubleTM(),
+    )
+    assert prefill_legacy.error is None
+    assert len(legacy_calls) == 2
+    assert {c[2] for c in legacy_calls} == {"S01E01", "S01E02"}
+    assert metadata_index.count_staged_tm_lines(projects_root, "FallbackStageShow", "el") == 0
+
