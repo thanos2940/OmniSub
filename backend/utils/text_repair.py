@@ -39,7 +39,13 @@ _WORD = re.compile(r"[^\W\d_]+")
 
 
 def is_greek_code(code: Optional[str]) -> bool:
-    return (code or "").strip().lower() in _GREEK_CODES
+    c = (code or "").strip().lower()
+    if not c:
+        return False
+    if c in _GREEK_CODES:
+        return True
+    profile = get_profile(c)
+    return profile is not None and profile.iso639_1 == "el"
 
 
 def _target_script(code: Optional[str]):
@@ -174,6 +180,8 @@ def mojibake_prevails(hits: int, total: int) -> bool:
 # --------------------------------------------------------------------------- leaked prompt text
 
 _NUM_PREFIX = re.compile(r"^\s*\d+\s*[|\uff5c]\s?")
+_TARGET_PREFIX = re.compile(r"^\s*\[\s*TARGET\s+\d+\s*\]\s*(?:[:|\uff5c]\s*)?", re.I)
+_MISSING_ECHO = re.compile(r"\[\s*MISSING\s*\]\s*$", re.I)
 _CONTEXT_MARK = re.compile(r"^\s*\[\s*(?:prev(?:ious)?|look\s*-?\s*ahead|next|context)\b[^\]]*\]", re.I)
 _REVIEW_START = re.compile(r"^\s*EN\s*:")
 _REVIEW_LABEL = re.compile(r"\b(CURRENT|CORRECTED|ISSUES?|REQUIRED\s+TERMS)\s*:")
@@ -275,6 +283,19 @@ def _leak_step(text: str, source: Optional[str], code: Optional[str]) -> Optiona
         else:
             garbage = bool(source) and bool(rest) and _norm(rest) == _norm(source)
         return "numbered", ("" if garbage else rest)
+    if _TARGET_PREFIX.match(text) and not (source and _TARGET_PREFIX.match(source)):
+        rest = "\n".join(_TARGET_PREFIX.sub("", line, count=1) for line in text.split("\n")).strip()
+        if not rest or _MISSING_ECHO.search(rest):
+            return "numbered", ""
+        if _REVIEW_START.match(rest) and _has_dual_target_marker(_REVIEW_START.sub("", rest, count=1), code, source):
+            return "numbered", rest
+        script = _target_script(code)
+        if script is not None:
+            vis_rest = _visible(rest)
+            garbage = not script.search(vis_rest) and bool(_LATIN_WORD.search(vis_rest))
+        else:
+            garbage = bool(source) and bool(rest) and _norm(rest) == _norm(source)
+        return "numbered", ("" if garbage else rest)
     if _CONTEXT_MARK.match(text) and not (source and _CONTEXT_MARK.match(source)):
         return "context_echo", ""
     if _REVIEW_START.match(text) and not (source and _REVIEW_START.match(source)):
@@ -329,26 +350,40 @@ def salvage_leak(text: str, source: Optional[str] = None, target_code: Optional[
 # Thai, kana, CJK, Hangul.
 _OTHER_SCRIPT = re.compile("[\u0400-\u04ff\u0590-\u05ff\u0600-\u06ff\u0900-\u097f\u0e00-\u0e7f"
                            "\u3040-\u30ff\u4e00-\u9fff\uac00-\ud7af]")
+_LATIN_LETTER = re.compile(r"[A-Za-z\u00C0-\u00D6\u00D8-\u00F6\u00F8-\u024F\u1E00-\u1EFF]")
 
 
 def mixed_script_words(text: str, source: str = "") -> List[str]:
-    """Words of a Greek translation that have Greek letters *and* letters of another non-Latin
-    script (``Συνταγματάρχה``, ``prekraτικό`` in Cyrillic) - wrong-alphabet slips inside an
-    otherwise fine line. A word entirely in another script is not one, and neither is anything
-    when the source line has letters of those scripts itself (lyrics, names)."""
-    if (not text or not _OTHER_SCRIPT.search(text) or not _GREEK_RE.search(text)
-            or _OTHER_SCRIPT.search(source or "")):
+    """Words of a Greek translation that mix Greek letters with either another non-Latin script
+    (``Συνταγματάρχה``, ``прекраτικό``) or spliced Latin letters inside a Greek-majority word
+    (``ακούsheτε``, ``Δεv``). Pure words in another script (``Patrick Jane``, ``東京``) and
+    tokens present verbatim in ``source`` are not flagged."""
+    visible = " ".join(_MARKUP.split(text or "")[0::2])
+    if not visible or not _GREEK_RE.search(visible):
+        return []
+    src_visible = " ".join(_MARKUP.split(source or "")[0::2])
+    src_has_other = bool(_OTHER_SCRIPT.search(src_visible))
+    has_other = bool(_OTHER_SCRIPT.search(visible)) and not src_has_other
+    has_latin = bool(_LATIN_LETTER.search(visible))
+    if not has_other and not has_latin:
         return []
     found: List[str] = []
     word: List[str] = []
-    for ch in text + " ":
+    for ch in visible + " ":
         if unicodedata.category(ch)[0] in "LM":
             word.append(ch)
         elif word:
             w = "".join(word)
             word = []
-            if _GREEK_RE.search(w) and _OTHER_SCRIPT.search(w):
+            if not _GREEK_RE.search(w):
+                continue
+            if has_other and _OTHER_SCRIPT.search(w):
                 found.append(w)
+            elif has_latin and _LATIN_LETTER.search(w):
+                n_greek = len(_GREEK_RE.findall(w))
+                n_latin = len(_LATIN_LETTER.findall(w))
+                if n_greek > n_latin and w not in src_visible:
+                    found.append(w)
     return found
 
 
@@ -359,7 +394,9 @@ def repair_translation(text: str, source: str, target_code: str = "el") -> Optio
 
     Returns ``{"kind": ..., "text": ...}`` - ``kind`` one of ``KINDS``, ``text`` the repaired
     line or ``""`` when nothing of it is worth keeping (leaks that are no translation, and
-    ``mixed_script`` lines, which need retranslating) - or ``None`` when the line is fine.
+    unrepairable ``mixed_script`` lines, which need retranslating) - or ``None`` when the line
+    is fine. For Greek mixed-script words, unambiguous Latin/Cyrillic visual lookalikes are
+    repaired via ``script_guard.normalize_confusables`` and everything else is flagged (``""``).
     Mojibake and mixed script are checked for Greek targets only.
     """
     if not text or not text.strip():
@@ -372,6 +409,10 @@ def repair_translation(text: str, source: str, target_code: str = "el") -> Optio
         if fixed is not None:
             return {"kind": "mojibake", "text": fixed}
         if mixed_script_words(text, source):
+            from utils import script_guard
+            repaired, n_fixed = script_guard.normalize_confusables(text, target_code)
+            if n_fixed > 0 and repaired != text and not mixed_script_words(repaired, source):
+                return {"kind": "mixed_script", "text": repaired}
             return {"kind": "mixed_script", "text": ""}
     return None
 
