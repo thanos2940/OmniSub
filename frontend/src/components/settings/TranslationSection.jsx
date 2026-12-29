@@ -197,10 +197,10 @@ function TestModelLine({ defaultModel }) {
     };
     return (
         <div className="space-y-2">
-            <Field label="Try a model" hint="Translates one short line with this model. Uses one small request of its quota.">
+            <Field label="Try a model" htmlFor="try-gemini-model" hint="Translates one short line with this model. Uses one small request of its quota.">
                 <div className="flex flex-col gap-2 sm:flex-row">
                     <div className="sm:flex-1">
-                        <ModelCombobox value={model} onChange={setModel} placeholder={defaultModel || 'Default Gemini model'} />
+                        <ModelCombobox id="try-gemini-model" value={model} onChange={setModel} placeholder={defaultModel || 'Default Gemini model'} />
                     </div>
                     <Button icon={Send} loading={busy} onClick={run}>Send a test line</Button>
                 </div>
@@ -292,8 +292,8 @@ function GeminiApiCard({ settings, onChange, runner, role, takesEpisodes, refuse
                 <GeminiKeyField onStatus={setHasKey} />
                 <FieldGrid>
                     {refusedLinesModel && (
-                        <Field label="Model for refused lines" hint="Empty uses the default Gemini model.">
-                            <ModelCombobox value={form.rescue_model} onChange={(v) => set('rescue_model', v)} placeholder="Default Gemini model" />
+                        <Field label="Model for refused lines" htmlFor="refused-lines-model" hint="Empty uses the default Gemini model.">
+                            <ModelCombobox id="refused-lines-model" value={form.rescue_model} onChange={(v) => set('rescue_model', v)} placeholder="Default Gemini model" />
                         </Field>
                     )}
                     <SafetyFilterField settings={settings} onChange={onChange} />
