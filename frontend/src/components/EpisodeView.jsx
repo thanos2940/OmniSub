@@ -3,7 +3,7 @@ import { useParams, Link, useNavigate } from 'react-router-dom';
 import { api } from '../api';
 import EditorView from './EditorView';
 import { Languages, Loader2, RotateCcw, Sparkles, Trash2, Wand2, Clock } from 'lucide-react';
-import { useJobs } from '../context/JobContext';
+import { isLiveInSnapshot, useJobActions, useJobSelector } from '../context/JobContext';
 import { useToast } from '../context/ToastContext';
 import { useDialogs } from '../context/DialogContext';
 import TermHarvestModal from './TermHarvestModal';
@@ -20,28 +20,59 @@ const getLangCode = (langName) => LANG_MAP[langName] || "en";
 
 const isTranslatableLine = (item) => item.translatable !== false && item._ass?.translatable !== false;
 
-const EpisodeJobMonitor = ({
+const COMPLETED_JOB_TYPES = [
+    'translate_episode',
+    'batch_translate',
+    'auto_translate',
+    'pipeline',
+    'retranslate_compare',
+    'retranslate_invalidated',
+];
+
+const isRunningEpisodeJob = (job, projectName, episodeName) =>
+    Boolean(job)
+    && job.status === 'running'
+    && job.type === 'translate_episode'
+    && (job.metadata?.projectId ?? job.project_name) === projectName
+    && (job.metadata?.episodeName ?? job.episode_name) === episodeName;
+
+const sameCompletedJob = (a, b) => {
+    if (a === b) return true;
+    if (!a || !b) return false;
+    return a.id === b.id && a.status === b.status;
+};
+
+const sameRunningEpisodeJob = (a, b) => {
+    if (a === b) return true;
+    if (!a || !b) return false;
+    return a.id === b.id
+        && a.status === b.status
+        && a.progress === b.progress
+        && a.message === b.message;
+};
+
+const EpisodeJobMonitor = React.memo(function EpisodeJobMonitor({
     projectName,
     episodeName,
     addJobRef,
     onCompletedJob,
     onActiveJobRunningChange,
     pollLive,
-}) => {
-    const { addJob, activeJobs, isLive } = useJobs();
+}) {
+    const { addJob } = useJobActions();
     addJobRef.current = addJob;
 
     // Watch for completed translation jobs (model engine) of this project: one of this episode, or one
     // that names no episode (a project-wide run).
-    const completedJob = useMemo(() => {
-        const jobs = Object.values(activeJobs);
-        return jobs.find(job =>
-            job.status === 'completed' &&
-            ['translate_episode', 'batch_translate', 'auto_translate', 'pipeline', 'retranslate_compare', 'retranslate_invalidated'].includes(job.type) &&
-            (job.metadata?.projectId ?? job.project_name) === projectName &&
-            (!job.metadata?.episodeName || job.metadata.episodeName === episodeName)
-        );
-    }, [activeJobs, episodeName, projectName]);
+    const completedJob = useJobSelector((state) => {
+        const jobs = Object.values(state.activeJobs || {});
+        return jobs.find((job) => {
+            if (!job || job.status !== 'completed' || !COMPLETED_JOB_TYPES.includes(job.type)) return false;
+            if ((job.metadata?.projectId ?? job.project_name) !== projectName) return false;
+            const jobEpisode = job.metadata?.episodeName ?? job.episode_name;
+            return !jobEpisode || jobEpisode === episodeName;
+        }) ?? null;
+    }, sameCompletedJob);
 
     useEffect(() => {
         if (completedJob) {
@@ -51,13 +82,11 @@ const EpisodeJobMonitor = ({
 
     // Live View Polling: reload progressively while the server lists work on THIS episode (a job or a
     // running queue row whose project and episode both match).
-    const isTranslating = isLive(projectName, episodeName);
+    const isTranslating = useJobSelector((state) => isLiveInSnapshot(state.snapshot, projectName, episodeName));
     usePoll(pollLive, { intervalMs: 3000, enabled: isTranslating });
 
-    const hasActiveJob = Object.values(activeJobs).some(job =>
-        job.status === 'running' &&
-        job.type === 'translate_episode' &&
-        job.metadata?.episodeName === episodeName
+    const hasActiveJob = useJobSelector((state) =>
+        Object.values(state.activeJobs || {}).some((job) => isRunningEpisodeJob(job, projectName, episodeName))
     );
 
     useEffect(() => {
@@ -66,7 +95,7 @@ const EpisodeJobMonitor = ({
     }, [hasActiveJob, onActiveJobRunningChange]);
 
     return null;
-};
+});
 
 const EpisodeJobHeader = React.memo(function EpisodeJobHeader({
     projectName,
@@ -90,12 +119,9 @@ const EpisodeJobHeader = React.memo(function EpisodeJobHeader({
     onApplyFixes,
     onOpenHarvestModal,
 }) {
-    const { activeJobs } = useJobs();
-
-    const activeJob = Object.values(activeJobs).find(job =>
-        job.status === 'running' &&
-        job.type === 'translate_episode' &&
-        job.metadata?.episodeName === episodeName
+    const activeJob = useJobSelector(
+        (state) => Object.values(state.activeJobs || {}).find((job) => isRunningEpisodeJob(job, projectName, episodeName)) ?? null,
+        sameRunningEpisodeJob
     );
     const running = !!activeJob || queueEntry?.phase === 'running';
     const runProgress = activeJob ? activeJob.progress : queueEntry?.progress;
