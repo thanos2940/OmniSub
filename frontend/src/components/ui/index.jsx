@@ -277,6 +277,7 @@ export function EmptyState({ icon: Icon, title, description, action, className }
 // keys, Home and End move; Escape closes it and returns to the button; Tab leaves it closed.
 export function OverflowMenu({ items, label = 'More actions', align = 'right', icon = MoreHorizontal }) {
     const [open, setOpen] = useState(false);
+    const [menuStyle, setMenuStyle] = useState(null);
     const [up, setUp] = useState(false);
     const ref = useRef(null);
     const menuRef = useRef(null);
@@ -292,28 +293,48 @@ export function OverflowMenu({ items, label = 'More actions', align = 'right', i
     };
 
     useLayoutEffect(() => {
-        if (!open) { setUp(false); return; }
+        if (!open) { setUp(false); setMenuStyle(null); return; }
         const menu = menuRef.current?.getBoundingClientRect();
-        const button = ref.current?.getBoundingClientRect();
+        const button = triggerRef.current?.getBoundingClientRect() || ref.current?.getBoundingClientRect();
         if (menu && button) {
             const roomBelow = window.innerHeight - button.bottom;
-            setUp(menu.height + 8 > roomBelow && button.top > roomBelow);
+            const openUp = menu.height + 8 > roomBelow && button.top > roomBelow;
+            setUp(openUp);
+            const nextStyle = { position: 'fixed' };
+            if (openUp) {
+                nextStyle.bottom = Math.max(8, window.innerHeight - button.top + 4);
+            } else {
+                nextStyle.top = Math.max(8, button.bottom + 4);
+            }
+            if (align === 'right') {
+                nextStyle.right = Math.max(8, window.innerWidth - button.right);
+            } else {
+                nextStyle.left = Math.max(8, Math.min(button.left, window.innerWidth - menu.width - 8));
+            }
+            setMenuStyle(nextStyle);
         }
         if (enterOnOpen.current) {
             enterOnOpen.current = false;
             menuItems()[0]?.focus();
         }
-    }, [open]);
+    }, [open, align]);
 
     useEffect(() => {
         if (!open) return undefined;
-        const onDown = e => { if (ref.current && !ref.current.contains(e.target)) setOpen(false); };
-        const onFocus = e => { if (ref.current && !ref.current.contains(e.target)) setOpen(false); };
+        const isInside = (target) => (ref.current && ref.current.contains(target)) || (menuRef.current && menuRef.current.contains(target));
+        const onDown = e => { if (!isInside(e.target)) setOpen(false); };
+        const onFocus = e => { if (!isInside(e.target)) setOpen(false); };
+        const onScroll = e => { if (menuRef.current && menuRef.current.contains(e.target)) return; setOpen(false); };
+        const onResize = () => setOpen(false);
         document.addEventListener('mousedown', onDown);
         document.addEventListener('focusin', onFocus);
+        window.addEventListener('scroll', onScroll, true);
+        window.addEventListener('resize', onResize);
         return () => {
             document.removeEventListener('mousedown', onDown);
             document.removeEventListener('focusin', onFocus);
+            window.removeEventListener('scroll', onScroll, true);
+            window.removeEventListener('resize', onResize);
         };
     }, [open]);
 
@@ -343,6 +364,45 @@ export function OverflowMenu({ items, label = 'More actions', align = 'right', i
     };
 
     if (!visible.length) return null;
+    const menuEl = open ? (
+        <div
+            id={menuId}
+            ref={menuRef}
+            role="menu"
+            aria-label={label}
+            onKeyDown={onMenuKey}
+            style={menuStyle || { position: 'fixed', visibility: 'hidden' }}
+            className={cx(
+                'z-50 max-h-[70vh] min-w-[13rem] overflow-y-auto rounded-xl border border-gray-200 bg-white p-1 shadow-lg dark:border-gray-700 dark:bg-gray-850',
+                'motion-safe:animate-[menu-in_120ms_ease-out]',
+                up ? 'origin-bottom-right' : 'origin-top-right',
+            )}
+        >
+            {visible.map(item => {
+                const Icon = item.icon;
+                return (
+                    <button
+                        key={item.label}
+                        type="button"
+                        role="menuitem"
+                        tabIndex={-1}
+                        disabled={item.disabled}
+                        onClick={(e) => { close(e.detail === 0); item.onClick?.(); }}
+                        onPointerMove={(e) => { if (document.activeElement !== e.currentTarget) e.currentTarget.focus({ preventScroll: true }); }}
+                        className={cx(
+                            'flex w-full items-center gap-2 rounded-lg px-3 py-2 text-left text-sm outline-none disabled:opacity-50',
+                            item.danger
+                                ? 'text-rose-600 hover:bg-rose-50 focus:bg-rose-50 dark:text-rose-400 dark:hover:bg-rose-950/40 dark:focus:bg-rose-950/40'
+                                : 'text-gray-700 hover:bg-gray-100 focus:bg-gray-100 dark:text-gray-200 dark:hover:bg-gray-800 dark:focus:bg-gray-800',
+                        )}
+                    >
+                        {Icon && <Icon size={15} className="shrink-0" aria-hidden="true" />}
+                        {item.label}
+                    </button>
+                );
+            })}
+        </div>
+    ) : null;
     return (
         <div className="relative inline-block" ref={ref}>
             <IconButton
@@ -357,45 +417,7 @@ export function OverflowMenu({ items, label = 'More actions', align = 'right', i
                 onClick={(e) => { if (!open && e.detail === 0) enterOnOpen.current = true; setOpen(o => !o); }}
                 className={open ? 'bg-gray-100 text-gray-900 dark:bg-gray-800 dark:text-white' : undefined}
             />
-            {open && (
-                <div
-                    id={menuId}
-                    ref={menuRef}
-                    role="menu"
-                    aria-label={label}
-                    onKeyDown={onMenuKey}
-                    className={cx(
-                        'absolute z-30 max-h-[70vh] min-w-[13rem] overflow-y-auto rounded-xl border border-gray-200 bg-white p-1 shadow-lg dark:border-gray-700 dark:bg-gray-850',
-                        'motion-safe:animate-[menu-in_120ms_ease-out]',
-                        up ? 'bottom-full mb-1 origin-bottom-right' : 'mt-1 origin-top-right',
-                        align === 'right' ? 'right-0' : 'left-0',
-                    )}
-                >
-                    {visible.map(item => {
-                        const Icon = item.icon;
-                        return (
-                            <button
-                                key={item.label}
-                                type="button"
-                                role="menuitem"
-                                tabIndex={-1}
-                                disabled={item.disabled}
-                                onClick={(e) => { close(e.detail === 0); item.onClick?.(); }}
-                                onPointerMove={(e) => { if (document.activeElement !== e.currentTarget) e.currentTarget.focus({ preventScroll: true }); }}
-                                className={cx(
-                                    'flex w-full items-center gap-2 rounded-lg px-3 py-2 text-left text-sm outline-none disabled:opacity-50',
-                                    item.danger
-                                        ? 'text-rose-600 hover:bg-rose-50 focus:bg-rose-50 dark:text-rose-400 dark:hover:bg-rose-950/40 dark:focus:bg-rose-950/40'
-                                        : 'text-gray-700 hover:bg-gray-100 focus:bg-gray-100 dark:text-gray-200 dark:hover:bg-gray-800 dark:focus:bg-gray-800',
-                                )}
-                            >
-                                {Icon && <Icon size={15} className="shrink-0" aria-hidden="true" />}
-                                {item.label}
-                            </button>
-                        );
-                    })}
-                </div>
-            )}
+            {menuEl && (typeof document !== 'undefined' ? createPortal(menuEl, document.body) : menuEl)}
         </div>
     );
 }
