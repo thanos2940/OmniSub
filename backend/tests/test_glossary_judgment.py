@@ -411,6 +411,9 @@ def test_missing_terms_parity_with_contains_term():
         {"term": "Guild", "translation": "Gremio", "type": "organization"},
         {"term": "Dragon Knight", "translation": "Chevalier Dragon", "type": "title"},
         {"term": "Shogun", "translation": "将軍", "type": "title"},
+        {"term": "AI", "translation": "AI", "type": "other"},
+        {"term": "Tanjiro", "translation": "탄지로", "type": "character"},
+        {"term": "Hashira", "translation": "ทันจิโร่", "type": "character"},
     ]
 
     def reference_missing(source, translation, matcher, target_language):
@@ -454,6 +457,12 @@ def test_missing_terms_parity_with_contains_term():
         ("The Dragon Knight arrived.", "<i>Le Chevalier Dragon</i> est arrivé.", "French"),
         ("The Dragon Knight arrived.", "Le dragon est arrivé.", "fr"),
         ("The Shogun spoke.", "将軍が話した。", "Japanese"),
+        ("The Shogun spoke.", "将軍说话了。", "zh-Hans"),
+        ("The AI spoke.", "AIが話した。", "ja"),
+        ("The AI spoke.", "MAINが話した。", "ja"),
+        ("Tanjiro is ready.", "탄지로는 준비됐다.", "ko"),
+        ("Tanjiro is ready.", "그는 준비됐다.", "Korean"),
+        ("Hashira arrived.", "ทันจิโร่มาถึงแล้ว", "th"),
         ("The Guild is open.", "Welcome to the Guild!", "English"),
     ]
 

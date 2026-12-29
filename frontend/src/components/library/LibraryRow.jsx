@@ -92,7 +92,7 @@ function LibraryRow({
 
             {total > 0 && !ignored && !parent && (
                 <div className="w-full shrink-0 sm:w-40" title={`${done} of ${total} translated`}>
-                    <ProgressBar value={done} max={total} tone={done >= total ? 'success' : 'accent'} />
+                    <ProgressBar value={done} max={total} tone={done >= total ? 'success' : 'accent'} label={`${title} translation progress`} />
                     <div className="mt-1 text-xs tabular-nums text-gray-500 dark:text-gray-400">{done}/{total} translated · {pct}%</div>
                 </div>
             )}

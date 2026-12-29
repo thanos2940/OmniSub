@@ -13,6 +13,8 @@ every request. Keep the examples few and idiomatic; never use "->" in them (the 
 forbids arrows in answers, and models copy what the prompt shows).
 """
 
+from typing import Dict, Optional
+
 _GREEK_NAMES = ("greek", "el", "ell", "gre", "ελληνικά", "ελληνικα", "modern greek")
 
 
@@ -263,6 +265,31 @@ def _custom_instructions_rule(custom_instructions: str) -> str:
     if not cleaned:
         return ""
     return f"- CUSTOM TRANSLATION INSTRUCTIONS: {cleaned}"
+
+
+def resolve_style_preferences(project_meta: Optional[Dict]) -> Dict[str, str]:
+    """The project's (or else the global) formality preference and custom instructions, as keyword arguments.
+
+    Only what is actually set is returned: "auto", blank and unset values give ``{}``, so a caller that
+    passes the result on builds exactly the prompt and cache fingerprint it built before the settings
+    existed. The settings are stored as ``formality_preference`` and ``custom_translation_instructions``
+    (``custom_instructions`` is accepted too).
+    """
+    from utils import storage
+    meta = project_meta if isinstance(project_meta, dict) else {}
+
+    def setting(key: str) -> str:
+        value = storage.get_project_setting(meta, key)
+        return " ".join(value.split()) if isinstance(value, str) else ""
+
+    prefs: Dict[str, str] = {}
+    formality = setting("formality_preference").lower()
+    if formality in ("informal", "formal"):
+        prefs["formality_preference"] = formality
+    custom = setting("custom_translation_instructions") or setting("custom_instructions")
+    if custom:
+        prefs["custom_instructions"] = custom
+    return prefs
 
 
 def build_style_guide(

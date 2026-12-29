@@ -40,7 +40,7 @@ export default function AutopilotSettings({ settings, onChange }) {
                             Switched on {fmtEnabledAt(settings.autopilot_enabled_at)}. Files imported before that are handled only when the backlog option below is on.
                         </p>
                     )}
-                    <Notice tone="info">
+                    <Notice tone="info" live="off">
                         <p className="font-medium">What it does with a new file</p>
                         <ol className="list-decimal space-y-0.5 pl-5">
                             <li>Waits a few minutes, so another tool or a person can add a subtitle first.</li>

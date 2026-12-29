@@ -1,8 +1,8 @@
 import { useState, useEffect } from 'react';
 import { Bot, Sparkles } from 'lucide-react';
 import { api } from '../../api';
-import { Button, Checkbox, StatusChip } from '../ui';
-import { cx, errorText, Notice } from '../settings/parts';
+import { Button, Checkbox, ChoiceGroup, StatusChip } from '../ui';
+import { errorText, Notice } from '../settings/parts';
 import GeminiKeyField from '../settings/GeminiKeyField';
 
 const CLIS = [
@@ -17,23 +17,6 @@ const ENGINES = [
     { id: 'agent', icon: Bot, name: 'An agent CLI on this machine', badge: 'Advanced',
       note: 'Optional: Antigravity, Claude Code or the Gemini CLI translates with your own plan. Needs the CLI installed and signed in on the server.' },
 ];
-
-const Choice = ({ selected, onClick, children }) => (
-    <button
-        type="button"
-        role="radio"
-        aria-checked={selected}
-        onClick={onClick}
-        className={cx(
-            'flex w-full items-center justify-between gap-3 rounded-xl border p-3 text-left transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500',
-            selected
-                ? 'border-indigo-500 bg-indigo-50/60 dark:border-indigo-400 dark:bg-indigo-950/30'
-                : 'border-gray-200 hover:bg-gray-50 dark:border-gray-700 dark:hover:bg-gray-800',
-        )}
-    >
-        {children}
-    </button>
-);
 
 const StepProvider = ({ onNext, onBack, onSkip }) => {
     const [engines, setEngines] = useState(null); // { antigravity: path | null, ... }
@@ -90,42 +73,60 @@ const StepProvider = ({ onNext, onBack, onSkip }) => {
                 </p>
             </div>
 
-            <div role="radiogroup" aria-label="Translate with" className="space-y-2">
-                {ENGINES.map(e => (
-                    <Choice key={e.id} selected={mode === e.id} onClick={() => setMode(e.id)}>
-                        <span className="flex min-w-0 items-start gap-3">
-                            <e.icon size={18} className="mt-0.5 shrink-0 text-indigo-600 dark:text-indigo-400" />
-                            <span className="min-w-0">
-                                <span className="flex flex-wrap items-center gap-2 text-sm font-semibold text-gray-900 dark:text-white">
-                                    {e.name}
-                                    {e.badge && <StatusChip tone={e.id === 'model' ? 'info' : 'neutral'}>{e.badge}</StatusChip>}
+            <ChoiceGroup
+                ariaLabel="Translate with"
+                variant="stack"
+                value={mode}
+                onChange={setMode}
+                options={ENGINES.map(e => ({
+                    id: e.id,
+                    label: e.name,
+                    className: 'items-center justify-between gap-3',
+                    render: () => (
+                        <>
+                            <span className="flex min-w-0 items-start gap-3">
+                                <e.icon size={18} aria-hidden="true" className="mt-0.5 shrink-0 text-indigo-600 dark:text-indigo-400" />
+                                <span className="min-w-0">
+                                    <span className="flex flex-wrap items-center gap-2 text-sm font-semibold text-gray-900 dark:text-white">
+                                        {e.name}
+                                        {e.badge && <StatusChip tone={e.id === 'model' ? 'info' : 'neutral'}>{e.badge}</StatusChip>}
+                                    </span>
+                                    <span className="block text-xs text-gray-500 dark:text-gray-400">{e.note}</span>
                                 </span>
-                                <span className="block text-xs text-gray-500 dark:text-gray-400">{e.note}</span>
                             </span>
-                        </span>
-                        {e.id === 'agent' && engines && (
-                            <StatusChip tone={anyFound ? 'success' : 'neutral'} className="shrink-0 whitespace-nowrap">{anyFound ? 'CLI found' : 'No CLI found'}</StatusChip>
-                        )}
-                    </Choice>
-                ))}
-            </div>
+                            {e.id === 'agent' && engines && (
+                                <StatusChip tone={anyFound ? 'success' : 'neutral'} className="shrink-0 whitespace-nowrap">{anyFound ? 'CLI found' : 'No CLI found'}</StatusChip>
+                            )}
+                        </>
+                    ),
+                }))}
+            />
 
             {mode === 'agent' && (
                 <>
-                    <div role="radiogroup" aria-label="Agent CLI" className="space-y-2">
-                        {CLIS.map(c => {
+                    <ChoiceGroup
+                        ariaLabel="Agent CLI"
+                        variant="stack"
+                        value={engine}
+                        onChange={setEngine}
+                        options={CLIS.map(c => {
                             const found = engines ? !!engines[c.id] : null;
-                            return (
-                                <Choice key={c.id} selected={engine === c.id} onClick={() => setEngine(c.id)}>
-                                    <span className="min-w-0">
-                                        <span className="block text-sm font-semibold text-gray-900 dark:text-white">{c.name} <code className="font-mono text-xs font-normal text-gray-500 dark:text-gray-400">{c.command}</code></span>
-                                        <span className="block text-xs text-gray-500 dark:text-gray-400">{c.note}</span>
-                                    </span>
-                                    {found !== null && <StatusChip tone={found ? 'success' : 'neutral'}>{found ? 'Found' : 'Not found'}</StatusChip>}
-                                </Choice>
-                            );
+                            return {
+                                id: c.id,
+                                label: c.name,
+                                className: 'items-center justify-between gap-3',
+                                render: () => (
+                                    <>
+                                        <span className="min-w-0">
+                                            <span className="block text-sm font-semibold text-gray-900 dark:text-white">{c.name} <code className="font-mono text-xs font-normal text-gray-500 dark:text-gray-400">{c.command}</code></span>
+                                            <span className="block text-xs text-gray-500 dark:text-gray-400">{c.note}</span>
+                                        </span>
+                                        {found !== null && <StatusChip tone={found ? 'success' : 'neutral'}>{found ? 'Found' : 'Not found'}</StatusChip>}
+                                    </>
+                                ),
+                            };
                         })}
-                    </div>
+                    />
                     {loadError && <Notice tone="warning">{loadError}. You can set the CLI later in Settings.</Notice>}
                     <Notice tone={anyFound ? 'info' : 'warning'}>
                         <p className="font-medium">{anyFound ? 'Sign in once' : 'No agent CLI was found on this machine'}</p>

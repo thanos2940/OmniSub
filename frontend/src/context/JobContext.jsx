@@ -77,6 +77,15 @@ export const useOptionalJobSelector = (selector, fallback, isEqual = Object.is) 
 
 export const useWsConnected = () => useContext(WsStatusContext);
 
+export const isLiveInSnapshot = (snapshot, project, episode) => {
+    if (!snapshot || !project) return false;
+    const p = String(project).toLowerCase();
+    const e = episode == null ? null : String(episode).toLowerCase();
+    const match = (jp, je) => String(jp || '').toLowerCase() === p && (e === null || String(je || '').toLowerCase() === e);
+    return (snapshot.jobs || []).some(j => match(j.project, j.episode))
+        || (snapshot.queue || []).some(q => match(q.project, q.episode));
+};
+
 export const STARTED_KEY = 'omnisub_started_jobs';
 const STARTED_TTL_MS = 10 * 60 * 1000;   // ids started here live this long in localStorage
 const FINAL_TTL_MS = 10 * 60 * 1000;     // a fetched final state stays this long in the panel
@@ -143,6 +152,8 @@ const describeJob = (job) => {
     return type;
 };
 
+const EMPTY_LOGS = Object.freeze([]);
+
 // A snapshot job in the shape every consumer of activeJobs has always read.
 const jobCard = (job, startedEntry) => {
     const meta = startedEntry?.metadata || {};
@@ -155,7 +166,7 @@ const jobCard = (job, startedEntry) => {
         status: job.status || 'running',
         progress: typeof job.progress === 'number' ? job.progress : 0,
         message: job.message || '',
-        logs: Array.isArray(job.logs) ? job.logs : [],
+        logs: Array.isArray(job.logs) && job.logs.length > 0 ? job.logs : EMPTY_LOGS,
         project_name: project,
         episode_name: episode,
         metadata: { ...meta, projectId: project, episodeName: episode, link: job.link || meta.link || linkFor(project, episode) },
@@ -182,7 +193,7 @@ const queueCard = (row) => {
         status: row.status === 'orphaned' ? 'orphaned' : 'running',
         progress: typeof row.progress === 'number' ? row.progress : 0,
         message: row.message || units || (row.status === 'orphaned' ? 'Marked running, but nothing is working on it.' : ''),
-        logs: [],
+        logs: EMPTY_LOGS,
         project_name: row.project || null,
         episode_name: row.episode || null,
         metadata: {
@@ -209,7 +220,7 @@ const startingCard = (entry) => ({
     status: 'pending',
     progress: 0,
     message: 'Starting…',
-    logs: [],
+    logs: EMPTY_LOGS,
     project_name: entry.metadata?.projectId || null,
     episode_name: entry.metadata?.episodeName || null,
     metadata: entry.metadata || {},
@@ -224,7 +235,9 @@ const toMillis = (value) => {
     return value < 1e11 ? value * 1000 : value;
 };
 
-const stableStringify = (value) => {
+const VOLATILE_RUNNER_KEYS = new Set(['throughput', 'eta_minutes']);
+
+const stableStringify = (value, excludeKeys = null) => {
     if (value === null || typeof value !== 'object') return JSON.stringify(value);
     if (Array.isArray(value)) {
         return `[${value.map(item => (item === undefined ? 'null' : stableStringify(item))).join(',')}]`;
@@ -232,19 +245,22 @@ const stableStringify = (value) => {
     const keys = Object.keys(value).sort();
     const parts = [];
     for (const key of keys) {
-        if (value[key] === undefined) continue;
+        if (value[key] === undefined || excludeKeys?.has(key)) continue;
         parts.push(`${JSON.stringify(key)}:${stableStringify(value[key])}`);
     }
     return `{${parts.join(',')}}`;
 };
 
-// Deterministic fingerprint of /api/activity excluding the volatile top-level `ts` field.
+// Deterministic fingerprint of /api/activity excluding volatile fields (`ts`, `runner.throughput`, `runner.eta_minutes`).
 const snapshotFingerprint = (data) => {
     const keys = Object.keys(data).sort();
     const parts = [];
     for (const key of keys) {
         if (key === 'ts' || data[key] === undefined) continue;
-        parts.push(`${JSON.stringify(key)}:${stableStringify(data[key])}`);
+        const val = key === 'runner' && data[key] && typeof data[key] === 'object' && !Array.isArray(data[key])
+            ? stableStringify(data[key], VOLATILE_RUNNER_KEYS)
+            : stableStringify(data[key]);
+        parts.push(`${JSON.stringify(key)}:${val}`);
     }
     return `{${parts.join(',')}}`;
 };
@@ -330,7 +346,7 @@ export const JobProvider = ({ children }) => {
                         status: 'cancelled',
                         progress: 0,
                         message: 'No longer on the server',
-                        logs: [],
+                        logs: EMPTY_LOGS,
                         project_name: entry?.metadata?.projectId || null,
                         episode_name: entry?.metadata?.episodeName || null,
                         metadata: entry?.metadata || {},
@@ -568,14 +584,9 @@ export const JobProvider = ({ children }) => {
         refresh();
     }, [refresh]);
 
-    const isLive = useCallback((project, episode) => {
-        if (!snapshot || !project) return false;
-        const p = String(project).toLowerCase();
-        const e = episode == null ? null : String(episode).toLowerCase();
-        const match = (jp, je) => String(jp || '').toLowerCase() === p && (e === null || String(je || '').toLowerCase() === e);
-        return (snapshot.jobs || []).some(j => match(j.project, j.episode))
-            || (snapshot.queue || []).some(q => match(q.project, q.episode));
-    }, [snapshot]);
+    const isLive = useCallback((project, episode) => (
+        isLiveInSnapshot(snapshot, project, episode)
+    ), [snapshot]);
 
     // ---- WebSocket to the server, with the HTTP events poll as fallback. Every event is re-dispatched
     // on `window` as `omnisub:event` (usePoll subscribers) and the legacy per-type events stay.

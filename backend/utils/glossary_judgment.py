@@ -22,12 +22,12 @@ import json
 import logging
 import re
 import threading
+import unicodedata
 from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Dict, Iterable, Iterator, List, Optional, Set, Tuple
 
 from utils import text_normalize
-from utils.language_codes import to_code
 from utils.text_normalize import tokens_match_case
 
 logger = logging.getLogger("omnisub.glossary")
@@ -248,6 +248,8 @@ class Matcher:
         self._case_tokens: Dict[int, List[str]] = {}
         self._target_tokens_cache: Dict[Tuple[str, str], List[str]] = {}
         self._target_stems_cache: Dict[Tuple[str, str], List[str]] = {}
+        self._target_nfc_tokens_cache: Dict[Tuple[str, str], List[str]] = {}
+        self._target_substring_cache: Dict[str, Tuple[str, Optional[re.Pattern]]] = {}
         self._greek_stem_cache: Dict[str, str] = {}
         for t in terms:
             if not isinstance(t, dict) or not (t.get("term") or "").strip():
@@ -299,6 +301,27 @@ class Matcher:
             stems = [self._stem_greek_token(tok) for tok in tokens]
             self._target_stems_cache[key] = stems
         return stems
+
+    def _target_nfc_tokens(self, lang_code: str, translation: str, tokens: List[str]) -> List[str]:
+        key = (lang_code, translation)
+        nfc = self._target_nfc_tokens_cache.get(key)
+        if nfc is None:
+            nfc = [unicodedata.normalize("NFC", tok) for tok in tokens]
+            self._target_nfc_tokens_cache[key] = nfc
+        return nfc
+
+    def _target_substring(self, translation: str) -> Tuple[str, Optional[re.Pattern]]:
+        cached = self._target_substring_cache.get(translation)
+        if cached is None:
+            norm_term = text_normalize._normalize_for_substring(translation)
+            pattern = (
+                text_normalize._compile_ascii_boundary_pattern(norm_term)
+                if norm_term and text_normalize._is_ascii_or_latin_term(norm_term)
+                else None
+            )
+            cached = (norm_term, pattern)
+            self._target_substring_cache[translation] = cached
+        return cached
 
     def find(
         self,
@@ -393,7 +416,20 @@ def missing_terms(source: str, translation: str, matcher: Matcher, target_langua
     if not translation:
         return checkable
 
-    lang_code = to_code(target_language)
+    lang_code, is_non_space_delimited, is_korean = text_normalize._resolve_language_mode(target_language)
+
+    if is_non_space_delimited:
+        norm_line = text_normalize._normalize_for_substring(translation)
+        if not norm_line:
+            return checkable
+        out: List[Dict] = []
+        for t in checkable:
+            norm_term, pattern = matcher._target_substring(t["translation"])
+            if text_normalize._match_non_space_delimited(norm_line, norm_term, pattern=pattern):
+                continue
+            out.append(t)
+        return out
+
     line_tokens = text_normalize.tokenize_and_normalize(translation, lang_code, stem_tokens=False)
     if not line_tokens:
         return checkable
@@ -415,6 +451,13 @@ def missing_terms(source: str, translation: str, matcher: Matcher, target_langua
                 continue
         elif tgt_tokens[0] in prepared.token_set and is_sublist(tgt_tokens, prepared.tokens):
             continue
+
+        if is_korean:
+            if prepared.nfc_tokens is None:
+                prepared.nfc_tokens = [unicodedata.normalize("NFC", tok) for tok in prepared.tokens]
+            tgt_nfc_tokens = matcher._target_nfc_tokens(lang_code, tgt_text, tgt_tokens)
+            if text_normalize._korean_tokens_contain(prepared.nfc_tokens, tgt_nfc_tokens):
+                continue
 
         if use_stemming:
             if prepared.stems is None:
