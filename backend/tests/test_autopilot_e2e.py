@@ -322,7 +322,7 @@ async def test_restart_resumes_an_item_that_was_being_checked(env, tmp_path):
     svc2 = AutopilotService(store=store2, notifier=env.notifier, clock=env.clock)
     service_module._service = svc2
     await svc2.start()
-    await svc2.stop()
+    await svc2.stop(close_store=False)
     assert store2.get(item["id"])["state"] == "waiting"
 
     storage.save_global_config({"autopilot_enabled": True})

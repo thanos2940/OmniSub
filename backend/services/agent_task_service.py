@@ -132,9 +132,11 @@ class AgentTaskService(WorkspacesMixin, SubmissionMixin, KnowledgeMixin, AuditMi
                     opts.pop(k, None)
                 else:
                     opts[k] = v
-            conn.execute("UPDATE translation_queue SET options = ? WHERE id = ?",
-                         (json.dumps(opts, ensure_ascii=False) if opts else None, item_id))
+            cur = conn.execute("UPDATE translation_queue SET options = ? WHERE id = ?",
+                               (json.dumps(opts, ensure_ascii=False) if opts else None, item_id))
             conn.commit()
+        if cur.rowcount > 0:
+            q._changed("agent_options")
 
     @staticmethod
     def _broadcast(event_type: str, data: Dict[str, Any]) -> None:

@@ -102,12 +102,22 @@ def test_glossary_enforcer_morphology():
     assert count == 0
     assert corrected[0] == "Γεια σου, καπετάνιε."
     
-    # Case 2: Untranslated source term leaked -> should be replaced by canonical target
+    # Case 2: Untranslated source term leaked in nominative context -> replaced by canonical target
     corrected2, count2 = enforce_glossary(
+        translated_lines=["Ο Captain έφτασε."],
+        glossary=glossary,
+        source_lines=["The Captain arrived."],
+        target_lang="Greek"
+    )
+    assert count2 == 1
+    assert corrected2[0] == "Ο Καπετάνιος έφτασε."
+
+    # Case 3: Vocative context must NOT inject raw nominative lemma
+    corrected3, count3 = enforce_glossary(
         translated_lines=["Γεια σου, Captain."],
         glossary=glossary,
         source_lines=["Hello, Captain."],
         target_lang="Greek"
     )
-    assert count2 == 1
-    assert "Καπετάνιος" in corrected2[0]
+    assert count3 == 0
+    assert corrected3[0] == "Γεια σου, Captain."

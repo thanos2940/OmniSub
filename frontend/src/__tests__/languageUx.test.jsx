@@ -122,6 +122,7 @@ describe('ProjectSettingsModal per-project style overrides', () => {
         fireEvent.change(instructions, { target: { value: 'Use casual Kansai dialect' } });
 
         fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+        await waitFor(() => expect(onSave).toHaveBeenCalled());
         expect(onSave).toHaveBeenCalledWith(
             expect.objectContaining({
                 formality_preference: 'informal',

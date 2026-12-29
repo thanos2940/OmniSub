@@ -1,5 +1,57 @@
 # Changelog
 
+## 1.10.0 — 2026-12-29
+
+**Translation quality**
+- An answer whose lines slipped out of place is asked for once more. If that does not help, those lines go to Review.
+- Agent translations and retranslated lines get a final clean-up and check before they are saved. A reviewer's
+  correction that would break formatting or a glossary term is not applied and goes to Review.
+- A glossary term left in the source language is replaced everywhere in the line, and flagged where that is not safe.
+  In Greek it is only replaced where the form fits, and names take their accents from the glossary.
+- One-word terms that are also everyday words, such as "May", are ignored unless marked *Case Sensitive*.
+- Glossary terms are recognised in languages without spaces, such as Japanese and Thai, and in Korean with particles.
+- Missing lines are first translated with the dialogue around them, and repairs keep two speakers on separate lines.
+- The Gemini API is told who is speaking when an ASS file names the speaker, and agents get song lyrics as a group of
+  their own.
+- Signs and songs that return in several episodes of a Batch API run are translated once, so they always match.
+- A show with a parent show or universe also uses the parent's translation memory.
+- German, Dutch, Danish and Turkish lines are no longer mistaken for English, and one-word lines left in English are
+  noticed.
+
+**Speed & reliability**
+- With agents, a show with many waiting episodes no longer holds up the others. *Run now* still goes first.
+- When Gemini is overloaded, requests wait together instead of each trying again, and every model has its own limit.
+- Context caches are only created when enough requests will use them, and never deleted while a batch needs them.
+- Character profiles and context guides no longer use a thinking budget, which makes them cheaper.
+- Batch API runs, exports and downloads of many episodes, and term collection do more at the same time.
+- The server stops within about ten seconds, and interrupted episodes go on after the next start.
+- A library sync that is already running is joined instead of started twice.
+- Disk sync, the Autopilot page and the backup size estimate read much less from disk.
+- Long lists in the queue, review page, library, glossary, episode summaries and term collection stay fast.
+
+**Interface & accessibility**
+- The editor, glossary and settings ask before you leave with unsaved changes.
+- Ctrl+S saves the episode, exports and downloads save your edits first, and *Undo shift* puts shifted lines back.
+- The review page offers to try again when it could not load, a translation can be changed before it goes into the
+  glossary, and the count of lines to review in the top bar updates at once.
+- Subtitle paths a library sync could not reach stay listed, with a link to the path mappings.
+- Titles hidden by a filter are left out of bulk actions, and lists emptied by a filter offer *Clear filters*.
+- Dialogs, tabs, lists and the model picker work with the keyboard alone, show where the focus is and tell screen
+  readers what changes.
+- Copy buttons also work when Omnisub is opened over plain HTTP on a home network.
+
+**Fixed**
+- The formality and custom translation instructions settings now reach the model. Until now they were saved but had no
+  effect.
+- *Accept all* on the Review page accepted the lines of every episode, even when you had filtered by one.
+- Translating into a second language of a show could ask the model for its main language.
+- An empty answer no longer replaces a translation, and valid lines that only look like leaked prompt text are kept.
+- A blank line inside a subtitle no longer cuts it short in exported SRT files.
+- Signs whose font is replaced because it lacks Greek letters keep their animations intact in ASS exports.
+- Long prompts no longer leave an agent hanging, and a new request no longer changes an episode being translated.
+- Autopilot no longer translates a file that was replaced or deleted while it was being checked, and a title you
+  ignore during a sync stays ignored.
+
 ## 1.9.3 — 2026-12-25
 
 **Fixed**

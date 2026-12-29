@@ -3,6 +3,7 @@ import {
     Globe, AlertCircle, ChevronDown, ChevronUp, Check, RotateCcw, ArrowUpCircle, Trash2, EyeOff
 } from 'lucide-react';
 import { normalizeGender, normalizeType } from './termKinds';
+import { IconButton } from '../ui';
 
 const GlossaryRow = memo(function GlossaryRow({
     term,
@@ -39,6 +40,7 @@ const GlossaryRow = memo(function GlossaryRow({
                         <input
                             type="checkbox"
                             checked={isSelected}
+                            aria-label={`Select ${term.term || 'term'}`}
                             onChange={() => onToggleSelect(term._uid)}
                             className="rounded text-indigo-600 focus:ring-indigo-500 w-3.5 h-3.5 border-gray-300"
                         />
@@ -52,6 +54,7 @@ const GlossaryRow = memo(function GlossaryRow({
                             type="text"
                             value={term.term || ''}
                             disabled={readOnly}
+                            aria-label={`Source term${term.term ? ` for ${term.term}` : ''}`}
                             onChange={(e) => onTermChange(term._uid, 'term', e.target.value)}
                             className="w-full font-bold text-gray-900 dark:text-white bg-transparent border-0 focus:ring-1 focus:ring-indigo-500 rounded px-1.5 py-0.5"
                             placeholder="English Term"
@@ -94,6 +97,7 @@ const GlossaryRow = memo(function GlossaryRow({
                         type="text"
                         value={term.translation || ''}
                         disabled={readOnly}
+                        aria-label={`Translation of ${term.term || 'this term'}`}
                         onChange={(e) => onTermChange(term._uid, 'translation', e.target.value)}
                         className="w-full font-semibold text-indigo-600 dark:text-indigo-400 bg-transparent border-0 focus:ring-1 focus:ring-indigo-500 rounded px-1.5 py-0.5"
                         placeholder="Target Translation"
@@ -105,6 +109,7 @@ const GlossaryRow = memo(function GlossaryRow({
                     <select
                         value={normalizeType(term.type)}
                         disabled={readOnly}
+                        aria-label={`Type of ${term.term || 'this term'}`}
                         onChange={(e) => onTermChange(term._uid, 'type', e.target.value)}
                         className="w-full text-xs font-semibold rounded-lg border-gray-200 dark:border-gray-700 bg-gray-50 dark:bg-gray-750 text-gray-800 dark:text-gray-200 py-1 px-2 focus:ring-1 focus:ring-indigo-500"
                     >
@@ -137,6 +142,7 @@ const GlossaryRow = memo(function GlossaryRow({
                             type="text"
                             value={term.description || ''}
                             disabled={readOnly}
+                            aria-label={`Context notes for ${term.term || 'this term'}`}
                             onChange={(e) => onTermChange(term._uid, 'description', e.target.value)}
                             className="w-full text-xs text-gray-600 dark:text-gray-300 bg-transparent border-0 focus:ring-1 focus:ring-indigo-500 rounded px-1.5 py-0.5"
                             placeholder="Context notes..."
@@ -145,6 +151,7 @@ const GlossaryRow = memo(function GlossaryRow({
                             type="text"
                             value={term.sense || ''}
                             disabled={readOnly}
+                            aria-label={`Used as sense for ${term.term || 'this term'}`}
                             onChange={(e) => onTermChange(term._uid, 'sense', e.target.value)}
                             className="w-full text-[11px] italic text-gray-500 dark:text-gray-400 bg-transparent border-0 focus:ring-1 focus:ring-indigo-500 rounded px-1.5 py-0.5"
                             placeholder="Used as… (only for words with an everyday meaning)"
@@ -180,40 +187,40 @@ const GlossaryRow = memo(function GlossaryRow({
                     <div className="flex items-center justify-center gap-1">
                         {/* Promote to Universe */}
                         {!term.inherited && parentProject && !readOnly && (
-                            <button
-                                type="button"
-                                onClick={() => onInlinePromote(term)}
+                            <IconButton
+                                icon={ArrowUpCircle}
+                                label={`Promote ${term.term || 'term'} to ${parentProject} universe`}
+                                density="compact"
+                                size={16}
                                 disabled={isPromoting}
-                                className="p-1.5 text-purple-600 hover:bg-purple-50 dark:hover:bg-purple-950/50 rounded-lg transition-colors"
-                                title={`Promote to ${parentProject} universe`}
-                            >
-                                <ArrowUpCircle className={`w-4 h-4 ${isPromoting ? 'animate-spin' : ''}`} />
-                            </button>
+                                onClick={() => onInlinePromote(term)}
+                                className={`text-purple-600 hover:bg-purple-50 hover:text-purple-700 dark:hover:bg-purple-950/50 ${isPromoting ? 'animate-spin' : ''}`}
+                            />
                         )}
 
                         {/* Revert override */}
                         {term.is_override && !readOnly && (
-                            <button
-                                type="button"
-                                onClick={() => onRevertToUniverse(term._uid)}
-                                className="p-1.5 text-blue-600 hover:bg-blue-50 dark:hover:bg-blue-950/50 rounded-lg transition-colors"
+                            <IconButton
+                                icon={RotateCcw}
+                                label={`Revert ${term.term || 'term'} to parent universe definition`}
                                 title="Revert override to parent universe definition"
-                            >
-                                <RotateCcw className="w-4 h-4" />
-                            </button>
+                                density="compact"
+                                size={16}
+                                onClick={() => onRevertToUniverse(term._uid)}
+                                className="text-blue-600 hover:bg-blue-50 hover:text-blue-700 dark:hover:bg-blue-950/50"
+                            />
                         )}
 
                         {/* Delete / Suppress */}
                         {!readOnly && (
-                            <button
-                                type="button"
+                            <IconButton
+                                icon={term.inherited ? EyeOff : Trash2}
+                                label={term.inherited ? `Suppress ${term.term} from this show` : `Delete ${term.term}`}
+                                density="compact"
+                                size={16}
                                 onClick={() => onRemoveTerm(term._uid)}
-                                className="p-1.5 text-icon-muted hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/50 rounded-lg transition-colors"
-                                title={term.inherited ? "Suppress from this show" : "Delete term"}
-                                aria-label={term.inherited ? `Suppress ${term.term} from this show` : `Delete ${term.term}`}
-                            >
-                                {term.inherited ? <EyeOff className="w-4 h-4" /> : <Trash2 className="w-4 h-4" />}
-                            </button>
+                                className="text-icon-muted hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/50"
+                            />
                         )}
                     </div>
                 </td>

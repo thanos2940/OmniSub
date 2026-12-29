@@ -26,13 +26,14 @@ import contextvars
 import functools
 import json
 import logging
+import os
 import re
 import unicodedata
 import uuid
 from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, FrozenSet, List, Optional, Sequence, Tuple
 
 from services.autopilot import media_inspect
 from utils import metadata_index, on_demand_store, paths, storage
@@ -389,9 +390,23 @@ class _DirScanCache:
 
     def __init__(self, engine, lang_code: str):
         self._scanner = _scanner_for(engine, lang_code)
+        self._resolver = getattr(engine, "resolver", None)
         self._same_target_lang = (lang_code == engine.target_lang_code)
-        self._cache: Dict[str, Tuple[Optional[dict], Optional[List[Path]]]] = {}
+        self._cache: Dict[str, Tuple[Optional[dict], Optional[List[Path]], FrozenSet[str]]] = {}
         self._locks: Dict[str, asyncio.Lock] = {}
+
+    @staticmethod
+    def _dir_key(parent_dir: str) -> str:
+        return os.path.normcase(str(Path(parent_dir)))
+
+    @staticmethod
+    def _build_norm_names(files: Optional[Sequence[Path]]) -> FrozenSet[str]:
+        if not files:
+            return frozenset()
+        return frozenset(
+            os.path.normcase(p.name if isinstance(p, Path) else Path(p).name)
+            for p in files
+        )
 
     def seed(self, parent_dir: str, dir_scan) -> None:
         """Seed the cache with a DirectoryScanResult already collected during sync.
@@ -402,49 +417,114 @@ class _DirScanCache:
         """
         if not parent_dir or dir_scan is None:
             return
-        key = str(Path(parent_dir))
+        key = self._dir_key(parent_dir)
         if not dir_scan.accessible:
-            self._cache[key] = (None, [])
+            self._cache[key] = (None, [], frozenset())
         elif self._same_target_lang:
-            self._cache[key] = (dir_scan.index, dir_scan.files)
+            self._cache[key] = (dir_scan.index, dir_scan.files, self._build_norm_names(dir_scan.files))
         else:
-            self._cache[key] = (None, dir_scan.files)
+            self._cache[key] = (None, dir_scan.files, self._build_norm_names(dir_scan.files))
 
-    def get_sync(self, media_path: str) -> Tuple[Optional[dict], Optional[List[Path]]]:
+    def _get_entry_sync(
+        self, media_path: str
+    ) -> Tuple[Optional[dict], Optional[List[Path]], FrozenSet[str]]:
         if not media_path:
-            return None, None
+            return None, None, frozenset()
         parent = str(Path(media_path).parent)
-        cached = self._cache.get(parent)
+        key = self._dir_key(parent)
+        cached = self._cache.get(key)
         if cached is not None:
             return cached
         scan = self._scanner.scan_directory(parent)
-        value: Tuple[Optional[dict], Optional[List[Path]]] = (
-            (scan.index, scan.files) if scan.accessible else (None, [])
+        value: Tuple[Optional[dict], Optional[List[Path]], FrozenSet[str]] = (
+            (scan.index, scan.files, self._build_norm_names(scan.files))
+            if scan.accessible
+            else (None, [], frozenset())
         )
-        self._cache[parent] = value
+        self._cache[key] = value
         return value
 
-    async def get(
+    def get_sync(self, media_path: str) -> Tuple[Optional[dict], Optional[List[Path]]]:
+        dir_index, dir_files, _ = self._get_entry_sync(media_path)
+        return dir_index, dir_files
+
+    async def _get_entry(
         self, media_path: str, loop: Optional[asyncio.AbstractEventLoop] = None
-    ) -> Tuple[Optional[dict], Optional[List[Path]]]:
+    ) -> Tuple[Optional[dict], Optional[List[Path]], FrozenSet[str]]:
         if not media_path:
-            return None, None
+            return None, None, frozenset()
         parent = str(Path(media_path).parent)
-        cached = self._cache.get(parent)
+        key = self._dir_key(parent)
+        cached = self._cache.get(key)
         if cached is not None:
             return cached
-        lock = self._locks.setdefault(parent, asyncio.Lock())
+        lock = self._locks.setdefault(key, asyncio.Lock())
         async with lock:
-            cached = self._cache.get(parent)
+            cached = self._cache.get(key)
             if cached is not None:
                 return cached
             active_loop = loop or asyncio.get_running_loop()
             scan = await active_loop.run_in_executor(None, self._scanner.scan_directory, parent)
-            value: Tuple[Optional[dict], Optional[List[Path]]] = (
-                (scan.index, scan.files) if scan.accessible else (None, [])
+            value: Tuple[Optional[dict], Optional[List[Path]], FrozenSet[str]] = (
+                (scan.index, scan.files, self._build_norm_names(scan.files))
+                if scan.accessible
+                else (None, [], frozenset())
             )
-            self._cache[parent] = value
+            self._cache[key] = value
             return value
+
+    async def get(
+        self, media_path: str, loop: Optional[asyncio.AbstractEventLoop] = None
+    ) -> Tuple[Optional[dict], Optional[List[Path]]]:
+        dir_index, dir_files, _ = await self._get_entry(media_path, loop)
+        return dir_index, dir_files
+
+    def resolve_sync(
+        self, raw_media_path: str
+    ) -> Tuple[str, Optional[dict], Optional[List[Path]]]:
+        """Resolve ``raw_media_path`` via prefix mapping + cached directory listing.
+
+        Falls back to ``PathResolver.resolve`` only when no explicit prefix matches,
+        the mapped parent folder is inaccessible, or the mapped filename is absent
+        from the cached directory listing.
+        """
+        if not raw_media_path:
+            return "", None, None
+        mapped_path = self._resolver.map_prefix(raw_media_path) if self._resolver is not None else None
+        dir_index: Optional[dict] = None
+        dir_files: Optional[List[Path]] = None
+        if mapped_path is not None:
+            dir_index, dir_files, norm_names = self._get_entry_sync(mapped_path)
+            if os.path.normcase(Path(mapped_path).name) in norm_names:
+                return mapped_path, dir_index, dir_files
+        resolved = self._resolver.resolve(raw_media_path) if self._resolver is not None else raw_media_path
+        if mapped_path is not None and resolved == mapped_path:
+            return resolved, dir_index, dir_files
+        dir_index, dir_files, _ = self._get_entry_sync(resolved)
+        return resolved, dir_index, dir_files
+
+    async def resolve(
+        self, raw_media_path: str, loop: Optional[asyncio.AbstractEventLoop] = None
+    ) -> Tuple[str, Optional[dict], Optional[List[Path]]]:
+        """Async variant of ``resolve_sync`` avoiding executor hops on cache hits."""
+        if not raw_media_path:
+            return "", None, None
+        mapped_path = self._resolver.map_prefix(raw_media_path) if self._resolver is not None else None
+        dir_index: Optional[dict] = None
+        dir_files: Optional[List[Path]] = None
+        if mapped_path is not None:
+            dir_index, dir_files, norm_names = await self._get_entry(mapped_path, loop)
+            if os.path.normcase(Path(mapped_path).name) in norm_names:
+                return mapped_path, dir_index, dir_files
+        active_loop = loop or asyncio.get_running_loop()
+        if self._resolver is not None:
+            resolved = await active_loop.run_in_executor(None, self._resolver.resolve, raw_media_path)
+        else:
+            resolved = raw_media_path
+        if mapped_path is not None and resolved == mapped_path:
+            return resolved, dir_index, dir_files
+        dir_index, dir_files, _ = await self._get_entry(resolved, active_loop)
+        return resolved, dir_index, dir_files
 
 
 def _origin(info: Dict, ep_meta: Optional[Dict]) -> Optional[str]:
@@ -1219,8 +1299,7 @@ async def lookup(q: MediaQuery) -> Dict:
 
         def _count():
             for unit in units:
-                media_path = engine.resolver.resolve(unit.raw_media_path)
-                dir_index, dir_files = dir_cache.get_sync(media_path)
+                media_path, dir_index, dir_files = dir_cache.resolve_sync(unit.raw_media_path)
                 info = _inspect_media(
                     engine, media_path, lang_code, probe=False,
                     dir_index=dir_index, dir_files=dir_files,
@@ -1277,8 +1356,7 @@ async def lookup(q: MediaQuery) -> Dict:
 
         origin = None
         async with sem:
-            media_path = await loop.run_in_executor(None, engine.resolver.resolve, unit.raw_media_path)
-            dir_index, dir_files = await dir_cache.get(media_path, loop)
+            media_path, dir_index, dir_files = await dir_cache.resolve(unit.raw_media_path, loop)
             info = await loop.run_in_executor(
                 None, _inspect_media, engine, media_path, lang_code, probe, dir_index, False, dir_files,
             )

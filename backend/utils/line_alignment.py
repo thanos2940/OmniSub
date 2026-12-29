@@ -87,8 +87,14 @@ class Sig:
     stems: frozenset           # content-word stems (target-language lines only)
 
 
-def signature(text: Optional[str], greek_q: bool = False, stems: bool = False) -> Optional[Sig]:
-    """``greek_q``: ';' is the question mark (Greek). ``stems``: collect word stems (target language)."""
+def signature(
+    text: Optional[str],
+    greek_q: bool = False,
+    stems: bool = False,
+    space_delimited: bool = True,
+) -> Optional[Sig]:
+    """``greek_q``: ';' is the question mark (Greek). ``stems``: collect word stems (target language).
+    ``space_delimited=False`` uses character bigrams for CJK/Thai duplicate detection."""
     if text is None:
         return None
     raw = text.strip()
@@ -133,7 +139,13 @@ def signature(text: Optional[str], greek_q: bool = False, stems: bool = False) -
     dashes = len(re.findall(r"(?:^|\n|\\N)\s*[-–—]\s", raw)) + (1 if re.match(r"^\s*[-–—]\s", flat) else 0)
     st = frozenset()
     if stems:
-        st = frozenset(w[:max(4, len(w) - 2)] for w in _WORD.findall(_fold(flat)) if len(w) >= 4)
+        folded = _fold(flat)
+        if space_delimited:
+            st = frozenset(w[:max(4, len(w) - 2)] for w in _WORD.findall(folded) if len(w) >= 4)
+        else:
+            chars = "".join(_WORD.findall(folded))
+            if len(chars) >= 3:
+                st = frozenset(chars[k:k + 2] for k in range(len(chars) - 1))
     return Sig(math.log(len(flat) + 8), end, tuple(sorted(_NUM.findall(flat))), min(caps, 3), sents, min(q, 2),
                min(ex, 2), min(dashes, 2), tags, st)
 
@@ -399,7 +411,8 @@ def realign(order: List[int], answers: Dict[int, Sig], src: Dict[int, Sig], gap:
 # ------------------------------------------------------------------ what callers use
 
 def _greek(target_code: str) -> bool:
-    return (target_code or "").lower() == "el"
+    profile = get_profile(target_code)
+    return profile is not None and profile.iso639_1 == "el"
 
 
 def misplaced(sources: List[str], translations: List[Optional[str]], target_code: str = "el",
@@ -411,10 +424,15 @@ def misplaced(sources: List[str], translations: List[Optional[str]], target_code
     model = model or default_model()
     profile = get_profile(target_code)
     use_caps = profile.has_case if profile else True
+    space_delimited = profile.space_delimited if profile else True
     gq = _greek(target_code)
     src = [signature(s) for s in sources]
-    tgt = [signature(t, gq, True) if t and t.strip() and t.strip() != (s or "").strip() else None
-           for s, t in zip(sources, translations)]
+    tgt = [
+        signature(t, gq, True, space_delimited=space_delimited)
+        if t and t.strip() and t.strip() != (s or "").strip()
+        else None
+        for s, t in zip(sources, translations)
+    ]
     complete = [complete_sentence(s) for s in sources]
     out: Dict[int, Dict] = {}
     for i, (d, ev) in find_shifts(src, tgt, model, complete, run_score=run_score, use_caps=use_caps).items():
@@ -444,9 +462,10 @@ def repair_reply(order: List[int], updates: Dict[int, str], sources: Dict[int, s
     model = model or default_model()
     profile = get_profile(target_code)
     use_caps = profile.has_case if profile else True
+    space_delimited = profile.space_delimited if profile else True
     gq = _greek(target_code)
     src = {n: signature(sources[n]) for n in order}
-    answers = {n: signature(updates[n], gq, True) for n in answered}
+    answers = {n: signature(updates[n], gq, True, space_delimited=space_delimited) for n in answered}
     res = realign(order, answers, src, gap, model, use_caps=use_caps)
     if not res["slipped"] or res["evidence"] < DROP_EVIDENCE:
         return updates, None
