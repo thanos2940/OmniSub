@@ -405,10 +405,12 @@ def validate_lines(
     neighbouring source line. A drift ticket re-translates the line from its own
     source via the repair pass, which corrects the shift regardless of the wrong
     text currently there. ``glossary`` (optional) lets the drift audit use
-    verbatim proper nouns as extra anchors alongside digits. With ``translate_lyrics``
-    off, songs keep their source text on purpose and never get a ticket.
+    verbatim proper nouns as extra anchors alongside digits. Passthrough cues
+    (untranslatable ASS cues, filler/symbol cues, and songs when
+    ``translate_lyrics`` is off) keep their source text on purpose and never
+    get a ticket.
     """
-    from services.translation.cue_dedup import is_song_cue
+    from services.translation.cue_dedup import is_passthrough_cue
     issues_by_index: Dict[int, List[str]] = {}
     target_lang_name = "Greek" if _is_greek_code(target_lang_code) else target_lang_code
     glossary_entries, glossary_index = _build_glossary_index(glossary, target_lang_name, vocab=vocab)
@@ -417,7 +419,7 @@ def validate_lines(
         original = (line.get("original") or "").strip()
         if not original:
             continue
-        if not translate_lyrics and is_song_cue(line):
+        if is_passthrough_cue(line, translate_lyrics=translate_lyrics):
             continue
         translated = get_entry_translation(
             line,
@@ -447,7 +449,7 @@ def validate_lines(
             _verbatim_terms(glossary),
             primary_lang_code=primary_code,
         ):
-            if not translate_lyrics and is_song_cue(parsed_srt[t["index"]]):
+            if is_passthrough_cue(parsed_srt[t["index"]], translate_lyrics=translate_lyrics):
                 continue
             issues_by_index.setdefault(t["index"], []).extend(t["issues"])
     except Exception as e:  # detection must never break the pipeline
@@ -457,18 +459,19 @@ def validate_lines(
     return tickets[:max_tickets]
 
 
-def _issue_mentions_glossary_term(issues: Iterable[str], src_term: str, tgt_term: str) -> bool:
-    """Return True if any issue already instructs the model on ``src_term``."""
-    needle_single = f"'{src_term}'"
-    needle_double = f'"{src_term}"'
-    for issue in issues:
-        if not issue:
-            continue
-        if (needle_single in issue or needle_double in issue) and (
-            tgt_term in issue or "glossary" in issue.lower()
-        ):
-            return True
-    return False
+def _collect_matched_glossary_terms(
+    sources: Iterable[str],
+    glossary_entries: Optional[List[Tuple[str, str]]],
+    glossary_index,
+) -> List[Tuple[str, str]]:
+    """Collect deduplicated ``(src, tgt)`` glossary terms matched across ``sources``."""
+    if glossary_index is None or not glossary_entries:
+        return []
+    matched_indices: Set[int] = set()
+    for source in sources:
+        if source:
+            matched_indices.update(glossary_index.match_source(source))
+    return [glossary_entries[ti] for ti in sorted(matched_indices)]
 
 
 def build_repair_prompt_items(
@@ -477,6 +480,7 @@ def build_repair_prompt_items(
     glossary: Optional[Dict] = None,
     vocab: Optional[Set[str]] = None,
     *,
+    cache_name: Optional[str] = None,
     _glossary_entries: Optional[List[Tuple[str, str]]] = None,
     _glossary_index=None,
 ) -> str:
@@ -487,6 +491,8 @@ def build_repair_prompt_items(
     need no shared origin — the caller may gather them from one episode or from a
     whole project, and either way they cost a single request.
     """
+    from utils.translation_memory import build_batch_glossary_prompt_block
+
     glossary_entries = _glossary_entries
     glossary_index = _glossary_index
     if glossary_index is None and glossary and glossary.get("terms"):
@@ -496,26 +502,22 @@ def build_repair_prompt_items(
             vocab=vocab,
         )
 
+    matched_terms = _collect_matched_glossary_terms(
+        (item.get("source", "") or "" for item in items),
+        glossary_entries,
+        glossary_index,
+    )
+    glossary_block = build_batch_glossary_prompt_block(
+        matched_terms,
+        target_lang_name,
+        cached=bool(cache_name),
+    )
+    glossary_section = f"{glossary_block}\n\n" if glossary_block else ""
+
     blocks = []
     for n, item in enumerate(items, start=1):
         source = item.get("source", "") or ""
         issues = list(item.get("issues") or [])
-        if glossary_index is not None and glossary_entries and source:
-            matched_indices = glossary_index.match_source(source)
-            missing_guidance: List[Tuple[str, str]] = []
-            for term_idx in matched_indices:
-                src_term, tgt_term = glossary_entries[term_idx]
-                if not _issue_mentions_glossary_term(issues, src_term, tgt_term):
-                    missing_guidance.append((src_term, tgt_term))
-            if missing_guidance:
-                terms_str = ", ".join(
-                    f"'{src}' -> '{tgt}'" for src, tgt in missing_guidance
-                )
-                label = "terms" if len(missing_guidance) > 1 else "term"
-                issues.append(
-                    f"use glossary {label}: {terms_str} "
-                    f"(inflect naturally for {target_lang_name})"
-                )
         blocks.append(
             f"{n}| EN: {source}\n"
             f"   CURRENT: {item.get('current', '')}\n"
@@ -526,6 +528,7 @@ def build_repair_prompt_items(
         f"Fix the following {target_lang_name} subtitle lines. For each numbered item, "
         f"produce a corrected translation that resolves the listed issues while staying "
         f"faithful to the EN source. Preserve any inline tags exactly as in the source.\n\n"
+        f"{glossary_section}"
         f"{listing}\n\n"
         f"Output ONLY numbered corrected lines, one per item:\n1| corrected line one\n2| corrected line two"
     )
@@ -540,6 +543,7 @@ def build_repair_prompt(
     glossary: Optional[Dict] = None,
     vocab: Optional[Set[str]] = None,
     *,
+    cache_name: Optional[str] = None,
     _glossary_entries: Optional[List[Tuple[str, str]]] = None,
     _glossary_index=None,
 ) -> str:
@@ -561,6 +565,7 @@ def build_repair_prompt(
         target_lang_name,
         glossary=glossary,
         vocab=vocab,
+        cache_name=cache_name,
         _glossary_entries=_glossary_entries,
         _glossary_index=_glossary_index,
     )
@@ -590,6 +595,7 @@ async def run_repair_pass(
     vocab: Optional[Set[str]] = None,
     cache_name: Optional[str] = None,
     on_cache_invalidated: Optional[Callable[[str], Any]] = None,
+    translate_lyrics: bool = True,
 ) -> int:
     """Apply one batched LLM repair call for all tickets. Returns lines fixed.
 
@@ -601,8 +607,19 @@ async def run_repair_pass(
     if not tickets:
         return 0
 
+    from services.translation.cue_dedup import is_passthrough_cue
+
+    tickets = [
+        t
+        for t in tickets
+        if not is_passthrough_cue(parsed_srt[t["index"]], translate_lyrics=translate_lyrics)
+    ]
+    if not tickets:
+        return 0
+
     from adk_agents.llm_factory import generate
     from utils.llm_utils import parse_translations_from_text, strip_reasoning_blocks
+    from utils.translation_memory import build_batch_glossary_prompt_block
 
     glossary_entries, glossary_index = _build_glossary_index(glossary, target_lang_name, vocab=vocab)
 
@@ -614,11 +631,27 @@ async def run_repair_pass(
         primary_code=primary_code,
         glossary=glossary,
         vocab=vocab,
+        cache_name=cache_name,
         _glossary_entries=glossary_entries,
         _glossary_index=glossary_index,
     )
 
-    repair_sys_inst = f"You are a meticulous {target_lang_name} subtitle corrector."
+    base_sys_inst = f"You are a meticulous {target_lang_name} subtitle corrector."
+    repair_sys_inst = base_sys_inst
+    if cache_name:
+        matched_terms = _collect_matched_glossary_terms(
+            (parsed_srt[t["index"]].get("original") or "" for t in tickets),
+            glossary_entries,
+            glossary_index,
+        )
+        full_glossary_block = build_batch_glossary_prompt_block(
+            matched_terms,
+            target_lang_name,
+            cached=False,
+        )
+        if full_glossary_block:
+            repair_sys_inst = f"{base_sys_inst}\n\n{full_glossary_block}"
+
     gen_kwargs: Dict[str, Any] = {
         "model_name": model_name,
         "prompt": prompt,
@@ -629,7 +662,7 @@ async def run_repair_pass(
     if cache_name:
         gen_kwargs["cache_name"] = cache_name
         gen_kwargs["request_rules"] = (
-            f"{repair_sys_inst} Follow the repair instructions and numbered output format in this request."
+            f"{base_sys_inst} Follow the repair instructions and numbered output format in this request."
         )
         if on_cache_invalidated is not None:
             gen_kwargs["on_cache_invalidated"] = on_cache_invalidated
@@ -717,6 +750,9 @@ async def run_repair_pass(
                 resolved_issues=[],
                 residual_issues=t.get("issues") or [],
             )
+            continue
+
+        if is_passthrough_cue(parsed_srt[idx], translate_lyrics=translate_lyrics):
             continue
 
         set_entry_translation(

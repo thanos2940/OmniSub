@@ -5,12 +5,12 @@ Missing Line Recovery, Minority Term Reconciliation, and Project-Wide Gap Repair
 import asyncio
 import inspect
 import logging
-from typing import Any, Callable, List, Dict, Optional, Set
+from typing import Any, Callable, List, Dict, Optional, Set, Tuple
 
 from utils import storage
 from utils.executors import run_in_export_executor
 from utils.language_codes import to_code
-from utils.rate_limiter import RateLimiter, DailyLimitExhausted, translation_rate_limiter, active_model_var
+from utils.rate_limiter import RateLimiter, DailyLimitExhausted, per_model_rate_limiter, active_model_var
 from utils.llm_utils import strip_reasoning_blocks, parse_translations_from_text
 from utils.jobs_manager import update_job, jobs
 from utils.translation_lookup import get_entry_translation
@@ -324,28 +324,28 @@ async def _translate_missing_lines_with_context(
             vocab=vocab,
         )
 
+    from utils.translation_memory import build_batch_glossary_prompt_block
+
     for start in range(0, len(valid_indices), effective_batch_size):
         chunk_indices = valid_indices[start:start + effective_batch_size]
         target_index_map = {idx: pos for pos, idx in enumerate(chunk_indices, start=1)}
         windows = _build_merged_context_windows(parsed_srt, chunk_indices, radius=2)
 
-        glossary_section = ""
+        matched_terms: List[Tuple[str, str]] = []
         if glossary_index is not None and glossary_entries:
             matched_term_indices: Set[int] = set()
             for idx in chunk_indices:
                 orig_text = (parsed_srt[idx].get("original", "") or "").strip()
                 if orig_text:
                     matched_term_indices.update(glossary_index.match_source(orig_text))
-            if matched_term_indices:
-                term_lines = [
-                    f"- '{glossary_entries[ti][0]}' -> '{glossary_entries[ti][1]}'"
-                    for ti in sorted(matched_term_indices)
-                ]
-                glossary_section = (
-                    f"Required glossary terms (inflect naturally for {target_lang_name}):\n"
-                    + "\n".join(term_lines)
-                    + "\n\n"
-                )
+            matched_terms = [glossary_entries[ti] for ti in sorted(matched_term_indices)]
+
+        glossary_block = build_batch_glossary_prompt_block(
+            matched_terms,
+            target_lang_name,
+            cached=bool(active_cache_name),
+        )
+        glossary_section = f"{glossary_block}\n\n" if glossary_block else ""
 
         window_blocks: List[str] = []
         for win_start, win_end in windows:
@@ -390,10 +390,20 @@ async def _translate_missing_lines_with_context(
             f"{format_instruction}"
         )
 
-        repair_sys_inst = (
+        base_sys_inst = (
             f"You are a {target_lang_name} subtitle translator repairing missing lines "
             f"using surrounding dialogue context."
         )
+        repair_sys_inst = base_sys_inst
+        if active_cache_name and matched_terms:
+            full_glossary_block = build_batch_glossary_prompt_block(
+                matched_terms,
+                target_lang_name,
+                cached=False,
+            )
+            if full_glossary_block:
+                repair_sys_inst = f"{base_sys_inst}\n\n{full_glossary_block}"
+
         gen_kwargs: Dict[str, Any] = {
             "model_name": model_name,
             "prompt": prompt,
@@ -404,7 +414,7 @@ async def _translate_missing_lines_with_context(
         if active_cache_name:
             gen_kwargs["cache_name"] = active_cache_name
             gen_kwargs["request_rules"] = (
-                f"{repair_sys_inst} Follow the missing-line recovery instructions and output format in this request."
+                f"{base_sys_inst} Follow the missing-line recovery instructions and output format in this request."
             )
             gen_kwargs["on_cache_invalidated"] = _handle_batch_cache_invalidated
 
@@ -700,7 +710,7 @@ async def translate_project_missing_lines(job_id: str, project_name: str) -> Non
                             target_lang_name=lang_name,
                             target_lang_code=lang_code,
                             model_name=model_name,
-                            rate_limiter=translation_rate_limiter,
+                            rate_limiter=per_model_rate_limiter.get_limiter(model_name),
                             is_japanese=is_japanese,
                             primary_lang_code=primary_code,
                             translate_lyrics=translate_lyrics,

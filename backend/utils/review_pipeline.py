@@ -338,7 +338,6 @@ async def run_review(
 
     if cache_name:
         from adk_agents.llm_factory import generate
-        from adk_agents.translator_agent import SYSTEM_GLOSSARY_LIMIT
         from utils.structured_output import ReviewResponse, use_structured_output
 
         structured = use_structured_output(model_name)
@@ -348,12 +347,12 @@ async def run_review(
             include_glossary=True,
             structured=structured,
         )
-        # A glossary past SYSTEM_GLOSSARY_LIMIT is not in the cached instruction: send the lines' own terms.
-        glossary_not_cached = len((glossary or {}).get("terms") or []) > SYSTEM_GLOSSARY_LIMIT
+        # Explicit context caches always embed the complete glossary (glossary_limit=None),
+        # so omit inline glossary blocks from cached request_rules while keeping fallback_sys_inst complete.
         review_rules = build_reviewer_instruction(
             target_language=target_language,
-            glossary=filtered_glossary if glossary_not_cached else None,
-            include_glossary=glossary_not_cached,
+            glossary=None,
+            include_glossary=False,
             structured=structured,
         )
         gen_kwargs: Dict[str, Any] = {

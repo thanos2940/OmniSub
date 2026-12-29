@@ -1009,6 +1009,72 @@ def test_build_repair_prompt_injects_matched_glossary_terms_and_omits_unmatched(
     assert "Citadel" not in direct_prompt
 
 
+def test_build_repair_prompt_items_deduplicates_batch_glossary_and_uses_compact_cached_reminder():
+    from utils.qc_funnel import build_repair_prompt_items
+
+    shared_terms = [
+        ("Guild", "Συντεχνία"),
+        ("Survey Corps", "Σώμα Αναγνώρισης"),
+        ("Citadel", "Ακρόπολη"),
+        ("Aegis", "Αιγίδα"),
+        ("Valkyrie", "Βαλκυρία"),
+    ]
+    glossary = {
+        "terms": [
+            {"term": src, "translation": tgt} for src, tgt in shared_terms
+        ] + [{"term": "UnmatchedTerm", "translation": "Αταίριαστος"}]
+    }
+
+    items = [
+        {
+            "source": "Guild, Survey Corps, Citadel, Aegis, and Valkyrie marched together.",
+            "current": "Untranslated line",
+            "issues": ["line appears untranslated"],
+        }
+        for _ in range(20)
+    ]
+    # Include an explicit missing glossary issue from validate_lines on ticket 20 to verify it is preserved.
+    explicit_issue = (
+        "missing glossary term 'Guild' -> render as 'Συντεχνία' "
+        "(inflect case/article naturally for Greek syntax)"
+    )
+    items[-1]["issues"] = [explicit_issue]
+    original_issues_snapshot = [list(item["issues"]) for item in items]
+
+    uncached_prompt = build_repair_prompt_items(items, "Greek", glossary=glossary)
+    header, listing = uncached_prompt.split("1| EN:", 1)
+
+    assert "Required glossary terms (inflect naturally for Greek):" in header
+    for src, tgt in shared_terms:
+        assert header.count(f"'{src}' -> '{tgt}'") == 1
+    assert "UnmatchedTerm" not in uncached_prompt
+    assert "use glossary term" not in listing
+    # Non-glossary tickets have no glossary mappings appended to their ISSUES lines
+    assert listing.count("Σώμα Αναγνώρισης") == 0
+    assert listing.count("Ακρόπολη") == 0
+    # Explicit missing glossary term issue from validate_lines is preserved
+    assert explicit_issue in listing
+
+    cached_prompt = build_repair_prompt_items(
+        items,
+        "Greek",
+        glossary=glossary,
+        cache_name="cachedContents/ep_repair_1",
+    )
+    cached_header, cached_listing = cached_prompt.split("1| EN:", 1)
+
+    assert "Glossary terms in this batch:" in cached_header
+    assert "Required glossary terms" not in cached_header
+    for src, tgt in shared_terms:
+        assert cached_header.count(src) == 1
+        assert tgt not in cached_header
+    assert "UnmatchedTerm" not in cached_prompt
+    assert explicit_issue in cached_listing
+
+    # Input items and their issues lists must never be mutated
+    assert [item["issues"] for item in items] == original_issues_snapshot
+
+
 @pytest.mark.asyncio
 async def test_run_repair_pass_injects_glossary_and_accepts_compliant_missing_line_reply():
     from utils.glossary_judgment import vocabulary
@@ -1444,6 +1510,167 @@ def test_validate_line_allows_latin_cues_with_diacritics_and_cognates_and_flags_
             lang,
         )
         assert any("English" in issue for issue in issues), f"expected English issue for {lang}"
+
+
+@pytest.mark.asyncio
+async def test_validate_lines_and_repair_skip_passthrough_cues_without_starving_dialogue():
+    """45 romaji karaoke + ASS drawing passthrough cues must not fill the 40-ticket cap
+    or be overwritten by run_repair_pass, preserving full repair coverage for dialogue."""
+    rows = [
+        {
+            **_line(f"Kimi no na wa line {i}", f"Kimi no na wa line {i}"),
+            "_ass": {"kind": "lyrics", "style": "OP_Romaji", "translatable": False},
+        }
+        for i in range(45)
+    ]
+    rows.extend(
+        [
+            {
+                **_line("m 0 0 l 100 0 100 100 0 100", "m 0 0 l 100 0 100 100 0 100"),
+                "_ass": {"kind": "drawing", "style": "Default", "translatable": False},
+            },
+            {
+                **_line("m 10 10 l 200 10 200 200", "m 10 10 l 200 10 200 200"),
+                "_ass": {"kind": "drawing", "style": "Sign", "translatable": False},
+            },
+        ]
+    )
+    dialogue_idx_1 = len(rows)
+    rows.append(_line("We need to leave right now.", "We need to leave right now."))
+    dialogue_idx_2 = len(rows)
+    rows.append(_line("<i>Watch out</i> behind you!", "Πρόσεχε πίσω σου!"))
+
+    tickets = validate_lines(rows, "el", translate_lyrics=True)
+    assert [t["index"] for t in tickets] == [dialogue_idx_1, dialogue_idx_2]
+
+    captured_prompts = []
+
+    async def fake_generate(model_name, prompt, **kwargs):
+        captured_prompts.append(prompt)
+        return "1| Πρέπει να φύγουμε αμέσως.\n2| <i>Πρόσεχε</i> πίσω σου!"
+
+    with patch("adk_agents.llm_factory.generate", fake_generate):
+        fixed = await run_repair_pass(
+            rows,
+            tickets,
+            "el",
+            "Greek",
+            "el",
+            "gemini-2.5-flash",
+            _NoLimiter(),
+            translate_lyrics=True,
+        )
+
+    assert fixed == 2
+    assert len(captured_prompts) == 1
+    assert "Kimi no na wa" not in captured_prompts[0]
+    assert "m 0 0 l 100" not in captured_prompts[0]
+    assert rows[dialogue_idx_1]["translations"]["el"] == "Πρέπει να φύγουμε αμέσως."
+    assert rows[dialogue_idx_2]["translations"]["el"] == "<i>Πρόσεχε</i> πίσω σου!"
+    for i in range(45):
+        assert rows[i]["translations"]["el"] == f"Kimi no na wa line {i}"
+    assert rows[45]["translations"]["el"] == "m 0 0 l 100 0 100 100 0 100"
+    assert rows[46]["translations"]["el"] == "m 10 10 l 200 10 200 200"
+
+
+@pytest.mark.asyncio
+async def test_run_repair_pass_all_passthrough_tickets_returns_zero_without_llm_call():
+    rows = [
+        {
+            **_line("Kimi no na wa", "Kimi no na wa"),
+            "_ass": {"kind": "lyrics", "style": "OP_Romaji", "translatable": False},
+        },
+        {
+            **_line("m 0 0 l 100 0 100 100", "m 0 0 l 100 0 100 100"),
+            "_ass": {"kind": "drawing", "style": "Default", "translatable": False},
+        },
+        {
+            **_line("Shining stars above us", "Shining stars above us"),
+            "_ass": {"kind": "lyrics", "style": "OP_English", "translatable": True},
+        },
+    ]
+    direct_tickets = [
+        {"index": 0, "issues": ["appears untranslated"]},
+        {"index": 1, "issues": ["appears untranslated"]},
+        {"index": 2, "issues": ["appears untranslated"]},
+    ]
+
+    async def fail_if_called(*args, **kwargs):
+        raise AssertionError("LLM should not be called when all tickets are passthrough cues")
+
+    with patch("adk_agents.llm_factory.generate", fail_if_called):
+        fixed = await run_repair_pass(
+            rows,
+            direct_tickets,
+            "el",
+            "Greek",
+            "el",
+            "gemini-2.5-flash",
+            _NoLimiter(),
+            translate_lyrics=False,
+        )
+
+    assert fixed == 0
+    assert rows[0]["translations"]["el"] == "Kimi no na wa"
+    assert rows[1]["translations"]["el"] == "m 0 0 l 100 0 100 100"
+    assert rows[2]["translations"]["el"] == "Shining stars above us"
+
+
+@pytest.mark.asyncio
+async def test_run_repair_pass_filters_mixed_passthrough_tickets_and_preserves_translatable_lyrics_and_short_dialogue():
+    rows = [
+        {
+            **_line("Kimi no na wa", "Kimi no na wa"),
+            "_ass": {"kind": "lyrics", "style": "OP_Romaji", "translatable": False},
+        },
+        {
+            **_line("Shining stars above us", "Shining stars above us"),
+            "_ass": {"kind": "lyrics", "style": "OP_English", "translatable": True},
+        },
+        _line("Stay back!", "Stay back!"),
+    ]
+
+    # With translate_lyrics=True, translatable song lyrics and short Latin dialogue still get tickets,
+    # while _ass.translatable=False romaji karaoke is skipped.
+    tickets_with_lyrics = validate_lines(rows, "el", translate_lyrics=True)
+    assert [t["index"] for t in tickets_with_lyrics] == [1, 2]
+
+    # With translate_lyrics=False, song lyrics are skipped too, leaving only dialogue.
+    tickets_without_lyrics = validate_lines(rows, "el", translate_lyrics=False)
+    assert [t["index"] for t in tickets_without_lyrics] == [2]
+
+    # Even if a caller passes a direct ticket for the passthrough row alongside translatable rows,
+    # run_repair_pass filters it out before prompt generation and never overwrites it.
+    direct_mixed_tickets = [
+        {"index": 0, "issues": ["appears untranslated"]},
+        {"index": 1, "issues": ["appears untranslated"]},
+        {"index": 2, "issues": ["appears untranslated"]},
+    ]
+    captured_prompts = []
+
+    async def fake_generate(model_name, prompt, **kwargs):
+        captured_prompts.append(prompt)
+        return "1| Λαμπερά αστέρια πάνω μας\n2| Μείνε πίσω!"
+
+    with patch("adk_agents.llm_factory.generate", fake_generate):
+        fixed = await run_repair_pass(
+            rows,
+            direct_mixed_tickets,
+            "el",
+            "Greek",
+            "el",
+            "gemini-2.5-flash",
+            _NoLimiter(),
+            translate_lyrics=True,
+        )
+
+    assert fixed == 2
+    assert len(captured_prompts) == 1
+    assert "Kimi no na wa" not in captured_prompts[0]
+    assert rows[0]["translations"]["el"] == "Kimi no na wa"
+    assert rows[1]["translations"]["el"] == "Λαμπερά αστέρια πάνω μας"
+    assert rows[2]["translations"]["el"] == "Μείνε πίσω!"
+
 
 
 
