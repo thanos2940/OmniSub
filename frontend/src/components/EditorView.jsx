@@ -937,7 +937,7 @@ const EditorView = React.memo(function EditorView({ data, glossary, onRetranslat
             {/* Header */}
             <header className="bg-white dark:bg-gray-800 border-b border-gray-200 dark:border-gray-700 px-4 py-3 sm:px-6 sm:py-4 flex flex-wrap justify-between items-center gap-2 shadow-sm z-10">
                 <div className="flex items-center gap-4">
-                    <h1 className="hidden text-base font-semibold text-gray-900 dark:text-white sm:block">Translation editor</h1>
+                    <h2 className="hidden text-base font-semibold text-gray-900 dark:text-white sm:block">Translation editor</h2>
                     <Button size="sm" icon={Book} onClick={() => setShowGlossary(true)}>Glossary</Button>
                 </div>
                 <div className="flex flex-wrap items-center gap-2 sm:gap-3">

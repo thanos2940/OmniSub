@@ -4,7 +4,7 @@ import { AlertTriangle, EyeOff, Film, FolderPlus, Languages, Layers, Library, Re
 import { api } from '../../api';
 import { useJobActions, useJobSelector } from '../../context/JobContext';
 import { useToast } from '../../context/ToastContext';
-import { Button, Card, ConfirmDialog, EmptyState, INPUT, Page, PageHeader, ProgressBar, Spinner, Tabs } from '../ui';
+import { Button, Card, ConfirmDialog, EmptyState, INPUT, Page, PageHeader, ProgressBar, Spinner, TabPanel, Tabs } from '../ui';
 import EmbeddedTracksModal from '../project/modals/EmbeddedTracksModal';
 import LibrarySyncModal from '../LibrarySyncModal';
 import LibraryRow from './LibraryRow';
@@ -486,8 +486,9 @@ export default function LibraryPage() {
                 </Card>
             )}
 
-            <Tabs tabs={tabs} value={tab} onChange={changeTab} />
+            <Tabs idPrefix="library" tabs={tabs} value={tab} onChange={changeTab} />
 
+            <TabPanel idPrefix="library" tabId={tab}>
             <div className="mb-4 flex flex-wrap items-center gap-2">
                 <div className="relative min-w-[12rem] flex-1 sm:max-w-xs">
                     <Search size={14} className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-icon-muted" aria-hidden="true" />
@@ -566,6 +567,7 @@ export default function LibraryPage() {
                     )}
                 </Card>
             )}
+            </TabPanel>
 
             {syncJob?.status === 'completed' && syncJob.result?.unreachable_paths?.length > 0 && (
                 <Card className="mt-5" title="Some subtitle paths could not be reached" subtitle="Check the path mappings in the connection settings.">

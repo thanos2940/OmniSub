@@ -159,10 +159,10 @@ const GlossaryEditor = ({
                         className="bg-amber-50/70 dark:bg-amber-950/20 border-b border-amber-200 dark:border-amber-900/50 p-4"
                     >
                         <div className="flex items-center justify-between mb-2">
-                            <h4 className="text-xs font-bold text-amber-900 dark:text-amber-200 flex items-center gap-2">
+                            <h3 className="text-xs font-bold text-amber-900 dark:text-amber-200 flex items-center gap-2">
                                 <EyeOff className="w-4 h-4 text-amber-600" />
                                 Suppressed Parent Universe Terms for this Project
-                            </h4>
+                            </h3>
                             <span className="text-[11px] text-amber-700 dark:text-amber-400">
                                 Click Restore on any term to inherit it again.
                             </span>

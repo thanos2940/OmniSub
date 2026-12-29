@@ -10,7 +10,7 @@ import QueueStats from '../queue/QueueStats';
 import QueueItemList from '../queue/QueueItemList';
 import QueueLogsModal from '../queue/QueueLogsModal';
 import AutopilotPanel from '../autopilot/AutopilotPanel';
-import { Card, ConfirmDialog, OverflowMenu, Page, PageHeader, Spinner, Tabs } from '../ui';
+import { Card, ConfirmDialog, OverflowMenu, Page, PageHeader, Spinner, TabPanel, Tabs } from '../ui';
 import LiveWorkList from './LiveWorkList';
 import { useLiveWork } from './useLiveWork';
 
@@ -180,51 +180,53 @@ export default function ActivityPage() {
                     </Card>
                 )}
 
-                <Tabs tabs={tabs} value={tab} onChange={setTab} className="!mb-0" />
+                <Tabs idPrefix="activity" tabs={tabs} value={tab} onChange={setTab} className="!mb-0" />
 
-                {tab !== 'autopilot' && error && (
-                    <p className="flex items-center gap-2 rounded-lg bg-rose-50 p-3 text-sm text-rose-700 dark:bg-rose-950/30 dark:text-rose-300">
-                        <AlertCircle size={16} className="shrink-0" /> {error}
-                    </p>
-                )}
+                <TabPanel idPrefix="activity" tabId={tab} className="space-y-5">
+                    {tab !== 'autopilot' && error && (
+                        <p className="flex items-center gap-2 rounded-lg bg-rose-50 p-3 text-sm text-rose-700 dark:bg-rose-950/30 dark:text-rose-300">
+                            <AlertCircle size={16} className="shrink-0" /> {error}
+                        </p>
+                    )}
 
-                {tab === 'queue' && (
-                    loading ? <Spinner label="Loading the queue..." /> : (
-                        <>
-                            <QueueStats
-                                summary={queueData.summary || EMPTY_OBJ}
-                                rateLimits={queueData.rate_limits || EMPTY_OBJ}
-                                engine={engine}
-                                onCheckDailyLimit={handleCheckDailyLimit}
-                                checkingLimit={checkingLimit}
-                            />
+                    {tab === 'queue' && (
+                        loading ? <Spinner label="Loading the queue..." /> : (
+                            <>
+                                <QueueStats
+                                    summary={queueData.summary || EMPTY_OBJ}
+                                    rateLimits={queueData.rate_limits || EMPTY_OBJ}
+                                    engine={engine}
+                                    onCheckDailyLimit={handleCheckDailyLimit}
+                                    checkingLimit={checkingLimit}
+                                />
+                                <QueueItemList
+                                    items={items}
+                                    view="queue"
+                                    live={liveById}
+                                    onViewLogs={handleViewLogs}
+                                    onAction={handleAction}
+                                    onDelete={handleDeleteQueueItem}
+                                    onBulkDelete={handleBulkDelete}
+                                    onRefresh={fetchQueue}
+                                />
+                            </>
+                        )
+                    )}
+                    {tab === 'history' && (
+                        loading ? <Spinner label="Loading the history..." /> : (
                             <QueueItemList
                                 items={items}
-                                view="queue"
-                                live={liveById}
+                                view="history"
                                 onViewLogs={handleViewLogs}
                                 onAction={handleAction}
                                 onDelete={handleDeleteQueueItem}
                                 onBulkDelete={handleBulkDelete}
                                 onRefresh={fetchQueue}
                             />
-                        </>
-                    )
-                )}
-                {tab === 'history' && (
-                    loading ? <Spinner label="Loading the history..." /> : (
-                        <QueueItemList
-                            items={items}
-                            view="history"
-                            onViewLogs={handleViewLogs}
-                            onAction={handleAction}
-                            onDelete={handleDeleteQueueItem}
-                            onBulkDelete={handleBulkDelete}
-                            onRefresh={fetchQueue}
-                        />
-                    )
-                )}
-                {tab === 'autopilot' && <AutopilotPanel />}
+                        )
+                    )}
+                    {tab === 'autopilot' && <AutopilotPanel />}
+                </TabPanel>
             </div>
 
             <QueueLogsModal logs={logs} onClose={closeSelectedJobLogs} />

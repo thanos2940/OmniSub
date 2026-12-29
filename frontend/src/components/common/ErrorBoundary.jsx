@@ -35,15 +35,18 @@ class ErrorBoundary extends React.Component {
                     : this.props.fallback;
             }
 
+            const Container = this.props.standalone ? 'main' : 'div';
+            const Heading = this.props.headingAs || (this.props.standalone ? 'h1' : 'h2');
+
             return (
-                <div className="min-h-[300px] flex items-center justify-center p-6 bg-slate-50 dark:bg-gray-900">
+                <Container className="min-h-[300px] flex items-center justify-center p-6 bg-slate-50 dark:bg-gray-900">
                     <div className="max-w-md w-full bg-white dark:bg-gray-800 rounded-2xl shadow-xl border border-rose-200 dark:border-rose-900/50 p-6 text-center">
-                        <div className="w-12 h-12 bg-rose-100 dark:bg-rose-950/50 rounded-full flex items-center justify-center mx-auto mb-4 text-rose-600 dark:text-rose-400">
+                        <div className="w-12 h-12 bg-rose-100 dark:bg-rose-950/50 rounded-full flex items-center justify-center mx-auto mb-4 text-rose-600 dark:text-rose-400" aria-hidden="true">
                             <AlertTriangle size={24} />
                         </div>
-                        <h3 className="text-lg font-bold text-gray-900 dark:text-white mb-2">
+                        <Heading className="text-lg font-bold text-gray-900 dark:text-white mb-2">
                             {this.props.title || "Something went wrong"}
-                        </h3>
+                        </Heading>
                         <p className="text-sm text-gray-500 dark:text-gray-400 mb-4">
                             {this.state.error?.message || "An unexpected error occurred while rendering this component."}
                         </p>
@@ -59,12 +62,14 @@ class ErrorBoundary extends React.Component {
 
                         <div className="flex items-center justify-center gap-3">
                             <button
+                                type="button"
                                 onClick={this.handleReset}
                                 className="px-4 py-2 bg-indigo-600 hover:bg-indigo-700 text-white text-sm font-semibold rounded-xl flex items-center gap-2 transition-colors"
                             >
-                                <RefreshCw size={14} /> Try Again
+                                <RefreshCw size={14} aria-hidden="true" /> Try Again
                             </button>
                             <button
+                                type="button"
                                 onClick={this.handleReload}
                                 className="px-4 py-2 bg-gray-100 hover:bg-gray-200 dark:bg-gray-700 dark:hover:bg-gray-600 text-gray-700 dark:text-gray-200 text-sm font-semibold rounded-xl flex items-center gap-2 transition-colors"
                             >
@@ -72,7 +77,7 @@ class ErrorBoundary extends React.Component {
                             </button>
                         </div>
                     </div>
-                </div>
+                </Container>
             );
         }
 

@@ -2,12 +2,14 @@ import { useState } from 'react';
 import { motion } from 'framer-motion';
 import { Lock, AlertCircle, ShieldCheck } from 'lucide-react';
 import { api, AUTH_STORAGE_KEY } from '../api';
+import { useDocumentTitle } from '../hooks/useDocumentTitle';
 
 const FIELD = 'w-full px-4 py-2.5 rounded-lg border border-gray-300 dark:border-gray-600 dark:bg-gray-700 dark:text-white focus:ring-2 focus:ring-indigo-500 focus:border-transparent outline-none text-sm';
 
 // Login is always required. `create`: no login exists yet (a fresh install), so this screen makes the first one;
 // nothing else of the server answers until then.
 const LoginPage = ({ onLoggedIn, create = false, setupAllowed = true }) => {
+    useDocumentTitle(create ? 'Create login' : 'Sign in');
     const [username, setUsername] = useState('');
     const [password, setPassword] = useState('');
     const [confirm, setConfirm] = useState('');
@@ -55,7 +57,7 @@ const LoginPage = ({ onLoggedIn, create = false, setupAllowed = true }) => {
     };
 
     return (
-        <div className="min-h-screen flex items-center justify-center bg-slate-50 dark:bg-gray-900 p-4">
+        <main className="min-h-screen flex items-center justify-center bg-slate-50 dark:bg-gray-900 p-4">
             <motion.div
                 initial={{ opacity: 0, y: 12 }}
                 animate={{ opacity: 1, y: 0 }}
@@ -127,7 +129,7 @@ const LoginPage = ({ onLoggedIn, create = false, setupAllowed = true }) => {
                     </button>
                 </form>
             </motion.div>
-        </div>
+        </main>
     );
 };
 

@@ -66,7 +66,7 @@ export const IconButton = forwardRef(function IconButton({ icon: Icon, label, cl
 
 export function Page({ children, width = 'wide', className }) {
     const max = width === 'narrow' ? 'max-w-4xl' : width === 'full' ? 'max-w-none' : 'max-w-7xl';
-    return <main className={cx('mx-auto w-full px-4 py-6 sm:px-6 lg:px-8', max, className)}>{children}</main>;
+    return <div className={cx('mx-auto w-full px-4 py-6 sm:px-6 lg:px-8', max, className)}>{children}</div>;
 }
 
 export function PageHeader({ title, subtitle, actions, breadcrumb, children }) {
@@ -74,12 +74,19 @@ export function PageHeader({ title, subtitle, actions, breadcrumb, children }) {
         <header className="mb-6 space-y-3">
             {breadcrumb?.length > 0 && (
                 <nav aria-label="Breadcrumb" className="flex items-center gap-1 text-sm text-gray-500 dark:text-gray-400">
-                    {breadcrumb.map((crumb, i) => (
-                        <span key={crumb.label} className="flex items-center gap-1">
-                            {i > 0 && <ChevronRight size={14} className="text-icon-muted" aria-hidden="true" />}
-                            {crumb.to ? <Link to={crumb.to} className="hover:text-gray-900 dark:hover:text-white">{crumb.label}</Link> : <span>{crumb.label}</span>}
-                        </span>
-                    ))}
+                    {breadcrumb.map((crumb, i) => {
+                        const isLast = i === breadcrumb.length - 1;
+                        return (
+                            <span key={crumb.label} className="flex items-center gap-1">
+                                {i > 0 && <ChevronRight size={14} className="text-icon-muted" aria-hidden="true" />}
+                                {crumb.to ? (
+                                    <Link to={crumb.to} className="hover:text-gray-900 dark:hover:text-white">{crumb.label}</Link>
+                                ) : (
+                                    <span aria-current={isLast ? 'page' : undefined}>{crumb.label}</span>
+                                )}
+                            </span>
+                        );
+                    })}
                 </nav>
             )}
             <div className="flex flex-wrap items-start justify-between gap-3">
@@ -126,9 +133,11 @@ export function Stat({ label, value, hint, tone = 'neutral' }) {
 
 // Wraps instead of scrolling sideways; below `sm` it becomes a select. One Tab stop: the arrow keys, Home and End
 // move between the tabs and Enter or Space opens one (selection waits for activation, since it changes the URL).
-export function Tabs({ tabs, value, onChange, className, label = 'Sections' }) {
+export function Tabs({ tabs, value, onChange, className, label = 'Sections', idPrefix }) {
     const visible = tabs.filter(t => !t.hidden);
     const selectId = useId();
+    const generatedPrefix = useId();
+    const prefix = idPrefix || generatedPrefix;
     const listRef = useRef(null);
     const onKeyDown = (e) => {
         const keys = { ArrowRight: 1, ArrowDown: 1, ArrowLeft: -1, ArrowUp: -1 };
@@ -161,9 +170,11 @@ export function Tabs({ tabs, value, onChange, className, label = 'Sections' }) {
                     return (
                         <button
                             key={t.id}
+                            id={`${prefix}-tab-${t.id}`}
                             type="button"
                             role="tab"
                             aria-selected={active}
+                            aria-controls={`${prefix}-panel-${t.id}`}
                             tabIndex={active ? 0 : -1}
                             onClick={() => onChange(t.id)}
                             className={cx(
@@ -185,6 +196,23 @@ export function Tabs({ tabs, value, onChange, className, label = 'Sections' }) {
                     );
                 })}
             </div>
+        </div>
+    );
+}
+
+export function TabPanel({ idPrefix, tabId, id, labelledBy, className, children, ...rest }) {
+    const panelId = id || (idPrefix && tabId ? `${idPrefix}-panel-${tabId}` : undefined);
+    const labelId = labelledBy || (idPrefix && tabId ? `${idPrefix}-tab-${tabId}` : undefined);
+    return (
+        <div
+            role="tabpanel"
+            id={panelId}
+            aria-labelledby={labelId}
+            tabIndex={0}
+            className={cx('focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 rounded-lg', className)}
+            {...rest}
+        >
+            {children}
         </div>
     );
 }
@@ -740,7 +768,7 @@ export function Modal({
                     </span>
                 )}
                 <div className="min-w-0 flex-1 self-center">
-                    {title && <h1 id={titleId} className="text-base font-semibold leading-6 text-gray-900 dark:text-white">{title}</h1>}
+                    {title && <h2 id={titleId} className="text-base font-semibold leading-6 text-gray-900 dark:text-white">{title}</h2>}
                     {subtitle && <p className="mt-0.5 text-sm text-gray-500 dark:text-gray-400">{subtitle}</p>}
                 </div>
                 {headerActions && <div className="flex shrink-0 items-center gap-1">{headerActions}</div>}
