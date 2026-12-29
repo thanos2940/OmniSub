@@ -298,7 +298,7 @@ class TestConsistencyScanCacheAndEtag:
                 "target_language": "Greek",
                 "glossary": {
                     "terms": [
-                        {"term": "May", "translation": "Μέι", "case_sensitive": False},
+                        {"term": "Guild", "translation": "Συντεχνία", "case_sensitive": False},
                     ]
                 },
             },
@@ -310,32 +310,32 @@ class TestConsistencyScanCacheAndEtag:
                 {
                     "id": "1",
                     "timecode": "00:00:01,000 --> 00:00:02,000",
-                    "original": "We may go now.",
-                    "translated": "Ίσως πάμε τώρα.",
-                    "translations": {"el": "Ίσως πάμε τώρα."},
+                    "original": "We left the guild.",
+                    "translated": "Φύγαμε από την ομάδα.",
+                    "translations": {"el": "Φύγαμε από την ομάδα."},
                 },
                 {
                     "id": "2",
                     "timecode": "00:00:03,000 --> 00:00:04,000",
-                    "original": "May arrived late.",
-                    "translated": "Η Μάγια έφτασε αργά.",
-                    "translations": {"el": "Η Μάγια έφτασε αργά."},
+                    "original": "The Guild is closed.",
+                    "translated": "Η ομάδα είναι κλειστή.",
+                    "translations": {"el": "Η ομάδα είναι κλειστή."},
                 },
             ],
             {"translated": True, "line_count": 2},
         )
 
-        # Baseline: case_sensitive=False matches both "may" and "May" (2 drifts)
+        # Baseline: case_sensitive=False matches both "guild" and "Guild" (2 drifts)
         r1 = client.get(f"/projects/{proj}/consistency")
         assert r1.status_code == 200
         etag1 = r1.headers["etag"]
         assert r1.json()["count"] == 1
         assert r1.json()["terms"][0]["drift_count"] == 2
 
-        # 1) Toggle case_sensitive -> True: only "May" matches (1 drift)
+        # 1) Toggle case_sensitive -> True: only "Guild" matches (1 drift)
         storage.update_project_metadata(
             proj,
-            {"glossary": {"terms": [{"term": "May", "translation": "Μέι", "case_sensitive": True}]}},
+            {"glossary": {"terms": [{"term": "Guild", "translation": "Συντεχνία", "case_sensitive": True}]}},
         )
         r2 = client.get(f"/projects/{proj}/consistency", headers={"If-None-Match": etag1})
         assert r2.status_code == 200
@@ -350,7 +350,7 @@ class TestConsistencyScanCacheAndEtag:
             {
                 "glossary": {
                     "terms": [
-                        {"term": "May", "translation": "Μέι", "case_sensitive": True, "keep_original": True}
+                        {"term": "Guild", "translation": "Συντεχνία", "case_sensitive": True, "keep_original": True}
                     ]
                 }
             },
@@ -361,18 +361,18 @@ class TestConsistencyScanCacheAndEtag:
         assert etag3 != etag2
         assert r3.json()["count"] == 0
 
-        # 3) Reset keep_original -> False and set sense -> "month": excluded, distinct ETag
+        # 3) Reset keep_original -> False and set sense -> "trade guild": excluded, distinct ETag
         storage.update_project_metadata(
             proj,
             {
                 "glossary": {
                     "terms": [
                         {
-                            "term": "May",
-                            "translation": "Μέι",
+                            "term": "Guild",
+                            "translation": "Συντεχνία",
                             "case_sensitive": True,
                             "keep_original": False,
-                            "sense": "month",
+                            "sense": "trade guild",
                         }
                     ]
                 }
@@ -391,8 +391,8 @@ class TestConsistencyScanCacheAndEtag:
                 "glossary": {
                     "terms": [
                         {
-                            "term": "May",
-                            "translation": "Μέι",
+                            "term": "Guild",
+                            "translation": "Συντεχνία",
                             "case_sensitive": True,
                             "keep_original": False,
                             "sense": "",
@@ -407,6 +407,42 @@ class TestConsistencyScanCacheAndEtag:
         assert etag5 != etag4
         assert r5.json()["count"] == 1
         assert r5.json()["terms"][0]["drift_count"] == 1
+
+    def test_everyday_word_enters_the_report_when_marked_case_sensitive(self, client):
+        """A name that is also an everyday word ("May") is only checked once it is marked case-sensitive: "We may go
+        now" is no drift from the name. The flag changes the report, so the cached one must not be served."""
+        proj = "ConsEverydayShow"
+        storage.create_project(
+            proj,
+            {
+                "show_name": proj,
+                "target_language": "Greek",
+                "glossary": {"terms": [{"term": "May", "translation": "Μέι", "case_sensitive": False}]},
+            },
+        )
+        storage.save_episode(
+            proj,
+            "S01E01",
+            [
+                {"id": "1", "timecode": "00:00:01,000 --> 00:00:02,000", "original": "We may go now.",
+                 "translated": "Ίσως πάμε τώρα.", "translations": {"el": "Ίσως πάμε τώρα."}},
+                {"id": "2", "timecode": "00:00:03,000 --> 00:00:04,000", "original": "May arrived late.",
+                 "translated": "Η Μάγια έφτασε αργά.", "translations": {"el": "Η Μάγια έφτασε αργά."}},
+            ],
+            {"translated": True, "line_count": 2},
+        )
+        r1 = client.get(f"/projects/{proj}/consistency")
+        assert r1.status_code == 200
+        assert r1.json() == {"terms": [], "count": 0}
+
+        storage.update_project_metadata(
+            proj,
+            {"glossary": {"terms": [{"term": "May", "translation": "Μέι", "case_sensitive": True}]}},
+        )
+        r2 = client.get(f"/projects/{proj}/consistency", headers={"If-None-Match": r1.headers["etag"]})
+        assert r2.status_code == 200
+        assert r2.json()["count"] == 1
+        assert [d["source"] for d in r2.json()["terms"][0]["drift"]] == ["May arrived late."]
 
     def test_consistency_fingerprint_changes_when_only_glossary_flags_change(self):
         from routers import consistency as consistency_router

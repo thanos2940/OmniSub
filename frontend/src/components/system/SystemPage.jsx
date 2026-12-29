@@ -1,6 +1,6 @@
 import { useSearchParams } from 'react-router-dom';
 import { Archive, ArrowDownCircle, HeartPulse, ScrollText } from 'lucide-react';
-import { Page, PageHeader, Tabs } from '../ui';
+import { Page, PageHeader, TabPanel, Tabs } from '../ui';
 import StatusPanel from './StatusPanel';
 import LogsPanel from './LogsPanel';
 import BackupPanel from './BackupPanel';
@@ -22,11 +22,13 @@ export default function SystemPage() {
     return (
         <Page width={tab === 'logs' ? 'wide' : 'narrow'}>
             <PageHeader title="System" subtitle="The server, its logs, backups and updates." />
-            <Tabs tabs={TABS} value={tab} onChange={setTab} />
-            {tab === 'status' && <StatusPanel />}
-            {tab === 'logs' && <LogsPanel />}
-            {tab === 'backup' && <BackupPanel />}
-            {tab === 'updates' && <UpdatesPanel />}
+            <Tabs idPrefix="system" tabs={TABS} value={tab} onChange={setTab} />
+            <TabPanel idPrefix="system" tabId={tab}>
+                {tab === 'status' && <StatusPanel />}
+                {tab === 'logs' && <LogsPanel />}
+                {tab === 'backup' && <BackupPanel />}
+                {tab === 'updates' && <UpdatesPanel />}
+            </TabPanel>
         </Page>
     );
 }

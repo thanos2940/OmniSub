@@ -1546,5 +1546,28 @@ def test_autobalance_for_export_ass_carries_overrides_and_preserves_weights(monk
     assert ass_rows[1]["translations"]["el"] == ass_rows[1]["translated"]
 
 
+@pytest.mark.parametrize(
+    "text,proclitic",
+    [
+        ("Δεν κατάλαβα ακριβώς πότε θα φύγουμε από το σπίτι μας.", "θα"),
+        ("Είμαι βέβαιος πως πρέπει να μιλήσουμε γρήγορα σήμερα.", "να"),
+        ("Μπορείς να μου δώσεις το μεγάλο βιβλίο του δασκάλου;", "το"),
+        ("Πήγαμε όλοι μαζί για να βρούμε την παλιά εκκλησία.", "την"),
+        ("Αυτός είναι ένας φίλος από την παλιά μας γειτονιά.", "από"),
+        ("Πρέπει να προσέχουμε πολύ και να μείνουμε ενωμένοι.", "και"),
+    ],
+)
+def test_wrap_text_penalizes_stranding_greek_proclitics_at_line_end(text, proclitic):
+    from utils.subtitle_conformance import _GREEK_PROCLITICS
+
+    assert proclitic in _GREEK_PROCLITICS
+    out = wrap_text(text, 42, 2, target_lang_code="el")
+    lines = out.split("\n")
+    assert len(lines) == 2
+    assert all(_visible_len(l) <= 42 for l in lines)
+    last_word_line1 = lines[0].split()[-1].lower()
+    assert last_word_line1 not in _GREEK_PROCLITICS, (lines, last_word_line1)
+
+
 
 

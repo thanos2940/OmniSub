@@ -891,7 +891,10 @@ class TestDiskSyncBatchedQueueReconciliation:
         def _callback(sql: str):
             nonlocal write_txns, in_explicit_tx
             s = sql.strip()
-            if not s:
+            # sqlite3 reports every run of a row trigger (queue_meta.state_version has them) as another copy of the
+            # statement that fired it. SQLite has no per-statement triggers, so those copies grow with the rows of
+            # one statement; what must not grow with the episodes is the statements the code sends.
+            if not s or (statements and s == statements[-1]):
                 return
             statements.append(s)
             upper = s.upper()
@@ -1006,7 +1009,8 @@ class TestDiskSyncBatchedQueueReconciliation:
         write_txns = get_write_txns()
         assert write_txns <= 3, f"Expected <= 3 SQLite write transactions, got {write_txns}: {statements}"
         # Total SQLite statements should be bounded (pre-loop 2 SELECTs + mark_tasks_completed + reset + enqueue_many)
-        assert len(statements) <= 30, f"Expected bounded SQLite statements, got {len(statements)}: {statements}"
+        # for 40 episodes. One INSERT per new row alone would make it 22.
+        assert len(statements) <= 20, f"Expected bounded SQLite statements, got {len(statements)}: {statements}"
 
         # Functional equivalence checks:
         for ep in normal_complete_eps:

@@ -34,11 +34,26 @@ def shared_client(create: Callable[[], Any], *settings: Hashable) -> Any:
 
 
 async def close_client(client: Any, timeout: float = 5.0) -> None:
-    """Close a client's connections on the running event loop. Never raises."""
-    try:
-        await asyncio.wait_for(client.aio.aclose(), timeout=timeout)
-    except Exception as e:
-        logger.debug(f"Closing a Gemini client failed (non-critical): {type(e).__name__}: {e}")
+    """Close a client's async and sync connections on the running event loop. Never raises."""
+    aio = getattr(client, "aio", None)
+    aclose = getattr(aio, "aclose", None)
+    if callable(aclose):
+        try:
+            await asyncio.wait_for(aclose(), timeout=timeout)
+        except Exception as e:
+            logger.debug(f"Closing a Gemini async client failed (non-critical): {type(e).__name__}: {e}")
+    close = getattr(client, "close", None)
+    if callable(close):
+        try:
+            close()
+        except Exception as e:
+            logger.debug(f"Closing a Gemini sync client failed (non-critical): {type(e).__name__}: {e}")
+
+
+def clear_shared_clients() -> None:
+    """Drop all cached shared clients without closing them (for test isolation)."""
+    with _lock:
+        _clients.clear()
 
 
 async def close_shared_clients(timeout: float = 5.0) -> None:

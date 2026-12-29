@@ -50,7 +50,10 @@ export const ToastProvider = ({ children }) => {
     const timers = useRef(new Map());        // id -> { timeout, remaining, started }
     const paused = useRef(false);
     const regionRef = useRef(null);
-    const liveRef = useRef(null);
+    const politeLiveRef = useRef(null);
+    const assertiveLiveRef = useRef(null);
+    const politeTimerRef = useRef(null);
+    const assertiveTimerRef = useRef(null);
 
     const removeToast = useCallback((id) => {
         const timer = timers.current.get(id);
@@ -70,10 +73,15 @@ export const ToastProvider = ({ children }) => {
             document.ariaNotify(text, { priority: urgent ? 'high' : 'normal' });
             return;
         }
-        const live = liveRef.current;
+        const live = urgent ? assertiveLiveRef.current : politeLiveRef.current;
+        const timerRef = urgent ? assertiveTimerRef : politeTimerRef;
         if (!live) return;
+        if (timerRef.current) clearTimeout(timerRef.current);
         live.textContent = '';
-        setTimeout(() => { live.textContent = text; }, 50);   // a change, so it is read even when the text repeats
+        timerRef.current = setTimeout(() => {
+            live.textContent = text;
+            timerRef.current = null;
+        }, 50);   // a change, so it is read even when the text repeats
     }, []);
 
     const addToast = useCallback((rawMessage, type = 'info', duration = 4000) => {
@@ -103,7 +111,11 @@ export const ToastProvider = ({ children }) => {
         }
     }, [removeToast]);
 
-    useEffect(() => () => { for (const t of timers.current.values()) clearTimeout(t.timeout); }, []);
+    useEffect(() => () => {
+        for (const t of timers.current.values()) clearTimeout(t.timeout);
+        if (politeTimerRef.current) clearTimeout(politeTimerRef.current);
+        if (assertiveTimerRef.current) clearTimeout(assertiveTimerRef.current);
+    }, []);
 
     // Shown on top of everything (including a modal dialog opened earlier) while there is something to show.
     const count = toasts.length;
@@ -134,7 +146,8 @@ export const ToastProvider = ({ children }) => {
     return (
         <ToastContext.Provider value={toast}>
             {children}
-            <div ref={liveRef} className="sr-only" aria-live="polite" aria-atomic="true" />
+            <div ref={politeLiveRef} className="sr-only" role="status" aria-live="polite" aria-atomic="true" />
+            <div ref={assertiveLiveRef} className="sr-only" role="alert" aria-live="assertive" aria-atomic="true" />
             <div
                 ref={regionRef}
                 role="region"

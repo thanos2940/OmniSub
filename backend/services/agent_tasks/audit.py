@@ -72,8 +72,7 @@ class AuditMixin:
                 units, stats = aw.build_units(cues, code, True, full=False, project_meta=proj_meta)
                 has_any = stats["already_translated_units"] > 0
                 found = self._misplaced_cues(cues, code) if misplaced and has_any else []
-                gaps = {"dialogue": stats["dialogue_units"], "signs": stats["sign_units"],
-                        "total_lines": stats["distinct_units"], "misplaced": len(found),
+                gaps = {**aw.translation_gaps(stats), "misplaced": len(found),
                         "broken": len(broken) - applied["applied"], "checked_at": _now()}
                 meta = storage.load_episode_metadata(matched, ep) or {}
                 if _gaps_changed(meta.get("translation_gaps"), gaps):

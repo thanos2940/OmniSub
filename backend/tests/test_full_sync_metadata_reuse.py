@@ -828,3 +828,212 @@ class TestSeriesSyncOptimizations:
             assert isinstance(getattr(dir_index, "subs_by_stem", None), dict)
 
 
+# --- P1-7: Single-flight full_sync() & priority-safe disable/re-enable merge ---
+
+
+class TestFullSyncSingleFlightAndAtomicDisableReenable:
+    @pytest.mark.asyncio
+    async def test_concurrent_full_sync_serializes_without_blocking_filtered_sync(self, tmp_path, monkeypatch):
+        import asyncio
+
+        engine1 = _make_engine(sonarr_enabled=True, radarr_enabled=False)
+        engine2 = _make_engine(sonarr_enabled=True, radarr_enabled=False)
+        s_data, eps, ep_files = _seed_series_on_disk(tmp_path, "SingleFlightShow", 901)
+
+        in_flight = 0
+        max_in_flight = 0
+        first_entered = asyncio.Event()
+        release_first = asyncio.Event()
+        call_num = 0
+
+        async def slow_get_all_series(_cfg):
+            nonlocal in_flight, max_in_flight, call_num
+            call_num += 1
+            my_call = call_num
+            in_flight += 1
+            max_in_flight = max(max_in_flight, in_flight)
+            try:
+                if my_call == 1:
+                    first_entered.set()
+                    await asyncio.wait_for(release_first.wait(), timeout=3.0)
+                return [s_data]
+            finally:
+                in_flight -= 1
+
+        monkeypatch.setattr("integrations.media_sync_engine.get_all_series", slow_get_all_series)
+        monkeypatch.setattr("integrations.media_sync_engine.get_episodes", AsyncMock(return_value=eps))
+        monkeypatch.setattr("integrations.media_sync_engine.get_episode_files", AsyncMock(return_value=ep_files))
+
+        task1 = asyncio.create_task(engine1.full_sync())
+        await asyncio.wait_for(first_entered.wait(), timeout=2.0)
+
+        # Start a second full_sync while task1 holds the single-flight lock
+        task2 = asyncio.create_task(engine2.full_sync())
+        await asyncio.sleep(0.02)
+        assert in_flight == 1  # task2 must wait for task1
+
+        # Filtered on-demand _sync_series MUST NOT block on full_sync's lock
+        on_demand_res = SyncResult()
+        await asyncio.wait_for(
+            engine2._sync_series(
+                s_data,
+                "SingleFlightShow",
+                on_demand_res,
+                storage,
+                parse_srt,
+                set(storage.list_projects()),
+                episode_filter={"S01E01"},
+            ),
+            timeout=1.5,
+        )
+        assert on_demand_res.errors == []
+
+        # Now let task1 finish; task2 runs immediately after with max_in_flight == 1
+        release_first.set()
+        res1, res2 = await asyncio.gather(task1, task2)
+        assert res1.errors == [] and res2.errors == []
+        assert max_in_flight == 1
+        assert call_num == 2
+
+    @pytest.mark.asyncio
+    async def test_disable_and_reenable_preserve_concurrent_edits_and_user_ignore(self, tmp_path, monkeypatch):
+        engine = _make_engine(sonarr_enabled=True, radarr_enabled=False)
+
+        # Project A: will disappear from Sonarr -> disabled at end of sync, while user edits glossary & priority mid-sync.
+        storage.create_project("LeavingShow", {
+            "show_name": "LeavingShow",
+            "arr_source": True,
+            "arr_media_type": "series",
+            "arr_sonarr_id": 11,
+            "arr_disabled": False,
+            "glossary": {"terms": []},
+            "context_guide": "initial",
+        })
+        # Project B: sync-disabled at sync start, returns in Sonarr -> re-enabled, preserving mid-sync glossary edit
+        # and restoring its priority_before_ignore ("high").
+        storage.create_project("ReturningShow", {
+            "show_name": "ReturningShow",
+            "arr_source": True,
+            "arr_media_type": "series",
+            "arr_sonarr_id": 12,
+            "translation_priority": "high",
+        })
+        storage.update_project_metadata("ReturningShow", {"arr_disabled": True})
+
+        # Project C: sync-disabled at sync start, returns in Sonarr, BUT user marks it Ignored mid-sync!
+        # Sync MUST NOT un-ignore it!
+        storage.create_project("MidSyncUserIgnoredShow", {
+            "show_name": "MidSyncUserIgnoredShow",
+            "arr_source": True,
+            "arr_media_type": "series",
+            "arr_sonarr_id": 13,
+            "arr_disabled": True,
+        })
+
+        # Project D: already user-ignored at sync start, returns in Sonarr -> MUST stay ignored.
+        storage.create_project("PreIgnoredShow", {
+            "show_name": "PreIgnoredShow",
+            "arr_source": True,
+            "arr_media_type": "series",
+            "arr_sonarr_id": 14,
+            "translation_priority": "ignored",
+            "arr_disabled": True,
+            "ignored_by_user": True,
+        })
+
+        series_list = [
+            {"id": 12, "title": "ReturningShow", "seriesType": "standard", "path": str(tmp_path / "ret")},
+            {"id": 13, "title": "MidSyncUserIgnoredShow", "seriesType": "standard", "path": str(tmp_path / "ign")},
+            {"id": 14, "title": "PreIgnoredShow", "seriesType": "standard", "path": str(tmp_path / "pre")},
+        ]
+
+        async def fake_get_all_series(_cfg):
+            # Simulate user edits happening AFTER full_sync snapshotted existing_project_meta
+            storage.update_project_metadata("LeavingShow", {
+                "glossary": {"terms": [{"term": "Sword", "translation": "Σπαθί"}]},
+                "context_guide": "updated mid-sync",
+                "translation_priority": "high",
+            })
+            storage.update_project_metadata("ReturningShow", {
+                "glossary": {"terms": [{"term": "Shield", "translation": "Ασπίδα"}]},
+                "context_guide": "returning edit",
+            })
+            # User explicitly sets MidSyncUserIgnoredShow to Ignored while sync is in flight
+            storage.update_project_metadata("MidSyncUserIgnoredShow", {
+                "translation_priority": "ignored",
+                "ignored_by_user": True,
+            })
+            return series_list
+
+        monkeypatch.setattr("integrations.media_sync_engine.get_all_series", fake_get_all_series)
+        monkeypatch.setattr("integrations.media_sync_engine.get_episodes", AsyncMock(return_value=[]))
+        monkeypatch.setattr("integrations.media_sync_engine.get_episode_files", AsyncMock(return_value=[]))
+
+        res = await engine.full_sync()
+        assert res.errors == []
+        assert res.disabled_projects == 1
+        assert res.re_enabled_projects == 1
+
+        # LeavingShow is disabled AND retained all mid-sync user edits + recorded priority_before_ignore="high"
+        leaving = storage.load_project_metadata("LeavingShow")
+        assert leaving["arr_disabled"] is True
+        assert leaving["translation_priority"] == "ignored"
+        assert leaving["priority_before_ignore"] == "high"
+        assert not leaving.get("ignored_by_user")
+        assert leaving["glossary"]["terms"] == [{"term": "Sword", "translation": "Σπαθί"}]
+        assert leaving["context_guide"] == "updated mid-sync"
+
+        # ReturningShow is re-enabled, restored "high" priority, AND kept mid-sync glossary/context edits
+        returning = storage.load_project_metadata("ReturningShow")
+        assert returning["arr_disabled"] is False
+        assert returning["translation_priority"] == "high"
+        assert returning["glossary"]["terms"] == [{"term": "Shield", "translation": "Ασπίδα"}]
+        assert returning["context_guide"] == "returning edit"
+
+        # MidSyncUserIgnoredShow and PreIgnoredShow MUST remain user-ignored!
+        mid_ignored = storage.load_project_metadata("MidSyncUserIgnoredShow")
+        assert mid_ignored["arr_disabled"] is True
+        assert mid_ignored["translation_priority"] == "ignored"
+        assert mid_ignored["ignored_by_user"] is True
+
+        pre_ignored = storage.load_project_metadata("PreIgnoredShow")
+        assert pre_ignored["arr_disabled"] is True
+        assert pre_ignored["translation_priority"] == "ignored"
+        assert pre_ignored["ignored_by_user"] is True
+
+    @pytest.mark.asyncio
+    async def test_duplicate_arr_sync_route_coalesces_in_flight_job(self, monkeypatch):
+        import asyncio
+        from routers import integrations as integrations_router
+        from utils.jobs_manager import create_job, jobs
+
+        sync_started = asyncio.Event()
+        release_sync = asyncio.Event()
+
+        async def blocked_full_sync(self, progress_callback=None):
+            sync_started.set()
+            await asyncio.wait_for(release_sync.wait(), timeout=3.0)
+            return SyncResult()
+
+        monkeypatch.setattr(MediaSyncEngine, "full_sync", blocked_full_sync)
+
+        job_id = create_job("arr_sync", project_name="Arr Integration")
+        runner = asyncio.create_task(integrations_router._run_arr_sync(job_id, "both", None))
+        await asyncio.wait_for(sync_started.wait(), timeout=2.0)
+
+        try:
+            key = integrations_router._sync_key("both", None)
+            assert integrations_router._find_coalesced_sync_job(key) == job_id
+            # Different source does not coalesce with "both"
+            assert integrations_router._find_coalesced_sync_job(
+                integrations_router._sync_key("sonarr", None)
+            ) is None
+        finally:
+            release_sync.set()
+            await runner
+
+        assert jobs[job_id].status == "completed"
+        assert integrations_router._find_coalesced_sync_job(integrations_router._sync_key("both", None)) is None
+
+
+
