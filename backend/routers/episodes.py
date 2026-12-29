@@ -242,8 +242,7 @@ async def save_episode(project_name: str, episode_name: str, request: SaveEpisod
                 from services import agent_workspace as aw
                 remaining = aw.build_units(request.data, lang_code, lang_code == primary_code, full=False)[1]
                 metadata["translation_gaps"] = {
-                    "dialogue": remaining["dialogue_units"], "signs": remaining["sign_units"],
-                    "total_lines": remaining["distinct_units"],
+                    **aw.translation_gaps(remaining),
                     "checked_at": datetime.now(timezone.utc).isoformat(),
                 }
             except Exception:

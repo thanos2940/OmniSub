@@ -15,6 +15,7 @@ from utils.language_codes import to_code
 from utils.episode_summaries import EpisodeSummaryManager
 from services import agent_workspace as aw
 from services.tm_policy import writeback_filtered_translations
+from services.unit_finalizer import finalize_units, finalizer_options, flag_cue
 from services.agent_tasks.common import logger, _LEGACY_OUTPUTS, _ACTIVE, _now, _options, cli_command
 
 
@@ -283,6 +284,30 @@ class SubmissionMixin:
             return "not exported: no video file is linked to this episode"
         return "not exported (media folder unreachable)"
 
+    def _finalize(self, project_name: str, units: List[aw.Unit], translations: Dict[int, str], target_code: str,
+                  target_name: str) -> Tuple[Dict[int, str], Dict[int, List[str]]]:
+        """The deterministic last pass over what was translated (services/unit_finalizer.py): ``(texts, issues)`` by
+        unit id. It must never cost a finished translation: on an error the texts go on as they are."""
+        known = {u.id: u.text for u in units}
+        texts = {n: t for n, t in translations.items() if n in known}
+        try:
+            meta = storage.load_resolved_project_metadata(project_name) or storage.load_project_metadata(project_name)
+            return finalize_units(known, texts, target_code, target_name, **finalizer_options(
+                meta, storage.load_global_config() or {}, vocab=self._vocab(project_name)))
+        except Exception as exc:
+            logger.warning(f"The final checks of {project_name} were skipped: {exc}")
+            return texts, {}
+
+    @staticmethod
+    def _flag_units(cues: List[Dict[str, Any]], units: List[aw.Unit], translations: Dict[int, str],
+                    issues: Dict[int, List[str]]) -> None:
+        """What the last pass found, as review flags on the cues of each translated unit."""
+        for u in units:
+            if u.id in issues or (translations.get(u.id) or "").strip():
+                for ci in u.cues:
+                    if ci < len(cues):
+                        flag_cue(cues[ci], issues.get(u.id))
+
     def persist_partial_progress(self, task_id: str) -> Dict[str, Any]:
         """Persist verified translated units from an incomplete workspace to episode storage before release.
 
@@ -336,7 +361,10 @@ class SubmissionMixin:
             cue.setdefault("id", str(cue.get("index", i + 1)))
             if "timecode" not in cue:
                 cue["timecode"] = f"{cue.get('start', '00:00:00,000')} --> {cue.get('end', '00:00:00,000')}"
+        valid_translations, issues = self._finalize(project_name, units, valid_translations, target_code, target_name)
+        valid_translations = {n: t for n, t in valid_translations.items() if t}
         written = aw.apply_translations(cues, units, valid_translations, target_code, is_primary)
+        self._flag_units(cues, units, valid_translations, {n: i for n, i in issues.items() if n in valid_translations})
         if written <= 0:
             return {"success": True, "status": "nothing_to_save", "task_id": task_id, "saved_units": 0, "saved_cues": 0}
         storage.save_episode(project_name, episode_name, cues)
@@ -429,8 +457,12 @@ class SubmissionMixin:
             cue.setdefault("id", str(cue.get("index", i + 1)))
             if "timecode" not in cue:
                 cue["timecode"] = f"{cue.get('start', '00:00:00,000')} --> {cue.get('end', '00:00:00,000')}"
+        # After the reviewer's corrections (they are in the work file), before the cues and the Translation Memory.
+        translations, issues = self._finalize(project_name, units, translations, target_code, target_name)
         written = aw.apply_translations(cues, units, translations, target_code, is_primary)
         reviewed = aw.apply_review(cues, units, folder)
+        self._flag_units(cues, units, translations, issues)
+        needs_review_count = sum(1 for cue in cues if cue.get("needs_review"))
         storage.save_episode(project_name, episode_name, cues)
 
         # Translation Memory: filtered writeback (duplicate or short lines only).
@@ -498,8 +530,7 @@ class SubmissionMixin:
         ep_meta.update(translated=True, translation_status="completed", last_translated_at=_now(),
                        translation_source="agent", agent_task_id=task_id)
         remaining = aw.build_units(cues, target_code, is_primary, full=False, project_meta=proj_meta)[1]
-        ep_meta["translation_gaps"] = {"dialogue": remaining["dialogue_units"], "signs": remaining["sign_units"],
-                                       "total_lines": remaining["distinct_units"], "checked_at": _now()}
+        ep_meta["translation_gaps"] = {**aw.translation_gaps(remaining), "checked_at": _now()}
         storage.save_episode_metadata(project_name, episode_name, ep_meta)
 
         log = [f"Agent {task_id}: {report['total'] - len(report['missing'])}/{report['total']} lines translated ({written} cues).",
@@ -512,6 +543,8 @@ class SubmissionMixin:
             log.append("Episode summary saved.")
         if reviewed["fixes"] or reviewed["flags"]:
             log.append(f"Review: {reviewed['fixes']} line(s) corrected, {reviewed['flags']} flagged for a person.")
+        if issues:
+            log.append(f"Checks: {len(issues)} line(s) flagged for review.")
         log.append(f"Exported to {exported_path}." if exported_path else "Not exported (no reachable media folder).")
         if queue_id:
             TranslationQueue().update_status(queue_id, status="completed", completed_at=_now(), logs=log)
@@ -541,6 +574,8 @@ class SubmissionMixin:
             "harvested_terms_count": terms["added"],
             "review_fixes": reviewed["fixes"],
             "review_flags": reviewed["flags"],
+            "check_flags": len(issues),
+            "needs_review_count": needs_review_count,
             "glossary_updated_terms": terms["updated"],
             "glossary_conflicts": terms["conflicts"],
             "glossary_warnings": report["glossary_warnings"],

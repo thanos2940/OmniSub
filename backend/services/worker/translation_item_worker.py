@@ -730,6 +730,7 @@ async def process_translation_item(*args, **kwargs) -> None:
             rpm=getattr(limiter, "requests_per_minute", None),
         )
 
+        from utils.translation_rules import resolve_style_preferences
         from utils.work_origin import is_japanese_work
 
         shared_agent = create_translation_pipeline(
@@ -744,6 +745,7 @@ async def process_translation_item(*args, **kwargs) -> None:
             top_k=options.get("top_k") or global_config.get("top_k"),
             top_p=options.get("top_p") or global_config.get("top_p"),
             japanese_work=is_japanese_work(project_meta),
+            **resolve_style_preferences(project_meta),
         )
 
         active_model_var.set(model_name)

@@ -784,6 +784,8 @@ def compute_fingerprint(
     structured: Optional[bool] = None,
     japanese_work: Optional[bool] = None,
     system_instruction: Optional[str] = None,
+    formality_preference: str = "",
+    custom_instructions: str = "",
 ) -> str:
     """
     Compute a deterministic hash of glossary + context guide (+ optional model/language/structured/japanese_work/system_instruction).
@@ -815,6 +817,11 @@ def compute_fingerprint(
         data["structured"] = bool(structured)
     if japanese_work:
         data["japanese_work"] = True
+    # Only when set, so projects without either keep the fingerprints of their existing caches.
+    if formality_preference and formality_preference != "auto":
+        data["formality_preference"] = formality_preference
+    if custom_instructions:
+        data["custom_instructions"] = custom_instructions
     if system_instruction:
         data["system_instruction_sha256"] = hashlib.sha256(system_instruction.encode("utf-8")).hexdigest()
     payload = json.dumps(data, sort_keys=True)
@@ -1372,6 +1379,7 @@ def get_active_cache_name(
     """Return an existing, fingerprint-matching, non-expiring cache handle from metadata without creating one."""
     if not isinstance(metadata, dict):
         return None
+    from utils.translation_rules import resolve_style_preferences
     from utils.work_origin import is_japanese_work
     glossary = metadata.get("glossary", {"terms": []})
     context_guide = metadata.get("context_guide", "")
@@ -1386,6 +1394,7 @@ def get_active_cache_name(
         structured=structured,
         japanese_work=is_japanese_work(metadata) if japanese_work is None else japanese_work,
         system_instruction=system_instruction,
+        **resolve_style_preferences(metadata),
     )
     family = _normalize_prompt_family(prompt_family)
     slot_key = _make_slot_key(model_name, effective_target_language, structured, prompt_family=family)
@@ -1484,6 +1493,7 @@ def _cache_steps(
         logger.debug(f"Skipping context cache for unsupported model '{model_name}'")
         return None, metadata
 
+    from utils.translation_rules import resolve_style_preferences
     from utils.work_origin import is_japanese_work
 
     glossary = metadata.get("glossary", {"terms": []})
@@ -1502,6 +1512,7 @@ def _cache_steps(
         structured=structured,
         japanese_work=effective_japanese_work,
         system_instruction=system_instruction,
+        **resolve_style_preferences(metadata),
     )
 
     effective_ttl = _resolve_cache_ttl_seconds(ttl_seconds)

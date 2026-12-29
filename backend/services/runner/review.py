@@ -6,7 +6,8 @@ Part of the agent runner (services/agent_runner.py): ``AgentRunner`` inherits th
 The ``review`` setting decides what happens to what the reviewer finds:
 
 * ``fix`` (default): corrections it is sure of replace the translation; the ones it is unsure of are left as they
-  are and flagged for the Review page, with its suggestion.
+  are and flagged for the Review page, with its suggestion. So is a correction that breaks something the
+  translation had right (a tag, a glossary term, the alphabet: ``utils.qc_funnel.validate_line``).
 * ``flag``: nothing changes; every finding is flagged for the Review page.
 * ``off``: no second pass.
 
@@ -26,6 +27,7 @@ from typing import Any, Callable, Dict, List, Optional
 from services import agent_cli, agent_prompts as ap, agent_workspace as aw
 from services.runner.common import API_PREFIX, _human, resolve_chunk_lines
 from utils.language_profiles import get_profile
+from utils.qc_funnel import build_validation_kwargs, new_validator_issues
 from utils.review_pipeline import _NON_LETTER_RE, _compile_person_pattern, _visible_text
 
 REVIEW_MODES = ("fix", "flag", "off")
@@ -143,6 +145,7 @@ class ReviewMixin:
         filtered = len(selected) < len(done)
         parts = self._chunks(selected, resolve_chunk_lines(self.config, model))
         found = {"fixes": [], "flags": []}
+        check = build_validation_kwargs(ctx.get("glossary"), code, getattr(ctx.get("matcher"), "vocab", None) or None)
         started = time.time()
         via_api = model.startswith(API_PREFIX)
         review_sys_inst: Optional[str] = None
@@ -216,6 +219,10 @@ class ReviewMixin:
                     continue   # a "correction" back into English is no correction
                 if mode == "flag":
                     flags[uid] = (text, reason)
+                    continue
+                broken = new_validator_issues(by_id[uid].text, before, text, code, **check)
+                if broken:   # the translation stays; a person decides
+                    flags[uid] = (text, f"{reason or 'the review found a problem'} (not applied: {', '.join(broken)})")
                     continue
                 applied[uid] = text
                 found["fixes"].append({"id": uid, "before": before, "after": text, "reason": reason})
