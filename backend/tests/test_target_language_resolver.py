@@ -18,7 +18,7 @@ def isolated_projects(tmp_path, monkeypatch):
     data_dir = tmp_path / "data"
     data_dir.mkdir(parents=True, exist_ok=True)
     from utils import paths
-    monkeypatch.setattr(paths, "DATA_DIR", str(data_dir))
+    monkeypatch.setattr(paths, "DATA_DIR", data_dir)
     monkeypatch.setattr(storage, "load_global_config", lambda: {"temperature": 0.2})
     return proj_dir
 
