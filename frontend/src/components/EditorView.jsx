@@ -53,6 +53,51 @@ function isTranslatable(item) {
     return true;
 }
 
+function getCueKey(item, idx) {
+    return item.id ?? idx;
+}
+
+function getCueFlags(item) {
+    return {
+        isUntranslated: isTranslatable(item) && !item.translated && !item.needs_review,
+        isReview: !!item.needs_review,
+        isEdited: !!(item.is_edited || item.tm_user_edited),
+    };
+}
+
+function matchesCueStatus(flags, filterStatus) {
+    if (filterStatus === 'untranslated') return flags.isUntranslated;
+    if (filterStatus === 'review') return flags.isReview;
+    if (filterStatus === 'edited') return flags.isEdited;
+    return true;
+}
+
+function getCachedStaticLower(cache, key, item) {
+    const original = item.original || '';
+    const timecode = item.timecode || '';
+    const cached = cache.get(key);
+    if (cached && cached.original === original && cached.timecode === timecode) {
+        return cached;
+    }
+    const entry = {
+        original,
+        originalLower: original.toLowerCase(),
+        timecode,
+        timecodeLower: timecode.toLowerCase(),
+    };
+    cache.set(key, entry);
+    return entry;
+}
+
+function matchesCueQuery(cache, key, item, query) {
+    if (!query) return true;
+    const staticLower = getCachedStaticLower(cache, key, item);
+    if (staticLower.originalLower.includes(query) || staticLower.timecodeLower.includes(query)) {
+        return true;
+    }
+    return (item.translated || '').toLowerCase().includes(query);
+}
+
 // Memoized row: only re-renders when its own `item` (or isLoading/selected) changes. With
 // stable callbacks below, editing one line no longer re-renders the whole episode — big win
 // for long episodes where the old inline data.map() rebuilt every row on each keystroke.
@@ -461,58 +506,181 @@ const EditorView = React.memo(function EditorView({ data, glossary, onRetranslat
         }
     };
 
-    // Search + status filtering and status counts in a single pass. Each visible row keeps
-    // its true index into `data` so deletions and the review resolver still target the right line.
+    // Search + status filtering and status counts. Uses a per-cue cache of lowercased
+    // immutable search fields (`original`, `timecode`) and an incremental fast path for
+    // single-cue edits when visible row membership stays unchanged so typing does not
+    // re-scan the entire episode or trigger virtualizer offset rebuilds.
+    const staticSearchCacheRef = useRef(new Map());
+    const filterStateRef = useRef(null);
     const query = deferredSearchQuery.trim().toLowerCase();
-    const { visibleRows, counts } = useMemo(() => {
+    const { visibleRows, counts, keysVersion } = useMemo(() => {
+        const prev = filterStateRef.current;
+        if (prev && prev.data === data && prev.filterStatus === filterStatus && prev.query === query) {
+            return prev;
+        }
+
+        const searchCache = staticSearchCacheRef.current;
+        if (searchCache.size > data.length * 2 + 256) {
+            searchCache.clear();
+        }
+
+        if (
+            prev &&
+            prev.filterStatus === filterStatus &&
+            prev.query === query &&
+            prev.data.length === data.length
+        ) {
+            const changedIndices = [];
+            const MAX_INCREMENTAL_CHANGES = 16;
+            for (let i = 0; i < data.length; i++) {
+                if (data[i] !== prev.data[i]) {
+                    changedIndices.push(i);
+                    if (changedIndices.length > MAX_INCREMENTAL_CHANGES) break;
+                }
+            }
+
+            if (changedIndices.length === 0) {
+                const nextState = { ...prev, data };
+                filterStateRef.current = nextState;
+                return nextState;
+            }
+
+            if (changedIndices.length <= MAX_INCREMENTAL_CHANGES) {
+                let untranslated = prev.counts.untranslated;
+                let review = prev.counts.review;
+                let edited = prev.counts.edited;
+                let membershipChanged = false;
+
+                for (let c = 0; c < changedIndices.length; c++) {
+                    const idx = changedIndices[c];
+                    const prevItem = prev.data[idx];
+                    const item = data[idx];
+                    const oldFlags = getCueFlags(prevItem);
+                    const newFlags = getCueFlags(item);
+
+                    untranslated += (newFlags.isUntranslated ? 1 : 0) - (oldFlags.isUntranslated ? 1 : 0);
+                    review += (newFlags.isReview ? 1 : 0) - (oldFlags.isReview ? 1 : 0);
+                    edited += (newFlags.isEdited ? 1 : 0) - (oldFlags.isEdited ? 1 : 0);
+
+                    const prevKey = getCueKey(prevItem, idx);
+                    const nextKey = getCueKey(item, idx);
+                    const wasVisible = prev.idxToVisiblePos[idx] !== -1;
+                    const nowVisible =
+                        matchesCueStatus(newFlags, filterStatus) &&
+                        matchesCueQuery(searchCache, nextKey, item, query);
+
+                    if (wasVisible !== nowVisible || prevKey !== nextKey) {
+                        membershipChanged = true;
+                        break;
+                    }
+                }
+
+                if (!membershipChanged) {
+                    let nextVisibleRows = prev.visibleRows;
+                    let cloned = false;
+                    for (let c = 0; c < changedIndices.length; c++) {
+                        const idx = changedIndices[c];
+                        const visPos = prev.idxToVisiblePos[idx];
+                        if (visPos !== -1) {
+                            if (!cloned) {
+                                nextVisibleRows = prev.visibleRows.slice();
+                                cloned = true;
+                            }
+                            nextVisibleRows[visPos] = { item: data[idx], idx };
+                        }
+                    }
+
+                    const nextCounts =
+                        untranslated === prev.counts.untranslated &&
+                        review === prev.counts.review &&
+                        edited === prev.counts.edited &&
+                        data.length === prev.counts.all
+                            ? prev.counts
+                            : { all: data.length, untranslated, review, edited };
+
+                    const nextState = {
+                        data,
+                        filterStatus,
+                        query,
+                        visibleRows: nextVisibleRows,
+                        counts: nextCounts,
+                        idxToVisiblePos: prev.idxToVisiblePos,
+                        keysVersion: prev.keysVersion,
+                    };
+                    filterStateRef.current = nextState;
+                    return nextState;
+                }
+            }
+        }
+
         const rows = [];
+        const idxToVisiblePos = new Int32Array(data.length);
+        idxToVisiblePos.fill(-1);
         let untranslated = 0;
         let review = 0;
         let edited = 0;
         for (let idx = 0; idx < data.length; idx++) {
             const item = data[idx];
-            const isUntranslated = isTranslatable(item) && !item.translated && !item.needs_review;
-            const isReview = !!item.needs_review;
-            const isEdited = !!(item.is_edited || item.tm_user_edited);
+            const flags = getCueFlags(item);
 
-            if (isUntranslated) untranslated++;
-            if (isReview) review++;
-            if (isEdited) edited++;
-
-            const matchesStatus =
-                filterStatus === 'untranslated' ? isUntranslated
-                : filterStatus === 'review' ? isReview
-                : filterStatus === 'edited' ? isEdited
-                : true;
+            if (flags.isUntranslated) untranslated++;
+            if (flags.isReview) review++;
+            if (flags.isEdited) edited++;
 
             if (
-                matchesStatus &&
-                (!query ||
-                    (item.original || '').toLowerCase().includes(query) ||
-                    (item.translated || '').toLowerCase().includes(query) ||
-                    (item.timecode || '').toLowerCase().includes(query))
+                matchesCueStatus(flags, filterStatus) &&
+                matchesCueQuery(searchCache, getCueKey(item, idx), item, query)
             ) {
+                idxToVisiblePos[idx] = rows.length;
                 rows.push({ item, idx });
             }
         }
-        return {
+
+        let nextKeysVersion = prev ? prev.keysVersion : 0;
+        if (prev) {
+            if (rows.length !== prev.visibleRows.length) {
+                nextKeysVersion = prev.keysVersion + 1;
+            } else {
+                for (let i = 0; i < rows.length; i++) {
+                    const prevRow = prev.visibleRows[i];
+                    const curRow = rows[i];
+                    if (getCueKey(prevRow.item, prevRow.idx) !== getCueKey(curRow.item, curRow.idx)) {
+                        nextKeysVersion = prev.keysVersion + 1;
+                        break;
+                    }
+                }
+            }
+        }
+
+        const nextCounts =
+            prev &&
+            untranslated === prev.counts.untranslated &&
+            review === prev.counts.review &&
+            edited === prev.counts.edited &&
+            data.length === prev.counts.all
+                ? prev.counts
+                : { all: data.length, untranslated, review, edited };
+
+        const nextState = {
+            data,
+            filterStatus,
+            query,
             visibleRows: rows,
-            counts: {
-                all: data.length,
-                untranslated,
-                review,
-                edited,
-            },
+            counts: nextCounts,
+            idxToVisiblePos,
+            keysVersion: nextKeysVersion,
         };
+        filterStateRef.current = nextState;
+        return nextState;
     }, [data, filterStatus, query]);
 
     const visibleRowsRef = useRef(visibleRows);
     visibleRowsRef.current = visibleRows;
 
     const getVirtualItemKey = useCallback((index) => {
-        const row = visibleRows[index];
+        const row = visibleRowsRef.current[index];
         return row ? (row.item.id ?? row.idx) : index;
-    }, [visibleRows]);
+    }, []);
 
     const {
         scrollContainerRef,
@@ -528,6 +696,7 @@ const EditorView = React.memo(function EditorView({ data, glossary, onRetranslat
     } = useVirtualList({
         count: visibleRows.length,
         getItemKey: getVirtualItemKey,
+        keysVersion,
         estimateSize: 96,
         overscan: 10,
         fallbackCount: 60,
@@ -537,6 +706,21 @@ const EditorView = React.memo(function EditorView({ data, glossary, onRetranslat
         () => visibleRows.slice(startIndex, endIndex),
         [visibleRows, startIndex, endIndex]
     );
+    const renderedRowsRef = useRef(renderedRows);
+    renderedRowsRef.current = renderedRows;
+
+    const renderedReviewKeysSignature = useMemo(() => {
+        let sig = '';
+        for (let i = 0; i < renderedRows.length; i++) {
+            const { item, idx } = renderedRows[i];
+            if (!item.needs_review) continue;
+            const text = item.translated || '';
+            if (!text.trim()) continue;
+            const rowKey = item.id != null ? String(item.id) : `idx-${idx}`;
+            sig = sig ? `${sig},${rowKey}` : rowKey;
+        }
+        return sig;
+    }, [renderedRows]);
 
     const registerTextarea = useCallback((cueIdx, el) => {
         if (el) {
@@ -596,6 +780,7 @@ const EditorView = React.memo(function EditorView({ data, glossary, onRetranslat
     }, []);
 
     useEffect(() => {
+        staticSearchCacheRef.current.clear();
         abortInFlightBatches();
         batchRequestIdRef.current += 1;
         fetchedConformanceKeysRef.current = new Set();
@@ -609,11 +794,13 @@ const EditorView = React.memo(function EditorView({ data, glossary, onRetranslat
     }, [filterStatus, query, abortInFlightBatches]);
 
     useEffect(() => {
+        void renderedReviewKeysSignature;
         if (!projectName || !hasBatchConformance) return;
 
+        const currentRenderedRows = renderedRowsRef.current;
         const pendingRows = [];
-        for (let i = 0; i < renderedRows.length; i++) {
-            const { item, idx } = renderedRows[i];
+        for (let i = 0; i < currentRenderedRows.length; i++) {
+            const { item, idx } = currentRenderedRows[i];
             if (!item.needs_review) continue;
             const text = item.translated || '';
             if (!text.trim()) continue;
@@ -670,7 +857,7 @@ const EditorView = React.memo(function EditorView({ data, glossary, onRetranslat
             .finally(() => {
                 inFlightBatchesRef.current.delete(batchEntry);
             });
-    }, [projectName, episodeName, filterStatus, query, renderedRows, hasBatchConformance]);
+    }, [projectName, episodeName, filterStatus, query, renderedReviewKeysSignature, hasBatchConformance]);
 
     const handleSearchChange = useCallback((e) => {
         setSearchQuery(e.target.value);
