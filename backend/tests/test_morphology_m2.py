@@ -208,6 +208,143 @@ class TestGreekMorphologyStemmer:
         assert stem_greek("φως") == "φωσ"
         assert stem_greek("γη") == "γη"
 
+    def test_stem_greek_parity_with_baseline_reference(self):
+        """Cached fast-path stem_greek must match baseline linear scan across all token classes."""
+        from utils.text_normalize import GREEK_SUFFIXES, _stem_greek_cached
+
+        def baseline_stem_greek(word: str) -> str:
+            word = word.lower()
+            word = strip_accents_and_normalize(word)
+            word = word.replace("ς", "σ")
+            if len(word) <= 3:
+                return word
+            for suffix in GREEK_SUFFIXES:
+                if word.endswith(suffix):
+                    stem = word[:-len(suffix)]
+                    if len(stem) >= 3:
+                        if "μμ" in stem:
+                            norm = stem.replace("μμ", "μ")
+                            if len(norm) >= 3:
+                                stem = norm
+                        return stem
+            if "μμ" in word:
+                norm = word.replace("μμ", "μ")
+                if len(norm) >= 3:
+                    return norm
+            return word
+
+        test_tokens = [
+            "",
+            "α",
+            "γη",
+            "της",
+            "τον",
+            "Ρος",
+            "φως",
+            "αμμ",
+            "μμμ",
+            "αμμα",
+            "αμμων",
+            "αμμτ",
+            "προγραμμ",
+            "Πέτρος",
+            "πετροσ",
+            "ΠΈΤΡΟΣ",
+            "Πέτρου",
+            "Καπετάνιος",
+            "καπετανιοσ",
+            "γράμμα",
+            "γράμματος",
+            "γραμμάτων",
+            "πρόγραμμα",
+            "προγράμματος",
+            "τρέξιμο",
+            "τρεξίματος",
+            "τρεξιμάτων",
+            "καφετζήδες",
+            "κουρασμένους",
+            "καλύτερους",
+            "πόλεως",
+            "κινήσεις",
+            "Μαΐου",
+            "πραΰνω",
+            "αυτοκίνητο",
+            "αυτοκινητο",
+            "Peter",
+            "peter",
+            "Sub-Zero",
+            "Café",
+            "12345",
+            "test_token_1",
+        ]
+        # Cover every suffix in GREEK_SUFFIXES at both boundary lengths (stem len 2 vs 3)
+        for suffix in GREEK_SUFFIXES:
+            test_tokens.append("αβ" + suffix)
+            test_tokens.append("αβγ" + suffix)
+            test_tokens.append("ΑΒΓ" + suffix.upper())
+            test_tokens.append("αμμ" + suffix)
+
+        _stem_greek_cached.cache_clear()
+        for token in test_tokens:
+            assert stem_greek(token) == baseline_stem_greek(token), f"Parity mismatch for {token!r}"
+
+    def test_stem_greek_uses_bounded_cache_and_outperforms_linear_scan(self):
+        """stem_greek should use a bounded LRU cache (maxsize=16384) and beat linear scan on repeats."""
+        import time
+        from utils.text_normalize import GREEK_SUFFIXES, _stem_greek_cached
+
+        def linear_stem_greek(word: str) -> str:
+            word = word.lower()
+            word = strip_accents_and_normalize(word)
+            word = word.replace("ς", "σ")
+            if len(word) <= 3:
+                return word
+            for suffix in GREEK_SUFFIXES:
+                if word.endswith(suffix):
+                    stem = word[:-len(suffix)]
+                    if len(stem) >= 3:
+                        if "μμ" in stem:
+                            norm = stem.replace("μμ", "μ")
+                            if len(norm) >= 3:
+                                stem = norm
+                        return stem
+            if "μμ" in word:
+                norm = word.replace("μμ", "μ")
+                if len(norm) >= 3:
+                    return norm
+            return word
+
+        _stem_greek_cached.cache_clear()
+        info_before = _stem_greek_cached.cache_info()
+        assert info_before.maxsize == 16384
+        assert info_before.hits == 0
+        assert info_before.misses == 0
+
+        vocab = [
+            "πετροσ", "καπετανιοσ", "προγραμμα", "προγραμματοσ", "συστηματοσ",
+            "κουρασμενουσ", "καλυτερουσ", "καφετζηδεσ", "πολεωσ", "κινησεισ",
+            "αυτοκινητο", "τρεξιματοσ", "φυλακων", "ναυτων", "αλεπουδων",
+        ]
+        repeated_tokens = vocab * 400  # 6,000 calls over 15 unique tokens
+
+        t0 = time.perf_counter()
+        cached_results = [stem_greek(t) for t in repeated_tokens]
+        cached_elapsed = time.perf_counter() - t0
+
+        info_after = _stem_greek_cached.cache_info()
+        assert info_after.misses == len(vocab)
+        assert info_after.hits == len(repeated_tokens) - len(vocab)
+
+        t0 = time.perf_counter()
+        linear_results = [linear_stem_greek(t) for t in repeated_tokens]
+        linear_elapsed = time.perf_counter() - t0
+
+        assert cached_results == linear_results
+        assert cached_elapsed * 5 < linear_elapsed, (
+            f"Expected cached stem_greek ({cached_elapsed:.4f}s) to be >5x faster "
+            f"than linear scan ({linear_elapsed:.4f}s)"
+        )
+
 
 # ==============================================================================
 # SECTION 2: Non-Destructive Glossary Enforcement Tests
@@ -385,6 +522,82 @@ class TestNonDestructiveGlossaryEnforcer:
         assert corrected[0] == "Συνάντησα τον <i>Peter</i> χθες."
         assert corrected[1] == r"Συνάντησα τον {\i1}Peter{\i0} χθες."
         assert corrected[2] == "Ο Πέτρος είναι εδώ."
+
+    def test_repeated_plain_occurrences_replace_all_safe_leaks(self):
+        """All safe leaked occurrences in a plain cue are replaced and counted."""
+        glossary = {
+            "terms": [
+                {"term": "Peter", "translation": "Πέτρος", "type": "person"}
+            ]
+        }
+        src = ["Peter said Peter is coming."]
+        trans = ["Ο Peter είπε ότι ο Peter έρχεται."]
+
+        corrected, count = enforce_glossary(trans, glossary, src, target_lang="Greek")
+        assert count == 2
+        assert corrected[0] == "Ο Πέτρος είπε ότι ο Πέτρος έρχεται."
+
+    def test_multi_segment_html_and_ass_cues_replace_all_safe_leaks(self):
+        """Multi-segment HTML and ASS cues replace every safe leak while preserving markup."""
+        glossary = {
+            "terms": [
+                {"term": "Peter", "translation": "Πέτρος", "type": "person"},
+                {"term": "Red", "translation": "Κόκκινο", "case_sensitive": False},
+                {"term": "Move", "translation": "Κίνηση", "case_sensitive": False},
+            ]
+        }
+        src = [
+            "<i>Peter</i> said <b>Peter</b> arrived.",
+            r"{\i1}Peter{\i0}\NPeter\nand\hPeter.",
+            "Red and Red are ready.",
+            "Move! Move now!",
+        ]
+        trans = [
+            "<i>Peter</i> είπε ότι ο <b>Peter</b> έφτασε.",
+            r"{\i1}Peter{\i0}\NΟ Peter\nκαι ο\hPeter.",
+            '<font color="red">Red</font> και <i>Red</i> είναι έτοιμα.',
+            r"{\move(10,20,30,40)}Move!\NMove τώρα!",
+        ]
+
+        corrected, count = enforce_glossary(trans, glossary, src, target_lang="Greek")
+        assert count == 9
+        assert corrected[0] == "<i>Πέτρος</i> είπε ότι ο <b>Πέτρος</b> έφτασε."
+        assert corrected[1] == r"{\i1}Πέτρος{\i0}\NΟ Πέτρος\nκαι ο\hΠέτρος."
+        assert corrected[2] == '<font color="red">Κόκκινο</font> και <i>Κόκκινο</i> είναι έτοιμα.'
+        assert corrected[3] == r"{\move(10,20,30,40)}Κίνηση!\NΚίνηση τώρα!"
+
+    def test_mixed_nominative_and_greek_oblique_replaces_safe_and_is_flagged_by_qc(self):
+        """Safe occurrences are replaced while oblique occurrences stay untouched and are flagged by QC."""
+        from utils.qc_funnel import validate_line
+
+        glossary = {
+            "terms": [
+                {"term": "Peter", "translation": "Πέτρος", "type": "person"}
+            ]
+        }
+        src = [
+            "Peter, I saw Peter.",
+            "I saw Peter, and Peter waved.",
+            "<i>Peter</i>, I saw <b>Peter</b>.",
+            r"Peter\NI saw Peter.",
+        ]
+        trans = [
+            "Peter, είδα τον Peter.",
+            "Είδα τον Peter, και ο Peter χαιρέτησε.",
+            "<i>Peter</i>, είδα τον <b>Peter</b>.",
+            r"Peter\NΕίδα τον\NPeter.",
+        ]
+
+        corrected, count = enforce_glossary(trans, glossary, src, target_lang="Greek")
+        assert count == 4
+        assert corrected[0] == "Πέτρος, είδα τον Peter."
+        assert corrected[1] == "Είδα τον Peter, και ο Πέτρος χαιρέτησε."
+        assert corrected[2] == "<i>Πέτρος</i>, είδα τον <b>Peter</b>."
+        assert corrected[3] == r"Πέτρος\NΕίδα τον\NPeter."
+
+        for s, c in zip(src, corrected):
+            issues = validate_line(s, c, "el", glossary=glossary)
+            assert any("'Peter'" in issue and "'Πέτρος'" in issue for issue in issues), (s, c, issues)
 
 
 # ==============================================================================

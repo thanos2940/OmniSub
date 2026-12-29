@@ -706,7 +706,7 @@ def test_validator_flags_untranslated_ass_escape_cues():
     el_issues = validate_line(r"Good\Nmorning", r"Good\Nmorning", "el")
     assert any("untranslated" in issue for issue in el_issues)
 
-    es_issues = validate_line(r"We\Nhave\Nto\Ngo", r"We\Nhave\Nto\Ngo", "es")
+    es_issues = validate_line(r"They\Nhave\Nto\Ngo", r"They\Nhave\Nto\Ngo", "es")
     assert any("untranslated" in issue for issue in es_issues)
 
 
@@ -726,7 +726,7 @@ def test_looks_truncated_handles_trailing_ass_newline_escape():
 
 
 def test_validate_line_skips_english_check_for_english_locale_profiles():
-    english_line = "We have to go before it gets dark."
+    english_line = "They have to go before it gets dark."
     for code in ("en", "en-US", "en_GB", "eng", "", "xx", "tlh"):
         assert validate_line(english_line, english_line, code) == []
 
@@ -1319,6 +1319,131 @@ async def test_repair_pass_accepts_visual_twin_reply_and_rejects_unmapped_foreig
     assert not rows[0].get("needs_review")
     assert rows[1]["translated"] == "Ταγματάρχה;"
     assert rows[1]["needs_review"] is True
+
+
+def test_validate_line_flags_remaining_leaked_source_term_when_target_already_present():
+    glossary = {
+        "terms": [
+            {"term": "Peter", "translation": "Πέτρος", "type": "person"},
+        ]
+    }
+    cases = [
+        ("Peter, I saw Peter.", "Πέτρος, είδα τον Peter."),
+        ("<i>Peter</i>, I saw <b>Peter</b>.", "<i>Πέτρος</i>, είδα τον <b>Peter</b>."),
+        (r"{\i1}Peter{\i0}\NI saw Peter.", r"{\i1}Πέτρος{\i0}\NΕίδα τον Peter."),
+    ]
+    for orig, trans in cases:
+        issues = validate_line(orig, trans, "el", glossary=glossary)
+        assert any("'Peter'" in issue and "'Πέτρος'" in issue for issue in issues), (orig, trans, issues)
+
+    # Once every occurrence is translated/inflected, QC passes cleanly.
+    assert validate_line("Peter, I saw Peter.", "Πέτρος, είδα τον Πέτρο.", "el", glossary=glossary) == []
+    # Word-boundary guard: substring inside another word does not false-positive.
+    assert validate_line("Peter met Peterpan.", "Ο Πέτρος συνάντησε τον Peterpan.", "el", glossary=glossary) == []
+
+
+def test_validate_line_skips_leaked_source_check_when_target_contains_source():
+    glossary = {
+        "terms": [
+            {"term": "Alpha", "translation": "Ομάδα Alpha"},
+            {"term": "Peter", "translation": "Peter"},
+            {"term": "Nova", "translation": "nova team", "case_sensitive": False},
+        ]
+    }
+    assert validate_line("Alpha arrived.", "Η Ομάδα Alpha έφτασε.", "el", glossary=glossary) == []
+    assert validate_line("Peter arrived.", "Ο Peter έφτασε.", "el", glossary=glossary) == []
+    assert validate_line("Nova arrived.", "Η nova team έφτασε.", "el", glossary=glossary) == []
+
+
+def test_validate_line_leaked_source_respects_case_sensitive_and_markup():
+    glossary = {
+        "terms": [
+            {"term": "Will", "translation": "Γουίλ", "case_sensitive": True},
+            {"term": "Guild", "translation": "Συντεχνία", "case_sensitive": False},
+            {"term": "red", "translation": "κόκκινο", "case_sensitive": False},
+            {"term": "Arial", "translation": "Άριαλ", "case_sensitive": False},
+        ]
+    }
+    # case_sensitive=True ignores lowercase 'will' in visible text, flags exact 'Will'
+    assert validate_line("Will spoke.", "Ο Γουίλ είπε will.", "el", glossary=glossary) == []
+    issues_cs = validate_line("Will met Will.", "Ο Γουίλ συνάντησε τον Will.", "el", glossary=glossary)
+    assert any("'Will'" in issue and "'Γουίλ'" in issue for issue in issues_cs)
+
+    # case_sensitive=False catches lowercase leaked 'guild'
+    issues_ci = validate_line("Guild and guild.", "Η Συντεχνία και το guild.", "el", glossary=glossary)
+    assert any("'Guild'" in issue and "'Συντεχνία'" in issue for issue in issues_ci)
+
+    # HTML attributes and ASS overrides containing the source term never trigger leaked-source alerts
+    assert validate_line(
+        '<font color="red">Red light.</font>',
+        '<font color="red">Κόκκινο φως.</font>',
+        "el",
+        glossary=glossary,
+    ) == []
+    assert validate_line(
+        r"{\an8\fnArial}Arial font.",
+        r"{\an8\fnArial}Γραμματοσειρά Άριαλ.",
+        "el",
+        glossary=glossary,
+    ) == []
+
+
+@pytest.mark.asyncio
+async def test_repair_pass_fixes_partially_enforced_greek_oblique_leak():
+    glossary = {"terms": [{"term": "Peter", "translation": "Πέτρος", "type": "person"}]}
+    rows = [_line("Peter, I saw Peter.", "Πέτρος, είδα τον Peter.")]
+
+    tickets = validate_lines(rows, "el", glossary=glossary)
+    assert len(tickets) == 1
+    assert any("'Peter'" in issue and "'Πέτρος'" in issue for issue in tickets[0]["issues"])
+
+    async def still_leaked(model_name, prompt, **kwargs):
+        return "1| Πέτρος, είδα τον Peter."
+
+    with patch("adk_agents.llm_factory.generate", still_leaked):
+        fixed = await run_repair_pass(
+            rows, tickets, "el", "Greek", "el", "gemini-2.5-flash", _NoLimiter(), glossary=glossary
+        )
+
+    assert fixed == 0
+    assert rows[0]["needs_review"] is True
+    assert "'Peter'" in rows[0]["review_issues"]
+
+    async def inflected_fix(model_name, prompt, **kwargs):
+        return "1| Πέτρος, είδα τον Πέτρο."
+
+    with patch("adk_agents.llm_factory.generate", inflected_fix):
+        fixed = await run_repair_pass(
+            rows, tickets, "el", "Greek", "el", "gemini-2.5-flash", _NoLimiter(), glossary=glossary
+        )
+
+    assert fixed == 1
+    assert rows[0]["translated"] == "Πέτρος, είδα τον Πέτρο."
+    assert "needs_review" not in rows[0]
+    assert "review_issues" not in rows[0]
+
+
+def test_validate_line_allows_latin_cues_with_diacritics_and_cognates_and_flags_english():
+    valid_cases = [
+        ("de", "I want to come closer.", "Ich will näher kommen."),
+        ("de", "It was higher earlier.", "Es war früher höher."),
+        ("de", "Earlier and closer!", "Fru\u0308her und na\u0308her!"),
+        ("nl", "We had talked about my leg.", "We had over mijn been gepraat."),
+        ("nl", "<i>We are talking about it.</i>", "<i>We praten er over.</i>"),
+        ("da", "Come over here for a bit.", "Kom over her for lidt."),
+        ("tr", "Take a note for every day.", "Her gün için not al."),
+    ]
+    for lang, src, trans in valid_cases:
+        assert validate_line(src, trans, lang) == [], f"unexpected issue for ({lang}): {trans!r}"
+
+    # Real untranslated English cues in Latin-script targets still trigger validate_line
+    for lang in ("de", "nl", "da", "tr"):
+        issues = validate_line(
+            "Where are they going?",
+            "They are going over there with your friend.",
+            lang,
+        )
+        assert any("English" in issue for issue in issues), f"expected English issue for {lang}"
 
 
 

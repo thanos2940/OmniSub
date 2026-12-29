@@ -214,34 +214,49 @@ def enforce_glossary(
 
             _, translation, pattern = active_terms[term_idx]
 
-            # Violation detected — search and replace only within visible dialogue segments
+            # Violation detected — search and replace all safe leaks across visible dialogue segments
             visible_prefix_parts: List[str] = []
+            term_replacements = 0
             for seg_idx, (seg_text, is_markup) in enumerate(segments):
                 if is_markup:
                     if seg_text in _ASS_ESCAPE_TOKENS:
                         visible_prefix_parts.append(" ")
                     continue
 
-                match = pattern.search(seg_text)
-                if not match:
+                out_parts: List[str] = []
+                last_end = 0
+                seg_replacements = 0
+                for match in pattern.finditer(seg_text):
+                    out_parts.append(seg_text[last_end:match.start()])
+                    # In Greek, avoid destructive raw nominative replacement in oblique inflected clauses
+                    if is_greek_target:
+                        visible_prefix = "".join(visible_prefix_parts) + "".join(out_parts)
+                        if _is_destructive_in_greek(visible_prefix, len(visible_prefix), translation):
+                            out_parts.append(match.group(0))
+                            last_end = match.end()
+                            continue
+
+                    out_parts.append(translation)
+                    seg_replacements += 1
+                    last_end = match.end()
+
+                if last_end == 0:
                     visible_prefix_parts.append(seg_text)
                     continue
 
-                # In Greek, avoid destructive raw nominative replacement in oblique inflected clauses
-                if is_greek_target:
-                    visible_prefix = "".join(visible_prefix_parts) + seg_text[:match.start()]
-                    if _is_destructive_in_greek(visible_prefix, len(visible_prefix), translation):
-                        break
-
-                new_seg_text, n = pattern.subn(lambda _: translation, seg_text, count=1)
-                if n > 0:
+                out_parts.append(seg_text[last_end:])
+                new_seg_text = "".join(out_parts)
+                visible_prefix_parts.append(new_seg_text)
+                if seg_replacements > 0:
                     segments[seg_idx] = (new_seg_text, False)
-                    trans_line = "".join(text for text, _ in segments)
-                    lines[i] = trans_line
-                    correction_count += 1
-                    # Invalidate cached target tokens/stems so later terms see updated text
-                    prepared_target = None
-                break
+                    term_replacements += seg_replacements
+
+            if term_replacements > 0:
+                trans_line = "".join(text for text, _ in segments)
+                lines[i] = trans_line
+                correction_count += term_replacements
+                # Invalidate cached target tokens/stems so later terms see updated text
+                prepared_target = None
 
     return lines, correction_count
 

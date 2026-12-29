@@ -18,6 +18,7 @@ Replaces previously divergent ``_TARGET_SCRIPTS``, ``_NON_LATIN_TARGETS``,
 from __future__ import annotations
 
 import re
+import unicodedata
 from dataclasses import dataclass
 from functools import lru_cache
 from typing import Dict, FrozenSet, List, Optional, Tuple
@@ -570,26 +571,28 @@ def script_regex_for(code_or_name: Optional[str]) -> Optional[re.Pattern]:
 
 
 # Distinctively English function words / contractions (kept disjoint from common
-# French/Spanish/German/Italian/Dutch/Portuguese cognates like "no", "in", "is",
-# "was", "a", "do", "me") for lightweight untranslated-sentence detection in
+# French/Spanish/German/Italian/Dutch/Danish/Turkish/Portuguese cognates like
+# "no", "in", "is", "was", "a", "do", "me", "will", "her", "not", "we", "over",
+# "had", "been", "for") for lightweight untranslated-sentence detection in
 # Latin-script targets.
 _ENGLISH_STOPWORDS: FrozenSet[str] = frozenset({
-    "the", "and", "that", "this", "with", "have", "has", "had", "for", "not",
-    "but", "from", "are", "were", "will", "would", "could", "should", "what",
+    "the", "and", "that", "this", "with", "have", "has",
+    "but", "from", "are", "were", "would", "could", "should", "what",
     "when", "where", "which", "who", "why", "how", "you", "your", "they",
-    "them", "their", "there", "here", "she", "his", "her", "its", "our",
-    "we", "about", "just", "been", "being", "some", "more", "very", "into",
-    "over", "after", "before", "because", "through", "don't", "can't",
+    "them", "their", "there", "here", "she", "his", "its", "our",
+    "about", "just", "being", "some", "more", "very", "into",
+    "after", "before", "because", "through", "don't", "can't",
     "won't", "didn't", "doesn't", "isn't", "aren't", "i'm", "it's", "you're",
     "that's", "there's", "we're", "they're",
 })
 
-_WORD_TOKEN_RE = re.compile(r"[A-Za-z]+(?:'[A-Za-z]+)?")
+_WORD_TOKEN_RE = re.compile(r"[^\W\d_]+(?:'[^\W\d_]+)?")
 
 
 def is_likely_english(text: str) -> bool:
     """True when ``text`` looks like a multi-word English sentence."""
-    words = [w.lower() for w in _WORD_TOKEN_RE.findall(text or "")]
+    normalized = unicodedata.normalize("NFC", text or "")
+    words = [w.lower() for w in _WORD_TOKEN_RE.findall(normalized)]
     if len(words) < 3:
         return False
     hits = sum(1 for w in words if w in _ENGLISH_STOPWORDS)
