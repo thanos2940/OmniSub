@@ -17,6 +17,8 @@ pipeline in main.py.
 """
 
 import asyncio
+import contextlib
+import json
 import logging
 import os
 import re
@@ -38,6 +40,22 @@ logger = logging.getLogger(__name__)
 # Sentinel distinguishing omitted prefetch arguments from an explicit None
 # (e.g. a prefetched None from get_episode_files that must still trigger INT-P0-01).
 _UNSET = object()
+
+# Single-flight lock for full_sync() ONLY (event-loop-scoped so tests with fresh loops
+# never hit cross-loop errors; filtered/on-demand _sync_series/_sync_movie never acquire it).
+_FULL_SYNC_LOCKS: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock]" = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def _get_full_sync_lock() -> asyncio.Lock:
+    """Return the single-flight asyncio.Lock for full_sync() on the current event loop."""
+    loop = asyncio.get_running_loop()
+    lock = _FULL_SYNC_LOCKS.get(loop)
+    if lock is None:
+        lock = asyncio.Lock()
+        _FULL_SYNC_LOCKS[loop] = lock
+    return lock
 
 
 # ---------------------------------------------------------------------------
@@ -457,7 +475,17 @@ class MediaSyncEngine:
     # ------------------------------------------------------------------
 
     async def full_sync(self, progress_callback=None) -> SyncResult:
-        """Run a complete sync cycle against both Sonarr and Radarr."""
+        """Run a complete sync cycle against both Sonarr and Radarr.
+
+        Serialized by a module-level single-flight lock so overlapping full_sync()
+        triggers never race on create_project / import_and_clean_srt / pruning.
+        Filtered/on-demand syncs (_sync_series(episode_filter=...), webhooks) do
+        NOT acquire this lock and remain non-blocking.
+        """
+        async with _get_full_sync_lock():
+            return await self._run_full_sync(progress_callback=progress_callback)
+
+    async def _run_full_sync(self, progress_callback=None) -> SyncResult:
         from utils import storage
         from utils.srt_parser import parse_srt
 
@@ -724,36 +752,21 @@ class MediaSyncEngine:
 
         candidates_to_disable = series_to_disable + movies_to_disable + other_to_disable
 
-        async def disable_project(p_name, meta=None):
-            if meta is None:
-                try:
-                    meta = await loop.run_in_executor(None, storage.load_project_metadata, p_name)
-                except Exception as e:
-                    logger.warning(f"Failed to load metadata for project '{p_name}' during disable check: {e}")
-                    meta = None
-            if meta and not meta.get("arr_disabled"):
-                meta = dict(meta)
-                meta["arr_disabled"] = True
-                meta["arr_disabled_at"] = datetime.now().isoformat()
-                await loop.run_in_executor(None, storage.save_project_metadata, p_name, meta)
+        async def disable_project(p_name):
+            disabled = await loop.run_in_executor(
+                None, self._disable_project_atomic, storage, p_name
+            )
+            if disabled:
                 result.disabled_projects += 1
 
-        await asyncio.gather(*[disable_project(p, existing_project_meta.get(p)) for p in candidates_to_disable])
+        await asyncio.gather(*[disable_project(p) for p in candidates_to_disable])
 
         # --- Re-enable projects that reappeared ---
-        async def re_enable_project(p_name, meta=None):
-            if meta is None:
-                try:
-                    meta = await loop.run_in_executor(None, storage.load_project_metadata, p_name)
-                except Exception as e:
-                    logger.warning(f"Failed to load metadata for project '{p_name}' during re-enable check: {e}")
-                    meta = None
-            # A title the user set to Ignored stays ignored; only sync's own disables are undone.
-            if meta and meta.get("arr_disabled") and not meta.get("ignored_by_user"):
-                meta = dict(meta)
-                meta["arr_disabled"] = False
-                meta.pop("arr_disabled_at", None)
-                await loop.run_in_executor(None, storage.save_project_metadata, p_name, meta)
+        async def re_enable_project(p_name):
+            re_enabled = await loop.run_in_executor(
+                None, self._re_enable_project_atomic, storage, p_name
+            )
+            if re_enabled:
                 result.re_enabled_projects += 1
 
         re_enable_candidates = [
@@ -762,7 +775,7 @@ class MediaSyncEngine:
             and existing_project_meta.get(p, {}).get("arr_disabled")
             and not existing_project_meta.get(p, {}).get("ignored_by_user")
         ]
-        await asyncio.gather(*[re_enable_project(p, existing_project_meta.get(p)) for p in re_enable_candidates])
+        await asyncio.gather(*[re_enable_project(p) for p in re_enable_candidates])
 
         if pending_sync_timestamps:
             await loop.run_in_executor(
@@ -835,6 +848,73 @@ class MediaSyncEngine:
         meta.update(updates)
         storage.save_project_metadata(project_name, meta)
         return meta
+
+    @staticmethod
+    def _read_project_json_unlocked(storage, project_name: str) -> Optional[Dict]:
+        """Read project.json directly when available (caller holds project lock)."""
+        proj_dir_fn = getattr(storage, "project_dir", None)
+        if not callable(proj_dir_fn):
+            return None
+        try:
+            proj_file = proj_dir_fn(project_name) / "project.json"
+            if not proj_file.exists():
+                return None
+            data = json.loads(proj_file.read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else None
+        except Exception:
+            return None
+
+    @classmethod
+    def _disable_project_atomic(cls, storage, project_name: str) -> bool:
+        """Disable a project via atomic metadata merge, preserving concurrent edits."""
+        update_fn = getattr(storage, "update_project_metadata", None)
+        if callable(update_fn):
+            lock_fn = getattr(storage, "get_project_lock", None)
+            lock = lock_fn(project_name) if callable(lock_fn) else contextlib.nullcontext()
+            with lock:
+                current = cls._read_project_json_unlocked(storage, project_name)
+                if current is not None and current.get("arr_disabled"):
+                    return False
+                updated = update_fn(
+                    project_name,
+                    {"arr_disabled": True, "arr_disabled_at": datetime.now().isoformat()},
+                )
+                return bool(updated is not None and updated.get("arr_disabled"))
+        meta = storage.load_project_metadata(project_name)
+        if not meta or meta.get("arr_disabled"):
+            return False
+        meta = dict(meta)
+        meta["arr_disabled"] = True
+        meta["arr_disabled_at"] = datetime.now().isoformat()
+        storage.save_project_metadata(project_name, meta)
+        return True
+
+    @classmethod
+    def _re_enable_project_atomic(cls, storage, project_name: str) -> bool:
+        """Re-enable a sync-disabled project via atomic merge without un-ignoring user-ignored titles."""
+        update_fn = getattr(storage, "update_project_metadata", None)
+        if callable(update_fn):
+            lock_fn = getattr(storage, "get_project_lock", None)
+            lock = lock_fn(project_name) if callable(lock_fn) else contextlib.nullcontext()
+            with lock:
+                current = cls._read_project_json_unlocked(storage, project_name)
+                if current is not None:
+                    # A title the user set to Ignored (even mid-sync) MUST stay ignored.
+                    if not current.get("arr_disabled") or current.get("ignored_by_user"):
+                        return False
+                updated = update_fn(
+                    project_name,
+                    {"arr_disabled": False, "arr_disabled_at": None},
+                )
+                return bool(updated is not None and not updated.get("arr_disabled"))
+        meta = storage.load_project_metadata(project_name)
+        if not meta or not meta.get("arr_disabled") or meta.get("ignored_by_user"):
+            return False
+        meta = dict(meta)
+        meta["arr_disabled"] = False
+        meta.pop("arr_disabled_at", None)
+        storage.save_project_metadata(project_name, meta)
+        return True
 
     # ------------------------------------------------------------------
     # Series sync

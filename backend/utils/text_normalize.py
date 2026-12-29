@@ -8,6 +8,7 @@ import re
 from typing import Dict, List, NamedTuple, Optional, Sequence, Set, Tuple
 
 from utils.language_codes import to_code
+from utils.language_profiles import get_profile
 from utils.text_repair import _target_script, _visible, is_greek_code, salvage_leak
 
 # Standard Modern Greek suffixes list, ordered from longest to shortest
@@ -35,36 +36,55 @@ GREEK_SUFFIXES = [
 ]
 
 
+_GREEK_SUFFIX_MAX_LEN = max(len(s) for s in GREEK_SUFFIXES)
+_GREEK_SUFFIX_BUCKETS: Tuple[frozenset, ...] = tuple(
+    frozenset(s for s in GREEK_SUFFIXES if len(s) == length)
+    for length in range(_GREEK_SUFFIX_MAX_LEN + 1)
+)
+# Matches tokens already lowercase, accent-free, and free of final sigma ('ς', U+03C2).
+_PLAIN_LOWER_GREEK_RE = re.compile(r"[α-ρσ-ωa-z0-9_]*")
+
+
 def strip_accents_and_normalize(s: str) -> str:
     """Unicode NFD accent/diacritic folding."""
     nfd_form = unicodedata.normalize('NFD', s)
     return "".join(c for c in nfd_form if unicodedata.category(c) != 'Mn')
 
 
-def stem_greek(word: str) -> str:
-    """Lightweight suffix-stripping rules for Greek."""
-    word = word.lower()
-    word = strip_accents_and_normalize(word)
-    word = word.replace('ς', 'σ')
-    
-    if len(word) <= 3:
+@lru_cache(maxsize=16384)
+def _stem_greek_cached(word: str) -> str:
+    if _PLAIN_LOWER_GREEK_RE.fullmatch(word) is None:
+        word = word.lower()
+        word = strip_accents_and_normalize(word)
+        word = word.replace('ς', 'σ')
+
+    word_len = len(word)
+    if word_len <= 3:
         return word
-        
-    for suffix in GREEK_SUFFIXES:
-        if word.endswith(suffix):
-            stem = word[:-len(suffix)]
-            if len(stem) >= 3:
-                if "μμ" in stem:
-                    norm = stem.replace("μμ", "μ")
-                    if len(norm) >= 3:
-                        stem = norm
-                return stem
-                
+
+    max_suffix_len = word_len - 3
+    if max_suffix_len > _GREEK_SUFFIX_MAX_LEN:
+        max_suffix_len = _GREEK_SUFFIX_MAX_LEN
+
+    for suffix_len in range(max_suffix_len, 0, -1):
+        if word[-suffix_len:] in _GREEK_SUFFIX_BUCKETS[suffix_len]:
+            stem = word[:-suffix_len]
+            if "μμ" in stem:
+                norm = stem.replace("μμ", "μ")
+                if len(norm) >= 3:
+                    stem = norm
+            return stem
+
     if "μμ" in word:
         norm = word.replace("μμ", "μ")
         if len(norm) >= 3:
             return norm
     return word
+
+
+def stem_greek(word: str) -> str:
+    """Lightweight suffix-stripping rules for Greek."""
+    return _stem_greek_cached(word)
 
 
 # Inline HTML tags, ASS override blocks ({\an8...}), and case-sensitive ASS escapes (\N, \n, \h).
@@ -441,6 +461,91 @@ def normalize_japanese_term(source: str, translation: str, japanese_work: bool) 
     return "".join(out)
 
 
+_ASCII_BOUNDARY_PREFIX = r"(?<![A-Za-z0-9_])"
+_ASCII_BOUNDARY_SUFFIX = r"(?![A-Za-z0-9_])"
+
+
+def _resolve_language_mode(lang: str) -> Tuple[str, bool, bool]:
+    """Resolve ``(target_code, is_non_space_delimited, is_korean)`` via ``get_profile``."""
+    profile = get_profile(lang)
+    target_code = profile.code if profile is not None else to_code(lang)
+    is_non_space_delimited = profile is not None and not profile.space_delimited
+    is_korean = target_code == "ko"
+    return target_code, is_non_space_delimited, is_korean
+
+
+def _normalize_for_substring(text: str) -> str:
+    """Strip subtitle markup, fold case and accents, and collapse whitespace."""
+    if not text:
+        return ""
+    cleaned = strip_subtitle_markup(text).lower()
+    cleaned = strip_accents_and_normalize(cleaned)
+    return " ".join(cleaned.split())
+
+
+def _is_ascii_or_latin_term(norm_term: str) -> bool:
+    """Return True when ``norm_term`` consists solely of ASCII or Latin characters."""
+    if not norm_term:
+        return False
+    if norm_term.isascii():
+        return True
+    return all(ch.isascii() or "LATIN" in unicodedata.name(ch, "") for ch in norm_term)
+
+
+@lru_cache(maxsize=512)
+def _compile_ascii_boundary_pattern(norm_term: str) -> re.Pattern:
+    """Compile an ASCII word-boundary regex for Latin/ASCII terms in unspaced text."""
+    return re.compile(
+        rf"{_ASCII_BOUNDARY_PREFIX}{re.escape(norm_term)}{_ASCII_BOUNDARY_SUFFIX}"
+    )
+
+
+def _match_non_space_delimited(
+    norm_haystack: str,
+    norm_term: str,
+    pattern: Optional[re.Pattern] = None,
+) -> bool:
+    """Match ``norm_term`` inside ``norm_haystack`` for ``space_delimited=False`` targets."""
+    if not norm_haystack or not norm_term:
+        return False
+    if pattern is not None:
+        return bool(pattern.search(norm_haystack))
+    if _is_ascii_or_latin_term(norm_term):
+        return bool(_compile_ascii_boundary_pattern(norm_term).search(norm_haystack))
+    return norm_term in norm_haystack
+
+
+def _is_hangul_syllable(ch: str) -> bool:
+    return "\uac00" <= ch <= "\ud7a3"
+
+
+def _korean_token_matches(token_nfc: str, term_nfc: str) -> bool:
+    """Match an exact NFC token or a Hangul-suffixed token prefix (e.g. attached particle)."""
+    if token_nfc == term_nfc:
+        return True
+    if len(token_nfc) <= len(term_nfc) or not token_nfc.startswith(term_nfc):
+        return False
+    suffix = token_nfc[len(term_nfc):]
+    return all(_is_hangul_syllable(ch) for ch in suffix)
+
+
+def _korean_tokens_contain(haystack_nfc: List[str], term_nfc: List[str]) -> bool:
+    """Check if ``haystack_nfc`` contains ``term_nfc`` with optional Hangul particle on the final token."""
+    n = len(term_nfc)
+    if n == 0 or len(haystack_nfc) < n:
+        return False
+    if n == 1:
+        target = term_nfc[0]
+        return any(_korean_token_matches(tok, target) for tok in haystack_nfc)
+    prefix = term_nfc[:-1]
+    last = term_nfc[-1]
+    prefix_len = n - 1
+    for i in range(len(haystack_nfc) - n + 1):
+        if haystack_nfc[i:i + prefix_len] == prefix and _korean_token_matches(haystack_nfc[i + prefix_len], last):
+            return True
+    return False
+
+
 def contains_term(
     haystack: str,
     term: str,
@@ -448,45 +553,62 @@ def contains_term(
     normalization: bool = True,
     stemming: bool = True
 ) -> bool:
-    """Check if haystack contains term, considering morphology."""
+    """Check if haystack contains term, considering language profile and morphology."""
     if not haystack or not term:
         return False
-        
+
     if not normalization:
         return term.lower() in strip_subtitle_markup(haystack).lower()
-        
+
+    target_code, is_non_space_delimited, is_korean = _resolve_language_mode(lang)
+
+    if is_non_space_delimited:
+        norm_haystack = _normalize_for_substring(haystack)
+        norm_term = _normalize_for_substring(term)
+        return _match_non_space_delimited(norm_haystack, norm_term)
+
     haystack_tokens = tokenize_and_normalize(haystack, lang, stem_tokens=False)
     term_tokens = tokenize_and_normalize(term, lang, stem_tokens=False)
-    
+
     if not term_tokens:
         return False
-        
+
     if is_sublist(term_tokens, haystack_tokens):
         return True
-        
-    if stemming and to_code(lang) == "el":
+
+    if is_korean:
+        haystack_nfc = [unicodedata.normalize("NFC", t) for t in haystack_tokens]
+        term_nfc = [unicodedata.normalize("NFC", t) for t in term_tokens]
+        if _korean_tokens_contain(haystack_nfc, term_nfc):
+            return True
+
+    if stemming and target_code == "el":
         haystack_stems = [stem_greek(t) for t in haystack_tokens]
         term_stems = [stem_greek(t) for t in term_tokens]
         if is_sublist(term_stems, haystack_stems):
             return True
-            
+
     return False
 
 
 class PreparedTarget:
     """Per-line tokenized/stemmed cache for target-language glossary checks."""
 
-    __slots__ = ("lower", "tokens", "token_set", "stems", "stem_set")
+    __slots__ = ("lower", "normalized", "tokens", "token_set", "nfc_tokens", "stems", "stem_set")
 
     def __init__(
         self,
         lower: str = "",
         tokens: Optional[List[str]] = None,
         token_set: Optional[Set[str]] = None,
+        normalized: str = "",
+        nfc_tokens: Optional[List[str]] = None,
     ) -> None:
         self.lower = lower
+        self.normalized = normalized
         self.tokens: List[str] = tokens if tokens is not None else []
         self.token_set: Set[str] = token_set if token_set is not None else set()
+        self.nfc_tokens: Optional[List[str]] = nfc_tokens
         self.stems: Optional[List[str]] = None
         self.stem_set: Optional[Set[str]] = None
 
@@ -595,7 +717,10 @@ class GlossaryTermIndex:
         self.target_lang = target_lang
         self.normalization = normalization
         self.stemming = stemming
-        self._use_target_stemming = stemming and to_code(target_lang) == "el"
+        target_code, is_non_space_delimited, is_korean = _resolve_language_mode(target_lang)
+        self._is_non_space_delimited = is_non_space_delimited
+        self._is_korean = is_korean
+        self._use_target_stemming = stemming and target_code == "el"
         self._is_greek_source = to_code(source_lang) == "el"
         self._size = len(entries)
         self._case_sensitive: Tuple[bool, ...] = (
@@ -611,8 +736,11 @@ class GlossaryTermIndex:
         self._src_substrings: List[Tuple[int, str, bool]] = []
 
         self._tgt_tokens: List[List[str]] = []
+        self._tgt_nfc_tokens: List[List[str]] = []
         self._tgt_stems: List[List[str]] = []
         self._tgt_lower: List[str] = []
+        self._tgt_normalized: List[str] = []
+        self._tgt_patterns: List[Optional[re.Pattern]] = []
 
         if not normalization:
             for idx, (src_term, tgt_term) in enumerate(entries):
@@ -640,11 +768,28 @@ class GlossaryTermIndex:
                         self._src_case_tokens[idx] = tuple(raw_src_toks)
                     src_lengths.add(len(src_toks))
 
+            if self._is_non_space_delimited:
+                norm_tgt = _normalize_for_substring(tgt_term) if tgt_term else ""
+                self._tgt_normalized.append(norm_tgt)
+                if norm_tgt and _is_ascii_or_latin_term(norm_tgt):
+                    self._tgt_patterns.append(_compile_ascii_boundary_pattern(norm_tgt))
+                else:
+                    self._tgt_patterns.append(None)
+                self._tgt_tokens.append([])
+                self._tgt_nfc_tokens.append([])
+                self._tgt_stems.append([])
+                continue
+
             if tgt_term:
                 tgt_toks = tokenize_and_normalize(tgt_term, target_lang, stem_tokens=False)
             else:
                 tgt_toks = []
             self._tgt_tokens.append(tgt_toks)
+
+            if self._is_korean and tgt_toks:
+                self._tgt_nfc_tokens.append([unicodedata.normalize("NFC", t) for t in tgt_toks])
+            else:
+                self._tgt_nfc_tokens.append([])
 
             if self._use_target_stemming and tgt_toks:
                 self._tgt_stems.append([stem_greek(t) for t in tgt_toks])
@@ -714,11 +859,13 @@ class GlossaryTermIndex:
         return sorted(matched)
 
     def prepare_target(self, text: str) -> PreparedTarget:
-        """Tokenize (or lowercase) a target line once; Greek stemming is computed lazily."""
+        """Prepare a target line once; Korean NFC tokens and Greek stems are computed lazily."""
         if not text:
             return PreparedTarget()
         if not self.normalization:
             return PreparedTarget(lower=strip_subtitle_markup(text).lower())
+        if self._is_non_space_delimited:
+            return PreparedTarget(normalized=_normalize_for_substring(text))
         tokens = tokenize_and_normalize(text, self.target_lang, stem_tokens=False)
         return PreparedTarget(tokens=tokens, token_set=set(tokens))
 
@@ -730,6 +877,13 @@ class GlossaryTermIndex:
             tgt_lower = self._tgt_lower[term_idx]
             return bool(tgt_lower) and (tgt_lower in prepared.lower)
 
+        if self._is_non_space_delimited:
+            return _match_non_space_delimited(
+                prepared.normalized,
+                self._tgt_normalized[term_idx],
+                pattern=self._tgt_patterns[term_idx],
+            )
+
         tgt_tokens = self._tgt_tokens[term_idx]
         if not tgt_tokens or not prepared.tokens:
             return False
@@ -739,6 +893,12 @@ class GlossaryTermIndex:
                 return True
         else:
             if tgt_tokens[0] in prepared.token_set and is_sublist(tgt_tokens, prepared.tokens):
+                return True
+
+        if self._is_korean:
+            if prepared.nfc_tokens is None:
+                prepared.nfc_tokens = [unicodedata.normalize("NFC", t) for t in prepared.tokens]
+            if _korean_tokens_contain(prepared.nfc_tokens, self._tgt_nfc_tokens[term_idx]):
                 return True
 
         if self._use_target_stemming:
@@ -909,6 +1069,11 @@ def _get_target_lang_sanitizer_patterns(
             raw_labels.append(clean_target_code)
         elif leak_code:
             raw_labels.append(leak_code)
+        profile = get_profile(leak_code or clean_target_code or clean_target_lang)
+        if profile is not None and profile.name:
+            raw_labels.append(profile.name)
+            if "(" in profile.name:
+                raw_labels.append(profile.name.split("(", 1)[0].strip())
     else:
         raw_labels = ["EL", "Greek", "Target", "Translation", "TGT"]
 
@@ -1242,7 +1407,154 @@ def sanitize_translation_text(
 
 
 _GREEK_LETTER = re.compile(r"[\u0370-\u03FF\u1F00-\u1FFF]")
+_GREEK_WORD_FULL_RE = re.compile(r"^[\u0370-\u03FF\u1F00-\u1FFF]+$")
 _TAG_OR_OVERRIDE = re.compile(r"(\{[^}]*\}|<[^>]+>)")
+_TONOS_MARKS = frozenset(("\u0301", "\u0300", "\u0342"))
+_PROPER_NOUN_GLOSSARY_TYPES = frozenset({"character", "person", "name", "location", "place"})
+
+
+def _count_greek_tonos(word: str) -> int:
+    """Count tonos/accent combining marks in a Greek token (2+ indicates enclitic double stress)."""
+    nfd = unicodedata.normalize("NFD", word)
+    return sum(1 for ch in nfd if ch in _TONOS_MARKS)
+
+
+def _strip_greek_tonos_only(word: str) -> str:
+    """Strip only tonos combining marks while preserving diaeresis (ϊ/ϋ) and final sigma (ς)."""
+    nfd = unicodedata.normalize("NFD", word)
+    stripped = "".join(ch for ch in nfd if ch not in _TONOS_MARKS)
+    return unicodedata.normalize("NFC", stripped)
+
+
+def _is_proper_noun_glossary_entry(entry: Dict, src: str, tgt: str) -> bool:
+    """Return True if a single-word Greek glossary entry represents a proper noun/name
+    eligible for deterministic tonos sync (never common lowercase nouns)."""
+    if not src or not tgt:
+        return False
+    if not (tgt[0].isupper() and not tgt.isupper()):
+        return False
+    if len(tgt) < 2 or not _GREEK_WORD_FULL_RE.fullmatch(tgt):
+        return False
+    # Require a properly single-accented multi-syllable Greek target
+    if _count_greek_tonos(tgt) != 1 or len(greek_syllable_nuclei(tgt)) < 2:
+        return False
+
+    unaccented_tgt = strip_accents_and_normalize(tgt).lower()
+    if unaccented_tgt in _COMMON_GREEK_WORDS:
+        return False
+
+    entry_type = (entry.get("type") or "").strip().lower()
+    if entry_type:
+        return entry_type in _PROPER_NOUN_GLOSSARY_TYPES
+
+    # When type is omitted, require capitalized non-everyday source term
+    from utils.glossary_judgment import COMMON_WORDS
+    src_words = re.findall(r"[A-Za-z]+", src)
+    if not src_words or not src[0].isupper():
+        return False
+    if len(src_words) == 1 and src_words[0].lower() in COMMON_WORDS:
+        return False
+    return True
+
+
+def prepare_glossary_tonos(glossary: Optional[Dict]) -> Tuple[Dict[str, Set[str]], List[Tuple[str, str, str, bool]]]:
+    """What ``sync_glossary_greek_tonos`` needs from the glossary, once for many lines: every single-word Greek
+    target by its unaccented form (to detect collisions), and the proper nouns ``(key, source, target, case_sensitive)``."""
+    targets_by_key: Dict[str, Set[str]] = {}
+    candidates: List[Tuple[str, str, str, bool]] = []
+    for entry in (glossary or {}).get("terms") or []:
+        if not isinstance(entry, dict) or entry.get("keep_original", False):
+            continue
+        src = (entry.get("term") or "").strip()
+        tgt = unicodedata.normalize("NFC", (entry.get("translation") or "").strip())
+        if not src or not tgt or not _GREEK_WORD_FULL_RE.fullmatch(tgt):
+            continue
+        key = _strip_greek_tonos_only(tgt).lower()
+        targets_by_key.setdefault(key, set()).add(tgt.lower())
+        if _is_proper_noun_glossary_entry(entry, src, tgt):
+            candidates.append((key, src, tgt, bool(entry.get("case_sensitive", False))))
+    return targets_by_key, candidates
+
+
+def sync_glossary_greek_tonos(
+    source_text: str,
+    target_text: str,
+    glossary: Optional[Dict],
+    target_lang: str = "el",
+    prepared: Optional[Tuple[Dict[str, Set[str]], List[Tuple[str, str, str, bool]]]] = None,
+) -> str:
+    """Deterministically snap Greek proper-noun tonos in ``target_text`` to the project glossary.
+
+    Pure and idempotent. Strictly guarded to avoid corrupting Greek minimal pairs
+    (e.g. ``νόμος``/``νομός``) or enclitic double-stress forms (``ο δάσκαλός μου``):
+    - Active ONLY for Greek targets (``is_greek_code(target_lang)``).
+    - Applies ONLY to single-word proper-noun/name glossary targets (never common lowercase nouns).
+    - Applies ONLY when:
+      (i) ``source_text`` contains the glossary source term on whole-word boundaries,
+      (ii) the candidate token in ``target_text`` differs from the glossary target ONLY in
+           tonos placement (identical unaccented lowercase letters),
+      (iii) exactly ONE glossary target maps to that unaccented form (no ambiguity),
+      (iv) the candidate token is NOT ALL-CAPS (and is capitalized), and
+      (v) the candidate token does NOT carry a double accent (enclitic stress).
+
+    ``prepared``: ``prepare_glossary_tonos(glossary)``, for callers with many lines.
+    """
+    if not source_text or not target_text or not glossary:
+        return target_text
+    if not is_greek_code(target_lang):
+        return target_text
+
+    targets_by_key, candidates = prepared if prepared is not None else prepare_glossary_tonos(glossary)
+    if not candidates:
+        return target_text
+
+    plain_source = strip_subtitle_markup(source_text)
+    if not plain_source:
+        return target_text
+
+    # Build active map for unambiguous proper-noun targets whose source term appears in source_text
+    active_map: Dict[str, str] = {}
+    source_lower = plain_source.lower()
+    for key, src, canonical_tgt, cs in candidates:
+        if src.isascii() and src.lower() not in source_lower:
+            continue   # cheap: spares a regex per glossary term and line
+        if len(targets_by_key.get(key, ())) != 1:
+            continue
+        flags = 0 if cs else re.IGNORECASE
+        src_pat = re.compile(rf"(?<!\w){re.escape(src)}(?:['’]s)?(?!\w)", flags=flags)
+        if src_pat.search(plain_source):
+            active_map[key] = canonical_tgt
+
+    if not active_map:
+        return target_text
+
+    tokens = _tokenize_preserving_markup(target_text)
+    changed = False
+    out_tokens: List[str] = []
+
+    for token, is_markup in tokens:
+        if is_markup or not token or not _GREEK_WORD_FULL_RE.fullmatch(token):
+            out_tokens.append(token)
+            continue
+        # (iv) Skip ALL-CAPS and non-capitalized common tokens
+        if token.isupper() or not token[0].isupper():
+            out_tokens.append(token)
+            continue
+        # (v) Skip double-accented enclitic forms (e.g. "δάσκαλός")
+        if _count_greek_tonos(token) >= 2:
+            out_tokens.append(token)
+            continue
+
+        norm_tok = unicodedata.normalize("NFC", token)
+        key = _strip_greek_tonos_only(norm_tok).lower()
+        canonical = active_map.get(key)
+        if canonical and norm_tok != canonical:
+            out_tokens.append(canonical)
+            changed = True
+        else:
+            out_tokens.append(token)
+
+    return "".join(out_tokens) if changed else target_text
 
 
 def greek_question_marks(text: str) -> str:

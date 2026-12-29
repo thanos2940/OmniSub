@@ -1051,6 +1051,65 @@ class TestTagNestingOrderLeakOrderAndGreekCodes:
         ) == "¿Cómo estás?"
 
 
+class TestTextRepairFalseLeakPrevention:
+    """Regression tests ensuring salvage_leak does not wipe valid dual-format or marked-up numeric cues."""
+
+    @pytest.mark.parametrize("text, source_text, target_lang, target_lang_code, expected", [
+        # Lowercase prose words matching reviewer label names inside dual-format cues
+        (
+            "EN: The issue: power is out.\nEL: Το πρόβλημα: κόπηκε το ρεύμα.",
+            "The issue: power is out.",
+            "Greek",
+            "el",
+            "Το πρόβλημα: κόπηκε το ρεύμα.",
+        ),
+        (
+            "EN: Current: 5A\nEL: Ρεύμα: 5A",
+            "Current: 5A",
+            "Greek",
+            "el",
+            "Ρεύμα: 5A",
+        ),
+        # Script-neutral dual-format pairs in non-Latin target languages
+        ("EN: OK\nEL: OK", "OK", "Greek", "el", "OK"),
+        ("EN: OK EL: OK", "OK", "Greek", "el", "OK"),
+        ("EN: 100% | Greek: 100%", "100%", "Greek", "el", "100%"),
+        ("EN: OK\nJA: OK", "OK", "Japanese", "ja", "OK"),
+        # Numbered cues with ASS or HTML markup wrapping numeric/symbol text
+        (r"12| {\an8}100%", "100%", "Greek", "el", r"{\an8}100%"),
+        ('12| <font color="#fff">100%</font>', "100%", "Greek", "el", '<font color="#fff">100%</font>'),
+        ("12| <i>100%</i>", "100%", "Greek", "el", "<i>100%</i>"),
+    ])
+    def test_valid_cues_not_wiped_by_salvage_leak(
+        self, text, source_text, target_lang, target_lang_code, expected
+    ):
+        assert sanitize_translation_text(
+            text,
+            source_text=source_text,
+            target_lang=target_lang,
+            target_lang_code=target_lang_code,
+        ) == expected
+
+    @pytest.mark.parametrize("text, source_text, target_lang, target_lang_code", [
+        # Lone EN: echo without a target label or arrow
+        ("EN: OK", "OK", "Greek", "el"),
+        ("EN: Where were you?", "Where were you?", "Greek", "el"),
+        ("EN: Target: locked.", "Target: locked.", "Greek", "el"),
+        # Uppercase reviewer block without a correction
+        ("EN: Hi CURRENT: Hi ISSUES: untranslated", "Hi", "Greek", "el"),
+        # Numbered cue with real English words inside markup
+        (r"12| {\an8}Hello there", "Hello there", "Greek", "el"),
+        ('12| <font color="#fff">Hello there</font>', "Hello there", "Greek", "el"),
+    ])
+    def test_real_leaks_still_clear_to_empty(
+        self, text, source_text, target_lang, target_lang_code
+    ):
+        assert sanitize_translation_text(
+            text,
+            source_text=source_text,
+            target_lang=target_lang,
+            target_lang_code=target_lang_code,
+        ) == ""
 
 
 

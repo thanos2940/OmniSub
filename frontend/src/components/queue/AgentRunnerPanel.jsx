@@ -2,7 +2,7 @@ import { useState, useEffect, useRef, useCallback } from 'react';
 import { Link } from 'react-router-dom';
 import { Activity, AlertTriangle, Clock, Gauge, Loader2, Pause, Play, RefreshCw, ScrollText, Settings } from 'lucide-react';
 import { api } from '../../api';
-import { Button, Card, OverflowMenu, ProgressBar, Stat, StatusChip } from '../ui';
+import { Button, Card, Notice, OverflowMenu, ProgressBar, Stat, StatusChip } from '../ui';
 import useRunnerStatus, { describeRunner, ENGINE_LABEL } from '../activity/useRunnerStatus';
 import { fmtMinutes, fmtRate, fmtTime } from '../activity/runnerFormat';
 import { workLabel } from '../../utils/formatters';
@@ -120,7 +120,7 @@ function RunnerSection({ runner, queuePaused, toast, role, showLog: controlledSh
     );
 
     if (!info) {
-        return <Card title="Agent CLI runner"><div className="flex items-center gap-2 text-sm text-muted"><Loader2 size={16} className="motion-safe:animate-spin" aria-hidden="true" /> Loading...</div></Card>;
+        return <Card title="Agent CLI runner"><div role="status" className="flex items-center gap-2 text-sm text-muted"><Loader2 size={16} className="motion-safe:animate-spin" aria-hidden="true" /> Loading...</div></Card>;
     }
 
     // ---- agent engine: the runner
@@ -144,6 +144,12 @@ function RunnerSection({ runner, queuePaused, toast, role, showLog: controlledSh
     const lastEntry = [...log].reverse().find(e => e.level === 'error' || e.level === 'ok');
     const lastError = lastEntry?.level === 'error' ? lastEntry : null;
     const startRunner = () => act(() => api.startAgentRunner({ ...config, watch: true }), 'Runner started.');
+
+    // No question first: stopping loses nothing, so the message says how to carry on.
+    const stopNow = () => act(async () => {
+        await api.stopAgentRunner(true);
+        toast.success(`Runner stopped. Press ${paused ? 'Resume translations' : 'Start runner'} to carry on; half-done episodes continue where they were.`, 8000);
+    });
 
     const checkQuota = async () => {
         setBusy(true);
@@ -173,7 +179,7 @@ function RunnerSection({ runner, queuePaused, toast, role, showLog: controlledSh
                     <OverflowMenu
                         items={[
                             { label: 'Stop after the current episodes', icon: Pause, hidden: !running, onClick: () => act(() => api.stopAgentRunner(false), 'The runner stops after the episodes in hand.') },
-                            { label: 'Stop now', icon: AlertTriangle, danger: true, hidden: !running, onClick: () => act(() => api.stopAgentRunner(true), 'Runner stopped.') },
+                            { label: 'Stop now', icon: AlertTriangle, danger: true, hidden: !running, onClick: stopNow },
                             { label: 'Check agy quota', icon: Gauge, hidden: config.engine !== 'antigravity', onClick: checkQuota },
                         ]}
                         label="More runner actions"
@@ -190,32 +196,26 @@ function RunnerSection({ runner, queuePaused, toast, role, showLog: controlledSh
                 </div>
 
                 {paused && (
-                    <p className="flex items-start gap-2 rounded-lg bg-amber-50 p-3 text-sm text-amber-800 dark:bg-amber-950/30 dark:text-amber-300">
-                        <Pause size={16} className="mt-0.5 shrink-0" />
+                    <Notice tone="warning" icon={Pause} live="polite">
                         Translations are paused. Lanes finish the episode in hand and take no new one until you resume.
-                    </p>
+                    </Notice>
                 )}
                 {pauses.map(([model, until]) => (
-                    <p key={model} className="flex items-start gap-2 rounded-lg bg-amber-50 p-3 text-sm text-amber-800 dark:bg-amber-950/30 dark:text-amber-300">
-                        <Clock size={16} className="mt-0.5 shrink-0" />
-                        <span><strong>{model}</strong> is out of quota until {fmtTime(until)}. The runner carries on by itself, or press Resume now after adding credits.</span>
-                    </p>
+                    <Notice key={model} tone="warning" icon={Clock} live="polite">
+                        <strong>{model}</strong> is out of quota until {fmtTime(until)}. The runner carries on by itself, or press Resume now after adding credits.
+                    </Notice>
                 ))}
                 {(status === 'error' || lastError) && (
-                    <p className="flex items-start gap-2 rounded-lg bg-rose-50 p-3 text-sm text-rose-800 dark:bg-rose-950/30 dark:text-rose-300">
-                        <AlertTriangle size={16} className="mt-0.5 shrink-0" />
-                        <span>Last error: {status === 'error' && info.message ? info.message : lastError?.text}</span>
-                    </p>
+                    <Notice tone="danger" icon={AlertTriangle}>
+                        Last error: {status === 'error' && info.message ? info.message : lastError?.text}
+                    </Notice>
                 )}
                 {engineMissing && (
-                    <p className="flex items-start gap-2 rounded-lg bg-amber-50 p-3 text-sm text-amber-800 dark:bg-amber-950/30 dark:text-amber-300">
-                        <AlertTriangle size={16} className="mt-0.5 shrink-0" />
-                        <span>
-                            {cli} was not found on this computer, so the runner cannot start and nothing is translated.
-                            Install it and sign in as the account Omnisub runs as, or{' '}
-                            <Link to="/settings?section=translation" className="font-medium underline">translate with the Gemini API instead</Link>.
-                        </span>
-                    </p>
+                    <Notice tone="warning" icon={AlertTriangle} live="polite">
+                        {cli} was not found on this computer, so the runner cannot start and nothing is translated.
+                        Install it and sign in as the account Omnisub runs as, or{' '}
+                        <Link to="/settings?section=translation" className="font-medium underline">translate with the Gemini API instead</Link>.
+                    </Notice>
                 )}
 
                 {lanes.length > 0 && (
@@ -232,7 +232,7 @@ function RunnerSection({ runner, queuePaused, toast, role, showLog: controlledSh
                                     </div>
                                     {total > 0 && (
                                         <div className="mt-1.5 flex items-center gap-2" title={`${done} of ${total} lines`}>
-                                            <ProgressBar value={done} max={total} />
+                                            <ProgressBar value={done} max={total} label={`${workLabel(l.project, l.episode)} translation progress`} />
                                             <span className="w-10 shrink-0 text-right text-xs tabular-nums text-muted">{Math.round((done / total) * 100)}%</span>
                                         </div>
                                     )}
