@@ -360,7 +360,11 @@ export const api = {
     getGlobalReviewCount: (signal = undefined, etag = null) => conditionalGet(`${API_URL}/projects/review-queue/count`, { signal, etag }),
     // POST /review-queue/resolve?episode_name=X&line_index=N&translated_text=...
     resolveReviewItem: (project, episode, index, translatedText) => axios.post(`${API_URL}/projects/${encodeURIComponent(project)}/review-queue/resolve`, null, { params: { episode_name: episode, line_index: index, ...(translatedText != null ? { translated_text: translatedText } : {}) } }),
-    resolveAllReviewItems: (project) => axios.post(`${API_URL}/projects/${encodeURIComponent(project)}/review-queue/resolve-all`, null, LONG_CALL),
+    resolveAllReviewItems: (project, episode = null) => axios.post(
+        `${API_URL}/projects/${encodeURIComponent(project)}/review-queue/resolve-all`,
+        null,
+        episode ? { params: { episode }, ...LONG_CALL } : LONG_CALL,
+    ),
     // POST /review-queue/save-line?episode_name=X&line_index=N&translated_text=...
     saveReviewLine: (project, episode, index, translatedText) => axios.post(`${API_URL}/projects/${encodeURIComponent(project)}/review-queue/save-line`, null, { params: { episode_name: episode, line_index: index, translated_text: translatedText } }),
     // Wrong-alphabet contamination. The scan is a read-only preview; the repair runs as

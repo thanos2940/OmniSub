@@ -303,3 +303,58 @@ class TestReviewQueueOffLoop:
         assert all(tid != loop_thread_id for tid in observed_threads), (
             f"load_project_metadata ran on event loop thread {loop_thread_id}"
         )
+
+
+class TestResolveAllEpisodeScopeAndEvents:
+    def test_resolve_all_with_episode_only_resolves_target_episode_and_broadcasts_review_updated(self, client, monkeypatch):
+        from utils import event_broadcaster
+
+        _seed_episode("ShowScope", "S01E01", flagged_count=2)
+        _seed_episode("ShowScope", "S01E02", flagged_count=3)
+
+        events = []
+        monkeypatch.setattr(
+            event_broadcaster,
+            "broadcast_event",
+            lambda kind, data=None: events.append((kind, dict(data or {}))),
+        )
+
+        # Resolve only S01E01
+        res = client.post("/projects/ShowScope/review-queue/resolve-all", params={"episode": "S01E01"})
+        assert res.status_code == 200
+        body = res.json()
+        assert body["count"] == 2
+        assert body["episode"] == "S01E01"
+
+        # S01E01 has 0 review items left, S01E02 still has all 3 untouched
+        ep1 = client.get("/projects/ShowScope/review-queue?episode=S01E01&limit=40&offset=0")
+        assert ep1.status_code == 200
+        assert ep1.json()["total"] == 0
+
+        ep2 = client.get("/projects/ShowScope/review-queue?episode=S01E02&limit=40&offset=0")
+        assert ep2.status_code == 200
+        assert ep2.json()["total"] == 3
+
+        # review_updated event emitted with episode scope
+        assert any(
+            kind == "review_updated"
+            and data.get("project_name") == "ShowScope"
+            and data.get("episode") == "S01E01"
+            and data.get("action") == "resolve_all"
+            for kind, data in events
+        )
+
+        # Single resolve also emits review_updated
+        events.clear()
+        single = client.post(
+            "/projects/ShowScope/review-queue/resolve",
+            params={"episode_name": "S01E02", "line_index": 0},
+        )
+        assert single.status_code == 200
+        assert any(
+            kind == "review_updated"
+            and data.get("project_name") == "ShowScope"
+            and data.get("episode") == "S01E02"
+            and data.get("action") == "resolve"
+            for kind, data in events
+        )

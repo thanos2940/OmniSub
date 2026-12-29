@@ -405,6 +405,14 @@ def _invalidate_global_review_cache(project_name: Optional[str] = None):
         invalidate_project_scan_cache(GLOBAL_SCAN_PROJECT_KEY)
 
 
+def _broadcast_review_updated(**data) -> None:
+    try:
+        from utils.event_broadcaster import broadcast_event
+        broadcast_event("review_updated", data)
+    except Exception as e:
+        logger.debug(f"review_updated broadcast failed: {e}")
+
+
 @router.get("/projects/review-queue")
 async def get_global_review_queue(
     force: bool = False,
@@ -565,6 +573,12 @@ async def resolve_review_item(
         _schedule_debounced_review_export(project_name, episode_name, delay=2.5)
 
     _invalidate_global_review_cache(project_name)
+    _broadcast_review_updated(
+        project_name=project_name,
+        episode=episode_name,
+        index=line_index,
+        action="resolve",
+    )
     return {
         "status": "resolved",
         "episode": episode_name,
@@ -575,23 +589,26 @@ async def resolve_review_item(
     }
 
 
-def _resolve_all_review_episodes_sync(project_name: str):
+def _resolve_all_review_episodes_sync(project_name: str, episode: Optional[str] = None):
     """Run index lookup and review-flag clearing off the event loop."""
     from utils import metadata_index
 
     resolved_count = 0
     to_export = []
 
-    ep_names: Optional[List[str]] = None
-    try:
-        pairs = metadata_index.list_with_review(project_name)
-        ep_names = [ep for proj, ep in pairs if proj == project_name]
-        if not ep_names and not metadata_index.is_populated():
-            ep_names = None
-    except Exception:
+    if episode:
+        ep_names: Optional[List[str]] = [episode]
+    else:
         ep_names = None
-    if ep_names is None:
-        ep_names = storage.list_episodes(project_name)
+        try:
+            pairs = metadata_index.list_with_review(project_name)
+            ep_names = [ep for proj, ep in pairs if proj == project_name]
+            if not ep_names and not metadata_index.is_populated():
+                ep_names = None
+        except Exception:
+            ep_names = None
+        if ep_names is None:
+            ep_names = storage.list_episodes(project_name)
 
     for ep_name in ep_names:
         data = storage.load_episode(project_name, ep_name)
@@ -617,11 +634,13 @@ def _resolve_all_review_episodes_sync(project_name: str):
 
 
 @router.post("/projects/{project_name}/review-queue/resolve-all")
-async def resolve_all_review_items(project_name: str):
-    """Mark all review-flagged lines as resolved across all episodes."""
+async def resolve_all_review_items(project_name: str, episode: Optional[str] = None):
+    """Mark review-flagged lines as resolved across all episodes, or a single episode when specified."""
     from services.translation.export_formatter import auto_export_translated_subtitle
 
-    resolved_count, to_export = await asyncio.to_thread(_resolve_all_review_episodes_sync, project_name)
+    resolved_count, to_export = await asyncio.to_thread(
+        _resolve_all_review_episodes_sync, project_name, episode
+    )
     delivered_episodes = []
 
     for ep_name, lines, metadata in to_export:
@@ -645,7 +664,14 @@ async def resolve_all_review_items(project_name: str):
             logger.error(f"Failed to deliver approved subtitle {ep_name}: {e}")
 
     _invalidate_global_review_cache(project_name)
-    return {"status": "resolved", "count": resolved_count, "delivered_episodes": delivered_episodes}
+    event_data = {"project_name": project_name, "action": "resolve_all", "count": resolved_count}
+    if episode:
+        event_data["episode"] = episode
+    _broadcast_review_updated(**event_data)
+    result = {"status": "resolved", "count": resolved_count, "delivered_episodes": delivered_episodes}
+    if episode:
+        result["episode"] = episode
+    return result
 
 
 from pydantic import BaseModel

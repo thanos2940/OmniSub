@@ -138,6 +138,7 @@ const ReviewQueuePanel = ({ projectName }) => {
     const [hasMore, setHasMore] = useState(false);
     const [loadingMore, setLoadingMore] = useState(false);
     const [loading, setLoading] = useState(true);
+    const [loadError, setLoadError] = useState(null);
     const [resolvingId, setResolvingId] = useState(null);
     const [resolvingAll, setResolvingAll] = useState(false);
     const [activeKey, setActiveKey] = useState(null);
@@ -177,6 +178,7 @@ const ReviewQueuePanel = ({ projectName }) => {
         const reqId = ++requestIdRef.current;
         if (!useEtag) {
             setLoading(true);
+            setLoadError(null);
         }
         try {
             const etagToSend = useEtag ? etagRef.current : null;
@@ -185,6 +187,7 @@ const ReviewQueuePanel = ({ projectName }) => {
             if (res?.status === 304) {
                 const headerEtag = res.headers?.etag || res.headers?.ETag;
                 if (headerEtag) etagRef.current = headerEtag;
+                setLoadError(null);
                 return;
             }
             const items = res?.data?.items || [];
@@ -200,12 +203,19 @@ const ReviewQueuePanel = ({ projectName }) => {
                 ? res.data.has_more
                 : false;
             draftsRef.current.clear();
+            setLoadError(null);
             setQueue(items);
             setTotalCount(nextTotal);
             setHasMore(nextHasMore);
             setActiveKey(initialDisplayed.length > 0 ? getRowKey(initialDisplayed[0], effectiveProject) : null);
         } catch (err) {
             console.error("Failed to load review queue", err);
+            if (reqId !== requestIdRef.current) return;
+            if (useEtag && displayedQueueRef.current.length > 0) {
+                latestRef.current.toast.error("Failed to refresh review queue.");
+            } else {
+                setLoadError(err?.response?.data?.detail || err?.message || "Could not load the review queue.");
+            }
         } finally {
             if (reqId === requestIdRef.current && !useEtag) {
                 setLoading(false);
@@ -247,7 +257,7 @@ const ReviewQueuePanel = ({ projectName }) => {
         }
     }, [fetchReviewPage, effectiveProject]);
 
-    const loadSuggestions = async () => {
+    const loadSuggestions = useCallback(async () => {
         if (!effectiveProject) return;
         try {
             const res = await api.getFeedbackSuggestions(effectiveProject);
@@ -255,7 +265,7 @@ const ReviewQueuePanel = ({ projectName }) => {
         } catch (err) {
             console.error("Failed to load suggestions", err);
         }
-    };
+    }, [effectiveProject]);
 
     const displayedQueue = useMemo(() => {
         if (!activeEpisodeFilter) return queue;
@@ -296,7 +306,7 @@ const ReviewQueuePanel = ({ projectName }) => {
         resetScroll();
         loadQueue({ useEtag: false });
         loadSuggestions();
-    }, [effectiveProject, activeEpisodeFilter, loadQueue, resetScroll]);
+    }, [effectiveProject, activeEpisodeFilter, loadQueue, loadSuggestions, resetScroll]);
 
     const effectiveActiveKey = useMemo(() => {
         if (displayedQueue.length === 0) return null;
@@ -527,7 +537,7 @@ const ReviewQueuePanel = ({ projectName }) => {
                     const nIdx = Math.max(0, bIdx - 1);
                     return getRowKey(curDisplayedQueue[nIdx], curEffectiveProject);
                 });
-            } else if (e.key === 'Enter' && e.ctrlKey) {
+            } else if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
                 e.preventDefault();
                 const activeIdx = curActiveKey != null ? curKeyToIndex.get(curActiveKey) : undefined;
                 const activeItem = activeIdx != null ? curDisplayedQueue[activeIdx] : undefined;
@@ -601,14 +611,27 @@ const ReviewQueuePanel = ({ projectName }) => {
 
     const handleResolveAll = async () => {
         if (!effectiveProject) return;
-        if (!(await confirm({
-            title: 'Accept every line to review?', message: `The ${displayTotal} lines waiting here are marked as reviewed and leave the list.`,
-            confirmLabel: 'Accept all',
-        }))) return;
+        const lineNoun = displayTotal === 1 ? 'line' : 'lines';
+        const confirmOptions = activeEpisodeFilter
+            ? {
+                title: `Accept every review line in ${activeEpisodeFilter}?`,
+                message: `The ${displayTotal} ${lineNoun} waiting in ${activeEpisodeFilter} are marked as reviewed and leave the list.`,
+                confirmLabel: 'Accept all',
+            }
+            : {
+                title: 'Accept every line to review?',
+                message: `The ${displayTotal} ${lineNoun} waiting here are marked as reviewed and leave the list.`,
+                confirmLabel: 'Accept all',
+            };
+        if (!(await confirm(confirmOptions))) return;
         setResolvingAll(true);
         try {
-            await api.resolveAllReviewItems(effectiveProject);
-            toast.success("All items resolved");
+            if (activeEpisodeFilter) {
+                await api.resolveAllReviewItems(effectiveProject, activeEpisodeFilter);
+            } else {
+                await api.resolveAllReviewItems(effectiveProject);
+            }
+            toast.success(activeEpisodeFilter ? `Resolved all items in ${activeEpisodeFilter}` : "All items resolved");
             draftsRef.current.clear();
             etagRef.current = null;
             setQueue([]);
@@ -749,7 +772,22 @@ const ReviewQueuePanel = ({ projectName }) => {
                 )}
 
                 <div className="p-0">
-                    {displayedQueue.length === 0 ? (
+                    {loadError && displayedQueue.length === 0 ? (
+                        <div className="text-center py-12 px-4" role="alert">
+                            <div className="inline-flex items-center justify-center w-16 h-16 rounded-full bg-rose-50 dark:bg-rose-900/20 mb-4">
+                                <ShieldAlert size={32} className="text-rose-500" aria-hidden="true" />
+                            </div>
+                            <h4 className="text-lg font-medium text-gray-900 dark:text-white mb-1">Couldn’t load lines to review</h4>
+                            <p className="text-muted text-sm mb-4">{loadError}</p>
+                            <button
+                                type="button"
+                                onClick={() => loadQueue({ useEtag: false })}
+                                className="inline-flex items-center gap-1.5 px-4 py-2 text-sm font-medium rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white transition-colors"
+                            >
+                                <RefreshCw size={14} aria-hidden="true" /> Retry
+                            </button>
+                        </div>
+                    ) : displayedQueue.length === 0 ? (
                         <div className="text-center py-12">
                             <div className="inline-flex items-center justify-center w-16 h-16 rounded-full bg-emerald-50 dark:bg-emerald-900/20 mb-4">
                                 <CheckCircle size={32} className="text-emerald-500" />

@@ -856,6 +856,127 @@ describe('ReviewQueuePanel', () => {
         expect(document.getElementById(`queue-item-${getRowKey(page1[0])}`)).toBeInTheDocument();
         expect(document.getElementById(`queue-item-${getRowKey(page1[1])}`)).toBeInTheDocument();
     });
+
+    it('scopes Resolve All to activeEpisodeFilter and passes episode to api.resolveAllReviewItems (P3-1)', async () => {
+        const ep1Items = [
+            makeItem(0, { episode: 'S01E01', translated: 'Line 1' }),
+            makeItem(1, { episode: 'S01E01', translated: 'Line 2' }),
+        ];
+        api.getReviewQueue.mockResolvedValueOnce({
+            status: 200,
+            headers: {},
+            data: { items: ep1Items, count: 2, total: 2, limit: 40, offset: 0, has_more: false },
+        });
+        dialogs.confirm.mockResolvedValueOnce(true);
+
+        render(
+            <MemoryRouter initialEntries={['/review?project=ShowA&episode=S01E01']}>
+                <ReviewQueuePanel projectName="ShowA" />
+            </MemoryRouter>
+        );
+
+        await waitFor(() => {
+            expect(document.getElementById(`queue-item-${getRowKey(ep1Items[0], 'ShowA')}`)).toBeInTheDocument();
+        });
+
+        fireEvent.click(screen.getByRole('button', { name: /Resolve All/i }));
+
+        await waitFor(() => {
+            expect(dialogs.confirm).toHaveBeenCalledWith(expect.objectContaining({
+                title: expect.stringContaining('S01E01'),
+                message: expect.stringContaining('2 lines'),
+            }));
+            expect(api.resolveAllReviewItems).toHaveBeenCalledWith('ShowA', 'S01E01');
+        });
+    });
+
+    it('shows loadError with Retry button instead of false "all caught up" on fetch failure (P3-10)', async () => {
+        const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+        const recoveredItem = makeItem(0, { translated: 'Recovered line' });
+        api.getReviewQueue
+            .mockRejectedValueOnce(new Error('Network down'))
+            .mockResolvedValueOnce({
+                status: 200,
+                headers: {},
+                data: { items: [recoveredItem], count: 1, total: 1, limit: 40, offset: 0, has_more: false },
+            });
+
+        render(
+            <MemoryRouter>
+                <ReviewQueuePanel projectName="ShowA" />
+            </MemoryRouter>
+        );
+
+        await waitFor(() => {
+            expect(screen.getByRole('alert')).toBeInTheDocument();
+        });
+        expect(screen.getByText(/Network down/i)).toBeInTheDocument();
+        expect(screen.queryByText(/all caught up/i)).not.toBeInTheDocument();
+
+        fireEvent.click(screen.getByRole('button', { name: /Retry/i }));
+
+        await waitFor(() => {
+            expect(document.getElementById(`queue-item-${getRowKey(recoveredItem, 'ShowA')}`)).toBeInTheDocument();
+        });
+        expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+        errorSpy.mockRestore();
+    });
+
+    it('supports Cmd+Enter (metaKey) in ReviewQueuePanel and ReviewLineResolver and editable target translation in Promote to Glossary (P3-10)', async () => {
+        const item = makeItem(0, {
+            original: 'Welcome to the Shadow Garden, hero.',
+            translated: 'Καλώς ήρθες στον Κήπο των Σκιών, ήρωα.',
+        });
+        api.getReviewQueue.mockResolvedValueOnce({
+            status: 200,
+            headers: {},
+            data: { items: [item], count: 1, total: 1, limit: 40, offset: 0, has_more: false },
+        });
+
+        render(
+            <MemoryRouter>
+                <ReviewQueuePanel projectName="ShowA" />
+            </MemoryRouter>
+        );
+
+        const rowKey = getRowKey(item, 'ShowA');
+        await waitFor(() => {
+            expect(document.getElementById(`queue-item-${rowKey}`)).toBeInTheDocument();
+        });
+
+        // Promote to Glossary opens a modal with BOTH source term and target translation editable
+        fireEvent.click(screen.getByRole('button', { name: /Promote to Glossary/i }));
+        const termInput = screen.getByLabelText(/English term or phrase/i);
+        const translationInput = screen.getByLabelText(/Target translation/i);
+        expect(termInput.value).toBe('Welcome to the Shadow Garden, hero.');
+        expect(translationInput.value).toBe('Καλώς ήρθες στον Κήπο των Σκιών, ήρωα.');
+
+        fireEvent.change(termInput, { target: { value: 'Shadow Garden' } });
+        fireEvent.change(translationInput, { target: { value: 'Κήπος των Σκιών' } });
+        fireEvent.click(screen.getByRole('button', { name: /Add term/i }));
+
+        await waitFor(() => {
+            expect(api.acceptFeedbackSuggestion).toHaveBeenCalledWith('ShowA', {
+                term: 'Shadow Garden',
+                translation: 'Κήπος των Σκιών',
+                type: 'other',
+                gender: 'n/a',
+            });
+        });
+
+        // Cmd+Enter inside ReviewLineResolver textarea resolves the item
+        const textarea = document.getElementById(`queue-item-${rowKey}`).querySelector('textarea');
+        fireEvent.keyDown(textarea, { key: 'Enter', metaKey: true });
+
+        await waitFor(() => {
+            expect(api.resolveReviewItem).toHaveBeenCalledWith(
+                'ShowA',
+                'S01E01',
+                0,
+                'Καλώς ήρθες στον Κήπο των Σκιών, ήρωα.'
+            );
+        });
+    });
 });
 
 describe('ReviewLineResolver conformance cancellation and race protection', () => {
