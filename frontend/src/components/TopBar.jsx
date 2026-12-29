@@ -6,7 +6,7 @@ import { usePoll } from '../hooks/usePoll';
 import ActivityIndicator from './activity/ActivityIndicator';
 import { CountBadge } from './ui';
 
-const REVIEW_EVENTS = ['queue_updated', 'agent_submission', 'task_completed'];
+const REVIEW_EVENTS = ['queue_updated', 'agent_submission', 'task_completed', 'review_updated'];
 
 const linkClass = ({ isActive }) => [
     'relative inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-sm font-medium transition-colors',

@@ -38,6 +38,7 @@ from utils.translation_lookup import get_entry_translation
 
 _DIGIT_RE = re.compile(r"\d+")
 _ASS_TAG_BLOCK_RE = re.compile(r"\{[^}]*\}")
+_HTML_TAG_RE = re.compile(r"<[^>]+>")
 
 # Anchors shorter than this (as a string) are too weak to stand alone as the sole
 # evidence for a one-line finding — a coincidental single-digit match is common.
@@ -95,7 +96,7 @@ def _anchors(text: str, verbatim_pattern: Optional[re.Pattern] = None) -> set:
     Each anchor is a typed tuple so a digit run and a glossary term can never
     collide: ``("d", "1985")`` / ``("g", "sephiroth")``.
     """
-    clean = _ASS_TAG_BLOCK_RE.sub(" ", text or "")
+    clean = _HTML_TAG_RE.sub(" ", _ASS_TAG_BLOCK_RE.sub(" ", text or ""))
     out = set()
     for d in _DIGIT_RE.findall(clean):
         out.add(("d", d))
@@ -291,7 +292,8 @@ def filter_by_source_echo(parsed_items: List[Dict], source_texts: List[str],
             kept.append(item)
             continue
         matches_neighbour = any(
-            _echo_consistent(echo, source_texts[i0 + d])
+            bool(_echo_tokens(source_texts[i0 + d], 8))
+            and _echo_consistent(echo, source_texts[i0 + d])
             for d in range(-max_delta, max_delta + 1)
             if d != 0 and 0 <= i0 + d < n
         )

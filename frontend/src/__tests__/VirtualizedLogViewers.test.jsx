@@ -357,6 +357,32 @@ describe('QueueLogsModal virtualization, copy, and ActivityPage polling isolatio
         expect(toast.info).toHaveBeenCalledWith('Log copied.');
     });
 
+    it('copies without navigator.clipboard (plain HTTP): the text is selected inside the open dialog, outside it is inert', async () => {
+        Object.defineProperty(navigator, 'clipboard', { configurable: true, value: undefined });
+        const copied = [];
+        document.execCommand = vi.fn(() => {
+            const field = document.querySelector('textarea');
+            copied.push({ text: field.value, inDialog: !!field.closest('dialog[open]') });
+            return copied.length === 1;
+        });
+        try {
+            render(<QueueLogsModal logs={{ title: 'Episode 01', lines: ['first', 'second'] }} onClose={vi.fn()} />);
+            const button = screen.getByRole('button', { name: /copy/i });
+
+            await act(async () => { fireEvent.click(button); });
+            expect(copied).toEqual([{ text: 'first\nsecond', inDialog: true }]);
+            expect(toast.info).toHaveBeenCalledWith('Log copied.');
+            expect(toast.error).not.toHaveBeenCalled();
+            expect(document.querySelector('textarea')).toBeNull();
+
+            await act(async () => { fireEvent.click(button); });   // the browser refuses
+            expect(toast.error).toHaveBeenCalledWith('Could not copy the log.');
+            expect(document.querySelector('textarea')).toBeNull();
+        } finally {
+            delete document.execCommand;
+        }
+    });
+
     it('commits zero QueueLogsModal updates and zero regex calls across 8 unchanged ActivityPage polling ticks', async () => {
         const lines1000 = makeJobLines(1000);
         api.getQueue.mockResolvedValue({
@@ -450,5 +476,42 @@ describe('QueueLogsModal virtualization, copy, and ActivityPage polling isolatio
         });
 
         expect(modalCommits).toBeGreaterThan(commitsAfterOpen);
+    });
+
+    it('preserves fetched queue logs when synthesized bg_ card has empty logs', async () => {
+        const fetchedLines = ['[queue] Loaded episode', '[queue] Translating batch 1'];
+        mockJobsState.activeJobs = {
+            bg_42: { id: 'bg_42', status: 'running', progress: 25, logs: [] },
+        };
+        api.getQueue.mockResolvedValue({
+            status: 200,
+            headers: { etag: 'W/"q-2"' },
+            data: {
+                items: [{ id: 42, status: 'running', title: 'Episode 42' }],
+                summary: {},
+                rate_limits: {},
+                paused: false,
+            },
+        });
+        api.getQueueItemLogs.mockResolvedValue({ data: { logs: fetchedLines } });
+
+        render(
+            <MemoryRouter>
+                <ActivityPage />
+            </MemoryRouter>
+        );
+        await act(async () => {
+            await Promise.resolve();
+            await Promise.resolve();
+        });
+
+        await act(async () => {
+            fireEvent.click(screen.getByRole('button', { name: /View Logs 42/i }));
+            await Promise.resolve();
+        });
+
+        expect(api.getQueueItemLogs).toHaveBeenCalledWith(42);
+        expect(screen.getByText('[queue] Loaded episode')).toBeInTheDocument();
+        expect(screen.getByText('[queue] Translating batch 1')).toBeInTheDocument();
     });
 });

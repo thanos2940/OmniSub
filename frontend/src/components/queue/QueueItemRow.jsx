@@ -78,7 +78,7 @@ function StatusCell({ item, live }) {
             {item.status === 'running' && !live?.orphaned && (
                 <div className="w-full max-w-[16rem]">
                     <div className="flex items-center gap-2">
-                        <ProgressBar value={Math.max(3, item.progress || 0)} />
+                        <ProgressBar value={Math.max(3, item.progress || 0)} label={`${item.project_name} ${item.episode_name} progress`} />
                         <span className="w-9 shrink-0 text-right text-xs tabular-nums text-gray-600 dark:text-gray-300">{Math.round(item.progress || 0)}%</span>
                     </div>
                     <div className="mt-1 flex flex-wrap gap-x-2 text-xs text-gray-500 dark:text-gray-400">

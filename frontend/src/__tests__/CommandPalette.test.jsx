@@ -29,6 +29,8 @@ vi.mock('lucide-react', async (importOriginal) => {
 
 const toast = { success: vi.fn(), error: vi.fn(), info: vi.fn(), warning: vi.fn() };
 vi.mock('../context/ToastContext', () => ({ useToast: () => toast }));
+const jobActions = { addJob: vi.fn() };
+vi.mock('../context/JobContext', () => ({ useJobActions: () => jobActions }));
 
 vi.mock('../api', () => ({
     api: {
