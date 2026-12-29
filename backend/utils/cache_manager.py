@@ -26,9 +26,11 @@ import logging
 import os
 import threading
 import weakref
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, Generator, List, Optional, Sequence, Set, Tuple
+from typing import Any, Dict, Generator, Iterable, List, Optional, Sequence, Set, Tuple
 
 from google import genai
 from google.genai import types as genai_types
@@ -568,6 +570,110 @@ def _is_rate_limit_error(exc: Exception) -> bool:
     )
 
 
+_pinned_cache_names_lock = threading.Lock()
+_pinned_cache_names: Counter[str] = Counter()
+_deferred_orphan_deletes: Set[str] = set()
+
+
+def is_cache_pinned(cache_name: Optional[str]) -> bool:
+    """Return True if ``cache_name`` is currently pinned by an active in-flight consumer."""
+    if not isinstance(cache_name, str) or not cache_name.strip():
+        return False
+    with _pinned_cache_names_lock:
+        return _pinned_cache_names.get(cache_name.strip(), 0) > 0
+
+
+def _defer_if_pinned(cache_name: Optional[str]) -> bool:
+    """If ``cache_name`` is currently pinned, record it for deferred deletion on unpin and return True."""
+    if not isinstance(cache_name, str) or not cache_name.strip():
+        return False
+    cleaned = cache_name.strip()
+    with _pinned_cache_names_lock:
+        if _pinned_cache_names.get(cleaned, 0) > 0:
+            _deferred_orphan_deletes.add(cleaned)
+            return True
+    return False
+
+
+def _filter_unpinned_cache_names(cache_names: Sequence[str]) -> List[str]:
+    """Return deduped unpinned cache names; defer any currently pinned names until unpin."""
+    unique_names = _dedupe_cache_names(cache_names)
+    if not unique_names:
+        return []
+    unpinned: List[str] = []
+    with _pinned_cache_names_lock:
+        for name in unique_names:
+            if _pinned_cache_names.get(name, 0) > 0:
+                _deferred_orphan_deletes.add(name)
+            else:
+                unpinned.append(name)
+    return unpinned
+
+
+def _dispatch_unpinned_deletes(cache_names: Sequence[str]) -> None:
+    """Delete newly unpinned deferred orphans (async task when on a running loop, sync otherwise)."""
+    unique_names = _dedupe_cache_names(cache_names)
+    if not unique_names:
+        return
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        _delete_orphaned_remote_caches(unique_names)
+        return
+    active_tasks = _get_background_delete_tasks()
+    for name in unique_names:
+        task = loop.create_task(
+            _delete_remote_cache_with_timeout(name, timeout=REMOTE_DELETE_TIMEOUT_SECONDS),
+            name=f"cache-delete:{name}",
+        )
+        active_tasks.add(task)
+
+        def _on_done(done_task: asyncio.Task, _bucket: Set[asyncio.Task] = active_tasks) -> None:
+            _bucket.discard(done_task)
+            _consume_future_exception(done_task)
+
+        task.add_done_callback(_on_done)
+
+
+@contextmanager
+def pin_cache_names(cache_names: Iterable[Optional[str]]) -> Generator[None, None, None]:
+    """Refcounted guard preventing remote deletion of active cache handles while in use.
+
+    Any evicted or overwritten remote cache whose deletion is deferred while pinned is
+    automatically cleaned up best-effort once the final pin on that handle is released.
+    """
+    unique_names = _dedupe_cache_names([n for n in cache_names if isinstance(n, str)])
+    if not unique_names:
+        yield
+        return
+    with _pinned_cache_names_lock:
+        for name in unique_names:
+            _pinned_cache_names[name] += 1
+    try:
+        yield
+    finally:
+        released_orphans: List[str] = []
+        with _pinned_cache_names_lock:
+            for name in unique_names:
+                remaining = _pinned_cache_names.get(name, 0) - 1
+                if remaining <= 0:
+                    _pinned_cache_names.pop(name, None)
+                    if name in _deferred_orphan_deletes:
+                        _deferred_orphan_deletes.discard(name)
+                        released_orphans.append(name)
+                else:
+                    _pinned_cache_names[name] = remaining
+        if released_orphans:
+            _dispatch_unpinned_deletes(released_orphans)
+
+
+def clear_pinned_cache_names() -> None:
+    """Clear pinned cache handles and deferred orphan deletes (intended for tests)."""
+    with _pinned_cache_names_lock:
+        _pinned_cache_names.clear()
+        _deferred_orphan_deletes.clear()
+
+
 def _delete_remote_cache(cache_name: str) -> None:
     """Best-effort delete of a single remote Gemini cached content handle.
 
@@ -576,6 +682,9 @@ def _delete_remote_cache(cache_name: str) -> None:
     report backoff and latch daily exhaustion.
     """
     if not cache_name:
+        return
+    if _defer_if_pinned(cache_name):
+        logger.debug(f"Deferring delete of pinned cache: {cache_name}")
         return
     try:
         client = _get_client()
@@ -790,7 +899,7 @@ async def _schedule_remote_cache_deletes(
     returning while slow RPCs continue in the background without blocking the caller or
     stalling the event loop.
     """
-    unique_names = _dedupe_cache_names(cache_names)
+    unique_names = _filter_unpinned_cache_names(cache_names)
     if not unique_names:
         return []
 
@@ -1169,7 +1278,7 @@ def _merge_and_save_cache_metadata(
 
 def _delete_orphaned_remote_caches(cache_names: Sequence[str]) -> None:
     """Best-effort sync delete of orphaned remote caches; swallows all errors (including rate limits)."""
-    for name in _dedupe_cache_names(cache_names):
+    for name in _filter_unpinned_cache_names(cache_names):
         try:
             _delete_remote_cache(name)
         except Exception as e:
@@ -1837,6 +1946,9 @@ def get_or_create_cache(
                     limiter,
                 )
             elif op == "delete":
+                if _defer_if_pinned(arg):
+                    logger.debug(f"Deferring delete of pinned cache: {arg}")
+                    continue
                 try:
                     rate_limited_call_sync(lambda arg=arg: _delete_remote_cache(arg), limiter)
                 except DailyLimitExhausted:
@@ -2017,6 +2129,9 @@ async def get_or_create_cache_async(
                         limiter,
                     )
                 elif op == "delete":
+                    if _defer_if_pinned(arg):
+                        logger.debug(f"Deferring delete of pinned cache: {arg}")
+                        continue
                     mutated_remote = True
                     try:
                         await rate_limited_call(

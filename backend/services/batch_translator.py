@@ -2013,126 +2013,150 @@ class BatchTranslator:
                             payload.append(self._to_inline_request(req, request_model))
                     return lambda: asyncio.to_thread(client.batches.create, model=request_model, src=payload)
 
-                try:
+                from utils.cache_manager import pin_cache_names
+
+                with pin_cache_names(attached_groups.values()):
                     try:
-                        job = await rate_limited_call(_build_create_call(), rate_limiter=limiter)
-                    except Exception as first_exc:
-                        if not (attached_groups and is_stale_cache_error(first_exc)):
-                            raise
-                        logger.warning(
-                            f"Batch submit rejected due to stale Gemini context cache "
-                            f"({str(first_exc)[:160]}); invalidating cache slot(s) and retrying uncached."
-                        )
-                        for gkey in await self._invalidate_stale_batch_caches(
-                            window_ctx, attached_groups, str(first_exc)
-                        ):
-                            attached_groups.pop(gkey, None)
-                        job = await rate_limited_call(_build_create_call(), rate_limiter=limiter)
-                    name = getattr(job, "name", None)
-                except DailyLimitExhausted as e:
-                    logger.warning(
-                        f"Batch submit halted by batch daily quota exhaustion for model {submit_model} ({e}); "
-                        f"deferring {len(model_plans)} item(s) until batch quota resets."
-                    )
-                    await asyncio.to_thread(
-                        self._defer_daily_limit_items,
-                        model_plans,
-                        str(e),
-                        e.reset_time,
-                    )
-                    return {
-                        "submitted": False,
-                        "daily_exhausted": e,
-                        "completed_plans": [],
-                        "applied": 0,
-                    }
-                except Exception as e:
-                    err = str(e)
-                    if "FAILED_PRECONDITION" in err or "Precondition check failed" in err:
-                        logger.error(
-                            "Batch API unavailable: FAILED_PRECONDITION — the Gemini Batch API "
-                            "requires a Google Cloud project with billing enabled (not a simple API key). "
-                            "Disable batch_api_enabled in Settings or upgrade to a Cloud project key. "
-                            f"Re-pending {len(model_plans)} item(s) for the live worker."
-                        )
-                    else:
-                        logger.error(f"Batch submit failed for {submit_model} ({e}); re-pending {len(model_plans)} item(s).")
-                    await asyncio.to_thread(self._repend_items, list(model_plans))
-                    return {
-                        "submitted": False,
-                        "daily_exhausted": None,
-                        "completed_plans": [],
-                        "applied": 0,
-                    }
-
-                group_completed_plans: List[_ItemPlan] = []
-                group_applied = 0
-                handled_ids: Set[str] = set()
-
-                try:
-                    # Poll (bounded by consecutive error cap, wall-clock timeout, non-retryable 4xx, and an iteration safety cap).
-                    # Deliberately NOT routed through any rate limiter so status polls never consume daily counts.
-                    poll_started = time.monotonic()
-                    consecutive_errors = 0
-                    completed_job = None
-                    for _ in range(max_polls):
-                        elapsed = time.monotonic() - poll_started
-                        if elapsed >= max_wait_seconds:
-                            logger.error(
-                                f"Batch {name} exceeded max wait ({max_wait_seconds:.0f}s); "
-                                f"re-pending {len(model_plans)} item(s)."
-                            )
-                            await self._cancel_remote_batch(client, name)
-                            await asyncio.to_thread(self._repend_items, list(model_plans))
-                            handled_ids.update(model_plans)
-                            break
-                        await asyncio.sleep(min(poll, max_wait_seconds - elapsed))
                         try:
-                            job = await asyncio.to_thread(client.batches.get, name=name)
-                        except Exception as e:
-                            if self._is_non_retryable_poll_error(e):
+                            job = await rate_limited_call(_build_create_call(), rate_limiter=limiter)
+                        except Exception as first_exc:
+                            if not (attached_groups and is_stale_cache_error(first_exc)):
+                                raise
+                            logger.warning(
+                                f"Batch submit rejected due to stale Gemini context cache "
+                                f"({str(first_exc)[:160]}); invalidating cache slot(s) and retrying uncached."
+                            )
+                            for gkey in await self._invalidate_stale_batch_caches(
+                                window_ctx, attached_groups, str(first_exc)
+                            ):
+                                attached_groups.pop(gkey, None)
+                            job = await rate_limited_call(_build_create_call(), rate_limiter=limiter)
+                        name = getattr(job, "name", None)
+                    except DailyLimitExhausted as e:
+                        logger.warning(
+                            f"Batch submit halted by batch daily quota exhaustion for model {submit_model} ({e}); "
+                            f"deferring {len(model_plans)} item(s) until batch quota resets."
+                        )
+                        await asyncio.to_thread(
+                            self._defer_daily_limit_items,
+                            model_plans,
+                            str(e),
+                            e.reset_time,
+                        )
+                        return {
+                            "submitted": False,
+                            "daily_exhausted": e,
+                            "completed_plans": [],
+                            "applied": 0,
+                        }
+                    except Exception as e:
+                        err = str(e)
+                        if "FAILED_PRECONDITION" in err or "Precondition check failed" in err:
+                            logger.error(
+                                "Batch API unavailable: FAILED_PRECONDITION — the Gemini Batch API "
+                                "requires a Google Cloud project with billing enabled (not a simple API key). "
+                                "Disable batch_api_enabled in Settings or upgrade to a Cloud project key. "
+                                f"Re-pending {len(model_plans)} item(s) for the live worker."
+                            )
+                        else:
+                            logger.error(f"Batch submit failed for {submit_model} ({e}); re-pending {len(model_plans)} item(s).")
+                        await asyncio.to_thread(self._repend_items, list(model_plans))
+                        return {
+                            "submitted": False,
+                            "daily_exhausted": None,
+                            "completed_plans": [],
+                            "applied": 0,
+                        }
+
+                    group_completed_plans: List[_ItemPlan] = []
+                    group_applied = 0
+                    handled_ids: Set[str] = set()
+
+                    try:
+                        # Poll (bounded by consecutive error cap, wall-clock timeout, non-retryable 4xx, and an iteration safety cap).
+                        # Deliberately NOT routed through any rate limiter so status polls never consume daily counts.
+                        poll_started = time.monotonic()
+                        consecutive_errors = 0
+                        completed_job = None
+                        for _ in range(max_polls):
+                            elapsed = time.monotonic() - poll_started
+                            if elapsed >= max_wait_seconds:
                                 logger.error(
-                                    f"Batch {name} hit non-retryable poll error ({e}); "
+                                    f"Batch {name} exceeded max wait ({max_wait_seconds:.0f}s); "
                                     f"re-pending {len(model_plans)} item(s)."
-                                )
-                                await asyncio.to_thread(self._repend_items, list(model_plans))
-                                handled_ids.update(model_plans)
-                                break
-                            consecutive_errors += 1
-                            if consecutive_errors >= max_consecutive_errors:
-                                logger.error(
-                                    f"Batch {name} hit {consecutive_errors} consecutive poll error(s) "
-                                    f"(cap={max_consecutive_errors}, last={e}); re-pending {len(model_plans)} item(s)."
                                 )
                                 await self._cancel_remote_batch(client, name)
                                 await asyncio.to_thread(self._repend_items, list(model_plans))
                                 handled_ids.update(model_plans)
                                 break
-                            logger.warning(
-                                f"Batch poll error ({consecutive_errors}/{max_consecutive_errors}) ({e}); will retry."
-                            )
-                            continue
-                        consecutive_errors = 0
-                        state = str(getattr(job, "state", "")).upper()
-                        if any(s in state for s in ("SUCCEEDED", "COMPLETED", "DONE")):
-                            completed_job = job
-                            break
-                        if any(s in state for s in ("FAILED", "CANCELLED", "EXPIRED", "ERROR")):
-                            job_err = getattr(job, "error", None)
-                            if attached_groups and job_err and is_stale_cache_error(Exception(str(job_err))):
+                            await asyncio.sleep(min(poll, max_wait_seconds - elapsed))
+                            try:
+                                job = await asyncio.to_thread(client.batches.get, name=name)
+                            except Exception as e:
+                                if self._is_non_retryable_poll_error(e):
+                                    logger.error(
+                                        f"Batch {name} hit non-retryable poll error ({e}); "
+                                        f"re-pending {len(model_plans)} item(s)."
+                                    )
+                                    await asyncio.to_thread(self._repend_items, list(model_plans))
+                                    handled_ids.update(model_plans)
+                                    break
+                                consecutive_errors += 1
+                                if consecutive_errors >= max_consecutive_errors:
+                                    logger.error(
+                                        f"Batch {name} hit {consecutive_errors} consecutive poll error(s) "
+                                        f"(cap={max_consecutive_errors}, last={e}); re-pending {len(model_plans)} item(s)."
+                                    )
+                                    await self._cancel_remote_batch(client, name)
+                                    await asyncio.to_thread(self._repend_items, list(model_plans))
+                                    handled_ids.update(model_plans)
+                                    break
                                 logger.warning(
-                                    f"Batch {name} failed with stale cache error ({str(job_err)[:160]}); "
-                                    "invalidating cache slot(s) before re-pending."
+                                    f"Batch poll error ({consecutive_errors}/{max_consecutive_errors}) ({e}); will retry."
                                 )
-                                await self._invalidate_stale_batch_caches(window_ctx, attached_groups, str(job_err))
-                            logger.error(f"Batch {name} state {state}; re-pending.")
+                                continue
+                            consecutive_errors = 0
+                            state = str(getattr(job, "state", "")).upper()
+                            if any(s in state for s in ("SUCCEEDED", "COMPLETED", "DONE")):
+                                completed_job = job
+                                break
+                            if any(s in state for s in ("FAILED", "CANCELLED", "EXPIRED", "ERROR")):
+                                job_err = getattr(job, "error", None)
+                                if attached_groups and job_err and is_stale_cache_error(Exception(str(job_err))):
+                                    logger.warning(
+                                        f"Batch {name} failed with stale cache error ({str(job_err)[:160]}); "
+                                        "invalidating cache slot(s) before re-pending."
+                                    )
+                                    await self._invalidate_stale_batch_caches(window_ctx, attached_groups, str(job_err))
+                                logger.error(f"Batch {name} state {state}; re-pending.")
+                                await asyncio.to_thread(self._repend_items, list(model_plans))
+                                handled_ids.update(model_plans)
+                                break
+                        else:
+                            await self._cancel_remote_batch(client, name)
                             await asyncio.to_thread(self._repend_items, list(model_plans))
                             handled_ids.update(model_plans)
-                            break
-                    else:
-                        await self._cancel_remote_batch(client, name)
-                        await asyncio.to_thread(self._repend_items, list(model_plans))
-                        handled_ids.update(model_plans)
+                    except Exception as group_err:
+                        remaining_ids = [item_id for item_id in model_plans if item_id not in handled_ids]
+                        logger.error(
+                            f"Batch: unexpected error in model group {submit_model} ({group_err}); "
+                            f"re-pending {len(remaining_ids)} remaining item(s)."
+                        )
+                        if remaining_ids:
+                            try:
+                                await asyncio.to_thread(self._repend_items, remaining_ids)
+                            except Exception as repend_err:
+                                logger.warning(
+                                    f"Batch: failed re-pending remaining items for {submit_model}: {repend_err}"
+                                )
+                        return {
+                            "submitted": True,
+                            "daily_exhausted": None,
+                            "completed_plans": group_completed_plans,
+                            "applied": group_applied,
+                        }
+
+                try:
 
                     if completed_job is None:
                         return {

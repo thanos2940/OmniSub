@@ -4829,3 +4829,164 @@ def test_concurrent_model_groups_share_batch_io_concurrency_cap_during_finalizat
     assert bt.queue.repended == []
     assert write_active["max"] == 2
 
+
+def test_run_once_pins_attached_cache_during_batch_poll_and_defers_eviction_delete(tmp_path, monkeypatch):
+    """Active batch job pins its attached remote cache during submit+poll so concurrent
+    slot eviction/overwrite defers remote deletion until polling completes."""
+    import asyncio
+    import types
+    from datetime import datetime, timedelta, timezone
+    from services import batch_translator as bt_mod
+    from utils import cache_manager as cm, gemini_clients, storage
+
+    cm.clear_pinned_cache_names()
+    gemini_clients.clear_shared_clients()
+    proj_dir = tmp_path / "projects"
+    proj_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(storage, "PROJECTS_DIR", proj_dir)
+
+    project_name = "PinnedBatchPollShow"
+    model = "gemini-2.5-flash"
+    attached_handle = "cachedContents/in-flight-batch-handle"
+    now = datetime.now(timezone.utc)
+    slot_key = cm._make_slot_key(model, "Greek", True)
+
+    storage.create_project(
+        project_name,
+        {
+            "show_name": project_name,
+            "target_language": "Greek",
+            "glossary": {"terms": []},
+            "context_guide": "Guide.",
+            "context_cache_name": attached_handle,
+            "context_cache_slots": {
+                slot_key: {
+                    "name": attached_handle,
+                    "fingerprint": "fp-old",
+                    "expiry": (now + timedelta(hours=2)).isoformat(),
+                    "last_used": now.isoformat(),
+                    "failed_fingerprint": None,
+                    "retry_after": None,
+                    "non_retryable": False,
+                    "last_error": None,
+                }
+            },
+        },
+    )
+
+    deleted = []
+    poll_observations = []
+    monkeypatch.setattr(cm, "_delete_remote_cache", lambda name: deleted.append(name))
+
+    class FakeQueue:
+        def __init__(self):
+            self.repended = []
+            self.updated = []
+
+        def claim_backlog_window(self, n):
+            return [{"id": "pin-item-1", "project_name": project_name, "episode_name": "E01"}]
+
+        def repend(self, item_id):
+            self.repended.append(item_id)
+
+        def update_status(self, item_id, **kwargs):
+            self.updated.append((item_id, kwargs))
+
+    poll_calls = {"n": 0}
+
+    class FakeBatches:
+        def create(self, model, src):
+            assert cm.is_cache_pinned(attached_handle) is True
+            return types.SimpleNamespace(name="batches/pinned-job")
+
+        def get(self, name):
+            poll_calls["n"] += 1
+            if poll_calls["n"] == 1:
+                # Concurrent glossary/slot overwrite while batch job is still RUNNING on Gemini.
+                cm.persist_cache_metadata(
+                    project_name,
+                    {
+                        "context_cache_name": "cachedContents/newer-live-handle",
+                        "context_cache_slots": {
+                            slot_key: {
+                                "name": "cachedContents/newer-live-handle",
+                                "fingerprint": "fp-new",
+                                "expiry": (now + timedelta(hours=2)).isoformat(),
+                                "last_used": (now + timedelta(seconds=30)).isoformat(),
+                                "failed_fingerprint": None,
+                                "retry_after": None,
+                                "non_retryable": False,
+                                "last_error": None,
+                            }
+                        },
+                    },
+                    slot_key=slot_key,
+                )
+                poll_observations.append((cm.is_cache_pinned(attached_handle), list(deleted)))
+                return types.SimpleNamespace(name=name, state="JOB_STATE_RUNNING")
+            return types.SimpleNamespace(
+                name=name,
+                state="JOB_STATE_SUCCEEDED",
+                dest=types.SimpleNamespace(
+                    inlined_responses=[types.SimpleNamespace(response=types.SimpleNamespace(text="1| Γεια"))]
+                ),
+            )
+
+    class FakeClient:
+        def __init__(self):
+            self.batches = FakeBatches()
+
+    def fake_plan_item(it, cfg):
+        rows = _timed_rows(["Hello"])
+        plan = _ItemPlan(it, rows, "el", True, 1, model=model, target_name="Greek")
+        req = TranslationRequest(
+            system_instruction="SYS",
+            prompt="1| Hello",
+            response_schema=None,
+            expected_count=1,
+            structured=False,
+            index_map=[0],
+        )
+        return plan, [req]
+
+    async def fake_resolve_window_caches(items, config, window_ctx, **kwargs):
+        window_ctx.caches[(project_name, "el", model)] = attached_handle
+
+    async def fast_sleep(_):
+        return None
+
+    import google.genai as real_genai
+    monkeypatch.setattr(real_genai, "Client", FakeClient)
+    monkeypatch.setattr("services.engine_policy.takes_queue", lambda engine, cfg: True)
+    monkeypatch.setattr(bt_mod.asyncio, "sleep", fast_sleep)
+
+    bt = BatchTranslator()
+    bt.queue = FakeQueue()
+    monkeypatch.setattr(bt, "_over_budget", lambda cfg: False)
+    monkeypatch.setattr(bt, "_plan_item", fake_plan_item)
+    monkeypatch.setattr(bt, "_resolve_window_caches", fake_resolve_window_caches)
+    monkeypatch.setattr(bt, "_write_target", lambda plan, stats=None: 0)
+
+    async def _exercise():
+        applied = await bt.run_once({
+            "batch_api_enabled": True,
+            "queue_worker_paused": False,
+            "context_cache_enabled": True,
+            "default_translation_model": model,
+        })
+        await cm.drain_background_cache_deletes(timeout=2.0)
+        return applied
+
+    try:
+        applied = asyncio.run(_exercise())
+        assert applied == 1
+        assert bt.queue.repended == []
+        # During polling, the handle was pinned and NOT deleted when overwritten.
+        assert poll_observations == [(True, [])]
+        # After polling finished and pin exited, the deferred orphan WAS deleted.
+        assert cm.is_cache_pinned(attached_handle) is False
+        assert deleted == [attached_handle]
+    finally:
+        cm.clear_pinned_cache_names()
+        gemini_clients.clear_shared_clients()
+
