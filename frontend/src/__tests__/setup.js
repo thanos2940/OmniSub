@@ -14,7 +14,9 @@ if (globalThis.jsdom?.window) {
 // jsdom has <dialog> but not its modal methods: open/close it by the attribute, as a browser would show it.
 if (typeof HTMLDialogElement !== 'undefined') {
     const proto = HTMLDialogElement.prototype;
+    let polyfilled = false;
     if (typeof proto.showModal !== 'function') {
+        polyfilled = true;
         proto.showModal = function showModal() { this.setAttribute('open', ''); };
     }
     if (typeof proto.show !== 'function') {
@@ -26,5 +28,17 @@ if (typeof HTMLDialogElement !== 'undefined') {
             this.removeAttribute('open');
             this.dispatchEvent(new Event('close'));
         };
+    }
+    // Mirror browser Escape -> cancel event on the topmost open <dialog> when showModal is polyfilled.
+    if (polyfilled && typeof window !== 'undefined') {
+        window.addEventListener('keydown', (e) => {
+            if (e.key !== 'Escape' || e.defaultPrevented) return;
+            const dialogs = document.querySelectorAll('dialog[open]');
+            const top = dialogs[dialogs.length - 1];
+            if (!top) return;
+            const cancelEvent = new Event('cancel', { cancelable: true });
+            const notPrevented = top.dispatchEvent(cancelEvent);
+            if (notPrevented) top.close();
+        });
     }
 }

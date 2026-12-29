@@ -217,11 +217,11 @@ export default function LogsPanel() {
                 </div>
 
                 {inlineError && (
-                    <p className="text-xs text-rose-600 dark:text-rose-400">{inlineError}</p>
+                    <p role="alert" className="text-xs text-rose-600 dark:text-rose-400">{inlineError}</p>
                 )}
 
                 {missing ? (
-                    <p className="rounded-lg bg-gray-50 p-4 text-sm text-gray-600 dark:bg-gray-900 dark:text-gray-300">This log has not been written yet.</p>
+                    <p role="status" className="rounded-lg bg-gray-50 p-4 text-sm text-gray-600 dark:bg-gray-900 dark:text-gray-300">This log has not been written yet.</p>
                 ) : (
                     <VirtualizedLogList
                         ref={box}

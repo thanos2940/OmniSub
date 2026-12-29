@@ -129,6 +129,11 @@ def _ensure_schema(conn) -> None:
     conn.execute("CREATE INDEX IF NOT EXISTS idx_llm_usage_ts ON llm_usage(ts)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_llm_usage_proj ON llm_usage(project, episode)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_llm_usage_ver ON llm_usage(app_version, commit_sha, ts)")
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_llm_usage_trans_ts "
+        "ON llm_usage(ts, project, episode, cost_usd) "
+        "WHERE role = 'translation' AND episode IS NOT NULL"
+    )
 
     conn.execute("""
         CREATE TABLE IF NOT EXISTS episode_runs (
@@ -490,7 +495,7 @@ def summary(days: int = 30) -> Dict:
                        SELECT project, episode, SUM(cost_usd) AS ep_cost, COUNT(*) AS ep_calls
                        FROM llm_usage
                        WHERE ts >= ? AND episode IS NOT NULL AND role = 'translation'
-                       GROUP BY project, episode)""",
+                       GROUP BY +project, +episode)""",
                 (cutoff_iso,),
             ).fetchone()
             p_tot = int(row["p"] or 0)

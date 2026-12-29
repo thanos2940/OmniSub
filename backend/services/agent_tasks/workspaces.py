@@ -128,21 +128,39 @@ class WorkspacesMixin:
     def _claim_specific(self, queue_item_id: str) -> Optional[Dict[str, Any]]:
         q = TranslationQueue()
         with q._conn() as conn:
-            # 'queued' is a pending item someone pressed Continue / Run Now on.
-            row = conn.execute("SELECT * FROM translation_queue WHERE id = ? AND status IN ('pending', 'queued')",
-                               (queue_item_id,)).fetchone()
-            if not row:
-                return None
-            now = _now()
-            cur = conn.execute(
-                "UPDATE translation_queue SET status = 'running', started_at = ?, attempts = attempts + 1 "
-                "WHERE id = ? AND status IN ('pending', 'queued')", (now, queue_item_id))
-            conn.commit()
+            if conn.in_transaction:
+                conn.rollback()
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                # 'queued' is a pending item someone pressed Continue / Run Now on.
+                row = conn.execute(
+                    "SELECT * FROM translation_queue WHERE id = ? AND status IN ('pending', 'queued')",
+                    (queue_item_id,),
+                ).fetchone()
+                if not row:
+                    conn.commit()
+                    return None
+                now = _now()
+                cur = conn.execute(
+                    "UPDATE translation_queue SET status = 'running', started_at = ?, attempts = attempts + 1 "
+                    "WHERE id = ? AND status IN ('pending', 'queued')",
+                    (now, queue_item_id),
+                )
+                conn.commit()
+            except Exception:
+                if conn.in_transaction:
+                    conn.rollback()
+                raise
             if cur.rowcount != 1:
                 return None
             item = dict(row)
-            item.update(status="running", started_at=now)
-            return item
+            item.update(
+                status="running",
+                started_at=now,
+                attempts=int(item.get("attempts") or 0) + 1,
+            )
+        q._changed("agent_claim")
+        return item
 
     def _extract_missing_source(self, project_name: str, episode_name: str):
         """An episode without a source subtitle: pull the embedded track out of its video (as the model
@@ -169,9 +187,13 @@ class WorkspacesMixin:
         """Hand a claimed item back to the queue."""
         q = TranslationQueue()
         with q._conn() as conn:
-            conn.execute("UPDATE translation_queue SET status = 'pending', started_at = NULL WHERE id = ? AND status = 'running'",
-                         (item_id,))
+            cur = conn.execute(
+                "UPDATE translation_queue SET status = 'pending', started_at = NULL WHERE id = ? AND status = 'running'",
+                (item_id,),
+            )
             conn.commit()
+        if cur.rowcount > 0:
+            q._changed("agent_release")
         self._set_item_options(item_id, agent_task_id=None)
         logger.info(f"Released agent claim on queue item {item_id}: {reason}")
 
@@ -349,6 +371,7 @@ class WorkspacesMixin:
             "tm_prefilled_cues": tm_prefilled_count,
             "units": len(units),
             "dialogue_units": stats["dialogue_units"],
+            "lyric_units": stats["lyric_units"],
             "sign_units": stats["sign_units"],
             "total_cues": len(cues),
             "workspace_dir": str(folder),
@@ -382,7 +405,7 @@ class WorkspacesMixin:
 
     def _render_brief(self, *, task_id, project_name, episode_name, target_name, mode, stats, units,
                       proj_meta, glossary, guide) -> str:
-        from utils.translation_rules import build_style_guide
+        from utils.translation_rules import build_style_guide, resolve_style_preferences
         from utils.work_origin import is_japanese_work
         texts = [u.text for u in units]
 
@@ -408,9 +431,12 @@ class WorkspacesMixin:
         scope = ("Retranslate every line." if mode == "full" else
                  "Only lines that are missing a real translation are listed; "
                  f"{stats['already_translated_units']} already-translated lines were left out.")
+        lyrics_count = f"{stats['lyric_units']} song lyrics, " if stats["lyric_units"] else ""
         signs_note = ""
+        if stats["lyric_units"]:
+            signs_note = f"\n**Song lyrics** (their own section of the work file) are {aw.LYRICS_HINT}.\n"
         if stats["sign_units"]:
-            signs_note = (
+            signs_note += (
                 "\n**On-screen text** (the last section of the work file) is drawn over the video: signs, "
                 "titles, next-episode previews and the mid-episode *Currently Disclosed Information* cards. "
                 "Translate the meaning concisely, keep the English line breaks of multi-line cards, and keep "
@@ -419,7 +445,7 @@ class WorkspacesMixin:
 
         return f"""# Translate {project_name} — {episode_name} → {target_name}
 
-Task `{task_id}` · {len(units)} lines ({stats['dialogue_units']} dialogue, {stats['sign_units']} on-screen text) · {scope}
+Task `{task_id}` · {len(units)} lines ({stats['dialogue_units']} dialogue, {lyrics_count}{stats['sign_units']} on-screen text) · {scope}
 
 ## How to do this task
 
@@ -461,7 +487,7 @@ everything you need is in this folder, and everything you produce goes into the 
 ## Style rules
 These are the same rules the API translator follows.
 
-{build_style_guide(target_name, japanese_work=is_japanese_work(proj_meta))}
+{build_style_guide(target_name, japanese_work=is_japanese_work(proj_meta), **resolve_style_preferences(proj_meta))}
 """
 
     def prepare_target_workspace(
@@ -504,8 +530,10 @@ These are the same rules the API translator follows.
         if existing and existing.get("status") == "running":
             task_id = _options(existing).get("agent_task_id")
             folder = self._find_task_folder(task_id) if task_id else None
+            manifest = self._read_manifest(folder) if folder else {}
+            if folder and manifest.get("plan_version") != aw.PLAN_VERSION and self.release_agent_task(task_id):
+                folder = existing = None   # planned by another version: back in the queue, to be planned again
             if folder:
-                manifest = self._read_manifest(folder)
                 return {"success": True, "status": "already_claimed", "task_id": task_id, "queue_id": existing["id"],
                         "project_name": matched_proj, "episode_name": matched_ep,
                         "target_language": manifest.get("target_language"), "units": manifest.get("units"),
@@ -513,8 +541,9 @@ These are the same rules the API translator follows.
                         "work_file": str(folder / aw.WORK_FILE),
                         "check_command": cli_command("check", task_id), "submit_command": cli_command("submit", task_id),
                         "message": f"{matched_proj} {matched_ep} is already claimed by an agent ({task_id})."}
-            return {"success": False, "status": "busy",
-                    "message": f"{matched_proj} {matched_ep} is being translated right now; try again when it finishes."}
+            if existing:
+                return {"success": False, "status": "busy",
+                        "message": f"{matched_proj} {matched_ep} is being translated right now; try again when it finishes."}
 
         from services.queue_service import enqueue_translation
         queue_id = enqueue_translation(matched_proj, matched_ep, PRIORITY_MANUAL,

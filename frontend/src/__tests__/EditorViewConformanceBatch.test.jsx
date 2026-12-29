@@ -289,4 +289,75 @@ describe('EditorView batched conformance and memoized ReviewLineResolver benchma
         unmount();
         expect(signals[2].aborted).toBe(true);
     });
+
+    it('skips batch conformance during keystrokes on a non-review cue and batches newly scrolled review cues once', async () => {
+        api.measureConformanceBatch.mockImplementation((_proj, items) =>
+            Promise.resolve({
+                data: {
+                    results: items.map(() => makeConformance(15.0, true)),
+                },
+            })
+        );
+
+        // 150 cues: cue 0 is normal, cues 1-2 are flagged (in initial viewport), cue 120 is flagged (below viewport).
+        let currentCues = Array.from({ length: 150 }, (_, i) => {
+            const flagged = i === 1 || i === 2 || i === 120;
+            return {
+                id: i + 1,
+                timecode: `00:00:${String(i % 55).padStart(2, '0')},000 --> 00:00:${String((i % 55) + 2).padStart(2, '0')},000`,
+                original: `Source line ${i + 1}`,
+                translated: `Translated line ${i + 1}`,
+                needs_review: flagged,
+                review_issues: flagged ? 'Conformance: reading speed too high' : null,
+            };
+        });
+
+        const handlePatchCue = (idx, patch) => {
+            const next = currentCues.slice();
+            next[idx] = { ...next[idx], ...patch };
+            currentCues = next;
+            rerender(<EditorView {...makeEditorProps(currentCues, { onPatchCue: handlePatchCue })} />);
+        };
+
+        const { container, rerender } = render(
+            <EditorView {...makeEditorProps(currentCues, { onPatchCue: handlePatchCue })} />
+        );
+
+        const scrollEl = container.querySelector('.overflow-y-auto');
+        Object.defineProperty(scrollEl, 'clientHeight', { configurable: true, value: 600 });
+        scrollEl.scrollTop = 0;
+        fireEvent.scroll(scrollEl);
+
+        await act(async () => {
+            await Promise.resolve();
+            await Promise.resolve();
+        });
+
+        // Initial viewport fetched only the 2 visible flagged cues (id 2, id 3).
+        expect(api.measureConformanceBatch).toHaveBeenCalledTimes(1);
+        expect(api.measureConformanceBatch.mock.calls[0][1]).toHaveLength(2);
+
+        // 10 consecutive keystrokes on non-review cue 0 must NOT re-trigger batch conformance.
+        const cue0Textarea = container.querySelector('textarea[data-cue-idx="0"]');
+        expect(cue0Textarea).not.toBeNull();
+        for (let k = 1; k <= 10; k++) {
+            fireEvent.change(cue0Textarea, { target: { value: `Edited non-review ${k}` } });
+        }
+        await act(async () => {
+            await Promise.resolve();
+        });
+        expect(api.measureConformanceBatch).toHaveBeenCalledTimes(1);
+
+        // Scrolling cue 120 (flagged, unfetched) into view triggers 1 batch request for just that key.
+        scrollEl.scrollTop = 120 * 96 - 200;
+        fireEvent.scroll(scrollEl);
+        await act(async () => {
+            await Promise.resolve();
+            await Promise.resolve();
+        });
+
+        expect(api.measureConformanceBatch).toHaveBeenCalledTimes(2);
+        expect(api.measureConformanceBatch.mock.calls[1][1]).toHaveLength(1);
+        expect(api.measureConformanceBatch.mock.calls[1][1][0].text).toBe('Translated line 121');
+    });
 });

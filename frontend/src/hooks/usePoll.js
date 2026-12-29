@@ -3,7 +3,7 @@ import { useCallback, useEffect, useRef } from 'react';
 // The one poller every periodic request in the UI goes through
 // (docs/REVIEW_activity_runner_polling_2026-10-26.md, Step 3).
 //
-//   usePoll(fn, { intervalMs, hiddenIntervalMs, enabled, refreshOn })
+//   usePoll(fn, { intervalMs, hiddenIntervalMs, enabled, refreshOn, eventFilter, resetKey })
 //
 // - runs `fn({ signal })` at once and then every `intervalMs` (paused while the tab is hidden unless
 //   `hiddenIntervalMs` is set; on visibility resume it runs at once only when periodic polling is
@@ -13,8 +13,8 @@ import { useCallback, useEffect, useRef } from 'react';
 //   while one is in flight runs once after it (coalesced);
 // - backs off x2 per consecutive error, up to 60 s;
 // - refreshes (throttled to one per second, trailing call kept) on every `omnisub:event` whose
-//   `detail.type` is in `refreshOn`;
-// - aborts the in-flight request on unmount so a late answer is ignored.
+//   `detail.type` is in `refreshOn` and (when provided) passes `eventFilter(detail, event)`;
+// - aborts the in-flight request on unmount or `resetKey` change so a late answer is ignored.
 //
 // Returns { refresh }: refresh() resolves once a fresh call has completed.
 
@@ -26,17 +26,24 @@ export function usePoll(fn, {
     hiddenIntervalMs = null,
     enabled = true,
     refreshOn = [],
+    eventFilter = null,
+    resetKey = undefined,
 } = {}) {
     const fnRef = useRef(fn);
     fnRef.current = fn;
+    const eventFilterRef = useRef(eventFilter);
+    eventFilterRef.current = eventFilter;
     const refreshOnKey = refreshOn.join('|');
 
     // Everything the timer loop needs, outside React state so no re-render is caused by bookkeeping.
     const st = useRef({
         alive: false,
+        gen: 0,
         hasRun: false,
         inFlight: null,      // promise of the call in flight, or null
         again: false,        // a refresh was asked for while a call was in flight
+        againWait: null,
+        againResolve: null,
         errors: 0,
         timer: null,
         controller: null,
@@ -50,6 +57,7 @@ export function usePoll(fn, {
 
     const runOnce = useCallback(async () => {
         if (!st.alive) return;
+        const myGen = st.gen;
         st.hasRun = true;
         if (st.inFlight) {
             // Coalesce: one more call after the current one, shared by everyone who asked meanwhile.
@@ -67,9 +75,9 @@ export function usePoll(fn, {
         const call = (async () => {
             try {
                 await fnRef.current({ signal: controller?.signal });
-                st.errors = 0;
+                if (st.gen === myGen) st.errors = 0;
             } catch {
-                if (!controller?.signal?.aborted) {
+                if (st.gen === myGen && !controller?.signal?.aborted) {
                     ok = false;
                     st.errors += 1;
                 }
@@ -77,6 +85,7 @@ export function usePoll(fn, {
         })();
         st.inFlight = call;
         await call;
+        if (st.gen !== myGen) return;
         st.inFlight = null;
         st.controller = null;
         if (!st.alive) return;
@@ -102,10 +111,16 @@ export function usePoll(fn, {
 
     useEffect(() => {
         if (!enabled) return undefined;
+        st.gen += 1;
         st.alive = true;
         st.hasRun = false;
         st.errors = 0;
         st.again = false;
+        st.againWait = null;
+        st.againResolve = null;
+        st.inFlight = null;
+        st.controller = null;
+        st.lastEvent = 0;
 
         const onVisible = () => {
             if (typeof document === 'undefined') return;
@@ -127,8 +142,10 @@ export function usePoll(fn, {
             }
         };
         const onEvent = (e) => {
-            const type = e?.detail?.type;
+            const detail = e?.detail;
+            const type = detail?.type;
             if (!type || !refreshOnKey.split('|').includes(type)) return;
+            if (eventFilterRef.current && !eventFilterRef.current(detail, e)) return;
             if (typeof document !== 'undefined' && document.hidden && st.hiddenIntervalMs == null) return;
             const now = Date.now();
             const wait = EVENT_THROTTLE_MS - (now - st.lastEvent);
@@ -151,6 +168,7 @@ export function usePoll(fn, {
         }
 
         return () => {
+            st.gen += 1;
             st.alive = false;
             document.removeEventListener('visibilitychange', onVisible);
             if (refreshOnKey) window.removeEventListener('omnisub:event', onEvent);
@@ -159,8 +177,15 @@ export function usePoll(fn, {
             st.timer = null;
             st.eventTimer = null;
             if (st.controller) st.controller.abort();
+            st.controller = null;
+            st.inFlight = null;
+            const resolve = st.againResolve;
+            st.again = false;
+            st.againWait = null;
+            st.againResolve = null;
+            resolve?.();
         };
-    }, [enabled, refreshOnKey, runOnce, st]);
+    }, [enabled, refreshOnKey, resetKey, runOnce, st]);
 
     // Reschedule or pause the armed timer immediately when intervalMs changes while mounted.
     const prevIntervalRef = useRef(intervalMs);
