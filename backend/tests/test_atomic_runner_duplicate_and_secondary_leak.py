@@ -274,8 +274,8 @@ async def test_secondary_severe_drops_trigger_atomic_failure_guard_no_primary_le
 
 @pytest.mark.asyncio
 async def test_primary_language_fallback_read_remains_intact_and_rejects_blank(tmp_path, monkeypatch):
-    """Primary-language runs still read parsed_srt[i]['translated'] populated by
-    batched repair, while whitespace-only values are ignored."""
+    """Lines context recovery cannot translate go to batched repair. Primary-language runs still read
+    parsed_srt[i]['translated'] populated by it, while whitespace-only values are ignored."""
     job_id = _setup(tmp_path, monkeypatch, n_lines=6, with_primary_greek=False, job_id="itest_prim_fb")
     context_calls = []
 
@@ -286,6 +286,8 @@ async def test_primary_language_fallback_read_remains_intact_and_rejects_blank(t
         return "1| ΜΕΤ 1\n2| ΜΕΤ 2\n3| ΜΕΤ 3\n4| ΜΕΤ 4"
 
     async def legacy_primary_repair_pass(parsed_srt, tickets, target_lang_code, **kwargs):
+        if not any(t["index"] == 4 for t in tickets):
+            return 0
         # Line 5 gets repaired via legacy `translated` only; line 6 gets whitespace-only.
         parsed_srt[4]["translated"] = "ΜΕΤ 5 επισκευή"
         parsed_srt[5]["translated"] = "   "
@@ -293,7 +295,7 @@ async def test_primary_language_fallback_read_remains_intact_and_rejects_blank(t
 
     async def fake_context_fallback(**kwargs):
         context_calls.append(kwargs["line_idx"])
-        return "ΜΕΤ 6 πλαίσιο"
+        return None
 
     monkeypatch.setattr("adk_agents.llm_factory.generate", scripted_generate)
     monkeypatch.setattr("utils.qc_funnel.run_repair_pass", legacy_primary_repair_pass)
@@ -302,10 +304,9 @@ async def test_primary_language_fallback_read_remains_intact_and_rejects_blank(t
     ok = await _run(job_id, "Greek", {**BASE_CONFIG, "repair_pass_enabled": True})
 
     assert ok is True
-    # Line 5 was recovered via primary fallback read; only line 6 (whitespace-only) went to context fallback.
-    assert context_calls == [5]
+    assert context_calls == [4, 5]   # context comes first
     data = storage.load_episode("TP", "E01")["data"]
     assert data[4]["translations"]["el"] == "ΜΕΤ 5 επισκευή"
     assert data[4]["translated"] == "ΜΕΤ 5 επισκευή"
-    assert data[5]["translations"]["el"] == "ΜΕΤ 6 πλαίσιο"
-    assert data[5]["translated"] == "ΜΕΤ 6 πλαίσιο"
+    assert data[5]["translations"]["el"] == ""
+    assert data[5]["needs_review"] and data[5]["review_issues"] == "Translation missing — API failure"

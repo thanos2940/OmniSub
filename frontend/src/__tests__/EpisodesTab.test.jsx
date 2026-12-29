@@ -279,12 +279,13 @@ describe('EpisodesTab', () => {
         expect(onBulk).toHaveBeenCalledWith('download');
     });
 
-    it('re-renders only affected rows on checkbox toggle, queue tick, and skips work on unrelated parent render (250 episodes)', () => {
+    it('mounts a bounded virtual slice, re-renders only affected rows on checkbox toggle and queue tick with zero filter/season churn, and skips work on unrelated parent render (250 episodes)', () => {
         const episodes = makeLargeEpisodeList(250);
         const onRender = vi.fn();
         const codeSpy = vi.spyOn(episodeUtils, 'episodeCode');
         const dateSpy = vi.spyOn(episodeUtils, 'formatDate');
         const filterSpy = vi.spyOn(episodeUtils, 'matchesFilter');
+        const seasonSpy = vi.spyOn(episodeUtils, 'seasonNumber');
 
         function ProfiledParent() {
             const selection = useEpisodeSelection(episodes);
@@ -302,8 +303,10 @@ describe('EpisodesTab', () => {
                 selected: selectedEpisodes,
             }), [selectedEpisodes, setSelectedEpisodes, toggleEpisode, toggleMultiple, selectAll, clearSelection, invertSelection]);
 
+            // Place one active running episode inside the initial virtual slice (episodes[1])
+            // and one outside the initial slice (episodes[201]).
             const [queue, setQueue] = useState(() => new Map([
-                [episodes[200].name, { phase: 'running', progress: 10 }],
+                [episodes[1].name, { phase: 'running', progress: 10 }],
                 [episodes[201].name, { phase: 'queued', progress: null }],
             ]));
             const [unrelatedTick, setUnrelatedTick] = useState(0);
@@ -318,11 +321,20 @@ describe('EpisodesTab', () => {
                     <button
                         type="button"
                         onClick={() => setQueue(new Map([
-                            [episodes[200].name, { phase: 'running', progress: 45 }],
+                            [episodes[1].name, { phase: 'running', progress: 45 }],
                             [episodes[201].name, { phase: 'queued', progress: null }],
                         ]))}
                     >
                         tick-queue
+                    </button>
+                    <button
+                        type="button"
+                        onClick={() => setQueue(new Map([
+                            [episodes[1].name, { phase: 'running', progress: 45 }],
+                            [episodes[201].name, { phase: 'running', progress: 60 }],
+                        ]))}
+                    >
+                        tick-offscreen-queue
                     </button>
                     <button type="button" onClick={() => setUnrelatedTick(t => t + 1)}>
                         unrelated-{unrelatedTick}
@@ -350,50 +362,208 @@ describe('EpisodesTab', () => {
             </MemoryRouter>
         );
 
-        // Initial mount renders all 250 rows
-        expect(codeSpy).toHaveBeenCalledTimes(250);
-        expect(dateSpy).toHaveBeenCalledTimes(200);
+        // Initial mount renders only the bounded virtual slice (fallbackCount=40 includes season headers)
+        expect(codeSpy.mock.calls.length).toBeGreaterThan(0);
+        expect(codeSpy.mock.calls.length).toBeLessThanOrEqual(40);
+        expect(container.querySelector('[data-virtual-spacer="bottom"]')).not.toBeNull();
+        expect(screen.getByText('10%')).toBeInTheDocument();
 
         // 1. Toggle one checkbox -> only 1 Row re-renders
         onRender.mockClear();
         codeSpy.mockClear();
         dateSpy.mockClear();
         filterSpy.mockClear();
+        seasonSpy.mockClear();
         const firstCheckbox = container.querySelector(`input[aria-label="Select ${episodes[0].name}"]`);
         expect(firstCheckbox).not.toBeNull();
         fireEvent.click(firstCheckbox);
         expect(codeSpy).toHaveBeenCalledTimes(1);
         expect(dateSpy).toHaveBeenCalledTimes(1);
+        expect(filterSpy).toHaveBeenCalledTimes(0);
+        expect(seasonSpy).toHaveBeenCalledTimes(0);
         expect(firstCheckbox).toBeChecked();
 
-        // 2. Queue progress tick (new Map with only episodes[200] progress updated) -> only 1 Row re-renders
+        // 2. Queue progress tick (new Map with only episodes[1] progress updated) -> only 1 Row re-renders, 0 filter/season calls
         onRender.mockClear();
         codeSpy.mockClear();
         dateSpy.mockClear();
         filterSpy.mockClear();
+        seasonSpy.mockClear();
         fireEvent.click(screen.getByText('tick-queue'));
         expect(codeSpy).toHaveBeenCalledTimes(1);
-        expect(dateSpy).toHaveBeenCalledTimes(0);
-        expect(filterSpy.mock.calls.length).toBeLessThanOrEqual(250);
+        expect(filterSpy).toHaveBeenCalledTimes(0);
+        expect(seasonSpy).toHaveBeenCalledTimes(0);
         expect(screen.getByText('45%')).toBeInTheDocument();
+
+        // 2b. Queue progress tick for an off-screen episode -> 0 Row renders, 0 filter/season calls
+        codeSpy.mockClear();
+        filterSpy.mockClear();
+        seasonSpy.mockClear();
+        fireEvent.click(screen.getByText('tick-offscreen-queue'));
+        expect(codeSpy).toHaveBeenCalledTimes(0);
+        expect(filterSpy).toHaveBeenCalledTimes(0);
+        expect(seasonSpy).toHaveBeenCalledTimes(0);
 
         // 3. Unrelated parent re-render -> 0 Row renders and EpisodesTab bails out
         onRender.mockClear();
         codeSpy.mockClear();
         dateSpy.mockClear();
         filterSpy.mockClear();
+        seasonSpy.mockClear();
         fireEvent.click(screen.getByText('unrelated-0'));
         expect(screen.getByText('unrelated-1')).toBeInTheDocument();
         expect(codeSpy).toHaveBeenCalledTimes(0);
         expect(dateSpy).toHaveBeenCalledTimes(0);
         expect(filterSpy).toHaveBeenCalledTimes(0);
+        expect(seasonSpy).toHaveBeenCalledTimes(0);
         const unrelatedDuration = onRender.mock.calls.reduce((sum, call) => sum + call[2], 0);
         expect(unrelatedDuration).toBeLessThan(20);
 
         codeSpy.mockRestore();
         dateSpy.mockRestore();
         filterSpy.mockRestore();
+        seasonSpy.mockRestore();
     }, 20000);
+
+    it('virtualizes 300 episodes across 12 seasons, supports scrolling, season collapse, search broadening, and scroll reset', () => {
+        const episodes = makeLargeEpisodeList(300);
+
+        function ProjectSwitchWrapper() {
+            const [projectName, setProjectName] = useState('SeriesA');
+            const selection = useEpisodeSelection(episodes);
+            const {
+                selectedEpisodes, setSelectedEpisodes, toggleEpisode, toggleMultiple, selectAll, clearSelection, invertSelection,
+            } = selection;
+            const memoSelection = useMemo(() => ({
+                selectedEpisodes,
+                setSelectedEpisodes,
+                toggleEpisode,
+                toggleMultiple,
+                selectAll,
+                clearSelection,
+                invertSelection,
+                selected: selectedEpisodes,
+            }), [selectedEpisodes, setSelectedEpisodes, toggleEpisode, toggleMultiple, selectAll, clearSelection, invertSelection]);
+
+            return (
+                <div>
+                    <button type="button" onClick={() => setProjectName('SeriesB')}>switch-project</button>
+                    <EpisodesTab
+                        projectName={projectName}
+                        episodes={episodes}
+                        selection={memoSelection}
+                        queue={new Map()}
+                        busy={false}
+                        onTranslate={vi.fn()}
+                        onAction={vi.fn()}
+                        onBulk={vi.fn()}
+                        onUpload={vi.fn()}
+                    />
+                </div>
+            );
+        }
+
+        const { container } = render(
+            <MemoryRouter>
+                <ProjectSwitchWrapper />
+            </MemoryRouter>
+        );
+
+        const scrollEl = screen.getByTestId('episodes-list-scroll');
+        const initialCheckboxes = container.querySelectorAll('input[aria-label^="Select Show."]');
+        expect(initialCheckboxes.length).toBeLessThanOrEqual(40);
+        expect(screen.queryByLabelText('Select Show.S12E25.Episode.25')).not.toBeInTheDocument();
+
+        // Collapsing Season 1 removes Season 1 episodes and brings Season 2 / Season 3 into the mounted window
+        const season1Btn = screen.getByRole('button', { name: 'Season 1' });
+        expect(season1Btn).toHaveAttribute('aria-expanded', 'true');
+        fireEvent.click(season1Btn);
+        expect(season1Btn).toHaveAttribute('aria-expanded', 'false');
+        expect(screen.queryByLabelText('Select Show.S01E01.Episode.1')).not.toBeInTheDocument();
+        expect(screen.getByText('Season 2')).toBeInTheDocument();
+
+        // Expanding Season 1 restores its episodes cleanly
+        fireEvent.click(season1Btn);
+        expect(season1Btn).toHaveAttribute('aria-expanded', 'true');
+        expect(screen.getByLabelText('Select Show.S01E01.Episode.1')).toBeInTheDocument();
+
+        // Scrolling down mounts later seasons and renders a top virtual spacer
+        Object.defineProperty(scrollEl, 'clientHeight', { value: 600, configurable: true });
+        scrollEl.scrollTop = 56 * 200;
+        fireEvent.scroll(scrollEl);
+        expect(container.querySelector('[data-virtual-spacer="top"]')).not.toBeNull();
+        expect(screen.queryByLabelText('Select Show.S01E01.Episode.1')).not.toBeInTheDocument();
+
+        // Changing filter resets scrollTop to 0
+        fireEvent.click(screen.getByRole('button', { name: /^Translated/ }));
+        expect(scrollEl.scrollTop).toBe(0);
+        expect(screen.getByLabelText('Select Show.S01E01.Episode.1')).toBeInTheDocument();
+
+        // Switch back to All, narrow search to 1 match, then broaden search to all matches and keep mounted rows bounded
+        fireEvent.click(screen.getByRole('button', { name: /^All/ }));
+        scrollEl.scrollTop = 56 * 50;
+        fireEvent.scroll(scrollEl);
+        const searchInput = screen.getByLabelText('Search episodes');
+        fireEvent.change(searchInput, { target: { value: 'S12E25' } });
+        expect(searchInput).toHaveValue('S12E25');
+        expect(scrollEl.scrollTop).toBe(0);
+        expect(screen.getByLabelText('Select Show.S12E25.Episode.25')).toBeInTheDocument();
+
+        fireEvent.change(searchInput, { target: { value: '' } });
+        expect(searchInput).toHaveValue('');
+        const afterBroadenCheckboxes = container.querySelectorAll('input[aria-label^="Select Show."]');
+        expect(afterBroadenCheckboxes.length).toBeLessThanOrEqual(40);
+
+        // Changing projectName resets scrollTop to 0
+        scrollEl.scrollTop = 56 * 80;
+        fireEvent.scroll(scrollEl);
+        expect(scrollEl.scrollTop).toBeGreaterThan(0);
+        fireEvent.click(screen.getByText('switch-project'));
+        expect(scrollEl.scrollTop).toBe(0);
+    });
+
+    it('supports season checkbox and Shift+click range selection across off-screen virtualized episodes', () => {
+        const episodes = makeLargeEpisodeList(120);
+        renderEpisodesTab({ episodes });
+
+        const scrollEl = screen.getByTestId('episodes-list-scroll');
+        Object.defineProperty(scrollEl, 'clientHeight', { value: 500, configurable: true });
+
+        // Select Season 1 via its season checkbox (25 episodes)
+        const [season1Cb] = screen.getAllByLabelText('Select the whole season');
+        fireEvent.click(season1Cb);
+        expect(screen.getByText('25 selected')).toBeInTheDocument();
+
+        // Clear, then select episode 0, scroll far down, and Shift+click episode 90
+        fireEvent.click(screen.getByRole('button', { name: 'Clear' }));
+        fireEvent.click(screen.getByLabelText(`Select ${episodes[0].name}`));
+        expect(screen.getByText('1 selected')).toBeInTheDocument();
+
+        // Scroll to episode index 90 (Season 4)
+        scrollEl.scrollTop = 56 * 92;
+        fireEvent.scroll(scrollEl);
+
+        const ep90Checkbox = screen.getByLabelText(`Select ${episodes[90].name}`);
+        fireEvent.click(ep90Checkbox, { shiftKey: true });
+        expect(screen.getByText('91 selected')).toBeInTheDocument();
+    });
+
+    it('renders OverflowMenu popover outside the virtual scroll container via portal with fixed positioning', () => {
+        const ep = makeEpisode({
+            name: 'Show.S01E01.Translated',
+            translated: true,
+            has_source: true,
+            has_media: true,
+            metadata: { episode_title: 'Translated', last_translated_at: '2026-01-15T12:00:00Z' },
+        });
+        renderEpisodesTab({ episodes: [ep] });
+
+        const scrollEl = screen.getByTestId('episodes-list-scroll');
+        fireEvent.click(screen.getByRole('button', { name: 'More actions for Show.S01E01.Translated' }));
+        const menu = screen.getByRole('menu', { name: 'More actions for Show.S01E01.Translated' });
+        expect(scrollEl.contains(menu)).toBe(false);
+        expect(menu.style.position).toBe('fixed');
+    });
 
     it('still updates a Row when busy, projectName, ep, or queue phase changes', () => {
         const ep = makeEpisode({

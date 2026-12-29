@@ -212,7 +212,10 @@ def spread(lines: List[str], count: int) -> List[str]:
 def sample_dialogue(project_name: str, episodes: Optional[List[str]] = None, limit: int = SAMPLE_LINES,
                     max_episodes: int = SAMPLE_EPISODES) -> Tuple[List[str], int]:
     """About ``limit`` source dialogue lines spread over up to ``max_episodes`` episodes (the earliest that have
-    subtitles, or the named ``episodes``). Returns ``(lines, episodes used)``."""
+    subtitles, or the named ``episodes``). Song lyrics are left out: they say nothing about how the characters
+    talk. A line the subtitle file names a speaker for starts with it ("Tanjiro: ..."). Returns
+    ``(lines, episodes used)``."""
+    from services.translation.cue_dedup import cue_speaker, is_song_cue
     picked: List[List[str]] = []
     for name in episodes or storage.list_episodes(project_name):
         if len(picked) >= max_episodes:
@@ -227,8 +230,10 @@ def sample_dialogue(project_name: str, episodes: Optional[List[str]] = None, lim
                 continue
             meta = cue.get("_ass") if isinstance(cue.get("_ass"), dict) else {}
             text = " ".join((cue.get("original") or "").split())
-            if len(text) > 1 and meta.get("kind") != "sign" and meta.get("translatable") is not False:
-                lines.append(text)
+            if (len(text) > 1 and meta.get("kind") != "sign" and meta.get("translatable") is not False
+                    and not is_song_cue(cue)):
+                speaker = cue_speaker(cue)
+                lines.append(f"{speaker}: {text}" if speaker else text)
         if lines:
             picked.append(lines)
     if not picked:
