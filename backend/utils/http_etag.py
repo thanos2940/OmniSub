@@ -18,6 +18,47 @@ def make_weak_etag(token: str) -> str:
     return f'W/"{token}"'
 
 
+def _build_exclusion_tree(exclude_keys: Iterable[str]) -> dict:
+    tree: dict = {}
+    for key in exclude_keys:
+        if not key:
+            continue
+        parts = key.split(".")
+        node = tree
+        for part in parts[:-1]:
+            existing = node.get(part)
+            if existing is True:
+                node = None
+                break
+            if existing is None:
+                existing = {}
+                node[part] = existing
+            node = existing
+        if node is not None:
+            node[parts[-1]] = True
+    return tree
+
+
+def _strip_excluded(value: Any, tree: dict) -> Any:
+    if not isinstance(value, dict):
+        return value
+    result = None
+    for k, sub in tree.items():
+        if k not in value:
+            continue
+        if sub is True:
+            if result is None:
+                result = dict(value)
+            result.pop(k, None)
+        elif isinstance(value[k], dict):
+            stripped_child = _strip_excluded(value[k], sub)
+            if stripped_child is not value[k]:
+                if result is None:
+                    result = dict(value)
+                result[k] = stripped_child
+    return value if result is None else result
+
+
 def etag_from_payload(
     payload: Any,
     *,
@@ -25,14 +66,15 @@ def etag_from_payload(
 ) -> str:
     """Compute a deterministic weak ETag from a JSON-serializable payload.
 
-    When ``exclude_keys`` is supplied and ``payload`` is a dict, those top-level
-    keys (such as volatile timestamps) are omitted from the hash input while
-    remaining intact in HTTP 200 responses.
+    When ``exclude_keys`` is supplied and ``payload`` is a dict, those keys
+    (top-level or dotted nested paths such as ``"runner.throughput"``) are
+    omitted from the hash input while remaining intact in HTTP 200 responses.
     """
     target = payload
     if exclude_keys and isinstance(payload, dict):
-        excluded = set(exclude_keys)
-        target = {k: v for k, v in payload.items() if k not in excluded}
+        tree = _build_exclusion_tree(exclude_keys)
+        if tree:
+            target = _strip_excluded(payload, tree)
     canonical = json.dumps(target, sort_keys=True, separators=(",", ":"), default=str)
     digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:32]
     return make_weak_etag(digest)

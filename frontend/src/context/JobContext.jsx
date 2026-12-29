@@ -224,7 +224,9 @@ const toMillis = (value) => {
     return value < 1e11 ? value * 1000 : value;
 };
 
-const stableStringify = (value) => {
+const VOLATILE_RUNNER_KEYS = new Set(['throughput', 'eta_minutes']);
+
+const stableStringify = (value, excludeKeys = null) => {
     if (value === null || typeof value !== 'object') return JSON.stringify(value);
     if (Array.isArray(value)) {
         return `[${value.map(item => (item === undefined ? 'null' : stableStringify(item))).join(',')}]`;
@@ -232,19 +234,22 @@ const stableStringify = (value) => {
     const keys = Object.keys(value).sort();
     const parts = [];
     for (const key of keys) {
-        if (value[key] === undefined) continue;
+        if (value[key] === undefined || excludeKeys?.has(key)) continue;
         parts.push(`${JSON.stringify(key)}:${stableStringify(value[key])}`);
     }
     return `{${parts.join(',')}}`;
 };
 
-// Deterministic fingerprint of /api/activity excluding the volatile top-level `ts` field.
+// Deterministic fingerprint of /api/activity excluding volatile fields (`ts`, `runner.throughput`, `runner.eta_minutes`).
 const snapshotFingerprint = (data) => {
     const keys = Object.keys(data).sort();
     const parts = [];
     for (const key of keys) {
         if (key === 'ts' || data[key] === undefined) continue;
-        parts.push(`${JSON.stringify(key)}:${stableStringify(data[key])}`);
+        const val = key === 'runner' && data[key] && typeof data[key] === 'object' && !Array.isArray(data[key])
+            ? stableStringify(data[key], VOLATILE_RUNNER_KEYS)
+            : stableStringify(data[key]);
+        parts.push(`${JSON.stringify(key)}:${val}`);
     }
     return `{${parts.join(',')}}`;
 };
