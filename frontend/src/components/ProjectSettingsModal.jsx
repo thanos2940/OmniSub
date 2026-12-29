@@ -3,7 +3,7 @@ import { Save, Settings } from 'lucide-react';
 import ModelCombobox from './ModelCombobox';
 import QualityTools from './project/QualityTools';
 import { Button, Checkbox, Field, INPUT, Modal } from './ui';
-import { Slider } from './settings/parts';
+import { errorText, Slider } from './settings/parts';
 
 const DEFAULTS = {
     translation_model: '',
@@ -45,6 +45,7 @@ const ProjectSettingsModal = ({ isOpen, onClose, project, settings: initialSetti
     const [allProjects, setAllProjects] = useState([]);
     const [globalSettings, setGlobalSettings] = useState(null);
     const [extraLangs, setExtraLangs] = useState('');
+    const [saving, setSaving] = useState(false);
     // Model pickers and sampling only matter when the Gemini API translates episodes (the agent runner ignores them):
     // as the first engine, or as the second in standby or both.
     const modelEngine = globalSettings?.translation_engine === 'model'
@@ -96,16 +97,23 @@ const ProjectSettingsModal = ({ isOpen, onClose, project, settings: initialSetti
         titles: allProjects.filter(p => p.type !== 'parent'),
     };
 
-    const handleSave = () => {
-        if (project?.name) {
-            const extras = extraLangs.split(',').map(s => s.trim()).filter(Boolean);
-            const uniqueLangs = [...new Set([project?.target_language, ...extras].filter(Boolean))];
-            import('../api').then(({ api }) => {
-                api.updateProject(project.name, { target_languages: uniqueLangs }).catch(() => {});
-            });
+    // Both write the same project file, so one after the other; the dialog closes only when both are saved.
+    const handleSave = async () => {
+        setSaving(true);
+        try {
+            if (project?.name) {
+                const extras = extraLangs.split(',').map(s => s.trim()).filter(Boolean);
+                const uniqueLangs = [...new Set([project?.target_language, ...extras].filter(Boolean))];
+                const { api } = await import('../api');
+                await api.updateProject(project.name, { target_languages: uniqueLangs });
+            }
+            if ((await onSave(settings, parentProject || null)) !== false) onClose();   // onSave reports its own failure
+        } catch (err) {
+            console.error('Failed to save the show settings', err);
+            toast?.error?.(errorText(err, 'Could not save the show settings.'));
+        } finally {
+            setSaving(false);
         }
-        onSave(settings, parentProject || null);
-        onClose();
     };
 
     const global = (key, fallback = 'none') => (globalSettings ? `From Settings: ${globalSettings[key] || fallback}` : 'Choose a model…');
@@ -118,10 +126,11 @@ const ProjectSettingsModal = ({ isOpen, onClose, project, settings: initialSetti
             title="Show settings"
             subtitle={project?.show_name || project?.name}
             width="xl"
+            dismissible={!saving}
             footer={(
                 <>
-                    <Button variant="ghost" onClick={onClose}>Cancel</Button>
-                    <Button variant="primary" icon={Save} onClick={handleSave}>Save</Button>
+                    <Button variant="ghost" onClick={onClose} disabled={saving}>Cancel</Button>
+                    <Button variant="primary" icon={Save} onClick={handleSave} loading={saving}>Save</Button>
                 </>
             )}
         >

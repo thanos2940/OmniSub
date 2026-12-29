@@ -1,6 +1,6 @@
 import React, { useState, useRef, useEffect, useLayoutEffect, useCallback, useMemo, useDeferredValue } from 'react';
 import { motion } from 'framer-motion';
-import { Download, Book, X, Save, Trash2, Search, FolderOutput, ArrowUp, ArrowDown, RotateCcw, Loader2, RefreshCw, Check } from 'lucide-react';
+import { Download, Book, X, Save, Trash2, Search, FolderOutput, ArrowUp, ArrowDown, RotateCcw, Loader2, RefreshCw, Check, Undo2 } from 'lucide-react';
 import GlossaryEditor from './GlossaryEditor';
 import ReviewLineResolver from './ReviewLineResolver';
 import { api } from '../api';
@@ -340,9 +340,12 @@ const SubtitleRow = React.memo(function SubtitleRow({
     );
 });
 
-const EditorView = React.memo(function EditorView({ data, glossary, onRetranslateLine, onUpdateGlossary, onDataUpdate, onPatchCue, onSave, isLoading, project, projectName, episodeName, activeLanguage, onDeleteLines, onExportToPath, hasMediaPath, dirty, onUpdateTermsInScenes }) {
+const EditorView = React.memo(function EditorView({ data, glossary, onRetranslateLine, onUpdateGlossary, onDataUpdate, onPatchCue, onSave, isLoading, project, projectName, parentProject, suppressedTerms, episodeName, activeLanguage, onDeleteLines, onExportToPath, hasMediaPath, dirty, onUpdateTermsInScenes }) {
     const { confirm } = useDialogs();
     const [showGlossary, setShowGlossary] = useState(false);
+    const [glossaryDirty, setGlossaryDirty] = useState(false);
+    const [savingGlossary, setSavingGlossary] = useState(false);
+    const [shiftUndo, setShiftUndo] = useState(null);   // { before, after }: the lines around the last Shift up / down
     const [selected, setSelected] = useState(new Set());
     const [filterStatus, setFilterStatus] = useState('all'); // all, untranslated, review, edited
     const [searchQuery, setSearchQuery] = useState('');
@@ -492,8 +495,39 @@ const EditorView = React.memo(function EditorView({ data, glossary, onRetranslat
         }
 
         onDataUpdate(next);
+        setShiftUndo({ before: cur, after: next });
         setSelected(new Set());
     }, [selected, onDataUpdate, confirm]);
+
+    // One step back: every line the shift moved gets its text back; a line edited since keeps the edit.
+    const canUndoShift = shiftUndo?.before.length === data.length;
+    const handleUndoShift = useCallback(() => {
+        const { before, after } = shiftUndo;
+        onDataUpdate(dataRef.current.map((it, i) => {
+            const old = before[i];
+            const shifted = after[i];
+            if (it.id !== old.id || (it.translated || '') !== (shifted.translated || '')) return it;
+            return { ...it, translated: old.translated, is_edited: old.is_edited, needs_review: old.needs_review, review_issues: old.review_issues };
+        }));
+        setShiftUndo(null);
+    }, [shiftUndo, onDataUpdate]);
+    useEffect(() => { if (!dirty) setShiftUndo(null); }, [dirty]);
+    useEffect(() => { setShiftUndo(null); }, [projectName, episodeName, activeLanguage]);
+
+    // Ctrl+S / Cmd+S saves the episode. By the key's place too, for layouts whose S key types another letter (Greek σ).
+    const saveShortcutRef = useRef(null);
+    saveShortcutRef.current = dirty && !isLoading ? onSave : null;
+    useEffect(() => {
+        const onKeyDown = (e) => {
+            if (!(e.ctrlKey || e.metaKey) || e.altKey || e.shiftKey) return;
+            if (e.key?.toLowerCase() !== 's' && !(e.code === 'KeyS' && e.key?.charCodeAt(0) > 127)) return;
+            e.preventDefault();
+            if (e.repeat || document.querySelector('dialog[open]')) return;   // a dialog is open: not this page's save
+            saveShortcutRef.current?.();
+        };
+        window.addEventListener('keydown', onKeyDown);
+        return () => window.removeEventListener('keydown', onKeyDown);
+    }, []);
 
     const handleDeleteSelected = async () => {
         const indexes = data
@@ -918,7 +952,7 @@ const EditorView = React.memo(function EditorView({ data, glossary, onRetranslat
     const handleDownload = async () => {
         setDownloading(true);
         try {
-            if (dirty && onSave) await onSave();
+            if (dirty && onSave && (await onSave()) === false) return;   // onSave said why
             const lang = activeLanguage && activeLanguage !== project?.target_language ? activeLanguage : null;
             await api.downloadEpisode(projectName, episodeName, lang);
         } catch (err) {
@@ -928,6 +962,22 @@ const EditorView = React.memo(function EditorView({ data, glossary, onRetranslat
             setDownloading(false);
         }
     };
+
+    // The dialog closes only once the terms are saved; a failed save keeps it open with the edits in it.
+    const handleSaveGlossary = async (...args) => {
+        setSavingGlossary(true);
+        try {
+            const saved = await onUpdateGlossary?.(...args);
+            if (saved !== false) setShowGlossary(false);
+            return saved;
+        } finally {
+            setSavingGlossary(false);
+        }
+    };
+    const confirmCloseGlossary = () => !glossaryDirty || confirm({
+        title: 'Discard your changes?', message: 'The glossary edits are not saved yet.',
+        confirmLabel: 'Discard', cancelLabel: 'Keep editing', danger: true,
+    });
 
     return (
         <motion.div
@@ -958,7 +1008,7 @@ const EditorView = React.memo(function EditorView({ data, glossary, onRetranslat
                         title={dirty ? 'Save the changes and download the subtitle file' : 'Download the subtitle file'}>
                         Download
                     </Button>
-                    <Button variant="primary" icon={Save} onClick={() => onSave()} disabled={isLoading}
+                    <Button variant="primary" icon={Save} onClick={() => onSave()} disabled={isLoading || !dirty} loading={isLoading}
                         title={hasMediaPath ? 'Save the changes (the subtitle next to the video is written again)' : 'Save the changes'}>
                         Save changes
                     </Button>
@@ -1008,6 +1058,12 @@ const EditorView = React.memo(function EditorView({ data, glossary, onRetranslat
                         </button>
                     ))}
                 </div>
+                {canUndoShift && (
+                    <Button size="sm" icon={Undo2} onClick={handleUndoShift} disabled={isLoading}
+                        title="Put the translations back where they were before the last shift">
+                        Undo shift
+                    </Button>
+                )}
                 {selected.size > 0 && (
                     <div className="flex items-center gap-2 ml-auto">
                         <span className="text-xs font-semibold text-indigo-600 dark:text-indigo-400">{selected.size} selected</span>
@@ -1137,17 +1193,19 @@ const EditorView = React.memo(function EditorView({ data, glossary, onRetranslat
                 title="Glossary"
                 subtitle="Names and terms, and how this show translates them."
                 width="full"
+                dirty={glossaryDirty}
+                onBeforeClose={confirmCloseGlossary}
                 className="h-[calc(100dvh-2rem)]"
                 bodyClassName="p-0 bg-gray-50 dark:bg-gray-900/50 flex flex-col overflow-hidden"
             >
                 <GlossaryEditor
                     glossary={glossary}
-                    onSave={(updatedGlossary, globalSave) => {
-                        if (onUpdateGlossary) onUpdateGlossary(updatedGlossary, globalSave);
-                        setShowGlossary(false);
-                    }}
-                    onCancel={() => setShowGlossary(false)}
-                    isSaving={isLoading}
+                    onSave={handleSaveGlossary}
+                    onDirtyChange={setGlossaryDirty}
+                    isSaving={isLoading || savingGlossary}
+                    projectName={projectName}
+                    parentProject={parentProject}
+                    suppressedTerms={suppressedTerms}
                     onUpdateTermsInScenes={onUpdateTermsInScenes}
                 />
             </Modal>

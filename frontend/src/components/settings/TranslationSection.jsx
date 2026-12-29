@@ -259,8 +259,7 @@ function DailyBudgetField({ settings, onChange }) {
 
 // The Gemini API: the key, the safety filter and a test line; the daily budget when it translates episodes; the model
 // for the lines the agent CLI refuses when the CLI is first.
-function GeminiApiCard({ settings, onChange, runner, role, takesEpisodes, refusedLinesModel }) {
-    const [hasKey, setHasKey] = useState(null);
+function GeminiApiCard({ settings, onChange, runner, role, takesEpisodes, refusedLinesModel, hasKey, onKeyStatus }) {
     const { form, set } = runner;
     return (
         <Card
@@ -278,7 +277,7 @@ function GeminiApiCard({ settings, onChange, runner, role, takesEpisodes, refuse
                             : 'No Gemini API key is stored, so refused lines stay untranslated and are reported. Add one below.'}
                     </Notice>
                 )}
-                <GeminiKeyField onStatus={setHasKey} />
+                <GeminiKeyField onStatus={onKeyStatus} />
                 <FieldGrid>
                     {refusedLinesModel && (
                         <Field label="Model for refused lines" htmlFor="refused-lines-model" hint="Empty uses the default Gemini model.">
@@ -454,6 +453,7 @@ function TranslationStyleCard({ settings, onChange }) {
 export default function TranslationSection({ settings, onChange, runner, saved = settings }) {
     const first = settings.translation_engine || 'model';
     const second = settings.second_engine || 'refused';
+    // One state for the whole page: saving or removing the key below also updates Who translates above.
     const [hasKey, setHasKey] = useState(null);
     useEffect(() => {
         api.getApiKeyStatus().then(res => setHasKey(!!res.data?.has_key)).catch(() => setHasKey(null));
@@ -467,7 +467,7 @@ export default function TranslationSection({ settings, onChange, runner, saved =
     );
     const gemini = (
         <>
-            <GeminiApiCard settings={settings} onChange={onChange} runner={runner} role={role('model')}
+            <GeminiApiCard settings={settings} onChange={onChange} runner={runner} role={role('model')} hasKey={hasKey} onKeyStatus={setHasKey}
                 takesEpisodes={takesEpisodes('model', first, second)} refusedLinesModel={first === 'agent' && second !== 'off'} />
             {takesEpisodes('model', first, second) && (
                 <Card title="Gemini models and quality" subtitle="Which Gemini models translate episodes, and how carefully.">

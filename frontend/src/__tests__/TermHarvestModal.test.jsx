@@ -319,6 +319,36 @@ describe('TermHarvestModal memoization, selection, and virtualization', () => {
         });
     });
 
+    it('keeps each term its own choice when the list is filtered and terms leave it (P3-7)', async () => {
+        const terms = [
+            { term: 'Alpha', translation: 'A1', type: 'character' },
+            { term: 'Beta', translation: 'B', type: 'character' },
+            { term: 'alpha ', translation: 'A2', type: 'location' },   // same name, another sense
+            { term: 'Gamma', translation: 'C', type: 'object' },
+        ];
+        api.harvestProjectTerms.mockResolvedValue({ data: { terms } });
+        render(<TermHarvestModal isOpen onClose={vi.fn()} projectName="Show" />);
+        await waitFor(() => expect(getDialog()?.querySelector('[data-term-index="3"]')).not.toBeNull());
+        const dialog = getDialog();
+        const box = (i) => dialog.querySelector(`[data-term-index="${i}"] input[type="checkbox"]`);
+        const filter = (value) => fireEvent.change(dialog.querySelector('input[aria-label="Filter terms"]'), { target: { value } });
+
+        fireEvent.click(box(1));   // Beta off
+        filter('alpha');
+        await waitFor(() => expect(dialog.querySelectorAll('[data-term-index]').length).toBe(2));
+        fireEvent.click(dialog.querySelector('button[aria-label="Leave Alpha out"]'));   // not its namesake
+        await waitFor(() => expect(dialog.querySelectorAll('[data-term-index]').length).toBe(1));
+        // Select all (off) touches only what the filter shows: Gamma, hidden, stays selected.
+        fireEvent.click(dialog.querySelector('label input[type="checkbox"]'));
+        expect(dialog.textContent).toContain('Add 1 to the glossary');
+
+        filter('');
+        await waitFor(() => expect(dialog.querySelectorAll('[data-term-index]').length).toBe(3));
+        expect([box(0).checked, box(1).checked, box(2).checked]).toEqual([false, false, true]);
+        fireEvent.click([...dialog.querySelectorAll('button')].find(b => b.textContent.includes('Add 1 to the glossary')));
+        await waitFor(() => expect(api.mergeGlossaryTerms).toHaveBeenCalledWith('Show', [terms[3]]));
+    });
+
     it('updates spacer heights on ResizeObserver measurements and resets scroll when filter changes', async () => {
         const observers = [];
         class MockResizeObserver {

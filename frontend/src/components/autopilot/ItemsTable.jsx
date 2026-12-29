@@ -241,6 +241,13 @@ const ItemsTable = ({ state, onStateChange, toast, onChanged, refreshKey, active
         if (onChanged) onChanged();
     }, [refresh, onChanged]);
 
+    const clearFilters = () => {
+        setQuery('');
+        setDebounced('');
+        setOffset(0);
+        if (state) onStateChange('');
+    };
+
     const pages = Math.max(1, Math.ceil(total / PAGE));
     const page = Math.floor(offset / PAGE) + 1;
 
@@ -277,6 +284,7 @@ const ItemsTable = ({ state, onStateChange, toast, onChanged, refreshKey, active
                     icon={Clock}
                     title={state || debounced ? 'No items match this filter' : 'Nothing here yet'}
                     description={state || debounced ? undefined : 'New Sonarr and Radarr imports show up as soon as they are detected.'}
+                    action={(state || debounced) && <Button onClick={clearFilters}>Clear filters</Button>}
                 />
             ) : (
                 <ul className="divide-y divide-gray-100 dark:divide-gray-750">

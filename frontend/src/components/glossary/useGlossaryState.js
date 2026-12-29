@@ -1,4 +1,4 @@
-import { useState, useRef, useEffect, useCallback, useMemo, useDeferredValue } from 'react';
+import { useState, useRef, useEffect, useCallback, useMemo, useDeferredValue, useReducer } from 'react';
 import { TERM_TYPES, normalizeType, typeLabel } from './termKinds';
 import { api } from '../../api';
 import { useDialogs } from '../../context/DialogContext';
@@ -118,6 +118,7 @@ export const useGlossaryState = ({
 
     const isInternalUpdateRef = useRef(false);
     const dirtyRef = useRef(false);
+    const [, rerender] = useReducer(n => n + 1, 0);
     const debounceTimerRef = useRef(null);
     const originalTermsMapRef = useRef(new Map());
 
@@ -189,6 +190,7 @@ export const useGlossaryState = ({
         dirtyRef.current = false;
         lastEmittedTermsRef.current = null;
         if (serverChangedRef.current) reloadFromServer();
+        else rerender();
     }, [reloadFromServer]);
 
     // Debounced sync with parent
@@ -662,6 +664,8 @@ export const useGlossaryState = ({
         handleBulkDelete,
         handleHarvestedTermsAdded,
         dirtyRef,
+        // Every edit sets dirtyRef together with the terms or suppressed terms, so the render it causes reads it here.
+        isDirty: dirtyRef.current,
         serverChanged,
         reloadFromServer,
         markSaved,

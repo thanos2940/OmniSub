@@ -11,6 +11,8 @@ import TermHarvestModal from './TermHarvestModal';
 import { Button, ConfirmDialog, Notice, OverflowMenu, PageHeader, ProgressBar, StatusChip } from './ui';
 import { errorText, useEpisodeQueue, useTranslate, useTranslationEngine } from '../hooks/useTranslate';
 import { usePoll } from '../hooks/usePoll';
+import { useUnsavedChangesGuard } from '../hooks/useUnsavedChangesGuard';
+import { NO_SUPPRESSED_TERMS } from './glossary/useGlossaryState';
 
 const LANG_MAP = {
     "Greek": "el", "English": "en", "Spanish": "es", "French": "fr",
@@ -431,6 +433,12 @@ const EpisodeView = () => {
         return () => window.removeEventListener('beforeunload', handleBeforeUnload);
     }, [dirty]);
 
+    const askToLeave = useCallback(({ samePage }) => samePage || ask({
+        title: 'Discard your changes?', message: `The edits in ${episodeName} are not saved yet.`,
+        confirmLabel: 'Discard and leave', cancelLabel: 'Keep editing', danger: true,
+    }), [ask, episodeName]);
+    useUnsavedChangesGuard(dirty, askToLeave);
+
     const handleSwitchEpisode = useCallback(async (targetEp) => {
         if (!targetEp || targetEp === episodeName) return;
         if (dirtyRef.current && !(await ask({
@@ -822,6 +830,8 @@ const EpisodeView = () => {
     }, [projectName, episodeName, toast, loadData, handleSave]);
 
     const handleExportToPath = useCallback(async () => {
+        // The server writes its stored copy: save first, and write nothing when that fails.
+        if (dirtyRef.current && !(await handleSave())) return;
         setProcessing(true);
         try {
             const res = await api.exportToPath(projectName, episodeName);
@@ -833,7 +843,7 @@ const EpisodeView = () => {
         } finally {
             setProcessing(false);
         }
-    }, [projectName, episodeName, toast]);
+    }, [projectName, episodeName, toast, handleSave]);
 
     const running = activeJobRunning || queueEntry?.phase === 'running';
 
@@ -902,6 +912,8 @@ const EpisodeView = () => {
                     glossary={glossary}
                     project={project}
                     projectName={projectName}
+                    parentProject={project?.parent_project || null}
+                    suppressedTerms={project?.suppressed_terms || NO_SUPPRESSED_TERMS}
                     episodeName={episodeName}
                     activeLanguage={selectedLang || primaryLang}
                     onDataUpdate={handleEditorDataUpdate}
