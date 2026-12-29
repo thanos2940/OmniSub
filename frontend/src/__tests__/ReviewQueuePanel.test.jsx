@@ -248,7 +248,7 @@ describe('ReviewQueuePanel', () => {
         vi.restoreAllMocks();
     });
 
-    it('binds window keydown listener once on mount, retains surviving DOM nodes on resolve, and expands slice on scroll (200-item queue)', async () => {
+    it('binds window keydown listener once on mount, retains surviving DOM nodes on resolve, and virtualizes rows on scroll (200-item queue)', async () => {
         const items = Array.from({ length: 200 }, (_, i) => makeItem(i));
         api.getReviewQueue.mockResolvedValue({ data: { items } });
 
@@ -307,22 +307,31 @@ describe('ReviewQueuePanel', () => {
             expect(document.getElementById(`queue-item-${getRowKey(items[i], 'ShowA')}`)).toBe(survivingBefore[i - 1]);
         }
 
-        // Scrolling near the bottom of the list container automatically expands the visible slice
+        // Scrolling deep down shifts the virtual window: mounts target rows, unmounts top rows, keeps DOM bounded
         const scrollContainer = container.querySelector('.max-h-\\[600px\\]');
         expect(scrollContainer).toBeInTheDocument();
-        Object.defineProperty(scrollContainer, 'scrollHeight', { value: 2000, configurable: true });
         Object.defineProperty(scrollContainer, 'clientHeight', { value: 600, configurable: true });
-        Object.defineProperty(scrollContainer, 'scrollTop', { value: 1300, configurable: true });
+        scrollContainer.scrollTop = 5600;
         fireEvent.scroll(scrollContainer);
 
         await waitFor(() => {
             expect(document.getElementById(`queue-item-${getRowKey(items[INITIAL_VISIBLE_COUNT + 10], 'ShowA')}`)).toBeInTheDocument();
         });
 
-        // Previously mounted rows still retain their exact DOM nodes after slice expansion
-        for (let i = 1; i < INITIAL_VISIBLE_COUNT; i++) {
-            expect(document.getElementById(`queue-item-${getRowKey(items[i], 'ShowA')}`)).toBe(survivingBefore[i - 1]);
-        }
+        // Earlier top rows are unmounted and top spacer preserves scroll offset
+        expect(document.getElementById(`queue-item-${getRowKey(items[1], 'ShowA')}`)).not.toBeInTheDocument();
+        expect(container.querySelectorAll('[id^="queue-item-"]').length).toBeLessThanOrEqual(INITIAL_VISIBLE_COUNT);
+        const topSpacer = container.querySelector('[data-virtual-spacer="top"]');
+        expect(topSpacer).toBeInTheDocument();
+        expect(parseFloat(topSpacer.style.height)).toBeGreaterThan(0);
+
+        // Scrolling back to top remounts top rows and unmounts deep rows
+        scrollContainer.scrollTop = 0;
+        fireEvent.scroll(scrollContainer);
+        await waitFor(() => {
+            expect(document.getElementById(`queue-item-${getRowKey(items[1], 'ShowA')}`)).toBeInTheDocument();
+        });
+        expect(document.getElementById(`queue-item-${getRowKey(items[INITIAL_VISIBLE_COUNT + 10], 'ShowA')}`)).not.toBeInTheDocument();
 
         unmount();
         expect(removeSpy.mock.calls.filter(([ev]) => ev === 'keydown').length).toBe(1);
@@ -552,7 +561,7 @@ describe('ReviewQueuePanel', () => {
         });
     });
 
-    it('expands the rendered slice on j, k, and Skip past the initial limit and scrolls the active row into view', async () => {
+    it('shifts the virtualized window via scrollToIndex on j, k, and Skip while keeping mounted rows bounded', async () => {
         const items = Array.from({ length: 100 }, (_, i) => makeItem(i));
         api.getReviewQueue.mockResolvedValue({ data: { items } });
 
@@ -568,42 +577,168 @@ describe('ReviewQueuePanel', () => {
         });
         expect(document.getElementById(`queue-item-${keys[INITIAL_VISIBLE_COUNT]}`)).not.toBeInTheDocument();
 
-        // Navigate to the last initially mounted row (index 39), then press 'j' to cross into index 40
+        const scrollContainer = container.querySelector('.max-h-\\[600px\\]');
+        expect(scrollContainer).toBeInTheDocument();
+
+        // Navigate to index 39, then press 'j' to cross into index 40
         for (let i = 0; i < INITIAL_VISIBLE_COUNT - 1; i++) {
             fireEvent.keyDown(window, { key: 'j' });
         }
         expect(document.getElementById(`queue-item-${keys[INITIAL_VISIBLE_COUNT - 1]}`).querySelector('textarea')).toBeInTheDocument();
-        Element.prototype.scrollIntoView.mockClear();
+        const scrollTopAt39 = scrollContainer.scrollTop;
 
         fireEvent.keyDown(window, { key: 'j' });
         await waitFor(() => {
             expect(document.getElementById(`queue-item-${keys[INITIAL_VISIBLE_COUNT]}`)).toBeInTheDocument();
         });
         expect(document.getElementById(`queue-item-${keys[INITIAL_VISIBLE_COUNT]}`).querySelector('textarea')).toBeInTheDocument();
-        expect(Element.prototype.scrollIntoView).toHaveBeenCalled();
+        expect(scrollContainer.scrollTop).toBeGreaterThan(scrollTopAt39);
+        // Top rows have been unmounted by the virtual window
+        expect(document.getElementById(`queue-item-${keys[0]}`)).not.toBeInTheDocument();
 
-        // Navigate back with 'k' and verify active row scrolls into view
-        Element.prototype.scrollIntoView.mockClear();
+        // Navigate back with 'k' and verify scrollToIndex updates scrollTop
+        const scrollTopAt40 = scrollContainer.scrollTop;
         fireEvent.keyDown(window, { key: 'k' });
         expect(document.getElementById(`queue-item-${keys[INITIAL_VISIBLE_COUNT - 1]}`).querySelector('textarea')).toBeInTheDocument();
-        expect(Element.prototype.scrollIntoView).toHaveBeenCalled();
+        expect(scrollContainer.scrollTop).toBeLessThan(scrollTopAt40);
 
-        // Navigate to the end of the expanded slice (index 79) and click Skip to expand again into index 80
-        const currentExpandedLimit = container.querySelectorAll('[id^="queue-item-"]').length;
-        for (let i = INITIAL_VISIBLE_COUNT - 1; i < currentExpandedLimit - 1; i++) {
+        // Navigate to index 79 and click Skip to cross into index 80
+        for (let i = INITIAL_VISIBLE_COUNT - 1; i < 79; i++) {
             fireEvent.keyDown(window, { key: 'j' });
         }
-        expect(document.getElementById(`queue-item-${keys[currentExpandedLimit]}`)).not.toBeInTheDocument();
-        Element.prototype.scrollIntoView.mockClear();
+        expect(document.getElementById(`queue-item-${keys[79]}`).querySelector('textarea')).toBeInTheDocument();
+        const scrollTopAt79 = scrollContainer.scrollTop;
 
         const skipBtn = screen.getByRole('button', { name: 'Skip' });
         fireEvent.click(skipBtn);
 
         await waitFor(() => {
-            expect(document.getElementById(`queue-item-${keys[currentExpandedLimit]}`)).toBeInTheDocument();
+            expect(document.getElementById(`queue-item-${keys[80]}`)).toBeInTheDocument();
         });
-        expect(document.getElementById(`queue-item-${keys[currentExpandedLimit]}`).querySelector('textarea')).toBeInTheDocument();
-        expect(Element.prototype.scrollIntoView).toHaveBeenCalled();
+        expect(document.getElementById(`queue-item-${keys[80]}`).querySelector('textarea')).toBeInTheDocument();
+        expect(scrollContainer.scrollTop).toBeGreaterThan(scrollTopAt79);
+        expect(document.getElementById(`queue-item-${keys[0]}`)).not.toBeInTheDocument();
+        // Mounted row count remains bounded rather than growing to 80+
+        expect(container.querySelectorAll('[id^="queue-item-"]').length).toBeLessThanOrEqual(INITIAL_VISIBLE_COUNT + 10);
+    });
+
+    it('keeps DOM bounded on a 300-item queue with memoization, ResizeObserver tracking, draft flushing, and j/k/Skip/Ctrl+Enter/b', async () => {
+        const OriginalResizeObserver = global.ResizeObserver;
+        const observers = [];
+        class MockResizeObserver {
+            constructor(cb) {
+                this.cb = cb;
+                this.elements = new Set();
+                observers.push(this);
+            }
+            observe(el) { this.elements.add(el); }
+            unobserve(el) { this.elements.delete(el); }
+            disconnect() { this.elements.clear(); }
+        }
+        global.ResizeObserver = MockResizeObserver;
+
+        try {
+            const items = Array.from({ length: 300 }, (_, i) => makeItem(i));
+            api.getReviewQueue.mockResolvedValue({ data: { items } });
+
+            const rowSpy = vi.spyOn(ReviewQueueRow, 'type');
+
+            const { container } = render(
+                <MemoryRouter>
+                    <ReviewQueuePanel projectName="ShowA" />
+                </MemoryRouter>
+            );
+
+            const keys = items.map(item => getRowKey(item, 'ShowA'));
+            await waitFor(() => {
+                expect(document.getElementById(`queue-item-${keys[0]}`)).toBeInTheDocument();
+            });
+
+            const scrollContainer = container.querySelector('.max-h-\\[600px\\]');
+            Object.defineProperty(scrollContainer, 'clientHeight', { value: 600, configurable: true });
+            scrollContainer.scrollTop = 0;
+            fireEvent.scroll(scrollContainer);
+
+            // Viewport-bounded mount count (well below 300)
+            const initialMounted = container.querySelectorAll('[id^="queue-item-"]').length;
+            expect(initialMounted).toBeGreaterThan(0);
+            expect(initialMounted).toBeLessThanOrEqual(30);
+
+            // ResizeObserver receives active row element via registerRow and updates spacer heights when expanded
+            const rowObserver = observers[0];
+            const row0El = document.getElementById(`queue-item-${keys[0]}`);
+            expect(rowObserver.elements.has(row0El)).toBe(true);
+            const bottomSpacerBefore = parseFloat(container.querySelector('[data-virtual-spacer="bottom"]').style.height);
+            act(() => {
+                rowObserver.cb([{ target: row0El, borderBoxSize: [{ blockSize: 280 }] }]);
+            });
+            // Expanding row 0 pushes rows below the 600px viewport into the bottom spacer
+            expect(parseFloat(container.querySelector('[data-virtual-spacer="bottom"]').style.height)).toBeGreaterThan(bottomSpacerBefore);
+
+            // Row memoization: pressing 'j' only re-renders old active (0) and new active (1)
+            rowSpy.mockClear();
+            fireEvent.keyDown(window, { key: 'j' });
+            expect(document.getElementById(`queue-item-${keys[1]}`).querySelector('textarea')).toBeInTheDocument();
+            expect(rowSpy).toHaveBeenCalledTimes(2);
+
+            // Draft flushing on 'j': edit row 1 without blurring, then navigate to row 2
+            const row1Textarea = document.getElementById(`queue-item-${keys[1]}`).querySelector('textarea');
+            fireEvent.change(row1Textarea, { target: { value: 'Draft on row 1' } });
+            fireEvent.keyDown(window, { key: 'j' });
+            expect(document.getElementById(`queue-item-${keys[1]}`)).toHaveTextContent('Draft on row 1');
+            expect(document.getElementById(`queue-item-${keys[2]}`).querySelector('textarea')).toBeInTheDocument();
+
+            // Draft flushing on 'k': edit row 2 without blurring, then navigate back to row 1
+            const row2Textarea = document.getElementById(`queue-item-${keys[2]}`).querySelector('textarea');
+            fireEvent.change(row2Textarea, { target: { value: 'Draft on row 2' } });
+            fireEvent.keyDown(window, { key: 'k' });
+            expect(document.getElementById(`queue-item-${keys[2]}`)).toHaveTextContent('Draft on row 2');
+            expect(document.getElementById(`queue-item-${keys[1]}`).querySelector('textarea')).toBeInTheDocument();
+
+            // Skip advances to row 2 and flushes draft
+            const row1TextareaAgain = document.getElementById(`queue-item-${keys[1]}`).querySelector('textarea');
+            fireEvent.change(row1TextareaAgain, { target: { value: 'Draft before skip' } });
+            fireEvent.click(screen.getByRole('button', { name: 'Skip' }));
+            expect(document.getElementById(`queue-item-${keys[1]}`)).toHaveTextContent('Draft before skip');
+            expect(document.getElementById(`queue-item-${keys[2]}`).querySelector('textarea')).toBeInTheDocument();
+
+            // Scroll deep to the bottom of the 300-item queue and verify bounded DOM + unmounted top rows
+            scrollContainer.scrollTop = 295 * 112;
+            fireEvent.scroll(scrollContainer);
+            await waitFor(() => {
+                expect(document.getElementById(`queue-item-${keys[299]}`)).toBeInTheDocument();
+            });
+            expect(document.getElementById(`queue-item-${keys[0]}`)).not.toBeInTheDocument();
+            expect(container.querySelectorAll('[id^="queue-item-"]').length).toBeLessThanOrEqual(30);
+
+            // Select final item (index 299) and resolve via Ctrl+Enter -> clamps active selection to index 298
+            fireEvent.click(document.getElementById(`queue-item-${keys[299]}`));
+            expect(document.getElementById(`queue-item-${keys[299]}`).querySelector('textarea')).toBeInTheDocument();
+            fireEvent.keyDown(window, { key: 'Enter', ctrlKey: true });
+            await waitFor(() => {
+                expect(api.resolveReviewItem).toHaveBeenCalledWith('ShowA', 'S01E01', 299, 'Translated line 299');
+            });
+            await waitFor(() => {
+                expect(document.getElementById(`queue-item-${keys[299]}`)).not.toBeInTheDocument();
+            });
+            expect(document.getElementById(`queue-item-${keys[298]}`).querySelector('textarea')).toBeInTheDocument();
+
+            // Blacklist newly-last item (index 298) via 'b' -> clamps active selection to index 297
+            fireEvent.keyDown(window, { key: 'b' });
+            await waitFor(() => {
+                expect(api.blacklistAndRetry).toHaveBeenCalledWith('ShowA', 'S01E01', expect.objectContaining({
+                    line_index: 298,
+                    bad_target: 'Translated line 298',
+                }));
+            });
+            await waitFor(() => {
+                expect(document.getElementById(`queue-item-${keys[298]}`)).not.toBeInTheDocument();
+            });
+            expect(document.getElementById(`queue-item-${keys[297]}`).querySelector('textarea')).toBeInTheDocument();
+            expect(container.querySelectorAll('[id^="queue-item-"]').length).toBeLessThanOrEqual(30);
+        } finally {
+            global.ResizeObserver = OriginalResizeObserver;
+        }
     });
 });
 
