@@ -38,14 +38,29 @@ const raceWithAbort = (promise, signal) => {
 const ItemRow = memo(({ item, busy, onSelect, onCheckNow, onRetry, onSkip }) => {
     const Kind = item.kind === 'movie' ? Film : Tv;
     const sourceLabel = SOURCE_KIND_LABEL[item.source_kind] || item.source_kind || '';
+    const titleBtnRef = useRef(null);
     return (
         <li
-            onClick={() => onSelect(item.id)}
+            onClick={(e) => {
+                if (e.target.closest('button, a, input, select, textarea')) return;
+                onSelect(item.id, titleBtnRef.current);
+            }}
             className="flex cursor-pointer flex-wrap items-center gap-x-4 gap-y-2 px-4 py-3 hover:bg-gray-50 dark:hover:bg-gray-800/50 sm:px-5"
         >
             <Kind size={16} className="shrink-0 text-icon-muted" aria-hidden="true" />
             <div className="min-w-0 flex-1 basis-56">
-                <div className="truncate text-sm font-semibold text-gray-900 dark:text-white" title={item.media_path}>{itemTitle(item)}</div>
+                <button
+                    ref={titleBtnRef}
+                    type="button"
+                    onClick={(e) => {
+                        e.stopPropagation();
+                        onSelect(item.id, e.currentTarget);
+                    }}
+                    className="block max-w-full truncate rounded text-left text-sm font-semibold text-gray-900 hover:text-indigo-600 dark:text-white dark:hover:text-indigo-400"
+                    title={item.media_path}
+                >
+                    {itemTitle(item)}
+                </button>
                 <div className="truncate text-xs text-gray-500 dark:text-gray-400">{baseName(item.media_path)}</div>
             </div>
             <div className="shrink-0 basis-36">
@@ -89,6 +104,8 @@ const ItemsTable = ({ state, onStateChange, toast, onChanged, refreshKey, active
     const [unsupported, setUnsupported] = useState(false);
     const [busyId, setBusyId] = useState('');
     const [openId, setOpenId] = useState(null);
+    const openerRef = useRef(null);
+    const prevOpenIdRef = useRef(null);
     const etagRef = useRef(null);
     const inFlightCtrlRef = useRef(null);
     const mountedRef = useRef(false);
@@ -200,11 +217,25 @@ const ItemsTable = ({ state, onStateChange, toast, onChanged, refreshKey, active
         }
     }, [toast, refresh, onChanged]);
 
-    const handleSelect = useCallback((id) => setOpenId(id), []);
+    const handleSelect = useCallback((id, triggerEl) => {
+        openerRef.current = triggerEl || document.activeElement;
+        setOpenId(id);
+    }, []);
     const handleCheckNow = useCallback((e, item) => act(e, item, api.autopilotItemNow, 'Checking now.'), [act]);
     const handleRetry = useCallback((e, item) => act(e, item, api.retryAutopilotItem, 'Queued for another try.'), [act]);
     const handleSkip = useCallback((e, item) => act(e, item, api.skipAutopilotItem, 'Skipped.'), [act]);
     const handleCloseDrawer = useCallback(() => setOpenId(null), []);
+
+    useEffect(() => {
+        if (prevOpenIdRef.current && !openId) {
+            const target = openerRef.current;
+            openerRef.current = null;
+            if (target && typeof target.focus === 'function' && target.isConnected) {
+                target.focus();
+            }
+        }
+        prevOpenIdRef.current = openId;
+    }, [openId]);
     const handleDrawerChanged = useCallback(() => {
         refresh();
         if (onChanged) onChanged();

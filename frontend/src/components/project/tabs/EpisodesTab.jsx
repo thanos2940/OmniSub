@@ -1,7 +1,7 @@
 import { memo, useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { AlertTriangle, BookPlus, ChevronDown, ChevronRight, Download, Film, FileText, FolderOutput, Languages, Layers, Loader2, MoreHorizontal, RotateCcw, Search, ShieldAlert, Trash2, Upload, Wrench, Clock, ListChecks } from 'lucide-react';
-import { Button, Card, EmptyState, INPUT, OverflowMenu, ProgressBar, StatusChip } from '../../ui';
+import { Button, Card, EmptyState, FileUploadButton, INPUT, OverflowMenu, ProgressBar, StatusChip } from '../../ui';
 import { useVirtualList } from '../../../hooks/useVirtualList';
 import { canTranslate, episodeCode, episodeTitle, formatDate, gapInfo, hasSourceSubtitle, lastTranslated, lineProgress, matchesFilter, seasonLabel, seasonNumber } from '../episodeUtils';
 
@@ -353,10 +353,9 @@ const EpisodesTab = ({
                             </button>
                         ))}
                     </div>
-                    <label className="ml-auto inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-lg border border-gray-250 bg-white px-2.5 text-xs font-medium text-gray-800 hover:bg-gray-50 dark:border-gray-700 dark:bg-gray-800 dark:text-gray-100 dark:hover:bg-gray-750">
-                        <input type="file" multiple accept=".srt,.ass,.ssa,.vtt" onChange={onUpload} className="hidden" />
-                        <Upload size={14} /> Upload subtitles
-                    </label>
+                    <FileUploadButton multiple accept=".srt,.ass,.ssa,.vtt" onChange={onUpload} icon={Upload} className="ml-auto">
+                        Upload subtitles
+                    </FileUploadButton>
                 </div>
             </Card>
 

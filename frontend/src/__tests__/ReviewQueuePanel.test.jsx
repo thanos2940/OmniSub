@@ -1,4 +1,4 @@
-import { render, screen, fireEvent, waitFor, act } from '@testing-library/react';
+import { render, screen, fireEvent, waitFor, act, within } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 
@@ -946,8 +946,9 @@ describe('ReviewQueuePanel', () => {
 
         // Promote to Glossary opens a modal with BOTH source term and target translation editable
         fireEvent.click(screen.getByRole('button', { name: /Promote to Glossary/i }));
-        const termInput = screen.getByLabelText(/English term or phrase/i);
-        const translationInput = screen.getByLabelText(/Target translation/i);
+        const modal = screen.getByRole('dialog', { name: /Add to the glossary/i });
+        const termInput = within(modal).getByLabelText(/English term or phrase/i);
+        const translationInput = within(modal).getByLabelText(/Target translation/i);
         expect(termInput.value).toBe('Welcome to the Shadow Garden, hero.');
         expect(translationInput.value).toBe('Καλώς ήρθες στον Κήπο των Σκιών, ήρωα.');
 
@@ -1142,5 +1143,58 @@ describe('ReviewLineResolver conformance cancellation and race protection', () =
         });
         expect(signals[1].aborted).toBe(true);
         expect(errorSpy).not.toHaveBeenCalled();
+    });
+});
+
+describe('ReviewQueuePanel S#15 accessibility and scoped shortcuts', () => {
+    beforeEach(() => {
+        vi.clearAllMocks();
+        Element.prototype.scrollIntoView = vi.fn();
+    });
+
+    it('S#15: exposes sibling Open button on inactive rows, persists Shortcuts toggle, and scopes j/k/b to container', async () => {
+        localStorage.removeItem('omnisub:review-shortcuts');
+        const items = [
+            makeItem(0, { translated: 'First' }),
+            makeItem(1, { translated: 'Second' }),
+        ];
+        api.getReviewQueue.mockResolvedValue({ data: { items } });
+
+        render(
+            <MemoryRouter>
+                <button type="button" data-testid="outside-btn">Outside</button>
+                <ReviewQueuePanel projectName="ShowA" />
+            </MemoryRouter>
+        );
+
+        const keys = items.map(item => getRowKey(item, 'ShowA'));
+        await waitFor(() => {
+            expect(document.getElementById(`queue-item-${keys[1]}`)).toBeInTheDocument();
+        });
+
+        // Inactive row has sibling Open button (not containing Resolve)
+        const openRow2Btn = screen.getByRole('button', { name: 'Open line 2 of S01E01' });
+        expect(within(openRow2Btn).queryByRole('button')).toBeNull();
+
+        // Focus outside container -> j/k/b ignored
+        const outsideBtn = screen.getByTestId('outside-btn');
+        outsideBtn.focus();
+        fireEvent.keyDown(window, { key: 'j' });
+        expect(document.getElementById(`queue-item-${keys[0]}`).querySelector('textarea')).toBeInTheDocument();
+
+        // Activating the sibling Open button opens row 2
+        fireEvent.click(openRow2Btn);
+        expect(document.getElementById(`queue-item-${keys[1]}`).querySelector('textarea')).toBeInTheDocument();
+
+        // Turn off Shortcuts toggle -> persists and disables j/k/b
+        const toggle = screen.getByRole('switch', { name: /Shortcuts/i });
+        expect(toggle).toHaveAttribute('aria-checked', 'true');
+        fireEvent.click(toggle);
+        expect(toggle).toHaveAttribute('aria-checked', 'false');
+        expect(localStorage.getItem('omnisub:review-shortcuts')).toBe('false');
+
+        fireEvent.keyDown(window, { key: 'k' });
+        expect(document.getElementById(`queue-item-${keys[1]}`).querySelector('textarea')).toBeInTheDocument();
+        localStorage.removeItem('omnisub:review-shortcuts');
     });
 });

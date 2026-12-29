@@ -1,6 +1,6 @@
 import { useState, useEffect, useId, useMemo, useCallback, useRef, memo } from 'react';
 import { TERM_TYPES, normalizeGender, normalizeType, typeLabel } from './glossary/termKinds';
-import { Check, Plus, AlertCircle, Trash2, ChevronDown, ChevronUp, Merge } from 'lucide-react';
+import { Plus, AlertCircle, Trash2, ChevronDown, ChevronUp, Merge } from 'lucide-react';
 import { useDialogs } from '../context/DialogContext';
 import { Button, Modal } from './ui';
 
@@ -522,21 +522,24 @@ const GlossaryReviewTermCard = memo(({
 
     return (
         <div
-            onClick={() => onToggle(index)}
+            onClick={(e) => {
+                if (e.target.closest('input, select, textarea, button, a, label')) return;
+                onToggle(index);
+            }}
             className={`p-4 rounded-lg border-2 cursor-pointer transition-all ${isSelected
                 ? (isMerged ? 'border-emerald-500 bg-emerald-50 dark:bg-emerald-900/10' : 'border-blue-500 bg-blue-50 dark:bg-blue-900/20')
                 : 'border-gray-200 dark:border-gray-700 hover:border-blue-300 dark:hover:border-blue-700'
                 }`}
         >
             <div className="flex items-start gap-3">
-                <div className={`mt-1 w-5 h-5 rounded border-2 flex items-center justify-center transition-colors shrink-0 ${isSelected
-                    ? (isMerged ? 'border-emerald-500 bg-emerald-500' : 'border-blue-500 bg-blue-500')
-                    : 'border-gray-300 dark:border-gray-600'
-                    }`}>
-                    {isSelected && (
-                        <Check size={14} className="text-white" />
-                    )}
-                </div>
+                <input
+                    type="checkbox"
+                    checked={isSelected}
+                    aria-label={`Select ${term.term || `candidate ${index + 1}`}`}
+                    onChange={() => onToggle(index)}
+                    onClick={(e) => e.stopPropagation()}
+                    className={`mt-1 h-4 w-4 shrink-0 cursor-pointer rounded border-gray-300 dark:border-gray-600 dark:bg-gray-900 focus:ring-indigo-500 ${isMerged ? 'text-emerald-600' : 'text-indigo-600'}`}
+                />
                 <div className="flex-1 min-w-0">
                     {isMerged && (
                         <div className="text-xs font-medium text-emerald-600 dark:text-emerald-400 mb-1 flex items-center gap-1">

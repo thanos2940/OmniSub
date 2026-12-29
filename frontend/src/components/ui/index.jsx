@@ -523,36 +523,186 @@ export function Toggle({ checked, onChange, label, description, disabled }) {
     );
 }
 
-// A few exclusive choices side by side (a radio group that looks like segmented buttons). Options: {id, label, description}.
-export function ChoiceGroup({ label, value, onChange, options, className }) {
+// Exclusive choices built on native <fieldset> + sr-only <input type="radio"> so browsers handle
+// single-Tab-stop focus, arrow-key navigation, disabled-option skipping, and radio semantics automatically.
+// Variants: 'grid' (default), 'cards', 'stack', 'segmented'.
+// Options: { id, label, description, disabled, title, icon, activeClassName, render }.
+export function ChoiceGroup({
+    label,
+    ariaLabel,
+    hideLegend = false,
+    value,
+    onChange,
+    options,
+    variant = 'grid',
+    columns,
+    disabled = false,
+    className,
+    listClassName,
+}) {
     const name = useId();
+    const legendText = label || ariaLabel;
+
+    if (variant === 'segmented') {
+        return (
+            <fieldset className={cx('inline-block', className)} disabled={disabled}>
+                {legendText && (
+                    <legend className={hideLegend || !label ? 'sr-only' : 'mb-1.5 text-sm font-medium text-gray-700 dark:text-gray-300'}>
+                        {legendText}
+                    </legend>
+                )}
+                <div className={cx('inline-flex flex-wrap gap-0.5 rounded-lg border border-gray-200 bg-gray-50 p-0.5 dark:border-gray-700 dark:bg-gray-900/50', listClassName)}>
+                    {options.map(o => {
+                        const active = o.id === value;
+                        const isDisabled = disabled || !!o.disabled;
+                        const Icon = o.icon;
+                        return (
+                            <label
+                                key={o.id}
+                                title={o.title}
+                                className={cx(
+                                    'inline-flex cursor-pointer items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-medium transition-colors',
+                                    'focus-within:ring-2 focus-within:ring-indigo-500 has-[:focus-visible]:ring-2 has-[:focus-visible]:ring-indigo-500',
+                                    isDisabled && 'cursor-not-allowed opacity-60',
+                                    active
+                                        ? (o.activeClassName || 'bg-indigo-600 text-white')
+                                        : 'text-gray-600 hover:bg-white hover:text-gray-900 dark:text-gray-300 dark:hover:bg-gray-800 dark:hover:text-white',
+                                )}
+                            >
+                                <input
+                                    type="radio"
+                                    className="sr-only"
+                                    name={name}
+                                    value={o.id}
+                                    checked={active}
+                                    disabled={isDisabled}
+                                    onChange={() => !active && onChange(o.id)}
+                                />
+                                {Icon && <Icon size={13} aria-hidden="true" />}
+                                <span>{o.label}</span>
+                            </label>
+                        );
+                    })}
+                </div>
+            </fieldset>
+        );
+    }
+
+    const defaultLayout = variant === 'stack'
+        ? 'space-y-2'
+        : cx(
+            'grid grid-cols-1 gap-2',
+            columns || (
+                options.length === 2
+                    ? (variant === 'cards' ? 'md:grid-cols-2' : 'sm:grid-cols-2')
+                    : options.length === 3
+                        ? 'sm:grid-cols-3'
+                        : options.length >= 4
+                            ? 'sm:grid-cols-2 xl:grid-cols-4'
+                            : ''
+            ),
+        );
+
     return (
-        <fieldset className={className}>
-            {label && <legend className="mb-2 text-sm font-medium text-gray-700 dark:text-gray-300">{label}</legend>}
-            <div className={cx('grid grid-cols-1 gap-2', options.length === 2 && 'sm:grid-cols-2', options.length === 3 && 'sm:grid-cols-3',
-                options.length >= 4 && 'sm:grid-cols-2 xl:grid-cols-4')}>
+        <fieldset className={className} disabled={disabled}>
+            {legendText && (
+                <legend className={hideLegend || !label ? 'sr-only' : 'mb-2 text-sm font-medium text-gray-700 dark:text-gray-300'}>
+                    {legendText}
+                </legend>
+            )}
+            <div className={cx(defaultLayout, listClassName)}>
                 {options.map(o => {
                     const active = o.id === value;
+                    const isDisabled = disabled || !!o.disabled;
                     return (
                         <label
                             key={o.id}
+                            title={o.title}
                             className={cx(
-                                'flex cursor-pointer flex-col rounded-lg border px-3 py-2 text-sm transition-colors',
-                                'has-[:focus-visible]:ring-2 has-[:focus-visible]:ring-indigo-500 has-[:disabled]:cursor-not-allowed has-[:disabled]:opacity-50',
+                                variant === 'cards' || variant === 'stack'
+                                    ? 'flex w-full cursor-pointer rounded-xl border p-3 text-left transition-colors'
+                                    : 'flex cursor-pointer flex-col rounded-lg border px-3 py-2 text-sm transition-colors',
+                                'focus-within:ring-2 focus-within:ring-indigo-500 has-[:focus-visible]:ring-2 has-[:focus-visible]:ring-indigo-500 has-[:disabled]:cursor-not-allowed has-[:disabled]:opacity-60',
+                                isDisabled && 'cursor-not-allowed opacity-60',
                                 active
-                                    ? 'border-indigo-500 bg-indigo-50 text-indigo-800 dark:border-indigo-400 dark:bg-indigo-950/50 dark:text-indigo-200'
-                                    : 'border-gray-200 text-gray-700 hover:bg-gray-50 dark:border-gray-700 dark:text-gray-300 dark:hover:bg-gray-800',
+                                    ? (variant === 'cards' || variant === 'stack'
+                                        ? 'border-indigo-500 bg-indigo-50/60 dark:border-indigo-400 dark:bg-indigo-950/30'
+                                        : 'border-indigo-500 bg-indigo-50 text-indigo-800 dark:border-indigo-400 dark:bg-indigo-950/50 dark:text-indigo-200')
+                                    : (variant === 'cards' || variant === 'stack'
+                                        ? 'border-gray-200 hover:bg-gray-50 dark:border-gray-700 dark:hover:bg-gray-800'
+                                        : 'border-gray-200 text-gray-700 hover:bg-gray-50 dark:border-gray-700 dark:text-gray-300 dark:hover:bg-gray-800'),
+                                o.className,
                             )}
                         >
-                            <input type="radio" className="sr-only" name={name} value={o.id} checked={active} disabled={o.disabled}
-                                onChange={() => onChange(o.id)} />
-                            <span className="font-medium">{o.label}</span>
-                            {o.description && <span className="mt-0.5 text-xs opacity-80">{o.description}</span>}
+                            <input
+                                type="radio"
+                                className="sr-only"
+                                name={name}
+                                value={o.id}
+                                checked={active}
+                                disabled={isDisabled}
+                                onChange={() => onChange(o.id)}
+                            />
+                            {typeof o.render === 'function' ? o.render(o, active) : (
+                                <>
+                                    <span className="font-medium">{o.label}</span>
+                                    {o.description && <span className="mt-0.5 text-xs opacity-80">{o.description}</span>}
+                                </>
+                            )}
                         </label>
                     );
                 })}
             </div>
         </fieldset>
+    );
+}
+
+// A keyboard-accessible file picker built on an sr-only <input type="file"> inside a styled <label>,
+// exposing a visible focus ring via :has(:focus-visible) with a focus-within fallback.
+export function FileUploadButton({
+    id,
+    inputRef,
+    accept,
+    multiple = false,
+    disabled = false,
+    onChange,
+    icon: Icon,
+    variant = 'button',
+    className,
+    children,
+    ...rest
+}) {
+    const autoId = useId();
+    const inputId = id || autoId;
+    const baseStyle = variant === 'dropzone'
+        ? cx(
+            'block rounded-lg border-2 border-dashed border-gray-300 p-6 text-center transition-colors dark:border-gray-700',
+            'focus-within:ring-2 focus-within:ring-indigo-500 has-[:focus-visible]:ring-2 has-[:focus-visible]:ring-indigo-500 has-[:focus-visible]:border-indigo-500',
+            disabled ? 'cursor-not-allowed opacity-60' : 'cursor-pointer hover:border-indigo-400 dark:hover:border-indigo-500',
+        )
+        : cx(
+            'inline-flex h-8 items-center gap-1.5 rounded-lg border border-gray-250 bg-white px-2.5 text-xs font-medium text-gray-800 transition-colors',
+            'dark:border-gray-700 dark:bg-gray-800 dark:text-gray-100',
+            'focus-within:ring-2 focus-within:ring-indigo-500 has-[:focus-visible]:ring-2 has-[:focus-visible]:ring-indigo-500 has-[:focus-visible]:ring-offset-1 dark:has-[:focus-visible]:ring-offset-gray-900',
+            disabled ? 'cursor-not-allowed opacity-60' : 'cursor-pointer hover:bg-gray-50 dark:hover:bg-gray-750',
+        );
+
+    return (
+        <label htmlFor={inputId} className={cx(baseStyle, className)}>
+            <input
+                id={inputId}
+                ref={inputRef}
+                type="file"
+                accept={accept}
+                multiple={multiple}
+                disabled={disabled}
+                onChange={onChange}
+                className="sr-only"
+                {...rest}
+            />
+            {Icon && <Icon size={14} aria-hidden="true" />}
+            {children}
+        </label>
     );
 }
 
