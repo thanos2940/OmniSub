@@ -2,12 +2,14 @@ import { useState } from 'react';
 import { motion } from 'framer-motion';
 import { Lock, AlertCircle, ShieldCheck } from 'lucide-react';
 import { api, AUTH_STORAGE_KEY } from '../api';
+import { useDocumentTitle } from '../hooks/useDocumentTitle';
 
 const FIELD = 'w-full px-4 py-2.5 rounded-lg border border-gray-300 dark:border-gray-600 dark:bg-gray-700 dark:text-white focus:ring-2 focus:ring-indigo-500 focus:border-transparent outline-none text-sm';
 
 // Login is always required. `create`: no login exists yet (a fresh install), so this screen makes the first one;
 // nothing else of the server answers until then.
 const LoginPage = ({ onLoggedIn, create = false, setupAllowed = true }) => {
+    useDocumentTitle(create ? 'Create login' : 'Sign in');
     const [username, setUsername] = useState('');
     const [password, setPassword] = useState('');
     const [confirm, setConfirm] = useState('');
@@ -55,7 +57,7 @@ const LoginPage = ({ onLoggedIn, create = false, setupAllowed = true }) => {
     };
 
     return (
-        <div className="min-h-screen flex items-center justify-center bg-slate-50 dark:bg-gray-900 p-4">
+        <main className="min-h-screen flex items-center justify-center bg-slate-50 dark:bg-gray-900 p-4">
             <motion.div
                 initial={{ opacity: 0, y: 12 }}
                 animate={{ opacity: 1, y: 0 }}
@@ -89,12 +91,16 @@ const LoginPage = ({ onLoggedIn, create = false, setupAllowed = true }) => {
                         <label htmlFor="login-user" className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-2">Username</label>
                         <input id="login-user" type="text" autoFocus value={username}
                             onChange={(e) => { setUsername(e.target.value); setError(''); }}
+                            aria-invalid={Boolean(error) || undefined}
+                            aria-describedby={error ? 'login-error' : undefined}
                             className={FIELD} autoComplete="username" />
                     </div>
                     <div>
                         <label htmlFor="login-pass" className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-2">Password</label>
                         <input id="login-pass" type="password" value={password}
                             onChange={(e) => { setPassword(e.target.value); setError(''); }}
+                            aria-invalid={Boolean(error) || undefined}
+                            aria-describedby={error ? 'login-error' : undefined}
                             className={FIELD} autoComplete={create ? 'new-password' : 'current-password'} />
                     </div>
                     {create && (
@@ -102,13 +108,15 @@ const LoginPage = ({ onLoggedIn, create = false, setupAllowed = true }) => {
                             <label htmlFor="login-confirm" className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-2">Confirm password</label>
                             <input id="login-confirm" type="password" value={confirm}
                                 onChange={(e) => { setConfirm(e.target.value); setError(''); }}
+                                aria-invalid={Boolean(error) || undefined}
+                                aria-describedby={error ? 'login-error' : undefined}
                                 className={FIELD} autoComplete="new-password" />
                         </div>
                     )}
 
                     {error && (
-                        <div className="flex items-start gap-2 text-sm text-red-600 dark:text-red-400" role="alert">
-                            <AlertCircle size={16} className="flex-shrink-0 mt-0.5" />
+                        <div id="login-error" className="flex items-start gap-2 text-sm text-red-600 dark:text-red-400" role="alert">
+                            <AlertCircle size={16} className="flex-shrink-0 mt-0.5" aria-hidden="true" />
                             <span>{error}</span>
                         </div>
                     )}
@@ -127,7 +135,7 @@ const LoginPage = ({ onLoggedIn, create = false, setupAllowed = true }) => {
                     </button>
                 </form>
             </motion.div>
-        </div>
+        </main>
     );
 };
 

@@ -33,7 +33,9 @@ from utils.ass_parser import (
 )
 from utils.language_profiles import get_profile, is_likely_english, script_regex_for
 
-PLAN_VERSION = 2
+# Raised whenever ``build_units`` groups or numbers units differently: a workspace planned by an older version is
+# released and planned again instead of being read with the wrong numbers. 3: song lyrics are units of their own.
+PLAN_VERSION = 3
 WORK_FILE = "translation.txt"
 PLAN_FILE = "plan.json"
 BRIEF_FILE = "BRIEF.md"
@@ -60,7 +62,7 @@ _FENCE = re.compile(r"^\s*```")
 class Unit:
     """One distinct thing to translate, standing for one or more cues."""
     id: int
-    kind: str                       # "dialogue" | "sign"
+    kind: str                       # "dialogue" | "lyrics" | "sign"
     text: str                       # source text (may contain newlines)
     cues: List[int] = field(default_factory=list)
     start_ms: int = 0
@@ -72,7 +74,8 @@ class Unit:
 _NOT_SPEAKERS = {"sign", "signs", "ts", "typeset", "typesetting", "title", "titles", "op", "ed", "insert", "song",
                  "songs", "lyrics", "karaoke", "kfx", "tl", "tlc", "tl note", "tn", "note", "notes", "credit",
                  "credits", "staff", "default", "main", "top", "italics", "flashback", "eyecatch", "next episode",
-                 "preview", "logo", "text", "caption", "captions", "sfx", "fx", "music", "bgm", "on screen"}
+                 "preview", "logo", "text", "caption", "captions", "sfx", "fx", "music", "bgm", "on screen", "narrator",
+                 "unknown", "none", "n/a"}
 
 
 def speaker_of(meta: Optional[Dict]) -> str:
@@ -81,6 +84,24 @@ def speaker_of(meta: Optional[Dict]) -> str:
     if not name or len(name) > 40 or name.lower() in _NOT_SPEAKERS or not any(c.isalpha() for c in name):
         return ""
     return name
+
+
+def layer_key(slots: Dict[tuple, List[str]], base: tuple, speaker: str) -> tuple:
+    """The dedup key of a spoken line at ``base`` (its times and text). Stacked typesetting layers are one line,
+    but two *named* speakers saying the same thing at the same moment are two: the translation may differ with
+    their gender. A layer that names nobody belongs with one that does. ``slots``: this episode's lines so far."""
+    who = " ".join((speaker or "").split()).casefold()
+    known = slots.setdefault(base, [])
+    for i, name in enumerate(known):
+        if not who or not name or name == who:
+            known[i] = name or who
+            return (*base, i)
+    known.append(who)
+    return (*base, len(known) - 1)
+
+
+# Order of the kinds in the work file and the prompts.
+_KIND_ORDER = {"dialogue": 0, "lyrics": 1, "sign": 2}
 
 
 def _norm(text: str) -> str:
@@ -165,9 +186,10 @@ def build_units(
       are skipped — they export as authored.
     * When ``translate_lyrics`` is False, song lyrics (OP/ED/insert songs) are also skipped.
       When True (default), readable song lyrics are included for translation.
-    * Signs are merged by text across the whole episode; dialogue only merges exact layer
-      duplicates (same text, same timing).
-    * ``full=False`` keeps only units whose cues lack a real translation.
+    * Signs and song lyrics are merged by text across the whole episode; dialogue only merges
+      exact layer duplicates (same text, same timing, no two different speakers).
+    * ``full=False`` keeps only units whose cues lack a real translation; a lyric unit then
+      stands for just the cues that lack one.
     """
     refresh_passthrough(cues)
 
@@ -181,6 +203,7 @@ def build_units(
 
     groups: Dict[tuple, Unit] = {}
     order: List[tuple] = []
+    speaker_slots: Dict[tuple, List[str]] = {}
     passthrough = 0
     for i, cue in enumerate(cues):
         meta = cue.get("_ass") if isinstance(cue.get("_ass"), dict) else {}
@@ -211,31 +234,37 @@ def build_units(
                 passthrough += 1
                 continue
 
-        kind = "sign" if meta.get("kind") == "sign" else "dialogue"
+        kind = "sign" if meta.get("kind") == "sign" else "lyrics" if is_song else "dialogue"
         start, end = _cue_times(cue)
-        if kind == "sign":
-            key = ("sign", _norm(text).casefold())
+        speaker = speaker_of(meta) if kind == "dialogue" else ""
+        if kind != "dialogue":
+            key = (kind, _norm(text).casefold())
         elif meta:
-            key = ("dialogue", start, end, _norm(text))
+            key = layer_key(speaker_slots, ("dialogue", start, end, _norm(text)), speaker)
         else:
             key = ("cue", i)
         unit = groups.get(key)
-        speaker = speaker_of(meta) if kind == "dialogue" else ""
         if unit is None:
             unit = groups[key] = Unit(id=0, kind=kind, text=text, start_ms=start, end_ms=end, speaker=speaker)
             order.append(key)
-        elif unit.speaker != speaker:
-            unit.speaker = ""   # the same line said by two people (stacked layers that disagree): name nobody
+        elif not unit.speaker:
+            unit.speaker = speaker
         unit.cues.append(i)
 
     all_units = [groups[k] for k in order]
     needed = []
     for u in all_units:
+        if u.kind == "lyrics" and not full:
+            u.cues = [c for c in u.cues
+                      if looks_untranslated(u.text, cue_translation(cues[c], target_code, is_primary), target_code)]
+            if u.cues:
+                needed.append(u)
+            continue
         existing = next((t for t in (cue_translation(cues[c], target_code, is_primary) for c in u.cues) if t), "")
         if full or looks_untranslated(u.text, existing, target_code):
             needed.append(u)
 
-    needed.sort(key=lambda u: (u.kind != "dialogue", u.start_ms))
+    needed.sort(key=lambda u: (_KIND_ORDER[u.kind], u.start_ms))
     for n, u in enumerate(needed, start=1):
         u.id = n
 
@@ -245,6 +274,7 @@ def build_units(
         "distinct_units": len(all_units),
         "units": len(needed),
         "dialogue_units": sum(1 for u in needed if u.kind == "dialogue"),
+        "lyric_units": sum(1 for u in needed if u.kind == "lyrics"),
         "sign_units": sum(1 for u in needed if u.kind == "sign"),
         "already_translated_units": len(all_units) - len(needed),
     }
@@ -262,6 +292,13 @@ def build_workspace(
     apply_song_lyrics_memory(cues, project_meta, target_code, is_primary=is_primary)
     return build_units(cues, target_code, is_primary=is_primary, full=full, project_meta=project_meta)
 
+
+
+def translation_gaps(stats: Dict[str, int]) -> Dict[str, int]:
+    """What is still untranslated, from ``build_units`` stats, in the shape stored on an episode
+    (``translation_gaps``): sung lines count with the spoken ones."""
+    return {"dialogue": stats["dialogue_units"] + stats["lyric_units"], "signs": stats["sign_units"],
+            "total_lines": stats["distinct_units"]}
 
 
 CHANGED_FINGERPRINT = "changed"   # never a sha1 hex digest, so it compares unequal to every stored fingerprint
@@ -296,6 +333,7 @@ def plan_matches(cues: List[Dict], plan: Dict) -> bool:
 def units_to_plan(units: List[Unit], fingerprint: str, stats: Dict[str, int], mode: str) -> Dict:
     return {
         "version": PLAN_VERSION,
+        "plan_version": PLAN_VERSION,
         "mode": mode,
         "source_fingerprint": fingerprint,
         "stats": stats,
@@ -303,13 +341,22 @@ def units_to_plan(units: List[Unit], fingerprint: str, stats: Dict[str, int], mo
     }
 
 
+def plan_is_current_version(plan: Dict) -> bool:
+    """Whether the plan's units are numbered the way this version numbers them."""
+    return isinstance(plan, dict) and plan.get("plan_version", plan.get("version")) == PLAN_VERSION
+
+
 def units_from_plan(plan: Dict) -> List[Unit]:
     return [Unit(**u) for u in plan.get("units", [])]
+
+
+LYRICS_HINT = "sung lines: concise and poetic, each one short enough to read while it is sung"
 
 
 def render_work_file(units: List[Unit], title: str, target_language: str) -> str:
     """The file the agent edits: one ``N| text`` entry per unit, English to replace."""
     dialogue = [u for u in units if u.kind == "dialogue"]
+    lyrics = [u for u in units if u.kind == "lyrics"]
     signs = [u for u in units if u.kind == "sign"]
     lines = [
         f"# {title}",
@@ -331,6 +378,11 @@ def render_work_file(units: List[Unit], title: str, target_language: str) -> str
                 lines.append("")
             entry(u)
             prev_end = max(u.end_ms, prev_end or 0)
+        lines.append("")
+    if lyrics:
+        lines.append(f"# ===== SONG LYRICS ({len(lyrics)}) — {LYRICS_HINT} =====")
+        for u in lyrics:
+            entry(u)
         lines.append("")
     if signs:
         lines.append(f"# ===== ON-SCREEN TEXT ({len(signs)}) — signs, titles, info cards; keep them short =====")
@@ -458,6 +510,14 @@ def describe_advisories(report: Dict, units: List[Unit], limit: int = 8) -> str:
             out.append(f"  {m['id']}| (fits line {m['belongs_to']}: {_norm(other.text)[:60] if other else '?'})")
         if len(mis) > limit:
             out.append(f"  ... and {len(mis) - limit} more")
+    terms = report.get("glossary_warnings") or []
+    if terms:
+        out.append(f"{len(terms)} glossary term(s) not found in the translation of a line that uses them (leave a "
+                   f"line as it is where the word is not meant as the term):")
+        for w in terms[:limit]:
+            out.append(f"  {w['id']}| {w['term']}: {w['expected']}")
+        if len(terms) > limit:
+            out.append(f"  ... and {len(terms) - limit} more")
     return "\n".join(out)
 
 

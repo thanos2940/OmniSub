@@ -190,6 +190,56 @@ class TestReplies:
         parsed = ap.parse_reply(reply, allowed={3, 4}, two_line={3})
         assert parsed["answers"] == {3: "- Έρχεσαι;\n- Όχι.", 4: "Καλά."}
 
+    def test_parse_reply_rejects_chatter_on_two_line_cues_and_keeps_three_line_sign_cards(self):
+        # Unprefixed English chatter after a two-line cue (even if model emitted 1 line) must be rejected
+        reply_chatter = "3| Γεια σου.\nDone."
+        assert ap.parse_reply(reply_chatter, allowed={3}, two_line={3})["answers"] == {3: "Γεια σου."}
+
+        reply_chatter_2 = "3| - Έρχεσαι;\n- Όχι.\nDone."
+        assert ap.parse_reply(reply_chatter_2, allowed={3}, two_line={3})["answers"] == {3: "- Έρχεσαι;\n- Όχι."}
+
+        # Genuine 3-line sign card keeps all 3 lines when line_counts={5: 3} and drops any 4th line / chatter
+        sign_reply = "5| ΚΕΦΑΛΑΙΟ 1\nΤΟ ΤΑΞΙΔΙ\nΑΡΧΙΖΕΙ\nDone."
+        parsed = ap.parse_reply(sign_reply, allowed={5}, line_counts={5: 3})
+        assert parsed["answers"] == {5: "ΚΕΦΑΛΑΙΟ 1\nΤΟ ΤΑΞΙΔΙ\nΑΡΧΙΖΕΙ"}
+
+    def test_parse_review_splits_compact_hash_notes_and_protects_source_hashes(self):
+        # Missing space after/before ## must not leak reviewer notes into subtitle text
+        parsed = ap.parse_review(
+            "12| Γεια σου ##wrong gender\n13?| Πρόταση##unclear\n14| Καλώς ##",
+            allowed={12, 13, 14},
+        )
+        assert parsed["fixes"] == {12: ("Γεια σου", "wrong gender"), 14: ("Καλώς", "")}
+        assert parsed["flags"] == {13: ("Πρόταση", "unclear")}
+
+        # When the source cue itself contains ##, preserve it and only split an extra trailing " ## " reason
+        with_src = ap.parse_review(
+            "12| Κωδικός ##42\n13| Κωδικός ##99 ## wrong code",
+            allowed={12, 13},
+            sources={12: "Code ##42", 13: "Code ##99"},
+        )
+        assert with_src["fixes"] == {
+            12: ("Κωδικός ##42", ""),
+            13: ("Κωδικός ##99", "wrong code"),
+        }
+
+    def test_review_prompt_uses_split_prompt_sections_with_on_screen_header(self):
+        units = [
+            aw.Unit(id=1, kind="dialogue", text="First line.", start_ms=1000, end_ms=2000),
+            aw.Unit(id=2, kind="sign", text="CHAPTER ONE", start_ms=2500, end_ms=3500),
+            aw.Unit(id=3, kind="dialogue", text="Second line.", start_ms=4000, end_ms=5000),
+        ]
+        cur = {1: "Πρώτη γραμμή.", 2: "ΚΕΦΑΛΑΙΟ ΕΝΑ", 3: "Δεύτερη γραμμή."}
+        prompt = ap.review_prompt(
+            "STATIC", title="Show — S01E01", glossary_lines=[], glossary_note="",
+            characters="", units=units, current=cur,
+        )
+        assert "# On-screen text (1) — signs, titles, captions" in prompt
+        body = prompt.split(ap.REVIEW_MARK, 1)[1]
+        assert body.index("   EN: First line.") < body.index("   EN: Second line.")
+        assert body.index("   EN: Second line.") < body.index("# On-screen text (1)")
+        assert body.index("# On-screen text (1)") < body.index("   EN: CHAPTER ONE")
+
     def test_escaped_line_breaks_round_trip(self):
         assert ap.unescape(ap.escape("- Ready?\n- Yes.")) == "- Ready?\n- Yes."
         assert ap.parse_reply("1| Έτοιμος;\\nΝαι.", allowed={1})["answers"][1] == "Έτοιμος;\nΝαι."
@@ -1080,7 +1130,8 @@ class TestReview:
         assert "the speaker is a woman" in cues[1]["review_note"] and "Ελ: I was at the station" in cues[1]["review_note"]
         assert cues[4]["translations"]["el"] == f"Ελ: {LINES[4]}" and cues[4]["needs_review"]       # unsure: flagged
         assert "Ίσως γραμμή 5" in cues[4]["review_issues"]
-        assert cues[6]["translations"]["el"] == f"Ελ: {LINES[6]}" and not cues[6].get("needs_review")  # English: ignored
+        assert cues[6]["translations"]["el"] == f"Ελ: {LINES[6]}"                                     # English: ignored
+        assert "suggested" not in (cues[6].get("review_issues") or "")
         assert "1 line(s) corrected, 1 flagged" in _log(runner)
 
     def test_flag_mode_changes_nothing_and_flags_everything(self, tmp_path, monkeypatch):
@@ -1089,7 +1140,29 @@ class TestReview:
         _run(tmp_path, review="flag", review_max_pct=1.0)
         cues = storage.load_episode_data("Runner Show", "S01E01")
         assert all(c["translations"]["el"] == f"Ελ: {c['original']}" for c in cues)
-        assert [i for i, c in enumerate(cues) if c.get("needs_review")] == [1, 4]
+        # The rest carry the final checks' own finding: these stand-in translations are still English.
+        assert [i for i, c in enumerate(cues) if "suggested" in (c.get("review_issues") or "")] == [1, 4]
+
+    def test_a_correction_that_breaks_the_line_is_only_flagged(self, tmp_path, monkeypatch):
+        """P2-1: the reviewer's rewrite is checked before it replaces anything."""
+        from services.runner import review as review_module
+        real = review_module.new_validator_issues
+        checked = []
+
+        def spy(source, before, after, code, **kwargs):
+            checked.append(after)
+            return ["lost formatting tags"] if "γραμμή 2" in after else real(source, before, after, code, **kwargs)
+
+        monkeypatch.setattr(review_module, "new_validator_issues", spy)
+        monkeypatch.setenv("FAKE_AGY_REVIEW", "fix:2,fix:4")
+        _show()
+        runner = _run(tmp_path, review="fix", review_max_pct=1.0)
+        cues = storage.load_episode_data("Runner Show", "S01E01")
+        assert len(checked) == 2
+        assert cues[1]["translations"]["el"] == f"Ελ: {LINES[1]}" and "review_note" not in cues[1]
+        assert "not applied: lost formatting tags" in cues[1]["review_issues"] and "Διορθωμένη γραμμή 2" in cues[1]["review_issues"]
+        assert cues[3]["translations"]["el"] == "Διορθωμένη γραμμή 4"
+        assert "1 line(s) corrected, 1 flagged" in _log(runner)
 
     def test_a_failed_review_still_submits(self, tmp_path, monkeypatch):
         calls = {"n": 0}
