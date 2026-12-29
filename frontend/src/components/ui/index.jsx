@@ -425,8 +425,8 @@ export function OverflowMenu({ items, label = 'More actions', align = 'right', i
 // ------------------------------------------------------------------ forms
 
 export const INPUT = 'block w-full rounded-lg border border-gray-250 bg-white px-3 py-2 text-sm text-gray-900 placeholder-muted '
-    + 'focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/30 '
-    + 'dark:border-gray-700 dark:bg-gray-900 dark:text-white disabled:opacity-60';
+    + 'focus:border-indigo-500 focus:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-indigo-600 '
+    + 'dark:border-gray-700 dark:bg-gray-900 dark:text-white dark:focus-visible:ring-indigo-400 disabled:opacity-60';
 
 export function Field({ label, hint, error, children, htmlFor, className }) {
     return (

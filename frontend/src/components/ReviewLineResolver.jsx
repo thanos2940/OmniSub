@@ -273,7 +273,7 @@ const ReviewLineResolver = memo(function ReviewLineResolver({
                                     handleResolve();
                                 }
                             }}
-                            className="w-full min-h-[70px] bg-white dark:bg-gray-800 p-3 rounded-lg border border-gray-200 dark:border-gray-700 focus:outline-none focus:ring-2 focus:ring-indigo-500/20 text-gray-900 dark:text-white text-sm font-medium resize-y"
+                            className="w-full min-h-[70px] bg-white dark:bg-gray-800 p-3 rounded-lg border border-gray-200 dark:border-gray-700 focus:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-indigo-600 dark:focus-visible:ring-indigo-400 text-gray-900 dark:text-white text-sm font-medium resize-y"
                             placeholder="Type translation here..."
                         />
                     </div>

@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import { FolderOpen, CheckCircle2, XCircle, Loader2, X } from 'lucide-react';
 import { api } from '../../api';
-import { IconButton } from '../ui';
+import { IconButton, INPUT } from '../ui';
 
 // Only shown when the previous step actually connected to Sonarr or Radarr
 // (SetupWizard filters this step out otherwise — see arrConfiguredThisRun).
@@ -65,7 +65,7 @@ const StepPathCheck = ({ onNext, onBack, onSkip }) => {
                         value={samplePath}
                         onChange={(e) => { setSamplePath(e.target.value); setResult(null); }}
                         placeholder="/tv/My Show/Season 01"
-                        className="w-full pl-10 pr-3 py-2 rounded-lg border border-gray-300 dark:border-gray-600 dark:bg-gray-700 dark:text-white outline-none text-sm font-mono"
+                        className={`${INPUT} pl-10 font-mono`}
                     />
                 </div>
                 <button onClick={runTest} disabled={!samplePath.trim() || testing} className="px-4 py-2 rounded-lg bg-gray-100 dark:bg-gray-700 text-sm font-medium flex items-center gap-1.5 disabled:opacity-50">
@@ -89,8 +89,8 @@ const StepPathCheck = ({ onNext, onBack, onSkip }) => {
                     <p className="text-sm font-medium text-gray-700 dark:text-gray-300">Add a path mapping and try again:</p>
                     {mappings.map((m, i) => (
                         <div key={i} className="flex gap-2 items-center">
-                            <input type="text" value={m.remote} onChange={(e) => updateMapping(i, 'remote', e.target.value)} placeholder="Remote prefix (e.g. /tv)" className="flex-1 px-2 py-1.5 text-xs rounded-lg border border-gray-200 dark:border-gray-600 bg-white dark:bg-gray-700 outline-none font-mono" />
-                            <input type="text" value={m.local} onChange={(e) => updateMapping(i, 'local', e.target.value)} placeholder="Local prefix (e.g. D:\Media\TV)" className="flex-1 px-2 py-1.5 text-xs rounded-lg border border-gray-200 dark:border-gray-600 bg-white dark:bg-gray-700 outline-none font-mono" />
+                            <input type="text" value={m.remote} onChange={(e) => updateMapping(i, 'remote', e.target.value)} placeholder="Remote prefix (e.g. /tv)" className={`${INPUT} flex-1 px-2 py-1.5 text-xs font-mono`} />
+                            <input type="text" value={m.local} onChange={(e) => updateMapping(i, 'local', e.target.value)} placeholder="Local prefix (e.g. D:\Media\TV)" className={`${INPUT} flex-1 px-2 py-1.5 text-xs font-mono`} />
                             <IconButton icon={X} label={`Remove path mapping ${i + 1}`} onClick={() => removeMapping(i)} className="shrink-0 hover:text-rose-600 dark:hover:text-rose-400" />
                         </div>
                     ))}

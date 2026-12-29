@@ -550,7 +550,7 @@ const GlossaryReviewTermCard = memo(({
                             onChange={(e) => onTermChange(index, 'term', e.target.value)}
                             onBlur={() => onTermBlur(index, term)}
                             onClick={(e) => e.stopPropagation()}
-                            className="font-bold text-gray-900 dark:text-white bg-transparent border-b border-gray-300 dark:border-gray-600 focus:border-blue-500 outline-none px-1 py-0.5 min-w-[120px]"
+                            className="font-bold text-gray-900 dark:text-white bg-transparent border-b border-gray-300 dark:border-gray-600 focus:border-blue-500 rounded-sm px-1 py-0.5 min-w-[120px]"
                             placeholder="Term"
                         />
                         <select
@@ -558,7 +558,7 @@ const GlossaryReviewTermCard = memo(({
                             aria-label={`Type of ${term.term}`}
                             onChange={(e) => onTermChange(index, 'type', e.target.value)}
                             onClick={(e) => e.stopPropagation()}
-                            className={`text-sm px-2 py-0.5 rounded-full border-none outline-none cursor-pointer ${typeColorClass}`}
+                            className={`text-sm px-2 py-0.5 rounded-full border-none cursor-pointer ${typeColorClass}`}
                         >
                             {TERM_TYPES.map(t => <option key={t} value={t}>{typeLabel(t)}</option>)}
                             {!TERM_TYPES.includes(normalizeType(term.type)) && (
@@ -570,7 +570,7 @@ const GlossaryReviewTermCard = memo(({
                             aria-label={`Gender of ${term.term}`}
                             onChange={(e) => onTermChange(index, 'gender', e.target.value)}
                             onClick={(e) => e.stopPropagation()}
-                            className="text-sm px-2 py-0.5 rounded-full bg-gray-100 dark:bg-gray-700 text-gray-600 dark:text-gray-300 border-none outline-none cursor-pointer"
+                            className="text-sm px-2 py-0.5 rounded-full bg-gray-100 dark:bg-gray-700 text-gray-600 dark:text-gray-300 border-none cursor-pointer"
                         >
                             <option value="">Not set</option>
                             <option value="masculine">Masculine</option>
@@ -582,7 +582,7 @@ const GlossaryReviewTermCard = memo(({
                         value={term.description}
                         onChange={(e) => onTermChange(index, 'description', e.target.value)}
                         onClick={(e) => e.stopPropagation()}
-                        className="w-full text-sm text-gray-600 dark:text-gray-400 mb-2 bg-transparent border border-gray-200 dark:border-gray-700 rounded p-2 focus:border-blue-500 outline-none resize-y"
+                        className="w-full text-sm text-gray-600 dark:text-gray-400 mb-2 bg-transparent border border-gray-200 dark:border-gray-700 rounded p-2 focus:border-blue-500 resize-y"
                         rows={2}
                         placeholder="Description"
                     />
@@ -599,7 +599,7 @@ const GlossaryReviewTermCard = memo(({
                             onChange={(e) => onTermChange(index, 'translation', e.target.value)}
                             onBlur={() => onTermBlur(index, term)}
                             onClick={(e) => e.stopPropagation()}
-                            className="font-medium text-indigo-600 dark:text-indigo-400 bg-transparent border-b border-gray-300 dark:border-gray-600 focus:border-indigo-500 outline-none px-1 py-0.5 flex-1"
+                            className="font-medium text-indigo-600 dark:text-indigo-400 bg-transparent border-b border-gray-300 dark:border-gray-600 focus:border-indigo-500 rounded-sm px-1 py-0.5 flex-1"
                             placeholder="Translation"
                         />
                     </div>

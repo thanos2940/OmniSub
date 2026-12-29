@@ -2,15 +2,15 @@ import { useState } from 'react';
 import { Tv, Film, CheckCircle2, XCircle, Loader2 } from 'lucide-react';
 import { api } from '../../api';
 import { webhookUrl as fullWebhookUrl } from '../../utils/webhooks';
-import { CopyText } from '../ui';
+import { CopyText, INPUT } from '../ui';
 
 const ServiceBlock = ({ label, Icon, url, setUrl, apiKey, setApiKey, status, onTest, webhookUrl }) => (
     <div className="border border-gray-200 dark:border-gray-600 rounded-xl p-3 space-y-2">
         <div className="flex items-center gap-2 text-sm font-semibold text-gray-800 dark:text-gray-200">
             <Icon size={16} /> {label}
         </div>
-        <input type="text" value={url} onChange={(e) => setUrl(e.target.value)} placeholder={`http://localhost:${label === 'Sonarr' ? '8989' : '7878'}`} className="w-full px-3 py-1.5 text-sm rounded-lg border border-gray-200 dark:border-gray-600 bg-white dark:bg-gray-700 outline-none" />
-        <input type="password" value={apiKey} onChange={(e) => setApiKey(e.target.value)} placeholder="API key" className="w-full px-3 py-1.5 text-sm rounded-lg border border-gray-200 dark:border-gray-600 bg-white dark:bg-gray-700 outline-none" />
+        <input type="text" value={url} onChange={(e) => setUrl(e.target.value)} placeholder={`http://localhost:${label === 'Sonarr' ? '8989' : '7878'}`} className={`${INPUT} py-1.5`} />
+        <input type="password" value={apiKey} onChange={(e) => setApiKey(e.target.value)} placeholder="API key" className={`${INPUT} py-1.5`} />
         <button onClick={onTest} disabled={!url.trim() || !apiKey.trim() || status === 'testing'} className="w-full px-3 py-1.5 rounded-lg bg-gray-100 dark:bg-gray-700 text-xs font-medium flex items-center justify-center gap-1.5 disabled:opacity-50">
             {status === 'testing' && <Loader2 size={14} className="motion-safe:animate-spin" />}
             {status === 'ok' && <CheckCircle2 size={14} className="text-emerald-500" />}

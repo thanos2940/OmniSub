@@ -336,7 +336,7 @@ export default function CommandPalette() {
                     onKeyDown={handleInputKeyDown}
                     placeholder="Search titles, pages and actions..."
                     aria-label="Search titles, pages and actions"
-                    className="w-full text-base bg-transparent border-none outline-none text-gray-900 dark:text-white placeholder-muted"
+                    className="w-full rounded-md text-base bg-transparent border-none text-gray-900 dark:text-white placeholder-muted"
                 />
                 <IconButton
                     icon={X}

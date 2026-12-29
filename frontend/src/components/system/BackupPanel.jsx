@@ -142,7 +142,7 @@ export default function BackupPanel() {
 
             <Card title="Restore a bundle" subtitle="Replaces this server's projects, databases and settings with the ones in the bundle.">
                 <div className="space-y-4">
-                    <label htmlFor="backup-file-input" className={`block rounded-lg border-2 border-dashed border-gray-300 p-6 text-center transition-colors dark:border-gray-700 ${inspecting || importing ? 'cursor-not-allowed opacity-60' : 'cursor-pointer hover:border-indigo-400 dark:hover:border-indigo-500'}`}>
+                    <label htmlFor="backup-file-input" className={`block rounded-lg border-2 border-dashed border-gray-300 p-6 text-center transition-colors dark:border-gray-700 focus-within:ring-2 focus-within:ring-indigo-500 has-[:focus-visible]:ring-2 has-[:focus-visible]:ring-indigo-500 has-[:focus-visible]:border-indigo-500 ${inspecting || importing ? 'cursor-not-allowed opacity-60' : 'cursor-pointer hover:border-indigo-400 dark:hover:border-indigo-500'}`}>
                         <input id="backup-file-input" ref={fileInputRef} type="file" accept=".zip" disabled={inspecting || importing} onChange={pickFile} className="sr-only" />
                         <Archive size={28} className="mx-auto text-icon-muted" aria-hidden="true" />
                         <span className="mt-2 block text-sm font-medium text-gray-700 dark:text-gray-300">{file ? file.name : 'Choose an Omnisub bundle (.zip)'}</span>

@@ -193,7 +193,7 @@ const ProjectGroup = ({ project, isOpen, onToggle }) => {
                 type="button"
                 onClick={onToggle}
                 aria-expanded={isOpen}
-                className="w-full flex flex-wrap items-center gap-x-2 gap-y-1.5 px-3 py-2.5 text-left bg-gray-50/60 dark:bg-gray-900/30 hover:bg-gray-100/70 dark:hover:bg-gray-800/50 transition-colors"
+                className="w-full flex flex-wrap items-center gap-x-2 gap-y-1.5 px-3 py-2.5 text-left bg-gray-50/60 dark:bg-gray-900/30 hover:bg-gray-100/70 dark:hover:bg-gray-800/50 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-indigo-600 dark:focus-visible:ring-indigo-400"
             >
                 <span className="flex items-center gap-2 min-w-0">
                     {isOpen ? <ChevronDown size={16} className="text-icon-muted shrink-0" /> : <ChevronRight size={16} className="text-icon-muted shrink-0" />}

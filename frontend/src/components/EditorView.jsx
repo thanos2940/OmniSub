@@ -133,11 +133,13 @@ const SubtitleRow = React.memo(function SubtitleRow({
             />
             <span className="text-[10px] font-mono text-gray-300 dark:text-gray-600 select-none">{idx + 1}</span>
             <button
+                type="button"
+                aria-label={`Delete cue ${idx + 1}`}
                 onClick={() => onDeleteLine(idx)}
-                className="opacity-0 group-hover:opacity-100 p-1 text-gray-300 dark:text-gray-600 hover:text-red-500 hover:bg-red-50 dark:hover:bg-red-900/20 rounded transition-all"
+                className="opacity-0 group-hover:opacity-100 focus-visible:opacity-100 p-1 text-gray-300 dark:text-gray-600 hover:text-red-500 hover:bg-red-50 dark:hover:bg-red-900/20 rounded transition-all"
                 title="Delete this line permanently"
             >
-                <Trash2 size={13} />
+                <Trash2 size={13} aria-hidden="true" />
             </button>
         </div>
     );
@@ -155,11 +157,13 @@ const SubtitleRow = React.memo(function SubtitleRow({
                 <span className="font-mono text-[11px] text-muted">{item.timecode}</span>
             </div>
             <button
+                type="button"
+                aria-label={`Delete cue ${idx + 1}`}
                 onClick={() => onDeleteLine(idx)}
                 className="p-1 text-icon-muted hover:text-red-500 rounded"
                 title="Delete this line permanently"
             >
-                <Trash2 size={13} />
+                <Trash2 size={13} aria-hidden="true" />
             </button>
         </div>
     );
@@ -235,7 +239,7 @@ const SubtitleRow = React.memo(function SubtitleRow({
                             disabled={isLoading || isPassthrough || retranslating}
                             readOnly={isPassthrough}
                             title={isPassthrough ? "This ASS event (karaoke/vector effect) is passed through unchanged." : undefined}
-                            className={`w-full h-full min-h-[72px] p-3 sm:p-4 pb-7 bg-transparent border-none outline-none resize-y text-gray-900 dark:text-gray-100 font-medium leading-relaxed focus:bg-white/50 dark:focus:bg-gray-800/50 focus:ring-2 transition-all placeholder:italic placeholder:text-muted disabled:opacity-50 focus:ring-indigo-500/20 ${isPassthrough ? 'text-muted italic' : ''}`}
+                            className={`w-full h-full min-h-[72px] p-3 sm:p-4 pb-7 bg-transparent border-none resize-y text-gray-900 dark:text-gray-100 font-medium leading-relaxed focus:bg-white/50 dark:focus:bg-gray-800/50 focus:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-indigo-600 dark:focus-visible:ring-indigo-400 transition-all placeholder:italic placeholder:text-muted disabled:opacity-50 ${isPassthrough ? 'text-muted italic' : ''}`}
                         />
                         {retranslating && (
                             <div className="absolute inset-0 z-10 flex flex-col items-center justify-center gap-1 bg-white/80 text-center dark:bg-gray-900/80" role="status">
