@@ -1,10 +1,10 @@
 import { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { Link } from 'react-router-dom';
-import { AlertTriangle, EyeOff, Film, FolderPlus, Languages, Layers, Library, RefreshCw, Search, Settings2, Tv, Folder } from 'lucide-react';
+import { AlertTriangle, EyeOff, Film, FolderPlus, Languages, Layers, Library, RefreshCw, Search, Settings2, Tv, Folder, X } from 'lucide-react';
 import { api } from '../../api';
 import { useJobActions, useJobSelector } from '../../context/JobContext';
 import { useToast } from '../../context/ToastContext';
-import { Button, Card, ConfirmDialog, EmptyState, INPUT, Page, PageHeader, ProgressBar, Spinner, TabPanel, Tabs } from '../ui';
+import { Button, Card, ConfirmDialog, EmptyState, IconButton, INPUT, Page, PageHeader, ProgressBar, Spinner, TabPanel, Tabs } from '../ui';
 import EmbeddedTracksModal from '../project/modals/EmbeddedTracksModal';
 import LibrarySyncModal from '../LibrarySyncModal';
 import LibraryRow from './LibraryRow';
@@ -69,6 +69,7 @@ export default function LibraryPage() {
 
     const [syncing, setSyncing] = useState(false);
     const [syncJobId, setSyncJobId] = useState(null);
+    const [unreachablePaths, setUnreachablePaths] = useState([]);   // of the last sync, until dismissed
     const [syncModalOpen, setSyncModalOpen] = useState(false);
     const [newProjectOpen, setNewProjectOpen] = useState(false);
     const [confirmAll, setConfirmAll] = useState(false);
@@ -203,7 +204,8 @@ export default function LibraryPage() {
         if (!syncJobId || !syncJob) return;
         if (syncJob.status === 'completed') {
             // Forget the job at once: a finished job stays in activeJobs for a while
-            // (it would otherwise toast "Sync complete" on each update).
+            // (it would otherwise toast "Sync complete" on each update). Its warnings are kept for the card below.
+            setUnreachablePaths(syncJob.result?.unreachable_paths || []);
             setSyncJobId(null);
             setSyncing(false);
             loadLibrary();
@@ -279,6 +281,14 @@ export default function LibraryPage() {
         const first = ['series', 'movies', 'other'].find(id => groups[id].length);
         if (first && first !== tab) setTab(first);
     }, [library, groups, tab]);
+    // Bulk actions work on what is shown: a selected title that the search or a filter hides is deselected.
+    useEffect(() => {
+        setSelected(prev => {
+            if (prev.size === 0) return prev;
+            const kept = visible.filter(i => prev.has(i.name));
+            return kept.length === prev.size ? prev : new Set(kept.map(i => i.name));
+        });
+    }, [visible]);
     // Another tab, search or filter starts again with the first rows.
     const viewKey = `${tab}|${search}|${filterStatus}|${filterPriority}|${sortBy}`;
     const [lastViewKey, setLastViewKey] = useState(viewKey);
@@ -303,6 +313,7 @@ export default function LibraryPage() {
 
     const startSync = async (options) => {
         setSyncing(true);
+        setUnreachablePaths([]);
         try {
             let res;
             if (options.source === 'sonarr') res = await api.syncSonarr(options);
@@ -416,9 +427,22 @@ export default function LibraryPage() {
         ].filter(Boolean).join(' · ')
         : 'Loading...';
 
+    const clearFilters = () => {
+        setSearch('');
+        setFilterStatus('all');
+        setFilterPriority('all');
+    };
+
     const emptyFor = () => {
-        if (search || filterStatus !== 'all' || filterPriority !== 'all') {
-            return <EmptyState icon={Search} title="Nothing matches these filters" description="Clear the search or the filters to see everything in this tab." />;
+        if (groups[tab]?.length > 0) {   // the tab has titles; the search or the filters hide them all
+            return (
+                <EmptyState
+                    icon={Search}
+                    title="Nothing matches these filters"
+                    description="Clear the search or the filters to see everything in this tab."
+                    action={<Button onClick={clearFilters}>Clear filters</Button>}
+                />
+            );
         }
         if (tab === 'other') {
             return (
@@ -569,10 +593,11 @@ export default function LibraryPage() {
             )}
             </TabPanel>
 
-            {syncJob?.status === 'completed' && syncJob.result?.unreachable_paths?.length > 0 && (
-                <Card className="mt-5" title="Some subtitle paths could not be reached" subtitle="Check the path mappings in the connection settings.">
+            {unreachablePaths.length > 0 && (
+                <Card className="mt-5" title="Some subtitle paths could not be reached" subtitle="Check the path mappings in the connection settings."
+                    actions={<IconButton icon={X} label="Dismiss" onClick={() => setUnreachablePaths([])} />}>
                     <ul className="space-y-1 font-mono text-xs text-amber-700 dark:text-amber-400">
-                        {syncJob.result.unreachable_paths.map(p => (
+                        {unreachablePaths.map(p => (
                             <li key={p} className="flex items-center gap-2">
                                 <AlertTriangle size={12} className="shrink-0" />
                                 <Link to={`/settings?section=connections&test_path=${encodeURIComponent(p)}`} className="break-all underline">{p}</Link>

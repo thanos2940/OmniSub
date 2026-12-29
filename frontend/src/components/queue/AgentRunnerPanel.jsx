@@ -145,6 +145,12 @@ function RunnerSection({ runner, queuePaused, toast, role, showLog: controlledSh
     const lastError = lastEntry?.level === 'error' ? lastEntry : null;
     const startRunner = () => act(() => api.startAgentRunner({ ...config, watch: true }), 'Runner started.');
 
+    // No question first: stopping loses nothing, so the message says how to carry on.
+    const stopNow = () => act(async () => {
+        await api.stopAgentRunner(true);
+        toast.success(`Runner stopped. Press ${paused ? 'Resume translations' : 'Start runner'} to carry on; half-done episodes continue where they were.`, 8000);
+    });
+
     const checkQuota = async () => {
         setBusy(true);
         await refresh(true);
@@ -173,7 +179,7 @@ function RunnerSection({ runner, queuePaused, toast, role, showLog: controlledSh
                     <OverflowMenu
                         items={[
                             { label: 'Stop after the current episodes', icon: Pause, hidden: !running, onClick: () => act(() => api.stopAgentRunner(false), 'The runner stops after the episodes in hand.') },
-                            { label: 'Stop now', icon: AlertTriangle, danger: true, hidden: !running, onClick: () => act(() => api.stopAgentRunner(true), 'Runner stopped.') },
+                            { label: 'Stop now', icon: AlertTriangle, danger: true, hidden: !running, onClick: stopNow },
                             { label: 'Check agy quota', icon: Gauge, hidden: config.engine !== 'antigravity', onClick: checkQuota },
                         ]}
                         label="More runner actions"

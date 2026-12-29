@@ -370,7 +370,8 @@ const EpisodesTab = ({
                     {visible.length === 0 ? (
                         <EmptyState icon={Film}
                             title={episodes.length === 0 ? 'No episodes yet' : 'No episodes match'}
-                            description={episodes.length === 0 ? 'Sync the title with Sonarr/Radarr, or upload subtitle files.' : 'Try another filter or clear the search.'} />
+                            description={episodes.length === 0 ? 'Sync the title with Sonarr/Radarr, or upload subtitle files.' : 'Try another filter or clear the search.'}
+                            action={episodes.length > 0 && <Button onClick={() => { setSearch(''); setFilter('all'); }}>Clear filters</Button>} />
                     ) : (
                         <div role="table" aria-label="Episodes">
                             <div role="row" className={`${GRID} sticky top-0 z-10 hidden border-b border-gray-100 bg-white/95 px-4 py-2 text-xs font-medium uppercase tracking-wide text-gray-500 backdrop-blur-sm dark:border-gray-750 dark:bg-gray-850/95 dark:text-gray-400 md:grid`}>

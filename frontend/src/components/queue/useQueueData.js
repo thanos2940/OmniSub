@@ -316,8 +316,9 @@ export const useQueueData = ({ toast, activeJobs, hasActiveJobs: hasActiveJobsPr
                     // optional
                 }
             }
-            const label = status === 'all' ? 'all' : status === 'pending' ? 'pending' : status === 'active' ? 'active' : 'history';
-            if (toast?.success) toast.success(`Cleared ${res.data?.cleared_count ?? 0} ${label} queue item(s)`);
+            const n = res.data?.cleared_count ?? 0;
+            const label = ['all', 'pending', 'active'].includes(status) ? status : 'history';
+            if (toast?.success) toast.success(status === 'cancelled' ? `Cleared ${n} cancelled item${n === 1 ? '' : 's'}` : `Cleared ${n} ${label} queue item(s)`);
             fetchQueue();
         } catch (e) {
             console.error(`Failed to clear queue (${status}):`, e);
@@ -338,14 +339,14 @@ export const useQueueData = ({ toast, activeJobs, hasActiveJobs: hasActiveJobsPr
 
     const handleBulkDelete = useCallback(async (itemIds) => {
         if (!itemIds || itemIds.length === 0) return;
-        try {
-            await Promise.all(itemIds.map(id => api.deleteQueueItem(id).catch(err => console.warn(`Failed to delete ${id}:`, err))));
-            if (toast?.success) toast.success(`Deleted ${itemIds.length} item(s)`);
-            fetchQueue();
-        } catch (e) {
-            console.error("Failed to bulk delete queue items:", e);
-            if (toast?.error) toast.error('Failed to delete selected queue items');
-        }
+        const results = await Promise.allSettled(itemIds.map(id => api.deleteQueueItem(id)));
+        const errors = results.filter(r => r.status === 'rejected').map(r => r.reason);
+        const deleted = results.length - errors.length;
+        if (errors.length > 0) console.error('Failed to delete queue items:', errors);
+        if (errors.length === 0) toast?.success?.(`Deleted ${deleted} item(s)`);
+        else if (deleted > 0) toast?.warning?.(`Deleted ${deleted} item(s); ${errors.length} could not be deleted.`);
+        else toast?.error?.('Failed to delete selected queue items');
+        fetchQueue();
     }, [fetchQueue, toast]);
 
     return {

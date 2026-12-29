@@ -5,7 +5,9 @@ import {
     Activity, Server, Plane, ScrollText, RefreshCw, Moon, Monitor, CornerDownLeft, X, Pause, Play
 } from 'lucide-react';
 import { api } from '../api';
+import { useJobActions } from '../context/JobContext';
 import { useToast } from '../context/ToastContext';
+import { confirmLeave } from '../hooks/useUnsavedChangesGuard';
 import { setTheme } from '../utils/theme';
 import { isMotionReduced, setMotion, subscribeMotion } from '../utils/motion';
 import { getCachedLibraryProjects, fetchLibraryProjects } from '../utils/libraryCache';
@@ -91,8 +93,11 @@ export default function CommandPalette() {
     const inputRef = useRef(null);
     const fetchIdRef = useRef(0);
     const listboxId = useId();
-    const navigate = useNavigate();
+    const routerNavigate = useNavigate();
+    // A page with unsaved edits is asked first (useUnsavedChangesGuard).
+    const navigate = useCallback((to) => confirmLeave(to, () => routerNavigate(to)), [routerNavigate]);
     const toast = useToast();
+    const { addJob } = useJobActions();
 
     useEffect(() => subscribeMotion(setMotionReduced), []);
 
@@ -173,7 +178,8 @@ export default function CommandPalette() {
             icon: RefreshCw,
             action: async () => {
                 try {
-                    await api.syncArrAll();
+                    const res = await api.syncArrAll();
+                    if (res.data?.job_id) addJob(res.data.job_id, 'arr_sync', 'Syncing Sonarr and Radarr...', { link: '/' });
                     toast.success('Library sync started.');
                 } catch (e) {
                     toast.error('Could not start the library sync.');
@@ -220,7 +226,7 @@ export default function CommandPalette() {
                 toast.info(`Following system motion setting (${reduced ? 'reduced' : 'full'} now)`);
             }
         }
-    ].map(withSearchFields), [toast, motionReduced]);
+    ].map(withSearchFields), [toast, addJob, motionReduced]);
 
     const projectItems = useMemo(() => {
         return projects.map((p) => {

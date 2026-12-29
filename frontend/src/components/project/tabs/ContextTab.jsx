@@ -6,6 +6,7 @@ import EpisodeSummariesPanel from '../../EpisodeSummariesPanel';
 import BootstrapNotice, { bootstrapCaption } from '../BootstrapNotice';
 import { useProjectJob } from '../useProjectJob';
 import { errorText } from '../../../hooks/useTranslate';
+import { copyText } from '../../../utils/clipboard';
 
 const JOB_TYPES = ['create_context', 'enhance_context'];
 
@@ -89,9 +90,12 @@ const ContextTab = ({ project, projectName, engine, onAiAction, onReload, toast 
         setIsEditing(false);
     };
 
-    const handleCopy = () => {
+    const handleCopy = async () => {
         if (!content) return;
-        navigator.clipboard?.writeText(content);
+        if (!(await copyText(content))) {
+            toast?.error?.('Could not copy the context guide.');
+            return;
+        }
         setCopied(true);
         setTimeout(() => setCopied(false), 2000);
     };
