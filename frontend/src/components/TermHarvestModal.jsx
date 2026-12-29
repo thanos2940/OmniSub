@@ -14,6 +14,21 @@ const TYPE_COLORS = {
     other: 'bg-gray-100 dark:bg-gray-800 text-gray-800 dark:text-gray-300 border-gray-200 dark:border-gray-700',
 };
 
+// A key per term that filtering, adding and leaving out cannot shift onto another term: its id, else its name. Two
+// entries with the same name (another sense) are told apart by a suffix.
+const keyTerms = (terms) => {
+    const seen = new Map();
+    const keys = new Map();
+    for (const item of terms) {
+        const base = String(item.id ?? (item.term || '').trim().toLowerCase());
+        const n = seen.get(base) || 0;
+        seen.set(base, n + 1);
+        keys.set(item, n ? `${base}#${n}` : base);
+    }
+    return keys;
+};
+const NO_KEYS = new Map();
+
 const TermHarvestCard = memo(function TermHarvestCard({
     item,
     itemKey,
@@ -44,7 +59,7 @@ const TermHarvestCard = memo(function TermHarvestCard({
                         <input
                             type="checkbox"
                             checked={isSelected}
-                            onChange={() => onToggleSelect(originalIndex)}
+                            onChange={() => onToggleSelect(itemKey)}
                             className="h-3.5 w-3.5 rounded border-gray-300 text-indigo-600 focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 focus-visible:ring-offset-1"
                         />
                         <span className="sr-only">Select {item.term}</span>
@@ -105,7 +120,7 @@ const TermHarvestCard = memo(function TermHarvestCard({
                             </button>
                         )}
                         <button
-                            onClick={() => onDismissSingle(item.term)}
+                            onClick={() => onDismissSingle(item)}
                             className="p-1.5 text-xs font-semibold text-icon-muted hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/40 rounded-lg transition-colors"
                             title="Leave it out" aria-label={`Leave ${item.term} out`}
                         >
@@ -131,26 +146,11 @@ const TermHarvestModal = ({
     const toast = useToast();
     const [loading, setLoading] = useState(false);
     const [terms, setTerms] = useState([]);
-    const [selectedIndices, setSelectedIndices] = useState(() => new Set());
+    const [selectedKeys, setSelectedKeys] = useState(() => new Set());
     const [filterQuery, setFilterQuery] = useState('');
     const deferredFilterQuery = useDeferredValue(filterQuery);
 
-    const termsRef = useRef(terms);
-    termsRef.current = terms;
-    const itemKeyMapRef = useRef(new WeakMap());
-    const nextItemKeyRef = useRef(1);
-
-    const getTermKey = useCallback((item, fallbackIndex) => {
-        if (item && typeof item === 'object') {
-            let key = itemKeyMapRef.current.get(item);
-            if (key === undefined) {
-                key = nextItemKeyRef.current++;
-                itemKeyMapRef.current.set(item, key);
-            }
-            return key;
-        }
-        return fallbackIndex;
-    }, []);
+    const termKeysRef = useRef(NO_KEYS);   // item -> key, fixed when a scan answers
 
     const filteredTerms = useMemo(() => {
         const q = deferredFilterQuery.toLowerCase();
@@ -163,11 +163,11 @@ const TermHarvestModal = ({
                 item.translation?.toLowerCase().includes(q) ||
                 item.description?.toLowerCase().includes(q)
             ) {
-                result.push({ item, index, key: getTermKey(item, index) });
+                result.push({ item, index, key: termKeysRef.current.get(item) });
             }
         }
         return result;
-    }, [terms, deferredFilterQuery, getTermKey]);
+    }, [terms, deferredFilterQuery]);
 
     const getVirtualItemKey = useCallback((visibleIndex) => {
         const entry = filteredTerms[visibleIndex];
@@ -198,15 +198,14 @@ const TermHarvestModal = ({
     );
 
     const allFilteredSelected = useMemo(
-        () => filteredTerms.length > 0 && filteredTerms.every(({ index }) => selectedIndices.has(index)),
-        [filteredTerms, selectedIndices]
+        () => filteredTerms.length > 0 && filteredTerms.every(({ key }) => selectedKeys.has(key)),
+        [filteredTerms, selectedKeys]
     );
 
     const handleScan = useCallback(async () => {
         setLoading(true);
         setTerms([]);
-        termsRef.current = [];
-        setSelectedIndices(new Set());
+        setSelectedKeys(new Set());
         resetScroll();
         try {
             let res;
@@ -216,10 +215,10 @@ const TermHarvestModal = ({
                 res = await api.harvestProjectTerms(projectName, episodeNames?.length ? episodeNames : null);
             }
             const discovered = res.data?.terms || [];
-            termsRef.current = discovered;
+            termKeysRef.current = keyTerms(discovered);
             setTerms(discovered);
             // Select all by default
-            setSelectedIndices(new Set(discovered.map((_, i) => i)));
+            setSelectedKeys(new Set(termKeysRef.current.values()));
             resetScroll();
             if (discovered.length === 0) {
                 toast.info("No new glossary terms detected in dialogue.");
@@ -247,27 +246,25 @@ const TermHarvestModal = ({
         window.dispatchEvent(new Event('resize'));
     }, [isOpen]);
 
-    const toggleSelect = useCallback((index) => {
-        setSelectedIndices(prev => {
+    const toggleSelect = useCallback((key) => {
+        setSelectedKeys(prev => {
             const next = new Set(prev);
-            if (next.has(index)) next.delete(index);
-            else next.add(index);
+            if (next.has(key)) next.delete(key);
+            else next.add(key);
             return next;
         });
     }, []);
 
     const toggleSelectAll = useCallback(() => {
-        setSelectedIndices((prev) => {
-            const shown = new Set();
-            let allShownSelected = filteredTerms.length > 0;
-            for (let i = 0; i < filteredTerms.length; i++) {
-                const idx = filteredTerms[i].index;
-                shown.add(idx);
-                if (allShownSelected && !prev.has(idx)) {
-                    allShownSelected = false;
-                }
+        // Only the terms the filter shows; a hidden one keeps its choice.
+        setSelectedKeys((prev) => {
+            const next = new Set(prev);
+            const allShownSelected = filteredTerms.every(({ key }) => prev.has(key));
+            for (const { key } of filteredTerms) {
+                if (allShownSelected) next.delete(key);
+                else next.add(key);
             }
-            return allShownSelected ? new Set() : shown;
+            return next;
         });
     }, [filteredTerms]);
 
@@ -287,34 +284,21 @@ const TermHarvestModal = ({
         return `Added ${added} term(s) to the glossary${notes.length ? `; ${notes.join(', ')}` : ''}.`;
     }, [onSaved, onTermsAdded, projectName]);
 
-    const removeTermByName = useCallback((termName) => {
-        const currentTerms = termsRef.current;
-        const nextTerms = [];
-        const indexMap = new Map();
-        for (let i = 0; i < currentTerms.length; i++) {
-            if (currentTerms[i].term !== termName) {
-                indexMap.set(i, nextTerms.length);
-                nextTerms.push(currentTerms[i]);
-            }
-        }
-        if (nextTerms.length === currentTerms.length) return;
-        termsRef.current = nextTerms;
-        setTerms(nextTerms);
-        setSelectedIndices((prevSelected) => {
-            if (prevSelected.size === 0) return prevSelected;
-            const nextSelected = new Set();
-            prevSelected.forEach((oldIdx) => {
-                const mapped = indexMap.get(oldIdx);
-                if (mapped !== undefined) {
-                    nextSelected.add(mapped);
-                }
-            });
-            return nextSelected;
+    const removeTerm = useCallback((item) => {
+        const key = termKeysRef.current.get(item);
+        setTerms(prev => prev.filter(t => t !== item));
+        setSelectedKeys((prev) => {
+            if (!prev.has(key)) return prev;
+            const next = new Set(prev);
+            next.delete(key);
+            return next;
         });
     }, []);
 
-    const handleAddSelectedToProject = useCallback(async () => {
-        const selected = Array.from(selectedIndices).map(i => terms[i]).filter(Boolean);
+    const selectedTerms = () => terms.filter(t => selectedKeys.has(termKeysRef.current.get(t)));
+
+    const handleAddSelectedToProject = async () => {
+        const selected = selectedTerms();
         if (selected.length === 0) return;
 
         try {
@@ -323,11 +307,11 @@ const TermHarvestModal = ({
         } catch (e) {
             toast.error("Failed to add terms.");
         }
-    }, [addToProject, onClose, selectedIndices, terms, toast]);
+    };
 
-    const handleAddSelectedToUniverse = useCallback(async () => {
+    const handleAddSelectedToUniverse = async () => {
         if (!parentProjectName) return;
-        const selected = Array.from(selectedIndices).map(i => terms[i]).filter(Boolean);
+        const selected = selectedTerms();
         if (selected.length === 0) return;
 
         try {
@@ -339,7 +323,7 @@ const TermHarvestModal = ({
         } catch (e) {
             toast.error("Failed to elevate terms to parent universe.");
         }
-    }, [onClose, onSaved, onTermsAdded, parentProjectName, projectName, selectedIndices, terms, toast]);
+    };
 
     const handleAddSingle = useCallback(async (term, toParent = false) => {
         try {
@@ -349,15 +333,11 @@ const TermHarvestModal = ({
             } else {
                 toast.success(await addToProject([term]));
             }
-            removeTermByName(term.term);
+            removeTerm(term);
         } catch (e) {
             toast.error("Failed to add term.");
         }
-    }, [addToProject, parentProjectName, projectName, removeTermByName, toast]);
-
-    const handleDismissSingle = useCallback((termName) => {
-        removeTermByName(termName);
-    }, [removeTermByName]);
+    }, [addToProject, parentProjectName, projectName, removeTerm, toast]);
 
     if (!isOpen) return null;
 
@@ -406,18 +386,18 @@ const TermHarvestModal = ({
                             <div className="flex items-center gap-2">
                                 <button
                                     onClick={handleAddSelectedToProject}
-                                    disabled={selectedIndices.size === 0}
+                                    disabled={selectedKeys.size === 0}
                                     className="px-3 py-1.5 text-xs font-bold text-indigo-700 dark:text-indigo-300 bg-indigo-50 dark:bg-indigo-950/60 hover:bg-indigo-100 rounded-lg border border-indigo-200 dark:border-indigo-800 transition-colors disabled:opacity-50 flex items-center gap-1.5 shadow-sm"
                                 >
-                                    <Plus className="w-3.5 h-3.5" aria-hidden="true" /> Add {selectedIndices.size} to the glossary
+                                    <Plus className="w-3.5 h-3.5" aria-hidden="true" /> Add {selectedKeys.size} to the glossary
                                 </button>
                                 {parentProjectName && (
                                     <button
                                         onClick={handleAddSelectedToUniverse}
-                                        disabled={selectedIndices.size === 0}
+                                        disabled={selectedKeys.size === 0}
                                         className="px-3 py-1.5 text-xs font-bold text-purple-700 dark:text-purple-300 bg-purple-50 dark:bg-purple-950/60 hover:bg-purple-100 rounded-lg border border-purple-200 dark:border-purple-800 transition-colors disabled:opacity-50 flex items-center gap-1.5 shadow-sm"
                                     >
-                                        <Globe className="w-3.5 h-3.5" aria-hidden="true" /> Add {selectedIndices.size} to the group
+                                        <Globe className="w-3.5 h-3.5" aria-hidden="true" /> Add {selectedKeys.size} to the group
                                     </button>
                                 )}
                             </div>
@@ -435,7 +415,7 @@ const TermHarvestModal = ({
                                 <div className="p-4 rounded-2xl bg-indigo-50 dark:bg-indigo-950/50 text-indigo-600 dark:text-indigo-400 mb-4 motion-safe:animate-pulse">
                                     <Sparkles className="w-8 h-8 motion-safe:animate-spin" />
                                 </div>
-                                <h4 className="font-bold text-gray-800 dark:text-gray-200 text-sm">Looking for names and terms…</h4>
+                                <h3 className="font-bold text-gray-800 dark:text-gray-200 text-sm">Looking for names and terms…</h3>
                                 <p className="text-xs text-muted max-w-sm mt-1">
                                     Reading the dialogue for recurring names of people, places and groups, and the show&apos;s own terms.
                                 </p>
@@ -457,11 +437,11 @@ const TermHarvestModal = ({
                                         item={item}
                                         itemKey={key}
                                         originalIndex={index}
-                                        isSelected={selectedIndices.has(index)}
+                                        isSelected={selectedKeys.has(key)}
                                         parentProjectName={parentProjectName}
                                         onToggleSelect={toggleSelect}
                                         onAddSingle={handleAddSingle}
-                                        onDismissSingle={handleDismissSingle}
+                                        onDismissSingle={removeTerm}
                                         registerRow={registerRow}
                                     />
                                 ))}

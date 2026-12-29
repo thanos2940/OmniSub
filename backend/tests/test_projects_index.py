@@ -542,3 +542,52 @@ def test_update_library_cache_keeps_arr_library_entries_projected(isolated_index
     for field in EXCLUDED_BLOB_FIELDS:
         assert field not in entry
 
+
+def test_list_project_summaries_backfills_once_when_radarr_index_stale(isolated_index, monkeypatch):
+    _, projects_dir, db_file = isolated_index
+    _seed_rich_arr_projects()
+    projects_root = str(projects_dir.resolve())
+
+    # Simulate legacy DB migrated before arr_radarr_id was added.
+    with sqlite3.connect(db_file) as conn:
+        conn.execute("UPDATE projects_index SET arr_radarr_id = NULL WHERE projects_root = ?", (projects_root,))
+        conn.execute(
+            "INSERT OR REPLACE INTO projects_index_radarr_stale (projects_root) VALUES (?)",
+            (projects_root,),
+        )
+        conn.commit()
+    assert metadata_index.is_radarr_index_stale(projects_root) is True
+
+    reads = []
+    orig_load = project_store.load_project_metadata
+
+    def spy_load(name):
+        reads.append(name)
+        return orig_load(name)
+
+    monkeypatch.setattr(project_store, "load_project_metadata", spy_load)
+
+    summaries = storage.list_project_summaries()
+    assert len(reads) == 3
+    assert metadata_index.is_radarr_index_stale(projects_root) is False
+    beta = next(s for s in summaries if s["name"] == "MovieBeta")
+    assert str(beta["arr_radarr_id"]) == "42"
+
+    # Subsequent call uses the backfilled SQLite index with zero disk reads.
+    reads.clear()
+    summaries_warm = storage.list_project_summaries()
+    assert reads == []
+    beta_warm = next(s for s in summaries_warm if s["name"] == "MovieBeta")
+    assert beta_warm["arr_radarr_id"] == "42"
+
+    # Exception from is_radarr_index_stale is treated as stale and falls back cleanly.
+    monkeypatch.setattr(
+        metadata_index,
+        "is_radarr_index_stale",
+        MagicMock(side_effect=sqlite3.OperationalError("database is locked")),
+    )
+    summaries_err = storage.list_project_summaries()
+    assert len(reads) == 3
+    assert str(next(s for s in summaries_err if s["name"] == "MovieBeta")["arr_radarr_id"]) == "42"
+
+
