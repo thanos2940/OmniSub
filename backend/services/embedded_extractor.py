@@ -275,6 +275,19 @@ def _find_local_fallback_media_sync(
     return None
 
 
+def _map_media_path_no_io(path_resolver: Optional[Any], raw_media_path: str) -> str:
+    """Apply explicit prefix mappings without filesystem I/O, falling back to raw path."""
+    if not raw_media_path or path_resolver is None:
+        return raw_media_path
+    map_prefix = getattr(path_resolver, "map_prefix", None)
+    if callable(map_prefix):
+        mapped = map_prefix(raw_media_path)
+        if mapped is not None:
+            return mapped
+        return raw_media_path
+    return path_resolver.resolve(raw_media_path)
+
+
 def _resolve_missing_media_fallback_sync(
     project_name: str,
     episode_name: str,
@@ -295,7 +308,7 @@ def _resolve_missing_media_fallback_sync(
                 ep_meta["arr_media_path"] = media_path
                 storage.save_episode_metadata(project_name, episode_name, ep_meta, update_stats=False)
             return media_path
-        resolved = resolved_media_path or path_resolver.resolve(raw_media_path)
+        resolved = path_resolver.resolve(raw_media_path) if path_resolver is not None else resolved_media_path
         if resolved and Path(resolved).exists():
             media_path = resolved
             if ep_meta.get("arr_media_path") != media_path:
@@ -370,36 +383,51 @@ def _preflight_extract_episode_sync(
                 global_config = storage.load_global_config()
             resolver = PathResolver(global_config.get("arr_path_mappings", []))
 
-        resolved = resolver.resolve(media_path)
-        resolved_key = normalize_dir_cache_key(resolved)
-
-        if media_dir_entry is not None and normalize_dir_cache_key(media_dir_entry.path) == resolved_key:
-            verified_entry = media_dir_entry
-        elif dir_entries is not None:
-            verified_entry = dir_entries.get(resolved_key)
+        candidate = _map_media_path_no_io(resolver, media_path) if (media_dir_entry is not None or dir_entries is not None) else None
+        if candidate is not None:
+            candidate_key = normalize_dir_cache_key(candidate)
+            if media_dir_entry is not None and normalize_dir_cache_key(media_dir_entry.path) == candidate_key:
+                verified_entry = media_dir_entry
+            elif dir_entries is not None:
+                verified_entry = dir_entries.get(candidate_key)
 
         if verified_entry is not None:
-            media_path = resolved
+            media_path = candidate
             verified_exists = True
             if ep_meta.get("arr_media_path") != media_path:
                 ep_meta["arr_media_path"] = media_path
                 storage.save_episode_metadata(project_name, episode_name, ep_meta, update_stats=False)
         else:
-            found = resolver.find_media_file(media_path, episode_name=episode_name)
-            if found:
-                media_path = found
-                verified_exists = True
-                if dir_entries is not None:
-                    verified_entry = dir_entries.get(normalize_dir_cache_key(media_path))
-                if ep_meta.get("arr_media_path") != media_path:
-                    ep_meta["arr_media_path"] = media_path
-                    storage.save_episode_metadata(project_name, episode_name, ep_meta, update_stats=False)
-            elif Path(resolved).exists():
+            resolved = resolver.resolve(media_path)
+            resolved_key = normalize_dir_cache_key(resolved)
+
+            if media_dir_entry is not None and normalize_dir_cache_key(media_dir_entry.path) == resolved_key:
+                verified_entry = media_dir_entry
+            elif dir_entries is not None:
+                verified_entry = dir_entries.get(resolved_key)
+
+            if verified_entry is not None:
                 media_path = resolved
                 verified_exists = True
                 if ep_meta.get("arr_media_path") != media_path:
                     ep_meta["arr_media_path"] = media_path
                     storage.save_episode_metadata(project_name, episode_name, ep_meta, update_stats=False)
+            else:
+                found = resolver.find_media_file(media_path, episode_name=episode_name)
+                if found:
+                    media_path = found
+                    verified_exists = True
+                    if dir_entries is not None:
+                        verified_entry = dir_entries.get(normalize_dir_cache_key(media_path))
+                    if ep_meta.get("arr_media_path") != media_path:
+                        ep_meta["arr_media_path"] = media_path
+                        storage.save_episode_metadata(project_name, episode_name, ep_meta, update_stats=False)
+                elif Path(resolved).exists():
+                    media_path = resolved
+                    verified_exists = True
+                    if ep_meta.get("arr_media_path") != media_path:
+                        ep_meta["arr_media_path"] = media_path
+                        storage.save_episode_metadata(project_name, episode_name, ep_meta, update_stats=False)
 
     if not verified_exists:
         if not media_path or not Path(media_path).exists():
@@ -688,9 +716,7 @@ def _preflight_auto_extract_episode_sync(
     if not raw_media_path:
         return None, None, meta, True
 
-    resolved_media_path = (
-        path_resolver.resolve(raw_media_path) if path_resolver is not None else raw_media_path
-    )
+    resolved_media_path = _map_media_path_no_io(path_resolver, raw_media_path)
     return resolved_media_path, raw_media_path, meta, False
 
 

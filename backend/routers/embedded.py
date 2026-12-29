@@ -16,7 +16,11 @@ from integrations import embedded_subs
 from integrations.media_sync_engine import MediaSyncEngine, prefer_ass_for_project
 from integrations.subtitle_scanner import SubtitleScannerService
 from integrations.path_resolver import PathResolver
-from services.embedded_extractor import BatchDirEntryCache, _resolve_missing_media_fallback_sync
+from services.embedded_extractor import (
+    BatchDirEntryCache,
+    _map_media_path_no_io,
+    _resolve_missing_media_fallback_sync,
+)
 from utils.source_clean import import_and_clean_srt
 from routers.schemas import ExtractEmbeddedRequest, BatchExtractEmbeddedRequest, ProbeMediaTestRequest
 
@@ -471,7 +475,7 @@ def _preflight_batch_episode_sync(
     if not raw_media_path:
         return "skip_no_media", ep_meta, None, None
 
-    resolved_media_path = path_resolver.resolve(raw_media_path)
+    resolved_media_path = _map_media_path_no_io(path_resolver, raw_media_path)
     return "extract", ep_meta, resolved_media_path, orig_fmt
 
 
