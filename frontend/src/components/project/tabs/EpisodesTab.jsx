@@ -50,7 +50,7 @@ function ProgressCell({ ep, entryPhase, entryProgress }) {
     if (entryPhase === 'running' && entryProgress != null) {
         return (
             <div className="min-w-[6rem] space-y-1">
-                <ProgressBar value={entryProgress} />
+                <ProgressBar value={entryProgress} label={`${ep.name} translation progress`} />
                 <div className="text-xs tabular-nums text-gray-500 dark:text-gray-400">{Math.round(entryProgress)}%</div>
             </div>
         );
@@ -59,7 +59,7 @@ function ProgressCell({ ep, entryPhase, entryProgress }) {
     if (p) {
         return (
             <div className="min-w-[6rem] space-y-1">
-                <ProgressBar value={p.done} max={p.total} tone={p.done === p.total ? 'success' : 'warning'} />
+                <ProgressBar value={p.done} max={p.total} tone={p.done === p.total ? 'success' : 'warning'} label={`${ep.name} translated lines progress`} />
                 <div className="text-xs tabular-nums text-gray-500 dark:text-gray-400">{p.done} / {p.total} lines</div>
             </div>
         );

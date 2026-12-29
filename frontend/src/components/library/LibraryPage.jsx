@@ -479,7 +479,7 @@ export default function LibraryPage() {
                         <RefreshCw size={16} className="shrink-0 animate-spin text-indigo-500" />
                         <div className="min-w-0 flex-1">
                             <p className="truncate text-sm text-gray-700 dark:text-gray-200">{syncJob?.message || 'Starting the sync...'}</p>
-                            <ProgressBar value={syncJob?.progress || 0} className="mt-2" />
+                            <ProgressBar value={syncJob?.progress || 0} label={syncJob?.message || 'Library sync progress'} className="mt-2" />
                         </div>
                         <span className="text-xs tabular-nums text-muted">{Math.round(syncJob?.progress || 0)}%</span>
                     </div>

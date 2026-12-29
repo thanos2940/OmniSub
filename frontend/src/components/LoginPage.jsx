@@ -91,12 +91,16 @@ const LoginPage = ({ onLoggedIn, create = false, setupAllowed = true }) => {
                         <label htmlFor="login-user" className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-2">Username</label>
                         <input id="login-user" type="text" autoFocus value={username}
                             onChange={(e) => { setUsername(e.target.value); setError(''); }}
+                            aria-invalid={Boolean(error) || undefined}
+                            aria-describedby={error ? 'login-error' : undefined}
                             className={FIELD} autoComplete="username" />
                     </div>
                     <div>
                         <label htmlFor="login-pass" className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-2">Password</label>
                         <input id="login-pass" type="password" value={password}
                             onChange={(e) => { setPassword(e.target.value); setError(''); }}
+                            aria-invalid={Boolean(error) || undefined}
+                            aria-describedby={error ? 'login-error' : undefined}
                             className={FIELD} autoComplete={create ? 'new-password' : 'current-password'} />
                     </div>
                     {create && (
@@ -104,13 +108,15 @@ const LoginPage = ({ onLoggedIn, create = false, setupAllowed = true }) => {
                             <label htmlFor="login-confirm" className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-2">Confirm password</label>
                             <input id="login-confirm" type="password" value={confirm}
                                 onChange={(e) => { setConfirm(e.target.value); setError(''); }}
+                                aria-invalid={Boolean(error) || undefined}
+                                aria-describedby={error ? 'login-error' : undefined}
                                 className={FIELD} autoComplete="new-password" />
                         </div>
                     )}
 
                     {error && (
-                        <div className="flex items-start gap-2 text-sm text-red-600 dark:text-red-400" role="alert">
-                            <AlertCircle size={16} className="flex-shrink-0 mt-0.5" />
+                        <div id="login-error" className="flex items-start gap-2 text-sm text-red-600 dark:text-red-400" role="alert">
+                            <AlertCircle size={16} className="flex-shrink-0 mt-0.5" aria-hidden="true" />
                             <span>{error}</span>
                         </div>
                     )}

@@ -399,7 +399,7 @@ const LibraryTranslationCheck = () => {
                     </div>
                     <div
                         className="h-2 rounded-full bg-gray-100 dark:bg-gray-900 border border-gray-200 dark:border-gray-800 overflow-hidden"
-                        role="progressbar" aria-valuemin={0} aria-valuemax={100} aria-valuenow={pct}
+                        role="progressbar" aria-label={progress.project ? `${activityLabel(job.options)} ${progress.project}` : `${activityLabel(job.options)} progress`} aria-valuemin={0} aria-valuemax={100} aria-valuenow={pct}
                     >
                         <div
                             className={`h-full rounded-full bg-gradient-to-r from-purple-500 to-indigo-500 transition-all duration-500 ${total > 0 ? '' : 'motion-safe:animate-pulse'}`}

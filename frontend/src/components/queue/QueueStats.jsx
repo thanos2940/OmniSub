@@ -50,7 +50,7 @@ function QueueStats({ summary = {}, rateLimits = {}, engine = 'agent', onCheckDa
                                         <span className="truncate text-gray-700 dark:text-gray-300">{model}</span>
                                         <span className={stats.daily_exhausted ? 'font-semibold text-status-fail' : 'text-muted'}>{stats.daily_count} / {stats.daily_limit} per day</span>
                                     </div>
-                                    <ProgressBar value={stats.daily_count} max={stats.daily_limit} tone={stats.daily_exhausted ? 'danger' : pct > 80 ? 'warning' : 'accent'} />
+                                    <ProgressBar value={stats.daily_count} max={stats.daily_limit} tone={stats.daily_exhausted ? 'danger' : pct > 80 ? 'warning' : 'accent'} label={`${model} daily quota usage`} />
                                     {stats.is_backing_off && (
                                         <div className="flex items-center gap-1 text-xs text-amber-600 dark:text-amber-400"><Clock size={11} /> Backing off for {stats.backoff_remaining}s</div>
                                     )}

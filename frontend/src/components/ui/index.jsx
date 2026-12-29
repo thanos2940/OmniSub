@@ -5,6 +5,7 @@ import { createPortal } from 'react-dom';
 import { Link } from 'react-router-dom';
 import { AlertTriangle, Check, CheckCircle2, ChevronRight, Copy, Info, Loader2, MoreHorizontal, X, XCircle } from 'lucide-react';
 import { copyText } from '../../utils/clipboard';
+import { FieldContext } from './fieldContext';
 
 const cx = (...parts) => parts.filter(Boolean).join(' ');
 
@@ -43,7 +44,8 @@ export const Button = forwardRef(function Button({ variant = 'secondary', size =
     );
 });
 
-export const IconButton = forwardRef(function IconButton({ icon: Icon, label, className, size = 16, ...rest }, ref) {
+export const IconButton = forwardRef(function IconButton({ icon: Icon, label, className, size = 16, density = 'default', ...rest }, ref) {
+    const dim = density === 'compact' ? 'h-6 w-6 rounded' : 'h-8 w-8 rounded-lg';
     return (
         <button
             ref={ref}
@@ -51,9 +53,10 @@ export const IconButton = forwardRef(function IconButton({ icon: Icon, label, cl
             aria-label={label}
             title={label}
             className={cx(
-                'inline-flex h-8 w-8 items-center justify-center rounded-lg text-gray-500 transition-colors',
+                'inline-flex items-center justify-center text-gray-500 transition-colors',
                 'hover:bg-gray-100 hover:text-gray-900 active:bg-gray-150 dark:text-gray-400 dark:hover:bg-gray-800 dark:hover:text-white',
                 'focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 disabled:opacity-50',
+                dim,
                 className,
             )}
             {...rest}
@@ -277,11 +280,22 @@ export function ConformanceMetric({ label, value, limit, pass, className }) {
     );
 }
 
-export function ProgressBar({ value, max = 100, tone = 'accent', className }) {
+export function ProgressBar({ value, max = 100, tone = 'accent', label, labelledBy, className }) {
     const pct = max > 0 ? Math.min(100, Math.max(0, (value / max) * 100)) : 0;
     const bar = { accent: 'bg-indigo-500', success: 'bg-emerald-500', warning: 'bg-amber-500', danger: 'bg-rose-500' }[tone];
+    if (import.meta.env?.DEV && import.meta.env?.MODE !== 'test' && !label && !labelledBy) {
+        console.warn('ProgressBar should receive a `label` or `labelledBy` prop for accessibility.');
+    }
     return (
-        <div className={cx('h-1.5 w-full overflow-hidden rounded-full bg-gray-100 dark:bg-gray-800', className)} role="progressbar" aria-valuenow={Math.round(pct)} aria-valuemin={0} aria-valuemax={100}>
+        <div
+            className={cx('h-1.5 w-full overflow-hidden rounded-full bg-gray-100 dark:bg-gray-800', className)}
+            role="progressbar"
+            aria-label={label}
+            aria-labelledby={labelledBy}
+            aria-valuenow={Math.round(pct)}
+            aria-valuemin={0}
+            aria-valuemax={100}
+        >
             <div className={cx('h-full rounded-full transition-all', bar)} style={{ width: `${pct}%` }} />
         </div>
     );
@@ -458,13 +472,28 @@ export const INPUT = 'block w-full rounded-lg border border-gray-250 bg-white px
     + 'dark:border-gray-700 dark:bg-gray-900 dark:text-white dark:focus-visible:ring-indigo-400 disabled:opacity-60';
 
 export function Field({ label, hint, error, children, htmlFor, className }) {
+    const autoId = useId();
+    const controlId = htmlFor || autoId;
+    const errorId = error ? `${controlId}-error` : undefined;
+    const hintId = !error && hint ? `${controlId}-hint` : undefined;
+    const describedBy = errorId || hintId;
+    const invalid = Boolean(error);
+    const contextValue = { id: controlId, errorId, hintId, describedBy, invalid };
+    const controlProps = {
+        id: controlId,
+        'aria-describedby': describedBy,
+        'aria-invalid': invalid || undefined,
+    };
+
     return (
-        <div className={cx('space-y-1.5', className)}>
-            {label && <label htmlFor={htmlFor} className="block text-sm font-medium text-gray-700 dark:text-gray-300">{label}</label>}
-            {children}
-            {error ? <p className="text-xs text-rose-600 dark:text-rose-400">{error}</p>
-                : hint && <p className="text-xs text-gray-500 dark:text-gray-400">{hint}</p>}
-        </div>
+        <FieldContext.Provider value={contextValue}>
+            <div className={cx('space-y-1.5', className)}>
+                {label && <label htmlFor={controlId} className="block text-sm font-medium text-gray-700 dark:text-gray-300">{label}</label>}
+                {typeof children === 'function' ? children(controlProps) : children}
+                {error ? <p id={errorId} role="alert" className="text-xs text-rose-600 dark:text-rose-400">{error}</p>
+                    : hint && <p id={hintId} className="text-xs text-gray-500 dark:text-gray-400">{hint}</p>}
+            </div>
+        </FieldContext.Provider>
     );
 }
 
@@ -574,11 +603,11 @@ function resolveNoticeRole(tone, live) {
 }
 
 // An inline message strip: what happened, what is going on, or what needs attention.
-export function Notice({ tone = 'info', icon, title, children, actions, live = 'auto', className }) {
+export function Notice({ tone = 'info', icon, title, children, actions, live = 'auto', className, id }) {
     const Icon = icon === undefined ? NOTICE_DEFAULT_ICONS[tone] : icon;
     const role = resolveNoticeRole(tone, live);
     return (
-        <div className={cx('flex flex-wrap items-start justify-between gap-3 rounded-xl border px-4 py-3 text-sm', NOTICE_TONES[tone] || NOTICE_TONES.info, className)} role={role}>
+        <div id={id} className={cx('flex flex-wrap items-start justify-between gap-3 rounded-xl border px-4 py-3 text-sm', NOTICE_TONES[tone] || NOTICE_TONES.info, className)} role={role}>
             <div className="flex min-w-0 items-start gap-3">
                 {Icon && <Icon size={18} className="mt-0.5 shrink-0" aria-hidden="true" />}
                 <div className="min-w-0">

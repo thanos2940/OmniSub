@@ -198,7 +198,7 @@ const EpisodeJobHeader = React.memo(function EpisodeJobHeader({
                                 <span>{activeJob?.message || 'Translating this episode…'}</span>
                                 {runProgress != null && <span className="tabular-nums">{Math.round(runProgress)}%</span>}
                             </div>
-                            <ProgressBar value={runProgress ?? 0} />
+                            <ProgressBar value={runProgress ?? 0} label={activeJob?.message || 'Episode translation progress'} />
                         </div>
                     )}
                     {notice && (

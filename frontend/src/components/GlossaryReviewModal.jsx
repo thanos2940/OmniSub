@@ -1,4 +1,4 @@
-import { useState, useEffect, useMemo, useCallback, useRef, memo } from 'react';
+import { useState, useEffect, useId, useMemo, useCallback, useRef, memo } from 'react';
 import { TERM_TYPES, normalizeGender, normalizeType, typeLabel } from './glossary/termKinds';
 import { Check, Plus, AlertCircle, Trash2, ChevronDown, ChevronUp, Merge } from 'lucide-react';
 import { useDialogs } from '../context/DialogContext';
@@ -518,6 +518,7 @@ const GlossaryReviewTermCard = memo(({
     const isMerged = !!mergeTarget;
     const typeColorClass = TYPE_COLORS[normalizeType(term.type)] || TYPE_COLORS.other;
     const displaySimilar = isExpanded ? similar : similar.slice(0, 2);
+    const transInputId = useId();
 
     return (
         <div
@@ -547,6 +548,7 @@ const GlossaryReviewTermCard = memo(({
                         <input
                             type="text"
                             value={term.term}
+                            aria-label={`Term name for candidate ${index + 1}`}
                             onChange={(e) => onTermChange(index, 'term', e.target.value)}
                             onBlur={() => onTermBlur(index, term)}
                             onClick={(e) => e.stopPropagation()}
@@ -580,6 +582,7 @@ const GlossaryReviewTermCard = memo(({
                     </div>
                     <textarea
                         value={term.description}
+                        aria-label={`Description for ${term.term || `candidate ${index + 1}`}`}
                         onChange={(e) => onTermChange(index, 'description', e.target.value)}
                         onClick={(e) => e.stopPropagation()}
                         className="w-full text-sm text-gray-600 dark:text-gray-400 mb-2 bg-transparent border border-gray-200 dark:border-gray-700 rounded p-2 focus:border-blue-500 resize-y"
@@ -592,8 +595,9 @@ const GlossaryReviewTermCard = memo(({
                         </div>
                     )}
                     <div className="flex items-center gap-2 text-sm">
-                        <span className="text-gray-500 dark:text-gray-400 shrink-0">Translation:</span>
+                        <label htmlFor={transInputId} className="text-gray-500 dark:text-gray-400 shrink-0">Translation:</label>
                         <input
+                            id={transInputId}
                             type="text"
                             value={term.translation}
                             onChange={(e) => onTermChange(index, 'translation', e.target.value)}

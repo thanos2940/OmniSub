@@ -1,32 +1,39 @@
-import { useState } from 'react';
+import { useId, useState } from 'react';
 import { Tv, Film, CheckCircle2, XCircle, Loader2 } from 'lucide-react';
 import { api } from '../../api';
 import { webhookUrl as fullWebhookUrl } from '../../utils/webhooks';
-import { CopyText, INPUT } from '../ui';
+import { CopyText, Field, INPUT } from '../ui';
 
-const ServiceBlock = ({ label, Icon, url, setUrl, apiKey, setApiKey, status, onTest, webhookUrl }) => (
-    <div className="border border-gray-200 dark:border-gray-600 rounded-xl p-3 space-y-2">
-        <div className="flex items-center gap-2 text-sm font-semibold text-gray-800 dark:text-gray-200">
-            <Icon size={16} /> {label}
-        </div>
-        <input type="text" value={url} onChange={(e) => setUrl(e.target.value)} placeholder={`http://localhost:${label === 'Sonarr' ? '8989' : '7878'}`} className={`${INPUT} py-1.5`} />
-        <input type="password" value={apiKey} onChange={(e) => setApiKey(e.target.value)} placeholder="API key" className={`${INPUT} py-1.5`} />
-        <button type="button" onClick={onTest} disabled={!url.trim() || !apiKey.trim() || status === 'testing'} className="w-full px-3 py-1.5 rounded-lg bg-gray-100 dark:bg-gray-700 text-xs font-medium flex items-center justify-center gap-1.5 disabled:opacity-50">
-            {status === 'testing' && <Loader2 size={14} className="motion-safe:animate-spin" aria-hidden="true" />}
-            {status === 'ok' && <CheckCircle2 size={14} className="text-emerald-500" aria-hidden="true" />}
-            {status === 'error' && <XCircle size={14} className="text-red-500" aria-hidden="true" />}
-            {status === 'ok' ? 'Connected' : 'Test connection'}
-        </button>
-        {status === 'error' && <p role="alert" className="text-[11px] text-red-500">Couldn’t connect — check the URL and key.</p>}
-        {status === 'ok' && <span className="sr-only" role="status">{label} connected</span>}
-        {status === 'ok' && webhookUrl && (
-            <div className="pt-1">
-                <p className="text-[11px] text-muted mb-1">Optional: for instant imports, add a Webhook in {label} → Settings → Connect with this URL:</p>
-                <CopyText text={webhookUrl} label={`${label} webhook URL`} />
+const ServiceBlock = ({ label, Icon, url, setUrl, apiKey, setApiKey, status, onTest, webhookUrl }) => {
+    const idPrefix = useId();
+    return (
+        <div className="border border-gray-200 dark:border-gray-600 rounded-xl p-3 space-y-2">
+            <div className="flex items-center gap-2 text-sm font-semibold text-gray-800 dark:text-gray-200">
+                <Icon size={16} aria-hidden="true" /> {label}
             </div>
-        )}
-    </div>
-);
+            <Field label={`${label} URL`} htmlFor={`${idPrefix}-url`}>
+                <input id={`${idPrefix}-url`} type="text" value={url} onChange={(e) => setUrl(e.target.value)} placeholder={`http://localhost:${label === 'Sonarr' ? '8989' : '7878'}`} className={`${INPUT} py-1.5`} />
+            </Field>
+            <Field label={`${label} API key`} htmlFor={`${idPrefix}-key`}>
+                <input id={`${idPrefix}-key`} type="password" value={apiKey} onChange={(e) => setApiKey(e.target.value)} placeholder="API key" className={`${INPUT} py-1.5`} />
+            </Field>
+            <button type="button" onClick={onTest} disabled={!url.trim() || !apiKey.trim() || status === 'testing'} className="w-full px-3 py-1.5 rounded-lg bg-gray-100 dark:bg-gray-700 text-xs font-medium flex items-center justify-center gap-1.5 disabled:opacity-50">
+                {status === 'testing' && <Loader2 size={14} className="motion-safe:animate-spin" aria-hidden="true" />}
+                {status === 'ok' && <CheckCircle2 size={14} className="text-emerald-500" aria-hidden="true" />}
+                {status === 'error' && <XCircle size={14} className="text-red-500" aria-hidden="true" />}
+                {status === 'ok' ? 'Connected' : 'Test connection'}
+            </button>
+            {status === 'error' && <p role="alert" className="text-[11px] text-red-500">Couldn’t connect — check the URL and key.</p>}
+            {status === 'ok' && <span className="sr-only" role="status">{label} connected</span>}
+            {status === 'ok' && webhookUrl && (
+                <div className="pt-1">
+                    <p className="text-[11px] text-muted mb-1">Optional: for instant imports, add a Webhook in {label} → Settings → Connect with this URL:</p>
+                    <CopyText text={webhookUrl} label={`${label} webhook URL`} />
+                </div>
+            )}
+        </div>
+    );
+};
 
 const StepArr = ({ onNext, onBack, onSkip, setArrConfiguredThisRun }) => {
     const [sonarrUrl, setSonarrUrl] = useState('http://localhost:8989');

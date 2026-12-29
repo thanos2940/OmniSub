@@ -226,7 +226,7 @@ function RunnerSection({ runner, queuePaused, toast, role, showLog: controlledSh
                                     </div>
                                     {total > 0 && (
                                         <div className="mt-1.5 flex items-center gap-2" title={`${done} of ${total} lines`}>
-                                            <ProgressBar value={done} max={total} />
+                                            <ProgressBar value={done} max={total} label={`${workLabel(l.project, l.episode)} translation progress`} />
                                             <span className="w-10 shrink-0 text-right text-xs tabular-nums text-muted">{Math.round((done / total) * 100)}%</span>
                                         </div>
                                     )}

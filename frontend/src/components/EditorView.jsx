@@ -5,7 +5,7 @@ import GlossaryEditor from './GlossaryEditor';
 import ReviewLineResolver from './ReviewLineResolver';
 import { api } from '../api';
 import { useToast } from '../context/ToastContext';
-import { Button, Modal } from './ui';
+import { Button, IconButton, Modal } from './ui';
 import { useDialogs } from '../context/DialogContext';
 import { useVirtualList } from '../hooks/useVirtualList';
 
@@ -128,19 +128,19 @@ const SubtitleRow = React.memo(function SubtitleRow({
             <input
                 type="checkbox"
                 checked={selected}
+                aria-label={`Select cue ${idx + 1}`}
                 onChange={() => onToggleSelect(item.id)}
                 className="w-4 h-4 rounded border-gray-300 dark:border-gray-600 text-indigo-600 focus:ring-indigo-500"
             />
             <span className="text-[10px] font-mono text-gray-300 dark:text-gray-600 select-none">{idx + 1}</span>
-            <button
-                type="button"
-                aria-label={`Delete cue ${idx + 1}`}
+            <IconButton
+                icon={Trash2}
+                label={`Delete cue ${idx + 1}`}
+                density="compact"
+                size={13}
                 onClick={() => onDeleteLine(idx)}
-                className="opacity-0 group-hover:opacity-100 focus-visible:opacity-100 p-1 text-gray-300 dark:text-gray-600 hover:text-red-500 hover:bg-red-50 dark:hover:bg-red-900/20 rounded transition-all"
-                title="Delete this line permanently"
-            >
-                <Trash2 size={13} aria-hidden="true" />
-            </button>
+                className="opacity-0 group-hover:opacity-100 focus-visible:opacity-100 text-gray-300 dark:text-gray-600 hover:text-red-500 hover:bg-red-50 dark:hover:bg-red-900/20"
+            />
         </div>
     );
 
@@ -150,21 +150,21 @@ const SubtitleRow = React.memo(function SubtitleRow({
                 <input
                     type="checkbox"
                     checked={selected}
+                    aria-label={`Select cue ${idx + 1}`}
                     onChange={() => onToggleSelect(item.id)}
                     className="w-4 h-4 rounded border-gray-300 dark:border-gray-600 text-indigo-600 focus:ring-indigo-500"
                 />
                 <span className="font-bold text-gray-700 dark:text-gray-300">Cue #{idx + 1}</span>
                 <span className="font-mono text-[11px] text-muted">{item.timecode}</span>
             </div>
-            <button
-                type="button"
-                aria-label={`Delete cue ${idx + 1}`}
+            <IconButton
+                icon={Trash2}
+                label={`Delete cue ${idx + 1}`}
+                density="compact"
+                size={13}
                 onClick={() => onDeleteLine(idx)}
-                className="p-1 text-icon-muted hover:text-red-500 rounded"
-                title="Delete this line permanently"
-            >
-                <Trash2 size={13} aria-hidden="true" />
-            </button>
+                className="text-icon-muted hover:text-red-500"
+            />
         </div>
     );
 
@@ -226,6 +226,7 @@ const SubtitleRow = React.memo(function SubtitleRow({
                         <textarea
                             ref={textareaRef}
                             data-cue-idx={idx}
+                            aria-label={`Translation for cue ${idx + 1}`}
                             value={isPassthrough ? (item.original || '') : (item.translated || '')}
                             onChange={(e) => onChangeTranslation(item.id, e.target.value, idx)}
                             onKeyDown={(e) => {
@@ -971,14 +972,20 @@ const EditorView = React.memo(function EditorView({ data, glossary, onRetranslat
                     <input
                         type="text"
                         placeholder="Search original or translated text..."
+                        aria-label="Search original or translated text"
                         value={searchQuery}
                         onChange={handleSearchChange}
                         className="w-full pl-9 pr-8 py-1.5 text-sm bg-gray-50 dark:bg-gray-700 border border-gray-200 dark:border-gray-600 text-gray-900 dark:text-gray-100 rounded-lg focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:bg-white dark:focus:bg-gray-800"
                     />
                     {searchQuery && (
-                        <button onClick={handleClearSearch} className="absolute right-2 top-2 text-icon-muted hover:text-gray-600 dark:hover:text-gray-300">
-                            <X size={14} />
-                        </button>
+                        <IconButton
+                            icon={X}
+                            label="Clear search"
+                            density="compact"
+                            size={14}
+                            onClick={handleClearSearch}
+                            className="absolute right-1.5 top-1 text-icon-muted hover:text-gray-600 dark:hover:text-gray-300"
+                        />
                     )}
                 </div>
                 <div className="flex gap-1.5">
@@ -1058,6 +1065,7 @@ const EditorView = React.memo(function EditorView({ data, glossary, onRetranslat
                                 checked={allVisibleSelected}
                                 onChange={handleToggleSelectVisible}
                                 disabled={visibleRows.length === 0}
+                                aria-label="Select all visible lines"
                                 className="w-4 h-4 rounded border-gray-300 dark:border-gray-600 text-indigo-600 focus:ring-indigo-500"
                                 title="Select all visible lines"
                             />
