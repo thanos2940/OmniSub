@@ -352,6 +352,7 @@ export function useVirtualList({
         topSpacerHeight,
         bottomSpacerHeight,
         totalHeight,
+        keyToIndex,
         handleScroll,
         registerRow,
         scrollToIndex,
