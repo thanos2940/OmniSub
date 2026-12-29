@@ -74,7 +74,7 @@ describe('Connections', () => {
         Element.prototype.scrollIntoView = function scrollIntoView() { scrolled.push(this.id); };
         await open(`/settings?section=connections&test_path=${encodeURIComponent('/media/tv/A & B')}`);
         expect(screen.getByLabelText('Try a path')).toHaveValue('/media/tv/A & B');
-        expect(scrolled).toContain('path-test');
+        await waitFor(() => expect(scrolled).toContain('path-test'));
     });
 
     it('registers every sync as the background job it is (P3-4)', async () => {
