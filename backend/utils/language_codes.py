@@ -18,9 +18,9 @@ and the episode was re-translated forever.
 """
 
 import re
-from typing import Dict, Set
+from typing import Dict, Optional, Set, Tuple
 
-from utils.language_profiles import PROFILES, all_base_profiles
+from utils.language_profiles import PROFILES, all_base_profiles, get_profile
 
 # Human-readable name -> ISO-639-1 code. One English name per code: reverse lookups (code -> name) use it,
 # and it is the name the settings store and the prompts say ("translating from English into Greek").
@@ -93,6 +93,51 @@ def to_code(name_or_code: str) -> str:
             return code
 
     return lower[:2]
+
+
+def resolve_target_language(
+    project_target_language: Optional[str],
+    requested_lang: Optional[str] = None,
+    requested_name: Optional[str] = None,
+    *,
+    default_primary: str = "Greek",
+) -> Tuple[str, str, bool]:
+    """Resolve ``(target_code, target_name, is_primary)`` for a translation request or queue item.
+
+    Backed by ``language_profiles.get_profile`` so secondary language codes
+    without an explicit ``requested_name`` resolve to their canonical language
+    name instead of silently falling back to the project's primary language.
+    """
+    primary_raw = (project_target_language or "").strip() or default_primary
+    primary_profile = get_profile(primary_raw)
+    primary_code = primary_profile.code if primary_profile is not None else to_code(primary_raw)
+    primary_name = primary_raw
+
+    raw_lang = (requested_lang or "").strip()
+    raw_name = (requested_name or "").strip()
+
+    if not raw_lang and not raw_name:
+        return primary_code, primary_name, True
+
+    if raw_lang:
+        lang_profile = get_profile(raw_lang)
+        target_code = lang_profile.code if lang_profile is not None else raw_lang
+    else:
+        lang_profile = get_profile(raw_name)
+        target_code = lang_profile.code if lang_profile is not None else to_code(raw_name)
+
+    is_primary = target_code.lower() == primary_code.lower()
+    if is_primary:
+        return primary_code, (raw_name or primary_name), True
+
+    if raw_name:
+        target_name = raw_name
+    elif lang_profile is not None:
+        target_name = lang_profile.name
+    else:
+        target_name = target_code
+
+    return target_code, target_name, False
 
 
 def variants_for(code: str) -> Set[str]:

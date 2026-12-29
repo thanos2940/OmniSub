@@ -133,18 +133,21 @@ def _limiter_is_backing_off(rate_limiter: Any) -> bool:
 
 def _report_rate_limit(rate_limiter: Any, delay: float, observed_epoch: Optional[int]) -> None:
     """Invoke ``rate_limiter.report_rate_limit`` passing ``observed_epoch`` when supported."""
+    report_fn = getattr(rate_limiter, "report_rate_limit", None)
+    if not callable(report_fn):
+        return
     if observed_epoch is not None:
         try:
-            params = inspect.signature(rate_limiter.report_rate_limit).parameters
+            params = inspect.signature(report_fn).parameters
             accepts_epoch = "observed_epoch" in params or any(
                 p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
             )
         except (TypeError, ValueError):
             accepts_epoch = False
         if accepts_epoch:
-            rate_limiter.report_rate_limit(delay, observed_epoch=observed_epoch)
+            report_fn(delay, observed_epoch=observed_epoch)
             return
-    rate_limiter.report_rate_limit(delay)
+    report_fn(delay)
 
 
 def _jittered_retry_delay(
@@ -165,15 +168,47 @@ def _jittered_retry_delay(
     return floor + jitter
 
 
+def _resolve_inflight_model_and_rpm(
+    rate_limiter: Any,
+    explicit_model_name: Optional[str] = None,
+) -> tuple[str, Optional[int]]:
+    """Resolve the active model key and optional RPM from explicit args or rate_limiter."""
+    resolved_model = explicit_model_name
+    if not resolved_model:
+        resolved_model = getattr(rate_limiter, "model_name", None)
+        if not resolved_model:
+            current = getattr(rate_limiter, "current_limiter", None)
+            if current is not None:
+                resolved_model = getattr(current, "model_name", None)
+    if not resolved_model:
+        try:
+            from utils.rate_limiter import active_model_var
+            resolved_model = active_model_var.get()
+        except Exception:
+            resolved_model = None
+    model_key = str(resolved_model or "default")
+
+    rpm = getattr(rate_limiter, "requests_per_minute", None)
+    if rpm is not None:
+        try:
+            rpm = int(rpm)
+        except (TypeError, ValueError):
+            rpm = None
+    return model_key, rpm
+
+
 async def rate_limited_call(
     coro_factory: Callable[[], Awaitable[Any]],
     rate_limiter: Any,
     max_retries: int = 3,
     base_delay: float = 2.0,
     max_delay: float = 60.0,
+    model_name: Optional[str] = None,
+    enforce_inflight_cap: bool = True,
 ) -> Any:
     """
-    Wraps an API call with proactive throttling and reactive backoff.
+    Wraps an API call with proactive throttling, per-model in-flight concurrency
+    capping, and reactive backoff.
     """
     last_exception = None
 
@@ -184,12 +219,40 @@ async def rate_limited_call(
 
         observed_epoch = getattr(rate_limiter, "_backoff_epoch", None)
 
+        inflight_sem = None
+        if enforce_inflight_cap:
+            from utils.rate_limiter import NoOpRateLimiter
+            _is_local_bypass = isinstance(rate_limiter, NoOpRateLimiter)
+            if not _is_local_bypass:
+                get_stats = getattr(rate_limiter, "get_stats", None)
+                if callable(get_stats):
+                    try:
+                        _stats = get_stats()
+                        if isinstance(_stats, dict) and _stats.get("local"):
+                            _is_local_bypass = True
+                    except Exception:
+                        pass
+            if not _is_local_bypass:
+                resolved_model, resolved_rpm = _resolve_inflight_model_and_rpm(
+                    rate_limiter,
+                    explicit_model_name=model_name,
+                )
+                if not str(resolved_model).lower().startswith(("local", "ollama", "lmstudio", "vllm")):
+                    from utils.concurrency_controller import get_model_inflight_semaphore
+                    inflight_sem = get_model_inflight_semaphore(resolved_model, rpm=resolved_rpm)
+                    await inflight_sem.acquire()
+
         try:
-            res_or_coro = coro_factory()
-            if inspect.isawaitable(res_or_coro):
-                res = await res_or_coro
-            else:
-                res = res_or_coro
+            try:
+                res_or_coro = coro_factory()
+                if inspect.isawaitable(res_or_coro):
+                    res = await res_or_coro
+                else:
+                    res = res_or_coro
+            finally:
+                if inflight_sem is not None:
+                    inflight_sem.release()
+
             if hasattr(rate_limiter, "clear_daily_exhausted_latch"):
                 rate_limiter.clear_daily_exhausted_latch()
             elif hasattr(rate_limiter, "clear_daily_limit"):
@@ -230,14 +293,16 @@ async def rate_limited_call(
                 google.api_core.exceptions.DeadlineExceeded) as e:
             # Transient 503 or 504 errors
             last_exception = e
-            logger.warning(f"Transient error ({type(e).__name__}). Attempt {attempt + 1}/{max_retries + 1}. Retrying...")
+            delay = min(base_delay * (2 ** attempt), max_delay)
+            logger.warning(f"Transient error ({type(e).__name__}). Attempt {attempt + 1}/{max_retries + 1}. Retrying after {delay}s.")
+            _report_rate_limit(rate_limiter, delay, observed_epoch)
 
             if attempt == max_retries:
                 logger.error(f"Max retries reached for transient error: {e}")
                 raise
 
-            delay = _jittered_retry_delay(base_delay, attempt, max_delay)
-            await asyncio.sleep(delay)
+            if not _limiter_is_backing_off(rate_limiter):
+                await asyncio.sleep(_jittered_retry_delay(base_delay, attempt, max_delay))
 
         except Exception as e:
             # Check for rate limit indicators in the exception type or message
@@ -281,12 +346,15 @@ async def rate_limited_call(
             # is just as transient.
             if getattr(e, "code", None) in (502, 503, 504) or "UNAVAILABLE" in str(e):
                 last_exception = e
+                delay = min(base_delay * (2 ** attempt), max_delay)
                 logger.warning(f"Transient error ({e_name} {getattr(e, 'code', '')}). "
-                               f"Attempt {attempt + 1}/{max_retries + 1}. Retrying...")
+                               f"Attempt {attempt + 1}/{max_retries + 1}. Retrying after {delay}s.")
+                _report_rate_limit(rate_limiter, delay, observed_epoch)
                 if attempt == max_retries:
                     logger.error(f"Max retries reached for transient error: {e}")
                     raise
-                await asyncio.sleep(_jittered_retry_delay(base_delay, attempt, max_delay))
+                if not _limiter_is_backing_off(rate_limiter):
+                    await asyncio.sleep(_jittered_retry_delay(base_delay, attempt, max_delay))
                 continue
 
             # Other errors (400, 401, 500 etc) should fail immediately
@@ -356,14 +424,16 @@ def rate_limited_call_sync(
         except (google.api_core.exceptions.ServiceUnavailable,
                 google.api_core.exceptions.DeadlineExceeded) as e:
             last_exception = e
-            logger.warning(f"Transient error ({type(e).__name__}). Attempt {attempt + 1}/{max_retries + 1}. Retrying...")
+            delay = min(base_delay * (2 ** attempt), max_delay)
+            logger.warning(f"Transient error ({type(e).__name__}). Attempt {attempt + 1}/{max_retries + 1}. Retrying after {delay}s.")
+            _report_rate_limit(rate_limiter, delay, observed_epoch)
 
             if attempt == max_retries:
                 logger.error(f"Max retries reached for transient error: {e}")
                 raise
 
-            delay = _jittered_retry_delay(base_delay, attempt, max_delay)
-            time.sleep(delay)
+            if not _limiter_is_backing_off(rate_limiter):
+                time.sleep(_jittered_retry_delay(base_delay, attempt, max_delay))
 
         except Exception as e:
             e_name = type(e).__name__
@@ -402,12 +472,15 @@ def rate_limited_call_sync(
 
             if getattr(e, "code", None) in (502, 503, 504) or "UNAVAILABLE" in str(e):
                 last_exception = e
+                delay = min(base_delay * (2 ** attempt), max_delay)
                 logger.warning(f"Transient error ({e_name} {getattr(e, 'code', '')}). "
-                               f"Attempt {attempt + 1}/{max_retries + 1}. Retrying...")
+                               f"Attempt {attempt + 1}/{max_retries + 1}. Retrying after {delay}s.")
+                _report_rate_limit(rate_limiter, delay, observed_epoch)
                 if attempt == max_retries:
                     logger.error(f"Max retries reached for transient error: {e}")
                     raise
-                time.sleep(_jittered_retry_delay(base_delay, attempt, max_delay))
+                if not _limiter_is_backing_off(rate_limiter):
+                    time.sleep(_jittered_retry_delay(base_delay, attempt, max_delay))
                 continue
 
             from utils.gemini_models import is_recoverable_config_400

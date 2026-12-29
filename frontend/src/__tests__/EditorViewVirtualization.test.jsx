@@ -39,8 +39,13 @@ vi.mock('../api', () => ({
     },
 }));
 
-const jobs = { addJob: vi.fn(), activeJobs: {}, isLive: () => false };
-vi.mock('../context/JobContext', () => ({ useJobs: () => jobs }));
+const jobs = { addJob: vi.fn(), activeJobs: {}, snapshot: null, isLive: () => false };
+vi.mock('../context/JobContext', () => ({
+    useJobs: () => jobs,
+    useJobActions: () => ({ addJob: jobs.addJob }),
+    useJobSelector: (selector) => selector(jobs),
+    isLiveInSnapshot: () => false,
+}));
 const toast = { success: vi.fn(), error: vi.fn(), info: vi.fn(), warning: vi.fn() };
 vi.mock('../context/ToastContext', () => ({ useToast: () => toast }));
 const dialogs = { confirm: vi.fn(async () => true) };
@@ -379,4 +384,202 @@ describe('EditorView viewport virtualization, deferred search, and memoized head
         expect(savedPayload[1]).toBe(initialCues[1]);
         expect(savedPayload[1499]).toBe(initialCues[1499]);
     }, 15000);
+
+    it('triggers 0 Float64Array offset rebuilds and 0 unchanged-cue .toLowerCase() scans across 10 keystrokes with active search (1,500 cues)', () => {
+        const OriginalFloat64Array = global.Float64Array;
+        let float64AllocCount = 0;
+        const TrackedFloat64Array = new Proxy(OriginalFloat64Array, {
+            construct(target, args, newTarget) {
+                float64AllocCount += 1;
+                return Reflect.construct(target, args, newTarget);
+            },
+        });
+        global.Float64Array = TrackedFloat64Array;
+
+        const origToLowerCase = String.prototype.toLowerCase;
+        let unchangedCueLowerCalls = 0;
+        let editedCueStaticLowerCalls = 0;
+        let editedCueTranslatedLowerCalls = 0;
+        const lowerSpy = vi.spyOn(String.prototype, 'toLowerCase').mockImplementation(function trackedToLower() {
+            const str = String(this);
+            if (str.startsWith('Original line 1') && str === 'Original line 1') {
+                editedCueStaticLowerCalls += 1;
+            } else if (str.startsWith('Original line ') || str.startsWith('Greek line ')) {
+                if (str.startsWith('Greek line 1 edit ')) {
+                    editedCueTranslatedLowerCalls += 1;
+                } else {
+                    unchangedCueLowerCalls += 1;
+                }
+            } else if (str.includes('-->')) {
+                if (str.startsWith('00:00:00,000')) {
+                    editedCueStaticLowerCalls += 1;
+                } else {
+                    unchangedCueLowerCalls += 1;
+                }
+            }
+            return origToLowerCase.call(this);
+        });
+
+        try {
+            const cues = makeCues(1500);
+            let currentCues = cues;
+            const handlePatchCue = (idx, patch) => {
+                const next = currentCues.slice();
+                next[idx] = { ...next[idx], ...patch };
+                currentCues = next;
+                rerender(
+                    <EditorView
+                        data={currentCues}
+                        glossary={{ terms: [] }}
+                        project={{ name: 'Show', target_language: 'Greek' }}
+                        projectName="Show"
+                        episodeName="E1"
+                        activeLanguage="Greek"
+                        onPatchCue={handlePatchCue}
+                        onDataUpdate={vi.fn()}
+                        onSave={vi.fn()}
+                        isLoading={false}
+                        dirty={true}
+                    />
+                );
+            };
+
+            const { container, rerender } = render(
+                <EditorView
+                    data={currentCues}
+                    glossary={{ terms: [] }}
+                    project={{ name: 'Show', target_language: 'Greek' }}
+                    projectName="Show"
+                    episodeName="E1"
+                    activeLanguage="Greek"
+                    onPatchCue={handlePatchCue}
+                    onDataUpdate={vi.fn()}
+                    onSave={vi.fn()}
+                    isLoading={false}
+                    dirty={false}
+                />
+            );
+
+            // Activate a search query that matches all 1,500 cues via translated text.
+            const searchInput = container.querySelector('input[type="text"]');
+            fireEvent.change(searchInput, { target: { value: 'Greek line' } });
+
+            const firstTextarea = container.querySelector('textarea[data-cue-idx="0"]');
+            expect(firstTextarea).not.toBeNull();
+
+            // Reset counters after initial mount + search setup.
+            float64AllocCount = 0;
+            unchangedCueLowerCalls = 0;
+            editedCueStaticLowerCalls = 0;
+            editedCueTranslatedLowerCalls = 0;
+
+            for (let k = 1; k <= 10; k++) {
+                fireEvent.change(firstTextarea, { target: { value: `Greek line 1 edit ${k}` } });
+            }
+
+            // 0 virtualizer Float64Array offset rebuilds when visible row keys stay identical.
+            expect(float64AllocCount).toBe(0);
+            // Active search keystrokes do 0 .toLowerCase() scans across unchanged cues and 0 on cached original/timecode.
+            expect(unchangedCueLowerCalls).toBe(0);
+            expect(editedCueStaticLowerCalls).toBe(0);
+            expect(editedCueTranslatedLowerCalls).toBe(10);
+            // Edited count accurately reflects cue 0 becoming edited.
+            const editedBtn = Array.from(container.querySelectorAll('button')).find((b) => b.textContent.includes('Edited (1)'));
+            expect(editedBtn).toBeDefined();
+        } finally {
+            global.Float64Array = OriginalFloat64Array;
+            lowerSpy.mockRestore();
+        }
+    });
+
+    it('updates visibleRows, counts, and virtualizer offsets when an edit changes filter or search membership', () => {
+        const OriginalFloat64Array = global.Float64Array;
+        let float64AllocCount = 0;
+        const TrackedFloat64Array = new Proxy(OriginalFloat64Array, {
+            construct(target, args, newTarget) {
+                float64AllocCount += 1;
+                return Reflect.construct(target, args, newTarget);
+            },
+        });
+        global.Float64Array = TrackedFloat64Array;
+
+        try {
+            let currentCues = [
+                { id: 1, timecode: '00:00:01,000 --> 00:00:02,000', original: 'Alpha', translated: '' },
+                { id: 2, timecode: '00:00:02,000 --> 00:00:03,000', original: 'Beta', translated: '' },
+                { id: 3, timecode: '00:00:03,000 --> 00:00:04,000', original: 'Gamma', translated: 'MatchWord' },
+            ];
+
+            const handlePatchCue = (idx, patch) => {
+                const next = currentCues.slice();
+                next[idx] = { ...next[idx], ...patch };
+                currentCues = next;
+                rerender(
+                    <EditorView
+                        data={currentCues}
+                        glossary={{ terms: [] }}
+                        project={{ name: 'Show', target_language: 'Greek' }}
+                        projectName="Show"
+                        episodeName="E1"
+                        activeLanguage="Greek"
+                        onPatchCue={handlePatchCue}
+                        onDataUpdate={vi.fn()}
+                        onSave={vi.fn()}
+                        isLoading={false}
+                        dirty={true}
+                    />
+                );
+            };
+
+            const { container, rerender } = render(
+                <EditorView
+                    data={currentCues}
+                    glossary={{ terms: [] }}
+                    project={{ name: 'Show', target_language: 'Greek' }}
+                    projectName="Show"
+                    episodeName="E1"
+                    activeLanguage="Greek"
+                    onPatchCue={handlePatchCue}
+                    onDataUpdate={vi.fn()}
+                    onSave={vi.fn()}
+                    isLoading={false}
+                    dirty={false}
+                />
+            );
+
+            // Filter to Untranslated (2 cues: id 1 and id 2).
+            const untranslatedBtn = Array.from(container.querySelectorAll('button')).find((b) => b.textContent.includes('Untranslated (2)'));
+            expect(untranslatedBtn).toBeDefined();
+            fireEvent.click(untranslatedBtn);
+            expect(container.querySelectorAll('textarea')).toHaveLength(2);
+
+            float64AllocCount = 0;
+            // Translate cue 0 -> it leaves Untranslated filter, counts update to Untranslated (1) & Edited (1), offsets rebuild.
+            const cue0Textarea = container.querySelector('textarea[data-cue-idx="0"]');
+            fireEvent.change(cue0Textarea, { target: { value: 'Translated Alpha' } });
+
+            expect(container.querySelectorAll('textarea')).toHaveLength(1);
+            expect(container.querySelector('textarea[data-cue-idx="1"]')).not.toBeNull();
+            expect(Array.from(container.querySelectorAll('button')).some((b) => b.textContent.includes('Untranslated (1)'))).toBe(true);
+            expect(Array.from(container.querySelectorAll('button')).some((b) => b.textContent.includes('Edited (1)'))).toBe(true);
+            expect(float64AllocCount).toBeGreaterThan(0);
+
+            // Switch to All + search for 'MatchWord' -> only cue 2 matches.
+            const allBtn = Array.from(container.querySelectorAll('button')).find((b) => b.textContent.includes('All (3)'));
+            fireEvent.click(allBtn);
+            const searchInput = container.querySelector('input[type="text"]');
+            fireEvent.change(searchInput, { target: { value: 'MatchWord' } });
+            expect(container.querySelectorAll('textarea')).toHaveLength(1);
+            expect(container.querySelector('textarea[data-cue-idx="2"]')).not.toBeNull();
+
+            // Edit cue 2 so it no longer matches 'MatchWord' -> visible list becomes empty and offsets rebuild.
+            float64AllocCount = 0;
+            const cue2Textarea = container.querySelector('textarea[data-cue-idx="2"]');
+            fireEvent.change(cue2Textarea, { target: { value: 'Different' } });
+            expect(container.querySelectorAll('textarea')).toHaveLength(0);
+            expect(float64AllocCount).toBeGreaterThan(0);
+        } finally {
+            global.Float64Array = OriginalFloat64Array;
+        }
+    });
 });

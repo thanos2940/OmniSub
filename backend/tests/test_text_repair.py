@@ -231,6 +231,26 @@ class TestLeaks:
         assert tr.salvage_leak("3| [prev] Γειά σου", "Hello", "el") == ("numbered", "")
         assert tr.salvage_leak("3| EN: X CURRENT: X CORRECTED: Γειά σου", "X", "el") == ("numbered", "Γειά σου")
 
+    def test_target_n_prefix_and_echo_stripping_preserves_b20_protections(self):
+        assert tr.salvage_leak("[TARGET 1] Γειά σου", "Hello", "el") == ("numbered", "Γειά σου")
+        assert tr.salvage_leak("[TARGET 2]: Πώς είσαι;", "How are you?", "el") == ("numbered", "Πώς είσαι;")
+        assert tr.salvage_leak("[TARGET 3] | Ναι.", "Yes.", "el") == ("numbered", "Ναι.")
+        assert tr.salvage_leak("[TARGET 1] EN: Hello | Greek: [MISSING]", "Hello", "el") == ("numbered", "")
+        assert tr.salvage_leak("[TARGET 1] [MISSING]", "Hello", "el") == ("numbered", "")
+        assert tr.salvage_leak("[TARGET 1] Hello there", "Hello there", "el") == ("numbered", "")
+        assert tr.salvage_leak("[TARGET 1] Hola amigo", "Hello friend", "es") == ("numbered", "Hola amigo")
+        assert tr.salvage_leak("[TARGET 1] Hello friend", "Hello friend", "es") == ("numbered", "")
+        # B#20 false-wipe protections preserved on [TARGET N]
+        assert tr.salvage_leak(r"[TARGET 1] {\an8}100%", "100%", "el") == ("numbered", r"{\an8}100%")
+        assert sanitize_translation_text(
+            "[TARGET 1] EN: Hello | Greek: Γειά σου", source_text="Hello", target_lang_code="el"
+        ) == "Γειά σου"
+        assert sanitize_translation_text(
+            "[TARGET 1] EN: OK | Greek: OK", source_text="OK", target_lang_code="el"
+        ) == "OK"
+        # Source legitimately starting with [TARGET 1] is untouched
+        assert tr.salvage_leak("[TARGET 1] Hello", "[TARGET 1] Hello", "el") is None
+
     @pytest.mark.parametrize("fine", [
         "Πώς είσαι;", "- Ναι.\n- Όχι.", "10:30 και όλα καλά", "Το [prev] είναι λέξη", "♪", "",
         "Ο αριθμός 5 | 6 στον πίνακα", "ENA: Ναι", "Συνέχεια...",
@@ -262,6 +282,22 @@ class TestMixedScript:
     def test_plain_greek_and_latin_names_are_fine(self):
         assert tr.mixed_script_words("Ο Patrick Jane είναι εδώ.", "Patrick Jane is here.") == []
         assert tr.mixed_script_words("", "") == []
+
+    def test_latin_spliced_into_greek_word_is_detected_and_only_lookalikes_are_repaired(self):
+        # Non-lookalike Latin fragment inside Greek word: detected and flagged ("") without silent corruption
+        assert tr.mixed_script_words("Με ακούsheτε;", "Can you hear me?") == ["ακούsheτε"]
+        assert tr.repair_translation("Με ακούsheτε;", "Can you hear me?", "el") == {"kind": "mixed_script", "text": ""}
+
+        # Unambiguous Latin-in-Greek visual twins: detected and cleanly repaired
+        assert tr.mixed_script_words("Δεv ξέρω", "I don't know") == ["Δεv"]
+        assert tr.repair_translation("Δεv ξέρω", "I don't know", "el") == {"kind": "mixed_script", "text": "Δεν ξέρω"}
+        assert tr.repair_translation("Tόνι", "Tony", "el") == {"kind": "mixed_script", "text": "Τόνι"}
+
+        # Mixed lookalike + non-lookalike in same line: stays flagged rather than half-repaired
+        assert tr.repair_translation("Δεv ακούsheτε;", "Can you hear?", "el") == {"kind": "mixed_script", "text": ""}
+
+        # Inline markup tags must not trigger false mixed-script hits
+        assert tr.mixed_script_words("<i>Γεια</i> {\\an8}σου", "<i>Hi</i>") == []
 
 
 class TestRepairTranslation:
