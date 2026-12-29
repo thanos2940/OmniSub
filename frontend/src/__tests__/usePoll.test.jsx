@@ -142,6 +142,64 @@ describe('usePoll', () => {
         expect(fn).toHaveBeenCalledTimes(2);
     });
 
+    it('does not refetch on visibility resume when intervalMs is null and refreshOn is empty', async () => {
+        const fn = vi.fn(() => Promise.resolve());
+        renderHook(() => usePoll(fn, { intervalMs: null }));
+        await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+        expect(fn).toHaveBeenCalledTimes(1);
+
+        for (let i = 0; i < 3; i++) {
+            act(() => { setHidden(true); });
+            await act(async () => { await vi.advanceTimersByTimeAsync(60000); });
+            await act(async () => {
+                setHidden(false);
+                await vi.advanceTimersByTimeAsync(0);
+            });
+        }
+        expect(fn).toHaveBeenCalledTimes(1);
+    });
+
+    it('still catches up on visibility resume when intervalMs is null but refreshOn is non-empty', async () => {
+        const fn = vi.fn(() => Promise.resolve());
+        renderHook(() => usePoll(fn, { intervalMs: null, refreshOn: ['queue_updated'] }));
+        await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+        expect(fn).toHaveBeenCalledTimes(1);
+
+        act(() => { setHidden(true); });
+        act(() => { fire('queue_updated'); });
+        await act(async () => { await vi.advanceTimersByTimeAsync(5000); });
+        expect(fn).toHaveBeenCalledTimes(1);
+
+        await act(async () => {
+            setHidden(false);
+            await vi.advanceTimersByTimeAsync(0);
+        });
+        expect(fn).toHaveBeenCalledTimes(2);
+    });
+
+    it('performs deferred initial fetch once on first visibility resume when mounted while hidden', async () => {
+        Object.defineProperty(document, 'hidden', { value: true, configurable: true });
+        const fn = vi.fn(() => Promise.resolve());
+        renderHook(() => usePoll(fn, { intervalMs: null }));
+        await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+        expect(fn).toHaveBeenCalledTimes(0);
+
+        // First reveal triggers the deferred initial fetch
+        await act(async () => {
+            setHidden(false);
+            await vi.advanceTimersByTimeAsync(0);
+        });
+        expect(fn).toHaveBeenCalledTimes(1);
+
+        // Subsequent tab switches stay silent
+        act(() => { setHidden(true); });
+        await act(async () => {
+            setHidden(false);
+            await vi.advanceTimersByTimeAsync(0);
+        });
+        expect(fn).toHaveBeenCalledTimes(1);
+    });
+
     it('reschedules or cancels timers immediately when intervalMs changes', async () => {
         const fn = vi.fn(() => Promise.resolve());
         const { rerender } = renderHook(
