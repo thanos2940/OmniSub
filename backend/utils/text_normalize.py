@@ -1069,6 +1069,11 @@ def _get_target_lang_sanitizer_patterns(
             raw_labels.append(clean_target_code)
         elif leak_code:
             raw_labels.append(leak_code)
+        profile = get_profile(leak_code or clean_target_code or clean_target_lang)
+        if profile is not None and profile.name:
+            raw_labels.append(profile.name)
+            if "(" in profile.name:
+                raw_labels.append(profile.name.split("(", 1)[0].strip())
     else:
         raw_labels = ["EL", "Greek", "Target", "Translation", "TGT"]
 
@@ -1402,7 +1407,148 @@ def sanitize_translation_text(
 
 
 _GREEK_LETTER = re.compile(r"[\u0370-\u03FF\u1F00-\u1FFF]")
+_GREEK_WORD_FULL_RE = re.compile(r"^[\u0370-\u03FF\u1F00-\u1FFF]+$")
 _TAG_OR_OVERRIDE = re.compile(r"(\{[^}]*\}|<[^>]+>)")
+_TONOS_MARKS = frozenset(("\u0301", "\u0300", "\u0342"))
+_PROPER_NOUN_GLOSSARY_TYPES = frozenset({"character", "person", "name", "location", "place"})
+
+
+def _count_greek_tonos(word: str) -> int:
+    """Count tonos/accent combining marks in a Greek token (2+ indicates enclitic double stress)."""
+    nfd = unicodedata.normalize("NFD", word)
+    return sum(1 for ch in nfd if ch in _TONOS_MARKS)
+
+
+def _strip_greek_tonos_only(word: str) -> str:
+    """Strip only tonos combining marks while preserving diaeresis (ϊ/ϋ) and final sigma (ς)."""
+    nfd = unicodedata.normalize("NFD", word)
+    stripped = "".join(ch for ch in nfd if ch not in _TONOS_MARKS)
+    return unicodedata.normalize("NFC", stripped)
+
+
+def _is_proper_noun_glossary_entry(entry: Dict, src: str, tgt: str) -> bool:
+    """Return True if a single-word Greek glossary entry represents a proper noun/name
+    eligible for deterministic tonos sync (never common lowercase nouns)."""
+    if not src or not tgt:
+        return False
+    if not (tgt[0].isupper() and not tgt.isupper()):
+        return False
+    if len(tgt) < 2 or not _GREEK_WORD_FULL_RE.fullmatch(tgt):
+        return False
+    # Require a properly single-accented multi-syllable Greek target
+    if _count_greek_tonos(tgt) != 1 or len(greek_syllable_nuclei(tgt)) < 2:
+        return False
+
+    unaccented_tgt = strip_accents_and_normalize(tgt).lower()
+    if unaccented_tgt in _COMMON_GREEK_WORDS:
+        return False
+
+    entry_type = (entry.get("type") or "").strip().lower()
+    if entry_type:
+        return entry_type in _PROPER_NOUN_GLOSSARY_TYPES
+
+    # When type is omitted, require capitalized non-everyday source term
+    from utils.glossary_judgment import COMMON_WORDS
+    src_words = re.findall(r"[A-Za-z]+", src)
+    if not src_words or not src[0].isupper():
+        return False
+    if len(src_words) == 1 and src_words[0].lower() in COMMON_WORDS:
+        return False
+    return True
+
+
+def sync_glossary_greek_tonos(
+    source_text: str,
+    target_text: str,
+    glossary: Optional[Dict],
+    target_lang: str = "el",
+) -> str:
+    """Deterministically snap Greek proper-noun tonos in ``target_text`` to the project glossary.
+
+    Pure and idempotent. Strictly guarded to avoid corrupting Greek minimal pairs
+    (e.g. ``νόμος``/``νομός``) or enclitic double-stress forms (``ο δάσκαλός μου``):
+    - Active ONLY for Greek targets (``is_greek_code(target_lang)``).
+    - Applies ONLY to single-word proper-noun/name glossary targets (never common lowercase nouns).
+    - Applies ONLY when:
+      (i) ``source_text`` contains the glossary source term on whole-word boundaries,
+      (ii) the candidate token in ``target_text`` differs from the glossary target ONLY in
+           tonos placement (identical unaccented lowercase letters),
+      (iii) exactly ONE glossary target maps to that unaccented form (no ambiguity),
+      (iv) the candidate token is NOT ALL-CAPS (and is capitalized), and
+      (v) the candidate token does NOT carry a double accent (enclitic stress).
+    """
+    if not source_text or not target_text or not glossary:
+        return target_text
+    if not is_greek_code(target_lang):
+        return target_text
+
+    terms = glossary.get("terms") or []
+    if not terms:
+        return target_text
+
+    # First pass: track all distinct single-word Greek targets per unaccented key to detect collisions
+    targets_by_key: Dict[str, Set[str]] = {}
+    candidates: List[Tuple[str, str, str, bool]] = []  # (key, src, canonical_tgt, case_sensitive)
+
+    for entry in terms:
+        if not isinstance(entry, dict) or entry.get("keep_original", False):
+            continue
+        src = (entry.get("term") or "").strip()
+        tgt = unicodedata.normalize("NFC", (entry.get("translation") or "").strip())
+        if not src or not tgt or not _GREEK_WORD_FULL_RE.fullmatch(tgt):
+            continue
+        key = _strip_greek_tonos_only(tgt).lower()
+        targets_by_key.setdefault(key, set()).add(tgt.lower())
+        if _is_proper_noun_glossary_entry(entry, src, tgt):
+            candidates.append((key, src, tgt, bool(entry.get("case_sensitive", False))))
+
+    if not candidates:
+        return target_text
+
+    plain_source = strip_subtitle_markup(source_text)
+    if not plain_source:
+        return target_text
+
+    # Build active map for unambiguous proper-noun targets whose source term appears in source_text
+    active_map: Dict[str, str] = {}
+    for key, src, canonical_tgt, cs in candidates:
+        if len(targets_by_key.get(key, ())) != 1:
+            continue
+        flags = 0 if cs else re.IGNORECASE
+        src_pat = re.compile(rf"(?<!\w){re.escape(src)}(?:['’]s)?(?!\w)", flags=flags)
+        if src_pat.search(plain_source):
+            active_map[key] = canonical_tgt
+
+    if not active_map:
+        return target_text
+
+    tokens = _tokenize_preserving_markup(target_text)
+    changed = False
+    out_tokens: List[str] = []
+
+    for token, is_markup in tokens:
+        if is_markup or not token or not _GREEK_WORD_FULL_RE.fullmatch(token):
+            out_tokens.append(token)
+            continue
+        # (iv) Skip ALL-CAPS and non-capitalized common tokens
+        if token.isupper() or not token[0].isupper():
+            out_tokens.append(token)
+            continue
+        # (v) Skip double-accented enclitic forms (e.g. "δάσκαλός")
+        if _count_greek_tonos(token) >= 2:
+            out_tokens.append(token)
+            continue
+
+        norm_tok = unicodedata.normalize("NFC", token)
+        key = _strip_greek_tonos_only(norm_tok).lower()
+        canonical = active_map.get(key)
+        if canonical and norm_tok != canonical:
+            out_tokens.append(canonical)
+            changed = True
+        else:
+            out_tokens.append(token)
+
+    return "".join(out_tokens) if changed else target_text
 
 
 def greek_question_marks(text: str) -> str:

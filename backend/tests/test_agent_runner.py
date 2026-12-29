@@ -190,6 +190,56 @@ class TestReplies:
         parsed = ap.parse_reply(reply, allowed={3, 4}, two_line={3})
         assert parsed["answers"] == {3: "- Έρχεσαι;\n- Όχι.", 4: "Καλά."}
 
+    def test_parse_reply_rejects_chatter_on_two_line_cues_and_keeps_three_line_sign_cards(self):
+        # Unprefixed English chatter after a two-line cue (even if model emitted 1 line) must be rejected
+        reply_chatter = "3| Γεια σου.\nDone."
+        assert ap.parse_reply(reply_chatter, allowed={3}, two_line={3})["answers"] == {3: "Γεια σου."}
+
+        reply_chatter_2 = "3| - Έρχεσαι;\n- Όχι.\nDone."
+        assert ap.parse_reply(reply_chatter_2, allowed={3}, two_line={3})["answers"] == {3: "- Έρχεσαι;\n- Όχι."}
+
+        # Genuine 3-line sign card keeps all 3 lines when line_counts={5: 3} and drops any 4th line / chatter
+        sign_reply = "5| ΚΕΦΑΛΑΙΟ 1\nΤΟ ΤΑΞΙΔΙ\nΑΡΧΙΖΕΙ\nDone."
+        parsed = ap.parse_reply(sign_reply, allowed={5}, line_counts={5: 3})
+        assert parsed["answers"] == {5: "ΚΕΦΑΛΑΙΟ 1\nΤΟ ΤΑΞΙΔΙ\nΑΡΧΙΖΕΙ"}
+
+    def test_parse_review_splits_compact_hash_notes_and_protects_source_hashes(self):
+        # Missing space after/before ## must not leak reviewer notes into subtitle text
+        parsed = ap.parse_review(
+            "12| Γεια σου ##wrong gender\n13?| Πρόταση##unclear\n14| Καλώς ##",
+            allowed={12, 13, 14},
+        )
+        assert parsed["fixes"] == {12: ("Γεια σου", "wrong gender"), 14: ("Καλώς", "")}
+        assert parsed["flags"] == {13: ("Πρόταση", "unclear")}
+
+        # When the source cue itself contains ##, preserve it and only split an extra trailing " ## " reason
+        with_src = ap.parse_review(
+            "12| Κωδικός ##42\n13| Κωδικός ##99 ## wrong code",
+            allowed={12, 13},
+            sources={12: "Code ##42", 13: "Code ##99"},
+        )
+        assert with_src["fixes"] == {
+            12: ("Κωδικός ##42", ""),
+            13: ("Κωδικός ##99", "wrong code"),
+        }
+
+    def test_review_prompt_uses_split_prompt_sections_with_on_screen_header(self):
+        units = [
+            aw.Unit(id=1, kind="dialogue", text="First line.", start_ms=1000, end_ms=2000),
+            aw.Unit(id=2, kind="sign", text="CHAPTER ONE", start_ms=2500, end_ms=3500),
+            aw.Unit(id=3, kind="dialogue", text="Second line.", start_ms=4000, end_ms=5000),
+        ]
+        cur = {1: "Πρώτη γραμμή.", 2: "ΚΕΦΑΛΑΙΟ ΕΝΑ", 3: "Δεύτερη γραμμή."}
+        prompt = ap.review_prompt(
+            "STATIC", title="Show — S01E01", glossary_lines=[], glossary_note="",
+            characters="", units=units, current=cur,
+        )
+        assert "# On-screen text (1) — signs, titles, captions" in prompt
+        body = prompt.split(ap.REVIEW_MARK, 1)[1]
+        assert body.index("   EN: First line.") < body.index("   EN: Second line.")
+        assert body.index("   EN: Second line.") < body.index("# On-screen text (1)")
+        assert body.index("# On-screen text (1)") < body.index("   EN: CHAPTER ONE")
+
     def test_escaped_line_breaks_round_trip(self):
         assert ap.unescape(ap.escape("- Ready?\n- Yes.")) == "- Ready?\n- Yes."
         assert ap.parse_reply("1| Έτοιμος;\\nΝαι.", allowed={1})["answers"][1] == "Έτοιμος;\nΝαι."

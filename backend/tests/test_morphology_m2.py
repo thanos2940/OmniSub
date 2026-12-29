@@ -446,36 +446,36 @@ class TestNonDestructiveGlossaryEnforcer:
         """HTML tag attributes must stay intact and not consume count=1 before visible dialogue."""
         glossary = {
             "terms": [
-                {"term": "Red", "translation": "Κόκκινο", "case_sensitive": False}
+                {"term": "Crimson", "translation": "Κόκκινο", "case_sensitive": False}
             ]
         }
-        src = ["Red is the signal."]
-        trans = ['<font color="red">Red</font>']
+        src = ["Crimson is the signal."]
+        trans = ['<font color="crimson">Crimson</font>']
 
         corrected, count = enforce_glossary(trans, glossary, src, target_lang="Greek")
         assert count == 1
-        assert corrected[0] == '<font color="red">Κόκκινο</font>'
+        assert corrected[0] == '<font color="crimson">Κόκκινο</font>'
 
     def test_ass_override_commands_preserved_when_matching_glossary_term(self):
-        """ASS override blocks like {\\move(...)} must never be modified by glossary enforcement."""
+        """ASS override blocks like {\\pos(...)} must never be modified by glossary enforcement."""
         glossary = {
             "terms": [
-                {"term": "Move", "translation": "Κίνηση", "case_sensitive": False}
+                {"term": "Pos", "translation": "Ποζ", "case_sensitive": False}
             ]
         }
         src = [
-            "Move out of the way.",
-            "Move now!",
+            "Pos out of the way.",
+            "Pos now!",
         ]
         trans = [
-            r"{\move(10,20,30,40)}Φύγε από τη μέση.",
-            r"{\move(10,20,30,40)}Move τώρα!",
+            r"{\pos(10,20)}Φύγε από τη μέση.",
+            r"{\pos(10,20)}Pos τώρα!",
         ]
 
         corrected, count = enforce_glossary(trans, glossary, src, target_lang="Greek")
         assert count == 1
-        assert corrected[0] == r"{\move(10,20,30,40)}Φύγε από τη μέση."
-        assert corrected[1] == r"{\move(10,20,30,40)}Κίνηση τώρα!"
+        assert corrected[0] == r"{\pos(10,20)}Φύγε από τη μέση."
+        assert corrected[1] == r"{\pos(10,20)}Ποζ τώρα!"
 
     def test_ass_escapes_preserved_and_separate_greek_oblique_context(self):
         """ASS escapes (\\N, \\n, \\h) remain immutable and preserve word boundaries."""
@@ -542,29 +542,29 @@ class TestNonDestructiveGlossaryEnforcer:
         glossary = {
             "terms": [
                 {"term": "Peter", "translation": "Πέτρος", "type": "person"},
-                {"term": "Red", "translation": "Κόκκινο", "case_sensitive": False},
-                {"term": "Move", "translation": "Κίνηση", "case_sensitive": False},
+                {"term": "Crimson", "translation": "Κόκκινο", "case_sensitive": False},
+                {"term": "Pos", "translation": "Ποζ", "case_sensitive": False},
             ]
         }
         src = [
             "<i>Peter</i> said <b>Peter</b> arrived.",
             r"{\i1}Peter{\i0}\NPeter\nand\hPeter.",
-            "Red and Red are ready.",
-            "Move! Move now!",
+            "Crimson and Crimson are ready.",
+            "Pos! Pos now!",
         ]
         trans = [
-            "<i>Peter</i> είπε ότι ο <b>Peter</b> έφτασε.",
-            r"{\i1}Peter{\i0}\NΟ Peter\nκαι ο\hPeter.",
-            '<font color="red">Red</font> και <i>Red</i> είναι έτοιμα.',
-            r"{\move(10,20,30,40)}Move!\NMove τώρα!",
+            "Ο <i>Peter</i> είπε ότι ο <b>Peter</b> έφτασε.",
+            r"Ο {\i1}Peter{\i0}\NΟ Peter\nκαι ο\hPeter.",
+            '<font color="crimson">Το Crimson</font> και το <i>Crimson</i> είναι έτοιμα.',
+            r"{\pos(10,20)}Pos!\NPos τώρα!",
         ]
 
         corrected, count = enforce_glossary(trans, glossary, src, target_lang="Greek")
         assert count == 9
-        assert corrected[0] == "<i>Πέτρος</i> είπε ότι ο <b>Πέτρος</b> έφτασε."
-        assert corrected[1] == r"{\i1}Πέτρος{\i0}\NΟ Πέτρος\nκαι ο\hΠέτρος."
-        assert corrected[2] == '<font color="red">Κόκκινο</font> και <i>Κόκκινο</i> είναι έτοιμα.'
-        assert corrected[3] == r"{\move(10,20,30,40)}Κίνηση!\NΚίνηση τώρα!"
+        assert corrected[0] == "Ο <i>Πέτρος</i> είπε ότι ο <b>Πέτρος</b> έφτασε."
+        assert corrected[1] == r"Ο {\i1}Πέτρος{\i0}\NΟ Πέτρος\nκαι ο\hΠέτρος."
+        assert corrected[2] == '<font color="crimson">Το Κόκκινο</font> και το <i>Κόκκινο</i> είναι έτοιμα.'
+        assert corrected[3] == r"{\pos(10,20)}Ποζ!\NΠοζ τώρα!"
 
     def test_mixed_nominative_and_greek_oblique_replaces_safe_and_is_flagged_by_qc(self):
         """Safe occurrences are replaced while oblique occurrences stay untouched and are flagged by QC."""
@@ -576,28 +576,132 @@ class TestNonDestructiveGlossaryEnforcer:
             ]
         }
         src = [
-            "Peter, I saw Peter.",
+            "Peter saw Peter.",
             "I saw Peter, and Peter waved.",
-            "<i>Peter</i>, I saw <b>Peter</b>.",
+            "<i>Peter</i> saw <b>Peter</b>.",
             r"Peter\NI saw Peter.",
         ]
         trans = [
-            "Peter, είδα τον Peter.",
+            "Ο Peter είδε τον Peter.",
             "Είδα τον Peter, και ο Peter χαιρέτησε.",
-            "<i>Peter</i>, είδα τον <b>Peter</b>.",
-            r"Peter\NΕίδα τον\NPeter.",
+            "Ο <i>Peter</i> είδε τον <b>Peter</b>.",
+            r"Ο Peter\NΕίδα τον\NPeter.",
         ]
 
         corrected, count = enforce_glossary(trans, glossary, src, target_lang="Greek")
         assert count == 4
-        assert corrected[0] == "Πέτρος, είδα τον Peter."
+        assert corrected[0] == "Ο Πέτρος είδε τον Peter."
         assert corrected[1] == "Είδα τον Peter, και ο Πέτρος χαιρέτησε."
-        assert corrected[2] == "<i>Πέτρος</i>, είδα τον <b>Peter</b>."
-        assert corrected[3] == r"Πέτρος\NΕίδα τον\NPeter."
+        assert corrected[2] == "Ο <i>Πέτρος</i> είδε τον <b>Peter</b>."
+        assert corrected[3] == r"Ο Πέτρος\NΕίδα τον\NPeter."
 
         for s, c in zip(src, corrected):
             issues = validate_line(s, c, "el", glossary=glossary)
             assert any("'Peter'" in issue and "'Πέτρος'" in issue for issue in issues), (s, c, issues)
+
+    def test_greek_allow_list_blocks_prepositions_vocatives_determiners_and_neuter_genitives(self):
+        """Strict allow-list blocks bare prepositions, vocatives, oblique determiners, and neuter genitives."""
+        glossary = {
+            "terms": [
+                {"term": "Peter", "translation": "Πέτρος", "type": "person"},
+                {"term": "Blade", "translation": "Σπαθί", "type": "object"},
+                {"term": "Crimson", "translation": "Κόκκινο", "type": "object"},
+                {"term": "Asty", "translation": "Άστυ", "type": "location"},
+                {"term": "Guild", "translation": "Συντεχνία", "type": "organization"},
+            ]
+        }
+        blocked_cases = [
+            ("For Peter.", "Αυτό είναι για Peter."),
+            ("With Peter.", "Ήρθα με Peter."),
+            ("From Peter.", "Ένα γράμμα από Peter."),
+            ("Come, Peter!", "Έλα, Peter!"),
+            ("Peter, wait!", "Peter, περίμενε!"),
+            ("Mr. Peter arrived.", "Κύριε Peter, περάστε."),
+            ("That Peter left.", "Είδα αυτόν Peter."),
+            ("Of the Blade.", "Η δύναμη του Blade."),
+            ("Of Crimson.", "Η απόχρωση του Crimson."),
+            ("Of Asty.", "Τα τείχη του Asty."),
+            ("Into the Guild.", "Μπες στο Guild."),
+        ]
+        src = [s for s, _ in blocked_cases]
+        trans = [t for _, t in blocked_cases]
+
+        corrected, count = enforce_glossary(trans, glossary, src, target_lang="Greek")
+        assert count == 0
+        assert corrected == trans
+
+    def test_greek_allow_list_permits_whole_cue_indeclinable_and_matching_definite_article(self):
+        """Strict allow-list allows whole-cue matches, indeclinable foreign names, and matching articles."""
+        glossary = {
+            "terms": [
+                {"term": "Peter", "translation": "Πέτρος", "type": "person"},
+                {"term": "Blade", "translation": "Σπαθί", "type": "object"},
+                {"term": "Frieren", "translation": "Φρίρεν", "type": "character"},
+                {"term": "Zenitsu", "translation": "Ζένιτσου", "type": "character"},
+                {"term": "Mei", "translation": "Μέι", "type": "character"},
+            ]
+        }
+        src = [
+            "Peter!",
+            "<i>Blade</i>",
+            "The Blade shone.",
+            "On the Blade.",
+            "For Frieren.",
+            "With Zenitsu.",
+            "From Mei.",
+        ]
+        trans = [
+            "Peter!",
+            "<i>Blade</i>",
+            "Το Blade έλαμψε.",
+            "Πάνω στο Blade.",
+            "Αυτό είναι για τη Frieren.",
+            "Ήρθα με τον Zenitsu.",
+            "Ένα δώρο από τη Mei.",
+        ]
+        expected = [
+            "Πέτρος!",
+            "<i>Σπαθί</i>",
+            "Το Σπαθί έλαμψε.",
+            "Πάνω στο Σπαθί.",
+            "Αυτό είναι για τη Φρίρεν.",
+            "Ήρθα με τον Ζένιτσου.",
+            "Ένα δώρο από τη Μέι.",
+        ]
+
+        corrected, count = enforce_glossary(trans, glossary, src, target_lang="Greek")
+        assert count == len(expected)
+        assert corrected == expected
+
+    def test_enforcer_and_violations_filter_everyday_words_and_align_case_sensitive_default(self):
+        """Everyday words without case_sensitive=True are filtered via glossary_judgment, while
+        non-everyday terms default to case_sensitive=False across both enforcer and violations."""
+        glossary = {
+            "terms": [
+                {"term": "Will", "translation": "Γουίλ"},   # everyday word, case_sensitive omitted (False)
+                {"term": "Light", "translation": "Λάιτ"},    # everyday word, case_sensitive omitted (False)
+                {"term": "Guild", "translation": "Συντεχνία"},  # non-everyday, case_sensitive omitted (False)
+            ]
+        }
+        src = [
+            "Will you help me?",
+            "Light the fire.",
+            "The guild opened today.",
+        ]
+        trans = [
+            "Will με βοηθήσεις;",
+            "Light τη φωτιά.",
+            "Η guild άνοιξε σήμερα.",
+        ]
+
+        violations = detect_glossary_violations(src, trans, glossary, target_lang="Greek")
+        assert [(v["term"], v["index"]) for v in violations] == [("Guild", 2)]
+
+        corrected, count = enforce_glossary(trans, glossary, src, target_lang="Greek")
+        assert count == 1
+        assert corrected[0] == "Will με βοηθήσεις;"
+        assert corrected[1] == "Light τη φωτιά."
+        assert corrected[2] == "Η Συντεχνία άνοιξε σήμερα."
 
 
 # ==============================================================================
@@ -1013,7 +1117,7 @@ class TestGlossaryTermIndex:
             "Ο Will θα βοηθήσει.",
             "Αυτό είναι βαρύ φορτίο.",
             "Load το αρχείο.",
-            "Μπες στο guild.",
+            "Η guild άνοιξε.",
         ]
 
         with patch("utils.storage.load_global_config", return_value={
@@ -1034,7 +1138,7 @@ class TestGlossaryTermIndex:
             assert corrected[2] == "Ο Γουίλ θα βοηθήσει."
             assert corrected[3] == "Αυτό είναι βαρύ φορτίο."
             assert corrected[4] == "Load το αρχείο."
-            assert corrected[5] == "Μπες στο Συντεχνία."
+            assert corrected[5] == "Η Συντεχνία άνοιξε."
 
 
 # ==============================================================================

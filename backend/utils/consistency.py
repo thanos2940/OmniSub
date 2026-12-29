@@ -18,17 +18,10 @@ from utils.token_helper import estimate_quarter_tokens, estimate_tokens
 from utils.translation_lookup import get_entry_translation
 
 
-def build_report(project_name: str) -> Dict:
+def build_report(project_name: str, vocab: Optional[Set[str]] = None) -> Dict:
     meta = storage.load_project_metadata(project_name) or {}
-    terms = [
-        t
-        for t in (meta.get("glossary") or {}).get("terms", []) or []
-        if t.get("term")
-        and t.get("translation")
-        and not t.get("keep_original", False)
-        and not (t.get("sense") or "").strip()
-    ]
-    if not terms:
+    raw_terms = (meta.get("glossary") or {}).get("terms", []) or []
+    if not raw_terms:
         return {"terms": [], "count": 0}
 
     target_lang = meta.get("target_language", "Greek")
@@ -37,18 +30,22 @@ def build_report(project_name: str) -> Dict:
     morphology_normalization = config.get("morphology_normalization", True)
     morphology_stemming = config.get("morphology_stemming", True)
 
-    from utils.text_normalize import GlossaryTermIndex
+    from utils.glossary_enforcer import build_glossary_matcher_index
 
-    term_index = GlossaryTermIndex(
-        [(t["term"], t["translation"]) for t in terms],
-        source_lang="English",
+    active_entries, term_index = build_glossary_matcher_index(
+        raw_terms,
         target_lang=target_lang,
         normalization=morphology_normalization,
         stemming=morphology_stemming,
-        case_sensitive=[bool(t.get("case_sensitive", False)) for t in terms],
+        vocab=vocab,
     )
+    if not active_entries or term_index is None:
+        return {"terms": [], "count": 0}
 
-    agg = {t["term"]: {"canonical": t["translation"], "occurrences": 0, "with_canonical": 0, "drift": []} for t in terms}
+    agg = {
+        src: {"canonical": tgt, "occurrences": 0, "with_canonical": 0, "drift": []}
+        for src, tgt, _ in active_entries
+    }
 
     for ep in storage.list_translated_episodes(project_name):
         data = storage.load_episode(project_name, ep)
@@ -70,7 +67,7 @@ def build_report(project_name: str) -> Dict:
 
             prepared_target = term_index.prepare_target(tr)
             for idx in matched_indices:
-                src = terms[idx]["term"]
+                src = active_entries[idx][0]
                 a = agg[src]
                 a["occurrences"] += 1
                 if term_index.target_contains(prepared_target, idx):
