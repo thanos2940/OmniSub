@@ -6,7 +6,8 @@ import { useCallback, useEffect, useRef } from 'react';
 //   usePoll(fn, { intervalMs, hiddenIntervalMs, enabled, refreshOn })
 //
 // - runs `fn({ signal })` at once and then every `intervalMs` (paused while the tab is hidden unless
-//   `hiddenIntervalMs` is set, and at once when it becomes visible again);
+//   `hiddenIntervalMs` is set; on visibility resume it runs at once only when periodic polling is
+//   active, `refreshOn` is non-empty, or the initial fetch was deferred while hidden);
 // - supports `intervalMs: null` to keep `omnisub:event` listeners active without periodic timer ticks;
 // - never overlaps itself: a tick that lands while a call is in flight is skipped, a refresh asked for
 //   while one is in flight runs once after it (coalesced);
@@ -33,6 +34,7 @@ export function usePoll(fn, {
     // Everything the timer loop needs, outside React state so no re-render is caused by bookkeeping.
     const st = useRef({
         alive: false,
+        hasRun: false,
         inFlight: null,      // promise of the call in flight, or null
         again: false,        // a refresh was asked for while a call was in flight
         errors: 0,
@@ -48,6 +50,7 @@ export function usePoll(fn, {
 
     const runOnce = useCallback(async () => {
         if (!st.alive) return;
+        st.hasRun = true;
         if (st.inFlight) {
             // Coalesce: one more call after the current one, shared by everyone who asked meanwhile.
             st.again = true;
@@ -100,6 +103,7 @@ export function usePoll(fn, {
     useEffect(() => {
         if (!enabled) return undefined;
         st.alive = true;
+        st.hasRun = false;
         st.errors = 0;
         st.again = false;
 
@@ -118,7 +122,8 @@ export function usePoll(fn, {
                     st.timer = setTimeout(runOnce, st.hiddenIntervalMs);
                 }
             } else {
-                runOnce();
+                const shouldResume = (st.intervalMs != null && st.intervalMs > 0) || Boolean(refreshOnKey) || !st.hasRun;
+                if (shouldResume) runOnce();
             }
         };
         const onEvent = (e) => {
