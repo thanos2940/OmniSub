@@ -9,7 +9,7 @@ from typing import Dict, List, NamedTuple, Optional, Sequence, Set, Tuple
 
 from utils.language_codes import to_code
 from utils.language_profiles import get_profile
-from utils.text_repair import _target_script, _visible, salvage_leak
+from utils.text_repair import _target_script, _visible, is_greek_code, salvage_leak
 
 # Standard Modern Greek suffixes list, ordered from longest to shortest
 GREEK_SUFFIXES = [
@@ -36,36 +36,55 @@ GREEK_SUFFIXES = [
 ]
 
 
+_GREEK_SUFFIX_MAX_LEN = max(len(s) for s in GREEK_SUFFIXES)
+_GREEK_SUFFIX_BUCKETS: Tuple[frozenset, ...] = tuple(
+    frozenset(s for s in GREEK_SUFFIXES if len(s) == length)
+    for length in range(_GREEK_SUFFIX_MAX_LEN + 1)
+)
+# Matches tokens already lowercase, accent-free, and free of final sigma ('ς', U+03C2).
+_PLAIN_LOWER_GREEK_RE = re.compile(r"[α-ρσ-ωa-z0-9_]*")
+
+
 def strip_accents_and_normalize(s: str) -> str:
     """Unicode NFD accent/diacritic folding."""
     nfd_form = unicodedata.normalize('NFD', s)
     return "".join(c for c in nfd_form if unicodedata.category(c) != 'Mn')
 
 
-def stem_greek(word: str) -> str:
-    """Lightweight suffix-stripping rules for Greek."""
-    word = word.lower()
-    word = strip_accents_and_normalize(word)
-    word = word.replace('ς', 'σ')
-    
-    if len(word) <= 3:
+@lru_cache(maxsize=16384)
+def _stem_greek_cached(word: str) -> str:
+    if _PLAIN_LOWER_GREEK_RE.fullmatch(word) is None:
+        word = word.lower()
+        word = strip_accents_and_normalize(word)
+        word = word.replace('ς', 'σ')
+
+    word_len = len(word)
+    if word_len <= 3:
         return word
-        
-    for suffix in GREEK_SUFFIXES:
-        if word.endswith(suffix):
-            stem = word[:-len(suffix)]
-            if len(stem) >= 3:
-                if "μμ" in stem:
-                    norm = stem.replace("μμ", "μ")
-                    if len(norm) >= 3:
-                        stem = norm
-                return stem
-                
+
+    max_suffix_len = word_len - 3
+    if max_suffix_len > _GREEK_SUFFIX_MAX_LEN:
+        max_suffix_len = _GREEK_SUFFIX_MAX_LEN
+
+    for suffix_len in range(max_suffix_len, 0, -1):
+        if word[-suffix_len:] in _GREEK_SUFFIX_BUCKETS[suffix_len]:
+            stem = word[:-suffix_len]
+            if "μμ" in stem:
+                norm = stem.replace("μμ", "μ")
+                if len(norm) >= 3:
+                    stem = norm
+            return stem
+
     if "μμ" in word:
         norm = word.replace("μμ", "μ")
         if len(norm) >= 3:
             return norm
     return word
+
+
+def stem_greek(word: str) -> str:
+    """Lightweight suffix-stripping rules for Greek."""
+    return _stem_greek_cached(word)
 
 
 # Inline HTML tags, ASS override blocks ({\an8...}), and case-sensitive ASS escapes (\N, \n, \h).
@@ -904,46 +923,54 @@ _SOURCE_SHORT_CODE_LABELS = ("EN", "SRC", "ORIG")
 _SOURCE_PROSE_LABELS = ("English", "Source", "Original")
 
 
-def _strip_outer_html_and_ass(text: str) -> Tuple[str, str, str, str]:
-    """Strip a single outer HTML wrapper (when not closed internally) and leading ASS override tags.
+_OuterWrapper = Tuple[str, str, str]  # (kind: "html" | "ass", prefix, suffix)
 
-    Returns ``(inner_text, tag_prefix, tag_suffix, ass_prefix)``.
+
+def _strip_outer_html_and_ass(text: str) -> Tuple[str, List[_OuterWrapper]]:
+    """Strip outer HTML wrappers (when not closed internally) and leading ASS override tags in any order.
+
+    Returns ``(inner_text, wrappers)`` where ``wrappers`` records each stripped layer from outermost
+    to innermost as ``(kind, prefix, suffix)``.
     """
     s = text.strip()
-    tag_prefix = ""
-    tag_suffix = ""
-    html_wrap = _OUTER_HTML_WRAP_RE.match(s)
-    if html_wrap:
-        tag_name = html_wrap.group(1)
-        # Only treat as outer wrap if not closed inside (e.g. not <i>A</i>\n<i>B</i> or <i>A</i> -> <i>B</i>)
-        if f"</{tag_name}>" not in html_wrap.group(2):
-            tag_prefix = s[:html_wrap.start(2)]
-            tag_suffix = s[html_wrap.end(2):]
-            s = html_wrap.group(2).strip()
+    wrappers: List[_OuterWrapper] = []
+    while s:
+        html_wrap = _OUTER_HTML_WRAP_RE.match(s)
+        if html_wrap:
+            tag_name = html_wrap.group(1)
+            # Only treat as outer wrap if not closed inside (e.g. not <i>A</i>\n<i>B</i> or <i>A</i> -> <i>B</i>)
+            if f"</{tag_name}>" not in html_wrap.group(2):
+                tag_prefix = s[:html_wrap.start(2)]
+                tag_suffix = s[html_wrap.end(2):]
+                wrappers.append(("html", tag_prefix, tag_suffix))
+                s = html_wrap.group(2).strip()
+                continue
 
-    ass_prefix = ""
-    pos_m = _LEADING_ASS_PREFIX_RE.match(s)
-    if pos_m:
-        ass_prefix = pos_m.group(1)
-        s = s[pos_m.end():].lstrip()
+        pos_m = _LEADING_ASS_PREFIX_RE.match(s)
+        if pos_m:
+            ass_prefix = pos_m.group(1)
+            wrappers.append(("ass", ass_prefix, ""))
+            s = s[pos_m.end():].lstrip()
+            continue
 
-    return s, tag_prefix, tag_suffix, ass_prefix
+        break
+
+    return s, wrappers
 
 
 def _reattach_outer_html_and_ass(
     text: str,
-    tag_prefix: str,
-    tag_suffix: str,
-    ass_prefix: str,
+    wrappers: Sequence[_OuterWrapper],
 ) -> str:
-    """Re-attach leading ASS prefix first and outer HTML wrapper second (inverse of stripping)."""
+    """Re-attach stripped outer HTML and ASS wrappers in reverse order (innermost to outermost)."""
     s = text
-    if ass_prefix:
-        if not s.startswith("{\\"):
-            s = f"{ass_prefix}{s}"
-    if tag_prefix and tag_suffix:
-        if not s.startswith(tag_prefix) and not s.endswith(tag_suffix):
-            s = f"{tag_prefix}{s}{tag_suffix}"
+    for kind, prefix, suffix in reversed(wrappers):
+        if kind == "ass":
+            if prefix and not s.startswith(prefix):
+                s = f"{prefix}{s}"
+        elif kind == "html":
+            if prefix and suffix and not s.startswith(prefix) and not s.endswith(suffix):
+                s = f"{prefix}{s}{suffix}"
     return s
 
 
@@ -992,7 +1019,7 @@ def _source_guards_labeled_pair(
     """Return True when source text matches the candidate or itself contains a labeled pair."""
     if not src_text:
         return False
-    src_clean, _, _, _ = _strip_outer_html_and_ass(src_text)
+    src_clean, _ = _strip_outer_html_and_ass(src_text)
     if not src_clean:
         return False
     if _norm_segment_for_compare(src_clean) == _norm_segment_for_compare(candidate_text):
@@ -1026,7 +1053,12 @@ def _get_target_lang_sanitizer_patterns(
 ) -> _TargetLangSanitizerPatterns:
     """Build and cache target-language label regexes for ``sanitize_translation_text``."""
     has_target_lang = bool(clean_target_lang or clean_target_code)
-    leak_code = clean_target_code or (to_code(clean_target_lang) if clean_target_lang else "")
+    if clean_target_code:
+        leak_code = "el" if is_greek_code(clean_target_code) else to_code(clean_target_code)
+    elif clean_target_lang:
+        leak_code = to_code(clean_target_lang)
+    else:
+        leak_code = ""
 
     # Build language labels scoped to the active target language (Greek fallback only when unspecified)
     if has_target_lang:
@@ -1037,6 +1069,11 @@ def _get_target_lang_sanitizer_patterns(
             raw_labels.append(clean_target_code)
         elif leak_code:
             raw_labels.append(leak_code)
+        profile = get_profile(leak_code or clean_target_code or clean_target_lang)
+        if profile is not None and profile.name:
+            raw_labels.append(profile.name)
+            if "(" in profile.name:
+                raw_labels.append(profile.name.split("(", 1)[0].strip())
     else:
         raw_labels = ["EL", "Greek", "Target", "Translation", "TGT"]
 
@@ -1174,27 +1211,31 @@ def sanitize_translation_text(
     lang_patterns = _get_target_lang_sanitizer_patterns(clean_target_lang, clean_target_code)
     has_target_lang = lang_patterns.has_target_lang
     leak_code = lang_patterns.leak_code
-    leak = salvage_leak(val, source_text, leak_code)
+
+    # Unwrap cue-wide outer HTML and ASS markup before leak salvage, Step 1, and multi-line splitting
+    cue_val, cue_wrappers = _strip_outer_html_and_ass(val)
+    cue_source: Optional[str] = None
+    if source_text is not None:
+        cue_source, _ = _strip_outer_html_and_ass(source_text)
+
+    leak = salvage_leak(cue_val, cue_source, leak_code)
     if leak:
-        val = leak[1].strip()
-        if not val:
+        cue_val = leak[1].strip()
+        if not cue_val:
             return ""
+        cue_val, extra_wrappers = _strip_outer_html_and_ass(cue_val)
+        if extra_wrappers:
+            cue_wrappers.extend(extra_wrappers)
 
     active_target_script = lang_patterns.active_target_script
     step_g_expected_script = lang_patterns.step_g_expected_script
 
     # 1. Block-level labeled pairs (e.g. EN: ... \n EL: ...)
-    block_inner, block_tag_prefix, block_tag_suffix, block_ass_prefix = _strip_outer_html_and_ass(val)
-    m = lang_patterns.labeled_block_pattern.search(block_inner)
-    if m and not _source_guards_labeled_pair(source_text, block_inner, lang_patterns.labeled_block_pattern):
+    m = lang_patterns.labeled_block_pattern.search(cue_val)
+    if m and not _source_guards_labeled_pair(cue_source, cue_val, lang_patterns.labeled_block_pattern):
         target_cand = m.group(2).strip()
         if target_cand:
-            val = _reattach_outer_html_and_ass(
-                target_cand,
-                block_tag_prefix,
-                block_tag_suffix,
-                block_ass_prefix,
-            )
+            cue_val = target_cand
 
     def _sanitize_line(line: str, s_line: Optional[str] = None) -> str:
         s = line.strip()
@@ -1218,8 +1259,8 @@ def sanitize_translation_text(
                 s = inner.strip()
                 break
 
-        # B & C. Outer HTML tag wrapping, then ASS override tag prefix (one or more contiguous valid blocks)
-        s, tag_prefix, tag_suffix, ass_prefix = _strip_outer_html_and_ass(s)
+        # B & C. Outer HTML tag wrapping and ASS override tag prefixes in any order
+        s, line_wrappers = _strip_outer_html_and_ass(s)
 
         s_line_clean = s_line.strip() if s_line else ""
         if s_line_clean:
@@ -1343,29 +1384,177 @@ def sanitize_translation_text(
                 if q_open not in inner and q_close not in inner:
                     s = inner.strip()
 
-        # J. Re-attach ASS prefix first and outer HTML wrapper second (inverse of Steps B/C)
-        s = _reattach_outer_html_and_ass(s, tag_prefix, tag_suffix, ass_prefix)
+        # J. Re-attach stripped wrappers in reverse order (inverse of Steps B/C)
+        s = _reattach_outer_html_and_ass(s, line_wrappers)
 
         return s
 
     # 2. Multi-line support: sanitize each line independently
-    if "\n" in val:
-        lines = val.split("\n")
-        src_lines = source_text.split("\n") if source_text and "\n" in source_text else [source_text] * len(lines) if source_text else [None] * len(lines)
+    if "\n" in cue_val:
+        lines = cue_val.split("\n")
+        src_lines = cue_source.split("\n") if cue_source and "\n" in cue_source else [cue_source] * len(lines) if cue_source else [None] * len(lines)
         cleaned_lines = []
         for i, l in enumerate(lines):
             sl = src_lines[i] if i < len(src_lines) else None
             cleaned_lines.append(_sanitize_line(l, s_line=sl))
         out = "\n".join(cleaned_lines)
     else:
-        out = _sanitize_line(val, s_line=source_text)
-    if leak_code == "el":
+        out = _sanitize_line(cue_val, s_line=cue_source)
+    out = _reattach_outer_html_and_ass(out, cue_wrappers)
+    if is_greek_code(leak_code):
         out = greek_question_marks(out)
     return out
 
 
 _GREEK_LETTER = re.compile(r"[\u0370-\u03FF\u1F00-\u1FFF]")
+_GREEK_WORD_FULL_RE = re.compile(r"^[\u0370-\u03FF\u1F00-\u1FFF]+$")
 _TAG_OR_OVERRIDE = re.compile(r"(\{[^}]*\}|<[^>]+>)")
+_TONOS_MARKS = frozenset(("\u0301", "\u0300", "\u0342"))
+_PROPER_NOUN_GLOSSARY_TYPES = frozenset({"character", "person", "name", "location", "place"})
+
+
+def _count_greek_tonos(word: str) -> int:
+    """Count tonos/accent combining marks in a Greek token (2+ indicates enclitic double stress)."""
+    nfd = unicodedata.normalize("NFD", word)
+    return sum(1 for ch in nfd if ch in _TONOS_MARKS)
+
+
+def _strip_greek_tonos_only(word: str) -> str:
+    """Strip only tonos combining marks while preserving diaeresis (ϊ/ϋ) and final sigma (ς)."""
+    nfd = unicodedata.normalize("NFD", word)
+    stripped = "".join(ch for ch in nfd if ch not in _TONOS_MARKS)
+    return unicodedata.normalize("NFC", stripped)
+
+
+def _is_proper_noun_glossary_entry(entry: Dict, src: str, tgt: str) -> bool:
+    """Return True if a single-word Greek glossary entry represents a proper noun/name
+    eligible for deterministic tonos sync (never common lowercase nouns)."""
+    if not src or not tgt:
+        return False
+    if not (tgt[0].isupper() and not tgt.isupper()):
+        return False
+    if len(tgt) < 2 or not _GREEK_WORD_FULL_RE.fullmatch(tgt):
+        return False
+    # Require a properly single-accented multi-syllable Greek target
+    if _count_greek_tonos(tgt) != 1 or len(greek_syllable_nuclei(tgt)) < 2:
+        return False
+
+    unaccented_tgt = strip_accents_and_normalize(tgt).lower()
+    if unaccented_tgt in _COMMON_GREEK_WORDS:
+        return False
+
+    entry_type = (entry.get("type") or "").strip().lower()
+    if entry_type:
+        return entry_type in _PROPER_NOUN_GLOSSARY_TYPES
+
+    # When type is omitted, require capitalized non-everyday source term
+    from utils.glossary_judgment import COMMON_WORDS
+    src_words = re.findall(r"[A-Za-z]+", src)
+    if not src_words or not src[0].isupper():
+        return False
+    if len(src_words) == 1 and src_words[0].lower() in COMMON_WORDS:
+        return False
+    return True
+
+
+def prepare_glossary_tonos(glossary: Optional[Dict]) -> Tuple[Dict[str, Set[str]], List[Tuple[str, str, str, bool]]]:
+    """What ``sync_glossary_greek_tonos`` needs from the glossary, once for many lines: every single-word Greek
+    target by its unaccented form (to detect collisions), and the proper nouns ``(key, source, target, case_sensitive)``."""
+    targets_by_key: Dict[str, Set[str]] = {}
+    candidates: List[Tuple[str, str, str, bool]] = []
+    for entry in (glossary or {}).get("terms") or []:
+        if not isinstance(entry, dict) or entry.get("keep_original", False):
+            continue
+        src = (entry.get("term") or "").strip()
+        tgt = unicodedata.normalize("NFC", (entry.get("translation") or "").strip())
+        if not src or not tgt or not _GREEK_WORD_FULL_RE.fullmatch(tgt):
+            continue
+        key = _strip_greek_tonos_only(tgt).lower()
+        targets_by_key.setdefault(key, set()).add(tgt.lower())
+        if _is_proper_noun_glossary_entry(entry, src, tgt):
+            candidates.append((key, src, tgt, bool(entry.get("case_sensitive", False))))
+    return targets_by_key, candidates
+
+
+def sync_glossary_greek_tonos(
+    source_text: str,
+    target_text: str,
+    glossary: Optional[Dict],
+    target_lang: str = "el",
+    prepared: Optional[Tuple[Dict[str, Set[str]], List[Tuple[str, str, str, bool]]]] = None,
+) -> str:
+    """Deterministically snap Greek proper-noun tonos in ``target_text`` to the project glossary.
+
+    Pure and idempotent. Strictly guarded to avoid corrupting Greek minimal pairs
+    (e.g. ``νόμος``/``νομός``) or enclitic double-stress forms (``ο δάσκαλός μου``):
+    - Active ONLY for Greek targets (``is_greek_code(target_lang)``).
+    - Applies ONLY to single-word proper-noun/name glossary targets (never common lowercase nouns).
+    - Applies ONLY when:
+      (i) ``source_text`` contains the glossary source term on whole-word boundaries,
+      (ii) the candidate token in ``target_text`` differs from the glossary target ONLY in
+           tonos placement (identical unaccented lowercase letters),
+      (iii) exactly ONE glossary target maps to that unaccented form (no ambiguity),
+      (iv) the candidate token is NOT ALL-CAPS (and is capitalized), and
+      (v) the candidate token does NOT carry a double accent (enclitic stress).
+
+    ``prepared``: ``prepare_glossary_tonos(glossary)``, for callers with many lines.
+    """
+    if not source_text or not target_text or not glossary:
+        return target_text
+    if not is_greek_code(target_lang):
+        return target_text
+
+    targets_by_key, candidates = prepared if prepared is not None else prepare_glossary_tonos(glossary)
+    if not candidates:
+        return target_text
+
+    plain_source = strip_subtitle_markup(source_text)
+    if not plain_source:
+        return target_text
+
+    # Build active map for unambiguous proper-noun targets whose source term appears in source_text
+    active_map: Dict[str, str] = {}
+    source_lower = plain_source.lower()
+    for key, src, canonical_tgt, cs in candidates:
+        if src.isascii() and src.lower() not in source_lower:
+            continue   # cheap: spares a regex per glossary term and line
+        if len(targets_by_key.get(key, ())) != 1:
+            continue
+        flags = 0 if cs else re.IGNORECASE
+        src_pat = re.compile(rf"(?<!\w){re.escape(src)}(?:['’]s)?(?!\w)", flags=flags)
+        if src_pat.search(plain_source):
+            active_map[key] = canonical_tgt
+
+    if not active_map:
+        return target_text
+
+    tokens = _tokenize_preserving_markup(target_text)
+    changed = False
+    out_tokens: List[str] = []
+
+    for token, is_markup in tokens:
+        if is_markup or not token or not _GREEK_WORD_FULL_RE.fullmatch(token):
+            out_tokens.append(token)
+            continue
+        # (iv) Skip ALL-CAPS and non-capitalized common tokens
+        if token.isupper() or not token[0].isupper():
+            out_tokens.append(token)
+            continue
+        # (v) Skip double-accented enclitic forms (e.g. "δάσκαλός")
+        if _count_greek_tonos(token) >= 2:
+            out_tokens.append(token)
+            continue
+
+        norm_tok = unicodedata.normalize("NFC", token)
+        key = _strip_greek_tonos_only(norm_tok).lower()
+        canonical = active_map.get(key)
+        if canonical and norm_tok != canonical:
+            out_tokens.append(canonical)
+            changed = True
+        else:
+            out_tokens.append(token)
+
+    return "".join(out_tokens) if changed else target_text
 
 
 def greek_question_marks(text: str) -> str:

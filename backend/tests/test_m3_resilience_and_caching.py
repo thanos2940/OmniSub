@@ -719,13 +719,18 @@ class TestApiCallWrapperAndModelResolverFallback:
 
     @pytest.mark.asyncio
     async def test_rate_limited_call_does_not_ramp_on_503_or_400_failures(self, monkeypatch):
-        """Retried 503/504 errors and non-retryable 400 errors must not increment _success_streak or ramp concurrency."""
+        """Non-retryable 400 errors must not change concurrency or _success_streak; retried 503/504 overload errors halve concurrency via shared backoff without ramping."""
+        import utils.rate_limiter as rl_mod
         import utils.api_call_wrapper as wrapper_mod
         from utils.concurrency_controller import concurrency_manager
 
-        async def fast_sleep(_duration):
-            return None
+        now = [7000.0]
 
+        async def fast_sleep(duration):
+            now[0] += duration
+
+        monkeypatch.setattr(rl_mod.time, "time", lambda: now[0])
+        monkeypatch.setattr(rl_mod.asyncio, "sleep", fast_sleep)
         monkeypatch.setattr(wrapper_mod.asyncio, "sleep", fast_sleep)
 
         model = "test-m3-failure-storm"
@@ -735,15 +740,7 @@ class TestApiCallWrapperAndModelResolverFallback:
             concurrency_manager.set_defaults(enabled=True, base=2, c_max=6)
             limiter = RateLimiter(requests_per_minute=10000, daily_limit=1500, model_name=model)
 
-            # 1. Repeated 503 ServiceUnavailable retries (3 calls x 4 attempts = 12 acquires)
-            async def always_503():
-                raise google.api_core.exceptions.ServiceUnavailable("503 overloaded")
-
-            for _ in range(3):
-                with pytest.raises(google.api_core.exceptions.ServiceUnavailable):
-                    await rate_limited_call(always_503, rate_limiter=limiter, max_retries=3, base_delay=0.01)
-
-            # 2. Repeated non-retryable 400 BadRequest errors (10 acquires)
+            # 1. Repeated non-retryable 400 BadRequest errors (10 acquires) neither ramp nor halve concurrency
             async def always_400():
                 raise google.api_core.exceptions.InvalidArgument("400 bad request")
 
@@ -752,6 +749,18 @@ class TestApiCallWrapperAndModelResolverFallback:
                     await rate_limited_call(always_400, rate_limiter=limiter, max_retries=2, base_delay=0.01)
 
             assert concurrency_manager.current(model) == 2
+            assert concurrency_manager._get(model)._success_streak == 0
+
+            # 2. Repeated 503 ServiceUnavailable retries (3 calls x 4 attempts = 12 acquires)
+            #    report shared overload backoff (halving concurrency) and never ramp
+            async def always_503():
+                raise google.api_core.exceptions.ServiceUnavailable("503 overloaded")
+
+            for _ in range(3):
+                with pytest.raises(google.api_core.exceptions.ServiceUnavailable):
+                    await rate_limited_call(always_503, rate_limiter=limiter, max_retries=3, base_delay=0.01)
+
+            assert concurrency_manager.current(model) == 1
             assert concurrency_manager._get(model)._success_streak == 0
         finally:
             concurrency_manager.set_defaults(*prev_state)

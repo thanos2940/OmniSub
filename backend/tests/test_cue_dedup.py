@@ -6,6 +6,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from services.translation.cue_dedup import (
+    cross_episode_dedup_key,
     fan_out_map,
     fan_out_row_translation,
     is_passthrough_cue,
@@ -181,6 +182,39 @@ class TestCueDedupUnit:
         tmap2 = {0: "Τείχος Μαρία"}
         assert fan_out_map(tmap2, followers) == 2
         assert tmap2 == {0: "Τείχος Μαρία", 1: "Τείχος Μαρία", 2: "Τείχος Μαρία"}
+
+    def test_cross_episode_dedup_key_lyrics_signs_and_exclusions(self):
+        lyric_kind = _ass_cue("  Fly   into\nTHE sky  ", 1000, 3000, kind="lyrics", style="Default")
+        lyric_style = _ass_cue("Shine So Bright", 3000, 5000, kind="dialogue", style="OP-ENG")
+        lyric_reason = _ass_cue("Hold On Tight", 5000, 7000, kind="dialogue", style="Default", reason="lyrics")
+        sign = _ass_cue("  Wall   MARIA ", 7000, 8000, kind="sign", style="Signs")
+        dialogue = _ass_cue("Good morning.", 8000, 9000, kind="dialogue", style="Default")
+        stacked_layer = _ass_cue("Episode 1", 9000, 11000, kind="dialogue", style="Title-Fill")
+        plain_srt = _srt_cue("Wall Maria", 11000, 12000)
+        untranslatable_ass = _ass_cue("Wall Maria", 12000, 13000, kind="sign", style="Signs", translatable=False)
+        blank_sign = _ass_cue("   ", 13000, 14000, kind="sign", style="Signs")
+        symbol_lyric = _ass_cue("♪", 14000, 15000, kind="lyrics", style="OP-ENG")
+        single_letter_sign = _ass_cue("A", 15000, 16000, kind="sign", style="Signs")
+
+        assert cross_episode_dedup_key(lyric_kind) == ("lyrics", "fly into the sky")
+        assert cross_episode_dedup_key(lyric_style) == ("lyrics", "shine so bright")
+        assert cross_episode_dedup_key(lyric_reason) == ("lyrics", "hold on tight")
+        assert cross_episode_dedup_key(sign) == ("sign", "wall maria")
+
+        # translate_lyrics=False skips song cues but still keys ASS signs
+        assert cross_episode_dedup_key(lyric_kind, translate_lyrics=False) is None
+        assert cross_episode_dedup_key(lyric_style, translate_lyrics=False) is None
+        assert cross_episode_dedup_key(lyric_reason, translate_lyrics=False) is None
+        assert cross_episode_dedup_key(sign, translate_lyrics=False) == ("sign", "wall maria")
+
+        # Dialogue, ASS layers, plain SRT, blank, and untranslatable cues return None
+        assert cross_episode_dedup_key(dialogue) is None
+        assert cross_episode_dedup_key(stacked_layer) is None
+        assert cross_episode_dedup_key(plain_srt) is None
+        assert cross_episode_dedup_key(untranslatable_ass) is None
+        assert cross_episode_dedup_key(blank_sign) is None
+        assert cross_episode_dedup_key(symbol_lyric) is None
+        assert cross_episode_dedup_key(single_letter_sign) is None
 
 
 # ---------------------------------------------------------------------------
@@ -1225,3 +1259,489 @@ def test_untranslated_lyrics_are_not_sent_to_repair_or_review():
     picked = select_lines_for_review(rows, {}, max_review_pct=1.0, target_lang_code="el", primary_code="el",
                                      translate_lyrics=False)
     assert picked == [1]
+
+
+# ---------------------------------------------------------------------------
+# 6. Post-translation QC fan-out to deduplicated followers
+# ---------------------------------------------------------------------------
+
+
+def _build_stacked_sign_and_lyrics_cues():
+    """Episode with stacked Sign-Shadow / Sign-Fill layers, repeated lyrics, and dialogue."""
+    return [
+        _ass_cue("The Curtain Rises", 1000, 3000, kind="sign", style="Sign-Shadow"),   # 0: rep (sign)
+        _ass_cue("The Curtain Rises", 1000, 3000, kind="sign", style="Sign-Fill"),     # 1: follower of 0
+        _ass_cue("Fly into the sky", 4000, 6000, kind="lyrics", style="OP-ENG"),       # 2: rep (lyric)
+        _ass_cue("Fly into the sky", 12000, 14000, kind="lyrics", style="OP-ENG"),     # 3: follower of 2
+        _ass_cue("Good morning.", 15000, 17000, kind="dialogue", style="Default"),     # 4: singleton dialogue
+    ]
+
+
+@pytest.mark.asyncio
+async def test_atomic_runner_repair_pass_filters_followers_and_fans_out(tmp_path, monkeypatch):
+    """Stage 1b+2 filters followers out of tickets and fans out repaired reps to followers."""
+    from services.translation import atomic_runner
+    from utils import qc_funnel, storage
+    from utils.jobs_manager import jobs
+
+    proj_dir = tmp_path / "projects"
+    proj_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(storage, "PROJECTS_DIR", proj_dir)
+
+    cues = _build_stacked_sign_and_lyrics_cues()
+    proj_meta = {
+        "show_name": "RepairDedupShow",
+        "target_language": "Greek",
+        "glossary": {"terms": []},
+        "settings": {"translate_lyrics": True},
+    }
+    storage.create_project("RepairDedupShow", proj_meta)
+    storage.save_episode("RepairDedupShow", "S01E01", deepcopy(cues), {"line_count": len(cues)})
+
+    async def fake_generate(**kwargs):
+        return (
+            '{"lines": ['
+            '{"i": 1, "t": "Παλιά αυλαία"},'
+            '{"i": 2, "t": "Παλιός ουρανός"},'
+            '{"i": 3, "t": "Καλημέρα."}'
+            ']}'
+        )
+
+    monkeypatch.setattr("adk_agents.llm_factory.generate", fake_generate)
+
+    # Return tickets for both representatives (0, 2) and their followers (1, 3)
+    monkeypatch.setattr(
+        qc_funnel,
+        "validate_lines",
+        lambda *args, **kwargs: [
+            {"index": 0, "issues": ["glossary"]},
+            {"index": 1, "issues": ["glossary"]},
+            {"index": 2, "issues": ["glossary"]},
+            {"index": 3, "issues": ["glossary"]},
+        ],
+    )
+
+    seen_ticket_indices = []
+
+    async def fake_run_repair_pass(parsed_srt, tickets, target_lang_code, *args, **kwargs):
+        seen_ticket_indices.append([t["index"] for t in tickets])
+        parsed_srt[0]["translations"][target_lang_code] = "Η αυλαία ανοίγει"
+        parsed_srt[0]["translated"] = "Η αυλαία ανοίγει"
+        parsed_srt[2]["translations"][target_lang_code] = "Πέτα στον ουρανό"
+        parsed_srt[2]["translated"] = "Πέτα στον ουρανό"
+        return 2
+
+    monkeypatch.setattr(qc_funnel, "run_repair_pass", fake_run_repair_pass)
+
+    cfg = {
+        "context_cache_enabled": False,
+        "character_profiles_enabled": False,
+        "episode_summaries_enabled": False,
+        "intra_episode_reconcile_enabled": False,
+        "repair_pass_enabled": True,
+        "script_guard_enabled": False,
+        "glossary_enforce_enabled": False,
+        "tm_enabled": False,
+        "episode_request_mode": "auto",
+        "whole_episode_max_cues": 1200,
+    }
+
+    jobs["j_repair_fanout"] = MagicMock(cancelled=False, scene_status={}, result={})
+    try:
+        ok = await atomic_runner._translate_episode_atomic(
+            job_id="j_repair_fanout",
+            project_name="RepairDedupShow",
+            episode_name="S01E01",
+            target_lang="Greek",
+            global_config=cfg,
+            model_name="gemini-2.5-flash",
+            disable_tm=True,
+        )
+    finally:
+        jobs.pop("j_repair_fanout", None)
+
+    assert ok is True
+    assert seen_ticket_indices == [[0, 2]]
+    saved = storage.load_episode("RepairDedupShow", "S01E01")["data"]
+    assert saved[0]["translated"] == saved[1]["translated"] == "Η αυλαία ανοίγει"
+    assert saved[0]["translations"]["el"] == saved[1]["translations"]["el"] == "Η αυλαία ανοίγει"
+    assert saved[2]["translated"] == saved[3]["translated"] == "Πέτα στον ουρανό"
+    assert saved[2]["translations"]["el"] == saved[3]["translations"]["el"] == "Πέτα στον ουρανό"
+    assert ass_parser.unify_layer_duplicates(saved, lang_code="el") == 0
+
+
+@pytest.mark.asyncio
+async def test_atomic_runner_repair_failover_non_primary_and_empty_guard(tmp_path, monkeypatch):
+    """Repair failover retry fans out for non-primary target without overwriting primary or blanking followers."""
+    from services.translation import atomic_runner
+    from utils import qc_funnel, storage
+    from utils.jobs_manager import jobs
+    from utils.rate_limiter import DailyLimitExhausted
+
+    proj_dir = tmp_path / "projects"
+    proj_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(storage, "PROJECTS_DIR", proj_dir)
+
+    cues = _build_stacked_sign_and_lyrics_cues()
+    # Pre-populate primary Greek translations so we can verify secondary French doesn't overwrite them
+    for cue, greek_text in zip(
+        cues,
+        ["Ελληνική αυλαία", "Ελληνική αυλαία", "Ελληνικός ουρανός", "Ελληνικός ουρανός", "Καλημέρα."],
+    ):
+        cue["translated"] = greek_text
+        cue["translations"] = {"el": greek_text}
+
+    proj_meta = {
+        "show_name": "RepairFailoverShow",
+        "target_language": "Greek",
+        "glossary": {"terms": []},
+        "settings": {"translate_lyrics": True},
+    }
+    storage.create_project("RepairFailoverShow", proj_meta)
+    storage.save_episode("RepairFailoverShow", "S01E01", deepcopy(cues), {"line_count": len(cues)})
+
+    class _DummyLimiter:
+        def __init__(self, name):
+            self.name = name
+            self.exhausted = False
+
+        def trigger_daily_limit(self):
+            self.exhausted = True
+
+        def is_daily_limit_exhausted(self):
+            return self.exhausted
+
+        def maybe_reset_daily(self):
+            return False
+
+    limiters = {
+        "gemini-2.5-flash": _DummyLimiter("primary"),
+        "gemini-2.5-flash-lite": _DummyLimiter("fallback"),
+    }
+
+    class _DummyRegistry:
+        def get_limiter(self, model_name):
+            return limiters.setdefault(model_name, _DummyLimiter(model_name))
+
+    monkeypatch.setattr(atomic_runner, "per_model_rate_limiter", _DummyRegistry())
+    monkeypatch.setattr(
+        "utils.model_resolver.resolve_model",
+        lambda role, meta=None, check_exhaustion=True, daily_limit_policy="fail": (
+            "gemini-2.5-flash-lite"
+            if (check_exhaustion and limiters["gemini-2.5-flash"].is_daily_limit_exhausted())
+            else "gemini-2.5-flash"
+        ),
+    )
+
+    async def fake_generate(**kwargs):
+        return (
+            '{"lines": ['
+            '{"i": 1, "t": "Ancien rideau"},'
+            '{"i": 2, "t": "Vole dans le ciel"},'
+            '{"i": 3, "t": "Bonjour."}'
+            ']}'
+        )
+
+    monkeypatch.setattr("adk_agents.llm_factory.generate", fake_generate)
+    monkeypatch.setattr(
+        qc_funnel,
+        "validate_lines",
+        lambda *args, **kwargs: [
+            {"index": 0, "issues": ["glossary"]},
+            {"index": 2, "issues": ["glossary"]},
+        ],
+    )
+
+    repair_calls = []
+
+    async def fake_run_repair_pass(parsed_srt, tickets, target_lang_code, *args, **kwargs):
+        repair_calls.append(args[2])  # model_name
+        if len(repair_calls) == 1:
+            raise DailyLimitExhausted(10, 10)
+        # Rep 0 succeeds in secondary language; rep 2 becomes empty (must NOT blank follower 3)
+        parsed_srt[0]["translations"][target_lang_code] = "Le rideau se lève"
+        parsed_srt[2]["translations"][target_lang_code] = ""
+        return 1
+
+    monkeypatch.setattr(qc_funnel, "run_repair_pass", fake_run_repair_pass)
+
+    cfg = {
+        "context_cache_enabled": False,
+        "character_profiles_enabled": False,
+        "episode_summaries_enabled": False,
+        "intra_episode_reconcile_enabled": False,
+        "repair_pass_enabled": True,
+        "script_guard_enabled": False,
+        "glossary_enforce_enabled": False,
+        "tm_enabled": False,
+        "daily_limit_policy": "auto_fallback",
+        "episode_request_mode": "auto",
+        "whole_episode_max_cues": 1200,
+    }
+
+    jobs["j_repair_failover"] = MagicMock(cancelled=False, scene_status={}, result={})
+    try:
+        ok = await atomic_runner._translate_episode_atomic(
+            job_id="j_repair_failover",
+            project_name="RepairFailoverShow",
+            episode_name="S01E01",
+            target_lang="French",
+            global_config=cfg,
+            model_name="gemini-2.5-flash",
+            disable_tm=True,
+        )
+    finally:
+        jobs.pop("j_repair_failover", None)
+
+    assert ok is True
+    assert len(repair_calls) == 2
+    saved = storage.load_episode("RepairFailoverShow", "S01E01")["data"]
+    # Secondary French fanned out to follower 1 without clobbering primary Greek
+    assert saved[0]["translations"]["fr"] == saved[1]["translations"]["fr"] == "Le rideau se lève"
+    assert saved[0]["translated"] == "Ελληνική αυλαία"
+    assert saved[1]["translated"] == "Ελληνική αυλαία"
+    # Empty rep 2 did NOT blank out follower 3
+    assert saved[3]["translations"]["fr"] == "Vole dans le ciel"
+    assert saved[3]["translated"] == "Ελληνικός ουρανός"
+
+
+@pytest.mark.asyncio
+async def test_atomic_runner_reconcile_fans_out_and_uses_failover_rate_limiter(tmp_path, monkeypatch):
+    """Intra-episode reconciliation fans out to followers and uses failover_state['rate_limiter']."""
+    from services.translation import atomic_runner
+    from utils import consistency, storage
+    from utils.jobs_manager import jobs
+    from utils.rate_limiter import DailyLimitExhausted
+
+    proj_dir = tmp_path / "projects"
+    proj_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(storage, "PROJECTS_DIR", proj_dir)
+
+    cues = _build_stacked_sign_and_lyrics_cues()
+    proj_meta = {
+        "show_name": "ReconcileDedupShow",
+        "target_language": "Greek",
+        "glossary": {"terms": []},
+        "settings": {"translate_lyrics": True},
+    }
+    storage.create_project("ReconcileDedupShow", proj_meta)
+    storage.save_episode("ReconcileDedupShow", "S01E01", deepcopy(cues), {"line_count": len(cues)})
+
+    class _DummyLimiter:
+        def __init__(self, name):
+            self.name = name
+            self.exhausted = False
+
+        def trigger_daily_limit(self):
+            self.exhausted = True
+
+        def is_daily_limit_exhausted(self):
+            return self.exhausted
+
+        def maybe_reset_daily(self):
+            return False
+
+    primary_limiter = _DummyLimiter("primary")
+    fallback_limiter = _DummyLimiter("fallback")
+    limiters = {
+        "gemini-2.5-flash": primary_limiter,
+        "gemini-2.5-flash-lite": fallback_limiter,
+    }
+
+    class _DummyRegistry:
+        def get_limiter(self, model_name):
+            return limiters.setdefault(model_name, _DummyLimiter(model_name))
+
+    monkeypatch.setattr(atomic_runner, "per_model_rate_limiter", _DummyRegistry())
+    monkeypatch.setattr(
+        "utils.model_resolver.resolve_model",
+        lambda role, meta=None, check_exhaustion=True, daily_limit_policy="fail": (
+            "gemini-2.5-flash-lite"
+            if (check_exhaustion and primary_limiter.is_daily_limit_exhausted())
+            else "gemini-2.5-flash"
+        ),
+    )
+
+    gen_attempts = 0
+
+    async def fake_generate(**kwargs):
+        nonlocal gen_attempts
+        gen_attempts += 1
+        if gen_attempts == 1:
+            raise DailyLimitExhausted(10, 10)
+        return (
+            '{"lines": ['
+            '{"i": 1, "t": "Παλιά αυλαία"},'
+            '{"i": 2, "t": "Παλιός ουρανός"},'
+            '{"i": 3, "t": "Καλημέρα."}'
+            ']}'
+        )
+
+    monkeypatch.setattr("adk_agents.llm_factory.generate", fake_generate)
+    monkeypatch.setattr(consistency, "_select_ledger_candidates", lambda **kwargs: ["Curtain"])
+
+    async def fake_build_ledger(**kwargs):
+        return [
+            {
+                "term": "Curtain",
+                "canonical": "Αυλαία",
+                "minority_lines": [{"index": 0}, {"index": 2}],
+            }
+        ]
+
+    monkeypatch.setattr(consistency, "build_intra_episode_ledger", fake_build_ledger)
+
+    captured_limiters = []
+
+    async def fake_retranslate_minority_lines(
+        *,
+        parsed_srt,
+        target_lang_code,
+        rate_limiter,
+        **kwargs,
+    ):
+        captured_limiters.append(rate_limiter)
+        parsed_srt[0]["translations"][target_lang_code] = "Η Αυλαία σηκώνεται"
+        parsed_srt[0]["translated"] = "Η Αυλαία σηκώνεται"
+        parsed_srt[2]["translations"][target_lang_code] = "Πέτα ψηλά στον ουρανό"
+        parsed_srt[2]["translated"] = "Πέτα ψηλά στον ουρανό"
+        return 2
+
+    monkeypatch.setattr(atomic_runner, "_retranslate_minority_lines", fake_retranslate_minority_lines)
+
+    cfg = {
+        "context_cache_enabled": False,
+        "character_profiles_enabled": False,
+        "episode_summaries_enabled": False,
+        "intra_episode_reconcile_enabled": True,
+        "intra_episode_reconcile_strict": True,
+        "repair_pass_enabled": False,
+        "script_guard_enabled": False,
+        "glossary_enforce_enabled": False,
+        "tm_enabled": False,
+        "daily_limit_policy": "auto_fallback",
+        "episode_request_mode": "auto",
+        "whole_episode_max_cues": 1200,
+    }
+
+    jobs["j_reconcile_fanout"] = MagicMock(cancelled=False, scene_status={}, result={})
+    try:
+        ok = await atomic_runner._translate_episode_atomic(
+            job_id="j_reconcile_fanout",
+            project_name="ReconcileDedupShow",
+            episode_name="S01E01",
+            target_lang="Greek",
+            global_config=cfg,
+            model_name="gemini-2.5-flash",
+            disable_tm=True,
+        )
+    finally:
+        jobs.pop("j_reconcile_fanout", None)
+
+    assert ok is True
+    assert captured_limiters == [fallback_limiter]
+    assert captured_limiters[0] is not primary_limiter
+    saved = storage.load_episode("ReconcileDedupShow", "S01E01")["data"]
+    assert saved[0]["translated"] == saved[1]["translated"] == "Η Αυλαία σηκώνεται"
+    assert saved[2]["translated"] == saved[3]["translated"] == "Πέτα ψηλά στον ουρανό"
+    assert ass_parser.unify_layer_duplicates(saved, lang_code="el") == 0
+
+
+@pytest.mark.asyncio
+async def test_atomic_runner_reviewer_filters_followers_and_fans_out(tmp_path, monkeypatch):
+    """Judge reviewer filters followers from review_indices and fans out apply_review_results updates."""
+    from services.translation import atomic_runner
+    from utils import review_pipeline, storage
+    from utils.jobs_manager import jobs
+
+    proj_dir = tmp_path / "projects"
+    proj_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(storage, "PROJECTS_DIR", proj_dir)
+
+    cues = _build_stacked_sign_and_lyrics_cues()
+    proj_meta = {
+        "show_name": "ReviewDedupShow",
+        "target_language": "Greek",
+        "glossary": {"terms": []},
+        "settings": {"translate_lyrics": True},
+    }
+    storage.create_project("ReviewDedupShow", proj_meta)
+    storage.save_episode("ReviewDedupShow", "S01E01", deepcopy(cues), {"line_count": len(cues)})
+
+    async def fake_generate(**kwargs):
+        return (
+            '{"lines": ['
+            '{"i": 1, "t": "Παλιά αυλαία"},'
+            '{"i": 2, "t": "Παλιός ουρανός"},'
+            '{"i": 3, "t": "Καλημέρα."}'
+            ']}'
+        )
+
+    monkeypatch.setattr("adk_agents.llm_factory.generate", fake_generate)
+    monkeypatch.setattr(
+        review_pipeline,
+        "select_lines_for_review",
+        lambda *args, **kwargs: [0, 1, 2, 3],
+    )
+
+    reviewed_batches = []
+
+    async def fake_run_review(parsed_srt, review_indices, *args, **kwargs):
+        reviewed_batches.append(list(review_indices))
+        return [
+            review_pipeline.ReviewResult(
+                line_index=0,
+                scores={"accuracy": 0.4, "naturalness": 0.4},
+                issues="Stiff sign translation",
+                needs_retranslation=True,
+                suggestion="Η αυλαία ανοίγει",
+            ),
+            review_pipeline.ReviewResult(
+                line_index=2,
+                scores={"accuracy": 0.5, "naturalness": 0.5},
+                issues="Awkward lyric phrasing",
+                needs_retranslation=True,
+                suggestion="Πέτα στον ουρανό",
+            ),
+        ]
+
+    monkeypatch.setattr(review_pipeline, "run_review", fake_run_review)
+
+    cfg = {
+        "context_cache_enabled": False,
+        "character_profiles_enabled": False,
+        "episode_summaries_enabled": False,
+        "intra_episode_reconcile_enabled": False,
+        "repair_pass_enabled": False,
+        "script_guard_enabled": False,
+        "glossary_enforce_enabled": False,
+        "enable_reviewer": True,
+        "review_episode_sample_pct": 1.0,
+        "tm_enabled": False,
+        "episode_request_mode": "auto",
+        "whole_episode_max_cues": 1200,
+    }
+
+    jobs["j_review_fanout"] = MagicMock(cancelled=False, scene_status={}, result={})
+    try:
+        ok = await atomic_runner._translate_episode_atomic(
+            job_id="j_review_fanout",
+            project_name="ReviewDedupShow",
+            episode_name="S01E01",
+            target_lang="Greek",
+            global_config=cfg,
+            model_name="gemini-2.5-flash",
+            disable_tm=True,
+        )
+    finally:
+        jobs.pop("j_review_fanout", None)
+
+    assert ok is True
+    assert reviewed_batches == [[0, 2]]
+    saved = storage.load_episode("ReviewDedupShow", "S01E01")["data"]
+    assert saved[0]["translated"] == saved[1]["translated"] == "Η αυλαία ανοίγει"
+    assert saved[0]["translations"]["el"] == saved[1]["translations"]["el"] == "Η αυλαία ανοίγει"
+    assert saved[2]["translated"] == saved[3]["translated"] == "Πέτα στον ουρανό"
+    assert saved[2]["translations"]["el"] == saved[3]["translations"]["el"] == "Πέτα στον ουρανό"
+    assert ass_parser.unify_layer_duplicates(saved, lang_code="el") == 0
+
