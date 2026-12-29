@@ -8,8 +8,9 @@ and AI-powered subtitle translation using ADK agents.
 import os
 import asyncio
 import logging
+import time
 from contextlib import asynccontextmanager
-from typing import Dict, Optional, Tuple
+from typing import Any, Dict, Optional, Tuple
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -90,6 +91,197 @@ _scheduled_sync_task: Optional[asyncio.Task] = None
 _maintenance_task: Optional[asyncio.Task] = None
 _batch_task: Optional[asyncio.Task] = None
 _auto_update_task: Optional[asyncio.Task] = None
+_review_warm_task: Optional[asyncio.Task] = None
+
+SHUTDOWN_TIMEOUT_SECONDS = 10.0
+
+
+async def _run_clean_shutdown(deadline_seconds: float = SHUTDOWN_TIMEOUT_SECONDS) -> Dict[str, Any]:
+    """Bounded, ordered application shutdown.
+
+    Order:
+    1. Stop intake (work_hold, update_service, autopilot stop + store close).
+    2. Signal worker + agent_runner, kill active CLI children, cancel background loops,
+       and concurrently await/join all tasks and lane threads within the bounded deadline.
+       (Uses ``agent_runner.shutdown_all`` — never ``stop()`` — so ``enabled`` stays intact.)
+    3. Requeue any remaining interrupted model-worker rows in SQL (``MAX(0, attempts - 1)``),
+       leaving agent claims untouched so the runner resumes them on startup.
+    4. Drain background cache deletes, flush rate limiters, and close/checkpoint stores.
+    5. Close shared HTTPX / Gemini clients and shut down executors.
+    """
+    global _scheduled_sync_task, _maintenance_task, _batch_task, _auto_update_task, _review_warm_task
+
+    deadline = time.monotonic() + max(0.1, float(deadline_seconds))
+
+    def _remaining(cap: Optional[float] = None) -> float:
+        rem = max(0.0, deadline - time.monotonic())
+        return min(rem, cap) if cap is not None else rem
+
+    summary: Dict[str, Any] = {
+        "bg_tasks_stopped": True,
+        "worker_stopped": True,
+        "runner_stopped": True,
+        "requeued_items": 0,
+    }
+
+    hold_token: Optional[int] = None
+    try:
+        from services import work_hold
+        hold_token = work_hold.hold("Server shutting down")
+    except Exception:
+        hold_token = None
+
+    try:
+        # 1. Stop intake: cancel pending idle-update holds and stop autopilot (which closes its store).
+        try:
+            from services.update_service import update_service
+            update_service.shutdown()
+        except Exception:
+            pass
+
+        try:
+            from services.autopilot.service import get_service as get_autopilot
+            await asyncio.wait_for(get_autopilot().stop(), timeout=max(0.2, _remaining(3.0)))
+        except Exception as e:
+            logger.warning(f"Autopilot stop failed (non-critical): {e}")
+
+        # 2. Cancel background loop tasks and stop worker + agent_runner in parallel within one budget.
+        bg_tasks = []
+        for task in (
+            _scheduled_sync_task,
+            _maintenance_task,
+            _batch_task,
+            _auto_update_task,
+            _review_warm_task,
+        ):
+            if task is not None and not task.done():
+                task.cancel()
+                bg_tasks.append(task)
+        _scheduled_sync_task = None
+        _maintenance_task = None
+        _batch_task = None
+        _auto_update_task = None
+        _review_warm_task = None
+
+        join_budget = max(0.2, _remaining(max(0.2, deadline_seconds * 0.6)))
+
+        async def _await_bg_tasks() -> bool:
+            if not bg_tasks:
+                return True
+            done, pending = await asyncio.wait(bg_tasks, timeout=join_budget)
+            for t in done:
+                if not t.cancelled():
+                    try:
+                        t.exception()
+                    except Exception:
+                        pass
+            if pending:
+                logger.warning(
+                    f"Shutdown timed out waiting for {len(pending)} background loop task(s) "
+                    f"after {join_budget:.1f}s."
+                )
+                return False
+            return True
+
+        async def _stop_worker() -> bool:
+            try:
+                from services.background_worker import worker
+                return bool(await worker.stop_async(timeout=join_budget))
+            except Exception as e:
+                logger.warning(f"Background worker shutdown failed (non-critical): {e}")
+                return False
+
+        async def _stop_runner() -> bool:
+            try:
+                from services import agent_runner
+                return bool(await asyncio.to_thread(agent_runner.shutdown_all, timeout=join_budget))
+            except Exception as e:
+                logger.warning(f"Agent runner shutdown failed (non-critical): {e}")
+                return False
+
+        bg_ok, worker_ok, runner_ok = await asyncio.gather(
+            _await_bg_tasks(),
+            _stop_worker(),
+            _stop_runner(),
+        )
+        summary["bg_tasks_stopped"] = bg_ok
+        summary["worker_stopped"] = worker_ok
+        summary["runner_stopped"] = runner_ok
+
+        # 3. Requeue any remaining interrupted model-worker rows atomically in SQL
+        #    (leaving agent claims untouched so the runner resumes them on startup).
+        try:
+            from utils.translation_queue import TranslationQueue
+            summary["requeued_items"] = await asyncio.to_thread(
+                TranslationQueue().requeue_interrupted_running
+            )
+        except Exception as e:
+            logger.warning(f"Interrupted queue requeue failed (non-critical): {e}")
+
+        # 4. Drain background cache deletes, flush debounced rate limiters, and close stores.
+        try:
+            from utils.cache_manager import drain_background_cache_deletes
+            await drain_background_cache_deletes(
+                timeout=max(0.1, _remaining(2.0)),
+                shutdown_executor=True,
+            )
+        except Exception as e:
+            logger.debug(f"Background cache delete drain failed (non-critical): {e}")
+
+        try:
+            per_model_rate_limiter.flush()
+        except Exception:
+            pass
+        try:
+            batch_per_model_rate_limiter.flush()
+        except Exception:
+            pass
+
+        try:
+            from utils.translation_queue import TranslationQueue
+            await asyncio.to_thread(TranslationQueue().close)
+            TranslationQueue._close_thread_connections()
+        except Exception as e:
+            logger.debug(f"Closing translation queue store failed (non-critical): {e}")
+
+        try:
+            from utils import metadata_index
+            metadata_index._close_thread_connection()
+        except Exception:
+            pass
+
+        # 5. Close shared HTTPX / Gemini clients and shut down executors AFTER tasks have drained.
+        try:
+            from utils.gemini_clients import close_shared_clients
+            await close_shared_clients(timeout=max(0.2, _remaining(2.0)))
+        except Exception as e:
+            logger.debug(f"Closing the Gemini clients failed (non-critical): {e}")
+
+        try:
+            from integrations.sonarr import close_client as close_sonarr_client
+            await asyncio.wait_for(close_sonarr_client(), timeout=max(0.2, _remaining(1.5)))
+        except Exception:
+            pass
+        try:
+            from integrations.radarr import close_client as close_radarr_client
+            await asyncio.wait_for(close_radarr_client(), timeout=max(0.2, _remaining(1.5)))
+        except Exception:
+            pass
+
+        try:
+            from utils.executors import shutdown_executors
+            shutdown_executors(wait=False, cancel_futures=True)
+        except Exception:
+            pass
+    finally:
+        if hold_token is not None:
+            try:
+                from services import work_hold
+                work_hold.release(hold_token)
+            except Exception:
+                pass
+
+    return summary
 
 
 async def _auto_update_tick() -> None:
@@ -377,7 +569,7 @@ async def lifespan(app: FastAPI):
     except Exception as e:
         logger.warning(f"metadata_index backfill skipped (non-critical): {e}")
 
-    global _scheduled_sync_task, _maintenance_task, _batch_task, _auto_update_task
+    global _scheduled_sync_task, _maintenance_task, _batch_task, _auto_update_task, _review_warm_task
     try:
         from utils.event_broadcaster import broadcaster
         broadcaster.set_event_loop(asyncio.get_running_loop())
@@ -393,7 +585,7 @@ async def lifespan(app: FastAPI):
     # TopBar badge / Review page don't trigger a cold full-library scan on first poll.
     try:
         from routers.review import warm_global_review_cache
-        asyncio.create_task(warm_global_review_cache())
+        _review_warm_task = asyncio.create_task(warm_global_review_cache())
     except Exception as e:
         logger.warning(f"review cache warm skipped (non-critical): {e}")
 
@@ -417,84 +609,8 @@ async def lifespan(app: FastAPI):
 
     yield
 
-    # Shutdown tasks
-    try:
-        from services.autopilot.service import get_service as get_autopilot
-        await get_autopilot().stop()
-    except Exception as e:
-        logger.warning(f"Autopilot stop failed (non-critical): {e}")
-
-    if _scheduled_sync_task:
-        _scheduled_sync_task.cancel()
-        _scheduled_sync_task = None
-    if _maintenance_task:
-        _maintenance_task.cancel()
-        _maintenance_task = None
-    if _batch_task:
-        _batch_task.cancel()
-        _batch_task = None
-    if _auto_update_task:
-        _auto_update_task.cancel()
-        _auto_update_task = None
-    try:   # an update waiting for a gap goes with the process (its hold on new work too)
-        from services.update_service import update_service
-        update_service.shutdown()
-    except Exception:
-        pass
-
-    # Stop background translation worker
-    from services.background_worker import worker
-    worker.stop()
-
-    # Stop the agent runner's CLI processes (it stays enabled and resumes on the next start)
-    try:
-        from services import agent_runner
-        agent_runner.stop_all()
-    except Exception:
-        pass
-
-    # Drain in-flight background Gemini cache deletions before exit.
-    try:
-        from utils.cache_manager import drain_background_cache_deletes
-        await drain_background_cache_deletes(timeout=5.0, shutdown_executor=True)
-    except Exception as e:
-        logger.debug(f"Background cache delete drain failed (non-critical): {e}")
-
-    # Persist any debounced rate-limiter state before exit.
-    try:
-        per_model_rate_limiter.flush()
-    except Exception:
-        pass
-    try:
-        batch_per_model_rate_limiter.flush()
-    except Exception:
-        pass
-
-    # Close the connections to Gemini here, on the event loop, not from the garbage collector
-    try:
-        from utils.gemini_clients import close_shared_clients
-        await close_shared_clients()
-    except Exception as e:
-        logger.debug(f"Closing the Gemini clients failed (non-critical): {e}")
-
-    # Close shared HTTPX clients for Sonarr/Radarr
-    try:
-        from integrations.sonarr import close_client as close_sonarr_client
-        await close_sonarr_client()
-    except Exception:
-        pass
-    try:
-        from integrations.radarr import close_client as close_radarr_client
-        await close_radarr_client()
-    except Exception:
-        pass
-
-    # Shut down bounded export/SubtitleEdit executor
-    try:
-        from utils.executors import shutdown_executors
-        shutdown_executors(wait=False, cancel_futures=True)
-    except Exception:
-        pass
+    # Shutdown tasks (bounded, ordered clean teardown)
+    await _run_clean_shutdown(deadline_seconds=SHUTDOWN_TIMEOUT_SECONDS)
 
 
 app = FastAPI(title="Omnisub API", version=__version__, lifespan=lifespan)

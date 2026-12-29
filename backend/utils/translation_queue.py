@@ -2104,6 +2104,82 @@ class TranslationQueue:
             self._changed("reset_orphaned_running")
             return cursor.rowcount
 
+    def requeue_interrupted_item(self, item_id: str, logs: Any = _UNSET) -> bool:
+        """Atomically return one interrupted model-worker item to 'pending', decrementing attempts in SQL.
+
+        Guards ``status = 'running'`` and ``options.agent_task_id == ''`` so user cancellations,
+        completions, and active agent claims are never clobbered and repeated calls never
+        double-decrement ``attempts``.
+        """
+        set_parts = [
+            "status = 'pending'",
+            "started_at = NULL",
+            "attempts = MAX(0, attempts - 1)",
+        ]
+        params: List[Any] = []
+        if logs is not _UNSET:
+            set_parts.append("logs = ?")
+            params.append(json.dumps(logs, ensure_ascii=False) if logs is not None else None)
+        params.append(str(item_id))
+        with self._conn() as conn:
+            cursor = conn.execute(
+                f"UPDATE translation_queue SET {', '.join(set_parts)} "
+                f"WHERE id = ? AND status = 'running' AND {_json_opt('agent_task_id')} = ''",
+                params,
+            )
+            conn.commit()
+            changed = cursor.rowcount > 0
+        if changed:
+            self._changed("requeue_interrupted")
+        return changed
+
+    def requeue_interrupted_running(self, item_ids: Optional[Sequence[str]] = None) -> int:
+        """Atomically requeue interrupted non-agent 'running' items, decrementing attempts in SQL.
+
+        Used during clean shutdown as an idempotent safety net for model-worker items whose
+        tasks did not finish graceful cancellation before the shutdown deadline. Agent claims
+        (rows carrying ``options.agent_task_id``) are left untouched so the agent runner resumes
+        them automatically on the next startup.
+        """
+        with self._conn() as conn:
+            if item_ids is not None:
+                unique_ids = list(dict.fromkeys(str(i) for i in item_ids if i is not None and str(i)))
+                if not unique_ids:
+                    return 0
+                requeued = 0
+                for start in range(0, len(unique_ids), 500):
+                    chunk = unique_ids[start:start + 500]
+                    placeholders = ",".join("?" for _ in chunk)
+                    cursor = conn.execute(
+                        "UPDATE translation_queue "
+                        "SET status = 'pending', started_at = NULL, attempts = MAX(0, attempts - 1) "
+                        f"WHERE id IN ({placeholders}) AND status = 'running' "
+                        f"AND {_json_opt('agent_task_id')} = ''",
+                        chunk,
+                    )
+                    requeued += cursor.rowcount
+            else:
+                cursor = conn.execute(
+                    "UPDATE translation_queue "
+                    "SET status = 'pending', started_at = NULL, attempts = MAX(0, attempts - 1) "
+                    f"WHERE status = 'running' AND {_json_opt('agent_task_id')} = ''"
+                )
+                requeued = cursor.rowcount
+            conn.commit()
+        if requeued > 0:
+            self._changed("requeue_interrupted_running")
+        return requeued
+
+    def close(self) -> None:
+        """Best-effort WAL checkpoint and thread-local connection close on clean shutdown."""
+        try:
+            with self._conn() as conn:
+                conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        except Exception:
+            pass
+        finally:
+            self._close_thread_connections()
+
     def update_project_priority(self, project_name: str, tier: str) -> Dict[str, int]:
         """Dynamically update priority or cancel queued translation/extraction items when a project's priority tier changes."""
         tier = (tier or "normal").lower().strip()
