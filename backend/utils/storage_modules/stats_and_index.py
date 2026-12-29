@@ -150,22 +150,37 @@ def _index_episode(
         pass
 
 
+def _is_strict_int(value: object) -> bool:
+    """Return True only for non-boolean integers."""
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
 def _store_project_stats(project_name: str, meta: Dict, non_sibling_count: int, translated: int) -> None:
     """Write the episode counts into project.json; the caller holds the project lock and just loaded ``meta``."""
     from utils.storage_modules.project_store import save_project_metadata
+
+    prev_total = meta.get("arr_total_episodes")
+    prev_translated = meta.get("arr_translated_episodes")
 
     if meta.get("type") == "movie" or meta.get("arr_media_type") == "movie":
         total_count = 1 if non_sibling_count > 0 else 0
         translated_count = 1 if translated > 0 else 0
     else:
-        current_total = meta.get("arr_total_episodes")
-        if current_total is None:
+        if not _is_strict_int(prev_total):
             current_total = non_sibling_count
         else:
-            current_total = max(current_total, non_sibling_count)
+            current_total = max(prev_total, non_sibling_count)
 
         total_count = current_total
         translated_count = translated
+
+    if (
+        _is_strict_int(prev_total)
+        and _is_strict_int(prev_translated)
+        and prev_total == total_count
+        and prev_translated == translated_count
+    ):
+        return
 
     meta["arr_total_episodes"] = total_count
     meta["arr_translated_episodes"] = translated_count
@@ -600,14 +615,17 @@ def _load_project_summary_rows(root: Path, projects_root: str) -> List[Dict]:
                 disk_dirs[entry.name] = entry.path
 
     indexed_rows: Optional[List[Dict]] = None
+    radarr_stale = True
     try:
         from utils import metadata_index
         indexed_rows = metadata_index.list_projects_index(projects_root)
+        radarr_stale = metadata_index.is_radarr_index_stale(projects_root)
     except Exception:
         indexed_rows = None
+        radarr_stale = True
 
     use_index = False
-    if indexed_rows is not None:
+    if indexed_rows is not None and not radarr_stale:
         if not disk_dirs and not indexed_rows:
             use_index = True
         elif indexed_rows:

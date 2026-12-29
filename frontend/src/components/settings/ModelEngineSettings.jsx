@@ -44,8 +44,8 @@ export default function ModelEngineSettings({ settings, onChange }) {
             <Heading hint="Which Gemini model does each job. Type a name or pick from the list.">Models</Heading>
             <FieldGrid>
                 {ROSTER.map(([key, label]) => (
-                    <Field key={key} label={label}>
-                        <ModelCombobox value={settings[key]} onChange={(v) => onChange(key, v)} placeholder="e.g. gemini-2.5-flash" />
+                    <Field key={key} label={label} htmlFor={`model-${key}`}>
+                        <ModelCombobox id={`model-${key}`} value={settings[key]} onChange={(v) => onChange(key, v)} placeholder="e.g. gemini-2.5-flash" />
                     </Field>
                 ))}
             </FieldGrid>

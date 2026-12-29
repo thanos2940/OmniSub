@@ -2,7 +2,7 @@
 
 import pytest
 
-from utils.srt_parser import parse_srt, reconstruct_srt, timecode_to_ms
+from utils.srt_parser import normalize_srt_cue_text, parse_srt, reconstruct_srt, timecode_to_ms
 
 
 class TestParseSrtBlockSplitting:
@@ -195,3 +195,68 @@ class TestMalformedBlockRejection:
     def test_empty_and_whitespace_only_input(self):
         assert parse_srt("") == []
         assert parse_srt("   \n\n\t\n  ") == []
+
+
+class TestNormalizeSrtCueTextAndRoundTrip:
+    """Verify internal blank lines are collapsed so reconstructed SRT survives parse_srt."""
+
+    @pytest.mark.parametrize(
+        "raw,expected",
+        [
+            ("", ""),
+            (None, ""),
+            ("   ", ""),
+            ("\n\n  \t \n", ""),
+            ("Single line", "Single line"),
+            ("Line 1\nLine 2", "Line 1\nLine 2"),
+            ("Line 1\n\nLine 2", "Line 1\nLine 2"),
+            ("Line 1\n\n\nLine 2", "Line 1\nLine 2"),
+            ("Line 1\n   \n\t\n \t \nLine 2", "Line 1\nLine 2"),
+            ("Line 1\r\n\r\nLine 2", "Line 1\nLine 2"),
+            ("Line 1\r\rLine 2", "Line 1\nLine 2"),
+            ("\n  \nLine 1\n\nLine 2\n\t\n", "Line 1\nLine 2"),
+        ],
+    )
+    def test_normalize_srt_cue_text(self, raw, expected):
+        assert normalize_srt_cue_text(raw) == expected
+
+    def test_reconstruct_srt_collapses_internal_blank_lines_and_round_trips(self):
+        dataset = [
+            {
+                "id": "1",
+                "timecode": "00:00:01,000 --> 00:00:03,000",
+                "original": "Source 1",
+                "translated": "Line 1\n\nLine 2",
+            },
+            {
+                "id": "2",
+                "timecode": "00:00:04,000 --> 00:00:06,000",
+                "original": "Source 2",
+                "translated": "Alpha\n   \n\t\nBeta\n\n\nGamma",
+            },
+            {
+                "id": "3",
+                "timecode": "00:00:07,000 --> 00:00:09,000",
+                "original": "Source 3",
+                "translated": "\r\nFirst\r\n  \r\nSecond\r\n",
+            },
+            {
+                "id": "4",
+                "timecode": "00:00:10,000 --> 00:00:12,000",
+                "original": "Untranslated source should not leak",
+                "translated": "   \n\t\n  ",
+            },
+        ]
+        reconstructed = reconstruct_srt(dataset)
+        assert "Untranslated source should not leak" not in reconstructed
+
+        reparsed = parse_srt(reconstructed)
+        assert [c["id"] for c in reparsed] == ["1", "2", "3", "4"]
+        assert [c["timecode"] for c in reparsed] == [d["timecode"] for d in dataset]
+        assert [c["original"] for c in reparsed] == [
+            "Line 1\nLine 2",
+            "Alpha\nBeta\nGamma",
+            "First\nSecond",
+            "",
+        ]
+

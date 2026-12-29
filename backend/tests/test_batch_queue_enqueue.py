@@ -193,6 +193,68 @@ def test_enqueue_many_preserves_all_conflict_rules(temp_queue: TranslationQueue)
     assert json.loads(row_intra["options"]) == {"a": 2}
 
 
+@pytest.mark.parametrize("count", [1, 40, 100])
+def test_enqueue_many_sends_one_insert_however_many_items(temp_queue: TranslationQueue, count: int):
+    sent = []
+    conn = temp_queue._get_connection()
+    # A row trigger's run is reported as another copy of the statement that fired it: count each statement once.
+    conn.set_trace_callback(lambda sql: sent.append(sql) if not sent or sent[-1] != sql else None)
+    try:
+        ids = temp_queue.enqueue_many([
+            {"project_name": "ShowS", "episode_name": f"S01E{i:03d}", "priority": PRIORITY_BACKLOG} for i in range(count)
+        ])
+    finally:
+        conn.set_trace_callback(None)
+    assert len(set(ids)) == count
+    assert [s.split()[0] for s in sent] == ["BEGIN", "INSERT", "COMMIT"]
+
+
+def test_enqueue_many_matches_one_by_one_enqueue_across_chunks(tmp_path: Path):
+    """260 items (three INSERTs) with rows already queued in every state and episodes listed twice: the same rows,
+    in the same order, as calling enqueue() for each item."""
+    batch_queue = TranslationQueue(tmp_path / "batch.db")
+    single_queue = TranslationQueue(tmp_path / "single.db")
+    statuses = ("pending", "queued", "running", "completed", "failed", "cancelled", "postponed", "paused_daily_limit")
+    for q in (batch_queue, single_queue):
+        for n, i in enumerate(range(0, 240, 5)):
+            item_id = q.enqueue("ShowP", f"Ep{i:03d}", priority=PRIORITY_SYNC, options={"old": i})
+            q.update_status(item_id, status=statuses[n % len(statuses)], attempts=2, error="old error")
+
+    priorities = (PRIORITY_BACKLOG, PRIORITY_MANUAL, PRIORITY_HIGH, PRIORITY_LOW, PRIORITY_RUN_NOW)
+    options = (None, {"model": "m"}, {"force": True})
+    items = [
+        {
+            "project_name": "showp" if i % 3 else "ShowP",
+            "episode_name": f"ep{i:03d}" if i % 2 else f"Ep{i:03d}",
+            "priority": priorities[i % len(priorities)],
+            "options": options[i % len(options)],
+            "lang": "fr" if i % 11 == 0 else "",
+        }
+        for i in range(250)
+    ]
+    items += [dict(items[i], priority=PRIORITY_MANUAL, options={"again": i}) for i in range(0, 250, 25)]
+
+    batch_ids = batch_queue.enqueue_many(items)
+    single_ids = [single_queue.enqueue(dict(item)) for item in items]
+    assert len(batch_ids) == len(items) == 260
+
+    def rows(q: TranslationQueue, ids):
+        found = []
+        for item_id in ids:
+            row = q.get_item(item_id)
+            found.append({k: v for k, v in row.items() if k not in ("id", "created_at")})
+        return found
+
+    assert rows(batch_queue, batch_ids) == rows(single_queue, single_ids)
+
+    def queue_order(q: TranslationQueue):
+        with q._conn() as conn:
+            return [tuple(r) for r in conn.execute(
+                "SELECT project_name, episode_name, lang FROM translation_queue ORDER BY rowid").fetchall()]
+
+    assert queue_order(batch_queue) == queue_order(single_queue)
+
+
 def test_enqueue_many_retries_on_busy_lock(temp_queue: TranslationQueue, monkeypatch):
     real_conn = temp_queue._get_connection()
     attempts = {"count": 0}
