@@ -187,7 +187,9 @@ describe('conditional polling hooks (ETag + HTTP 304)', () => {
         await tick(0);
         expect(api.getQueue).toHaveBeenCalledTimes(1);
         expect(api.getQueue.mock.calls[0][3]).toBeNull();
-        expect(result.current.queueData).toBe(payload1);
+        expect(result.current.queueData).toEqual(payload1);
+        const queueDataAfterFirst = result.current.queueData;
+        const firstQ1Ref = result.current.queueData.items[0];
         expect(result.current.loading).toBe(false);
 
         const rendersBefore304 = renderCount;
@@ -195,12 +197,13 @@ describe('conditional polling hooks (ETag + HTTP 304)', () => {
         expect(api.getQueue).toHaveBeenCalledTimes(2);
         expect(api.getQueue.mock.calls[1][3]).toBe('W/"q-1"');
         expect(renderCount).toBe(rendersBefore304);
-        expect(result.current.queueData).toBe(payload1);
+        expect(result.current.queueData).toBe(queueDataAfterFirst);
 
         await tick(10000);
         expect(api.getQueue).toHaveBeenCalledTimes(3);
         expect(api.getQueue.mock.calls[2][3]).toBe('W/"q-1"');
-        expect(result.current.queueData).toBe(payload2);
+        expect(result.current.queueData).toEqual(payload2);
+        expect(result.current.queueData.items[0]).toBe(firstQ1Ref);
     });
 
     it('useRunnerStatus forwards ETag, skips setState on 304, and clears ETag on quota or server restart', async () => {

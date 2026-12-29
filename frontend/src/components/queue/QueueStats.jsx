@@ -1,9 +1,10 @@
+import { memo } from 'react';
 import { Clock, HardDrive, Layers, Pause, Zap } from 'lucide-react';
 import { Button, Card, ProgressBar, Stat, StatusChip } from '../ui';
 
 // Queue counts, the side lanes (extraction, export retries) and, for the Gemini model engine only,
 // the per-model daily quotas.
-export default function QueueStats({ summary = {}, rateLimits = {}, engine = 'agent', onCheckDailyLimit, checkingLimit = false }) {
+function QueueStats({ summary = {}, rateLimits = {}, engine = 'agent', onCheckDailyLimit, checkingLimit = false }) {
     const postponed = summary.postponed_count || summary.postponed || 0;
     const extraction = summary.extraction_count || 0;
     const exportRetry = summary.export_retry_count || 0;
@@ -68,3 +69,5 @@ export default function QueueStats({ summary = {}, rateLimits = {}, engine = 'ag
         </div>
     );
 }
+
+export default memo(QueueStats);

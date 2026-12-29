@@ -15,6 +15,13 @@ const mockJobsState = {
 };
 vi.mock('../context/JobContext', () => ({
     useJobs: () => mockJobsState,
+    useJobActions: () => ({
+        cancelJob: (...args) => mockJobsState.cancelJob(...args),
+        removeJob: (...args) => mockJobsState.removeJob(...args),
+        refresh: (...args) => mockJobsState.refresh(...args),
+    }),
+    useJobSelector: (selector) => selector(mockJobsState),
+    useJobStore: () => ({ getSnapshot: () => mockJobsState, subscribe: () => () => {} }),
     useWsConnected: () => false,
 }));
 
