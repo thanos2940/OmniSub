@@ -842,7 +842,7 @@ async def process_translation_item(*args, **kwargs) -> None:
                         else:
                             from services.term_harvester import count_glossary_terms, harvest_terms_for_episode
                             harvest_max_terms = _resolve_glossary_harvest_max_terms(global_config)
-                            resolved_meta = storage.load_resolved_project_metadata(project_name)
+                            resolved_meta = await asyncio.to_thread(storage.load_resolved_project_metadata, project_name)
                             current_glossary = (
                                 resolved_meta.get("glossary")
                                 if isinstance(resolved_meta, dict)
@@ -926,12 +926,21 @@ async def process_translation_item(*args, **kwargs) -> None:
     except asyncio.CancelledError:
         if _worker_stopping() and not await _is_task_cancelled():
             # The server is stopping (a restart, an update), nobody cancelled the episode: it is translated
-            # again at the next start instead of ending up cancelled.
+            # again at the next start instead of ending up cancelled. Decrement attempts atomically in SQL
+            # (never from stale in-memory attempts) and never touch agent-claimed rows.
             logger.info(f"Task {item_id} interrupted by the shutdown; it continues at the next start.")
-            await asyncio.to_thread(
-                queue.update_status, item_id, status="pending", started_at=None, attempts=max(0, attempts - 1),
-                logs=jobs[job_id].logs if job_id in jobs else None
-            )
+            requeue_fn = getattr(queue, "requeue_interrupted_item", None)
+            if callable(requeue_fn):
+                await asyncio.to_thread(
+                    requeue_fn,
+                    item_id,
+                    logs=jobs[job_id].logs if job_id in jobs else None,
+                )
+            else:
+                await asyncio.to_thread(
+                    queue.update_status, item_id, status="pending", started_at=None, attempts=max(0, attempts - 1),
+                    logs=jobs[job_id].logs if job_id in jobs else None
+                )
             if job_id in jobs:
                 update_job(job_id, status="pending", message="Interrupted by a restart; continues when Omnisub starts again.")
             return

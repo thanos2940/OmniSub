@@ -668,6 +668,48 @@ class AgentRunner(ModelsMixin, ClaimsMixin, EpisodeMixin, ReviewMixin, RequestsM
         self.log(message, "warn")
         return self.info()
 
+    def shutdown(self, timeout: float = 5.0) -> bool:
+        """Process shutdown: signal ``stop_event``, kill active CLI children under lock, and join
+        lane threads within ``timeout`` WITHOUT changing ``self.enabled`` or persisting a stop.
+
+        Unlike ``stop()``, this leaves ``enabled`` intact on disk and in memory so the runner
+        resumes automatically after a server restart or update. Returns True when every lane
+        thread exited within ``timeout``.
+        """
+        proc_lock = getattr(self, "_proc_lock", self.lock)
+        with self.lock:
+            threads = list(self.threads)
+            with proc_lock:
+                self.stop_event.set()
+                procs = list(self.procs.values())
+                self.procs.clear()
+        for p in procs:
+            agent_cli.kill_process(p)
+
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        current = threading.current_thread()
+        for t in threads:
+            if t is current or not t.is_alive():
+                continue
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            t.join(timeout=remaining)
+
+        with proc_lock:
+            stragglers = list(self.procs.values())
+            self.procs.clear()
+        for p in stragglers:
+            agent_cli.kill_process(p)
+
+        all_stopped = all((t is current) or (not t.is_alive()) for t in threads)
+        if not all_stopped:
+            alive_names = [t.name for t in threads if t is not current and t.is_alive()]
+            logger.warning(
+                f"AgentRunner shutdown timed out after {timeout:.1f}s; alive lane(s): {alive_names}"
+            )
+        return all_stopped
+
     def resume_now(self) -> Dict:
         """Clear every pause (e.g. after topping up a quota) so the lanes try right away."""
         with self.lock:
@@ -1143,9 +1185,9 @@ def autostart() -> bool:
     return False
 
 
-def stop_all() -> None:
-    """Shutdown: stop the CLI processes (the lanes' and those of one-off requests) but leave the runner enabled,
-    so it resumes next time."""
+def shutdown_all(timeout: float = 5.0) -> bool:
+    """Process shutdown: kill one-off and lane CLI processes, signal the runner without flipping
+    ``enabled``, and join lane threads within ``timeout`` so it resumes cleanly on next startup."""
     try:
         from services import agy_llm
         agy_llm.kill_all()
@@ -1153,11 +1195,10 @@ def stop_all() -> None:
         pass
     r = _runner
     if r is None:
-        return
-    proc_lock = getattr(r, "_proc_lock", r.lock)
-    with proc_lock:
-        r.stop_event.set()
-        procs = list(r.procs.values())
-        r.procs.clear()
-    for p in procs:
-        agent_cli.kill_process(p)
+        return True
+    return r.shutdown(timeout=timeout)
+
+
+def stop_all(timeout: float = 5.0) -> None:
+    """Shutdown alias for ``shutdown_all(timeout=...)`` (leaves ``enabled`` intact)."""
+    shutdown_all(timeout=timeout)
