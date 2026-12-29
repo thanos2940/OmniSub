@@ -1,7 +1,8 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { AlertTriangle, BookPlus, ChevronDown, ChevronRight, Download, Film, FileText, FolderOutput, Languages, Layers, Loader2, MoreHorizontal, RotateCcw, Search, ShieldAlert, Trash2, Upload, Wrench, Clock, ListChecks } from 'lucide-react';
 import { Button, Card, EmptyState, INPUT, OverflowMenu, ProgressBar, StatusChip } from '../../ui';
+import { useVirtualList } from '../../../hooks/useVirtualList';
 import { canTranslate, episodeCode, episodeTitle, formatDate, gapInfo, hasSourceSubtitle, lastTranslated, lineProgress, matchesFilter, seasonLabel, seasonNumber } from '../episodeUtils';
 
 const FILTERS = [
@@ -11,6 +12,8 @@ const FILTERS = [
     { id: 'progress', label: 'In progress' },
     { id: 'nosub', label: 'No subtitle file' },
 ];
+
+const EMPTY_SET = new Set();
 
 const GRID = 'grid items-center gap-x-3 gap-y-1.5 grid-cols-[auto_minmax(0,1fr)_auto] md:grid-cols-[1rem_minmax(0,1fr)_10rem_9rem_8rem_13rem]';
 
@@ -89,11 +92,14 @@ function ActionCell({ ep, entryPhase, busy, onTranslate, onRetranslate }) {
 
 // Memoized: queue ticks and selection changes re-render EpisodesTab, a row only when its own episode,
 // selection, busy state, or queue phase/progress changes (the handlers passed in are stable).
-const Row = memo(function Row({ ep, projectName, selected, entryPhase, entryProgress, busy, onToggle, onTranslate, onRetranslate, onAction }) {
+const Row = memo(function Row({ rowKey, registerRow, showTopBorder, ep, projectName, selected, entryPhase, entryProgress, busy, onToggle, onTranslate, onRetranslate, onAction }) {
     const hasSource = hasSourceSubtitle(ep);
     const hasMedia = !!(ep.has_media || ep.metadata?.arr_media_path);
     const title = episodeTitle(ep);
     const date = lastTranslated(ep);
+    const setRowRef = useCallback((el) => {
+        registerRow?.(rowKey, el);
+    }, [registerRow, rowKey]);
     const menuItems = useMemo(() => [
         { label: 'Extract subtitle from video…', icon: Layers, hidden: !hasMedia, onClick: () => onAction('tracks', ep) },
         { label: 'Write subtitle file next to the video', icon: FolderOutput, hidden: !ep.translated || !hasMedia, onClick: () => onAction('export', ep) },
@@ -105,7 +111,10 @@ const Row = memo(function Row({ ep, projectName, selected, entryPhase, entryProg
         { label: 'Delete translation', icon: Trash2, danger: true, hidden: !ep.translated, onClick: () => onAction('delete', ep) },
     ], [ep, hasMedia, hasSource, onAction]);
     return (
-        <div className={`${GRID} px-4 py-2.5 ${selected ? 'bg-indigo-50/60 dark:bg-indigo-950/20' : ''}`}>
+        <div
+            ref={setRowRef}
+            className={`${GRID} px-4 py-2.5 ${showTopBorder ? 'border-t border-gray-100 dark:border-gray-750' : ''} ${selected ? 'bg-indigo-50/60 dark:bg-indigo-950/20' : ''}`}
+        >
             <input type="checkbox" checked={selected} onChange={(e) => onToggle(ep.name, e.nativeEvent.shiftKey)}
                 aria-label={`Select ${ep.name}`} className="h-4 w-4 rounded border-gray-300 text-indigo-600" />
             <div className="min-w-0">
@@ -146,14 +155,50 @@ function SeasonCheckbox({ names, selected, onToggle, label = 'Select the whole s
         aria-label={label} title={label} className="h-4 w-4 rounded border-gray-300 text-indigo-600" />;
 }
 
+const SeasonHeaderRow = memo(function SeasonHeaderRow({ rowKey, registerRow, season, names, total, isCollapsed, isFirst, selected, onToggleMultiple, onToggleSeason }) {
+    const setRowRef = useCallback((el) => {
+        registerRow?.(rowKey, el);
+    }, [registerRow, rowKey]);
+    return (
+        <div
+            ref={setRowRef}
+            className={`flex items-center gap-3 border-b border-gray-100 bg-gray-50 px-4 py-2 dark:border-gray-750 dark:bg-gray-900/40 ${isFirst ? '' : 'border-t'}`}
+        >
+            <SeasonCheckbox names={names} selected={selected} onToggle={() => onToggleMultiple(names)} />
+            <button type="button" onClick={() => onToggleSeason(season)} aria-expanded={!isCollapsed}
+                className="flex flex-1 items-center gap-2 text-left text-sm font-semibold text-gray-900 dark:text-white">
+                {isCollapsed ? <ChevronRight size={16} /> : <ChevronDown size={16} />}
+                {seasonLabel(season)}
+            </button>
+            <span className="text-xs tabular-nums text-gray-500 dark:text-gray-400">{total.done} / {total.total} translated</span>
+        </div>
+    );
+});
+
 const EpisodesTab = ({
     projectName, episodes, selection, queue, busy,
     onTranslate, onAction, onUpload, onBulk,
 }) => {
     const [search, setSearch] = useState('');
+    const deferredSearch = useDeferredValue(search);
     const [filter, setFilter] = useState('all');
     const [collapsed, setCollapsed] = useState({});
     const { selected, toggleEpisode, toggleMultiple, clearSelection } = selection;
+
+    // Derive a stable membership key from active episode names so progress-only queue ticks
+    // do not recompute counts, visible, visibleNames, seasons, or flattened virtual items.
+    const queueMembershipKey = useMemo(() => {
+        if (!queue || queue.size === 0) return '';
+        const names = [];
+        queue.forEach((_, name) => names.push(name));
+        names.sort();
+        return names.join('\0');
+    }, [queue]);
+
+    const activeQueueNames = useMemo(() => {
+        if (!queueMembershipKey) return EMPTY_SET;
+        return new Set(queueMembershipKey.split('\0'));
+    }, [queueMembershipKey]);
 
     const counts = useMemo(() => {
         let translated = 0;
@@ -164,7 +209,7 @@ const EpisodesTab = ({
             const ep = episodes[i];
             if (ep.translated) translated += 1;
             if (!ep.translated || gapInfo(ep).missing > 0) missing += 1;
-            if (queue.get(ep.name)) progress += 1;
+            if (activeQueueNames.has(ep.name)) progress += 1;
             if (!hasSourceSubtitle(ep)) nosub += 1;
         }
         return {
@@ -174,13 +219,15 @@ const EpisodesTab = ({
             progress,
             nosub,
         };
-    }, [episodes, queue]);
+    }, [episodes, activeQueueNames]);
+
+    const filterActiveQueueNames = filter === 'progress' ? activeQueueNames : EMPTY_SET;
 
     const visible = useMemo(() => {
-        const q = search.trim().toLowerCase();
-        return episodes.filter(ep => matchesFilter(ep, filter, queue.get(ep.name))
+        const q = deferredSearch.trim().toLowerCase();
+        return episodes.filter(ep => matchesFilter(ep, filter, filterActiveQueueNames.has(ep.name))
             && (!q || ep.name.toLowerCase().includes(q) || episodeTitle(ep).toLowerCase().includes(q)));
-    }, [episodes, search, filter, queue]);
+    }, [episodes, deferredSearch, filter, filterActiveQueueNames]);
 
     const visibleRef = useRef(visible);
     visibleRef.current = visible;
@@ -223,8 +270,69 @@ const EpisodesTab = ({
         return t;
     }, [episodes]);
 
-    const toggleSeason = (n) => setCollapsed(prev => ({ ...prev, [n]: !prev[n] }));
+    const toggleSeason = useCallback((n) => setCollapsed(prev => ({ ...prev, [n]: !prev[n] })), []);
     const showSeasonHeaders = seasons.length > 1 || (seasons.length === 1 && seasons[0][0] > 0);
+
+    const flatItems = useMemo(() => {
+        const items = [];
+        for (let sIdx = 0; sIdx < seasons.length; sIdx += 1) {
+            const [n, eps, names] = seasons[sIdx];
+            const total = totalsBySeason.get(n) || { done: 0, total: eps.length };
+            const isCollapsed = !!collapsed[n] && showSeasonHeaders;
+            if (showSeasonHeaders) {
+                items.push({
+                    type: 'season',
+                    key: `season-${n}`,
+                    season: n,
+                    names,
+                    total,
+                    isCollapsed,
+                    isFirst: items.length === 0,
+                });
+            }
+            if (!isCollapsed) {
+                for (let eIdx = 0; eIdx < eps.length; eIdx += 1) {
+                    const ep = eps[eIdx];
+                    items.push({
+                        type: 'episode',
+                        key: `ep-${ep.name}`,
+                        ep,
+                        showTopBorder: eIdx > 0,
+                    });
+                }
+            }
+        }
+        return items;
+    }, [seasons, showSeasonHeaders, collapsed, totalsBySeason]);
+
+    const getVirtualItemKey = useCallback((index) => flatItems[index]?.key ?? `idx-${index}`, [flatItems]);
+
+    const {
+        scrollContainerRef,
+        listContainerRef,
+        startIndex,
+        endIndex,
+        topSpacerHeight,
+        bottomSpacerHeight,
+        handleScroll,
+        registerRow,
+        resetScroll,
+    } = useVirtualList({
+        count: flatItems.length,
+        getItemKey: getVirtualItemKey,
+        estimateSize: 56,
+        overscan: 8,
+        fallbackCount: 40,
+    });
+
+    const renderedItems = useMemo(
+        () => flatItems.slice(startIndex, endIndex),
+        [flatItems, startIndex, endIndex]
+    );
+
+    useEffect(() => {
+        resetScroll();
+    }, [filter, deferredSearch, projectName, resetScroll]);
 
     return (
         <div className="space-y-4">
@@ -253,54 +361,72 @@ const EpisodesTab = ({
             </Card>
 
             <Card padded={false}>
-                {visible.length === 0 ? (
-                    <EmptyState icon={Film}
-                        title={episodes.length === 0 ? 'No episodes yet' : 'No episodes match'}
-                        description={episodes.length === 0 ? 'Sync the title with Sonarr/Radarr, or upload subtitle files.' : 'Try another filter or clear the search.'} />
-                ) : (
-                    <div role="table" aria-label="Episodes">
-                        <div role="row" className={`${GRID} hidden border-b border-gray-100 px-4 py-2 text-xs font-medium uppercase tracking-wide text-gray-500 dark:border-gray-750 dark:text-gray-400 md:grid`}>
-                            <SeasonCheckbox names={visibleNames} selected={selected} onToggle={() => toggleMultiple(visibleNames)} label="Select every episode shown" />
-                            <span>Episode</span><span>Status</span><span>Lines</span><span>Last translated</span><span className="text-right">Actions</span>
+                <div
+                    ref={scrollContainerRef}
+                    onScroll={handleScroll}
+                    data-testid="episodes-list-scroll"
+                    style={{ overflowAnchor: 'none' }}
+                    className="max-h-[70vh] overflow-y-auto rounded-xl"
+                >
+                    {visible.length === 0 ? (
+                        <EmptyState icon={Film}
+                            title={episodes.length === 0 ? 'No episodes yet' : 'No episodes match'}
+                            description={episodes.length === 0 ? 'Sync the title with Sonarr/Radarr, or upload subtitle files.' : 'Try another filter or clear the search.'} />
+                    ) : (
+                        <div role="table" aria-label="Episodes">
+                            <div role="row" className={`${GRID} sticky top-0 z-10 hidden border-b border-gray-100 bg-white/95 px-4 py-2 text-xs font-medium uppercase tracking-wide text-gray-500 backdrop-blur-sm dark:border-gray-750 dark:bg-gray-850/95 dark:text-gray-400 md:grid`}>
+                                <SeasonCheckbox names={visibleNames} selected={selected} onToggle={() => toggleMultiple(visibleNames)} label="Select every episode shown" />
+                                <span>Episode</span><span>Status</span><span>Lines</span><span>Last translated</span><span className="text-right">Actions</span>
+                            </div>
+                            <div ref={listContainerRef}>
+                                {topSpacerHeight > 0 && (
+                                    <div aria-hidden="true" data-virtual-spacer="top" style={{ height: topSpacerHeight }} />
+                                )}
+                                {renderedItems.map((item) => {
+                                    if (item.type === 'season') {
+                                        return (
+                                            <SeasonHeaderRow
+                                                key={item.key}
+                                                rowKey={item.key}
+                                                registerRow={registerRow}
+                                                season={item.season}
+                                                names={item.names}
+                                                total={item.total}
+                                                isCollapsed={item.isCollapsed}
+                                                isFirst={item.isFirst}
+                                                selected={selected}
+                                                onToggleMultiple={toggleMultiple}
+                                                onToggleSeason={toggleSeason}
+                                            />
+                                        );
+                                    }
+                                    const entry = queue.get(item.ep.name);
+                                    return (
+                                        <Row
+                                            key={item.key}
+                                            rowKey={item.key}
+                                            registerRow={registerRow}
+                                            showTopBorder={item.showTopBorder}
+                                            ep={item.ep}
+                                            projectName={projectName}
+                                            busy={busy}
+                                            selected={selected.has(item.ep.name)}
+                                            entryPhase={entry?.phase ?? null}
+                                            entryProgress={entry?.progress ?? null}
+                                            onToggle={handleToggle}
+                                            onTranslate={handleTranslateRow}
+                                            onRetranslate={handleRetranslateRow}
+                                            onAction={onAction}
+                                        />
+                                    );
+                                })}
+                                {bottomSpacerHeight > 0 && (
+                                    <div aria-hidden="true" data-virtual-spacer="bottom" style={{ height: bottomSpacerHeight }} />
+                                )}
+                            </div>
                         </div>
-                        {seasons.map(([n, eps, names]) => {
-                            const total = totalsBySeason.get(n) || { done: 0, total: eps.length };
-                            const isCollapsed = !!collapsed[n] && showSeasonHeaders;
-                            return (
-                                <div key={n}>
-                                    {showSeasonHeaders && (
-                                        <div className="flex items-center gap-3 border-y border-gray-100 bg-gray-50 px-4 py-2 first:border-t-0 dark:border-gray-750 dark:bg-gray-900/40">
-                                            <SeasonCheckbox names={names} selected={selected} onToggle={() => toggleMultiple(names)} />
-                                            <button type="button" onClick={() => toggleSeason(n)} aria-expanded={!isCollapsed}
-                                                className="flex flex-1 items-center gap-2 text-left text-sm font-semibold text-gray-900 dark:text-white">
-                                                {isCollapsed ? <ChevronRight size={16} /> : <ChevronDown size={16} />}
-                                                {seasonLabel(n)}
-                                            </button>
-                                            <span className="text-xs tabular-nums text-gray-500 dark:text-gray-400">{total.done} / {total.total} translated</span>
-                                        </div>
-                                    )}
-                                    {!isCollapsed && (
-                                        <div className="divide-y divide-gray-100 dark:divide-gray-750">
-                                            {eps.map(ep => {
-                                                const entry = queue.get(ep.name);
-                                                return (
-                                                    <Row key={ep.name} ep={ep} projectName={projectName} busy={busy}
-                                                        selected={selected.has(ep.name)}
-                                                        entryPhase={entry?.phase ?? null}
-                                                        entryProgress={entry?.progress ?? null}
-                                                        onToggle={handleToggle}
-                                                        onTranslate={handleTranslateRow}
-                                                        onRetranslate={handleRetranslateRow}
-                                                        onAction={onAction} />
-                                                );
-                                            })}
-                                        </div>
-                                    )}
-                                </div>
-                            );
-                        })}
-                    </div>
-                )}
+                    )}
+                </div>
             </Card>
 
             {selected.size > 0 && (

@@ -33,6 +33,22 @@ vi.mock('../api', () => ({
 let mockJobsValue = null;
 vi.mock('../context/JobContext', () => ({
     useJobs: () => mockJobsValue,
+    useJobActions: () => ({
+        cancelJob: (...args) => mockJobsValue?.cancelJob?.(...args),
+        removeJob: (...args) => mockJobsValue?.removeJob?.(...args),
+        refresh: (...args) => mockJobsValue?.refresh?.(...args),
+    }),
+    useJobSelector: (selector) => selector({
+        snapshot: mockJobsValue?.snapshot ?? null,
+        activeJobs: mockJobsValue?.activeJobs ?? {},
+    }),
+    useJobStore: () => ({
+        getSnapshot: () => ({
+            snapshot: mockJobsValue?.snapshot ?? null,
+            activeJobs: mockJobsValue?.activeJobs ?? {},
+        }),
+        subscribe: () => () => {},
+    }),
     useWsConnected: () => true,
 }));
 

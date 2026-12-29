@@ -88,6 +88,8 @@ export const useGlossaryState = ({
     const cachedFacetsRef = useRef(null);
     const pinnedEditUidsRef = useRef(new Set());
     const lastFilterKeyRef = useRef('');
+    const pendingInlineEditRef = useRef(null);
+    const cachedFilteredRef = useRef(null);
     const getTerms = useCallback(() => termsRef.current, []);
 
     const findIndexByUid = useCallback((list, uid) => {
@@ -221,6 +223,12 @@ export const useGlossaryState = ({
             pinnedEditUidsRef.current.add(uid);
             const next = prev.slice();
             next[idx] = { ...next[idx], [field]: value };
+            pendingInlineEditRef.current = {
+                prevTerms: prev,
+                nextTerms: next,
+                uid,
+                index: idx,
+            };
             if (!FACET_FIELDS.has(field)) {
                 skipFacetForTermsRef.current = next;
             }
@@ -433,13 +441,43 @@ export const useGlossaryState = ({
             pinnedEditUidsRef.current.clear();
             lastFilterKeyRef.current = filterKey;
         }
+        const cached = cachedFilteredRef.current;
+        if (cached && cached.terms === terms && cached.filterKey === filterKey) {
+            return cached.items;
+        }
+        const pending = pendingInlineEditRef.current;
+        if (
+            cached &&
+            cached.filterKey === filterKey &&
+            pending &&
+            pending.prevTerms === cached.terms &&
+            pending.nextTerms === terms
+        ) {
+            const filteredIdx = cached.uidToFilteredIndex.get(pending.uid);
+            if (filteredIdx !== undefined) {
+                const patched = cached.items.slice();
+                patched[filteredIdx] = { term: terms[pending.index], index: pending.index };
+                cachedFilteredRef.current = {
+                    terms,
+                    filterKey,
+                    items: patched,
+                    uidToFilteredIndex: cached.uidToFilteredIndex,
+                };
+                pendingInlineEditRef.current = null;
+                return patched;
+            }
+        }
+        pendingInlineEditRef.current = null;
+
         const pinnedUids = pinnedEditUidsRef.current;
         const q = deferredSearchFilter.toLowerCase();
         const normalizedTypeFilter = typeFilter === 'All' ? null : normalizeType(typeFilter);
         const result = [];
+        const uidToFilteredIndex = new Map();
         for (let index = 0; index < terms.length; index++) {
             const term = terms[index];
             if (pinnedUids.has(term._uid)) {
+                uidToFilteredIndex.set(term._uid, result.length);
                 result.push({ term, index });
                 continue;
             }
@@ -456,15 +494,25 @@ export const useGlossaryState = ({
 
             if (normalizedTypeFilter !== null && normalizeType(term.type) !== normalizedTypeFilter) continue;
 
+            uidToFilteredIndex.set(term._uid, result.length);
             result.push({ term, index });
         }
+        cachedFilteredRef.current = {
+            terms,
+            filterKey,
+            items: result,
+            uidToFilteredIndex,
+        };
         return result;
     }, [terms, deferredSearchFilter, sourceFilter, typeFilter]);
 
+    const filteredTermsRef = useRef(filteredTerms);
+    filteredTermsRef.current = filteredTerms;
+
     const toggleSelectAllFiltered = useCallback(() => {
-        const visibleUids = filteredTerms.map(t => t.term._uid);
-        const allSelected = visibleUids.length > 0 && selectedTerms.size >= visibleUids.length && visibleUids.every(uid => selectedTerms.has(uid));
+        const visibleUids = filteredTermsRef.current.map(t => t.term._uid);
         setSelectedTerms(prev => {
+            const allSelected = visibleUids.length > 0 && prev.size >= visibleUids.length && visibleUids.every(uid => prev.has(uid));
             const next = new Set(prev);
             if (allSelected) {
                 visibleUids.forEach(uid => next.delete(uid));
@@ -473,7 +521,7 @@ export const useGlossaryState = ({
             }
             return next;
         });
-    }, [filteredTerms, selectedTerms]);
+    }, []);
 
     // Bulk actions
     const handleBulkPromote = useCallback(async () => {

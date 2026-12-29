@@ -15,6 +15,13 @@ const mockJobsState = {
 };
 vi.mock('../context/JobContext', () => ({
     useJobs: () => mockJobsState,
+    useJobActions: () => ({
+        cancelJob: (...args) => mockJobsState.cancelJob(...args),
+        removeJob: (...args) => mockJobsState.removeJob(...args),
+        refresh: (...args) => mockJobsState.refresh(...args),
+    }),
+    useJobSelector: (selector) => selector(mockJobsState),
+    useJobStore: () => ({ getSnapshot: () => mockJobsState, subscribe: () => () => {} }),
     useWsConnected: () => false,
 }));
 
@@ -443,5 +450,42 @@ describe('QueueLogsModal virtualization, copy, and ActivityPage polling isolatio
         });
 
         expect(modalCommits).toBeGreaterThan(commitsAfterOpen);
+    });
+
+    it('preserves fetched queue logs when synthesized bg_ card has empty logs', async () => {
+        const fetchedLines = ['[queue] Loaded episode', '[queue] Translating batch 1'];
+        mockJobsState.activeJobs = {
+            bg_42: { id: 'bg_42', status: 'running', progress: 25, logs: [] },
+        };
+        api.getQueue.mockResolvedValue({
+            status: 200,
+            headers: { etag: 'W/"q-2"' },
+            data: {
+                items: [{ id: 42, status: 'running', title: 'Episode 42' }],
+                summary: {},
+                rate_limits: {},
+                paused: false,
+            },
+        });
+        api.getQueueItemLogs.mockResolvedValue({ data: { logs: fetchedLines } });
+
+        render(
+            <MemoryRouter>
+                <ActivityPage />
+            </MemoryRouter>
+        );
+        await act(async () => {
+            await Promise.resolve();
+            await Promise.resolve();
+        });
+
+        await act(async () => {
+            fireEvent.click(screen.getByRole('button', { name: /View Logs 42/i }));
+            await Promise.resolve();
+        });
+
+        expect(api.getQueueItemLogs).toHaveBeenCalledWith(42);
+        expect(screen.getByText('[queue] Loaded episode')).toBeInTheDocument();
+        expect(screen.getByText('[queue] Translating batch 1')).toBeInTheDocument();
     });
 });
