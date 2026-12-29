@@ -777,4 +777,38 @@ def test_list_prioritized_pagination_boundaries_and_search(store, clock):
     assert empty == [] and total_zero == 9
 
 
+# --- compare-and-swap (CAS) expected_states guard (P1-3) --------------------
+
+
+def test_transition_expected_states_cas_guard(store):
+    item, _ = detect(store, file_id=1, item_id=1)
+
+    # Mismatched expected_states is a strict no-op returning None.
+    assert store.transition(item["id"], "translating", expected_states=("checking",)) is None
+    unchanged = store.get(item["id"])
+    assert unchanged["state"] == "waiting"
+    assert len(unchanged["events"]) == 1
+
+    # Matching expected_states transitions atomically (tuple or single string).
+    moved = store.transition(item["id"], "checking", message="checking", expected_states=("waiting", "failed"))
+    assert moved is not None and moved["state"] == "checking"
+
+    # Concurrent terminal transition blocks stale checking -> translating.
+    store.transition(item["id"], "superseded", reason="newer_file")
+    assert store.transition(item["id"], "translating", expected_states=("checking",)) is None
+    assert store.transition(item["id"], "done", expected_states="checking") is None
+    assert store.get(item["id"])["state"] == "superseded"
+
+
+def test_schedule_retry_expected_states_cas_guard(store):
+    item, _ = detect(store, file_id=1, item_id=1)
+    store.transition(item["id"], "checking")
+    store.transition(item["id"], "gone", reason="deleted")
+
+    assert store.schedule_retry(item["id"], "boom", 60, 4, expected_states=("checking",)) is None
+    current = store.get(item["id"])
+    assert current["state"] == "gone" and current["attempts"] == 0
+
+
+
 

@@ -1701,4 +1701,55 @@ async def test_reconcile_concurrent_sources_failure_isolation_and_deterministic_
     ]
 
 
+# --- P1-9: Bounded ArrMediaInfo._cache LRU + TTL eviction --------------------
+
+
+@pytest.mark.asyncio
+async def test_arr_media_info_cache_bounds_size_with_lru_and_ttl_eviction(monkeypatch):
+    from services.autopilot import watcher as watcher_module
+
+    now = [100.0]
+    monkeypatch.setattr(watcher_module.time, "monotonic", lambda: now[0])
+
+    default_info = ArrMediaInfo()
+    assert default_info._max_entries == watcher_module.MEDIA_INFO_CACHE_MAX == 2048
+
+    info = ArrMediaInfo(ttl_seconds=60.0, max_entries=3)
+    calls = []
+
+    async def make_fetch(key_label):
+        calls.append(key_label)
+        return {"v": key_label}
+
+    # Populate 3 entries: k1, k2, k3
+    assert await info._cached(("ep", 1), lambda: make_fetch("k1")) == {"v": "k1"}
+    now[0] += 1.0
+    assert await info._cached(("ep", 2), lambda: make_fetch("k2")) == {"v": "k2"}
+    now[0] += 1.0
+    assert await info._cached(("ep", 3), lambda: make_fetch("k3")) == {"v": "k3"}
+    assert len(info._cache) == 3
+
+    # Touch k1 to promote it to MRU (LRU order becomes k2, k3, k1)
+    assert await info._cached(("ep", 1), lambda: make_fetch("k1-miss")) == {"v": "k1"}
+    assert calls == ["k1", "k2", "k3"]
+
+    # Adding k4 evicts LRU entry k2 while keeping k1, k3, k4
+    now[0] += 1.0
+    assert await info._cached(("ep", 4), lambda: make_fetch("k4")) == {"v": "k4"}
+    assert len(info._cache) == 3
+    assert ("ep", 2) not in info._cache
+    assert {("ep", 1), ("ep", 3), ("ep", 4)} == set(info._cache.keys())
+
+    # Advance past TTL for k1/k3/k4: expired entries are swept before LRU eviction on insert
+    now[0] += 120.0
+    assert await info._cached(("ep", 5), lambda: make_fetch("k5")) == {"v": "k5"}
+    assert list(info._cache.keys()) == [("ep", 5)]
+
+    # Reading an expired entry removes it and refetches
+    now[0] += 120.0
+    assert await info._cached(("ep", 5), lambda: make_fetch("k5-fresh")) == {"v": "k5-fresh"}
+    assert calls[-1] == "k5-fresh"
+
+
+
 

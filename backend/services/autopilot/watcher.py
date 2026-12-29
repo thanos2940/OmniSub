@@ -6,6 +6,7 @@ history polling (``poll_once``), the library walk (``reconcile_once``) and webho
 """
 
 import asyncio
+from collections import OrderedDict
 import logging
 import os
 import threading
@@ -37,6 +38,7 @@ BACKOFF_SECONDS = (60, 120, 300, 600)
 # given up on after this many polls instead of blocking the cursor forever.
 MAX_RECORD_ATTEMPTS = 5
 MEDIA_INFO_TTL_SECONDS = 300
+MEDIA_INFO_CACHE_MAX = 2048
 SONARR_RECONCILE_CONCURRENCY = 8
 RECONCILE_IO_CONCURRENCY = 8
 LIVE_STATES = ("waiting", "checking", "extracting", "translating", "no_source", "failed")
@@ -1652,18 +1654,35 @@ class ArrMediaInfo:
     """
 
     def __init__(self, config_provider: Optional[Callable[[], Dict]] = None,
-                 ttl_seconds: float = MEDIA_INFO_TTL_SECONDS):
+                 ttl_seconds: float = MEDIA_INFO_TTL_SECONDS,
+                 max_entries: int = MEDIA_INFO_CACHE_MAX):
         self._config_provider = config_provider
         self._ttl = ttl_seconds
-        self._cache: Dict[Tuple, Tuple[float, Any]] = {}
+        self._max_entries = max(1, int(max_entries))
+        self._cache: "OrderedDict[Tuple, Tuple[float, Any]]" = OrderedDict()
+
+    def _evict_expired(self, now: float) -> None:
+        expired = [k for k, (ts, _) in self._cache.items() if now - ts >= self._ttl]
+        for k in expired:
+            self._cache.pop(k, None)
 
     async def _cached(self, key: Tuple, fetch):
+        now = time.monotonic()
         hit = self._cache.get(key)
-        if hit and time.monotonic() - hit[0] < self._ttl:
-            return hit[1]
+        if hit is not None:
+            if now - hit[0] < self._ttl:
+                self._cache.move_to_end(key)
+                return hit[1]
+            self._cache.pop(key, None)
         value = await fetch()
         if value is not None:
-            self._cache[key] = (time.monotonic(), value)
+            now = time.monotonic()
+            self._cache[key] = (now, value)
+            self._cache.move_to_end(key)
+            if len(self._cache) > self._max_entries:
+                self._evict_expired(now)
+                while len(self._cache) > self._max_entries:
+                    self._cache.popitem(last=False)
         return value
 
     async def _tag_names(self, source: str, arr, ids) -> List[str]:
