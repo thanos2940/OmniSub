@@ -955,6 +955,12 @@ class TestTagNestingAndMarkedUpLabeledBlocks:
         ("<i>EN: Hello\nEL: Γεια</i>", "<i>Hello</i>"),
         (r"{\an8}EN: Hello" + "\nEL: Γεια", r"{\an8}Hello"),
         (r"<i>{\an8}EN: Hello" + "\nEL: Γεια</i>", r"<i>{\an8}Hello</i>"),
+        (r"{\an8}<i>Hello -> Γεια</i>", r"{\an8}<i>Hello</i>"),
+        (r"{\an8}<i>EN: Hello" + "\nEL: Γεια</i>", r"{\an8}<i>Hello</i>"),
+        (r"{\an8}Hello -> {\i1}Γεια", r"{\an8}{\i1}Hello"),
+        ("<i>Hello -> Γεια\nWorld -> Κόσμε</i>", "<i>Hello\nWorld</i>"),
+        ("<i>12| Γεια σου</i>", "<i>Hello</i>"),
+        (r"{\an8}<i>EN: Hello CURRENT: Γεια CORRECTED: Καλημέρα</i>", r"{\an8}<i>Hello</i>"),
     ])
     def test_sanitized_marked_up_outputs_pass_validate_line(self, raw_output, source_text):
         from utils.qc_funnel import validate_line
@@ -966,6 +972,144 @@ class TestTagNestingAndMarkedUpLabeledBlocks:
             target_lang_code="el",
         )
         assert validate_line(source_text, sanitized, "el") == []
+
+
+class TestTagNestingOrderLeakOrderAndGreekCodes:
+    """Regression tests for order-preserving HTML/ASS nesting, markup-wrapped leaks, and Greek code variants."""
+
+    @pytest.mark.parametrize("text, source_text, target_lang, target_lang_code, expected", [
+        # ASS outside HTML: arrow leaks and labeled blocks preserve outer ASS + inner HTML
+        (r"{\an8}<i>Hello -> Γεια</i>", r"{\an8}<i>Hello</i>", "Greek", "el", r"{\an8}<i>Γεια</i>"),
+        (r"{\an8}<i>EN: Hello" + "\nEL: Γεια</i>", r"{\an8}<i>Hello</i>", "Greek", "el", r"{\an8}<i>Γεια</i>"),
+        (r"{\an8}<i>Hello</i> -> {\an8}<i>Γεια</i>", r"{\an8}<i>Hello</i>", "Greek", "el", r"{\an8}<i>Γεια</i>"),
+        # Distinct inline ASS tag after {\an8} must not drop {\an8}
+        (r"{\an8}Hello -> {\i1}Γεια", r"{\an8}{\i1}Hello", "Greek", "el", r"{\an8}{\i1}Γεια"),
+        (r"{\an8}EN: Hello" + "\n" + r"EL: {\i1}Γεια", r"{\an8}{\i1}Hello", "Greek", "el", r"{\an8}{\i1}Γεια"),
+        # Duplicate {\an8} suppression still holds
+        (r"{\an8}Hello -> {\an8}Γεια", r"{\an8}Hello", "Greek", "el", r"{\an8}Γεια"),
+        # Cue-wide multi-line HTML wrappers unwrap before line splitting and reattach cleanly
+        ("<i>Hello -> Γεια\nWorld -> Κόσμε</i>", "<i>Hello\nWorld</i>", "Greek", "el", "<i>Γεια\nΚόσμε</i>"),
+        (
+            r"{\an8}<i>Hello -> Γεια" + "\nWorld -> Κόσμε</i>",
+            r"{\an8}<i>Hello" + "\nWorld</i>",
+            "Greek",
+            "el",
+            r"{\an8}<i>Γεια" + "\nΚόσμε</i>",
+        ),
+        # Separate per-line HTML tags must not be treated as a single cue-wide wrapper
+        ("<i>Hello -> Γεια</i>\n<i>World -> Κόσμε</i>", "<i>Hello</i>\n<i>World</i>", "Greek", "el", "<i>Γεια</i>\n<i>Κόσμε</i>"),
+        # Markup-wrapped prompt leaks are salvaged while preserving outer markup
+        ("<i>12| Γεια σου</i>", "<i>Hello</i>", "Greek", "el", "<i>Γεια σου</i>"),
+        (r"{\an8}12| Γεια σου", r"{\an8}Hello", "Greek", "el", r"{\an8}Γεια σου"),
+        (r"<i>{\an8}12| Γεια σου</i>", r"<i>{\an8}Hello</i>", "Greek", "el", r"<i>{\an8}Γεια σου</i>"),
+        (
+            r"<i>{\an8}EN: Hello CURRENT: Γεια CORRECTED: Καλημέρα</i>",
+            r"<i>{\an8}Hello</i>",
+            "Greek",
+            "el",
+            r"<i>{\an8}Καλημέρα</i>",
+        ),
+        (
+            r"{\an8}<i>EN: Hello CURRENT: Γεια CORRECTED: Καλημέρα</i>",
+            r"{\an8}<i>Hello</i>",
+            "Greek",
+            "el",
+            r"{\an8}<i>Καλημέρα</i>",
+        ),
+        # Legitimate numbered source wrapped in markup stays protected
+        ("<i>12| Hello</i>", "<i>12| Hello</i>", "Greek", "el", "<i>12| Hello</i>"),
+        # Unsalvageable markup-wrapped prompt leaks return empty string (never bare tags)
+        ("<i>[prev] Previous line</i>", "<i>Hello</i>", "Greek", "el", ""),
+        (r"{\an8}[prev] Previous line", r"{\an8}Hello", "Greek", "el", ""),
+        ("<i>[S01E04] Previously on the show</i>", "<i>Hello</i>", "Greek", "el", ""),
+        ("<i>12| Wrong English line</i>", "<i>Hello</i>", "Greek", "el", ""),
+    ])
+    def test_order_preserving_markup_and_wrapped_leaks(
+        self, text, source_text, target_lang, target_lang_code, expected
+    ):
+        assert sanitize_translation_text(
+            text,
+            source_text=source_text,
+            target_lang=target_lang,
+            target_lang_code=target_lang_code,
+        ) == expected
+
+    @pytest.mark.parametrize("code", ["el", "EL", "ell", "gre", "grk", "el-GR"])
+    def test_greek_question_marks_across_greek_code_variants(self, code):
+        assert sanitize_translation_text(
+            "<i>Πώς είσαι?</i>",
+            source_text="<i>How are you?</i>",
+            target_lang_code=code,
+        ) == "<i>Πώς είσαι;</i>"
+
+    @pytest.mark.parametrize("code", ["es", "ES", "spa"])
+    def test_non_greek_codes_keep_latin_question_mark(self, code):
+        assert sanitize_translation_text(
+            "¿Cómo estás?",
+            source_text="How are you?",
+            target_lang_code=code,
+        ) == "¿Cómo estás?"
+
+
+class TestTextRepairFalseLeakPrevention:
+    """Regression tests ensuring salvage_leak does not wipe valid dual-format or marked-up numeric cues."""
+
+    @pytest.mark.parametrize("text, source_text, target_lang, target_lang_code, expected", [
+        # Lowercase prose words matching reviewer label names inside dual-format cues
+        (
+            "EN: The issue: power is out.\nEL: Το πρόβλημα: κόπηκε το ρεύμα.",
+            "The issue: power is out.",
+            "Greek",
+            "el",
+            "Το πρόβλημα: κόπηκε το ρεύμα.",
+        ),
+        (
+            "EN: Current: 5A\nEL: Ρεύμα: 5A",
+            "Current: 5A",
+            "Greek",
+            "el",
+            "Ρεύμα: 5A",
+        ),
+        # Script-neutral dual-format pairs in non-Latin target languages
+        ("EN: OK\nEL: OK", "OK", "Greek", "el", "OK"),
+        ("EN: OK EL: OK", "OK", "Greek", "el", "OK"),
+        ("EN: 100% | Greek: 100%", "100%", "Greek", "el", "100%"),
+        ("EN: OK\nJA: OK", "OK", "Japanese", "ja", "OK"),
+        # Numbered cues with ASS or HTML markup wrapping numeric/symbol text
+        (r"12| {\an8}100%", "100%", "Greek", "el", r"{\an8}100%"),
+        ('12| <font color="#fff">100%</font>', "100%", "Greek", "el", '<font color="#fff">100%</font>'),
+        ("12| <i>100%</i>", "100%", "Greek", "el", "<i>100%</i>"),
+    ])
+    def test_valid_cues_not_wiped_by_salvage_leak(
+        self, text, source_text, target_lang, target_lang_code, expected
+    ):
+        assert sanitize_translation_text(
+            text,
+            source_text=source_text,
+            target_lang=target_lang,
+            target_lang_code=target_lang_code,
+        ) == expected
+
+    @pytest.mark.parametrize("text, source_text, target_lang, target_lang_code", [
+        # Lone EN: echo without a target label or arrow
+        ("EN: OK", "OK", "Greek", "el"),
+        ("EN: Where were you?", "Where were you?", "Greek", "el"),
+        ("EN: Target: locked.", "Target: locked.", "Greek", "el"),
+        # Uppercase reviewer block without a correction
+        ("EN: Hi CURRENT: Hi ISSUES: untranslated", "Hi", "Greek", "el"),
+        # Numbered cue with real English words inside markup
+        (r"12| {\an8}Hello there", "Hello there", "Greek", "el"),
+        ('12| <font color="#fff">Hello there</font>', "Hello there", "Greek", "el"),
+    ])
+    def test_real_leaks_still_clear_to_empty(
+        self, text, source_text, target_lang, target_lang_code
+    ):
+        assert sanitize_translation_text(
+            text,
+            source_text=source_text,
+            target_lang=target_lang,
+            target_lang_code=target_lang_code,
+        ) == ""
 
 
 

@@ -33,6 +33,22 @@ vi.mock('../api', () => ({
 let mockJobsValue = null;
 vi.mock('../context/JobContext', () => ({
     useJobs: () => mockJobsValue,
+    useJobActions: () => ({
+        cancelJob: (...args) => mockJobsValue?.cancelJob?.(...args),
+        removeJob: (...args) => mockJobsValue?.removeJob?.(...args),
+        refresh: (...args) => mockJobsValue?.refresh?.(...args),
+    }),
+    useJobSelector: (selector) => selector({
+        snapshot: mockJobsValue?.snapshot ?? null,
+        activeJobs: mockJobsValue?.activeJobs ?? {},
+    }),
+    useJobStore: () => ({
+        getSnapshot: () => ({
+            snapshot: mockJobsValue?.snapshot ?? null,
+            activeJobs: mockJobsValue?.activeJobs ?? {},
+        }),
+        subscribe: () => () => {},
+    }),
     useWsConnected: () => true,
 }));
 
@@ -249,7 +265,7 @@ describe('ActivityPage and Autopilot render-churn isolation', () => {
         expect(api.getAgentRunner).not.toHaveBeenCalled();
     });
 
-    it('Case 2: performs 0 non-waiting row renders, 0 ItemDrawer re-renders, and 1 keydown listener attach/detach over 10s', async () => {
+    it('Case 2: performs 0 non-waiting row renders, 0 ItemDrawer re-renders, and 0 window keydown listeners over 10s', async () => {
         const waitingItem = makeItem({
             id: 'wait-1',
             title: 'Waiting Show',
@@ -288,11 +304,11 @@ describe('ActivityPage and Autopilot render-churn isolation', () => {
         // Open ItemDrawer on a done item
         fireEvent.click(screen.getByText('Done Show 1 S01E01'));
         await tick(0);
-        expect(screen.getByRole('dialog', { name: 'Autopilot item' })).toBeInTheDocument();
+        expect(screen.getByRole('dialog', { name: 'Done Show 1 S01E01' })).toBeInTheDocument();
 
         const keydownAddsBefore = addSpy.mock.calls.filter(([evt]) => evt === 'keydown').length;
         const keydownRemovesBefore = removeSpy.mock.calls.filter(([evt]) => evt === 'keydown').length;
-        expect(keydownAddsBefore).toBe(1);
+        expect(keydownAddsBefore).toBe(0);
         expect(keydownRemovesBefore).toBe(0);
 
         // Reset profiler counts after initial mount/drawer open, then advance 10 seconds (10 countdown ticks).
@@ -304,14 +320,14 @@ describe('ActivityPage and Autopilot render-churn isolation', () => {
         expect(profilerCounts.nonWaitingRows).toBe(0);
         expect(profilerCounts.itemDrawer).toBe(0);
 
-        // Close drawer with Escape and verify keydown listener was attached once and detached once.
+        // Close drawer with Escape (handled natively by DialogShell onCancel) with zero window keydown churn.
         fireEvent.keyDown(window, { key: 'Escape' });
-        expect(screen.queryByRole('dialog', { name: 'Autopilot item' })).not.toBeInTheDocument();
+        expect(screen.queryByRole('dialog', { name: 'Done Show 1 S01E01' })).not.toBeInTheDocument();
 
         const keydownAddsTotal = addSpy.mock.calls.filter(([evt]) => evt === 'keydown').length;
         const keydownRemovesTotal = removeSpy.mock.calls.filter(([evt]) => evt === 'keydown').length;
-        expect(keydownAddsTotal).toBe(1);
-        expect(keydownRemovesTotal).toBe(1);
+        expect(keydownAddsTotal).toBe(0);
+        expect(keydownRemovesTotal).toBe(0);
 
         addSpy.mockRestore();
         removeSpy.mockRestore();
@@ -364,10 +380,10 @@ describe('ActivityPage and Autopilot render-churn isolation', () => {
         // Open ItemDrawer on the waiting item, confirm drawer countdown renders, and Escape closes it
         fireEvent.click(screen.getByText('Waiting Show S01E01'));
         await tick(0);
-        expect(screen.getByRole('dialog', { name: 'Autopilot item' })).toBeInTheDocument();
+        expect(screen.getByRole('dialog', { name: 'Waiting Show S01E01' })).toBeInTheDocument();
         expect(screen.getByText('(in 1:52)')).toBeInTheDocument();
 
         fireEvent.keyDown(window, { key: 'Escape' });
-        expect(screen.queryByRole('dialog', { name: 'Autopilot item' })).not.toBeInTheDocument();
+        expect(screen.queryByRole('dialog', { name: 'Waiting Show S01E01' })).not.toBeInTheDocument();
     });
 });

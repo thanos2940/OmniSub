@@ -1,7 +1,7 @@
 import { memo, useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { AlertTriangle, BookPlus, ChevronDown, ChevronRight, Download, Film, FileText, FolderOutput, Languages, Layers, Loader2, MoreHorizontal, RotateCcw, Search, ShieldAlert, Trash2, Upload, Wrench, Clock, ListChecks } from 'lucide-react';
-import { Button, Card, EmptyState, INPUT, OverflowMenu, ProgressBar, StatusChip } from '../../ui';
+import { Button, Card, EmptyState, FileUploadButton, INPUT, OverflowMenu, ProgressBar, StatusChip } from '../../ui';
 import { useVirtualList } from '../../../hooks/useVirtualList';
 import { canTranslate, episodeCode, episodeTitle, formatDate, gapInfo, hasSourceSubtitle, lastTranslated, lineProgress, matchesFilter, seasonLabel, seasonNumber } from '../episodeUtils';
 
@@ -50,7 +50,7 @@ function ProgressCell({ ep, entryPhase, entryProgress }) {
     if (entryPhase === 'running' && entryProgress != null) {
         return (
             <div className="min-w-[6rem] space-y-1">
-                <ProgressBar value={entryProgress} />
+                <ProgressBar value={entryProgress} label={`${ep.name} translation progress`} />
                 <div className="text-xs tabular-nums text-gray-500 dark:text-gray-400">{Math.round(entryProgress)}%</div>
             </div>
         );
@@ -59,7 +59,7 @@ function ProgressCell({ ep, entryPhase, entryProgress }) {
     if (p) {
         return (
             <div className="min-w-[6rem] space-y-1">
-                <ProgressBar value={p.done} max={p.total} tone={p.done === p.total ? 'success' : 'warning'} />
+                <ProgressBar value={p.done} max={p.total} tone={p.done === p.total ? 'success' : 'warning'} label={`${ep.name} translated lines progress`} />
                 <div className="text-xs tabular-nums text-gray-500 dark:text-gray-400">{p.done} / {p.total} lines</div>
             </div>
         );
@@ -353,10 +353,9 @@ const EpisodesTab = ({
                             </button>
                         ))}
                     </div>
-                    <label className="ml-auto inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-lg border border-gray-250 bg-white px-2.5 text-xs font-medium text-gray-800 hover:bg-gray-50 dark:border-gray-700 dark:bg-gray-800 dark:text-gray-100 dark:hover:bg-gray-750">
-                        <input type="file" multiple accept=".srt,.ass,.ssa,.vtt" onChange={onUpload} className="hidden" />
-                        <Upload size={14} /> Upload subtitles
-                    </label>
+                    <FileUploadButton multiple accept=".srt,.ass,.ssa,.vtt" onChange={onUpload} icon={Upload} className="ml-auto">
+                        Upload subtitles
+                    </FileUploadButton>
                 </div>
             </Card>
 
@@ -371,7 +370,8 @@ const EpisodesTab = ({
                     {visible.length === 0 ? (
                         <EmptyState icon={Film}
                             title={episodes.length === 0 ? 'No episodes yet' : 'No episodes match'}
-                            description={episodes.length === 0 ? 'Sync the title with Sonarr/Radarr, or upload subtitle files.' : 'Try another filter or clear the search.'} />
+                            description={episodes.length === 0 ? 'Sync the title with Sonarr/Radarr, or upload subtitle files.' : 'Try another filter or clear the search.'}
+                            action={episodes.length > 0 && <Button onClick={() => { setSearch(''); setFilter('all'); }}>Clear filters</Button>} />
                     ) : (
                         <div role="table" aria-label="Episodes">
                             <div role="row" className={`${GRID} sticky top-0 z-10 hidden border-b border-gray-100 bg-white/95 px-4 py-2 text-xs font-medium uppercase tracking-wide text-gray-500 backdrop-blur-sm dark:border-gray-750 dark:bg-gray-850/95 dark:text-gray-400 md:grid`}>

@@ -1,6 +1,6 @@
-import { useState, useEffect, useMemo, useCallback, useRef, memo } from 'react';
+import { useState, useEffect, useId, useMemo, useCallback, useRef, memo } from 'react';
 import { TERM_TYPES, normalizeGender, normalizeType, typeLabel } from './glossary/termKinds';
-import { Check, Plus, AlertCircle, Trash2, ChevronDown, ChevronUp, Merge } from 'lucide-react';
+import { Plus, AlertCircle, Trash2, ChevronDown, ChevronUp, Merge } from 'lucide-react';
 import { useDialogs } from '../context/DialogContext';
 import { Button, Modal } from './ui';
 
@@ -518,24 +518,28 @@ const GlossaryReviewTermCard = memo(({
     const isMerged = !!mergeTarget;
     const typeColorClass = TYPE_COLORS[normalizeType(term.type)] || TYPE_COLORS.other;
     const displaySimilar = isExpanded ? similar : similar.slice(0, 2);
+    const transInputId = useId();
 
     return (
         <div
-            onClick={() => onToggle(index)}
+            onClick={(e) => {
+                if (e.target.closest('input, select, textarea, button, a, label')) return;
+                onToggle(index);
+            }}
             className={`p-4 rounded-lg border-2 cursor-pointer transition-all ${isSelected
                 ? (isMerged ? 'border-emerald-500 bg-emerald-50 dark:bg-emerald-900/10' : 'border-blue-500 bg-blue-50 dark:bg-blue-900/20')
                 : 'border-gray-200 dark:border-gray-700 hover:border-blue-300 dark:hover:border-blue-700'
                 }`}
         >
             <div className="flex items-start gap-3">
-                <div className={`mt-1 w-5 h-5 rounded border-2 flex items-center justify-center transition-colors shrink-0 ${isSelected
-                    ? (isMerged ? 'border-emerald-500 bg-emerald-500' : 'border-blue-500 bg-blue-500')
-                    : 'border-gray-300 dark:border-gray-600'
-                    }`}>
-                    {isSelected && (
-                        <Check size={14} className="text-white" />
-                    )}
-                </div>
+                <input
+                    type="checkbox"
+                    checked={isSelected}
+                    aria-label={`Select ${term.term || `candidate ${index + 1}`}`}
+                    onChange={() => onToggle(index)}
+                    onClick={(e) => e.stopPropagation()}
+                    className={`mt-1 h-4 w-4 shrink-0 cursor-pointer rounded border-gray-300 dark:border-gray-600 dark:bg-gray-900 focus:ring-indigo-500 ${isMerged ? 'text-emerald-600' : 'text-indigo-600'}`}
+                />
                 <div className="flex-1 min-w-0">
                     {isMerged && (
                         <div className="text-xs font-medium text-emerald-600 dark:text-emerald-400 mb-1 flex items-center gap-1">
@@ -547,10 +551,11 @@ const GlossaryReviewTermCard = memo(({
                         <input
                             type="text"
                             value={term.term}
+                            aria-label={`Term name for candidate ${index + 1}`}
                             onChange={(e) => onTermChange(index, 'term', e.target.value)}
                             onBlur={() => onTermBlur(index, term)}
                             onClick={(e) => e.stopPropagation()}
-                            className="font-bold text-gray-900 dark:text-white bg-transparent border-b border-gray-300 dark:border-gray-600 focus:border-blue-500 outline-none px-1 py-0.5 min-w-[120px]"
+                            className="font-bold text-gray-900 dark:text-white bg-transparent border-b border-gray-300 dark:border-gray-600 focus:border-blue-500 rounded-sm px-1 py-0.5 min-w-[120px]"
                             placeholder="Term"
                         />
                         <select
@@ -558,7 +563,7 @@ const GlossaryReviewTermCard = memo(({
                             aria-label={`Type of ${term.term}`}
                             onChange={(e) => onTermChange(index, 'type', e.target.value)}
                             onClick={(e) => e.stopPropagation()}
-                            className={`text-sm px-2 py-0.5 rounded-full border-none outline-none cursor-pointer ${typeColorClass}`}
+                            className={`text-sm px-2 py-0.5 rounded-full border-none cursor-pointer ${typeColorClass}`}
                         >
                             {TERM_TYPES.map(t => <option key={t} value={t}>{typeLabel(t)}</option>)}
                             {!TERM_TYPES.includes(normalizeType(term.type)) && (
@@ -570,7 +575,7 @@ const GlossaryReviewTermCard = memo(({
                             aria-label={`Gender of ${term.term}`}
                             onChange={(e) => onTermChange(index, 'gender', e.target.value)}
                             onClick={(e) => e.stopPropagation()}
-                            className="text-sm px-2 py-0.5 rounded-full bg-gray-100 dark:bg-gray-700 text-gray-600 dark:text-gray-300 border-none outline-none cursor-pointer"
+                            className="text-sm px-2 py-0.5 rounded-full bg-gray-100 dark:bg-gray-700 text-gray-600 dark:text-gray-300 border-none cursor-pointer"
                         >
                             <option value="">Not set</option>
                             <option value="masculine">Masculine</option>
@@ -580,9 +585,10 @@ const GlossaryReviewTermCard = memo(({
                     </div>
                     <textarea
                         value={term.description}
+                        aria-label={`Description for ${term.term || `candidate ${index + 1}`}`}
                         onChange={(e) => onTermChange(index, 'description', e.target.value)}
                         onClick={(e) => e.stopPropagation()}
-                        className="w-full text-sm text-gray-600 dark:text-gray-400 mb-2 bg-transparent border border-gray-200 dark:border-gray-700 rounded p-2 focus:border-blue-500 outline-none resize-y"
+                        className="w-full text-sm text-gray-600 dark:text-gray-400 mb-2 bg-transparent border border-gray-200 dark:border-gray-700 rounded p-2 focus:border-blue-500 resize-y"
                         rows={2}
                         placeholder="Description"
                     />
@@ -592,14 +598,15 @@ const GlossaryReviewTermCard = memo(({
                         </div>
                     )}
                     <div className="flex items-center gap-2 text-sm">
-                        <span className="text-gray-500 dark:text-gray-400 shrink-0">Translation:</span>
+                        <label htmlFor={transInputId} className="text-gray-500 dark:text-gray-400 shrink-0">Translation:</label>
                         <input
+                            id={transInputId}
                             type="text"
                             value={term.translation}
                             onChange={(e) => onTermChange(index, 'translation', e.target.value)}
                             onBlur={() => onTermBlur(index, term)}
                             onClick={(e) => e.stopPropagation()}
-                            className="font-medium text-indigo-600 dark:text-indigo-400 bg-transparent border-b border-gray-300 dark:border-gray-600 focus:border-indigo-500 outline-none px-1 py-0.5 flex-1"
+                            className="font-medium text-indigo-600 dark:text-indigo-400 bg-transparent border-b border-gray-300 dark:border-gray-600 focus:border-indigo-500 rounded-sm px-1 py-0.5 flex-1"
                             placeholder="Translation"
                         />
                     </div>
