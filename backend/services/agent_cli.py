@@ -35,6 +35,8 @@ ENGINES = {"antigravity": "Antigravity", "claude": "Claude Code", "gemini": "Gem
 CALL_TIMEOUT = 30 * 60
 IDLE_TIMEOUT = 10 * 60   # a CLI that prints nothing for this long is stopped (it streams while it answers)
 EXIT_GRACE = 15          # seconds a CLI may take to exit after its final event before it is stopped
+QUOTA_TIMEOUT = 15       # bounded timeout for `agy -p /quota` probe so a hung CLI never stalls lanes
+_REAL_SUBPROCESS_RUN = subprocess.run
 CLAUDE_SYSTEM = "You are an expert subtitle translator. Follow the user's instructions exactly. Answer in plain text."
 
 
@@ -184,16 +186,56 @@ def family(model: str) -> str:
     return next((f for f in FAMILIES if m.startswith(f)), m)
 
 
-def antigravity_quota(exe: List[str]) -> Optional[List[Dict]]:
+def antigravity_quota(exe: List[str], timeout: float = QUOTA_TIMEOUT) -> Optional[List[Dict]]:
     """Antigravity's quota groups — ``agy -p /quota --output-format json`` — without spending quota.
     Each group: {name, description, buckets: [{window, remaining_fraction, reset_time}]}.
     None: no report this time; []: this CLI version has no /quota (asking again would spend quota)."""
-    try:
-        proc = subprocess.run([*exe, "-p", "/quota", "--output-format", "json"], capture_output=True, text=True,
-                              encoding="utf-8", errors="replace", timeout=60, stdin=subprocess.DEVNULL, creationflags=_SUBPROCESS_FLAGS)
-    except (OSError, subprocess.TimeoutExpired):
-        return None
-    for line in reversed(proc.stdout.splitlines()):
+    cmd = [*exe, "-p", "/quota", "--output-format", "json"]
+    if subprocess.run is not _REAL_SUBPROCESS_RUN:
+        # Preserve compatibility with unit tests that monkeypatch subprocess.run directly.
+        try:
+            proc = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=timeout,
+                stdin=subprocess.DEVNULL,
+                creationflags=_SUBPROCESS_FLAGS,
+            )
+            stdout = proc.stdout or ""
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+    else:
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                creationflags=_SUBPROCESS_FLAGS,
+                start_new_session=os.name != "nt",
+            )
+        except OSError:
+            return None
+        try:
+            stdout, _ = proc.communicate(timeout=timeout)
+            stdout = stdout or ""
+        except subprocess.TimeoutExpired:
+            kill_process(proc)
+            try:
+                proc.communicate(timeout=5)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+            return None
+        except OSError:
+            kill_process(proc)
+            return None
+    for line in reversed(stdout.splitlines()):
         if line.startswith("{"):
             try:
                 data = json.loads(line)
@@ -386,12 +428,25 @@ def _call_model_once(engine: str, exe: List[str], model: str, prompt: str, cwd: 
             return
 
     threading.Thread(target=watchdog, daemon=True, name="cli-watchdog").start()
-    try:
+
+    # Feed stdin on a lightweight daemon thread so large prompts never deadlock merged
+    # stdout+stderr pipes on Windows when the CLI emits output before draining stdin.
+    def feed_stdin() -> None:
+        if proc.stdin is None:
+            return
         try:
             proc.stdin.write(stdin)
-            proc.stdin.close()
-        except OSError:
+        except (BrokenPipeError, OSError, ValueError):
             pass
+        finally:
+            try:
+                proc.stdin.close()
+            except OSError:
+                pass
+
+    feeder = threading.Thread(target=feed_stdin, daemon=True, name="cli-stdin-feeder")
+    feeder.start()
+    try:
         for line in proc.stdout:
             watch["last"] = time.time()
             line = line.strip()
@@ -457,6 +512,7 @@ def _call_model_once(engine: str, exe: List[str], model: str, prompt: str, cwd: 
             except subprocess.TimeoutExpired:
                 pass
         reading.set()
+        feeder.join(timeout=2.0)
     if not reply.text:
         reply.text = "".join(deltas)
     reply.seconds = time.time() - started

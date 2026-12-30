@@ -1,6 +1,7 @@
 import { memo, useRef } from 'react';
 import { Download, FileJson, FileSpreadsheet } from 'lucide-react';
 import { saveBlob } from '../../api';
+import { IconButton } from '../ui';
 import { ensureUids, stripUids } from './useGlossaryState';
 
 const GlossaryImportExport = memo(function GlossaryImportExport({
@@ -124,38 +125,38 @@ const GlossaryImportExport = memo(function GlossaryImportExport({
             <input type="file" ref={csvInputRef} onChange={handleImportCSV} accept=".csv" className="hidden" />
 
             <div className="flex items-center bg-gray-100 dark:bg-gray-700 rounded-xl p-0.5">
-                <button
-                    type="button"
+                <IconButton
+                    icon={FileJson}
+                    label="Import JSON"
+                    density="compact"
+                    size={16}
                     onClick={() => fileInputRef.current?.click()}
-                    className="p-1.5 text-gray-600 dark:text-gray-300 hover:text-indigo-600 hover:bg-white dark:hover:bg-gray-800 rounded-lg transition-colors"
-                    title="Import JSON"
-                >
-                    <FileJson className="w-4 h-4" />
-                </button>
-                <button
-                    type="button"
+                    className="h-7 w-7 text-gray-600 dark:text-gray-300 hover:text-indigo-600 hover:bg-white dark:hover:bg-gray-800 rounded-lg"
+                />
+                <IconButton
+                    icon={FileSpreadsheet}
+                    label="Import CSV"
+                    density="compact"
+                    size={16}
                     onClick={() => csvInputRef.current?.click()}
-                    className="p-1.5 text-gray-600 dark:text-gray-300 hover:text-indigo-600 hover:bg-white dark:hover:bg-gray-800 rounded-lg transition-colors"
-                    title="Import CSV"
-                >
-                    <FileSpreadsheet className="w-4 h-4" />
-                </button>
-                <button
-                    type="button"
+                    className="h-7 w-7 text-gray-600 dark:text-gray-300 hover:text-indigo-600 hover:bg-white dark:hover:bg-gray-800 rounded-lg"
+                />
+                <IconButton
+                    icon={Download}
+                    label="Export JSON"
+                    density="compact"
+                    size={16}
                     onClick={handleExportJSON}
-                    className="p-1.5 text-gray-600 dark:text-gray-300 hover:text-indigo-600 hover:bg-white dark:hover:bg-gray-800 rounded-lg transition-colors"
-                    title="Export JSON"
-                >
-                    <Download className="w-4 h-4" />
-                </button>
-                <button
-                    type="button"
+                    className="h-7 w-7 text-gray-600 dark:text-gray-300 hover:text-indigo-600 hover:bg-white dark:hover:bg-gray-800 rounded-lg"
+                />
+                <IconButton
+                    icon={FileSpreadsheet}
+                    label="Export CSV"
+                    density="compact"
+                    size={16}
                     onClick={handleExportCSV}
-                    className="p-1.5 text-gray-600 dark:text-gray-300 hover:text-indigo-600 hover:bg-white dark:hover:bg-gray-800 rounded-lg transition-colors"
-                    title="Export CSV"
-                >
-                    <FileSpreadsheet className="w-4 h-4 text-emerald-600" />
-                </button>
+                    className="h-7 w-7 text-emerald-600 dark:text-emerald-400 hover:text-indigo-600 hover:bg-white dark:hover:bg-gray-800 rounded-lg"
+                />
             </div>
         </div>
     );
