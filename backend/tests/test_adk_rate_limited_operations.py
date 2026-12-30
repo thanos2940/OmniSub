@@ -1011,3 +1011,107 @@ async def test_streaming_cancellation_aborts_run_adk_agent_rate_limited(monkeypa
 
     assert yielded == ["part1", "part2"]
 
+
+@pytest.mark.asyncio
+async def test_characters_router_accepts_structured_profiles_object(monkeypatch):
+    from routers import characters
+
+    limiter = _StubLimiter()
+    monkeypatch.setattr(characters, "translation_rate_limiter", limiter)
+    monkeypatch.setattr(
+        characters.storage,
+        "load_project_metadata",
+        lambda name: {
+            "show_name": "My Show",
+            "target_language": "Greek",
+            "glossary": {"terms": [{"term": "Bob", "type": "person"}]},
+        },
+    )
+    monkeypatch.setattr(characters.storage, "list_episodes", lambda p: ["ep1"])
+    monkeypatch.setattr(
+        characters.storage,
+        "load_episode",
+        lambda p, e: {"data": [{"original": "Bob said hello"}]},
+    )
+    monkeypatch.setattr("adk_agents.profile_agent.create_profile_agent", lambda **kw: object())
+
+    saved = {}
+
+    class _FakeMgr:
+        def load_all(self):
+            return {}
+
+        def save_all(self, data):
+            saved.update(data)
+
+        def get_all_as_dicts(self):
+            return {k: v.to_dict() for k, v in saved.items()}
+
+    monkeypatch.setattr(characters, "CharacterProfileManager", lambda p: _FakeMgr())
+
+    updates = []
+    monkeypatch.setattr(characters, "update_job", lambda jid, **kw: updates.append(kw))
+
+    script = [[json.dumps({"profiles": [{"name": "Bob", "gender": "masculine", "formality": "informal"}]})]]
+    _patch_session_factory(monkeypatch, script)
+
+    await characters._process_profile_generation("job-char-obj", "My Show", "gemini-2.5-flash")
+
+    assert updates[-1]["status"] == "completed"
+    assert "Bob" in saved
+    assert saved["Bob"].gender == "masculine"
+
+
+@pytest.mark.asyncio
+async def test_glossary_callers_attach_local_quotes(monkeypatch):
+    from routers import glossary_context as gc
+    from routers import pipeline
+
+    _patch_limiter_and_sleep(monkeypatch)
+
+    # 1. generate_glossary_adk
+    monkeypatch.setattr(operations, "create_cartographer_agent", lambda **kw: object())
+    payload = json.dumps({"terms": [{"term": "Goku", "translation": "Γκόκου", "type": "person"}]})
+    _patch_session_factory(monkeypatch, [[payload]])
+    glossary, _ = await operations.generate_glossary_adk(
+        ["Hello Goku, ready to train?"], "Dragon Ball", "Greek", model_name="gemini-2.5-flash"
+    )
+    assert glossary["terms"][0]["context_quote"] == "Hello Goku, ready to train?"
+
+    # 2. glossary_context._process_enhance_glossary
+    monkeypatch.setattr("services.agy_llm.agent_mode", lambda: False)
+    monkeypatch.setattr(
+        gc.storage,
+        "load_project_metadata",
+        lambda name: {"show_name": "Zelda", "target_language": "Greek", "glossary": {"terms": []}},
+    )
+    monkeypatch.setattr(gc, "_gather_project_text", AsyncMock(return_value=["Princess Zelda awaits."]))
+    monkeypatch.setattr(gc, "create_cartographer_agent", lambda **kw: object())
+    gc_updates = []
+    monkeypatch.setattr(gc, "update_job", lambda jid, **kw: gc_updates.append(kw))
+    _patch_session_factory(monkeypatch, [[json.dumps({"terms": [{"term": "Zelda", "translation": "Ζέλντα"}]})]])
+    await gc._process_enhance_glossary("job-gc-q", "Zelda", ["ep1"], "gemini-2.5-flash", enable_research=False)
+    assert gc_updates[-1]["result"]["terms"][0]["context_quote"] == "Princess Zelda awaits."
+
+    # 3. pipeline._process_scan_episode
+    saved_meta = {}
+    monkeypatch.setattr(
+        pipeline.storage,
+        "load_project_metadata",
+        lambda name: {"target_language": "Greek", "glossary": {"terms": []}},
+    )
+    monkeypatch.setattr(
+        pipeline.storage,
+        "load_episode",
+        lambda p, e: {"data": [{"original": "Wake up, Link!"}]},
+    )
+    monkeypatch.setattr(pipeline.storage, "save_project_metadata", lambda p, m: saved_meta.update(m))
+    monkeypatch.setattr(pipeline.adk_session_manager, "update_glossary", AsyncMock())
+    monkeypatch.setattr(pipeline, "_invalidate_translation_cache", lambda m: None)
+    monkeypatch.setattr(pipeline, "create_cartographer_agent", lambda **kw: object())
+    monkeypatch.setattr(pipeline, "update_job", lambda jid, **kw: None)
+    _patch_session_factory(monkeypatch, [[json.dumps({"terms": [{"term": "Link", "translation": "Λινκ"}]})]])
+    await pipeline._process_scan_episode("job-pl-q", "Zelda", "ep1", "gemini-2.5-flash")
+    assert saved_meta["glossary"]["terms"][0]["context_quote"] == "Wake up, Link!"
+
+

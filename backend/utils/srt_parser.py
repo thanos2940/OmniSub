@@ -80,6 +80,20 @@ def extract_text_only(parsed_data: List[Dict]) -> List[str]:
     return [entry.get("original", "") for entry in parsed_data]
 
 
+def normalize_srt_cue_text(text: Optional[str]) -> str:
+    """Normalize SRT cue text so internal blank lines never split cue blocks.
+
+    Converts CRLF/CR line endings to LF, drops leading/trailing blank lines,
+    and collapses internal blank or whitespace-only lines into a single newline.
+    Returns ``""`` for empty or whitespace/newline-only cues.
+    """
+    if not text:
+        return ""
+    normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+    lines = [line for line in normalized.split("\n") if line.strip()]
+    return "\n".join(lines)
+
+
 def reconstruct_srt(
     parsed_data: List[Dict],
     allow_source_fallback: bool = False,
@@ -131,6 +145,7 @@ def reconstruct_srt(
             text = entry.get("original", "")
         else:
             text = translated_text
+        text = normalize_srt_cue_text(text)
         output.append(f"{entry['id']}\n{entry['timecode']}\n{text}")
     
     # SRT files should end with a blank line for compatibility

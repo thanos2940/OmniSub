@@ -59,12 +59,15 @@ function computeRange(scrollTop, viewportHeight, offsets, count, listOffsetTop, 
 export function useVirtualList({
     count,
     getItemKey,
+    keysVersion,
     estimateSize = 96,
     overscan = 10,
     fallbackCount = 60,
 }) {
     const scrollContainerRef = useRef(null);
     const listContainerRef = useRef(null);
+    const getItemKeyRef = useRef(getItemKey);
+    getItemKeyRef.current = getItemKey;
 
     const heightsRef = useRef(new Map());
     const keyToElementRef = useRef(new Map());
@@ -79,19 +82,25 @@ export function useVirtualList({
     const [windowTick, setWindowTick] = useState(0);
 
     // Build prefix-sum offsets and a key -> visibleIndex lookup in one pass.
+    // When callers pass `keysVersion`, rebuild only on structural key changes
+    // rather than `getItemKey` identity changes; when omitted, remain backwards
+    // compatible by tracking `getItemKey`.
+    const keyDep = keysVersion !== undefined ? keysVersion : getItemKey;
     const { offsets, keyToIndex } = useMemo(() => {
         void measureVersion;
+        void keyDep;
         const arr = new Float64Array(count + 1);
         const map = new Map();
         const heights = heightsRef.current;
+        const resolveKey = getItemKeyRef.current;
         for (let i = 0; i < count; i++) {
-            const key = getItemKey(i);
+            const key = resolveKey(i);
             map.set(key, i);
             const h = heights.get(key);
             arr[i + 1] = arr[i] + (h != null && h > 0 ? h : estimateSize);
         }
         return { offsets: arr, keyToIndex: map };
-    }, [count, getItemKey, estimateSize, measureVersion]);
+    }, [count, keyDep, estimateSize, measureVersion]);
 
     const offsetsRef = useRef(offsets);
     offsetsRef.current = offsets;
@@ -352,6 +361,7 @@ export function useVirtualList({
         topSpacerHeight,
         bottomSpacerHeight,
         totalHeight,
+        keyToIndex,
         handleScroll,
         registerRow,
         scrollToIndex,

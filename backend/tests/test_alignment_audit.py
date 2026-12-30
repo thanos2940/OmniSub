@@ -257,6 +257,47 @@ def test_ass_inline_tags_replaced_with_space_preserve_word_boundaries():
     assert findings[0]["lines"] == [0]
 
 
+def test_html_tags_excluded_from_digit_anchors():
+    # HTML attribute values (e.g. hex color codes, font sizes) must not become
+    # digit anchors or trigger false alignment drift findings.
+    assert _anchors('<font color="#009900">Hello there</font>') == set()
+    assert _anchors('<font size="24" color="#009900">Year 1985</font>') == {("d", "1985")}
+
+    rows = [
+        _line('<font color="#009900">Hello there</font>', "Γεια σου"),
+        _line("How are you", '<font color="#009900">Πώς είσαι</font>'),
+        _line('<font size="24">See you soon</font>', "Τα λέμε σύντομα"),
+    ]
+    assert audit_alignment(rows, "el") == []
+    assert alignment_tickets(rows, "el") == []
+
+    # Spoken digits wrapped in HTML tags still trigger drift detection.
+    shifted_rows = [
+        _line('<font color="#009900">Year 1985 arrived</font>', "Κάτι άσχετο"),
+        _line("Plain neighbour", '<font color="#009900">Έφτασε το 1985</font>'),
+    ]
+    findings = audit_alignment(shifted_rows, "el")
+    assert len(findings) == 1
+    assert findings[0]["delta"] == 1
+    assert findings[0]["lines"] == [0]
+
+
+def test_html_inline_tags_replaced_with_space_preserve_word_boundaries():
+    # Stripping inline HTML tags with a space keeps adjacent words separated so
+    # verbatim glossary terms remain detectable across shifts.
+    pattern = _compile_verbatim_pattern(["Art"])
+    assert _anchors("Meet<i>Art</i>today", pattern) == {("g", "art")}
+
+    rows = [
+        _line("Meet<i>Art</i>today", "Κάτι άλλο"),
+        _line("Plain line", "Γνώρισε τον<i>Art</i>σήμερα"),
+    ]
+    findings = audit_alignment(rows, "el", verbatim_terms=["Art"])
+    assert len(findings) == 1
+    assert findings[0]["delta"] == 1
+    assert findings[0]["lines"] == [0]
+
+
 def test_verbatim_glossary_matching_uses_word_boundaries():
     # "Art" must NOT match inside "Start" (no false positive).
     false_pos_rows = [
@@ -549,6 +590,32 @@ def test_source_echo_tag_only_cues_are_safe_noops():
     kept, dropped = filter_by_source_echo(items, src)
     assert dropped == 0
     assert kept == items
+
+
+def test_source_echo_paraphrased_echo_not_dropped_next_to_markup_only_neighbours():
+    # A markup-only / tokenless neighbour (e.g. <i>...</i> or {\an8}) must NOT
+    # vacuously match a paraphrased echo and drop a valid cue.
+    src = [
+        "<i>...</i>",
+        "We should leave right now",
+        r"{\an8}",
+        "Another spoken sentence",
+    ]
+    items = [
+        {"index": 2, "text": "Πρέπει να φύγουμε αμέσως", "src_head": "Let us depart immediately"},
+    ]
+    kept, dropped = filter_by_source_echo(items, src)
+    assert dropped == 0
+    assert kept == items
+
+    # A genuine shift to a non-empty neighbour is still dropped even when a
+    # markup-only neighbour is also within ±max_delta.
+    shifted_items = [
+        {"index": 2, "text": "Άλλη προφορική πρόταση", "src_head": "Another spoken sentence"},
+    ]
+    kept_shifted, dropped_shifted = filter_by_source_echo(shifted_items, src)
+    assert dropped_shifted == 1
+    assert kept_shifted == []
 # --- duplicate-index guard & whole-episode retry gating -----------------------
 
 def test_duplicate_index_overflow_skips_merge_and_renumber(caplog):

@@ -86,11 +86,21 @@ async def _repair_chunk(
     """One model call for a whole chunk. Returns ``{item_number: corrected_text}``."""
     from adk_agents.llm_factory import generate
     from utils.llm_utils import parse_translations_from_text, strip_reasoning_blocks
+    from utils.cue_breaks import restore_cue_breaks
     from utils.qc_funnel import build_repair_prompt_items
 
     prompt = build_repair_prompt_items(chunk, target_lang_name)
     source_lines = [item.get("source") or "" for item in chunk]
     resolved_lang_code = target_lang_code or (to_code(target_lang_name) if target_lang_name else None)
+
+    def by_number(parsed: List[Dict]) -> Dict[int, str]:
+        return {
+            p["index"]: restore_cue_breaks(
+                (p["text"] or "").strip(),
+                source_lines[p["index"] - 1] if 1 <= p["index"] <= len(source_lines) else "",
+            )
+            for p in parsed
+        }
 
     from services import agy_llm
     if agy_llm.agent_mode():
@@ -103,7 +113,7 @@ async def _repair_chunk(
             target_lang=target_lang_name,
             target_lang_code=resolved_lang_code,
         )
-        return {p["index"]: (p["text"] or "").strip() for p in parsed}
+        return by_number(parsed)
 
     response = await generate(
         model_name=model_name,
@@ -117,7 +127,7 @@ async def _repair_chunk(
         target_lang=target_lang_name,
         target_lang_code=resolved_lang_code,
     )
-    return {p["index"]: (p["text"] or "").strip() for p in parsed}
+    return by_number(parsed)
 
 
 async def repair_project_scripts(
