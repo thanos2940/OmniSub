@@ -154,7 +154,7 @@ describe('QueueItemList memoization, callback stability, and pagination', () => 
         });
     });
 
-    it('initially mounts 200 rows for a 500-row list, expands on "Show more", resets on filter changes, and selects all shown', () => {
+    it('virtualizes a 500-row list with bounded DOM nodes, resets scroll on filter changes, and selects all shown', () => {
         const items = Array.from({ length: 500 }, (_, i) =>
             makeItem(i + 1, {
                 status: 'completed',
@@ -172,29 +172,30 @@ describe('QueueItemList memoization, callback stability, and pagination', () => 
 
         const { container } = renderList({ items, view: 'history', ...handlers });
 
-        expect(container.querySelectorAll('ul > li')).toHaveLength(200);
-        const showMoreFirst = screen.getByText('Show 200 more of 300');
-        expect(showMoreFirst).toBeInTheDocument();
+        // JSDOM zero-clientHeight fallback mounts a bounded initial slice (60 rows), not all 500
+        expect(container.querySelectorAll('ul > li')).toHaveLength(60);
+        expect(screen.queryByText(/Show .* more of/)).not.toBeInTheDocument();
 
-        // "Select all shown" operates across all 500 filtered items, not only the 200 mounted rows
+        // "Select all shown" operates across all 500 filtered items, not only the mounted slice
         fireEvent.click(container.querySelector('input[aria-label="Select all shown"]'));
         expect(screen.getByText('500 selected')).toBeInTheDocument();
 
-        // Expand page 2 -> 400 rows
-        fireEvent.click(showMoreFirst);
-        expect(container.querySelectorAll('ul > li')).toHaveLength(400);
-        const showMoreSecond = screen.getByText('Show 100 more of 100');
-        expect(showMoreSecond).toBeInTheDocument();
+        // Simulate a 600px viewport and scroll deep into the 500-item list
+        const scrollEl = container.querySelector('.overflow-y-auto');
+        Object.defineProperty(scrollEl, 'clientHeight', { configurable: true, value: 600 });
+        scrollEl.scrollTop = 20000;
+        fireEvent.scroll(scrollEl);
 
-        // Expand page 3 -> all 500 rows, button disappears
-        fireEvent.click(showMoreSecond);
-        expect(container.querySelectorAll('ul > li')).toHaveLength(500);
-        expect(screen.queryByText(/Show .* more of/)).not.toBeInTheDocument();
+        const mountedWhileScrolled = container.querySelectorAll('ul > li').length;
+        expect(mountedWhileScrolled).toBeGreaterThan(0);
+        expect(mountedWhileScrolled).toBeLessThanOrEqual(40);
+        expect(container.querySelector('[data-virtual-spacer="top"]')).toBeTruthy();
 
-        // Changing workType filter resets pagination back to 200 (250 extraction items -> 200 mounted, 50 remaining)
+        // Changing workType filter resets scroll position to 0 and clears selection
         fireEvent.change(container.querySelector('select[aria-label="Filter by kind of work"]'), { target: { value: 'extraction' } });
-        expect(container.querySelectorAll('ul > li')).toHaveLength(200);
-        expect(screen.getByText('Show 50 more of 50')).toBeInTheDocument();
+        expect(scrollEl.scrollTop).toBe(0);
+        expect(screen.queryByText(/selected/)).not.toBeInTheDocument();
+        expect(container.querySelectorAll('ul > li').length).toBeLessThanOrEqual(60);
     }, 20000);
 
     it('computes queue tab counts accurately in a single pass', () => {

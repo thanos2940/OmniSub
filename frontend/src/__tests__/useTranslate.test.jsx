@@ -169,9 +169,9 @@ describe('useEpisodeQueue', () => {
         expect(result.current.active).toBe(activeAfter200);
         expect(onSettled).not.toHaveBeenCalled();
 
-        // Changing projectName resets ETag to null on the next poll
+        // Changing projectName resets ETag to null and triggers an immediate poll
         rerender({ project: 'ShowB' });
-        await act(async () => { await result.current.refresh(); });
+        await act(async () => { await vi.advanceTimersByTimeAsync(0); });
         expect(api.getQueue).toHaveBeenCalledTimes(3);
         expect(api.getQueue.mock.calls[2]).toEqual([false, 'ShowB', expect.any(Object), null, true]);
         expect(result.current.active.get('S01E02')).toEqual({ phase: 'queued', progress: null });

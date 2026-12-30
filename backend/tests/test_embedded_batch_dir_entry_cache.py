@@ -450,3 +450,55 @@ async def test_standalone_extract_embedded_backward_compatible(isolate_test_data
     assert res["status"] == "success"
     assert res["format"] == "ass"
     assert res["line_count"] == 1
+
+
+@pytest.mark.asyncio
+async def test_batch_preflight_uses_map_prefix_without_resolver_stat_on_hit(
+    isolate_test_data_dir, tmp_path, monkeypatch
+):
+    """Mapped batch paths must avoid PathResolver.resolve() filesystem probes when the
+    mapped file is present in BatchDirEntryCache (critical on Windows drive/mapped paths)."""
+    from integrations.path_resolver import PathResolver
+
+    proj = "MappedNoStat"
+    nas_dir = tmp_path / "nas_mapped" / "Season 01"
+    nas_dir.mkdir(parents=True, exist_ok=True)
+    mkv = nas_dir / "Mapped.S01E01.mkv"
+    mkv.write_bytes(b"video")
+
+    remote_path = "/remote/shows/Season 01/Mapped.S01E01.mkv"
+    cfg = storage.load_global_config()
+    cfg["arr_path_mappings"] = [{"remote": "/remote/shows", "local": str(tmp_path / "nas_mapped")}]
+    storage.save_global_config(cfg)
+
+    storage.create_project(proj, {"show_name": proj, "target_language": "Greek", "series_type": "anime"})
+    storage.save_episode(
+        proj,
+        "S01E01",
+        [],
+        metadata={"arr_media_path": remote_path, "has_source_sub": False, "line_count": 0},
+        update_stats=False,
+    )
+
+    fake_tracks = [SubtitleTrack(index=2, codec="ass", language="eng", title="English", frames=10)]
+    fp = media_probe_cache.compute_fingerprint(str(mkv))
+    media_probe_cache.put(str(mkv), fp, embedded_subs.describe_candidates(fake_tracks))
+
+    async def fake_extract(*args, **kwargs):
+        return _SAMPLE_ASS
+
+    resolve_calls = []
+    orig_resolve = PathResolver.resolve
+
+    def spy_resolve(self, p):
+        resolve_calls.append(p)
+        return orig_resolve(self, p)
+
+    monkeypatch.setattr(PathResolver, "resolve", spy_resolve)
+    monkeypatch.setattr(embedded_subs, "resolve_tools", lambda *a, **k: embedded_subs.EmbeddedTools("ffmpeg", "ffprobe"))
+    monkeypatch.setattr(embedded_subs, "extract_track", fake_extract)
+
+    extracted = await auto_extract_embedded_subs_for_episodes(proj, ["S01E01"])
+    assert extracted == 1
+    assert resolve_calls == [], f"Expected 0 PathResolver.resolve() calls on cache hit, got {resolve_calls}"
+

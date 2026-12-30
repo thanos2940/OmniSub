@@ -442,7 +442,31 @@ class TestConsistencyBuildReport:
             "target_language": "Greek",
             "glossary": {
                 "terms": [
+                    {"term": "Guild", "translation": "Συντεχνία"},
+                ]
+            },
+        }
+        episodes = {
+            "ep01": {
+                "data": [
+                    {"original": "Join the guild tomorrow.", "translated": "Μπες στην ομάδα αύριο."},
+                ]
+            }
+        }
+
+        report = _run_build_report(meta, episodes)
+        assert report["count"] == 1
+        assert report["terms"][0]["term"] == "Guild"
+        assert report["terms"][0]["drift_count"] == 1
+
+    def test_everyday_words_without_case_sensitive_are_filtered_by_glossary_judgment(self):
+        meta = {
+            "target_language": "Greek",
+            "glossary": {
+                "terms": [
                     {"term": "May", "translation": "Μέι"},
+                    {"term": "Will", "translation": "Γουίλ"},
+                    {"term": "Light", "translation": "Λάιτ"},
                 ]
             },
         }
@@ -450,14 +474,14 @@ class TestConsistencyBuildReport:
             "ep01": {
                 "data": [
                     {"original": "We may leave tomorrow.", "translated": "Ίσως φύγουμε αύριο."},
+                    {"original": "Will you help us?", "translated": "Θα μας βοηθήσεις;"},
+                    {"original": "Light the fire.", "translated": "Άναψε τη φωτιά."},
                 ]
             }
         }
 
         report = _run_build_report(meta, episodes)
-        assert report["count"] == 1
-        assert report["terms"][0]["term"] == "May"
-        assert report["terms"][0]["drift_count"] == 1
+        assert report == {"terms": [], "count": 0}
 
     def test_reads_translations_map_and_falls_back_to_legacy_translated(self):
         meta = {

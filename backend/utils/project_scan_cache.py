@@ -29,6 +29,7 @@ StatSignature = Tuple[int, int, int]
 
 _SCAN_CACHE_MAX = 256
 _EPISODE_ESTIMATE_CACHE_MAX = 4096
+GLOBAL_SCAN_PROJECT_KEY = "__global__"
 
 
 class _ScanCacheEntry(NamedTuple):
@@ -198,12 +199,13 @@ def invalidate_project_scan_cache(
     *,
     projects_root: Optional[str] = None,
 ) -> None:
-    """Evict all cached project scans and per-episode estimates for ``project_name``."""
+    """Evict all cached project scans and per-episode estimates for ``project_name``
+    as well as any cross-project global scan entries under the same ``projects_root``."""
     root = projects_root if projects_root is not None else resolved_projects_root()
     with _scan_cache_lock:
         stale_scan_keys = [
             key for key in _scan_cache
-            if key[0] == root and key[1] == project_name
+            if key[0] == root and key[1] in (project_name, GLOBAL_SCAN_PROJECT_KEY)
         ]
         for key in stale_scan_keys:
             _scan_cache.pop(key, None)

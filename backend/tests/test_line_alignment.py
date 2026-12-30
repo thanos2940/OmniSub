@@ -407,5 +407,62 @@ def test_mixed_chunk_section_passes_do_not_double_count_extra(monkeypatch):
     assert all(fixed[uid] == good[uid] for uid in (2, 5, 9))
 
 
+def test_greek_alias_resolution_and_question_marks():
+    for code in ("el", "ell", "gre", "grk", "el-GR", "el_GR", "Greek"):
+        assert la._greek(code) is True, code
+    for code in ("en", "es", "fr", "ja", "zh-Hans", "th", ""):
+        assert la._greek(code) is False, code
+
+    shifted = list(GOOD)
+    for i in range(8, 18):
+        shifted[i] = GOOD[i + 1]
+    for alias in ("ell", "gre", "grk", "el-GR"):
+        found = la.misplaced(LINES, shifted, alias)
+        assert sorted(found) == list(range(8, 18))
+
+
+def test_non_space_delimited_duplicate_detection_cjk_and_thai():
+    # Japanese: no spaces between words — character bigrams detect a duplicated long line
+    ja_good = [
+        "昨夜どこにいたの？", "駅でジョニーを待っていた。", "彼は来なかった。",
+        "彼らしくないよ！", "知ってる。三回電話したんだ。", "出た？", "いいえ。",
+        "9時に彼の家へ行こう。", "遅いよ。朝まで待とう、いい？", "わかった、でも寝ないよ。",
+        "私も寝ない！", "見て！誰かドアにいる。", "誰だ？", "警察だ。開けろ！",
+        "午前3時に何の用だ？", "君の友人ジョニー・ウォーカーが病院にいる。",
+        "生きてる？", "はい。ルート66で車に跳ねられましたが、命に別状はありません。",
+        "ああ、よかった！", "会える？", "明日。面会時間は10時からだ。",
+        "ありがとう、警官。", "少し寝なよ。", "おやすみ。",
+    ]
+    assert la.misplaced(LINES, ja_good, "ja") == {}
+    ja_dup = list(ja_good)
+    ja_dup[15] = ja_good[17]
+    found_ja = la.misplaced(LINES, ja_dup, "ja")
+    assert 15 in found_ja and found_ja[15]["belongs_to"] == 17 and found_ja[15].get("duplicate") is True
+
+    # Thai: non-space-delimited script duplicate detection
+    th_good = [
+        "เมื่อคืนคุณอยู่ที่ไหน?", "ฉันรอจอห์นนี่อยู่ที่สถานีรถไฟ", "เขาไม่มาเลย",
+        "ไม่ใช่นิสัยเขาเลย!", "รู้แล้ว ฉันโทรหาเขาสามครั้งแล้ว", "เขารับสายไหม?", "ไม่",
+        "เราควรไปบ้านเขาตอน 9 โมง", "ดึกแล้ว รอจนเช้าเถอะนะ โอเคไหม?", "ก็ได้ แต่ฉันไม่นอนหรอก",
+        "ฉันก็ไม่นอนเหมือนกัน!", "ดูสิ! มีคนอยู่ที่ประตู", "ใครน่ะ?", "ตำรวจ เปิดประตู!",
+        "ตี 3 แบบนี้พวกคุณต้องการอะไร?", "เพื่อนของคุณจอห์นนี่วอล์กเกอร์อยู่ที่โรงพยาบาล",
+        "เขายังมีชีวิตอยู่ไหม?", "ใช่. เขาถูกรถชนบนถนนสาย 66 แต่เขาจะรอดชีวิตแน่นอน.",
+        "โอ้ ขอบคุณพระเจ้า!", "เราไปเยี่ยมเขาได้ไหม?", "พรุ่งนี้ เวลาเยี่ยมเริ่มตอน 10 โมง",
+        "ขอบคุณครับเจ้าหน้าที่", "ไปนอนพักเถอะ", "ราตรีสวัสดิ์",
+    ]
+    assert la.misplaced(LINES, th_good, "th") == {}
+    th_dup = list(th_good)
+    th_dup[15] = th_good[17]
+    found_th = la.misplaced(LINES, th_dup, "th")
+    assert 15 in found_th and found_th[15]["belongs_to"] == 17 and found_th[15].get("duplicate") is True
+
+
+def test_leading_dash_feature_formula_preserved():
+    # Opus guardrail: do NOT alter L124 leading-dash feature formula without refitting weights
+    assert la.signature("Hello").star == 0
+    assert la.signature("- Hello").star == 2
+    assert la.signature("- Hello\n- Bye").star == 2
+
+
 
 
