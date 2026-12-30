@@ -116,3 +116,96 @@ async def test_closing_ends_real_connections(monkeypatch):
     assert session.closed
     await asyncio.wait_for(disconnected.wait(), timeout=5)
     server.close()
+
+
+@pytest.mark.asyncio
+async def test_close_client_closes_both_async_and_sync_pools():
+    class DualPoolClient:
+        def __init__(self, async_error=None, sync_error=None):
+            self.async_closed = 0
+            self.sync_closed = 0
+            self._async_error = async_error
+            self._sync_error = sync_error
+            self.aio = SimpleNamespace(aclose=self._aclose)
+
+        async def _aclose(self):
+            self.async_closed += 1
+            if self._async_error:
+                raise self._async_error
+
+        def close(self):
+            self.sync_closed += 1
+            if self._sync_error:
+                raise self._sync_error
+
+    c_ok = DualPoolClient()
+    c_async_err = DualPoolClient(async_error=RuntimeError("async boom"))
+    c_sync_err = DualPoolClient(sync_error=RuntimeError("sync boom"))
+
+    gemini_clients.shared_client(lambda: c_ok, "dual-ok")
+    gemini_clients.shared_client(lambda: c_async_err, "dual-async-err")
+    gemini_clients.shared_client(lambda: c_sync_err, "dual-sync-err")
+
+    await gemini_clients.close_shared_clients()
+
+    assert (c_ok.async_closed, c_ok.sync_closed) == (1, 1)
+    assert (c_async_err.async_closed, c_async_err.sync_closed) == (1, 1)
+    assert (c_sync_err.async_closed, c_sync_err.sync_closed) == (1, 1)
+
+
+def test_clear_shared_clients_drops_cached_entries():
+    first = FakeClient()
+    second = FakeClient()
+    assert gemini_clients.shared_client(lambda: first, "slot") is first
+    gemini_clients.clear_shared_clients()
+    assert gemini_clients.shared_client(lambda: second, "slot") is second
+
+
+@pytest.mark.asyncio
+async def test_cache_manager_and_cached_translator_share_managed_clients_and_close_on_shutdown(monkeypatch):
+    from google import genai
+    from services import cached_translator
+    from utils import cache_manager
+
+    monkeypatch.setenv("GOOGLE_API_KEY", "shared-test-key")
+    created = []
+
+    class TrackedClient:
+        def __init__(self, api_key=None):
+            self.api_key = api_key
+            self.async_closed = 0
+            self.sync_closed = 0
+            self.aio = SimpleNamespace(aclose=self._aclose)
+            created.append(self)
+
+        async def _aclose(self):
+            self.async_closed += 1
+
+        def close(self):
+            self.sync_closed += 1
+
+    monkeypatch.setattr(genai, "Client", TrackedClient)
+    gemini_clients.clear_shared_clients()
+
+    c_cache = cache_manager._get_client()
+    c_trans = cached_translator._get_client()
+    assert c_cache is c_trans
+    assert len(created) == 1
+
+    c_other = cached_translator._get_client(api_key="other-explicit-key")
+    assert c_other is not c_cache
+    assert len(created) == 2
+
+    await gemini_clients.close_shared_clients()
+    assert [(c.async_closed, c.sync_closed) for c in created] == [(1, 1), (1, 1)]
+
+    # After shutdown, a new request gets a fresh managed client.
+    c_fresh = cache_manager._get_client()
+    assert c_fresh is not c_cache
+    assert len(created) == 3
+
+    cache_manager.clear_client_cache()
+    c_after_clear = cached_translator._get_client()
+    assert c_after_clear is not c_fresh
+    assert len(created) == 4
+

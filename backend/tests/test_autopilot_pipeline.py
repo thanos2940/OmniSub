@@ -1342,3 +1342,139 @@ async def test_track_without_prefetched_rows_falls_back_to_find_queue_rows(env):
     assert await env.pipeline._track(item) is True
     assert env.store.get(item["id"])["state"] == "skipped"
 
+
+# --- CAS concurrency regression tests (P1-3) -------------------------------------
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("terminal_state", ["superseded", "gone", "skipped"])
+@pytest.mark.parametrize("source_mode", ["external", "embedded"])
+async def test_concurrent_terminal_transition_during_check_never_queues_or_resurrects(
+    env, terminal_state, source_mode
+):
+    if source_mode == "external":
+        item = env.make(sidecars=[(".en.srt", SRT)])
+    else:
+        item = env.make(tracks=[track(2, "ass", title="Full")])
+
+    triggered = False
+
+    def racing_media_info(it):
+        nonlocal triggered
+        if not triggered:
+            triggered = True
+            if terminal_state == "superseded":
+                # Simulate Sonarr upgrade webhook superseding the older item mid-check.
+                env.store.upsert_detection(
+                    source="sonarr",
+                    kind="episode",
+                    arr_item_id=item["arr_item_id"],
+                    arr_parent_id=item["arr_parent_id"],
+                    arr_file_id=item["arr_file_id"] + 500,
+                    media_path=str(env.media / "Show.S01E01.REPACK.mkv"),
+                    project_name="Show",
+                    episode_name="S01E01",
+                    title="Show",
+                    season=1,
+                    episode=1,
+                    detected_at=env.clock(),
+                    grace_seconds=300,
+                )
+            else:
+                env.store.transition(item["id"], terminal_state, reason="concurrent_test")
+        return dict(env.facts)
+
+    env.pipeline._media_info = racing_media_info
+
+    result = await env.run(item)
+    assert result["state"] == terminal_state
+    assert env.store.get(item["id"])["state"] == terminal_state
+    assert env.queue.get_all() == []
+    assert env.events == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("terminal_state", ["superseded", "gone", "skipped"])
+async def test_concurrent_terminal_transition_before_finish_never_resurrects_or_emits_done(
+    env, monkeypatch, terminal_state
+):
+    storage.create_project("Show", {"show_name": "Show", "target_language": "Greek"})
+    item = env.make(sidecars=[(".en.srt", SRT)])
+    fingerprint = MediaSyncEngine._fingerprint(str(env.media / "Show.S01E01.en.srt"))
+    rows = [{
+        "id": 1,
+        "index": 1,
+        "timecode": "00:00:01,000 --> 00:00:04,000",
+        "original": "Hello, Mark.",
+        "translated": "Γεια, Μαρκ.",
+        "translations": {"el": "Γεια, Μαρκ."},
+    }]
+    storage.save_episode("Show", "S01E01", rows, {
+        "arr_source": True,
+        "translated": True,
+        "translation_status": "completed",
+        "original_filename": "Show.S01E01.old.en.srt",
+        "arr_sub_fingerprint": fingerprint,
+    })
+
+    orig_reuse = env.pipeline._reuse_existing
+
+    def racing_reuse(it, *args, **kwargs):
+        ok = orig_reuse(it, *args, **kwargs)
+        # Clear any exporter registration performed before the concurrent terminal transition
+        # so we can assert _finish() performs zero registrations after CAS rejection.
+        env.registered.clear()
+        env.store.transition(it["id"], terminal_state, reason="concurrent_finish")
+        return ok
+
+    monkeypatch.setattr(env.pipeline, "_reuse_existing", racing_reuse)
+
+    result = await env.run(item)
+    assert result["state"] == terminal_state
+    assert env.store.get(item["id"])["state"] == terminal_state
+    assert env.registered == []
+    assert env.events == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("terminal_state", ["superseded", "gone", "skipped"])
+async def test_concurrent_terminal_transition_on_check_error_never_overwrites_terminal_state(
+    env, terminal_state
+):
+    item = env.make(sidecars=[(".en.srt", SRT)])
+
+    def failing_racing_media_info(it):
+        env.store.transition(it["id"], terminal_state, reason="concurrent_error")
+        raise RuntimeError("transient arr failure")
+
+    env.pipeline._media_info = failing_racing_media_info
+
+    result = await env.run(item)
+    assert result["state"] == terminal_state
+    persisted = env.store.get(item["id"])
+    assert persisted["state"] == terminal_state
+    assert persisted["attempts"] == 0
+    assert env.queue.get_all() == []
+    assert env.events == []
+
+
+@pytest.mark.asyncio
+async def test_concurrent_superseded_during_track_active_does_not_overwrite_with_done(env, monkeypatch):
+    item = env.make(sidecars=[(".en.srt", SRT)])
+    await env.run(item)
+    play_translation_worker(env, ["Show.S01E01.el.srt"])
+
+    orig_verify_load = storage.load_episode_metadata
+
+    def racing_load(project, episode):
+        env.store.transition(item["id"], "superseded", reason="newer_file")
+        return orig_verify_load(project, episode)
+
+    monkeypatch.setattr(storage, "load_episode_metadata", racing_load)
+
+    changed = await env.pipeline.track_active()
+    assert changed == 0
+    assert env.store.get(item["id"])["state"] == "superseded"
+    assert env.events == []
+
+

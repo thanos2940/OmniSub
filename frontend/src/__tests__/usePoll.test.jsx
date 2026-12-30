@@ -142,6 +142,64 @@ describe('usePoll', () => {
         expect(fn).toHaveBeenCalledTimes(2);
     });
 
+    it('does not refetch on visibility resume when intervalMs is null and refreshOn is empty', async () => {
+        const fn = vi.fn(() => Promise.resolve());
+        renderHook(() => usePoll(fn, { intervalMs: null }));
+        await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+        expect(fn).toHaveBeenCalledTimes(1);
+
+        for (let i = 0; i < 3; i++) {
+            act(() => { setHidden(true); });
+            await act(async () => { await vi.advanceTimersByTimeAsync(60000); });
+            await act(async () => {
+                setHidden(false);
+                await vi.advanceTimersByTimeAsync(0);
+            });
+        }
+        expect(fn).toHaveBeenCalledTimes(1);
+    });
+
+    it('still catches up on visibility resume when intervalMs is null but refreshOn is non-empty', async () => {
+        const fn = vi.fn(() => Promise.resolve());
+        renderHook(() => usePoll(fn, { intervalMs: null, refreshOn: ['queue_updated'] }));
+        await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+        expect(fn).toHaveBeenCalledTimes(1);
+
+        act(() => { setHidden(true); });
+        act(() => { fire('queue_updated'); });
+        await act(async () => { await vi.advanceTimersByTimeAsync(5000); });
+        expect(fn).toHaveBeenCalledTimes(1);
+
+        await act(async () => {
+            setHidden(false);
+            await vi.advanceTimersByTimeAsync(0);
+        });
+        expect(fn).toHaveBeenCalledTimes(2);
+    });
+
+    it('performs deferred initial fetch once on first visibility resume when mounted while hidden', async () => {
+        Object.defineProperty(document, 'hidden', { value: true, configurable: true });
+        const fn = vi.fn(() => Promise.resolve());
+        renderHook(() => usePoll(fn, { intervalMs: null }));
+        await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+        expect(fn).toHaveBeenCalledTimes(0);
+
+        // First reveal triggers the deferred initial fetch
+        await act(async () => {
+            setHidden(false);
+            await vi.advanceTimersByTimeAsync(0);
+        });
+        expect(fn).toHaveBeenCalledTimes(1);
+
+        // Subsequent tab switches stay silent
+        act(() => { setHidden(true); });
+        await act(async () => {
+            setHidden(false);
+            await vi.advanceTimersByTimeAsync(0);
+        });
+        expect(fn).toHaveBeenCalledTimes(1);
+    });
+
     it('reschedules or cancels timers immediately when intervalMs changes', async () => {
         const fn = vi.fn(() => Promise.resolve());
         const { rerender } = renderHook(
@@ -159,6 +217,71 @@ describe('usePoll', () => {
         // Switching to null cancels the armed 5s timer
         rerender({ intervalMs: null });
         await act(async () => { await vi.advanceTimersByTimeAsync(30000); });
+        expect(fn).toHaveBeenCalledTimes(2);
+    });
+
+    it('drops non-matching events via eventFilter before arming the 1s throttle timer', async () => {
+        const fn = vi.fn(() => Promise.resolve());
+        const eventFilter = vi.fn((detail) => detail?.data?.project_name === 'ShowA');
+        renderHook(() => usePoll(fn, {
+            intervalMs: 60000,
+            refreshOn: ['job_updated'],
+            eventFilter,
+        }));
+        await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+        expect(fn).toHaveBeenCalledTimes(1);
+
+        // Non-matching events neither poll nor arm the 1000ms throttle timer.
+        await act(async () => {
+            window.dispatchEvent(new CustomEvent('omnisub:event', {
+                detail: { type: 'job_updated', data: { project_name: 'ShowB' } },
+            }));
+            await vi.advanceTimersByTimeAsync(0);
+        });
+        expect(eventFilter).toHaveBeenCalledTimes(1);
+        expect(fn).toHaveBeenCalledTimes(1);
+
+        // A matching event right after (within 1000ms) fires immediately without waiting on a throttle timer.
+        await act(async () => {
+            window.dispatchEvent(new CustomEvent('omnisub:event', {
+                detail: { type: 'job_updated', data: { project_name: 'ShowA' } },
+            }));
+            await vi.advanceTimersByTimeAsync(0);
+        });
+        expect(fn).toHaveBeenCalledTimes(2);
+    });
+
+    it('aborts in-flight requests, clears pending timers, and polls immediately when resetKey changes', async () => {
+        const signals = [];
+        let releaseFirst = null;
+        const fn = vi.fn(({ signal }) => {
+            signals.push(signal);
+            if (signals.length === 1) {
+                return new Promise(resolve => { releaseFirst = resolve; });
+            }
+            return Promise.resolve();
+        });
+
+        const { rerender } = renderHook(
+            ({ resetKey }) => usePoll(fn, { intervalMs: 60000, refreshOn: ['queue_updated'], resetKey }),
+            { initialProps: { resetKey: 'ShowA' } },
+        );
+        expect(fn).toHaveBeenCalledTimes(1);
+        expect(signals[0].aborted).toBe(false);
+
+        // Changing resetKey while the first call is still in flight aborts it and starts a new poll immediately.
+        rerender({ resetKey: 'ShowB' });
+        await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+
+        expect(signals[0].aborted).toBe(true);
+        expect(fn).toHaveBeenCalledTimes(2);
+        expect(signals[1].aborted).toBe(false);
+
+        // Late resolution of the superseded first call must not trigger extra polls.
+        await act(async () => {
+            releaseFirst?.();
+            await vi.advanceTimersByTimeAsync(1000);
+        });
         expect(fn).toHaveBeenCalledTimes(2);
     });
 });
