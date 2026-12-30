@@ -1,15 +1,17 @@
-import { useState, useEffect, useRef, useMemo, useCallback, memo } from 'react';
+import { useState, useEffect, useRef, useMemo, useCallback, useId, memo } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { motion, AnimatePresence } from 'framer-motion';
 import {
     Search, Film, Tv, Settings, Library, ShieldAlert,
     Activity, Server, Plane, ScrollText, RefreshCw, Moon, Monitor, CornerDownLeft, X, Pause, Play
 } from 'lucide-react';
 import { api } from '../api';
+import { useJobActions } from '../context/JobContext';
 import { useToast } from '../context/ToastContext';
+import { confirmLeave } from '../hooks/useUnsavedChangesGuard';
 import { setTheme } from '../utils/theme';
 import { isMotionReduced, setMotion, subscribeMotion } from '../utils/motion';
 import { getCachedLibraryProjects, fetchLibraryProjects } from '../utils/libraryCache';
+import { DialogShell, IconButton } from './ui';
 
 const EMPTY_QUERY_PROJECT_LIMIT = 8;
 const MAX_SEARCH_RESULTS = 50;
@@ -24,6 +26,7 @@ function withSearchFields(item) {
 }
 
 const CommandPaletteRow = memo(function CommandPaletteRow({
+    id,
     item,
     index,
     isSelected,
@@ -33,6 +36,9 @@ const CommandPaletteRow = memo(function CommandPaletteRow({
     const Icon = item.icon;
     return (
         <div
+            id={id}
+            role="option"
+            aria-selected={isSelected}
             onClick={() => onSelect(item)}
             onMouseEnter={() => onHover(index)}
             className={`flex items-center justify-between px-3 py-2.5 rounded-xl cursor-pointer transition-all ${
@@ -86,8 +92,12 @@ export default function CommandPalette() {
     const [motionReduced, setMotionReduced] = useState(() => isMotionReduced());
     const inputRef = useRef(null);
     const fetchIdRef = useRef(0);
-    const navigate = useNavigate();
+    const listboxId = useId();
+    const routerNavigate = useNavigate();
+    // A page with unsaved edits is asked first (useUnsavedChangesGuard).
+    const navigate = useCallback((to) => confirmLeave(to, () => routerNavigate(to)), [routerNavigate]);
     const toast = useToast();
+    const { addJob } = useJobActions();
 
     useEffect(() => subscribeMotion(setMotionReduced), []);
 
@@ -168,7 +178,8 @@ export default function CommandPalette() {
             icon: RefreshCw,
             action: async () => {
                 try {
-                    await api.syncArrAll();
+                    const res = await api.syncArrAll();
+                    if (res.data?.job_id) addJob(res.data.job_id, 'arr_sync', 'Syncing Sonarr and Radarr...', { link: '/' });
                     toast.success('Library sync started.');
                 } catch (e) {
                     toast.error('Could not start the library sync.');
@@ -215,7 +226,7 @@ export default function CommandPalette() {
                 toast.info(`Following system motion setting (${reduced ? 'reduced' : 'full'} now)`);
             }
         }
-    ].map(withSearchFields), [toast, motionReduced]);
+    ].map(withSearchFields), [toast, addJob, motionReduced]);
 
     const projectItems = useMemo(() => {
         return projects.map((p) => {
@@ -261,6 +272,16 @@ export default function CommandPalette() {
         ? 0
         : Math.min(selectedIndex, filteredItems.length - 1);
 
+    const activeOptionId = filteredItems.length > 0
+        ? `${listboxId}-${filteredItems[activeSelectedIndex]?.id}`
+        : undefined;
+
+    useEffect(() => {
+        if (!isOpen || !activeOptionId) return;
+        const el = document.getElementById(activeOptionId);
+        el?.scrollIntoView?.({ block: 'nearest' });
+    }, [isOpen, activeOptionId]);
+
     // Handle Item Selection
     const handleSelect = useCallback((item) => {
         if (!item) return;
@@ -294,89 +315,84 @@ export default function CommandPalette() {
     };
 
     return (
-        <AnimatePresence>
-            {isOpen && (
-                <div className="fixed inset-0 z-50 flex items-start justify-center pt-20 sm:pt-28 px-4">
-                    {/* Backdrop */}
-                    <motion.div
-                        initial={{ opacity: 0 }}
-                        animate={{ opacity: 1 }}
-                        exit={{ opacity: 0 }}
-                        onClick={() => setIsOpen(false)}
-                        className="fixed inset-0 bg-black/60 backdrop-blur-sm"
-                    />
+        <DialogShell
+            open={isOpen}
+            onClose={() => setIsOpen(false)}
+            variant="top"
+            aria-label="Command palette"
+            className="max-w-xl"
+        >
+            {/* Search Input Bar */}
+            <div className="flex items-center px-4 py-3.5 border-b border-gray-100 dark:border-gray-750 gap-3 shrink-0">
+                <Search className="w-5 h-5 text-icon-muted flex-shrink-0" aria-hidden="true" />
+                <input
+                    ref={inputRef}
+                    data-autofocus=""
+                    type="text"
+                    role="combobox"
+                    aria-expanded="true"
+                    aria-autocomplete="list"
+                    aria-controls={listboxId}
+                    aria-activedescendant={activeOptionId}
+                    value={query}
+                    onChange={(e) => {
+                        setQuery(e.target.value);
+                        setSelectedIndex(0);
+                    }}
+                    onKeyDown={handleInputKeyDown}
+                    placeholder="Search titles, pages and actions..."
+                    aria-label="Search titles, pages and actions"
+                    className="w-full rounded-md text-base bg-transparent border-none text-gray-900 dark:text-white placeholder-muted"
+                />
+                <IconButton
+                    icon={X}
+                    label="Close command palette"
+                    size={18}
+                    onClick={() => setIsOpen(false)}
+                />
+            </div>
 
-                    {/* Modal Palette */}
-                    <motion.div
-                        initial={{ opacity: 0, scale: 0.96, y: -10 }}
-                        animate={{ opacity: 1, scale: 1, y: 0 }}
-                        exit={{ opacity: 0, scale: 0.96, y: -10 }}
-                        transition={{ duration: 0.15 }}
-                        className="relative w-full max-w-xl bg-white dark:bg-gray-850 rounded-2xl shadow-2xl border border-gray-200 dark:border-gray-700 overflow-hidden z-10"
-                    >
-                        {/* Search Input Bar */}
-                        <div className="flex items-center px-4 py-3.5 border-b border-gray-100 dark:border-gray-750 gap-3">
-                            <Search className="w-5 h-5 text-icon-muted flex-shrink-0" aria-hidden="true" />
-                            <input
-                                ref={inputRef}
-                                type="text"
-                                value={query}
-                                onChange={(e) => {
-                                    setQuery(e.target.value);
-                                    setSelectedIndex(0);
-                                }}
-                                onKeyDown={handleInputKeyDown}
-                                placeholder="Search titles, pages and actions..."
-                                aria-label="Search titles, pages and actions"
-                                className="w-full text-base bg-transparent border-none outline-none text-gray-900 dark:text-white placeholder-muted"
-                            />
-                            <button
-                                type="button"
-                                aria-label="Close command palette"
-                                onClick={() => setIsOpen(false)}
-                                className="p-1 text-icon-muted hover:text-gray-900 dark:hover:text-white rounded-lg"
-                            >
-                                <X size={18} aria-hidden="true" />
-                            </button>
-                        </div>
+            {/* Items List */}
+            <div
+                id={listboxId}
+                role="listbox"
+                aria-label="Search results"
+                tabIndex={0}
+                className="max-h-80 overflow-y-auto p-2 space-y-1 min-h-0 flex-1"
+            >
+                {titlesError && (
+                    <div className="px-3 py-2 text-xs text-amber-700 dark:text-amber-400">
+                        Could not load your titles. Pages and commands still work.
+                    </div>
+                )}
+                {filteredItems.length === 0 ? (
+                    <div className="text-center py-8 text-muted text-sm">
+                        No results found for &ldquo;{query}&rdquo;
+                    </div>
+                ) : (
+                    filteredItems.map((item, idx) => (
+                        <CommandPaletteRow
+                            key={item.id}
+                            id={`${listboxId}-${item.id}`}
+                            item={item}
+                            index={idx}
+                            isSelected={idx === activeSelectedIndex}
+                            onSelect={handleSelect}
+                            onHover={setSelectedIndex}
+                        />
+                    ))
+                )}
+            </div>
 
-                        {/* Items List */}
-                        <div className="max-h-80 overflow-y-auto p-2 space-y-1">
-                            {titlesError && (
-                                <div className="px-3 py-2 text-xs text-amber-700 dark:text-amber-400">
-                                    Could not load your titles. Pages and commands still work.
-                                </div>
-                            )}
-                            {filteredItems.length === 0 ? (
-                                <div className="text-center py-8 text-muted text-sm">
-                                    No results found for &ldquo;{query}&rdquo;
-                                </div>
-                            ) : (
-                                filteredItems.map((item, idx) => (
-                                    <CommandPaletteRow
-                                        key={item.id}
-                                        item={item}
-                                        index={idx}
-                                        isSelected={idx === activeSelectedIndex}
-                                        onSelect={handleSelect}
-                                        onHover={setSelectedIndex}
-                                    />
-                                ))
-                            )}
-                        </div>
-
-                        {/* Footer Hints */}
-                        <div className="px-4 py-2 bg-gray-50 dark:bg-gray-800/80 border-t border-gray-100 dark:border-gray-750 flex items-center justify-between text-[11px] text-muted">
-                            <div className="flex items-center gap-3">
-                                <span><kbd className="font-mono bg-white dark:bg-gray-750 text-gray-700 dark:text-gray-200 px-1.5 py-0.5 rounded border border-gray-300 dark:border-gray-600">↑↓</kbd> to navigate</span>
-                                <span><kbd className="font-mono bg-white dark:bg-gray-750 text-gray-700 dark:text-gray-200 px-1.5 py-0.5 rounded border border-gray-300 dark:border-gray-600">↵</kbd> to select</span>
-                                <span><kbd className="font-mono bg-white dark:bg-gray-750 text-gray-700 dark:text-gray-200 px-1.5 py-0.5 rounded border border-gray-300 dark:border-gray-600">esc</kbd> to close</span>
-                            </div>
-                            <span className="font-semibold text-indigo-700 dark:text-indigo-300">Omnisub</span>
-                        </div>
-                    </motion.div>
+            {/* Footer Hints */}
+            <div className="px-4 py-2 bg-gray-50 dark:bg-gray-800/80 border-t border-gray-100 dark:border-gray-750 flex items-center justify-between text-[11px] text-muted shrink-0">
+                <div className="flex items-center gap-3">
+                    <span><kbd className="font-mono bg-white dark:bg-gray-750 text-gray-700 dark:text-gray-200 px-1.5 py-0.5 rounded border border-gray-300 dark:border-gray-600">↑↓</kbd> to navigate</span>
+                    <span><kbd className="font-mono bg-white dark:bg-gray-750 text-gray-700 dark:text-gray-200 px-1.5 py-0.5 rounded border border-gray-300 dark:border-gray-600">↵</kbd> to select</span>
+                    <span><kbd className="font-mono bg-white dark:bg-gray-750 text-gray-700 dark:text-gray-200 px-1.5 py-0.5 rounded border border-gray-300 dark:border-gray-600">esc</kbd> to close</span>
                 </div>
-            )}
-        </AnimatePresence>
+                <span className="font-semibold text-indigo-700 dark:text-indigo-300">Omnisub</span>
+            </div>
+        </DialogShell>
     );
 }

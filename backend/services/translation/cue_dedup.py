@@ -9,7 +9,8 @@ so that the live lane (``atomic_runner``), Gemini Batch API lane
    LLM dispatch, seeding passthrough cues with their authored text so gap checks
    never flag them.
 2. Collapse duplicate ASS signs across the episode by normalized casefolded text.
-3. Merge stacked ASS typesetting layers (same ``(start_ms, end_ms, normalized_text)``).
+3. Merge stacked ASS typesetting layers (same ``(start_ms, end_ms, normalized_text)``), unless they
+   name two different speakers.
 4. Collapse repeated in-episode song lyrics across the episode by normalized
    casefolded text.
 5. Preserve spoken dialogue at distinct timestamps (and all plain SRT cues)
@@ -24,6 +25,7 @@ import re
 from dataclasses import dataclass, field
 from typing import Dict, Iterable, List, Optional, Set, Tuple
 
+from services.agent_workspace import layer_key, speaker_of
 from utils.ass_parser import (
     _SONG_STYLE_RE,
     _srt_timecode_to_ms,
@@ -100,6 +102,46 @@ def is_translatable_cue(cue: Dict, translate_lyrics: bool = True) -> bool:
     return not is_untranslatable_text(orig, kind=meta.get("kind"))
 
 
+def cue_speaker(cue: Dict) -> str:
+    """The character a spoken ASS cue's Name field names ("" for none, for labels such as "Default" or
+    "Sign", and for signs and songs)."""
+    meta = cue.get("_ass") if isinstance(cue.get("_ass"), dict) else None
+    if not meta or meta.get("kind") == "sign" or is_song_cue(cue):
+        return ""
+    return speaker_of(meta)
+
+
+def cross_episode_dedup_key(
+    cue: Dict,
+    *,
+    translate_lyrics: bool = True,
+) -> Optional[Tuple[str, str]]:
+    """Return a cross-episode deduplication key for recurring song lyrics or ASS signs.
+
+    Returns ``("lyrics", norm_text.casefold())`` for translatable song cues (when
+    ``translate_lyrics`` is ``True``) and ``("sign", norm_text.casefold())`` for
+    translatable ASS sign cues. Returns ``None`` for spoken dialogue, stacked ASS
+    layer cues, plain SRT cues, blank cues, and untranslatable/passthrough cues.
+    """
+    meta = cue.get("_ass") if isinstance(cue.get("_ass"), dict) else {}
+    if not meta or meta.get("translatable") is False:
+        return None
+    stripped = (cue.get("original") or "").strip()
+    if not stripped:
+        return None
+    if is_untranslatable_text(stripped, kind=meta.get("kind")):
+        return None
+
+    norm_text = _norm(stripped)
+    if is_song_cue(cue):
+        if not translate_lyrics:
+            return None
+        return ("lyrics", norm_text.casefold())
+    if meta.get("kind") == "sign":
+        return ("sign", norm_text.casefold())
+    return None
+
+
 @dataclass
 class CueDedupPlan:
     """Intra-episode pre-dispatch filtering and deduplication plan."""
@@ -156,6 +198,7 @@ def plan_episode_cues(
     passthrough_indices: List[int] = []
     blank_indices: List[int] = []
     key_to_rep: Dict[Tuple, int] = {}
+    speaker_slots: Dict[Tuple, List[str]] = {}
 
     for i, cue in enumerate(cues):
         if i in skip:
@@ -181,14 +224,13 @@ def plan_episode_cues(
             passthrough_indices.append(i)
             continue
 
-        norm_text = _norm(stripped)
-        if is_song_cue(cue):
-            key: Tuple = ("lyrics", norm_text.casefold())
-        elif meta.get("kind") == "sign":
-            key = ("sign", norm_text.casefold())
+        shared_key = cross_episode_dedup_key(cue, translate_lyrics=translate_lyrics)
+        if shared_key is not None:
+            key: Tuple = shared_key
         elif meta:
+            norm_text = _norm(stripped)
             start_ms, end_ms = _cue_times(cue)
-            key = ("layer", start_ms, end_ms, norm_text)
+            key = layer_key(speaker_slots, ("layer", start_ms, end_ms, norm_text), cue_speaker(cue))
         else:
             key = ("cue", i)
 
@@ -205,6 +247,27 @@ def plan_episode_cues(
         passthrough_indices=passthrough_indices,
         blank_indices=blank_indices,
     )
+
+
+def layer_duplicates(rows: List[Dict], idx: int) -> List[int]:
+    """The other rows that are the same spoken line as ``rows[idx]`` drawn again: an ASS event with the same
+    start, end and text, and no other speaker. Never the same words at another moment."""
+    if not (0 <= idx < len(rows)) or not isinstance(rows[idx].get("_ass"), dict):
+        return []
+    here = rows[idx]
+    times, text, who = _cue_times(here), _norm(here.get("original") or ""), cue_speaker(here).casefold()
+    if not text:
+        return []
+    out = []
+    for i, row in enumerate(rows):
+        if i == idx or not isinstance(row.get("_ass"), dict) or row["_ass"].get("translatable") is False:
+            continue
+        if _norm(row.get("original") or "") != text or _cue_times(row) != times:
+            continue
+        other = cue_speaker(row).casefold()
+        if not who or not other or who == other:
+            out.append(i)
+    return out
 
 
 def fan_out_map(

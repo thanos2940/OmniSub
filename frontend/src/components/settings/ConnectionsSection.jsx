@@ -1,6 +1,8 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
+import { useSearchParams } from 'react-router-dom';
 import { Film, Plus, Tv, Trash2, Play, RefreshCw, Webhook as WebhookIcon, PlayCircle } from 'lucide-react';
 import { api } from '../../api';
+import { useJobActions } from '../../context/JobContext';
 import { useToast } from '../../context/ToastContext';
 import { webhookOrigin } from '../../utils/webhooks';
 import { Button, Card, Field, IconButton, INPUT, StatusChip, Toggle } from '../ui';
@@ -10,6 +12,27 @@ import {
 
 const secretArg = (value) => (value && value !== SECRET_SENTINEL ? value : undefined);
 
+// A sync runs as a background job: register it, so the activity indicator follows it and reports how it ends.
+function useStartSync() {
+    const toast = useToast();
+    const { addJob } = useJobActions();
+    const [starting, setStarting] = useState(false);
+    const start = async (call, label) => {
+        setStarting(true);
+        try {
+            const res = await call();
+            if (!res.data?.job_id) throw new Error('the server did not start a job');
+            addJob(res.data.job_id, 'arr_sync', `Syncing ${label}...`, { link: '/' });
+            toast.success('Sync started');
+        } catch (err) {
+            toast.error(`Could not start the sync: ${errorText(err)}`);
+        } finally {
+            setStarting(false);
+        }
+    };
+    return { starting, start };
+}
+
 // ---------------------------------------------------------------- Sonarr / Radarr
 
 const ARR = {
@@ -17,24 +40,23 @@ const ARR = {
         label: 'Sonarr', subtitle: 'TV series', icon: Tv, placeholder: 'http://localhost:8989',
         test: (s) => api.testSonarr({ url: s.sonarr_url, api_key: secretArg(s.sonarr_api_key) }),
         sync: () => api.syncSonarr(),
-        synced: (d) => `${d?.shows_synced || 0} shows updated`,
     },
     radarr: {
         label: 'Radarr', subtitle: 'Movies', icon: Film, placeholder: 'http://localhost:7878',
         test: (s) => api.testRadarr({ url: s.radarr_url, api_key: secretArg(s.radarr_api_key) }),
         sync: () => api.syncRadarr(),
-        synced: (d) => `${d?.movies_synced || 0} movies updated`,
     },
 };
 
-function ArrCard({ kind, settings, onChange }) {
+function ArrCard({ kind, settings, saved, onChange }) {
     const cfg = ARR[kind];
-    const toast = useToast();
+    const { starting, start } = useStartSync();
     const [testing, setTesting] = useState(false);
-    const [syncing, setSyncing] = useState(false);
     const [result, setResult] = useState(null);
     const Icon = cfg.icon;
     const set = (suffix, value) => onChange(`${kind}_${suffix}`, value);
+    // Test uses what is typed here; a sync uses what the server has stored.
+    const unsaved = ['url', 'api_key'].some(suffix => (settings[`${kind}_${suffix}`] || '') !== (saved[`${kind}_${suffix}`] || ''));
 
     const test = async () => {
         setTesting(true);
@@ -48,18 +70,6 @@ function ArrCard({ kind, settings, onChange }) {
             setResult({ ok: false, text: errorText(err, 'The test failed') });
         } finally {
             setTesting(false);
-        }
-    };
-
-    const sync = async () => {
-        setSyncing(true);
-        try {
-            const res = await cfg.sync();
-            toast.success(`${cfg.label} sync finished: ${cfg.synced(res.data)}.`);
-        } catch (err) {
-            toast.error(`${cfg.label} sync failed: ${errorText(err)}`);
-        } finally {
-            setSyncing(false);
         }
     };
 
@@ -79,9 +89,10 @@ function ArrCard({ kind, settings, onChange }) {
                         <SecretInput id={`${kind}-key`} value={settings[`${kind}_api_key`]} isSet={settings.secrets_set?.[`${kind}_api_key`]} onChange={(v) => set('api_key', v)} placeholder="API key" />
                     </Field>
                 </FieldGrid>
-                <div className="flex flex-wrap gap-2">
+                <div className="flex flex-wrap items-center gap-2">
                     <Button icon={PlayCircle} onClick={test} loading={testing}>Test</Button>
-                    <Button icon={RefreshCw} onClick={sync} loading={syncing}>Sync now</Button>
+                    <Button icon={RefreshCw} onClick={() => start(cfg.sync, cfg.label)} loading={starting} disabled={starting || unsaved}>Sync now</Button>
+                    {unsaved && <span className="text-xs text-gray-500 dark:text-gray-400">Save your changes before you sync.</span>}
                 </div>
                 <TestResult result={result} />
             </div>
@@ -90,19 +101,7 @@ function ArrCard({ kind, settings, onChange }) {
 }
 
 function LibrarySyncCard({ settings, onChange }) {
-    const toast = useToast();
-    const [syncing, setSyncing] = useState(false);
-    const syncAll = async () => {
-        setSyncing(true);
-        try {
-            const res = await api.syncArrAll();
-            toast.success(`Library sync finished: ${res.data?.total_synced || 0} items checked.`);
-        } catch (err) {
-            toast.error(`Library sync failed: ${errorText(err)}`);
-        } finally {
-            setSyncing(false);
-        }
-    };
+    const { starting, start } = useStartSync();
     return (
         <Card title="Library sync" subtitle="Keeps the library in step with Sonarr and Radarr. It never queues translations by itself.">
             <div className="flex flex-wrap items-end justify-between gap-4">
@@ -112,7 +111,7 @@ function LibrarySyncCard({ settings, onChange }) {
                         <span className="text-sm text-gray-500 dark:text-gray-400">minutes</span>
                     </div>
                 </Field>
-                <Button icon={RefreshCw} onClick={syncAll} loading={syncing}>Sync everything now</Button>
+                <Button icon={RefreshCw} onClick={() => start(() => api.syncArrAll(), 'Sonarr and Radarr')} loading={starting}>Sync everything now</Button>
             </div>
         </Card>
     );
@@ -260,10 +259,20 @@ function MediaServerCard({ kind, settings, onChange }) {
 
 function PathMappingsCard({ settings, onChange }) {
     const mappings = settings.arr_path_mappings || [];
-    const [remote, setRemote] = useState('');
+    const [searchParams] = useSearchParams();
+    const requestedPath = searchParams.get('test_path') || '';   // the Library page links here with a path it could not reach
+    const [remote, setRemote] = useState(requestedPath);
     const [testing, setTesting] = useState(false);
     const [result, setResult] = useState(null);
+    const inputRef = useRef(null);
     const set = (next) => onChange('arr_path_mappings', next);
+
+    useEffect(() => {
+        if (!requestedPath) return;
+        setRemote(requestedPath);
+        setResult(null);
+        inputRef.current?.scrollIntoView?.({ block: 'center' });
+    }, [requestedPath]);
 
     const test = async () => {
         setTesting(true);
@@ -324,7 +333,7 @@ function PathMappingsCard({ settings, onChange }) {
                     ? 'Only paths inside your saved mappings can be tested.'
                     : 'Uses the mappings above, including ones you have not saved yet.'}>
                     <div className="flex flex-col gap-2 sm:flex-row">
-                        <input id="path-test" className={cx(INPUT, 'font-mono text-xs sm:flex-1')} value={remote} onChange={(e) => setRemote(e.target.value)} placeholder="A path as Sonarr or Radarr report it" />
+                        <input ref={inputRef} id="path-test" className={cx(INPUT, 'font-mono text-xs sm:flex-1')} value={remote} onChange={(e) => setRemote(e.target.value)} placeholder="A path as Sonarr or Radarr report it" />
                         <Button icon={Play} onClick={test} loading={testing} disabled={!remote.trim()}>Test</Button>
                     </div>
                 </Field>
@@ -474,11 +483,11 @@ function MediaProbe() {
     );
 }
 
-export default function ConnectionsSection({ settings, onChange }) {
+export default function ConnectionsSection({ settings, onChange, saved = settings }) {
     return (
         <div className="space-y-5">
-            <ArrCard kind="sonarr" settings={settings} onChange={onChange} />
-            <ArrCard kind="radarr" settings={settings} onChange={onChange} />
+            <ArrCard kind="sonarr" settings={settings} saved={saved} onChange={onChange} />
+            <ArrCard kind="radarr" settings={settings} saved={saved} onChange={onChange} />
             <LibrarySyncCard settings={settings} onChange={onChange} />
             <PlexCard settings={settings} onChange={onChange} />
             <MediaServerCard kind="jellyfin" settings={settings} onChange={onChange} />

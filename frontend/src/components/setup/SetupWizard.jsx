@@ -1,8 +1,8 @@
-import { useState, useEffect } from 'react';
-import { motion, AnimatePresence } from 'framer-motion';
+import { useState, useEffect, useRef } from 'react';
+import { motion } from 'framer-motion';
 import { X } from 'lucide-react';
 import { api } from '../../api';
-import { IconButton } from '../ui';
+import { DialogShell, IconButton } from '../ui';
 import StepWelcome from './StepWelcome';
 import StepProvider from './StepProvider';
 import StepArr from './StepArr';
@@ -18,12 +18,33 @@ const SetupWizard = ({ onFinished }) => {
     const [stepIndex, setStepIndex] = useState(0);
     const [arrConfiguredThisRun, setArrConfiguredThisRun] = useState(false);
     const [loading, setLoading] = useState(true);
+    const stepContainerRef = useRef(null);
+    const didMountRef = useRef(false);
 
     useEffect(() => {
         api.getSetupStatus()
             .catch(() => null)
             .finally(() => setLoading(false));
     }, []);
+
+    useEffect(() => {
+        if (loading) return;
+        if (!didMountRef.current) {
+            didMountRef.current = true;
+            return;
+        }
+        const root = stepContainerRef.current;
+        if (!root) return;
+        const target = root.querySelector('input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [data-autofocus], h1, h2, h3');
+        if (target) {
+            if (/^H[1-6]$/.test(target.tagName) && !target.hasAttribute('tabindex')) {
+                target.setAttribute('tabindex', '-1');
+            }
+            target.focus();
+        } else {
+            root.focus();
+        }
+    }, [stepIndex, loading]);
 
     const steps = [
         { key: 'welcome', Component: StepWelcome },
@@ -60,54 +81,52 @@ const SetupWizard = ({ onFinished }) => {
     const isLast = stepIndex === steps.length - 1;
 
     return (
-        <div className="fixed inset-0 z-[100] flex items-center justify-center bg-slate-50 dark:bg-gray-900 p-4">
-            <motion.div
-                initial={{ opacity: 0, y: 12 }}
-                animate={{ opacity: 1, y: 0 }}
-                className="w-full max-w-xl bg-white dark:bg-gray-800 rounded-2xl shadow-2xl overflow-hidden flex flex-col max-h-[90vh]"
-            >
-                <div className="px-6 pt-5 pb-4 border-b border-gray-100 dark:border-gray-700 flex items-center justify-between">
-                    <div className="flex items-center gap-1.5">
-                        {steps.map((s, i) => (
-                            <div
-                                key={s.key}
-                                className={`h-1.5 rounded-full transition-all ${i === stepIndex ? 'w-6 bg-indigo-600' : i < stepIndex ? 'w-1.5 bg-indigo-300' : 'w-1.5 bg-gray-200 dark:bg-gray-600'}`}
-                            />
-                        ))}
-                    </div>
-                    <IconButton icon={X} label="Close setup" size={18} onClick={handleSkipAll} />
+        <DialogShell
+            open
+            onClose={handleSkipAll}
+            variant="centered"
+            closeOnBackdrop={false}
+            aria-label="Omnisub setup wizard"
+            className="max-w-xl max-h-[90vh] rounded-2xl bg-white dark:bg-gray-800 backdrop:bg-slate-50 dark:backdrop:bg-gray-900"
+        >
+            <div className="px-6 pt-5 pb-4 border-b border-gray-100 dark:border-gray-700 flex items-center justify-between shrink-0">
+                <div className="flex items-center gap-1.5" aria-hidden="true">
+                    {steps.map((s, i) => (
+                        <div
+                            key={s.key}
+                            className={`h-1.5 rounded-full transition-all ${i === stepIndex ? 'w-6 bg-indigo-600' : i < stepIndex ? 'w-1.5 bg-indigo-300' : 'w-1.5 bg-gray-200 dark:bg-gray-600'}`}
+                        />
+                    ))}
                 </div>
+                <IconButton icon={X} label="Close setup" size={18} onClick={handleSkipAll} />
+            </div>
 
-                <div className="p-6 overflow-y-auto flex-1">
-                    <AnimatePresence mode="wait">
-                        <motion.div
-                            key={steps[stepIndex].key}
-                            initial={{ opacity: 0, x: 12 }}
-                            animate={{ opacity: 1, x: 0 }}
-                            exit={{ opacity: 0, x: -12 }}
-                            transition={{ duration: 0.15 }}
-                        >
-                            <Component
-                                onNext={goNext}
-                                onBack={stepIndex > 0 ? goBack : null}
-                                onSkip={goNext}
-                                onFinish={finish}
-                                isLast={isLast}
-                                setArrConfiguredThisRun={setArrConfiguredThisRun}
-                            />
-                        </motion.div>
-                    </AnimatePresence>
+            <div ref={stepContainerRef} tabIndex={-1} className="p-6 overflow-y-auto flex-1 min-h-0">
+                <motion.div
+                    key={steps[stepIndex].key}
+                    initial={{ opacity: 0, x: 12 }}
+                    animate={{ opacity: 1, x: 0 }}
+                    transition={{ duration: 0.15 }}
+                >
+                    <Component
+                        onNext={goNext}
+                        onBack={stepIndex > 0 ? goBack : null}
+                        onSkip={goNext}
+                        onFinish={finish}
+                        isLast={isLast}
+                        setArrConfiguredThisRun={setArrConfiguredThisRun}
+                    />
+                </motion.div>
+            </div>
+
+            {stepIndex === 0 && (
+                <div className="px-6 pb-5 text-center shrink-0">
+                    <button type="button" onClick={handleSkipAll} className="text-sm text-muted hover:text-gray-600 dark:hover:text-gray-300 underline">
+                        Skip setup — I’ll configure things myself
+                    </button>
                 </div>
-
-                {stepIndex === 0 && (
-                    <div className="px-6 pb-5 text-center">
-                        <button onClick={handleSkipAll} className="text-sm text-muted hover:text-gray-600 dark:hover:text-gray-300 underline">
-                            Skip setup — I’ll configure things myself
-                        </button>
-                    </div>
-                )}
-            </motion.div>
-        </div>
+            )}
+        </DialogShell>
     );
 };
 

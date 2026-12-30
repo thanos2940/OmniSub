@@ -6,7 +6,18 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 // JobContext polls; here it is handed in directly, and the API is mocked (network-free).
 
 const jobsState = { current: null };
-vi.mock('../context/JobContext', () => ({ useJobs: () => jobsState.current }));
+vi.mock('../context/JobContext', () => ({
+    useJobs: () => jobsState.current,
+    useJobActions: () => ({
+        cancelJob: (...args) => jobsState.current?.cancelJob?.(...args),
+        removeJob: (...args) => jobsState.current?.removeJob?.(...args),
+        refresh: (...args) => jobsState.current?.refresh?.(...args),
+    }),
+    useJobSelector: (selector) => selector({
+        snapshot: jobsState.current?.snapshot ?? null,
+        activeJobs: jobsState.current?.activeJobs ?? {},
+    }),
+}));
 vi.mock('../context/ToastContext', () => ({ useToast: () => ({ success: vi.fn(), error: vi.fn(), info: vi.fn() }) }));
 vi.mock('../api', () => ({
     api: {

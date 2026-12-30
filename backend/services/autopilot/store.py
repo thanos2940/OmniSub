@@ -229,21 +229,35 @@ class AutopilotStore:
         return [self._decode(r) for r in rows]
 
     def transition(self, item_id: str, state: str, *, reason: Optional[str] = None, detail: Optional[str] = None,
-                   message: Optional[str] = None, **fields: Any) -> Dict:
+                   message: Optional[str] = None, expected_states: Optional[Iterable[str]] = None,
+                   **fields: Any) -> Optional[Dict]:
         """Move an item to ``state`` and record an event. Extra keyword fields update columns.
 
         On a real state change ``reason``/``detail`` replace the old ones (None clears them);
         when the state stays the same only non-None values replace them.
+
+        When ``expected_states`` is provided, acts as a compare-and-swap inside ``self._lock``:
+        if the item's current state is not in ``expected_states``, no update is performed and
+        ``None`` is returned.
         """
         if state not in ALL_STATES:
             raise ValueError(f"unknown autopilot state: {state}")
         unknown = set(fields) - _FIELDS
         if unknown:
             raise ValueError(f"unknown autopilot item field(s): {sorted(unknown)}")
+        expected_set: Optional[frozenset] = None
+        if expected_states is not None:
+            expected_set = (
+                frozenset((expected_states,))
+                if isinstance(expected_states, str)
+                else frozenset(expected_states)
+            )
         with self._lock:
             current = self._fetch(item_id)
             if current is None:
                 raise KeyError(item_id)
+            if expected_set is not None and current["state"] not in expected_set:
+                return None
             changed = current["state"] != state
             sets: Dict[str, Any] = {"state": state, "updated_at": iso_utc(self.now())}
             if changed or reason is not None:
@@ -258,24 +272,48 @@ class AutopilotStore:
                 sets[key] = value
             sets["events"] = json.dumps(self._event(current["events"], state, message or reason or detail))
             assignments = ", ".join(f"{k} = ?" for k in sets)
-            self._conn.execute(f"UPDATE items SET {assignments} WHERE id = ?", (*sets.values(), item_id))
+            if expected_set is not None:
+                cur = self._conn.execute(
+                    f"UPDATE items SET {assignments} WHERE id = ? AND state = ?",
+                    (*sets.values(), item_id, current["state"]),
+                )
+                if cur.rowcount == 0:
+                    return None
+            else:
+                self._conn.execute(f"UPDATE items SET {assignments} WHERE id = ?", (*sets.values(), item_id))
             return self._fetch(item_id)
 
-    def schedule_retry(self, item_id: str, error: str, delay_seconds: float, max_attempts: int) -> Dict:
-        """Count a failed attempt: back to ``waiting`` after the delay, or ``failed`` once spent."""
+    def schedule_retry(self, item_id: str, error: str, delay_seconds: float, max_attempts: int,
+                       *, expected_states: Optional[Iterable[str]] = None) -> Optional[Dict]:
+        """Count a failed attempt: back to ``waiting`` after the delay, or ``failed`` once spent.
+
+        When ``expected_states`` is provided and the item's current state is not in
+        ``expected_states``, no update is performed and ``None`` is returned.
+        """
+        expected_set: Optional[frozenset] = None
+        if expected_states is not None:
+            expected_set = (
+                frozenset((expected_states,))
+                if isinstance(expected_states, str)
+                else frozenset(expected_states)
+            )
         with self._lock:
             current = self._fetch(item_id)
             if current is None:
                 raise KeyError(item_id)
+            if expected_set is not None and current["state"] not in expected_set:
+                return None
             attempts = int(current["attempts"] or 0) + 1
             error = (error or "")[:500]
             if attempts >= max_attempts:
                 return self.transition(item_id, "failed", reason="max_attempts", detail=error,
                                        message=f"gave up after {attempts} attempts: {error}",
+                                       expected_states=expected_set,
                                        attempts=attempts, next_attempt_at=None)
             due = self.now() + timedelta(seconds=max(0.0, float(delay_seconds)))
             return self.transition(item_id, "waiting", reason="retry", detail=error,
                                    message=f"attempt {attempts} failed, retrying at {iso_utc(due)}: {error}",
+                                   expected_states=expected_set,
                                    attempts=attempts, due_at=due, next_attempt_at=due)
 
     def get(self, item_id: str) -> Optional[Dict]:
