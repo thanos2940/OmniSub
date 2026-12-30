@@ -1,4 +1,4 @@
-import { createContext, useContext, useState } from 'react';
+import { Profiler, createContext, useContext, useState } from 'react';
 import { render, screen, fireEvent, act } from '@testing-library/react';
 import { MemoryRouter, Routes, Route } from 'react-router-dom';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
@@ -25,6 +25,11 @@ vi.mock('lucide-react', async () => {
 
 vi.mock('../api', () => ({
     api: {
+        getActivity: vi.fn(),
+        getJob: vi.fn(),
+        cancelJob: vi.fn(() => Promise.resolve({ data: {} })),
+        getEvents: vi.fn(() => Promise.resolve({ data: { events: [], latest_id: 0 } })),
+        getWsTicket: vi.fn(() => Promise.resolve({ data: { ticket: 'tok' } })),
         getEpisode: vi.fn(),
         getProject: vi.fn(),
         saveEpisode: vi.fn(),
@@ -33,9 +38,41 @@ vi.mock('../api', () => ({
 }));
 
 const TestJobContext = createContext(null);
-vi.mock('../context/JobContext', () => ({
-    useJobs: () => useContext(TestJobContext),
-}));
+vi.mock('../context/JobContext', async () => {
+    const actual = await vi.importActual('../context/JobContext');
+    return {
+        ...actual,
+        useJobs: () => {
+            const testCtx = useContext(TestJobContext);
+            if (testCtx) return testCtx;
+            // eslint-disable-next-line react-hooks/rules-of-hooks
+            return actual.useJobs();
+        },
+        useJobActions: () => {
+            const testCtx = useContext(TestJobContext);
+            if (testCtx) return { addJob: testCtx.addJob };
+            // eslint-disable-next-line react-hooks/rules-of-hooks
+            return actual.useJobActions();
+        },
+        useJobSelector: (selector, isEqual) => {
+            const testCtx = useContext(TestJobContext);
+            if (testCtx) {
+                return selector({
+                    activeJobs: testCtx.activeJobs || {},
+                    snapshot: testCtx.snapshot ?? testCtx.isLive ?? null,
+                });
+            }
+            // eslint-disable-next-line react-hooks/rules-of-hooks
+            return actual.useJobSelector(selector, isEqual);
+        },
+        isLiveInSnapshot: (snapshot, project, episode) => {
+            if (typeof snapshot === 'function') {
+                return snapshot(project, episode);
+            }
+            return actual.isLiveInSnapshot(snapshot, project, episode);
+        },
+    };
+});
 
 const toast = { success: vi.fn(), error: vi.fn(), info: vi.fn(), warning: vi.fn() };
 vi.mock('../context/ToastContext', () => ({ useToast: () => toast }));
@@ -52,7 +89,58 @@ vi.mock('../hooks/useTranslate', () => ({
 vi.mock('../components/TermHarvestModal', () => ({ default: () => null }));
 
 import { api } from '../api';
+import { JobProvider } from '../context/JobContext';
 import EpisodeView from '../components/EpisodeView';
+
+class MockWebSocket {
+    static OPEN = 1;
+    static CLOSED = 3;
+    static instances = [];
+
+    constructor(url) {
+        this.url = url;
+        this.readyState = 0;
+        MockWebSocket.instances.push(this);
+    }
+
+    open() {
+        this.readyState = MockWebSocket.OPEN;
+        this.onopen?.();
+    }
+
+    send() {}
+
+    close() {
+        this.readyState = MockWebSocket.CLOSED;
+        this.onclose?.();
+    }
+}
+
+const makeSnapshot = (over = {}) => ({
+    ts: 1,
+    jobs: [],
+    queue: [],
+    runner: {
+        status: 'running',
+        running: true,
+        paused: false,
+        message: '',
+        lanes: [],
+        config: { engine: 'antigravity' },
+    },
+    worker: { paused: false, pending: 0, running: 0 },
+    summary: { pending: 0, running: 0, completed: 0, failed: 0 },
+    translation_engine: 'agent',
+    ...over,
+});
+
+const advanceTick = async (ms = 0) => {
+    await act(async () => {
+        await vi.advanceTimersByTimeAsync(ms);
+        await Promise.resolve();
+        await Promise.resolve();
+    });
+};
 
 const makeCues = (count = 5, prefix = 'Greek') =>
     Array.from({ length: count }, (_, i) => ({
@@ -96,6 +184,12 @@ describe('EpisodeView job isolation and EditorView memoization', () => {
         api.getEpisode.mockReset();
         api.getProject.mockReset();
         api.saveEpisode.mockReset();
+        api.getActivity.mockReset();
+        api.getActivity.mockResolvedValue({ status: 200, data: makeSnapshot() });
+        api.getEvents.mockResolvedValue({ status: 200, data: { events: [], latest_id: 0 } });
+        api.getWsTicket.mockResolvedValue({ status: 200, data: { ticket: 'tok' } });
+        MockWebSocket.instances = [];
+        localStorage.clear();
         toast.info.mockReset();
         toast.success.mockReset();
         toast.error.mockReset();
@@ -117,6 +211,7 @@ describe('EpisodeView job isolation and EditorView memoization', () => {
     });
 
     afterEach(() => {
+        vi.unstubAllGlobals();
         vi.useRealTimers();
         vi.restoreAllMocks();
         Object.defineProperty(document, 'hidden', { configurable: true, value: false });
@@ -281,5 +376,167 @@ describe('EpisodeView job isolation and EditorView memoization', () => {
         expect(toast.info).toHaveBeenCalledWith('Translation finished. Save your changes to load the new translation.');
         expect(api.getEpisode).toHaveBeenCalledTimes(1);
         expect(textareas[0]).toHaveValue('My unsaved edit');
+    });
+
+    it('produces 0 Profiler commits and 0 <option> reconciliations across 10 unrelated 5-second ticks on a 250-episode show under JobProvider', async () => {
+        vi.useFakeTimers();
+        vi.stubGlobal('WebSocket', MockWebSocket);
+
+        const episodes = Array.from({ length: 250 }, (_, i) => ({
+            name: `S01E${String(i + 1).padStart(3, '0')}`,
+        }));
+        api.getProject.mockResolvedValue({
+            status: 200,
+            data: {
+                name: 'LongAnime',
+                target_language: 'Greek',
+                glossary: { terms: [] },
+                episodes,
+            },
+        });
+        api.getEpisode.mockResolvedValue({
+            status: 200,
+            headers: { etag: 'e1' },
+            data: { data: makeCues(5), metadata: {} },
+        });
+
+        let tickNum = 0;
+        api.getActivity.mockImplementation(() => {
+            tickNum += 1;
+            return Promise.resolve({
+                status: 200,
+                data: makeSnapshot({
+                    ts: tickNum,
+                    jobs: [
+                        {
+                            id: 'other-show-job',
+                            type: 'translate_episode',
+                            project: 'OtherShow',
+                            episode: 'S02E05',
+                            status: 'running',
+                            progress: (tickNum * 9) % 100,
+                            message: `Translating OtherShow tick ${tickNum}`,
+                        },
+                    ],
+                }),
+            });
+        });
+
+        let profilerCommits = 0;
+        const onRender = () => {
+            profilerCommits += 1;
+        };
+
+        render(
+            <JobProvider>
+                <Profiler id="EpisodeView-250" onRender={onRender}>
+                    <MemoryRouter initialEntries={['/project/LongAnime/episode/S01E001']}>
+                        <Routes>
+                            <Route path="/project/:projectName/episode/:episodeName" element={<EpisodeView />} />
+                        </Routes>
+                    </MemoryRouter>
+                </Profiler>
+            </JobProvider>,
+        );
+
+        await advanceTick(0);
+        act(() => { MockWebSocket.instances[0]?.open(); });
+        await advanceTick(100);
+
+        expect(screen.getAllByRole('option')).toHaveLength(250);
+
+        const episodesMapSpy = vi.spyOn(episodes, 'map');
+        profilerCommits = 0;
+        editorRenderCount = 0;
+        rowRenderCount = 0;
+        const activityCallsBefore = api.getActivity.mock.calls.length;
+
+        for (let i = 0; i < 10; i += 1) {
+            await advanceTick(5000);
+        }
+
+        expect(api.getActivity.mock.calls.length - activityCallsBefore).toBeGreaterThanOrEqual(10);
+        expect(profilerCommits).toBe(0);
+        expect(episodesMapSpy).toHaveBeenCalledTimes(0);
+        expect(editorRenderCount).toBe(0);
+        expect(rowRenderCount).toBe(0);
+    });
+
+    it('does not show a progress banner or disable actions on LongAnime/S01E001 when OtherShow/S01E001 has a running job', async () => {
+        vi.useFakeTimers();
+        vi.stubGlobal('WebSocket', MockWebSocket);
+
+        api.getProject.mockResolvedValue({
+            status: 200,
+            data: {
+                name: 'LongAnime',
+                target_language: 'Greek',
+                glossary: { terms: [] },
+                episodes: [{ name: 'S01E001' }, { name: 'S01E002' }],
+            },
+        });
+        api.getEpisode.mockResolvedValue({
+            status: 200,
+            headers: { etag: 'e1' },
+            data: { data: makeCues(3), metadata: {} },
+        });
+
+        let currentSnapshot = makeSnapshot({
+            ts: 1,
+            jobs: [
+                {
+                    id: 'other-s01e001',
+                    type: 'translate_episode',
+                    project: 'OtherShow',
+                    episode: 'S01E001',
+                    status: 'running',
+                    progress: 64,
+                    message: 'Translating OtherShow S01E001...',
+                },
+            ],
+        });
+        api.getActivity.mockImplementation(() => Promise.resolve({ status: 200, data: currentSnapshot }));
+
+        render(
+            <JobProvider>
+                <MemoryRouter initialEntries={['/project/LongAnime/episode/S01E001']}>
+                    <Routes>
+                        <Route path="/project/:projectName/episode/:episodeName" element={<EpisodeView />} />
+                    </Routes>
+                </MemoryRouter>
+            </JobProvider>,
+        );
+
+        await advanceTick(0);
+        act(() => { MockWebSocket.instances[0]?.open(); });
+        await advanceTick(100);
+
+        expect(screen.queryByRole('status')).toBeNull();
+        expect(screen.queryByText('64%')).toBeNull();
+        expect(screen.queryByText('Translating OtherShow S01E001...')).toBeNull();
+        expect(screen.getByRole('button', { name: 'Retranslate' })).toBeEnabled();
+        expect(api.getEpisode).toHaveBeenCalledTimes(1);
+
+        // A running job for LongAnime/S01E001 itself SHOULD show the progress banner and disable actions.
+        currentSnapshot = makeSnapshot({
+            ts: 2,
+            jobs: [
+                {
+                    id: 'longanime-s01e001',
+                    type: 'translate_episode',
+                    project: 'LongAnime',
+                    episode: 'S01E001',
+                    status: 'running',
+                    progress: 55,
+                    message: 'Translating LongAnime S01E001...',
+                },
+            ],
+        });
+        await advanceTick(5000);
+
+        expect(screen.getByRole('status')).toBeInTheDocument();
+        expect(screen.getByText('55%')).toBeInTheDocument();
+        expect(screen.getByText('Translating LongAnime S01E001...')).toBeInTheDocument();
+        expect(screen.getByRole('button', { name: 'Retranslate' })).toBeDisabled();
     });
 });

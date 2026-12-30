@@ -1,6 +1,7 @@
 import asyncio
+import inspect
 import logging
-from typing import Any, List, Dict, Optional
+from typing import Any, List, Dict, Optional, Tuple
 from fastapi import APIRouter, HTTPException, BackgroundTasks, Request, Response
 from pydantic import BaseModel
 from utils import storage
@@ -255,6 +256,7 @@ async def test_project_translation(project_name: str, request: TestTranslationRe
     
     from adk_agents.translator_agent import create_translator_agent
     from adk_agents import run_adk_agent_rate_limited
+    from utils.translation_rules import resolve_style_preferences
     from utils.work_origin import is_japanese_work
     import re
     
@@ -267,6 +269,7 @@ async def test_project_translation(project_name: str, request: TestTranslationRe
         top_k=top_k,
         top_p=top_p,
         japanese_work=is_japanese_work(metadata),
+        **resolve_style_preferences(metadata),
     )
     
     chunk_input = "\n".join([f"{j+1}: {line}" for j, line in enumerate(request.lines)])
@@ -663,6 +666,39 @@ async def harvest_episode_terms_endpoint(
     return {"episode_name": episode_name, "terms": discovered}
 
 
+HARVEST_PROJECT_MAX_CONCURRENCY = 3
+
+
+def _select_translated_episodes_for_harvest(
+    project_name: str,
+    limit: int = 3,
+) -> List[Tuple[str, List[Dict[str, Any]]]]:
+    """Scan translated episodes off the event loop and return (episode_name, episode_data) pairs."""
+    episodes = storage.list_translated_episodes(project_name)
+    selected: List[Tuple[str, List[Dict[str, Any]]]] = []
+    for ep in episodes:
+        ep_data = storage.load_episode_data(project_name, ep)
+        if ep_data and any(x.get("translated") or x.get("translations") or x.get("translation") for x in ep_data):
+            selected.append((ep, ep_data))
+            if len(selected) >= limit:
+                break
+    return selected
+
+
+def _supports_preloaded_kwargs(fn: Any) -> bool:
+    """Return True if ``fn`` (or its mock side_effect) accepts preloaded metadata/episode kwargs."""
+    target = getattr(fn, "side_effect", None)
+    if not callable(target):
+        target = fn
+    try:
+        params = inspect.signature(target).parameters
+    except (TypeError, ValueError):
+        return False
+    if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        return True
+    return "project_metadata" in params and "episode_data" in params
+
+
 @router.post("/projects/{project_name}/harvest-terms")
 async def harvest_project_terms_endpoint(
     project_name: str,
@@ -670,39 +706,49 @@ async def harvest_project_terms_endpoint(
 ):
     """Harvest terms across multiple episodes or dialogue text in a project."""
     from services.term_harvester import harvest_terms_for_episode
-    meta = storage.load_resolved_project_metadata(project_name)
+
+    meta = await asyncio.to_thread(storage.load_resolved_project_metadata, project_name)
     if not meta:
         raise HTTPException(status_code=404, detail="Project not found")
-        
+
     model = request.model if request else None
-    discovered = []
-    
+
     if request and request.episode_names:
-        for ep_name in request.episode_names:
-            ep_terms = await harvest_terms_for_episode(project_name, ep_name, model_name=model)
-            discovered.extend(ep_terms)
+        targets: List[Tuple[str, Optional[List[Dict[str, Any]]]]] = [
+            (ep_name, None) for ep_name in request.episode_names
+        ]
     else:
-        # Scan recent/all translated episodes up to 3
-        episodes = storage.list_translated_episodes(project_name)
-        translated_eps = []
-        for ep in episodes:
-            ep_data = storage.load_episode_data(project_name, ep)
-            if ep_data and any(x.get("translated") or x.get("translations") or x.get("translation") for x in ep_data):
-                translated_eps.append(ep)
-                if len(translated_eps) >= 3:
-                    break
-        for ep_name in translated_eps[:3]:
-            ep_terms = await harvest_terms_for_episode(project_name, ep_name, model_name=model)
-            discovered.extend(ep_terms)
-            
+        # Scan recent/all translated episodes up to 3 off the event loop and reuse loaded episode data
+        targets = await asyncio.to_thread(_select_translated_episodes_for_harvest, project_name, 3)
+
+    semaphore = asyncio.Semaphore(HARVEST_PROJECT_MAX_CONCURRENCY)
+    pass_preloaded = _supports_preloaded_kwargs(harvest_terms_for_episode)
+
+    async def _harvest_one(ep_name: str, ep_data: Optional[List[Dict[str, Any]]]) -> List[Dict[str, Any]]:
+        async with semaphore:
+            if pass_preloaded:
+                return await harvest_terms_for_episode(
+                    project_name,
+                    ep_name,
+                    model_name=model,
+                    project_metadata=meta,
+                    episode_data=ep_data,
+                )
+            return await harvest_terms_for_episode(project_name, ep_name, model_name=model)
+
+    per_episode_terms = await asyncio.gather(
+        *(_harvest_one(ep_name, ep_data) for ep_name, ep_data in targets)
+    )
+
     seen = set()
     unique_terms = []
-    for t in discovered:
-        k = t.get("term", "").lower().strip()
-        if k and k not in seen:
-            seen.add(k)
-            unique_terms.append(t)
-            
+    for ep_terms in per_episode_terms:
+        for t in ep_terms:
+            k = t.get("term", "").lower().strip()
+            if k and k not in seen:
+                seen.add(k)
+                unique_terms.append(t)
+
     return {"project_name": project_name, "terms": unique_terms}
 
 

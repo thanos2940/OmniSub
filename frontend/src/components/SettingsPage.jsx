@@ -4,6 +4,7 @@ import { Captions, Languages, Loader2, Lock, Plane, Plug, SlidersHorizontal } fr
 import { api } from '../api';
 import { useToast } from '../context/ToastContext';
 import { useDialogs } from '../context/DialogContext';
+import { confirmLeave, useUnsavedChangesGuard } from '../hooks/useUnsavedChangesGuard';
 import { Button, Page, PageHeader } from './ui';
 import { cx, errorText } from './settings/parts';
 import TranslationSection from './settings/TranslationSection';
@@ -75,7 +76,6 @@ export default function SettingsPage() {
 
     const requested = params.get('section') || LEGACY_TABS[location.state?.tab] || location.state?.tab;
     const section = SECTIONS.some(s => s.id === requested) ? requested : 'translation';
-    const goTo = (id) => setParams({ section: id }, { replace: true });
 
     const [loading, setLoading] = useState(true);
     const [saving, setSaving] = useState(false);
@@ -131,6 +131,22 @@ export default function SettingsPage() {
         window.addEventListener('beforeunload', warn);
         return () => window.removeEventListener('beforeunload', warn);
     }, [dirty]);
+
+    // Another section keeps the edits (they are saved together); any other page drops them.
+    const askToLeave = useCallback(({ samePage }) => confirm(samePage
+        ? {
+            title: 'Switch section with unsaved changes?',
+            message: 'Your changes are kept, but nothing applies until you press Save.',
+            confirmLabel: 'Switch section', cancelLabel: 'Stay here',
+        }
+        : {
+            title: 'Discard your changes?', message: 'The settings you changed are not saved yet.',
+            confirmLabel: 'Discard and leave', cancelLabel: 'Keep editing', danger: true,
+        }), [confirm]);
+    useUnsavedChangesGuard(dirty, askToLeave);
+    const goTo = (id) => {
+        if (id !== section) confirmLeave(location.pathname, () => setParams({ section: id }, { replace: true }));
+    };
 
     const discard = () => {
         setSettings(saved);
@@ -219,7 +235,7 @@ export default function SettingsPage() {
                             <p className="text-sm text-gray-500 dark:text-gray-400">{current.blurb}</p>
                         </div>
                         {section === 'translation' && <TranslationSection settings={settings} onChange={onChange} runner={runner} saved={saved} />}
-                        {section === 'connections' && <ConnectionsSection settings={settings} onChange={onChange} />}
+                        {section === 'connections' && <ConnectionsSection settings={settings} onChange={onChange} saved={saved} />}
                         {section === 'subtitles' && <SubtitlesSection settings={settings} onChange={onChange} />}
                         {section === 'automation' && <AutopilotSettings settings={settings} onChange={onChange} />}
                         {section === 'security' && <SecuritySettings />}

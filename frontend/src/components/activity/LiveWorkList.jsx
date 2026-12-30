@@ -17,7 +17,7 @@ function Row({ icon: Icon, iconClass, title, subtitle, link, onNavigate, progres
                 {subtitle && <p className={`truncate ${muted}`} title={subtitle}>{subtitle}</p>}
                 {progress != null && (
                     <div className="mt-1.5 flex items-center gap-2">
-                        <ProgressBar value={Math.max(2, progress)} />
+                        <ProgressBar value={Math.max(2, progress)} label={`${title} progress`} />
                         <span className={`w-9 shrink-0 text-right tabular-nums ${muted}`}>{Math.round(progress)}%</span>
                     </div>
                 )}

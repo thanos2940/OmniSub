@@ -6,20 +6,24 @@ const {
     renderedRowUids,
     facetFilterRenders,
     importExportRenders,
+    tableRenders,
     originalRowRef,
     originalFacetFilterRef,
     originalImportExportRef,
     lastAllTypesRef,
+    lastToggleSelectAllFilteredRef,
     toast,
     saveBlobMock,
 } = vi.hoisted(() => ({
     renderedRowUids: [],
     facetFilterRenders: { count: 0 },
     importExportRenders: { count: 0 },
+    tableRenders: { count: 0 },
     originalRowRef: { current: null },
     originalFacetFilterRef: { current: null },
     originalImportExportRef: { current: null },
     lastAllTypesRef: { current: null },
+    lastToggleSelectAllFilteredRef: { current: null },
     toast: { success: vi.fn(), error: vi.fn(), info: vi.fn(), warning: vi.fn() },
     saveBlobMock: vi.fn(),
 }));
@@ -61,6 +65,20 @@ vi.mock('../components/glossary/GlossaryImportExport', async (importOriginal) =>
     }, OriginalImportExport.compare);
     return { ...mod, default: TrackedImportExport, GlossaryImportExport: TrackedImportExport };
 });
+vi.mock('../components/glossary/GlossaryTable', async (importOriginal) => {
+    const { forwardRef, Profiler } = await import('react');
+    const mod = await importOriginal();
+    const OriginalTable = mod.default;
+    const TrackedTable = forwardRef(function TrackedGlossaryTable(props, ref) {
+        lastToggleSelectAllFilteredRef.current = props.toggleSelectAllFiltered;
+        return (
+            <Profiler id="glossary-table" onRender={() => { tableRenders.count += 1; }}>
+                <OriginalTable ref={ref} {...props} />
+            </Profiler>
+        );
+    });
+    return { ...mod, default: TrackedTable };
+});
 
 import GlossaryEditor from '../components/GlossaryEditor';
 
@@ -83,6 +101,8 @@ describe('GlossaryEditor', () => {
         renderedRowUids.length = 0;
         facetFilterRenders.count = 0;
         importExportRenders.count = 0;
+        tableRenders.count = 0;
+        lastToggleSelectAllFilteredRef.current = null;
         vi.clearAllMocks();
     });
 
@@ -389,5 +409,110 @@ describe('GlossaryEditor', () => {
         const parsed = JSON.parse(text);
         expect(parsed.terms[0].translation).toBe('Trans_0_exported');
         expect(parsed.terms[0]._uid).toBeUndefined();
+    });
+
+    it('gates GlossaryTable re-renders on unchanged scroll windows and updates rows and spacers on range changes', () => {
+        const { container } = render(<GlossaryEditor glossary={{ terms: makeTerms(500) }} onSave={() => {}} />);
+        const scroller = screen.getByTestId('glossary-table-scroll');
+
+        expect(screen.getByDisplayValue('Term_0')).toBeInTheDocument();
+        expect(container.querySelector('tr[data-virtual-spacer="top"]')).toBeNull();
+        const initialBottomSpacer = container.querySelector('tr[data-virtual-spacer="bottom"] td');
+        expect(initialBottomSpacer).not.toBeNull();
+        const initialBottomHeight = initialBottomSpacer.style.height;
+
+        // 20 1px scroll events stay within the same visible window -> 0 GlossaryTable renders
+        tableRenders.count = 0;
+        renderedRowUids.length = 0;
+        for (let px = 1; px <= 20; px++) {
+            fireEvent.scroll(scroller, { target: { scrollTop: px } });
+        }
+        expect(tableRenders.count).toBe(0);
+        expect(renderedRowUids).toHaveLength(0);
+
+        // Scrolling into a new row range updates mounted rows and spacers
+        fireEvent.scroll(scroller, { target: { scrollTop: 20800 } });
+        expect(tableRenders.count).toBe(1);
+        expect(screen.getByDisplayValue('Term_200')).toBeInTheDocument();
+        expect(screen.queryByDisplayValue('Term_0')).toBeNull();
+        const topSpacer = container.querySelector('tr[data-virtual-spacer="top"] td');
+        const bottomSpacer = container.querySelector('tr[data-virtual-spacer="bottom"] td');
+        expect(topSpacer).not.toBeNull();
+        expect(bottomSpacer).not.toBeNull();
+        expect(parseFloat(topSpacer.style.height)).toBeGreaterThan(0);
+        expect(bottomSpacer.style.height).not.toBe(initialBottomHeight);
+
+        // Shrinking the list via filter clamps scrollTop back into range
+        const searchInput = screen.getByLabelText('Search the glossary');
+        fireEvent.change(searchInput, { target: { value: 'Term_499' } });
+        expect(scroller.scrollTop).toBe(0);
+        expect(container.querySelector('tbody input[placeholder="English Term"]')?.value).toBe('Term_499');
+    });
+
+    it('patches single-row inline edits under an active search query without rescanning non-edited rows or recreating toggleSelectAllFiltered', () => {
+        const { container } = render(<GlossaryEditor glossary={{ terms: makeTerms(200) }} onSave={() => {}} />);
+        const searchInput = screen.getByLabelText('Search the glossary');
+        fireEvent.change(searchInput, { target: { value: 'Term_12' } });
+
+        // Matches Term_12 and Term_120..Term_129 (11 terms)
+        const translationInput = screen.getByDisplayValue('Trans_12');
+        translationInput.focus();
+        expect(document.activeElement).toBe(translationInput);
+
+        const initialToggleSelectAll = lastToggleSelectAllFilteredRef.current;
+        expect(typeof initialToggleSelectAll).toBe('function');
+
+        const toLowerCaseSpy = vi.spyOn(String.prototype, 'toLowerCase');
+        const includesSpy = vi.spyOn(String.prototype, 'includes');
+        try {
+            const edits = ['Trans_12_a', 'Trans_12_ab', 'Trans_12_abc', 'Trans_12_abcd', 'Trans_12_abcde'];
+            for (const value of edits) {
+                toLowerCaseSpy.mockClear();
+                includesSpy.mockClear();
+                renderedRowUids.length = 0;
+
+                fireEvent.change(translationInput, { target: { value } });
+
+                expect(renderedRowUids).toHaveLength(1);
+                expect(lastToggleSelectAllFilteredRef.current).toBe(initialToggleSelectAll);
+                expect(document.activeElement).toBe(translationInput);
+
+                // Non-edited rows must not be scanned with toLowerCase().includes(q)
+                const lowercasedNonEdited = toLowerCaseSpy.mock.instances.filter(
+                    (s) => typeof s === 'string' && /^(Term_|Trans_|Desc_)/.test(s)
+                );
+                expect(lowercasedNonEdited).toHaveLength(0);
+                expect(includesSpy).not.toHaveBeenCalledWith('term_12');
+            }
+
+            // Editing the term text itself so it stops matching keeps the row pinned, focused, and avoids full rescan
+            const termInput = container.querySelector('tbody input[placeholder="English Term"]');
+            expect(termInput?.value).toBe('Term_12');
+            termInput.focus();
+            toLowerCaseSpy.mockClear();
+            includesSpy.mockClear();
+            fireEvent.change(termInput, { target: { value: 'Pinned_12' } });
+
+            expect(screen.getByDisplayValue('Pinned_12')).toBeInTheDocument();
+            expect(document.activeElement).toBe(termInput);
+            expect(lastToggleSelectAllFilteredRef.current).toBe(initialToggleSelectAll);
+            expect(includesSpy).not.toHaveBeenCalledWith('term_12');
+
+            // Select-all checkbox still selects and deselects all 11 filtered rows (including the pinned row)
+            const selectAll = screen.getByLabelText('Select all shown terms');
+            fireEvent.click(selectAll);
+            expect(selectAll).toBeChecked();
+            expect(screen.getByText('11 selected')).toBeInTheDocument();
+            expect(lastToggleSelectAllFilteredRef.current).toBe(initialToggleSelectAll);
+
+            fireEvent.click(selectAll);
+            expect(selectAll).not.toBeChecked();
+            const rowCheckboxes = container.querySelectorAll('tbody tr[data-row-uid] td:first-child input[type="checkbox"]');
+            expect(rowCheckboxes.length).toBeGreaterThan(0);
+            rowCheckboxes.forEach(cb => expect(cb.checked).toBe(false));
+        } finally {
+            toLowerCaseSpy.mockRestore();
+            includesSpy.mockRestore();
+        }
     });
 });

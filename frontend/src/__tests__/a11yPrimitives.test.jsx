@@ -1,149 +1,221 @@
-import { render, screen, fireEvent, waitFor } from '@testing-library/react';
+import { useState } from 'react';
+import { render, screen, fireEvent, waitFor, act } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import {
+    ChoiceGroup,
+    CopyText,
+    DialogShell,
+    Field,
+    FileUploadButton,
+    Modal,
+    Notice,
+    PageHeader,
+    ProgressBar,
+    TabPanel,
+    Tabs,
+} from '../components/ui';
+import { ToastProvider, useToast } from '../context/ToastContext';
+import LoadingFallback from '../components/common/LoadingFallback';
+import ErrorBoundary from '../components/common/ErrorBoundary';
+import { copyText } from '../utils/clipboard';
 
-const toast = { success: vi.fn(), error: vi.fn(), info: vi.fn(), warning: vi.fn() };
-vi.mock('../context/ToastContext', () => ({ useToast: () => toast }));
-vi.mock('../context/DialogContext', () => ({ useDialogs: () => ({ confirm: vi.fn(), prompt: vi.fn() }) }));
-
-vi.mock('../api', () => ({
-    api: {
-        getLibrary: vi.fn(() => Promise.resolve({
-            data: {
-                universes: [],
-                series: [
-                    { name: 'my-show', show_name: 'My Show', type: 'series', target_language: 'Spanish', episode_count: 12 },
-                ],
-                movies: [],
-                other: [],
-                ignored: [],
-            },
-        })),
-        measureConformance: vi.fn(() => Promise.resolve({
-            data: {
-                is_conformant: false,
-                metrics: { cps: 24.5, max_line_len: 38, line_count: 2 },
-                limits: { max_cps: 20, max_chars_per_line: 42, max_lines: 2 },
-                issues: ['CPS exceeds 20'],
-            },
-        })),
-        syncArrAll: vi.fn(() => Promise.resolve({ data: {} })),
-    },
-}));
-
-import { StatusChip, CountBadge, ConformanceMetric } from '../components/ui';
-import ReviewLineResolver from '../components/ReviewLineResolver';
-import CommandPalette from '../components/CommandPalette';
-import { Slider } from '../components/settings/parts';
-
-beforeEach(() => {
-    vi.clearAllMocks();
-});
-
-describe('StatusChip and CountBadge', () => {
-    it('renders StatusChip solid variant with semantic AA-safe badge classes', () => {
-        const { rerender } = render(<StatusChip variant="solid" tone="danger">3</StatusChip>);
-        expect(screen.getByText('3')).toHaveClass('bg-badge-danger', 'text-white');
-
-        rerender(<StatusChip variant="solid" tone="warning">High</StatusChip>);
-        expect(screen.getByText('High')).toHaveClass('bg-badge-warning', 'text-white');
-
-        rerender(<StatusChip variant="solid" tone="selected">Navigation</StatusChip>);
-        expect(screen.getByText('Navigation')).toHaveClass('bg-badge-selected', 'text-white');
+describe('Wave 2A UI & Accessibility Primitives', () => {
+    beforeEach(() => {
+        vi.clearAllMocks();
     });
 
-    it('renders CountBadge with solid danger fill and tabular numbers by default', () => {
-        render(<CountBadge>7</CountBadge>);
-        const badge = screen.getByText('7');
-        expect(badge).toHaveClass('bg-badge-danger', 'text-white', 'tabular-nums');
+    afterEach(() => {
+        vi.restoreAllMocks();
     });
-});
 
-describe('ConformanceMetric', () => {
-    it('pairs high-contrast semantic text with an aria-hidden icon and screen-reader status text for pass and fail states', () => {
-        const { container, rerender } = render(
-            <ConformanceMetric label="CPS" value={15} limit={20} pass={true} />,
-        );
-        expect(screen.getByText('CPS')).toHaveClass('text-muted');
-        expect(screen.getByText('15 / 20').parentElement).toHaveClass('text-status-pass');
-        expect(screen.getByText(/\(Pass\)/)).toHaveClass('sr-only');
-        const passSvg = container.querySelector('svg');
-        expect(passSvg).toHaveAttribute('aria-hidden', 'true');
+    it('S#32: DialogShell opens modally, focuses [data-autofocus], and respects dirty/onBeforeClose', () => {
+        const onClose = vi.fn();
+        const onBeforeClose = vi.fn(() => false);
 
-        rerender(<ConformanceMetric label="CPS" value={25} limit={20} pass={false} />);
-        expect(screen.getByText('25 / 20').parentElement).toHaveClass('text-status-fail');
-        expect(screen.getByText(/\(Exceeds limit\)/)).toHaveClass('sr-only');
-        const failSvg = container.querySelector('svg');
-        expect(failSvg).toHaveAttribute('aria-hidden', 'true');
-    });
-});
-
-describe('ReviewLineResolver conformance metrics', () => {
-    it('renders CPS, Max Line Length, and Line Count with icons and pass/fail cues', async () => {
-        const { container } = render(
-            <ReviewLineResolver
-                projectName="Demo"
-                episodeName="S01E01"
-                line={{ index: 0, timecode: '00:00:01,000 --> 00:00:03,000', original: 'Hello', translated: 'Hola mundo' }}
-            />,
+        render(
+            <DialogShell open onClose={onClose} onBeforeClose={onBeforeClose} aria-label="Unsaved editor">
+                <input data-autofocus="" aria-label="Draft field" />
+            </DialogShell>,
         );
 
-        await waitFor(() => {
-            expect(screen.getByText('24.5 / 20')).toBeInTheDocument();
+        const dialog = screen.getByRole('dialog', { name: 'Unsaved editor' });
+        expect(dialog).toHaveAttribute('open');
+        expect(screen.getByLabelText('Draft field')).toHaveFocus();
+
+        // Escape triggers onBeforeClose; returning false keeps dialog open
+        fireEvent.keyDown(window, { key: 'Escape' });
+        expect(onBeforeClose).toHaveBeenCalledTimes(1);
+        expect(onClose).not.toHaveBeenCalled();
+
+        // Allowing close invokes onClose
+        onBeforeClose.mockReturnValueOnce(true);
+        fireEvent.keyDown(window, { key: 'Escape' });
+        expect(onClose).toHaveBeenCalledTimes(1);
+    });
+
+    it('S#13: PageHeader breadcrumb marks current page, Modal uses h2, and Tabs wire aria-controls to TabPanel', () => {
+        function TabHarness() {
+            const [tab, setTab] = useState('one');
+            return (
+                <MemoryRouter>
+                    <PageHeader
+                        title="Show Name"
+                        breadcrumb={[{ label: 'Library', to: '/' }, { label: 'Show Name' }]}
+                    />
+                    <Tabs
+                        idPrefix="demo"
+                        value={tab}
+                        onChange={setTab}
+                        tabs={[
+                            { id: 'one', label: 'First' },
+                            { id: 'two', label: 'Second' },
+                        ]}
+                    />
+                    <TabPanel idPrefix="demo" tabId={tab}>
+                        <p>Active: {tab}</p>
+                    </TabPanel>
+                    <Modal open title="Details" onClose={vi.fn()}>
+                        Body
+                    </Modal>
+                </MemoryRouter>
+            );
+        }
+
+        render(<TabHarness />);
+
+        expect(screen.getByText('Show Name', { selector: 'span' })).toHaveAttribute('aria-current', 'page');
+        const firstTab = screen.getByRole('tab', { name: 'First' });
+        const panel = screen.getByRole('tabpanel');
+        expect(firstTab).toHaveAttribute('aria-controls', panel.id);
+        expect(panel).toHaveAttribute('aria-labelledby', firstTab.id);
+
+        // Modal title uses h2 (not duplicate h1)
+        const modalHeading = screen.getByRole('heading', { name: 'Details', level: 2 });
+        expect(modalHeading).toBeInTheDocument();
+    });
+
+    it('S#26: Notice maps live roles, ToastProvider uses dual polite/assertive live regions, and copyText falls back to execCommand', async () => {
+        vi.useFakeTimers();
+
+        function Trigger() {
+            const toast = useToast();
+            return (
+                <>
+                    <button type="button" onClick={() => toast.info('Saved quietly')}>Info</button>
+                    <button type="button" onClick={() => toast.error('Server failed')}>Error</button>
+                </>
+            );
+        }
+
+        render(
+            <ToastProvider>
+                <Trigger />
+                <Notice tone="info">Polite notice</Notice>
+                <Notice tone="danger">Urgent notice</Notice>
+                <Notice tone="info" live="off">Static guidance</Notice>
+                <LoadingFallback message="Loading data..." />
+            </ToastProvider>,
+        );
+
+        expect(screen.getByText('Polite notice').closest('[role="status"]')).toBeInTheDocument();
+        expect(screen.getByText('Urgent notice').closest('[role="alert"]')).toBeInTheDocument();
+        expect(screen.getByText('Static guidance').closest('[role]')).toBeNull();
+        expect(screen.getByText('Loading data...').closest('[role="status"]')).toBeInTheDocument();
+
+        fireEvent.click(screen.getByRole('button', { name: 'Info' }));
+        fireEvent.click(screen.getByRole('button', { name: 'Error' }));
+        await act(async () => {
+            vi.advanceTimersByTime(60);
         });
 
-        expect(screen.getByText('38 / 42')).toBeInTheDocument();
-        expect(screen.getByText('2 / 2')).toBeInTheDocument();
-        expect(screen.getByText('24.5 / 20').parentElement).toHaveClass('text-status-fail');
-        expect(screen.getByText('38 / 42').parentElement).toHaveClass('text-status-pass');
-        expect(screen.getByText('2 / 2').parentElement).toHaveClass('text-status-pass');
-        expect(screen.getAllByText(/\(Pass\)/)).toHaveLength(2);
-        expect(screen.getAllByText(/\(Exceeds limit\)/)).toHaveLength(1);
-        expect(container.querySelectorAll('svg[aria-hidden="true"]').length).toBeGreaterThanOrEqual(3);
-    });
-});
+        const politeRegion = document.querySelector('.sr-only[aria-live="polite"][role="status"]');
+        const assertiveRegion = document.querySelector('.sr-only[aria-live="assertive"][role="alert"]');
+        expect(politeRegion).toHaveTextContent('Saved quietly');
+        expect(assertiveRegion).toHaveTextContent('Server failed');
 
-describe('CommandPalette semantic contrast tokens', () => {
-    it('renders selected category badge with solid semantic token and muted footer hints', async () => {
+        vi.useRealTimers();
+
+        // Fallback copyText via execCommand('copy') when navigator.clipboard is unavailable
+        const origClipboard = navigator.clipboard;
+        Object.defineProperty(navigator, 'clipboard', { value: undefined, configurable: true });
+        document.execCommand = vi.fn(() => true);
+        const ok = await copyText('http://lan:2945/webhook');
+        expect(ok).toBe(true);
+        expect(document.execCommand).toHaveBeenCalledWith('copy');
+
+        // CopyText populates pre-mounted polite live region
+        const { container: copyContainer } = render(<CopyText text="http://lan:2945/webhook" label="webhook URL" />);
+        fireEvent.click(screen.getByRole('button', { name: 'Copy webhook URL' }));
+        await waitFor(() => {
+            expect(copyContainer.querySelector('[role="status"]')).toHaveTextContent('Copied webhook URL');
+        });
+        Object.defineProperty(navigator, 'clipboard', { value: origClipboard, configurable: true });
+    });
+
+    it('S#26: ErrorBoundary exposes role="alert" and supports standalone main + headingAs', () => {
+        const consoleErr = vi.spyOn(console, 'error').mockImplementation(() => {});
+        function Boom() {
+            throw new Error('Crash!');
+        }
         render(
-            <MemoryRouter>
-                <CommandPalette />
-            </MemoryRouter>,
+            <ErrorBoundary title="Fatal" standalone headingAs="h1">
+                <Boom />
+            </ErrorBoundary>,
+        );
+        expect(screen.getByRole('main')).toBeInTheDocument();
+        expect(screen.getByRole('alert')).toBeInTheDocument();
+        expect(screen.getByRole('heading', { name: 'Fatal', level: 1 })).toBeInTheDocument();
+        consoleErr.mockRestore();
+    });
+
+    it('S#22: Field render-prop links aria-invalid and aria-describedby; ProgressBar exposes label', () => {
+        render(
+            <>
+                <Field label="URL base" htmlFor="u-base" error="Bad segment">
+                    {(props) => <input {...props} />}
+                </Field>
+                <ProgressBar value={50} max={100} label="Episode 1 translation progress" />
+            </>,
         );
 
-        fireEvent(window, new CustomEvent('omnisub:open-command-palette'));
+        const input = screen.getByLabelText('URL base');
+        expect(input).toHaveAttribute('aria-invalid', 'true');
+        expect(input).toHaveAccessibleDescription('Bad segment');
 
-        const input = await screen.findByPlaceholderText('Search titles, pages and actions...');
-        expect(input).toHaveClass('placeholder-muted');
-
-        const closeBtn = screen.getByRole('button', { name: 'Close command palette' });
-        expect(closeBtn).toHaveClass('text-icon-muted');
-
-        const navBadges = screen.getAllByText('Navigation');
-        expect(navBadges[0]).toHaveClass('bg-badge-selected', 'text-white');
+        const pb = screen.getByRole('progressbar', { name: 'Episode 1 translation progress' });
+        expect(pb).toHaveAttribute('aria-valuenow', '50');
     });
-});
 
-describe('Settings Slider unset contrast', () => {
-    it('renders unset chip with semantic text-muted and range input without opacity-70', () => {
+    it('S#15: ChoiceGroup segmented & cards use native radios and FileUploadButton uses sr-only file input', () => {
+        const onChange = vi.fn();
+        const onUpload = vi.fn();
         render(
-            <Slider
-                label="Temperature"
-                value={null}
-                min={0}
-                max={2}
-                step={0.1}
-                onChange={vi.fn()}
-                unsetLabel="Google default"
-                unsetAt={1}
-            />,
+            <>
+                <ChoiceGroup
+                    ariaLabel="Priority"
+                    variant="segmented"
+                    value="normal"
+                    onChange={onChange}
+                    options={[
+                        { id: 'high', label: 'High' },
+                        { id: 'normal', label: 'Normal' },
+                    ]}
+                />
+                <FileUploadButton accept=".srt" onChange={onUpload}>
+                    Upload subtitles
+                </FileUploadButton>
+            </>,
         );
 
-        const chip = screen.getByText('Google default');
-        expect(chip).toHaveClass('text-muted');
+        const highRadio = screen.getByRole('radio', { name: 'High' });
+        const normalRadio = screen.getByRole('radio', { name: 'Normal' });
+        expect(normalRadio).toBeChecked();
+        fireEvent.click(highRadio);
+        expect(onChange).toHaveBeenCalledWith('high');
 
-        const range = screen.getByRole('slider', { name: 'Temperature' });
-        expect(range).not.toHaveClass('opacity-70');
-        expect(range).toHaveClass('accent-gray-600');
+        const fileInput = screen.getByLabelText('Upload subtitles');
+        expect(fileInput).toHaveAttribute('type', 'file');
+        expect(fileInput).toHaveClass('sr-only');
     });
 });

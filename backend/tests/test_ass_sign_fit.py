@@ -954,4 +954,296 @@ class TestAssTextNormalizationBeforeSignFit:
         assert r"\fscx" not in out_nl
 
 
+class TestSignFitIndexingSweepAndCaching:
+    @staticmethod
+    def _run_unindexed_reference(subs: pysubs2.SSAFile, raw_items):
+        """Run fit_sign_events with unindexed O(N^2) collision and run-merge helpers."""
+        import utils.ass_sign_fit as mod
+
+        orig_merge = mod._merge_colocated_runs
+        orig_fit_group = mod._fit_translated_sign_group
+
+        def _naive_merge(runs, _width_cache=None):
+            n = len(runs)
+            if n <= 1:
+                return runs
+            spans = [(run[0].start, max(it.end for it in run)) for run in runs]
+            parent = list(range(n))
+
+            def find(i: int) -> int:
+                while parent[i] != i:
+                    parent[i] = parent[parent[i]]
+                    i = parent[i]
+                return i
+
+            for i in range(n):
+                si, ei = spans[i]
+                for j in range(i + 1, n):
+                    sj, ej = spans[j]
+                    if si >= ej or sj >= ei:
+                        continue
+                    ri, rj = find(i), find(j)
+                    if ri != rj and any(mod._items_colocated(a, b) for a in runs[i] for b in runs[j]):
+                        parent[rj] = ri
+
+            comps = {}
+            for i, run in enumerate(runs):
+                comps.setdefault(find(i), []).extend(run)
+            return list(comps.values())
+
+        def _unindexed_fit_group(group, frame_w, all_items, *, item_index=None, width_cache=None):
+            return orig_fit_group(group, frame_w, all_items, item_index=None, width_cache=None)
+
+        mod._merge_colocated_runs = _naive_merge
+        mod._fit_translated_sign_group = _unindexed_fit_group
+        try:
+            return mod.fit_sign_events(subs, raw_items)
+        finally:
+            mod._merge_colocated_runs = orig_merge
+            mod._fit_translated_sign_group = orig_fit_group
+
+    def test_public_signatures_unchanged(self):
+        import inspect
+        import utils.ass_sign_fit as mod
+
+        assert list(inspect.signature(mod.fit_sign_events).parameters) == ["subs", "raw_items"]
+        assert list(inspect.signature(mod.fit_translated_sign_group).parameters) == [
+            "group",
+            "frame_w",
+            "all_items",
+        ]
+        assert list(inspect.signature(mod.wrap_words).parameters) == ["text", "fs", "bold", "limit"]
+        assert list(inspect.signature(mod.text_width).parameters) == ["text", "fs", "bold"]
+
+    def test_per_call_width_cache_reuses_measurements_and_respects_monkeypatch(self, monkeypatch):
+        """Identical (text, fs, bold) measurements are cached within one fit_sign_events call
+        and never leak across separate calls when text_width is monkeypatched."""
+        import utils.ass_sign_fit as mod
+
+        calls = []
+
+        def fake_width_v1(text: str, fs: float, bold: bool = False) -> float:
+            calls.append((text, fs, bold))
+            return len(text) * fs * 0.6
+
+        monkeypatch.setattr(mod, "text_width", fake_width_v1)
+
+        subs = _make_subs(play_res_x=1920, fontsize=60.0, alignment=5)
+        text = "Department of Strategic Operations Center Alpha"
+        raw_items = []
+        for idx in range(50):
+            prefix = rf"{{\pos({1200 + (idx % 10)},500)\an5\fs60}}"
+            ev = pysubs2.SSAEvent(start=idx * 40, end=(idx + 1) * 40, style="Sign", text=prefix + text)
+            subs.events.append(ev)
+            raw_items.append((ev, prefix, text, "", ev.start, ev.end))
+
+        changed_v1 = fit_sign_events(subs, raw_items)
+        assert changed_v1 == 50
+        # Full sign text should only be measured once across all 50 frames (plus wrap candidate strings).
+        full_text_calls = [c for c in calls if c[0] == text]
+        assert len(full_text_calls) == 1
+
+        # A second call with a different monkeypatched text_width must NOT reuse stale widths.
+        calls.clear()
+
+        def fake_width_v2(text: str, fs: float, bold: bool = False) -> float:
+            calls.append((text, fs, bold))
+            return 1.0  # everything fits easily
+
+        monkeypatch.setattr(mod, "text_width", fake_width_v2)
+        subs2 = _make_subs(play_res_x=1920, fontsize=60.0, alignment=5)
+        prefix = r"{\pos(1200,500)\an5\fs60}"
+        ev2 = pysubs2.SSAEvent(start=0, end=1000, style="Sign", text=prefix + text)
+        subs2.events = [ev2]
+        changed_v2 = fit_sign_events(subs2, [(ev2, prefix, text, "", 0, 1000)])
+        assert changed_v2 == 0
+        assert ev2.text == prefix + text
+        assert len(calls) == 1
+
+    def test_short_circuits_collides_when_wrap_exceeds_max_lines_or_does_not_grow(self, monkeypatch):
+        """_collides must not run when wrap_words exceeds MAX_LINES or stays <= ref.lines."""
+        import utils.ass_sign_fit as mod
+
+        collide_calls = []
+        orig_collides = mod._collides
+
+        def spy_collides(*args, **kwargs):
+            collide_calls.append(args)
+            return orig_collides(*args, **kwargs)
+
+        monkeypatch.setattr(mod, "_collides", spy_collides)
+
+        # Case 1: Wrapping into > MAX_LINES (6+ lines needed) must skip _collides and condense.
+        subs = _make_subs(play_res_x=640, fontsize=60.0, alignment=7)
+        long_text = "One Two Three Four Five Six Seven Eight Nine Ten Eleven Twelve"
+        prefix = r"{\pos(420,200)\an7\fs60}"
+        ev = pysubs2.SSAEvent(start=0, end=2000, style="Sign", text=prefix + long_text)
+        subs.events = [ev]
+        changed = fit_sign_events(subs, [(ev, prefix, long_text, "", 0, 2000)])
+        assert changed == 1
+        assert r"\fscx" in ev.text[len(prefix):]
+        assert collide_calls == []
+
+        # Case 2: Unbreakable single word (wrap_words returns None) must skip _collides.
+        unbreakable = "SUPERLONGUNBREAKABLESIGNWORDTHATCANNOTWRAP"
+        ev2 = pysubs2.SSAEvent(start=0, end=2000, style="Sign", text=prefix + unbreakable)
+        subs2 = _make_subs(play_res_x=640, fontsize=60.0, alignment=7)
+        subs2.events = [ev2]
+        changed2 = fit_sign_events(subs2, [(ev2, prefix, unbreakable, "", 0, 2000)])
+        assert changed2 == 1
+        assert r"\fscx" in ev2.text[len(prefix):]
+        assert collide_calls == []
+
+    def test_exact_parity_nested_zero_duration_and_inverted_intervals(self):
+        """Indexed collision checks and swept run merges must match unindexed reference output
+        byte-for-byte across nested, zero-duration, inverted, and multi-layer stacked signs."""
+        import random
+
+        rng = random.Random(2026)
+        texts = [
+            "Department of Strategic Operations Center",
+            "Central Station North Platform",
+            "OPEN",
+            "Line One\nLine Two Long Text Here",
+            "UnbreakableSingleTokenForCondensing",
+        ]
+
+        for _trial in range(15):
+            subs_opt = _make_subs(play_res_x=1920, fontsize=60.0, alignment=5)
+            subs_ref = _make_subs(play_res_x=1920, fontsize=60.0, alignment=5)
+            for st in ("SignA", "SignB", "SignC"):
+                subs_opt.styles[st] = pysubs2.SSAStyle(fontname="Arial", fontsize=60.0, alignment=5)
+                subs_ref.styles[st] = pysubs2.SSAStyle(fontname="Arial", fontsize=60.0, alignment=5)
+
+            raw_opt = []
+            raw_ref = []
+            for _ in range(70):
+                st = rng.choice(["SignA", "SignB", "SignC"])
+                txt = rng.choice(texts)
+                x = rng.choice([100, 500, 960, 1400, 1750]) + rng.randint(-3, 3)
+                y = rng.choice([200, 275, 500, 590, 800]) + rng.randint(-3, 3)
+                an = rng.choice([1, 2, 3, 4, 5, 6, 7, 8, 9])
+                fs = rng.choice([30, 50, 60, 80])
+                fscx = rng.choice([0, 50, 100, 130])
+                b = rng.choice([0, 1, 700])
+                kind = rng.random()
+                if kind < 0.18:
+                    t0 = rng.randint(0, 4000)
+                    t1 = t0  # zero-duration
+                elif kind < 0.30:
+                    t0 = rng.randint(100, 4000)
+                    t1 = t0 - rng.randint(10, 400)  # inverted
+                elif kind < 0.50:
+                    t0 = rng.randint(0, 800)
+                    t1 = rng.randint(2500, 5000)  # long nested span
+                else:
+                    t0 = rng.randint(0, 4000)
+                    t1 = t0 + rng.randint(40, 500)
+                prefix = rf"{{\pos({x},{y})\an{an}\fs{fs}\fscx{fscx}\b{b}}}"
+                ev_o = pysubs2.SSAEvent(start=t0, end=t1, style=st, text=prefix + txt)
+                ev_r = pysubs2.SSAEvent(start=t0, end=t1, style=st, text=prefix + txt)
+                subs_opt.events.append(ev_o)
+                subs_ref.events.append(ev_r)
+                raw_opt.append((ev_o, prefix, txt, "", t0, t1))
+                raw_ref.append((ev_r, prefix, txt, "", t0, t1))
+
+            c_opt = fit_sign_events(subs_opt, raw_opt)
+            c_ref = self._run_unindexed_reference(subs_ref, raw_ref)
+            assert c_opt == c_ref
+            assert [e.text for e in subs_opt.events] == [e.text for e in subs_ref.events]
+
+    def test_exact_parity_long_spanning_item_inside_colocated_runs(self):
+        """A long-duration item early in one run must still merge with a later short item
+        in another run, matching the naive pairwise check."""
+        subs_opt = _make_subs(play_res_x=1920, fontsize=60.0, alignment=7)
+        subs_ref = _make_subs(play_res_x=1920, fontsize=60.0, alignment=7)
+        for subs in (subs_opt, subs_ref):
+            subs.styles["Sign-Border"] = pysubs2.SSAStyle(fontname="Arial", fontsize=60.0, alignment=7)
+            subs.styles["Sign-Fill"] = pysubs2.SSAStyle(fontname="Arial", fontsize=60.0, alignment=7)
+
+        text = "Department of Strategic Operations"
+        # Run 1 (Sign-Border): long item (0, 5000) + short item (100, 200) -> same run.
+        # Run 2 (Sign-Fill): short item (3500, 3600) colocated with the long item!
+        specs = [
+            ("Sign-Border", r"{\pos(1300,200)\an7\fs60}", 0, 5000),
+            ("Sign-Border", r"{\pos(1300,200)\an7\fs60}", 100, 200),
+            ("Sign-Fill", r"{\pos(1303,203)\an7\fs60}", 3500, 3600),
+        ]
+        raw_opt, raw_ref = [], []
+        for st, prefix, t0, t1 in specs:
+            ev_o = pysubs2.SSAEvent(start=t0, end=t1, style=st, text=prefix + text)
+            ev_r = pysubs2.SSAEvent(start=t0, end=t1, style=st, text=prefix + text)
+            subs_opt.events.append(ev_o)
+            subs_ref.events.append(ev_r)
+            raw_opt.append((ev_o, prefix, text, "", t0, t1))
+            raw_ref.append((ev_r, prefix, text, "", t0, t1))
+
+        c_opt = fit_sign_events(subs_opt, raw_opt)
+        c_ref = self._run_unindexed_reference(subs_ref, raw_ref)
+        assert c_opt == c_ref == 3
+        assert [e.text for e in subs_opt.events] == [e.text for e in subs_ref.events]
+        # Merged stacked layers must wrap identically instead of blocking each other.
+        bodies = [e.text[e.text.find("}") + 1:] for e in subs_opt.events]
+        assert len(set(bodies)) == 1
+        assert r"\N" in bodies[0]
+
+    def test_subquadratic_scaling_panning_and_repeated_runs(self, monkeypatch):
+        """Large panning and repeated-run sign workloads must scale sub-quadratically
+        in both _items_colocated calls and wall-clock runtime."""
+        import time
+        import utils.ass_sign_fit as mod
+
+        colocated_calls = 0
+        orig_colocated = mod._items_colocated
+
+        def spy_colocated(*args, **kwargs):
+            nonlocal colocated_calls
+            colocated_calls += 1
+            return orig_colocated(*args, **kwargs)
+
+        monkeypatch.setattr(mod, "_items_colocated", spy_colocated)
+
+        # 1. 1200-frame panning sign (100% overlapping-free frames)
+        subs_pan = _make_subs(play_res_x=1920, fontsize=60.0, alignment=5)
+        txt = "Department of Strategic Operations Center Alpha"
+        raw_pan = []
+        for idx in range(1200):
+            t0, t1 = idx * 40, (idx + 1) * 40
+            prefix = rf"{{\pos({1200 + (idx % 200)},500)\an5\fs60}}"
+            ev = pysubs2.SSAEvent(start=t0, end=t1, style="Sign", text=prefix + txt)
+            subs_pan.events.append(ev)
+            raw_pan.append((ev, prefix, txt, "", t0, t1))
+
+        t_start = time.perf_counter()
+        changed_pan = fit_sign_events(subs_pan, raw_pan)
+        dt_pan = time.perf_counter() - t_start
+        assert changed_pan == 1200
+        assert dt_pan < 1.0, f"1200-frame panning took {dt_pan:.3f}s (expected < 1.0s)"
+
+        # 2. 1200 repeated 2-layer colocated run events (100 disjoint time windows x 6 frames x 2 styles)
+        subs_runs = _make_subs(play_res_x=1920, fontsize=60.0, alignment=7)
+        subs_runs.styles["Sign-Border"] = pysubs2.SSAStyle(fontname="Arial", fontsize=60.0, alignment=7)
+        subs_runs.styles["Sign-Fill"] = pysubs2.SSAStyle(fontname="Arial", fontsize=60.0, alignment=7)
+        raw_runs = []
+        for r in range(100):
+            base = r * 1000
+            for f in range(6):
+                t0, t1 = base + f * 40, base + (f + 1) * 40
+                for st, dx in (("Sign-Border", 0), ("Sign-Fill", 3)):
+                    prefix = rf"{{\pos({1300 + dx},{200 + dx})\an7\fs60}}"
+                    ev = pysubs2.SSAEvent(start=t0, end=t1, style=st, text=prefix + txt)
+                    subs_runs.events.append(ev)
+                    raw_runs.append((ev, prefix, txt, "", t0, t1))
+
+        colocated_calls = 0
+        t_start = time.perf_counter()
+        changed_runs = fit_sign_events(subs_runs, raw_runs)
+        dt_runs = time.perf_counter() - t_start
+        assert changed_runs == 1200
+        # 100 disjoint overlapping pairs -> ~100 colocated checks (vs 100*99/2 = 4950 run pairs * 36 item pairs).
+        assert colocated_calls <= 200, f"Expected <= 200 _items_colocated calls, got {colocated_calls}"
+        assert dt_runs < 1.0, f"1200-event repeated runs took {dt_runs:.3f}s (expected < 1.0s)"
+
+
+
 
