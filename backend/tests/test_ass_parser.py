@@ -461,6 +461,18 @@ def test_whitespace_adjacent_edge_tags_parse_and_reconstruct():
         ("♪", "dialogue", True),
         ("123", "sign", True),
         ("", "dialogue", True),
+        # HTML-wrapped punctuation/symbols/filler/empty cues remain passthrough
+        ("<i>...</i>", None, True),
+        ("<i>...</i>", "dialogue", True),
+        ('<font color="#009900">♪</font>', None, True),
+        ("<i></i>", "dialogue", True),
+        ("<i>bbbbbbbb</i>", "sign", True),
+        ("<i>A</i>", "sign", True),
+        # HTML-wrapped dialogue stays translatable
+        ("<i>Hello</i>", None, False),
+        ("<i>Hello</i>", "dialogue", False),
+        ('<font color="#009900">Hello</font>', None, False),
+        ("<i>I</i>", "dialogue", False),
     ],
 )
 def test_is_untranslatable_text_scoping(text, kind, expected):
@@ -930,6 +942,60 @@ def test_reconcile_prefix_tags_end_to_end_and_all_reconstruct_branches():
     # Branch 3: fallback without original_content using legacy persisted metadata.
     out_no_orig = ass_parser.reconstruct_ass(legacy_entries, original_content=None)
     assert [ev.text for ev in pysubs2.SSAFile.from_string(out_no_orig).events] == expected_texts
+
+
+def test_reconstruct_ass_greek_font_remapping_preserves_transform_closing_paren_all_branches():
+    """Remapping inline \\fn tags inside \\t(...) for Greek must preserve the closing ')'
+    across plain-row fallback, indexed, and no-original reconstruct_ass branches."""
+    import pysubs2
+
+    ass = (
+        "[Script Info]\nScriptType: v4.00+\nPlayResX: 1920\nPlayResY: 1080\n\n"
+        "[V4+ Styles]\n"
+        "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, "
+        "Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, "
+        "Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n"
+        "Style: Default,Fontin Sans Rg,48,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,2,10,10,10,1\n\n"
+        "[Events]\n"
+        "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+        "Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,{\\t(0,500,\\fnImpact)\\pos(100,200)}Hello\n"
+        "Dialogue: 0,0:00:04.00,0:00:06.00,Default,,0,0,0,,{\\fnFontin Sans Rg\\t(0,500,\\fnFontin Sans)\\pos(960,800)}Hello\n"
+    )
+
+    entries = ass_parser.parse_ass(ass)
+    assert len(entries) == 2
+    for entry in entries:
+        entry["translated"] = "Γεια"
+
+    def _assert_remapped(ass_out: str, *, expect_exact_first: bool = False) -> None:
+        texts = [ev.text for ev in pysubs2.SSAFile.from_string(ass_out).events]
+        assert len(texts) == 2
+        if expect_exact_first:
+            assert texts[0] == "{\\t(0,500,\\fnArial)\\pos(100,200)}Γεια"
+        else:
+            # At x=100, fit_sign_events may append a fitting block after the preserved prefix.
+            assert texts[0].startswith("{\\t(0,500,\\fnArial)\\pos(100,200)}")
+            assert texts[0].endswith("Γεια")
+            assert "\\fnImpact" not in texts[0]
+            assert "\\fnArial\\pos" not in texts[0]
+        assert texts[1] == "{\\fnArial\\t(0,500,\\fnArial)\\pos(960,800)}Γεια"
+
+    # Branch 1: plain-row / index-less fallback with original_content
+    plain_rows = [
+        {"id": e["id"], "timecode": e["timecode"], "original": e["original"], "translated": e["translated"]}
+        for e in entries
+    ]
+    out_plain = ass_parser.reconstruct_ass(plain_rows, original_content=ass, target_lang_code="el")
+    _assert_remapped(out_plain)
+
+    # Branch 2: indexed path with original_content
+    out_indexed = ass_parser.reconstruct_ass(entries, original_content=ass, target_lang_code="el")
+    _assert_remapped(out_indexed)
+
+    # Branch 3: fallback without original_content
+    out_no_orig = ass_parser.reconstruct_ass(entries, original_content=None, target_lang_code="el")
+    _assert_remapped(out_no_orig, expect_exact_first=True)
+
 
 
 

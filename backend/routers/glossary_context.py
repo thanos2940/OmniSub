@@ -8,7 +8,7 @@ from utils.cache_manager import (
     invalidate_project_tree_async,
 )
 from utils.jobs_manager import create_job, update_job
-from utils.llm_utils import parse_glossary_from_text
+from utils.llm_utils import parse_glossary_from_text, attach_local_quotes
 from adk_config import adk_session_manager
 from adk_agents import (
     create_research_agent,
@@ -304,6 +304,7 @@ INSTRUCTIONS:
         )
         
         new_glossary = parse_glossary_from_text(response_text)
+        attach_local_quotes(new_glossary.get("terms", []), text_lines[:8000], field="context_quote")
         
         existing_names = {t.get("term", "").lower() for t in existing_terms}
         new_terms = [t for t in new_glossary.get("terms", []) if t.get("term", "").lower() not in existing_names]
