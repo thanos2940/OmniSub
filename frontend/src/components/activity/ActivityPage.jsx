@@ -1,7 +1,7 @@
 import { useCallback, useMemo, useRef, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
-import { AlertCircle, Ban, FolderSync, History, Plane, ListTodo, Sparkles, Trash2, XCircle } from 'lucide-react';
-import { useJobs } from '../../context/JobContext';
+import { Ban, FolderSync, History, Plane, ListTodo, Sparkles, Trash2, XCircle } from 'lucide-react';
+import { useJobSelector, useJobStore } from '../../context/JobContext';
 import { useToast } from '../../context/ToastContext';
 import { useQueueData } from '../queue/useQueueData';
 import { isQueueStatus } from '../queue/queueStatus';
@@ -10,12 +10,14 @@ import QueueStats from '../queue/QueueStats';
 import QueueItemList from '../queue/QueueItemList';
 import QueueLogsModal from '../queue/QueueLogsModal';
 import AutopilotPanel from '../autopilot/AutopilotPanel';
-import { Card, ConfirmDialog, OverflowMenu, Page, PageHeader, Spinner, Tabs } from '../ui';
+import { Card, ConfirmDialog, Notice, OverflowMenu, Page, PageHeader, Spinner, TabPanel, Tabs } from '../ui';
 import LiveWorkList from './LiveWorkList';
 import { useLiveWork } from './useLiveWork';
 
 const TAB_IDS = ['queue', 'history', 'autopilot'];
 const EMPTY_LINES = [];
+const EMPTY_OBJ = {};
+const TERMINAL_JOB_STATUSES = ['completed', 'failed', 'cancelled'];
 
 const linesEqual = (a, b) => {
     if (a === b) return true;
@@ -26,26 +28,73 @@ const linesEqual = (a, b) => {
     return true;
 };
 
+const liveOverlayEqual = (a, b) => (
+    a === b
+    || (
+        !!a && !!b
+        && a.id === b.id
+        && a.status === b.status
+        && a.orphaned === b.orphaned
+        && a.message === b.message
+        && a.progress === b.progress
+        && a.unitsDone === b.unitsDone
+        && a.unitsTotal === b.unitsTotal
+        && a.link === b.link
+    )
+);
+
 export default function ActivityPage() {
     const toast = useToast();
-    const { activeJobs, snapshot } = useJobs();
+    const jobStore = useJobStore();
     const [searchParams, setSearchParams] = useSearchParams();
     const tab = TAB_IDS.includes(searchParams.get('tab')) ? searchParams.get('tab') : 'queue';
     const [confirm, setConfirm] = useState(null); // { title, message, confirmLabel, run }
     const [confirming, setConfirming] = useState(false);
 
-    const engine = snapshot?.translation_engine === 'model' ? 'model' : 'agent';
-    const live = useLiveWork();
-    const liveById = useMemo(() => Object.fromEntries(live.rows.map(r => [r.id, r])), [live.rows]);
+    const engine = useJobSelector((state) => (state.snapshot?.translation_engine === 'model' ? 'model' : 'agent'));
+    const hasActiveJobs = useJobSelector((state) => (
+        Object.values(state.activeJobs || {}).some(job => job && !TERMINAL_JOB_STATUSES.includes(job.status))
+    ));
+    const live = useLiveWork({ includeSummary: false });
+    const prevLiveByIdRef = useRef(EMPTY_OBJ);
+    const liveById = useMemo(() => {
+        const prev = prevLiveByIdRef.current;
+        if (live.rows.length === 0) {
+            prevLiveByIdRef.current = EMPTY_OBJ;
+            return EMPTY_OBJ;
+        }
+        const next = {};
+        let same = Object.keys(prev).length === live.rows.length;
+        for (const row of live.rows) {
+            const existing = prev[row.id];
+            const kept = existing && liveOverlayEqual(existing, row) ? existing : row;
+            next[row.id] = kept;
+            if (same && existing !== kept) same = false;
+        }
+        const result = same ? prev : next;
+        prevLiveByIdRef.current = result;
+        return result;
+    }, [live.rows]);
+
+    const getActiveJobs = useCallback(() => jobStore?.getSnapshot()?.activeJobs, [jobStore]);
+
     const {
         queueData, loading, error, selectedJobLogs, setSelectedJobLogs, checkingLimit, fetchQueue,
         handleAction, handlePauseResume, handleCheckDailyLimit, handleCancelAll, handleClearQueue,
         handleDeleteQueueItem, handleBulkDelete, handleViewLogs, handleSyncTasks, handleSyncDisk,
-    } = useQueueData({ toast, activeJobs, isVisibleTab: tab !== 'autopilot' });
+    } = useQueueData({ toast, hasActiveJobs, getActiveJobs, isVisibleTab: tab !== 'autopilot' });
 
     const items = useMemo(() => queueData.items || [], [queueData.items]);
     const queueCount = useMemo(() => items.filter(i => isQueueStatus(i.status)).length, [items]);
     const historyCount = items.length - queueCount;
+
+    const openLogJobId = selectedJobLogs ? `bg_${selectedJobLogs.itemId}` : null;
+    const openLogLines = useJobSelector((state) => {
+        if (!openLogJobId) return null;
+        const job = state.activeJobs?.[openLogJobId]
+            || Object.values(state.activeJobs || {}).find(j => j && j.id === openLogJobId);
+        return job && Array.isArray(job.logs) && job.logs.length > 0 ? job.logs : null;
+    }, linesEqual);
 
     const prevLogsRef = useRef(null);
     const logs = useMemo(() => {
@@ -53,9 +102,8 @@ export default function ActivityPage() {
             prevLogsRef.current = null;
             return null;
         }
-        const live = Object.values(activeJobs || {}).find(j => j.id === `bg_${selectedJobLogs.itemId}`);
         const nextTitle = selectedJobLogs.title;
-        const nextLines = live ? (live.logs || EMPTY_LINES) : (selectedJobLogs.logs || EMPTY_LINES);
+        const nextLines = openLogLines !== null ? openLogLines : (selectedJobLogs.logs || EMPTY_LINES);
         const prev = prevLogsRef.current;
         if (prev && prev.title === nextTitle && linesEqual(prev.lines, nextLines)) {
             return prev;
@@ -63,7 +111,7 @@ export default function ActivityPage() {
         const next = { title: nextTitle, lines: nextLines };
         prevLogsRef.current = next;
         return next;
-    }, [selectedJobLogs, activeJobs]);
+    }, [selectedJobLogs, openLogLines]);
 
     const closeSelectedJobLogs = useCallback(() => setSelectedJobLogs(null), [setSelectedJobLogs]);
 
@@ -132,51 +180,51 @@ export default function ActivityPage() {
                     </Card>
                 )}
 
-                <Tabs tabs={tabs} value={tab} onChange={setTab} className="!mb-0" />
+                <Tabs idPrefix="activity" tabs={tabs} value={tab} onChange={setTab} className="!mb-0" />
 
-                {tab !== 'autopilot' && error && (
-                    <p className="flex items-center gap-2 rounded-lg bg-rose-50 p-3 text-sm text-rose-700 dark:bg-rose-950/30 dark:text-rose-300">
-                        <AlertCircle size={16} className="shrink-0" /> {error}
-                    </p>
-                )}
+                <TabPanel idPrefix="activity" tabId={tab} className="space-y-5">
+                    {tab !== 'autopilot' && error && (
+                        <Notice tone="danger">{error}</Notice>
+                    )}
 
-                {tab === 'queue' && (
-                    loading ? <Spinner label="Loading the queue..." /> : (
-                        <>
-                            <QueueStats
-                                summary={queueData.summary || {}}
-                                rateLimits={queueData.rate_limits || {}}
-                                engine={engine}
-                                onCheckDailyLimit={handleCheckDailyLimit}
-                                checkingLimit={checkingLimit}
-                            />
+                    {tab === 'queue' && (
+                        loading ? <Spinner label="Loading the queue..." /> : (
+                            <>
+                                <QueueStats
+                                    summary={queueData.summary || EMPTY_OBJ}
+                                    rateLimits={queueData.rate_limits || EMPTY_OBJ}
+                                    engine={engine}
+                                    onCheckDailyLimit={handleCheckDailyLimit}
+                                    checkingLimit={checkingLimit}
+                                />
+                                <QueueItemList
+                                    items={items}
+                                    view="queue"
+                                    live={liveById}
+                                    onViewLogs={handleViewLogs}
+                                    onAction={handleAction}
+                                    onDelete={handleDeleteQueueItem}
+                                    onBulkDelete={handleBulkDelete}
+                                    onRefresh={fetchQueue}
+                                />
+                            </>
+                        )
+                    )}
+                    {tab === 'history' && (
+                        loading ? <Spinner label="Loading the history..." /> : (
                             <QueueItemList
                                 items={items}
-                                view="queue"
-                                live={liveById}
+                                view="history"
                                 onViewLogs={handleViewLogs}
                                 onAction={handleAction}
                                 onDelete={handleDeleteQueueItem}
                                 onBulkDelete={handleBulkDelete}
                                 onRefresh={fetchQueue}
                             />
-                        </>
-                    )
-                )}
-                {tab === 'history' && (
-                    loading ? <Spinner label="Loading the history..." /> : (
-                        <QueueItemList
-                            items={items}
-                            view="history"
-                            onViewLogs={handleViewLogs}
-                            onAction={handleAction}
-                            onDelete={handleDeleteQueueItem}
-                            onBulkDelete={handleBulkDelete}
-                            onRefresh={fetchQueue}
-                        />
-                    )
-                )}
-                {tab === 'autopilot' && <AutopilotPanel />}
+                        )
+                    )}
+                    {tab === 'autopilot' && <AutopilotPanel />}
+                </TabPanel>
             </div>
 
             <QueueLogsModal logs={logs} onClose={closeSelectedJobLogs} />

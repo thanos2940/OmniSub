@@ -18,6 +18,7 @@ TERMINAL_STATES = ("done", "has_greek", "skipped", "no_source", "failed", "super
 _TERMINAL_STATE_SET = frozenset(TERMINAL_STATES)
 ALL_STATES = ACTIVE_STATES + TERMINAL_STATES
 TRACKED_STATES = ("extracting", "translating")
+DIGEST_STATES = ("done", "has_greek", "skipped", "failed", "no_source")
 
 MAX_EVENTS = 50
 _SQLITE_IN_CHUNK_SIZE = 500
@@ -228,21 +229,35 @@ class AutopilotStore:
         return [self._decode(r) for r in rows]
 
     def transition(self, item_id: str, state: str, *, reason: Optional[str] = None, detail: Optional[str] = None,
-                   message: Optional[str] = None, **fields: Any) -> Dict:
+                   message: Optional[str] = None, expected_states: Optional[Iterable[str]] = None,
+                   **fields: Any) -> Optional[Dict]:
         """Move an item to ``state`` and record an event. Extra keyword fields update columns.
 
         On a real state change ``reason``/``detail`` replace the old ones (None clears them);
         when the state stays the same only non-None values replace them.
+
+        When ``expected_states`` is provided, acts as a compare-and-swap inside ``self._lock``:
+        if the item's current state is not in ``expected_states``, no update is performed and
+        ``None`` is returned.
         """
         if state not in ALL_STATES:
             raise ValueError(f"unknown autopilot state: {state}")
         unknown = set(fields) - _FIELDS
         if unknown:
             raise ValueError(f"unknown autopilot item field(s): {sorted(unknown)}")
+        expected_set: Optional[frozenset] = None
+        if expected_states is not None:
+            expected_set = (
+                frozenset((expected_states,))
+                if isinstance(expected_states, str)
+                else frozenset(expected_states)
+            )
         with self._lock:
             current = self._fetch(item_id)
             if current is None:
                 raise KeyError(item_id)
+            if expected_set is not None and current["state"] not in expected_set:
+                return None
             changed = current["state"] != state
             sets: Dict[str, Any] = {"state": state, "updated_at": iso_utc(self.now())}
             if changed or reason is not None:
@@ -257,24 +272,48 @@ class AutopilotStore:
                 sets[key] = value
             sets["events"] = json.dumps(self._event(current["events"], state, message or reason or detail))
             assignments = ", ".join(f"{k} = ?" for k in sets)
-            self._conn.execute(f"UPDATE items SET {assignments} WHERE id = ?", (*sets.values(), item_id))
+            if expected_set is not None:
+                cur = self._conn.execute(
+                    f"UPDATE items SET {assignments} WHERE id = ? AND state = ?",
+                    (*sets.values(), item_id, current["state"]),
+                )
+                if cur.rowcount == 0:
+                    return None
+            else:
+                self._conn.execute(f"UPDATE items SET {assignments} WHERE id = ?", (*sets.values(), item_id))
             return self._fetch(item_id)
 
-    def schedule_retry(self, item_id: str, error: str, delay_seconds: float, max_attempts: int) -> Dict:
-        """Count a failed attempt: back to ``waiting`` after the delay, or ``failed`` once spent."""
+    def schedule_retry(self, item_id: str, error: str, delay_seconds: float, max_attempts: int,
+                       *, expected_states: Optional[Iterable[str]] = None) -> Optional[Dict]:
+        """Count a failed attempt: back to ``waiting`` after the delay, or ``failed`` once spent.
+
+        When ``expected_states`` is provided and the item's current state is not in
+        ``expected_states``, no update is performed and ``None`` is returned.
+        """
+        expected_set: Optional[frozenset] = None
+        if expected_states is not None:
+            expected_set = (
+                frozenset((expected_states,))
+                if isinstance(expected_states, str)
+                else frozenset(expected_states)
+            )
         with self._lock:
             current = self._fetch(item_id)
             if current is None:
                 raise KeyError(item_id)
+            if expected_set is not None and current["state"] not in expected_set:
+                return None
             attempts = int(current["attempts"] or 0) + 1
             error = (error or "")[:500]
             if attempts >= max_attempts:
                 return self.transition(item_id, "failed", reason="max_attempts", detail=error,
                                        message=f"gave up after {attempts} attempts: {error}",
+                                       expected_states=expected_set,
                                        attempts=attempts, next_attempt_at=None)
             due = self.now() + timedelta(seconds=max(0.0, float(delay_seconds)))
             return self.transition(item_id, "waiting", reason="retry", detail=error,
                                    message=f"attempt {attempts} failed, retrying at {iso_utc(due)}: {error}",
+                                   expected_states=expected_set,
                                    attempts=attempts, due_at=due, next_attempt_at=due)
 
     def get(self, item_id: str) -> Optional[Dict]:
@@ -308,6 +347,112 @@ class AutopilotStore:
                 f"SELECT * FROM items{rows_clause} ORDER BY updated_at DESC, detected_at DESC LIMIT ? OFFSET ?",
                 (*params, int(limit), int(offset))).fetchall()
         return [self._decode(r) for r in rows], int(total)
+
+    def next_due(self, limit: int = 5) -> List[Dict]:
+        """Earliest ``waiting`` items by ``due_at ASC`` (uses ``items_state_due``)."""
+        lim = max(0, int(limit))
+        if lim == 0:
+            return []
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM items WHERE state = 'waiting' ORDER BY due_at ASC LIMIT ?",
+                (lim,),
+            ).fetchall()
+        return [self._decode(r) for r in rows]
+
+    def digest_summary(self, cutoff: Union[datetime, str]) -> Dict[str, Any]:
+        """Counts across ``DIGEST_STATES`` since ``cutoff`` plus scalar rows needing attention.
+
+        Skips JSON blob columns (``outputs``, ``events``) so no ``json.loads`` work is performed.
+        All ``failed`` rows are returned regardless of ``cutoff``, while ``no_source`` attention
+        rows and all five state counts are filtered by ``updated_at >= cutoff``.
+        """
+        cutoff_iso = iso_utc(cutoff)
+        if cutoff_iso is None:
+            raise ValueError(f"invalid digest cutoff: {cutoff!r}")
+        marks = ",".join("?" * len(DIGEST_STATES))
+        label_cols = "title, project_name, episode_name, season, episode, kind, reason, detail"
+        with self._lock:
+            count_rows = self._conn.execute(
+                f"SELECT state, COUNT(*) AS n FROM items "
+                f"WHERE state IN ({marks}) AND updated_at >= ? GROUP BY state",
+                (*DIGEST_STATES, cutoff_iso),
+            ).fetchall()
+            failed_rows = self._conn.execute(
+                f"SELECT {label_cols} FROM items WHERE state = 'failed' "
+                f"ORDER BY updated_at DESC, detected_at DESC"
+            ).fetchall()
+            no_source_rows = self._conn.execute(
+                f"SELECT {label_cols} FROM items WHERE state = 'no_source' AND updated_at >= ? "
+                f"ORDER BY updated_at DESC, detected_at DESC",
+                (cutoff_iso,),
+            ).fetchall()
+        counts = {s: 0 for s in DIGEST_STATES}
+        counts.update({r["state"]: int(r["n"]) for r in count_rows})
+        return {
+            "counts": counts,
+            "failed": [dict(r) for r in failed_rows],
+            "no_source": [dict(r) for r in no_source_rows],
+        }
+
+    def list_prioritized(self, q: Optional[str] = None, limit: int = 100,
+                         offset: int = 0) -> Tuple[List[Dict], int]:
+        """Active items first (waiting by due_at, then checking/extracting/translating by updated_at DESC),
+        followed by terminal items newest-updated first, paginated in SQL."""
+        lim = max(0, int(limit))
+        off = max(0, int(offset))
+        active_marks = ",".join("?" * len(ACTIVE_STATES))
+        term_marks = ",".join("?" * len(TERMINAL_STATES))
+        search_clause = ""
+        search_params: List[str] = []
+        if q:
+            like = f"%{q.strip()}%"
+            search_clause = " AND (title LIKE ? OR project_name LIKE ? OR episode_name LIKE ? OR media_path LIKE ?)"
+            search_params = [like] * 4
+        active_params = [*ACTIVE_STATES, *search_params]
+        term_params = [*TERMINAL_STATES, *search_params]
+        term_state_expr = f"+state IN ({term_marks})" if not q else f"state IN ({term_marks})"
+
+        with self._lock:
+            n_active = int(self._conn.execute(
+                f"SELECT COUNT(*) FROM items WHERE state IN ({active_marks}){search_clause}",
+                active_params,
+            ).fetchone()[0])
+            n_terminal = int(self._conn.execute(
+                f"SELECT COUNT(*) FROM items WHERE state IN ({term_marks}){search_clause}",
+                term_params,
+            ).fetchone()[0])
+            total = n_active + n_terminal
+
+            active_rows: List[sqlite3.Row] = []
+            if lim > 0 and off < n_active:
+                active_rows = self._conn.execute(
+                    f"SELECT * FROM items WHERE state IN ({active_marks}){search_clause} "
+                    "ORDER BY "
+                    "CASE state "
+                    "WHEN 'waiting' THEN 0 "
+                    "WHEN 'checking' THEN 1 "
+                    "WHEN 'extracting' THEN 2 "
+                    "WHEN 'translating' THEN 3 "
+                    "ELSE 9 END, "
+                    "CASE WHEN state = 'waiting' THEN due_at ELSE '' END ASC, "
+                    "updated_at DESC, detected_at DESC "
+                    "LIMIT ? OFFSET ?",
+                    (*active_params, lim, off),
+                ).fetchall()
+
+            room = lim - len(active_rows)
+            term_rows: List[sqlite3.Row] = []
+            if room > 0:
+                term_offset = max(0, off - n_active)
+                if term_offset < n_terminal:
+                    term_rows = self._conn.execute(
+                        f"SELECT * FROM items WHERE {term_state_expr}{search_clause} "
+                        "ORDER BY updated_at DESC, detected_at DESC LIMIT ? OFFSET ?",
+                        (*term_params, room, term_offset),
+                    ).fetchall()
+
+        return [self._decode(r) for r in active_rows] + [self._decode(r) for r in term_rows], total
 
     def counts(self) -> Dict[str, int]:
         with self._lock:

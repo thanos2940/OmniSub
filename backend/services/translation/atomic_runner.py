@@ -12,11 +12,12 @@ import logging
 import re
 import time
 from datetime import datetime, timezone
-from typing import List, Dict, Optional, Any
+from typing import List, Dict, Optional, Any, Iterable
 from uuid import uuid4
 
 from utils import storage
 from utils.language_codes import to_code
+from utils.translation_rules import resolve_style_preferences
 from utils.work_origin import is_japanese_work
 from utils.srt_parser import (
     build_scene_ast,
@@ -60,6 +61,12 @@ from services.translation.line_recovery import (
     _retranslate_minority_lines,
     _translate_missing_line_with_context,
     _translate_missing_lines_with_context,
+)
+from services.translation.shift_check import (
+    SHIFT_ISSUE,
+    STRICT_ALIGNMENT_NOTE,
+    retry_is_better,
+    shifted_rows,
 )
 _DEFAULT_SINGLE_LINE_RECOVERY = _translate_missing_line_with_context
 
@@ -149,6 +156,7 @@ def _resolve_translator_instruction(
     context_guide: str = "",
     model_name: str = "",
     japanese_work: bool = True,
+    style: Optional[Dict[str, str]] = None,
 ) -> str:
     """Resolve the translator system instruction from an Agent, SequentialAgent, or fallback builder."""
     resolved: Optional[str] = None
@@ -194,6 +202,7 @@ def _resolve_translator_instruction(
         structured=structured,
         glossary_limit=SYSTEM_GLOSSARY_LIMIT,
         japanese_work=japanese_work,
+        **(style or {}),
     )
 
 
@@ -420,6 +429,7 @@ async def _translate_episode_atomic(
     from utils.model_resolver import get_daily_limit_policy, resolve_model
     daily_limit_policy = get_daily_limit_policy(project_meta)
     japanese_work = is_japanese_work(project_meta)
+    style = resolve_style_preferences(project_meta)
 
     cached_system_instruction = _resolve_translator_instruction(
         shared_agent,
@@ -428,6 +438,7 @@ async def _translate_episode_atomic(
         context_guide=context_guide,
         model_name=effective_model,
         japanese_work=japanese_work,
+        style=style,
     )
 
     use_context_cache = global_config.get("context_cache_enabled", True)
@@ -476,6 +487,7 @@ async def _translate_episode_atomic(
                 context_guide=context_guide,
                 structured=cache_structured,
                 japanese_work=japanese_work,
+                **style,
             )
             cache_meta_copy = dict(project_meta) if project_meta is not None else {}
             cache_info = await get_or_create_cache_async(
@@ -613,6 +625,7 @@ async def _translate_episode_atomic(
                         top_k=global_config.get("top_k"),
                         top_p=global_config.get("top_p"),
                         japanese_work=japanese_work,
+                        **style,
                     )
                 except Exception as pipe_err:
                     logger.warning(f"Could not re-create shared_agent for fallback model {fallback_model}: {pipe_err}")
@@ -625,6 +638,7 @@ async def _translate_episode_atomic(
                     context_guide=context_guide,
                     model_name=fallback_model,
                     japanese_work=japanese_work,
+                    style=style,
                 )
 
                 if use_context_cache:
@@ -782,6 +796,26 @@ async def _translate_episode_atomic(
             if not refresh_future.done():
                 refresh_future.set_result(recreated_cache)
 
+    def _auxiliary_rate_limiter(aux_model: Optional[str]):
+        """Return the active rate limiter when aux_model matches the primary model, else the per-model limiter.
+
+        Local providers and local model identifiers bypass cloud per-model rate limiting.
+        """
+        if not aux_model or aux_model == failover_state["model_name"]:
+            return failover_state["rate_limiter"]
+        provider = (
+            storage.get_project_setting(project_meta or {}, "ai_provider")
+            or global_config.get("ai_provider")
+            or "cloud"
+        )
+        if isinstance(provider, str) and provider.strip().lower() == "local":
+            from utils.rate_limiter import no_op_rate_limiter
+            return no_op_rate_limiter
+        if str(aux_model).lower().startswith(("local", "ollama", "lmstudio", "vllm")):
+            from utils.rate_limiter import no_op_rate_limiter
+            return no_op_rate_limiter
+        return per_model_rate_limiter.get_limiter(aux_model)
+
     def _auxiliary_cache_kwargs(aux_model: Optional[str]) -> Dict[str, Any]:
         """Return cache kwargs for auxiliary passes when the active translation cache matches aux_model."""
         if not use_context_cache:
@@ -885,6 +919,87 @@ async def _translate_episode_atomic(
         else None
     )
 
+    def _flag_shifted(rows: Iterable[int]) -> None:
+        """Send lines whose translation may belong to a neighbour (and their copies) to the Review page."""
+        from utils.qc_funnel import reconcile_review_flags
+        for row in rows:
+            for idx in dedup_plan.group_for(row):
+                reconcile_review_flags(parsed_srt[idx], residual_issues=[SHIFT_ISSUE])
+
+    def _store_recovered(idx: int, text: str) -> None:
+        """Write a recovered translation to its cue and the cues that copy it."""
+        translated_map[idx] = text
+        parsed_srt[idx].setdefault("translations", {})[target_lang_code] = text
+        if target_lang_code == primary_code:
+            parsed_srt[idx]["translated"] = text
+        fan_out_row_translation(
+            parsed_srt,
+            idx,
+            text,
+            dedup_plan.followers_by_rep,
+            target_code=target_lang_code,
+            is_primary=(target_lang_code == primary_code),
+            translated_map=translated_map,
+        )
+
+    async def _recover_with_context(line_indices: List[int], aux_model: str) -> List[int]:
+        """Translate missing lines from the dialogue around them (services/translation/line_recovery.py) and
+        store them. Returns the ones that came back."""
+        limiter = _auxiliary_rate_limiter(aux_model)
+        done: List[int] = []
+        if _translate_missing_line_with_context is not _DEFAULT_SINGLE_LINE_RECOVERY:
+            # Preserve compatibility when tests monkeypatch the legacy single-line symbol directly.
+            for i in line_indices[:25]:
+                try:
+                    text = await _translate_missing_line_with_context(
+                        project_name=project_name,
+                        episode_name=episode_name,
+                        line_idx=i,
+                        parsed_srt=parsed_srt,
+                        translated_map=translated_map,
+                        target_lang_name=target_lang,
+                        target_lang_code=target_lang_code,
+                        model_name=aux_model,
+                        rate_limiter=limiter,
+                    )
+                except DailyLimitExhausted:
+                    raise
+                except Exception as fb_err:
+                    logger.warning(f"Context fallback failed for line {i + 1}: {fb_err}")
+                    continue
+                if text and text.strip():
+                    _store_recovered(i, text)
+                    done.append(i)
+            return done
+        try:
+            recovered_map = await _translate_missing_lines_with_context(
+                project_name=project_name,
+                episode_name=episode_name,
+                line_indices=line_indices,
+                parsed_srt=parsed_srt,
+                translated_map=translated_map,
+                target_lang_name=target_lang,
+                target_lang_code=target_lang_code,
+                model_name=aux_model,
+                rate_limiter=limiter,
+                is_japanese=japanese_work,
+                glossary=glossary,
+                vocab=_glossary_vocab,
+                translate_lyrics=translate_lyrics,
+                **_auxiliary_cache_kwargs(aux_model),
+            )
+        except DailyLimitExhausted:
+            raise
+        except Exception as fb_err:
+            logger.warning(f"Batched context fallback failed for {len(line_indices)} lines: {fb_err}")
+            return done
+        for i in line_indices:
+            text = (recovered_map.get(i) or "").strip()
+            if text:
+                _store_recovered(i, text)
+                done.append(i)
+        return done
+
     bible = None
     in_band_terms_collected = False
     in_band_new_terms: List[Dict[str, str]] = []
@@ -930,7 +1045,49 @@ async def _translate_episode_atomic(
             except Exception:
                 pass
 
+        def _store_whole_reply(parsed_items: List[Dict], rows: List[int], blacklisted: Dict[int, List[str]],
+                               suspects: Iterable[int] = ()) -> None:
+            """Write a whole-episode reply to its cues; ``suspects`` are flagged as possibly shifted."""
+            for item in parsed_items:
+                idx = item["index"] - 1
+                if not 0 <= idx < len(rows):
+                    continue
+                text_val = item.get("text") or ""
+                if not text_val.strip():
+                    continue
+                global_idx = rows[idx]
+                translated_map[global_idx] = text_val
+                parsed_srt[global_idx].setdefault("translations", {})[target_lang_code] = text_val
+                if target_lang_code == primary_code:
+                    parsed_srt[global_idx]["translated"] = text_val
+                fan_out_row_translation(
+                    parsed_srt,
+                    global_idx,
+                    text_val,
+                    dedup_plan.followers_by_rep,
+                    target_code=target_lang_code,
+                    is_primary=(target_lang_code == primary_code),
+                    translated_map=translated_map,
+                )
+                if blacklisted.get(global_idx) and text_val.strip() in {b.strip() for b in blacklisted[global_idx]}:
+                    for flagged_idx in dedup_plan.group_for(global_idx):
+                        parsed_srt[flagged_idx]["needs_review"] = True
+                        parsed_srt[flagged_idx]["review_issues"] = "Reproduced a blacklisted translation"
+            _flag_shifted(suspects)
+
+        def _keep_shifted_reply(blacklisted: Dict[int, List[str]]) -> None:
+            """The retry did not resolve the shift (or failed): the first reply stands, its suspect lines flagged."""
+            _store_whole_reply(_shifted_reply["items"], _shifted_reply["rows"], blacklisted, _shifted_reply["suspects"])
+            update_job(
+                job_id,
+                log=(
+                    f"{episode_name}: the retry did not resolve the shift; kept the first reply and flagged "
+                    f"{len(_shifted_reply['suspects'])} line(s) for review."
+                ),
+            )
+
         _force_echo_retry = False
+        _shifted_reply: Optional[Dict[str, Any]] = None   # a first reply with a misplaced run, kept in case the retry is no better
         for _attempt in range(2):
             if await _is_cancelled():
                 return False
@@ -1017,6 +1174,7 @@ async def _translate_episode_atomic(
                     on_cache_invalidated=_handle_stale_cache,
                 )
                 clean_resp = strip_reasoning_blocks(resp_text or "")
+                _omitted_log = ""
                 if collect_terms and _attempt == 0:
                     in_band_terms_collected = True
                     new_terms = parse_new_terms(clean_resp)
@@ -1073,6 +1231,15 @@ async def _translate_episode_atomic(
                             _reasons.append(f"low coverage ({len(_in_range_unique)}/{len(remaining)})")
                         if _drift_findings:
                             _reasons.append("alignment drift")
+                        if _drift_findings and not _structural_anomaly:
+                            # A complete reply, only shifted: it is kept in case the retry is no better.
+                            _first = {remaining[item["index"] - 1]: item["text"] for item in parsed_whole}
+                            _drifted = {remaining[k] for finding in _drift_findings for k in finding["lines"]}
+                            _drifted.update(await asyncio.to_thread(
+                                shifted_rows, parsed_srt, remaining, _first, target_lang_code, glossary))
+                            _shifted_reply = {
+                                "items": parsed_whole, "rows": remaining, "texts": _first, "suspects": sorted(_drifted),
+                            }
                         _reason = ", ".join(_reasons)
                         update_job(
                             job_id,
@@ -1088,12 +1255,9 @@ async def _translate_episode_atomic(
                             if global_config.get("repair_pass_enabled", True)
                             else "scene fallback (repair pass disabled)"
                         )
-                        update_job(
-                            job_id,
-                            log=(
-                                f"{episode_name}: lean pass retained {len(_in_range_unique)}/{len(remaining)} aligned cue(s) "
-                                f"with {_omitted_count} omitted cue(s); choosing {_repair_path}."
-                            ),
+                        _omitted_log = (
+                            f"{episode_name}: lean pass retained {len(_in_range_unique)}/{len(remaining)} aligned cue(s) "
+                            f"with {_omitted_count} omitted cue(s); choosing {_repair_path}."
                         )
 
                 from utils.alignment_audit import filter_by_source_echo
@@ -1103,27 +1267,33 @@ async def _translate_episode_atomic(
                 )
                 if _dropped_echo:
                     update_job(job_id, log=f"{episode_name}: dropped {_dropped_echo} shifted line(s) via source-echo check for scene/line recovery.")
-                for item in parsed_whole:
-                    idx = item["index"] - 1
-                    if 0 <= idx < len(remaining):
-                        global_idx = remaining[idx]
-                        translated_map[global_idx] = item["text"]
-                        parsed_srt[global_idx].setdefault("translations", {})[target_lang_code] = item["text"]
-                        if target_lang_code == primary_code:
-                            parsed_srt[global_idx]["translated"] = item["text"]
-                        fan_out_row_translation(
-                            parsed_srt,
-                            global_idx,
-                            item["text"],
-                            dedup_plan.followers_by_rep,
-                            target_code=target_lang_code,
-                            is_primary=(target_lang_code == primary_code),
-                            translated_map=translated_map,
-                        )
-                        if blacklist_map.get(global_idx) and item["text"].strip() in {b.strip() for b in blacklist_map[global_idx]}:
-                            for flagged_idx in dedup_plan.group_for(global_idx):
-                                parsed_srt[flagged_idx]["needs_review"] = True
-                                parsed_srt[flagged_idx]["review_issues"] = "Reproduced a blacklisted translation"
+                _reply = {
+                    remaining[item["index"] - 1]: item.get("text") or ""
+                    for item in parsed_whole if 0 < item["index"] <= len(remaining)
+                }
+                _suspects = await asyncio.to_thread(shifted_rows, parsed_srt, remaining, _reply, target_lang_code, glossary)
+                if _shifted_reply is None and _suspects and _attempt == 0:
+                    _shifted_reply = {"items": parsed_whole, "rows": remaining, "texts": _reply, "suspects": _suspects}
+                    _force_echo_retry = True
+                    update_job(
+                        job_id,
+                        log=(
+                            f"{episode_name}: {len(_suspects)} translation(s) look shifted onto other lines (first at line "
+                            f"{_suspects[0] + 1}); retrying once with source_echo verification."
+                        ),
+                    )
+                    continue
+                if _omitted_log:
+                    update_job(job_id, log=_omitted_log)
+                if _shifted_reply is None:
+                    _store_whole_reply(parsed_whole, remaining, blacklist_map, _suspects)
+                elif retry_is_better(_shifted_reply["texts"], _reply, _suspects):
+                    _store_whole_reply(parsed_whole, remaining, blacklist_map)
+                    _shifted_reply = None
+                    update_job(job_id, log=f"{episode_name}: the retry put every line back in place.")
+                else:
+                    _keep_shifted_reply(blacklist_map)
+                    _shifted_reply = None
                 if _attempt == 0 and remaining:
                     got = sum(1 for g in remaining if g in translated_map)
                     if got / len(remaining) >= 0.90:
@@ -1133,38 +1303,37 @@ async def _translate_episode_atomic(
                                 from utils.qc_funnel import run_repair_pass
                                 from utils.model_resolver import resolve_model as _rm
                                 _repair_model = _rm("reconciliation", project_meta) or failover_state["cache_model"]
+                                # The lines around a gap say more than the line alone: context first, then the
+                                # generic repair for what is left.
+                                await _recover_with_context(still_missing, _repair_model)
+                                still_missing = [g for g in still_missing if not str(translated_map.get(g, "")).strip()]
                                 _tickets = [{"index": g, "issues": ["translation missing — line was dropped or untranslated"]} for g in still_missing]
-                                await run_repair_pass(
-                                    parsed_srt=parsed_srt,
-                                    tickets=_tickets,
-                                    target_lang_code=target_lang_code,
-                                    target_lang_name=target_lang,
-                                    primary_code=primary_code,
-                                    model_name=_repair_model,
-                                    rate_limiter=failover_state["rate_limiter"],
-                                    glossary=glossary,
-                                    vocab=_glossary_vocab,
-                                    **_auxiliary_cache_kwargs(_repair_model),
-                                )
+                                if _tickets:
+                                    await run_repair_pass(
+                                        parsed_srt=parsed_srt,
+                                        tickets=_tickets,
+                                        target_lang_code=target_lang_code,
+                                        target_lang_name=target_lang,
+                                        primary_code=primary_code,
+                                        model_name=_repair_model,
+                                        rate_limiter=_auxiliary_rate_limiter(_repair_model),
+                                        glossary=glossary,
+                                        vocab=_glossary_vocab,
+                                        **_auxiliary_cache_kwargs(_repair_model),
+                                    )
                                 for g in still_missing:
                                     repaired_val = (parsed_srt[g].get("translations") or {}).get(target_lang_code) or (
                                         parsed_srt[g].get("translated") if target_lang_code == primary_code else ""
                                     )
                                     if repaired_val and str(repaired_val).strip():
-                                        translated_map[g] = repaired_val
-                                        fan_out_row_translation(
-                                            parsed_srt,
-                                            g,
-                                            repaired_val,
-                                            dedup_plan.followers_by_rep,
-                                            target_code=target_lang_code,
-                                            is_primary=(target_lang_code == primary_code),
-                                            translated_map=translated_map,
-                                        )
+                                        _store_recovered(g, repaired_val)
                             except Exception as _rep_err:
                                 logger.warning(f"Whole-episode missing-line repair failed: {_rep_err}")
                         break
             except DailyLimitExhausted as dle:
+                if _shifted_reply is not None:
+                    _keep_shifted_reply(blacklist_map)
+                    break
                 if daily_limit_policy == "auto_fallback" and await _handle_daily_limit_failover(dle):
                     bible = compile_bible(
                         project_name,
@@ -1180,10 +1349,14 @@ async def _translate_episode_atomic(
                 if failover_state["context_cache_name"] and is_stale_cache_error(e):
                     await _handle_stale_cache(failover_state["context_cache_name"])
                 logger.warning(f"Whole episode attempt {_attempt+1} failed: {e}")
+                if _shifted_reply is not None:
+                    _keep_shifted_reply(blacklist_map)
+                    break
                 model_errors.append(str(e))
                 update_job(job_id, log=f"{episode_name}: whole-episode request failed ({e}); falling back to scenes.")
                 break
 
+    from services.prompt_assembler import speaker_hints_for
     scene_chunks_translated = 0
     daily_limit_abort = asyncio.Event()
 
@@ -1233,176 +1406,257 @@ async def _translate_episode_atomic(
         sent_prompt = {"text": ""}
         response_text_clean = ""
 
-        async with semaphore:
-            if daily_limit_abort.is_set() or await _is_cancelled():
-                return
+        if daily_limit_abort.is_set() or await _is_cancelled():
+            return
 
-            update_job(job_id, scene_status={scene_label: "running"})
+        lines_to_translate = []
+        global_indices_to_translate = []
+        for j, line in enumerate(lines):
+            global_idx = scene_global_indices[j] if j < len(scene_global_indices) else (scene["start_index"] + j)
+            if global_idx not in translated_map:
+                lines_to_translate.append(line)
+                global_indices_to_translate.append(global_idx)
 
-            lines_to_translate = []
-            global_indices_to_translate = []
-            for j, line in enumerate(lines):
-                global_idx = scene_global_indices[j] if j < len(scene_global_indices) else (scene["start_index"] + j)
-                if global_idx not in translated_map:
-                    lines_to_translate.append(line)
-                    global_indices_to_translate.append(global_idx)
+        if not lines_to_translate:
+            update_job(job_id, scene_status={scene_label: "completed"})
+            completed_count = len([s for s in jobs[job_id].scene_status.items() if s[1] == "completed" and s[0].startswith("Scene")])
+            progress = start_progress + ((completed_count / max(1, total_scenes)) * (100.0 / total_episodes))
+            update_job(job_id, progress=progress)
+            return
 
-            if not lines_to_translate:
-                update_job(job_id, scene_status={scene_label: "completed"})
-                completed_count = len([s for s in jobs[job_id].scene_status.items() if s[1] == "completed" and s[0].startswith("Scene")])
-                progress = start_progress + ((completed_count / max(1, total_scenes)) * (100.0 / total_episodes))
-                update_job(job_id, progress=progress)
-                return
+        scene_chunks_translated += 1
+        source_texts = [line.get("original", "") for line in lines_to_translate]
+        scene_speakers = speaker_hints_for([parsed_srt[g] for g in global_indices_to_translate])
 
-            scene_chunks_translated += 1
-            source_texts = [line.get("original", "") for line in lines_to_translate]
-
-            few_shot_block = ""
-            if episode_tm_search_results:
-                try:
-                    scene_hits = {
-                        g_idx: episode_tm_search_results[g_idx]
-                        for g_idx in global_indices_to_translate
-                        if g_idx in episode_tm_search_results
-                    }
-                    if scene_hits:
-                        few_shot_block = TranslationMemory.format_few_shot_block(
-                            scene_hits,
-                            target_language=target_lang,
-                            max_examples=5,
-                            exact_threshold=float(global_config.get("tm_exact_match_threshold", 0.95)),
-                            reused_indices=set(),
-                        )
-                except Exception:
-                    pass
-
-            filtered_glossary = None
-            if len((glossary or {}).get("terms") or []) > SYSTEM_GLOSSARY_LIMIT:
-                filtered_glossary = filter_glossary_for_chunk(
-                    glossary,
-                    source_texts,
-                    vocab=_glossary_vocab,
-                    matcher=_glossary_matcher,
-                )
-
-            def _scene_priority_block(cache_active: bool) -> str:
-                if not filtered_glossary or not filtered_glossary.get("terms"):
-                    return ""
-                if use_context_cache and cache_active:
-                    from utils.translation_memory import build_priority_glossary_reminder_block
-                    return build_priority_glossary_reminder_block(filtered_glossary)
-                return build_priority_glossary_block(filtered_glossary)
-
-            character_block = ""
-            if profiles_enabled:
-                try:
-                    scene_profiles = await asyncio.to_thread(
-                        profile_mgr.get_profiles_for_chunk, list(source_texts), glossary
+        few_shot_block = ""
+        if episode_tm_search_results:
+            try:
+                scene_hits = {
+                    g_idx: episode_tm_search_results[g_idx]
+                    for g_idx in global_indices_to_translate
+                    if g_idx in episode_tm_search_results
+                }
+                if scene_hits:
+                    few_shot_block = TranslationMemory.format_few_shot_block(
+                        scene_hits,
+                        target_language=target_lang,
+                        max_examples=5,
+                        exact_threshold=float(global_config.get("tm_exact_match_threshold", 0.95)),
+                        reused_indices=set(),
                     )
-                    if scene_profiles:
-                        character_block = profile_mgr.build_profile_context(scene_profiles)
-                except Exception:
-                    pass
+            except Exception:
+                pass
 
-            scene_local_to_global = {
-                k + 1: g_idx
-                for k, g_idx in enumerate(global_indices_to_translate)
-            }
-            negative_block = ""
-            if blacklist_map:
-                try:
-                    from utils import blacklist as _bl
-                    negative_block = _bl.build_negative_block(blacklist_map, scene_local_to_global)
-                except Exception:
-                    pass
-
-            first_global_idx = global_indices_to_translate[0]
-            last_global_idx = global_indices_to_translate[-1]
-            lookahead_k = global_config.get("scene_lookahead_lines", 2)
-            lookahead_hint = (
-                get_scene_lookahead_hint(next_scene_lines, lookahead_k)
-                if next_scene_lines is not None
-                else get_boundary_lookahead_hint(parsed_srt, last_global_idx, lookahead_k)
+        filtered_glossary = None
+        if len((glossary or {}).get("terms") or []) > SYSTEM_GLOSSARY_LIMIT:
+            filtered_glossary = filter_glossary_for_chunk(
+                glossary,
+                source_texts,
+                vocab=_glossary_vocab,
+                matcher=_glossary_matcher,
             )
 
-            # The prompt is built inside the retried call below; the job's debug view
-            # reads it after the call returns, from out here.
+        def _scene_priority_block(cache_active: bool) -> str:
+            if not filtered_glossary or not filtered_glossary.get("terms"):
+                return ""
+            if use_context_cache and cache_active:
+                from utils.translation_memory import build_priority_glossary_reminder_block
+                return build_priority_glossary_reminder_block(filtered_glossary)
+            return build_priority_glossary_block(filtered_glossary)
 
-            async def _perform_translation():
-                active_cache_name = failover_state["context_cache_name"]
-                priority_block = _scene_priority_block(bool(active_cache_name))
-                context_hint = (
-                    get_scene_context_hint(prev_scene_lines)
-                    if prev_scene_lines is not None
-                    else get_boundary_context_hint(
-                        parsed_srt,
-                        first_global_idx,
-                        translated_map=translated_map,
-                        target_lang_code=target_lang_code,
-                        is_primary=(target_lang_code == primary_code),
-                    )
+        character_block = ""
+        if profiles_enabled:
+            try:
+                scene_profiles = await asyncio.to_thread(
+                    profile_mgr.get_profiles_for_chunk, list(source_texts), glossary
                 )
-                prompt = sent_prompt["text"] = build_translation_prompt(
-                    source_texts,
-                    target_lang,
-                    context_hint,
-                    few_shot_context=few_shot_block,
-                    priority_glossary=priority_block,
-                    character_context=character_block,
-                    episode_context=episode_context,
-                    conformance_hint=conformance_hint,
-                    negative_examples=negative_block,
-                    lookahead_line=lookahead_hint,
-                )
+                if scene_profiles:
+                    character_block = profile_mgr.build_profile_context(scene_profiles)
+            except Exception:
+                pass
 
-                if not failover_state["shared_agent"] or use_context_cache:
-                    from adk_agents.llm_factory import generate
-                    from utils.structured_output import SceneTranslationResponse, use_structured_output
-                    structured = use_structured_output(failover_state["cache_model"])
-                    scene_system_instruction = (
-                        failover_state["full_cache_instruction"] or failover_state["cached_system_instruction"]
-                        if active_cache_name
-                        else failover_state["cached_system_instruction"]
-                    )
+        scene_local_to_global = {
+            k + 1: g_idx
+            for k, g_idx in enumerate(global_indices_to_translate)
+        }
+        negative_block = ""
+        if blacklist_map:
+            try:
+                from utils import blacklist as _bl
+                negative_block = _bl.build_negative_block(blacklist_map, scene_local_to_global)
+            except Exception:
+                pass
+
+        first_global_idx = global_indices_to_translate[0]
+        last_global_idx = global_indices_to_translate[-1]
+        lookahead_k = global_config.get("scene_lookahead_lines", 2)
+        lookahead_hint = (
+            get_scene_lookahead_hint(next_scene_lines, lookahead_k)
+            if next_scene_lines is not None
+            else get_boundary_lookahead_hint(parsed_srt, last_global_idx, lookahead_k)
+        )
+
+        # The prompt is built inside the retried call below; the job's debug view
+        # reads it after the call returns, from out here.
+
+        async def _perform_translation(strict: bool = False):
+            """``strict``: the one retry after a shifted reply, with source_echo verification where supported."""
+            active_cache_name = failover_state["context_cache_name"]
+            priority_block = _scene_priority_block(bool(active_cache_name))
+            context_hint = (
+                get_scene_context_hint(prev_scene_lines)
+                if prev_scene_lines is not None
+                else get_boundary_context_hint(
+                    parsed_srt,
+                    first_global_idx,
+                    translated_map=translated_map,
+                    target_lang_code=target_lang_code,
+                    is_primary=(target_lang_code == primary_code),
+                )
+            )
+            prompt = build_translation_prompt(
+                source_texts,
+                target_lang,
+                context_hint,
+                few_shot_context=few_shot_block,
+                priority_glossary=priority_block,
+                character_context=character_block,
+                episode_context=episode_context,
+                conformance_hint=conformance_hint,
+                negative_examples=negative_block,
+                lookahead_line=lookahead_hint,
+                speaker_hints=scene_speakers,
+            )
+            if strict:
+                prompt = f"{prompt}\n\n{STRICT_ALIGNMENT_NOTE}"
+            else:
+                sent_prompt["text"] = prompt
+
+            if not failover_state["shared_agent"] or use_context_cache:
+                from adk_agents.llm_factory import generate
+                from utils.structured_output import (
+                    SceneTranslationResponse,
+                    VerifiedEpisodeTranslationResponse,
+                    use_structured_output,
+                )
+                structured = use_structured_output(failover_state["cache_model"])
+                scene_system_instruction = (
+                    failover_state["full_cache_instruction"] or failover_state["cached_system_instruction"]
+                    if active_cache_name
+                    else failover_state["cached_system_instruction"]
+                )
+                if strict and structured:
+                    from services.prompt_assembler import _SOURCE_ECHO_RULE
                     return await generate(
                         model_name=failover_state["cache_model"],
                         prompt=prompt,
                         cache_name=active_cache_name,
-                        system_instruction=scene_system_instruction,
+                        system_instruction=f"{scene_system_instruction}{_SOURCE_ECHO_RULE}",
                         temperature=global_config.get("temperature"),
-                        response_schema=SceneTranslationResponse if structured else None,
+                        response_schema=VerifiedEpisodeTranslationResponse,
+                        request_rules=_SOURCE_ECHO_RULE,
                         role="translation",
                         on_cache_invalidated=_handle_stale_cache,
                     )
-
-                session_id = f"scene_{uuid4().hex[:8]}"
-                runner = _Runner(agent=failover_state["shared_agent"], app_name=f"Omnisub_{session_id}", session_service=_eph_svc)
-                await _eph_svc.create_session(
-                    session_id=session_id, user_id="default_user", app_name=f"Omnisub_{session_id}"
+                return await generate(
+                    model_name=failover_state["cache_model"],
+                    prompt=prompt,
+                    cache_name=active_cache_name,
+                    system_instruction=scene_system_instruction,
+                    temperature=global_config.get("temperature"),
+                    response_schema=SceneTranslationResponse if structured else None,
+                    role="translation",
+                    on_cache_invalidated=_handle_stale_cache,
                 )
 
-                response_text = ""
-                async for event in runner.run_async(
-                    user_id="default_user",
-                    session_id=session_id,
-                    new_message=adk_types.Content(role="user", parts=[adk_types.Part(text=prompt)])
-                ):
-                    if jobs[job_id].cancelled:
-                        raise asyncio.CancelledError()
-
-                    if event.content and event.content.parts:
-                        for part in event.content.parts:
-                            if part.text:
-                                response_text += part.text
-                return response_text
+            session_id = f"scene_{uuid4().hex[:8]}"
+            runner = _Runner(agent=failover_state["shared_agent"], app_name=f"Omnisub_{session_id}", session_service=_eph_svc)
+            await _eph_svc.create_session(
+                session_id=session_id, user_id="default_user", app_name=f"Omnisub_{session_id}"
+            )
 
             response_text = ""
-            for attempt_idx in range(2):
-                if daily_limit_abort.is_set() or await _is_cancelled():
-                    return
-                attempt_model = failover_state["model_name"]
-                use_direct_generate = not failover_state["shared_agent"] or use_context_cache
-                try:
+            async for event in runner.run_async(
+                user_id="default_user",
+                session_id=session_id,
+                new_message=adk_types.Content(role="user", parts=[adk_types.Part(text=prompt)])
+            ):
+                if jobs[job_id].cancelled:
+                    raise asyncio.CancelledError()
+
+                if event.content and event.content.parts:
+                    for part in event.content.parts:
+                        if part.text:
+                            response_text += part.text
+            return response_text
+
+        def _scene_reply_texts(items: List[Dict]) -> Dict[int, str]:
+            """The sanitized translations of a scene reply by row number."""
+            texts: Dict[int, str] = {}
+            for item in items:
+                pos = item["index"] - 1
+                if 0 <= pos < len(global_indices_to_translate):
+                    texts[global_indices_to_translate[pos]] = sanitize_translation_text(
+                        item["text"],
+                        source_text=source_texts[pos],
+                        target_lang=target_lang,
+                        target_lang_code=target_lang_code,
+                    )
+            return texts
+
+        async def _retry_shifted_scene(first: List[Dict]) -> tuple[List[Dict], List[int]]:
+            """One strict retry when ``first`` holds a misplaced run: ``(reply to store, rows to flag)``."""
+            first_texts = _scene_reply_texts(first)
+            suspects = await asyncio.to_thread(
+                shifted_rows, parsed_srt, global_indices_to_translate, first_texts, target_lang_code, glossary)
+            if not suspects:
+                return first, []
+            update_job(job_id, log=(
+                f"Scene {scene['scene_id']}: {len(suspects)} translation(s) look shifted onto other lines (first at line "
+                f"{suspects[0] + 1}); retrying once with strict alignment."))
+            try:
+                async with semaphore:
+                    if daily_limit_abort.is_set() or await _is_cancelled():
+                        return first, suspects
+                    if not failover_state["shared_agent"] or use_context_cache:
+                        raw = await _perform_translation(strict=True)
+                    else:
+                        raw = await rate_limited_call(
+                            lambda: _perform_translation(strict=True),
+                            rate_limiter=failover_state["rate_limiter"],
+                        )
+                from utils.alignment_audit import filter_by_source_echo
+                retry, _ = filter_by_source_echo(parse_structured(
+                    strip_reasoning_blocks(raw or ""),
+                    expected_count=len(source_texts),
+                    source_lines=source_texts,
+                    target_lang=target_lang,
+                    target_lang_code=target_lang_code,
+                ), source_texts)
+                retry_texts = _scene_reply_texts(retry)
+                still = await asyncio.to_thread(
+                    shifted_rows, parsed_srt, global_indices_to_translate, retry_texts, target_lang_code, glossary)
+                if retry_is_better(first_texts, retry_texts, still):
+                    update_job(job_id, log=f"Scene {scene['scene_id']}: the retry put every line back in place.")
+                    return retry, []
+            except Exception as retry_err:   # the first reply is still there
+                logger.warning(f"{episode_name} scene {scene['scene_id']}: strict alignment retry failed: {retry_err}")
+            update_job(job_id, log=(
+                f"Scene {scene['scene_id']}: the retry did not resolve the shift; kept the first reply and flagged "
+                f"{len(suspects)} line(s) for review."))
+            return first, suspects
+
+        response_text = ""
+        for attempt_idx in range(2):
+            if daily_limit_abort.is_set() or await _is_cancelled():
+                return
+            attempt_model = failover_state["model_name"]
+            use_direct_generate = not failover_state["shared_agent"] or use_context_cache
+            try:
+                async with semaphore:
+                    if daily_limit_abort.is_set() or await _is_cancelled():
+                        return
+                    update_job(job_id, scene_status={scene_label: "running"})
                     if use_direct_generate:
                         response_text = await _perform_translation()
                     else:
@@ -1410,308 +1664,325 @@ async def _translate_episode_atomic(
                             _perform_translation,
                             rate_limiter=failover_state["rate_limiter"]
                         )
-                    break
-                except DailyLimitExhausted as dle:
-                    if attempt_idx == 0 and daily_limit_policy == "auto_fallback":
-                        did_failover = await _handle_daily_limit_failover(dle, failed_model=attempt_model)
-                        if did_failover:
-                            continue
-                    daily_limit_abort.set()
-                    update_job(job_id, scene_status={scene_label: "failed"})
-                    raise
-                except Exception as e:
-                    from utils.gemini_models import is_stale_cache_error
-                    if attempt_idx == 0 and failover_state["context_cache_name"] and is_stale_cache_error(e):
-                        await _handle_stale_cache(failover_state["context_cache_name"])
+                break
+            except DailyLimitExhausted as dle:
+                if attempt_idx == 0 and daily_limit_policy == "auto_fallback":
+                    did_failover = await _handle_daily_limit_failover(dle, failed_model=attempt_model)
+                    if did_failover:
                         continue
-                    model_errors.append(str(e))
-                    log_msg = f"Scene {scene['scene_id']} failed: {str(e)}"
-                    if response_text:
-                        log_msg += f"\nModel response:\n{response_text}"
-                    update_job(job_id, scene_status={scene_label: "failed"}, log=log_msg)
-                    raise
-
-            if daily_limit_abort.is_set() or await _is_cancelled():
-                return
-
-            try:
-                reasoning_match = re.search(r'<(?:internal_reasoning|think|thinking)>(.*?)</(?:internal_reasoning|think|thinking)>', response_text, re.DOTALL | re.IGNORECASE)
-                if reasoning_match:
-                    reasoning_text = reasoning_match.group(1).strip()
-                    update_job(job_id, log=f"{episode_name} S{scene['scene_id']} Reasoning: {reasoning_text[:200]}...")
-
-                response_text_clean = strip_reasoning_blocks(response_text)
-                parsed_lines = parse_structured(
-                    response_text_clean,
-                    expected_count=len(source_texts),
-                    source_lines=source_texts,
-                    target_lang=target_lang,
-                    target_lang_code=target_lang_code,
-                )
-                if len(parsed_lines) > len(source_texts):
-                    logger.warning(
-                        f"{episode_name} Scene {scene['scene_id']}: line-count overflow "
-                        f"(parsed {len(parsed_lines)}, expected {len(source_texts)}); "
-                        "preserving raw indices and ignoring out-of-range entries."
-                    )
-                    update_job(
-                        job_id,
-                        log=(
-                            f"Scene {scene['scene_id']} line-count overflow: parsed {len(parsed_lines)} lines, "
-                            f"expected {len(source_texts)}; preserving raw indices and ignoring out-of-range entries."
-                        ),
-                    )
-
-                scene_mapped = set()
-                for item in parsed_lines:
-                    llm_idx = item["index"] - 1
-                    if 0 <= llm_idx < len(global_indices_to_translate):
-                        global_idx = global_indices_to_translate[llm_idx]
-                        raw_translated = item["text"]
-                        source_text_for_line = source_texts[llm_idx] if 0 <= llm_idx < len(source_texts) else ""
-                        translated_text = sanitize_translation_text(
-                            raw_translated,
-                            source_text=source_text_for_line,
-                            target_lang=target_lang,
-                            target_lang_code=target_lang_code
-                        )
-                        translated_map[global_idx] = translated_text
-                        if "translations" not in parsed_srt[global_idx]:
-                            parsed_srt[global_idx]["translations"] = {}
-                        parsed_srt[global_idx]["translations"][target_lang_code] = translated_text
-                        if target_lang_code == primary_code:
-                            parsed_srt[global_idx]["translated"] = translated_text
-                        fan_out_row_translation(
-                            parsed_srt,
-                            global_idx,
-                            translated_text,
-                            dedup_plan.followers_by_rep,
-                            target_code=target_lang_code,
-                            is_primary=(target_lang_code == primary_code),
-                            translated_map=translated_map,
-                        )
-                        scene_mapped.add(global_idx)
-                        if blacklist_map.get(global_idx) and translated_text.strip() in {b.strip() for b in blacklist_map[global_idx]}:
-                            for flagged_idx in dedup_plan.group_for(global_idx):
-                                parsed_srt[flagged_idx]["needs_review"] = True
-                                parsed_srt[flagged_idx]["review_issues"] = "Reproduced a blacklisted translation"
-
-                missing_in_scene = len(global_indices_to_translate) - len(scene_mapped)
-                if missing_in_scene > 0:
-                    missing_pct_scene = missing_in_scene / len(global_indices_to_translate)
-                    update_job(
-                        job_id,
-                        log=f"Scene {scene['scene_id']} translation incomplete. Expected {len(global_indices_to_translate)} lines, parsed {len(scene_mapped)}. Missing {missing_in_scene} lines ({missing_pct_scene:.1%})."
-                    )
-
-                    # Automated localized sub-chunk repair pass (up to 25 missing cues in scene)
-                    if 0 < missing_in_scene <= 25:
-                        sub_missing_global = [g_idx for g_idx in global_indices_to_translate if g_idx not in scene_mapped]
-                        sub_source_texts = [parsed_srt[g_idx].get("original", "") for g_idx in sub_missing_global]
-
-                        update_job(
-                            job_id,
-                            log=f"Scene {scene['scene_id']}: Running automated localized sub-chunk repair for {len(sub_source_texts)} dropped cue(s)."
-                        )
-
-                        sub_few_shot_block = ""
-                        if episode_tm_search_results:
-                            try:
-                                sub_hits = {
-                                    g_idx: episode_tm_search_results[g_idx]
-                                    for g_idx in sub_missing_global
-                                    if g_idx in episode_tm_search_results
-                                }
-                                if sub_hits:
-                                    sub_few_shot_block = TranslationMemory.format_few_shot_block(
-                                        sub_hits,
-                                        target_language=target_lang,
-                                        max_examples=5,
-                                        exact_threshold=float(global_config.get("tm_exact_match_threshold", 0.95)),
-                                        reused_indices=set(),
-                                    )
-                            except Exception:
-                                pass
-
-                        sub_filtered_glossary = None
-                        if len((glossary or {}).get("terms") or []) > SYSTEM_GLOSSARY_LIMIT:
-                            sub_filtered_glossary = filter_glossary_for_chunk(
-                                glossary,
-                                sub_source_texts,
-                                vocab=_glossary_vocab,
-                                matcher=_glossary_matcher,
-                            )
-
-                        def _sub_priority_block(cache_active: bool) -> str:
-                            if not sub_filtered_glossary or not sub_filtered_glossary.get("terms"):
-                                return ""
-                            if use_context_cache and cache_active:
-                                from utils.translation_memory import build_priority_glossary_reminder_block
-                                return build_priority_glossary_reminder_block(sub_filtered_glossary)
-                            return build_priority_glossary_block(sub_filtered_glossary)
-
-                        sub_character_block = ""
-                        if profiles_enabled:
-                            try:
-                                sub_profiles = await asyncio.to_thread(
-                                    profile_mgr.get_profiles_for_chunk, list(sub_source_texts), glossary
-                                )
-                                if sub_profiles:
-                                    sub_character_block = profile_mgr.build_profile_context(sub_profiles)
-                            except Exception:
-                                pass
-
-                        sub_local_to_global = {
-                            k + 1: g_idx
-                            for k, g_idx in enumerate(sub_missing_global)
-                        }
-                        sub_negative_block = ""
-                        if blacklist_map:
-                            try:
-                                from utils import blacklist as _bl
-                                sub_negative_block = _bl.build_negative_block(blacklist_map, sub_local_to_global)
-                            except Exception:
-                                pass
-
-                        async def _perform_sub_repair():
-                            active_cache_name = failover_state["context_cache_name"]
-                            sub_priority_block = _sub_priority_block(bool(active_cache_name))
-                            sub_prompt = build_translation_prompt(
-                                sub_source_texts,
-                                target_lang,
-                                context_hint=f"CRITICAL REPAIR: Translate ONLY these {len(sub_source_texts)} missing cue(s) from scene {scene['scene_id']}.",
-                                few_shot_context=sub_few_shot_block,
-                                priority_glossary=sub_priority_block,
-                                character_context=sub_character_block,
-                                episode_context="",
-                                conformance_hint=conformance_hint,
-                                negative_examples=sub_negative_block,
-                            )
-                            if not failover_state["shared_agent"] or use_context_cache:
-                                from adk_agents.llm_factory import generate
-                                from utils.structured_output import SceneTranslationResponse, use_structured_output
-                                structured = use_structured_output(failover_state["cache_model"])
-                                sub_system_instruction = (
-                                    failover_state["full_cache_instruction"] or failover_state["cached_system_instruction"]
-                                    if active_cache_name
-                                    else failover_state["cached_system_instruction"]
-                                )
-                                return await generate(
-                                    model_name=failover_state["cache_model"],
-                                    prompt=sub_prompt,
-                                    cache_name=active_cache_name,
-                                    system_instruction=sub_system_instruction,
-                                    temperature=global_config.get("temperature"),
-                                    response_schema=SceneTranslationResponse if structured else None,
-                                    role="repair",
-                                    on_cache_invalidated=_handle_stale_cache,
-                                )
-
-                            sub_session_id = f"repair_{uuid4().hex[:8]}"
-                            sub_runner = _Runner(agent=failover_state["shared_agent"], app_name=f"Omnisub_{sub_session_id}", session_service=_eph_svc)
-                            await _eph_svc.create_session(
-                                session_id=sub_session_id, user_id="default_user", app_name=f"Omnisub_{sub_session_id}"
-                            )
-                            sub_resp = ""
-                            async for event in sub_runner.run_async(
-                                user_id="default_user",
-                                session_id=sub_session_id,
-                                new_message=adk_types.Content(role="user", parts=[adk_types.Part(text=sub_prompt)])
-                            ):
-                                if jobs[job_id].cancelled:
-                                    raise asyncio.CancelledError()
-                                if event.content and event.content.parts:
-                                    for part in event.content.parts:
-                                        if part.text:
-                                            sub_resp += part.text
-                            return sub_resp
-
-                        try:
-                            if not failover_state["shared_agent"] or use_context_cache:
-                                try:
-                                    sub_resp_text = await _perform_sub_repair()
-                                except Exception as sub_call_err:
-                                    from utils.gemini_models import is_stale_cache_error
-                                    if failover_state["context_cache_name"] and is_stale_cache_error(sub_call_err):
-                                        await _handle_stale_cache(failover_state["context_cache_name"])
-                                        sub_resp_text = await _perform_sub_repair()
-                                    else:
-                                        raise
-                            else:
-                                sub_resp_text = await rate_limited_call(
-                                    _perform_sub_repair,
-                                    rate_limiter=failover_state["rate_limiter"]
-                                )
-                            sub_parsed = parse_structured(
-                                strip_reasoning_blocks(sub_resp_text or ""),
-                                expected_count=len(sub_source_texts),
-                                source_lines=sub_source_texts,
-                                target_lang=target_lang,
-                                target_lang_code=target_lang_code,
-                            )
-                            if len(sub_parsed) > len(sub_source_texts):
-                                logger.warning(
-                                    f"{episode_name} Scene {scene['scene_id']}: sub-chunk repair line-count overflow "
-                                    f"(parsed {len(sub_parsed)}, expected {len(sub_source_texts)}); "
-                                    "preserving raw indices and ignoring out-of-range entries."
-                                )
-                            repaired_count = 0
-                            for item in sub_parsed:
-                                s_idx = item["index"] - 1
-                                if 0 <= s_idx < len(sub_missing_global):
-                                    g_idx = sub_missing_global[s_idx]
-                                    sub_src = sub_source_texts[s_idx] if 0 <= s_idx < len(sub_source_texts) else ""
-                                    repaired_txt = sanitize_translation_text(
-                                        item["text"].strip(),
-                                        source_text=sub_src,
-                                        target_lang=target_lang,
-                                        target_lang_code=target_lang_code
-                                    )
-                                    if repaired_txt:
-                                        translated_map[g_idx] = repaired_txt
-                                        if "translations" not in parsed_srt[g_idx]:
-                                            parsed_srt[g_idx]["translations"] = {}
-                                        parsed_srt[g_idx]["translations"][target_lang_code] = repaired_txt
-                                        if target_lang_code == primary_code:
-                                            parsed_srt[g_idx]["translated"] = repaired_txt
-                                        fan_out_row_translation(
-                                            parsed_srt,
-                                            g_idx,
-                                            repaired_txt,
-                                            dedup_plan.followers_by_rep,
-                                            target_code=target_lang_code,
-                                            is_primary=(target_lang_code == primary_code),
-                                            translated_map=translated_map,
-                                        )
-                                        if g_idx not in scene_mapped:
-                                            scene_mapped.add(g_idx)
-                                            repaired_count += 1
-
-                            update_job(
-                                job_id,
-                                log=f"Scene {scene['scene_id']}: Localized sub-chunk repair recovered {repaired_count}/{missing_in_scene} cues."
-                            )
-                        except DailyLimitExhausted:
-                            raise
-                        except Exception as sub_err:
-                            logger.warning(f"Scene {scene['scene_id']} localized sub-chunk repair error: {sub_err}")
-
-                    # If after localized repair some residual cues remain missing, flag only those residual lines for review
-                    # CRITICAL: Do NOT set translated_map[g_idx] = "" here! Falsely populating translated_map
-                    # neutralizes the >20% atomic failure guard and bypasses the downstream batched repair pass.
-                    for g_idx in global_indices_to_translate:
-                        if g_idx not in scene_mapped:
-                            parsed_srt[g_idx]["needs_review"] = True
-                            parsed_srt[g_idx]["review_issues"] = "Translation missing — dropped line unrepaired"
-
-            except DailyLimitExhausted:
                 daily_limit_abort.set()
                 update_job(job_id, scene_status={scene_label: "failed"})
                 raise
             except Exception as e:
-                log_msg = f"Scene {scene['scene_id']} post-processing failed: {str(e)}"
+                from utils.gemini_models import is_stale_cache_error
+                if attempt_idx == 0 and failover_state["context_cache_name"] and is_stale_cache_error(e):
+                    await _handle_stale_cache(failover_state["context_cache_name"])
+                    continue
+                model_errors.append(str(e))
+                log_msg = f"Scene {scene['scene_id']} failed: {str(e)}"
+                if response_text:
+                    log_msg += f"\nModel response:\n{response_text}"
                 update_job(job_id, scene_status={scene_label: "failed"}, log=log_msg)
                 raise
+
+        if daily_limit_abort.is_set() or await _is_cancelled():
+            return
+
+        try:
+            reasoning_match = re.search(r'<(?:internal_reasoning|think|thinking)>(.*?)</(?:internal_reasoning|think|thinking)>', response_text, re.DOTALL | re.IGNORECASE)
+            if reasoning_match:
+                reasoning_text = reasoning_match.group(1).strip()
+                update_job(job_id, log=f"{episode_name} S{scene['scene_id']} Reasoning: {reasoning_text[:200]}...")
+
+            response_text_clean = strip_reasoning_blocks(response_text)
+            parsed_lines = parse_structured(
+                response_text_clean,
+                expected_count=len(source_texts),
+                source_lines=source_texts,
+                target_lang=target_lang,
+                target_lang_code=target_lang_code,
+            )
+            if len(parsed_lines) > len(source_texts):
+                logger.warning(
+                    f"{episode_name} Scene {scene['scene_id']}: line-count overflow "
+                    f"(parsed {len(parsed_lines)}, expected {len(source_texts)}); "
+                    "preserving raw indices and ignoring out-of-range entries."
+                )
+                update_job(
+                    job_id,
+                    log=(
+                        f"Scene {scene['scene_id']} line-count overflow: parsed {len(parsed_lines)} lines, "
+                        f"expected {len(source_texts)}; preserving raw indices and ignoring out-of-range entries."
+                    ),
+                )
+
+            parsed_lines, shift_suspects = await _retry_shifted_scene(parsed_lines)
+
+            scene_mapped = set()
+            for item in parsed_lines:
+                llm_idx = item["index"] - 1
+                if 0 <= llm_idx < len(global_indices_to_translate):
+                    global_idx = global_indices_to_translate[llm_idx]
+                    raw_translated = item["text"]
+                    source_text_for_line = source_texts[llm_idx] if 0 <= llm_idx < len(source_texts) else ""
+                    translated_text = sanitize_translation_text(
+                        raw_translated,
+                        source_text=source_text_for_line,
+                        target_lang=target_lang,
+                        target_lang_code=target_lang_code
+                    )
+                    if not translated_text or not translated_text.strip():
+                        continue
+                    translated_map[global_idx] = translated_text
+                    if "translations" not in parsed_srt[global_idx]:
+                        parsed_srt[global_idx]["translations"] = {}
+                    parsed_srt[global_idx]["translations"][target_lang_code] = translated_text
+                    if target_lang_code == primary_code:
+                        parsed_srt[global_idx]["translated"] = translated_text
+                    fan_out_row_translation(
+                        parsed_srt,
+                        global_idx,
+                        translated_text,
+                        dedup_plan.followers_by_rep,
+                        target_code=target_lang_code,
+                        is_primary=(target_lang_code == primary_code),
+                        translated_map=translated_map,
+                    )
+                    scene_mapped.add(global_idx)
+                    if blacklist_map.get(global_idx) and translated_text.strip() in {b.strip() for b in blacklist_map[global_idx]}:
+                        for flagged_idx in dedup_plan.group_for(global_idx):
+                            parsed_srt[flagged_idx]["needs_review"] = True
+                            parsed_srt[flagged_idx]["review_issues"] = "Reproduced a blacklisted translation"
+
+            _flag_shifted(shift_suspects)
+
+            missing_in_scene = len(global_indices_to_translate) - len(scene_mapped)
+            if missing_in_scene > 0:
+                missing_pct_scene = missing_in_scene / len(global_indices_to_translate)
+                update_job(
+                    job_id,
+                    log=f"Scene {scene['scene_id']} translation incomplete. Expected {len(global_indices_to_translate)} lines, parsed {len(scene_mapped)}. Missing {missing_in_scene} lines ({missing_pct_scene:.1%})."
+                )
+
+                # Automated localized sub-chunk repair pass (up to 25 missing cues in scene)
+                if 0 < missing_in_scene <= 25:
+                    sub_missing_global = [g_idx for g_idx in global_indices_to_translate if g_idx not in scene_mapped]
+                    sub_source_texts = [parsed_srt[g_idx].get("original", "") for g_idx in sub_missing_global]
+
+                    update_job(
+                        job_id,
+                        log=f"Scene {scene['scene_id']}: Running automated localized sub-chunk repair for {len(sub_source_texts)} dropped cue(s)."
+                    )
+
+                    sub_few_shot_block = ""
+                    if episode_tm_search_results:
+                        try:
+                            sub_hits = {
+                                g_idx: episode_tm_search_results[g_idx]
+                                for g_idx in sub_missing_global
+                                if g_idx in episode_tm_search_results
+                            }
+                            if sub_hits:
+                                sub_few_shot_block = TranslationMemory.format_few_shot_block(
+                                    sub_hits,
+                                    target_language=target_lang,
+                                    max_examples=5,
+                                    exact_threshold=float(global_config.get("tm_exact_match_threshold", 0.95)),
+                                    reused_indices=set(),
+                                )
+                        except Exception:
+                            pass
+
+                    sub_filtered_glossary = None
+                    if len((glossary or {}).get("terms") or []) > SYSTEM_GLOSSARY_LIMIT:
+                        sub_filtered_glossary = filter_glossary_for_chunk(
+                            glossary,
+                            sub_source_texts,
+                            vocab=_glossary_vocab,
+                            matcher=_glossary_matcher,
+                        )
+
+                    def _sub_priority_block(cache_active: bool) -> str:
+                        if not sub_filtered_glossary or not sub_filtered_glossary.get("terms"):
+                            return ""
+                        if use_context_cache and cache_active:
+                            from utils.translation_memory import build_priority_glossary_reminder_block
+                            return build_priority_glossary_reminder_block(sub_filtered_glossary)
+                        return build_priority_glossary_block(sub_filtered_glossary)
+
+                    sub_character_block = ""
+                    if profiles_enabled:
+                        try:
+                            sub_profiles = await asyncio.to_thread(
+                                profile_mgr.get_profiles_for_chunk, list(sub_source_texts), glossary
+                            )
+                            if sub_profiles:
+                                sub_character_block = profile_mgr.build_profile_context(sub_profiles)
+                        except Exception:
+                            pass
+
+                    sub_local_to_global = {
+                        k + 1: g_idx
+                        for k, g_idx in enumerate(sub_missing_global)
+                    }
+                    sub_negative_block = ""
+                    if blacklist_map:
+                        try:
+                            from utils import blacklist as _bl
+                            sub_negative_block = _bl.build_negative_block(blacklist_map, sub_local_to_global)
+                        except Exception:
+                            pass
+
+                    async def _perform_sub_repair():
+                        active_cache_name = failover_state["context_cache_name"]
+                        sub_priority_block = _sub_priority_block(bool(active_cache_name))
+                        sub_prompt = build_translation_prompt(
+                            sub_source_texts,
+                            target_lang,
+                            context_hint=f"CRITICAL REPAIR: Translate ONLY these {len(sub_source_texts)} missing cue(s) from scene {scene['scene_id']}.",
+                            few_shot_context=sub_few_shot_block,
+                            priority_glossary=sub_priority_block,
+                            character_context=sub_character_block,
+                            episode_context="",
+                            conformance_hint=conformance_hint,
+                            negative_examples=sub_negative_block,
+                            speaker_hints=speaker_hints_for([parsed_srt[g] for g in sub_missing_global]),
+                        )
+                        if not failover_state["shared_agent"] or use_context_cache:
+                            from adk_agents.llm_factory import generate
+                            from utils.structured_output import SceneTranslationResponse, use_structured_output
+                            structured = use_structured_output(failover_state["cache_model"])
+                            sub_system_instruction = (
+                                failover_state["full_cache_instruction"] or failover_state["cached_system_instruction"]
+                                if active_cache_name
+                                else failover_state["cached_system_instruction"]
+                            )
+                            return await generate(
+                                model_name=failover_state["cache_model"],
+                                prompt=sub_prompt,
+                                cache_name=active_cache_name,
+                                system_instruction=sub_system_instruction,
+                                temperature=global_config.get("temperature"),
+                                response_schema=SceneTranslationResponse if structured else None,
+                                role="repair",
+                                on_cache_invalidated=_handle_stale_cache,
+                            )
+
+                        sub_session_id = f"repair_{uuid4().hex[:8]}"
+                        sub_runner = _Runner(agent=failover_state["shared_agent"], app_name=f"Omnisub_{sub_session_id}", session_service=_eph_svc)
+                        await _eph_svc.create_session(
+                            session_id=sub_session_id, user_id="default_user", app_name=f"Omnisub_{sub_session_id}"
+                        )
+                        sub_resp = ""
+                        async for event in sub_runner.run_async(
+                            user_id="default_user",
+                            session_id=sub_session_id,
+                            new_message=adk_types.Content(role="user", parts=[adk_types.Part(text=sub_prompt)])
+                        ):
+                            if jobs[job_id].cancelled:
+                                raise asyncio.CancelledError()
+                            if event.content and event.content.parts:
+                                for part in event.content.parts:
+                                    if part.text:
+                                        sub_resp += part.text
+                        return sub_resp
+
+                    try:
+                        sub_resp_text = ""
+                        if not failover_state["shared_agent"] or use_context_cache:
+                            try:
+                                async with semaphore:
+                                    if daily_limit_abort.is_set() or await _is_cancelled():
+                                        return
+                                    sub_resp_text = await _perform_sub_repair()
+                            except Exception as sub_call_err:
+                                from utils.gemini_models import is_stale_cache_error
+                                if failover_state["context_cache_name"] and is_stale_cache_error(sub_call_err):
+                                    await _handle_stale_cache(failover_state["context_cache_name"])
+                                    async with semaphore:
+                                        if daily_limit_abort.is_set() or await _is_cancelled():
+                                            return
+                                        sub_resp_text = await _perform_sub_repair()
+                                else:
+                                    raise
+                        else:
+                            async with semaphore:
+                                if daily_limit_abort.is_set() or await _is_cancelled():
+                                    return
+                                sub_resp_text = await rate_limited_call(
+                                    _perform_sub_repair,
+                                    rate_limiter=failover_state["rate_limiter"]
+                                )
+                        sub_parsed = parse_structured(
+                            strip_reasoning_blocks(sub_resp_text or ""),
+                            expected_count=len(sub_source_texts),
+                            source_lines=sub_source_texts,
+                            target_lang=target_lang,
+                            target_lang_code=target_lang_code,
+                        )
+                        if len(sub_parsed) > len(sub_source_texts):
+                            logger.warning(
+                                f"{episode_name} Scene {scene['scene_id']}: sub-chunk repair line-count overflow "
+                                f"(parsed {len(sub_parsed)}, expected {len(sub_source_texts)}); "
+                                "preserving raw indices and ignoring out-of-range entries."
+                            )
+                        repaired_count = 0
+                        for item in sub_parsed:
+                            s_idx = item["index"] - 1
+                            if 0 <= s_idx < len(sub_missing_global):
+                                g_idx = sub_missing_global[s_idx]
+                                sub_src = sub_source_texts[s_idx] if 0 <= s_idx < len(sub_source_texts) else ""
+                                repaired_txt = sanitize_translation_text(
+                                    item["text"].strip(),
+                                    source_text=sub_src,
+                                    target_lang=target_lang,
+                                    target_lang_code=target_lang_code
+                                )
+                                if repaired_txt:
+                                    translated_map[g_idx] = repaired_txt
+                                    if "translations" not in parsed_srt[g_idx]:
+                                        parsed_srt[g_idx]["translations"] = {}
+                                    parsed_srt[g_idx]["translations"][target_lang_code] = repaired_txt
+                                    if target_lang_code == primary_code:
+                                        parsed_srt[g_idx]["translated"] = repaired_txt
+                                    fan_out_row_translation(
+                                        parsed_srt,
+                                        g_idx,
+                                        repaired_txt,
+                                        dedup_plan.followers_by_rep,
+                                        target_code=target_lang_code,
+                                        is_primary=(target_lang_code == primary_code),
+                                        translated_map=translated_map,
+                                    )
+                                    if g_idx not in scene_mapped:
+                                        scene_mapped.add(g_idx)
+                                        repaired_count += 1
+
+                        update_job(
+                            job_id,
+                            log=f"Scene {scene['scene_id']}: Localized sub-chunk repair recovered {repaired_count}/{missing_in_scene} cues."
+                        )
+                    except DailyLimitExhausted:
+                        raise
+                    except Exception as sub_err:
+                        logger.warning(f"Scene {scene['scene_id']} localized sub-chunk repair error: {sub_err}")
+
+                # If after localized repair some residual cues remain missing, flag only those residual lines for review
+                # CRITICAL: Do NOT set translated_map[g_idx] = "" here! Falsely populating translated_map
+                # neutralizes the >20% atomic failure guard and bypasses the downstream batched repair pass.
+                for g_idx in global_indices_to_translate:
+                    if g_idx not in scene_mapped:
+                        parsed_srt[g_idx]["needs_review"] = True
+                        parsed_srt[g_idx]["review_issues"] = "Translation missing — dropped line unrepaired"
+
+        except DailyLimitExhausted:
+            daily_limit_abort.set()
+            update_job(job_id, scene_status={scene_label: "failed"})
+            raise
+        except Exception as e:
+            log_msg = f"Scene {scene['scene_id']} post-processing failed: {str(e)}"
+            update_job(job_id, scene_status={scene_label: "failed"}, log=log_msg)
+            raise
 
         # Release semaphore before checkpointing, incremental episode persistence, and job status updates.
         try:
@@ -1877,16 +2148,43 @@ async def _translate_episode_atomic(
         missing = len(missing_indices)
         missing_indices_1based = [i + 1 for i in missing_indices]
         missing_pct = missing / len(parsed_srt) if parsed_srt else 0.0
-        update_job(job_id, log=f"Episode {episode_name} has {missing} untranslated lines ({missing_pct:.1%}) at line numbers: {missing_indices_1based[:50]}.... Attempting batched repair and context fallback.")
+        update_job(job_id, log=f"Episode {episode_name} has {missing} untranslated lines ({missing_pct:.1%}) at line numbers: {missing_indices_1based[:50]}.... Attempting context recovery and batched repair.")
 
-        missing_tickets = [
-            {"index": i, "issues": ["translation missing — line was dropped or untranslated"]}
-            for i in missing_indices
-            if i not in _follower_set and parsed_srt[i].get("original", "").strip()
-        ]
+        def _still_missing() -> List[int]:
+            return [
+                i for i in missing_indices
+                if i not in _follower_set
+                and parsed_srt[i].get("original", "").strip()
+                and not str(translated_map.get(i, "")).strip()
+            ]
 
         repair_pass_enabled = global_config.get("repair_pass_enabled", True)
+
+        # First the lines with the dialogue around them, which a generic repair prompt does not have.
+        still_missing = _still_missing()
+        if still_missing and repair_pass_enabled:
+            from utils.model_resolver import resolve_model as _rm
+            _ctx_model = _rm("reconciliation", project_meta) or failover_state["cache_model"]
+            update_job(job_id, log=f"Episode {episode_name}: attempting batched context fallback ({len(still_missing)} lines)...")
+            try:
+                _recovered = await _recover_with_context(still_missing, _ctx_model)
+            except DailyLimitExhausted as dle:
+                if not (daily_limit_policy == "auto_fallback" and await _handle_daily_limit_failover(dle)):
+                    raise
+                _recovered = await _recover_with_context(still_missing, failover_state["model_name"])
+            for i in _recovered:
+                for row in dedup_plan.group_for(i):
+                    parsed_srt[row]["needs_review"] = True
+                    parsed_srt[row]["review_issues"] = "Translation missing — API failure (Fixed via context fallback)"
+                update_job(job_id, log=f"Fixed missing translation at line {i + 1} via context fallback: '{translated_map[i]}'")
+
+        # Then one batched repair call for what is left.
+        missing_tickets = [
+            {"index": i, "issues": ["translation missing — line was dropped or untranslated"]}
+            for i in _still_missing()
+        ]
         if missing_tickets and repair_pass_enabled:
+            update_job(job_id, log=f"Episode {episode_name}: {len(missing_tickets)} lines still missing after context fallback; attempting batched repair...")
             try:
                 from utils.qc_funnel import run_repair_pass
                 from utils.model_resolver import resolve_model as _rm
@@ -1898,7 +2196,7 @@ async def _translate_episode_atomic(
                     target_lang_name=target_lang,
                     primary_code=primary_code,
                     model_name=_repair_model,
-                    rate_limiter=failover_state["rate_limiter"],
+                    rate_limiter=_auxiliary_rate_limiter(_repair_model),
                     glossary=glossary,
                     vocab=_glossary_vocab,
                     **_auxiliary_cache_kwargs(_repair_model),
@@ -1925,117 +2223,19 @@ async def _translate_episode_atomic(
             except Exception as e:
                 logger.warning(f"Batched missing line repair pass failed: {e}")
 
-        # Update translated_map from repaired entries
+        # Take over what the repair (or an earlier run) left on the cues.
         for i in missing_indices:
+            if str(translated_map.get(i, "")).strip():
+                continue
             repaired_text = (parsed_srt[i].get("translations") or {}).get(target_lang_code) or (
                 parsed_srt[i].get("translated") if target_lang_code == primary_code else ""
             ) or ""
             if repaired_text and str(repaired_text).strip():
-                translated_map[i] = repaired_text
-                parsed_srt[i]["needs_review"] = True
-                parsed_srt[i]["review_issues"] = "Translation missing — API failure (Fixed via batched repair)"
-                fan_out_row_translation(
-                    parsed_srt,
-                    i,
-                    repaired_text,
-                    dedup_plan.followers_by_rep,
-                    target_code=target_lang_code,
-                    is_primary=(target_lang_code == primary_code),
-                    translated_map=translated_map,
-                )
+                _store_recovered(i, repaired_text)
+                for row in dedup_plan.group_for(i):
+                    parsed_srt[row]["needs_review"] = True
+                    parsed_srt[row]["review_issues"] = "Translation missing — API failure (Fixed via batched repair)"
                 update_job(job_id, log=f"Fixed missing translation at line {i + 1}: '{repaired_text}'")
-
-        # Second pass: for lines still missing that have original text, run batched context-aware fallback
-        still_missing = [
-            i for i in missing_indices
-            if i not in _follower_set
-            and (i not in translated_map or not str(translated_map.get(i, "")).strip())
-            and parsed_srt[i].get("original", "").strip()
-        ]
-        if still_missing and repair_pass_enabled:
-            from utils.model_resolver import resolve_model as _rm
-            _ctx_model = _rm("reconciliation", project_meta) or failover_state["cache_model"]
-            _is_japanese = is_japanese_work(project_meta)
-            if _translate_missing_line_with_context is not _DEFAULT_SINGLE_LINE_RECOVERY:
-                # Preserve compatibility when tests monkeypatch the legacy single-line symbol directly.
-                legacy_batch_indices = still_missing[:25]
-                update_job(job_id, log=f"Episode {episode_name}: {len(still_missing)} lines still missing after batched repair; attempting context fallback ({len(legacy_batch_indices)} lines)...")
-                for i in legacy_batch_indices:
-                    try:
-                        fallback_trans = await _translate_missing_line_with_context(
-                            project_name=project_name,
-                            episode_name=episode_name,
-                            line_idx=i,
-                            parsed_srt=parsed_srt,
-                            translated_map=translated_map,
-                            target_lang_name=target_lang,
-                            target_lang_code=target_lang_code,
-                            model_name=_ctx_model,
-                            rate_limiter=failover_state["rate_limiter"],
-                        )
-                        if fallback_trans:
-                            translated_map[i] = fallback_trans
-                            parsed_srt[i].setdefault("translations", {})[target_lang_code] = fallback_trans
-                            if target_lang_code == primary_code:
-                                parsed_srt[i]["translated"] = fallback_trans
-                            parsed_srt[i]["needs_review"] = True
-                            parsed_srt[i]["review_issues"] = "Translation missing — API failure (Fixed via context fallback)"
-                            fan_out_row_translation(
-                                parsed_srt,
-                                i,
-                                fallback_trans,
-                                dedup_plan.followers_by_rep,
-                                target_code=target_lang_code,
-                                is_primary=(target_lang_code == primary_code),
-                                translated_map=translated_map,
-                            )
-                            update_job(job_id, log=f"Fixed missing translation at line {i + 1} via context fallback: '{fallback_trans}'")
-                    except DailyLimitExhausted:
-                        raise
-                    except Exception as fb_err:
-                        logger.warning(f"Context fallback failed for line {i + 1}: {fb_err}")
-            else:
-                update_job(job_id, log=f"Episode {episode_name}: {len(still_missing)} lines still missing after batched repair; attempting batched context fallback ({len(still_missing)} lines)...")
-                try:
-                    recovered_map = await _translate_missing_lines_with_context(
-                        project_name=project_name,
-                        episode_name=episode_name,
-                        line_indices=still_missing,
-                        parsed_srt=parsed_srt,
-                        translated_map=translated_map,
-                        target_lang_name=target_lang,
-                        target_lang_code=target_lang_code,
-                        model_name=_ctx_model,
-                        rate_limiter=failover_state["rate_limiter"],
-                        is_japanese=_is_japanese,
-                        glossary=glossary,
-                        vocab=_glossary_vocab,
-                        translate_lyrics=translate_lyrics,
-                        **_auxiliary_cache_kwargs(_ctx_model),
-                    )
-                    for i in still_missing:
-                        fallback_trans = (recovered_map.get(i) or "").strip()
-                        if fallback_trans:
-                            translated_map[i] = fallback_trans
-                            parsed_srt[i].setdefault("translations", {})[target_lang_code] = fallback_trans
-                            if target_lang_code == primary_code:
-                                parsed_srt[i]["translated"] = fallback_trans
-                            parsed_srt[i]["needs_review"] = True
-                            parsed_srt[i]["review_issues"] = "Translation missing — API failure (Fixed via context fallback)"
-                            fan_out_row_translation(
-                                parsed_srt,
-                                i,
-                                fallback_trans,
-                                dedup_plan.followers_by_rep,
-                                target_code=target_lang_code,
-                                is_primary=(target_lang_code == primary_code),
-                                translated_map=translated_map,
-                            )
-                            update_job(job_id, log=f"Fixed missing translation at line {i + 1} via context fallback: '{fallback_trans}'")
-                except DailyLimitExhausted:
-                    raise
-                except Exception as fb_err:
-                    logger.warning(f"Batched context fallback failed for {len(still_missing)} lines: {fb_err}")
 
         # Lines the Gemini API still could not translate (a safety block, a dropped line) go to the agent CLI when
         # the API is the first engine and the CLI the second (services/engine_policy.py).
@@ -2191,10 +2391,71 @@ async def _translate_episode_atomic(
     else:
         qc_stages["tonos_guard"] = "skipped"
 
+    # Stage 1a4 — the project glossary's own accents on single-word Greek names ("Ερέν" -> "Έρεν")
+    if is_greek and global_config.get("glossary_enforce_enabled", True) and glossary.get("terms"):
+        try:
+            from utils.text_normalize import prepare_glossary_tonos, sync_glossary_greek_tonos
+
+            def _glossary_tonos_changes() -> Dict[int, str]:
+                prepared = prepare_glossary_tonos(glossary)
+                changed: Dict[int, str] = {}
+                for i, row in enumerate(parsed_srt):
+                    t_val = (row.get("translations") or {}).get(target_lang_code) or (row.get("translated") if target_lang_code == primary_code else "")
+                    if t_val:
+                        synced_val = sync_glossary_greek_tonos(row.get("original") or "", t_val, glossary, "el", prepared=prepared)
+                        if synced_val != t_val:
+                            changed[i] = synced_val
+                return changed
+
+            _tonos_changes = await asyncio.to_thread(_glossary_tonos_changes)
+            for i, _txt in _tonos_changes.items():
+                parsed_srt[i].setdefault("translations", {})[target_lang_code] = _txt
+                if target_lang_code == primary_code:
+                    parsed_srt[i]["translated"] = _txt
+                translated_map[i] = _txt
+            if _tonos_changes:
+                update_job(job_id, log=f"{episode_name}: glossary accents restored in {len(_tonos_changes)} cue(s).")
+            qc_stages["glossary_tonos"] = f"ok ({len(_tonos_changes)} adjusted)"
+        except Exception as e:
+            qc_stages["glossary_tonos"] = f"failed: {e}"
+            update_job(job_id, log=f"{episode_name}: glossary accent sync failed (non-critical): {e}")
+
+    def _sync_dedup_followers(updated_indices: Optional[Iterable[int]] = None) -> int:
+        """Fan out updated representative translations from parsed_srt to deduplicated followers."""
+        if not dedup_plan.followers_by_rep:
+            return 0
+        rep_indices = (
+            [i for i in dict.fromkeys(updated_indices) if i in dedup_plan.followers_by_rep]
+            if updated_indices is not None
+            else list(dedup_plan.followers_by_rep.keys())
+        )
+        synced = 0
+        for rep_idx in rep_indices:
+            if not (0 <= rep_idx < len(parsed_srt)):
+                continue
+            row = parsed_srt[rep_idx]
+            rep_val = (row.get("translations") or {}).get(target_lang_code)
+            if not rep_val and target_lang_code == primary_code:
+                rep_val = row.get("translated") or ""
+            if not rep_val or not str(rep_val).strip():
+                continue
+            translated_map[rep_idx] = rep_val
+            synced += fan_out_row_translation(
+                parsed_srt,
+                rep_idx,
+                rep_val,
+                dedup_plan.followers_by_rep,
+                target_code=target_lang_code,
+                is_primary=(target_lang_code == primary_code),
+                translated_map=translated_map,
+            )
+        return synced
+
     # Stage 1b+2 — validators
     if global_config.get("repair_pass_enabled", True):
         try:
             from utils.qc_funnel import validate_lines, run_repair_pass
+            _overflow: List[Dict] = []
             _tickets = validate_lines(
                 parsed_srt,
                 target_lang_code,
@@ -2202,18 +2463,31 @@ async def _translate_episode_atomic(
                 vocab=_glossary_vocab,
                 primary_code=primary_code,
                 translate_lyrics=translate_lyrics,
+                skip_indices=_follower_set,
+                overflow=_overflow,
             )
+            if _follower_set:
+                _tickets = [t for t in _tickets if t.get("index") not in _follower_set]
+            if _overflow:   # those rows are flagged; so are the copies of them
+                from utils.qc_funnel import reconcile_review_flags
+                for _t in _overflow:
+                    for _copy in dedup_plan.followers_by_rep.get(_t["index"], ()):
+                        reconcile_review_flags(parsed_srt[_copy], residual_issues=_t["issues"])
+                update_job(job_id, log=f"{episode_name}: {len(_overflow)} more line(s) with findings flagged for review (repair limit).")
             if _tickets:
                 update_job(job_id, log=f"{episode_name}: validators ticketed {len(_tickets)} line(s); running one batched repair call...")
                 from utils.model_resolver import resolve_model as _rm
                 _repair_model = _rm("reconciliation", project_meta) or failover_state["cache_model"]
                 _fixed = await run_repair_pass(
                     parsed_srt, _tickets, target_lang_code, target_lang,
-                    primary_code, _repair_model, failover_state["rate_limiter"],
+                    primary_code, _repair_model, _auxiliary_rate_limiter(_repair_model),
                     glossary=glossary,
                     vocab=_glossary_vocab,
+                    translate_lyrics=translate_lyrics,
                     **_auxiliary_cache_kwargs(_repair_model),
                 )
+                if _fixed > 0:
+                    _sync_dedup_followers(t["index"] for t in _tickets)
                 update_job(job_id, log=f"{episode_name}: repair pass fixed {_fixed}/{len(_tickets)} line(s).")
                 qc_stages["repair"] = f"ok ({_fixed}/{len(_tickets)})"
             else:
@@ -2226,8 +2500,11 @@ async def _translate_episode_atomic(
                         primary_code, failover_state["model_name"], failover_state["rate_limiter"],
                         glossary=glossary,
                         vocab=_glossary_vocab,
+                        translate_lyrics=translate_lyrics,
                         **_auxiliary_cache_kwargs(failover_state["model_name"]),
                     )
+                    if _fixed > 0:
+                        _sync_dedup_followers(t["index"] for t in _tickets)
                     update_job(job_id, log=f"{episode_name}: repair pass fixed {_fixed}/{len(_tickets)} line(s).")
                     qc_stages["repair"] = f"ok ({_fixed}/{len(_tickets)})"
                 except Exception as e:
@@ -2304,10 +2581,16 @@ async def _translate_episode_atomic(
                                 target_lang_code=target_lang_code,
                                 target_lang_name=target_lang,
                                 job_id=job_id,
-                                rate_limiter=rate_limiter,
+                                rate_limiter=_auxiliary_rate_limiter(_reconcile_model),
                                 **_auxiliary_cache_kwargs(_reconcile_model),
                             )
                             if retranslated_count > 0:
+                                _sync_dedup_followers(
+                                    ml["index"]
+                                    for d in drift_findings
+                                    for ml in d.get("minority_lines", ())
+                                    if isinstance(ml, dict) and "index" in ml
+                                )
                                 update_job(job_id, log=f"Reconciled {retranslated_count} lines successfully.")
                             qc_stages["consistency_ledger"] = f"ok ({len(drift_findings)} terms, {retranslated_count} reconciled)"
                         else:
@@ -2342,6 +2625,8 @@ async def _translate_episode_atomic(
                 primary_code=primary_code,
                 translate_lyrics=translate_lyrics,
             )
+            if _follower_set:
+                review_indices = [idx for idx in review_indices if idx not in _follower_set]
 
             if review_indices:
                 update_job(job_id, log=f"{episode_name}: Reviewing {len(review_indices)} flagged lines...")
@@ -2374,6 +2659,8 @@ async def _translate_episode_atomic(
                         glossary=glossary,
                         requested_indices=review_indices,
                     )
+                    if stats.get("retranslated", 0) > 0:
+                        _sync_dedup_followers(review_indices)
                     update_job(
                         job_id,
                         log=f"{episode_name}: Review complete. "
@@ -2403,7 +2690,7 @@ async def _translate_episode_atomic(
     metadata["qc_stages"] = qc_stages
     try:
         from utils.cache_manager import compute_fingerprint as _bible_fp
-        metadata["bible_fp"] = _bible_fp(glossary, (project_meta or {}).get("context_guide", ""))
+        metadata["bible_fp"] = _bible_fp(glossary, (project_meta or {}).get("context_guide", ""), **style)
     except Exception:
         pass
 

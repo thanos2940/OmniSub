@@ -253,6 +253,7 @@ export const useProjectDetail = ({ projectName, addJob, activeJobs, toast }) => 
 
 
 
+    // Returns true when saved, so the settings dialog closes only then.
     const handleSaveSettings = useCallback(async (newSettings, newParentProject) => {
         try {
             const payload = { settings: newSettings };
@@ -262,9 +263,11 @@ export const useProjectDetail = ({ projectName, addJob, activeJobs, toast }) => 
             await api.updateProject(projectName, payload);
             if (toast?.success) toast.success("Project settings saved!");
             loadData();
+            return true;
         } catch (e) {
             console.error("Failed to save project settings", e);
             if (toast?.error) toast.error("Failed to save project settings.");
+            return false;
         }
     }, [projectName, loadData, toast]);
 
