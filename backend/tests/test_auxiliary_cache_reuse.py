@@ -605,6 +605,7 @@ async def test_atomic_runner_propagates_cache_to_auxiliary_roles_only_when_model
         {"id": "1", "timecode": "00:00:01,000 --> 00:00:02,000", "original": "Hello"},
         {"id": "2", "timecode": "00:00:03,000 --> 00:00:04,000", "original": "World"},
         {"id": "3", "timecode": "00:00:05,000 --> 00:00:06,000", "original": "Again"},
+        {"id": "4", "timecode": "00:00:07,000 --> 00:00:08,000", "original": "Goodbye now"},
     ]
     storage.save_episode(proj, ep, cues, {})
     job_id = create_job("translate", f"Translating {ep}")
@@ -616,7 +617,7 @@ async def test_atomic_runner_propagates_cache_to_auxiliary_roles_only_when_model
 
     async def fake_generate(**kwargs):
         if kwargs.get("role") == "translation":
-            # Omit line 3 so Stage 3 repair pass + missing-line fallback trigger
+            # Omit lines 3 and 4: context recovery gets line 3, the repair pass line 4
             return json.dumps({"lines": [{"i": 1, "t": "Γεια"}, {"i": 2, "t": "Κόσμε"}]})
         # Sub-chunk repair returns empty so line 3 stays missing for Stage 3
         return json.dumps({"lines": []})
@@ -630,6 +631,8 @@ async def test_atomic_runner_propagates_cache_to_auxiliary_roles_only_when_model
 
     async def spy_repair(*args, **kwargs):
         repair_calls.append(kwargs)
+        for ticket in kwargs.get("tickets", ()):
+            kwargs["parsed_srt"][ticket["index"]]["translated"] = "Αντίο τώρα"
         return 0
 
     async def spy_ctx(*args, **kwargs):

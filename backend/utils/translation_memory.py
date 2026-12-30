@@ -14,6 +14,7 @@ import hashlib
 import threading
 import logging
 import os
+from pathlib import Path
 import warnings
 from typing import Any, Iterable, List, Dict, Optional, Set, Tuple
 from datetime import datetime, timedelta
@@ -205,11 +206,37 @@ def _search_table_vectors(
     return fallback_hits
 
 
+def _tm_db_path(project_name: str, lang_code: Optional[str]) -> Path:
+    """Return the LanceDB directory path for ``(project_name, lang_code)`` without creating it."""
+    norm_lang = lang_code.lower() if lang_code else None
+    if norm_lang:
+        return TM_DIR / f"{project_name}_{norm_lang}"
+    return TM_DIR / project_name
+
+
+def _open_existing_table(db_path: Path, table_name: str = "translations"):
+    """Open an existing LanceDB table read-only without creating missing directories.
+
+    Returns ``None`` if the directory or table does not exist or cannot be read.
+    """
+    try:
+        if not db_path.is_dir():
+            return None
+        import lancedb
+        db = lancedb.connect(str(db_path))
+        if table_name not in _table_names(db):
+            return None
+        return db.open_table(table_name)
+    except Exception as e:
+        logger.debug(f"TM read-only table open skipped for {db_path}: {e}")
+        return None
+
+
 def _get_global_shared_tm(embedder_model: str, lang_code: Optional[str]) -> "TranslationMemory":
     """Return a cached global_shared TranslationMemory for (embedder_model, lang_code)."""
     norm_lang = lang_code.lower() if lang_code else None
     key = (embedder_model, norm_lang)
-    expected_path = (TM_DIR / f"global_shared_{norm_lang}") if norm_lang else (TM_DIR / "global_shared")
+    expected_path = _tm_db_path("global_shared", norm_lang)
     with _GLOBAL_TM_CACHE_LOCK:
         cached = _GLOBAL_TM_CACHE.get(key)
         if cached is not None and cached._db_path == expected_path:
@@ -499,16 +526,12 @@ class TranslationMemory:
     ):
         self._project = project_name
         self._lang_code = lang_code.lower() if lang_code else None
-        
-        if self._lang_code:
-            self._db_path = TM_DIR / f"{project_name}_{self._lang_code}"
-        else:
-            self._db_path = TM_DIR / project_name
-            
+        self._db_path = _tm_db_path(project_name, self._lang_code)
         self._db_path.mkdir(parents=True, exist_ok=True)
         self._embedder_model = embedder_model
         self._db = None
         self._table = None
+        self._source_hash_indexed = False
 
     # -- lazy init ----------------------------------------------------------
 
@@ -518,12 +541,41 @@ class TranslationMemory:
             self._db = lancedb.connect(str(self._db_path))
         return self._db
 
+    def _ensure_source_hash_index(self, table) -> None:
+        """Best-effort BTREE scalar index on ``source_hash`` (once per table lifecycle)."""
+        if table is None or self._source_hash_indexed:
+            return
+        has_create_index = hasattr(table, "create_index")
+        has_create_scalar = hasattr(table, "create_scalar_index")
+        if not has_create_index and not has_create_scalar:
+            self._source_hash_indexed = True
+            return
+        try:
+            if hasattr(table, "list_indices"):
+                for idx in table.list_indices() or ():
+                    cols = getattr(idx, "columns", None)
+                    if cols is None and isinstance(idx, dict):
+                        cols = idx.get("columns")
+                    if cols and "source_hash" in cols:
+                        self._source_hash_indexed = True
+                        return
+            if has_create_index:
+                from lancedb.index import BTree
+                table.create_index("source_hash", config=BTree(), replace=False)
+            else:
+                table.create_scalar_index("source_hash", index_type="BTREE", replace=False)
+            self._source_hash_indexed = True
+        except Exception as e:
+            logger.debug(f"TM [{self._project}]: source_hash scalar index skipped ({e})")
+            self._source_hash_indexed = True
+
     def _get_table(self):
         """Return the translations table, or None if it doesn't exist yet."""
         if self._table is None:
             db = self._get_db()
             if self.TABLE_NAME in _table_names(db):
                 self._table = db.open_table(self.TABLE_NAME)
+                self._ensure_source_hash_index(self._table)
         return self._table
 
     def _reopen_table(self):
@@ -537,15 +589,67 @@ class TranslationMemory:
         """
         self._db = None
         self._table = None
+        self._source_hash_indexed = False
         db = self._get_db()
         try:
             self._table = db.open_table(self.TABLE_NAME)
+            self._ensure_source_hash_index(self._table)
         except Exception:
             self._table = None
         return self._table
 
     def _get_embedder(self):
         return get_embedder(self._embedder_model)
+
+    def _resolve_ancestor_projects(self) -> List[str]:
+        """Walk ``parent_project`` links upward while ``inherit_tm`` is not False.
+
+        Returns ancestor project names in closest-first order ``[parent, grandparent, ...]``.
+        Uses a visited set to terminate safely on self-parenting or multi-hop cycles.
+        """
+        if not self._project or self._project == "global_shared":
+            return []
+
+        from utils import storage
+
+        ancestors: List[str] = []
+        visited: Set[str] = {self._project}
+        current = self._project
+
+        while True:
+            try:
+                meta = storage.load_project_metadata(current)
+            except Exception as e:
+                logger.debug(f"TM [{self._project}]: metadata lookup failed for {current!r}: {e}")
+                break
+            if not isinstance(meta, dict):
+                break
+            settings = meta.get("settings")
+            if isinstance(settings, dict) and settings.get("inherit_tm", True) is False:
+                break
+            parent_name = meta.get("parent_project")
+            if not parent_name or not isinstance(parent_name, str):
+                break
+            if parent_name == "global_shared" or parent_name in visited:
+                break
+            visited.add(parent_name)
+            ancestors.append(parent_name)
+            current = parent_name
+
+        return ancestors
+
+    def _get_ancestor_tables(self) -> List[Tuple[str, Any]]:
+        """Open existing ancestor TM tables for the same ``lang_code`` in chain order.
+
+        Never creates directories on disk and skips missing, empty, or unreadable tables.
+        """
+        tables: List[Tuple[str, Any]] = []
+        for ancestor_name in self._resolve_ancestor_projects():
+            db_path = _tm_db_path(ancestor_name, self._lang_code)
+            tbl = _open_existing_table(db_path, self.TABLE_NAME)
+            if tbl is not None:
+                tables.append((ancestor_name, tbl))
+        return tables
 
     # -- write --------------------------------------------------------------
 
@@ -557,6 +661,7 @@ class TranslationMemory:
         character: str = "",
         is_user_edited: bool = False,
         characters: Optional[List[str]] = None,
+        episodes: Optional[List[str]] = None,
     ) -> int:
         """Store translated pairs with embeddings.
 
@@ -575,9 +680,10 @@ class TranslationMemory:
         # Filter out empty pairs, sanitize target translations, and deduplicate by
         # (normalized source hash, speaker) within the batch so frame-by-frame ASS
         # signs/karaoke don't explode LanceDB size while distinct speakers stay separate.
-        dedup_pairs: Dict[Tuple[str, str], Tuple[str, str, str]] = {}
+        dedup_pairs: Dict[Tuple[str, str], Tuple[str, str, str, str]] = {}
         legacy_hashes_by_key: Dict[Tuple[str, str], set] = {}
         default_char = str(character or "").strip()
+        default_episode = str(episode_name or "")
         for idx, (src, tgt) in enumerate(zip(source_lines, target_lines)):
             s_clean = (src or "").strip()
             t_clean = sanitize_translation_text(
@@ -590,17 +696,21 @@ class TranslationMemory:
                     row_char = str(characters[idx] or "").strip()
                 else:
                     row_char = default_char
+                if episodes is not None and idx < len(episodes):
+                    row_episode = str(episodes[idx] or "").strip() or default_episode
+                else:
+                    row_episode = default_episode
                 norm_h = _text_hash(s_clean)
                 speaker_key = _normalize_speaker(row_char)
                 dedup_key = (norm_h, speaker_key)
-                dedup_pairs[dedup_key] = (s_clean, t_clean, row_char)
+                dedup_pairs[dedup_key] = (s_clean, t_clean, row_char, row_episode)
                 legacy_hashes_by_key.setdefault(dedup_key, set()).update((
                     _legacy_pre_markup_text_hash(s_clean),
                     _legacy_text_hash(s_clean),
                 ))
         candidates = [
-            (norm_h, speaker_key, s_clean, t_clean, row_char)
-            for (norm_h, speaker_key), (s_clean, t_clean, row_char) in dedup_pairs.items()
+            (norm_h, speaker_key, s_clean, t_clean, row_char, row_episode)
+            for (norm_h, speaker_key), (s_clean, t_clean, row_char, row_episode) in dedup_pairs.items()
         ]
         if not candidates:
             return 0
@@ -608,18 +718,18 @@ class TranslationMemory:
         def _candidate_hashes_for(norm_h: str, speaker_key: str) -> List[str]:
             return list(dict.fromkeys((norm_h, *sorted(legacy_hashes_by_key.get((norm_h, speaker_key), ())))))
 
-        def _build_records(selected_candidates: List[Tuple[str, str, str, str, str]]) -> List[Dict]:
+        def _build_records(selected_candidates: List[Tuple[str, str, str, str, str, str]]) -> List[Dict]:
             sources = [c[2] for c in selected_candidates]
             embeddings = encode_texts_cached(embedder, sources)
             now = datetime.now().isoformat()
             built = []
-            for (norm_h, _sp_key, src, tgt, row_char), emb in zip(selected_candidates, embeddings):
+            for (norm_h, _sp_key, src, tgt, row_char, row_episode), emb in zip(selected_candidates, embeddings):
                 built.append({
                     "source_hash": norm_h,
                     "source": src,
                     "target": tgt,
                     "vector": emb.tolist(),
-                    "episode": episode_name,
+                    "episode": row_episode,
                     "character": row_char,
                     "is_user_edited": is_user_edited,
                     "timestamp": now,
@@ -637,6 +747,7 @@ class TranslationMemory:
                 # create_table writes `records` as the initial data.
                 table = db.create_table(self.TABLE_NAME, data=records)
                 created = True
+                self._ensure_source_hash_index(table)
             except Exception as e:
                 if "already exists" not in str(e).lower():
                     raise
@@ -716,9 +827,9 @@ class TranslationMemory:
                                 (h, _normalize_speaker(row.get("character"))), []
                             ).append(row)
 
-                    candidates_to_add: List[Tuple[str, str, str, str, str]] = []
+                    candidates_to_add: List[Tuple[str, str, str, str, str, str]] = []
                     for cand in candidates:
-                        norm_h, sp_key, _src, tgt, _row_char = cand
+                        norm_h, sp_key, _src, tgt, _row_char, _row_episode = cand
                         cand_hashes = _candidate_hashes_for(norm_h, sp_key)
                         if any((h, sp_key) in protected_pairs for h in cand_hashes):
                             continue
@@ -784,13 +895,21 @@ class TranslationMemory:
         if self._project != "global_shared" and is_user_edited:
             try:
                 global_tm = _get_global_shared_tm(self._embedder_model, self._lang_code)
+                global_kwargs: Dict[str, Any] = {
+                    "episode_name": f"{self._project}:{episode_name}",
+                    "character": character,
+                    "is_user_edited": True,
+                    "characters": characters,
+                }
+                if episodes:
+                    global_kwargs["episodes"] = [
+                        f"{self._project}:{str(ep or '').strip() or default_episode}"
+                        for ep in episodes
+                    ]
                 global_tm.add_translations(
                     source_lines,
                     target_lines,
-                    episode_name=f"{self._project}:{episode_name}",
-                    character=character,
-                    is_user_edited=True,
-                    characters=characters,
+                    **global_kwargs,
                 )
             except Exception as e:
                 logger.error(f"Failed to add translations to global shared TM: {e}")
@@ -842,6 +961,8 @@ class TranslationMemory:
         if not unique_groups:
             return {}
 
+        ancestor_tables = self._get_ancestor_tables()
+
         global_table = None
         if self._project != "global_shared":
             try:
@@ -850,73 +971,70 @@ class TranslationMemory:
             except Exception as e:
                 logger.debug(f"Global TM database load error: {e}")
 
-        if table is None and global_table is None:
+        if table is None and not ancestor_tables and global_table is None:
             return {}
 
-        # Batch embed unique lines with RAM caching
+        # Batch embed unique lines once with RAM caching and reuse across all scopes
         embeddings = encode_texts_cached(embedder, unique_texts)
 
-        unique_results: Dict[int, List[Dict]] = {}
-
-        # 1. Search local project table if it exists
+        # Ordered scopes: local (0), ancestors in chain order (1..N), global_shared (N+1)
+        scoped_tables: List[Tuple[int, str, Any, bool]] = []
         if table is not None:
-            local_hits_by_idx = _search_table_vectors(table, embeddings, top_k, "Local")
-            for u_idx, hits in local_hits_by_idx.items():
-                matches = []
-                for hit in hits:
-                    score = _similarity(hit)
-
-                    if score >= similarity_threshold:
-                        matches.append({
-                            "source": hit.get("source", ""),
-                            "target": hit.get("target", ""),
-                            "score": round(score, 4),
-                            "episode": hit.get("episode", ""),
-                            "is_user_edited": hit.get("is_user_edited", False),
-                            "character": hit.get("character", ""),
-                            "is_global": False,
-                        })
-                if matches:
-                    unique_results[u_idx] = matches
-
-        # 2. Search cached global shared TM if not self
+            scoped_tables.append((0, "Local", table, False))
+        for depth, (ancestor_name, ancestor_table) in enumerate(ancestor_tables, start=1):
+            scoped_tables.append((depth, f"Ancestor[{ancestor_name}]", ancestor_table, False))
         if global_table is not None:
-            global_hits_by_idx = _search_table_vectors(global_table, embeddings, top_k, "Global")
-            for u_idx, hits in global_hits_by_idx.items():
-                global_matches = []
+            scoped_tables.append((len(ancestor_tables) + 1, "Global", global_table, True))
+
+        # Per unique query index: source dedup key -> best match dict (closest-scope precedence)
+        merged_by_u_idx: Dict[int, Dict[str, Dict]] = {}
+        for scope_rank, label, scoped_table, is_global in scoped_tables:
+            try:
+                hits_by_idx = _search_table_vectors(scoped_table, embeddings, top_k, label)
+            except Exception as e:
+                logger.debug(f"{label} TM vector search error: {e}")
+                continue
+            for u_idx, hits in hits_by_idx.items():
+                bucket = merged_by_u_idx.setdefault(u_idx, {})
                 for hit in hits:
                     score = _similarity(hit)
-
-                    if score >= similarity_threshold:
-                        global_matches.append({
-                            "source": hit.get("source", ""),
-                            "target": hit.get("target", ""),
-                            "score": round(score, 4),
-                            "episode": hit.get("episode", ""),
-                            "is_user_edited": hit.get("is_user_edited", False),
-                            "character": hit.get("character", ""),
-                            "is_global": True,
-                        })
-                if global_matches:
-                    # Merge local and global
-                    local_matches = unique_results.get(u_idx, [])
-                    merged = {m["source"]: m for m in local_matches}
-                    for gm in global_matches:
-                        src = gm["source"]
-                        if src not in merged or gm["score"] > merged[src]["score"]:
-                            merged[src] = gm
-                    unique_results[u_idx] = list(merged.values())
+                    if score < similarity_threshold:
+                        continue
+                    src = hit.get("source", "")
+                    dedup_key = _normalize_line(src) or src
+                    candidate = {
+                        "source": src,
+                        "target": hit.get("target", ""),
+                        "score": round(score, 4),
+                        "episode": hit.get("episode", ""),
+                        "is_user_edited": hit.get("is_user_edited", False),
+                        "character": hit.get("character", ""),
+                        "is_global": is_global,
+                        "_scope_rank": scope_rank,
+                    }
+                    existing = bucket.get(dedup_key)
+                    if existing is None:
+                        bucket[dedup_key] = candidate
+                    elif existing["_scope_rank"] == scope_rank:
+                        if (candidate["score"], bool(candidate["is_user_edited"])) > (
+                            existing["score"],
+                            bool(existing["is_user_edited"]),
+                        ):
+                            bucket[dedup_key] = candidate
 
         # Post-process: score boosting for user-edited, sort, cap, and map back to all original indices
         results: Dict[int, List[Dict]] = {}
-        for u_idx, matches in unique_results.items():
+        for u_idx, bucket in merged_by_u_idx.items():
+            if not bucket:
+                continue
+            matches = list(bucket.values())
             for m in matches:
                 if m["is_user_edited"]:
                     m["score"] = min(m["score"] * 1.1, 1.0)
 
-            # Re-sort by boosted score descending
-            matches.sort(key=lambda m: -m["score"])
-            capped = matches[:top_k]
+            # Re-sort by boosted score descending, breaking ties by closest scope
+            matches.sort(key=lambda m: (-m["score"], m["_scope_rank"]))
+            capped = [{k: v for k, v in m.items() if k != "_scope_rank"} for m in matches[:top_k]]
             hash_key = unique_hashes[u_idx]
             for orig_idx in unique_groups[hash_key]:
                 results[orig_idx] = [dict(m) for m in capped]
@@ -970,6 +1088,7 @@ class TranslationMemory:
         # Fast path: batched scalar lookup by source_hash when self.search is not monkeypatched.
         if not self._is_search_overridden():
             table = self._get_table()
+            ancestor_tables = self._get_ancestor_tables()
             global_table = None
             if self._project != "global_shared":
                 try:
@@ -978,7 +1097,7 @@ class TranslationMemory:
                 except Exception as e:
                     logger.debug(f"Global TM database load error in exact match: {e}")
 
-            if table is None and global_table is None:
+            if table is None and not ancestor_tables and global_table is None:
                 return {}
 
             line_hash_sets = [_all_text_hashes(line) for line in eligible_lines]
@@ -996,7 +1115,20 @@ class TranslationMemory:
                         h = row.get("source_hash")
                         if h:
                             row_copy = dict(row)
-                            row_copy["_is_global"] = False
+                            row_copy["_scope_rank"] = 0
+                            candidates_by_hash.setdefault(h, []).append(row_copy)
+
+            if scalar_ok:
+                for depth, (ancestor_name, ancestor_table) in enumerate(ancestor_tables, start=1):
+                    ancestor_rows = _query_rows_by_hashes(ancestor_table, unique_hashes)
+                    if ancestor_rows is None:
+                        logger.debug(f"Ancestor TM [{ancestor_name}] scalar lookup skipped")
+                        continue
+                    for row in ancestor_rows:
+                        h = row.get("source_hash")
+                        if h:
+                            row_copy = dict(row)
+                            row_copy["_scope_rank"] = depth
                             candidates_by_hash.setdefault(h, []).append(row_copy)
 
             if scalar_ok and global_table is not None:
@@ -1004,21 +1136,22 @@ class TranslationMemory:
                 if global_rows is None:
                     scalar_ok = False
                 else:
+                    global_rank = len(ancestor_tables) + 1
                     for row in global_rows:
                         h = row.get("source_hash")
                         if h:
                             row_copy = dict(row)
-                            row_copy["_is_global"] = True
+                            row_copy["_scope_rank"] = global_rank
                             candidates_by_hash.setdefault(h, []).append(row_copy)
 
             if scalar_ok:
                 rank_key = lambda r: (
-                    bool(r.get("is_user_edited", False)),
-                    not bool(r.get("_is_global", False)),
+                    not bool(r.get("is_user_edited", False)),
+                    int(r.get("_scope_rank", 0)),
                 )
                 for h, rows in candidates_by_hash.items():
-                    # Prefer user-edited rows, then local over global
-                    rows.sort(key=rank_key, reverse=True)
+                    # Prefer user-edited rows, then closer scope (local > parent > grandparent > global)
+                    rows.sort(key=rank_key)
 
                 for idx, src_line, hashes in zip(eligible_indices, eligible_lines, line_hash_sets):
                     if len(hashes) == 1:
@@ -1031,7 +1164,6 @@ class TranslationMemory:
                             rows = sorted(
                                 [r for bucket in matched_lists for r in bucket],
                                 key=rank_key,
-                                reverse=True,
                             )
                         else:
                             rows = []
@@ -1240,6 +1372,7 @@ class TranslationMemory:
             db.drop_table(self.TABLE_NAME)
             self._table = None
             logger.info(f"TM [{self._project}]: cleared all records")
+        self._source_hash_indexed = False
         if self._project == "global_shared":
             with _GLOBAL_TM_CACHE_LOCK:
                 _GLOBAL_TM_CACHE.pop((self._embedder_model, self._lang_code), None)

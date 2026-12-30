@@ -443,6 +443,7 @@ def _autobalance_for_export(
     rows: List[Dict],
     fmt: str,
     target_lang_code: Optional[str] = None,
+    global_config: Optional[Dict] = None,
 ) -> None:
     """SubtitleEdit-style auto-balance + long-cue splitting on the EXPORT rows.
 
@@ -457,7 +458,7 @@ def _autobalance_for_export(
     callers pass freshly-built export copies, never the editor data).
     """
     try:
-        gc = storage.load_global_config()
+        gc = (global_config if global_config is not None else storage.load_global_config()) or {}
         if not gc.get("autobalance_export_lines", True):
             return
         from utils.subtitle_conformance import (
@@ -585,11 +586,21 @@ def reconstruct_cleaned_srt(
         episode_name = "direct"
         primary_lang_code: Optional[str] = None
     else:
-        metadata = storage.load_episode_metadata(project_name, episode_name) or {}
-        raw_content, ext = storage.load_original_subtitle(project_name, episode_name)
+        metadata = kwargs.get("ep_meta")
+        if metadata is None:
+            metadata = storage.load_episode_metadata(project_name, episode_name) or {}
+        if "original_content" in kwargs or "original_ext" in kwargs:
+            raw_content = kwargs.get("original_content")
+            ext = kwargs.get("original_ext")
+        else:
+            raw_content, ext = storage.load_original_subtitle(project_name, episode_name)
         fmt = ext.lstrip('.') if ext else "srt"
-        proj_meta = storage.load_project_metadata(project_name) or {}
+        proj_meta = kwargs.get("proj_meta")
+        if proj_meta is None:
+            proj_meta = storage.load_project_metadata(project_name) or {}
         primary_lang_code = to_code(proj_meta.get("target_language", "Greek"))
+
+    global_config = kwargs.get("global_config")
 
     # Font-size scaling for ASS targets whose glyphs are wider than Latin.
     font_scale = _ass_font_scale(target_lang_code) if fmt in ("ass", "ssa") else 1.0
@@ -624,7 +635,7 @@ def reconstruct_cleaned_srt(
         if fmt in ("ass", "ssa"):
             from utils.ass_parser import unify_layer_duplicates
             unify_layer_duplicates(rows)
-        _autobalance_for_export(rows, fmt, target_lang_code=target_lang_code or primary_lang_code)
+        _autobalance_for_export(rows, fmt, target_lang_code=target_lang_code or primary_lang_code, global_config=global_config)
         if fmt in ("ass", "ssa"):
             deleted_ass_events = {int(i) for i in (metadata.get("deleted_ass_event_indexes") or [])}
             return export_ass(
@@ -650,7 +661,7 @@ def reconstruct_cleaned_srt(
         if fmt in ("ass", "ssa"):
             from utils.ass_parser import unify_layer_duplicates
             unify_layer_duplicates(rows)
-        _autobalance_for_export(rows, fmt, target_lang_code=target_lang_code or primary_lang_code)
+        _autobalance_for_export(rows, fmt, target_lang_code=target_lang_code or primary_lang_code, global_config=global_config)
         if fmt in ("ass", "ssa"):
             deleted_ass_events = {int(i) for i in (metadata.get("deleted_ass_event_indexes") or [])}
             return export_ass(
@@ -689,7 +700,7 @@ def reconstruct_cleaned_srt(
         if fmt in ("ass", "ssa"):
             from utils.ass_parser import unify_layer_duplicates
             unify_layer_duplicates(rows)
-        _autobalance_for_export(rows, fmt, target_lang_code=target_lang_code or primary_lang_code)
+        _autobalance_for_export(rows, fmt, target_lang_code=target_lang_code or primary_lang_code, global_config=global_config)
         if fmt in ("ass", "ssa"):
             return export_ass(
                 rows,
@@ -793,7 +804,7 @@ def reconstruct_cleaned_srt(
 
     # Output-level fix: SE-style auto-balance of over-long / over-stacked lines.
     # kept_entries are freshly parsed from the raw file, so mutation is export-only.
-    _autobalance_for_export(kept_entries, fmt, target_lang_code=target_lang_code or primary_lang_code)
+    _autobalance_for_export(kept_entries, fmt, target_lang_code=target_lang_code or primary_lang_code, global_config=global_config)
 
     if fmt in ("ass", "ssa"):
         deleted_ass_events = {int(i) for i in (metadata.get("deleted_ass_event_indexes") or [])}

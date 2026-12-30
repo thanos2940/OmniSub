@@ -4,6 +4,73 @@ const DEFAULT_ESTIMATED_ROW_HEIGHT = 104;
 const DEFAULT_VIEWPORT_HEIGHT = 600;
 const DEFAULT_OVERSCAN = 6;
 
+function findStartIndex(offsets, count, targetOffset) {
+    if (count <= 0) return 0;
+    let lo = 0;
+    let hi = count - 1;
+    while (lo < hi) {
+        const mid = (lo + hi) >>> 1;
+        if (offsets[mid + 1] <= targetOffset) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    return lo;
+}
+
+function findEndIndex(offsets, count, targetEndOffset) {
+    if (count <= 0) return 0;
+    let lo = 0;
+    let hi = count;
+    while (lo < hi) {
+        const mid = (lo + hi) >>> 1;
+        if (offsets[mid] < targetEndOffset) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    return lo;
+}
+
+function computeWindow(scrollTop, effectiveViewport, offsets, count, overscan) {
+    if (count <= 0) {
+        return {
+            startIndex: 0,
+            endIndex: -1,
+            topSpacerHeight: 0,
+            bottomSpacerHeight: 0,
+            totalHeight: 0,
+            clampedScrollTop: 0,
+        };
+    }
+
+    const totalHeight = offsets[count];
+    const maxScrollTop = Math.max(0, totalHeight - effectiveViewport);
+    const clampedScrollTop = Math.min(Math.max(0, scrollTop), maxScrollTop);
+    const viewBottom = clampedScrollTop + effectiveViewport;
+
+    const firstVisible = findStartIndex(offsets, count, clampedScrollTop);
+    const rawEnd = findEndIndex(offsets, count, viewBottom);
+    const lastVisible = Math.max(firstVisible, rawEnd - 1);
+
+    const startIndex = Math.max(0, firstVisible - overscan);
+    const endIndex = Math.min(count - 1, lastVisible + overscan);
+
+    const topSpacerHeight = offsets[startIndex];
+    const bottomSpacerHeight = Math.max(0, totalHeight - offsets[endIndex + 1]);
+
+    return {
+        startIndex,
+        endIndex,
+        topSpacerHeight,
+        bottomSpacerHeight,
+        totalHeight,
+        clampedScrollTop,
+    };
+}
+
 export function useVirtualRows({
     items,
     scrollRef,
@@ -13,9 +80,10 @@ export function useVirtualRows({
     defaultViewportHeight = DEFAULT_VIEWPORT_HEIGHT,
     measureKey = null,
 }) {
-    const [scrollTop, setScrollTop] = useState(0);
+    const scrollTopRef = useRef(0);
     const [viewportHeight, setViewportHeight] = useState(defaultViewportHeight);
     const [measureVersion, setMeasureVersion] = useState(0);
+    const [windowTick, setWindowTick] = useState(0);
     const measuredHeightsRef = useRef(new Map());
 
     // Track scroll container height via ResizeObserver when available (falls back to defaultViewportHeight in JSDOM).
@@ -38,6 +106,31 @@ export function useVirtualRows({
         return () => observer.disconnect();
     }, [scrollRef]);
 
+    // Build prefix-sum offsets in one pass; only rebuilds when items, estimate, or measured heights change.
+    const offsets = useMemo(() => {
+        void measureVersion;
+        const count = items.length;
+        const arr = new Float64Array(count + 1);
+        const heightsMap = measuredHeightsRef.current;
+        for (let i = 0; i < count; i++) {
+            const uid = items[i].term?._uid;
+            const h = (uid != null ? heightsMap.get(uid) : undefined) ?? estimatedRowHeight;
+            arr[i + 1] = arr[i] + h;
+        }
+        return arr;
+    }, [items, estimatedRowHeight, measureVersion]);
+
+    const effectiveViewport = viewportHeight > 0 ? viewportHeight : defaultViewportHeight;
+
+    const offsetsRef = useRef(offsets);
+    offsetsRef.current = offsets;
+    const countRef = useRef(items.length);
+    countRef.current = items.length;
+    const effectiveViewportRef = useRef(effectiveViewport);
+    effectiveViewportRef.current = effectiveViewport;
+    const overscanRef = useRef(overscan);
+    overscanRef.current = overscan;
+
     const {
         startIndex,
         endIndex,
@@ -46,85 +139,28 @@ export function useVirtualRows({
         totalHeight,
         clampedScrollTop,
     } = useMemo(() => {
-        const count = items.length;
-        if (count === 0) {
-            return {
-                startIndex: 0,
-                endIndex: -1,
-                topSpacerHeight: 0,
-                bottomSpacerHeight: 0,
-                totalHeight: 0,
-                clampedScrollTop: 0,
-            };
-        }
+        void windowTick;
+        return computeWindow(
+            scrollTopRef.current,
+            effectiveViewport,
+            offsets,
+            items.length,
+            overscan
+        );
+    }, [offsets, items.length, effectiveViewport, overscan, windowTick]);
 
-        const heightsMap = measuredHeightsRef.current;
-        const effectiveViewport = viewportHeight > 0 ? viewportHeight : defaultViewportHeight;
-        const heights = new Array(count);
-        let total = 0;
-        for (let i = 0; i < count; i++) {
-            const uid = items[i].term?._uid;
-            const h = (uid != null ? heightsMap.get(uid) : undefined) ?? estimatedRowHeight;
-            heights[i] = h;
-            total += h;
-        }
-
-        const maxScrollTop = Math.max(0, total - effectiveViewport);
-        const effectiveScrollTop = Math.min(Math.max(0, scrollTop), maxScrollTop);
-        const viewBottom = effectiveScrollTop + effectiveViewport;
-
-        let offset = 0;
-        let firstVisible = 0;
-        let foundFirst = false;
-        let lastVisible = count - 1;
-
-        for (let i = 0; i < count; i++) {
-            const h = heights[i];
-            const rowEnd = offset + h;
-            if (!foundFirst && rowEnd > effectiveScrollTop) {
-                firstVisible = i;
-                foundFirst = true;
-            }
-            if (foundFirst && offset >= viewBottom) {
-                lastVisible = Math.max(firstVisible, i - 1);
-                break;
-            }
-            offset = rowEnd;
-        }
-
-        const start = Math.max(0, firstVisible - overscan);
-        const end = Math.min(count - 1, lastVisible + overscan);
-
-        let topSpacer = 0;
-        for (let i = 0; i < start; i++) {
-            topSpacer += heights[i];
-        }
-        let bottomSpacer = 0;
-        for (let i = end + 1; i < count; i++) {
-            bottomSpacer += heights[i];
-        }
-
-        return {
-            startIndex: start,
-            endIndex: end,
-            topSpacerHeight: topSpacer,
-            bottomSpacerHeight: bottomSpacer,
-            totalHeight: total,
-            clampedScrollTop: effectiveScrollTop,
-        };
-    // measureVersion intentionally triggers recalculation when DOM row heights change
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    }, [items, scrollTop, viewportHeight, defaultViewportHeight, estimatedRowHeight, overscan, measureVersion]);
+    const lastRangeRef = useRef({ startIndex, endIndex });
+    lastRangeRef.current = { startIndex, endIndex };
 
     // If the list shrank below the current scroll offset, sync scrollTop back into range.
     useEffect(() => {
-        if (scrollTop !== clampedScrollTop) {
-            setScrollTop(clampedScrollTop);
+        if (scrollTopRef.current !== clampedScrollTop) {
+            scrollTopRef.current = clampedScrollTop;
             if (scrollRef.current && scrollRef.current.scrollTop !== clampedScrollTop) {
                 scrollRef.current.scrollTop = clampedScrollTop;
             }
         }
-    }, [scrollTop, clampedScrollTop, scrollRef]);
+    }, [clampedScrollTop, totalHeight, scrollRef]);
 
     const measureVisibleRows = useCallback(() => {
         const tbody = tbodyRef.current;
@@ -179,14 +215,36 @@ export function useVirtualRows({
 
     const onScroll = useCallback((e) => {
         const nextTop = e.currentTarget.scrollTop;
-        setScrollTop(prev => (prev === nextTop ? prev : nextTop));
+        scrollTopRef.current = nextTop;
+        const next = computeWindow(
+            nextTop,
+            effectiveViewportRef.current,
+            offsetsRef.current,
+            countRef.current,
+            overscanRef.current
+        );
+        const prev = lastRangeRef.current;
+        if (next.startIndex !== prev.startIndex || next.endIndex !== prev.endIndex) {
+            setWindowTick(t => t + 1);
+        }
     }, []);
 
     const scrollToTop = useCallback(() => {
         if (scrollRef.current) {
             scrollRef.current.scrollTop = 0;
         }
-        setScrollTop(0);
+        scrollTopRef.current = 0;
+        const next = computeWindow(
+            0,
+            effectiveViewportRef.current,
+            offsetsRef.current,
+            countRef.current,
+            overscanRef.current
+        );
+        const prev = lastRangeRef.current;
+        if (next.startIndex !== prev.startIndex || next.endIndex !== prev.endIndex) {
+            setWindowTick(t => t + 1);
+        }
     }, [scrollRef]);
 
     return {
