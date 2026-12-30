@@ -324,7 +324,12 @@ def _promote_staged_matches(
             targets = [str(r["target"]) for r in matched]
             speakers = [str(r.get("character") or "") for r in matched]
             episodes = [str(r.get("episode") or "") or (episode_name or "") for r in matched]
-            keys = [(str(r["norm_line"]), str(r.get("norm_speaker") or "")) for r in matched]
+            keys = list(
+                dict.fromkeys(
+                    (str(r["norm_line"]), str(r.get("norm_speaker") or ""))
+                    for r in matched
+                )
+            )
             batch_episode = episodes[0] if len(set(episodes)) == 1 else (episode_name or episodes[0])
             try:
                 add_kwargs: Dict[str, Any] = {"episodes": episodes}

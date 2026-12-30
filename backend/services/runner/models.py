@@ -6,6 +6,7 @@ from that module; ``self`` is the runner.
 
 from __future__ import annotations
 
+import threading
 import time
 from datetime import datetime, timedelta
 from typing import Dict, List, Optional, Tuple
@@ -109,34 +110,65 @@ class ModelsMixin:
     def quota_status(self, force: bool = False) -> Optional[Dict]:
         if self.config["engine"] != "antigravity" or self.quota_unsupported:
             return None
+        wait_event: Optional[threading.Event] = None
+        fetch_event: Optional[threading.Event] = None
+        exe: Optional[List[str]] = None
         with self.quota_lock:
+            if self.quota_unsupported:
+                return None
             fresh = self.quota and time.time() - self.quota["fetched"] < QUOTA_CACHE_SECONDS
-            if force or not fresh:
+            if not force and fresh:
+                return self.quota if self.quota["groups"] else None
+            in_flight = getattr(self, "_quota_fetch_event", None)
+            if in_flight is not None:
+                wait_event = in_flight
+            else:
+                fetch_event = threading.Event()
+                self._quota_fetch_event = fetch_event
                 exe = self._exe()
-                groups = agent_cli.antigravity_quota(exe) if exe else None
+
+        if wait_event is not None:
+            wait_event.wait(timeout=agent_cli.QUOTA_TIMEOUT + 2.0)
+            with self.quota_lock:
+                return self.quota if self.quota and self.quota["groups"] else None
+
+        groups = None
+        mark_unsupported = False
+        try:
+            groups = agent_cli.antigravity_quota(exe) if exe else None
+        finally:
+            new_quota = {"groups": groups or [], "fetched": time.time()}  # failures are cached too
+            with self.lock:
+                self.quota = new_quota
+            with self.quota_lock:
                 if groups == []:
                     self.quota_unsupported = True
-                    self.log("Antigravity has no /quota report in this version; quota is tracked from errors only.", "warn")
-                self.quota = {"groups": groups or [], "fetched": time.time()}  # failures are cached too
-                if groups:
-                    try:
-                        from utils import telemetry
-                        for g in groups:
-                            if not isinstance(g, dict):
-                                continue
-                            pct = g.get("pct")
-                            if pct is None:
-                                pct = g.get("remaining_pct")
-                            if pct is None:
-                                pct = g.get("remaining")
-                            telemetry.record_agy_quota_event(
-                                "probe",
-                                group_name=str(g.get("name") or g.get("group") or g.get("label") or ""),
-                                quota_pct=pct,
-                            )
-                    except Exception:
-                        pass
-            return self.quota if self.quota and self.quota["groups"] else None
+                    mark_unsupported = True
+                self._quota_fetch_event = None
+                if fetch_event is not None:
+                    fetch_event.set()
+
+        if mark_unsupported:
+            self.log("Antigravity has no /quota report in this version; quota is tracked from errors only.", "warn")
+        if groups:
+            try:
+                from utils import telemetry
+                for g in groups:
+                    if not isinstance(g, dict):
+                        continue
+                    pct = g.get("pct")
+                    if pct is None:
+                        pct = g.get("remaining_pct")
+                    if pct is None:
+                        pct = g.get("remaining")
+                    telemetry.record_agy_quota_event(
+                        "probe",
+                        group_name=str(g.get("name") or g.get("group") or g.get("label") or ""),
+                        quota_pct=pct,
+                    )
+            except Exception:
+                pass
+        return new_quota if new_quota["groups"] else None
 
     def _quota_group(self, model: str) -> Tuple[Optional[Dict], List[str]]:
         q = self.quota_status()
