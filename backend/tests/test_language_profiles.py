@@ -137,6 +137,41 @@ def test_latin_targets_allow_short_cognates_and_catch_english_sentences():
     assert looks_untranslated("I don't know why.", "Je ne sais pas pourquoi.", "fr") is False
 
 
+def test_is_likely_english_handles_unicode_diacritics_and_european_cognates():
+    # Valid German, Dutch, Danish, and Turkish cues containing diacritics (NFC & NFD)
+    # and cross-language cognates (will, her, not, we, over, had, been, for)
+    valid_cues = [
+        ("de", "I want to come closer.", "Ich will näher kommen."),
+        ("de", "It was higher earlier.", "Es war früher höher."),
+        ("de", "Earlier and closer!", "Fru\u0308her und na\u0308her!"),  # NFD decomposed umlauts
+        ("nl", "We had talked about my leg.", "We had over mijn been gepraat."),
+        ("nl", "We are talking about it.", "We praten er over."),
+        ("da", "Wait here for me.", "Vent her for mig."),
+        ("da", "Come over here for a bit.", "Kom over her for lidt."),
+        ("tr", "I took a note here.", "Burada bir not aldım."),
+        ("tr", "Take a note for every day.", "Her gün için not al."),
+    ]
+    for lang, src, trans in valid_cues:
+        assert is_likely_english(trans) is False, f"false positive for ({lang}): {trans!r}"
+        assert looks_untranslated(src, trans, lang) is False, f"looks_untranslated false positive for ({lang}): {trans!r}"
+
+    # Real multi-word English sentences (and contractions) remain flagged
+    english_cues = [
+        ("What are you doing here?", "What are you doing here?", "de"),
+        ("Where are they?", "They are over there with your friend.", "nl"),
+        ("I don't know why.", "I don't know what you are talking about.", "da"),
+        ("We should go now.", "We should leave before they arrive.", "tr"),
+    ]
+    for src, trans, lang in english_cues:
+        assert is_likely_english(trans) is True
+        assert looks_untranslated(src, trans, lang) is True
+
+    # Very short verbatim English cues built only from removed cognates are still
+    # caught by verbatim-copy detection in looks_untranslated
+    assert looks_untranslated("We had not.", "We had not.", "nl") is True
+    assert looks_untranslated("For her will.", "For her will.", "da") is True
+
+
 def test_cjk_default_limits_and_char_wrapping():
     ja_limits = default_limits({}, "ja")
     assert ja_limits == {"max_cps": 7.0, "max_chars_per_line": 16, "max_lines": 2}

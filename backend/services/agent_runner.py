@@ -276,6 +276,9 @@ class AgentRunner(ModelsMixin, ClaimsMixin, EpisodeMixin, ReviewMixin, RequestsM
         self._state_dir = Path(state_dir) if state_dir else None
         self.lock = threading.RLock()
         self.claim_lock = threading.Lock()       # one claim at a time (per-show limits stay exact)
+        self._proc_lock = threading.Lock()       # serializes self.procs + stop/cancel kill checks
+        self._log_io_lock = threading.Lock()     # serializes log file rotation & appends outside self.lock
+        self._cancelled_tasks: set[str] = set()
         self.stop_event = threading.Event()
         self.draining = threading.Event()        # graceful stop: finish the episodes in hand, take no new ones
         self.wake_gen = 0                        # bumped by nudge(): idle lanes look at the queue right away
@@ -405,6 +408,11 @@ class AgentRunner(ModelsMixin, ClaimsMixin, EpisodeMixin, ReviewMixin, RequestsM
         with self.lock:
             self.seq += 1
             self.log_lines.append({"seq": self.seq, "t": stamp.strftime("%H:%M:%S"), "level": level, "text": text})
+        log_io_lock = getattr(self, "_log_io_lock", None)
+        if log_io_lock is None:
+            log_io_lock = threading.Lock()
+            self._log_io_lock = log_io_lock
+        with log_io_lock:
             try:
                 path = self._log_file()
                 path.parent.mkdir(parents=True, exist_ok=True)
@@ -416,6 +424,46 @@ class AgentRunner(ModelsMixin, ClaimsMixin, EpisodeMixin, ReviewMixin, RequestsM
                 pass
         getattr(logger, {"error": "error", "warn": "warning"}.get(level, "info"))(f"[runner] {text}")
         self._event("agent_runner_log", {"level": level, "text": text})
+
+    def _register_proc(self, lane: int, proc: subprocess.Popen) -> bool:
+        """Record a lane's live CLI subprocess atomically with stop/cancellation checks.
+
+        If the runner is already stopping or the lane's active task was cancelled (outside
+        bootstrap), kill the process tree immediately and return False so no orphan leaks.
+        """
+        proc_lock = getattr(self, "_proc_lock", None)
+        if proc_lock is None:
+            proc_lock = threading.Lock()
+            self._proc_lock = proc_lock
+        kill_now = False
+        with self.lock:
+            lane_info = self.lanes.get(lane) or {}
+            task_id = lane_info.get("task")
+            in_bootstrap = lane_info.get("state") == BOOTSTRAP_STATE
+            with proc_lock:
+                cancelled = getattr(self, "_cancelled_tasks", None)
+                is_cancelled = bool(task_id and not in_bootstrap and cancelled and task_id in cancelled)
+                if self.stop_event.is_set() or is_cancelled:
+                    self.procs.pop(lane, None)
+                    kill_now = True
+                else:
+                    self.procs[lane] = proc
+        if kill_now:
+            agent_cli.kill_process(proc)
+            return False
+        return True
+
+    def _unregister_proc(self, lane: int, proc: Optional[subprocess.Popen] = None) -> None:
+        """Remove a lane's CLI subprocess entry once the call finishes."""
+        proc_lock = getattr(self, "_proc_lock", None)
+        if proc_lock is None:
+            with self.lock:
+                if proc is None or self.procs.get(lane) is proc:
+                    self.procs.pop(lane, None)
+            return
+        with proc_lock:
+            if proc is None or self.procs.get(lane) is proc:
+                self.procs.pop(lane, None)
 
     def _read_log_tail(self) -> None:
         path = self._log_file()
@@ -563,6 +611,9 @@ class AgentRunner(ModelsMixin, ClaimsMixin, EpisodeMixin, ReviewMixin, RequestsM
                 self._transition("running", "")
                 self.stop_event = threading.Event()
                 self.draining = threading.Event()
+                with self._proc_lock:
+                    self.procs.clear()
+                    self._cancelled_tasks.clear()
                 self.session = {k: 0 for k in self.session}
                 self.started = 0
                 self.alive = 0
@@ -602,8 +653,10 @@ class AgentRunner(ModelsMixin, ClaimsMixin, EpisodeMixin, ReviewMixin, RequestsM
             procs: List[subprocess.Popen] = []
             if now:
                 self._transition("stopped", reason or "Stopped. Half-done episodes continue when you start again.")
-                self.stop_event.set()
-                procs = list(self.procs.values())
+                with self._proc_lock:
+                    self.stop_event.set()
+                    procs = list(self.procs.values())
+                    self.procs.clear()
             elif self.running():
                 self._transition("stopping", reason or "Finishing the episodes in hand, then stopping.")
             else:
@@ -614,6 +667,48 @@ class AgentRunner(ModelsMixin, ClaimsMixin, EpisodeMixin, ReviewMixin, RequestsM
         self._save()
         self.log(message, "warn")
         return self.info()
+
+    def shutdown(self, timeout: float = 5.0) -> bool:
+        """Process shutdown: signal ``stop_event``, kill active CLI children under lock, and join
+        lane threads within ``timeout`` WITHOUT changing ``self.enabled`` or persisting a stop.
+
+        Unlike ``stop()``, this leaves ``enabled`` intact on disk and in memory so the runner
+        resumes automatically after a server restart or update. Returns True when every lane
+        thread exited within ``timeout``.
+        """
+        proc_lock = getattr(self, "_proc_lock", self.lock)
+        with self.lock:
+            threads = list(self.threads)
+            with proc_lock:
+                self.stop_event.set()
+                procs = list(self.procs.values())
+                self.procs.clear()
+        for p in procs:
+            agent_cli.kill_process(p)
+
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        current = threading.current_thread()
+        for t in threads:
+            if t is current or not t.is_alive():
+                continue
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            t.join(timeout=remaining)
+
+        with proc_lock:
+            stragglers = list(self.procs.values())
+            self.procs.clear()
+        for p in stragglers:
+            agent_cli.kill_process(p)
+
+        all_stopped = all((t is current) or (not t.is_alive()) for t in threads)
+        if not all_stopped:
+            alive_names = [t.name for t in threads if t is not current and t.is_alive()]
+            logger.warning(
+                f"AgentRunner shutdown timed out after {timeout:.1f}s; alive lane(s): {alive_names}"
+            )
+        return all_stopped
 
     def resume_now(self) -> Dict:
         """Clear every pause (e.g. after topping up a quota) so the lanes try right away."""
@@ -670,7 +765,9 @@ class AgentRunner(ModelsMixin, ClaimsMixin, EpisodeMixin, ReviewMixin, RequestsM
         when a lane held the episode."""
         with self.lock:
             lanes = [i for i, v in self.lanes.items() if v.get("task") == task_id]
-            procs = [self.procs[i] for i in lanes if i in self.procs and self.lanes[i].get("state") != BOOTSTRAP_STATE]
+            with self._proc_lock:
+                self._cancelled_tasks.add(task_id)
+                procs = [self.procs[i] for i in lanes if i in self.procs and self.lanes[i].get("state") != BOOTSTRAP_STATE]
         for proc in procs:
             agent_cli.kill_process(proc)
         if lanes:
@@ -729,8 +826,11 @@ class AgentRunner(ModelsMixin, ClaimsMixin, EpisodeMixin, ReviewMixin, RequestsM
                 return
             self.enabled = False
             self._transition(status, message)
-            self.stop_event.set()
-            procs = list(self.procs.values()) if status == "error" else []
+            with self._proc_lock:
+                self.stop_event.set()
+                procs = list(self.procs.values()) if status == "error" else []
+                if status == "error":
+                    self.procs.clear()
         for p in procs:
             agent_cli.kill_process(p)
         self._save()
@@ -816,6 +916,8 @@ class AgentRunner(ModelsMixin, ClaimsMixin, EpisodeMixin, ReviewMixin, RequestsM
                     self._work_end()
                     with self.lock:
                         self.held.pop(task["task_id"], None)
+                        with self._proc_lock:
+                            self._cancelled_tasks.discard(task["task_id"])
                     self._queue_changed()
                     self._release_probe(model, lane)
                     self._lane_set(lane, state="between episodes", **NO_WORK)
@@ -1083,9 +1185,9 @@ def autostart() -> bool:
     return False
 
 
-def stop_all() -> None:
-    """Shutdown: stop the CLI processes (the lanes' and those of one-off requests) but leave the runner enabled,
-    so it resumes next time."""
+def shutdown_all(timeout: float = 5.0) -> bool:
+    """Process shutdown: kill one-off and lane CLI processes, signal the runner without flipping
+    ``enabled``, and join lane threads within ``timeout`` so it resumes cleanly on next startup."""
     try:
         from services import agy_llm
         agy_llm.kill_all()
@@ -1093,7 +1195,10 @@ def stop_all() -> None:
         pass
     r = _runner
     if r is None:
-        return
-    r.stop_event.set()
-    for p in list(r.procs.values()):
-        agent_cli.kill_process(p)
+        return True
+    return r.shutdown(timeout=timeout)
+
+
+def stop_all(timeout: float = 5.0) -> None:
+    """Shutdown alias for ``shutdown_all(timeout=...)`` (leaves ``enabled`` intact)."""
+    shutdown_all(timeout=timeout)

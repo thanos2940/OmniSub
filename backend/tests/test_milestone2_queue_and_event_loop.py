@@ -15,6 +15,7 @@ import pytest
 from unittest.mock import AsyncMock, MagicMock, patch
 from pathlib import Path
 
+import services.background_worker  # noqa: F401 - its worker keeps the queue it is first imported with: not a test's fake
 from utils.translation_queue import (
     TranslationQueue,
     PRIORITY_WEBHOOK,

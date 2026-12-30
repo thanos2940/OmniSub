@@ -575,7 +575,211 @@ async def test_invalidate_cache_slot_clears_only_targeted_slot_and_preserves_sib
 
 
 # ============================================================================
-# 4. Unversioned -latest alias deferral, lockout recovery, and version-scoped refusals
+# 5. Remote deletion of LRU-evicted and overwritten caches after lock release
+# ============================================================================
+
+
+def _make_slot_entry(name: str, fp: str, now: datetime, offset_seconds: int = 0) -> dict:
+    return {
+        "name": name,
+        "fingerprint": fp,
+        "expiry": (now + timedelta(hours=1)).isoformat(),
+        "last_used": (now + timedelta(seconds=offset_seconds)).isoformat(),
+        "failed_fingerprint": None,
+        "retry_after": None,
+        "non_retryable": False,
+        "last_error": None,
+    }
+
+
+def test_persist_cache_metadata_deletes_evicted_and_overwritten_caches_after_releasing_lock(monkeypatch):
+    import threading
+    from utils import cache_manager
+
+    project_name = "PersistSyncOrphanDeleteShow"
+    now = datetime.now(timezone.utc)
+    key_es = _make_slot_key("gemini-2.5-flash", "Spanish", True)
+    key_fr = _make_slot_key("gemini-2.5-flash", "French", True)
+    key_de = _make_slot_key("gemini-2.5-flash", "German", True)
+
+    storage.create_project(
+        project_name,
+        {
+            "show_name": project_name,
+            "target_language": "Spanish",
+            "glossary": {"terms": []},
+            "context_guide": "Guide.",
+            "context_cache_name": "cachedContents/de-keep",
+            "context_cache_fingerprint": "fp-de",
+            "context_cache_expiry": (now + timedelta(hours=1)).isoformat(),
+            "context_cache_slots": {
+                key_es: _make_slot_entry("cachedContents/es-old", "fp-es-old", now, offset_seconds=1),
+                key_fr: _make_slot_entry("cachedContents/fr-lru", "fp-fr", now, offset_seconds=2),
+                key_de: _make_slot_entry("cachedContents/de-keep", "fp-de", now, offset_seconds=10),
+            },
+        },
+    )
+
+    deleted = []
+    lock_free_during_delete = []
+
+    def fake_delete(name: str):
+        deleted.append(name)
+        # Check from another thread that storage.get_project_lock is NOT held.
+        acquired_in_other_thread = []
+
+        def probe():
+            lock = storage.get_project_lock(project_name)
+            got = lock.acquire(timeout=0.05)
+            if got:
+                lock.release()
+            acquired_in_other_thread.append(got)
+
+        t = threading.Thread(target=probe)
+        t.start()
+        t.join(timeout=1.0)
+        lock_free_during_delete.append(bool(acquired_in_other_thread and acquired_in_other_thread[0]))
+        if name == "cachedContents/fr-lru":
+            raise RuntimeError("429 RESOURCE_EXHAUSTED: rate limited")
+
+    monkeypatch.setattr(cache_manager, "_delete_remote_cache", fake_delete)
+
+    # Overwrite key_es (es-old -> es-new) and enforce max_slots=2 so key_fr (fr-lru) is evicted.
+    merged = persist_cache_metadata(
+        project_name,
+        {
+            "context_cache_name": "cachedContents/es-new",
+            "context_cache_fingerprint": "fp-es-new",
+            "context_cache_expiry": (now + timedelta(hours=1)).isoformat(),
+            "context_cache_slots": {
+                key_es: _make_slot_entry("cachedContents/es-new", "fp-es-new", now, offset_seconds=20),
+            },
+        },
+        slot_key=key_es,
+        max_slots=2,
+    )
+
+    assert merged is not None
+    assert set(merged["context_cache_slots"].keys()) == {key_es, key_de}
+    assert merged["context_cache_slots"][key_es]["name"] == "cachedContents/es-new"
+    assert set(deleted) == {"cachedContents/es-old", "cachedContents/fr-lru"}
+    assert all(lock_free_during_delete), "storage.get_project_lock was held during _delete_remote_cache"
+
+
+def test_persist_cache_metadata_does_not_delete_name_still_referenced_by_surviving_slot(monkeypatch):
+    from utils import cache_manager
+
+    project_name = "PersistSkipSurvivingNameShow"
+    now = datetime.now(timezone.utc)
+    key_es = _make_slot_key("gemini-2.5-flash", "Spanish", True)
+    key_fr = _make_slot_key("gemini-2.5-flash", "French", True)
+
+    storage.create_project(
+        project_name,
+        {
+            "show_name": project_name,
+            "target_language": "Spanish",
+            "glossary": {"terms": []},
+            "context_guide": "Guide.",
+            "context_cache_name": "cachedContents/shared-handle",
+            "context_cache_slots": {
+                key_es: _make_slot_entry("cachedContents/shared-handle", "fp-1", now, offset_seconds=1),
+                key_fr: _make_slot_entry("cachedContents/shared-handle", "fp-2", now, offset_seconds=5),
+            },
+        },
+    )
+
+    deleted = []
+    monkeypatch.setattr(cache_manager, "_delete_remote_cache", lambda name: deleted.append(name))
+
+    persist_cache_metadata(
+        project_name,
+        {
+            "context_cache_name": "cachedContents/es-new",
+            "context_cache_slots": {
+                key_es: _make_slot_entry("cachedContents/es-new", "fp-es-new", now, offset_seconds=10),
+            },
+        },
+        slot_key=key_es,
+        max_slots=2,
+    )
+
+    assert deleted == []
+
+
+@pytest.mark.asyncio
+async def test_persist_cache_metadata_async_deletes_evicted_and_overwritten_caches_after_releasing_lock(monkeypatch):
+    import threading
+    from utils import cache_manager
+
+    project_name = "PersistAsyncOrphanDeleteShow"
+    now = datetime.now(timezone.utc)
+    key_es = _make_slot_key("gemini-2.5-flash", "Spanish", True)
+    key_fr = _make_slot_key("gemini-2.5-flash", "French", True)
+    key_de = _make_slot_key("gemini-2.5-flash", "German", True)
+
+    storage.create_project(
+        project_name,
+        {
+            "show_name": project_name,
+            "target_language": "Spanish",
+            "glossary": {"terms": []},
+            "context_guide": "Guide.",
+            "context_cache_name": "cachedContents/de-keep",
+            "context_cache_fingerprint": "fp-de",
+            "context_cache_expiry": (now + timedelta(hours=1)).isoformat(),
+            "context_cache_slots": {
+                key_es: _make_slot_entry("cachedContents/es-old", "fp-es-old", now, offset_seconds=1),
+                key_fr: _make_slot_entry("cachedContents/fr-lru", "fp-fr", now, offset_seconds=2),
+                key_de: _make_slot_entry("cachedContents/de-keep", "fp-de", now, offset_seconds=10),
+            },
+        },
+    )
+
+    deleted = []
+    lock_free_during_delete = []
+
+    def fake_delete(name: str):
+        deleted.append(name)
+        acquired_in_other_thread = []
+
+        def probe():
+            lock = storage.get_project_lock(project_name)
+            got = lock.acquire(timeout=0.05)
+            if got:
+                lock.release()
+            acquired_in_other_thread.append(got)
+
+        t = threading.Thread(target=probe)
+        t.start()
+        t.join(timeout=1.0)
+        lock_free_during_delete.append(bool(acquired_in_other_thread and acquired_in_other_thread[0]))
+
+    monkeypatch.setattr(cache_manager, "_delete_remote_cache", fake_delete)
+
+    merged = await persist_cache_metadata_async(
+        project_name,
+        {
+            "context_cache_name": "cachedContents/es-new",
+            "context_cache_fingerprint": "fp-es-new",
+            "context_cache_expiry": (now + timedelta(hours=1)).isoformat(),
+            "context_cache_slots": {
+                key_es: _make_slot_entry("cachedContents/es-new", "fp-es-new", now, offset_seconds=20),
+            },
+        },
+        slot_key=key_es,
+        max_slots=2,
+    )
+    await cache_manager.drain_background_cache_deletes(timeout=2.0)
+
+    assert merged is not None
+    assert set(merged["context_cache_slots"].keys()) == {key_es, key_de}
+    assert set(deleted) == {"cachedContents/es-old", "cachedContents/fr-lru"}
+    assert all(lock_free_during_delete), "storage.get_project_lock was held during async _delete_remote_cache"
+
+
+# ============================================================================
+# 6. Unversioned -latest alias deferral, lockout recovery, and version-scoped refusals
 # ============================================================================
 
 
@@ -858,4 +1062,126 @@ async def test_resolved_alias_token_too_small_remains_non_retryable_for_same_ver
         assert mock_client.caches.create.call_count == 1
     finally:
         clear_model_alias_cache()
+
+
+# ============================================================================
+# 7. Refcounted active-batch cache pinning defers orphan deletion until unpin
+# ============================================================================
+
+
+def test_pinned_cache_is_not_deleted_on_eviction_or_overwrite_until_unpinned(monkeypatch):
+    from utils import cache_manager
+
+    cache_manager.clear_pinned_cache_names()
+    try:
+        project_name = "PinnedSyncOrphanShow"
+        now = datetime.now(timezone.utc)
+        key_es = _make_slot_key("gemini-2.5-flash", "Spanish", True)
+        key_fr = _make_slot_key("gemini-2.5-flash", "French", True)
+        key_it = _make_slot_key("gemini-2.5-flash", "Italian", True)
+        key_de = _make_slot_key("gemini-2.5-flash", "German", True)
+
+        storage.create_project(
+            project_name,
+            {
+                "show_name": project_name,
+                "target_language": "Spanish",
+                "glossary": {"terms": []},
+                "context_guide": "Guide.",
+                "context_cache_name": "cachedContents/de-keep",
+                "context_cache_slots": {
+                    key_es: _make_slot_entry("cachedContents/es-pinned", "fp-es-old", now, offset_seconds=1),
+                    key_fr: _make_slot_entry("cachedContents/fr-pinned-lru", "fp-fr", now, offset_seconds=2),
+                    key_it: _make_slot_entry("cachedContents/it-unpinned-lru", "fp-it", now, offset_seconds=3),
+                    key_de: _make_slot_entry("cachedContents/de-keep", "fp-de", now, offset_seconds=10),
+                },
+            },
+        )
+
+        deleted = []
+        monkeypatch.setattr(cache_manager, "_delete_remote_cache", lambda name: deleted.append(name))
+
+        with cache_manager.pin_cache_names(["cachedContents/es-pinned", "cachedContents/fr-pinned-lru"]):
+            assert cache_manager.is_cache_pinned("cachedContents/es-pinned") is True
+            assert cache_manager.is_cache_pinned("cachedContents/fr-pinned-lru") is True
+            with cache_manager.pin_cache_names(["cachedContents/es-pinned"]):
+                # Overwrite key_es and evict key_fr + key_it under max_slots=2.
+                persist_cache_metadata(
+                    project_name,
+                    {
+                        "context_cache_name": "cachedContents/es-new",
+                        "context_cache_slots": {
+                            key_es: _make_slot_entry("cachedContents/es-new", "fp-es-new", now, offset_seconds=20),
+                        },
+                    },
+                    slot_key=key_es,
+                    max_slots=2,
+                )
+                # Unpinned evicted handle is deleted immediately; pinned handles are NOT deleted yet.
+                assert deleted == ["cachedContents/it-unpinned-lru"]
+
+            # Inner pin released, outer pin still holds es-pinned (refcount=1) and fr-pinned-lru (refcount=1).
+            assert cache_manager.is_cache_pinned("cachedContents/es-pinned") is True
+            assert deleted == ["cachedContents/it-unpinned-lru"]
+
+        # Outer pin exited -> refcount hit 0 -> deferred pinned orphans are now deleted.
+        assert cache_manager.is_cache_pinned("cachedContents/es-pinned") is False
+        assert cache_manager.is_cache_pinned("cachedContents/fr-pinned-lru") is False
+        assert set(deleted) == {
+            "cachedContents/it-unpinned-lru",
+            "cachedContents/es-pinned",
+            "cachedContents/fr-pinned-lru",
+        }
+    finally:
+        cache_manager.clear_pinned_cache_names()
+
+
+@pytest.mark.asyncio
+async def test_pinned_cache_async_persist_defers_delete_until_unpin(monkeypatch):
+    from utils import cache_manager
+
+    cache_manager.clear_pinned_cache_names()
+    try:
+        project_name = "PinnedAsyncOrphanShow"
+        now = datetime.now(timezone.utc)
+        key_es = _make_slot_key("gemini-2.5-flash", "Spanish", True)
+        key_de = _make_slot_key("gemini-2.5-flash", "German", True)
+
+        storage.create_project(
+            project_name,
+            {
+                "show_name": project_name,
+                "target_language": "Spanish",
+                "glossary": {"terms": []},
+                "context_guide": "Guide.",
+                "context_cache_name": "cachedContents/es-pinned-async",
+                "context_cache_slots": {
+                    key_es: _make_slot_entry("cachedContents/es-pinned-async", "fp-es-old", now, offset_seconds=1),
+                    key_de: _make_slot_entry("cachedContents/de-keep", "fp-de", now, offset_seconds=10),
+                },
+            },
+        )
+
+        deleted = []
+        monkeypatch.setattr(cache_manager, "_delete_remote_cache", lambda name: deleted.append(name))
+
+        with cache_manager.pin_cache_names(["cachedContents/es-pinned-async"]):
+            await persist_cache_metadata_async(
+                project_name,
+                {
+                    "context_cache_name": "cachedContents/es-new-async",
+                    "context_cache_slots": {
+                        key_es: _make_slot_entry("cachedContents/es-new-async", "fp-es-new", now, offset_seconds=20),
+                    },
+                },
+                slot_key=key_es,
+                max_slots=2,
+            )
+            await cache_manager.drain_background_cache_deletes(timeout=2.0)
+            assert deleted == []
+
+        await cache_manager.drain_background_cache_deletes(timeout=2.0)
+        assert deleted == ["cachedContents/es-pinned-async"]
+    finally:
+        cache_manager.clear_pinned_cache_names()
 

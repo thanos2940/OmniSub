@@ -1,7 +1,8 @@
 // Small pieces shared by the Settings sections, built on the shared UI kit.
-import { useState, useId } from 'react';
-import { AlertTriangle, CheckCircle2, ChevronDown, Copy, Check, Eye, EyeOff, Info, XCircle } from 'lucide-react';
-import { INPUT } from '../ui';
+import { useEffect, useId, useRef, useState } from 'react';
+import { ChevronDown, Copy, Check, Eye, EyeOff } from 'lucide-react';
+import { INPUT, Notice as SharedNotice } from '../ui';
+import { copyText } from '../../utils/clipboard';
 
 export const SECRET_SENTINEL = '__SECRET_UNCHANGED__';
 
@@ -71,21 +72,11 @@ export function SecretInput({ value, onChange, isSet, placeholder, id, mono = tr
     );
 }
 
-const NOTICE_TONES = {
-    info: 'border-sky-200 bg-sky-50 text-sky-900 dark:border-sky-900/50 dark:bg-sky-950/30 dark:text-sky-200',
-    warning: 'border-amber-200 bg-amber-50 text-amber-900 dark:border-amber-900/50 dark:bg-amber-950/30 dark:text-amber-200',
-    success: 'border-emerald-200 bg-emerald-50 text-emerald-900 dark:border-emerald-900/50 dark:bg-emerald-950/30 dark:text-emerald-200',
-    danger: 'border-rose-200 bg-rose-50 text-rose-900 dark:border-rose-900/50 dark:bg-rose-950/30 dark:text-rose-200',
-};
-const NOTICE_ICONS = { info: Info, warning: AlertTriangle, success: CheckCircle2, danger: XCircle };
-
-export function Notice({ tone = 'info', children, className }) {
-    const Icon = NOTICE_ICONS[tone];
+export function Notice({ tone = 'info', children, className, live = 'auto', ...rest }) {
     return (
-        <div className={cx('flex items-start gap-2.5 rounded-lg border px-3 py-2.5 text-sm', NOTICE_TONES[tone], className)}>
-            <Icon size={16} className="mt-0.5 shrink-0" />
-            <div className="min-w-0 space-y-1">{children}</div>
-        </div>
+        <SharedNotice tone={tone} live={live} className={cx('rounded-lg px-3 py-2.5', className)} {...rest}>
+            <div className="space-y-1">{children}</div>
+        </SharedNotice>
     );
 }
 
@@ -97,23 +88,36 @@ export function TestResult({ result }) {
 
 export function CopyButton({ text, label = 'Copy', onCopied }) {
     const [done, setDone] = useState(false);
+    const [announcement, setAnnouncement] = useState('');
+    const timerRef = useRef(null);
+
+    useEffect(() => () => { if (timerRef.current) clearTimeout(timerRef.current); }, []);
+
     const copy = async () => {
-        try {
-            await navigator.clipboard.writeText(text);
-            setDone(true);
-            onCopied?.();
-            setTimeout(() => setDone(false), 1500);
-        } catch { /* clipboard blocked: the text stays selectable */ }
+        const ok = await copyText(text);
+        if (!ok) return;
+        if (timerRef.current) clearTimeout(timerRef.current);
+        setDone(true);
+        setAnnouncement('Copied to clipboard');
+        onCopied?.();
+        timerRef.current = setTimeout(() => {
+            setDone(false);
+            setAnnouncement('');
+            timerRef.current = null;
+        }, 1500);
     };
     return (
-        <button
-            type="button"
-            onClick={copy}
-            className="inline-flex shrink-0 items-center gap-1 rounded-md px-2 py-1 text-xs font-medium text-indigo-600 hover:bg-indigo-50 dark:text-indigo-400 dark:hover:bg-indigo-950/40"
-        >
-            {done ? <Check size={14} /> : <Copy size={14} />}
-            {done ? 'Copied' : label}
-        </button>
+        <>
+            <button
+                type="button"
+                onClick={copy}
+                className="inline-flex shrink-0 items-center gap-1 rounded-md px-2 py-1 text-xs font-medium text-indigo-600 hover:bg-indigo-50 dark:text-indigo-400 dark:hover:bg-indigo-950/40"
+            >
+                {done ? <Check size={14} aria-hidden="true" /> : <Copy size={14} aria-hidden="true" />}
+                {done ? 'Copied' : label}
+            </button>
+            <span className="sr-only" role="status" aria-live="polite">{announcement}</span>
+        </>
     );
 }
 

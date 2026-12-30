@@ -122,11 +122,13 @@ class LifecycleMixin:
 
     def workspace_current(self, folder: Path) -> bool:
         """Whether a workspace's plan still matches its episode as stored now. False for a plan made
-        before the episode was re-imported, compacted or edited: such a workspace must be released and
-        planned again, never submitted."""
+        before the episode was re-imported, compacted or edited, or by a version that numbered the lines
+        differently: such a workspace must be released and planned again, never submitted."""
         try:
             manifest = self._read_manifest(folder)
             plan = json.loads((folder / aw.PLAN_FILE).read_text(encoding="utf-8"))
+            if not aw.plan_is_current_version(plan):
+                return False
             cues = storage.load_episode_data(manifest["project_name"], manifest["episode_name"]) or []
             from utils.ass_parser import refresh_passthrough
             refresh_passthrough(cues)

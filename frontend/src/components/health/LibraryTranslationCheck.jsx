@@ -193,7 +193,7 @@ const ProjectGroup = ({ project, isOpen, onToggle }) => {
                 type="button"
                 onClick={onToggle}
                 aria-expanded={isOpen}
-                className="w-full flex flex-wrap items-center gap-x-2 gap-y-1.5 px-3 py-2.5 text-left bg-gray-50/60 dark:bg-gray-900/30 hover:bg-gray-100/70 dark:hover:bg-gray-800/50 transition-colors"
+                className="w-full flex flex-wrap items-center gap-x-2 gap-y-1.5 px-3 py-2.5 text-left bg-gray-50/60 dark:bg-gray-900/30 hover:bg-gray-100/70 dark:hover:bg-gray-800/50 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-indigo-600 dark:focus-visible:ring-indigo-400"
             >
                 <span className="flex items-center gap-2 min-w-0">
                     {isOpen ? <ChevronDown size={16} className="text-icon-muted shrink-0" /> : <ChevronRight size={16} className="text-icon-muted shrink-0" />}
@@ -399,7 +399,7 @@ const LibraryTranslationCheck = () => {
                     </div>
                     <div
                         className="h-2 rounded-full bg-gray-100 dark:bg-gray-900 border border-gray-200 dark:border-gray-800 overflow-hidden"
-                        role="progressbar" aria-valuemin={0} aria-valuemax={100} aria-valuenow={pct}
+                        role="progressbar" aria-label={progress.project ? `${activityLabel(job.options)} ${progress.project}` : `${activityLabel(job.options)} progress`} aria-valuemin={0} aria-valuemax={100} aria-valuenow={pct}
                     >
                         <div
                             className={`h-full rounded-full bg-gradient-to-r from-purple-500 to-indigo-500 transition-all duration-500 ${total > 0 ? '' : 'motion-safe:animate-pulse'}`}
@@ -410,20 +410,20 @@ const LibraryTranslationCheck = () => {
             )}
 
             {!loaded && (
-                <div className="flex items-center gap-2 text-xs text-muted">
-                    <Loader2 size={12} className="motion-safe:animate-spin" /> Loading the last result…
+                <div role="status" className="flex items-center gap-2 text-xs text-muted">
+                    <Loader2 size={12} className="motion-safe:animate-spin" aria-hidden="true" /> Loading the last result…
                 </div>
             )}
 
             {loaded && loadFailed && !job && (
-                <p className="text-xs text-amber-600 dark:text-amber-400 flex items-center gap-1.5">
-                    <AlertTriangle size={13} className="shrink-0" /> Could not load the last library check. You can still start a new one.
+                <p role="status" className="text-xs text-amber-600 dark:text-amber-400 flex items-center gap-1.5">
+                    <AlertTriangle size={13} className="shrink-0" aria-hidden="true" /> Could not load the last library check. You can still start a new one.
                 </p>
             )}
 
             {job?.status === 'error' && (
-                <div className="flex items-start gap-2 p-3 rounded-xl border border-rose-200 dark:border-rose-900/50 bg-rose-50/60 dark:bg-rose-950/20 text-xs text-rose-700 dark:text-rose-400">
-                    <AlertTriangle size={14} className="shrink-0 mt-0.5" />
+                <div role="alert" className="flex items-start gap-2 p-3 rounded-xl border border-rose-200 dark:border-rose-900/50 bg-rose-50/60 dark:bg-rose-950/20 text-xs text-rose-700 dark:text-rose-400">
+                    <AlertTriangle size={14} className="shrink-0 mt-0.5" aria-hidden="true" />
                     <span>The last library check failed: {formatErrorMessage(job.error) || 'unknown error'}</span>
                 </div>
             )}
@@ -457,16 +457,16 @@ const LibraryTranslationCheck = () => {
                     </div>
 
                     {changes.text && (
-                        <div className="flex items-start gap-2 p-3 rounded-xl border border-emerald-200 dark:border-emerald-900/50 bg-emerald-50/60 dark:bg-emerald-950/20 text-xs text-emerald-800 dark:text-emerald-300">
-                            <CheckCircle2 size={14} className="shrink-0 mt-0.5" />
+                        <div role="status" className="flex items-start gap-2 p-3 rounded-xl border border-emerald-200 dark:border-emerald-900/50 bg-emerald-50/60 dark:bg-emerald-950/20 text-xs text-emerald-800 dark:text-emerald-300">
+                            <CheckCircle2 size={14} className="shrink-0 mt-0.5" aria-hidden="true" />
                             <span>{changes.text}. Run the check again to see what is left.</span>
                         </div>
                     )}
 
                     {projects.length === 0 ? (
                         !changes.text && (
-                            <p className="flex items-center gap-1.5 text-sm font-semibold text-emerald-600 dark:text-emerald-400">
-                                <CheckCircle2 size={16} /> Every translated episode in the library looks complete.
+                            <p role="status" className="flex items-center gap-1.5 text-sm font-semibold text-emerald-600 dark:text-emerald-400">
+                                <CheckCircle2 size={16} aria-hidden="true" /> Every translated episode in the library looks complete.
                             </p>
                         )
                     ) : (
