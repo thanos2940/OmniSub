@@ -480,6 +480,70 @@ async def test_manual_glossary_endpoints_harvest_regardless_of_maturity_cap():
 
     assert len(ep_res["terms"]) == 1
     assert ep_res["terms"][0]["term"] == "Winterfell"
+    assert ep_res["terms"][0]["context_snippet"] == "Enter Winterfell."
     assert len(proj_res["terms"]) == 1
     assert proj_res["terms"][0]["term"] == "Winterfell"
     assert mock_gen.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_harvest_instruction_omits_greek_rule_and_schema_prose_and_attaches_local_snippet():
+    assert "context_snippet" not in term_harvester.HarvestedTerm.model_fields
+
+    # 1. Non-Greek with structured output enabled: omits Greek tonos rule and duplicate schema prose
+    storage.save_global_config({
+        "translation_engine": "model",
+        "structured_output_enabled": True,
+    })
+    mock_resp = json.dumps({
+        "discovered_terms": [
+            {
+                "term": "Rivendell",
+                "translation": "Rivendel",
+                "type": "location",
+                "gender": "n/a",
+                "description": "Elven refuge",
+                "confidence": 0.95,
+            }
+        ]
+    })
+    with patch("adk_agents.llm_factory.generate", new_callable=AsyncMock) as mock_gen:
+        mock_gen.return_value = mock_resp
+        discovered = await term_harvester.harvest_terms_from_lines(
+            source_lines=["We ride to RIVENDELL at dawn."],
+            target_lines=["Cabalgamos a Rivendel al amanecer."],
+            target_language="Spanish",
+            existing_glossary={"terms": []},
+            model_name="gemini-2.5-flash-lite",
+        )
+
+    assert len(discovered) == 1
+    assert discovered[0]["context_snippet"] == "We ride to RIVENDELL at dawn."
+    sys_inst_es = mock_gen.call_args.kwargs["system_instruction"]
+    assert "τόνος" not in sys_inst_es
+    assert "Greek" not in sys_inst_es
+    assert "For each term, output:" not in sys_inst_es
+    assert '"discovered_terms"' not in sys_inst_es
+    assert "context_snippet" not in sys_inst_es
+
+    # 2. Greek with structured output disabled: includes Greek tonos rule and lean JSON schema (without context_snippet)
+    storage.save_global_config({
+        "translation_engine": "model",
+        "structured_output_enabled": False,
+    })
+    with patch("adk_agents.llm_factory.generate", new_callable=AsyncMock) as mock_gen:
+        mock_gen.return_value = json.dumps({"discovered_terms": []})
+        await term_harvester.harvest_terms_from_lines(
+            source_lines=["Tanjiro drew his blade."],
+            target_lines=["Ο Τάντζιρο έβγαλε το σπαθί του."],
+            target_language="Greek",
+            existing_glossary={"terms": []},
+            model_name="gemini-2.5-flash-lite",
+        )
+
+    sys_inst_el = mock_gen.call_args.kwargs["system_instruction"]
+    assert "τόνος" in sys_inst_el
+    assert "For each term, output:" in sys_inst_el
+    assert '"discovered_terms"' in sys_inst_el
+    assert "context_snippet" not in sys_inst_el
+

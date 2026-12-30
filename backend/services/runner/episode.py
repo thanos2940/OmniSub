@@ -194,9 +194,15 @@ class EpisodeMixin:
         self._lane_set(lane, state=BOOTSTRAP_STATE, task=task["task_id"], project=project,
                        episode=episode, model=model, progress=None, units_done=0, units_total=0, since=_now_iso())
 
+        last_proc: List = [None]
+
+        def _on_proc(p) -> None:
+            last_proc[0] = p
+            self._register_proc(lane, p)
+
         def ask(prompt: str) -> str:
             return agy_llm.ask(prompt, purpose="bootstrap", project=project, timeout=BOOTSTRAP_TIMEOUT,
-                               stop=self.stop_event, on_proc=lambda p: self.procs.__setitem__(lane, p), runner=self)
+                               stop=self.stop_event, on_proc=_on_proc, runner=self)
 
         started = time.time()
         try:
@@ -205,7 +211,7 @@ class EpisodeMixin:
         except Exception as exc:
             res = {"status": "failed", "message": f"{type(exc).__name__}: {exc}", "terms": 0, "guide": False}
         finally:
-            self.procs.pop(lane, None)
+            self._unregister_proc(lane, last_proc[0])
         if res["status"] == "skipped":
             return
         built = ", ".join(x for x in ("a context guide" if res["guide"] else "", f"{res['terms']} glossary term(s)"

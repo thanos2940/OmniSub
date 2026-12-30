@@ -11,7 +11,13 @@ from pydantic import BaseModel
 from typing import Dict, List, Optional, Tuple
 
 from utils.http_etag import conditional_json_response, etag_matches, make_weak_etag
-from utils.translation_queue import KIND_TRANSLATION, TranslationQueue, get_queue_state_version
+from utils.translation_queue import (
+    KIND_EXPORT_RETRY,
+    KIND_EXTRACTION,
+    KIND_TRANSLATION,
+    TranslationQueue,
+    get_queue_state_version,
+)
 from utils.rate_limiter import per_model_rate_limiter
 
 router = APIRouter()
@@ -107,17 +113,53 @@ def _compute_fast_queue_etag(
     if getattr(agent_task_service.list_active_tasks, "__func__", None) is not AgentTaskService.list_active_tasks:
         return None, False, db_path
 
-    # Check running rows (O(1) via partial index idx_tq_running_started when idle).
+    project_key = (project or "").strip().lower()
+    scoped_active_only = bool(project_key and active_only)
+    active_row_sigs = None
+
+    # Query running rows (or all active rows for project + active_only=true using
+    # partial index idx_tq_active3_kind_project_nocase_status).
     try:
         with queue._conn() as conn:
-            running_rows = conn.execute(
-                "SELECT id, kind, options FROM translation_queue WHERE status = 'running'"
-            ).fetchall()
+            if scoped_active_only:
+                active_rows = conn.execute(
+                    "SELECT id, status, kind, episode_name, options, priority, attempts, lang "
+                    "FROM translation_queue "
+                    "WHERE kind IN (?, ?, ?) "
+                    "AND project_name = ? COLLATE NOCASE "
+                    "AND status IN ('pending', 'queued', 'running')",
+                    (KIND_TRANSLATION, KIND_EXTRACTION, KIND_EXPORT_RETRY, project_key),
+                ).fetchall()
+                active_row_sigs = sorted(
+                    (
+                        r["id"],
+                        r["status"],
+                        r["kind"],
+                        r["episode_name"],
+                        r["options"],
+                        r["priority"],
+                        r["attempts"],
+                        r["lang"],
+                    )
+                    for r in active_rows
+                )
+                running_rows = [r for r in active_rows if r["status"] == "running"]
+            elif project_key:
+                running_rows = conn.execute(
+                    "SELECT id, kind, options FROM translation_queue "
+                    "WHERE status = 'running' AND LOWER(project_name) = ?",
+                    (project_key,),
+                ).fetchall()
+            else:
+                running_rows = conn.execute(
+                    "SELECT id, kind, options FROM translation_queue WHERE status = 'running'"
+                ).fetchall()
     except Exception:
         return None, False, db_path
 
     running_state = []
     agent_state = []
+    project_task_ids = set()
     for row in running_rows:
         row_id = row["id"]
         opts = row["options"]
@@ -134,6 +176,7 @@ def _compute_fast_queue_etag(
                 sig = agent_task_service.workspace_stat_signature(folder)
                 if sig is None:
                     return None, False, db_path
+                project_task_ids.add(task_id)
                 agent_state.append((row_id, task_id, str(folder), sig))
         job = jobs.get(f"bg_{row_id}")
         if job is not None:
@@ -159,32 +202,49 @@ def _compute_fast_queue_etag(
         runner = agent_runner.current_runner()
         if runner is not None:
             with runner.lock:
-                lane_state = sorted(
-                    (
-                        v["task"],
+                for v in runner.lanes.values():
+                    task_id = v.get("task")
+                    if not task_id:
+                        continue
+                    if project_key:
+                        lane_project = v.get("project")
+                        if lane_project:
+                            if str(lane_project).strip().lower() != project_key:
+                                continue
+                        elif task_id not in project_task_ids:
+                            continue
+                    lane_state.append((
+                        task_id,
                         v.get("units_total"),
                         v.get("units_done") or 0,
                         v.get("state"),
-                    )
-                    for v in runner.lanes.values()
-                    if v.get("task")
-                )
+                    ))
+                lane_state.sort()
     except Exception:
         lane_state = []
 
-    project_key = (project or "").strip().lower()
-
-    token_payload: Dict[str, object] = {
-        "project": project_key,
-        "active_only": bool(active_only),
-        "db_path": db_path,
-        "db_stat": _stat_path(db_path),
-        "wal_stat": _stat_path(db_path + "-wal"),
-        "queue_ver": get_queue_state_version(),
-        "running": running_state,
-        "agent_tasks": agent_state,
-        "lanes": lane_state,
-    }
+    if scoped_active_only:
+        token_payload: Dict[str, object] = {
+            "project": project_key,
+            "active_only": True,
+            "db_path": db_path,
+            "active_rows": active_row_sigs,
+            "running": running_state,
+            "agent_tasks": agent_state,
+            "lanes": lane_state,
+        }
+    else:
+        token_payload = {
+            "project": project_key,
+            "active_only": bool(active_only),
+            "db_path": db_path,
+            "db_stat": _stat_path(db_path),
+            "wal_stat": _stat_path(db_path + "-wal"),
+            "queue_ver": get_queue_state_version(),
+            "running": running_state,
+            "agent_tasks": agent_state,
+            "lanes": lane_state,
+        }
 
     if not active_only:
         from utils import metadata_index
