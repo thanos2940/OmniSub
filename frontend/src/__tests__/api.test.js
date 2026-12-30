@@ -181,6 +181,16 @@ describe('api', () => {
         expect(axios.get.mock.calls[1][1].headers).toEqual({ 'If-None-Match': 'W/"count-3"' });
     });
 
+    it('resolveAllReviewItems sends episode param only when episode filter is provided', async () => {
+        await api.resolveAllReviewItems('ShowA');
+        expect(axios.post.mock.calls[0][0]).toMatch(/\/projects\/ShowA\/review-queue\/resolve-all$/);
+        expect(axios.post.mock.calls[0][2].params).toBeUndefined();
+
+        await api.resolveAllReviewItems('ShowA', 'S01E01');
+        expect(axios.post.mock.calls[1][0]).toMatch(/\/projects\/ShowA\/review-queue\/resolve-all$/);
+        expect(axios.post.mock.calls[1][2].params).toEqual({ episode: 'S01E01' });
+    });
+
     it('getQueue forwards optional etag while keeping existing signature', async () => {
         const controller = new AbortController();
         await api.getQueue(true, 'Show', controller.signal, 'W/"q-1"');

@@ -97,14 +97,70 @@ class BackgroundTranslationWorker:
             logger.info("BackgroundTranslationWorker started.")
 
     def stop(self):
-        if self.running_task:
-            self._shutdown_event.set()
-            self._new_item_event.set()
-            for task in list(self.active_tasks.values()):
-                if not task.done():
-                    task.cancel()
+        self._shutdown_event.set()
+        self._new_item_event.set()
+        for task in list(self.active_tasks.values()):
+            if not task.done():
+                task.cancel()
+        for task in list(self._extraction_tasks) + list(self._export_tasks):
+            if not task.done():
+                task.cancel()
+        if self.running_task and not self.running_task.done():
             self.running_task.cancel()
-            logger.info("BackgroundTranslationWorker stopped.")
+        logger.info("BackgroundTranslationWorker stopped.")
+
+    async def stop_async(self, timeout: float = 5.0) -> bool:
+        """Signal shutdown, cancel all worker/child tasks, and await completion up to ``timeout``.
+
+        Returns True when all worker tasks exited cleanly within ``timeout``, False if any
+        task remained pending past the deadline. Any interrupted model-worker items still in
+        ``running`` after the wait are requeued atomically in SQL (leaving agent claims alone).
+        """
+        self._shutdown_event.set()
+        self._new_item_event.set()
+
+        interrupted_item_ids = list(self.active_tasks.keys())
+        tasks_to_wait = set()
+        if self.running_task and not self.running_task.done():
+            tasks_to_wait.add(self.running_task)
+        for task in list(self.active_tasks.values()):
+            if not task.done():
+                tasks_to_wait.add(task)
+        for task in list(self._extraction_tasks) + list(self._export_tasks):
+            if not task.done():
+                tasks_to_wait.add(task)
+
+        for task in tasks_to_wait:
+            task.cancel()
+
+        all_stopped = True
+        if tasks_to_wait:
+            done, pending = await asyncio.wait(tasks_to_wait, timeout=max(0.0, float(timeout)))
+            for task in done:
+                if not task.cancelled():
+                    try:
+                        task.exception()
+                    except Exception:
+                        pass
+            if pending:
+                all_stopped = False
+                logger.warning(
+                    f"BackgroundTranslationWorker shutdown timed out after {timeout:.1f}s "
+                    f"with {len(pending)} task(s) still running."
+                )
+
+        self.active_tasks.clear()
+
+        if interrupted_item_ids:
+            requeue_fn = getattr(self.queue, "requeue_interrupted_running", None)
+            if callable(requeue_fn):
+                try:
+                    await asyncio.to_thread(requeue_fn, interrupted_item_ids)
+                except Exception as exc:
+                    logger.warning(f"Failed to requeue interrupted model-worker items on shutdown: {exc}")
+
+        logger.info("BackgroundTranslationWorker stopped.")
+        return all_stopped
 
     def trigger(self):
         """Wake up the worker loop immediately to process a new task (callable from any thread: enqueues

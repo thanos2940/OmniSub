@@ -5,7 +5,7 @@ Missing Line Recovery, Minority Term Reconciliation, and Project-Wide Gap Repair
 import asyncio
 import inspect
 import logging
-from typing import Any, Callable, List, Dict, Optional, Set
+from typing import Any, Callable, List, Dict, Optional, Set, Tuple
 
 from utils import storage
 from utils.executors import run_in_export_executor
@@ -13,15 +13,24 @@ from utils.language_codes import to_code
 from utils.rate_limiter import RateLimiter, DailyLimitExhausted, per_model_rate_limiter, active_model_var
 from utils.llm_utils import strip_reasoning_blocks, parse_translations_from_text
 from utils.jobs_manager import update_job, jobs
+from utils.cue_breaks import BREAK_NOTE, BREAK_TOKEN, escape_cue_breaks, restore_cue_breaks
+from utils.subtitle_conformance import is_dash_dialogue
 from utils.translation_lookup import get_entry_translation
 from services.translation.cue_dedup import (
     is_song_cue,
     is_translatable_cue as _shared_is_translatable_cue,
+    layer_duplicates,
     resolve_translate_lyrics,
 )
 from services.translation.export_formatter import auto_export_translated_subtitle
 
 logger = logging.getLogger(__name__)
+
+
+def _one_prompt_line(text: Optional[str], keep_break: bool) -> str:
+    """A cue on one line of a prompt: a wrapped cue is joined; ``keep_break`` (a cue of two speakers) writes its
+    break as a literal ``\\n`` instead."""
+    return escape_cue_breaks(text or "") if keep_break else (text or "").replace("\n", " ")
 
 
 async def _retranslate_minority_lines(
@@ -57,14 +66,17 @@ async def _retranslate_minority_lines(
 
     items = sorted(line_to_constraints.items())
     blocks = []
+    keeps_breaks = False
     for n, (idx, constraints) in enumerate(items, start=1):
         line = parsed_srt[idx]
-        orig = (line.get("original", "") or "").replace("\n", " ")
-        curr = get_entry_translation(
+        two_speakers = is_dash_dialogue(line.get("original") or "")
+        orig = _one_prompt_line(line.get("original"), two_speakers)
+        curr = _one_prompt_line(get_entry_translation(
             line,
             target_lang_code,
             primary_lang_code=primary_code,
-        ).replace("\n", " ")
+        ), two_speakers)
+        keeps_breaks = keeps_breaks or BREAK_TOKEN in orig
         required = "; ".join(f"\"{term}\" -> \"{canonical}\"" for term, canonical in constraints)
         blocks.append(f"{n}| EN: {orig}\n   CURRENT: {curr}\n   REQUIRED TERMS: {required}")
     listing = "\n".join(blocks)
@@ -76,6 +88,7 @@ async def _retranslate_minority_lines(
         f"paste a nominative lemma or article verbatim where grammar requires another case). "
         f"Stay faithful to the EN source and keep each translation on a single line. "
         f"If CURRENT already uses the required term(s) with proper grammar, return CURRENT unchanged.\n\n"
+        f"{BREAK_NOTE + chr(10) * 2 if keeps_breaks else ''}"
         f"{listing}\n\n"
         f"Output ONLY numbered corrected lines, one per item:\n"
         f"1| corrected line one\n2| corrected line two"
@@ -116,17 +129,20 @@ async def _retranslate_minority_lines(
     by_item = {p["index"]: p["text"] for p in parsed}
 
     retranslated_count = 0
-    from utils.text_normalize import sanitize_translation_text
-    for n, (idx, _constraints) in enumerate(items, start=1):
-        new_trans = (by_item.get(n) or "").strip()
+    from services.unit_finalizer import finalize_units, finalizer_options, flag_cue
+    from utils.qc_funnel import build_validation_kwargs, new_validator_issues
+    sources = {idx: parsed_srt[idx].get("original") or "" for idx, _ in items}
+    replies = {
+        idx: restore_cue_breaks((by_item.get(n) or "").strip(), sources[idx])
+        for n, (idx, _constraints) in enumerate(items, start=1)
+    }
+    options = finalizer_options(metadata, storage.load_global_config() or {})
+    finals, issues = finalize_units(sources, replies, target_lang_code, target_lang_name, **options)
+    check = build_validation_kwargs(options["glossary"], target_lang_code)
+    for idx, _constraints in items:
+        new_trans = finals.get(idx) or ""
         if not new_trans:
             continue
-        new_trans = sanitize_translation_text(
-            new_trans,
-            source_text=parsed_srt[idx].get("original", ""),
-            target_lang=target_lang_name,
-            target_lang_code=target_lang_code
-        )
         curr = get_entry_translation(
             parsed_srt[idx],
             target_lang_code,
@@ -134,9 +150,16 @@ async def _retranslate_minority_lines(
         )
         if new_trans == curr:
             continue
-        parsed_srt[idx].setdefault("translations", {})[target_lang_code] = new_trans
-        if target_lang_code == primary_code:
-            parsed_srt[idx]["translated"] = new_trans
+        broken = new_validator_issues(sources[idx], curr, new_trans, target_lang_code, **check)
+        if broken:
+            update_job(job_id, log=f"Line {idx + 1} not reconciled, the new text has a problem: {', '.join(broken)}")
+            continue
+        # The same event drawn again (an ASS layer) follows; the same words at another moment do not.
+        for row in [idx, *layer_duplicates(parsed_srt, idx)]:
+            parsed_srt[row].setdefault("translations", {})[target_lang_code] = new_trans
+            if target_lang_code == primary_code:
+                parsed_srt[row]["translated"] = new_trans
+            flag_cue(parsed_srt[row], issues.get(idx))
         retranslated_count += 1
         update_job(job_id, log=f"Line {idx + 1} reconciled: '{curr}' -> '{new_trans}'")
 
@@ -324,36 +347,39 @@ async def _translate_missing_lines_with_context(
             vocab=vocab,
         )
 
+    from utils.translation_memory import build_batch_glossary_prompt_block
+
     for start in range(0, len(valid_indices), effective_batch_size):
         chunk_indices = valid_indices[start:start + effective_batch_size]
         target_index_map = {idx: pos for pos, idx in enumerate(chunk_indices, start=1)}
         windows = _build_merged_context_windows(parsed_srt, chunk_indices, radius=2)
 
-        glossary_section = ""
+        matched_terms: List[Tuple[str, str]] = []
         if glossary_index is not None and glossary_entries:
             matched_term_indices: Set[int] = set()
             for idx in chunk_indices:
                 orig_text = (parsed_srt[idx].get("original", "") or "").strip()
                 if orig_text:
                     matched_term_indices.update(glossary_index.match_source(orig_text))
-            if matched_term_indices:
-                term_lines = [
-                    f"- '{glossary_entries[ti][0]}' -> '{glossary_entries[ti][1]}'"
-                    for ti in sorted(matched_term_indices)
-                ]
-                glossary_section = (
-                    f"Required glossary terms (inflect naturally for {target_lang_name}):\n"
-                    + "\n".join(term_lines)
-                    + "\n\n"
-                )
+            matched_terms = [glossary_entries[ti] for ti in sorted(matched_term_indices)]
+
+        glossary_block = build_batch_glossary_prompt_block(
+            matched_terms,
+            target_lang_name,
+            cached=bool(active_cache_name),
+        )
+        glossary_section = f"{glossary_block}\n\n" if glossary_block else ""
 
         window_blocks: List[str] = []
+        keeps_breaks = False
         for win_start, win_end in windows:
             lines_in_window: List[str] = []
             for idx in range(win_start, win_end + 1):
-                orig = (parsed_srt[idx].get("original", "") or "").replace("\n", " ")
                 target_num = target_index_map.get(idx)
+                source_text = parsed_srt[idx].get("original") or ""
+                orig = _one_prompt_line(source_text, target_num is not None and is_dash_dialogue(source_text))
                 if target_num is not None:
+                    keeps_breaks = keeps_breaks or BREAK_TOKEN in orig
                     lines_in_window.append(f"[TARGET {target_num}] EN: {orig} | {target_lang_name}: [MISSING]")
                 else:
                     existing = (get_trans(idx) or "").replace("\n", " ")
@@ -385,15 +411,26 @@ async def _translate_missing_lines_with_context(
             f"Translate each [TARGET N] [MISSING] subtitle line below from English to {target_lang_name} "
             f"using the surrounding [CONTEXT] lines for continuity, tone, and terminology. "
             f"Do not re-translate [CONTEXT] lines.\n\n"
+            f"{BREAK_NOTE + chr(10) * 2 if keeps_breaks else ''}"
             f"{glossary_section}"
             f"{context_section}\n\n"
             f"{format_instruction}"
         )
 
-        repair_sys_inst = (
+        base_sys_inst = (
             f"You are a {target_lang_name} subtitle translator repairing missing lines "
             f"using surrounding dialogue context."
         )
+        repair_sys_inst = base_sys_inst
+        if active_cache_name and matched_terms:
+            full_glossary_block = build_batch_glossary_prompt_block(
+                matched_terms,
+                target_lang_name,
+                cached=False,
+            )
+            if full_glossary_block:
+                repair_sys_inst = f"{base_sys_inst}\n\n{full_glossary_block}"
+
         gen_kwargs: Dict[str, Any] = {
             "model_name": model_name,
             "prompt": prompt,
@@ -404,7 +441,7 @@ async def _translate_missing_lines_with_context(
         if active_cache_name:
             gen_kwargs["cache_name"] = active_cache_name
             gen_kwargs["request_rules"] = (
-                f"{repair_sys_inst} Follow the missing-line recovery instructions and output format in this request."
+                f"{base_sys_inst} Follow the missing-line recovery instructions and output format in this request."
             )
             gen_kwargs["on_cache_invalidated"] = _handle_batch_cache_invalidated
 
@@ -458,7 +495,7 @@ async def _translate_missing_lines_with_context(
             if not raw_trans:
                 continue
             cleaned = _postprocess_recovered_translation(
-                raw_text=raw_trans,
+                raw_text=restore_cue_breaks(raw_trans, parsed_srt[idx].get("original") or ""),
                 source_text=parsed_srt[idx].get("original", ""),
                 target_lang_name=target_lang_name,
                 target_lang_code=target_lang_code,
