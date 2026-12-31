@@ -18,7 +18,7 @@ def mock_env(tmp_path, monkeypatch):
     data_dir = tmp_path / "data"
     data_dir.mkdir(parents=True, exist_ok=True)
     from utils import paths
-    monkeypatch.setattr(paths, "DATA_DIR", str(data_dir))
+    monkeypatch.setattr(paths, "DATA_DIR", data_dir)
 
     proj = "TestProject"
     ep = "S01E01"

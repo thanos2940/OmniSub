@@ -16,6 +16,10 @@ from utils.http_etag import conditional_json_response
 router = APIRouter(prefix="/api/autopilot", tags=["autopilot"])
 logger = logging.getLogger(__name__)
 
+# When the internal loops last ran changes every 15-60 s and nobody shows it. `loops.poll.last_run` ("Last check")
+# and every loop's last_ok / last_error stay in the ETag.
+_STATUS_ETAG_EXCLUDE_KEYS = ("loops.pipeline.last_run", "loops.health.last_run", "loops.reconcile.last_run")
+
 
 async def _action(fn, item_id: str):
     try:
@@ -29,7 +33,7 @@ async def _action(fn, item_id: str):
 @router.get("/status")
 async def autopilot_status(request: Request = None):
     payload = await asyncio.to_thread(get_service().status)
-    return conditional_json_response(request, payload)
+    return conditional_json_response(request, payload, exclude_keys=_STATUS_ETAG_EXCLUDE_KEYS)
 
 
 @router.get("/items")

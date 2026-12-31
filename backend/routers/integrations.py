@@ -294,6 +294,30 @@ async def arr_test_path(request: PathTestRequest):
         }
 
 
+_active_sync_lock = threading.Lock()
+_active_sync_jobs: Dict[Tuple[str, bool, Optional[bool]], str] = {}
+
+
+def _sync_key(source: str, request: Optional[ArrSyncRequest]) -> Tuple[str, bool, Optional[bool]]:
+    scan_ass = request.scan_ass if request is not None else True
+    extract_embedded = request.extract_embedded_ass if request is not None else None
+    return (source, bool(scan_ass), extract_embedded)
+
+
+def _find_coalesced_sync_job(key: Tuple[str, bool, Optional[bool]]) -> Optional[str]:
+    """Return an in-flight sync job_id matching the same source and options, if still running."""
+    from utils.jobs_manager import jobs
+    with _active_sync_lock:
+        existing_id = _active_sync_jobs.get(key)
+        if not existing_id:
+            return None
+        job = jobs.get(existing_id)
+        if job is not None and job.status in ("pending", "running"):
+            return existing_id
+        _active_sync_jobs.pop(key, None)
+        return None
+
+
 @router.post("/integrations/sonarr/sync")
 def sonarr_sync(
     background_tasks: BackgroundTasks,
@@ -303,6 +327,9 @@ def sonarr_sync(
     config = storage.load_global_config()
     if not config.get("sonarr_api_key"):
         raise HTTPException(status_code=400, detail="Sonarr API key not configured")
+    existing = _find_coalesced_sync_job(_sync_key("sonarr", request))
+    if existing:
+        return {"job_id": existing, "coalesced": True}
     job_id = create_job("sonarr_sync", project_name="Sonarr Integration")
     background_tasks.add_task(_run_arr_sync, job_id, "sonarr", request)
     return {"job_id": job_id}
@@ -317,6 +344,9 @@ def radarr_sync(
     config = storage.load_global_config()
     if not config.get("radarr_api_key"):
         raise HTTPException(status_code=400, detail="Radarr API key not configured")
+    existing = _find_coalesced_sync_job(_sync_key("radarr", request))
+    if existing:
+        return {"job_id": existing, "coalesced": True}
     job_id = create_job("radarr_sync", project_name="Radarr Integration")
     background_tasks.add_task(_run_arr_sync, job_id, "radarr", request)
     return {"job_id": job_id}
@@ -328,14 +358,20 @@ def arr_sync_all(
     request: Optional[ArrSyncRequest] = None,
 ):
     """Trigger a full sync against both Sonarr and Radarr."""
-    job_id = create_job("arr_sync", project_name="Arr Integration")
     source = (request and request.source) or "both"
+    existing = _find_coalesced_sync_job(_sync_key(source, request))
+    if existing:
+        return {"job_id": existing, "coalesced": True}
+    job_id = create_job("arr_sync", project_name="Arr Integration")
     background_tasks.add_task(_run_arr_sync, job_id, source, request)
     return {"job_id": job_id}
 
 
 async def _run_arr_sync(job_id: str, source: str = "both", sync_req: Optional[ArrSyncRequest] = None):
     """Background task: run MediaSyncEngine.full_sync()."""
+    key = _sync_key(source, sync_req)
+    with _active_sync_lock:
+        _active_sync_jobs[key] = job_id
     try:
         scan_ass = sync_req.scan_ass if sync_req is not None else True
         extract_embedded = sync_req.extract_embedded_ass if sync_req is not None else None
@@ -383,6 +419,10 @@ async def _run_arr_sync(job_id: str, source: str = "both", sync_req: Optional[Ar
             pass
     except Exception as e:
         update_job(job_id, status="failed", message=f"Sync failed: {str(e)}", log=str(e))
+    finally:
+        with _active_sync_lock:
+            if _active_sync_jobs.get(key) == job_id:
+                _active_sync_jobs.pop(key, None)
 
 
 @router.get("/integrations/arr/library")

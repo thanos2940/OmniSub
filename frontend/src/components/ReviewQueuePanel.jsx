@@ -6,18 +6,28 @@ import { useToast } from '../context/ToastContext';
 import { useDialogs } from '../context/DialogContext';
 import ReviewLineResolver from './ReviewLineResolver';
 import { Spinner } from './ui';
+import { useVirtualList } from '../hooks/useVirtualList';
 
 export const INITIAL_VISIBLE_COUNT = 40;
 export const VISIBLE_BATCH_SIZE = 40;
 const SCROLL_LOAD_THRESHOLD_PX = 200;
+const ESTIMATED_ROW_HEIGHT_PX = 112;
+const VIRTUAL_OVERSCAN = 8;
+const SHORTCUTS_STORAGE_KEY = 'omnisub:review-shortcuts';
+
+function readShortcutsPref() {
+    try {
+        return localStorage.getItem(SHORTCUTS_STORAGE_KEY) !== 'false';
+    } catch {
+        return true;
+    }
+}
 
 export const getRowKey = (item, effectiveProject) =>
     `${item.project_name || effectiveProject || ''}-${item.episode}-${item.index}`;
 
-const getNextActiveKeyAfterRemoval = (displayedItems, effectiveProject, prevActiveKey, removedKey) => {
-    const hasPrev = prevActiveKey != null && displayedItems.some(
-        item => getRowKey(item, effectiveProject) === prevActiveKey
-    );
+const getNextActiveKeyAfterRemoval = (displayedItems, keyToIndex, effectiveProject, prevActiveKey, removedKey) => {
+    const hasPrev = prevActiveKey != null && keyToIndex.has(prevActiveKey);
     const effectivePrev = hasPrev
         ? prevActiveKey
         : (displayedItems.length > 0 ? getRowKey(displayedItems[0], effectiveProject) : null);
@@ -30,10 +40,8 @@ const getNextActiveKeyAfterRemoval = (displayedItems, effectiveProject, prevActi
         return null;
     }
 
-    const removedIdx = displayedItems.findIndex(
-        item => getRowKey(item, effectiveProject) === removedKey
-    );
-    if (removedIdx === -1) {
+    const removedIdx = keyToIndex.get(removedKey);
+    if (removedIdx == null) {
         return getRowKey(displayedItems[0], effectiveProject);
     }
 
@@ -56,15 +64,24 @@ export const ReviewQueueRow = memo(function ReviewQueueRow({
     onUpdateLineText,
     onDraftChange,
     onSkip,
+    registerRow,
 }) {
+    const rowRef = useCallback((el) => {
+        registerRow?.(rowKey, el);
+    }, [registerRow, rowKey]);
+
     return (
         <div
+            ref={rowRef}
             id={`queue-item-${rowKey}`}
-            onClick={() => onSelect(rowKey)}
-            className={`p-4 transition-colors cursor-pointer ${
+            onClick={(e) => {
+                if (e.target.closest('button, a, input, select, textarea')) return;
+                onSelect(rowKey);
+            }}
+            className={`p-4 transition-colors ${
                 isActive
                     ? 'bg-indigo-50/20 dark:bg-indigo-950/10 border-l-4 border-indigo-500'
-                    : 'hover:bg-gray-50 dark:hover:bg-gray-800/50'
+                    : 'cursor-pointer hover:bg-gray-50 dark:hover:bg-gray-800/50'
             }`}
         >
             <div className="flex justify-between items-start mb-3">
@@ -81,6 +98,7 @@ export const ReviewQueueRow = memo(function ReviewQueueRow({
                 </div>
                 {!isActive && (
                     <button
+                        type="button"
                         onClick={(e) => {
                             e.stopPropagation();
                             onResolve(item.project_name, item.episode, item.index);
@@ -88,7 +106,7 @@ export const ReviewQueueRow = memo(function ReviewQueueRow({
                         disabled={isResolving}
                         className="flex items-center gap-1 text-xs font-medium text-status-pass hover:text-emerald-800 dark:hover:text-emerald-200 bg-emerald-50 hover:bg-emerald-100 dark:bg-emerald-900/20 dark:hover:bg-emerald-900/40 px-2 py-1 rounded transition-colors disabled:opacity-50"
                     >
-                        <Check size={12} /> Resolve
+                        <Check size={12} aria-hidden="true" /> Resolve
                     </button>
                 )}
             </div>
@@ -106,7 +124,15 @@ export const ReviewQueueRow = memo(function ReviewQueueRow({
                     />
                 </div>
             ) : (
-                <div className="grid grid-cols-2 gap-4">
+                <button
+                    type="button"
+                    onClick={(e) => {
+                        e.stopPropagation();
+                        onSelect(rowKey);
+                    }}
+                    aria-label={`Open line ${item.index + 1} of ${item.episode}`}
+                    className="grid w-full grid-cols-2 gap-4 rounded-lg text-left focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
+                >
                     <div className="text-xs text-gray-600 dark:text-gray-400 line-clamp-2">
                         <span className="font-bold text-[9px] text-muted block uppercase mb-0.5">Source</span>
                         {item.original}
@@ -115,7 +141,7 @@ export const ReviewQueueRow = memo(function ReviewQueueRow({
                         <span className="font-bold text-[9px] text-indigo-700 dark:text-indigo-300 block uppercase mb-0.5">Translation</span>
                         {item.translated}
                     </div>
-                </div>
+                </button>
             )}
         </div>
     );
@@ -129,14 +155,33 @@ const ReviewQueuePanel = ({ projectName }) => {
 
     const [activeEpisodeFilter, setActiveEpisodeFilter] = useState(queryEpisode || null);
     const [queue, setQueue] = useState([]);
+    const [totalCount, setTotalCount] = useState(0);
+    const [hasMore, setHasMore] = useState(false);
+    const [loadingMore, setLoadingMore] = useState(false);
     const [loading, setLoading] = useState(true);
+    const [loadError, setLoadError] = useState(null);
     const [resolvingId, setResolvingId] = useState(null);
     const [resolvingAll, setResolvingAll] = useState(false);
     const [activeKey, setActiveKey] = useState(null);
-    const [visibleCount, setVisibleCount] = useState(INITIAL_VISIBLE_COUNT);
     const [suggestions, setSuggestions] = useState([]);
+    const [shortcutsEnabled, setShortcutsEnabled] = useState(readShortcutsPref);
+    const queueContainerRef = useRef(null);
     const draftsRef = useRef(new Map());
+
+    const toggleShortcuts = useCallback(() => {
+        setShortcutsEnabled(prev => {
+            const next = !prev;
+            try { localStorage.setItem(SHORTCUTS_STORAGE_KEY, String(next)); } catch { /* ignore */ }
+            return next;
+        });
+    }, []);
     const lastScrolledKeyRef = useRef(null);
+    const etagRef = useRef(null);
+    const hasMoreRef = useRef(false);
+    hasMoreRef.current = hasMore;
+    const loadingMoreRef = useRef(false);
+    loadingMoreRef.current = loadingMore;
+    const requestIdRef = useRef(0);
     const toast = useToast();
     const { confirm } = useDialogs();
 
@@ -151,27 +196,99 @@ const ReviewQueuePanel = ({ projectName }) => {
         setSearchParams(nextParams, { replace: true });
     };
 
-    const loadQueue = async () => {
-        setLoading(true);
+    const fetchReviewPage = useCallback(({ offset = 0, limit = INITIAL_VISIBLE_COUNT, etag = null } = {}) => {
+        if (effectiveProject) {
+            return api.getReviewQueue(effectiveProject, activeEpisodeFilter, { limit, offset, etag });
+        }
+        const params = { limit, offset };
+        if (activeEpisodeFilter) params.episode = activeEpisodeFilter;
+        return api.getGlobalReviewQueue(params, { etag });
+    }, [effectiveProject, activeEpisodeFilter]);
+
+    const loadQueue = useCallback(async ({ useEtag = false } = {}) => {
+        const reqId = ++requestIdRef.current;
+        if (!useEtag) {
+            setLoading(true);
+            setLoadError(null);
+        }
         try {
-            const res = effectiveProject 
-                ? await api.getReviewQueue(effectiveProject, activeEpisodeFilter)
-                : await api.getGlobalReviewQueue(activeEpisodeFilter ? { episode: activeEpisodeFilter } : {});
-            const items = res.data?.items || [];
-            draftsRef.current.clear();
-            setQueue(items);
+            const etagToSend = useEtag ? etagRef.current : null;
+            const res = await fetchReviewPage({ offset: 0, limit: INITIAL_VISIBLE_COUNT, etag: etagToSend });
+            if (reqId !== requestIdRef.current) return;
+            if (res?.status === 304) {
+                const headerEtag = res.headers?.etag || res.headers?.ETag;
+                if (headerEtag) etagRef.current = headerEtag;
+                setLoadError(null);
+                return;
+            }
+            const items = res?.data?.items || [];
+            const headerEtag = res?.headers?.etag || res?.headers?.ETag || null;
+            etagRef.current = headerEtag;
             const initialDisplayed = activeEpisodeFilter
                 ? items.filter(item => item.episode === activeEpisodeFilter)
                 : items;
+            const nextTotal = typeof res?.data?.total === 'number'
+                ? res.data.total
+                : initialDisplayed.length;
+            const nextHasMore = typeof res?.data?.has_more === 'boolean'
+                ? res.data.has_more
+                : false;
+            draftsRef.current.clear();
+            setLoadError(null);
+            setQueue(items);
+            setTotalCount(nextTotal);
+            setHasMore(nextHasMore);
             setActiveKey(initialDisplayed.length > 0 ? getRowKey(initialDisplayed[0], effectiveProject) : null);
         } catch (err) {
             console.error("Failed to load review queue", err);
+            if (reqId !== requestIdRef.current) return;
+            if (useEtag && displayedQueueRef.current.length > 0) {
+                latestRef.current.toast.error("Failed to refresh review queue.");
+            } else {
+                setLoadError(err?.response?.data?.detail || err?.message || "Could not load the review queue.");
+            }
         } finally {
-            setLoading(false);
+            if (reqId === requestIdRef.current && !useEtag) {
+                setLoading(false);
+            }
         }
-    };
+    }, [fetchReviewPage, activeEpisodeFilter, effectiveProject]);
 
-    const loadSuggestions = async () => {
+    const loadMore = useCallback(async () => {
+        if (!hasMoreRef.current || loadingMoreRef.current) return;
+        const reqId = requestIdRef.current;
+        loadingMoreRef.current = true;
+        setLoadingMore(true);
+        try {
+            const nextOffset = queueRef.current.length;
+            const res = await fetchReviewPage({ offset: nextOffset, limit: VISIBLE_BATCH_SIZE });
+            if (reqId !== requestIdRef.current) return;
+            const newItems = res?.data?.items || [];
+            const nextHasMore = typeof res?.data?.has_more === 'boolean'
+                ? res.data.has_more
+                : false;
+            if (typeof res?.data?.total === 'number') {
+                setTotalCount(res.data.total);
+            }
+            setHasMore(nextHasMore);
+            if (newItems.length > 0) {
+                setQueue(prev => {
+                    const seen = new Set(prev.map(item => getRowKey(item, effectiveProject)));
+                    const unique = newItems.filter(item => !seen.has(getRowKey(item, effectiveProject)));
+                    return unique.length > 0 ? [...prev, ...unique] : prev;
+                });
+            }
+        } catch (err) {
+            console.error("Failed to load more review queue items", err);
+        } finally {
+            if (reqId === requestIdRef.current) {
+                loadingMoreRef.current = false;
+                setLoadingMore(false);
+            }
+        }
+    }, [fetchReviewPage, effectiveProject]);
+
+    const loadSuggestions = useCallback(async () => {
         if (!effectiveProject) return;
         try {
             const res = await api.getFeedbackSuggestions(effectiveProject);
@@ -179,41 +296,65 @@ const ReviewQueuePanel = ({ projectName }) => {
         } catch (err) {
             console.error("Failed to load suggestions", err);
         }
-    };
-
-    useEffect(() => {
-        setVisibleCount(INITIAL_VISIBLE_COUNT);
-        loadQueue();
-        loadSuggestions();
-    }, [effectiveProject, activeEpisodeFilter]);
+    }, [effectiveProject]);
 
     const displayedQueue = useMemo(() => {
         if (!activeEpisodeFilter) return queue;
         return queue.filter(item => item.episode === activeEpisodeFilter);
     }, [queue, activeEpisodeFilter]);
 
+    const getVirtualItemKey = useCallback((index) => {
+        const item = displayedQueue[index];
+        return item ? getRowKey(item, effectiveProject) : index;
+    }, [displayedQueue, effectiveProject]);
+
+    const {
+        scrollContainerRef,
+        listContainerRef,
+        startIndex,
+        endIndex,
+        topSpacerHeight,
+        bottomSpacerHeight,
+        totalHeight,
+        keyToIndex,
+        handleScroll,
+        registerRow,
+        scrollToIndex,
+        resetScroll,
+    } = useVirtualList({
+        count: displayedQueue.length,
+        getItemKey: getVirtualItemKey,
+        estimateSize: ESTIMATED_ROW_HEIGHT_PX,
+        overscan: VIRTUAL_OVERSCAN,
+        fallbackCount: INITIAL_VISIBLE_COUNT,
+    });
+
+    const totalHeightRef = useRef(totalHeight);
+    totalHeightRef.current = totalHeight;
+
+    useEffect(() => {
+        etagRef.current = null;
+        resetScroll();
+        loadQueue({ useEtag: false });
+        loadSuggestions();
+    }, [effectiveProject, activeEpisodeFilter, loadQueue, loadSuggestions, resetScroll]);
+
     const effectiveActiveKey = useMemo(() => {
         if (displayedQueue.length === 0) return null;
-        if (activeKey != null && displayedQueue.some(item => getRowKey(item, effectiveProject) === activeKey)) {
+        if (activeKey != null && keyToIndex.has(activeKey)) {
             return activeKey;
         }
         return getRowKey(displayedQueue[0], effectiveProject);
-    }, [displayedQueue, activeKey, effectiveProject]);
+    }, [displayedQueue, activeKey, effectiveProject, keyToIndex]);
 
     const activeIndex = useMemo(() => {
         if (effectiveActiveKey == null) return -1;
-        return displayedQueue.findIndex(item => getRowKey(item, effectiveProject) === effectiveActiveKey);
-    }, [displayedQueue, effectiveActiveKey, effectiveProject]);
+        return keyToIndex.get(effectiveActiveKey) ?? -1;
+    }, [effectiveActiveKey, keyToIndex]);
 
-    useEffect(() => {
-        if (activeIndex >= visibleCount) {
-            setVisibleCount(prev => Math.max(prev, Math.min(displayedQueue.length, activeIndex + VISIBLE_BATCH_SIZE)));
-        }
-    }, [activeIndex, visibleCount, displayedQueue.length]);
-
-    const visibleQueue = useMemo(() => {
-        return displayedQueue.slice(0, visibleCount);
-    }, [displayedQueue, visibleCount]);
+    const renderedQueue = useMemo(() => {
+        return displayedQueue.slice(startIndex, endIndex);
+    }, [displayedQueue, startIndex, endIndex]);
 
     const queueRef = useRef(queue);
     queueRef.current = queue;
@@ -221,15 +362,14 @@ const ReviewQueuePanel = ({ projectName }) => {
     const displayedQueueRef = useRef(displayedQueue);
     displayedQueueRef.current = displayedQueue;
 
-    const visibleCountRef = useRef(visibleCount);
-    visibleCountRef.current = visibleCount;
-
     const latestRef = useRef({
         displayedQueue,
+        keyToIndex,
         activeKey: effectiveActiveKey,
         effectiveProject,
         handleResolve: null,
         flushDraft: null,
+        loadMore: null,
         toast,
         confirm,
     });
@@ -281,14 +421,20 @@ const ReviewQueuePanel = ({ projectName }) => {
             curToast.success("Item resolved");
 
             // Remove from queue
+            etagRef.current = null;
             const currentDisplayed = displayedQueueRef.current;
+            const currentKeyToIndex = latestRef.current.keyToIndex;
             const nextProject = latestRef.current.effectiveProject;
             setQueue(prev => prev.filter(item => !(
                 (item.project_name || curProject) === targetProj &&
                 item.episode === episode &&
                 item.index === index
             )));
-            setActiveKey(prev => getNextActiveKeyAfterRemoval(currentDisplayed, nextProject, prev, removedKey));
+            setTotalCount(prev => Math.max(0, prev - 1));
+            setActiveKey(prev => getNextActiveKeyAfterRemoval(currentDisplayed, currentKeyToIndex, nextProject, prev, removedKey));
+            if (currentDisplayed.length <= 1 && hasMoreRef.current) {
+                latestRef.current.loadMore?.();
+            }
         } catch (err) {
             console.error("Failed to resolve item", err);
             curToast.error("Failed to resolve item.");
@@ -298,59 +444,71 @@ const ReviewQueuePanel = ({ projectName }) => {
     }, []);
 
     const handleItemResolved = useCallback((resolvedProject, episode, index) => {
-        const { effectiveProject: curProject } = latestRef.current;
+        const { effectiveProject: curProject, keyToIndex: currentKeyToIndex } = latestRef.current;
         const removedKey = getRowKey({ project_name: resolvedProject, episode, index }, curProject);
         draftsRef.current.delete(removedKey);
+        etagRef.current = null;
         const currentDisplayed = displayedQueueRef.current;
         setQueue(prev => prev.filter(it => !(
             (it.project_name || curProject) === resolvedProject &&
             it.episode === episode &&
             it.index === index
         )));
-        setActiveKey(prev => getNextActiveKeyAfterRemoval(currentDisplayed, curProject, prev, removedKey));
+        setTotalCount(prev => Math.max(0, prev - 1));
+        setActiveKey(prev => getNextActiveKeyAfterRemoval(currentDisplayed, currentKeyToIndex, curProject, prev, removedKey));
+        if (currentDisplayed.length <= 1 && hasMoreRef.current) {
+            latestRef.current.loadMore?.();
+        }
     }, []);
 
     const handleSkip = useCallback(() => {
         const items = displayedQueueRef.current;
-        const curEffectiveProject = latestRef.current.effectiveProject;
-        const curActiveKey = latestRef.current.activeKey;
+        const {
+            effectiveProject: curEffectiveProject,
+            activeKey: curActiveKey,
+            keyToIndex: curKeyToIndex,
+            loadMore: curLoadMore,
+        } = latestRef.current;
         if (items.length === 0) return;
 
-        const currentIdx = items.findIndex(item => getRowKey(item, curEffectiveProject) === curActiveKey);
-        const baseIdx = currentIdx === -1 ? 0 : currentIdx;
+        const currentIdx = curActiveKey != null ? curKeyToIndex.get(curActiveKey) : undefined;
+        const baseIdx = currentIdx == null ? 0 : currentIdx;
         const nextIdx = Math.min(items.length - 1, baseIdx + 1);
         const nextKey = getRowKey(items[nextIdx], curEffectiveProject);
 
         if (curActiveKey && nextKey !== curActiveKey) {
             flushDraft(curActiveKey);
         }
-        if (nextIdx >= visibleCountRef.current) {
-            setVisibleCount(prev => Math.max(prev, Math.min(items.length, nextIdx + VISIBLE_BATCH_SIZE)));
+        if (hasMoreRef.current && !loadingMoreRef.current && nextIdx >= items.length - 5) {
+            curLoadMore?.();
         }
         setActiveKey(prev => {
-            const idx = items.findIndex(item => getRowKey(item, curEffectiveProject) === prev);
-            const bIdx = idx === -1 ? 0 : idx;
+            const idx = prev != null ? curKeyToIndex.get(prev) : undefined;
+            const bIdx = idx == null ? 0 : idx;
             const nIdx = Math.min(items.length - 1, bIdx + 1);
             return getRowKey(items[nIdx], curEffectiveProject);
         });
     }, [flushDraft]);
 
     const handleListScroll = useCallback((e) => {
+        handleScroll(e);
+        if (!hasMoreRef.current || loadingMoreRef.current) return;
         const { scrollTop, scrollHeight, clientHeight } = e.currentTarget;
-        if (scrollHeight - scrollTop - clientHeight < SCROLL_LOAD_THRESHOLD_PX) {
-            setVisibleCount(prev => {
-                const total = displayedQueueRef.current.length;
-                return prev < total ? Math.min(prev + VISIBLE_BATCH_SIZE, total) : prev;
-            });
+        const effectiveScrollHeight = scrollHeight > 0 ? scrollHeight : totalHeightRef.current;
+        if (effectiveScrollHeight > 0 && effectiveScrollHeight - scrollTop - clientHeight < SCROLL_LOAD_THRESHOLD_PX) {
+            loadMore();
         }
-    }, []);
+    }, [handleScroll, loadMore]);
 
     latestRef.current = {
         displayedQueue,
+        keyToIndex,
         activeKey: effectiveActiveKey,
         effectiveProject,
         handleResolve,
         flushDraft,
+        loadMore,
+        shortcutsEnabled,
         toast,
         confirm,
     };
@@ -360,10 +518,13 @@ const ReviewQueuePanel = ({ projectName }) => {
         const handleKeyDown = (e) => {
             const {
                 displayedQueue: curDisplayedQueue,
+                keyToIndex: curKeyToIndex,
                 activeKey: curActiveKey,
                 effectiveProject: curEffectiveProject,
                 handleResolve: curHandleResolve,
                 flushDraft: curFlushDraft,
+                loadMore: curLoadMore,
+                shortcutsEnabled: curShortcutsEnabled,
                 toast: curToast,
                 confirm: curConfirm,
             } = latestRef.current;
@@ -371,68 +532,75 @@ const ReviewQueuePanel = ({ projectName }) => {
             if (curDisplayedQueue.length === 0) return;
             if (document.querySelector('dialog[open]')) return;   // a question is open: the keys belong to it
 
-            const isTypingField = document.activeElement?.tagName === 'INPUT' || document.activeElement?.tagName === 'TEXTAREA';
-            if (isTypingField && (e.key === 'j' || e.key === 'k' || e.key === 'b')) {
-                return;
+            const isSingleCharKey = e.key === 'j' || e.key === 'k' || e.key === 'b';
+            if (isSingleCharKey) {
+                if (!curShortcutsEnabled) return;
+                if (e.altKey || e.ctrlKey || e.metaKey) return;
+                const activeEl = document.activeElement;
+                const isFormControl = activeEl && (
+                    activeEl.tagName === 'INPUT' ||
+                    activeEl.tagName === 'TEXTAREA' ||
+                    activeEl.tagName === 'SELECT' ||
+                    activeEl.isContentEditable
+                );
+                if (isFormControl) return;
+                // Scope single-character shortcuts to the review queue container when focus is elsewhere.
+                const container = queueContainerRef.current;
+                if (
+                    container &&
+                    activeEl &&
+                    activeEl !== document.body &&
+                    activeEl !== document.documentElement &&
+                    !container.contains(activeEl)
+                ) {
+                    return;
+                }
             }
 
             if (e.key === 'j') {
                 e.preventDefault();
-                const currentIdx = curDisplayedQueue.findIndex(
-                    item => getRowKey(item, curEffectiveProject) === curActiveKey
-                );
-                const baseIdx = currentIdx === -1 ? 0 : currentIdx;
+                const currentIdx = curActiveKey != null ? curKeyToIndex.get(curActiveKey) : undefined;
+                const baseIdx = currentIdx == null ? 0 : currentIdx;
                 const nextIdx = Math.min(curDisplayedQueue.length - 1, baseIdx + 1);
                 const nextKey = getRowKey(curDisplayedQueue[nextIdx], curEffectiveProject);
                 if (curActiveKey && nextKey !== curActiveKey) {
                     curFlushDraft(curActiveKey);
                 }
-                if (nextIdx >= visibleCountRef.current) {
-                    setVisibleCount(prev => Math.max(prev, Math.min(curDisplayedQueue.length, nextIdx + VISIBLE_BATCH_SIZE)));
+                if (hasMoreRef.current && !loadingMoreRef.current && nextIdx >= curDisplayedQueue.length - 5) {
+                    curLoadMore?.();
                 }
                 setActiveKey(prev => {
-                    const idx = curDisplayedQueue.findIndex(
-                        item => getRowKey(item, curEffectiveProject) === prev
-                    );
-                    const bIdx = idx === -1 ? 0 : idx;
+                    const idx = prev != null ? curKeyToIndex.get(prev) : undefined;
+                    const bIdx = idx == null ? 0 : idx;
                     const nIdx = Math.min(curDisplayedQueue.length - 1, bIdx + 1);
                     return getRowKey(curDisplayedQueue[nIdx], curEffectiveProject);
                 });
             } else if (e.key === 'k') {
                 e.preventDefault();
-                const currentIdx = curDisplayedQueue.findIndex(
-                    item => getRowKey(item, curEffectiveProject) === curActiveKey
-                );
-                const baseIdx = currentIdx === -1 ? 0 : currentIdx;
+                const currentIdx = curActiveKey != null ? curKeyToIndex.get(curActiveKey) : undefined;
+                const baseIdx = currentIdx == null ? 0 : currentIdx;
                 const nextIdx = Math.max(0, baseIdx - 1);
                 const nextKey = getRowKey(curDisplayedQueue[nextIdx], curEffectiveProject);
                 if (curActiveKey && nextKey !== curActiveKey) {
                     curFlushDraft(curActiveKey);
                 }
-                if (nextIdx >= visibleCountRef.current) {
-                    setVisibleCount(prev => Math.max(prev, Math.min(curDisplayedQueue.length, nextIdx + VISIBLE_BATCH_SIZE)));
-                }
                 setActiveKey(prev => {
-                    const idx = curDisplayedQueue.findIndex(
-                        item => getRowKey(item, curEffectiveProject) === prev
-                    );
-                    const bIdx = idx === -1 ? 0 : idx;
+                    const idx = prev != null ? curKeyToIndex.get(prev) : undefined;
+                    const bIdx = idx == null ? 0 : idx;
                     const nIdx = Math.max(0, bIdx - 1);
                     return getRowKey(curDisplayedQueue[nIdx], curEffectiveProject);
                 });
-            } else if (e.key === 'Enter' && e.ctrlKey) {
+            } else if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
                 e.preventDefault();
-                const activeItem = curDisplayedQueue.find(
-                    item => getRowKey(item, curEffectiveProject) === curActiveKey
-                );
+                const activeIdx = curActiveKey != null ? curKeyToIndex.get(curActiveKey) : undefined;
+                const activeItem = activeIdx != null ? curDisplayedQueue[activeIdx] : undefined;
                 if (activeItem) {
                     curHandleResolve(activeItem.project_name, activeItem.episode, activeItem.index);
                 }
             } else if (e.key === 'b') {
                 e.preventDefault();
-                const activeItem = curDisplayedQueue.find(
-                    item => getRowKey(item, curEffectiveProject) === curActiveKey
-                );
+                const activeIdx = curActiveKey != null ? curKeyToIndex.get(curActiveKey) : undefined;
+                const activeItem = activeIdx != null ? curDisplayedQueue[activeIdx] : undefined;
                 if (activeItem) {
                     curConfirm({
                         title: `Reject the translation of line ${activeItem.index + 1}?`,
@@ -451,15 +619,21 @@ const ReviewQueuePanel = ({ projectName }) => {
                                 reason: "Keyboard shortcut blacklist"
                             }).then(() => {
                                 draftsRef.current.delete(removedKey);
+                                etagRef.current = null;
                                 curToast.success("Rejected: the line is translated again.");
                                 const currentDisplayed = displayedQueueRef.current;
+                                const currentKeyToIndex = latestRef.current.keyToIndex;
                                 const nextProject = latestRef.current.effectiveProject;
                                 setQueue(prev => prev.filter(it => !(
                                     (it.project_name || curEffectiveProject) === targetProj &&
                                     it.episode === activeItem.episode &&
                                     it.index === activeItem.index
                                 )));
-                                setActiveKey(prev => getNextActiveKeyAfterRemoval(currentDisplayed, nextProject, prev, removedKey));
+                                setTotalCount(prev => Math.max(0, prev - 1));
+                                setActiveKey(prev => getNextActiveKeyAfterRemoval(currentDisplayed, currentKeyToIndex, nextProject, prev, removedKey));
+                                if (currentDisplayed.length <= 1 && hasMoreRef.current) {
+                                    latestRef.current.loadMore?.();
+                                }
                             }).catch(err => {
                                 console.error("Failed to blacklist and retry", err);
                                 curToast.error("Could not reject the translation.");
@@ -475,30 +649,47 @@ const ReviewQueuePanel = ({ projectName }) => {
     }, []);
 
     useEffect(() => {
-        if (effectiveActiveKey == null) {
+        if (effectiveActiveKey == null || activeIndex < 0) {
             lastScrolledKeyRef.current = null;
             return;
         }
         if (lastScrolledKeyRef.current === effectiveActiveKey) return;
-        const activeElement = document.getElementById(`queue-item-${effectiveActiveKey}`);
-        if (activeElement) {
-            lastScrolledKeyRef.current = effectiveActiveKey;
-            activeElement.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
-        }
-    }, [effectiveActiveKey, visibleCount]);
+        lastScrolledKeyRef.current = effectiveActiveKey;
+        scrollToIndex(activeIndex, { align: 'auto' });
+    }, [effectiveActiveKey, activeIndex, scrollToIndex]);
+
+    const displayTotal = hasMore || totalCount > displayedQueue.length
+        ? totalCount
+        : displayedQueue.length;
 
     const handleResolveAll = async () => {
         if (!effectiveProject) return;
-        if (!(await confirm({
-            title: 'Accept every line to review?', message: `The ${displayedQueue.length} lines waiting here are marked as reviewed and leave the list.`,
-            confirmLabel: 'Accept all',
-        }))) return;
+        const lineNoun = displayTotal === 1 ? 'line' : 'lines';
+        const confirmOptions = activeEpisodeFilter
+            ? {
+                title: `Accept every review line in ${activeEpisodeFilter}?`,
+                message: `The ${displayTotal} ${lineNoun} waiting in ${activeEpisodeFilter} are marked as reviewed and leave the list.`,
+                confirmLabel: 'Accept all',
+            }
+            : {
+                title: 'Accept every line to review?',
+                message: `The ${displayTotal} ${lineNoun} waiting here are marked as reviewed and leave the list.`,
+                confirmLabel: 'Accept all',
+            };
+        if (!(await confirm(confirmOptions))) return;
         setResolvingAll(true);
         try {
-            await api.resolveAllReviewItems(effectiveProject);
-            toast.success("All items resolved");
+            if (activeEpisodeFilter) {
+                await api.resolveAllReviewItems(effectiveProject, activeEpisodeFilter);
+            } else {
+                await api.resolveAllReviewItems(effectiveProject);
+            }
+            toast.success(activeEpisodeFilter ? `Resolved all items in ${activeEpisodeFilter}` : "All items resolved");
             draftsRef.current.clear();
+            etagRef.current = null;
             setQueue([]);
+            setTotalCount(0);
+            setHasMore(false);
             setActiveKey(null);
         } catch (err) {
             console.error("Failed to resolve all", err);
@@ -573,18 +764,38 @@ const ReviewQueuePanel = ({ projectName }) => {
     return (
         <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
             {/* Main Review Queue */}
-            <div className={`overflow-hidden rounded-xl border border-gray-200 bg-white dark:border-gray-750 dark:bg-gray-850 ${effectiveProject ? 'lg:col-span-2' : 'lg:col-span-3'}`}>
+            <div ref={queueContainerRef} className={`overflow-hidden rounded-xl border border-gray-200 bg-white dark:border-gray-750 dark:bg-gray-850 ${effectiveProject ? 'lg:col-span-2' : 'lg:col-span-3'}`}>
                 <div className="flex items-start justify-between gap-3 border-b border-gray-100 px-4 py-3 dark:border-gray-750 sm:px-5">
                     <div className="flex min-w-0 flex-col">
                         <h2 className="flex items-center gap-2 text-sm font-semibold text-gray-900 dark:text-white">
-                            <ShieldAlert size={16} className="text-rose-500" /> Lines to review
-                            <span className="rounded-full bg-gray-100 px-2 py-0.5 text-xs font-medium tabular-nums text-gray-600 dark:bg-gray-800 dark:text-gray-300">{displayedQueue.length}</span>
+                            <ShieldAlert size={16} className="text-rose-500" aria-hidden="true" /> Lines to review
+                            <span className="rounded-full bg-gray-100 px-2 py-0.5 text-xs font-medium tabular-nums text-gray-600 dark:bg-gray-800 dark:text-gray-300">{displayTotal}</span>
                         </h2>
                         <p className="mt-0.5 hidden text-xs text-muted sm:block">
-                            Keyboard shortcuts: <kbd className="px-1.5 py-0.5 rounded bg-gray-100 dark:bg-gray-800 border border-gray-200 dark:border-gray-700 text-gray-700 dark:text-gray-200 font-mono text-[9px]">j</kbd> next, <kbd className="px-1.5 py-0.5 rounded bg-gray-100 dark:bg-gray-800 border border-gray-200 dark:border-gray-700 text-gray-700 dark:text-gray-200 font-mono text-[9px]">k</kbd> prev, <kbd className="px-1.5 py-0.5 rounded bg-gray-100 dark:bg-gray-800 border border-gray-200 dark:border-gray-700 text-gray-700 dark:text-gray-200 font-mono text-[9px]">ctrl+enter</kbd> resolve, <kbd className="px-1.5 py-0.5 rounded bg-gray-100 dark:bg-gray-800 border border-gray-200 dark:border-gray-700 text-gray-700 dark:text-gray-200 font-mono text-[9px]">b</kbd> blacklist
+                            {shortcutsEnabled ? (
+                                <>Keyboard shortcuts: <kbd className="px-1.5 py-0.5 rounded bg-gray-100 dark:bg-gray-800 border border-gray-200 dark:border-gray-700 text-gray-700 dark:text-gray-200 font-mono text-[9px]">j</kbd> next, <kbd className="px-1.5 py-0.5 rounded bg-gray-100 dark:bg-gray-800 border border-gray-200 dark:border-gray-700 text-gray-700 dark:text-gray-200 font-mono text-[9px]">k</kbd> prev, <kbd className="px-1.5 py-0.5 rounded bg-gray-100 dark:bg-gray-800 border border-gray-200 dark:border-gray-700 text-gray-700 dark:text-gray-200 font-mono text-[9px]">ctrl+enter</kbd> resolve, <kbd className="px-1.5 py-0.5 rounded bg-gray-100 dark:bg-gray-800 border border-gray-200 dark:border-gray-700 text-gray-700 dark:text-gray-200 font-mono text-[9px]">b</kbd> blacklist</>
+                            ) : (
+                                <>Single-key shortcuts off (<kbd className="px-1.5 py-0.5 rounded bg-gray-100 dark:bg-gray-800 border border-gray-200 dark:border-gray-700 text-gray-700 dark:text-gray-200 font-mono text-[9px]">ctrl+enter</kbd> still resolves)</>
+                            )}
                         </p>
                     </div>
                     <div className="flex items-center gap-2">
+                        <button
+                            type="button"
+                            role="switch"
+                            aria-checked={shortcutsEnabled}
+                            onClick={toggleShortcuts}
+                            className="inline-flex items-center gap-1.5 rounded-lg border border-gray-200 px-2.5 py-1 text-xs font-medium text-gray-700 hover:bg-gray-50 dark:border-gray-700 dark:text-gray-300 dark:hover:bg-gray-800"
+                            title="Toggle single-key shortcuts (j, k, b)"
+                        >
+                            <span>Shortcuts</span>
+                            <span
+                                aria-hidden="true"
+                                className={`inline-flex h-4 w-7 items-center rounded-full transition-colors ${shortcutsEnabled ? 'bg-indigo-600' : 'bg-gray-300 dark:bg-gray-600'}`}
+                            >
+                                <span className={`inline-block h-3 w-3 rounded-full bg-white shadow transition-transform ${shortcutsEnabled ? 'translate-x-3.5' : 'translate-x-0.5'}`} />
+                            </span>
+                        </button>
                         {effectiveProject && displayedQueue.length > 0 && (
                             <button
                                 onClick={handleResolveAll}
@@ -596,7 +807,7 @@ const ReviewQueuePanel = ({ projectName }) => {
                         )}
                         <button
                             type="button"
-                            onClick={loadQueue}
+                            onClick={() => loadQueue({ useEtag: true })}
                             aria-label="Refresh Queue"
                             className="p-1.5 text-icon-muted hover:text-indigo-600 hover:bg-indigo-50 dark:hover:text-indigo-300 dark:hover:bg-indigo-900/20 rounded-lg transition-colors"
                             title="Refresh Queue"
@@ -617,7 +828,7 @@ const ReviewQueuePanel = ({ projectName }) => {
                                 Filtered to episode: <strong className="font-semibold text-amber-950 dark:text-amber-100">{activeEpisodeFilter}</strong>
                                 {effectiveProject && <> &middot; Project: <strong className="font-semibold text-amber-950 dark:text-amber-100">{effectiveProject}</strong></>}
                                 <span className="text-amber-700/70 dark:text-amber-400/70 ml-1.5">
-                                    ({displayedQueue.length} line{displayedQueue.length !== 1 ? 's' : ''})
+                                    ({displayTotal} line{displayTotal !== 1 ? 's' : ''})
                                 </span>
                             </span>
                         </div>
@@ -634,42 +845,74 @@ const ReviewQueuePanel = ({ projectName }) => {
                 )}
 
                 <div className="p-0">
-                    {displayedQueue.length === 0 ? (
+                    {loadError && displayedQueue.length === 0 ? (
+                        <div className="text-center py-12 px-4" role="alert">
+                            <div className="inline-flex items-center justify-center w-16 h-16 rounded-full bg-rose-50 dark:bg-rose-900/20 mb-4">
+                                <ShieldAlert size={32} className="text-rose-500" aria-hidden="true" />
+                            </div>
+                            <h3 className="text-lg font-medium text-gray-900 dark:text-white mb-1">Couldn’t load lines to review</h3>
+                            <p className="text-muted text-sm mb-4">{loadError}</p>
+                            <button
+                                type="button"
+                                onClick={() => loadQueue({ useEtag: false })}
+                                className="inline-flex items-center gap-1.5 px-4 py-2 text-sm font-medium rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white transition-colors"
+                            >
+                                <RefreshCw size={14} aria-hidden="true" /> Retry
+                            </button>
+                        </div>
+                    ) : displayedQueue.length === 0 ? (
                         <div className="text-center py-12">
                             <div className="inline-flex items-center justify-center w-16 h-16 rounded-full bg-emerald-50 dark:bg-emerald-900/20 mb-4">
                                 <CheckCircle size={32} className="text-emerald-500" />
                             </div>
-                            <h4 className="text-lg font-medium text-gray-900 dark:text-white mb-1">You’re all caught up!</h4>
+                            <h3 className="text-lg font-medium text-gray-900 dark:text-white mb-1">You’re all caught up!</h3>
                             <p className="text-muted text-sm">
                                 {activeEpisodeFilter ? `No items in episode "${activeEpisodeFilter}" need manual review.` : 'No items currently need manual review.'}
                             </p>
                         </div>
                     ) : (
                         <div
+                            ref={scrollContainerRef}
                             onScroll={handleListScroll}
-                            className="divide-y divide-gray-100 dark:divide-gray-700 max-h-[600px] overflow-y-auto"
+                            className="max-h-[600px] overflow-y-auto"
                         >
-                            {visibleQueue.map((item) => {
-                                const resolvedProject = item.project_name || effectiveProject;
-                                const rowKey = getRowKey(item, effectiveProject);
-                                return (
-                                    <ReviewQueueRow
-                                        key={rowKey}
-                                        item={item}
-                                        rowKey={rowKey}
-                                        isActive={rowKey === effectiveActiveKey}
-                                        isResolving={resolvingId === rowKey}
-                                        resolvedProject={resolvedProject}
-                                        showProjectBadge={!projectName && Boolean(item.project_name)}
-                                        onSelect={handleSelect}
-                                        onResolve={handleResolve}
-                                        onResolved={handleItemResolved}
-                                        onUpdateLineText={handleLocalLineUpdate}
-                                        onDraftChange={handleDraftChange}
-                                        onSkip={handleSkip}
-                                    />
-                                );
-                            })}
+                            <div ref={listContainerRef}>
+                                {topSpacerHeight > 0 && (
+                                    <div aria-hidden="true" data-virtual-spacer="top" style={{ height: topSpacerHeight }} />
+                                )}
+                                <div className="divide-y divide-gray-100 dark:divide-gray-700">
+                                    {renderedQueue.map((item) => {
+                                        const resolvedProject = item.project_name || effectiveProject;
+                                        const rowKey = getRowKey(item, effectiveProject);
+                                        return (
+                                            <ReviewQueueRow
+                                                key={rowKey}
+                                                item={item}
+                                                rowKey={rowKey}
+                                                isActive={rowKey === effectiveActiveKey}
+                                                isResolving={resolvingId === rowKey}
+                                                resolvedProject={resolvedProject}
+                                                showProjectBadge={!projectName && Boolean(item.project_name)}
+                                                onSelect={handleSelect}
+                                                onResolve={handleResolve}
+                                                onResolved={handleItemResolved}
+                                                onUpdateLineText={handleLocalLineUpdate}
+                                                onDraftChange={handleDraftChange}
+                                                onSkip={handleSkip}
+                                                registerRow={registerRow}
+                                            />
+                                        );
+                                    })}
+                                </div>
+                                {bottomSpacerHeight > 0 && (
+                                    <div aria-hidden="true" data-virtual-spacer="bottom" style={{ height: bottomSpacerHeight }} />
+                                )}
+                            </div>
+                            {loadingMore && (
+                                <div className="py-3 text-center text-xs text-muted">
+                                    Loading more…
+                                </div>
+                            )}
                         </div>
                     )}
                 </div>

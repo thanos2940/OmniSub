@@ -1,9 +1,9 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { Save, Settings } from 'lucide-react';
 import ModelCombobox from './ModelCombobox';
 import QualityTools from './project/QualityTools';
 import { Button, Checkbox, Field, INPUT, Modal } from './ui';
-import { Slider } from './settings/parts';
+import { errorText, Slider } from './settings/parts';
 
 const DEFAULTS = {
     translation_model: '',
@@ -45,6 +45,7 @@ const ProjectSettingsModal = ({ isOpen, onClose, project, settings: initialSetti
     const [allProjects, setAllProjects] = useState([]);
     const [globalSettings, setGlobalSettings] = useState(null);
     const [extraLangs, setExtraLangs] = useState('');
+    const [saving, setSaving] = useState(false);
     // Model pickers and sampling only matter when the Gemini API translates episodes (the agent runner ignores them):
     // as the first engine, or as the second in standby or both.
     const modelEngine = globalSettings?.translation_engine === 'model'
@@ -70,10 +71,10 @@ const ProjectSettingsModal = ({ isOpen, onClose, project, settings: initialSetti
                     temperature: src.temperature ?? null,
                     top_k: src.top_k ?? null,
                     top_p: src.top_p ?? null,
-                    translation_model: src.translation_model ?? g.default_translation_model ?? '',
-                    context_model: src.context_model ?? g.default_context_model ?? '',
-                    glossary_model: src.glossary_model ?? g.default_glossary_model ?? '',
-                    fallback_translation_model: src.fallback_translation_model ?? g.fallback_translation_model ?? '',
+                    translation_model: src.translation_model ?? '',
+                    context_model: src.context_model ?? '',
+                    glossary_model: src.glossary_model ?? '',
+                    fallback_translation_model: src.fallback_translation_model ?? '',
                     translate_lyrics: src.translate_lyrics ?? true,
                     ...src,
                 });
@@ -91,21 +92,45 @@ const ProjectSettingsModal = ({ isOpen, onClose, project, settings: initialSetti
 
     const set = (key, value) => setSettings(prev => ({ ...prev, [key]: value }));
     // Universes first; any other title can still be the shared one (a main series its movies link to).
-    const universeOptions = {
-        universes: allProjects.filter(p => p.type === 'parent'),
-        titles: allProjects.filter(p => p.type !== 'parent'),
-    };
+    const universeOptions = useMemo(() => {
+        const universes = [];
+        const titles = [];
+        for (const p of allProjects) (p.type === 'parent' ? universes : titles).push(p);
+        return { universes, titles };
+    }, [allProjects]);
+    // Kept as elements: a library has hundreds of titles, and typing in another field must not go through them.
+    const universeOptionNodes = useMemo(() => (
+        <>
+            {universeOptions.universes.length > 0 && (
+                <optgroup label="Universes">
+                    {universeOptions.universes.map(p => <option key={p.name} value={p.name}>{p.name}</option>)}
+                </optgroup>
+            )}
+            {universeOptions.titles.length > 0 && (
+                <optgroup label="Another title (its glossary becomes the shared one)">
+                    {universeOptions.titles.map(p => <option key={p.name} value={p.name}>{p.name}</option>)}
+                </optgroup>
+            )}
+        </>
+    ), [universeOptions]);
 
-    const handleSave = () => {
-        if (project?.name) {
-            const extras = extraLangs.split(',').map(s => s.trim()).filter(Boolean);
-            const uniqueLangs = [...new Set([project?.target_language, ...extras].filter(Boolean))];
-            import('../api').then(({ api }) => {
-                api.updateProject(project.name, { target_languages: uniqueLangs }).catch(() => {});
-            });
+    // Both write the same project file, so one after the other; the dialog closes only when both are saved.
+    const handleSave = async () => {
+        setSaving(true);
+        try {
+            if (project?.name) {
+                const extras = extraLangs.split(',').map(s => s.trim()).filter(Boolean);
+                const uniqueLangs = [...new Set([project?.target_language, ...extras].filter(Boolean))];
+                const { api } = await import('../api');
+                await api.updateProject(project.name, { target_languages: uniqueLangs });
+            }
+            if ((await onSave(settings, parentProject || null)) !== false) onClose();   // onSave reports its own failure
+        } catch (err) {
+            console.error('Failed to save the show settings', err);
+            toast?.error?.(errorText(err, 'Could not save the show settings.'));
+        } finally {
+            setSaving(false);
         }
-        onSave(settings, parentProject || null);
-        onClose();
     };
 
     const global = (key, fallback = 'none') => (globalSettings ? `From Settings: ${globalSettings[key] || fallback}` : 'Choose a model…');
@@ -118,10 +143,11 @@ const ProjectSettingsModal = ({ isOpen, onClose, project, settings: initialSetti
             title="Show settings"
             subtitle={project?.show_name || project?.name}
             width="xl"
+            dismissible={!saving}
             footer={(
                 <>
-                    <Button variant="ghost" onClick={onClose}>Cancel</Button>
-                    <Button variant="primary" icon={Save} onClick={handleSave}>Save</Button>
+                    <Button variant="ghost" onClick={onClose} disabled={saving}>Cancel</Button>
+                    <Button variant="primary" icon={Save} onClick={handleSave} loading={saving}>Save</Button>
                 </>
             )}
         >
@@ -206,16 +232,7 @@ const ProjectSettingsModal = ({ isOpen, onClose, project, settings: initialSetti
                     <Field label="Part of" htmlFor="ps-parent" hint="This title’s own terms always win over the universe’s.">
                         <select id="ps-parent" className={INPUT} value={parentProject} onChange={(e) => setParentProject(e.target.value)}>
                             <option value="">No universe: this title stands alone</option>
-                            {universeOptions.universes.length > 0 && (
-                                <optgroup label="Universes">
-                                    {universeOptions.universes.map(p => <option key={p.name} value={p.name}>{p.name}</option>)}
-                                </optgroup>
-                            )}
-                            {universeOptions.titles.length > 0 && (
-                                <optgroup label="Another title (its glossary becomes the shared one)">
-                                    {universeOptions.titles.map(p => <option key={p.name} value={p.name}>{p.name}</option>)}
-                                </optgroup>
-                            )}
+                            {universeOptionNodes}
                         </select>
                     </Field>
                     {parentProject && (
@@ -229,10 +246,10 @@ const ProjectSettingsModal = ({ isOpen, onClose, project, settings: initialSetti
 
                 {modelEngine && (
                     <Section title="Gemini API models" description="Only for this show. Empty fields follow Settings › Translation.">
-                        <ModelCombobox label="Translation" value={settings.translation_model} onChange={(v) => set('translation_model', v)} placeholder={global('default_translation_model')} />
-                        <ModelCombobox label="When that one is out of quota" value={settings.fallback_translation_model} onChange={(v) => set('fallback_translation_model', v)} placeholder={global('fallback_translation_model')} />
-                        <ModelCombobox label="Context guide" value={settings.context_model} onChange={(v) => set('context_model', v)} placeholder={global('default_context_model')} />
-                        <ModelCombobox label="Glossary" value={settings.glossary_model} onChange={(v) => set('glossary_model', v)} placeholder={global('default_glossary_model')} />
+                        <ModelCombobox label="Translation" value={settings.translation_model} onChange={(v) => set('translation_model', v)} placeholder={global('default_translation_model')} inheritLabel={global('default_translation_model')} />
+                        <ModelCombobox label="When that one is out of quota" value={settings.fallback_translation_model} onChange={(v) => set('fallback_translation_model', v)} placeholder={global('fallback_translation_model')} inheritLabel={global('fallback_translation_model')} />
+                        <ModelCombobox label="Context guide" value={settings.context_model} onChange={(v) => set('context_model', v)} placeholder={global('default_context_model')} inheritLabel={global('default_context_model')} />
+                        <ModelCombobox label="Glossary" value={settings.glossary_model} onChange={(v) => set('glossary_model', v)} placeholder={global('default_glossary_model')} inheritLabel={global('default_glossary_model')} />
                         {[
                             { key: 'temperature', label: 'Temperature', min: 0, max: 2, step: 0.05, google: 1, format: v => Number(v).toFixed(2) },
                             { key: 'top_k', label: 'Top-K', min: 1, max: 100, step: 1, google: 64, format: v => v },

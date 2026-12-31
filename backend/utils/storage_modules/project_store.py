@@ -7,6 +7,7 @@ import logging
 import os
 import shutil
 import threading
+import uuid
 from pathlib import Path
 from typing import List, Dict, Optional, Set, Tuple
 
@@ -26,6 +27,7 @@ logger = logging.getLogger(__name__)
 
 _project_locks = {}
 _project_locks_lock = threading.Lock()
+_DELETING_PREFIX = ".deleting_"
 
 
 def _get_project_lock(project_name: str) -> threading.RLock:
@@ -68,7 +70,10 @@ def list_projects() -> List[str]:
     """List all project names in alphabetical order."""
     ensure_projects_dir()
     projects_dir = _get_projects_dir()
-    return sorted([d.name for d in projects_dir.iterdir() if d.is_dir()])
+    return sorted([
+        d.name for d in projects_dir.iterdir()
+        if d.is_dir() and not d.name.startswith(_DELETING_PREFIX)
+    ])
 
 
 VALID_PRIORITY_TIERS = {"high", "normal", "low", "ignored"}
@@ -158,6 +163,7 @@ def create_project(project_name: str, metadata: Optional[Dict] = None) -> Dict:
         "inherit_glossary": True,
         "inherit_context": True,
         "inherit_characters": True,
+        "inherit_tm": True,
     }
     
     default_metadata = {
@@ -301,6 +307,20 @@ def load_resolved_project_metadata(project_name: str, _seen: Optional[set] = Non
     return meta
 
 
+def load_effective_project_metadata(project_name: str) -> Dict:
+    """What translating, recovering or checking a project works with: its metadata with the parent's glossary
+    and context merged in, or its own when that cannot be resolved (``{}`` for an unknown project).
+
+    Read only: never save the result, or the inherited terms end up in the child's ``project.json``. Changes go
+    through ``load_project_metadata``.
+    """
+    from utils import storage
+
+    if storage.load_project_metadata is not load_project_metadata:   # replaced (by a test): that one is the source
+        return storage.load_project_metadata(project_name) or {}
+    return storage.load_resolved_project_metadata(project_name) or storage.load_project_metadata(project_name) or {}
+
+
 def strip_inherited_context(context_guide: Optional[str]) -> str:
     """Remove the appended parent 'Universe Context' block(s) added at resolve time,
     leaving only the child's own context. Idempotent; self-heals compounded data."""
@@ -316,7 +336,7 @@ def _scan_disk_project_dirs(root: Path) -> Dict[str, str]:
     disk_dirs: Dict[str, str] = {}
     with os.scandir(root) as it:
         for entry in it:
-            if entry.is_dir():
+            if entry.is_dir() and not entry.name.startswith(_DELETING_PREFIX):
                 disk_dirs[entry.name] = entry.path
     return disk_dirs
 
@@ -658,7 +678,13 @@ def update_project_metadata(project_name: str, updates: Dict) -> Optional[Dict]:
 
 
 def delete_project(project_name: str) -> bool:
-    """Delete a project and all its data. Safely unlinks any child projects pointing to it."""
+    """Delete a project and all its data. Safely unlinks any child projects pointing to it.
+
+    Acquires ``_get_project_lock(project_name)`` and atomically renames the project directory
+    to a hidden tombstone sibling (``.deleting_<name>_<uuid>``) before calling ``shutil.rmtree``
+    so concurrent readers and writers never observe a half-deleted directory. Falls back to
+    direct ``shutil.rmtree`` under the project lock if rename fails across mounts/permissions.
+    """
     from utils.storage_modules.stats_and_index import (
         invalidate_project_disabled_cache,
         invalidate_project_line_frequencies_cache,
@@ -668,10 +694,9 @@ def delete_project(project_name: str) -> bool:
         _invalidate_episodes_list_cache,
         _invalidate_episode_metadata_cache_for_project,
     )
-    _invalidate_episodes_list_cache(project_name)
-    _invalidate_episode_metadata_cache_for_project(project_name)
 
-    # Decouple any children referencing this project as their parent
+    # Decouple any children referencing this project as their parent before acquiring
+    # this project's lock (avoids holding two project locks simultaneously).
     for p in list_direct_child_projects(project_name):
         if p == project_name:
             continue
@@ -686,28 +711,52 @@ def delete_project(project_name: str) -> bool:
     resolved_root = _get_resolved_projects_dir()
     projects_root = str(resolved_root)
     project_dir = _safe_project_dir(project_name, resolved_root=resolved_root)
-    if project_dir.exists():
-        shutil.rmtree(project_dir)
+    tombstone: Optional[Path] = None
+
+    with _get_project_lock(project_name):
+        if not project_dir.exists():
+            return False
+
+        candidate = project_dir.parent / f"{_DELETING_PREFIX}{project_dir.name}_{uuid.uuid4().hex}"
+        try:
+            os.rename(project_dir, candidate)
+            tombstone = candidate
+        except OSError:
+            # Cross-mount or permission restriction: fall back to direct removal while
+            # still holding the project lock so concurrent callers do not see partial state.
+            shutil.rmtree(project_dir)
+
+        _invalidate_episodes_list_cache(project_name)
+        _invalidate_episode_metadata_cache_for_project(project_name)
         invalidate_project_disabled_cache(project_dir / "project.json")
+
+    if tombstone is not None:
+        # Remove project.json first so any external directory scan immediately ignores
+        # the tombstone while recursive deletion runs.
         try:
-            from utils import metadata_index
-            metadata_index.remove_project(project_name, projects_root=projects_root)
-        except Exception:
+            (tombstone / "project.json").unlink(missing_ok=True)
+        except OSError:
             pass
-        invalidate_project_line_frequencies_cache(project_name, projects_root=projects_root)
-        try:
-            from utils.project_scan_cache import invalidate_project_scan_cache
-            invalidate_project_scan_cache(project_name, projects_root=projects_root)
-        except Exception:
-            pass
-        remove_project_from_library_cache(project_name, projects_root=projects_root)
-        try:
-            from services.universe import invalidate_overview_cache
-            invalidate_overview_cache([project_name], projects_root=projects_root)
-        except Exception:
-            pass
-        return True
-    return False
+        shutil.rmtree(tombstone)
+
+    try:
+        from utils import metadata_index
+        metadata_index.remove_project(project_name, projects_root=projects_root)
+    except Exception:
+        pass
+    invalidate_project_line_frequencies_cache(project_name, projects_root=projects_root)
+    try:
+        from utils.project_scan_cache import invalidate_project_scan_cache
+        invalidate_project_scan_cache(project_name, projects_root=projects_root)
+    except Exception:
+        pass
+    remove_project_from_library_cache(project_name, projects_root=projects_root)
+    try:
+        from services.universe import invalidate_overview_cache
+        invalidate_overview_cache([project_name], projects_root=projects_root)
+    except Exception:
+        pass
+    return True
 
 
 try:

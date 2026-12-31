@@ -305,3 +305,172 @@ def test_full_token_case_matching_for_acronyms_inflections_mixed_case_and_shouti
     assert names(m.find("WILL'S jacket is here!", enforce_case_sensitive=True)) == ["Will"]
 
 
+def test_missing_terms_single_pass_tokenization_and_lazy_unique_stemming(monkeypatch):
+    from utils import text_normalize
+
+    terms = [
+        {"term": "Titan", "translation": "Τιτάνας", "type": "other"},
+        {"term": "Survey Corps", "translation": "Σώμα Αναγνώρισης", "type": "organization"},
+        {"term": "Wall Maria", "translation": "Τείχος Μαρία", "type": "location"},
+        {"term": "Commander", "translation": "Διοικητής", "type": "title"},
+        {"term": "Load", "translation": "Φόρτωση", "type": "other", "sense": "the menu command"},
+        {"term": "Levi", "translation": "Levi", "type": "character", "keep_original": True},
+    ]
+
+    tok_calls = []
+    stem_calls = []
+    real_tok = text_normalize.tokenize_and_normalize
+    real_stem = text_normalize.stem_greek
+
+    def counting_tok(text, lang="Greek", stem_tokens=False):
+        tok_calls.append((text, lang, stem_tokens))
+        return real_tok(text, lang, stem_tokens=stem_tokens)
+
+    def counting_stem(word):
+        stem_calls.append(word)
+        return real_stem(word)
+
+    monkeypatch.setattr(text_normalize, "tokenize_and_normalize", counting_tok)
+    monkeypatch.setattr(text_normalize, "stem_greek", counting_stem)
+
+    # Matcher.__init__ must not eagerly tokenize or stem target translations
+    m = Matcher(terms, VOCAB)
+    assert tok_calls == []
+    assert stem_calls == []
+
+    # No checkable terms -> skip line tokenization and stemming completely
+    assert missing_terms("Nothing matches here.", "Τίποτα δεν ταιριάζει.", m, "Greek") == []
+    assert missing_terms("Select Load for Levi.", "Πάτα εδώ για τον Levi.", m, "Greek") == []
+    assert tok_calls == []
+    assert stem_calls == []
+
+    # Exact token matches across 4 terms -> line tokenized once, 0 Greek stem calls
+    src_four = "The Commander led the Survey Corps past Wall Maria against the Titan."
+    exact_line = "Ο Διοικητής οδήγησε το Σώμα Αναγνώρισης πέρα από το Τείχος Μαρία ενάντια στον Τιτάνας."
+    assert missing_terms(src_four, exact_line, m, "Greek") == []
+    assert sum(1 for text, _, _ in tok_calls if text == exact_line) == 1
+    assert stem_calls == []
+
+    # Second exact line with an alias target language ("el") reuses cached target tokens -> 1 total call (the line)
+    tok_calls.clear()
+    exact_line_2 = "<i>Ο Διοικητής</i> με το Σώμα Αναγνώρισης στο Τείχος Μαρία είδε Τιτάνας."
+    assert missing_terms(src_four, exact_line_2, m, "el") == []
+    assert tok_calls == [(exact_line_2, "el", False)]
+    assert stem_calls == []
+
+    # Declined Greek forms across 4 matched terms with repeated tokens in the line:
+    # tokenize_and_normalize is called once for the line, and stem_greek at most once per unique line token
+    # (plus once per unique term token not already stemmed).
+    tok_calls.clear()
+    stem_calls.clear()
+    declined_line = (
+        "<i>Ο Διοικητή</i> και του Διοικητή του Σώματος Αναγνώρισης "
+        "του Τείχους Μαρία και των Τιτάνων και των Τιτάνων."
+    )
+    assert missing_terms(src_four, declined_line, m, "gre") == []
+    assert tok_calls == [(declined_line, "el", False)]
+
+    line_unique_tokens = set(real_tok(declined_line, "el", stem_tokens=False))
+    # Every stemmed token must be stemmed at most once (no duplicate stem_greek calls for repeated line tokens)
+    assert len(stem_calls) == len(set(stem_calls))
+    assert line_unique_tokens.issubset(set(stem_calls))
+
+
+def test_matcher_case_ok_reuses_cached_source_tokens(monkeypatch):
+    terms = [
+        {"term": "Ren", "translation": "Ρεν", "type": "character", "case_sensitive": True},
+        {"term": "Shadow Blade", "translation": "Σκιώδης Λεπίδα", "type": "object", "case_sensitive": True},
+    ]
+    m = Matcher(terms, VOCAB)
+
+    class _NoFindallToken:
+        finditer = staticmethod(glossary_judgment._TOKEN.finditer)
+
+        @staticmethod
+        def findall(_text):
+            raise AssertionError("_TOKEN.findall should not be called by _case_ok for cached terms")
+
+    monkeypatch.setattr(glossary_judgment, "_TOKEN", _NoFindallToken)
+    assert names(m.find("Ren drew the Shadow Blade.")) == ["Ren", "Shadow Blade"]
+    assert names(m.find("ren drew the shadow blade.")) == []
+
+
+def test_missing_terms_parity_with_contains_term():
+    from utils.text_normalize import contains_term
+
+    terms = [
+        {"term": "Titan", "translation": "Τιτάνας", "type": "other"},
+        {"term": "Survey Corps", "translation": "Σώμα Αναγνώρισης", "type": "organization"},
+        {"term": "Wall Maria", "translation": "Τείχος Μαρία", "type": "location"},
+        {"term": "Ren", "translation": "Ρεν", "type": "character", "case_sensitive": True},
+        {"term": "Load", "translation": "Φόρτωση", "type": "other", "sense": "the menu command"},
+        {"term": "Pillar", "translation": "Πυλώνας", "type": "title"},
+        {"term": "Levi", "translation": "Levi", "type": "character", "keep_original": True},
+        {"term": "BlankTerm", "translation": "   ", "type": "other"},
+        {"term": "PunctTerm", "translation": "---", "type": "other"},
+        {"term": "Guild", "translation": "Gremio", "type": "organization"},
+        {"term": "Dragon Knight", "translation": "Chevalier Dragon", "type": "title"},
+        {"term": "Shogun", "translation": "将軍", "type": "title"},
+        {"term": "AI", "translation": "AI", "type": "other"},
+        {"term": "Tanjiro", "translation": "탄지로", "type": "character"},
+        {"term": "Hashira", "translation": "ทันจิโร่", "type": "character"},
+    ]
+
+    def reference_missing(source, translation, matcher, target_language):
+        out = []
+        for t in matcher.find(source):
+            if t.get("ambiguous") or t.get("keep_original") or not (t.get("translation") or "").strip():
+                continue
+            if contains_term(translation or "", t["translation"], lang=target_language, normalization=True, stemming=True):
+                continue
+            out.append(t)
+        return out
+
+    cases = [
+        # Declined Greek single-word and multi-word terms + markup
+        (
+            "Ren saw the Titans and the Survey Corps near Wall Maria.",
+            "{\\an8}Η <i>Ρεν</i> είδε τους Τιτάνων και του Σώματος Αναγνώρισης\\Nκοντά στο Τείχους Μαρία.",
+            "Greek",
+        ),
+        # Partial matches (some present declined, some missing)
+        (
+            "Ren saw the Titans and the Survey Corps near Wall Maria.",
+            "Η Ρεν είδε τους Τιτάνες κοντά στο τείχος.",
+            "el",
+        ),
+        # Ambiguous, keep_original, blank translation, punctuation-only translation
+        (
+            "Select Load as a Pillar with Levi, BlankTerm, and PunctTerm.",
+            "Επίλεξε κάτι με τον Levi και ---.",
+            "Greek",
+        ),
+        # Empty, None, whitespace-only, and markup-only translations
+        ("The Survey Corps fights the Titan.", "", "Greek"),
+        ("The Survey Corps fights the Titan.", None, "Greek"),
+        ("The Survey Corps fights the Titan.", "   \t  ", "Greek"),
+        ("The Survey Corps fights the Titan.", "{\\an8}<i></i>\\N\\h", "Greek"),
+        # Multi-word order sensitivity
+        ("The Survey Corps rides out.", "Αναγνώρισης Σώμα φεύγει.", "Greek"),
+        # Non-Greek languages sharing the same Matcher instance
+        ("The Guild welcomed the Dragon Knight.", "El gremio recibió al caballero.", "Spanish"),
+        ("The Dragon Knight arrived.", "<i>Le Chevalier Dragon</i> est arrivé.", "French"),
+        ("The Dragon Knight arrived.", "Le dragon est arrivé.", "fr"),
+        ("The Shogun spoke.", "将軍が話した。", "Japanese"),
+        ("The Shogun spoke.", "将軍说话了。", "zh-Hans"),
+        ("The AI spoke.", "AIが話した。", "ja"),
+        ("The AI spoke.", "MAINが話した。", "ja"),
+        ("Tanjiro is ready.", "탄지로는 준비됐다.", "ko"),
+        ("Tanjiro is ready.", "그는 준비됐다.", "Korean"),
+        ("Hashira arrived.", "ทันจิโร่มาถึงแล้ว", "th"),
+        ("The Guild is open.", "Welcome to the Guild!", "English"),
+    ]
+
+    shared_matcher = Matcher(terms, VOCAB)
+    for source, translation, target_language in cases:
+        got = missing_terms(source, translation, shared_matcher, target_language)
+        expected = reference_missing(source, translation, shared_matcher, target_language)
+        assert got == expected, f"Parity mismatch for ({source!r}, {translation!r}, {target_language!r})"
+
+
+

@@ -32,6 +32,17 @@ def normalize_orig_indexes(v) -> List[int]:
     return [int(v)]
 
 
+# "JOHN:" at the start of any line of a cue, also after a dialogue dash or an opening <i> (which stay).
+_SPEAKER_LABEL_RE = re.compile(
+    r"^([ \t]*(?:[-–—][ \t]*)?(?:<i>[ \t]*(?:[-–—][ \t]*)?)?)[A-Z][a-zA-Z ]{1,15}:", re.MULTILINE
+)
+_EMPTY_ITALICS_RE = re.compile(r"<i>(\s*)</i>")
+
+
+def _visible(text: str) -> str:
+    return re.sub(r'<[^>]+>', '', text or "").strip()
+
+
 def clean_srt(
     parsed: List[Dict],
     options: Optional[Dict] = None
@@ -66,13 +77,21 @@ def clean_srt(
 
         # 2. Clean SDH cues
         if strip_sdh:
+            before_sdh = text
             # Strip bracketed cues [...] and (...)
             text = re.sub(r'\[[^\]]*\]', '', text)
             text = re.sub(r'\([^\)]*\)', '', text)
             # Strip musical notes
             text = re.sub(r'[♪♫#]+', '', text)
             # Strip speaker labels
-            text = re.sub(r'^[A-Z][a-zA-Z\s]{1,15}:', '', text)
+            text = _SPEAKER_LABEL_RE.sub(r'\1', text)
+            if text != before_sdh:
+                # What was removed may leave blanks next to an italic tag: move them outside it.
+                text = _EMPTY_ITALICS_RE.sub(r'\1', text)
+                text = re.sub(r'<i>(\s+)', r'\1<i>', text)
+                text = re.sub(r'(\s+)</i>', r'</i>\1', text)
+
+        text = _EMPTY_ITALICS_RE.sub(r'\1', text)
 
         # Clean whitespace
         text = text.strip()
@@ -90,18 +109,18 @@ def clean_srt(
         while i < len(cleaned):
             curr = cleaned[i]
             
-            if not curr["original"].strip():
+            if not _visible(curr["original"]):
                 i += 1
                 continue
                 
             merged_orig_indices = clean_to_orig[i].copy()
             while i + 1 < len(cleaned):
                 nxt = cleaned[i + 1]
-                if not nxt["original"].strip():
+                if not _visible(nxt["original"]):
                     i += 1
                     continue
                 
-                curr_clean = re.sub(r'<[^>]+>', '', curr["original"]).strip()
+                curr_clean = _visible(curr["original"])
                 ends_with_punctuation = curr_clean and curr_clean[-1] in (".", "?", "!", "\"", "”", "…")
                 
                 try:
@@ -443,6 +462,7 @@ def _autobalance_for_export(
     rows: List[Dict],
     fmt: str,
     target_lang_code: Optional[str] = None,
+    global_config: Optional[Dict] = None,
 ) -> None:
     """SubtitleEdit-style auto-balance + long-cue splitting on the EXPORT rows.
 
@@ -457,7 +477,7 @@ def _autobalance_for_export(
     callers pass freshly-built export copies, never the editor data).
     """
     try:
-        gc = storage.load_global_config()
+        gc = (global_config if global_config is not None else storage.load_global_config()) or {}
         if not gc.get("autobalance_export_lines", True):
             return
         from utils.subtitle_conformance import (
@@ -585,11 +605,21 @@ def reconstruct_cleaned_srt(
         episode_name = "direct"
         primary_lang_code: Optional[str] = None
     else:
-        metadata = storage.load_episode_metadata(project_name, episode_name) or {}
-        raw_content, ext = storage.load_original_subtitle(project_name, episode_name)
+        metadata = kwargs.get("ep_meta")
+        if metadata is None:
+            metadata = storage.load_episode_metadata(project_name, episode_name) or {}
+        if "original_content" in kwargs or "original_ext" in kwargs:
+            raw_content = kwargs.get("original_content")
+            ext = kwargs.get("original_ext")
+        else:
+            raw_content, ext = storage.load_original_subtitle(project_name, episode_name)
         fmt = ext.lstrip('.') if ext else "srt"
-        proj_meta = storage.load_project_metadata(project_name) or {}
+        proj_meta = kwargs.get("proj_meta")
+        if proj_meta is None:
+            proj_meta = storage.load_project_metadata(project_name) or {}
         primary_lang_code = to_code(proj_meta.get("target_language", "Greek"))
+
+    global_config = kwargs.get("global_config")
 
     # Font-size scaling for ASS targets whose glyphs are wider than Latin.
     font_scale = _ass_font_scale(target_lang_code) if fmt in ("ass", "ssa") else 1.0
@@ -624,7 +654,7 @@ def reconstruct_cleaned_srt(
         if fmt in ("ass", "ssa"):
             from utils.ass_parser import unify_layer_duplicates
             unify_layer_duplicates(rows)
-        _autobalance_for_export(rows, fmt, target_lang_code=target_lang_code or primary_lang_code)
+        _autobalance_for_export(rows, fmt, target_lang_code=target_lang_code or primary_lang_code, global_config=global_config)
         if fmt in ("ass", "ssa"):
             deleted_ass_events = {int(i) for i in (metadata.get("deleted_ass_event_indexes") or [])}
             return export_ass(
@@ -650,7 +680,7 @@ def reconstruct_cleaned_srt(
         if fmt in ("ass", "ssa"):
             from utils.ass_parser import unify_layer_duplicates
             unify_layer_duplicates(rows)
-        _autobalance_for_export(rows, fmt, target_lang_code=target_lang_code or primary_lang_code)
+        _autobalance_for_export(rows, fmt, target_lang_code=target_lang_code or primary_lang_code, global_config=global_config)
         if fmt in ("ass", "ssa"):
             deleted_ass_events = {int(i) for i in (metadata.get("deleted_ass_event_indexes") or [])}
             return export_ass(
@@ -689,7 +719,7 @@ def reconstruct_cleaned_srt(
         if fmt in ("ass", "ssa"):
             from utils.ass_parser import unify_layer_duplicates
             unify_layer_duplicates(rows)
-        _autobalance_for_export(rows, fmt, target_lang_code=target_lang_code or primary_lang_code)
+        _autobalance_for_export(rows, fmt, target_lang_code=target_lang_code or primary_lang_code, global_config=global_config)
         if fmt in ("ass", "ssa"):
             return export_ass(
                 rows,
@@ -793,7 +823,7 @@ def reconstruct_cleaned_srt(
 
     # Output-level fix: SE-style auto-balance of over-long / over-stacked lines.
     # kept_entries are freshly parsed from the raw file, so mutation is export-only.
-    _autobalance_for_export(kept_entries, fmt, target_lang_code=target_lang_code or primary_lang_code)
+    _autobalance_for_export(kept_entries, fmt, target_lang_code=target_lang_code or primary_lang_code, global_config=global_config)
 
     if fmt in ("ass", "ssa"):
         deleted_ass_events = {int(i) for i in (metadata.get("deleted_ass_event_indexes") or [])}
